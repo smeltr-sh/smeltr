@@ -893,9 +893,6 @@ pub struct FramingSettingsDto {
     /// `"fixed"` only, and required there: how many bytes every message or record is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) fixed_bytes: Option<u64>,
-    /// `"jsonArray"` only: the JSON pointer to the array, such as `/data`. Absent when the stream is the array.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) array_at: Option<String>,
 }
 
 /// Where a message's length is and what it counts. It counts the whole message or record, its header and length
@@ -959,7 +956,6 @@ impl FramingSettingsDto {
             || self.line_breaker.is_some()
             || self.length_prefix.is_some()
             || self.fixed_bytes.is_some()
-            || self.array_at.is_some()
     }
 
     /// Whether it reads a datagram whole, as one record: the default does, and so does syslog with nothing else set,
@@ -989,8 +985,6 @@ pub(crate) enum FramingDto {
     LengthPrefix,
     /// One record per `fixedBytes` bytes.
     Fixed,
-    /// One payload per element of the JSON array at `arrayAt`.
-    JsonArray,
     /// One record per syslog message (RFC 6587): one that starts with a digit 1 to 9 is counted by the length before
     /// it, and any other ends at a line end, or where `lineBreaker` breaks it. A sender may mix them.
     Syslog,

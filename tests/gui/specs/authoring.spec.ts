@@ -3484,8 +3484,7 @@ test('A10: an HTTP API source is added from its form, reading an array and askin
   await dialog.getByRole('button', { name: '+ credential' }).click();
   await dialog.getByRole('textbox', { name: 'header name' }).fill('Authorization');
   await dialog.getByRole('combobox', { name: /source$/ }).selectOption('events-token');
-  await dialog.getByRole('combobox', { name: /^framing/ }).selectOption('jsonArray');
-  await dialog.getByRole('textbox', { name: /^array at/ }).fill('/data');
+  await dialog.getByRole('combobox', { name: /^framing/ }).selectOption('lines');
   await dialog.getByRole('combobox', { name: /^pages/ }).selectOption('follow');
   await dialog.getByRole('textbox', { name: /^since parameter/ }).fill('since');
   await dialog.screenshot({ path: test.info().outputPath('http-api-source-form.png') });
@@ -3501,8 +3500,7 @@ test('A10: an HTTP API source is added from its form, reading an array and askin
       type: 'httpApi',
       url: 'https://api.example.com/v1/events',
       credentials: { Authorization: { secret: 'events-token', version: 1 } },
-      framing: 'jsonArray',
-      arrayAt: '/data',
+      framing: 'lines',
       followLinks: true,
       sinceParam: 'since',
     },

@@ -58,7 +58,13 @@ impl Api for OktaLogs {
 
     fn read(&mut self, url: &str, answer: Answer) -> Result<Page, String> {
         let next = next_link(url, &answer)?;
-        let records = Body::new(Framing::JsonArray(String::new()), MAX_ANSWER_BYTES, answer.body)?;
+        // A page of nothing new is `[]`, which holds nothing, so it gives no payload.
+        let body = if answer.body.trim_ascii() == b"[]" {
+            Vec::new()
+        } else {
+            answer.body
+        };
+        let records = Body::new(Framing::Object, MAX_ANSWER_BYTES, body)?;
         Ok(Page {
             records,
             cursor: next.clone(),
@@ -144,13 +150,14 @@ mod tests {
             .unwrap();
         let next = "https://acme.okta.com/api/v1/logs?after=def";
         assert_eq!((page.cursor.as_deref(), page.next.as_deref()), (Some(next), Some(next)));
+        // The page is one payload, which a pipeline unrolls.
         let mut records = page.records;
-        assert_eq!(records.next_payload().unwrap(), br#"{"uuid":"a"}"#);
-        assert_eq!(records.next_payload().unwrap(), br#"{"uuid":"b"}"#);
+        assert_eq!(records.next_payload().unwrap(), br#"[{"uuid":"a"}, {"uuid":"b"}]"#);
         assert_eq!(records.next_payload(), None);
 
-        let empty = api.read(next, answer("[]", Some(next))).unwrap();
+        let mut empty = api.read(next, answer(" [] ", Some(next))).unwrap();
         assert_eq!(empty.cursor.as_deref(), Some(next));
+        assert_eq!(empty.records.next_payload(), None);
     }
 
     #[test]
@@ -163,14 +170,6 @@ mod tests {
         ] {
             assert!(api.first(Some(cursor), at(1)).is_err(), "{cursor}");
         }
-    }
-
-    #[test]
-    fn an_answer_that_is_not_an_array_is_an_error() {
-        let mut api = okta(ListStart::Everything);
-        let url = "https://acme.okta.com/api/v1/logs";
-        let refused = api.read(url, answer(r#"{"errorCode":"E0000011"}"#, None)).unwrap_err();
-        assert!(refused.contains("not a JSON array"), "{refused}");
     }
 
     #[test]
