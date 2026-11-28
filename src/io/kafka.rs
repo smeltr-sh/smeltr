@@ -168,7 +168,7 @@ impl RecordCost {
         let by_bytes = written.saturating_mul(self.request_bytes).div_ceil(self.batch_bytes);
         let by_records = self.request_bytes.div_ceil(self.batch_records);
         let compressed = if self.compressed { allocated(written) } else { 0 };
-        by_bytes.max(by_records) + compressed
+        by_bytes.max(by_records).min(self.request_bytes) + compressed
     }
 }
 
@@ -1867,6 +1867,11 @@ mod tests {
             cost.in_request(70_000, 0),
             119_125,
             "a record too large to copy still pays its share of the buffer"
+        );
+        assert_eq!(
+            cost.in_request(4_000_000, 0),
+            cost.request_bytes,
+            "a record larger than a batch pays for its one request"
         );
         let compressed = RecordCost {
             compressed: true,
