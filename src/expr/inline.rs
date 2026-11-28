@@ -1112,8 +1112,6 @@ impl Inliner {
             ret: ret_ty,
             body,
         } = (*bound.function).clone();
-        let (params, param_types): (Vec<String>, Vec<Option<DataType>>) =
-            params.into_iter().map(|p| (p.name, p.ty)).unzip();
         if args.len() != params.len() {
             return Err(InlineError {
                 span,
@@ -1139,14 +1137,15 @@ impl Inliner {
             .map(|i| {
                 tail_calls(&body, name)
                     .iter()
-                    .all(|call_args| matches!(&call_args[i].kind, ExprKind::Field(f) if *f == params[i]))
+                    .all(|call_args| matches!(&call_args[i].kind, ExprKind::Field(f) if *f == params[i].name))
             })
             .collect();
 
-        let locals: Vec<String> = params.iter().map(|p| self.user_local(p, &body)).collect();
+        let locals: Vec<String> = params.iter().map(|p| self.user_local(&p.name, &body)).collect();
         // A function is no value a trip can rebind: it is bound once, so every tail call passes it unchanged.
         let mut functions = Scope::new();
-        for (idx, (((param, local), arg), ty)) in params.iter().zip(&locals).zip(args).zip(&param_types).enumerate() {
+        for (idx, ((Parameter { name: param, ty, .. }, local), arg)) in params.iter().zip(&locals).zip(args).enumerate()
+        {
             if let Some(value) = self.function_argument(name, param, ty.as_ref(), arg)? {
                 if !invariant[idx] {
                     return Err(InlineError {
@@ -1166,8 +1165,8 @@ impl Inliner {
         let renames: HashMap<String, String> = params
             .iter()
             .zip(&locals)
-            .filter(|(p, _)| !functions.contains_key(*p))
-            .map(|(p, l)| (p.clone(), l.clone()))
+            .filter(|(p, _)| !functions.contains_key(&p.name))
+            .map(|(p, l)| (p.name.clone(), l.clone()))
             .collect();
         if let Some(bad) = declared_local(&body, &|n| renames.contains_key(n)) {
             return Err(InlineError {
@@ -1201,11 +1200,11 @@ impl Inliner {
                             continue;
                         }
                         // A tail call's argument meets its parameter as the first call's does.
-                        let site = argument(name, &params[idx]);
+                        let site = argument(name, &params[idx].name);
                         let t = self.tmp("arg");
                         written.push(Stmt::local(
                             t.clone(),
-                            check_optional(param_types[idx].as_ref(), arg.clone(), site),
+                            check_optional(params[idx].ty.as_ref(), arg.clone(), site),
                         ));
                         temps.push(Some(t));
                     }

@@ -1230,9 +1230,10 @@ impl<'s> Parser<'s> {
                     message: format!("duplicate parameter `{param}`"),
                 });
             }
-            let ty = match p.eat_punct(Punct::Colon) {
-                true => Some(p.type_expr()?),
-                false => None,
+            let ty = if p.eat_punct(Punct::Colon) {
+                Some(p.type_expr()?)
+            } else {
+                None
             };
             f.params.push(Parameter { name: param, span, ty });
             Ok(())
