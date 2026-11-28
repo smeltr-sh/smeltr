@@ -45,11 +45,10 @@ use crate::io::files::{
 };
 use crate::io::objects::{self, RENEW_BEFORE, Signing};
 use crate::io::parquet;
+use crate::io::secrets::HeldSecrets;
+use crate::io::settings::{CatalogSignIn, Compression, DestinationConfig, IcebergDestinationConfig, Records, S3Access};
 use crate::io::table::{ROW_GROUP_BYTES, one_record};
 use crate::io::vended::Vended;
-use crate::plan::topology::{
-    CatalogSignIn, Compression, DestinationConfig, HeldSecrets, IcebergDestinationConfig, Records, S3Access,
-};
 
 /// The schemes of an S3 location.
 const S3_SCHEMES: [&str; 3] = ["s3", "s3a", "s3n"];
@@ -435,11 +434,11 @@ fn evolve(
         // Ids of schemas the table no longer uses stay taken.
         evolution.schema.schema_id = table.schemas.iter().map(|s| s.schema_id).max().map_or(0, |id| id + 1);
         let mut requirements = vec![
-            Requirement::AssertTableUuid(table.table_uuid.clone()),
-            Requirement::AssertLastAssignedFieldId(table.last_column_id),
+            Requirement::TableUuid(table.table_uuid.clone()),
+            Requirement::LastAssignedFieldId(table.last_column_id),
         ];
         if let Some(current) = current {
-            requirements.push(Requirement::AssertCurrentSchemaId(current.schema_id));
+            requirements.push(Requirement::CurrentSchemaId(current.schema_id));
         }
         let updates = [
             Update::AddSchema {
@@ -758,8 +757,8 @@ impl Committer for IcebergCommitter {
         let snapshot = self.write_snapshot(files).map_err(CommitError::Transient)?;
         let id = snapshot.snapshot_id;
         let requirements = [
-            Requirement::AssertTableUuid(self.uuid.clone()),
-            Requirement::AssertRefSnapshotId {
+            Requirement::TableUuid(self.uuid.clone()),
+            Requirement::RefSnapshotId {
                 r#ref: MAIN.to_string(),
                 snapshot_id: snapshot.parent_snapshot_id,
             },
@@ -1114,13 +1113,13 @@ mod tests {
     use object_store::memory::InMemory;
     use serde_json::{Value, json};
 
-    use crate::plan::topology::SecretRef;
+    use crate::io::settings::SecretRef;
 
     use super::*;
     use crate::io::files::Partition;
     use crate::io::iceberg::manifest::Status;
     use crate::io::iceberg::metadata::Literal;
-    use crate::plan::topology::{AccessKey, Compression};
+    use crate::io::settings::{AccessKey, Compression};
 
     /// What goes wrong with the fake catalog's next commit.
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1426,7 +1425,7 @@ mod tests {
         DestinationConfig {
             id: crate::core::id::DestId::new(0),
             name: "d".into(),
-            kind: crate::plan::topology::DestinationKind::Iceberg(config.clone()),
+            kind: crate::io::settings::DestinationKind::Iceberg(config.clone()),
             on_reject: crate::plan::config::Answer::Block,
             tls: None,
             buffer_bytes: 1 << 24,
@@ -2030,7 +2029,7 @@ mod tests {
                     id: key("id"),
                     secret: key("secret"),
                 }),
-                role: Some(crate::plan::topology::AssumedRole {
+                role: Some(crate::io::settings::AssumedRole {
                     arn: "arn:aws:iam::123456789012:role/writer".into(),
                     external_id: None,
                 }),

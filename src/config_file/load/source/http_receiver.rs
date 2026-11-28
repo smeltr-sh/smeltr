@@ -1,6 +1,6 @@
 use super::super::shared::*;
 use super::receiver::{ReceiverKindDto, ReceiverSourceDto};
-use crate::plan::topology::{HttpReceiverConfig, Receiver};
+use crate::io::settings::{HttpReceiverConfig, Receiver};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 

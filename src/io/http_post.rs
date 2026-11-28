@@ -10,7 +10,6 @@
 //! | 400, 413, 422 | split until the row at fault is alone, which is refused |
 //! | anything else | the destination stalls, naming the status |
 
-use std::io::Write;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -19,8 +18,10 @@ use super::http::{
 };
 use super::{IoError, OwnedRecord, Payload};
 use crate::format::bytes_text::BytesForm;
-use crate::plan::topology::{
-    Compression, DestinationConfig, HeldSecrets, HttpDestinationConfig, LogAnalyticsDestinationConfig, RequestBody,
+use crate::io::secrets::HeldSecrets;
+use crate::io::settings::{
+    Compression, DestinationConfig, GzipLevel, HttpDestinationConfig, IgzipLevel, LogAnalyticsDestinationConfig,
+    RequestBody,
 };
 
 /// One row as its request carries it.
@@ -36,7 +37,7 @@ pub struct Item {
 pub struct Post {
     /// How rows make a request's body.
     shape: RequestBody,
-    gzip: Option<u8>,
+    gzip: Option<IgzipLevel>,
     /// The URL's trailing slashes, which the transport trims off its base address and this puts back.
     path: String,
     /// Where the next row's part is taken from under [`RequestBody::Single`]. Shared by every clone, though only the
@@ -52,10 +53,7 @@ impl Post {
         Post {
             name: "http",
             shape: config.body,
-            gzip: match config.compression {
-                Compression::Gzip(level) => Some(level),
-                _ => None,
-            },
+            gzip: igzip_level(config.compression),
             path: url[url.trim_end_matches('/').len()..].to_string(),
             next_part: Arc::new(AtomicUsize::new(0)),
         }
@@ -126,7 +124,7 @@ pub(crate) fn destination_of<P: Protocol>(
         .with_stall_after(d.stall_after)
         .with_senders_from(
             make,
-            crate::plan::topology::max_in_flight(d.buffer_bytes, config.max_request_bytes),
+            crate::io::settings::max_in_flight(d.buffer_bytes, config.max_request_bytes),
             config.in_flight,
         )
 }
@@ -269,18 +267,21 @@ impl Protocol for Post {
     }
 }
 
+/// The gzip level smeltr compresses this destination's bodies at, or `None` when it sends them as they are.
+pub(crate) fn igzip_level(compression: Compression) -> Option<IgzipLevel> {
+    match compression {
+        Compression::Gzip(GzipLevel::Igzip(level)) => Some(level),
+        Compression::None => None,
+        other => unreachable!("this destination's compression is gzip or none, not {other:?}"),
+    }
+}
+
 /// `body` gzipped at level `gzip`, or as it is when `gzip` is `None`.
-pub(crate) fn compressed(body: Vec<u8>, gzip: Option<u8>) -> Vec<u8> {
+pub(crate) fn compressed(body: Vec<u8>, gzip: Option<IgzipLevel>) -> Vec<u8> {
     let Some(level) = gzip else {
         return body;
     };
-    let mut out = flate2::write::GzEncoder::new(
-        Vec::with_capacity(body.len() / 4),
-        flate2::Compression::new(level.into()),
-    );
-    // Writing to a Vec cannot fail.
-    out.write_all(&body).expect("gzip into memory");
-    out.finish().expect("gzip into memory")
+    super::gzip::gzip(&body, level)
 }
 
 /// What `response` says of the `count` items its request carried, as the module's table gives it.

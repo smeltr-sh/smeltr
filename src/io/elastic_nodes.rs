@@ -13,8 +13,8 @@ use serde_json::Value;
 
 use super::IoError;
 use super::http::{HttpTransport, Response, Transport};
+use crate::io::settings::Sniff;
 use crate::logs::Relog;
-use crate::plan::topology::Sniff;
 
 /// How often a working list is learned again. The default of Elastic's own clients.
 const REFRESH_EVERY: Duration = Duration::from_secs(5 * 60);

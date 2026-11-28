@@ -1,6 +1,6 @@
 use super::super::shared::*;
 use super::receiver::{ReceiverKindDto, ReceiverSourceDto};
-use crate::plan::topology::{Receiver, SocketReceiverConfig};
+use crate::io::settings::{Receiver, SocketReceiverConfig};
 use serde::{Deserialize, Serialize};
 
 /// Its framing sits beside its own settings rather than among them, as no flattened block may flatten another.

@@ -19,9 +19,9 @@ use std::time::{Duration, Instant};
 
 use smeltr::core::buffer::MemoryBudget;
 use smeltr::io::kafka::{KafkaDestination, KafkaSource};
+use smeltr::io::settings::KafkaDestinationConfig;
 use smeltr::io::{Destination, OutgoingRecord, OwnedRecord};
 use smeltr::metrics::{MetricValue, Metrics, MetricsHandle};
-use smeltr::plan::topology::{DestinationConfig, DestinationKind, KafkaDestinationConfig};
 use smeltr::runtime::{DestinationTarget, Worker};
 use std::borrow::Cow;
 
@@ -81,25 +81,24 @@ fn latin1_row(i: usize) -> Vec<u8> {
 fn produce_with(brokers: &str, topic: &str, n: usize, row: impl Fn(usize) -> Vec<u8>) {
     let config = KafkaDestinationConfig {
         payload: smeltr::plan::config::Payload::Record,
-        compression: smeltr::plan::topology::Compression::None,
-        acks: smeltr::plan::topology::Acks::All,
+        compression: smeltr::io::settings::Compression::None,
+        acks: smeltr::io::settings::Acks::All,
         brokers: brokers.to_string(),
         default_topic: topic.to_string(),
-        service: smeltr::plan::topology::KafkaService::Kafka,
+        service: smeltr::io::settings::KafkaService::Kafka,
         props: Default::default(),
         avro: None,
     };
     let destination = DestinationConfig {
         id: DestId::new(0),
         name: "d".into(),
-        kind: DestinationKind::Kafka(config.clone()),
+        kind: DestinationKind::Kafka(config),
         on_reject: smeltr::plan::config::Answer::Block,
         tls: None,
         stall_after: Duration::from_secs(30),
         buffer_bytes: 64 * 1024 * 1024,
     };
-    let mut dest =
-        KafkaDestination::new(&config, &destination, kafka_metrics(), &Default::default()).expect("producer");
+    let mut dest = KafkaDestination::new(&destination, kafka_metrics(), &Default::default()).expect("producer");
     let rows: Vec<OwnedRecord> = (0..n)
         .map(|i| OwnedRecord::from(&OutgoingRecord::new(&row(i))))
         .collect();
@@ -224,7 +223,7 @@ fn run_bundle(bundle: &str, rows: usize, max_rows: usize, gate: Option<&Gate>) -
     let registry = Arc::new(Metrics::new());
     let source = KafkaSource::new(
         match &system.topology.sources[0].kind {
-            smeltr::plan::topology::SourceKind::Kafka(k) => k,
+            smeltr::io::settings::SourceKind::Kafka(k) => k,
             _ => unreachable!(),
         },
         system.topology.sources[0].tls.as_ref(),

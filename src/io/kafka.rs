@@ -19,14 +19,13 @@ use rdkafka::producer::{BaseProducer, BaseRecord, DeliveryResult, Producer, Prod
 use rdkafka::statistics::Statistics;
 use rdkafka::topic_partition_list::{Offset, TopicPartitionList};
 
+use crate::io::secrets::HeldSecrets;
+use crate::io::settings::{DestinationConfig, DestinationKind, KafkaProps, KafkaSourceConfig, StopPosition, Tls};
 use crate::io::{
     BatchCompletion, BatchId, CommitMap, Destination, Dispatched, IoError, OutgoingRecord, OwnedRecord, PartitionLag,
     Rejection, Source, SourceRecord, TopicPartition, Undelivered,
 };
 use crate::metrics::MetricsHandle;
-use crate::plan::topology::{
-    DestinationConfig, HeldSecrets, KafkaDestinationConfig, KafkaProps, KafkaSourceConfig, StopPosition, Tls,
-};
 
 mod client;
 mod entra;
@@ -1253,20 +1252,90 @@ pub struct KafkaDestination {
     _ticket: Option<kerberos::Held>,
 }
 
-/// Bytes one consumer fetch may carry: half of `fetchBytes`, so a fetch always lands with room behind it.
-fn fetch_request_bytes(fetch_bytes: usize) -> usize {
-    (fetch_bytes / 2).max(1)
+/// What a Kafka source's client is sized to hold for each byte a fetch brings over the wire, once the fetch arrives: the
+/// decompressed records, librdkafka's own record for each (`FETCHED_RECORD_BYTES`), and the slack of the buffers it
+/// decompresses into, which grow by three quarters at a time. A fetch's size counts wire bytes, so compression is what
+/// multiplies it. lz4 records of about 270 bytes measured 8.7.
+const FETCH_EXPANSION: usize = 12;
+
+/// What librdkafka allocates for each record it fetches: its op, header and fetch member, 304 bytes in 2.16, in
+/// jemalloc's 320-byte size class.
+const FETCHED_RECORD_BYTES: usize = 320;
+
+/// The least a fetch request may carry: librdkafka refuses one below `message.max.bytes`, which is 1,000,000 unless
+/// the operator's `props` set it.
+fn least_fetch_request_bytes(props: &KafkaProps) -> usize {
+    props
+        .literal
+        .iter()
+        .find(|(key, _)| key == "message.max.bytes")
+        .and_then(|(_, bytes)| bytes.parse().ok())
+        .unwrap_or(DEFAULT_BATCH_BYTES)
 }
 
-/// librdkafka's own `receive.message.max.bytes`.
-const DEFAULT_RECEIVE_MESSAGE_BYTES: usize = 100_000_000;
+/// How many brokers a client's bootstrap list names, at least one.
+fn named_brokers(brokers: &str) -> usize {
+    brokers.split(',').filter(|b| !b.trim().is_empty()).count().max(1)
+}
 
-/// The framing librdkafka wants between a fetch and the message that carries it.
-const RECEIVE_FRAMING_BYTES: usize = 512;
+/// The bytes a decompressed buffer can hold for each four bytes of records in it: librdkafka grows it by three quarters
+/// of its size at a time, so it can hold three quarters more than its records, seven quarters in all.
+const DECOMPRESS_SLACK_QUARTERS: usize = 7;
 
-/// What one received message may be: librdkafka's default, or the fetch plus its framing when the fetch is larger.
-fn receive_message_bytes(fetch_bytes: usize) -> usize {
-    (fetch_request_bytes(fetch_bytes) + RECEIVE_FRAMING_BYTES).max(DEFAULT_RECEIVE_MESSAGE_BYTES)
+/// How a Kafka source's client is sized from its `fetchBytes`: the request it asks of each broker, its queue's bounds,
+/// and the most it holds.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ClientSizing {
+    fetch_bytes: usize,
+    /// How many brokers the bootstrap list names. A cluster with more brokers than the list names fetches from each of
+    /// them, and can hold more than [`ClientSizing::ceiling`].
+    brokers: usize,
+    /// The least a fetch request may carry ([`least_fetch_request_bytes`]).
+    least: usize,
+}
+
+impl ClientSizing {
+    pub(crate) fn of(config: &KafkaSourceConfig) -> Self {
+        Self {
+            fetch_bytes: config.fetch_bytes,
+            brokers: named_brokers(&config.brokers),
+            least: least_fetch_request_bytes(&config.props),
+        }
+    }
+
+    /// Bytes one fetch request to one broker may carry. Half of the client's ceiling is for the fetches in flight, one
+    /// per broker, each as large as [`FETCH_EXPANSION`] times its wire bytes once it arrives.
+    fn request(self) -> usize {
+        (self.fetch_bytes / 2 / (self.brokers * FETCH_EXPANSION)).max(self.least)
+    }
+
+    /// The decompressed payload librdkafka's queue may hold before it stops fetching: as much as fills a quarter of
+    /// `fetchBytes` once its buffers' slack is counted. librdkafka's own record for each message takes the other
+    /// quarter ([`ClientSizing::queue_records`], at [`FETCHED_RECORD_BYTES`] each), and both bounds can be full at
+    /// once.
+    fn queue_payload_bytes(self) -> usize {
+        self.fetch_bytes / DECOMPRESS_SLACK_QUARTERS
+    }
+
+    /// The records librdkafka's queue may hold before it stops fetching: as many as a quarter of `fetchBytes` holds at
+    /// [`FETCHED_RECORD_BYTES`] each, within librdkafka's range for `queued.min.messages`.
+    fn queue_records(self) -> usize {
+        (self.fetch_bytes / 4 / FETCHED_RECORD_BYTES).clamp(1, 10_000_000)
+    }
+
+    /// The most the client holds: its queue, at half of `fetchBytes` with the records and buffers behind it, and the
+    /// fetch in flight to each broker, at [`FETCH_EXPANSION`] times the fetch's wire bytes. Only the queue's bounds stop
+    /// a fetch, so both halves can be full at once. It is `fetchBytes`, unless the least request is more than each
+    /// broker's share of `fetchBytes`.
+    pub(crate) fn ceiling(self) -> usize {
+        self.fetch_bytes / 2 + self.brokers * self.request() * FETCH_EXPANSION
+    }
+
+    /// The most [`ClientSizing::ceiling`] can exceed `fetchBytes` by, whatever `fetchBytes` is: the least request in
+    /// flight to each broker, at [`FETCH_EXPANSION`] times its wire bytes.
+    pub(crate) fn floor(self) -> usize {
+        self.brokers * self.least * FETCH_EXPANSION
+    }
 }
 
 /// The Kafka message ceiling: the topic's effective `max.message.bytes`, asked before the producer is built, with
@@ -1307,21 +1376,23 @@ fn request_sizes(ceiling: usize) -> (usize, usize) {
 }
 
 impl KafkaDestination {
-    /// Destination `d` with its kind's settings `config`, counting into `metrics` as `d`.
+    /// Destination `d`, counting into `metrics` as `d`. Panics when `d` is not a Kafka destination.
     pub fn new(
-        config: &KafkaDestinationConfig,
         d: &DestinationConfig,
         metrics: MetricsHandle,
         secrets: &HeldSecrets,
     ) -> Result<KafkaDestination, IoError> {
+        let DestinationKind::Kafka(config) = &d.kind else {
+            panic!("destination {} is not a Kafka destination", d.id)
+        };
         let id = d.id;
         let tracker = DeliveryTracker {
             state: Arc::new(Mutex::new(Completion::default())),
             metrics,
             destination: id.to_string(),
             reach: Arc::default(),
-            gzip_to_event_hubs: config.service == crate::plan::topology::KafkaService::EventHubs
-                && matches!(config.compression, crate::plan::topology::Compression::Gzip(_)),
+            gzip_to_event_hubs: config.service == crate::io::settings::KafkaService::EventHubs
+                && matches!(config.compression, crate::io::settings::Compression::Gzip(_)),
             held: Arc::default(),
         };
         let held = tracker.held.clone();
@@ -1587,7 +1658,7 @@ impl Destination for KafkaDestination {
 mod tests {
     use super::*;
     use crate::core::id::DestId;
-    use crate::plan::topology::{DestinationKind, StartPosition};
+    use crate::io::settings::{KafkaDestinationConfig, StartPosition};
     use rdkafka::consumer::ConsumerContext;
 
     /// `config` as destination 7, with no TLS, a 30-second stall and a 64 MiB buffer.
@@ -1601,18 +1672,6 @@ mod tests {
             stall_after: Duration::from_secs(30),
             buffer_bytes: 64 * 1024 * 1024,
         }
-    }
-
-    /// Opens `d`, a Kafka destination, counting into `metrics`.
-    fn opened(
-        d: &DestinationConfig,
-        metrics: MetricsHandle,
-        secrets: &HeldSecrets,
-    ) -> Result<KafkaDestination, IoError> {
-        let DestinationKind::Kafka(config) = &d.kind else {
-            panic!("{d:?} is not a Kafka destination")
-        };
-        KafkaDestination::new(config, d, metrics, secrets)
     }
 
     /// The reason a save gives for refusing `max.poll.interval.ms` names this interval in minutes; it is text, so
@@ -1701,28 +1760,61 @@ mod tests {
     }
 
     #[test]
-    fn a_fetch_carries_half_the_queue_and_the_message_that_carries_it_is_never_smaller() {
-        assert_eq!(fetch_request_bytes(64 << 20), 32 << 20);
-        assert_eq!(fetch_request_bytes(1), 1);
-        assert_eq!(receive_message_bytes(64 << 20), DEFAULT_RECEIVE_MESSAGE_BYTES);
-        assert_eq!(receive_message_bytes(512 << 20), (256 << 20) + RECEIVE_FRAMING_BYTES);
+    fn a_consumer_holds_fetch_bytes_split_between_its_queue_and_each_brokers_fetch() {
+        let fetch = 240 << 20;
+        let sized = |fetch_bytes, brokers| ClientSizing {
+            fetch_bytes,
+            brokers,
+            least: DEFAULT_BATCH_BYTES,
+        };
+        assert_eq!(sized(fetch, 1).request(), 10 << 20);
+        assert_eq!(sized(fetch, 5).request(), 2 << 20);
+        assert_eq!(sized(fetch, 1).ceiling(), fetch);
+        assert_eq!(sized(fetch, 5).ceiling(), fetch);
+        assert_eq!(
+            sized(fetch, 100).request(),
+            DEFAULT_BATCH_BYTES,
+            "librdkafka takes no request below a message"
+        );
+        assert_eq!(sized(fetch, 100).ceiling(), fetch / 2 + sized(fetch, 100).floor());
+        assert!(sized(4 << 20, 1).ceiling() <= (4 << 20) + sized(4 << 20, 1).floor());
+        let queue = sized(fetch, 1).queue_payload_bytes() * DECOMPRESS_SLACK_QUARTERS / 4
+            + sized(fetch, 1).queue_records() * FETCHED_RECORD_BYTES;
+        assert!(
+            queue <= fetch / 2,
+            "the queue's two bounds, both full, hold half of `fetchBytes`"
+        );
+        assert_eq!(named_brokers("b1:9092,b2:9092, b3:9092"), 3);
+        assert_eq!(named_brokers(""), 1, "it reaches one broker at least");
     }
 
-    /// The largest `fetchBytes` the loader allows builds a consumer: librdkafka accepts the fetch beside the message
-    /// size that carries it.
+    /// The smallest and largest `fetchBytes` the loader allows build a consumer, with librdkafka's own
+    /// `message.max.bytes` or an operator's larger one: librdkafka accepts the request and queue bounds they set.
     #[test]
-    fn the_largest_fetch_buffer_still_builds_a_consumer() {
-        let mut config = ClientConfig::new();
-        config
-            .set("bootstrap.servers", "127.0.0.1:1")
-            .set("group.id", "g")
-            .set("fetch.max.bytes", fetch_request_bytes(512 << 20).to_string())
-            .set("fetch.message.max.bytes", fetch_request_bytes(512 << 20).to_string())
-            .set(
-                "receive.message.max.bytes",
-                receive_message_bytes(512 << 20).to_string(),
-            );
-        config.create_native_config().expect("librdkafka accepts the pair");
+    fn every_fetch_buffer_the_loader_allows_builds_a_consumer() {
+        let operators = KafkaProps {
+            literal: vec![("message.max.bytes".into(), "10000000".into())],
+            credentials: Vec::new(),
+        };
+        for props in [KafkaProps::default(), operators] {
+            for fetch in [crate::config_file::FetchBytes::MIN, crate::config_file::FetchBytes::MAX] {
+                for brokers in [1, 100] {
+                    let least = least_fetch_request_bytes(&props);
+                    let sizing = ClientSizing {
+                        fetch_bytes: fetch,
+                        brokers,
+                        least,
+                    };
+                    let mut config = ClientConfig::new();
+                    config
+                        .set("bootstrap.servers", "127.0.0.1:1")
+                        .set("group.id", "g")
+                        .set("message.max.bytes", least.to_string());
+                    client::set_sizing(&mut config, sizing);
+                    config.create_native_config().expect("librdkafka accepts the bounds");
+                }
+            }
+        }
     }
 
     /// The arithmetic, against a payload rather than a broker: a real quota throttle needs a cluster enforcing one,
@@ -1845,7 +1937,7 @@ mod tests {
         mock.broker_down(1).unwrap();
 
         let config = KafkaSourceConfig {
-            service: crate::plan::topology::KafkaService::Kafka,
+            service: crate::io::settings::KafkaService::Kafka,
             fetch_bytes: 64 * 1024 * 1024,
             brokers: mock.bootstrap_servers(),
             topics: vec!["recovery-topic".to_string()],
@@ -2217,7 +2309,7 @@ mod tests {
         group: &str,
     ) -> KafkaSourceConfig {
         KafkaSourceConfig {
-            service: crate::plan::topology::KafkaService::Kafka,
+            service: crate::io::settings::KafkaService::Kafka,
             fetch_bytes: 64 * 1024 * 1024,
             brokers: mock.bootstrap_servers(),
             topics: topics.iter().map(|t| t.to_string()).collect(),
@@ -2303,14 +2395,14 @@ mod tests {
     #[test]
     fn a_destination_reports_its_broker_down_and_back_without_sending() {
         let mock = mock_cluster_with_topic("down-topic");
-        let mut dest = opened(
+        let mut dest = KafkaDestination::new(
             &destination(KafkaDestinationConfig {
                 payload: crate::plan::config::Payload::Record,
-                compression: crate::plan::topology::Compression::None,
-                acks: crate::plan::topology::Acks::All,
+                compression: crate::io::settings::Compression::None,
+                acks: crate::io::settings::Acks::All,
                 brokers: mock.bootstrap_servers(),
                 default_topic: "down-topic".to_string(),
-                service: crate::plan::topology::KafkaService::Kafka,
+                service: crate::io::settings::KafkaService::Kafka,
                 props: Default::default(),
                 avro: None,
             }),
@@ -2385,19 +2477,19 @@ mod tests {
     fn a_failed_record_comes_back_with_its_own_batch() {
         use rdkafka::types::{RDKafkaApiKey, RDKafkaRespErr};
         let mock = mock_cluster_with_topic("failing-topic");
-        let mut dest = opened(
+        let mut dest = KafkaDestination::new(
             &DestinationConfig {
                 stall_after: Duration::from_secs(10),
                 ..destination(KafkaDestinationConfig {
                     payload: crate::plan::config::Payload::Record,
-                    compression: crate::plan::topology::Compression::None,
-                    acks: crate::plan::topology::Acks::All,
+                    compression: crate::io::settings::Compression::None,
+                    acks: crate::io::settings::Acks::All,
                     brokers: mock.bootstrap_servers(),
                     default_topic: "failing-topic".to_string(),
-                    service: crate::plan::topology::KafkaService::Kafka,
+                    service: crate::io::settings::KafkaService::Kafka,
                     // The two records of a batch go in one request, which the injected error answers, however late the
                     // second is queued: `flush` sends them.
-                    props: crate::plan::topology::KafkaProps {
+                    props: crate::io::settings::KafkaProps {
                         literal: vec![("linger.ms".to_string(), "1000".to_string())],
                         ..Default::default()
                     },
@@ -2444,17 +2536,17 @@ mod tests {
         let mock = mock_cluster_with_topic("full-topic");
         let value = [b'x'; 1000];
         let fits = 100;
-        let mut dest = opened(
+        let mut dest = KafkaDestination::new(
             &DestinationConfig {
                 stall_after: Duration::from_secs(1),
                 buffer_bytes: 2 * fits * held_bytes(value.len(), 0),
                 ..destination(KafkaDestinationConfig {
                     payload: crate::plan::config::Payload::Record,
-                    compression: crate::plan::topology::Compression::None,
-                    acks: crate::plan::topology::Acks::All,
+                    compression: crate::io::settings::Compression::None,
+                    acks: crate::io::settings::Acks::All,
                     brokers: mock.bootstrap_servers(),
                     default_topic: "full-topic".to_string(),
-                    service: crate::plan::topology::KafkaService::Kafka,
+                    service: crate::io::settings::KafkaService::Kafka,
                     props: Default::default(),
                     avro: None,
                 })
@@ -2503,7 +2595,7 @@ mod tests {
         produce_n(&mock, topic, 3);
 
         let config = KafkaSourceConfig {
-            service: crate::plan::topology::KafkaService::Kafka,
+            service: crate::io::settings::KafkaService::Kafka,
             fetch_bytes: 64 * 1024 * 1024,
             brokers: mock.bootstrap_servers(),
             topics: vec![topic.to_string()],
@@ -2560,7 +2652,7 @@ mod tests {
     fn dropping_a_source_joins_its_lag_sampler() {
         let mock = mock_cluster_with_topic("drop-topic");
         let config = KafkaSourceConfig {
-            service: crate::plan::topology::KafkaService::Kafka,
+            service: crate::io::settings::KafkaService::Kafka,
             fetch_bytes: 64 * 1024 * 1024,
             brokers: mock.bootstrap_servers(),
             topics: vec!["drop-topic".to_string()],
@@ -2598,7 +2690,7 @@ mod tests {
         let mock = mock_cluster_with_topic("idle-topic");
 
         let config = KafkaSourceConfig {
-            service: crate::plan::topology::KafkaService::Kafka,
+            service: crate::io::settings::KafkaService::Kafka,
             fetch_bytes: 64 * 1024 * 1024,
             brokers: mock.bootstrap_servers(),
             topics: vec!["idle-topic".to_string()],
@@ -2633,14 +2725,14 @@ mod tests {
 
         let mock = mock_cluster_with_topic("stats-topic");
         let registry = Arc::new(Metrics::new());
-        let mut dest = opened(
+        let mut dest = KafkaDestination::new(
             &destination(KafkaDestinationConfig {
                 payload: crate::plan::config::Payload::Record,
-                compression: crate::plan::topology::Compression::None,
-                acks: crate::plan::topology::Acks::All,
+                compression: crate::io::settings::Compression::None,
+                acks: crate::io::settings::Acks::All,
                 brokers: mock.bootstrap_servers(),
                 default_topic: "stats-topic".to_string(),
-                service: crate::plan::topology::KafkaService::Kafka,
+                service: crate::io::settings::KafkaService::Kafka,
                 props: Default::default(),
                 avro: None,
             }),
@@ -2686,7 +2778,7 @@ mod tests {
     fn a_commit_is_answered_from_poll_and_read_by_the_next_commit() {
         let mock = mock_cluster_with_topic("commit-topic");
         let config = KafkaSourceConfig {
-            service: crate::plan::topology::KafkaService::Kafka,
+            service: crate::io::settings::KafkaService::Kafka,
             fetch_bytes: 64 * 1024 * 1024,
             brokers: mock.bootstrap_servers(),
             topics: vec!["commit-topic".to_string()],
@@ -2795,7 +2887,7 @@ mod tests {
     #[test]
     fn poll_batch_against_a_broker_that_does_not_resolve_reports_the_reason() {
         let config = KafkaSourceConfig {
-            service: crate::plan::topology::KafkaService::Kafka,
+            service: crate::io::settings::KafkaService::Kafka,
             fetch_bytes: 64 * 1024 * 1024,
             brokers: "kafka-nowhere.invalid:9092".to_string(),
             topics: vec!["a-topic".to_string()],

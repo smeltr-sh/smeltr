@@ -128,19 +128,19 @@ impl SourceSpec for HttpApiSourceDto {
             start,
             sign_in,
         } = self;
-        SourceKind::Api(crate::plan::topology::ApiSourceConfig {
-            api: crate::plan::topology::Api::HttpApi(Box::new(crate::plan::topology::HttpApiConfig {
+        SourceKind::Api(crate::io::settings::ApiSourceConfig {
+            api: crate::io::settings::Api::HttpApi(Box::new(crate::io::settings::HttpApiConfig {
                 url: url.trim().to_string(),
                 method: match method {
-                    ApiMethodDto::Get => crate::plan::topology::ApiMethod::Get,
-                    ApiMethodDto::Post => crate::plan::topology::ApiMethod::Post,
+                    ApiMethodDto::Get => crate::io::settings::ApiMethod::Get,
+                    ApiMethodDto::Post => crate::io::settings::ApiMethod::Post,
                 },
                 body: body.as_ref().map(|b| b.to_string()),
                 headers: headers.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
                 credentials: credentials.iter().map(|(k, r)| (k.clone(), to_secret_ref(r))).collect(),
                 framing: to_framing(framing, FramingDto::Object),
                 follow_links: *follow_links,
-                since: since_param.as_ref().map(|param| crate::plan::topology::Since {
+                since: since_param.as_ref().map(|param| crate::io::settings::Since {
                     param: param.clone(),
                     overlap: Duration::from_secs(*since_overlap_secs),
                     start: match start {

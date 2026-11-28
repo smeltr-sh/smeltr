@@ -290,7 +290,7 @@ fn lent(
 /// Every leader-stored credential one source names, as the store addresses them. A worker-local one is a variable
 /// on the worker's own host and is nobody's to deliver.
 fn leader_stored_refs(one_source: &config_file::FileConfig) -> (Vec<(String, i64)>, Vec<String>) {
-    use smeltr::plan::topology::SecretRef;
+    use smeltr::io::settings::SecretRef;
     let Ok(json) = serde_json::to_string(one_source) else {
         return (Vec::new(), Vec::new());
     };

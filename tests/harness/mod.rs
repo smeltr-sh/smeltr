@@ -6,6 +6,8 @@
 
 #![allow(dead_code)]
 
+#[path = "../../src/fake.rs"]
+pub mod fake;
 #[path = "../../src/fuzz.rs"]
 pub mod fuzz;
 
@@ -26,10 +28,15 @@ use smeltr::core::ctx::Ctx;
 use smeltr::core::error::ErrorSink;
 use smeltr::core::id::{DestId, FunctionId, SlotId, SourceId};
 use smeltr::format::encoding::Encoding;
+use smeltr::io::settings::{DestinationConfig, DestinationKind, SourceConfig, SourceKind};
 use smeltr::plan::compile::{Plan, compile};
-use smeltr::plan::config::{Answer, CompileError, FunctionConfig, FunctionKind, PipelineConfig, Step};
+use smeltr::plan::config::Answer;
+use smeltr::plan::config::{CompileError, FunctionConfig, FunctionKind, PipelineConfig, Step};
+use smeltr::plan::fields::SourceMeta;
 use smeltr::plan::output::run_to_json;
-use smeltr::plan::topology::{DestinationConfig, DestinationKind, SourceConfig, SourceKind, SourceMeta};
+
+// What `src/fake.rs` reaches the library through.
+use smeltr::{io, plan, sync};
 
 /// How long a waiting test leaves between two looks.
 const LOOK_EVERY: Duration = Duration::from_millis(10);
@@ -80,18 +87,6 @@ pub fn destination(kind: DestinationKind) -> DestinationConfig {
         stall_after: Duration::from_secs(30),
         buffer_bytes: 64 * 1024 * 1024,
     }
-}
-
-/// Opens `d`, a Kafka destination, counting into `metrics`.
-pub fn kafka_destination(
-    d: &DestinationConfig,
-    metrics: smeltr::metrics::MetricsHandle,
-    secrets: &smeltr::plan::topology::HeldSecrets,
-) -> Result<smeltr::io::kafka::KafkaDestination, smeltr::io::IoError> {
-    let DestinationKind::Kafka(config) = &d.kind else {
-        panic!("{d:?} is not a Kafka destination")
-    };
-    smeltr::io::kafka::KafkaDestination::new(config, d, metrics, secrets)
 }
 
 pub fn func(id: u32, kind: FunctionKind) -> Step {

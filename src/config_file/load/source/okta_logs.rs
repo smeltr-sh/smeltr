@@ -94,8 +94,8 @@ impl SourceSpec for OktaLogsSourceDto {
             poll_interval_secs,
             start,
         } = self;
-        SourceKind::Api(crate::plan::topology::ApiSourceConfig {
-            api: crate::plan::topology::Api::OktaLogs(crate::plan::topology::OktaLogsConfig {
+        SourceKind::Api(crate::io::settings::ApiSourceConfig {
+            api: crate::io::settings::Api::OktaLogs(crate::io::settings::OktaLogsConfig {
                 org: org.trim().trim_end_matches('/').to_string(),
                 sign_in: match (token, client_id, private_key) {
                     (Some(token), _, _) => OktaSignIn::Token(to_secret_ref(token)),

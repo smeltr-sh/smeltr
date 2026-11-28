@@ -17,6 +17,7 @@
 use crate::harness;
 use crate::harness::fuzz::{self, Coverage, Rng};
 use crate::live;
+use smeltr::io::settings::GzipLevel;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -31,11 +32,12 @@ use smeltr::io::iceberg::manifest::{Status, read_manifest, read_manifest_list};
 use smeltr::io::iceberg::metadata::{Literal, NestedField, TableMetadata, Type};
 use smeltr::io::iceberg::transform::{apply, partition_name, partition_term};
 use smeltr::io::parquet::Columns;
+use smeltr::io::secrets::HeldSecrets;
+use smeltr::io::settings::{
+    AccessKey, CatalogSignIn, Compression, DestinationKind, IcebergDestinationConfig, S3Access, SecretRef,
+};
 use smeltr::io::{Destination, Dispatched, OwnedRecord};
 use smeltr::ops::civil::{MICROS_PER_DAY, civil_from_days, days_from_civil};
-use smeltr::plan::topology::{
-    AccessKey, CatalogSignIn, Compression, DestinationKind, HeldSecrets, IcebergDestinationConfig, S3Access, SecretRef,
-};
 use tokio_util::bytes::Bytes;
 
 /// The bucket the fixture's warehouse is in (`tests/live/compose.live.yaml`).
@@ -58,7 +60,7 @@ const COLUMNS: &[(&str, &str)] = &[
 const COMPRESSIONS: [(Compression, &str); 5] = [
     (Compression::None, "none"),
     (Compression::Snappy, "snappy"),
-    (Compression::Gzip(6), "gzip"),
+    (Compression::Gzip(GzipLevel::Zlib(6)), "gzip"),
     (Compression::Lz4(0), "lz4"),
     (Compression::Zstd(3), "zstd"),
 ];
@@ -308,7 +310,13 @@ fn case(rng: &mut Rng, coverage: &mut Coverage) -> Case {
     let compression = match compression.level() {
         Some(_) if codec != "lz4" && rng.chance(2) => {
             coverage.reach("compression level");
-            compression.at(1 + rng.below(9) as u8)
+            // The parquet writer's levels.
+            let level = 1 + rng.below(9) as u8;
+            match compression {
+                Compression::Gzip(_) => Compression::Gzip(GzipLevel::Zlib(level)),
+                Compression::Zstd(_) => Compression::Zstd(level),
+                other => other,
+            }
         }
         _ => compression,
     };
@@ -533,9 +541,9 @@ fn run(catalog: &str, s3: &str, seed: u64, case: &Case) -> Seen {
     let metrics = smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "live");
     let build = |config: &IcebergDestinationConfig, columns: &[(&str, &str)]| {
         let plan = plan(columns);
-        let records = smeltr::plan::topology::Records::from([(None, harness::record(&plan))]);
+        let records = smeltr::io::settings::Records::from([(None, harness::record(&plan))]);
         let d = smeltr::io::build_destination(
-            &smeltr::plan::topology::DestinationConfig {
+            &smeltr::io::settings::DestinationConfig {
                 buffer_bytes: case.buffer_bytes,
                 ..crate::harness::destination(DestinationKind::Iceberg(config.clone()))
             },

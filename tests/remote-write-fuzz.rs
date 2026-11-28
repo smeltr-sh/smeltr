@@ -22,11 +22,10 @@ use smeltr::io::http::{
 };
 use smeltr::io::prometheus::{Samples, Version, Written};
 use smeltr::io::remote_write::{RemoteWrite, transport};
+use smeltr::io::secrets::HeldSecrets;
+use smeltr::io::settings::{DestinationKind, PrometheusDestinationConfig, RemoteWriteVersion, max_in_flight};
 use smeltr::io::{IoError, OwnedRecord, Rejection};
 use smeltr::plan::config::Payload;
-use smeltr::plan::topology::{
-    DestinationKind, HeldSecrets, PrometheusDestinationConfig, RemoteWriteVersion, max_in_flight,
-};
 
 use crate::certs;
 use crate::harness::destination::send_and_wait;

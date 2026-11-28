@@ -22,7 +22,7 @@ pub struct ElasticsearchDestinationDto {
     /// The credential holding `username`'s password.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     password: Option<SecretRefDto>,
-    /// `"create"` (default) or `"index"`; see `plan::topology::BulkAction`.
+    /// `"create"` (default) or `"index"`; see `io::settings::BulkAction`.
     #[serde(default, alias = "docId", skip_serializing_if = "BulkActionDto::is_default")]
     pub(crate) action: BulkActionDto,
     /// The row field holding the document's `_id`. Omitted, it is `__destination.id`.
@@ -130,11 +130,11 @@ impl DestinationSpec for ElasticsearchDestinationDto {
             sniff,
             zone_attribute,
         } = self;
-        DestinationKind::Elasticsearch(crate::plan::topology::ElasticDestinationConfig {
-            sniff: sniff.then(|| crate::plan::topology::Sniff {
+        DestinationKind::Elasticsearch(crate::io::settings::ElasticDestinationConfig {
+            sniff: sniff.then(|| crate::io::settings::Sniff {
                 zone_attribute: zone_attribute
                     .as_deref()
-                    .unwrap_or(crate::plan::topology::Sniff::DEFAULT_ZONE_ATTRIBUTE)
+                    .unwrap_or(crate::io::settings::Sniff::DEFAULT_ZONE_ATTRIBUTE)
                     .trim()
                     .to_string(),
                 zone: None,

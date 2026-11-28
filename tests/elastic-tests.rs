@@ -15,8 +15,8 @@ use std::time::Duration;
 
 use smeltr::io::elastic::{Elastic, PendingDoc, bulk_body, classify_response};
 use smeltr::io::http::{HttpDestination, HttpDestinationBuilder, Outcome, Protocol, Response, Transport};
+use smeltr::io::settings::BulkAction;
 use smeltr::io::{Destination, Dispatched, IoError, OutgoingRecord, OwnedRecord, Rejection};
-use smeltr::plan::topology::BulkAction;
 use std::borrow::Cow;
 
 use crate::harness::destination::{read_request, send_and_answer, send_and_wait};
@@ -667,7 +667,7 @@ fn a_bulk_request_asks_only_for_what_the_answer_is_read_for() {
         .unwrap();
         format!("{} {} HTTP/1.1", head.method, head.path)
     });
-    let config = smeltr::io::http::agent_config(None, &smeltr::plan::topology::HeldSecrets::default()).unwrap();
+    let config = smeltr::io::http::agent_config(None, &smeltr::io::secrets::HeldSecrets::default()).unwrap();
     let mut transport = smeltr::io::elastic::transport(&url, None, &config);
     transport
         .post(Elastic::new("i").path(), b"{}\n", Duration::from_secs(5))
@@ -697,7 +697,7 @@ fn a_loopback_destination_skips_the_environment_proxy() {
         conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\nConnection: close\r\n\r\n{\"errors\":false}")
             .unwrap();
     });
-    let config = smeltr::io::http::agent_config(None, &smeltr::plan::topology::HeldSecrets::default()).unwrap();
+    let config = smeltr::io::http::agent_config(None, &smeltr::io::secrets::HeldSecrets::default()).unwrap();
     smeltr::io::elastic::transport(&url, None, &config)
         .post(Elastic::new("i").path(), b"{}\n", Duration::from_secs(5))
         .unwrap();
@@ -719,7 +719,7 @@ fn a_pipeline_maps_as_it_compiled_and_as_its_sample_shows() {
         0,
         "status: i64; req: {path: str}; Object.assign($, json(_raw)); took = 1.5;",
     )]);
-    let plan = smeltr::plan::compile::compile(&p, &smeltr::plan::topology::SourceMeta::NONE).unwrap();
+    let plan = smeltr::plan::compile::compile(&p, &smeltr::plan::fields::SourceMeta::NONE).unwrap();
     let record = record_type(&plan, "smeltr.exception");
     let compiled = json!({
         "_raw": { "type": "keyword", "ignore_above": 1024 },

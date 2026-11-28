@@ -18,10 +18,10 @@ use std::time::{Duration, Instant};
 
 use smeltr::io::SourceRecord;
 use smeltr::io::framing::Framing;
-use smeltr::plan::topology::{
-    ConnectionLimits, HecReceiverConfig, HttpReceiverConfig, Receiver, S2sReceiverConfig, Signal, SocketReceiverConfig,
-    SourceMeta,
+use smeltr::io::settings::{
+    ConnectionLimits, HecReceiverConfig, HttpReceiverConfig, Receiver, S2sReceiverConfig, SocketReceiverConfig,
 };
+use smeltr::plan::fields::{Signal, SourceMeta};
 
 use crate::harness::docker::Hook;
 use crate::harness::fuzz::{self, Coverage, Rng};

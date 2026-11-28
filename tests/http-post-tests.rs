@@ -1,6 +1,7 @@
 //! The HTTP destination's protocol (`io::http_post`) over the HTTP core: how rows make a body, what each answer means,
 //! and what goes on the wire.
 
+use smeltr::io::settings::{GzipLevel, IgzipLevel};
 use smeltr::sync::Mutex;
 use std::borrow::Cow;
 use std::collections::VecDeque;
@@ -11,11 +12,10 @@ use std::time::Duration;
 use crate::harness::destination::send_and_wait;
 use smeltr::io::http::{HttpDestination, HttpDestinationBuilder, Response, Transport, agent_config};
 use smeltr::io::http_post::{Post, transport};
+use smeltr::io::secrets::HeldSecrets;
+use smeltr::io::settings::{Compression, DestinationKind, HttpDestinationConfig, RequestBody, SecretRef};
 use smeltr::io::{Destination, Dispatched, IoError, OwnedRecord, Rejection};
 use smeltr::plan::config::Payload;
-use smeltr::plan::topology::{
-    Compression, DestinationKind, HeldSecrets, HttpDestinationConfig, RequestBody, SecretRef,
-};
 
 fn config(url: &str, body: RequestBody) -> HttpDestinationConfig {
     HttpDestinationConfig {
@@ -175,7 +175,7 @@ fn single_rows_go_to_the_pool_as_one_batch() {
 #[test]
 fn gzip_compresses_the_whole_body() {
     let c = HttpDestinationConfig {
-        compression: Compression::Gzip(6),
+        compression: Compression::Gzip(GzipLevel::Igzip(IgzipLevel::DEFAULT)),
         ..config("http://unused", RequestBody::Lines)
     };
     let (mut d, sent) = destination(&c, &[200]);
@@ -426,7 +426,7 @@ fn answering(n: usize, status: &'static str) -> (String, std::thread::JoinHandle
 fn every_request_carries_the_headers_and_says_what_its_body_is() {
     let (url, served) = service(1);
     let c = HttpDestinationConfig {
-        compression: Compression::Gzip(6),
+        compression: Compression::Gzip(GzipLevel::Igzip(IgzipLevel::DEFAULT)),
         headers: vec![("X-Source".to_string(), "smeltr".to_string())],
         ..config(&url, RequestBody::JsonArray)
     };
@@ -486,7 +486,7 @@ fn a_credential_holding_a_line_break_is_refused_when_built() {
     secrets.set_stored([("dd".to_string(), 1, "k-123\n".to_string())]);
     let metrics = smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "test");
     let Err(e) = smeltr::io::build_destination(
-        &smeltr::plan::topology::DestinationConfig {
+        &smeltr::io::settings::DestinationConfig {
             stall_after: Duration::from_secs(5),
             buffer_bytes: 1024 * 1024,
             ..crate::harness::destination(DestinationKind::Http(c))

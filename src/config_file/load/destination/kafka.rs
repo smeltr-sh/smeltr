@@ -47,7 +47,13 @@ impl DestinationSpec for KafkaDestinationDto {
         );
         check_stream_avro(self.format, &self.schema_registry, &d.id, errors);
         check_stall_after(self.stall_after_secs, &d.id, errors);
-        check_compression_level(&d.id, self.compression, self.compression_level, true, errors);
+        check_compression_level(
+            &d.id,
+            self.compression,
+            self.compression_level,
+            Compressor::Librdkafka,
+            errors,
+        );
         validate_kafka_props(&self.props, &format!("destination {:?}", d.id), errors);
         check_kafka_tls(&self.tls, &self.props, &format!("destination {:?}", d.id), errors);
         check_kafka_buffer(self.buffer_bytes, &d.id, errors);
@@ -84,7 +90,7 @@ impl DestinationSpec for KafkaDestinationDto {
             brokers: brokers.clone(),
             props: to_kafka_props(props),
             default_topic: default_topic.clone(),
-            compression: compression.to_plan(*compression_level),
+            compression: compression.to_plan(*compression_level, Compressor::Librdkafka),
             acks: acks.to_plan(),
             service: KafkaService::Kafka,
             avro: avro_write(*format, schema_registry),

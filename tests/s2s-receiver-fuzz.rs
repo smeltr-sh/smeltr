@@ -20,8 +20,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use smeltr::io::line_breaker::{self, BREAK_SLACK, LineBreaker};
+use smeltr::io::settings::{HecReceiverConfig, Receiver, S2sReceiverConfig};
 use smeltr::io::{Source, SourceFields, SourceRecord};
-use smeltr::plan::topology::{HecReceiverConfig, Receiver, S2sReceiverConfig, SourceMeta};
+use smeltr::plan::fields::SourceMeta;
 
 use crate::harness::docker::{Container, Hook, Scratch, share};
 use crate::harness::fuzz::{self, Coverage, Rng};
