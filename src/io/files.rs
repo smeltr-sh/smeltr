@@ -297,12 +297,14 @@ pub trait FileFormat: Send + Sync + 'static {
 pub struct CodecBytes {
     /// The most one open file's codec holds ([`FileEncoder::codec_bytes`]).
     pub file: usize,
-    /// What an encoder's codec holds once for all its files: one that compresses each take on the encoder's thread.
+    /// What an encoder's codec holds once for all its files, for a codec that compresses each take on the encoder's
+    /// thread.
     pub encoder: usize,
 }
 
 impl CodecBytes {
-    /// Whether `share` holds an encoder's codecs for the file it writes and leaves at least half of itself for takes.
+    /// Whether `share` can hold the codecs of the file the encoder is writing and still leave at least half of itself
+    /// for takes.
     fn fit(self, share: usize) -> bool {
         2 * (self.file + self.encoder) <= share
     }
@@ -332,7 +334,7 @@ pub struct ParquetFormat {
     /// The records the destination writes, one per part. A table has one.
     schemas: Vec<Schema>,
     options: WriteOptions,
-    /// What the widest part's file holds in its columns' codecs.
+    /// What a file of the part whose schema has the most columns holds in its columns' codecs.
     codec_bytes: usize,
 }
 
@@ -1279,10 +1281,10 @@ impl Encoder {
     }
 
     /// How much more this encoder's open files may hold, within its share of the destination's buffer. A file holds its
-    /// take and its codec's state, and the encoder its own codec's. While they hold all of the share, the file that
-    /// holds most gives back: its take is uploaded, or with none to upload, it is closed. The file `writing` is never
-    /// closed here, so one file per encoder is always written. A share too small for the codecs of the file it writes
-    /// (`CodecBytes::fit`) leaves them out, as the destination warned when it started.
+    /// take and its codec's state, and the encoder holds its own codec's. While they hold all of the share, the file
+    /// that holds most gives back: its take is uploaded, or with none to upload, it is closed. The file `writing` is
+    /// never closed here, so each encoder always keeps the file it is writing. A share too small for the codecs of the
+    /// file it writes (`CodecBytes::fit`) does not count them, as the destination warned when it started.
     fn make_room(&mut self, writing: &Partition) -> Result<usize, String> {
         let share = self.shared.config.buffer_bytes / self.shared.started.load(Ordering::Relaxed).max(1);
         let codecs = self.shared.config.format.codec_bytes();
