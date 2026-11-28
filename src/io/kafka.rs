@@ -81,12 +81,94 @@ const DEFAULT_BATCH_BYTES: usize = 1_000_000;
 
 /// What librdkafka holds for each queued record beyond its payload and key. librdkafka's own
 /// bounds count payloads alone, or records whatever their size, so the producer counts each record at this much more
-/// against its share of `bufferBytes` (`Held`). `per_message_overhead` keeps it true across librdkafka upgrades.
+/// against its share of `bufferBytes` (`RecordCost`). `per_message_overhead` keeps it true across librdkafka upgrades.
 const MESSAGE_OVERHEAD_BYTES: usize = 225;
 
-/// What a record costs the producer's share of `bufferBytes` while librdkafka holds it.
-fn held_bytes(value: usize, key: usize) -> usize {
-    value + key + MESSAGE_OVERHEAD_BYTES
+/// librdkafka's defaults for `message.copy.max.bytes` and `batch.num.messages`.
+const DEFAULT_COPY_MAX_BYTES: usize = 0xffff;
+const DEFAULT_BATCH_RECORDS: usize = 10_000;
+
+/// The most bytes librdkafka writes for one record's own fields in a request, apart from its key, headers and payload
+/// (`RD_KAFKAP_MESSAGE_V2_MAX_OVERHEAD`).
+const REQUEST_RECORD_BYTES: usize = 36;
+
+/// What librdkafka sets aside in a request for each piece it may be written in (`rd_segment_t`). A request has room
+/// for one piece per two records it may carry, and ten more.
+const REQUEST_PIECE_BYTES: usize = 72;
+
+/// The most memory an allocation of `bytes` takes: jemalloc rounds a size up to one of four sizes between each power
+/// of two and the next, so by less than a quarter.
+fn allocated(bytes: usize) -> usize {
+    bytes + bytes / 4
+}
+
+/// What a record costs the producer's share of `bufferBytes` while librdkafka holds it, measured as the memory it
+/// takes. librdkafka holds the record in its queue until its delivery report, and in the request that carries it until
+/// the broker answers. Each request allocates a buffer as large as `message.max.bytes` whenever it may copy payloads
+/// into it (`message.copy.max.bytes` above 0), however much of it the request fills, and a record pays its share of it:
+/// as much of it as the record is of `batch.size`, or of `batch.num.messages`, whichever is more. A compressed request
+/// also holds the compressed batch, which is never larger than what it compresses, since librdkafka sends a batch
+/// uncompressed when compressing would grow it. The `..._in_flight_hold_..._counted_at` tests keep this true across
+/// librdkafka upgrades.
+#[derive(Clone, Copy, Debug)]
+struct RecordCost {
+    /// What one request allocates.
+    request_bytes: usize,
+    /// The most bytes of records one request carries: `batch.size`, within `message.max.bytes`.
+    batch_bytes: usize,
+    /// The most records one request carries: `batch.num.messages`.
+    batch_records: usize,
+    /// Whether the producer compresses its requests.
+    compressed: bool,
+}
+
+impl RecordCost {
+    /// The cost under the producer's own configuration, once its request sizes are set.
+    fn of(producer_config: &ClientConfig, compression: crate::io::settings::Compression) -> RecordCost {
+        let size = |key, default: usize| {
+            (producer_config.get(key))
+                .and_then(|bytes| bytes.parse::<usize>().ok())
+                .unwrap_or(default)
+                .max(1)
+        };
+        let message_bytes = size("message.max.bytes", DEFAULT_BATCH_BYTES);
+        let batch_records = size("batch.num.messages", DEFAULT_BATCH_RECORDS);
+        let copies = producer_config
+            .get("message.copy.max.bytes")
+            .and_then(|bytes| bytes.parse::<usize>().ok())
+            .unwrap_or(DEFAULT_COPY_MAX_BYTES)
+            > 0;
+        let buffer = if copies {
+            message_bytes
+        } else {
+            (REQUEST_RECORD_BYTES * batch_records).min(message_bytes)
+        };
+        RecordCost {
+            request_bytes: allocated(buffer + (batch_records / 2 + 10) * REQUEST_PIECE_BYTES),
+            batch_bytes: size("batch.size", DEFAULT_BATCH_BYTES).min(message_bytes),
+            batch_records,
+            compressed: compression != crate::io::settings::Compression::None,
+        }
+    }
+
+    /// What a record of this payload and key holds, queued and in its request.
+    fn held(self, value: usize, key: usize) -> usize {
+        Self::queued(value, key) + self.in_request(value, key)
+    }
+
+    /// What a record holds in librdkafka's queue.
+    fn queued(value: usize, key: usize) -> usize {
+        allocated(value + key + MESSAGE_OVERHEAD_BYTES)
+    }
+
+    /// What a record holds in the request that carries it.
+    fn in_request(self, value: usize, key: usize) -> usize {
+        let written = value + key + REQUEST_RECORD_BYTES;
+        let by_bytes = written.saturating_mul(self.request_bytes).div_ceil(self.batch_bytes);
+        let by_records = self.request_bytes.div_ceil(self.batch_records);
+        let compressed = if self.compressed { allocated(written) } else { 0 };
+        by_bytes.max(by_records) + compressed
+    }
 }
 
 /// What one queued record carries back to its delivery report, packed into the integer librdkafka keeps with it, so
@@ -1098,9 +1180,11 @@ struct DeliveryTracker {
     reach: Arc<Mutex<Reach>>,
     /// Whether this producer sends gzip to Event Hubs, whose Basic and Standard tiers refuse it.
     gzip_to_event_hubs: bool,
-    /// Bytes the queued records cost, by `held_bytes`. Written by `produce` and the delivery reports, both on egress's
+    /// Bytes the queued records cost, by `cost`. Written by `produce` and the delivery reports, both on egress's
     /// thread, since only its polls run them.
     held: Arc<std::sync::atomic::AtomicUsize>,
+    /// What each record adds to `held`.
+    cost: RecordCost,
 }
 
 /// Whether the producer reaches a broker, as its callbacks tell it.
@@ -1203,7 +1287,7 @@ impl ProducerContext for DeliveryTracker {
         let message = match result {
             Ok(m) | Err((_, m)) => m,
         };
-        let held = held_bytes(message.payload_len(), message.key_len());
+        let held = self.cost.held(message.payload_len(), message.key_len());
         self.held.fetch_sub(held, std::sync::atomic::Ordering::Relaxed);
         let (seq, row) = unpack(sent);
         let failure = result.as_ref().err().map(|(e, _)| {
@@ -1245,6 +1329,8 @@ pub struct KafkaDestination {
     avro: Option<crate::io::avro::AvroWriter>,
     /// Shared with the producer's own `DeliveryTracker`.
     held: Arc<std::sync::atomic::AtomicUsize>,
+    /// What each record adds to `held`; its `DeliveryTracker` takes the same amount off.
+    cost: RecordCost,
     /// What `held` stays under: the producer's share of `bufferBytes`, or of the most its queue may hold when the
     /// worker sizes this destination. The egress queue in front of it is what paces it; this is the backstop.
     budget: usize,
@@ -1382,18 +1468,6 @@ impl KafkaDestination {
         metrics: MetricsHandle,
         secrets: &HeldSecrets,
     ) -> Result<KafkaDestination, IoError> {
-        let tracker = DeliveryTracker {
-            state: Arc::new(Mutex::new(Completion::default())),
-            metrics,
-            destination: id.to_string(),
-            reach: Arc::default(),
-            gzip_to_event_hubs: config.service == crate::io::settings::KafkaService::EventHubs
-                && matches!(config.compression, crate::io::settings::Compression::Gzip(_)),
-            held: Arc::default(),
-        };
-        let held = tracker.held.clone();
-        let state = tracker.state.clone();
-        let reach = tracker.reach.clone();
         let mut producer_config = ClientConfig::new();
         producer_config
             .set("bootstrap.servers", &config.brokers)
@@ -1403,8 +1477,8 @@ impl KafkaDestination {
             // smeltr sends again already may (at-least-once), or reorder it against its neighbors.
             .set("acks", config.acks.as_property())
             // `produce` bounds the queue at the producer's share of `bufferBytes`, or at the pacing window, which
-            // never passes the share it is built with; it counts what librdkafka holds for each record besides its
-            // payload. This only stops librdkafka's own 1 GB default from being the bound
+            // never passes the share it is built with; it counts what librdkafka holds for each record, queued and
+            // in its request. This only stops librdkafka's own 1 GB default from being the bound
             // should that count ever fall short. The egress queue in front of this one holds the other half of
             // `bufferBytes` and counts rows a little differently, so a full producer queue is reachable from egress:
             // `send` polls it down, and a queue that stays full is the stall it already reports.
@@ -1454,6 +1528,20 @@ impl KafkaDestination {
         let avro = (config.avro.as_ref())
             .map(|r| crate::io::avro::AvroWriter::new(r, config.tls.as_ref(), secrets))
             .transpose()?;
+        let cost = RecordCost::of(&producer_config, config.compression);
+        let tracker = DeliveryTracker {
+            state: Arc::new(Mutex::new(Completion::default())),
+            metrics,
+            destination: id.to_string(),
+            reach: Arc::default(),
+            gzip_to_event_hubs: config.service == crate::io::settings::KafkaService::EventHubs
+                && matches!(config.compression, crate::io::settings::Compression::Gzip(_)),
+            held: Arc::default(),
+            cost,
+        };
+        let held = tracker.held.clone();
+        let state = tracker.state.clone();
+        let reach = tracker.reach.clone();
         let producer: BaseProducer<DeliveryTracker> = producer_config.create_with_context(tracker)?;
         // The first token now, so the first delivery does not wait on a sign-in. Later ones come through its polls.
         entra::sign_in_unpolled(producer.client(), producer_config.get("sasl.oauthbearer.config"));
@@ -1466,6 +1554,7 @@ impl KafkaDestination {
             seq: 0,
             avro,
             held,
+            cost,
             budget: config.producer_bytes(),
             _ticket: ticket,
         })
@@ -1489,7 +1578,7 @@ impl KafkaDestination {
     fn produce(&mut self, row: usize, out: OutgoingRecord<'_>) -> Result<(), IoError> {
         use std::sync::atomic::Ordering::Relaxed;
         let topic = out.placement.unwrap_or(&self.default_topic);
-        let held = held_bytes(out.value.len(), out.key.map_or(0, <[u8]>::len));
+        let held = self.cost.held(out.value.len(), out.key.map_or(0, <[u8]>::len));
         let mut record = BaseRecord::with_opaque_to(topic, sent(self.seq, row)).payload(out.value);
         if let Some(k) = out.key {
             record = record.key(k);
@@ -1701,11 +1790,11 @@ mod tests {
         assert_eq!(request_sizes(usize::MAX), (MAX_MESSAGE_BYTES, DEFAULT_BATCH_BYTES));
     }
 
-    /// What a queued record costs is no more than `held_bytes` counts it at: librdkafka's own share of a record, and
-    /// its delivery tag, measured as the resident memory a queue of one-byte records takes. Queued for a broker that is
-    /// never reached, so every record stays queued. A librdkafka that holds more per record fails it. Linux only, and
-    /// read from `/proc/self/status`, which is this test's alone because nextest runs each test in a process of its
-    /// own, as `tests/adversarial-memory-tests.rs` does.
+    /// What a queued record costs is no more than `RecordCost::queued` counts it at: librdkafka's own share of a
+    /// record, and its delivery tag, measured as the resident memory a queue of one-byte records takes. Queued for a
+    /// broker that is never reached, so every record stays queued. A librdkafka that holds more per record fails it.
+    /// Linux only, and read from `/proc/self/status`, which is this test's alone because nextest runs each test in a
+    /// process of its own, as `tests/adversarial-memory-tests.rs` does.
     #[cfg(target_os = "linux")]
     #[test]
     fn per_message_overhead() {
@@ -1722,6 +1811,7 @@ mod tests {
             reach: Arc::default(),
             gzip_to_event_hubs: false,
             held: Arc::default(),
+            cost: uncompressed(),
         };
         let producer: BaseProducer<DeliveryTracker> = ClientConfig::new()
             .set("bootstrap.servers", "127.0.0.1:1")
@@ -1737,11 +1827,279 @@ mod tests {
         }
         let per_record = (resident() - before) / RECORDS;
         assert!(
-            per_record <= held_bytes(1, 0),
+            per_record <= RecordCost::queued(1, 0),
             "a queued one-byte record holds {per_record} bytes, where it is counted at {}",
-            held_bytes(1, 0)
+            RecordCost::queued(1, 0)
         );
         eprintln!("a queued one-byte record holds {per_record} bytes");
+    }
+
+    /// The cost of a record to a producer that does not compress, at librdkafka's default request sizes.
+    fn uncompressed() -> RecordCost {
+        RecordCost::of(&ClientConfig::new(), crate::io::settings::Compression::None)
+    }
+
+    /// At librdkafka's defaults a request allocates 1,000,000 bytes and room for 5,010 pieces, rounded up by a
+    /// quarter: 1,700,900 bytes. A record pays its share of that by the bytes it takes of a 1,000,000-byte batch, or
+    /// by its count of 10,000 records where that is more, and its queued copy, rounded up by a quarter.
+    #[test]
+    fn a_record_costs_its_queued_copy_and_its_share_of_its_request() {
+        let cost = uncompressed();
+        assert_eq!(cost.request_bytes, 1_700_900);
+        assert_eq!(
+            RecordCost::queued(1000, 10),
+            1543,
+            "1,235 bytes rounded up by a quarter"
+        );
+        assert_eq!(
+            cost.in_request(1000, 10),
+            1780,
+            "1,046 bytes of 1,000,000 of the request"
+        );
+        assert_eq!(cost.held(1000, 10), 1543 + 1780);
+        assert_eq!(
+            cost.in_request(1, 0),
+            171,
+            "a small record pays for one of 10,000 records"
+        );
+        assert_eq!(
+            cost.in_request(70_000, 0),
+            119_125,
+            "a record too large to copy still pays its share of the buffer"
+        );
+        let compressed = RecordCost {
+            compressed: true,
+            ..cost
+        };
+        assert_eq!(
+            compressed.in_request(1000, 10),
+            1780 + 1307,
+            "a compressed request holds the compressed batch beside it"
+        );
+    }
+
+    /// The cost follows the producer's own configuration: its request sizes, whether it copies payloads, and its
+    /// codec.
+    #[test]
+    fn a_record_cost_follows_the_producer_configuration() {
+        use crate::io::settings::Compression;
+        let cost = |props: &[(&str, &str)], compression| {
+            let mut config = ClientConfig::new();
+            for (key, value) in props {
+                config.set(*key, *value);
+            }
+            RecordCost::of(&config, compression)
+        };
+        let larger = cost(&[("message.max.bytes", "10000000")], Compression::None);
+        assert_eq!(larger.request_bytes, allocated(10_000_000 + 5010 * REQUEST_PIECE_BYTES));
+        assert_eq!(
+            larger.batch_bytes, DEFAULT_BATCH_BYTES,
+            "the batch stays at `batch.size`"
+        );
+        let smaller = cost(&[("message.max.bytes", "100000")], Compression::None);
+        assert_eq!(
+            smaller.batch_bytes, 100_000,
+            "a batch is no larger than a message may be"
+        );
+        let uncopied = cost(&[("message.copy.max.bytes", "0")], Compression::None);
+        assert_eq!(
+            uncopied.request_bytes,
+            allocated(REQUEST_RECORD_BYTES * 10_000 + 5010 * REQUEST_PIECE_BYTES),
+            "a request that copies nothing has room for each record's fields alone"
+        );
+        let fewer = cost(&[("batch.num.messages", "100")], Compression::None);
+        assert_eq!(fewer.batch_records, 100);
+        assert_eq!(fewer.in_request(1, 0), fewer.request_bytes.div_ceil(100));
+        for codec in Compression::ALL {
+            assert_eq!(cost(&[], codec).compressed, codec != Compression::None, "{codec:?}");
+        }
+    }
+
+    /// The environment variables that make a second run of `requests_in_flight_hold_what_records_are_counted_at`
+    /// measure one record size and codec, and a third host the broker it produces to.
+    const MEASURE_IN_FLIGHT: &str = "SMELTR_TEST_MEASURE_IN_FLIGHT";
+    const HOST_SLOW_BROKER: &str = "SMELTR_TEST_HOST_SLOW_BROKER";
+
+    /// The test whose further runs measure and host.
+    const IN_FLIGHT_TEST: &str = "io::kafka::tests::requests_in_flight_hold_what_records_are_counted_at";
+
+    /// The round trip the hosted broker takes once slowed: longer than any test waits, so every request stays in
+    /// flight.
+    const SLOW_ROUND_TRIP: Duration = Duration::from_secs(300);
+
+    /// How long a measurement waits for its requests to be in flight.
+    const IN_FLIGHT_DEADLINE: Duration = Duration::from_secs(60);
+
+    /// The run of the test that hosts the broker: a mock broker that prints its address, then answers slowly once
+    /// told to on stdin, until stdin closes. A process of its own, so what it holds of the requests it reads is not
+    /// the producer's.
+    fn host_slow_broker() {
+        use std::io::{BufRead, Write};
+        let mock = mock_cluster_with_topic("slow");
+        println!("bootstrap={}", mock.bootstrap_servers());
+        std::io::stdout().flush().unwrap();
+        let mut lines = std::io::stdin().lock().lines();
+        let _ = lines.next();
+        mock.broker_round_trip_time(1, SLOW_ROUND_TRIP).unwrap();
+        println!("slowed");
+        std::io::stdout().flush().unwrap();
+        for _ in lines {}
+    }
+
+    /// Records a producer has had delivered and has in requests waiting on an answer, as its statistics last said.
+    #[derive(Clone, Default)]
+    struct InFlight {
+        delivered: Arc<std::sync::atomic::AtomicUsize>,
+        waiting: Arc<std::sync::atomic::AtomicI64>,
+    }
+
+    impl ClientContext for InFlight {
+        fn stats(&self, stats: Statistics) {
+            let waiting = stats.brokers.values().map(|b| b.waitresp_msg_cnt).sum();
+            self.waiting.store(waiting, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    impl ProducerContext for InFlight {
+        type DeliveryOpaque = ();
+
+        fn delivery(&self, _: &DeliveryResult<'_>, _: ()) {
+            self.delivered.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Runs the test again with `env` set, and returns what it printed.
+    fn run_again(env: &str, value: &str, stdin: std::process::Stdio) -> std::process::Child {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", IN_FLIGHT_TEST, "--nocapture"])
+            .env(env, value)
+            .stdin(stdin)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    /// The run of the test that measures: prints the resident memory each record of `value_bytes` takes once 64 MiB
+    /// of them, produced with `codec`, are all in requests a broker has not answered, and what `RecordCost` counts.
+    #[cfg(target_os = "linux")]
+    fn measure_in_flight(value_bytes: usize, codec: &str) {
+        use std::io::{BufRead, Write};
+        use std::sync::atomic::Ordering::Relaxed;
+        fn resident() -> usize {
+            let status = std::fs::read_to_string("/proc/self/status").unwrap();
+            let line = status.lines().find(|l| l.starts_with("VmRSS:")).unwrap();
+            line.split_whitespace().nth(1).unwrap().parse::<usize>().unwrap() * 1024
+        }
+        let records = (64 << 20) / value_bytes;
+        let value = vec![b'x'; value_bytes];
+        let mut broker = run_again(HOST_SLOW_BROKER, "1", std::process::Stdio::piped());
+        let mut said = std::io::BufReader::new(broker.stdout.take().unwrap()).lines();
+        let mut next_said = |prefix: &str| {
+            said.by_ref()
+                .map(Result::unwrap)
+                .find_map(|l| l.strip_prefix(prefix).map(str::to_string))
+                .unwrap_or_else(|| panic!("the broker never said {prefix:?}"))
+        };
+        let bootstrap = next_said("bootstrap=");
+        let context = InFlight::default();
+        let mut config = ClientConfig::new();
+        config
+            .set("bootstrap.servers", &bootstrap)
+            .set("compression.type", codec)
+            .set("queue.buffering.max.messages", i32::MAX.to_string())
+            .set("queue.buffering.max.kbytes", i32::MAX.to_string())
+            .set("message.timeout.ms", "900000")
+            .set("request.timeout.ms", "900000")
+            .set("statistics.interval.ms", "50");
+        let compression = crate::io::settings::Compression::ALL
+            .into_iter()
+            .find(|c| c.as_property() == codec)
+            .unwrap();
+        let cost = RecordCost::of(&config, compression);
+        let producer: BaseProducer<InFlight> = config.create_with_context(context.clone()).unwrap();
+        let send = |producer: &BaseProducer<InFlight>| {
+            producer
+                .send(BaseRecord::<(), [u8], ()>::to("slow").payload(&value[..]))
+                .map_err(|(e, _)| e)
+                .unwrap()
+        };
+        // One record delivered first, so the producer has the broker's metadata before its answers slow.
+        send(&producer);
+        let deadline = Instant::now() + IN_FLIGHT_DEADLINE;
+        while context.delivered.load(Relaxed) == 0 {
+            assert!(Instant::now() < deadline, "the first record was never delivered");
+            producer.poll(Duration::from_millis(10));
+        }
+        let mut stdin = broker.stdin.take().unwrap();
+        writeln!(stdin, "slow").unwrap();
+        next_said("slowed");
+        let before = resident();
+        for _ in 0..records {
+            send(&producer);
+        }
+        while context.waiting.load(Relaxed) < records as i64 {
+            assert!(
+                Instant::now() < deadline,
+                "only {} of {records} records reached a request",
+                context.waiting.load(Relaxed)
+            );
+            producer.poll(Duration::from_millis(10));
+        }
+        let held = (resident() - before) / records;
+        drop(stdin);
+        broker.kill().unwrap();
+        broker.wait().unwrap();
+        println!("measured={held} counted={}", cost.held(value_bytes, 0));
+    }
+
+    /// A record whose request the broker has not answered holds no more than `RecordCost` counts it at, and not less
+    /// than half, for records small and large, copied into their request or not, compressed or not. Each is measured
+    /// as resident memory, as `per_message_overhead` is, in a run of this test of its own, with the broker in another.
+    /// A librdkafka that holds more per record fails it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn requests_in_flight_hold_what_records_are_counted_at() {
+        use std::io::Read;
+        if std::env::var_os(HOST_SLOW_BROKER).is_some() {
+            return host_slow_broker();
+        }
+        if let Ok(case) = std::env::var(MEASURE_IN_FLIGHT) {
+            let (bytes, codec) = case.split_once(' ').unwrap();
+            return measure_in_flight(bytes.parse().unwrap(), codec);
+        }
+        for (bytes, codec) in [
+            (100, "none"),
+            (1000, "none"),
+            (20_000, "none"),
+            (70_000, "none"),
+            (1000, "lz4"),
+            (20_000, "lz4"),
+            (1000, "zstd"),
+        ] {
+            let mut run = run_again(
+                MEASURE_IN_FLIGHT,
+                &format!("{bytes} {codec}"),
+                std::process::Stdio::null(),
+            );
+            let mut said = String::new();
+            run.stdout.take().unwrap().read_to_string(&mut said).unwrap();
+            assert!(
+                run.wait().unwrap().success(),
+                "measuring {bytes} {codec} failed: {said}"
+            );
+            let line = said.lines().find_map(|l| l.strip_prefix("measured=")).unwrap();
+            let (measured, counted) = line.split_once(" counted=").unwrap();
+            let (measured, counted): (usize, usize) = (measured.parse().unwrap(), counted.parse().unwrap());
+            eprintln!("a {bytes}-byte record, {codec}, in flight holds {measured} bytes, counted at {counted}");
+            assert!(
+                measured <= counted,
+                "a {bytes}-byte record, {codec}, in flight holds {measured} bytes, where it is counted at {counted}"
+            );
+            assert!(
+                counted <= 2 * measured,
+                "a {bytes}-byte record, {codec}, is counted at {counted} bytes, more than twice the {measured} it holds"
+            );
+        }
     }
 
     #[test]
@@ -2638,7 +2996,6 @@ mod tests {
     fn the_queue_holds_no_more_than_the_buffer_counting_each_record() {
         let mock = mock_cluster_with_topic("full-topic");
         let value = [b'x'; 1000];
-        let fits = 100;
         let mut dest = KafkaDestination::new(
             &KafkaDestinationConfig {
                 payload: crate::plan::config::Payload::Record,
@@ -2649,7 +3006,7 @@ mod tests {
                 default_topic: "full-topic".to_string(),
                 service: crate::io::settings::KafkaService::Kafka,
                 tls: None,
-                buffer_bytes: 2 * fits * held_bytes(value.len(), 0),
+                buffer_bytes: 2 * 100 * uncompressed().held(value.len(), 0),
                 props: Default::default(),
                 avro: None,
             },
@@ -2658,6 +3015,9 @@ mod tests {
             &Default::default(),
         )
         .unwrap();
+        // Sized by the requests its broker takes, which `uncompressed` does not know.
+        let fits = dest.budget / dest.cost.held(value.len(), 0);
+        assert!(fits >= 50, "{fits}");
         mock.broker_down(1).unwrap();
         let queued = (0..10 * fits)
             .take_while(|_| dest.produce(0, OutgoingRecord::new(&value)).is_ok())
@@ -2665,7 +3025,7 @@ mod tests {
         assert_eq!(queued, fits);
         assert_eq!(
             dest.held.load(std::sync::atomic::Ordering::Relaxed),
-            fits * held_bytes(value.len(), 0)
+            fits * dest.cost.held(value.len(), 0)
         );
         let refused = dest.produce(0, OutgoingRecord::new(&value)).unwrap_err();
         assert!(refused.message.contains("not draining"), "{}", refused.message);
