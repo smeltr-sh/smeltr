@@ -24,7 +24,7 @@ use rustls::pki_types::{CertificateDer, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{CertificateError, DigitallySignedStruct, DistinguishedName, Error, RootCertStore, SignatureScheme};
 
-use crate::plan::topology::Senders;
+use crate::io::settings::Senders;
 
 /// A hash a fingerprint is taken with, by the label RFC 4572 gives it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

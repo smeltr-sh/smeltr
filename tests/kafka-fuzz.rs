@@ -36,8 +36,8 @@ use rdkafka::producer::{BaseProducer, BaseRecord, Producer};
 use rdkafka::util::Timeout;
 use smeltr::format::encoding::Encoding;
 use smeltr::io::kafka::{Clients, KafkaSource};
+use smeltr::io::settings::{KafkaService, KafkaSourceConfig, StartPosition, StopPosition};
 use smeltr::io::{CommitMap, Source, SourceRecord, TopicPartition};
-use smeltr::plan::topology::{KafkaService, KafkaSourceConfig, StartPosition, StopPosition};
 
 use crate::harness::fuzz::{self, Coverage, Rng};
 use crate::live;
@@ -1356,7 +1356,7 @@ fn hub_execute(plan: &HubPlan, namespace: &str) -> Result<BTreeSet<&'static str>
     check_loaded(plan, stop_at, &config, &mut reached)?;
     let stop = plan.stop.map(|_| cut.as_slice());
 
-    let mut secrets = smeltr::plan::topology::HeldSecrets::default();
+    let mut secrets = smeltr::io::secrets::HeldSecrets::default();
     secrets.set_stored([("event-hubs".to_string(), 1, EVENT_HUBS_EMULATOR.to_string())]);
     let mut reader = HubReader {
         source: KafkaSource::new(&config, &secrets).map_err(|e| format!("the source did not open: {e}"))?,
@@ -1475,7 +1475,7 @@ fn load_hub_source(source: &serde_json::Value) -> Result<KafkaSourceConfig, Stri
     let system =
         smeltr::config_file::load_str(&json.to_string()).map_err(|e| format!("{source} does not load: {e}"))?;
     match &system.topology.sources[0].kind {
-        smeltr::plan::topology::SourceKind::Kafka(config) => Ok(config.clone()),
+        smeltr::io::settings::SourceKind::Kafka(config) => Ok(config.clone()),
         _ => Err(format!("{source} does not load as a Kafka source")),
     }
 }

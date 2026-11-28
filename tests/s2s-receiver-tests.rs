@@ -11,10 +11,12 @@ use std::time::Duration;
 
 use crate::harness::receiver::{free_loopback, poll_until};
 use smeltr::io::line_breaker::LineBreaker;
-use smeltr::io::{CommitMap, Source, SourceRecord, TopicPartition, build_source};
-use smeltr::plan::topology::{
-    HecReceiverConfig, HeldSecrets, Receiver, ReceiverConfig, S2sReceiverConfig, SecretRef, SourceKind, SourceMeta, Tls,
+use smeltr::io::secrets::HeldSecrets;
+use smeltr::io::settings::{
+    HecReceiverConfig, Receiver, ReceiverConfig, S2sReceiverConfig, SecretRef, SourceKind, Tls,
 };
+use smeltr::io::{CommitMap, Source, SourceRecord, TopicPartition, build_source};
+use smeltr::plan::fields::SourceMeta;
 
 const TOKEN: &str = "0d2a5f6c-4b1e-4c3a-9f7d-2e8b6a1c5d40";
 

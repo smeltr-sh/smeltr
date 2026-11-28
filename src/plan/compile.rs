@@ -23,6 +23,7 @@ use crate::plan::config::{
     CompileError, DeclaredField, FunctionKind, GrokPatterns, LookupOutput, LookupSource, MatchKind, Multiplicity,
     ParserKind, PipelineConfig, Step, TimeSource,
 };
+use crate::plan::fields::{Placement, SourceMeta};
 use crate::plan::lower;
 use crate::plan::parse_call::{ParseCall, matcher_keys};
 use crate::plan::resolve::{
@@ -30,7 +31,6 @@ use crate::plan::resolve::{
     describe_expr, fits, holds_null, is_condition, lay_key, member_ir, object_key, refuse_variant, resolve, source_ir,
     split_struct, unclaimed_ir, undeclared_use, variant_use, widen_to,
 };
-use crate::plan::topology::{Placement, SourceMeta};
 use crate::plan::tree::{self, Node, Object, Place};
 
 /// The setting of a step of `kind` that holds the code the author wrote, by its name in the file.
@@ -362,7 +362,6 @@ pub struct Plan {
     /// Each copy that shares its value's slot under another name, which `provenance` does not see: the slot, the name,
     /// how many slots there were when it was made, and the step that made it.
     pub(crate) aliases: Vec<(SlotId, String, usize, FunctionId)>,
-    pub patterns: ById<PatternId, crate::expr::ast::PatternSrc>,
     pub warnings: Vec<CompileError>,
     /// Instruction indices that are row barriers. Declared by the function, never discovered from the data: finding
     /// one at runtime would cost roughly a thousandfold over the vectorized path while looking identical in the config.
@@ -716,12 +715,11 @@ pub fn compile(p: &PipelineConfig, meta: &SourceMeta) -> Result<Plan, Vec<Compil
         step_ids: p.step_ids.clone(),
         id_label: p.id.to_string(),
         placement_slots: Placement::ALL.map(|p| c.syms.lookup(p.field())),
-        id_out_slot: c.syms.lookup(crate::plan::topology::DOC_ID),
+        id_out_slot: c.syms.lookup(crate::plan::fields::DOC_ID),
         slot_layout: c.syms.layout,
         instrs: c.instrs,
         provenance: c.syms.origins,
         aliases: c.syms.aliases,
-        patterns: c.res.patterns,
         warnings: c.syms.warnings,
         barriers,
         tree,
@@ -4810,7 +4808,7 @@ fn liveness(plan: &mut Plan) {
     // `__source.bytes` is the record as read, as large as the record. A destination reads it from the record a row
     // came from, so it is held only while a step reads it: an unroll copies none of it into the rows it makes, and a
     // preview or a capture shows none on them.
-    let payload = plan.tree.leaf(crate::plan::topology::SOURCE_BYTES);
+    let payload = plan.tree.leaf(crate::plan::fields::SOURCE_BYTES);
     let runtime_filled = plan.ingest_slots;
     for slot in plan
         .tree
@@ -4908,7 +4906,7 @@ mod tests {
     use crate::core::ctx::Ctx;
     use crate::core::error::ErrorSink;
     use crate::plan::config::{FunctionConfig, PipelineConfig};
-    use crate::plan::topology::SourceMeta;
+    use crate::plan::fields::SourceMeta;
 
     fn eval_pipeline(assignments: &[(&str, &str)]) -> PipelineConfig {
         PipelineConfig {
@@ -5289,7 +5287,7 @@ mod tests {
             below(&DataType::Duration).iter().all(|s| clear.contains(s)),
             "{clear:?}"
         );
-        let payload = plan.tree.leaf(crate::plan::topology::SOURCE_BYTES).unwrap();
+        let payload = plan.tree.leaf(crate::plan::fields::SOURCE_BYTES).unwrap();
         assert!(clear.contains(&payload), "{clear:?}");
     }
 
@@ -5306,7 +5304,7 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        let payload = plan.tree.leaf(crate::plan::topology::SOURCE_BYTES).unwrap();
+        let payload = plan.tree.leaf(crate::plan::fields::SOURCE_BYTES).unwrap();
         assert!(!clear.contains(&payload), "{clear:?}");
     }
 

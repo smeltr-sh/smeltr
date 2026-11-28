@@ -37,10 +37,10 @@ use arrow_buffer::{NullBuffer, OffsetBuffer};
 use arrow_schema::{DataType as Arrow, Field, Fields, Schema as ArrowSchema, TimeUnit};
 use parquet::arrow::arrow_writer::ArrowWriterOptions;
 use parquet::arrow::{ArrowSchemaConverter, ArrowWriter};
-use parquet::basic::LogicalType;
+use parquet::basic::{Compression as Codec, LogicalType};
 use parquet::file::metadata::ParquetMetaData;
 use parquet::file::properties::WriterProperties;
-use parquet::schema::types::{SchemaDescriptor, Type as ParquetType, TypePtr};
+use parquet::schema::types::{ColumnPath, SchemaDescriptor, Type as ParquetType, TypePtr};
 
 use crate::core::bits;
 use crate::core::buffer::BufferPool;
@@ -49,7 +49,7 @@ use crate::core::variant::{self, Encoded, Value};
 use crate::format::json;
 use crate::format::record::{self, RecordView};
 use crate::format::tag;
-use crate::plan::topology::Compression;
+use crate::io::settings::Compression;
 
 /// The column an open struct keeps its unclaimed keys in.
 pub(crate) const REST: &str = "rest";
@@ -754,6 +754,8 @@ pub(crate) struct FileWriter {
     file: Arc<ArrowSchema>,
     /// The record's columns this file holds null: those of a partition value that is empty.
     nulled: Vec<usize>,
+    /// What its columns' codecs hold while a row group is in progress; each row group's codecs are its own.
+    codec_bytes: usize,
 }
 
 /// `node` with each node whose field id `annotations` names taking its logical type, and with `variants` each variant
@@ -866,14 +868,13 @@ impl From<Compression> for WriteOptions {
 
 impl WriteOptions {
     fn properties(&self) -> WriterProperties {
-        use parquet::basic::{Compression as Codec, GzipLevel, ZstdLevel};
-        use parquet::schema::types::ColumnPath;
+        use parquet::basic::{GzipLevel, ZstdLevel};
         let compression = match self.codec {
             Compression::None => Codec::UNCOMPRESSED,
             Compression::Gzip(level) => Codec::GZIP(
                 (self.level.and_then(|l| u32::try_from(l).ok()))
                     .and_then(|l| GzipLevel::try_new(l).ok())
-                    .unwrap_or(GzipLevel::try_new(level.into()).expect("a gzip level the loader checked")),
+                    .unwrap_or(GzipLevel::try_new(level.get().into()).expect("a gzip level the loader checked")),
             ),
             Compression::Snappy => Codec::SNAPPY,
             Compression::Lz4(_) => Codec::LZ4_RAW,
@@ -897,18 +898,42 @@ impl WriteOptions {
     }
 }
 
+/// The columns a file of `schema` is written with: the schema's own, then the computed ones.
+fn file_schema(schema: &Schema) -> Arc<ArrowSchema> {
+    let own = schema.written.as_ref().unwrap_or(&schema.arrow);
+    if schema.computed.is_empty() {
+        return own.clone();
+    }
+    let fields: Vec<Arc<Field>> = (own.fields().iter().cloned())
+        .chain(schema.computed.iter().map(|c| c.field()))
+        .collect();
+    Arc::new(ArrowSchema::new_with_metadata(fields, own.metadata().clone()))
+}
+
+/// What the columns' codecs of a file of `schema` hold while a row group is in progress.
+pub(crate) fn codec_bytes(schema: &Schema, options: &WriteOptions) -> usize {
+    let props = options.properties();
+    let converted = (ArrowSchemaConverter::new().with_coerce_types(props.coerce_types()))
+        .convert(&file_schema(schema))
+        .expect("a writable schema");
+    columns_codec_bytes(converted.num_columns(), &props)
+}
+
+/// What the codecs of `columns`, written with `props`, hold while a row group is in progress. Each column compresses its pages
+/// with a codec of its own, and zstd's keeps its context between pages.
+fn columns_codec_bytes(columns: usize, props: &WriterProperties) -> usize {
+    match props.compression(&ColumnPath::new(Vec::new())) {
+        Codec::ZSTD(level) => {
+            columns * crate::io::files::zstd_bytes(level.compression_level(), Some(props.data_page_size_limit()))
+        }
+        _ => 0,
+    }
+}
+
 impl FileWriter {
     /// A writer for rows of chunks cut to `schema`, its bytes written as `options` say.
     pub(crate) fn open(schema: &Schema, options: &WriteOptions) -> FileWriter {
-        let own = schema.written.as_ref().unwrap_or(&schema.arrow);
-        let file = if schema.computed.is_empty() {
-            own.clone()
-        } else {
-            let fields: Vec<Arc<Field>> = (own.fields().iter().cloned())
-                .chain(schema.computed.iter().map(|c| c.field()))
-                .collect();
-            Arc::new(ArrowSchema::new_with_metadata(fields, own.metadata().clone()))
-        };
+        let file = file_schema(schema);
         FileWriter {
             written: schema.written.clone(),
             defaults: schema.defaults.clone(),
@@ -944,10 +969,11 @@ impl FileWriter {
         let props = options.properties();
         let sink = Sink::default();
         let mut writer_options = ArrowWriterOptions::new();
+        let converted = (ArrowSchemaConverter::new().with_coerce_types(props.coerce_types()))
+            .convert(&schema)
+            .expect("a writable schema");
+        let codec_bytes = columns_codec_bytes(converted.num_columns(), &props);
         if !annotations.is_empty() || variants {
-            let converted = (ArrowSchemaConverter::new().with_coerce_types(props.coerce_types()))
-                .convert(&schema)
-                .expect("a writable schema");
             let root = annotate(&converted.root_schema_ptr(), annotations, variants);
             writer_options = writer_options.with_parquet_schema(SchemaDescriptor::new(root));
         }
@@ -964,6 +990,7 @@ impl FileWriter {
             computed: Vec::new(),
             file: schema,
             nulled: Vec::new(),
+            codec_bytes,
         }
     }
 
@@ -1013,6 +1040,14 @@ impl FileWriter {
     /// Bytes of the row group in progress, uncompressed, as Arrow holds them.
     pub(crate) fn in_progress_bytes(&self) -> usize {
         self.writer.in_progress_size()
+    }
+
+    /// What its columns' codecs hold, besides the bytes they have encoded, until the row group in progress is taken.
+    pub fn codec_bytes(&self) -> usize {
+        match self.writer.in_progress_rows() {
+            0 => 0,
+            _ => self.codec_bytes,
+        }
     }
 
     /// Ends the row group in progress and hands back every byte written so far and not yet taken. Empty if nothing is
@@ -1589,7 +1624,7 @@ mod tests {
     fn a_file_carries_the_codec_and_the_bloom_filters_asked() {
         let schema = raw_schema();
         let options = WriteOptions {
-            codec: Compression::Gzip(6),
+            codec: Compression::Gzip(crate::io::settings::GzipLevel::Zlib(6)),
             level: Some(9),
             bloom_filters: vec![(vec!["_raw".into()], 0.05), (vec!["nowhere".into()], 0.05)],
         };
@@ -1599,9 +1634,32 @@ mod tests {
         let column = metadata.row_group(0).column(0);
         assert!(matches!(column.compression(), parquet::basic::Compression::GZIP(_)));
         assert!(column.bloom_filter_offset().is_some(), "a bloom filter for _raw");
-        let mut plain = FileWriter::open(&schema, &Compression::Gzip(6).into());
+        let mut plain = FileWriter::open(
+            &schema,
+            &Compression::Gzip(crate::io::settings::GzipLevel::Zlib(6)).into(),
+        );
         plain.write(&rows(&schema, &["a", "b"]));
         assert_eq!(plain.finish().1.row_group(0).column(0).bloom_filter_offset(), None);
+    }
+
+    /// A zstd file's columns each keep a context while a row group is in progress, and give it up when it is taken.
+    #[test]
+    fn a_row_groups_zstd_contexts_count_until_it_is_taken() {
+        let schema = raw_schema();
+        let mut w = FileWriter::open(&schema, &Compression::Zstd(19).into());
+        assert_eq!(w.codec_bytes(), 0, "no row group in progress");
+        w.write(&rows(&schema, &["a", "b"]));
+        let page = WriterProperties::default().data_page_size_limit();
+        let columns = ArrowSchemaConverter::new().convert(&w.file).unwrap().num_columns();
+        assert_eq!(w.codec_bytes(), columns * crate::io::files::zstd_bytes(19, Some(page)));
+        w.take_row_group();
+        assert_eq!(w.codec_bytes(), 0);
+        let mut gzip = FileWriter::open(
+            &schema,
+            &Compression::Gzip(crate::io::settings::GzipLevel::Zlib(6)).into(),
+        );
+        gzip.write(&rows(&schema, &["a"]));
+        assert_eq!(gzip.codec_bytes(), 0, "gzip keeps nothing between pages");
     }
 
     #[test]

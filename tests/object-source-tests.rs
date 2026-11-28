@@ -9,10 +9,10 @@ use std::time::{Duration, Instant};
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
+use smeltr::io::framing::Framing;
 use smeltr::io::line_breaker::LineBreaker;
 use smeltr::io::object_source::{Message, ObjectRef, ObjectSource, Queue, Unread};
 use smeltr::io::{CommitMap, IoError, PartitionLag, Source, SourceRecord, TopicPartition};
-use smeltr::plan::topology::Framing;
 
 #[derive(Default)]
 struct Calls {
@@ -189,15 +189,37 @@ fn lines_become_records_whatever_their_compression() {
     let s = Setup::new();
     s.put("plain.log", b"one\r\ntwo\n\nlast");
     s.put("multi.gz", &gzip(&[b"one\r\ntwo\n", b"\nlast"]));
-    s.put("frame.zst", &zstd::bulk::compress(b"one\r\ntwo\n\nlast", 3).unwrap());
+    let zst = zstd::bulk::compress(b"one\r\ntwo\n\nlast", 3).unwrap();
+    s.put("frame.zst", &zst);
     let mut lz4 = lz4_flex::frame::FrameEncoder::new(Vec::new());
     lz4.write_all(b"one\r\ntwo\n\nlast").unwrap();
-    s.put("frame.lz4", &lz4.finish().unwrap());
+    let lz4 = lz4.finish().unwrap();
+    s.put("frame.lz4", &lz4);
     let mut snappy = snap::write::FrameEncoder::new(Vec::new());
     snappy.write_all(b"one\r\ntwo\n\nlast").unwrap();
     s.put("frame.sz", &snappy.into_inner().unwrap());
+    // A skippable frame, which lz4 and zstd share: a magic number from 0x184D2A50 to 0x184D2A5F, the length of its
+    // data, and the data.
+    let skippable = [&0x184D_2A53_u32.to_le_bytes()[..], &3_u32.to_le_bytes(), b"abc"].concat();
+    s.put("skip.frame.zst", &[&skippable[..], &zst].concat());
+    s.put("skip.frame.lz4", &[&skippable[..], &lz4].concat());
+    // A legacy lz4 frame: its magic number, then each block preceded by its compressed length.
+    let block = lz4_flex::block::compress(b"one\r\ntwo\n\nlast");
+    let length = u32::try_from(block.len()).unwrap().to_le_bytes();
+    s.put(
+        "legacy.lz4",
+        &[&0x184C_2102_u32.to_le_bytes()[..], &length, &block].concat(),
+    );
     s.put("empty.log", b"");
-    for key in ["plain.log", "multi.gz", "frame.zst", "frame.lz4", "frame.sz"] {
+    for key in [
+        "plain.log",
+        "multi.gz",
+        "frame.zst",
+        "frame.lz4",
+        "frame.sz",
+        "skip.frame.zst",
+        "skip.frame.lz4",
+    ] {
         s.announce(key, &[key]);
         let records = poll(&mut s.source(Framing::Lines, HOUR));
         assert_eq!(raw(&records), ["one", "two", "", "last"], "{key}");
@@ -353,7 +375,8 @@ fn a_source_holds_the_record_a_batch_had_no_room_for() {
     let mut source = s.source(Framing::Lines, HOUR);
     assert_eq!(source.held_bytes(), Some(0));
     assert_eq!(raw(&source.poll_batch(1000, 1, WAIT).unwrap()), ["a"]);
-    assert_eq!(source.held_bytes(), Some(4));
+    // Its fetch gives back its chunk and the rest once it has sent the object's end.
+    crate::harness::wait_until("the fetch to end", WAIT, || source.held_bytes() == Some(4));
     assert_eq!(raw(&poll(&mut source)), ["bbbb"]);
     assert_eq!(source.held_bytes(), Some(0));
 }
@@ -434,8 +457,32 @@ fn a_reader_that_keeps_up_has_no_more_fetched_for_it() {
     assert_eq!(source.poll_batch(1, 1 << 20, WAIT).unwrap().len(), 1);
     std::thread::sleep(FETCHED);
     let held = source.held_bytes().unwrap();
-    // Each fetch queues about 4 MB: the one read and the two its first wait asked for, not all eight.
-    assert!(held < 16 << 20, "{held} bytes held");
+    // Each fetch queues about 4 MB and holds its 8 MB chunk: the one read and the two its first wait asked for, not
+    // all eight.
+    assert!(held < 48 << 20, "{held} bytes held");
+}
+
+/// Objects whose zstd windows need more than the objects fetched ahead may hold are each read once their turn comes,
+/// rather than decoded ahead.
+#[test]
+fn objects_too_large_to_decode_ahead_are_read_in_turn() {
+    use std::io::Write;
+    let s = Setup::new();
+    let keys: Vec<String> = (0..3).map(|i| format!("{i}.zst")).collect();
+    for key in &keys {
+        let mut object = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
+        object.window_log(27).unwrap();
+        object.write_all(format!("{key}\n").as_bytes()).unwrap();
+        s.put(key, &object.finish().unwrap());
+    }
+    s.announce("m", &keys.iter().map(String::as_str).collect::<Vec<_>>());
+    let mut source = s.source(Framing::Lines, HOUR);
+    let started = Instant::now();
+    let mut records = Vec::new();
+    while records.len() < keys.len() && started.elapsed() < WAIT {
+        records.extend(source.poll_batch(1000, 1 << 20, WAIT).unwrap());
+    }
+    assert_eq!(raw(&records), keys);
 }
 
 /// An object of long records a reader has not taken queues a few megabytes of them, not the object.
@@ -449,7 +496,8 @@ fn a_fetch_queues_records_up_to_a_budget_of_bytes() {
     assert_eq!(source.poll_batch(1, 1 << 20, WAIT).unwrap().len(), 1);
     std::thread::sleep(FETCHED);
     let held = source.held_bytes().unwrap();
-    assert!(held < 8 << 20, "{held} bytes held");
+    // Its 8 MB chunk, its framer, and about 4 MB of records queued.
+    assert!(held < 16 << 20, "{held} bytes held");
 }
 
 #[test]
@@ -558,7 +606,7 @@ fn a_held_message_is_extended_past_half_its_time_and_while_blocked() {
 #[test]
 fn a_listed_object_is_read_and_its_progress_taken_once_committed() {
     use smeltr::io::listing::Listing;
-    use smeltr::plan::topology::{AfterCommit, ListStart};
+    use smeltr::io::settings::{AfterCommit, ListStart};
 
     let s = Setup::new();
     s.put("in/a.log", b"one\ntwo\n");

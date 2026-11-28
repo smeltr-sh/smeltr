@@ -160,7 +160,7 @@ impl Payload {
     /// Each source record's payload as the source read it: `Bytes` of `__source.bytes`.
     pub fn source_bytes() -> Payload {
         Payload::Bytes {
-            field: crate::plan::topology::SOURCE_BYTES.into(),
+            field: crate::plan::fields::SOURCE_BYTES.into(),
         }
     }
 }

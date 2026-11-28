@@ -3,7 +3,8 @@
 use super::super::{ACK_DEADLINE_MAX, ItemErrors, check_endpoint, check_subscription, check_visibility, to_gcs_access};
 use super::{AccessDto, AnnouncedDto, BucketDto, DefaultEncryptionDto, NameRule, QueueDto, plain_name};
 use crate::config_file::dto::{GCS_ENDPOINT, GcsAccessDto, PUBSUB_ENDPOINT, SecretRefDto, VisibilitySecs};
-use crate::plan::topology::{Cloud, GcsStore, ListPlace, ObjectQueue, SourceMeta};
+use crate::io::settings::{Cloud, GcsStore, ListPlace, ObjectQueue};
+use crate::plan::fields::SourceMeta;
 use serde::{Deserialize, Serialize};
 
 impl AccessDto for GcsAccessDto {

@@ -17,6 +17,7 @@ const ENROLLED: Duration = Duration::from_secs(6);
 
 /// Longer than a leader waits before it counts a worker as silent: three of its own heartbeat intervals, 4.5 s at the
 /// default.
+#[cfg(unix)]
 const SILENT: Duration = Duration::from_secs(6);
 
 /// Long enough for a worker to have started and said whether it will run.
