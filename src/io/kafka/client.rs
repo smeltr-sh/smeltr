@@ -257,7 +257,7 @@ fn instance_id(member: &str, place: usize) -> String {
         .collect()
 }
 
-/// Sets what bounds the memory `sizing` holds the client to.
+/// Holds the client's memory to `sizing`'s bounds: its fetch request and its queue.
 pub(super) fn set_sizing(client_config: &mut ClientConfig, sizing: ClientSizing) {
     client_config
         // The client's queue, before its records are routed to each source's inbox. Its bounds count payloads and

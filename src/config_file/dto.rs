@@ -1852,9 +1852,9 @@ impl Default for BufferBytes {
     }
 }
 
-/// Bytes a Kafka source's client may hold fetched-but-unprocessed: the largest term in a reader's footprint. One client
-/// per group of sources, whatever the partition count. Half of it is the client's queue and half the fetches in flight
-/// to its brokers (`io::kafka::ClientSizing`); each source's inbox holds up to it again.
+/// Bytes a Kafka source's client may hold that are fetched and not yet processed: the largest part of a reader's
+/// footprint. One client per group of sources, whatever the partition count. Half of it is the client's queue and half
+/// the fetches in flight to its brokers (`io::kafka::ClientSizing`); each source's inbox holds up to that much again.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(transparent)]
 pub struct FetchBytes(#[serde(with = "super::bytes")] pub usize);

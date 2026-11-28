@@ -1272,7 +1272,7 @@ fn least_fetch_request_bytes(props: &KafkaProps) -> usize {
         .unwrap_or(DEFAULT_BATCH_BYTES)
 }
 
-/// The brokers a client's bootstrap list names, one at least.
+/// How many brokers a client's bootstrap list names, at least one.
 fn named_brokers(brokers: &str) -> usize {
     brokers.split(',').filter(|b| !b.trim().is_empty()).count().max(1)
 }
@@ -1286,8 +1286,8 @@ const DECOMPRESS_SLACK_QUARTERS: usize = 7;
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ClientSizing {
     fetch_bytes: usize,
-    /// The brokers the bootstrap list names. A cluster with more brokers than it names fetches from each of them, and
-    /// can hold more than [`ClientSizing::ceiling`].
+    /// How many brokers the bootstrap list names. A cluster with more brokers than the list names fetches from each of
+    /// them, and can hold more than [`ClientSizing::ceiling`].
     brokers: usize,
     /// The least a fetch request may carry ([`least_fetch_request_bytes`]).
     least: usize,
@@ -1323,15 +1323,15 @@ impl ClientSizing {
     }
 
     /// The most the client holds: its queue, at half of `fetchBytes` with the records and buffers behind it, and the
-    /// fetch in flight to each broker, at [`FETCH_EXPANSION`] times its wire bytes. Only the queue's bounds stop a
-    /// fetch, so both halves can be full at once. It is `fetchBytes` unless the least request outweighs the share of it
-    /// each broker would get.
+    /// fetch in flight to each broker, at [`FETCH_EXPANSION`] times the fetch's wire bytes. Only the queue's bounds stop
+    /// a fetch, so both halves can be full at once. It is `fetchBytes`, unless the least request is more than each
+    /// broker's share of `fetchBytes`.
     pub(crate) fn ceiling(self) -> usize {
         self.fetch_bytes / 2 + self.brokers * self.request() * FETCH_EXPANSION
     }
 
-    /// What [`ClientSizing::ceiling`] can hold beyond `fetchBytes`, at most, whatever `fetchBytes` is: the least
-    /// request in flight to each broker.
+    /// The most [`ClientSizing::ceiling`] can exceed `fetchBytes` by, whatever `fetchBytes` is: the least request in
+    /// flight to each broker, at [`FETCH_EXPANSION`] times its wire bytes.
     pub(crate) fn floor(self) -> usize {
         self.brokers * self.least * FETCH_EXPANSION
     }
