@@ -30,7 +30,8 @@ use smeltr::config_file::load_str;
 use smeltr::core::column::DataType;
 use smeltr::io::OwnedRecord;
 use smeltr::io::elastic_mapping::mapping;
-use smeltr::plan::topology::{BulkAction, DestinationKind, ElasticDestinationConfig, HeldSecrets, SecretRef};
+use smeltr::io::secrets::HeldSecrets;
+use smeltr::io::settings::{BulkAction, DestinationKind, ElasticDestinationConfig, SecretRef};
 
 use crate::harness::destination::{
     self, Broken, ClientTls, Head, Pki, Reached, connector_secrets, read_request, set_tls, unknown_key_taken,
@@ -634,8 +635,8 @@ fn check_loaded(draw: &Draw, c: &ElasticDestinationConfig, named: &[SecretRef]) 
         format!("{:?}", destination::drawn_zones(d)),
         format!("{:?}", c.zone_urls),
     );
-    let sniff = d.get("sniff").is_some().then(|| smeltr::plan::topology::Sniff {
-        zone_attribute: s("zoneAttribute").unwrap_or(smeltr::plan::topology::Sniff::DEFAULT_ZONE_ATTRIBUTE.to_string()),
+    let sniff = d.get("sniff").is_some().then(|| smeltr::io::settings::Sniff {
+        zone_attribute: s("zoneAttribute").unwrap_or(smeltr::io::settings::Sniff::DEFAULT_ZONE_ATTRIBUTE.to_string()),
         zone: None,
     });
     expect("sniff", format!("{sniff:?}"), format!("{:?}", c.sniff));

@@ -2440,6 +2440,7 @@ const editSample: Move = {
     };
     // Each record by the number the editor gives it, which it keeps while others go.
     let draft = (await read()).map((record, i) => ({ n: i + 1, record }));
+    const taken = (draft[0].record.__capture as { timestamp?: string } | undefined)?.timestamp;
     // The editor reads pasted lines as text wherever a record has `_raw`, whatever other fields it shows.
     const raw = draft.some((r) => '_raw' in r.record);
     await goto(page, leader, '#/build');
@@ -2501,6 +2502,8 @@ const editSample: Move = {
       const line = raw ? `pasted ${world.made++}` : JSON.stringify({ pasted: world.made++ });
       await editor.getByLabel('Add records').fill(line);
       const record = raw ? { _raw: line } : JSON.parse(line);
+      // A row added to a saved sample takes the sample's instant, so every row reads the same now().
+      if (taken) record.__capture = { timestamp: taken };
       draft.push({ n: 0, record });
       done.push('paste one');
     }
