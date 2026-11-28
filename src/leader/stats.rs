@@ -34,13 +34,13 @@ use super::{
     BYTES_DELIVERED_METRIC, BYTES_POLLED_METRIC, ROUTE_MATCHED_METRIC, ROWS_DELIVERED_METRIC, ROWS_IN_METRIC,
     ROWS_SENT_METRIC, ROWS_UNMATCHED_METRIC, SOURCE_LAG_METRIC,
 };
-/// `Transform::poll`'s time inside the source's own read, labeled with the source (`runtime.rs`).
+/// `Reader::step`'s time inside the source's own read, labeled with the source (`runtime/reader.rs`).
 const TICK_POLL_SECONDS_METRIC: &str = "smeltr_tick_poll_seconds_total";
 /// `plan::exec`'s per-step counts, labeled with the pipeline and the step within it.
 const FUNCTION_SECONDS_METRIC: &str = "smeltr_function_seconds_total";
 const ROWS_DROPPED_METRIC: &str = "smeltr_rows_dropped_total";
 const ROWS_ERRORED_METRIC: &str = "smeltr_rows_errored_total";
-/// `Transform::hand_off`'s per-destination counts of rows in a hand-over that failed (`runtime.rs`).
+/// `Transform::hand_off`'s per-destination counts of rows in a hand-over that failed (`runtime/transform.rs`).
 const ROWS_SEND_FAILED_METRIC: &str = "smeltr_rows_send_failed_total";
 const ROWS_REJECTED_METRIC: &str = "smeltr_rows_rejected_total";
 /// `egress::note_stall`'s count of times a destination stopped taking writes.
@@ -219,7 +219,7 @@ pub(crate) struct QueueFill {
     pub(crate) worker: String,
     /// Bytes held: queued, plus sent and not yet acknowledged (`egress::Queue::held`).
     bytes: f64,
-    /// What that worker may hold before it refuses an offer (`plan::topology::DestinationConfig::queue_bytes`).
+    /// What that worker may hold before it refuses an offer (`io::settings::DestinationConfig::queue_bytes`).
     budget: f64,
     /// The worker's last heartbeat is older than [`stale_after_ms`]: this is the last fill it reported, not what it
     /// holds now.

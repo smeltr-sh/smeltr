@@ -15,6 +15,7 @@
 //! Live, the same draws, pointed at a real data collection rule and signed in as a real service principal
 //! (`just check-log-analytics`), land in its Log Analytics table and are queried back.
 
+use smeltr::io::settings::{DestinationConfig, GzipLevel, IgzipLevel};
 use smeltr::sync::Mutex;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::TcpListener;
@@ -23,12 +24,12 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 use smeltr::config_file::load_str;
+use smeltr::io::secrets::HeldSecrets;
+use smeltr::io::settings::{
+    Compression, DestinationKind, EntraSignIn, LogAnalyticsDestinationConfig, RequestBody, SecretRef,
+};
 use smeltr::io::{Destination, IoError, OwnedRecord, Rejection};
 use smeltr::plan::config::Payload;
-use smeltr::plan::topology::{
-    Compression, DestinationConfig, DestinationKind, EntraSignIn, HeldSecrets, LogAnalyticsDestinationConfig,
-    RequestBody, SecretRef,
-};
 
 use crate::harness::destination::{self, AUTHORITIES, Broken, Pki, Reached, connector_secrets, unknown_key_taken};
 use crate::harness::fuzz::Rng;
@@ -516,7 +517,7 @@ fn check_loaded(draw: &Draw, loaded: &DestinationConfig, named: &[SecretRef]) ->
     expect("payload", format!("{:?}", Payload::Record), format!("{:?}", h.payload));
     expect(
         "compression",
-        format!("{:?}", Compression::Gzip(6)),
+        format!("{:?}", Compression::Gzip(GzipLevel::Igzip(IgzipLevel::DEFAULT))),
         format!("{:?}", h.compression),
     );
     expect("headers", "[]".to_string(), format!("{:?}", h.headers));

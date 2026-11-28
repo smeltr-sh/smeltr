@@ -73,7 +73,7 @@ use super::prometheus::{
 };
 use super::{IoError, OwnedRecord};
 use crate::format::json_scan::{Next, Reader};
-use crate::plan::topology::{PrometheusDestinationConfig, RemoteWriteVersion};
+use crate::io::settings::{PrometheusDestinationConfig, RemoteWriteVersion};
 
 /// The `WriteRequest` this destination sends: its series, and each family's metadata once.
 #[derive(Clone, PartialEq, prost::Message)]
@@ -237,9 +237,9 @@ pub fn transport(
 /// as `d`.
 pub(crate) fn open(
     c: &PrometheusDestinationConfig,
-    d: &crate::plan::topology::DestinationConfig,
+    d: &crate::io::settings::DestinationConfig,
     metrics: crate::metrics::MetricsHandle,
-    secrets: &crate::plan::topology::HeldSecrets,
+    secrets: &crate::io::secrets::HeldSecrets,
 ) -> Result<Box<dyn super::Destination>, IoError> {
     let credentials = super::http::credential_headers("prometheus destination", &c.credentials, secrets)?;
     let config = super::http::agent_config(d.tls.as_ref(), secrets)?;
@@ -253,7 +253,7 @@ pub(crate) fn open(
             .with_stall_after(d.stall_after)
             .with_senders_from(
                 make,
-                crate::plan::topology::max_in_flight(d.buffer_bytes, c.max_request_bytes),
+                crate::io::settings::max_in_flight(d.buffer_bytes, c.max_request_bytes),
                 c.in_flight,
             ),
     ))

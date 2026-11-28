@@ -32,7 +32,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 use super::framing::{Framed, Framer, Framing, Malformed, Truncations};
 use super::receiver::{Closed, Connection, Counted, Cutter, Held, STREAM_STEP};
-use crate::plan::topology::SocketReceiverConfig;
+use crate::io::settings::SocketReceiverConfig;
 
 /// How much one read of the socket takes.
 const READ_STEP: usize = 64 * 1024;
@@ -249,14 +249,6 @@ mod tests {
 
     const MAX: usize = 64;
 
-    fn strings(framed: Framed) -> Vec<String> {
-        framed
-            .payloads()
-            .into_iter()
-            .map(|m| String::from_utf8(m).unwrap())
-            .collect()
-    }
-
     /// `n` bytes of `b`, as a string.
     fn run(b: char, n: usize) -> String {
         b.to_string().repeat(n)
@@ -287,7 +279,7 @@ mod tests {
                 receiver,
                 "127.0.0.1",
                 |framed: Framed, bytes: Counted| {
-                    admitted.push((strings(framed), bytes.total()));
+                    admitted.push((framed.strings(), bytes.total()));
                     async { Ok(()) }
                 },
                 &mut Held::alone(),
@@ -299,7 +291,7 @@ mod tests {
     /// The message `datagram` holds from a loopback sender, or `None` where the handler refuses it.
     fn datagram(datagram: &[u8]) -> Option<Vec<String>> {
         match handler().datagram(datagram, "127.0.0.1".parse().unwrap())? {
-            Cutter::Framed(framed) => Some(strings(framed)),
+            Cutter::Framed(framed) => Some(framed.strings()),
             _ => panic!("a syslog datagram is cut into messages"),
         }
     }
@@ -365,7 +357,7 @@ mod tests {
         let Some(Cutter::Framed(framed)) = kept else {
             panic!("a datagram is a record")
         };
-        assert_eq!(strings(framed), ["5 a\r\n"]);
+        assert_eq!(framed.strings(), ["5 a\r\n"]);
     }
 
     #[tokio::test]
@@ -415,7 +407,7 @@ mod tests {
                 receiver,
                 "127.0.0.1",
                 |framed: Framed, _| {
-                    let messages = strings(framed);
+                    let messages = framed.strings();
                     let last = messages.contains(&"<13>b".to_string());
                     admitted.push(messages);
                     async move { if last { Err(Closed) } else { Ok(()) } }
@@ -469,7 +461,7 @@ mod tests {
                 ),
                 "127.0.0.1",
                 |framed: Framed, _| {
-                    admitted.extend(strings(framed));
+                    admitted.extend(framed.strings());
                     async { Ok(()) }
                 },
                 &mut Held::alone(),
@@ -488,7 +480,7 @@ mod tests {
                 Breaks([b"<13>a\n<13>b".to_vec()].into(), std::io::ErrorKind::UnexpectedEof),
                 "127.0.0.1",
                 |framed: Framed, _| {
-                    admitted.extend(strings(framed));
+                    admitted.extend(framed.strings());
                     async { Ok(()) }
                 },
                 &mut Held::alone(),

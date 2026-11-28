@@ -17,8 +17,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use smeltr::io::framing::Framing;
+use smeltr::io::settings::{ConnectionLimits, HttpReceiverConfig, Receiver};
 use smeltr::io::{Source, SourceRecord};
-use smeltr::plan::topology::{ConnectionLimits, HttpReceiverConfig, Receiver, SourceMeta};
+use smeltr::plan::fields::SourceMeta;
 
 use crate::harness::docker::{Container, Hook, Scratch, container_logs, share};
 use crate::harness::fuzz::{self, Coverage, Rng};
@@ -312,6 +313,9 @@ fn bytes(rng: &mut Rng, lines: bool) -> Vec<u8> {
     bytes
 }
 
+/// Marks where `holding` places an array, so a body can end early there. No value the fuzzer makes contains it.
+const CUT: &str = "\u{1}cut\u{1}";
+
 /// A JSON document holding `array` where `pointer` points, as written, with members beside it.
 fn holding(rng: &mut Rng, pointer: &str, array: &str) -> String {
     if pointer.is_empty() {
@@ -481,8 +485,18 @@ fn random_body(
             match kind {
                 0..=3 => (holding(rng, pointer, &array).into_bytes(), Ok(taken)),
                 4 => (b"not json".to_vec(), Err(400)),
-                // Cut short inside the array: what follows the array is read past, so a cut there is never seen.
-                5 => (holding(rng, pointer, &array[..array.len() - 1]).into_bytes(), Err(400)),
+                // The document ends inside the array, before its `]`. It cannot end just after the array: what follows
+                // the array is read past, so such an ending is never seen, and the `]` of an enclosing array would
+                // close the array that ended early.
+                5 => {
+                    let held = holding(rng, pointer, CUT);
+                    let cut = format!(
+                        "{}{}",
+                        &held[..held.find(CUT).expect("the array's place")],
+                        &array[..array.len() - 1]
+                    );
+                    (cut.into_bytes(), Err(400))
+                }
                 6 => {
                     let whole = holding(rng, pointer, "[\"\u{e9}\"]").into_bytes();
                     // What follows the element holds no `é`, though what comes before it may.

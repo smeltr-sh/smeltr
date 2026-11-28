@@ -19,9 +19,9 @@ use std::time::{Duration, Instant};
 
 use smeltr::core::buffer::MemoryBudget;
 use smeltr::io::kafka::{KafkaDestination, KafkaSource};
+use smeltr::io::settings::KafkaDestinationConfig;
 use smeltr::io::{Destination, OutgoingRecord, OwnedRecord};
 use smeltr::metrics::{MetricValue, Metrics, MetricsHandle};
-use smeltr::plan::topology::{DestinationConfig, DestinationKind, KafkaDestinationConfig};
 use smeltr::runtime::{DestinationTarget, Worker};
 use std::borrow::Cow;
 
@@ -81,11 +81,11 @@ fn latin1_row(i: usize) -> Vec<u8> {
 fn produce_with(brokers: &str, topic: &str, n: usize, row: impl Fn(usize) -> Vec<u8>) {
     let config = KafkaDestinationConfig {
         payload: smeltr::plan::config::Payload::Record,
-        compression: smeltr::plan::topology::Compression::None,
-        acks: smeltr::plan::topology::Acks::All,
+        compression: smeltr::io::settings::Compression::None,
+        acks: smeltr::io::settings::Acks::All,
         brokers: brokers.to_string(),
         default_topic: topic.to_string(),
-        service: smeltr::plan::topology::KafkaService::Kafka,
+        service: smeltr::io::settings::KafkaService::Kafka,
         props: Default::default(),
         avro: None,
     };
@@ -224,7 +224,7 @@ fn run_bundle(bundle: &str, rows: usize, max_rows: usize, gate: Option<&Gate>) -
     let registry = Arc::new(Metrics::new());
     let source = KafkaSource::new(
         match &system.topology.sources[0].kind {
-            smeltr::plan::topology::SourceKind::Kafka(k) => k,
+            smeltr::io::settings::SourceKind::Kafka(k) => k,
             _ => unreachable!(),
         },
         system.topology.sources[0].tls.as_ref(),

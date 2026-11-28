@@ -58,9 +58,9 @@ use super::{ChunkRows, CommitMap, IoError, RecordChunk, Source, SourceRecord};
 use crate::egress::QueuePool;
 use crate::format::json::write_json_string;
 use crate::format::json_scan::{Next, Reader};
-use crate::plan::topology::{
-    ConnectionLimits, HeldSecrets, Listen, Receiver, ReceiverConfig, Signal, SourceMeta, Tls, Transport,
-};
+use crate::io::secrets::HeldSecrets;
+use crate::io::settings::{ConnectionLimits, Listen, Receiver, ReceiverConfig, Tls, Transport};
+use crate::plan::fields::{Signal, SourceMeta};
 
 /// Where a receiver answers whether it takes requests: 200 while it does, 503 while it is busy, blocked or stopping.
 /// What a balancer's health check or a Kubernetes readiness probe asks.
@@ -77,6 +77,7 @@ const BODY_READ_SECS: u64 = 30;
 const RETRY_AFTER_SECS: &str = "1";
 
 /// The environment a supervisor names the sockets it hands a runtime in: `address=fd` pairs, comma-separated.
+#[cfg(unix)]
 pub(crate) const SOCKETS_ENV: &str = "SMELTR_RECEIVER_SOCKETS";
 
 /// What a receiver started from `config` keeps for its turn: the most one request holds, decoded where its protocol
@@ -883,7 +884,7 @@ fn rows_chunk(taken: Vec<Queued>, meta: &SourceMeta) -> Vec<SourceRecord> {
             Payload::Chunk(..) => unreachable!("a poll's records are all of one protocol"),
         })
         .collect();
-    let mismatch = |name: &crate::plan::topology::Entry, ty: &DataType| -> ! {
+    let mismatch = |name: &crate::plan::fields::Entry, ty: &DataType| -> ! {
         unreachable!("{name} is a {ty}, and a row gave it otherwise")
     };
     let columns = (meta.record().iter().enumerate())
@@ -1141,15 +1142,14 @@ impl Rest {
                     filed.push(under.clone());
                 })
             }),
-            Cutter::Events(mut events) => Framed::of(|out| {
-                while let Some((record, under)) = events.next_record() {
-                    out.push(&record);
-                    filed.push(Arc::new(under));
-                }
-            }),
+            Cutter::Events(events) => {
+                let (framed, under) = events.into_parts();
+                filed.extend(under.into_iter().map(Arc::new));
+                framed
+            }
             Cutter::Documents(mut documents) => Framed::of(|out| {
                 while let Some((record, under)) = documents.next_record() {
-                    out.push(&record);
+                    out.push(record);
                     filed.push(Arc::new(under));
                 }
             }),
@@ -3025,7 +3025,7 @@ async fn health(State(server): State<Arc<Server>>) -> Response {
 
 /// What a receiver serves: its certificate and key, and, when it names authorities, a sender's certificate required
 /// to chain to one of them. It offers no application protocol: the caller adds what it speaks.
-fn server_tls(tls: &crate::plan::topology::Tls, secrets: &HeldSecrets) -> Result<rustls::ServerConfig, IoError> {
+fn server_tls(tls: &crate::io::settings::Tls, secrets: &HeldSecrets) -> Result<rustls::ServerConfig, IoError> {
     let named = |what: &str| format!("{}: {what}", tls.of);
     // Save-time validation refuses a receiver that names no certificate.
     let super::trust::Presented { chain, key, .. } = super::trust::presented(tls, secrets)?
@@ -3049,7 +3049,7 @@ pub(crate) fn serving_tls(
     chain: Vec<rustls::pki_types::CertificateDer<'static>>,
     key: rustls::pki_types::PrivateKeyDer<'static>,
     authorities: Option<Vec<rustls::pki_types::CertificateDer<'static>>>,
-    senders: &crate::plan::topology::Senders,
+    senders: &crate::io::settings::Senders,
 ) -> Result<rustls::ServerConfig, (Option<&'static str>, String)> {
     let provider = crate::crypto::in_use();
     let builder = rustls::ServerConfig::builder_with_provider(provider.clone())
@@ -4646,7 +4646,7 @@ mod tests {
             value: key.serialize_pem(),
             chain: Some(certificate.pem()),
         }]);
-        let serving = crate::plan::topology::Tls {
+        let serving = crate::io::settings::Tls {
             of: "source \"receiver\"".into(),
             certificate: Some("receiver".into()),
             authorities: None,

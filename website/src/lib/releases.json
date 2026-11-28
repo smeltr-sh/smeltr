@@ -1,5 +1,89 @@
 [
   {
+    "version": "1.4.0",
+    "summary": "Prometheus destinations send several requests at once, locked tests check each field's type, and workers reading Kafka or writing files stay within their memory limit.",
+    "features": [
+      {
+        "title": "Before you upgrade",
+        "items": [
+          "Workers and leaders: a 1.4.0 worker cannot report to a 1.3 leader, because it sends its heartbeats in zstd, which a 1.3 leader refuses. Upgrade the leader and its workers together.",
+          "Gzip `compressionLevel` in HTTP, OTLP and Log Analytics destinations, and in files that file and object destinations write: it now takes 0 to 3, default 1, where it took 1 to 9, default 6. A saved level above 3 becomes 3. Gzip output can be somewhat larger than before, for much less CPU. Set a level from 0 to 3 to choose one yourself. Gzip in Kafka destinations and Parquet files is unchanged: 1 to 9, default 6.",
+          "`queued.min.messages` in a Kafka source's properties: a config that sets it is refused, because smeltr now sets it from the source's `fetchBytes`. Remove it from the properties.",
+          "Scripts that unpack the release extras: the Linux files have `linux` in their names, such as `smeltr-image-linux.tar.gz` in place of `smeltr-image.tar.gz`. Update the names in the script.",
+          "Alerts and dashboards that match `4294967295` in the `function` label of `smeltr_rows_errored_total`: an exception raised while decoding a payload, before any step runs, now has the label `decode`. Match `decode` instead.",
+          "Samples and locked tests saved before 1.4.0: 1.4.0 cannot read them. The Samples page lists each such sample as a file it cannot read, and the Tests page leaves each such test out. Capture each sample and lock each test again after you upgrade."
+        ]
+      },
+      {
+        "title": "Build pipelines",
+        "items": [
+          "A collapsed step's card starts with its filter, written as `when <filter>:`. A long filter is cut short and shows whole on hover.",
+          "Steps can write, delete and rename fields under an object a source fills, such as an Avro or SQL struct, where they could only read them.",
+          "Lock a test from a dialog in the pipeline editor or in Route a sample, without leaving the page.",
+          "A locked test checks each field's type as well as its value, so a field whose type changed fails the test.",
+          "Rows that differ from the open test are marked, and the find box offers Differs from the test.",
+          "In the editor's Save or download menu, Save output as sample keeps only the fields and rows on screen, and Download output keeps every field."
+        ]
+      },
+      {
+        "title": "Sources and destinations",
+        "items": [
+          "A Prometheus destination sends several requests at once, as many as its starting concurrency to begin with, and adapts from there. Its requests can now arrive out of order, so turn on the store's out-of-order window, or it may refuse a sample older than its series' newest.",
+          "An Elasticsearch receiver takes every `index` and `create` document as sent, including one that is not a JSON object, where it refused those."
+        ]
+      },
+      {
+        "title": "Run a fleet",
+        "items": [
+          "The release extras include the Windows binary's SBOM and CVE report.",
+          "A smeltr process ends when a thread it cannot run without fails, rather than running on without it, so whatever runs it can start it again. A leader's background task that fails starts again after 5 seconds."
+        ]
+      },
+      {
+        "title": "Faster",
+        "items": [
+          "Kafka sources and destinations use less CPU per record, and Kafka sources read on several threads keep their batches full.",
+          "Receivers gather small requests into larger batches, waiting at most 2 ms.",
+          "A pipeline with several routes builds each batch's source fields once for all of them."
+        ]
+      }
+    ],
+    "fixes": [
+      {
+        "title": "Sources and destinations",
+        "items": [
+          "A Kafka source keeps to its worker's memory limit with many brokers and lz4 or other compressed records. Its client asks each broker for a share of `fetchBytes` and bounds its queue by records as well as bytes, so 10 brokers no longer run a 4 GB worker out of memory.",
+          "On Linux, a worker now returns the memory that the Kafka, TLS and compression libraries free to the system; before, it kept that memory.",
+          "A file or object destination writing many files at once with a heavy codec, such as zstd at a high level, no longer takes its worker past its memory limit. When its buffer fills, it uploads the open file holding the most, so some files come out smaller.",
+          "When a destination has no room, a batch's records wait with their pipelines' output, then go only to the destinations still owed them, without running the pipelines again.",
+          "A Prometheus remote_write 2.0 destination takes a 202 answer without counts as delivered, rather than stalling."
+        ]
+      },
+      {
+        "title": "Build pipelines",
+        "items": [
+          "The sample chip shows its failing-test count while a test is open.",
+          "A menu stays inside the window when what opened it scrolls out of view.",
+          "On the Map, Escape in an open dialog closes only the dialog."
+        ]
+      },
+      {
+        "title": "Security",
+        "items": [
+          "The parquet library is updated to 60.2.0 for RUSTSEC-2026-0595, which affects encrypted Parquet files. Smeltr does not write encrypted Parquet files."
+        ]
+      }
+    ],
+    "fixes": [
+      {
+        "title": "Sources and destinations",
+        "items": [
+          "A Splunk HEC destination with `endpoint` set to `event` sends a record's `_raw` as the event and its other fields as indexed fields, nested ones under dotted names. `_time`, `host`, `source` and `sourcetype` set those as before. It sent the whole record as the event, as JSON, with no indexed fields. A record with no `_raw`, or a blank one, is sent as the event `{}` with its fields."
+        ]
+      }
+    ]
+  },
+  {
     "version": "1.3.1",
     "date": "2026-11-22",
     "summary": "Smeltr runs on Arm64 Linux, and a busy object writer no longer outgrows its container's memory.",

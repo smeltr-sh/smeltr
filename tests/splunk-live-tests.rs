@@ -16,10 +16,9 @@ use std::time::Duration;
 use std::borrow::Cow;
 
 use smeltr::format::bytes_text::BytesForm;
+use smeltr::io::secrets::HeldSecrets;
+use smeltr::io::settings::{Acknowledgement, DestinationKind, Endpoint, SecretRef, SplunkHecDestinationConfig};
 use smeltr::io::{Destination, Dispatched, IoError, OwnedRecord, Rejection};
-use smeltr::plan::topology::{
-    Acknowledgement, DestinationKind, Endpoint, HeldSecrets, SecretRef, SplunkHecDestinationConfig,
-};
 
 /// A marker no earlier run wrote, so a search sees this test's events alone.
 fn unique(prefix: &str) -> String {
@@ -61,7 +60,7 @@ fn open(config: SplunkHecDestinationConfig, token: &str) -> Box<dyn Destination>
     secrets.set_stored([("hec".to_string(), 1, token.to_string())]);
     let metrics = smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "live");
     smeltr::io::build_destination(
-        &smeltr::plan::topology::DestinationConfig {
+        &smeltr::io::settings::DestinationConfig {
             stall_after: Duration::from_secs(60),
             buffer_bytes: 4 * 1024 * 1024,
             ..crate::harness::destination(DestinationKind::SplunkHec(config))

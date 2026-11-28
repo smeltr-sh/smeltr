@@ -115,9 +115,11 @@ pub(super) struct Framed {
 
 impl Default for Framed {
     fn default() -> Self {
+        /// One empty topic shared by every `Framed`, where a socket receiver makes one for each read.
+        static NOWHERE: std::sync::LazyLock<Arc<str>> = std::sync::LazyLock::new(|| Arc::from(""));
         Framed {
             records: RecordChunkBuilder::new(),
-            nowhere: Arc::from(""),
+            nowhere: NOWHERE.clone(),
         }
     }
 }
@@ -153,12 +155,19 @@ impl Framed {
     /// The payloads it holds, in order.
     pub(super) fn payloads(self) -> Vec<Vec<u8>> {
         let mut records = self.records;
-        let mut frames = Vec::new();
+        let mut payloads = Vec::new();
         while let Some((raw, _)) = records.pop() {
-            frames.push(raw);
+            payloads.push(raw);
         }
-        frames.reverse();
-        frames
+        payloads.reverse();
+        payloads
+    }
+    /// The payloads it holds, in order, as text.
+    pub(super) fn strings(self) -> Vec<String> {
+        self.payloads()
+            .into_iter()
+            .map(|p| String::from_utf8(p).unwrap())
+            .collect()
     }
 }
 
@@ -819,17 +828,9 @@ mod tests {
             framer.push(push);
             let mut framed = Framed::default();
             framer.cut(&mut framed)?;
-            cuts.push(strings(framed));
+            cuts.push(framed.strings());
         }
         Ok(cuts)
-    }
-
-    fn strings(framed: Framed) -> Vec<String> {
-        framed
-            .payloads()
-            .into_iter()
-            .map(|m| String::from_utf8(m).unwrap())
-            .collect()
     }
 
     #[test]
@@ -940,11 +941,11 @@ mod tests {
             framer.push(push);
             let mut framed = Framed::default();
             framer.cut(&mut framed)?;
-            cuts.push(strings(framed));
+            cuts.push(framed.strings());
         }
         let mut last = Framed::default();
         framer.finish(&mut last)?;
-        Ok((cuts, strings(last)))
+        Ok((cuts, last.strings()))
     }
 
     #[test]
@@ -1061,7 +1062,7 @@ mod tests {
         let (mut cut, mut finished) = (Framed::default(), Framed::default());
         framer.cut(&mut cut).unwrap();
         let partial = framer.finish(&mut finished).unwrap();
-        (strings(cut), strings(finished), partial)
+        (cut.strings(), finished.strings(), partial)
     }
 
     #[test]

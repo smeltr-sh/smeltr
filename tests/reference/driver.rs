@@ -88,7 +88,7 @@ pub fn run(bundle: &str, line: fn(u64) -> String, rows: u64, max_rows: usize, ke
         name: system.topology.destinations[0].name.clone(),
         destination: Box::new(sink.clone()),
         on_reject: system.topology.destinations[0].on_reject.clone(),
-        placement: Some(smeltr::plan::topology::Placement::Topic),
+        placement: Some(smeltr::plan::fields::Placement::Topic),
     }];
 
     let mut worker = Worker::new(

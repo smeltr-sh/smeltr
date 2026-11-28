@@ -32,14 +32,15 @@ use super::traces::Span;
 use super::{InstrumentationScope, Nested, Resource, http_path, logs, rows, traces};
 use crate::io::http::{Outcome, Protocol, Response, Unwritten};
 use crate::io::http_post::{answered, compressed};
+use crate::io::settings::OtlpDestinationConfig;
 use crate::io::{IoError, OwnedRecord};
-use crate::plan::topology::{Compression, OtlpDestinationConfig, Signal};
+use crate::plan::fields::Signal;
 
 /// The request and the answer.
 #[derive(Clone, Debug)]
 pub struct Otlp {
     signal: Signal,
-    gzip: Option<u8>,
+    gzip: Option<crate::io::settings::IgzipLevel>,
     /// What the last row admitted came under, which the next most often shares. Shared by every clone, though only
     /// the egress thread admits.
     last: Arc<Mutex<Last>>,
@@ -57,10 +58,7 @@ impl Otlp {
     pub fn new(config: &OtlpDestinationConfig) -> Otlp {
         Otlp {
             signal: config.signal,
-            gzip: match config.http.compression {
-                Compression::Gzip(level) => Some(level),
-                _ => None,
-            },
+            gzip: crate::io::http_post::igzip_level(config.http.compression),
             last: Arc::default(),
             unwritten: None,
         }
@@ -348,9 +346,9 @@ fn by_metric(resources: Nested<(Arc<Family>, DataPoint)>) -> Nested<Metric> {
 /// as `d`.
 pub(crate) fn open(
     c: &OtlpDestinationConfig,
-    d: &crate::plan::topology::DestinationConfig,
+    d: &crate::io::settings::DestinationConfig,
     metrics: crate::metrics::MetricsHandle,
-    secrets: &crate::plan::topology::HeldSecrets,
+    secrets: &crate::io::secrets::HeldSecrets,
 ) -> Result<Box<dyn crate::io::Destination>, IoError> {
     use crate::io::{http, http_post};
     let credentials = http::credential_headers("otlp destination", &c.http.credentials, secrets)?;
@@ -365,8 +363,8 @@ mod tests {
     use super::*;
     use crate::core::id::DestId;
     use crate::io::otlp::{Cell, Export};
+    use crate::io::settings::HttpDestinationConfig;
     use crate::plan::config::Payload;
-    use crate::plan::topology::HttpDestinationConfig;
 
     fn protocol(signal: Signal) -> Otlp {
         Otlp::new(&OtlpDestinationConfig {
@@ -375,7 +373,7 @@ mod tests {
                 zone_urls: Default::default(),
                 body: Default::default(),
                 payload: Payload::Record,
-                compression: Compression::None,
+                compression: crate::io::settings::Compression::None,
                 headers: Vec::new(),
                 credentials: Vec::new(),
                 in_flight: 1,

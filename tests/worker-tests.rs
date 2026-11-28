@@ -9,13 +9,13 @@ use std::sync::{Arc, Once};
 use std::time::{Duration, Instant};
 
 use smeltr::io::kafka::KafkaSource;
+use smeltr::io::settings::{
+    DestinationConfig, DestinationKind, KafkaDestinationConfig, KafkaSourceConfig, StartPosition,
+};
 use smeltr::io::{Destination, OutgoingRecord, OwnedRecord, Source};
 use smeltr::leader::registry::Registry;
 use smeltr::leader::store::Store;
 use smeltr::leader::{AppState, router};
-use smeltr::plan::topology::{
-    DestinationConfig, DestinationKind, KafkaDestinationConfig, KafkaSourceConfig, StartPosition,
-};
 use std::borrow::Cow;
 
 /// Hand `rows` to `dest` as one batch.
@@ -462,11 +462,11 @@ fn standalone_leader_runs_its_own_embedded_worker() {
             id: DestId::new(0),
             ..crate::harness::destination(DestinationKind::Kafka(KafkaDestinationConfig {
                 payload: smeltr::plan::config::Payload::Record,
-                compression: smeltr::plan::topology::Compression::None,
-                acks: smeltr::plan::topology::Acks::All,
+                compression: smeltr::io::settings::Compression::None,
+                acks: smeltr::io::settings::Acks::All,
                 brokers: brokers.clone(),
                 default_topic: input_topic,
-                service: smeltr::plan::topology::KafkaService::Kafka,
+                service: smeltr::io::settings::KafkaService::Kafka,
                 props: Default::default(),
                 avro: None,
             }))
@@ -480,7 +480,7 @@ fn standalone_leader_runs_its_own_embedded_worker() {
 
     let mut verify_source = KafkaSource::new(
         &KafkaSourceConfig {
-            service: smeltr::plan::topology::KafkaService::Kafka,
+            service: smeltr::io::settings::KafkaService::Kafka,
             fetch_bytes: 64 * 1024 * 1024,
             brokers,
             topics: vec![output_topic],
@@ -592,11 +592,11 @@ fn a_restarted_worker_runs_nothing_until_the_leader_answers() {
             id: DestId::new(0),
             ..crate::harness::destination(DestinationKind::Kafka(KafkaDestinationConfig {
                 payload: smeltr::plan::config::Payload::Record,
-                compression: smeltr::plan::topology::Compression::None,
-                acks: smeltr::plan::topology::Acks::All,
+                compression: smeltr::io::settings::Compression::None,
+                acks: smeltr::io::settings::Acks::All,
                 brokers: brokers.clone(),
                 default_topic: input_topic.clone(),
-                service: smeltr::plan::topology::KafkaService::Kafka,
+                service: smeltr::io::settings::KafkaService::Kafka,
                 props: Default::default(),
                 avro: None,
             }))
@@ -610,7 +610,7 @@ fn a_restarted_worker_runs_nothing_until_the_leader_answers() {
 
     let mut verify_source = KafkaSource::new(
         &KafkaSourceConfig {
-            service: smeltr::plan::topology::KafkaService::Kafka,
+            service: smeltr::io::settings::KafkaService::Kafka,
             fetch_bytes: 64 * 1024 * 1024,
             brokers: brokers.clone(),
             topics: vec![output_topic.clone()],
@@ -777,11 +777,11 @@ fn a_revoked_worker_keeps_processing_records_after_revocation() {
             id: DestId::new(0),
             ..crate::harness::destination(DestinationKind::Kafka(KafkaDestinationConfig {
                 payload: smeltr::plan::config::Payload::Record,
-                compression: smeltr::plan::topology::Compression::None,
-                acks: smeltr::plan::topology::Acks::All,
+                compression: smeltr::io::settings::Compression::None,
+                acks: smeltr::io::settings::Acks::All,
                 brokers: brokers.clone(),
                 default_topic: input_topic,
-                service: smeltr::plan::topology::KafkaService::Kafka,
+                service: smeltr::io::settings::KafkaService::Kafka,
                 props: Default::default(),
                 avro: None,
             }))
@@ -795,7 +795,7 @@ fn a_revoked_worker_keeps_processing_records_after_revocation() {
 
     let mut verify_source = KafkaSource::new(
         &KafkaSourceConfig {
-            service: smeltr::plan::topology::KafkaService::Kafka,
+            service: smeltr::io::settings::KafkaService::Kafka,
             fetch_bytes: 64 * 1024 * 1024,
             brokers,
             topics: vec![output_topic],

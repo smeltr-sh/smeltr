@@ -8,7 +8,8 @@ use arrow_schema::{DataType as Arrow, Field};
 
 use super::*;
 use crate::io::RecordChunkBuilder;
-use crate::plan::topology::{SecretRef, SourceMeta};
+use crate::io::settings::SecretRef;
+use crate::plan::fields::SourceMeta;
 
 /// The integration tests' fake registry.
 #[allow(dead_code)]
