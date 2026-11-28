@@ -5,7 +5,7 @@ use crate::core::column::{Column, DataType};
 use crate::core::error::ExceptionKind;
 use crate::core::id::{Id, SlotId};
 use crate::io::SourceRecord;
-use crate::plan::topology::SourceMeta;
+use crate::plan::fields::SourceMeta;
 
 use super::encode::RawText;
 

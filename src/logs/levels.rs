@@ -216,6 +216,7 @@ mod tests {
         const NONE: &[&str] = &[
             "avro",
             "batch_wait",
+            "columns",
             "csv",
             "gzip",
             "line_breaker",
@@ -226,7 +227,9 @@ mod tests {
             "parquet_variant",
             "pipelined",
             "reads",
+            "secrets",
             "senders",
+            "settings",
             "stored",
             "table",
             "trust",

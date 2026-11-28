@@ -81,7 +81,7 @@ impl DestinationSpec for LogAnalyticsDestinationDto {
         DestinationKind::LogAnalytics(LogAnalyticsDestinationConfig {
             http: HttpDestinationConfig {
                 body: RequestBody::JsonArray,
-                gzip: Some(crate::plan::topology::IgzipLevel::DEFAULT),
+                gzip: Some(crate::io::settings::IgzipLevel::DEFAULT),
                 ..to_http_core(
                     log_analytics_stream_url(endpoint, rule_id, stream),
                     to_tls(tls, of, Side::Client),

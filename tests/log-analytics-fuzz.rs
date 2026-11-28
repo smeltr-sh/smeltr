@@ -16,7 +16,7 @@
 //! (`just check-log-analytics`), land in its Log Analytics table and are queried back.
 
 use smeltr::core::id::DestId;
-use smeltr::plan::topology::IgzipLevel;
+use smeltr::io::settings::IgzipLevel;
 use smeltr::sync::Mutex;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::TcpListener;
@@ -25,11 +25,10 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 use smeltr::config_file::load_str;
+use smeltr::io::secrets::HeldSecrets;
+use smeltr::io::settings::{DestinationKind, EntraSignIn, LogAnalyticsDestinationConfig, RequestBody, SecretRef};
 use smeltr::io::{Destination, IoError, OwnedRecord, Rejection};
 use smeltr::plan::config::Payload;
-use smeltr::plan::topology::{
-    DestinationKind, EntraSignIn, HeldSecrets, LogAnalyticsDestinationConfig, RequestBody, SecretRef,
-};
 
 use crate::harness::destination::{self, AUTHORITIES, Broken, Pki, Reached, connector_secrets, unknown_key_taken};
 use crate::harness::fuzz::Rng;

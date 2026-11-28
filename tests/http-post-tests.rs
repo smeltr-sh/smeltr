@@ -2,7 +2,7 @@
 //! and what goes on the wire.
 
 use smeltr::core::id::DestId;
-use smeltr::plan::topology::IgzipLevel;
+use smeltr::io::settings::IgzipLevel;
 use smeltr::sync::Mutex;
 use std::borrow::Cow;
 use std::collections::VecDeque;
@@ -13,9 +13,10 @@ use std::time::Duration;
 use crate::harness::destination::send_and_wait;
 use smeltr::io::http::{HttpDestination, HttpDestinationBuilder, Response, Transport, agent_config};
 use smeltr::io::http_post::{Post, transport};
+use smeltr::io::secrets::HeldSecrets;
+use smeltr::io::settings::{DestinationKind, HttpDestinationConfig, RequestBody, SecretRef};
 use smeltr::io::{Destination, Dispatched, IoError, OwnedRecord, Rejection};
 use smeltr::plan::config::Payload;
-use smeltr::plan::topology::{DestinationKind, HeldSecrets, HttpDestinationConfig, RequestBody, SecretRef};
 
 fn config(url: &str, body: RequestBody) -> HttpDestinationConfig {
     HttpDestinationConfig {

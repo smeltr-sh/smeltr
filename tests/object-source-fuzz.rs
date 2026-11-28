@@ -25,13 +25,12 @@ use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 use serde_json::{Map, Value, json};
 use smeltr::config_file::load_str;
 use smeltr::format::encoding::Encoding;
+use smeltr::io::framing::Framing;
 use smeltr::io::framing::{ByteOrder, Counts, LengthPrefix};
 use smeltr::io::line_breaker::LineBreaker;
 use smeltr::io::object_source::{MAX_RECORD_BYTES, Message, ObjectRef, ObjectSource, Queue};
+use smeltr::io::settings::{AfterCommit, ListPlace, ListStart, ObjectQueue, ObjectSourceConfig, SecretRef, SourceKind};
 use smeltr::io::{CommitMap, IoError, Source, SourceRecord, TopicPartition};
-use smeltr::plan::topology::{
-    AfterCommit, Framing, ListPlace, ListStart, ObjectQueue, ObjectSourceConfig, SecretRef, SourceKind,
-};
 
 use crate::harness::destination::{self, loads};
 use crate::harness::fuzz::{self, Coverage, Rng};
@@ -2044,7 +2043,7 @@ fn in_memory(
 }
 
 /// `source`, reading Avro where `avro` says, as `object_source::open` builds it.
-fn reading(source: ObjectSource, avro: Option<&smeltr::plan::topology::AvroRead>) -> Result<ObjectSource, String> {
+fn reading(source: ObjectSource, avro: Option<&smeltr::io::settings::AvroRead>) -> Result<ObjectSource, String> {
     Ok(match avro {
         Some(avro) => source.reading_avro(
             smeltr::io::avro::AvroReader::new(avro, None, &Default::default()).map_err(|e| format!("{e:?}"))?,
@@ -2180,7 +2179,7 @@ fn live_options(kind: Kind) -> Vec<String> {
 /// A writer to each of `buckets`, or to the one a listing lists, signed as `c`'s source is.
 fn live_stores(
     c: &ObjectSourceConfig,
-    secrets: &smeltr::plan::topology::HeldSecrets,
+    secrets: &smeltr::io::secrets::HeldSecrets,
     runtime: &Arc<tokio::runtime::Runtime>,
     buckets: &[String],
 ) -> Result<BTreeMap<String, Arc<dyn ObjectStore>>, IoError> {
@@ -2517,16 +2516,16 @@ fn live_sftp_fuzz() {
     let runtime = smeltr::io::objects::runtime().unwrap();
     live_fuzz(Kind::Sftp, &format!("{host}:{port}"), |_, d| {
         // The server's upload directory is there already; one under it is made by putting a file in it.
-        let mut secrets = smeltr::plan::topology::HeldSecrets::default();
+        let mut secrets = smeltr::io::secrets::HeldSecrets::default();
         secrets.set_stored([("sftp-password".to_string(), 1, SFTP_PASSWORD.to_string())]);
-        let upload = smeltr::plan::topology::SftpStore {
+        let upload = smeltr::io::settings::SftpStore {
             directory: "upload".to_string(),
-            access: smeltr::plan::topology::SftpAccess {
+            access: smeltr::io::settings::SftpAccess {
                 host: host.clone(),
                 port,
                 username: "smeltr".to_string(),
-                credential: smeltr::plan::topology::SftpCredential::Password(
-                    smeltr::plan::topology::SecretRef::LeaderStored {
+                credential: smeltr::io::settings::SftpCredential::Password(
+                    smeltr::io::settings::SecretRef::LeaderStored {
                         name: "sftp-password".to_string(),
                         version: 1,
                     },

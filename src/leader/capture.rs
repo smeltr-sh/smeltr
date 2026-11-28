@@ -405,12 +405,12 @@ impl Session {
     }
 }
 
-/// Whether a worker's batch holds rows a block keeps: [`crate::worker::capture::EXCEPTION_MESSAGE`] leads them.
+/// Whether a worker's batch holds rows a block keeps: [`crate::worker::capture::rows::EXCEPTION_MESSAGE`] leads them.
 fn is_held(batch: &CaptureBatch) -> bool {
     batch
         .columns
         .first()
-        .is_some_and(|c| c.name == crate::worker::capture::EXCEPTION_MESSAGE)
+        .is_some_and(|c| c.name == crate::worker::capture::rows::EXCEPTION_MESSAGE)
 }
 
 /// How many rows `batches` hold in all.
@@ -994,7 +994,7 @@ mod tests {
         );
         let columns: Vec<_> = taken.into_iter().map(|(c, _)| c).collect();
         let meta =
-            crate::plan::topology::SourceMeta::of_columns(&columns).expect("a sample reads its `__capture` columns");
+            crate::plan::fields::SourceMeta::of_columns(&columns).expect("a sample reads its `__capture` columns");
         assert!(
             meta.fields().any(|(name, _)| name == "__capture.config"),
             "a pipeline reads them"
@@ -1255,7 +1255,7 @@ mod tests {
         batch.columns.insert(
             0,
             crate::heartbeat::CaptureColumn {
-                name: crate::worker::capture::EXCEPTION_MESSAGE.to_string(),
+                name: crate::worker::capture::rows::EXCEPTION_MESSAGE.to_string(),
                 ty: "str".to_string(),
             },
         );

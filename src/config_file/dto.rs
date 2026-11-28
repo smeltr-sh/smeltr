@@ -16,7 +16,7 @@ pub use super::load::source::{
 pub use super::load::source::{KafkaSourceDto, MetricsSourceDto, S3ListSourceDto};
 use std::collections::BTreeMap;
 
-use crate::plan::topology::Signal;
+use crate::plan::fields::Signal;
 use serde::{Deserialize, Serialize};
 
 /// A credential a bundle names, never carries. A bare string names an environment variable on the worker's own host;
@@ -1111,7 +1111,7 @@ impl SqlSourceDto {
 
     /// The record its fields declare, read as `kind`. Validation refuses fields that do not declare a record, so the
     /// fallback, what the kind carries before it declares any, is never what a deployment runs.
-    pub(crate) fn meta(&self, kind: SqlKind) -> crate::plan::topology::SourceMeta {
+    pub(crate) fn meta(&self, kind: SqlKind) -> crate::plan::fields::SourceMeta {
         SqlFieldDto::meta(kind.meta(), &self.fields).unwrap_or(kind.meta())
     }
 
@@ -1139,10 +1139,10 @@ impl SqlKind {
     }
 
     /// What its record carries before it declares its fields.
-    pub(crate) fn meta(self) -> crate::plan::topology::SourceMeta {
+    pub(crate) fn meta(self) -> crate::plan::fields::SourceMeta {
         match self {
-            SqlKind::Postgres => crate::plan::topology::SourceMeta::POSTGRES,
-            SqlKind::MySql => crate::plan::topology::SourceMeta::MYSQL,
+            SqlKind::Postgres => crate::plan::fields::SourceMeta::POSTGRES,
+            SqlKind::MySql => crate::plan::fields::SourceMeta::MYSQL,
         }
     }
 
@@ -1287,7 +1287,7 @@ pub(crate) enum SourceFormatDto {
 impl ReadFormatDto {
     /// `kind`'s meta, its record the declared fields where it reads Avro. Validation refuses fields that do not
     /// declare a record, so the fallback is never what a deployment runs.
-    pub(crate) fn meta(&self, kind: crate::plan::topology::SourceMeta) -> crate::plan::topology::SourceMeta {
+    pub(crate) fn meta(&self, kind: crate::plan::fields::SourceMeta) -> crate::plan::fields::SourceMeta {
         match self.format {
             Some(SourceFormatDto::Avro) => SqlFieldDto::open_meta(kind.clone(), &self.fields).unwrap_or(kind),
             None => kind,
@@ -1308,17 +1308,17 @@ pub struct SqlFieldDto {
 impl SqlFieldDto {
     /// `kind`'s meta, declaring `fields` as its record. Err names the first field that does not.
     pub(crate) fn meta(
-        kind: crate::plan::topology::SourceMeta,
+        kind: crate::plan::fields::SourceMeta,
         fields: &[SqlFieldDto],
-    ) -> Result<crate::plan::topology::SourceMeta, String> {
+    ) -> Result<crate::plan::fields::SourceMeta, String> {
         kind.declaring(SqlFieldDto::record(fields)?)
     }
 
     /// `kind`'s meta, declaring `fields` as its open record (`SourceMeta::declaring_open`): an Avro read's.
     pub(crate) fn open_meta(
-        kind: crate::plan::topology::SourceMeta,
+        kind: crate::plan::fields::SourceMeta,
         fields: &[SqlFieldDto],
-    ) -> Result<crate::plan::topology::SourceMeta, String> {
+    ) -> Result<crate::plan::fields::SourceMeta, String> {
         kind.declaring_open(SqlFieldDto::record(fields)?)
     }
 
@@ -1546,7 +1546,7 @@ impl FormatDto {
     }
 }
 
-/// Wire form of `plan::topology::RequestBody`.
+/// Wire form of `io::settings::RequestBody`.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum RequestBodyDto {
@@ -1562,7 +1562,7 @@ impl RequestBodyDto {
     }
 }
 
-/// Wire form of `plan::topology::RemoteWriteVersion`.
+/// Wire form of `io::settings::RemoteWriteVersion`.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) enum RemoteWriteVersionDto {
     #[default]
@@ -1578,7 +1578,7 @@ impl RemoteWriteVersionDto {
     }
 }
 
-/// Wire form of `plan::topology::ObjectFormat`, less the text field.
+/// Wire form of `io::settings::ObjectFormat`, less the text field.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum ObjectFormatDto {
@@ -1609,7 +1609,7 @@ impl ObjectFormatDto {
     }
 }
 
-/// Wire form of `plan::topology::Newlines`.
+/// Wire form of `io::settings::Newlines`.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum NewlinesDto {
@@ -1647,7 +1647,7 @@ impl Default for ObjectBytes {
     }
 }
 
-/// Wire form of `plan::topology::Endpoint`.
+/// Wire form of `io::settings::Endpoint`.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum EndpointDto {
@@ -1662,7 +1662,7 @@ impl EndpointDto {
     }
 }
 
-/// Wire form of `plan::topology::Acknowledgement`.
+/// Wire form of `io::settings::Acknowledgement`.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum AcknowledgementDto {
@@ -1692,7 +1692,7 @@ pub(crate) struct RequestBytes<const DEFAULT: usize = { 1024 * 1024 }>(
 /// to the batch size does not change what a stored destination means.
 pub(crate) type HttpRequestBytes = RequestBytes<{ 4 * 1024 * 1024 }>;
 const _: () = assert!(
-    HttpRequestBytes::DEFAULT >= crate::worker::TICK_MAX_BYTES,
+    HttpRequestBytes::DEFAULT >= crate::worker::deploy::TICK_MAX_BYTES,
     "a batch is one request"
 );
 
@@ -1731,8 +1731,8 @@ impl AcksDto {
         *self == AcksDto::All
     }
 
-    pub(crate) fn to_plan(self) -> crate::plan::topology::Acks {
-        use crate::plan::topology::Acks;
+    pub(crate) fn to_plan(self) -> crate::io::settings::Acks {
+        use crate::io::settings::Acks;
         match self {
             AcksDto::None => Acks::None,
             AcksDto::One => Acks::One,
@@ -1782,7 +1782,7 @@ impl CompressionDto {
     pub(crate) fn levels(self, by: Compressor) -> Option<(std::ops::RangeInclusive<u8>, u8)> {
         Some(match (self, by) {
             (CompressionDto::Gzip, Compressor::Smeltr) => {
-                use crate::plan::topology::IgzipLevel;
+                use crate::io::settings::IgzipLevel;
                 (0..=IgzipLevel::MAX.get(), IgzipLevel::DEFAULT.get())
             }
             (CompressionDto::Gzip, Compressor::Librdkafka | Compressor::Parquet) => (1..=9, 6),
@@ -1795,8 +1795,8 @@ impl CompressionDto {
 
     /// The codec at `level`, or at its default where `by` compresses (`Self::levels`) when `level` is `None`. The
     /// loader has checked `level` against [`Self::levels`].
-    pub(crate) fn to_plan(self, level: Option<u8>, by: Compressor) -> crate::plan::topology::Compression {
-        use crate::plan::topology::{Compression, GzipLevel, IgzipLevel};
+    pub(crate) fn to_plan(self, level: Option<u8>, by: Compressor) -> crate::io::settings::Compression {
+        use crate::io::settings::{Compression, GzipLevel, IgzipLevel};
         let level = level.or_else(|| Some(self.levels(by)?.1));
         match self {
             CompressionDto::None => Compression::None,
@@ -1876,7 +1876,7 @@ pub struct BufferBytes(#[serde(with = "super::bytes")] pub usize);
 
 impl BufferBytes {
     pub(crate) const DEFAULT: usize = 64 * 1024 * 1024;
-    /// One tick's worth of source bytes (`worker::TICK_MAX_BYTES`); below it an ordinary batch reports a stall.
+    /// One tick's worth of source bytes (`worker::deploy::TICK_MAX_BYTES`); below it an ordinary batch reports a stall.
     pub(crate) const MIN: usize = 4 * 1024 * 1024;
     /// librdkafka's own default.
     pub(crate) const MAX: usize = 1024 * 1024 * 1024;
@@ -1990,7 +1990,7 @@ pub(crate) struct InFlight(pub(crate) usize);
 
 impl InFlight {
     /// Where the loop starts, not where it stops: a destination climbs from here to what its buffer affords
-    /// (`plan::topology::ElasticDestinationConfig::max_in_flight`).
+    /// (`io::settings::ElasticDestinationConfig::max_in_flight`).
     pub(crate) const DEFAULT: usize = 4;
 
     pub(crate) fn is_default(&self) -> bool {
@@ -2015,7 +2015,7 @@ impl Default for InFlight {
     }
 }
 
-/// Wire form of `plan::topology::BulkAction`. The older values still read: `auto` and `dedupe` as `create`, `overwrite`
+/// Wire form of `io::settings::BulkAction`. The older values still read: `auto` and `dedupe` as `create`, `overwrite`
 /// as `index`.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]

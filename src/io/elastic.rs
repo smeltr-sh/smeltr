@@ -9,8 +9,9 @@ use super::http::{self, HttpTransport, Outcome, Protocol, Response, Transport, U
 use super::{Destination, IoError, OwnedRecord};
 use crate::core::id::DestId;
 use crate::format::json_scan::{Malformed, Next, Reader};
+use crate::io::secrets::HeldSecrets;
+use crate::io::settings::{BulkAction, ElasticDestinationConfig};
 use crate::metrics::MetricsHandle;
-use crate::plan::topology::{BulkAction, ElasticDestinationConfig, HeldSecrets};
 
 /// One document waiting to be indexed, kept until the cluster confirms it. The bulk body is rebuilt from these on every
 /// attempt, because a retry must contain only the documents that failed.

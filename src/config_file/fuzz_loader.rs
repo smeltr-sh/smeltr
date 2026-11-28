@@ -114,8 +114,14 @@ fn check<C: Fuzzed>(case: &C, json: &str) -> Result<Verdict, String> {
         }
     }
     let loaded = load_str(json);
+    // A config that loads and compiles can still be refused by a save (`LoadedSystem::refused_on_save`).
+    let refused_on_save = |system: &super::LoadedSystem| match system.compile_topology() {
+        Ok(compiled) => system.refused_on_save(&compiled),
+        Err(_) => Vec::new(),
+    };
     match (&loaded, errors.is_empty()) {
         (Ok(_), true) | (Err(LoadError::Validation(_)), false) => {}
+        (Ok(system), false) if refused_on_save(system) == errors => return Ok(Verdict::Refused),
         _ => {
             return Err(format!(
                 "load_str and validation_errors disagree: {:?} against {:?}",

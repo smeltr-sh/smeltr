@@ -15,12 +15,12 @@ use object_store::path::Path;
 use object_store::{Attribute, Attributes, ObjectStore, ObjectStoreExt};
 use smeltr::core::column::DataType;
 use smeltr::io::parquet::{Chunk, Columns};
-use smeltr::io::{BatchId, Destination, Dispatched, OwnedRecord};
-use smeltr::plan::compile::Plan;
-use smeltr::plan::topology::{
+use smeltr::io::settings::{
     Cloud, Compression, Newlines, ObjectFormat, ObjectsDestinationConfig, Records, S3Access, S3Store,
 };
-use smeltr::plan::topology::{GzipLevel, IgzipLevel};
+use smeltr::io::settings::{GzipLevel, IgzipLevel};
+use smeltr::io::{BatchId, Destination, Dispatched, OwnedRecord};
+use smeltr::plan::compile::Plan;
 
 /// The destination is the same for every cloud; S3 stands in for them all.
 fn config(format: ObjectFormat, compression: Compression) -> ObjectsDestinationConfig {
@@ -37,7 +37,8 @@ fn config(format: ObjectFormat, compression: Compression) -> ObjectsDestinationC
         tls: None,
         in_flight: 1,
         max_object_bytes: 1024 * 1024,
-        buffer_bytes: 1024 * 1024,
+        // Twice what a zstd stream at level 3 holds.
+        buffer_bytes: 8 * 1024 * 1024,
         stall_after: Duration::from_secs(5),
         file_interval: Duration::from_secs(60),
     }
@@ -239,7 +240,7 @@ type LineCase<'a> = (ObjectFormat, &'a str, &'a str, Vec<OwnedRecord>, Vec<&'a [
 #[test]
 fn every_line_format_and_codec_names_types_and_reads_back() {
     let bytes = ObjectFormat::Bytes {
-        field: smeltr::plan::topology::SOURCE_BYTES.into(),
+        field: smeltr::plan::fields::SOURCE_BYTES.into(),
         newlines: Newlines::Escape,
     };
     let formats: [LineCase; 4] = [
@@ -400,7 +401,7 @@ fn source_bytes(bytes: &[u8]) -> OwnedRecord {
 #[test]
 fn a_source_bytes_object_holds_them_unmodified() {
     let raw = ObjectFormat::Bytes {
-        field: smeltr::plan::topology::SOURCE_BYTES.into(),
+        field: smeltr::plan::fields::SOURCE_BYTES.into(),
         newlines: Newlines::Escape,
     };
     let mut f = fixture(&config(raw, Compression::None));
@@ -415,7 +416,7 @@ fn a_source_bytes_object_holds_them_unmodified() {
 #[test]
 fn a_source_bytes_object_may_refuse_line_breaks() {
     let raw = ObjectFormat::Bytes {
-        field: smeltr::plan::topology::SOURCE_BYTES.into(),
+        field: smeltr::plan::fields::SOURCE_BYTES.into(),
         newlines: Newlines::Refuse,
     };
     let mut f = fixture(&config(raw, Compression::None));

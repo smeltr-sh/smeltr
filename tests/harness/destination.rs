@@ -166,8 +166,8 @@ pub fn break_request_compression(
 /// The gzip level drawn onto `d`, as a loaded destination holds it: `None` for no compression.
 pub fn drawn_request_compression(
     d: &serde_json::Map<String, serde_json::Value>,
-) -> Option<smeltr::plan::topology::IgzipLevel> {
-    use smeltr::plan::topology::IgzipLevel;
+) -> Option<smeltr::io::settings::IgzipLevel> {
+    use smeltr::io::settings::IgzipLevel;
     match d.get("compression").and_then(serde_json::Value::as_str) {
         Some("gzip") => Some(d.get("compressionLevel").and_then(serde_json::Value::as_u64).map_or(
             IgzipLevel::DEFAULT,
@@ -238,7 +238,7 @@ pub enum Broken {
 
 /// The credentials `topology`'s connectors name, by where each lives: what a worker asks for on their behalf. An
 /// identity's key is left out, being the identity's rather than the connector's.
-pub fn connector_secrets(topology: &smeltr::plan::topology::TopologyConfig) -> Vec<smeltr::plan::topology::SecretRef> {
+pub fn connector_secrets(topology: &smeltr::topology::TopologyConfig) -> Vec<smeltr::io::settings::SecretRef> {
     (topology.named_secrets.iter())
         .filter(|n| !n.what.contains(": the identity "))
         .map(|n| n.reference.clone())

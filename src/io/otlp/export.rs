@@ -32,8 +32,9 @@ use super::traces::Span;
 use super::{InstrumentationScope, Nested, Resource, http_path, logs, rows, traces};
 use crate::io::http::{Outcome, Protocol, Response, Unwritten};
 use crate::io::http_post::answered;
+use crate::io::settings::OtlpDestinationConfig;
 use crate::io::{IoError, OwnedRecord};
-use crate::plan::topology::{OtlpDestinationConfig, Signal};
+use crate::plan::fields::Signal;
 
 /// The request and the answer.
 #[derive(Clone, Debug)]
@@ -344,7 +345,7 @@ pub(crate) fn open(
     id: crate::core::id::DestId,
     name: &str,
     metrics: crate::metrics::MetricsHandle,
-    secrets: &crate::plan::topology::HeldSecrets,
+    secrets: &crate::io::secrets::HeldSecrets,
 ) -> Result<Box<dyn crate::io::Destination>, IoError> {
     use crate::io::{http, http_post};
     let credentials = http::credential_headers("otlp destination", &c.http.credentials, secrets)?;
@@ -361,8 +362,8 @@ mod tests {
     use super::*;
     use crate::core::id::DestId;
     use crate::io::otlp::{Cell, Export};
+    use crate::io::settings::HttpDestinationConfig;
     use crate::plan::config::Payload;
-    use crate::plan::topology::HttpDestinationConfig;
 
     fn protocol(signal: Signal) -> Otlp {
         Otlp::new(&OtlpDestinationConfig {
