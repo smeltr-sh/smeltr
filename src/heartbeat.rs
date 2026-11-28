@@ -1736,20 +1736,10 @@ mod client {
     /// agent built anywhere else waits on a leader that accepts and never answers for as long as the socket stays
     /// open.
     fn agent_with(tls: ureq::tls::TlsConfig, budget: std::time::Duration) -> ureq::Agent {
-        agent_accepting(tls, budget, ureq::config::AutoHeaderValue::default())
-    }
-
-    /// An agent as [`agent_with`] builds one, asking for answers in `encodings`.
-    fn agent_accepting(
-        tls: ureq::tls::TlsConfig,
-        budget: std::time::Duration,
-        encodings: ureq::config::AutoHeaderValue,
-    ) -> ureq::Agent {
         crate::io::http::agent(
             ureq::Agent::config_builder()
                 .timeout_global(Some(budget))
                 .tls_config(tls)
-                .accept_encoding(encodings)
                 .build(),
         )
     }
@@ -1814,30 +1804,27 @@ mod client {
             let tls_config = tls_trusting(leader_ca_pem, trust_public)
                 .map_err(|e| HeartbeatError::other(format!("the leader's certificate authority: {e}")))?;
             let base = leader_url.as_ref().trim_end_matches('/');
-            // Every answer this client reads goes through [`inflated`].
-            let zstd_agent = |tls, budget| agent_accepting(tls, budget, "zstd".into());
             Ok(HeartbeatClient {
                 heartbeat_url: format!("{base}/api/worker/heartbeat"),
                 capture_url: format!("{base}/api/worker/capture-report"),
                 token: token.into(),
-                agent: zstd_agent(tls_config.clone(), REQUEST_BUDGET),
-                capture_agent: zstd_agent(tls_config.clone(), CAPTURE_BUDGET),
+                agent: agent_with(tls_config.clone(), REQUEST_BUDGET),
+                capture_agent: agent_with(tls_config.clone(), CAPTURE_BUDGET),
                 lookup_url: format!("{base}/api/worker/lookup-store"),
                 ledger_url: format!("{base}/api/worker/ledger"),
-                lookup_agent: zstd_agent(tls_config, LOOKUP_FILE_BUDGET),
+                lookup_agent: agent_with(tls_config, LOOKUP_FILE_BUDGET),
             })
         }
 
         /// The bytes of the lookup file `oid` names in the leader's store, as they arrive. The caller checks them
         /// against the pointer it asked by.
         pub(crate) fn lookup_file(&self, oid: &str) -> Result<impl std::io::Read + use<>, HeartbeatError> {
-            let response = self
-                .lookup_agent
+            self.lookup_agent
                 .get(format!("{}/{oid}", self.lookup_url))
                 .header("Authorization", &format!("Bearer {}", self.token))
                 .call()
-                .map_err(|e| HeartbeatError::other(e.to_string()))?;
-            inflated(response).map_err(|e| HeartbeatError::other(e.to_string()))
+                .map(|response| response.into_body().into_reader())
+                .map_err(|e| HeartbeatError::other(e.to_string()))
         }
 
         /// The ledger the leader keeps for a source it holds for this worker, as it arrives: one
@@ -1846,15 +1833,14 @@ mod client {
             &self,
             key: &super::SourceKey,
         ) -> Result<impl std::io::Read + use<>, HeartbeatError> {
-            let response = self
-                .lookup_agent
+            self.lookup_agent
                 .get(&self.ledger_url)
                 .query("source", &key.source)
                 .query("place", &key.place)
                 .header("Authorization", &format!("Bearer {}", self.token))
                 .call()
-                .map_err(|e| HeartbeatError::other(e.to_string()))?;
-            inflated(response).map_err(|e| HeartbeatError::other(e.to_string()))
+                .map(|response| response.into_body().into_reader())
+                .map_err(|e| HeartbeatError::other(e.to_string()))
         }
 
         /// Hand one finished capture to the leader.
@@ -1894,7 +1880,7 @@ mod client {
                 retryable: false,
                 error: HeartbeatError::other(e.to_string()),
             })?;
-            let response = self
+            let mut response = self
                 .agent
                 .post(&self.heartbeat_url)
                 .header("Authorization", &format!("Bearer {}", self.token))
@@ -1915,44 +1901,15 @@ mod client {
                         (None, _) => HeartbeatError::other(e.to_string()),
                     },
                 })?;
-            // Served; re-sending would be a second heartbeat.
-            let served = |e: std::io::Error| SendFailure {
-                retryable: false,
-                error: HeartbeatError::other(e.to_string()),
-            };
-            let mut answer = Vec::new();
-            std::io::Read::read_to_end(
-                &mut std::io::Read::take(inflated(response).map_err(served)?, ANSWER_LIMIT + 1),
-                &mut answer,
-            )
-            .map_err(served)?;
-            if answer.len() as u64 > ANSWER_LIMIT {
-                return Err(served(std::io::Error::other(format!(
-                    "an answer of more than {ANSWER_LIMIT} bytes"
-                ))));
-            }
-            serde_json::from_slice(&answer).map_err(|e| served(e.into()))
+            response
+                .body_mut()
+                .read_json::<HeartbeatResponse>()
+                .map_err(|e| SendFailure {
+                    // Served; re-sending would be a second heartbeat.
+                    retryable: false,
+                    error: HeartbeatError::other(e.to_string()),
+                })
         }
-    }
-
-    /// The most a heartbeat's answer may inflate to: what `ureq` holds a JSON answer to.
-    const ANSWER_LIMIT: u64 = 10 * 1024 * 1024;
-
-    /// `response`'s body as the leader sent it, inflated from zstd. A worker asks for zstd, and the leader leaves
-    /// a body too small to shrink as it is.
-    fn inflated(
-        response: ureq::http::Response<ureq::Body>,
-    ) -> std::io::Result<Box<dyn std::io::Read + Send + 'static>> {
-        let zstd = response
-            .headers()
-            .get(ureq::http::header::CONTENT_ENCODING)
-            .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"zstd"));
-        let body = response.into_body().into_reader();
-        Ok(if zstd {
-            Box::new(zstd::stream::read::Decoder::new(body)?)
-        } else {
-            Box::new(body)
-        })
     }
 }
 
@@ -1966,43 +1923,6 @@ fn zstd_json(value: &impl Serialize) -> std::io::Result<Vec<u8>> {
 
 pub use client::{HeartbeatClient, agent_trusting};
 pub(crate) use client::{agent_without_verification, certificate_refused, leader_roots, untrusted_certificate};
-
-#[cfg(test)]
-mod encoding_tests {
-    use std::io::{Read, Write};
-
-    /// The worker asks its leader for zstd and inflates it: the request is read and the answer written off a socket,
-    /// since the leader would answer whatever it was asked for.
-    #[test]
-    fn a_worker_asks_for_zstd_and_reads_it() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let leader = std::thread::spawn(move || {
-            let (mut socket, _) = listener.accept().unwrap();
-            let mut head = Vec::new();
-            let mut byte = [0];
-            while !head.ends_with(b"\r\n\r\n") {
-                socket.read_exact(&mut byte).unwrap();
-                head.push(byte[0]);
-            }
-            let body = zstd::bulk::compress(b"a lookup file", 3).unwrap();
-            write!(
-                socket,
-                "HTTP/1.1 200 OK\r\nContent-Encoding: zstd\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            )
-            .unwrap();
-            socket.write_all(&body).unwrap();
-            String::from_utf8(head).unwrap().to_ascii_lowercase()
-        });
-        let client = super::HeartbeatClient::new(&base, "token", None, true).unwrap();
-        let mut file = String::new();
-        client.lookup_file("oid").unwrap().read_to_string(&mut file).unwrap();
-        assert_eq!(file, "a lookup file");
-        let head = leader.join().unwrap();
-        assert!(head.contains("\r\naccept-encoding: zstd\r\n"), "{head}");
-    }
-}
 
 #[cfg(test)]
 mod trust_tests {
