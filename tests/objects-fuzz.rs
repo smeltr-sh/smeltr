@@ -461,7 +461,32 @@ fn loaded(json: &str) -> Result<(ObjectsDestinationConfig, Vec<SecretRef>), Stri
 
 /// Checks the save: a broken draw is refused on its field, and an unbroken one is accepted, loads as drawn, and
 /// loads the same once saved.
-fn check_save(draw: &Draw, json: &str) -> Result<Option<ObjectsDestinationConfig>, String> {
+/// A whole draw whose buffer cannot hold its codecs is refused on `bufferBytes` when it compiles, and is `None` too.
+fn check_save(draw: &Draw, json: &str, reached: &mut Reached) -> Result<Option<ObjectsDestinationConfig>, String> {
+    if draw.broken.is_none()
+        && let Ok(mut system) = load_str(json)
+        && let DestinationKind::Objects(c) = system.topology.destinations[0].kind.clone()
+    {
+        // The records the leader checks the buffer against, as it compiles them with a buffer that holds any codec.
+        if let DestinationKind::Objects(o) = &mut system.topology.destinations[0].kind {
+            o.buffer_bytes = usize::MAX / 4;
+        }
+        let compiled = system.compile_topology().ok();
+        let records = compiled
+            .as_ref()
+            .and_then(|t| t.records.get(&system.topology.destinations[0].id));
+        if let Err(under) = smeltr::io::objects::codec_bytes(&c, records)?.check(c.buffer_bytes) {
+            let expected = vec![(Some("bufferBytes"), format!("destination `lake`: {under}"))];
+            if c.compression == Compression::None || destination::refusals(json)? != expected {
+                return Err(format!(
+                    "expected {expected:?}, refused {:?}",
+                    destination::refusals(json)
+                ));
+            }
+            reached.reach("bufferBytes.refused");
+            return Ok(None);
+        }
+    }
     let config = store_access::check_save(json, draw.broken.map(Broken::Field), destination::loads, loaded)?;
     if let Some((c, named)) = &config {
         check_loaded(draw, c, named)?;
@@ -1060,7 +1085,7 @@ fn offline_seed(
         }
         return Ok(());
     }
-    let Some(c) = check_save(&draw, &json).map_err(|e| format!("{e}\n{json}"))? else {
+    let Some(c) = check_save(&draw, &json, reached).map_err(|e| format!("{e}\n{json}"))? else {
         return Ok(());
     };
 
@@ -1072,23 +1097,35 @@ fn offline_seed(
         (Err(e), _) => return Err(format!("does not build: {e:?}\n{json}")),
     }
 
-    let store = Arc::new(InMemory::new());
     let parquet = c.format.writes_columns();
-    let mut d =
-        match smeltr::io::objects::destination(&c, "d", parquet.then_some(records), store.clone(), runtime.clone()) {
-            Ok(d) => d,
-            // A buffer under twice what a file's codecs hold is refused, with the size it needs.
-            Err(e) if e.contains("bufferBytes must be at least") => {
-                let need: usize = (e.rsplit(' ').next().and_then(|n| n.parse().ok()))
-                    .ok_or_else(|| format!("a refusal that names no size: {e}\n{json}"))?;
-                if c.compression == Compression::None || need <= c.buffer_bytes {
-                    return Err(format!("a buffer of {} bytes was refused: {e}\n{json}", c.buffer_bytes));
-                }
-                reached.reach("bufferBytes.refused");
-                return Ok(());
+    // A buffer under twice what a file's codecs hold is refused, and only a compressed one is that large.
+    let codecs =
+        smeltr::io::objects::codec_bytes(&c, parquet.then_some(records)).map_err(|e| format!("{e}\n{json}"))?;
+    if let Err(under) = codecs.check(c.buffer_bytes) {
+        if c.compression == Compression::None {
+            return Err(format!("{under}, uncompressed\n{json}"));
+        }
+        match smeltr::io::objects::destination(
+            &c,
+            "d",
+            parquet.then_some(records),
+            Arc::new(InMemory::new()),
+            runtime.clone(),
+        ) {
+            Err(e) if e == under.to_string() => {}
+            other => {
+                return Err(format!(
+                    "expected `{under}`, and the destination answered {:?}\n{json}",
+                    other.err()
+                ));
             }
-            Err(e) => return Err(format!("no destination: {e}\n{json}")),
-        };
+        }
+        reached.reach("bufferBytes.refused");
+        return Ok(());
+    }
+    let store = Arc::new(InMemory::new());
+    let mut d = smeltr::io::objects::destination(&c, "d", parquet.then_some(records), store.clone(), runtime.clone())
+        .map_err(|e| format!("no destination: {e}\n{json}"))?;
     let sent = batches_for(&mut rng, reached, &c, Some(plan));
     let batches: Vec<Vec<OwnedRecord>> = sent.iter().map(|b| b.iter().map(|s| s.row.clone()).collect()).collect();
     let start = SystemTime::now();
@@ -1137,9 +1174,10 @@ fn live_fuzz(
         let mut draw = draw(&mut rng, reached, Target::Live(address), Some(store));
         make(&mut draw.destination);
         let json = bundle(&draw, "").to_string();
-        let c = check_save(&draw, &json)
-            .map_err(|e| format!("{e}\n{json}"))?
-            .expect("a live draw is never broken");
+        // A live draw is never broken, so `None` is a buffer refused for its codecs.
+        let Some(c) = check_save(&draw, &json, reached).map_err(|e| format!("{e}\n{json}"))? else {
+            return Ok(());
+        };
         let (secrets, _) = held(&draw.destination);
         let metrics = smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "fuzz");
         let parquet = c.format.writes_columns();

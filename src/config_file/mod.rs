@@ -46,7 +46,7 @@ use crate::core::column::DataType;
 use crate::core::error::ExceptionKind;
 use crate::core::id::{DestId, FunctionId};
 use crate::plan::config::{Answer, CompileError, PipelineConfig};
-use crate::plan::topology::{CompiledTopology, DestinationKind, Records, TopologyConfig};
+use crate::plan::topology::{CompiledTopology, Compression, DestinationKind, Records, TopologyConfig};
 
 pub use bundle::{
     BundleError, DirFileSet, FileSet, GROK_PATTERNS_FILE, GROUPS_DIR, LOOKUPS_DIR, PIPELINES_DIR, RawBundle,
@@ -181,7 +181,38 @@ impl LoadedSystem {
             .filter_map(|d| d.kind.id_field().map(|f| (d.id, f.to_string())))
             .collect();
         errors.extend(refused);
+        errors.extend(self.check_buffers(&compiled.records));
         if errors.is_empty() { Ok(compiled) } else { Err(errors) }
+    }
+
+    /// Refuses each file destination whose buffer cannot hold one file's codecs, which its worker would refuse when
+    /// it starts (`io::files::CodecBytes::check`). An Iceberg table's properties can choose another codec, so for
+    /// Iceberg this checks the configured one; the worker checks the table's.
+    fn check_buffers(&self, records: &HashMap<DestId, Records>) -> Vec<CompileError> {
+        use crate::io::files::{FileFormat, ParquetFormat};
+        let table = |record: Option<&Records>, compression: Compression| -> Result<_, String> {
+            let schemas = (record.into_iter().flat_map(|r| r.values()))
+                .map(crate::io::parquet::Schema::new)
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(ParquetFormat::new(schemas, compression.into()).codec_bytes())
+        };
+        (self.topology.destinations.iter())
+            .filter_map(|d| {
+                let records = records.get(&d.id);
+                let (codecs, buffer) = match &d.kind {
+                    DestinationKind::Objects(o) => (crate::io::objects::codec_bytes(o, records), o.buffer_bytes),
+                    DestinationKind::Iceberg(i) => (table(records, i.compression), i.buffer_bytes),
+                    DestinationKind::Delta(t) => (table(records, t.compression), t.buffer_bytes),
+                    _ => return None,
+                };
+                // A record that cannot be written is reported by `parquet_records`.
+                let why = codecs.ok()?.check(buffer).err()?;
+                Some(
+                    CompileError::new(None, format!("destination `{}`: {why}", d.name))
+                        .on_destination(d.id, "bufferBytes"),
+                )
+            })
+            .collect()
     }
 
     /// A `CompileError`'s `pipeline` and `function` are the compiler's indices; this is what a caller reports, keyed
@@ -209,11 +240,20 @@ impl LoadedSystem {
             step: self.step_id_for(e.pipeline, e.function),
             function: e.function,
             assignment_index: e.assignment_index,
-            item: route.map(|r| load::ItemRef {
-                section: "routes",
-                id: r.id.clone(),
-            }),
-            field: route.map(|_| if e.rule.is_some() { "deliver.when" } else { "condition" }),
+            item: route
+                .map(|r| load::ItemRef {
+                    section: "routes",
+                    id: r.id.clone(),
+                })
+                .or_else(|| {
+                    e.destination.map(|(d, _)| load::ItemRef {
+                        section: "destinations",
+                        id: self.destination_name(d).to_string(),
+                    })
+                }),
+            field: route
+                .map(|_| if e.rule.is_some() { "deliver.when" } else { "condition" })
+                .or(e.destination.map(|(_, field)| field)),
             rule: route.and(e.rule),
             ..load::ValidationError::from(message)
         }

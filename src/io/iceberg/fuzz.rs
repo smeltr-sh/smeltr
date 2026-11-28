@@ -1420,13 +1420,13 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
                 }
                 return Ok(());
             }
-            // A buffer under twice what a file's codecs hold is refused, with the size it needs.
+            // A buffer under twice what a file's codecs hold is refused. Only a zstd table drawn a small buffer is.
             Err(e) if e.message.contains("bufferBytes must be at least") => {
-                let need: usize = (e.message.rsplit(' ').next())
-                    .and_then(|n| n.parse().ok())
-                    .ok_or_else(|| format!("a refusal that names no size: {e:?}"))?;
                 // An earlier table's properties may set zstd, whatever compression was drawn for this table.
-                if need <= config.buffer_bytes {
+                let table_codec = (fake.lock().table.as_ref())
+                    .and_then(|t| t.properties.get("write.parquet.compression-codec").cloned());
+                let zstd = codec == "zstd" || table_codec.as_deref() == Some("zstd");
+                if !zstd || config.buffer_bytes >= 512 << 20 {
                     return Err(format!("a buffer of {} bytes was refused: {e:?}", config.buffer_bytes));
                 }
                 reached.push("buffer refused".into());

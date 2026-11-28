@@ -566,6 +566,8 @@ pub struct CompileError {
     /// The route's delivery rule whose `when` this came from, by its position in the route's own list. `None` on a
     /// route's error means its own condition.
     pub rule: Option<u32>,
+    /// The destination this came from, and the field of it that is refused.
+    pub(crate) destination: Option<(DestId, &'static str)>,
     pub message: String,
 }
 
@@ -577,12 +579,18 @@ impl CompileError {
             assignment_index: None,
             route: None,
             rule: None,
+            destination: None,
             message: crate::expr::inline::user_names(&message.into()).into_owned(),
         }
     }
 
     pub(crate) fn in_pipeline(mut self, id: usize) -> Self {
         self.pipeline = Some(id);
+        self
+    }
+
+    pub(crate) fn on_destination(mut self, id: DestId, field: &'static str) -> Self {
+        self.destination = Some((id, field));
         self
     }
 }

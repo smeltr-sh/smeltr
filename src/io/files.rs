@@ -308,6 +308,35 @@ impl CodecBytes {
     fn fit(self, share: usize) -> bool {
         2 * (self.file + self.encoder) <= share
     }
+
+    /// Refuses a destination's `buffer` that cannot hold one file's codecs ([`CodecBytes::fit`]).
+    pub fn check(self, buffer: usize) -> Result<(), BufferUnderCodecs> {
+        if self.fit(buffer) {
+            Ok(())
+        } else {
+            Err(BufferUnderCodecs {
+                buffer,
+                need: 2 * (self.file + self.encoder),
+            })
+        }
+    }
+}
+
+/// A destination's buffer too small for its codecs: `need` is the least `bufferBytes` it takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BufferUnderCodecs {
+    pub buffer: usize,
+    pub need: usize,
+}
+
+impl std::fmt::Display for BufferUnderCodecs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "its buffer of {} bytes is under twice what its compression holds for one file: bufferBytes must be at least {}",
+            self.buffer, self.need
+        )
+    }
 }
 
 /// One file being written.
@@ -506,7 +535,7 @@ pub struct FileDestination {
 impl FileDestination {
     /// Starts the writer thread. `store` and `runtime` are the table location's (`io::objects::store`,
     /// `io::objects::runtime`); `name` names the destination's kind in errors, `subject` the destination in its lines.
-    /// Err is a buffer too small for its codecs (`CodecBytes::fit`).
+    /// Err is a buffer too small for its codecs.
     pub fn new(
         name: &'static str,
         subject: &str,
@@ -514,16 +543,9 @@ impl FileDestination {
         store: Arc<dyn ObjectStore>,
         runtime: Arc<tokio::runtime::Runtime>,
         committer: Box<dyn Committer>,
-    ) -> Result<FileDestination, String> {
+    ) -> Result<FileDestination, BufferUnderCodecs> {
         let format = config.format.clone();
-        let codecs = format.codec_bytes();
-        if !codecs.fit(config.buffer_bytes) {
-            return Err(format!(
-                "its buffer of {} bytes is under twice what its compression holds for one file: bufferBytes must be at least {}",
-                config.buffer_bytes,
-                2 * (codecs.file + codecs.encoder)
-            ));
-        }
+        format.codec_bytes().check(config.buffer_bytes)?;
         let partitioner = config.partitioner.clone();
         let (jobs, inbox) = sync_channel(JOB_QUEUE);
         let (reports, results) = channel();

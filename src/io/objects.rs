@@ -43,7 +43,8 @@ use tokio_util::bytes::Bytes;
 use super::avro::container::AvroFormat;
 use super::csv::CsvFormat;
 use super::files::{
-    CommitError, Committer, DataFile, FileConfig, FileDestination, FileFormat, ParquetFormat, Partition, Partitioner,
+    CodecBytes, CommitError, Committer, DataFile, FileConfig, FileDestination, FileFormat, ParquetFormat, Partition,
+    Partitioner,
 };
 use super::http::percent_encode;
 use super::lines::LineFormat;
@@ -233,31 +234,7 @@ pub fn destination(
     store: Arc<dyn ObjectStore>,
     runtime: Arc<tokio::runtime::Runtime>,
 ) -> Result<FileDestination, String> {
-    let (format, part_of): (Arc<dyn FileFormat>, _) = match &config.format {
-        format if format.writes_columns() => {
-            let mut types: Vec<&DataType> = Vec::new();
-            let mut part_of = HashMap::new();
-            for (&route, record) in records.into_iter().flatten() {
-                // Routes running one pipeline write one record, and share its files.
-                let at = types.iter().position(|t| *t == record).unwrap_or_else(|| {
-                    types.push(record);
-                    types.len() - 1
-                });
-                part_of.insert(route, at);
-            }
-            let mut schemas = types.into_iter().map(Schema::new).collect::<Result<Vec<_>, _>>()?;
-            if let ObjectFormat::Parquet { native_variants: true } = config.format {
-                schemas = schemas.into_iter().map(Schema::with_native_variants).collect();
-            }
-            let format: Arc<dyn FileFormat> = match config.format {
-                ObjectFormat::Avro => Arc::new(AvroFormat::new(schemas, config.compression)?),
-                ObjectFormat::Csv => Arc::new(CsvFormat::new(schemas, config.compression)),
-                _ => Arc::new(ParquetFormat::new(schemas, config.compression.into())),
-            };
-            (format, Some(part_of))
-        }
-        lines => (Arc::new(LineFormat::new(lines.clone(), config.compression)), None),
-    };
+    let (format, part_of) = format(config, records)?;
     let files = FileConfig {
         format,
         partitioner: Arc::new(ObjectsPartitioner {
@@ -286,16 +263,57 @@ pub fn destination(
             extension: extension(&config.format, config.compression),
         }),
     )
+    .map_err(|e| e.to_string())
+}
+
+/// What the codecs of `config`'s files hold, which the leader checks its buffer against before it deploys.
+pub fn codec_bytes(config: &ObjectsDestinationConfig, records: Option<&Records>) -> Result<CodecBytes, String> {
+    Ok(format(config, records)?.0.codec_bytes())
+}
+
+/// The format `config`'s files are written in, and for Parquet, Avro and CSV each route's record as its index in the
+/// format's schemas (`ObjectsPartitioner::part_of`).
+fn format(
+    config: &ObjectsDestinationConfig,
+    records: Option<&Records>,
+) -> Result<(Arc<dyn FileFormat>, Option<PartOf>), String> {
+    Ok(match &config.format {
+        format if format.writes_columns() => {
+            let mut types: Vec<&DataType> = Vec::new();
+            let mut part_of = HashMap::new();
+            for (&route, record) in records.into_iter().flatten() {
+                // Routes running one pipeline write one record, and share its files.
+                let at = types.iter().position(|t| *t == record).unwrap_or_else(|| {
+                    types.push(record);
+                    types.len() - 1
+                });
+                part_of.insert(route, at);
+            }
+            let mut schemas = types.into_iter().map(Schema::new).collect::<Result<Vec<_>, _>>()?;
+            if let ObjectFormat::Parquet { native_variants: true } = config.format {
+                schemas = schemas.into_iter().map(Schema::with_native_variants).collect();
+            }
+            let format: Arc<dyn FileFormat> = match config.format {
+                ObjectFormat::Avro => Arc::new(AvroFormat::new(schemas, config.compression)?),
+                ObjectFormat::Csv => Arc::new(CsvFormat::new(schemas, config.compression)),
+                _ => Arc::new(ParquetFormat::new(schemas, config.compression.into())),
+            };
+            (format, Some(part_of))
+        }
+        lines => (Arc::new(LineFormat::new(lines.clone(), config.compression)), None),
+    })
 }
 
 /// A row's partition: the prefix its file goes under, and for Parquet, Avro and CSV its record's part.
 struct ObjectsPartitioner {
     /// The configured prefix, before its placeholders are filled.
     prefix: String,
-    /// Each route's record, as its index in the destination's schemas: routes writing one record share files. `None`
-    /// for the line formats, whose files take every route's rows.
-    part_of: Option<HashMap<Option<u32>, usize>>,
+    /// `None` for the line formats, whose files take every route's rows.
+    part_of: Option<PartOf>,
 }
+
+/// Each route's record, as its index in the destination's schemas: routes writing one record share files.
+type PartOf = HashMap<Option<u32>, usize>;
 
 impl Partitioner for ObjectsPartitioner {
     fn partition(&self, row: &OwnedRecord) -> Result<Partition, String> {

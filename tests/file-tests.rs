@@ -1101,6 +1101,7 @@ fn a_buffer_too_small_for_its_codec_is_refused() {
     let mut c = config(&schema, Arc::new(Unpartitioned));
     c.format = Arc::new(HeavyCodecLines(c.buffer_bytes / 2 + 1));
     let need = c.buffer_bytes + 2;
+    let buffer = c.buffer_bytes;
     let refused = FileDestination::new(
         "table",
         "d",
@@ -1114,7 +1115,7 @@ fn a_buffer_too_small_for_its_codec_is_refused() {
     )
     .err()
     .expect("refused");
-    assert!(refused.ends_with(&format!("at least {need}")), "{refused}");
+    assert_eq!(refused, smeltr::io::files::BufferUnderCodecs { buffer, need });
 }
 
 /// No further encoder starts once its share could not hold a file's codec twice: with each codec two fifths of the
