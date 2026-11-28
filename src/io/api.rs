@@ -22,8 +22,8 @@ use super::pacer::Pacer;
 use super::reads::Reads;
 use super::{CommitMap, IoError, Progress, ReadAt, Source, SourceRecord};
 use crate::format::json_scan::Reader;
+use crate::io::secrets::HeldSecrets;
 use crate::io::settings::ApiSourceConfig;
-use crate::topology::secrets::HeldSecrets;
 
 /// The most one answer may hold. An answer is held whole until its records are handed out.
 pub const MAX_ANSWER_BYTES: u64 = 256 * 1024 * 1024;

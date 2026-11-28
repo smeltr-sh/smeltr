@@ -32,10 +32,10 @@ use rdkafka::types::{RDKafkaApiKey, RDKafkaRespErr};
 use rdkafka::{Offset, TopicPartitionList};
 use serde_json::{Map, Value, json};
 use smeltr::config_file::load_str;
+use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{Acks, DestinationKind, KafkaDestinationConfig, KafkaService, SecretRef};
 use smeltr::io::{Destination, Dispatched, IoError, OutgoingRecord, OwnedRecord, Rejection};
 use smeltr::plan::config::Payload;
-use smeltr::topology::secrets::HeldSecrets;
 
 use crate::harness::destination::{self, Broken, ClientTls, Pki, Reached, set_tls, unknown_key_taken};
 use crate::harness::fuzz::{self, Coverage, Rng};

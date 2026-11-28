@@ -38,6 +38,7 @@ use crate::io::files::{
     CommitError, Committer, DataFile, FileConfig, FileDestination, Lost, MAX_CONFLICT_RETRIES, ParquetFormat,
     Partition, Partitioner,
 };
+use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{DeltaDestinationConfig, Records, UnityCatalogTable};
 use crate::io::table::{
     Kind, Literal, ROW_GROUP_BYTES, column_at, column_stats, iso_date, one_record, read, url_encode,
@@ -45,7 +46,6 @@ use crate::io::table::{
 use crate::io::vended::Vended;
 use crate::io::{IoError, OwnedRecord, objects, parquet};
 use crate::ops::civil::MICROS_PER_DAY;
-use crate::topology::secrets::HeldSecrets;
 
 /// The writer features of a table this writer can write. A table needing any other is refused.
 const WRITER_FEATURES: [&str; 19] = [
@@ -146,14 +146,8 @@ pub(crate) fn destination(
         parts_in_flight: config.in_flight,
         encoders: crate::startup_config::worker_thread_limit(),
     };
-    Ok(FileDestination::new(
-        "delta",
-        subject,
-        files,
-        store,
-        runtime,
-        Box::new(committer),
-    ))
+    FileDestination::new("delta", subject, files, store, runtime, Box::new(committer))
+        .map_err(|e| IoError::transient(e.to_string()))
 }
 
 /// The root of the Unity Catalog table `table`, and what Unity Catalog vends for its storage, the credentials renewed

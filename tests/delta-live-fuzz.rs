@@ -30,11 +30,11 @@ use arrow_array::{Array, RecordBatch};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde_json::{Map, Value, json};
 use smeltr::io::parquet::Columns;
+use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
     AccessKey, Compression, DeltaDestinationConfig, DestinationKind, S3Access, SecretRef, UnityCatalogTable,
 };
 use smeltr::io::{Destination, Dispatched, OwnedRecord};
-use smeltr::topology::secrets::HeldSecrets;
 use tokio_util::bytes::Bytes;
 
 const BUCKET: &str = "delta-live";

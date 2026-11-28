@@ -17,9 +17,9 @@ use std::time::Duration;
 
 use smeltr::format::encoding::Encoding;
 use smeltr::io::kafka::{KafkaDestination, KafkaSource, total_partitions};
+use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{KafkaDestinationConfig, KafkaProps, KafkaSourceConfig, StartPosition, Tls};
 use smeltr::io::{Destination, OutgoingRecord, OwnedRecord};
-use smeltr::topology::secrets::HeldSecrets;
 use std::borrow::Cow;
 
 use rdkafka::config::ClientConfig;

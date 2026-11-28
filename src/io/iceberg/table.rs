@@ -45,10 +45,10 @@ use crate::io::files::{
 };
 use crate::io::objects::{self, RENEW_BEFORE, Signing};
 use crate::io::parquet;
+use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{CatalogSignIn, Compression, IcebergDestinationConfig, Records, S3Access};
 use crate::io::table::{ROW_GROUP_BYTES, one_record};
 use crate::io::vended::Vended;
-use crate::topology::secrets::HeldSecrets;
 
 /// The schemes of an S3 location.
 const S3_SCHEMES: [&str; 3] = ["s3", "s3a", "s3n"];
@@ -142,14 +142,8 @@ fn assemble(
         parts_in_flight: config.in_flight,
         encoders: crate::startup_config::worker_thread_limit(),
     };
-    Ok(FileDestination::new(
-        "iceberg",
-        subject,
-        files,
-        store,
-        runtime,
-        Box::new(committer),
-    ))
+    FileDestination::new("iceberg", subject, files, store, runtime, Box::new(committer))
+        .map_err(|e| IoError::transient(e.to_string()))
 }
 
 /// A client of the catalog `config` names, signed in as it says. An AWS signature is made on `runtime`.

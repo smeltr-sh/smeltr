@@ -246,10 +246,10 @@ fn a_stored_credential_the_leader_has_not_sent_yet_is_a_clear_error() {
             version: 7,
         },
     ));
-    let mut stale = smeltr::topology::secrets::HeldSecrets::default();
+    let mut stale = smeltr::io::secrets::HeldSecrets::default();
     stale.set_stored([("kafka-west-sasl".to_string(), 6, "old".to_string())]);
 
-    for held in [smeltr::topology::secrets::HeldSecrets::default(), stale] {
+    for held in [smeltr::io::secrets::HeldSecrets::default(), stale] {
         let err = KafkaDestination::new(
             &KafkaDestinationConfig {
                 payload: smeltr::plan::config::Payload::Record,
@@ -1925,7 +1925,7 @@ fn live_an_event_hubs_source_reads_and_commits_through_the_kafka_endpoint() {
     let smeltr::io::settings::SourceKind::Kafka(config) = &system.topology.sources[0].kind else {
         panic!("an eventHubs source loads as a Kafka source");
     };
-    let mut secrets = smeltr::topology::secrets::HeldSecrets::default();
+    let mut secrets = smeltr::io::secrets::HeldSecrets::default();
     secrets.set_stored([("event-hubs".to_string(), 1, EVENT_HUBS_EMULATOR.to_string())]);
 
     // Sent with the same settings the source signs in with, the password written out.
@@ -2202,7 +2202,7 @@ fn live_an_event_hubs_start_moved_to_a_time_skips_what_came_before() {
         panic!("an eventHubs source loads as a Kafka source");
     };
     let mut config = config.clone();
-    let mut secrets = smeltr::topology::secrets::HeldSecrets::default();
+    let mut secrets = smeltr::io::secrets::HeldSecrets::default();
     secrets.set_stored([("event-hubs".to_string(), 1, EVENT_HUBS_EMULATOR.to_string())]);
     let mut props = config.props.clone();
     props.credentials.clear();

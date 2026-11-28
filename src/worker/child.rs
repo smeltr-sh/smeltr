@@ -163,7 +163,7 @@ enum ToRuntime {
 #[derive(Clone, Default)]
 pub(crate) struct Runtime {
     pub(crate) captures: Arc<super::capture::session::Captures>,
-    pub(crate) secrets: crate::topology::secrets::HeldSecrets,
+    pub(crate) secrets: crate::io::secrets::HeldSecrets,
     pub(crate) registry: Arc<crate::metrics::Metrics>,
     pub(crate) held: Arc<super::held::Held>,
     pub(crate) sender_fields: crate::runtime::streams::SenderEdits,
