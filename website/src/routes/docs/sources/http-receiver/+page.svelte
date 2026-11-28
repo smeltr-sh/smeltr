@@ -80,8 +80,10 @@
 
   <h2 id="fields-it-gives">Fields it gives</h2>
   <p>
-    Each record holds its text exactly as the sender wrote it. <code>__source.remote</code> holds the
-    IP address the request came from: the balancer's, when one is in front of the workers.
+    Each record's <code>__source.bytes</code> is what the sender sent for it, and its
+    <code>_raw</code> is that decoded as <code>encoding</code> says, or absent when
+    <code>encoding</code> is <code>none</code>. <code>__source.remote</code> holds the IP address the
+    request came from: the balancer's, when one is in front of the workers.
   </p>
   <FieldsTable names={kind(SOURCES, 'httpReceiver').fields ?? []} />
 

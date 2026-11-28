@@ -204,10 +204,10 @@ EOF`;
   <h2 id="fields-it-gives">Fields it gives</h2>
   <p>
     Each message is a record. Its <code>__source.bytes</code> is the message as the sender sent it,
-    and its <code>_raw</code> is that decoded as <code>encoding</code> says, or absent with
-    <code>encoding</code> <code>none</code>. <code>__source.remote</code> holds the address the
-    sender's connection or datagram came from. A destination with format <code>bytes</code> writes each
-    message's bytes as they arrived.
+    and its <code>_raw</code> is that decoded as <code>encoding</code> says, or absent when
+    <code>encoding</code> is <code>none</code>. <code>__source.remote</code> holds the address the
+    sender's connection or datagram came from. A destination whose format is <code>bytes</code> writes
+    each message's bytes as they arrived.
   </p>
   <FieldsTable names={kind(SOURCES, 'socketReceiver').fields ?? []} />
 
