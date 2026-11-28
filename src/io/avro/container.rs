@@ -21,7 +21,7 @@ use parquet::file::metadata::ParquetMetaData;
 use super::{Parsed, parsed_schema_of, row_of};
 use crate::io::OwnedRecord;
 use crate::io::files::{FileEncoder, FileFormat, FileRow, Partition, admit_columns};
-use crate::io::object_source::{GZIP_DECODER, decoder_bytes, zstd_frames};
+use crate::io::object_source::{ZSTD_DECODER, zstd_frames};
 use crate::io::parquet::Schema as Columns;
 use crate::io::settings::{Compression, GzipLevel};
 
@@ -98,13 +98,13 @@ impl Codec {
         }
     }
 
-    /// What its decoder holds while it decompresses `data`, besides the window of each zstandard frame, which is held
+    /// What its decoder holds while it decompresses a block, besides the window of each zstd frame, which is held
     /// as the frame is reached.
-    fn decoder_bytes(self, data: &[u8]) -> u64 {
+    fn decoder_bytes(self) -> u64 {
         match self {
             Codec::Null | Codec::Snappy => 0,
-            Codec::Deflate => GZIP_DECODER,
-            Codec::Zstandard => decoder_bytes(data),
+            Codec::Deflate => crate::io::gzip::INFLATE_STATE_BYTES as u64,
+            Codec::Zstandard => ZSTD_DECODER,
         }
     }
 
@@ -286,7 +286,7 @@ impl Container {
             grew.set(grew.get() + bytes);
             Ok(())
         };
-        decoder(self.codec.decoder_bytes(&data))?;
+        decoder(self.codec.decoder_bytes())?;
         let data = self.codec.decompress(data, max, &buffer, &decoder)?;
         // Uncompressed, its bytes are the ones already held.
         let (held, gone) = match self.codec {

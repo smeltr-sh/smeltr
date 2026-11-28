@@ -578,7 +578,7 @@ fn a_zstandard_block_holds_the_window_of_each_frame_before_it_decodes_it() {
 }
 
 #[test]
-fn a_deflate_decoder_holds_about_what_gzip_decoder_says() {
+fn a_deflate_decoder_holds_about_what_its_state_takes() {
     use std::io::{Read, Write};
     let data: Vec<u8> = (0..8u32 << 20).map(|i| (i % 251) as u8 ^ (i >> 13) as u8).collect();
     let mut deflate = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::new(6));
@@ -592,11 +592,31 @@ fn a_deflate_decoder_holds_about_what_gzip_decoder_says() {
     while decoder.read(&mut out).unwrap() > 0 {
         most = most.max(crate::core::buffer::allocated_bytes().saturating_sub(before));
     }
-    let said = crate::io::object_source::GZIP_DECODER as usize;
+    let said = crate::io::gzip::INFLATE_STATE_BYTES;
     assert!(
         (said / 2..=said).contains(&most),
-        "a deflate decoder held {most} bytes, GZIP_DECODER says {said}"
+        "a deflate decoder held {most} bytes, INFLATE_STATE_BYTES says {said}"
     );
+}
+
+#[test]
+fn a_compressed_block_longer_than_the_most_once_decompressed_is_refused() {
+    for codec in [
+        apache_avro::Codec::Deflate(Default::default()),
+        apache_avro::Codec::Zstandard(Default::default()),
+    ] {
+        let file = container_file(codec, &[0; 10_000]);
+        let read = |max: u64| {
+            let mut input = &file[..];
+            let container = container::Container::open(&mut input).unwrap();
+            container
+                .block(&mut input, max, &|_| Ok(()))
+                .map(|block| block.unwrap().bytes())
+        };
+        // Each value a long of 0, one byte, so the block decompresses to 10,000 bytes.
+        assert_eq!(read(10_000), Ok(10_000), "{codec:?}");
+        assert!(read(9_999).err().unwrap().contains("more than 9999 bytes"), "{codec:?}");
+    }
 }
 
 #[test]

@@ -69,14 +69,15 @@ const RECEIVE_WAIT: Duration = Duration::from_secs(20);
 /// they frame and those they queued. A fetch ahead waits for room.
 const ROOM: u64 = AHEAD as u64 * (CHUNK + QUEUED);
 
-/// What gzip's decoder holds, with the buffer it is read through, measured in this build.
-pub(crate) const GZIP_DECODER: u64 = 96 * 1024;
+/// What gzip's decoder holds: igzip's state, the 8 KiB buffer it is read through, and 1 KiB for the readers around that
+/// buffer.
+const GZIP_DECODER: u64 = crate::io::gzip::INFLATE_STATE_BYTES as u64 + 9 * 1024;
 
 /// What snappy's frame decoder holds, with the buffer it is read through, measured in this build.
 const SNAPPY_DECODER: u64 = 160 * 1024;
 
 /// What zstd's decoder holds beyond its window, measured in this build.
-const ZSTD_DECODER: u64 = 512 * 1024;
+pub(crate) const ZSTD_DECODER: u64 = 512 * 1024;
 
 /// The largest window zstd decodes by default.
 const ZSTD_WINDOW: u64 = 1 << 27;
@@ -1395,7 +1396,7 @@ impl Drop for Fetched {
 
 /// What the decoder for a stream whose first bytes are `magic` holds. A frame whose header is cut short is taken at
 /// its largest.
-pub(crate) fn decoder_bytes(magic: &[u8]) -> u64 {
+fn decoder_bytes(magic: &[u8]) -> u64 {
     if magic.starts_with(&[0x1f, 0x8b]) {
         GZIP_DECODER
     } else if magic.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
