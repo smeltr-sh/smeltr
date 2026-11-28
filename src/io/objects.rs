@@ -313,7 +313,7 @@ struct ObjectsPartitioner {
     part_of: Option<PartOf>,
 }
 
-/// Each route's record, as its index in the destination's schemas: routes whose records are the same share files.
+/// Each route's record, as its index in the destination's schemas: routes whose record types are equal share files.
 type PartOf = HashMap<Option<u32>, usize>;
 
 impl Partitioner for ObjectsPartitioner {
