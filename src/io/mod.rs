@@ -88,7 +88,7 @@ pub fn build_source(
     registry: &std::sync::Arc<crate::metrics::Metrics>,
     subjects: &std::sync::Arc<crate::metrics::Subjects>,
     secrets: &crate::io::secrets::HeldSecrets,
-    receivers: Option<&std::sync::Arc<crate::egress::QueuePool>>,
+    receivers: Option<&std::sync::Arc<crate::runtime::egress::QueuePool>>,
 ) -> Result<Box<dyn Source>, IoError> {
     use crate::io::settings::SourceKind;
     match kind {

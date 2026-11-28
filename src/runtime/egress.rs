@@ -28,10 +28,10 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::core::id::DestId;
-use crate::handoff::Ready;
 use crate::io::{BatchCompletion, BatchId, Destination, Dispatched, HeldRefusal, IoError, OwnedRecord, Rejection};
 use crate::metrics::MetricsHandle;
-use crate::worker::capture::{Captures, HeldAt};
+use crate::runtime::handoff::Ready;
+use crate::worker::capture::session::{Captures, HeldAt};
 use pacing::{Completion, Gate, Pacer};
 
 /// Which reader a delivery unit came from, and where its completion goes.
@@ -123,7 +123,7 @@ struct Queue {
     /// [`Egress::charging_senders`].
     sender_bytes: OnceLock<usize>,
     /// The captures told this destination is sent to here. See [`Egress::with_captures`].
-    captures: OnceLock<Arc<crate::worker::capture::Captures>>,
+    captures: OnceLock<Arc<crate::worker::capture::session::Captures>>,
     /// The deployment is stopping. See [`Egress::finish`].
     finishing: AtomicBool,
 }
@@ -517,7 +517,7 @@ impl Egress {
 
     /// Tell `captures` this destination is sent to here, until this is dropped: the transform threads copy what
     /// they finish for it into any capture opened there, and the egress thread the rows it refused and keeps.
-    pub fn with_captures(self, captures: Arc<crate::worker::capture::Captures>) -> Egress {
+    pub fn with_captures(self, captures: Arc<crate::worker::capture::session::Captures>) -> Egress {
         captures.send_to(&self.name);
         let _ = self.queue.captures.set(captures);
         self
@@ -653,7 +653,7 @@ fn run(
     let mut kept_reported: Option<u64> = None;
     let mut open_reported: Option<usize> = None;
     // Held while any are kept, so a capture at this destination waits to be shown them.
-    let mut holding: Option<crate::worker::capture::Holding> = None;
+    let mut holding: Option<crate::worker::capture::session::Holding> = None;
     // The pacing model, once the queue is paced: BBR, whose window is the queue's budget, and so what is in flight.
     let mut pacer: Option<Pacer> = None;
     // A delivery unit the pacing model held back: it goes before anything else once the model lets it.

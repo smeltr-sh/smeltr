@@ -2287,7 +2287,7 @@ fn the_worker_sizing_table_matches_the_engine() {
             "transform",
             (Some(m::LEAST_COLUMNAR_BYTES), Some(m::COLUMNAR_BYTES_PER_THREAD)),
         ),
-        ("lanes", (Some(m::LEAST_BATCH_BYTES), Some(m::TICK_MAX_BYTES))),
+        ("lanes", (Some(m::LEAST_BATCH_BYTES), Some(m::deploy::TICK_MAX_BYTES))),
         ("kafka", (Some(FetchBytes::MIN), Some(FetchBytes::MAX))),
         ("receiver", (None, Some(smeltr::io::receiver::INBOX_BYTES))),
         (

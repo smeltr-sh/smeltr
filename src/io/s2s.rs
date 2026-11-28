@@ -486,20 +486,18 @@ fn put_varint(mut n: u64, out: &mut Vec<u8>) {
 
 /// The zlib stream that follows [`COMPRESSED`], inflated as it arrives and never faster than its reader takes it.
 pub struct Inflate {
-    zlib: flate2::Decompress,
+    zlib: crate::io::gzip::Inflater,
     /// Compressed bytes pushed, inflated up to `read`.
     input: Vec<u8>,
     read: usize,
-    ended: bool,
 }
 
 impl Default for Inflate {
     fn default() -> Inflate {
         Inflate {
-            zlib: flate2::Decompress::new(true),
+            zlib: crate::io::gzip::Inflater::new(crate::io::gzip::Wrap::Zlib),
             input: Vec::new(),
             read: 0,
-            ended: false,
         }
     }
 }
@@ -508,6 +506,11 @@ impl Inflate {
     /// The memory it holds for compressed bytes not yet inflated.
     pub(crate) fn memory(&self) -> usize {
         self.input.capacity()
+    }
+
+    /// Whether the zlib stream has ended.
+    fn ended(&self) -> bool {
+        self.zlib.ended()
     }
 
     pub fn push(&mut self, compressed: &[u8]) {
@@ -523,10 +526,9 @@ impl Inflate {
     /// it added. A small input can inflate to far more than its size, so `limit` is what bounds the memory it costs.
     pub fn inflate(&mut self, out: &mut Vec<u8>, limit: usize) -> Result<usize, Malformed> {
         let start = out.len();
-        let mut used = self.read;
         while out.len() - start < limit {
-            if self.ended {
-                if used < self.input.len() {
+            if self.zlib.ended() {
+                if self.read < self.input.len() {
                     return Err(Malformed {
                         at: self.zlib.total_in(),
                         what: "bytes after the end of the compressed stream".to_string(),
@@ -535,36 +537,22 @@ impl Inflate {
                 break;
             }
             let room = (limit - (out.len() - start)).min(64 * 1024);
-            let (before_in, before_out) = (self.zlib.total_in(), self.zlib.total_out());
-            // Called with nothing left to read too: zlib may hold output it had no room for.
-            let status = decompress_into(&mut self.zlib, &self.input[used..], out, room).map_err(|e| Malformed {
+            let len = out.len();
+            out.resize(len + room, 0);
+            // Called with nothing left to read too: igzip may hold output it had no room for.
+            let inflated = self.zlib.inflate(&self.input[self.read..], &mut out[len..]);
+            let (read, wrote) = inflated.map_err(|e| Malformed {
                 at: self.zlib.total_in(),
-                what: format!("the compressed stream does not inflate: {e}"),
+                what: format!("the compressed stream does not decompress: {e}"),
             })?;
-            used += (self.zlib.total_in() - before_in) as usize;
-            self.ended = status == flate2::Status::StreamEnd;
-            if self.zlib.total_in() == before_in && self.zlib.total_out() == before_out {
+            out.truncate(len + wrote);
+            self.read += read;
+            if read == 0 && wrote == 0 {
                 break;
             }
         }
-        self.read = used;
         Ok(out.len() - start)
     }
-}
-
-/// Inflates `input` onto the end of `out`, at most `room` bytes of it.
-fn decompress_into(
-    zlib: &mut flate2::Decompress,
-    input: &[u8],
-    out: &mut Vec<u8>,
-    room: usize,
-) -> Result<flate2::Status, flate2::DecompressError> {
-    let len = out.len();
-    out.resize(len + room, 0);
-    let before = zlib.total_out();
-    let status = zlib.decompress(input, &mut out[len..], flate2::FlushDecompress::Sync);
-    out.truncate(len + (zlib.total_out() - before) as usize);
-    status
 }
 
 /// The signature's first field, NUL-padded to 128 bytes.
@@ -682,7 +670,7 @@ pub(crate) fn read_compressed(bytes: &[u8], max: usize) -> Result<Option<(Messag
             "a compressed message that inflates past the {max} bytes this receiver takes"
         )));
     }
-    if !inflate.ended {
+    if !inflate.ended() {
         return Err(refused("a zlib stream that does not end with its frame".to_string()));
     }
     let message = pairs(&body, u32::from_le_bytes).map_err(refused)?;
