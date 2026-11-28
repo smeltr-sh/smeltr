@@ -23,6 +23,7 @@ use crate::plan::config::{
     CompileError, DeclaredField, FunctionKind, GrokPatterns, LookupOutput, LookupSource, MatchKind, Multiplicity,
     ParserKind, PipelineConfig, Step, TimeSource,
 };
+use crate::plan::fields::{Placement, SourceMeta};
 use crate::plan::lower;
 use crate::plan::parse_call::{ParseCall, matcher_keys};
 use crate::plan::resolve::{
@@ -30,7 +31,6 @@ use crate::plan::resolve::{
     describe_expr, fits, holds_null, is_condition, lay_key, member_ir, object_key, refuse_variant, resolve, source_ir,
     split_struct, unclaimed_ir, undeclared_use, variant_use, widen_to,
 };
-use crate::plan::topology::{Placement, SourceMeta};
 use crate::plan::tree::{self, Node, Object, Place};
 
 /// The error for a declaration of `name`, a local.
@@ -705,7 +705,7 @@ pub fn compile(p: &PipelineConfig, meta: &SourceMeta) -> Result<Plan, Vec<Compil
         step_ids: p.step_ids.clone(),
         id_label: p.id.to_string(),
         placement_slots: Placement::ALL.map(|p| c.syms.lookup(p.field())),
-        id_out_slot: c.syms.lookup(crate::plan::topology::DOC_ID),
+        id_out_slot: c.syms.lookup(crate::plan::fields::DOC_ID),
         slot_layout: c.syms.layout,
         instrs: c.instrs,
         provenance: c.syms.origins,
@@ -4767,7 +4767,7 @@ fn liveness(plan: &mut Plan) {
     // `__source.bytes` is the record as read, as large as the record. A destination reads it from the record a row
     // came from, so it is held only while a step reads it: an unroll copies none of it into the rows it makes, and a
     // preview or a capture shows none on them.
-    let payload = plan.tree.leaf(crate::plan::topology::SOURCE_BYTES);
+    let payload = plan.tree.leaf(crate::plan::fields::SOURCE_BYTES);
     let runtime_filled = plan.ingest_slots;
     for slot in plan
         .tree
@@ -4865,7 +4865,7 @@ mod tests {
     use crate::core::ctx::Ctx;
     use crate::core::error::ErrorSink;
     use crate::plan::config::{FunctionConfig, PipelineConfig};
-    use crate::plan::topology::SourceMeta;
+    use crate::plan::fields::SourceMeta;
 
     fn eval_pipeline(assignments: &[(&str, &str)]) -> PipelineConfig {
         PipelineConfig {
@@ -5246,7 +5246,7 @@ mod tests {
             below(&DataType::Duration).iter().all(|s| clear.contains(s)),
             "{clear:?}"
         );
-        let payload = plan.tree.leaf(crate::plan::topology::SOURCE_BYTES).unwrap();
+        let payload = plan.tree.leaf(crate::plan::fields::SOURCE_BYTES).unwrap();
         assert!(clear.contains(&payload), "{clear:?}");
     }
 
@@ -5263,7 +5263,7 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        let payload = plan.tree.leaf(crate::plan::topology::SOURCE_BYTES).unwrap();
+        let payload = plan.tree.leaf(crate::plan::fields::SOURCE_BYTES).unwrap();
         assert!(!clear.contains(&payload), "{clear:?}");
     }
 

@@ -57,9 +57,9 @@ use super::{ChunkRows, CommitMap, IoError, RecordChunk, RecordChunkBuilder, Sour
 use crate::egress::QueuePool;
 use crate::format::json::write_json_string;
 use crate::format::json_scan::{Next, Reader};
-use crate::plan::topology::{
-    ApiRecords, ConnectionLimits, HeldSecrets, Listen, Receiver, ReceiverConfig, Signal, SourceMeta, Transport,
-};
+use crate::io::settings::{ApiRecords, ConnectionLimits, Listen, Receiver, ReceiverConfig, Transport};
+use crate::plan::fields::{Signal, SourceMeta};
+use crate::topology::secrets::HeldSecrets;
 
 /// Where a receiver answers whether it takes requests: 200 while it does, 503 while it is busy, blocked or stopping.
 /// What a balancer's health check or a Kubernetes readiness probe asks.
@@ -880,7 +880,7 @@ fn rows_chunk(taken: Vec<Queued>, meta: &SourceMeta) -> Vec<SourceRecord> {
             Payload::Chunk(..) => unreachable!("a poll's records are all of one protocol"),
         })
         .collect();
-    let mismatch = |name: &crate::plan::topology::Entry, ty: &DataType| -> ! {
+    let mismatch = |name: &crate::plan::fields::Entry, ty: &DataType| -> ! {
         unreachable!("{name} is a {ty}, and a row gave it otherwise")
     };
     let columns = (meta.record().iter().enumerate())
@@ -3012,7 +3012,7 @@ fn split(records: &ApiRecords, body: Vec<u8>) -> Result<Records, String> {
 
 /// What a receiver serves: its certificate and key, and, when it names authorities, a sender's certificate required
 /// to chain to one of them. It offers no application protocol: the caller adds what it speaks.
-fn server_tls(tls: &crate::plan::topology::Tls, secrets: &HeldSecrets) -> Result<rustls::ServerConfig, IoError> {
+fn server_tls(tls: &crate::io::settings::Tls, secrets: &HeldSecrets) -> Result<rustls::ServerConfig, IoError> {
     let named = |what: &str| format!("{}: {what}", tls.of);
     // Save-time validation refuses a receiver that names no certificate.
     let super::trust::Presented { chain, key, .. } = super::trust::presented(tls, secrets)?
@@ -3036,7 +3036,7 @@ pub(crate) fn serving_tls(
     chain: Vec<rustls::pki_types::CertificateDer<'static>>,
     key: rustls::pki_types::PrivateKeyDer<'static>,
     authorities: Option<Vec<rustls::pki_types::CertificateDer<'static>>>,
-    senders: &crate::plan::topology::Senders,
+    senders: &crate::io::settings::Senders,
 ) -> Result<rustls::ServerConfig, (Option<&'static str>, String)> {
     let provider = crate::crypto::in_use();
     let builder = rustls::ServerConfig::builder_with_provider(provider.clone())
@@ -4631,7 +4631,7 @@ mod tests {
             value: key.serialize_pem(),
             chain: Some(certificate.pem()),
         }]);
-        let serving = crate::plan::topology::Tls {
+        let serving = crate::io::settings::Tls {
             of: "source \"receiver\"".into(),
             certificate: Some("receiver".into()),
             authorities: None,
