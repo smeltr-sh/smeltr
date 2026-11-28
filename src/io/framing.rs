@@ -482,8 +482,8 @@ impl Framer {
         }
     }
 
-    /// Whether a frame of nothing but whitespace is no frame: a syslog message and a line breaker's event, as Splunk
-    /// skips one. A line, a counted frame and an object are what was sent, blank or not.
+    /// Whether this framing drops a frame of nothing but whitespace: syslog messages, a line breaker's events (as
+    /// Splunk's are) and an `object` do. A line or a counted frame is what was sent, blank or not.
     fn skips_blanks(&self) -> bool {
         matches!(self.cuts, Cuts::Syslog | Cuts::Breaks | Cuts::Object)
     }
