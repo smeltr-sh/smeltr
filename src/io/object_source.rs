@@ -1063,8 +1063,8 @@ fn frames(
 
 /// Reads `lines` as an Avro container file, sending its schema and then its values framed with `id`, about
 /// [`READ_AHEAD`] bytes of them at a time, and first taking what each block and its records hold of `shared`'s
-/// holdings. A block whose values, framed, take more than `max_record` bytes makes the object unreadable. An empty
-/// object sends nothing.
+/// holdings. A block whose values outnumber its bytes makes the object unreadable if the surplus values, framed, would
+/// take more than `max_record` bytes. An empty object sends nothing.
 fn values(
     lines: &mut dyn BufRead,
     id: u32,
@@ -1081,13 +1081,14 @@ fn values(
     let prefix = avro::prefix(id);
     while let Some(block) = container.block(lines, max_record, &mut |bytes| shared.hold(bytes, runtime))? {
         shared.free(block.gone);
-        // A value may take no bytes, so a block's count alone can ask for any number of records.
-        let framed = (block.count() as u64)
-            .saturating_mul(avro::HEADER as u64)
-            .saturating_add(block.bytes() as u64);
-        if framed > max_record {
+        // A value may take no bytes, so a block's count alone can ask for any number of records. Each value beyond one a
+        // byte frames to a header alone, and those must fit the longest record.
+        let empty = block.count().saturating_sub(block.bytes()) as u64;
+        if empty.saturating_mul(avro::HEADER as u64) > max_record {
             return Err(format!(
-                "an Avro block whose values, framed, take more than {max_record} bytes"
+                "an Avro block of {} values in {} bytes, too many to frame within {max_record} bytes",
+                block.count(),
+                block.bytes()
             ));
         }
         // Bytes held for values not yet framed, taken READ_AHEAD at a time so one hold serves many.
@@ -1351,9 +1352,9 @@ impl Drop for Fetched {
     }
 }
 
-/// What the decoder for an object whose first bytes are `magic` holds. A frame whose header is cut short is taken at
+/// What the decoder for a stream whose first bytes are `magic` holds. A frame whose header is cut short is taken at
 /// its largest.
-fn decoder_bytes(magic: &[u8]) -> u64 {
+pub(crate) fn decoder_bytes(magic: &[u8]) -> u64 {
     if magic.starts_with(&[0x1f, 0x8b]) {
         GZIP_DECODER
     } else if magic.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
@@ -1684,9 +1685,9 @@ mod tests {
     }
 
     #[test]
-    fn an_avro_block_whose_values_framed_are_too_long_is_unreadable() {
+    fn an_avro_block_of_too_many_values_that_take_no_bytes_is_unreadable() {
         // A null takes no bytes, so a block of no bytes may count any number of them.
         let file = avro_file(r#""null""#, 1 << 60, &[]);
-        assert!(avro_values(&file).unwrap_err().contains("framed, take more than"));
+        assert!(avro_values(&file).unwrap_err().contains("values in 0 bytes"));
     }
 }

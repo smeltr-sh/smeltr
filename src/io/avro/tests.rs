@@ -538,6 +538,28 @@ fn a_container_block_takes_of_hold_what_it_holds_before_it_holds_it() {
 }
 
 #[test]
+fn a_deflate_decoder_holds_about_what_deflate_decoder_says() {
+    use std::io::{Read, Write};
+    let data: Vec<u8> = (0..8u32 << 20).map(|i| (i % 251) as u8 ^ (i >> 13) as u8).collect();
+    let mut deflate = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::new(6));
+    deflate.write_all(&data).unwrap();
+    let deflate = deflate.finish().unwrap();
+    // Read as `Container::block` reads a block, into a buffer already allocated, so only the decoder's bytes are counted.
+    let mut out = vec![0; 64 * 1024];
+    let before = crate::core::buffer::allocated_bytes();
+    let mut decoder = flate2::read::DeflateDecoder::new(deflate.as_slice());
+    let mut most = 0;
+    while decoder.read(&mut out).unwrap() > 0 {
+        most = most.max(crate::core::buffer::allocated_bytes().saturating_sub(before));
+    }
+    let said = container::DEFLATE_DECODER as usize;
+    assert!(
+        (said / 2..=said).contains(&most),
+        "a deflate decoder held {most} bytes, DEFLATE_DECODER says {said}"
+    );
+}
+
+#[test]
 fn a_container_file_that_does_not_hold_is_refused() {
     let file = container_file(apache_avro::Codec::Null, &[1, 2]);
     assert!(container_values(b"Obj").unwrap_err().contains("too short"));

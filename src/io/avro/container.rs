@@ -20,8 +20,12 @@ use parquet::file::metadata::ParquetMetaData;
 use super::{Parsed, parsed_schema_of, row_of};
 use crate::io::OwnedRecord;
 use crate::io::files::{FileEncoder, FileFormat, FileRow, Partition, admit_columns};
+use crate::io::object_source::decoder_bytes;
 use crate::io::parquet::Schema as Columns;
 use crate::plan::topology::Compression;
+
+/// What deflate's decoder holds, with the buffer it reads through. A test measures it.
+pub(super) const DEFLATE_DECODER: u64 = 96 * 1024;
 
 /// What every container file starts with.
 const MAGIC: &[u8; 4] = b"Obj\x01";
@@ -88,6 +92,16 @@ impl Codec {
                 out
             }
             Codec::Zstandard => zstd::bulk::compress(data, level.into()).expect("a Vec takes every byte"),
+        }
+    }
+
+    /// What its decoder holds while it decompresses `data`. A zstandard decoder holds a window that the header of
+    /// `data`'s frame names.
+    fn decoder_bytes(self, data: &[u8]) -> u64 {
+        match self {
+            Codec::Null | Codec::Snappy => 0,
+            Codec::Deflate => DEFLATE_DECODER,
+            Codec::Zstandard => decoder_bytes(data),
         }
     }
 
@@ -162,7 +176,7 @@ pub(crate) struct Block {
     count: usize,
     /// The bytes taken of `hold` for its decompressed bytes.
     pub(crate) held: u64,
-    /// The bytes taken of `hold` for its compressed bytes, given back once it is decompressed.
+    /// The bytes taken of `hold` for its compressed bytes and its decoder, given back once it is decompressed.
     pub(crate) gone: u64,
 }
 
@@ -256,6 +270,8 @@ impl Container {
         if sync != self.sync {
             return Err("an Avro block whose sync marker is not its file's".to_string());
         }
+        let decoder = self.codec.decoder_bytes(&data);
+        hold(decoder)?;
         let mut grew = 0;
         let data = self.codec.decompress(data, max, &mut |bytes| {
             hold(bytes)?;
@@ -265,7 +281,7 @@ impl Container {
         // Uncompressed, its bytes are the ones already held.
         let (held, gone) = match self.codec {
             Codec::Null => (size, 0),
-            _ => (grew, size),
+            _ => (grew, size + decoder),
         };
         Ok(Some(Block {
             data,
