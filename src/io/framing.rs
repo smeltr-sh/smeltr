@@ -145,12 +145,12 @@ impl Framed {
     /// The payloads it holds, in order.
     pub(super) fn payloads(self) -> Vec<Vec<u8>> {
         let mut records = self.records;
-        let mut frames = Vec::new();
+        let mut payloads = Vec::new();
         while let Some((raw, _)) = records.pop() {
-            frames.push(raw);
+            payloads.push(raw);
         }
-        frames.reverse();
-        frames
+        payloads.reverse();
+        payloads
     }
 }
 
