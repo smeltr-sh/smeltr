@@ -275,6 +275,38 @@ fn a_record_too_big_to_decode_alone_is_refused_by_a_dlq_that_writes_the_record()
     assert_eq!(dest.sent().len(), 4, "the four records that fit were delivered");
 }
 
+/// Records no pipeline finished are decoded within the budget too: a batch too big to decode together is halved until
+/// each range fits, and every record arrives decoded.
+#[test]
+fn unprocessable_records_that_do_not_decode_together_are_halved_until_they_do() {
+    let limit = 2 * 1024 * 1024;
+    let budget = MemoryBudget::new(limit);
+    let raw = |i: usize| format!("{i}{}", "x".repeat(400_000));
+    let src = FakeSource::new((0..8).map(|i| record(&raw(i), i as i64)).collect::<Vec<_>>());
+    let (mut w, registry) = worker(vec![catch_all(0)], vec![pipeline(0, Vec::new())], &src, budget.clone());
+    let (dest, dlq) = (FakeDestination::new(), FakeDestination::new());
+    w.add_destination(target(DestId::new(0), &dest));
+    w.add_destination(target(DestId::new(1), &dlq));
+    w.transform.fault = Some(|| panic!("an injected fault: the batch is unprocessable"));
+    let topology = Arc::get_mut(&mut w.transform.topology).expect("a test worker's topology is its own");
+    topology.on_exception.answers[ExceptionKind::Unprocessable.index()] = Answer::Deliver(vec![DestId::new(1)]);
+    topology.payloads.insert(DestId::new(1), Payload::Record);
+
+    assert_eq!(tick(&mut w), 8, "every record committed");
+
+    let written: Vec<Vec<u8>> = dlq.sent().into_iter().map(|row| row.value).collect();
+    let expected: Vec<Vec<u8>> = (0..8)
+        .map(|i| format!(r#"{{"_raw":"{}"}}"#, raw(i)).into_bytes())
+        .collect();
+    assert!(written == expected, "every record, in order, decoded as `_raw`");
+    assert_eq!(
+        counter(&registry, "smeltr_rows_rejected_total"),
+        0,
+        "none was left undecoded"
+    );
+    assert!(budget.peak() <= limit, "the ceiling held: peaked at {}", budget.peak());
+}
+
 /// Under block, a record that will not fit alone holds its whole batch until the config changes: nothing of it is
 /// delivered, and nothing commits.
 #[test]
