@@ -17,6 +17,7 @@
   import ChevronIcon from './ChevronIcon.svelte';
   import { unreported } from './errors.svelte';
   import InlineError from './InlineError.svelte';
+  import { escapeTaken } from './escape';
   import PageHeader from './PageHeader.svelte';
   import {
     getConfig,
@@ -786,13 +787,10 @@
     if (stats && !(e.target as Element).closest('.node')) location.hash = '#/map';
   }
 
-  /** Escape narrows a widened panel, then clears the selection, unless a field or the search box
-   * is taking the key. */
+  /** Escape narrows a widened panel, then clears the selection, unless a field, a dialog or a
+   * popover is taking the key. */
   function onWindowKey(e: KeyboardEvent) {
-    if (e.key !== 'Escape' || !stats || e.defaultPrevented) return;
-    // An open help popover takes this Escape for itself.
-    if (document.querySelector(':popover-open')) return;
-    if ((e.target as Element).closest('input, textarea, select, [contenteditable]')) return;
+    if (e.key !== 'Escape' || !stats || e.defaultPrevented || escapeTaken(e)) return;
     location.hash = wide && selected ? hashOf(selected, panelTab, lastRange, false) : '#/map';
   }
 
