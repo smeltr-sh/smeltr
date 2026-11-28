@@ -371,7 +371,6 @@ pub(super) fn to_framing(dto: &FramingSettingsDto, default: FramingDto) -> Frami
             .map_or(Framing::Lines, Framing::LineBreaker),
         FramingDto::Syslog => Framing::Syslog(dto.line_breaker.as_deref().and_then(to_line_breaker)),
         FramingDto::Object => Framing::Object,
-        FramingDto::JsonArray => Framing::JsonArray(dto.array_at.clone().unwrap_or_default()),
         FramingDto::EscapedLines => Framing::EscapedLines,
         // Validation refused a length prefix or a fixed size that is absent or out of range.
         FramingDto::LengthPrefix => {
@@ -1303,15 +1302,6 @@ pub(super) fn check_framing(check: FramingCheck<'_>, errors: &mut ItemErrors<'_>
         (_, Some(_)) => errors
             .at("fixedBytes")
             .push(format!("{what} sets fixedBytes, which only fixed framing reads")),
-    }
-    match (framing, &dto.array_at) {
-        (FramingDto::JsonArray, Some(at)) if !at.is_empty() && !at.starts_with('/') => errors.at("arrayAt").push(
-            format!("{what} reads the array at {at:?}, which is not a JSON pointer; one starts with /, as /data"),
-        ),
-        (FramingDto::JsonArray, _) | (_, None) => {}
-        (_, Some(_)) => errors
-            .at("arrayAt")
-            .push(format!("{what} sets arrayAt, which only jsonArray framing reads")),
     }
 }
 

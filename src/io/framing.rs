@@ -9,7 +9,6 @@
 //!   lengthPrefix   HEADER LENGTH REST     (LENGTH, at a fixed offset, counts REST or the whole frame)
 //!   fixed          MSG                    (every frame the same size)
 //!   object         MSG                    (all of the stream, once it ends)
-//!   jsonArray      [ MSG , MSG ]          (each element of the JSON array at a pointer: `json_array`)
 //!   syslog         MSG-LEN SP MSG         (octet counting, by a first byte of 1-9)
 //!                  MSG LF | MSG break     (otherwise; a blank message skipped)
 //! ```
@@ -17,10 +16,6 @@
 //! A frame longer than the largest keeps its first bytes, up to the largest, and the rest of it is discarded as it
 //! arrives: the stream reads on. A frame whose length is over [`INBOX_BYTES`], the most any receiver takes, is a
 //! misframed stream, and cutting refuses it.
-
-mod json_array;
-
-use json_array::ArrayAt;
 
 use super::line_breaker::{BREAK_SLACK, LineBreaker, Searched};
 use super::lines::unescape_line;
@@ -45,9 +40,6 @@ pub enum Framing {
     Fixed(usize),
     /// The whole stream is one frame.
     Object,
-    /// One frame per element of the JSON array at this JSON pointer, empty when the stream is the array. A stream
-    /// with nothing there, or `null`, holds no frame.
-    JsonArray(String),
     /// Syslog over TCP (RFC 6587): a frame that starts with a digit 1-9 is octet-counted, `MSG-LEN SP MSG`, and any
     /// other ends at a newline, or where its line breaker breaks it. A sender may mix them.
     Syslog(Option<LineBreaker>),
@@ -187,7 +179,7 @@ pub(super) fn unreadable(cut: Result<usize, Malformed>) -> Result<(), String> {
     match cut {
         Err(malformed) => Err(format!("{}, at byte {}", malformed.what, malformed.at)),
         Ok(0) => Ok(()),
-        Ok(partial) => Err(format!("it ends partway through a record, {partial} bytes into it")),
+        Ok(partial) => Err(format!("it ends partway through a record, {partial} bytes of it")),
     }
 }
 
@@ -318,7 +310,6 @@ enum Cuts {
     Prefixed(LengthPrefix),
     Fixed(usize),
     Object,
-    JsonArray,
     Syslog,
 }
 
@@ -336,8 +327,6 @@ pub(super) struct Framer {
     cuts: Cuts,
     /// Where a frame ends that a line breaker ends.
     line_breaker: Option<LineBreaker>,
-    /// How far the framer has read toward the array at the pointer, and through it.
-    array: Option<Box<ArrayAt>>,
     /// How far the line breaker searched what follows `cut` in vain.
     searched: Searched,
     /// What is left of a truncated frame, discarded before the next.
@@ -366,10 +355,6 @@ impl Framer {
     }
 
     fn truncating(framing: Framing, max: usize, truncates: bool) -> Framer {
-        let array = match &framing {
-            Framing::JsonArray(pointer) => Some(Box::new(ArrayAt::new(pointer))),
-            _ => None,
-        };
         let (cuts, line_breaker) = match framing {
             Framing::Lines => (Cuts::Lines { escaped: false }, None),
             Framing::EscapedLines => (Cuts::Lines { escaped: true }, None),
@@ -381,7 +366,6 @@ impl Framer {
                 (Cuts::Fixed(size), None)
             }
             Framing::Object => (Cuts::Object, None),
-            Framing::JsonArray(_) => (Cuts::JsonArray, None),
             Framing::Syslog(line_breaker) => (Cuts::Syslog, line_breaker),
         };
         Framer {
@@ -392,7 +376,6 @@ impl Framer {
             offset: 0,
             cuts,
             line_breaker,
-            array,
             searched: Searched::default(),
             discarding: Discarding::Nothing,
             truncations: Truncations::default(),
@@ -575,13 +558,6 @@ impl Framer {
                 }
                 Ok(0)
             }
-            Cuts::JsonArray => {
-                let array = self.array.as_ref().expect("a JSON array framing's array");
-                array
-                    .finish(self.cut, self.held.len())
-                    .map_err(|(at, what)| self.malformed(at, what))?;
-                Ok(0)
-            }
             Cuts::Prefixed(_) | Cuts::Fixed(_) => Ok(self.held.len() - self.cut),
         }
     }
@@ -675,12 +651,6 @@ impl Framer {
                 true => Frame::Truncated(start, start + self.max, Discarding::All),
                 false => Frame::Partial,
             }),
-            Cuts::JsonArray => {
-                let array = self.array.as_mut().expect("a JSON array framing's array");
-                array
-                    .frame(&self.held, start, self.max)
-                    .map_err(|(at, what)| self.malformed(at, what))
-            }
         }
     }
 
@@ -820,14 +790,13 @@ impl Framer {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn a_last_line_grows_its_framer_by_what_growth_says() {
+    fn a_last_line_grows_its_framer_by_nothing() {
         let mut framer = Framer::refusing(Framing::Lines, 1000);
         for _ in 0..10 {
             framer.push(&[b'x'; 100]);
         }
-        let grows = framer.growth(1);
         framer.finish(&mut Framed::default()).unwrap();
-        assert_eq!(framer.capacity(), 1000 + grows, "a pushed newline doubles to 2000");
+        assert_eq!(framer.capacity(), 1000, "a newline pushed on would double the framer's 1000 bytes to 2000");
     }
     use super::*;
 

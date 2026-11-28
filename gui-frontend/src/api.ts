@@ -1000,11 +1000,10 @@ export interface ListingSettings extends ReadFormat, FramingSettings {
 /** How a stream's bytes become records, an object source's objects, what a socket receiver's senders send over
  * TCP, an HTTP receiver's request bodies or an HTTP API's answers: one per line, the whole stream as one, one per
  * line unescaped as a `bytes` object destination wrote it, one per message or record that says its own length, one
- * per so many bytes, one per syslog message (RFC 6587), or one per element of the JSON array at `arrayAt`.
+ * per so many bytes, or one per syslog message (RFC 6587).
  * `lines` and `syslog` take the source's `lineBreaker`, a regex whose first capture group is where a record ends,
  * the group dropped, as Splunk's `LINE_BREAKER`; absent, a record ends at a line end. */
-export type Framing =
-  'lines' | 'object' | 'escapedLines' | 'lengthPrefix' | 'fixed' | 'syslog' | 'jsonArray';
+export type Framing = 'lines' | 'object' | 'escapedLines' | 'lengthPrefix' | 'fixed' | 'syslog';
 
 /** Mirrors `config_file::dto::FramingSettingsDto`. */
 export interface FramingSettings {
@@ -1015,8 +1014,6 @@ export interface FramingSettings {
   lengthPrefix?: LengthPrefix;
   /** `fixed` only, and required there: how many bytes every record is. */
   fixedBytes?: number;
-  /** `jsonArray` only: the JSON pointer to the array, such as `/data`. Absent when the stream is the array. */
-  arrayAt?: string;
 }
 
 /** Where a message's or record's length is and what it counts, mirroring `config_file::dto::LengthPrefixDto`. */

@@ -4020,14 +4020,6 @@ mod tests {
         assert_eq!(lines, [b"a".to_vec(), b"b".to_vec(), b"".to_vec(), b"c".to_vec()]);
         let whole = split(Framing::Object, b"{\"a\":1}").unwrap();
         assert_eq!(whole, [b"{\"a\":1}".to_vec()]);
-        let array = split(Framing::JsonArray("/events".into()), br#"{"events":[{"a":1}, 2]}"#).unwrap();
-        assert_eq!(array, [br#"{"a":1}"#.to_vec(), b"2".to_vec()]);
-        assert!(split(Framing::JsonArray(String::new()), b"not json").is_err());
-        assert!(split(Framing::JsonArray("/events".into()), br#"{"events": [1"#).is_err());
-        assert_eq!(
-            split(Framing::JsonArray("/events".into()), b"{}").unwrap(),
-            Vec::<Vec<u8>>::new()
-        );
     }
 
     /// A body takes from the receiver's holdings what it sent, not what it may send, and keeps it until it is let go.
