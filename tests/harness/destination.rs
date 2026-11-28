@@ -184,7 +184,7 @@ pub enum Broken {
 
 /// The credentials `topology`'s connectors name, by where each lives: what a worker asks for on their behalf. An
 /// identity's key is left out, being the identity's rather than the connector's.
-pub fn connector_secrets(topology: &smeltr::plan::topology::TopologyConfig) -> Vec<smeltr::plan::topology::SecretRef> {
+pub fn connector_secrets(topology: &smeltr::topology::TopologyConfig) -> Vec<smeltr::io::settings::SecretRef> {
     (topology.named_secrets.iter())
         .filter(|n| !n.what.contains(": the identity "))
         .map(|n| n.reference.clone())

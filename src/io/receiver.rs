@@ -46,6 +46,7 @@ use super::api::Records;
 use super::batch_wait::BatchWait;
 use super::connections::{self, Connections, Marked};
 use super::elastic_receiver;
+use super::framing::Framed;
 use super::hec;
 use super::line_breaker::LineBreaker;
 use super::otlp;
@@ -53,13 +54,13 @@ use super::prometheus;
 use super::raw::{RawRead, RawTap, Tapped, Tapping, offer_closed};
 use super::s2s_receiver;
 use super::socket_receiver;
-use super::{ChunkRows, CommitMap, IoError, RecordChunk, RecordChunkBuilder, Source, SourceRecord};
+use super::{ChunkRows, CommitMap, IoError, RecordChunk, Source, SourceRecord};
 use crate::egress::QueuePool;
 use crate::format::json::write_json_string;
 use crate::format::json_scan::{Next, Reader};
-use crate::plan::topology::{
-    ApiRecords, ConnectionLimits, HeldSecrets, Listen, Receiver, ReceiverConfig, Signal, SourceMeta, Transport,
-};
+use crate::io::secrets::HeldSecrets;
+use crate::io::settings::{ApiRecords, ConnectionLimits, Listen, Receiver, ReceiverConfig, Transport};
+use crate::plan::fields::{Signal, SourceMeta};
 
 /// Where a receiver answers whether it takes requests: 200 while it does, 503 while it is busy, blocked or stopping.
 /// What a balancer's health check or a Kubernetes readiness probe asks.
@@ -880,7 +881,7 @@ fn rows_chunk(taken: Vec<Queued>, meta: &SourceMeta) -> Vec<SourceRecord> {
             Payload::Chunk(..) => unreachable!("a poll's records are all of one protocol"),
         })
         .collect();
-    let mismatch = |name: &crate::plan::topology::Entry, ty: &DataType| -> ! {
+    let mismatch = |name: &crate::plan::fields::Entry, ty: &DataType| -> ! {
         unreachable!("{name} is a {ty}, and a row gave it otherwise")
     };
     let columns = (meta.record().iter().enumerate())
@@ -1084,8 +1085,8 @@ pub(super) enum Cutter {
     Events(hec::Events),
     /// Records cut already, each filed under its own.
     Each(s2s_receiver::Cuts),
-    /// Records cut already, filed under nothing.
-    Messages(super::framing::Messages),
+    /// Payloads framed already, filed under nothing.
+    Framed(Framed),
     Otlp(otlp::Export),
     Samples(prometheus::Samples),
     Documents(elastic_receiver::Documents),
@@ -1130,38 +1131,36 @@ impl Rest {
     /// The request as the reader takes it, with its size, which for byte records is what they hold once cut. `None`
     /// when it holds no record.
     fn of(records: Cutter) -> Option<(Rest, usize)> {
-        let mut out = RecordChunkBuilder::new();
         let mut filed = Vec::new();
-        let none: Arc<str> = Arc::from("");
-        let mut push = |record: &[u8]| out.push(record, 0, 0, none.clone(), None);
-        match records {
-            Cutter::Records(records) => records.each(push),
-            Cutter::Filed(records, under) => records.each(|record| {
-                push(record);
-                filed.push(under.clone());
+        let out = match records {
+            Cutter::Framed(framed) => framed,
+            Cutter::Records(records) => Framed::of(|out| records.each(|record| out.push(record))),
+            Cutter::Filed(records, under) => Framed::of(|out| {
+                records.each(|record| {
+                    out.push(record);
+                    filed.push(under.clone());
+                })
             }),
-            Cutter::Events(mut events) => {
-                while let Some((record, under)) = events.next_record() {
-                    push(&record);
-                    filed.push(Arc::new(under));
-                }
+            Cutter::Events(events) => {
+                let (framed, under) = events.into_parts();
+                filed.extend(under.into_iter().map(Arc::new));
+                framed
             }
-            Cutter::Documents(mut documents) => {
+            Cutter::Documents(mut documents) => Framed::of(|out| {
                 while let Some((record, under)) = documents.next_record() {
-                    push(&record);
+                    out.push(record);
                     filed.push(Arc::new(under));
                 }
-            }
-            Cutter::Each(cuts) => {
+            }),
+            Cutter::Each(cuts) => Framed::of(|out| {
                 for i in 0..cuts.len() {
-                    push(cuts.record(i));
+                    out.push(cuts.record(i));
                     filed.push(cuts.filed(i).cloned().unwrap_or_default());
                 }
-            }
-            Cutter::Messages(messages) => messages.each(push),
+            }),
             Cutter::Otlp(export) => return Rest::rows(RowCutter::Otlp(export)),
             Cutter::Samples(samples) => return Rest::rows(RowCutter::Samples(Box::new(samples))),
-        }
+        };
         if out.is_empty() {
             return None;
         }
@@ -1171,7 +1170,7 @@ impl Rest {
             .enumerate()
             .filter(|(i, under)| *i == 0 || !Arc::ptr_eq(under, &filed[i - 1]));
         let size = out.size() + shared.map(|(_, under)| filed_size(under)).sum::<usize>();
-        let rows = ChunkRows::new(out.into_chunk());
+        let rows = ChunkRows::new(out.into_records().into_chunk());
         Some((Rest::Chunk { rows, filed }, size))
     }
 
@@ -3038,7 +3037,7 @@ fn split(records: &ApiRecords, body: Vec<u8>) -> Result<Records, String> {
 
 /// What a receiver serves: its certificate and key, and, when it names authorities, a sender's certificate required
 /// to chain to one of them. It offers no application protocol: the caller adds what it speaks.
-fn server_tls(tls: &crate::plan::topology::Tls, secrets: &HeldSecrets) -> Result<rustls::ServerConfig, IoError> {
+fn server_tls(tls: &crate::io::settings::Tls, secrets: &HeldSecrets) -> Result<rustls::ServerConfig, IoError> {
     let named = |what: &str| format!("{}: {what}", tls.of);
     // Save-time validation refuses a receiver that names no certificate.
     let super::trust::Presented { chain, key, .. } = super::trust::presented(tls, secrets)?
@@ -3062,7 +3061,7 @@ pub(crate) fn serving_tls(
     chain: Vec<rustls::pki_types::CertificateDer<'static>>,
     key: rustls::pki_types::PrivateKeyDer<'static>,
     authorities: Option<Vec<rustls::pki_types::CertificateDer<'static>>>,
-    senders: &crate::plan::topology::Senders,
+    senders: &crate::io::settings::Senders,
 ) -> Result<rustls::ServerConfig, (Option<&'static str>, String)> {
     let provider = crate::crypto::in_use();
     let builder = rustls::ServerConfig::builder_with_provider(provider.clone())
@@ -4657,7 +4656,7 @@ mod tests {
             value: key.serialize_pem(),
             chain: Some(certificate.pem()),
         }]);
-        let serving = crate::plan::topology::Tls {
+        let serving = crate::io::settings::Tls {
             of: "source \"receiver\"".into(),
             certificate: Some("receiver".into()),
             authorities: None,

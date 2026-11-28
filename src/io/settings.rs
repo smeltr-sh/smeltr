@@ -1,11 +1,13 @@
+//! The settings of every kind of source and destination, as they are loaded from the config file.
+
 use std::collections::HashMap;
 
 use crate::core::id::{DestId, SourceId};
 use crate::format::encoding::Encoding;
+use crate::io::framing::Framing;
 use crate::metrics::MetricsSourceConfig;
 use crate::plan::config::{Answer, Payload};
-
-use super::*;
+use crate::plan::fields::{DOC_ID, Placement, Signal, SourceMeta};
 
 #[derive(Clone, Debug)]
 pub struct SourceConfig {
@@ -162,7 +164,7 @@ pub type SourceMetas = HashMap<SourceId, SourceMeta>;
 
 /// An unlisted source declares nothing. A default kind would compile clean against a source that is not that kind;
 /// declaring nothing can only refuse a name, never mislay one.
-pub(super) fn meta_of(metas: &SourceMetas, source: SourceId) -> SourceMeta {
+pub(crate) fn meta_of(metas: &SourceMetas, source: SourceId) -> SourceMeta {
     metas.get(&source).cloned().unwrap_or(SourceMeta::NONE)
 }
 
@@ -322,37 +324,6 @@ pub struct DestinationConfig {
     /// The answer to a record *this* destination refuses: the group's answer to `Refused`, or the destination's own.
     /// Never ignore or tag: no destination is left to carry the row.
     pub on_reject: Answer,
-}
-
-/// The `__destination` field that says where in a destination a row goes, named in that destination's own terms. Each
-/// destination reads one; a row may set several when its route delivers to several kinds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Placement {
-    Topic,
-    Index,
-    Prefix,
-}
-
-impl Placement {
-    pub const ALL: [Placement; 3] = [Placement::Topic, Placement::Index, Placement::Prefix];
-
-    /// Its name under `__destination`.
-    pub(crate) fn name(self) -> &'static str {
-        match self {
-            Placement::Topic => "topic",
-            Placement::Index => "index",
-            Placement::Prefix => "prefix",
-        }
-    }
-
-    /// The field a pipeline binds.
-    pub fn field(self) -> &'static str {
-        match self {
-            Placement::Topic => "__destination.topic",
-            Placement::Index => "__destination.index",
-            Placement::Prefix => "__destination.prefix",
-        }
-    }
 }
 
 /// Every DLQ a refusal at `dest` can reach, given each destination's own list: its DLQs, theirs, and so on, each once,
@@ -1079,27 +1050,6 @@ pub struct SocketReceiverConfig {
     pub framing: Framing,
 }
 
-/// Which of OpenTelemetry's signals an OTLP receiver takes. Each is records of its own fields.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum Signal {
-    #[default]
-    Logs,
-    Metrics,
-    Traces,
-}
-
-impl Signal {
-    /// Its name, as a receiver's `signal` setting names it.
-    pub fn name(self) -> &'static str {
-        match self {
-            Signal::Logs => "logs",
-            Signal::Metrics => "metrics",
-            Signal::Traces => "traces",
-        }
-    }
-}
-
 /// How an S2S receiver breaks what its forwarders send into events.
 #[derive(Clone, Debug, Default)]
 pub struct S2sReceiverConfig {
@@ -1399,8 +1349,6 @@ pub enum AfterCommit {
     Move { prefix: String },
 }
 
-pub use crate::io::framing::Framing;
-
 /// A Google Cloud Storage bucket. Objects take the bucket's default encryption.
 #[derive(Clone, Debug)]
 pub struct GcsStore {
@@ -1672,8 +1620,8 @@ impl Acks {
 /// Which HEC endpoint a destination sends to.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Endpoint {
-    /// `/services/collector/event`: each document in an envelope, its time, host, source and sourcetype read from the
-    /// document itself.
+    /// `/services/collector/event`: each document in an envelope, where its `_raw` is the event, its time, host, source
+    /// and sourcetype are read from the document, and every other member is an indexed field.
     #[default]
     Event,
     /// `/services/collector/raw`: each document as one line of text, which Splunk breaks and timestamps by its
@@ -1799,7 +1747,7 @@ mod tests {
             stall_after: std::time::Duration::from_secs(30),
             brokers: "k:9092".into(),
             default_topic: "t".into(),
-            service: crate::plan::topology::KafkaService::Kafka,
+            service: crate::io::settings::KafkaService::Kafka,
             tls: None,
             buffer_bytes: 200_000_001,
             props: KafkaProps {

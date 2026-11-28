@@ -1,4 +1,4 @@
-//! DTO -> `plan::config`/`plan::topology`: id resolution and structural validation (every reference resolves, every id
+//! DTO -> `plan::config`, `io::settings` and `topology`: id resolution and structural validation (every reference resolves, every id
 //! is unique in its scope, every field that must not be blank is not, every bound holds). Expression text passes
 //! through verbatim; `LoadedSystem::compile_topology` checks it with the compiler's own errors.
 //!
@@ -13,17 +13,16 @@ use std::path::PathBuf;
 use crate::core::column::DataType;
 use crate::core::error::{Category, ExceptionKind};
 use crate::core::id::{ById, DestId, FunctionId, SourceId};
+use crate::io::secrets::{NamedCertificate, NamedSecret};
+use crate::io::settings::{DestinationConfig, KafkaSourceConfig, SourceConfig, SourceKind};
 use crate::ops::timeparse;
 use crate::plan::config::{
     Answer, CsvConfig, DeclaredField, FunctionConfig, FunctionKind, GrokConfig, KvConfig, LookupAt, LookupFile,
     LookupOutput, LookupSource, MatchKind, Multiplicity, OnException, ParserKind, PipelineConfig, Step, TimeSource,
 };
 use crate::plan::parse_call::split_dots_default;
-use crate::plan::topology::{
-    DeliverRule, DestinationConfig, KafkaSourceConfig, NamedCertificate, NamedSecret, RouteConfig, SourceConfig,
-    SourceKind, TopologyConfig,
-};
 use crate::schema::Schema;
+use crate::topology::{DeliverRule, RouteConfig, TopologyConfig};
 
 use super::CURRENT_VERSION;
 use super::dto::*;
@@ -271,7 +270,7 @@ pub(crate) fn from_file_config_at(
         topology: TopologyConfig {
             named_secrets,
             named_certificates,
-            fitted: crate::plan::topology::Fitted {
+            fitted: crate::topology::Fitted {
                 sources: file
                     .sources
                     .iter()
@@ -673,7 +672,7 @@ pub fn fill_default_group_ids(sources: &mut [SourceDto], worker_group: &str) {
 
 /// The database `source` connects to: what Run reaches before the source declares the fields a load needs. `None`
 /// for a source that is not an SQL one.
-pub fn sql_connection(source: &SourceDto) -> Option<crate::plan::topology::SqlDatabase> {
+pub fn sql_connection(source: &SourceDto) -> Option<crate::io::settings::SqlDatabase> {
     let (_, sql) = source.kind.sql()?;
     Some(sql_database(sql, &format!("source {:?}", source.id)))
 }
@@ -697,10 +696,10 @@ fn to_source(dto: &SourceDto, id: SourceId) -> SourceConfig {
 }
 
 /// How `kind` reads its payloads as Avro, where its `format` is `"avro"`.
-fn to_avro_read(kind: &SourceKindDto) -> Option<crate::plan::topology::AvroRead> {
+fn to_avro_read(kind: &SourceKindDto) -> Option<crate::io::settings::AvroRead> {
     kind.read()
         .filter(|r| r.format == Some(crate::config_file::dto::SourceFormatDto::Avro))?;
-    Some(crate::plan::topology::AvroRead {
+    Some(crate::io::settings::AvroRead {
         registry: kind.schema_registry().map(to_registry),
         meta: kind.meta(),
     })
@@ -1440,7 +1439,7 @@ mod tests {
     /// port, under a place that names it.
     #[test]
     fn a_mysql_source_loads_as_a_postgres_source_does() {
-        use crate::plan::topology::{SecretRef, SqlDatabase};
+        use crate::io::settings::{SecretRef, SqlDatabase};
         let json = sql_config("mysql", "");
         assert!(sql_refusal(&json).is_empty(), "{}", sql_refusal(&json));
         let system = load_str(&json).expect("must load");
@@ -1467,7 +1466,7 @@ mod tests {
         assert!(place.starts_with("mysql://db.internal:3306/auth#"), "{place}");
         assert_eq!(
             sql.meta,
-            crate::plan::topology::SourceMeta::MYSQL
+            crate::plan::fields::SourceMeta::MYSQL
                 .declaring(vec![("event_id".into(), DataType::I64)])
                 .unwrap()
         );
@@ -1599,7 +1598,7 @@ mod tests {
     fn a_pipeline_with_a_call_step_compiles_end_to_end() {
         let json = two_pipeline_json(r#"{ "id": "c", "type": "call", "pipeline": "helper" }"#);
         let system = load_str(&json).unwrap();
-        crate::plan::compile::compile(&system.pipelines[0], &crate::plan::topology::SourceMeta::KAFKA)
+        crate::plan::compile::compile(&system.pipelines[0], &crate::plan::fields::SourceMeta::KAFKA)
             .unwrap_or_else(|e| panic!("expected the inlined pipeline to compile: {e:?}"));
     }
 
@@ -1623,7 +1622,7 @@ mod tests {
         }"#;
         let system = load_str(json).unwrap();
         for p in &system.pipelines {
-            crate::plan::compile::compile(p, &crate::plan::topology::SourceMeta::KAFKA)
+            crate::plan::compile::compile(p, &crate::plan::fields::SourceMeta::KAFKA)
                 .unwrap_or_else(|e| panic!("{} should compile: {e:?}", p.name));
         }
     }
@@ -2462,7 +2461,7 @@ mod tests {
             InFlight, MaxDeliveries as Deliveries, MaxRequestBytes as Receiver, ObjectBytes as Object,
             PollIntervalSecs, RequestBytes, StallAfter as Stall, VisibilitySecs as Visibility,
         };
-        use crate::plan::topology::MAX_SENDERS;
+        use crate::io::settings::MAX_SENDERS;
         type Request = RequestBytes;
         // Name, min, max (none where the loader sets none), default (none where absent is not a number).
         use crate::config_file::dto::CompressionDto::{self as Codec, Gzip, Lz4, Zstd};
@@ -2990,12 +2989,12 @@ mod tests {
             .kind
             .clone();
         kind.take_zone(Some("us-east-1a"));
-        let crate::plan::topology::DestinationKind::Elasticsearch(c) = kind else {
+        let crate::io::settings::DestinationKind::Elasticsearch(c) = kind else {
             unreachable!()
         };
         assert_eq!(
             c.sniff,
-            Some(crate::plan::topology::Sniff {
+            Some(crate::io::settings::Sniff {
                 zone_attribute: "zone".into(),
                 zone: Some("us-east-1a".into())
             })
@@ -3022,7 +3021,7 @@ mod tests {
         ] {
             let mut kind = es.kind.clone();
             kind.take_zone(zone);
-            let crate::plan::topology::DestinationKind::Elasticsearch(c) = kind else {
+            let crate::io::settings::DestinationKind::Elasticsearch(c) = kind else {
                 unreachable!()
             };
             assert_eq!((c.url.as_str(), c.zone_urls.len()), (expect, 0), "{zone:?}");
@@ -3040,7 +3039,7 @@ mod tests {
             .sources
             .iter()
             .find_map(|s| match &s.kind {
-                crate::plan::topology::SourceKind::Kafka(k) => Some(k),
+                crate::io::settings::SourceKind::Kafka(k) => Some(k),
                 _ => None,
             })
             .expect("a kafka source");
@@ -3067,7 +3066,7 @@ mod tests {
             .sources
             .iter()
             .find_map(|s| match &s.kind {
-                crate::plan::topology::SourceKind::Kafka(k) => Some(k),
+                crate::io::settings::SourceKind::Kafka(k) => Some(k),
                 _ => None,
             })
             .expect("a kafka source");
@@ -3082,7 +3081,7 @@ mod tests {
         let loaded = load_str(&serde_json::to_string(&with_tls(&on_source)).unwrap()).expect("a source naming one");
         assert_eq!(
             loaded.topology.named_certificates,
-            vec![crate::plan::topology::NamedCertificate {
+            vec![crate::io::secrets::NamedCertificate {
                 name: "acme".to_string(),
                 what: "source \"kafka-main\"".to_string(),
             }]
@@ -3154,7 +3153,7 @@ mod tests {
             CompressionDto::Lz4,
             CompressionDto::Zstd,
         ] {
-            let props = crate::plan::topology::KafkaProps {
+            let props = crate::io::settings::KafkaProps {
                 literal: vec![(
                     "compression.type".into(),
                     codec.to_plan(None, Compressor::Librdkafka).as_property().into(),
@@ -3426,7 +3425,7 @@ mod tests {
         assert!(c.partition_by.is_empty() && c.tls.is_none());
         assert!(c.storage.region.is_none() && c.storage.endpoint.is_none());
         assert!(c.storage.access_key.is_none() && c.storage.role.is_none());
-        assert_eq!(c.compression, crate::plan::topology::Compression::Zstd(3));
+        assert_eq!(c.compression, crate::io::settings::Compression::Zstd(3));
         assert_eq!(c.in_flight, InFlight::default().0);
         assert_eq!(c.max_object_bytes, ObjectBytes::default().0);
         assert_eq!(c.buffer_bytes, BufferBytes::OBJECT_DEFAULT);
@@ -3609,7 +3608,7 @@ mod tests {
         assert_eq!(uc.workspace, "https://dbc-1234.cloud.databricks.com");
         assert_eq!(uc.table, "main.logs.web");
         assert_eq!(uc.client_id, "6f1c2a3b");
-        let secret = crate::plan::topology::SecretRef::WorkerLocal("DATABRICKS_CLIENT_SECRET".to_string());
+        let secret = crate::io::settings::SecretRef::WorkerLocal("DATABRICKS_CLIENT_SECRET".to_string());
         assert_eq!(uc.client_secret, secret);
         assert_eq!(c.storage.region.as_deref(), Some("us-west-2"));
         let named: Vec<_> = (system.topology.named_secrets.iter())

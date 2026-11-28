@@ -20,12 +20,13 @@ use rdkafka::statistics::Statistics;
 use rdkafka::topic_partition_list::{Offset, TopicPartitionList};
 
 use crate::core::id::DestId;
+use crate::io::secrets::HeldSecrets;
+use crate::io::settings::{KafkaDestinationConfig, KafkaProps, KafkaSourceConfig, StopPosition, Tls};
 use crate::io::{
     BatchCompletion, BatchId, CommitMap, Destination, Dispatched, IoError, OutgoingRecord, OwnedRecord, PartitionLag,
     Rejection, Source, SourceRecord, TopicPartition, Undelivered,
 };
 use crate::metrics::MetricsHandle;
-use crate::plan::topology::{HeldSecrets, KafkaDestinationConfig, KafkaProps, KafkaSourceConfig, StopPosition, Tls};
 
 mod client;
 mod entra;
@@ -1386,8 +1387,8 @@ impl KafkaDestination {
             metrics,
             destination: id.to_string(),
             reach: Arc::default(),
-            gzip_to_event_hubs: config.service == crate::plan::topology::KafkaService::EventHubs
-                && matches!(config.compression, crate::plan::topology::Compression::Gzip(_)),
+            gzip_to_event_hubs: config.service == crate::io::settings::KafkaService::EventHubs
+                && matches!(config.compression, crate::io::settings::Compression::Gzip(_)),
             held: Arc::default(),
         };
         let held = tracker.held.clone();
@@ -1655,7 +1656,7 @@ impl Destination for KafkaDestination {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plan::topology::StartPosition;
+    use crate::io::settings::StartPosition;
     use rdkafka::consumer::ConsumerContext;
 
     /// The reason a save gives for refusing `max.poll.interval.ms` names this interval in minutes; it is text, so
@@ -1921,7 +1922,7 @@ mod tests {
         mock.broker_down(1).unwrap();
 
         let config = KafkaSourceConfig {
-            service: crate::plan::topology::KafkaService::Kafka,
+            service: crate::io::settings::KafkaService::Kafka,
             encoding: crate::format::encoding::Encoding::Auto,
             fetch_bytes: 64 * 1024 * 1024,
             brokers: mock.bootstrap_servers(),
@@ -2289,7 +2290,7 @@ mod tests {
         group: &str,
     ) -> KafkaSourceConfig {
         KafkaSourceConfig {
-            service: crate::plan::topology::KafkaService::Kafka,
+            service: crate::io::settings::KafkaService::Kafka,
             encoding: crate::format::encoding::Encoding::Auto,
             fetch_bytes: 64 * 1024 * 1024,
             brokers: mock.bootstrap_servers(),
@@ -2495,12 +2496,12 @@ mod tests {
         let mut dest = KafkaDestination::new(
             &KafkaDestinationConfig {
                 payload: crate::plan::config::Payload::Record,
-                compression: crate::plan::topology::Compression::None,
-                acks: crate::plan::topology::Acks::All,
+                compression: crate::io::settings::Compression::None,
+                acks: crate::io::settings::Acks::All,
                 stall_after: Duration::from_secs(30),
                 brokers: mock.bootstrap_servers(),
                 default_topic: "down-topic".to_string(),
-                service: crate::plan::topology::KafkaService::Kafka,
+                service: crate::io::settings::KafkaService::Kafka,
                 tls: None,
                 buffer_bytes: 64 * 1024 * 1024,
                 props: Default::default(),
@@ -2581,17 +2582,17 @@ mod tests {
         let mut dest = KafkaDestination::new(
             &KafkaDestinationConfig {
                 payload: crate::plan::config::Payload::Record,
-                compression: crate::plan::topology::Compression::None,
-                acks: crate::plan::topology::Acks::All,
+                compression: crate::io::settings::Compression::None,
+                acks: crate::io::settings::Acks::All,
                 stall_after: Duration::from_secs(10),
                 brokers: mock.bootstrap_servers(),
                 default_topic: "failing-topic".to_string(),
-                service: crate::plan::topology::KafkaService::Kafka,
+                service: crate::io::settings::KafkaService::Kafka,
                 tls: None,
                 buffer_bytes: 64 * 1024 * 1024,
                 // The two records of a batch go in one request, which the injected error answers, however late the
                 // second is queued: `flush` sends them.
-                props: crate::plan::topology::KafkaProps {
+                props: crate::io::settings::KafkaProps {
                     literal: vec![("linger.ms".to_string(), "1000".to_string())],
                     ..Default::default()
                 },
@@ -2641,12 +2642,12 @@ mod tests {
         let mut dest = KafkaDestination::new(
             &KafkaDestinationConfig {
                 payload: crate::plan::config::Payload::Record,
-                compression: crate::plan::topology::Compression::None,
-                acks: crate::plan::topology::Acks::All,
+                compression: crate::io::settings::Compression::None,
+                acks: crate::io::settings::Acks::All,
                 stall_after: Duration::from_secs(1),
                 brokers: mock.bootstrap_servers(),
                 default_topic: "full-topic".to_string(),
-                service: crate::plan::topology::KafkaService::Kafka,
+                service: crate::io::settings::KafkaService::Kafka,
                 tls: None,
                 buffer_bytes: 2 * fits * held_bytes(value.len(), 0),
                 props: Default::default(),
@@ -2697,7 +2698,7 @@ mod tests {
         produce_n(&mock, topic, 3);
 
         let config = KafkaSourceConfig {
-            service: crate::plan::topology::KafkaService::Kafka,
+            service: crate::io::settings::KafkaService::Kafka,
             encoding: crate::format::encoding::Encoding::Auto,
             fetch_bytes: 64 * 1024 * 1024,
             brokers: mock.bootstrap_servers(),
@@ -2756,7 +2757,7 @@ mod tests {
     fn dropping_a_source_joins_its_lag_sampler() {
         let mock = mock_cluster_with_topic("drop-topic");
         let config = KafkaSourceConfig {
-            service: crate::plan::topology::KafkaService::Kafka,
+            service: crate::io::settings::KafkaService::Kafka,
             encoding: crate::format::encoding::Encoding::Auto,
             fetch_bytes: 64 * 1024 * 1024,
             brokers: mock.bootstrap_servers(),
@@ -2796,7 +2797,7 @@ mod tests {
         let mock = mock_cluster_with_topic("idle-topic");
 
         let config = KafkaSourceConfig {
-            service: crate::plan::topology::KafkaService::Kafka,
+            service: crate::io::settings::KafkaService::Kafka,
             encoding: crate::format::encoding::Encoding::Auto,
             fetch_bytes: 64 * 1024 * 1024,
             brokers: mock.bootstrap_servers(),
@@ -2836,12 +2837,12 @@ mod tests {
         let mut dest = KafkaDestination::new(
             &KafkaDestinationConfig {
                 payload: crate::plan::config::Payload::Record,
-                compression: crate::plan::topology::Compression::None,
-                acks: crate::plan::topology::Acks::All,
+                compression: crate::io::settings::Compression::None,
+                acks: crate::io::settings::Acks::All,
                 stall_after: Duration::from_secs(30),
                 brokers: mock.bootstrap_servers(),
                 default_topic: "stats-topic".to_string(),
-                service: crate::plan::topology::KafkaService::Kafka,
+                service: crate::io::settings::KafkaService::Kafka,
                 tls: None,
                 buffer_bytes: 64 * 1024 * 1024,
                 props: Default::default(),
@@ -2890,7 +2891,7 @@ mod tests {
     fn a_commit_is_answered_from_poll_and_read_by_the_next_commit() {
         let mock = mock_cluster_with_topic("commit-topic");
         let config = KafkaSourceConfig {
-            service: crate::plan::topology::KafkaService::Kafka,
+            service: crate::io::settings::KafkaService::Kafka,
             encoding: crate::format::encoding::Encoding::Auto,
             fetch_bytes: 64 * 1024 * 1024,
             brokers: mock.bootstrap_servers(),
@@ -3001,7 +3002,7 @@ mod tests {
     #[test]
     fn poll_batch_against_a_broker_that_does_not_resolve_reports_the_reason() {
         let config = KafkaSourceConfig {
-            service: crate::plan::topology::KafkaService::Kafka,
+            service: crate::io::settings::KafkaService::Kafka,
             encoding: crate::format::encoding::Encoding::Auto,
             fetch_bytes: 64 * 1024 * 1024,
             brokers: "kafka-nowhere.invalid:9092".to_string(),

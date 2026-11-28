@@ -102,7 +102,7 @@ mod tests {
             grok_patterns: Default::default(),
             produces: Vec::new(),
         };
-        compile(&p, &crate::plan::topology::SourceMeta::KAFKA).unwrap_or_else(|e| panic!("compile failed: {e:?}"))
+        compile(&p, &crate::plan::fields::SourceMeta::KAFKA).unwrap_or_else(|e| panic!("compile failed: {e:?}"))
     }
 
     fn parse_fields(plan: &Plan) -> Vec<Output> {

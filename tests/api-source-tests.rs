@@ -3,11 +3,12 @@
 use std::io::{BufRead, BufReader, Write};
 use std::time::Duration;
 
-use smeltr::io::{CommitMap, Source, TopicPartition, build_source};
-use smeltr::plan::topology::{
-    Api, ApiRecords, ApiSourceConfig, HeldSecrets, HttpApiConfig, ListStart, OktaLogsConfig, OktaSignIn, SecretRef,
-    Since, SourceKind,
+use smeltr::io::secrets::HeldSecrets;
+use smeltr::io::settings::{
+    Api, ApiRecords, ApiSourceConfig, HttpApiConfig, ListStart, OktaLogsConfig, OktaSignIn, SecretRef, Since,
+    SourceKind,
 };
+use smeltr::io::{CommitMap, Source, TopicPartition, build_source};
 
 /// A service on a socket that answers each request with the next of `answers`, a status line ending in CRLF with any
 /// headers after it, and a body. Gives back each request's head, lowercased.
@@ -46,7 +47,7 @@ fn source(url: String, follow_links: bool) -> Box<dyn Source> {
     let kind = SourceKind::Api(ApiSourceConfig {
         api: Api::HttpApi(HttpApiConfig {
             url: format!("{url}/v1/events"),
-            method: smeltr::plan::topology::ApiMethod::Get,
+            method: smeltr::io::settings::ApiMethod::Get,
             body: None,
             headers: vec![("Accept".into(), "application/json".into())],
             credentials: vec![(
@@ -584,14 +585,14 @@ fn a_refused_service_app_says_what_to_check_of_its_keys() {
 /// `poll_interval`.
 fn signed_in(
     url: &str,
-    sign_in: smeltr::plan::topology::AppSignIn,
+    sign_in: smeltr::io::settings::AppSignIn,
     pem: Option<String>,
     poll_interval: Duration,
 ) -> Box<dyn Source> {
     let kind = SourceKind::Api(ApiSourceConfig {
         api: Api::HttpApi(HttpApiConfig {
             url: format!("{url}/v1/events"),
-            method: smeltr::plan::topology::ApiMethod::Get,
+            method: smeltr::io::settings::ApiMethod::Get,
             body: None,
             headers: Vec::new(),
             credentials: Vec::new(),
@@ -611,8 +612,8 @@ fn signed_in(
     build_source(&kind, &registry, &subjects, &secrets, None).expect("opens")
 }
 
-fn app_secret() -> smeltr::plan::topology::AppProof {
-    smeltr::plan::topology::AppProof::Secret(SecretRef::LeaderStored {
+fn app_secret() -> smeltr::io::settings::AppProof {
+    smeltr::io::settings::AppProof::Secret(SecretRef::LeaderStored {
         name: "app-secret".into(),
         version: 1,
     })
@@ -638,7 +639,7 @@ fn json_answer(body: String) -> (String, String) {
 /// document says the endpoint takes it, and sends the token it gets on every request.
 #[test]
 fn an_app_finds_its_token_endpoint_through_the_issuer_and_sends_the_token() {
-    use smeltr::plan::topology::{AppSignIn, TokenAt};
+    use smeltr::io::settings::{AppSignIn, TokenAt};
     let origin = std::sync::Arc::new(smeltr::sync::Mutex::new(String::new()));
     let (o1, o2) = (origin.clone(), origin.clone());
     let (url, served) = scripted(vec![
@@ -689,7 +690,7 @@ fn an_app_finds_its_token_endpoint_through_the_issuer_and_sends_the_token() {
 /// given whole takes the secret in the form.
 #[test]
 fn a_token_refused_after_use_is_replaced_and_the_request_asked_again() {
-    use smeltr::plan::topology::{AppSignIn, TokenAt};
+    use smeltr::io::settings::{AppSignIn, TokenAt};
     let token = |n: &'static str| -> Handler {
         Box::new(move |r: &Request| {
             assert_eq!(r.line, "POST /connect/token HTTP/1.1");
@@ -733,7 +734,7 @@ fn a_token_refused_after_use_is_replaced_and_the_request_asked_again() {
 /// it sent until the worker restarts.
 #[test]
 fn a_new_token_refused_is_shown_and_the_next_poll_signs_in_again() {
-    use smeltr::plan::topology::{AppSignIn, TokenAt};
+    use smeltr::io::settings::{AppSignIn, TokenAt};
     let (url, served) = scripted(vec![
         Box::new(|_: &Request| json_answer(r#"{"access_token":"at1"}"#.to_string())),
         Box::new(|_: &Request| ("401 Unauthorized\r\n".to_string(), "no".to_string())),
@@ -763,7 +764,7 @@ fn a_new_token_refused_is_shown_and_the_next_poll_signs_in_again() {
 /// An app with a private key signs in with an assertion for the token endpoint, and offers no DPoP proof.
 #[test]
 fn an_app_with_a_key_signs_in_with_an_assertion() {
-    use smeltr::plan::topology::{AppProof, AppSignIn, TokenAt};
+    use smeltr::io::settings::{AppProof, AppSignIn, TokenAt};
     let (pem, public) = app_key();
     let origin = std::sync::Arc::new(smeltr::sync::Mutex::new(String::new()));
     let seen = origin.clone();

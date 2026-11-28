@@ -25,9 +25,9 @@ use smeltr::io::files::{
     ParquetFormat, Partition, Partitioner, TAKE_BYTES, Unpartitioned,
 };
 use smeltr::io::parquet::{Chunk, Columns, Schema};
+use smeltr::io::settings::Compression;
 use smeltr::io::{BatchCompletion, Destination, Dispatched, IoError, OwnedRecord, Rejection, held_bytes};
 use smeltr::plan::config::Payload;
-use smeltr::plan::topology::Compression;
 
 const INTERVAL: Duration = Duration::from_millis(300);
 const LONG: Duration = Duration::from_secs(60);
@@ -1079,9 +1079,9 @@ fn a_compressed_file_is_finished_by_its_written_size() {
     let schema = raw_schema();
     let mut c = config(&schema, Arc::new(Unpartitioned));
     c.format = Arc::new(smeltr::io::lines::LineFormat::new(
-        smeltr::plan::topology::ObjectFormat::Ndjson,
-        smeltr::plan::topology::Compression::Gzip(smeltr::plan::topology::GzipLevel::Igzip(
-            smeltr::plan::topology::IgzipLevel::DEFAULT,
+        smeltr::io::settings::ObjectFormat::Ndjson,
+        smeltr::io::settings::Compression::Gzip(smeltr::io::settings::GzipLevel::Igzip(
+            smeltr::io::settings::IgzipLevel::DEFAULT,
         )),
     ));
     c.max_file_bytes = 1024 * 1024;

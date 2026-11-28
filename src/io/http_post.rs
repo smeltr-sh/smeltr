@@ -18,8 +18,9 @@ use super::http::{
 };
 use super::{IoError, OwnedRecord, Payload};
 use crate::format::bytes_text::BytesForm;
-use crate::plan::topology::{
-    Compression, GzipLevel, HeldSecrets, HttpDestinationConfig, IgzipLevel, LogAnalyticsDestinationConfig, RequestBody,
+use crate::io::secrets::HeldSecrets;
+use crate::io::settings::{
+    Compression, GzipLevel, HttpDestinationConfig, IgzipLevel, LogAnalyticsDestinationConfig, RequestBody,
 };
 
 /// One row as its request carries it.

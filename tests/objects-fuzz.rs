@@ -12,7 +12,7 @@
 //! read back the same.
 
 use smeltr::core::id::DestId;
-use smeltr::plan::topology::{GzipLevel, IgzipLevel};
+use smeltr::io::settings::{GzipLevel, IgzipLevel};
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::sync::Arc;
@@ -23,12 +23,13 @@ use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
 use serde_json::{Map, Value, json};
 use smeltr::config_file::load_str;
+use smeltr::io::secrets::HeldSecrets;
+use smeltr::io::settings::{
+    Cloud, Compression, DestinationKind, Newlines, ObjectFormat, ObjectsDestinationConfig, Records, SecretRef,
+    SftpCredential,
+};
 use smeltr::io::{OwnedRecord, Rejection};
 use smeltr::plan::config::Payload;
-use smeltr::plan::topology::{
-    Cloud, Compression, DestinationKind, HeldSecrets, Newlines, ObjectFormat, ObjectsDestinationConfig, Records,
-    SecretRef, SftpCredential,
-};
 
 use crate::harness::destination;
 use crate::harness::fuzz::Rng;
@@ -1267,13 +1268,13 @@ fn live_sftp_fuzz() {
     };
     let address = format!("{host}:{port}");
     // The upload directory, signed in with the password, pinned to the server's key.
-    let upload = |directory: &str| smeltr::plan::topology::SftpStore {
+    let upload = |directory: &str| smeltr::io::settings::SftpStore {
         directory: directory.to_string(),
-        access: smeltr::plan::topology::SftpAccess {
+        access: smeltr::io::settings::SftpAccess {
             host: host.clone(),
             port,
             username: "smeltr".to_string(),
-            credential: SftpCredential::Password(smeltr::plan::topology::SecretRef::LeaderStored {
+            credential: SftpCredential::Password(smeltr::io::settings::SecretRef::LeaderStored {
                 name: "sftp-password".to_string(),
                 version: 1,
             }),

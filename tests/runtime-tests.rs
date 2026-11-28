@@ -11,6 +11,7 @@ use smeltr::core::id::{DestId, FunctionId, SourceId};
 use smeltr::egress::Egress;
 use smeltr::format::encoding::Encoding;
 use smeltr::handoff::{BlockCause, Handoff, reports};
+use smeltr::io::settings::SourceMetas;
 use smeltr::io::{
     BatchId, CommitMap, Destination, IoError, OwnedRecord, PartitionLag, Rejection, Source, SourceRecord,
     TopicPartition,
@@ -18,12 +19,11 @@ use smeltr::io::{
 use smeltr::metrics::{MetricValue, Metrics, MetricsHandle};
 use smeltr::plan::compile::compile;
 use smeltr::plan::config::{Answer, OnException, Payload, PipelineConfig, Step};
-use smeltr::plan::topology::{
-    CompiledTopology, DeliverRule, RouteConfig, SourceMeta, SourceMetas, compile_topology, compile_topology_with,
-};
+use smeltr::plan::fields::SourceMeta;
 use smeltr::runtime::{
     DROPPED_REJECTED, DROPPED_UNPROCESSABLE, DestinationTarget, MAX_IN_FLIGHT, Polled, Reader, TRACKED_BYTES, Worker,
 };
+use smeltr::topology::{CompiledTopology, DeliverRule, RouteConfig, compile_topology, compile_topology_with};
 
 use crate::harness;
 use harness::*;
@@ -267,7 +267,7 @@ fn target_with(id: DestId, dest: impl Destination + 'static, on_reject: Answer) 
         name: format!("dest-{id}"),
         destination: Box::new(dest),
         on_reject,
-        placement: Some(smeltr::plan::topology::Placement::Topic),
+        placement: Some(smeltr::plan::fields::Placement::Topic),
     }
 }
 
@@ -278,7 +278,7 @@ fn keyed(id: DestId, dest: impl Destination + 'static) -> DestinationTarget {
         name: format!("dest-{id}"),
         destination: Box::new(dest),
         on_reject: Answer::Block,
-        placement: Some(smeltr::plan::topology::Placement::Index),
+        placement: Some(smeltr::plan::fields::Placement::Index),
     }
 }
 
@@ -685,7 +685,7 @@ fn a_route_condition_on_topic_splits_a_poll_and_offsets_commit_per_topic() {
 /// supply it, that is a compile error.
 #[test]
 fn a_source_declaring_no_metadata_refuses_a_pipeline_that_reads_it() {
-    use smeltr::plan::topology::SourceMeta;
+    use smeltr::plan::fields::SourceMeta;
     let plan = compile(&pipeline(0, vec![code(0, "t = __source.topic;")]), &SourceMeta::NONE);
     let errs = plan.expect_err("__source.topic is not a field this source carries");
     assert!(
@@ -4127,8 +4127,8 @@ fn a_parquet_destination_is_handed_columns_and_no_json() {
     use arrow_array::cast::AsArray;
     use arrow_array::types::Int64Type;
     use smeltr::io::parquet::write;
+    use smeltr::io::settings::Compression;
     use smeltr::plan::config::DEFAULT_TAG_FIELD;
-    use smeltr::plan::topology::Compression;
 
     let deliver = vec![
         rule(None, &[DestId::new(0)]),

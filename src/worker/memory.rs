@@ -16,10 +16,11 @@ use std::time::Instant;
 
 use crate::config_file::{BufferBytes, FetchBytes};
 use crate::core::id::{DestId, SourceId};
-use crate::plan::topology::{
+use crate::io::settings::{
     DestinationConfig, DestinationKind, KafkaSourceConfig, LogAnalyticsDestinationConfig, OtlpDestinationConfig,
-    SourceConfig, SourceKind, StartPosition, TopologyConfig,
+    SourceConfig, SourceKind, StartPosition,
 };
+use crate::topology::TopologyConfig;
 
 /// One thing a deployment holds memory for, and the most it may hold.
 #[derive(Debug, Clone, PartialEq, Eq)]
