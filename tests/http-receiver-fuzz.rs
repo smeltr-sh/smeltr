@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
+use smeltr::format::encoding::Encoding;
 use smeltr::io::framing::Framing;
 use smeltr::io::{Source, SourceRecord};
 use smeltr::plan::topology::{ConnectionLimits, HttpReceiverConfig, Receiver, SourceMeta};
@@ -35,6 +36,7 @@ struct Settings {
     /// The path it takes requests at, as saved and as a sender writes it in a request.
     path: (&'static str, &'static str),
     framing: Framing,
+    encoding: Encoding,
 }
 
 /// The limits a receiver is given, by the bound each is below.
@@ -77,6 +79,7 @@ fn random_settings(rng: &mut Rng, ipv6: bool) -> Settings {
         max_request_bytes: receiver::random_limit(rng, 11),
         path: *rng.pick(PATHS),
         framing,
+        encoding: *rng.pick(&[Encoding::Auto, Encoding::None, Encoding::Fixed(encoding_rs::UTF_8)]),
     }
 }
 
@@ -96,6 +99,7 @@ fn open(settings: &Settings, pki: &Pki, limits: ConnectionLimits) -> Box<dyn Sou
         let (mut config, secrets) =
             receiver::configured(http, *listen, *tls, tokens, "sender", *max_request_bytes, pki);
         receiver::receiver_of(&mut config).connections = limits;
+        config.encoding = settings.encoding;
         receiver::opened(config, &secrets)
     }
 }
@@ -759,6 +763,7 @@ fn every_setting_answers_random_requests_and_cuts_their_records() {
             .chain(RECEIVER_LIMITS.iter().map(|(_, name)| name.to_string()))
             .chain(PATHS.iter().map(|(_, sent)| format!("path {sent}")))
             .chain(["framing Object", "framing Lines"].map(String::from))
+            .chain(["encoding Auto", "encoding None", "encoding Fixed"].map(String::from))
             .chain(POINTERS.iter().map(|p| format!("framing jsonArray at {p:?}")))
             .chain(ROUTES.iter().map(|(method, route)| format!("{method} {route}")))
             .chain(
@@ -796,6 +801,11 @@ fn every_setting_answers_random_requests_and_cuts_their_records() {
         cov.reach(format!("tls {:?}", settings.tls));
         cov.reach(format!("tokens {}", settings.tokens.len()));
         cov.reach(format!("path {}", settings.path.1));
+        cov.reach(match settings.encoding {
+            Encoding::Auto => "encoding Auto",
+            Encoding::None => "encoding None",
+            Encoding::Fixed(_) => "encoding Fixed",
+        });
         cov.reach(match &settings.framing {
             Framing::JsonArray(pointer) => format!("framing jsonArray at {pointer:?}"),
             framing => format!("framing {framing:?}"),

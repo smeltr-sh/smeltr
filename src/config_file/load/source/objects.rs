@@ -101,9 +101,7 @@ impl<Store, Access: AccessDto, Queue: QueueDto<Store, Access>> SourceSpec for Ob
     }
 
     fn encoding(&self) -> Encoding {
-        // Validation refuses an unknown label before a source loads, so the fallback is reached only on the way to a
-        // capture.
-        Encoding::for_label(&self.encoding.0).unwrap_or_default()
+        self.encoding.encoding()
     }
 
     fn framing(&self) -> Option<&FramingSettingsDto> {

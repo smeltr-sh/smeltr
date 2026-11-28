@@ -85,7 +85,7 @@ impl ReceiverKindDto for HttpReceiverDto {
     }
 
     fn encoding(&self) -> Encoding {
-        Encoding::for_label(&self.encoding.0).unwrap_or_default()
+        self.encoding.encoding()
     }
 }
 

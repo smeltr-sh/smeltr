@@ -17,6 +17,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use smeltr::format::encoding::Encoding;
 use smeltr::io::framing::Framing;
 use smeltr::io::{CommitMap, Source, SourceRecord, TopicPartition, build_source};
 use smeltr::plan::topology::{
@@ -266,13 +267,17 @@ fn add_events(rng: &mut Rng, events: &mut Vec<Event>, next_id: &mut u64) {
 /// The source `kind` builds with `secrets`, resumed from `progress` where one is given.
 fn open(
     kind: &SourceKind,
+    encoding: Encoding,
     secrets: &HeldSecrets,
     progress: Option<smeltr::io::Progress>,
 ) -> Result<Box<dyn Source>, String> {
     let registry = Arc::new(smeltr::metrics::Metrics::new());
     let subjects = Arc::new(smeltr::metrics::Subjects::default());
     let mut source = build_source(
-        &crate::harness::source(kind.clone()),
+        &smeltr::plan::topology::SourceConfig {
+            encoding,
+            ..crate::harness::source(kind.clone())
+        },
         &registry,
         &subjects,
         secrets,
@@ -829,6 +834,7 @@ fn every_http_api_setting_delivers_each_page_once_and_every_event_in_the_end() {
             "framing jsonArray at \"/a~1b\"",
         ]
         .into_iter()
+        .chain(["encoding Auto", "encoding None", "encoding Fixed"])
         .chain(["no since", "since from everything", "since from new", "an overlap"])
         .chain(["links followed", "links not followed", "an address with a query"])
         .chain([
@@ -884,6 +890,12 @@ fn every_http_api_setting_delivers_each_page_once_and_every_event_in_the_end() {
         cov.reach(match &framing {
             Framing::JsonArray(p) => format!("framing jsonArray at {p:?}"),
             f => format!("framing {f:?}"),
+        });
+        let encoding = *rng.pick(&[Encoding::Auto, Encoding::None, Encoding::Fixed(encoding_rs::UTF_8)]);
+        cov.reach(match encoding {
+            Encoding::Auto => "encoding Auto",
+            Encoding::None => "encoding None",
+            Encoding::Fixed(_) => "encoding Fixed",
         });
         let since = match rng.below(3) {
             0 => None,
@@ -1076,7 +1088,7 @@ fn every_http_api_setting_delivers_each_page_once_and_every_event_in_the_end() {
         if !quiet_start {
             add_events(&mut rng, &mut state.lock().events, &mut next_id);
         }
-        let mut source = open(&kind, &secrets, None)?;
+        let mut source = open(&kind, encoding, &secrets, None)?;
         let mut holder = 0;
         let mut delivered = Delivered::new();
         let mut committed: BTreeMap<(usize, i32), i64> = BTreeMap::new();
@@ -1130,7 +1142,7 @@ fn every_http_api_setting_delivers_each_page_once_and_every_event_in_the_end() {
                     millis(SystemTime::now()),
                     stored.as_ref().and_then(|p| p.cursor.clone()),
                 ));
-                source = open(&kind, &secrets, stored.clone())?;
+                source = open(&kind, encoding, &secrets, stored.clone())?;
             }
         }
         // Nothing more is added, and the source reads until every event is in, or long enough that one is lost.
@@ -1727,7 +1739,7 @@ fn every_okta_setting_delivers_each_event_in_order_and_resumes_after_what_it_del
         let mut next_id = 0u64;
         let opened = millis(SystemTime::now());
         add_events(&mut rng, &mut state.lock().events, &mut next_id);
-        let mut source = open(&kind, &secrets, None)?;
+        let mut source = open(&kind, Encoding::Fixed(encoding_rs::UTF_8), &secrets, None)?;
         let mut holder = 0;
         let mut delivered = Delivered::new();
         let mut committed: BTreeMap<(usize, i32), i64> = BTreeMap::new();
@@ -1803,7 +1815,7 @@ fn every_okta_setting_delivers_each_event_in_order_and_resumes_after_what_it_del
                 drop(source);
                 holder += 1;
                 state.lock().holder = holder;
-                source = open(&kind, &secrets, stored.clone())?;
+                source = open(&kind, Encoding::Fixed(encoding_rs::UTF_8), &secrets, stored.clone())?;
             }
         }
         // Nothing more is added, and the source reads until every event is in, or long enough that one is lost.
