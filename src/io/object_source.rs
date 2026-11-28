@@ -1459,14 +1459,27 @@ fn fill_header(raw: &mut impl BufRead, header: &mut Vec<u8>) -> std::io::Result<
     Ok(())
 }
 
-/// An lz4 object of one or more frames. lz4_flex's decoder reports the end of the stream at the end of each frame, and
-/// reads the next frame when asked again.
+/// An lz4 object of one or more frames, skippable frames among them. lz4_flex's decoder reports the end of the stream
+/// at the end of each frame, and reads the next frame when asked again. At a skippable frame it fails, having read the
+/// frame's header, so the frame's data is what its reader holds next.
 struct Lz4Frames<R: BufRead>(lz4_flex::frame::FrameDecoder<R>);
 
 impl<R: BufRead> Read for Lz4Frames<R> {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
         loop {
-            let n = self.0.read(out)?;
+            let n = match self.0.read(out) {
+                Ok(n) => n,
+                Err(e) => match e.get_ref().and_then(|e| e.downcast_ref::<lz4_flex::frame::Error>()) {
+                    Some(&lz4_flex::frame::Error::SkippableFrame(len)) => {
+                        let raw = self.0.get_mut();
+                        if std::io::copy(&mut raw.take(u64::from(len)), &mut std::io::sink())? < u64::from(len) {
+                            return Err(std::io::ErrorKind::UnexpectedEof.into());
+                        }
+                        continue;
+                    }
+                    _ => return Err(e),
+                },
+            };
             if n > 0 || out.is_empty() || self.0.get_mut().fill_buf()?.is_empty() {
                 return Ok(n);
             }
@@ -1749,6 +1762,39 @@ mod tests {
             .read_to_string(&mut out)
             .unwrap();
         assert_eq!(out, "first\nsecond\n");
+    }
+
+    #[test]
+    fn an_lz4_objects_skippable_frames_are_skipped() {
+        let frame = |text: &[u8]| {
+            let mut lz4 = lz4_flex::frame::FrameEncoder::new(Vec::new());
+            lz4.write_all(text).unwrap();
+            lz4.finish().unwrap()
+        };
+        // A skippable frame: a magic number from 0x184D2A50 to 0x184D2A5F, the length of its data, and the data.
+        let skippable =
+            |magic: u32, data: &[u8]| [&magic.to_le_bytes()[..], &(data.len() as u32).to_le_bytes(), data].concat();
+        let object = [
+            skippable(0x184D_2A50, b"ignored"),
+            frame(b"first\n"),
+            skippable(0x184D_2A5F, &[0; 70_000]),
+            frame(b"second\n"),
+            skippable(0x184D_2A55, b""),
+        ]
+        .concat();
+        for capacity in [3, 8192] {
+            let mut out = String::new();
+            let raw = BufReader::with_capacity(capacity, &object[..]);
+            BufReader::new(Lz4Frames(lz4_flex::frame::FrameDecoder::new(raw)))
+                .read_to_string(&mut out)
+                .unwrap();
+            assert_eq!(out, "first\nsecond\n");
+        }
+        // An object that ends inside a skippable frame's data is cut short.
+        let cut = skippable(0x184D_2A50, b"longer");
+        let mut out = Vec::new();
+        let read = Lz4Frames(lz4_flex::frame::FrameDecoder::new(&cut[..cut.len() - 2])).read_to_end(&mut out);
+        assert_eq!(read.unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
     }
 
     #[test]
