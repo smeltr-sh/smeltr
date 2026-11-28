@@ -197,11 +197,6 @@ pub(crate) fn stop_deployment(mut deployment: Deployment) {
     deployment.egress.clear();
 }
 
-/// Backoff bounds for first-boot enrollment. The common failure is a leader seconds from ready (the all-in-one
-/// deployment spawns this worker while still binding its listener).
-pub(crate) const ENROLL_RETRY_MIN: Duration = Duration::from_millis(250);
-pub(crate) const ENROLL_RETRY_MAX: Duration = Duration::from_secs(10);
-
 /// How long shutdown gives the readers to commit what they already handed over. What is not committed inside it is
 /// redelivered. Long enough for a file destination told to finish to put and commit its open files.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
