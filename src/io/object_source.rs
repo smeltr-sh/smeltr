@@ -28,13 +28,13 @@ use crate::io::avro::Parsed;
 use crate::io::avro::container::Container;
 use crate::io::framing::Framing;
 use crate::io::framing::{Framed, Framer};
+use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{AfterCommit, ListPlace, ObjectQueue, ObjectSourceConfig};
 use crate::io::{
     ChunkRows, CommitMap, IoError, PartitionLag, Progress, RecordChunk, RecordChunkBuilder, Source, SourceRecord,
     TopicPartition,
 };
 use crate::logs::Relog;
-use crate::topology::secrets::HeldSecrets;
 
 /// How much of an object one GET fetches: what the source holds of an object at most, before decompression.
 const CHUNK: u64 = 8 * 1024 * 1024;

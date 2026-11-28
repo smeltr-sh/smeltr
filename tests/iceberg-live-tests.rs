@@ -17,11 +17,11 @@ use std::time::Duration;
 
 use smeltr::io::iceberg::manifest::{read_manifest, read_manifest_list};
 use smeltr::io::parquet::Columns;
+use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
     AccessKey, CatalogSignIn, Compression, DestinationKind, IcebergDestinationConfig, S3Access, SecretRef,
 };
 use smeltr::io::{Destination, Dispatched, OwnedRecord};
-use smeltr::topology::secrets::HeldSecrets;
 
 /// The bucket the fixture's warehouse is in (`tests/live/compose.live.yaml`).
 const BUCKET: &str = "iceberg-live";

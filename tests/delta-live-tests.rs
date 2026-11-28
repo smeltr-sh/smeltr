@@ -14,9 +14,9 @@ use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
 use smeltr::io::parquet::Columns;
+use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{AccessKey, Compression, DeltaDestinationConfig, DestinationKind, S3Access, SecretRef};
 use smeltr::io::{Destination, Dispatched, OwnedRecord};
-use smeltr::topology::secrets::HeldSecrets;
 
 const BUCKET: &str = "delta-live";
 

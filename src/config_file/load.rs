@@ -13,6 +13,7 @@ use std::path::PathBuf;
 use crate::core::column::DataType;
 use crate::core::error::{Category, ExceptionKind};
 use crate::core::id::{ById, DestId, FunctionId, SourceId};
+use crate::io::secrets::{NamedCertificate, NamedSecret};
 use crate::io::settings::{DestinationConfig, KafkaSourceConfig, SourceConfig, SourceKind};
 use crate::ops::timeparse;
 use crate::plan::config::{
@@ -21,7 +22,6 @@ use crate::plan::config::{
 };
 use crate::plan::parse_call::split_dots_default;
 use crate::schema::Schema;
-use crate::topology::secrets::{NamedCertificate, NamedSecret};
 use crate::topology::{DeliverRule, RouteConfig, TopologyConfig};
 
 use super::CURRENT_VERSION;
@@ -3081,7 +3081,7 @@ mod tests {
         let loaded = load_str(&serde_json::to_string(&with_tls(&on_source)).unwrap()).expect("a source naming one");
         assert_eq!(
             loaded.topology.named_certificates,
-            vec![crate::topology::secrets::NamedCertificate {
+            vec![crate::io::secrets::NamedCertificate {
                 name: "acme".to_string(),
                 what: "source \"kafka-main\"".to_string(),
             }]

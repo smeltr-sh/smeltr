@@ -24,12 +24,12 @@ use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
 use smeltr::core::column::DataType;
 use smeltr::io::parquet::Columns;
+use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
     AccessKey, AssumedRole, AzureAccess, AzureCredential, AzureStore, Cloud, Compression, DestinationKind, GcsAccess,
     GcsStore, ObjectFormat, ObjectsDestinationConfig, S3Access, S3Store, SecretRef,
 };
 use smeltr::io::{Destination, Dispatched, OwnedRecord};
-use smeltr::topology::secrets::HeldSecrets;
 
 /// Azurite's account, and a SAS for it signed with the account's published key, good until 2099.
 const AZURE_ACCOUNT: &str = "devstoreaccount1";

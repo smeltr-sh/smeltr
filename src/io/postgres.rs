@@ -39,9 +39,9 @@ use super::sql_source::{
 use super::values::Value;
 use crate::core::column::DataType;
 use crate::core::variant::{self, Encoded};
+use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{SecretRef, Tls};
 use crate::ops::civil::MICROS_PER_DAY;
-use crate::topology::secrets::HeldSecrets;
 
 type BoxError = Box<dyn StdError + Sync + Send>;
 

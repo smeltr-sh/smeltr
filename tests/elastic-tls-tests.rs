@@ -18,8 +18,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use smeltr::io::http::{HttpTransport, Transport, agent_config};
+use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::Tls;
-use smeltr::topology::secrets::HeldSecrets;
 
 /// What the bulk API answers when every document landed. Enough for the transport to call the request a success.
 const ACCEPTED: &str = r#"{"took":1,"errors":false,"items":[]}"#;

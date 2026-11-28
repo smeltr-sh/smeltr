@@ -20,13 +20,13 @@ use rdkafka::statistics::Statistics;
 use rdkafka::topic_partition_list::{Offset, TopicPartitionList};
 
 use crate::core::id::DestId;
+use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{KafkaDestinationConfig, KafkaProps, KafkaSourceConfig, StopPosition, Tls};
 use crate::io::{
     BatchCompletion, BatchId, CommitMap, Destination, Dispatched, IoError, OutgoingRecord, OwnedRecord, PartitionLag,
     Rejection, Source, SourceRecord, TopicPartition, Undelivered,
 };
 use crate::metrics::MetricsHandle;
-use crate::topology::secrets::HeldSecrets;
 
 mod client;
 mod entra;

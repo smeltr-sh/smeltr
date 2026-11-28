@@ -12,6 +12,7 @@ use smeltr::core::batch::Batch;
 use smeltr::io::http::{HttpDestinationBuilder, agent_config};
 use smeltr::io::otlp::Encoding;
 use smeltr::io::otlp::export::Otlp;
+use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
     Compression, DestinationKind, OtlpDestinationConfig, Receiver, ReceiverConfig, SecretRef, SourceKind,
 };
@@ -19,7 +20,6 @@ use smeltr::io::settings::{GzipLevel, IgzipLevel};
 use smeltr::io::{Destination, OwnedRecord, Source, SourceRecord, build_source, http_post};
 use smeltr::plan::config::Payload;
 use smeltr::plan::fields::{Signal, SourceMeta};
-use smeltr::topology::secrets::HeldSecrets;
 
 use crate::harness::destination::send_and_wait;
 use crate::harness::receiver::free_loopback;
