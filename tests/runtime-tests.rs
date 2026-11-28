@@ -3913,6 +3913,87 @@ fn a_batch_waiting_for_room_is_handed_over_without_running_again() {
     );
 }
 
+/// A destination whose `has_room` always says yes, so `send` meets a full queue, as when another transform takes the
+/// room between the two.
+struct RoomTakenBetween(Box<dyn Destination>);
+
+impl Destination for RoomTakenBetween {
+    fn send(
+        &mut self,
+        batch: BatchId,
+        rows: std::borrow::Cow<'_, [OwnedRecord]>,
+    ) -> Result<(smeltr::io::Dispatched, Vec<Rejection>), IoError> {
+        self.0.send(batch, rows)
+    }
+
+    fn flush(&mut self) -> Result<(), IoError> {
+        self.0.flush()
+    }
+
+    fn poll_completions(&mut self) -> Result<Vec<smeltr::io::BatchCompletion>, IoError> {
+        self.0.poll_completions()
+    }
+
+    fn take_held(&mut self) -> Vec<smeltr::io::HeldRefusal> {
+        self.0.take_held()
+    }
+
+    fn stall_after(&self) -> Duration {
+        self.0.stall_after()
+    }
+
+    fn has_room(&self, _bytes: usize) -> bool {
+        true
+    }
+}
+
+/// A batch whose `send` finds no room after `has_room` said there was keeps the rows its pipelines made, and is handed
+/// them once there is room without running again.
+#[test]
+fn a_batch_refused_for_room_after_asking_is_handed_over_without_running_again() {
+    let dest = AsyncDestination::new();
+    let src = FakeSource::new([record("a", 10, 0), record("b", 11, 0)]);
+    // A one-byte queue: the first batch goes in alone, and the second is refused until the first is acknowledged.
+    let mut stage = Egress::start(
+        DestId::new(0),
+        "d",
+        Box::new(dest.clone()),
+        Duration::from_secs(5),
+        1,
+        MetricsHandle::new(Arc::new(Metrics::new()), "test"),
+    );
+    let mut w = worker(plain_route(), vec![pipeline(0, vec![])], &src);
+    w.add_destination(target(DestId::new(0), RoomTakenBetween(Box::new(stage.handle()))));
+    let one = |w: &mut Worker| w.tick(1, 1 << 20, Duration::from_millis(1));
+
+    one(&mut w).unwrap();
+    wait_until("the batch to reach the destination", Duration::from_secs(5), || {
+        !dest.outstanding().is_empty()
+    });
+    let first = dest.outstanding()[0];
+    one(&mut w).unwrap();
+    assert_eq!(
+        counter(&w, "smeltr_batches_waiting_for_room_total", &[("source", "0")]),
+        Some(1),
+        "the second batch was refused and waits for room"
+    );
+    one(&mut w).unwrap();
+
+    dest.complete(first);
+    wait_until("both batches to be committed", Duration::from_secs(5), || {
+        let _ = one(&mut w);
+        if let Some(&second) = dest.outstanding().first() {
+            dest.complete(second);
+        }
+        src.committed().len() == 2
+    });
+    assert_eq!(
+        counter(&w, "smeltr_tick_batches_total", &[("source", "0")]),
+        Some(2),
+        "each batch ran its pipelines once"
+    );
+}
+
 /// A worker over `routes` whose topology knows each destination's DLQs, as a deployed one does: the serializer reads a
 /// DLQ's identity field only for a DLQ it knows of.
 fn worker_with_dlqs(

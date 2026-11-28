@@ -80,6 +80,20 @@
         "items": [
           "A Splunk HEC destination with `endpoint` set to `event` sends a record's `_raw` as the event and its other fields as indexed fields, nested ones under dotted names. `_time`, `host`, `source` and `sourcetype` set those as before. It sent the whole record as the event, as JSON, with no indexed fields. A record with no `_raw`, or a blank one, is sent as the event `{}` with its fields."
         ]
+      },
+      {
+        "title": "Faster",
+        "items": [
+          "A Kafka source now reads the records its brokers fetched in batches of up to 256, not one at a time."
+        ]
+      }
+    ],
+    "fixes": [
+      {
+        "title": "Sources and destinations",
+        "items": [
+          "When a destination is full, a batch it refuses waits for room with the rows its pipelines already made. Before, the batch ran through its pipelines again each time room freed, once per transform thread."
+        ]
       }
     ]
   },
