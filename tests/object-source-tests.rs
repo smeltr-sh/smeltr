@@ -353,7 +353,8 @@ fn a_source_holds_the_record_a_batch_had_no_room_for() {
     let mut source = s.source(Framing::Lines, HOUR);
     assert_eq!(source.held_bytes(), Some(0));
     assert_eq!(raw(&source.poll_batch(1000, 1, WAIT).unwrap()), ["a"]);
-    assert_eq!(source.held_bytes(), Some(4));
+    // Its fetch gives back its chunk and the rest once it has sent the object's end.
+    crate::harness::wait_until("the fetch to end", WAIT, || source.held_bytes() == Some(4));
     assert_eq!(raw(&poll(&mut source)), ["bbbb"]);
     assert_eq!(source.held_bytes(), Some(0));
 }
