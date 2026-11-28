@@ -18,10 +18,11 @@ const GIT_BUDGET: Duration = Duration::from_secs(120);
 /// A first clone copies the leader's whole repository, so it is given longer than the fetches that follow it.
 const GIT_CLONE_BUDGET: Duration = Duration::from_secs(600);
 
-/// Transport options for one request to the leader's git server: the worker's bearer token as a header, and the
-/// roots the leader is verified by (`git_roots`, [`write_git_roots`]), the same two things `-c http.extraHeader` and `-c http.sslCAInfo` carried for the
-/// git binary. Nothing else reaches the leader without one; the `Authorization` header is git's own convention for
-/// `http.extraHeader`, and the leader's smart-HTTP route on `leader/mod.rs` reads it the same way of a real client.
+/// Transport options for one request to the leader's git server: the worker's bearer token as a header, and the roots
+/// the leader is verified by (`git_roots`, [`write_git_roots`](super::enroll::write_git_roots)), the same two things
+/// `-c http.extraHeader` and `-c http.sslCAInfo` carried for the git binary. Nothing else reaches the leader without
+/// one; the `Authorization` header is git's own convention for `http.extraHeader`, and the leader's smart-HTTP route on
+/// `leader/mod.rs` reads it the same way of a real client.
 fn git_http_options(
     token: &str,
     git_roots: &Path,
