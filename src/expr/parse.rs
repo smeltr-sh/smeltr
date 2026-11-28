@@ -274,6 +274,7 @@ pub(crate) fn move_stmts(from: &str, to: &str, n: usize, span: Span) -> [Stmt; 3
         Stmt::local(tmp.clone(), Expr::new(span, ExprKind::Field(from.to_string()))),
         Stmt::Delete {
             names: vec![from.to_string()],
+            name_spans: vec![span],
             clears: true,
             span,
         },
@@ -778,6 +779,7 @@ impl<'s> Parser<'s> {
                     .collect::<Result<_, _>>()?;
                 out.push(Stmt::Delete {
                     names,
+                    name_spans: args.iter().map(|a| a.span).collect(),
                     clears: false,
                     span,
                 });

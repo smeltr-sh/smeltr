@@ -114,6 +114,7 @@ pub(crate) fn remove(fields: &[String]) -> Vec<Stmt> {
         return Vec::new();
     }
     vec![Stmt::Delete {
+        name_spans: vec![Span::default(); names.len()],
         names,
         clears: true,
         span: Span::default(),

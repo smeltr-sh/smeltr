@@ -434,7 +434,7 @@ fn reserved_name(stmts: &[Stmt]) -> Option<(String, Span)> {
                 name_span,
                 function,
             } => std::iter::once((name, *name_span)).chain(params(function)).collect(),
-            Stmt::Delete { names, span, .. } => names.iter().map(|n| (n, *span)).collect(),
+            Stmt::Delete { names, name_spans, .. } => names.iter().zip(name_spans.iter().copied()).collect(),
             Stmt::Unroll { field, span, .. } => vec![(field, *span)],
             Stmt::Try { catches, .. } => catches
                 .iter()
@@ -1722,6 +1722,7 @@ mod tests {
             ("let __inlx = 1;", "__inlx"),
             ("__inlx: i64;", "__inlx"),
             ("__inlx[y] = 1;", "__inlx"),
+            ("delete(y, __inlx);", "__inlx"),
             ("for (let __inlx of [1]) { y = 1; }", "__inlx"),
             ("function f(__inlx): i64 { return 1; }", "__inlx"),
             ("try { y = 1; } catch (__inlx) { y = 2; }", "__inlx"),

@@ -312,6 +312,8 @@ pub(crate) enum Stmt {
     /// refused.
     Delete {
         names: Vec<String>,
+        /// Where each of `names` is written.
+        name_spans: Vec<Span>,
         clears: bool,
         span: Span,
     },
@@ -414,12 +416,12 @@ impl Stmt {
             | Stmt::Declare { name_span: s, .. }
             | Stmt::For { var_span: s, .. }
             | Stmt::Leave { span: s, .. }
-            | Stmt::Delete { span: s, .. }
             | Stmt::Unroll { span: s, .. }
             | Stmt::Drop(s) => vec![s],
             Stmt::Function {
                 name_span, function, ..
             } => std::iter::once(name_span).chain(&mut function.param_spans).collect(),
+            Stmt::Delete { name_spans, span, .. } => std::iter::once(span).chain(name_spans).collect(),
             Stmt::Try { catches, .. } => catches
                 .iter_mut()
                 .filter_map(|c| c.0.as_mut().map(|(_, s)| s))
