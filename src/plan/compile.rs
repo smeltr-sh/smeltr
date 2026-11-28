@@ -342,7 +342,7 @@ pub struct Plan {
     /// `PipelineConfig::id`: this pipeline's position in the bundle, and the `pipeline` label on every metric about
     /// it. Positional here and resolved to the author's own id at the wire, the same as a source or a destination --
     /// the executor works in integers, and the position does not survive a config edit that reorders or deletes an
-    /// unrelated pipeline (`worker::resolve_subject_labels`).
+    /// unrelated pipeline (`worker::report::resolve_subject_labels`).
     pub(crate) id: usize,
     /// `PipelineConfig::name`: what a person reading a block reason knows this pipeline by.
     pub(crate) name: String,
