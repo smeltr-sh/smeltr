@@ -1145,6 +1145,7 @@ fn open_object(
     } else if magic.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
         Box::new(BufReader::new(ZstdFrames {
             frame: Some(Frame::Between(raw)),
+            header: Vec::new(),
             window: 0,
             hold,
         }))
@@ -1356,10 +1357,9 @@ fn decoder_bytes(magic: &[u8]) -> u64 {
         // The object's windows are held frame by frame (`ZstdFrames`).
         ZSTD_DECODER
     } else if magic.starts_with(&[0x04, 0x22, 0x4d, 0x18]) {
-        // A frame's blocks are its largest size at most, and the decoder keeps two: the block it decodes and the one
-        // before, which a linked block may refer to.
-        let largest = magic.get(5).map_or(7, |bd| (bd >> 4) & 7).max(4);
-        2 * (1 << (2 * u32::from(largest) + 8)) + 16 * 1024
+        // The decoder keeps two blocks: the one it decodes and the one before, which a linked block may refer to. A
+        // later frame may state larger blocks than the first, so both are held at the largest, 4 MiB.
+        2 * (4 << 20) + 16 * 1024
     } else if magic.starts_with(b"\xff\x06\x00\x00sNaPpY") {
         SNAPPY_DECODER
     } else {
@@ -1371,14 +1371,19 @@ fn decoder_bytes(magic: &[u8]) -> u64 {
 /// room is held for that window.
 struct ZstdFrames<R: BufRead, H> {
     frame: Option<Frame<R>>,
+    /// The bytes taken from the object and not yet decoded: the next frame's header, which may span two ranges.
+    header: Vec<u8>,
     /// The largest window held so far.
     window: u64,
     hold: H,
 }
 
+/// The most a zstd frame's header holds: its magic number, descriptor, window, dictionary id and content size.
+const ZSTD_HEADER: usize = 18;
+
 enum Frame<R: BufRead> {
     Between(R),
-    Within(zstd::stream::read::Decoder<'static, R>),
+    Within(zstd::stream::read::Decoder<'static, std::io::Chain<std::io::Cursor<Vec<u8>>, R>>),
 }
 
 impl<R: BufRead, H: Fn(u64) -> Result<(), String>> Read for ZstdFrames<R, H> {
@@ -1391,38 +1396,58 @@ impl<R: BufRead, H: Fn(u64) -> Result<(), String>> Read for ZstdFrames<R, H> {
                 Frame::Within(mut decoder) => {
                     let n = decoder.read(out);
                     if matches!(n, Ok(0)) && !out.is_empty() {
-                        self.frame = Some(Frame::Between(decoder.finish()));
+                        // A frame shorter than a header leaves the next frame's first bytes unread.
+                        let (header, raw) = decoder.finish().into_inner();
+                        let at = header.position() as usize;
+                        self.header = header.into_inner().split_off(at);
+                        self.frame = Some(Frame::Between(raw));
                         continue;
                     }
                     self.frame = Some(Frame::Within(decoder));
                     return n;
                 }
                 Frame::Between(mut raw) => {
-                    let next = raw.fill_buf()?;
-                    if next.is_empty() {
-                        self.frame = Some(Frame::Between(raw));
+                    let filled = fill_header(&mut raw, &mut self.header);
+                    self.frame = Some(Frame::Between(raw));
+                    filled?;
+                    if self.header.is_empty() {
                         return Ok(0);
                     }
                     // A skippable frame states no window. A header that ends early is taken at the largest window the
                     // decoder accepts, since the decoder refuses a larger one.
-                    let window = match next.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
-                        true => zstd_window(&next[4..]).unwrap_or(ZSTD_WINDOW).min(ZSTD_WINDOW),
+                    let window = match self.header.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+                        true => zstd_window(&self.header[4..]).unwrap_or(ZSTD_WINDOW).min(ZSTD_WINDOW),
                         false => 0,
                     };
                     if window > self.window {
-                        let held = (self.hold)(window - self.window);
-                        self.frame = Some(Frame::Between(raw));
-                        held.map_err(std::io::Error::other)?;
+                        (self.hold)(window - self.window).map_err(std::io::Error::other)?;
                         self.window = window;
-                        continue;
                     }
+                    let Some(Frame::Between(raw)) = self.frame.take() else {
+                        unreachable!("set above")
+                    };
+                    let header = std::io::Cursor::new(std::mem::take(&mut self.header));
                     self.frame = Some(Frame::Within(
-                        zstd::stream::read::Decoder::with_buffer(raw)?.single_frame(),
+                        zstd::stream::read::Decoder::with_buffer(header.chain(raw))?.single_frame(),
                     ));
                 }
             }
         }
     }
+}
+
+/// Takes from `raw` into `header` until it holds a whole zstd frame header or the object ends.
+fn fill_header(raw: &mut impl BufRead, header: &mut Vec<u8>) -> std::io::Result<()> {
+    while header.len() < ZSTD_HEADER {
+        let next = raw.fill_buf()?;
+        if next.is_empty() {
+            break;
+        }
+        let n = next.len().min(ZSTD_HEADER - header.len());
+        header.extend_from_slice(&next[..n]);
+        raw.consume(n);
+    }
+    Ok(())
 }
 
 /// The window a zstd frame states in `header`, its bytes after the magic number (RFC 8878, 3.1.1.1). A frame in one
@@ -1657,22 +1682,33 @@ mod tests {
             frame(21, b"third\n"),
         ]
         .concat();
-        let held = Arc::new(Mutex::new(Vec::new()));
-        let mut frames = ZstdFrames {
-            frame: Some(Frame::Between(&object[..])),
-            window: 0,
-            hold: {
-                let held = held.clone();
-                move |bytes| {
-                    held.lock().push(bytes);
-                    Ok(())
-                }
-            },
-        };
-        let mut out = String::new();
-        frames.read_to_string(&mut out).unwrap();
-        assert_eq!(out, "first\nsecond\nthird\n");
-        assert_eq!(*held.lock(), [1 << 20, (1 << 22) - (1 << 20)]);
+        // What reading `raw` holds, and what it decodes.
+        fn read(raw: impl BufRead) -> (Vec<u64>, String) {
+            let held = Arc::new(Mutex::new(Vec::new()));
+            let mut frames = ZstdFrames {
+                frame: Some(Frame::Between(raw)),
+                header: Vec::new(),
+                window: 0,
+                hold: {
+                    let held = held.clone();
+                    move |bytes| {
+                        held.lock().push(bytes);
+                        Ok(())
+                    }
+                },
+            };
+            let mut out = String::new();
+            frames.read_to_string(&mut out).unwrap();
+            let held = held.lock().clone();
+            (held, out)
+        }
+        let whole = (
+            vec![1 << 20, (1 << 22) - (1 << 20)],
+            "first\nsecond\nthird\n".to_string(),
+        );
+        assert_eq!(read(&object[..]), whole);
+        // Each header split across reads, as the end of one range and the start of the next split it.
+        assert_eq!(read(BufReader::with_capacity(3, &object[..])), whole);
     }
 
     #[test]
@@ -1690,20 +1726,15 @@ mod tests {
             lz4.write_all(&data).unwrap();
             lz4.finish().unwrap()
         };
-        let (small, large) = (
-            lz4(lz4_flex::frame::BlockSize::Max64KB),
-            lz4(lz4_flex::frame::BlockSize::Max4MB),
-        );
+        let large = lz4(lz4_flex::frame::BlockSize::Max4MB);
+
         /// Opens a decoder over an object.
         type Open = fn(&'static [u8]) -> Box<dyn BufRead>;
-        let decoders: [(&[u8], Open); 4] = [
+        let decoders: [(&[u8], Open); 3] = [
             (&gzip, |o| {
                 Box::new(BufReader::new(flate2::bufread::MultiGzDecoder::new(o)))
             }),
             (&snappy, |o| Box::new(BufReader::new(snap::read::FrameDecoder::new(o)))),
-            (&small, |o| {
-                Box::new(BufReader::new(lz4_flex::frame::FrameDecoder::new(o)))
-            }),
             (&large, |o| {
                 Box::new(BufReader::new(lz4_flex::frame::FrameDecoder::new(o)))
             }),
