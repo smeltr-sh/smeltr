@@ -9,11 +9,11 @@ use crate::harness::fake::{AsyncDestination, FakeSource};
 use smeltr::config_file::KafkaSourceDto;
 use smeltr::core::buffer::MemoryBudget;
 use smeltr::core::id::{ById, DestId, FunctionId, SourceId};
-use smeltr::egress::Egress;
-use smeltr::handoff::{Handed, Handoff, Ready, Report, reports};
 use smeltr::io::{SourceRecord, TopicPartition};
 use smeltr::metrics::{Metrics, MetricsHandle};
 use smeltr::plan::config::{Answer, FunctionConfig, FunctionKind, PipelineConfig, Step};
+use smeltr::runtime::egress::Egress;
+use smeltr::runtime::handoff::{Handed, Handoff, Ready, Report, reports};
 use smeltr::runtime::{DestinationTarget, Lane, Polled, Transform, Worker};
 use smeltr::topology::{DeliverRule, RouteConfig, compile_topology};
 
@@ -80,7 +80,7 @@ fn worker(source: &FakeSource, dest: &AsyncDestination) -> Worker {
 
 /// Two sources, each delivering to every destination in `dests`, drained by one transform thread. Returns the
 /// thread, the lanes, and each lane's reader-side `Acks`.
-fn two_lanes(dests: Vec<DestinationTarget>) -> (Transform, Vec<Arc<Lane>>, Vec<smeltr::handoff::Acks>) {
+fn two_lanes(dests: Vec<DestinationTarget>) -> (Transform, Vec<Arc<Lane>>, Vec<smeltr::runtime::handoff::Acks>) {
     let dest_ids: Vec<DestId> = dests.iter().map(|d| d.id).collect();
     two_lanes_to(dests, [dest_ids.clone(), dest_ids])
 }
@@ -89,7 +89,7 @@ fn two_lanes(dests: Vec<DestinationTarget>) -> (Transform, Vec<Arc<Lane>>, Vec<s
 fn two_lanes_to(
     dests: Vec<DestinationTarget>,
     to: [Vec<DestId>; 2],
-) -> (Transform, Vec<Arc<Lane>>, Vec<smeltr::handoff::Acks>) {
+) -> (Transform, Vec<Arc<Lane>>, Vec<smeltr::runtime::handoff::Acks>) {
     let to: ById<SourceId, Vec<DestId>> = Vec::from(to).into();
     let routes: Vec<RouteConfig> = [SourceId::new(0), SourceId::new(1)]
         .into_iter()
@@ -499,7 +499,10 @@ fn a_batch_in_flight_at_shutdown_is_still_committed() {
 /// A record big enough that two do not fit in the handoff together.
 fn big_record(offset: i64) -> SourceRecord {
     let mut raw = br#"{"a":""#.to_vec();
-    raw.extend(std::iter::repeat_n(b'x', smeltr::handoff::HANDOFF_BYTES * 3 / 4));
+    raw.extend(std::iter::repeat_n(
+        b'x',
+        smeltr::runtime::handoff::HANDOFF_BYTES * 3 / 4,
+    ));
     raw.extend_from_slice(br#""}"#);
     SourceRecord {
         chunk: smeltr::io::RecordChunk::of_bytes(raw),

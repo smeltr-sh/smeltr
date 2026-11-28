@@ -7,13 +7,13 @@ use std::time::Duration;
 use crate::harness::fake::AsyncDestination;
 use smeltr::core::buffer::MemoryBudget;
 use smeltr::core::id::{DestId, FunctionId, SourceId};
-use smeltr::handoff::{Handed, Handoff, Ready, reports};
 use smeltr::heartbeat::SenderFields;
 use smeltr::io::SourceRecord;
 use smeltr::metrics::{Metrics, MetricsHandle};
 use smeltr::plan::config::{Answer, FunctionConfig, FunctionKind, OnException, PipelineConfig, Step};
+use smeltr::runtime::handoff::{Handed, Handoff, Ready, reports};
+use smeltr::runtime::streams::{SenderEdits, Streams};
 use smeltr::runtime::{DestinationTarget, Lane, Transform};
-use smeltr::streams::{SenderEdits, Streams};
 use smeltr::topology::{DeliverRule, RouteConfig, compile_topology};
 
 fn code(id: u32, body: &str) -> Step {

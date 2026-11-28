@@ -4,10 +4,10 @@ use super::{capture, child, held, memory};
 use crate::config_file::LoadedSystem;
 use crate::core::buffer::MemoryBudget;
 use crate::core::id::SourceId;
-use crate::egress::Egress;
-use crate::handoff::{Acks, BlockCause, Ready};
 use crate::heartbeat::{self, PartitionRef};
 use crate::metrics::{Metrics, MetricsHandle};
+use crate::runtime::egress::Egress;
+use crate::runtime::handoff::{Acks, BlockCause, Ready};
 use crate::runtime::{DestinationTarget, Lane, Reader, Transform};
 use crate::sync::Mutex;
 use std::sync::Arc;
@@ -104,13 +104,13 @@ pub(crate) struct Deployment {
     subjects: Arc<crate::metrics::Subjects>,
     /// What the transform threads see of this deployment's streams (design doc, Observability), drained into each
     /// report.
-    streams: Arc<crate::streams::Streams>,
+    streams: Arc<crate::runtime::streams::Streams>,
     /// That this deployment's memory ceilings add up to more than the worker's limit, logged again while it runs
     /// ([`Deployment::relog_memory_warning`]). `None` when they fit.
     memory_warning: Option<memory::Overcommit>,
     /// The pools sized to the worker's memory, the destination queues' and the receivers', and where what they have
     /// lent is reported ([`Deployment::note_pools`]).
-    pools: [Option<Arc<crate::egress::QueuePool>>; 2],
+    pools: [Option<Arc<crate::runtime::egress::QueuePool>>; 2],
     registry: Arc<Metrics>,
 }
 
@@ -128,7 +128,7 @@ pub(crate) struct DeployedFacts {
     pub(crate) refusals: Arc<crate::runtime::refusals::RefusalRing>,
     pub(crate) subjects: Arc<crate::metrics::Subjects>,
     /// What the transform threads see of the deployment's streams, drained into each report.
-    pub(crate) streams: Arc<crate::streams::Streams>,
+    pub(crate) streams: Arc<crate::runtime::streams::Streams>,
 }
 
 impl Deployment {
@@ -351,7 +351,7 @@ struct Shared {
     subjects: Arc<crate::metrics::Subjects>,
     held: Arc<held::Held>,
     /// What the receivers sized to the worker's memory borrow from above their reserves (`memory::fit`).
-    receivers: Option<Arc<crate::egress::QueuePool>>,
+    receivers: Option<Arc<crate::runtime::egress::QueuePool>>,
     /// The Kafka clients the deployment's Kafka sources share: one for each client configuration.
     kafka: Arc<crate::io::kafka::Clients>,
 }
@@ -411,12 +411,12 @@ fn spawn_reader(
         ..Default::default()
     }));
 
-    let (reports, acks) = crate::handoff::reports();
+    let (reports, acks) = crate::runtime::handoff::reports();
     let lane = Arc::new(Lane::new(
         source_id,
         Some(source_name.to_string()),
         topology.meta_for(source_id),
-        crate::handoff::Handoff::watched(shared.ready.clone(), depth.lane * depth.batch_bytes),
+        crate::runtime::handoff::Handoff::watched(shared.ready.clone(), depth.lane * depth.batch_bytes),
         destinations.clone(),
         reports,
     ));
@@ -480,7 +480,7 @@ pub(crate) fn deploy(
     let refusals = Arc::new(crate::runtime::refusals::RefusalRing::default());
     // One tallied batch per route per heartbeat: what the leader sees of a stream arrives at the pace it hears
     // everything else.
-    let streams = Arc::new(crate::streams::Streams::new(
+    let streams = Arc::new(crate::runtime::streams::Streams::new(
         topology.routes.len(),
         system.pipeline_ids.clone(),
         heartbeat_interval,
@@ -498,9 +498,9 @@ pub(crate) fn deploy(
     let mut egress = Vec::new();
     let wanted = delivered(system, &topology);
     // The destinations sized to the worker's memory borrow from one pool above their reserves (`memory::fit`).
-    let queue_pool = fitted.map(|f| crate::egress::QueuePool::new(f.pool));
+    let queue_pool = fitted.map(|f| crate::runtime::egress::QueuePool::new(f.pool));
     // And the receivers from one of their own.
-    let receiver_pool = fitted.map(|f| crate::egress::QueuePool::new(f.receivers));
+    let receiver_pool = fitted.map(|f| crate::runtime::egress::QueuePool::new(f.receivers));
     // A destination sized to the worker's memory may borrow up to the whole pool, so the pool is the most it may hold
     // and what a reader may have outstanding toward it; its pacing holds it to what its throughput asks.
     let fitted_destinations = fitted.map(|_| &system.topology.fitted.destinations);
@@ -909,7 +909,7 @@ mod tests {
             pool: Vec::new(),
             egress: Vec::new(),
             refusals: Arc::new(crate::runtime::refusals::RefusalRing::default()),
-            streams: Arc::new(crate::streams::Streams::new(
+            streams: Arc::new(crate::runtime::streams::Streams::new(
                 0,
                 Vec::new(),
                 std::time::Duration::from_secs(1),

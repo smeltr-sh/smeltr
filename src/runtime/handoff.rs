@@ -10,9 +10,9 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
-use crate::commit::WaitsOn;
 use crate::core::id::DestId;
 use crate::io::{BatchId, SourceRecord};
+use crate::runtime::commit::WaitsOn;
 
 /// Bytes of raw records one queue may hold before ingest waits, per batch of depth. A lane's depth is how many
 /// transform threads could be working on it at once, plus one of slack so the reader can poll while they do

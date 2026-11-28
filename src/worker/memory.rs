@@ -149,7 +149,7 @@ pub(super) fn senders_bytes(kind: &DestinationKind) -> usize {
 }
 
 /// What the senders a destination starts with hold. A destination sized to the worker's memory holds these whatever
-/// the traffic; each it spawns past them borrows its own from the pool (`egress::Egress::charging_senders`).
+/// the traffic; each it spawns past them borrows its own from the pool (`runtime::egress::Egress::charging_senders`).
 pub(super) fn starting_senders_bytes(kind: &DestinationKind) -> usize {
     senders(kind).map_or(0, |s| s.start) * SENDER_BYTES
 }
@@ -222,7 +222,7 @@ pub(crate) struct Fit {
     /// The columnar budget.
     pub(crate) columnar: usize,
     /// What the destination queues the bundle leaves unset may borrow above their reserves, together
-    /// (`egress::QueuePool`). 0 when there are none.
+    /// (`runtime::egress::QueuePool`). 0 when there are none.
     pub(crate) pool: usize,
     /// The most raw bytes one batch holds. A lane holds its batches, and a destination queue left unset reserves one.
     pub(crate) batch_bytes: usize,
@@ -252,9 +252,9 @@ pub const LEAST_BATCH_BYTES: usize = 512 * 1024;
 /// another's; a receiver weighs as one default queue. A claim held at a bound gives the rest what its share would have
 /// exceeded.
 ///
-/// The queue of a destination left out holds what raises its throughput (`egress::pacing`), borrowing from the pool
-/// as far as its share of it, so a busy one takes what idle ones leave and a slow one holds little. A receiver grows
-/// as far as its share of the receivers' pool. Only `delivered` destinations are sized: the rest are never built.
+/// The queue of a destination left out holds what raises its throughput (`runtime::egress::pacing`), borrowing from the
+/// pool as far as its share of it, so a busy one takes what idle ones leave and a slow one holds little. A receiver
+/// grows as far as its share of the receivers' pool. Only `delivered` destinations are sized: the rest are never built.
 ///
 /// Lookup tables are left out: they are mapped files, whose pages the kernel drops under pressure.
 pub(super) fn fit(

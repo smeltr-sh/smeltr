@@ -1,12 +1,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::commit::CommitTracker;
 use crate::core::id::{DestId, SourceId};
-use crate::handoff::{Acks, BlockCause, Handed, Handoff, Report};
 use crate::heartbeat::MAX_TEXT_LEN;
 use crate::io::{CommitMap, IoError, Source, SourceRecord, TopicPartition};
 use crate::metrics::MetricsHandle;
+use crate::runtime::commit::CommitTracker;
+use crate::runtime::handoff::{Acks, BlockCause, Handed, Handoff, Report};
 
 use super::refusals::{RefusalRing, truncate};
 use super::{MEMBERSHIP_AFTER, Polled, Reader, TRACKED_BYTES};
@@ -525,10 +525,10 @@ mod tests {
     use std::time::Duration;
 
     use crate::core::id::SourceId;
-    use crate::handoff::{BlockCause, Handoff, Report};
     use crate::heartbeat::MAX_TEXT_LEN;
     use crate::io::{CommitMap, IoError, Source, SourceRecord};
     use crate::metrics::MetricsHandle;
+    use crate::runtime::handoff::{BlockCause, Handoff, Report};
 
     use crate::runtime::*;
 
@@ -750,7 +750,7 @@ mod tests {
             MAX_IN_FLIGHT,
             MetricsHandle::new(registry.clone(), "reader-7"),
         );
-        let (_reports, acks) = crate::handoff::reports();
+        let (_reports, acks) = crate::runtime::handoff::reports();
         let batches = Handoff::new();
         let step = |reader: &mut Reader| reader.step(&batches, &acks, 10, 1 << 20, Duration::ZERO);
         assert!(step(&mut reader).is_err());
@@ -807,9 +807,9 @@ mod tests {
                     other => panic!("a gauge, not {other:?}"),
                 })
         };
-        let (_reports, acks) = crate::handoff::reports();
+        let (_reports, acks) = crate::runtime::handoff::reports();
         // Room for one batch: the second is refused and kept.
-        let batches = Handoff::watched(Arc::new(crate::handoff::Ready::new()), size);
+        let batches = Handoff::watched(Arc::new(crate::runtime::handoff::Ready::new()), size);
         let step = |reader: &mut Reader| reader.step(&batches, &acks, 1, 1 << 20, Duration::ZERO).unwrap();
         step(&mut reader);
         assert_eq!(
@@ -820,7 +820,7 @@ mod tests {
         assert!(matches!(step(&mut reader), Polled::Full));
         step(&mut reader);
         assert_eq!(lane(&registry), Some(2 * size));
-        let crate::handoff::Taken::Batch(_) = batches.pop(Duration::ZERO) else {
+        let crate::runtime::handoff::Taken::Batch(_) = batches.pop(Duration::ZERO) else {
             panic!("the first batch is queued")
         };
         step(&mut reader);
@@ -865,7 +865,7 @@ mod tests {
             matches!(finished(&registry).value, crate::metrics::MetricValue::Counter(0)),
             "reported before the first message is finished"
         );
-        let (_reports, acks) = crate::handoff::reports();
+        let (_reports, acks) = crate::runtime::handoff::reports();
         let batches = Handoff::new();
         for _ in 0..2 {
             reader.step(&batches, &acks, 10, 1 << 20, Duration::ZERO).unwrap();

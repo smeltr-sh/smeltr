@@ -8,9 +8,7 @@ use crate::harness::fake::{AsyncDestination, FakeDestination, FakeSource};
 use smeltr::core::buffer::MemoryBudget;
 use smeltr::core::error::ExceptionKind;
 use smeltr::core::id::{DestId, FunctionId, SourceId};
-use smeltr::egress::Egress;
 use smeltr::format::encoding::Encoding;
-use smeltr::handoff::{BlockCause, Handoff, reports};
 use smeltr::io::settings::SourceMetas;
 use smeltr::io::{
     BatchId, CommitMap, Destination, IoError, OwnedRecord, PartitionLag, Rejection, Source, SourceRecord,
@@ -20,6 +18,8 @@ use smeltr::metrics::{MetricValue, Metrics, MetricsHandle};
 use smeltr::plan::compile::compile;
 use smeltr::plan::config::{Answer, OnException, Payload, PipelineConfig, Step};
 use smeltr::plan::fields::SourceMeta;
+use smeltr::runtime::egress::Egress;
+use smeltr::runtime::handoff::{BlockCause, Handoff, reports};
 use smeltr::runtime::{
     DROPPED_REJECTED, DROPPED_UNPROCESSABLE, DestinationTarget, MAX_IN_FLIGHT, Polled, Reader, TRACKED_BYTES, Worker,
 };
