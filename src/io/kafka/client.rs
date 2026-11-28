@@ -1654,8 +1654,8 @@ impl Tag {
 /// source's tag. A partition with no committed offset moves to its source's `start` the same way, so a client built
 /// again, or a rebalance before its first commit, finds the partition at that `start`.
 ///
-/// One round trip for the committed offsets, and one for every time asked. A move adds a watermark query for each
-/// partition it moves to earliest or latest, and one synchronous commit.
+/// One round trip for the committed offsets, and one for every time asked. A move, including a fresh partition's,
+/// adds a watermark query for each partition it moves to earliest or latest, and one synchronous commit.
 pub(super) fn resolve_starts(
     consumer: &BaseConsumer<Routes>,
     partitions: &[((String, i32), Placing)],
@@ -2700,6 +2700,20 @@ mod tests {
             Arc::ptr_eq(&second.client, &client),
             "a source opened later attaches to the resized client"
         );
+    }
+
+    /// A revoke the batch under way already noted, with the batch's records handed over after it, leaves nothing
+    /// uncommitted once the reader takes the revokes.
+    #[test]
+    fn a_revoke_during_a_batch_leaves_nothing_for_a_resize_to_wait_on() {
+        let mut source =
+            super::super::KafkaSource::open(&resizing_config(), &Default::default(), &Arc::new(Clients::default()))
+                .unwrap();
+        let tp = TopicPartition::new(Arc::from("a-topic"), 0);
+        source.revoked.push(tp.clone());
+        source.uncommitted.insert(tp, 4);
+        assert_eq!(crate::io::Source::take_revoked(&mut source).len(), 1);
+        assert!(source.uncommitted.is_empty());
     }
 
     #[test]
