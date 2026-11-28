@@ -20,8 +20,8 @@ use super::object_source::{Message, ObjectRef, Queue, Unread, queue_lag, receive
 use super::objects::{Azure, Signed};
 use super::{IoError, PartitionLag};
 use crate::format::bytes_text::BytesForm;
+use crate::io::settings::AzureAccess;
 use crate::ops::webops::percent_decode;
-use crate::plan::topology::AzureAccess;
 
 /// The most messages one get takes. The Queue service's own limit.
 const GET_MAX: usize = 32;

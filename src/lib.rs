@@ -39,6 +39,7 @@ pub mod schema;
 pub mod startup_config;
 pub mod streams;
 pub mod sync;
+pub mod topology;
 pub mod version;
 pub mod worker;
 

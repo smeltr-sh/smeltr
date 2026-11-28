@@ -28,8 +28,8 @@ use serde::Serialize;
 use crate::config_file::{self, LoadError};
 use crate::core::error::{Category, ExceptionKind};
 use crate::core::id::{DestId, SourceId};
+use crate::io::settings::{DestinationConfig, SourceConfig};
 use crate::plan::config::OnException;
-use crate::plan::topology::{DestinationConfig, SourceConfig};
 
 use super::access::{Access, Level};
 use super::series::{RegistryStore, Tier};
@@ -75,51 +75,51 @@ pub enum System {
     Delta,
 }
 
-impl From<&crate::plan::topology::SourceKind> for System {
-    fn from(kind: &crate::plan::topology::SourceKind) -> Self {
-        use crate::plan::topology::SourceKind;
+impl From<&crate::io::settings::SourceKind> for System {
+    fn from(kind: &crate::io::settings::SourceKind) -> Self {
+        use crate::io::settings::SourceKind;
         match kind {
             SourceKind::Kafka(k) => match k.service {
-                crate::plan::topology::KafkaService::Kafka => System::Kafka,
-                crate::plan::topology::KafkaService::EventHubs => System::EventHubs,
+                crate::io::settings::KafkaService::Kafka => System::Kafka,
+                crate::io::settings::KafkaService::EventHubs => System::EventHubs,
             },
             SourceKind::Metrics(_) => System::Metrics,
             SourceKind::Logs(_) => System::Logs,
             SourceKind::Objects(o) => match o.queue {
-                crate::plan::topology::ObjectQueue::Sqs { .. } => System::S3Sqs,
-                crate::plan::topology::ObjectQueue::List { ref place, .. } => match place {
-                    crate::plan::topology::ListPlace::S3 { .. } => System::S3,
-                    crate::plan::topology::ListPlace::Gcs(_) => System::Gcs,
-                    crate::plan::topology::ListPlace::Azure(_) => System::AzureBlob,
-                    crate::plan::topology::ListPlace::Sftp(_) => System::Sftp,
+                crate::io::settings::ObjectQueue::Sqs { .. } => System::S3Sqs,
+                crate::io::settings::ObjectQueue::List { ref place, .. } => match place {
+                    crate::io::settings::ListPlace::S3 { .. } => System::S3,
+                    crate::io::settings::ListPlace::Gcs(_) => System::Gcs,
+                    crate::io::settings::ListPlace::Azure(_) => System::AzureBlob,
+                    crate::io::settings::ListPlace::Sftp(_) => System::Sftp,
                 },
-                crate::plan::topology::ObjectQueue::StorageQueue { .. } => System::AzureBlobQueue,
-                crate::plan::topology::ObjectQueue::PubSub { .. } => System::GcsPubSub,
+                crate::io::settings::ObjectQueue::StorageQueue { .. } => System::AzureBlobQueue,
+                crate::io::settings::ObjectQueue::PubSub { .. } => System::GcsPubSub,
             },
             SourceKind::Api(_) | SourceKind::Receiver(_) => System::Http,
             SourceKind::Sql(s) => match s.database {
-                crate::plan::topology::SqlDatabase::Postgres(_) => System::Postgres,
-                crate::plan::topology::SqlDatabase::MySql(_) => System::MySql,
+                crate::io::settings::SqlDatabase::Postgres(_) => System::Postgres,
+                crate::io::settings::SqlDatabase::MySql(_) => System::MySql,
             },
         }
     }
 }
 
-impl From<&crate::plan::topology::DestinationKind> for System {
-    fn from(kind: &crate::plan::topology::DestinationKind) -> Self {
-        use crate::plan::topology::DestinationKind;
+impl From<&crate::io::settings::DestinationKind> for System {
+    fn from(kind: &crate::io::settings::DestinationKind) -> Self {
+        use crate::io::settings::DestinationKind;
         match kind {
             DestinationKind::Kafka(k) => match k.service {
-                crate::plan::topology::KafkaService::Kafka => System::Kafka,
-                crate::plan::topology::KafkaService::EventHubs => System::EventHubs,
+                crate::io::settings::KafkaService::Kafka => System::Kafka,
+                crate::io::settings::KafkaService::EventHubs => System::EventHubs,
             },
             DestinationKind::Elasticsearch(_) => System::Elasticsearch,
             DestinationKind::SplunkHec(_) => System::SplunkHec,
             DestinationKind::Objects(o) => match o.cloud {
-                crate::plan::topology::Cloud::S3(_) => System::S3,
-                crate::plan::topology::Cloud::Gcs(_) => System::Gcs,
-                crate::plan::topology::Cloud::Azure(_) => System::AzureBlob,
-                crate::plan::topology::Cloud::Sftp(_) => System::Sftp,
+                crate::io::settings::Cloud::S3(_) => System::S3,
+                crate::io::settings::Cloud::Gcs(_) => System::Gcs,
+                crate::io::settings::Cloud::Azure(_) => System::AzureBlob,
+                crate::io::settings::Cloud::Sftp(_) => System::Sftp,
             },
             DestinationKind::Http(_)
             | DestinationKind::Prometheus(_)

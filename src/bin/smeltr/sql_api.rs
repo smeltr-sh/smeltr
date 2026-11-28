@@ -5,10 +5,10 @@
 use axum::Json;
 
 use smeltr::config_file::SourceDto;
+use smeltr::io::settings::SourceKind;
 use smeltr::io::sql::{Bind, Query, ReadFrom, Refused, Statement};
 use smeltr::io::sql_source::{Mode, SqlSourceConfig, Start};
 use smeltr::leader::envelope::{Envelope, Refusal};
-use smeltr::plan::topology::SourceKind;
 
 #[derive(serde::Deserialize)]
 pub struct StatementRequest {
