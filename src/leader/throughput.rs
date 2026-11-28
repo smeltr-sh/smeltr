@@ -604,23 +604,24 @@ impl Learned {
         out
     }
 
-    /// `key`'s range, as rows per second, at each [`BUCKET`] of `rows`, by the narrowest width that judges it there.
+    /// `key`'s range, as rows per second, at each [`BUCKET`] of `rows`, by the width [`drawn_width`] gives a
+    /// [`BUCKET`]-wide point. Every point is set against the one normal held here, learned as of the start of the hour
+    /// it was learned in.
     pub(crate) fn expected(&self, key: &SenderKey, rows: impl Iterator<Item = i64>) -> Vec<ExpectedPoint> {
-        let Some(normals) = self.senders.get(key) else {
+        let step = BUCKET.bucket_ms();
+        let width = drawn_width(step);
+        let Some(normal) = self.senders.get(key).and_then(|n| n.iter().find(|n| n.width == width)) else {
             return Vec::new();
         };
-        let step = BUCKET.bucket_ms();
+        let seconds = width.window.as_secs_f64();
         rows.filter_map(|at| {
             let ended_ms = at + step;
-            normals.iter().find_map(|normal| {
-                let band = normal.band(ended_ms)?;
-                let seconds = normal.width.window.as_secs_f64();
-                Some(ExpectedPoint {
-                    from_millis: at,
-                    to_millis: ended_ms,
-                    low: band.low / seconds,
-                    high: band.high / seconds,
-                })
+            let band = normal.band(ended_ms)?;
+            Some(ExpectedPoint {
+                from_millis: at,
+                to_millis: ended_ms,
+                low: band.low / seconds,
+                high: band.high / seconds,
             })
         })
         .collect()
@@ -1546,12 +1547,18 @@ pub(crate) fn expected_over(
             None => swung_over(store, subject.group, subject.source, drawn, learning),
         };
     }
-    let width = WIDTHS
+    expected_at(store, subject, drawn, drawn_width(drawn.point_ms), learning)
+}
+
+/// The width whose range is drawn behind a point `point_ms` wide: the widest no wider than it, or the narrowest. Every
+/// chart picks its width here, so two charts with points of one width draw one width's range. A source or sender that
+/// width does not judge at a point has no range there.
+fn drawn_width(point_ms: i64) -> Width {
+    WIDTHS
         .into_iter()
         .rev()
-        .find(|w| w.ms() <= drawn.point_ms)
-        .unwrap_or(WIDTHS[0]);
-    expected_at(store, subject, drawn, width, learning)
+        .find(|w| w.ms() <= point_ms)
+        .unwrap_or(WIDTHS[0])
 }
 
 /// [`expected_over`] at `width`, whatever its points' width.
@@ -2239,6 +2246,46 @@ mod tests {
         .unwrap();
         assert!(before.points.iter().all(|&(_, rows)| rows == 10.0 / 300.0));
         assert!(!before.expected.is_empty(), "eleven days before have a range");
+    }
+
+    /// The Senders tab's row and a sender's own chart draw the range of one width behind a five-minute point: the
+    /// five-minute width. A sender too sparse for it has none from either; a steady one has the same from both.
+    #[test]
+    fn a_senders_row_and_chart_draw_the_same_range() {
+        let store = store_with(7, |_| Some(100.0));
+        // Two rows in five minutes is under the five-minute width's gate, though twelve in thirty minutes is over the
+        // thirty-minute width's: a chart that picked a wider width would draw a range here.
+        send(&store, 7, "sparse", |_| Some(2));
+        send(&store, 7, "steady", |_| Some(20));
+        let learned = learn(&store, END, &Marks::default(), None);
+        let drawn = Drawn {
+            since_ms: END,
+            now_ms: END + 1000,
+            point_ms: FIVE,
+        };
+        let both = |value: &str| {
+            let key = ("g".to_string(), "s".to_string(), fw(value));
+            let row = learned.expected(&key, std::iter::once(END));
+            let chart = expected_over(
+                &store,
+                Subject::new("g", "s", Some(&fw(value))),
+                drawn,
+                &Marks::default(),
+            );
+            (row, chart.unwrap())
+        };
+        let (row, chart) = both("sparse");
+        assert!(
+            learned.senders[&("g".to_string(), "s".to_string(), fw("sparse"))]
+                .iter()
+                .any(|n| n.band(END + FIVE).is_some()),
+            "a wider width judges it"
+        );
+        assert!(row.is_empty(), "{row:?}");
+        assert!(chart.is_empty(), "{chart:?}");
+        let (row, chart) = both("steady");
+        assert_eq!(row.len(), 1);
+        assert_eq!(row, chart);
     }
 
     /// A source's senders are judged at their own preset, whatever the source's is.
