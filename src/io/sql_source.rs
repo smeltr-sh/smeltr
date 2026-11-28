@@ -1028,7 +1028,7 @@ fn chunk(fields: &[(String, DataType)], columns: &[usize], rows: &[Vec<Value>]) 
     let mut out = Vec::with_capacity(fields.len());
     for ((name, ty), &at) in fields.iter().zip(columns) {
         let mut leaves = Vec::new();
-        crate::plan::topology::leaves(name, ty, &mut leaves).expect("the record declared these fields");
+        crate::plan::fields::leaves(name, ty, &mut leaves).expect("the record declared these fields");
         // Each leaf by its keys below the column's value, and whether it is the unclaimed fields of the object there.
         let depth = tree::object_keys(name).count();
         let below: Vec<(Vec<String>, bool)> = (leaves.iter())
@@ -1680,7 +1680,7 @@ mod tests {
                 DataType::Struct(vec![("name".into(), DataType::Str)], true),
             ),
         ]);
-        let meta = crate::plan::topology::SourceMeta::POSTGRES
+        let meta = crate::plan::fields::SourceMeta::POSTGRES
             .declaring(s.config.fields.to_vec())
             .unwrap();
         let records = poll(&mut s, 10);

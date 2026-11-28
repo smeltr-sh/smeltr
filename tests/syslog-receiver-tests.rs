@@ -9,10 +9,9 @@ use std::time::Duration;
 
 use smeltr::io::framing::Framing;
 use smeltr::io::senders::{Fingerprint, Hash};
+use smeltr::io::settings::{Receiver, ReceiverConfig, Senders, SocketReceiverConfig, SourceKind, Tls, Transport};
 use smeltr::io::{Source, SourceRecord, build_source};
-use smeltr::plan::topology::{
-    HeldSecrets, Receiver, ReceiverConfig, Senders, SocketReceiverConfig, SourceKind, Tls, Transport,
-};
+use smeltr::topology::secrets::HeldSecrets;
 
 use crate::certs::{Authority, Issued};
 use crate::harness::receiver::{self, commit, free_loopback};

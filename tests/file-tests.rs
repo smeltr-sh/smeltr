@@ -25,9 +25,9 @@ use smeltr::io::files::{
     ParquetFormat, Partition, Partitioner, TAKE_BYTES, Unpartitioned,
 };
 use smeltr::io::parquet::{Chunk, Columns, Schema};
+use smeltr::io::settings::Compression;
 use smeltr::io::{BatchCompletion, Destination, Dispatched, IoError, OwnedRecord, Rejection, held_bytes};
 use smeltr::plan::config::Payload;
-use smeltr::plan::topology::Compression;
 
 const INTERVAL: Duration = Duration::from_millis(300);
 const LONG: Duration = Duration::from_secs(60);
@@ -897,13 +897,31 @@ struct SlowLines;
 
 const SLOW_WRITE: Duration = Duration::from_millis(200);
 
+/// `Lines`, each file's codec holding this many bytes while it is open.
+struct HeavyCodecLines(usize);
+
 #[derive(Default)]
 struct LineEncoder {
     /// How long each write takes.
     pause: Duration,
+    /// What its codec holds.
+    codec: usize,
     buffered: Vec<u8>,
     taken: usize,
     rows: u64,
+}
+
+impl FileFormat for HeavyCodecLines {
+    fn admit(&self, row: &OwnedRecord, partition: &Partition) -> Result<FileRow, String> {
+        Lines.admit(row, partition)
+    }
+
+    fn open(&self, _partition: &Partition) -> Box<dyn FileEncoder> {
+        Box::new(LineEncoder {
+            codec: self.0,
+            ..LineEncoder::default()
+        })
+    }
 }
 
 impl FileFormat for Lines {
@@ -944,6 +962,10 @@ impl FileEncoder for LineEncoder {
 
     fn in_progress_bytes(&self) -> usize {
         self.buffered.len()
+    }
+
+    fn codec_bytes(&self) -> usize {
+        self.codec
     }
 
     fn take(&mut self) -> Vec<u8> {
@@ -992,6 +1014,27 @@ fn a_format_other_than_parquet_writes_its_own_bytes() {
     assert_eq!(file.size_bytes, bytes.len() as u64);
 }
 
+/// Codecs count against the buffer as takes do: a file whose codec fills it is closed when another partition's opens,
+/// so writing to `a`, `b` and `a` again makes three files.
+#[test]
+fn an_open_files_codec_filling_the_buffer_closes_it_before_another_partition_is_written() {
+    let schema = raw_schema();
+    let mut c = config(&schema, Arc::new(ByFirstChar));
+    c.format = Arc::new(HeavyCodecLines(c.buffer_bytes));
+    c.commit_interval = LONG;
+    let mut t = table(c, &[]);
+    for (batch, text) in [(1, "a-one"), (2, "b-one"), (3, "a-two")] {
+        assert!(t.deliver(batch, &partitioned_rows(&schema, &[text])).is_empty());
+    }
+    t.d.flush().unwrap();
+    assert_eq!(t.completed(3), vec![1, 2, 3]);
+    let commits = t.commits();
+    assert_eq!(commits.len(), 1, "one commit: {} commits", commits.len());
+    let mut partitions: Vec<String> = commits[0].iter().map(|f| f.partition.path.join("/")).collect();
+    partitions.sort();
+    assert_eq!(partitions, ["k=a", "k=a", "k=b"]);
+}
+
 /// A file past one part goes up in parts and reads back whole. Every smaller file in this module is a single put.
 #[test]
 fn a_file_larger_than_one_part_reads_back_whole() {
@@ -1036,8 +1079,10 @@ fn a_compressed_file_is_finished_by_its_written_size() {
     let schema = raw_schema();
     let mut c = config(&schema, Arc::new(Unpartitioned));
     c.format = Arc::new(smeltr::io::lines::LineFormat::new(
-        smeltr::plan::topology::ObjectFormat::Ndjson,
-        smeltr::plan::topology::Compression::Gzip(6),
+        smeltr::io::settings::ObjectFormat::Ndjson,
+        smeltr::io::settings::Compression::Gzip(smeltr::io::settings::GzipLevel::Igzip(
+            smeltr::io::settings::IgzipLevel::DEFAULT,
+        )),
     ));
     c.max_file_bytes = 1024 * 1024;
     let mut t = table(c, &[]);

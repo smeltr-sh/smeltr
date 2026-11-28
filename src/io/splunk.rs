@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use super::http::{HttpTransport, Outcome, Protocol, Response, Transport, percent_encode, push_json_string};
 use super::{IoError, OwnedRecord, Payload};
 use crate::format::json_scan::{Next, Reader};
-use crate::plan::topology::{Acknowledgement, Endpoint, SplunkHecDestinationConfig};
+use crate::io::settings::{Acknowledgement, Endpoint, SplunkHecDestinationConfig};
 
 const ACK_PATH: &str = "/services/collector/ack";
 
@@ -93,7 +93,7 @@ pub(crate) fn open(
     id: crate::core::id::DestId,
     name: &str,
     metrics: crate::metrics::MetricsHandle,
-    secrets: &crate::plan::topology::HeldSecrets,
+    secrets: &crate::topology::secrets::HeldSecrets,
 ) -> Result<Box<dyn super::Destination>, IoError> {
     let token = super::http::credential("splunk destination", "token", &c.token, secrets)?;
     let config = super::http::agent_config(c.tls.as_ref(), secrets)?;
