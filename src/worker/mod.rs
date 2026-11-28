@@ -15,10 +15,8 @@
 //! Every thread in one process belongs to the one group named in `WorkerConfig::group_id`, which is why the
 //! leader's answer is one policy for the process rather than one directive per thread.
 
-use crate::sync::{Condvar, Mutex};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::time::Duration;
 
 pub mod capture;
@@ -34,16 +32,14 @@ pub mod fetch;
 pub mod metrics_endpoint;
 mod report;
 mod supervisor;
-use deploy::{ENROLL_RETRY_MAX, ENROLL_RETRY_MIN};
+use enroll::{ENROLL_RETRY_MAX, ENROLL_RETRY_MIN};
 use enroll::{
-    Unresolved, enroll, git_roots_path, host_name, load_credential, load_or_create_worker_id, repo_dir,
-    resolve_authority_waiting, save_credential, write_git_roots,
+    Unresolved, enroll, git_roots_path, load_credential, load_or_create_worker_id, resolve_authority_waiting,
+    save_credential, write_git_roots,
 };
-use report::Owed;
-use supervisor::{Exit, Holds, Invitations, Supervisor};
+use supervisor::Supervisor;
 
 use crate::heartbeat::{self, HeartbeatClient};
-use crate::metrics::Metrics;
 
 /// Everything a worker needs before it can talk to a leader. Plain fields; the binary reads them from the environment.
 pub struct WorkerConfig {
@@ -81,35 +77,6 @@ pub struct WorkerConfig {
     pub in_leader: bool,
     /// Where this worker serves its metrics for Prometheus, bound already, or `None` to serve them nowhere.
     pub metrics_endpoint: Option<metrics_endpoint::MetricsEndpoint>,
-}
-
-/// When a worker holding `pem` can verify no leader at all: the last of its roots to expire.
-///
-/// A rotation leaves a worker holding the outgoing root beside the incoming one, and reporting the outgoing date
-/// would warn about the very step that resolves it.
-/// The roots in `pem`, by fingerprint: which authorities this worker would accept.
-///
-/// A leader rotating its own authority cannot sign under the new one until the fleet holds it, and an expiry date
-/// does not say which root a worker has. This does.
-fn fingerprints(pem: &[u8]) -> Vec<String> {
-    match crate::leader::tls::describe_each(pem, "the leader's authority") {
-        Ok(described) => described.into_iter().map(|d| d.fingerprint).collect(),
-        Err(_) => Vec::new(),
-    }
-}
-
-fn expires(pem: &[u8]) -> Option<i64> {
-    match crate::leader::tls::describe_each(pem, "the leader's authority") {
-        Ok(described) => described.iter().map(|d| d.not_after_millis).max(),
-        Err(e) => {
-            tracing::warn!(
-                name: "authority_unreadable", target: "enrollment",
-                error = %e,
-                "could not read when this worker's copy of the leader's authority expires"
-            );
-            None
-        }
-    }
 }
 
 /// Check in, then heartbeat forever, redeploying whenever the leader deploys. Never returns.
@@ -199,73 +166,27 @@ pub fn run_worker(mut config: WorkerConfig) {
     write_git_roots(&git_roots, leader_ca_pem.as_deref(), config.leader_trust_public)
         .expect("write what git's fetch trusts of the leader");
 
-    let repo_dir = repo_dir(&config.state_dir);
-
-    // The process's, not a deployment's: a capture in flight when a redeploy lands is one somebody is still watching,
-    // and losing it would be losing their records rather than restarting their session.
-    let captures = Arc::new(capture::session::Captures::default());
-    // The supervisor's own, for the life of the process. Its heartbeat reports from it, and a capture this process
-    // serves reads it and reports into it under its own label, so a worker running nothing still has somewhere to
-    // report from. A runtime builds a registry of its own.
-    let registry = Arc::new(Metrics::new());
     let metrics_endpoint = config.metrics_endpoint.take();
 
-    let supervisor = Arc::new(Supervisor {
-        // The authority this worker resolved for itself, which is not always the one its configuration named: an
-        // enrollment code pins one of its own, and a worker inside a leader's process follows what that leader serves
-        // under.
-        client: Mutex::new(Arc::new(
-            HeartbeatClient::new(
-                &config.leader_url,
-                &token,
-                leader_ca_pem.as_deref(),
-                config.leader_trust_public,
-            )
-            .expect("build heartbeat client"),
-        )),
-        // What the leader would say about its own copy is not what stops this worker: the copy this worker holds
-        // is what its verification uses. A leader still serving under a root that is itself running out is the
-        // leader's own page to say so.
-        authority_expires_millis: Mutex::new(leader_ca_pem.as_deref().and_then(expires)),
-        trusting: Mutex::new(leader_ca_pem),
+    // The authority this worker resolved for itself, which is not always the one its configuration named: an
+    // enrollment code pins one of its own, and a worker inside a leader's process follows what that leader serves
+    // under.
+    let client = HeartbeatClient::new(
+        &config.leader_url,
+        &token,
+        leader_ca_pem.as_deref(),
+        config.leader_trust_public,
+    )
+    .expect("build heartbeat client");
+    let supervisor = Arc::new(Supervisor::new(
+        config,
         worker_id,
         token,
+        client,
+        leader_ca_pem,
         git_roots,
-        repo_dir,
-        captures,
-        registry,
-        secrets: Mutex::new(crate::topology::secrets::HeldSecrets::default()),
-        last_contact: Mutex::new(None),
-        heartbeat_failing: Default::default(),
-        log_levels: Default::default(),
-        sender_fields: Default::default(),
-        deployed_cue: Mutex::new(None),
-        target: Mutex::new(None),
-        arrived: Condvar::new(),
-        runtime: Mutex::new(None),
-        owed: Mutex::new(Owed::default()),
-        commit: Mutex::new(None),
-        supervising: Mutex::new(heartbeat::Supervising {
-            host_name: host_name(),
-            ..Default::default()
-        }),
-        resources: Mutex::new(crate::resources::Sampler::new(config.state_dir.clone())),
-        invitations: Mutex::new(Invitations::default()),
-        outbox: Mutex::new(Vec::new()),
-        offline_stop: AtomicBool::new(false),
-        mirror_due: AtomicBool::new(false),
-        logs_mirror: Mutex::new(None),
-        exit: Mutex::new(Exit::Running),
-        exit_changed: Condvar::new(),
-        enrolled_again_at: Mutex::new(None),
-        took: Mutex::new(None),
-        restart_due: AtomicBool::new(false),
-        presenting: Mutex::new(Vec::new()),
-        holds: Arc::new(Mutex::new(Holds::default())),
-        receiver_sockets: Mutex::new(crate::io::receiver::Sockets::default()),
-        heartbeat_interval_ms: AtomicU64::new(crate::startup_config::DEFAULT_HEARTBEAT_INTERVAL.as_millis() as u64),
-        config,
-    });
+        crate::startup_config::DEFAULT_HEARTBEAT_INTERVAL,
+    ));
     // One worker per process, so this is set once. A second would be a test running two in one process, and the
     // first is the one a signal ends.
     let _ = RUNNING.set(supervisor.clone());
@@ -310,71 +231,6 @@ pub fn run_worker(mut config: WorkerConfig) {
     supervisor.heartbeat_forever()
 }
 
-/// Fold `incoming` into `base` by session: a session already present has its entry replaced with the incoming
-/// one, since `incoming` is always the fresher of the two -- newly finished captures over what the outbox already
-/// held, or what arrived while a failed upload was in flight over the copy that failed. A session `incoming`
-/// does not name is left exactly where `base` had it.
-///
-/// A final report already queued is never replaced by a progress report for the same session: a runtime
-/// releases its local session as soon as it writes a final report to its own pipe, not once the leader has it
-/// (`docs/status.md`), so a repeated invitation can re-admit that session and start it filling again while the
-/// original final report is still waiting to go out. Its own next progress report must not erase what the
-/// finished capture already caught.
-fn merge_owed(base: &mut Vec<crate::heartbeat::CaptureReport>, incoming: Vec<crate::heartbeat::CaptureReport>) {
-    for report in incoming {
-        match base.iter_mut().find(|held| held.session == report.session) {
-            Some(held) if held.finished.is_some() && report.finished.is_none() => {}
-            Some(held) => *held = report,
-            None => base.push(report),
-        }
-    }
-}
-
-/// Drop what is waiting until the outbox is within its bound. Every path that puts a report there ends here,
-/// because one that did not would be the path that grows without limit.
-///
-/// The oldest progress report goes first, however many finished reports sit behind it: a progress report is one
-/// growth tick away from being offered again, where a finished one -- once a live runtime has written it home
-/// and released its own copy -- is gone for good if this worker does not keep it. Only once no progress report
-/// is left does a finished one become the oldest thing here, and so the one dropped.
-fn trim_outbox(outbox: &mut Vec<crate::heartbeat::CaptureReport>) {
-    let Some(over) = outbox.len().checked_sub(CAPTURES_WAITING).filter(|n| *n > 0) else {
-        return;
-    };
-    for _ in 0..over {
-        let victim = outbox.iter().position(|r| r.finished.is_none()).unwrap_or(0);
-        outbox.remove(victim);
-    }
-    tracing::warn!(
-        name: "dropped", target: "captures",
-        dropped = over,
-        waiting = CAPTURES_WAITING,
-        "more captures are waiting for the leader than this worker will hold, so some are dropped"
-    );
-}
-
-/// The next batch to upload, oldest first, drained rather than copied out from under the lock. What stays behind
-/// is what a concurrent `owe_captures` sees and counts against the cap, so a slow batch never leaves the outbox
-/// holding more than the reports still queued behind it.
-fn next_upload_batch(outbox: &Mutex<Vec<crate::heartbeat::CaptureReport>>) -> Vec<crate::heartbeat::CaptureReport> {
-    let mut outbox = outbox.lock();
-    let take = CAPTURE_UPLOADS_AT_ONCE.min(outbox.len());
-    outbox.drain(..take).collect()
-}
-
-/// How many capture uploads may be in flight. Each is allowed a budget far past a heartbeat's, so one that spends
-/// it must not be what a session behind it waits on.
-const CAPTURE_UPLOADS_AT_ONCE: usize = 4;
-
-/// How many finished captures may wait for a leader that is not taking them. Each is bounded by the ceilings the
-/// leader set when it invited one, so this bounds the memory a worker spends holding them.
-const CAPTURES_WAITING: usize = 32;
-
-/// How long a runtime has to load, compile, open its connectors and say so. Kafka alone gives a client thirty
-/// seconds to set itself up, and a bundle may name several, so this is generous: what it bounds is a startup that
-/// will never finish, not one that is merely slow.
-const STARTUP_BUDGET: Duration = Duration::from_secs(180);
-
 /// How long a cooperative stop is given. It has to cover the readers' drain (`DRAIN_TIMEOUT`), the retries an egress
 /// thread makes while it finishes, and a destination's own stall threshold -- a budget shorter than that sequence
 /// would force-kill workers that were about to finish.
@@ -399,17 +255,6 @@ const NOTICE_BUDGET: Duration = Duration::from_secs(4 * heartbeat::REQUEST_BUDGE
 /// The longest [`stop_before_exit`] takes: its runtime's end, then its leader's notice, each given all it gets.
 pub const STOP_BUDGET: Duration = EXIT_BUDGET.saturating_add(NOTICE_BUDGET);
 
-/// How often a worker its leader no longer knows tries its enrollment code again.
-const ENROLL_AGAIN_EVERY: Duration = Duration::from_secs(60);
-
-/// What a worker that enrolled again exits with, so it is started again as the new worker. It is sysexits'
-/// temporary failure: a supervisor that restarts only a service that failed restarts this one too.
-const ENROLLED_AGAIN_EXIT: i32 = 75;
-
-/// What a worker blocked for too long exits with: a failure, so a supervisor that restarts only a service that
-/// failed restarts this one.
-const BLOCKED_EXIT: i32 = 75;
-
 /// The worker this process runs, once it runs one. What a signal ends before the process does.
 static RUNNING: std::sync::OnceLock<Arc<Supervisor>> = std::sync::OnceLock::new();
 
@@ -429,11 +274,8 @@ pub fn stop_before_exit() {
 #[cfg(test)]
 pub(crate) mod tests {
 
-    use crate::sync::{Condvar, Mutex};
-
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicU64};
 
     use std::time::{Duration, Instant};
 
@@ -473,124 +315,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// A runtime that released its session the moment it wrote a final report can be re-admitted by a repeated
-    /// invitation and start filling again -- but its own progress report must not erase the final one still
-    /// queued for upload.
-    #[test]
-    fn merge_owed_never_lets_a_progress_report_replace_a_queued_final_one() {
-        let mut base = vec![crate::heartbeat::CaptureReport {
-            session: "s1".to_string(),
-            worker_id: "w1".to_string(),
-            batches: vec![crate::heartbeat::CaptureBatch {
-                columns: vec![crate::heartbeat::CaptureColumn {
-                    name: "_raw".to_string(),
-                    ty: "str".to_string(),
-                }],
-                rows: vec![crate::heartbeat::CapturedRow {
-                    values: vec![serde_json::Value::String("a".to_string())],
-                    failed: vec![],
-                    worker: None,
-                }],
-            }],
-            finished: Some(crate::heartbeat::CaptureEnd::Matches),
-            sql: None,
-            avro: Vec::new(),
-        }];
-
-        merge_owed(
-            &mut base,
-            vec![crate::heartbeat::CaptureReport {
-                session: "s1".to_string(),
-                worker_id: "w1".to_string(),
-                batches: vec![],
-                finished: None,
-                sql: None,
-                avro: Vec::new(),
-            }],
-        );
-
-        assert_eq!(base.len(), 1);
-        assert_eq!(base[0].batches.len(), 1, "the queued final report's rows survived");
-        assert!(
-            matches!(base[0].finished, Some(crate::heartbeat::CaptureEnd::Matches)),
-            "a progress report replaced a final one still waiting to go out"
-        );
-    }
-
     pub(crate) fn invited(session: &str) -> crate::heartbeat::Invited {
         crate::heartbeat::Invited::Readable(Box::new(capture_invitation(session)))
-    }
-
-    /// A finished report is unrecoverable if this worker drops it -- a live runtime already released its own
-    /// copy the moment it wrote it home. A progress report is only ever a growth tick away from being offered
-    /// again, so it goes first however much older a finished report sitting behind it is.
-    #[test]
-    fn trim_outbox_drops_progress_reports_before_finished_ones() {
-        fn report(session: &str, finished: Option<crate::heartbeat::CaptureEnd>) -> crate::heartbeat::CaptureReport {
-            crate::heartbeat::CaptureReport {
-                session: session.to_string(),
-                worker_id: "w1".to_string(),
-                batches: vec![],
-                finished,
-                sql: None,
-                avro: Vec::new(),
-            }
-        }
-
-        let mut outbox = vec![
-            report("f1", Some(crate::heartbeat::CaptureEnd::Bytes)),
-            report("f2", Some(crate::heartbeat::CaptureEnd::Bytes)),
-        ];
-        for i in 0..(CAPTURES_WAITING - 1) {
-            outbox.push(report(&format!("p{i}"), None));
-        }
-        assert_eq!(outbox.len(), CAPTURES_WAITING + 1, "one past the bound");
-
-        trim_outbox(&mut outbox);
-
-        let sessions: Vec<&str> = outbox.iter().map(|r| r.session.as_str()).collect();
-        assert_eq!(outbox.len(), CAPTURES_WAITING);
-        assert!(
-            sessions.contains(&"f1") && sessions.contains(&"f2"),
-            "the oldest entries were finished reports and should have survived: {sessions:?}"
-        );
-        assert!(
-            !sessions.contains(&"p0"),
-            "the oldest progress report should have been dropped instead: {sessions:?}"
-        );
-    }
-
-    /// A slow upload must not empty the outbox behind it: what stays is what `owe_captures` still counts against
-    /// the cap. Taking the whole outbox for one upload pass let it grow to twice its bound while a batch of four
-    /// spent minutes on the reports already drained out from under it.
-    #[test]
-    fn an_upload_batch_never_takes_more_than_it_is_uploading_at_once() {
-        let outbox = Mutex::new(
-            (0..CAPTURES_WAITING)
-                .map(|i| crate::heartbeat::CaptureReport {
-                    session: format!("s{i}"),
-                    worker_id: "w1".to_string(),
-                    batches: vec![],
-                    finished: Some(crate::heartbeat::CaptureEnd::Bytes),
-                    sql: None,
-                    avro: Vec::new(),
-                })
-                .collect(),
-        );
-
-        let batch = next_upload_batch(&outbox);
-        assert_eq!(
-            batch.len(),
-            CAPTURE_UPLOADS_AT_ONCE,
-            "a batch took more than this worker uploads at once"
-        );
-        assert_eq!(batch[0].session, "s0", "the oldest was not what a batch took first");
-        assert_eq!(
-            outbox.lock().len(),
-            CAPTURES_WAITING - CAPTURE_UPLOADS_AT_ONCE,
-            "what a batch left behind is what the cap must still count -- taking the whole outbox at once left \
-             nothing for a concurrent arrival to be capped against"
-        );
     }
 
     pub(crate) fn source_key(source: &str) -> heartbeat::SourceKey {
@@ -1078,46 +804,8 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn supervisor_for(state_dir: PathBuf) -> Supervisor {
-        Supervisor {
-            client: Mutex::new(Arc::new(
-                HeartbeatClient::new("http://127.0.0.1:1", "t", None, true).expect("a client that talks to nothing"),
-            )),
-            trusting: Mutex::new(None),
-            authority_expires_millis: Mutex::new(None),
-            worker_id: "w1".to_string(),
-            token: "t".to_string(),
-            git_roots: PathBuf::new(),
-            repo_dir: repo_dir(&state_dir),
-            captures: Arc::new(capture::session::Captures::default()),
-            registry: Arc::new(Metrics::new()),
-            secrets: Mutex::new(crate::topology::secrets::HeldSecrets::default()),
-            last_contact: Mutex::new(None),
-            heartbeat_failing: Default::default(),
-            log_levels: Default::default(),
-            sender_fields: Default::default(),
-            deployed_cue: Mutex::new(None),
-            target: Mutex::new(None),
-            arrived: Condvar::new(),
-            runtime: Mutex::new(None),
-            owed: Mutex::new(Owed::default()),
-            commit: Mutex::new(None),
-            supervising: Mutex::new(heartbeat::Supervising::default()),
-            resources: Mutex::new(crate::resources::Sampler::new(state_dir.clone())),
-            invitations: Mutex::new(Invitations::default()),
-            outbox: Mutex::new(Vec::new()),
-            offline_stop: AtomicBool::new(false),
-            mirror_due: AtomicBool::new(false),
-            logs_mirror: Mutex::new(None),
-            exit: Mutex::new(Exit::Running),
-            exit_changed: Condvar::new(),
-            enrolled_again_at: Mutex::new(None),
-            took: Mutex::new(None),
-            restart_due: AtomicBool::new(false),
-            presenting: Mutex::new(Vec::new()),
-            holds: Arc::new(Mutex::new(Holds::default())),
-            receiver_sockets: Mutex::new(crate::io::receiver::Sockets::default()),
-            heartbeat_interval_ms: AtomicU64::new(50),
-            config: WorkerConfig {
+        Supervisor::new(
+            WorkerConfig {
                 leader_url: "http://127.0.0.1:1".to_string(),
                 leader_ca_pem: None,
                 leader_trust_public: true,
@@ -1132,6 +820,12 @@ pub(crate) mod tests {
                 in_leader: false,
                 metrics_endpoint: None,
             },
-        }
+            "w1".to_string(),
+            "t".to_string(),
+            HeartbeatClient::new("http://127.0.0.1:1", "t", None, true).expect("a client that talks to nothing"),
+            None,
+            PathBuf::new(),
+            Duration::from_millis(50),
+        )
     }
 }

@@ -2,9 +2,9 @@
 
 use crate::heartbeat;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use super::WorkerConfig;
-use super::deploy::{ENROLL_RETRY_MAX, ENROLL_RETRY_MIN};
 
 fn credential_path(state_dir: &Path) -> PathBuf {
     state_dir.join("credential.token")
@@ -434,33 +434,29 @@ pub(crate) fn enroll(
     }
 }
 
+/// Backoff bounds for first-boot enrollment. The common failure is a leader seconds from ready (the all-in-one
+/// deployment spawns this worker while still binding its listener).
+pub(crate) const ENROLL_RETRY_MIN: Duration = Duration::from_millis(250);
+pub(crate) const ENROLL_RETRY_MAX: Duration = Duration::from_secs(10);
+
 #[cfg(test)]
 mod tests {
     use crate::worker::fetch::fetch_deployed;
-    use crate::worker::tests::capture_invitation;
 
-    use crate::worker::tests::dead_pipe_runtime;
-
-    use crate::worker::tests::hold_of;
     use crate::worker::tests::install_crypto_provider;
     use crate::worker::tests::public_roots;
-    use crate::worker::tests::recording_runtime;
-    use crate::worker::tests::routed_until;
-    use crate::worker::tests::supervisor_for;
+
     use crate::worker::tests::temp_dir;
     use crate::worker::tests::worker_config;
 
     use std::sync::Arc;
-    use std::sync::atomic::Ordering;
 
     use std::time::{Duration, Instant};
 
-    use crate::heartbeat::{self, HeartbeatClient};
+    use crate::heartbeat::{self};
 
     use super::*;
-    use crate::worker::*;
 
-    use std::sync::atomic::AtomicUsize;
     /// A pinned fetch keeps one certificate, not the file it arrived in. An answer carrying the real authority
     /// beside an attacker's own would otherwise leave the worker trusting both -- after which the attacker is a
     /// leader this worker accepts.
@@ -632,101 +628,6 @@ mod tests {
                 heartbeat::untrusted_certificate(&base, &"invalid peer certificate: UnknownIssuer")
             )
         );
-    }
-
-    /// A session this process began before the runtime started stays here, still filling or finished and waiting
-    /// for its report to be sent. Forwarded, it would get a second driver under this worker's id.
-    #[test]
-    fn a_session_this_process_holds_is_not_forwarded_to_the_runtime() {
-        let inbox = Arc::new(child::RuntimeInbox::default());
-        let mut handle = dead_pipe_runtime(&inbox);
-
-        let supervisor = supervisor_for(temp_dir("capture-served-here"));
-        let admitted = supervisor.captures.admit(&[
-            crate::heartbeat::CaptureInvitation {
-                deadline_secs: 60,
-                ..capture_invitation("s1")
-            },
-            // Already past its deadline, so it is finished the first time it is asked whether it is open.
-            crate::heartbeat::CaptureInvitation {
-                deadline_secs: 0,
-                ..capture_invitation("s2")
-            },
-        ]);
-        assert!(
-            !supervisor.captures.open(&admitted[1]) && supervisor.captures.holds("s2"),
-            "s2 is finished and still held"
-        );
-        *supervisor.invitations.lock() = Invitations {
-            listed: ["s1".to_string(), "s2".to_string()].into(),
-            queued: vec![capture_invitation("s1"), capture_invitation("s2")],
-            ..Default::default()
-        };
-
-        assert!(
-            !supervisor.route_invitations(Some(&mut handle)),
-            "a session this process holds, filling or finished, was forwarded to the runtime"
-        );
-        assert!(
-            supervisor.invitations.lock().queued.is_empty(),
-            "a session this process holds was queued again"
-        );
-    }
-
-    /// A runtime that starts again is granted each source with its ledger fetched afresh, whatever the leader's
-    /// answer said when the source was first granted: the last runtime's reports have grown the ledger since.
-    #[test]
-    fn a_regrant_after_a_runtime_restart_fetches_the_ledger() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a local port");
-        let port = listener.local_addr().expect("an address").port();
-        let fetches = Arc::new(AtomicUsize::new(0));
-        std::thread::spawn({
-            let fetches = fetches.clone();
-            move || {
-                while let Ok((mut stream, _)) = listener.accept() {
-                    use std::io::{Read, Write};
-                    let mut buf = vec![0u8; 1 << 16];
-                    let n = stream.read(&mut buf).unwrap_or(0);
-                    if String::from_utf8_lossy(&buf[..n]).contains("/api/worker/ledger") {
-                        fetches.fetch_add(1, Ordering::SeqCst);
-                    }
-                    let body = "{\"item\":\"a.log\",\"entry\":\"v1\"}\n";
-                    let _ = write!(
-                        stream,
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                }
-            }
-        });
-        let dir = temp_dir("runtime-restart-holds");
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("frames");
-        let inbox = Arc::new(child::RuntimeInbox::default());
-        let mut handle = recording_runtime(&file, &inbox);
-        let supervisor = supervisor_for(temp_dir("runtime-restart-holds-supervisor"));
-        *supervisor.client.lock() =
-            Arc::new(HeartbeatClient::new(format!("http://127.0.0.1:{port}"), "t", None, true).unwrap());
-
-        supervisor.follow_holds(vec![hold_of("a", "c1")]);
-        let frames = routed_until(&supervisor, &mut handle, &file, 1);
-        assert!(
-            frames[0].contains(".ndjson"),
-            "a grant went without its ledger: {}",
-            frames[0]
-        );
-        assert_eq!(fetches.load(Ordering::SeqCst), 1);
-
-        // The same answer, heard again by a runtime that has just started.
-        supervisor.holds.lock().restarted();
-        supervisor.follow_holds(vec![hold_of("a", "c1")]);
-        let frames = routed_until(&supervisor, &mut handle, &file, 2);
-        assert!(
-            frames[1].contains(".ndjson"),
-            "a regrant after a restart went without its ledger: {}",
-            frames[1]
-        );
-        assert_eq!(fetches.load(Ordering::SeqCst), 2, "the regrant fetched no ledger");
     }
 
     /// A pinned enrollment code says "this leader, verified". Spent over an address that presents no certificate, the
