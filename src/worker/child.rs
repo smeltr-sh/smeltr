@@ -166,7 +166,7 @@ pub(crate) struct Runtime {
     pub(crate) secrets: crate::topology::secrets::HeldSecrets,
     pub(crate) registry: Arc<crate::metrics::Metrics>,
     pub(crate) held: Arc<super::held::Held>,
-    pub(crate) sender_fields: crate::streams::SenderEdits,
+    pub(crate) sender_fields: crate::runtime::streams::SenderEdits,
 }
 
 /// Everything a runtime needs to become one. No path to a working tree: a commit is read out of the object store.
@@ -264,7 +264,7 @@ pub(crate) struct Gathered {
     /// What held sources have delivered since the last report, oldest first. Owed to the supervisor once written,
     /// as the logs are, and carried on until the leader acknowledges it.
     pub(crate) progress: Vec<crate::heartbeat::SourceProgress>,
-    /// What the deployment saw of its streams since the last report (`streams::Streams::drain`). Owed to the
+    /// What the deployment saw of its streams since the last report (`runtime::streams::Streams::drain`). Owed to the
     /// supervisor once written, as the logs are, and carried on until the leader acknowledges it.
     pub(crate) streams: Option<crate::heartbeat::StreamReport>,
 }

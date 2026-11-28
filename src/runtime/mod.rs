@@ -11,23 +11,27 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::commit::CommitTracker;
 use crate::core::buffer::{self, BufferPool, MemoryBudget};
 use crate::core::id::{DestId, SourceId};
 use crate::core::time::DateTime;
-use crate::handoff::{Acks, BlockCause, Handed, Handoff, Ready, Reports};
 use crate::io::{BatchId, Destination, IoError, OwnedRecord, Source, SourceRecord};
 use crate::metrics::MetricsHandle;
 use crate::plan::config::Answer;
 use crate::plan::fields::{Placement, SourceMeta};
+use crate::runtime::commit::CommitTracker;
+use crate::runtime::handoff::{Acks, BlockCause, Handed, Handoff, Ready, Reports};
 use crate::topology::CompiledTopology;
 
 mod capture_copy;
+mod commit;
+pub mod egress;
 pub(crate) mod encode;
+pub mod handoff;
 pub mod preview;
 mod reader;
 pub(crate) mod refusals;
 mod seed;
+pub mod streams;
 mod transform;
 
 use encode::{Blocked, Cause, Columnar, RouteFilter, decode_records};
@@ -524,7 +528,7 @@ pub struct Transform {
     refusals: Arc<RefusalRing>,
     /// What this deployment sees of its streams (design doc, Observability), shared by every thread of it. `None`
     /// outside a deployment: a preview and the tick driver report to no leader.
-    streams: Option<Arc<crate::streams::Streams>>,
+    streams: Option<Arc<crate::runtime::streams::Streams>>,
     /// Raw bytes of a batch run through the pipelines at once (`startup_config::slice_bytes`), so what a step writes is
     /// still in cache when the next reads it.
     pub slice_bytes: usize,
@@ -636,7 +640,7 @@ struct Outcomes {
     over_budget: u64,
     /// By reason.
     dropped: HashMap<&'static str, u64>,
-    senders: crate::streams::SenderTally,
+    senders: crate::runtime::streams::SenderTally,
 }
 
 #[derive(Default)]
@@ -675,7 +679,7 @@ impl Worker {
         memory: MemoryBudget,
         metrics: MetricsHandle,
     ) -> Worker {
-        let (reports, acks) = crate::handoff::reports();
+        let (reports, acks) = crate::runtime::handoff::reports();
         let lane = Arc::new(Lane::new(
             source_id,
             None,

@@ -54,11 +54,11 @@ use super::raw::{RawRead, RawTap, Tapped, Tapping, offer_closed};
 use super::s2s_receiver;
 use super::socket_receiver;
 use super::{ChunkRows, CommitMap, IoError, RecordChunk, RecordChunkBuilder, Source, SourceRecord};
-use crate::egress::QueuePool;
 use crate::format::json::write_json_string;
 use crate::format::json_scan::{Next, Reader};
 use crate::io::settings::{ApiRecords, ConnectionLimits, Listen, Receiver, ReceiverConfig, Transport};
 use crate::plan::fields::{Signal, SourceMeta};
+use crate::runtime::egress::QueuePool;
 use crate::topology::secrets::HeldSecrets;
 
 /// Where a receiver answers whether it takes requests: 200 while it does, 503 while it is busy, blocked or stopping.

@@ -9,7 +9,7 @@
 //! acknowledge, and an entry is forgotten the instant its fact is.
 
 use crate::core::time::millis;
-use crate::handoff::BlockCause;
+use crate::runtime::handoff::BlockCause;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
@@ -433,13 +433,13 @@ const SOURCE_BLOCKED_REASON: &str = "smeltr_source_blocked_reason";
 const SOURCE_CONNECTION_ERROR: &str = "smeltr_source_connection_error";
 /// The wire name `RefusalRing::heartbeat_facts` gives one refusal, worded as the destination gave it.
 const DESTINATION_LAST_REFUSAL: &str = "smeltr_destination_last_refusal";
-/// The wire name `egress::note_stall`/`clear_stall` give a destination's own connectivity: a gauge, 1.0 while it is
-/// accepting writes and 0.0 from the moment a send fails until one next succeeds -- the destination-side mirror of
-/// `SOURCE_CONNECTION_ERROR` (E4), though this one carries no reason text, only whether.
+/// The wire name `runtime::egress::note_stall`/`clear_stall` give a destination's own connectivity: a gauge, 1.0 while
+/// it is accepting writes and 0.0 from the moment a send fails until one next succeeds -- the destination-side mirror
+/// of `SOURCE_CONNECTION_ERROR` (E4), though this one carries no reason text, only whether.
 const DESTINATION_HEALTHY: &str = "smeltr_destination_healthy";
 /// Messages a queue-backed source has finished, which is what drains its lag.
 const MESSAGES_FINISHED: &str = "smeltr_source_messages_finished_total";
-/// The wire name `egress::note_kept` gauges a destination's refused rows with, kept to send again.
+/// The wire name `runtime::egress::note_kept` gauges a destination's refused rows with, kept to send again.
 const DESTINATION_HELD_ROWS: &str = "smeltr_destination_held_rows";
 /// A fact last evidenced longer ago than this no longer counts as current: long enough that one delayed heartbeat --
 /// `HeartbeatClient::send` already retries a failed one once -- does not flap a warning, short enough that a real
@@ -1787,7 +1787,7 @@ fn workers_running_destination(
 /// destination nothing can reach is not receiving anything.
 ///
 /// Quotes no reason of its own: `DESTINATION_HEALTHY` is a bare gauge, not a text fact like
-/// `SOURCE_CONNECTION_ERROR` -- `egress::note_stall` sees the specific error but only logs it, and
+/// `SOURCE_CONNECTION_ERROR` -- `runtime::egress::note_stall` sees the specific error but only logs it, and
 /// [`fold_logged_details`] tells the latest of those on this warning.
 fn destination_unreachable(
     snapshot: &[ThreadHealth],
@@ -1877,11 +1877,11 @@ const MEMORY_BOUND_HEADROOM: f64 = 0.1;
 const MEMORY_BOUND_IDLE_BUCKETS: usize = 3;
 
 /// Every (group, destination) whose link measured near enough its share of the pool, on the mean of the last
-/// [`MEMORY_BOUND_FOR`], to leave less than [`MEMORY_BOUND_HEADROOM`] of it (`egress::pacing::Pacing::headroom`):
-/// its workers' memory, more likely than its link, is what bounds it. A model cannot measure past the memory it has,
-/// so it cannot be sure, and the sentence says so. An Info: nothing is wrong. Only buckets the destination delivered
-/// in are read, and it must have delivered in nearly all of them, so a destination that stalled or stopped reporting
-/// is not called bound.
+/// [`MEMORY_BOUND_FOR`], to leave less than [`MEMORY_BOUND_HEADROOM`] of it
+/// (`runtime::egress::pacing::Pacing::headroom`): its workers' memory, more likely than its link, is what bounds it. A
+/// model cannot measure past the memory it has, so it cannot be sure, and the sentence says so. An Info: nothing is
+/// wrong. Only buckets the destination delivered in are read, and it must have delivered in nearly all of them, so a
+/// destination that stalled or stopped reporting is not called bound.
 fn destinations_memory_bound(store: Option<&RegistryStore>, now_ms: i64) -> Vec<Warning> {
     let Some(store) = store else { return Vec::new() };
     let bucket = Tier::TenSeconds.bucket_ms();

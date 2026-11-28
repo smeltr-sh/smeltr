@@ -4,19 +4,19 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::commit::WaitsOn;
 use crate::core::bits;
 use crate::core::buffer::{self, BufferPool, MemoryBudget};
 use crate::core::ctx::Ctx;
 use crate::core::error::{ErrorSink, ExceptionKind};
 use crate::core::id::{ById, DestId, Id};
 use crate::core::time::DateTime;
-use crate::handoff::{BlockCause, Ready, Report, Taken};
 use crate::io::parquet::{Chunk, Columns};
 use crate::io::{BatchId, Dispatched, HeldRefusal, IoError, OwnedRecord, Rejection, SalvageTarget, SourceRecord};
 use crate::metrics::MetricsHandle;
 use crate::plan::config::{Answer, Payload};
 use crate::plan::fields::SourceMeta;
+use crate::runtime::commit::WaitsOn;
+use crate::runtime::handoff::{BlockCause, Ready, Report, Taken};
 use crate::topology::{CompiledTopology, route_masks};
 
 use super::encode::{
@@ -67,7 +67,7 @@ impl Transform {
 
     /// Account what this thread's Parsers produce and what its sources receive unmatched to `streams`, which the
     /// deployment's report drains. Attached like `captures`, since only a deployment has a leader to report to.
-    pub fn with_streams(mut self, streams: Arc<crate::streams::Streams>) -> Transform {
+    pub fn with_streams(mut self, streams: Arc<crate::runtime::streams::Streams>) -> Transform {
         self.streams = Some(streams);
         self
     }
@@ -902,8 +902,8 @@ impl Transform {
                     &self.topology,
                     route_idx,
                 );
-                // The one batch this interval describes for the leader (`streams::Streams::due`): its Parsers tally
-                // what they produce, which every other batch skips. A batch the route took no row of is not it.
+                // The one batch this interval describes for the leader (`runtime::streams::Streams::due`): its Parsers
+                // tally what they produce, which every other batch skips. A batch the route took no row of is not it.
                 let taken_by_route = mask.bool().expect("a route mask is Bool").values;
                 let matched = bits::popcount(taken_by_route) as u64;
                 let mut matched_bytes = 0u64;

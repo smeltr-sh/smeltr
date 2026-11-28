@@ -128,7 +128,7 @@ pub(crate) struct Ingest<'a> {
     /// What `now()` reads for every row and every route of these records. See [`Ctx::now`].
     pub(crate) now: DateTime,
     /// Where each Parser tallies the fields it produces, for the one batch an interval describes to the leader
-    /// (`streams::Streams::due`). `None` for every other batch.
+    /// (`runtime::streams::Streams::due`). `None` for every other batch.
     pub(crate) tally: Option<&'a mut crate::core::tally::FieldTally>,
     /// Where the rows the route delivers count their senders, and in which fields. `None` where nobody counts.
     pub(crate) senders: Option<Senders<'a>>,
@@ -137,8 +137,8 @@ pub(crate) struct Ingest<'a> {
 /// One route's sender count: the batch's tally, the fields to count, and where the attempt's records begin in the
 /// batch, since a record is counted once by its place there.
 pub(crate) struct Senders<'a> {
-    pub(crate) tally: &'a mut crate::streams::SenderTally,
-    pub(crate) fields: &'a [crate::streams::Counted],
+    pub(crate) tally: &'a mut crate::runtime::streams::SenderTally,
+    pub(crate) fields: &'a [crate::runtime::streams::Counted],
     pub(crate) first: usize,
 }
 

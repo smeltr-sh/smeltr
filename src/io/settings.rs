@@ -569,8 +569,8 @@ pub struct ElasticDestinationConfig {
     pub action: BulkAction,
     /// How many bulk requests this destination starts with outstanding, each on its own connection.
     ///
-    /// Where it begins, not where it stays: see `max_in_flight` for where it stops, and `egress::pacing` for what
-    /// moves it.
+    /// Where it begins, not where it stays: see `max_in_flight` for where it stops, and `runtime::egress::pacing` for
+    /// what moves it.
     ///
     /// Concurrency is what buys throughput here, because a bulk round trip costs about the same whatever the batch
     /// carries -- so a worker with one request outstanding cannot go faster than `1/round-trip` no matter what else is
