@@ -122,7 +122,8 @@
       (s.pollIntervalSecs ?? LIMITS.pollIntervalSecs.default) !== LIMITS.pollIntervalSecs.default ||
       (s.type === 'httpApi' && (s.sinceOverlapSecs ?? 0) !== 0) ||
       ((s.type === 'oktaLogs' || s.type === 'httpApi') && s.keyId !== undefined) ||
-      (s.type === 'httpApi' && s.scope !== undefined)
+      (s.type === 'httpApi' && s.scope !== undefined) ||
+      (s.type === 'httpApi' && (s.encoding ?? 'auto') !== 'auto')
     );
   }
 
@@ -137,7 +138,8 @@
         (s.maxConnections !== undefined ||
           s.maxConnectionsPerSender !== undefined ||
           s.idleTimeoutSecs !== undefined)) ||
-      (s.type === 'socketReceiver' && (s.encoding ?? 'auto') !== 'auto') ||
+      ((s.type === 'socketReceiver' || s.type === 'httpReceiver') &&
+        (s.encoding ?? 'auto') !== 'auto') ||
       (s.type === 'hecReceiver' && s.sourcetypes !== undefined)
     );
   }
@@ -148,6 +150,7 @@
   }
 
   type SocketReceiver = Extract<SourceDto, { type: 'socketReceiver' }>;
+  type HttpReceiver = Extract<SourceDto, { type: 'httpReceiver' }>;
 
   /** How an Okta source signs in: as a service app or with an API token. */
   type OktaSignIn = 'serviceApp' | 'token';
@@ -256,8 +259,11 @@
   }
 </script>
 
-<!-- A stream, object or socket source's encoding: each names a label the same way. -->
-{#snippet encodingField(source: StreamSource | ObjectSource | ListingSource | SocketReceiver)}
+<!-- The text encoding of a source whose bytes may be any text: each names a label the same way. -->
+{#snippet encodingField(
+  source:
+    StreamSource | ObjectSource | ListingSource | SocketReceiver | HttpReceiver | HttpApiSource,
+)}
   <!-- Avro's strings are UTF-8: the load refuses an encoding beside it. -->
   {#if !('format' in source && source.format === 'avro')}
     <Field optional field="encoding" label="encoding">
@@ -668,6 +674,7 @@
       </Field>
     {/if}
     {@render apiAdvanced(source)}
+    {@render encodingField(source)}
   </Advanced>
 {/snippet}
 
@@ -1188,7 +1195,7 @@
     {#if overTcp(source)}
       {@render connectionLimits(source)}
     {/if}
-    {#if source.type === 'socketReceiver'}
+    {#if source.type === 'socketReceiver' || source.type === 'httpReceiver'}
       {@render encodingField(source)}
     {/if}
   </Advanced>
