@@ -53,7 +53,7 @@ use super::{
 /// stopped reading.
 const CLIENT_POLL: Duration = Duration::from_millis(100);
 
-/// The most records one batch call takes off the client's own queue: what a pass may hold past a full inbox.
+/// The most records one batch call takes off the client's own queue.
 const FETCH_BATCH: usize = 256;
 
 /// How long a changed subscription waits for the next change before it is sent. A deployment attaches its sources
@@ -424,25 +424,30 @@ fn run(consumer: &BaseConsumer<Routes>, routes: &Routes, stop: &AtomicBool, clie
         // as fast as they are drained still reach the reader. The consumer's queue goes first: its events, and the
         // records a partition fetched before it delivered to the client's own queue.
         let mut drain = Drain::new(routes);
-        let (mut more, fatal) = loop {
+        let (mut more, full, fatal) = loop {
             match consumer.poll(Duration::ZERO) {
                 // Nothing held, or an event the client handled on the way: a rebalance, a commit's answer, an error.
-                None => break (routes.events_held(), None),
+                None => break (routes.events_held(), false, None),
                 Some(Ok(msg)) => {
-                    if drain.push(&msg) || drain.rows >= crate::worker::TICK_MAX_ROWS {
-                        break (true, None);
+                    let full = drain.push(&msg);
+                    if full || drain.rows >= crate::worker::TICK_MAX_ROWS {
+                        break (true, full, None);
                     }
                 }
                 // The client instance is unusable: every source on it says so on its next poll.
-                Some(Err(KafkaError::MessageConsumptionFatal(code))) => break (false, Some(code)),
+                Some(Err(KafkaError::MessageConsumptionFatal(code))) => break (false, false, Some(code)),
                 // Any other consumption error is transient (the client reconnects underneath), or says a partition
                 // is caught up.
                 Some(Err(KafkaError::MessageConsumption(_) | KafkaError::PartitionEOF(_))) => {}
-                Some(Err(e)) => polling_failed(routes, &mut polling, &e),
+                Some(Err(e)) => {
+                    if let Some(error) = polling.fail_due(e.to_string()) {
+                        tracing::warn!(name: "poll_failed", target: "sources", group = %routes.group(), error, "a source could not read from Kafka; trying again");
+                    }
+                }
             }
         };
-        if fatal.is_none() && drain.rows < crate::worker::TICK_MAX_ROWS {
-            more |= routes.take_fetched(&mut drain, &mut polling);
+        if fatal.is_none() && !full && drain.rows < crate::worker::TICK_MAX_ROWS {
+            more |= routes.take_fetched(consumer, &mut drain);
         }
         for slot in drain.hand_off(consumer) {
             slot.arrived.notify_all();
@@ -453,12 +458,6 @@ fn run(consumer: &BaseConsumer<Routes>, routes: &Routes, stop: &AtomicBool, clie
         } else if !more {
             routes.0.wake.wait(CLIENT_POLL);
         }
-    }
-}
-
-fn polling_failed(routes: &Routes, polling: &mut crate::logs::Relog, e: &KafkaError) {
-    if let Some(error) = polling.fail_due(e.to_string()) {
-        tracing::warn!(name: "poll_failed", target: "sources", group = %routes.group(), error, "a source could not read from Kafka; trying again");
     }
 }
 
@@ -1127,7 +1126,7 @@ impl Routes {
 
     /// Takes records off the client's own queue into `drain` a batch at a time, until it is empty, a source's inbox
     /// is full, or the pass holds a batch's rows. Answers whether records may remain.
-    fn take_fetched(&self, drain: &mut Drain<'_>, polling: &mut crate::logs::Relog) -> bool {
+    fn take_fetched(&self, consumer: &BaseConsumer<Routes>, drain: &mut Drain<'_>) -> bool {
         let queues = self.0.queues.lock();
         let Some(queues) = queues.as_ref() else {
             return false;
@@ -1141,26 +1140,62 @@ impl Routes {
             };
             // A negative count is an error, which leaves nothing taken.
             let n = usize::try_from(n).unwrap_or(0);
-            let mut full = false;
-            for &msg in &taken[..n] {
-                let Some(msg) = NonNull::new(msg) else {
-                    continue;
-                };
-                let msg = Fetched {
+            let mut fetched = taken[..n]
+                .iter()
+                .filter_map(|&msg| NonNull::new(msg))
+                .map(|msg| Fetched {
                     msg,
                     headers: OnceCell::new(),
-                };
-                match msg.error() {
-                    None => full |= drain.push(&msg),
-                    Some(bindings::rd_kafka_resp_err_t::RD_KAFKA_RESP_ERR__PARTITION_EOF) => {}
-                    Some(code) => polling_failed(self, polling, &KafkaError::MessageConsumption(code.into())),
-                }
+                });
+            // A message carrying an error is transient (the client reconnects underneath), or says a partition is
+            // caught up, as on the poll path.
+            let full = fetched.by_ref().any(|msg| msg.error().is_none() && drain.push(&msg));
+            if full {
+                Self::fetch_again(consumer, drain, fetched.collect());
+                return true;
             }
-            if full || drain.rows >= crate::worker::TICK_MAX_ROWS {
+            if drain.rows >= crate::worker::TICK_MAX_ROWS {
                 return true;
             }
             if n < want {
                 return false;
+            }
+        }
+    }
+
+    /// Seeks each partition of `left`, the records of a batch after the one that filled an inbox, back to its first,
+    /// so the client fetches them again once their source resumes, and the inbox stops at the record that filled it.
+    /// The batch moved each partition past them, so a partition whose seek fails has its records pushed instead.
+    fn fetch_again(consumer: &BaseConsumer<Routes>, drain: &mut Drain<'_>, left: Vec<Fetched>) {
+        let left: Vec<Fetched> = left.into_iter().filter(|msg| msg.error().is_none()).collect();
+        let mut first: HashMap<(&str, i32), i64> = HashMap::new();
+        for msg in &left {
+            first.entry((msg.topic(), msg.partition())).or_insert(msg.offset());
+        }
+        if first.is_empty() {
+            return;
+        }
+        let mut seeks = TopicPartitionList::new();
+        for ((topic, partition), offset) in &first {
+            if let Err(e) = seeks.add_partition_offset(topic, *partition, Offset::Offset(*offset)) {
+                tracing::warn!(name: "fetch_again_failed", target: "sources", error = %e, "could not ask to fetch records again");
+            }
+        }
+        let sought: HashSet<(String, i32)> = match consumer.seek_partitions(seeks, PLACE_TIMEOUT) {
+            Ok(sought) => sought
+                .elements()
+                .iter()
+                .filter(|e| e.error().is_ok())
+                .map(|e| (e.topic().to_string(), e.partition()))
+                .collect(),
+            Err(e) => {
+                tracing::warn!(name: "fetch_again_failed", target: "sources", error = %e, "could not ask to fetch records again");
+                HashSet::new()
+            }
+        };
+        for msg in &left {
+            if !sought.contains(&(msg.topic().to_string(), msg.partition())) {
+                drain.push(msg);
             }
         }
     }

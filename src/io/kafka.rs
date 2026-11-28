@@ -2268,6 +2268,60 @@ mod tests {
         producer.flush(Duration::from_secs(10)).unwrap();
     }
 
+    /// How long a source is given to show it takes nothing more.
+    const QUIET: Duration = Duration::from_millis(500);
+
+    /// Records the client takes off librdkafka a batch at a time fill an inbox to the record that crosses its cap and
+    /// no further, while their reader takes none. The rest of the batch is fetched again: the reader then reads every
+    /// record once, in order.
+    #[test]
+    fn a_batch_fills_an_inbox_to_its_cap_and_its_rest_is_fetched_again() {
+        let topic = "batch-cap";
+        let mock = mock_cluster_with_topic(topic);
+        // 4 MB: the mock broker keeps a partition's newest 5 MB.
+        let value = vec![b'x'; 10_000];
+        let n = 400;
+        let producer: BaseProducer = ClientConfig::new()
+            .set("bootstrap.servers", mock.bootstrap_servers())
+            .create()
+            .unwrap();
+        for _ in 0..n {
+            producer
+                .send(BaseRecord::<(), [u8]>::to(topic).partition(0).payload(&value))
+                .unwrap();
+        }
+        producer.flush(Duration::from_secs(10)).unwrap();
+
+        let mut config = range_config(&mock, &[topic], "batch-cap-group");
+        config.stop = None;
+        // An inbox of about a hundred records, where a batch takes up to 256. The least librdkafka allows: a fetch
+        // may be no smaller than its largest message.
+        config.fetch_bytes = 2 * 1024 * 1024;
+        let cap = fetch_request_bytes(config.fetch_bytes);
+        let mut source = KafkaSource::new(&config, &Default::default()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while source.slot.held() + value.len() <= cap {
+            assert!(Instant::now() < deadline, "the inbox never filled");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(QUIET);
+        let held = source.slot.held();
+        assert!(
+            held < cap + 2 * value.len(),
+            "the inbox holds {held} bytes, past its cap of {cap} by more than the record that crossed it"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut read = Vec::new();
+        while read.len() < n {
+            assert!(Instant::now() < deadline, "read {} of {n}", read.len());
+            read.extend(source.poll_batch(100, 1 << 20, Duration::from_millis(100)).unwrap());
+        }
+        read.extend(source.poll_batch(100, 1 << 20, QUIET).unwrap());
+        let want: Vec<i64> = (0..n as i64).collect();
+        assert_eq!(offsets_of(&read, topic, 0), want, "every record once, in order");
+    }
+
     /// The producer's half: a destination whose only broker goes down says so within seconds, not once a record's
     /// `message.timeout.ms` runs out, and says it is reachable again once the broker is back. Nothing is sent, so
     /// the recovery is the statistics callback's, the only one an idle destination has.
