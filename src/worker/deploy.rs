@@ -352,7 +352,7 @@ struct Shared {
     registry: Arc<Metrics>,
     ready: Arc<Ready>,
     refusals: Arc<crate::runtime::refusals::RefusalRing>,
-    captures: Arc<capture::Captures>,
+    captures: Arc<capture::session::Captures>,
     subjects: Arc<crate::metrics::Subjects>,
     held: Arc<held::Held>,
     /// What the receivers sized to the worker's memory borrow from above their reserves (`memory::fit`).

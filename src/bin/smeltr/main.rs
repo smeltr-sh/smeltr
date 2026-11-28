@@ -2658,7 +2658,7 @@ mod tests {
     fn a_sample_s_internal_fields_are_read_as_any_field() {
         let mut held = captured();
         held.columns
-            .push(column(smeltr::worker::capture::EXCEPTION_MESSAGE, "str"));
+            .push(column(smeltr::worker::capture::rows::EXCEPTION_MESSAGE, "str"));
         held.columns.push(column("__capture.group", "str"));
         for row in &mut held.rows {
             row.values.extend(["matched no route".into(), "west".into()]);

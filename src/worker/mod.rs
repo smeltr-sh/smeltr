@@ -203,7 +203,7 @@ pub fn run_worker(mut config: WorkerConfig) {
 
     // The process's, not a deployment's: a capture in flight when a redeploy lands is one somebody is still watching,
     // and losing it would be losing their records rather than restarting their session.
-    let captures = Arc::new(capture::Captures::default());
+    let captures = Arc::new(capture::session::Captures::default());
     // The supervisor's own, for the life of the process. Its heartbeat reports from it, and a capture this process
     // serves reads it and reports into it under its own label, so a worker running nothing still has somewhere to
     // report from. A runtime builds a registry of its own.
@@ -1088,7 +1088,7 @@ pub(crate) mod tests {
             token: "t".to_string(),
             git_roots: PathBuf::new(),
             repo_dir: repo_dir(&state_dir),
-            captures: Arc::new(capture::Captures::default()),
+            captures: Arc::new(capture::session::Captures::default()),
             registry: Arc::new(Metrics::new()),
             secrets: Mutex::new(crate::plan::topology::HeldSecrets::default()),
             last_contact: Mutex::new(None),

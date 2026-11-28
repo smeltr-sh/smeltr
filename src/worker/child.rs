@@ -162,7 +162,7 @@ enum ToRuntime {
 /// commands it obeys: the captures it serves, the secrets it was sent, its metrics registry and the sources it holds.
 #[derive(Clone, Default)]
 pub(crate) struct Runtime {
-    pub(crate) captures: Arc<super::capture::Captures>,
+    pub(crate) captures: Arc<super::capture::session::Captures>,
     pub(crate) secrets: crate::plan::topology::HeldSecrets,
     pub(crate) registry: Arc<crate::metrics::Metrics>,
     pub(crate) held: Arc<super::held::Held>,

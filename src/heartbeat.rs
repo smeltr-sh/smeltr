@@ -1275,7 +1275,7 @@ pub enum CaptureEnd {
 /// What a capture saw, as columns: each named and typed once, then rows of values in column order. The same at a
 /// source and at a destination: at a source the columns are the record's fields and then its `__source` fields, at a
 /// destination the fields the route's pipeline writes, then every `__` field its pipeline holds
-/// (`worker::capture::internal_columns`), then the `__destination` fields that place the row there
+/// (`worker::capture::rows::internal_columns`), then the `__destination` fields that place the row there
 /// (`DESTINATION_COLUMNS`).
 ///
 /// Text, not bytes: a byte source's `_raw` is decoded with the source's own encoding (design doc, Columnar data model)

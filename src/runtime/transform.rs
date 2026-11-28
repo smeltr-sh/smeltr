@@ -73,7 +73,7 @@ impl Transform {
 
     /// Watch `captures` for sessions naming any of this thread's lanes. Attached rather than taken by `new`, since
     /// only a deployment ever has one -- the tick driver has no leader to be invited by.
-    pub fn with_captures(mut self, captures: Arc<crate::worker::capture::Captures>) -> Transform {
+    pub fn with_captures(mut self, captures: Arc<crate::worker::capture::session::Captures>) -> Transform {
         self.captures = Some(captures);
         self
     }
@@ -1020,9 +1020,9 @@ impl Transform {
     /// compiles on none of them ends its capture, saying why for each. `filters` keeps what each route makes of it.
     fn route_taps(
         filters: &mut HashMap<(String, u64, usize), RouteFilter>,
-        captures: Option<&crate::worker::capture::Captures>,
+        captures: Option<&crate::worker::capture::session::Captures>,
         destinations: &[DestinationTarget],
-        at: &[crate::worker::capture::AtDestination],
+        at: &[crate::worker::capture::rows::AtDestination],
         topology: &CompiledTopology,
         route_idx: usize,
     ) -> Vec<RouteTap> {

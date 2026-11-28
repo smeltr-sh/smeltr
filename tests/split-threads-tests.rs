@@ -664,7 +664,10 @@ fn a_full_reader_waits_for_an_acknowledgment() {
 }
 
 /// One source whose pipeline declares `n` and delivers to destination 0, drained by `transform` with `captures`.
-fn capturing(dest: &AsyncDestination, captures: &Arc<smeltr::worker::capture::Captures>) -> (Transform, Arc<Lane>) {
+fn capturing(
+    dest: &AsyncDestination,
+    captures: &Arc<smeltr::worker::capture::session::Captures>,
+) -> (Transform, Arc<Lane>) {
     capturing_route(
         dest,
         captures,
@@ -683,7 +686,7 @@ fn capturing(dest: &AsyncDestination, captures: &Arc<smeltr::worker::capture::Ca
 /// `capturing`, over `route`.
 fn capturing_route(
     dest: &AsyncDestination,
-    captures: &Arc<smeltr::worker::capture::Captures>,
+    captures: &Arc<smeltr::worker::capture::session::Captures>,
     route: RouteConfig,
 ) -> (Transform, Arc<Lane>) {
     capturing_routes(
@@ -710,7 +713,7 @@ fn pipeline(id: usize, body: &str) -> PipelineConfig {
 /// `capturing`, over `routes` from source 0 and their `pipelines`.
 fn capturing_routes(
     dest: &AsyncDestination,
-    captures: &Arc<smeltr::worker::capture::Captures>,
+    captures: &Arc<smeltr::worker::capture::session::Captures>,
     routes: Vec<RouteConfig>,
     pipelines: Vec<PipelineConfig>,
 ) -> (Transform, Arc<Lane>) {
@@ -759,7 +762,7 @@ fn at_destination(filter: Option<&str>) -> smeltr::heartbeat::CaptureInvitation 
 #[test]
 fn a_destination_capture_keeps_the_finished_rows_its_filter_matches() {
     let dest = AsyncDestination::new();
-    let captures = Arc::new(smeltr::worker::capture::Captures::default());
+    let captures = Arc::new(smeltr::worker::capture::session::Captures::default());
     captures.admit(&[at_destination(Some("doubled > 2"))]);
     let (mut transform, lane) = capturing(&dest, &captures);
 
@@ -792,7 +795,7 @@ fn a_destination_capture_keeps_the_finished_rows_its_filter_matches() {
 #[test]
 fn a_destination_filter_a_route_cannot_read_ends_the_capture() {
     let dest = AsyncDestination::new();
-    let captures = Arc::new(smeltr::worker::capture::Captures::default());
+    let captures = Arc::new(smeltr::worker::capture::session::Captures::default());
     captures.admit(&[at_destination(Some("nothing_here > 1"))]);
     let (mut transform, lane) = capturing(&dest, &captures);
 
@@ -811,7 +814,7 @@ fn a_destination_filter_a_route_cannot_read_ends_the_capture() {
 #[test]
 fn a_destination_filter_reads_the_routes_it_compiles_on() {
     let dest = AsyncDestination::new();
-    let captures = Arc::new(smeltr::worker::capture::Captures::default());
+    let captures = Arc::new(smeltr::worker::capture::session::Captures::default());
     captures.admit(&[at_destination(Some("doubled > 2"))]);
     let route = |id: &str, pipeline| RouteConfig {
         id: id.to_string(),
@@ -851,7 +854,7 @@ fn a_destination_filter_reads_the_routes_it_compiles_on() {
 #[test]
 fn a_destination_filter_reads_the_source_s_fields() {
     let dest = AsyncDestination::new();
-    let captures = Arc::new(smeltr::worker::capture::Captures::default());
+    let captures = Arc::new(smeltr::worker::capture::session::Captures::default());
     captures.admit(&[at_destination(Some(r#"__source.topic == "t""#))]);
     let (mut transform, lane) = capturing(&dest, &captures);
 
@@ -866,7 +869,7 @@ fn a_destination_filter_reads_the_source_s_fields() {
 #[test]
 fn a_destination_capture_carries_the_row_s_internal_fields() {
     let dest = AsyncDestination::new();
-    let captures = Arc::new(smeltr::worker::capture::Captures::default());
+    let captures = Arc::new(smeltr::worker::capture::session::Captures::default());
     captures.admit(&[at_destination(None)]);
     let (mut transform, lane) = capturing(&dest, &captures);
 
@@ -884,7 +887,7 @@ fn a_destination_capture_carries_the_row_s_internal_fields() {
 #[test]
 fn a_destination_capture_copies_no_more_than_its_bytes_allow() {
     let dest = AsyncDestination::new();
-    let captures = Arc::new(smeltr::worker::capture::Captures::default());
+    let captures = Arc::new(smeltr::worker::capture::session::Captures::default());
     captures.admit(&[smeltr::heartbeat::CaptureInvitation {
         max_bytes: 1,
         ..at_destination(None)
@@ -960,7 +963,7 @@ fn held_column(report: &smeltr::heartbeat::CaptureReport, name: &str) -> Vec<ser
 #[test]
 fn a_capture_of_a_blocked_source_is_shown_the_records_that_blocked() {
     let dest = AsyncDestination::new();
-    let captures = Arc::new(smeltr::worker::capture::Captures::default());
+    let captures = Arc::new(smeltr::worker::capture::session::Captures::default());
     let route = RouteConfig {
         id: "orders".to_string(),
         name: "orders".to_string(),
@@ -981,7 +984,7 @@ fn a_capture_of_a_blocked_source_is_shown_the_records_that_blocked() {
     }
 
     let report = captures.progress("w1").remove(0);
-    let why = held_column(&report, smeltr::worker::capture::EXCEPTION_MESSAGE);
+    let why = held_column(&report, smeltr::worker::capture::rows::EXCEPTION_MESSAGE);
     assert_eq!(why.len(), 1, "the one record that blocked, once: {report:?}");
     assert!(why[0].as_str().unwrap().contains("json"), "{why:?}");
     assert_eq!(held_column(&report, "_raw"), [serde_json::json!("oops")]);
@@ -992,7 +995,7 @@ fn a_capture_of_a_blocked_source_is_shown_the_records_that_blocked() {
 #[test]
 fn a_capture_of_a_source_blocked_on_unmatched_records_is_shown_them() {
     let dest = AsyncDestination::new();
-    let captures = Arc::new(smeltr::worker::capture::Captures::default());
+    let captures = Arc::new(smeltr::worker::capture::session::Captures::default());
     let route = RouteConfig {
         id: "orders".to_string(),
         name: "orders".to_string(),
@@ -1011,7 +1014,7 @@ fn a_capture_of_a_source_blocked_on_unmatched_records_is_shown_them() {
 
     let report = captures.progress("w1").remove(0);
     assert_eq!(
-        held_column(&report, smeltr::worker::capture::EXCEPTION_MESSAGE),
+        held_column(&report, smeltr::worker::capture::rows::EXCEPTION_MESSAGE),
         [serde_json::json!("matched no route")]
     );
     assert_eq!(held_column(&report, "__source.offset"), [serde_json::json!(1)]);

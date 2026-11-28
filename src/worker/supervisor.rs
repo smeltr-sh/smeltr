@@ -58,7 +58,7 @@ pub(crate) struct Supervisor {
     /// and only for a worker inside the leader's own process: see `WorkerConfig::leader_authority_dir`.
     pub(crate) trusting: Mutex<Option<Vec<u8>>>,
     pub(crate) authority_expires_millis: Mutex<Option<i64>>,
-    pub(crate) captures: Arc<capture::Captures>,
+    pub(crate) captures: Arc<capture::session::Captures>,
     pub(crate) registry: Arc<Metrics>,
     /// The credentials this worker can obtain. Worker-local ones are its own environment and are there from the
     /// start; the leader's arrive on the heartbeat and are read by a deployment deciding whether it can start.
@@ -2654,7 +2654,7 @@ pub(crate) fn start_deployment(spec: &child::StartSpec, runtime: &child::Runtime
 /// never commits. A destination is
 /// tapped by its egress thread, and one nothing here sends to is answered as such: a capture there opens nothing.
 pub(crate) fn serve_capture(
-    captures: &Arc<capture::Captures>,
+    captures: &Arc<capture::session::Captures>,
     invitation: crate::heartbeat::CaptureInvitation,
     registry: &Arc<Metrics>,
     secrets: &crate::plan::topology::HeldSecrets,
@@ -2681,7 +2681,7 @@ pub(crate) fn serve_capture(
         let driven = admitted.clone();
         if let Err(e) = std::thread::Builder::new()
             .name(name)
-            .spawn(move || capture::run_cold_capture(&thread_captures, &driven, &registry, &secrets))
+            .spawn(move || capture::cold::run_cold_capture(&thread_captures, &driven, &registry, &secrets))
         {
             tracing::warn!(
                 name: "thread_failed", target: "captures",

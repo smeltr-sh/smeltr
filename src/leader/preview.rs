@@ -1056,7 +1056,7 @@ fn as_sample(
     cut: &ShownCut,
     made: &[(crate::heartbeat::CaptureColumn, serde_json::Value)],
 ) -> crate::heartbeat::CaptureBatch {
-    let finished = crate::worker::capture::Finished::of(plan, tag_field);
+    let finished = crate::worker::capture::rows::Finished::of(plan, tag_field);
     let mut taken = Vec::new();
     for shown in rows.iter().filter(|r| cut.rows.contains(&r.row)) {
         let Some(doc) = &shown.json else {

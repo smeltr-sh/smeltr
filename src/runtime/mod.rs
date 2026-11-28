@@ -244,7 +244,7 @@ struct Undelivered {
     processed: Option<Processed>,
     /// While `held`: that this worker holds records for a capture of the source, until the batch is gone. Kept for its
     /// drop.
-    _hold: Option<crate::worker::capture::Holding>,
+    _hold: Option<crate::worker::capture::session::Holding>,
 }
 
 /// What one run of a batch's pipelines made and has not handed over yet.
@@ -413,7 +413,7 @@ impl Lane {
 
     /// Show the records the held batch blocked on to each capture of `name` that has not been shown them. Under the
     /// lock, so two threads serving this source cannot show a capture the same records twice.
-    fn show_held(&self, captures: &crate::worker::capture::Captures, name: &str) {
+    fn show_held(&self, captures: &crate::worker::capture::session::Captures, name: &str) {
         let mut parked = self.parked.lock();
         let Some(held) = parked.retry.front_mut().filter(|u| u.held) else {
             return;
@@ -436,12 +436,12 @@ impl Lane {
         batch: BatchId,
         mut records: Vec<SourceRecord>,
         blocking: Vec<(usize, String)>,
-        captures: Option<&Arc<crate::worker::capture::Captures>>,
+        captures: Option<&Arc<crate::worker::capture::session::Captures>>,
     ) {
         crate::io::own_rows(&mut records);
         let hold = captures
             .zip(self.source_name.as_ref())
-            .map(|(c, name)| c.holding(crate::worker::capture::HeldAt::Source(name.clone())));
+            .map(|(c, name)| c.holding(crate::worker::capture::session::HeldAt::Source(name.clone())));
         self.parked.lock().retry.push_front(Undelivered {
             batch,
             records,
@@ -513,7 +513,7 @@ pub struct Transform {
     /// Kept across attempts, so a batch reuses the buffers the last one gave back.
     pool: BufferPool,
     /// Capture sessions this worker is running, if any. `None` outside a deployment.
-    captures: Option<Arc<crate::worker::capture::Captures>>,
+    captures: Option<Arc<crate::worker::capture::session::Captures>>,
     /// Each capture at a destination's filter, compiled against each route feeding it, by session, admission and route
     /// index. Compiled once per session rather than per batch: a parser has no place on the hot path.
     capture_filters: HashMap<(String, u64, usize), RouteFilter>,

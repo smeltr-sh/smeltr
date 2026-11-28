@@ -547,7 +547,7 @@ mod tests {
     #[test]
     fn a_worker_with_nothing_deployed_still_reports_what_the_registry_holds() {
         let registry = Arc::new(Metrics::new());
-        MetricsHandle::new(registry.clone(), capture::CAPTURE_LABEL).incr("smeltr_capture_records_total", &[], 4);
+        MetricsHandle::new(registry.clone(), capture::cold::CAPTURE_LABEL).incr("smeltr_capture_records_total", &[], 4);
 
         let (req, window) = beat_from(
             Reporting {
@@ -576,7 +576,7 @@ mod tests {
         let from_capture = req
             .threads
             .iter()
-            .find(|t| t.thread_id == capture::CAPTURE_LABEL)
+            .find(|t| t.thread_id == capture::cold::CAPTURE_LABEL)
             .expect("the capture's own report rides beside the bootstrap one");
         assert_eq!(from_capture.metrics[0].metric, "smeltr_capture_records_total");
         assert!(
