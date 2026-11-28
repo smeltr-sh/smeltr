@@ -5,7 +5,7 @@
 
 use std::time::SystemTime;
 
-use super::api::{Answer, Api, First, LONGEST_PAYLOAD, Page, at_micros, next_link};
+use super::api::{Answer, Api, First, MAX_ANSWER_BYTES, Page, at_micros, next_link};
 use super::framing::{Body, Framing};
 use crate::logs::stamp;
 use crate::ops::timeparse::parse_with_format;
@@ -62,7 +62,7 @@ impl Api for HttpApi {
             true => next_link(url, &answer)?,
             false => None,
         };
-        let records = Body::new(self.framing.clone(), LONGEST_PAYLOAD, answer.body)?;
+        let records = Body::new(self.framing.clone(), MAX_ANSWER_BYTES, answer.body)?;
         Ok(Page {
             records,
             cursor: None,
@@ -147,7 +147,7 @@ mod tests {
         let page = api.read(&first.url, answer(r#"{"a":1}"#, None)).unwrap();
         assert_eq!(page.cursor, None);
         assert_eq!(records(page), [r#"{"a":1}"#]);
-        assert!(records(api.read(&first.url, answer("", None)).unwrap()).is_empty());
+        assert!(records(api.read(&first.url, answer(" \n", None)).unwrap()).is_empty());
     }
 
     #[test]

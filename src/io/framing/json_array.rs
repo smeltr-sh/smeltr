@@ -101,15 +101,8 @@ impl ArrayAt {
                         self.state = State::Elements;
                         at += 1;
                     }
-                    _ if rest.len() - at < 4 && b"null".starts_with(&rest[at..]) => {
-                        // Held until it shows whether it is `null`.
-                        from = at;
-                        self.scanned = 0;
-                        return Ok(match from {
-                            0 => Frame::Partial,
-                            _ => Frame::Blank(start + from),
-                        });
-                    }
+                    // Held until it shows whether it is `null`.
+                    b'n' if literal(&rest[at..]).is_none() => return Ok(self.hold(start, at)),
                     _ if rest[at..].starts_with(b"null") => self.state = State::Done,
                     _ => {
                         return Err((
@@ -126,7 +119,12 @@ impl ArrayAt {
                         b'{' => State::Key,
                         b'[' => State::Item(0),
                         // A scalar, so nothing is under it.
-                        _ => State::Done,
+                        b'"' | b'-' | b'0'..=b'9' => State::Done,
+                        _ => match literal(&rest[at..]) {
+                            None => return Ok(self.hold(start, at)),
+                            Some(true) => State::Done,
+                            Some(false) => return unexpected(at, "a value"),
+                        },
                     };
                     at += 1;
                 }
@@ -237,6 +235,15 @@ impl ArrayAt {
         }
     }
 
+    /// Holds what it has read from `at`, a value not yet known, until more arrives.
+    fn hold(&mut self, start: usize, at: usize) -> Frame {
+        self.scanned = 0;
+        match at {
+            0 => Frame::Partial,
+            _ => Frame::Blank(start + at),
+        }
+    }
+
     /// Whether whitespace here is between values rather than in one: a value read past or held reads its own.
     fn between(&self) -> bool {
         !matches!(
@@ -288,6 +295,20 @@ impl ArrayAt {
             _ => Err((end, "it ends partway through its JSON".into())),
         }
     }
+}
+
+/// Whether `rest` starts with `true`, `false` or `null`: `None` while it holds too little to tell.
+fn literal(rest: &[u8]) -> Option<bool> {
+    let word: &[u8] = match rest.first() {
+        Some(b't') => b"true",
+        Some(b'f') => b"false",
+        Some(b'n') => b"null",
+        _ => return Some(false),
+    };
+    if rest.len() < word.len() {
+        return if word.starts_with(rest) { None } else { Some(false) };
+    }
+    Some(rest.starts_with(word))
 }
 
 /// JSON's whitespace.
@@ -441,6 +462,29 @@ mod tests {
         }
         assert!(framed("/a", &[b"{1: 2}"], 64).is_err());
         assert!(framed("/a", &[br#"{"b" 2}"#], 64).is_err());
+    }
+
+    #[test]
+    fn a_value_on_the_path_that_is_not_json_is_refused() {
+        for stream in ["<html>", "not json", "{\"a\": tru}", "{\"a\": nope}"] {
+            let refused = framed("/a/0", &[stream.as_bytes()], 64).unwrap_err().what;
+            assert!(refused.contains("a value was expected"), "{stream}: {refused}");
+        }
+        for stream in [
+            "true",
+            "false",
+            "null",
+            "\"x\"",
+            "-1",
+            "{\"a\": null}",
+            "{\"b\": [nope]}",
+        ] {
+            assert_eq!(
+                framed("/a/0", &[stream.as_bytes()], 64).unwrap(),
+                Vec::<String>::new(),
+                "{stream}"
+            );
+        }
     }
 
     #[test]

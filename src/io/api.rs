@@ -24,11 +24,9 @@ use super::reads::Reads;
 use super::{CommitMap, IoError, Progress, ReadAt, Source, SourceRecord};
 use crate::plan::topology::{ApiSourceConfig, HeldSecrets};
 
-/// The most one answer may hold. An answer is held whole until its records are handed out.
-pub const MAX_ANSWER_BYTES: u64 = LONGEST_PAYLOAD as u64;
-
-/// The longest payload an answer frames: all of the longest answer.
-pub(crate) const LONGEST_PAYLOAD: usize = 256 * 1024 * 1024;
+/// The most one answer may hold, and so the longest payload it frames. An answer is held whole until its records are
+/// handed out.
+pub const MAX_ANSWER_BYTES: usize = 256 * 1024 * 1024;
 
 /// How long one request may take, connecting and reading the answer included. Long enough to read an answer of
 /// [`MAX_ANSWER_BYTES`] at about 2 MiB/s.
@@ -264,7 +262,7 @@ impl UreqFetch {
         let body = response
             .body_mut()
             .with_config()
-            .limit(MAX_ANSWER_BYTES)
+            .limit(MAX_ANSWER_BYTES as u64)
             .read_to_vec()
             .map_err(|e| IoError::transient(format!("could not read the answer: {e}")))?;
         Ok(Answer { status, headers, body })
@@ -1043,7 +1041,7 @@ mod tests {
 
     /// A page of `body`'s lines.
     fn lines(body: Vec<u8>) -> Body {
-        Body::new(crate::io::framing::Framing::Lines, LONGEST_PAYLOAD, body).unwrap()
+        Body::new(crate::io::framing::Framing::Lines, MAX_ANSWER_BYTES, body).unwrap()
     }
 
     #[test]

@@ -485,7 +485,7 @@ impl Framer {
     /// Whether a frame of nothing but whitespace is no frame: a syslog message and a line breaker's event, as Splunk
     /// skips one. A line, a counted frame and an object are what was sent, blank or not.
     fn skips_blanks(&self) -> bool {
-        matches!(self.cuts, Cuts::Syslog | Cuts::Breaks)
+        matches!(self.cuts, Cuts::Syslog | Cuts::Breaks | Cuts::Object)
     }
 
     /// Moves past what it holds of a truncated frame's rest. `false` while all it holds is that rest.
@@ -540,8 +540,8 @@ impl Framer {
             Cuts::Syslog if matches!(self.held.get(self.cut), Some(b'1'..=b'9')) => Ok(self.held.len() - self.cut),
             Cuts::Syslog | Cuts::Lines { .. } | Cuts::Breaks => {
                 if self.cut < self.held.len() {
-                    self.held.push(b'\n');
-                    let frame = self.line(self.cut);
+                    // The last line, which no line end ends, framed where it is: a line end pushed on could copy all held.
+                    let frame = self.line_ending(self.cut, self.held.len(), self.held.len());
                     self.take(frame, framed)?;
                 }
                 Ok(0)
@@ -739,8 +739,11 @@ impl Framer {
         let Some(lf) = self.held[start..].iter().position(|&b| b == b'\n') else {
             return Frame::Partial;
         };
-        let next = start + lf + 1;
-        let mut end = start + lf;
+        self.line_ending(start, start + lf, start + lf + 1)
+    }
+
+    /// The line `start..end`, the next starting at `next`, a `\r` that ends it dropped.
+    fn line_ending(&self, start: usize, mut end: usize, next: usize) -> Frame {
         if end > start && self.held[end - 1] == b'\r' {
             end -= 1;
         }
@@ -1192,10 +1195,25 @@ mod tests {
     }
 
     #[test]
+    fn the_last_line_is_framed_where_it_is_held() {
+        let body = b"a\nb\r".to_vec();
+        let mut framer = Framer::holding(Framing::Lines, MAX, body);
+        let mut framed = Framed::default();
+        framer.cut_whole(&mut framed).unwrap();
+        assert_eq!(framer.finish(&mut framed).unwrap(), 0);
+        assert_eq!(framer.held.len(), 4, "nothing pushed onto what it holds");
+        assert_eq!(framed.payloads(), [b"a".to_vec(), b"b".to_vec()]);
+    }
+
+    #[test]
     fn an_object_is_one_frame_and_one_over_the_largest_is_truncated() {
         let (cut, _) = frames_however_split(&Framing::Object, b"a\nb\n").unwrap();
         assert_eq!(cut, [b"a\nb\n".to_vec()]);
         assert_eq!(frames(&Framing::Object, b"", &[]).unwrap(), (vec![], 0));
+        assert_eq!(
+            frames_however_split(&Framing::Object, b" \r\n\t ").unwrap(),
+            (vec![], 0)
+        );
         let mut framer = Framer::new(Framing::Object, MAX);
         framer.push(&[b'x'; MAX + 1]);
         let mut framed = Framed::default();

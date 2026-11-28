@@ -751,7 +751,8 @@ impl GetService {
                     body
                 };
                 let ids = events.iter().map(|e| e.id).collect();
-                match body.is_empty() {
+                // An answer of nothing but whitespace holds no record.
+                match body.trim_ascii().is_empty() {
                     true => (body.into_bytes(), Vec::new()),
                     false => (body.clone().into_bytes(), vec![(body.into_bytes(), ids)]),
                 }

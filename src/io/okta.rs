@@ -4,7 +4,7 @@
 
 use std::time::{Duration, SystemTime};
 
-use super::api::{Answer, Api, First, LONGEST_PAYLOAD, Page, at_micros, next_link};
+use super::api::{Answer, Api, First, MAX_ANSWER_BYTES, Page, at_micros, next_link};
 use super::framing::{Body, Framing};
 use crate::logs::stamp;
 use crate::plan::topology::{ListStart, OktaLogsConfig};
@@ -58,7 +58,7 @@ impl Api for OktaLogs {
 
     fn read(&mut self, url: &str, answer: Answer) -> Result<Page, String> {
         let next = next_link(url, &answer)?;
-        let records = Body::new(Framing::JsonArray(String::new()), LONGEST_PAYLOAD, answer.body)?;
+        let records = Body::new(Framing::JsonArray(String::new()), MAX_ANSWER_BYTES, answer.body)?;
         Ok(Page {
             records,
             cursor: next.clone(),
