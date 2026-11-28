@@ -282,6 +282,10 @@ impl std::error::Error for Malformed {}
 /// igzip's `ISAL_NEED_DICT`, which the bindings give as a `u32` and its calls return as an `int`.
 const NEED_DICT: i32 = isal::ISAL_NEED_DICT as i32;
 
+/// The memory an [`Inflater`] holds while it lives, whatever it is fed: igzip's state, window included. A thread keeps
+/// one more as its spare.
+pub(crate) const INFLATE_STATE_BYTES: usize = std::mem::size_of::<isal::inflate_state>();
+
 std::thread_local! {
     /// An inflate state a stream on this thread finished with, kept for the next: zeroing a new one costs more than
     /// inflating a small body, and a receiver or an Avro reader starts a stream for each.

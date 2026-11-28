@@ -2896,6 +2896,10 @@ async fn read_into<'a>(
         server,
         reading: Charge::new(&server.shared.holdings),
     };
+    // The inflater's state is charged while it inflates, and given back once the body is whole.
+    if gzip {
+        budget(&mut taken.reading, crate::io::gzip::INFLATE_STATE_BYTES)?;
+    }
     let mut inflater = gzip.then(|| crate::io::gzip::Inflater::new(crate::io::gzip::Wrap::Gzip));
     let mut sent = 0usize;
     let mut chunk = Some(first);
@@ -2918,13 +2922,15 @@ async fn read_into<'a>(
     if exactly.is_some_and(|length| sent < length) {
         return Err(Outcome::Unreadable("the gRPC message broke off".to_string()));
     }
-    if let Some(inflater) = &mut inflater {
-        taken.inflate(inflater, &[])?;
+    if let Some(mut inflater) = inflater {
+        taken.inflate(&mut inflater, &[])?;
         if !inflater.ended() {
             return Err(Outcome::Unreadable(
                 "the compressed stream stops short of its end".to_string(),
             ));
         }
+        drop(inflater);
+        taken.reading.resize(taken.body.len());
     }
     Ok((taken.body, taken.reading))
 }
@@ -4274,10 +4280,18 @@ mod tests {
             Outcome::Unreadable(_)
         ));
 
-        let tight = super::tests::server(Speaks::Http(ApiRecords::Body), &[], 1000);
+        // What it inflates to, and the inflater's state while it inflates, is all the budget it needs.
+        let state = crate::io::gzip::INFLATE_STATE_BYTES;
+        let short = super::tests::server(Speaks::Http(ApiRecords::Body), &[], 999 + state);
+        assert!(read_body(gzip(&[0; 1000]), Some("gzip"), &short).await.is_err());
+        let tight = super::tests::server(Speaks::Http(ApiRecords::Body), &[], 1000 + state);
         let (inflated, held) = read_body(gzip(&[0; 1000]), Some("gzip"), &tight).await.ok().unwrap();
-        assert_eq!(inflated.len(), 1000, "what it inflates to is all the budget it needs");
-        assert_eq!(tight.shared.holdings.held(), 1000);
+        assert_eq!(inflated.len(), 1000);
+        assert_eq!(
+            tight.shared.holdings.held(),
+            1000,
+            "the state is given back once the body is whole"
+        );
         drop(held);
     }
 

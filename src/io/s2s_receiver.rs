@@ -437,9 +437,12 @@ impl Handler {
                     let range = acks.after(id, acks.open(channels));
                     admit(inlet, held, records, range, answers.as_ref()).await?;
                 }
-                // Room for what it holds, each buffer as much again as it may grow to, and the step it takes next.
+                // Room for what it holds: the decoder's, the inflater's and the channels' buffers at twice their
+                // present size, as each may grow to that; the inflater's state, which does not grow; and the step it
+                // takes next.
                 let buffers = v4.memory() + channels.memory();
-                held.hold(read.len() + 2 * buffers + STREAM_STEP).await?;
+                held.hold(read.len() + 2 * buffers + v4.inflater_bytes() + STREAM_STEP)
+                    .await?;
                 if v4.inflate_step()? {
                     // A read can inflate a thousandfold; between steps the other connections on this thread are served.
                     tokio::task::yield_now().await;
@@ -714,6 +717,13 @@ impl V4 {
     /// The memory it holds between reads: frames not yet whole, and what is not yet inflated.
     fn memory(&self) -> usize {
         self.decoder.memory() + self.inflated.capacity() + self.inflate.as_ref().map_or(0, Inflate::memory)
+    }
+
+    /// The memory held for the inflater's state on a compressed connection.
+    fn inflater_bytes(&self) -> usize {
+        self.inflate
+            .as_ref()
+            .map_or(0, |_| crate::io::gzip::INFLATE_STATE_BYTES)
     }
 
     fn push(&mut self, bytes: &[u8]) {
