@@ -990,16 +990,16 @@ fn frames(
     loop {
         let ready = lines.fill_buf().map_err(|e| e.to_string())?;
         let n = ready.len().min(READ_AHEAD);
-        let mut records = Framed::default();
+        let mut framed = Framed::default();
         let cut = match n {
-            0 => framer.finish(&mut records),
+            0 => framer.finish(&mut framed),
             n => {
                 framer.push(&ready[..n]);
                 lines.consume(n);
-                framer.cut(&mut records).map(|()| 0)
+                framer.cut(&mut framed).map(|()| 0)
             }
         };
-        send_rows(records.into_records(), send)?;
+        send_rows(framed.into_records(), send)?;
         match cut {
             Err(malformed) => return Err(format!("{}, at byte {}", malformed.what, malformed.at)),
             Ok(partial) if partial > 0 => {

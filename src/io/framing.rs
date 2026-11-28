@@ -140,6 +140,20 @@ impl Framed {
     }
 }
 
+#[cfg(test)]
+impl Framed {
+    /// The frames it holds, in order.
+    pub(super) fn frames(self) -> Vec<Vec<u8>> {
+        let mut records = self.records;
+        let mut frames = Vec::new();
+        while let Some((raw, _)) = records.pop() {
+            frames.push(raw);
+        }
+        frames.reverse();
+        frames
+    }
+}
+
 /// How many frames were truncated, and how many of them a log has told: logged at the first, again every
 /// `RELOG_EVERY` while more are, and at a stream's end for any since.
 #[derive(Debug, Default)]
@@ -646,6 +660,9 @@ impl Framer {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    const MAX: usize = 64;
 
     #[test]
     fn a_long_frame_is_held_in_no_more_than_the_longest() {
@@ -655,9 +672,6 @@ mod tests {
         }
         assert_eq!(framer.capacity(), 1000, "doubling would have held 1600");
     }
-    use super::*;
-
-    const MAX: usize = 64;
 
     /// What the framer cuts after each of `pushes`, as strings, and the first refusal.
     fn cut_each(pushes: &[&[u8]]) -> Result<Vec<Vec<String>>, Malformed> {
@@ -672,19 +686,9 @@ mod tests {
         Ok(cuts)
     }
 
-    /// The frames `framed` holds, in order.
-    fn taken(framed: Framed) -> Vec<Vec<u8>> {
-        let mut records = framed.into_records();
-        let mut frames = Vec::new();
-        while let Some((raw, _)) = records.pop() {
-            frames.push(raw);
-        }
-        frames.reverse();
-        frames
-    }
-
     fn strings(framed: Framed) -> Vec<String> {
-        taken(framed)
+        framed
+            .frames()
             .into_iter()
             .map(|m| String::from_utf8(m).unwrap())
             .collect()
@@ -949,11 +953,11 @@ mod tests {
             framer.push(&sent[w[0]..w[1]]);
             let mut framed = Framed::default();
             framer.cut(&mut framed)?;
-            cut.extend(taken(framed));
+            cut.extend(framed.frames());
         }
         let mut last = Framed::default();
         let partial = framer.finish(&mut last)?;
-        cut.extend(taken(last));
+        cut.extend(last.frames());
         Ok((cut, partial))
     }
 
@@ -1061,7 +1065,7 @@ mod tests {
         framer.push(&[b'x'; MAX + 1]);
         let mut framed = Framed::default();
         framer.cut(&mut framed).unwrap();
-        assert_eq!(taken(framed), [vec![b'x'; MAX]]);
+        assert_eq!(framed.frames(), [vec![b'x'; MAX]]);
         assert_eq!(framer.truncations.count, 1);
     }
 
