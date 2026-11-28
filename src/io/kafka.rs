@@ -373,7 +373,8 @@ pub struct KafkaSource {
     topic: String,
     /// Partitions the group took since `take_revoked` last reported, for the reader.
     revoked: Vec<TopicPartition>,
-    /// The last offset handed over from each partition, until a commit covers it or the partition is revoked.
+    /// The last offset of what was handed over from each partition, until a commit covers it or the partition is
+    /// revoked.
     uncommitted: CommitMap,
     /// Where each partition ends, before the record there. `None` never ends.
     stop: Option<StopPosition>,
@@ -817,7 +818,7 @@ impl Source for KafkaSource {
             state = slot.arrived.wait_timeout(state, remaining).0;
         }
         drop(state);
-        // Each partition's records come out in order, so the last of each run is the last handed over from it.
+        // Each partition's records are in order, so the last of each run is the last handed over from it.
         for (i, r) in taken.iter().enumerate() {
             if (taken.get(i + 1)).is_none_or(|n| n.partition != r.partition || !Arc::ptr_eq(&n.topic, &r.topic)) {
                 (self.uncommitted).insert(TopicPartition::new(Arc::clone(&r.topic), r.partition), r.offset);
@@ -940,7 +941,7 @@ impl Source for KafkaSource {
             // commit sends nothing: an empty list is an error to the client.
             if !kept.is_empty() {
                 match self.commit_async(&tpl) {
-                    // The client's close waits for a commit handed to it, so a resize may follow this one.
+                    // The client's close waits for a commit in flight, so a resize may follow this one.
                     Ok(()) => {
                         for (tp, offset) in &kept {
                             if self.uncommitted.get(tp).is_some_and(|last| last <= offset) {

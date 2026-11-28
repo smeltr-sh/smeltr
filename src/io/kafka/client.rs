@@ -276,8 +276,8 @@ pub(super) fn set_sizing(client_config: &mut ClientConfig, sizing: ClientSizing)
 }
 
 /// The configuration every source reading `config` through one client shares: what makes two sources' clients the
-/// same client. Sized as built, so a source attaches to the client its configuration names whatever that client was
-/// resized to.
+/// same client. Sized as it was built, not as resized: a source attaches to the client its configuration names,
+/// whatever that client was last resized to.
 fn client_config(config: &KafkaSourceConfig, secrets: &HeldSecrets) -> Result<ClientConfig, IoError> {
     let mut client_config = ClientConfig::new();
     set_sizing(&mut client_config, ClientSizing::of(config));
@@ -326,10 +326,11 @@ fn client_config(config: &KafkaSourceConfig, secrets: &HeldSecrets) -> Result<Cl
 /// the consumer leaves its group.
 pub(super) struct Client {
     pub(super) routes: Routes,
-    /// What its consumer is built from, the static member it joins as included, to build it again when resized.
+    /// What its consumer is built from, including the static member id it joins the group with, to build it again
+    /// when resized.
     client_config: ClientConfig,
     clients: Weak<Clients>,
-    /// The threads serving the consumer. Before it, so they stop before it closes.
+    /// The threads serving the consumer. Declared before `consumer`, so they stop before it closes.
     engine: Mutex<Engine>,
     consumer: Mutex<Arc<BaseConsumer<Routes>>>,
     /// The Kerberos ticket the consumer signs in with, renewed while this lives. Last, so it outlives the consumer.
@@ -415,7 +416,7 @@ impl Client {
 
     /// Builds the consumer again, sized for the expansion its records were measured to take, once every source on it
     /// has settled: a commit covers everything each handed over. The old consumer closes before the new one runs, so
-    /// the new one joins the group as the same static member and reads on from those commits.
+    /// the new one joins the group as the same static member and reads on from what committed.
     pub(super) fn resize_if_settled(&self) -> Result<(), IoError> {
         let mut engine = self.engine.lock();
         let Some(expansion) = self.routes.resize_due() else {
@@ -1019,8 +1020,8 @@ impl Routes {
         }
     }
 
-    /// Whether every source on the client has settled for its resize. A refused source holds nothing, and a stalled
-    /// one's partitions left with its topics.
+    /// Whether every source on the client has settled for its resize. A refused source holds nothing to commit; a
+    /// stalled source's partitions were revoked when its topics left the subscription.
     fn settled(&self) -> bool {
         self.slots().iter().all(|slot| {
             let state = slot.lock();
