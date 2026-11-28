@@ -2268,7 +2268,7 @@ mod tests {
         producer.flush(Duration::from_secs(10)).unwrap();
     }
 
-    /// How long a source is given to show it takes nothing more.
+    /// How long a source is watched to see that it takes nothing more.
     const QUIET: Duration = Duration::from_millis(500);
 
     /// Records the client takes off librdkafka a batch at a time fill an inbox to the record that crosses its cap and
@@ -2278,7 +2278,7 @@ mod tests {
     fn a_batch_fills_an_inbox_to_its_cap_and_its_rest_is_fetched_again() {
         let topic = "batch-cap";
         let mock = mock_cluster_with_topic(topic);
-        // 4 MB: the mock broker keeps a partition's newest 5 MB.
+        // 4 MB, under the 5 MB of a partition's newest records that the mock broker keeps.
         let value = vec![b'x'; 10_000];
         let n = 400;
         let producer: BaseProducer = ClientConfig::new()
@@ -2294,8 +2294,8 @@ mod tests {
 
         let mut config = range_config(&mock, &[topic], "batch-cap-group");
         config.stop = None;
-        // An inbox of about a hundred records, where a batch takes up to 256. The least librdkafka allows: a fetch
-        // may be no smaller than its largest message.
+        // An inbox of about a hundred records, where a batch takes up to 256, from a `fetchBytes` just over the least
+        // librdkafka takes: half of it is the fetch, and a fetch may be no smaller than its largest message.
         config.fetch_bytes = 2 * 1024 * 1024;
         let cap = fetch_request_bytes(config.fetch_bytes);
         let mut source = KafkaSource::new(&config, &Default::default()).unwrap();

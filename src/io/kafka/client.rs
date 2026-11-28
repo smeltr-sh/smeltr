@@ -1147,8 +1147,8 @@ impl Routes {
                     msg,
                     headers: OnceCell::new(),
                 });
-            // A message carrying an error is transient (the client reconnects underneath), or says a partition is
-            // caught up, as on the poll path.
+            // An error the client returns in place of a record is either transient (the client reconnects
+            // underneath) or says a partition is caught up, as on the poll path.
             let full = fetched.by_ref().any(|msg| msg.error().is_none() && drain.push(&msg));
             if full {
                 Self::fetch_again(consumer, drain, fetched.collect());
@@ -1163,9 +1163,10 @@ impl Routes {
         }
     }
 
-    /// Seeks each partition of `left`, the records of a batch after the one that filled an inbox, back to its first,
-    /// so the client fetches them again once their source resumes, and the inbox stops at the record that filled it.
-    /// The batch moved each partition past them, so a partition whose seek fails has its records pushed instead.
+    /// Seeks each partition back to the first of its records in `left`, the records of a batch after the one that
+    /// filled an inbox, so the client fetches them again once their source resumes and the inbox stops at the record
+    /// that filled it. The batch moved each partition past them, so a partition whose seek fails has its records
+    /// pushed instead.
     fn fetch_again(consumer: &BaseConsumer<Routes>, drain: &mut Drain<'_>, left: Vec<Fetched>) {
         let left: Vec<Fetched> = left.into_iter().filter(|msg| msg.error().is_none()).collect();
         let mut first: HashMap<(&str, i32), i64> = HashMap::new();
