@@ -162,11 +162,11 @@ enum ToRuntime {
 /// commands it obeys: the captures it serves, the secrets it was sent, its metrics registry and the sources it holds.
 #[derive(Clone, Default)]
 pub(crate) struct Runtime {
-    pub(crate) captures: Arc<super::capture::Captures>,
-    pub(crate) secrets: crate::plan::topology::HeldSecrets,
+    pub(crate) captures: Arc<super::capture::session::Captures>,
+    pub(crate) secrets: crate::io::secrets::HeldSecrets,
     pub(crate) registry: Arc<crate::metrics::Metrics>,
     pub(crate) held: Arc<super::held::Held>,
-    pub(crate) sender_fields: crate::streams::SenderEdits,
+    pub(crate) sender_fields: crate::runtime::streams::SenderEdits,
 }
 
 /// Everything a runtime needs to become one. No path to a working tree: a commit is read out of the object store.
@@ -264,7 +264,7 @@ pub(crate) struct Gathered {
     /// What held sources have delivered since the last report, oldest first. Owed to the supervisor once written,
     /// as the logs are, and carried on until the leader acknowledges it.
     pub(crate) progress: Vec<crate::heartbeat::SourceProgress>,
-    /// What the deployment saw of its streams since the last report (`streams::Streams::drain`). Owed to the
+    /// What the deployment saw of its streams since the last report (`runtime::streams::Streams::drain`). Owed to the
     /// supervisor once written, as the logs are, and carried on until the leader acknowledges it.
     pub(crate) streams: Option<crate::heartbeat::StreamReport>,
 }
@@ -576,7 +576,7 @@ pub fn run_runtime_child() -> ! {
     }
 
     let out = std::io::stdout();
-    let deployment = match super::start_deployment(&spec, &runtime) {
+    let deployment = match super::supervisor::start_deployment(&spec, &runtime) {
         Ok(d) => d,
         Err(reason) => {
             let _ = send(&mut out.lock(), &FromRuntime::Failed { incarnation, reason });
@@ -676,7 +676,7 @@ pub fn run_runtime_child() -> ! {
             "this runtime was signaled to stop, so it is draining"
         );
     }
-    super::stop_deployment(deployment);
+    super::deploy::stop_deployment(deployment);
     // A capture still filling ends here, with what it has: a leader that invited it again would get a fresh
     // session in the replacement and never the records this one already held.
     captures.end_all("the runtime serving this capture stopped");
@@ -734,7 +734,7 @@ fn obey(frame: ToRuntime, runtime: &Runtime) -> bool {
             tracing::info!(name: "stopping", target: "processes", "the supervisor asked the runtime to stop");
             return false;
         }
-        ToRuntime::Capture(invitation) => super::serve_capture(captures, *invitation, registry, secrets),
+        ToRuntime::Capture(invitation) => super::supervisor::serve_capture(captures, *invitation, registry, secrets),
         ToRuntime::Listed { sessions } => captures.drop_unlisted(&sessions.into_iter().collect()),
         ToRuntime::Mirror { samples, logs } => {
             registry.mirror(samples.into_iter().filter_map(MetricSampleDto::into_sample));
@@ -778,15 +778,15 @@ impl Pending {
 /// What this runtime is doing, as of now. Nothing is committed here; see [`Pending`]. The progress it carries is
 /// taken from `held`, and the caller hands it back if the report does not go.
 fn collect_report(
-    facts: &super::DeployedFacts,
+    facts: &super::deploy::DeployedFacts,
     registry: &Arc<crate::metrics::Metrics>,
     held: &super::held::Held,
 ) -> Pending {
-    super::record_log_counts(registry, "runtime");
-    let resident = super::record_memory_gauge(registry, "runtime");
+    super::report::record_log_counts(registry, "runtime");
+    let resident = super::report::record_memory_gauge(registry, "runtime");
     // The deployment was sized to fill the worker's memory, so pages freed and not yet handed back can carry the
     // runtime past its limit. Past its size, they are handed back now.
-    if super::memory_to_fit().is_some_and(|fit| resident > fit as u64) {
+    if super::deploy::memory_to_fit().is_some_and(|fit| resident > fit as u64) {
         crate::core::buffer::purge_freed();
     }
     let peeked = registry.peek_delta(crate::metrics::SUBSCRIBER_HEARTBEAT);
@@ -872,7 +872,6 @@ pub struct RuntimeHandle {
     /// what it wrote: without this join the supervisor could replace the inbox while those frames were still
     /// being decoded into it.
     reader: Option<std::thread::JoinHandle<()>>,
-    pub incarnation: u64,
     pub(crate) commit: String,
 }
 
@@ -930,7 +929,7 @@ impl RuntimeHandle {
         spec: StartSpec,
         inbox: &Arc<RuntimeInbox>,
         sockets: &crate::io::receiver::Sockets,
-        listens: &[crate::plan::topology::Listen],
+        listens: &[crate::io::settings::Listen],
     ) -> std::io::Result<RuntimeHandle> {
         let mut cmd = std::process::Command::new(runtime_binary()?);
         cmd.env(RUNTIME_ENV, "1");
@@ -982,12 +981,11 @@ impl RuntimeHandle {
         let mut process = crate::process::Contained::spawn(&mut cmd)?;
         // A failure past this point drops `process`, and dropping a `Contained` that was not confirmed dead kills
         // its tree: what was started is ended before the failure is reported, on every such path.
-        let (control, reader, incarnation, commit) = RuntimeHandle::attach(&mut process, spec, inbox)?;
+        let (control, reader, commit) = RuntimeHandle::attach(&mut process, spec, inbox)?;
         Ok(RuntimeHandle {
             process: Box::new(process),
             control,
             reader: Some(reader),
-            incarnation,
             commit,
         })
     }
@@ -997,7 +995,7 @@ impl RuntimeHandle {
         process: &mut crate::process::Contained,
         spec: StartSpec,
         inbox: &Arc<RuntimeInbox>,
-    ) -> std::io::Result<(Control, std::thread::JoinHandle<()>, u64, String)> {
+    ) -> std::io::Result<(Control, std::thread::JoinHandle<()>, String)> {
         let stdin = process.take_stdin().ok_or_else(|| std::io::Error::other("no stdin"))?;
         let stdout = process
             .take_stdout()
@@ -1026,7 +1024,7 @@ impl RuntimeHandle {
                 }
             })?;
         }
-        Ok((control, reader, incarnation, commit))
+        Ok((control, reader, commit))
     }
 
     /// Ask this runtime to serve a capture.
@@ -1724,7 +1722,7 @@ mod tests {
             let opened = opened.clone();
             Box::new(move || {
                 opened.fetch_add(1, Ordering::Relaxed);
-                Ok(Box::new(crate::io::fake::FakeSource::default()) as Box<dyn crate::io::Source>)
+                Ok(Box::new(crate::fake::FakeSource::default()) as Box<dyn crate::io::Source>)
             })
         });
         assert!(obey(read.into_iter().next().unwrap(), &runtime));

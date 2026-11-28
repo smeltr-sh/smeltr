@@ -23,7 +23,7 @@ use crate::io::OwnedRecord;
 use crate::io::files::{FileEncoder, FileFormat, FileRow, Partition, admit_columns};
 use crate::io::object_source::{decoder_bytes, zstd_frames};
 use crate::io::parquet::Schema as Columns;
-use crate::plan::topology::Compression;
+use crate::io::settings::{Compression, GzipLevel};
 
 /// What deflate's decoder holds, with the buffer it reads through. A test measures it.
 pub(super) const DEFLATE_DECODER: u64 = 96 * 1024;
@@ -76,14 +76,16 @@ impl Codec {
         }
     }
 
-    /// `data` compressed at `level`, where the codec takes one.
-    fn compress(self, data: &[u8], level: u8) -> Vec<u8> {
+    /// `data` compressed at `compression`'s level, where the codec takes one. `compression` is the one this codec was
+    /// made from ([`Codec::of`]).
+    fn compress(self, data: &[u8], compression: Compression) -> Vec<u8> {
         match self {
             Codec::Null => data.to_vec(),
             Codec::Deflate => {
-                let mut out = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::new(level.into()));
-                std::io::Write::write_all(&mut out, data).expect("a Vec takes every byte");
-                out.finish().expect("a Vec takes every byte")
+                let Compression::Gzip(GzipLevel::Igzip(level)) = compression else {
+                    unreachable!("an Avro file is gzipped by smeltr, at an igzip level")
+                };
+                crate::io::gzip::deflate(data, level)
             }
             Codec::Snappy => {
                 let mut out = snap::raw::Encoder::new()
@@ -92,7 +94,10 @@ impl Codec {
                 out.extend_from_slice(&crc32fast::hash(data).to_be_bytes());
                 out
             }
-            Codec::Zstandard => zstd::bulk::compress(data, level.into()).expect("a Vec takes every byte"),
+            Codec::Zstandard => {
+                let level = compression.level().unwrap_or_default();
+                zstd::bulk::compress(data, level.into()).expect("a Vec takes every byte")
+            }
         }
     }
 
@@ -392,8 +397,10 @@ pub(crate) struct AvroFormat {
     /// Each part's schema: its text and parsed.
     schemas: Vec<Arc<(String, Schema)>>,
     codec: Codec,
-    /// The destination's level for `codec`, where it takes one.
-    level: u8,
+    /// The destination's compression, which `codec` writes.
+    compression: Compression,
+    /// What `codec` holds while it compresses a block, once for each encoder thread (`files::stream_codec_bytes`).
+    codec_bytes: usize,
 }
 
 impl AvroFormat {
@@ -406,7 +413,13 @@ impl AvroFormat {
             columns,
             schemas,
             codec: Codec::of(compression)?,
-            level: compression.level().unwrap_or_default(),
+            compression,
+            codec_bytes: match compression {
+                // A block is gzipped whole, by the state its thread keeps.
+                Compression::Gzip(_) => crate::io::gzip::whole_bytes(),
+                // A block is a whole take, so its codec holds what it would for a stream.
+                _ => crate::io::files::stream_codec_bytes(compression),
+            },
         })
     }
 }
@@ -425,7 +438,7 @@ impl FileFormat for AvroFormat {
         Box::new(AvroEncoder {
             schema,
             codec: self.codec,
-            level: self.level,
+            compression: self.compression,
             sync,
             header: Some(header),
             values: Vec::new(),
@@ -434,13 +447,20 @@ impl FileFormat for AvroFormat {
             rows: 0,
         })
     }
+
+    fn codec_bytes(&self) -> crate::io::files::CodecBytes {
+        crate::io::files::CodecBytes {
+            file: 0,
+            encoder: self.codec_bytes,
+        }
+    }
 }
 
 /// One container file being written: the header until the first `take`, and the values of the block under way.
 struct AvroEncoder {
     schema: Arc<(String, Schema)>,
     codec: Codec,
-    level: u8,
+    compression: Compression,
     sync: [u8; 16],
     header: Option<Vec<u8>>,
     values: Vec<u8>,
@@ -471,13 +491,18 @@ impl FileEncoder for AvroEncoder {
         self.values.len()
     }
 
+    /// A block is compressed when it is taken, on the encoder's thread (`AvroFormat::codec_bytes`).
+    fn codec_bytes(&self) -> usize {
+        0
+    }
+
     fn take(&mut self) -> Vec<u8> {
         let mut out = match self.count {
             0 => Vec::new(),
             _ => self.header.take().unwrap_or_default(),
         };
         if self.count > 0 {
-            let block = self.codec.compress(&self.values, self.level);
+            let block = self.codec.compress(&self.values, self.compression);
             put_long(&mut out, self.count);
             put_bytes(&mut out, &block);
             out.extend_from_slice(&self.sync);

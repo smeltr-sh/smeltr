@@ -201,7 +201,8 @@ impl Metrics {
     /// process exists to stop. What is left behind is a thread the new deployment has no counterpart for: a reader
     /// for a source that was deleted, a pool thread past a lowered `thread_limit`. Their series would otherwise
     /// report on every heartbeat forever.
-    pub fn retire_threads_except(&self, live: &[&str]) -> usize {
+    #[cfg(test)]
+    pub(crate) fn retire_threads_except(&self, live: &[&str]) -> usize {
         let live: std::collections::HashSet<&str> = live.iter().copied().collect();
         let orphan = |key: &MetricKey| {
             key.labels
@@ -247,7 +248,8 @@ impl Metrics {
     }
 
     /// [`Metrics::take_delta`] over what this process mirrors rather than what it recorded.
-    pub fn take_mirrored_delta(&self, cursor: &mut Cursor) -> Vec<MetricSample> {
+    #[cfg(test)]
+    pub(crate) fn take_mirrored_delta(&self, cursor: &mut Cursor) -> Vec<MetricSample> {
         let out = delta(&self.mirrored.lock(), Some(cursor));
         advance(cursor, &out);
         out
@@ -356,7 +358,7 @@ pub(crate) const THREAD_LABEL: &str = "thread";
 /// The label that names a route beside its `route` label, its id (`Subjects::resolve`).
 const ROUTE_NAME_LABEL: &str = "route_name";
 
-/// Config for the smeltr metrics source (`plan::topology::SourceKind::Metrics`).
+/// Config for the smeltr metrics source (`io::settings::SourceKind::Metrics`).
 #[derive(Clone, Copy, Debug)]
 pub struct MetricsSourceConfig {
     /// How long to accumulate before draining a window of samples.
@@ -407,7 +409,7 @@ impl Subjects {
     pub(crate) fn resolve<K: AsRef<str> + From<&'static str>>(&self, labels: &mut Vec<(K, String)>) {
         if labels
             .iter()
-            .any(|(k, v)| k.as_ref() == THREAD_LABEL && v == crate::worker::capture::CAPTURE_LABEL)
+            .any(|(k, v)| k.as_ref() == THREAD_LABEL && v == crate::worker::capture::cold::CAPTURE_LABEL)
         {
             return;
         }
@@ -898,7 +900,7 @@ mod tests {
             2,
         );
         m.incr("smeltr_rows_sent_total", &[("destination", "0")], 3);
-        MetricsHandle::new(m.clone(), crate::worker::capture::CAPTURE_LABEL).incr(
+        MetricsHandle::new(m.clone(), crate::worker::capture::cold::CAPTURE_LABEL).incr(
             "smeltr_capture_records_total",
             &[("source", "0")],
             1,

@@ -27,14 +27,15 @@ use crate::io::avro;
 use crate::io::avro::AvroReader;
 use crate::io::avro::Parsed;
 use crate::io::avro::container::Container;
-use crate::io::framing::{Framed, Framer};
+use crate::io::framing::{Framed, Framer, Framing};
 use crate::io::holdings::{Counted, Holdings};
+use crate::io::secrets::HeldSecrets;
+use crate::io::settings::{AfterCommit, ListPlace, ObjectQueue, ObjectSourceConfig};
 use crate::io::{
     ChunkRows, CommitMap, IoError, PartitionLag, Progress, RecordChunk, RecordChunkBuilder, Source, SourceRecord,
     TopicPartition,
 };
 use crate::logs::Relog;
-use crate::plan::topology::{AfterCommit, Framing, HeldSecrets, ListPlace, ObjectQueue, ObjectSourceConfig};
 
 /// How much of an object one GET fetches: what the source holds of an object at most, before decompression.
 const CHUNK: u64 = 8 * 1024 * 1024;
@@ -1166,19 +1167,37 @@ fn open_object(
         chunk: chunk.into(),
         taken: 0,
     };
+    skip_skippable(&mut raw).map_err(|e| e.to_string())?;
     let magic = raw.fill_buf().map_err(|e| e.to_string())?;
     hold(decoder_bytes(magic))?;
     Ok(if magic.starts_with(&[0x1f, 0x8b]) {
         Box::new(BufReader::new(flate2::bufread::MultiGzDecoder::new(raw)))
     } else if magic.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
         Box::new(BufReader::new(zstd_frames(raw, hold)))
-    } else if magic.starts_with(&[0x04, 0x22, 0x4d, 0x18]) {
+    } else if magic.starts_with(&[0x04, 0x22, 0x4d, 0x18]) || magic.starts_with(&[0x02, 0x21, 0x4c, 0x18]) {
         Box::new(BufReader::new(Lz4Frames(lz4_flex::frame::FrameDecoder::new(raw))))
     } else if magic.starts_with(b"\xff\x06\x00\x00sNaPpY") {
         Box::new(BufReader::new(snap::read::FrameDecoder::new(raw)))
     } else {
         Box::new(raw)
     })
+}
+
+/// Skips the skippable frames `raw` starts with, which lz4 and zstd share, so the object's decoder is picked by the
+/// frame after them.
+fn skip_skippable(raw: &mut impl BufRead) -> std::io::Result<()> {
+    loop {
+        match raw.fill_buf()? {
+            [0x50..=0x5f, 0x2a, 0x4d, 0x18, ..] => {}
+            _ => return Ok(()),
+        }
+        let mut header = [0; 8];
+        raw.read_exact(&mut header)?;
+        let len = u64::from(u32::from_le_bytes([header[4], header[5], header[6], header[7]]));
+        if std::io::copy(&mut (&mut *raw).take(len), &mut std::io::sink())? < len {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+    }
 }
 
 /// What an object's fetch and its reader share.
@@ -1379,11 +1398,11 @@ pub(crate) fn decoder_bytes(magic: &[u8]) -> u64 {
     } else if magic.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
         // The object's windows are held frame by frame (`ZstdFrames`).
         ZSTD_DECODER
-    } else if magic.starts_with(&[0x04, 0x22, 0x4d, 0x18]) {
-        // lz4_flex holds the compressed block it has read and, for linked blocks, two decoded blocks and the 64 KiB
-        // window they may refer to. A later frame may state larger blocks than the first, so the blocks are held at the
-        // largest, 4 MiB.
-        3 * (4 << 20) + 64 * 1024 + 16 * 1024
+    } else if magic.starts_with(&[0x04, 0x22, 0x4d, 0x18]) || magic.starts_with(&[0x02, 0x21, 0x4c, 0x18]) {
+        // lz4_flex holds the compressed block it has read and the blocks it decodes into: for linked blocks, two decoded
+        // blocks and the 64 KiB window they may refer to. A standard frame's blocks are at most 4 MiB, a legacy frame's
+        // 8 MiB, and any frame may follow another, so what it holds is sized for 8 MiB blocks.
+        2 * (8 << 20) + 64 * 1024 + 16 * 1024
     } else if magic.starts_with(b"\xff\x06\x00\x00sNaPpY") {
         SNAPPY_DECODER
     } else {
@@ -1493,14 +1512,27 @@ fn fill_header(raw: &mut impl BufRead, header: &mut Vec<u8>) -> std::io::Result<
     Ok(())
 }
 
-/// An lz4 object of one or more frames. lz4_flex's decoder reports the end of the stream at the end of each frame, and
-/// reads the next frame when asked again.
+/// An lz4 object of one or more frames, legacy and skippable frames among them. lz4_flex's decoder reports the end of the stream
+/// at the end of each frame, and reads the next frame when asked again. At a skippable frame it fails, having read the
+/// skippable frame's header, so what the decoder's reader holds next is that frame's data.
 struct Lz4Frames<R: BufRead>(lz4_flex::frame::FrameDecoder<R>);
 
 impl<R: BufRead> Read for Lz4Frames<R> {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
         loop {
-            let n = self.0.read(out)?;
+            let n = match self.0.read(out) {
+                Ok(n) => n,
+                Err(e) => match e.get_ref().and_then(|e| e.downcast_ref::<lz4_flex::frame::Error>()) {
+                    Some(&lz4_flex::frame::Error::SkippableFrame(len)) => {
+                        let raw = self.0.get_mut();
+                        if std::io::copy(&mut raw.take(u64::from(len)), &mut std::io::sink())? < u64::from(len) {
+                            return Err(std::io::ErrorKind::UnexpectedEof.into());
+                        }
+                        continue;
+                    }
+                    _ => return Err(e),
+                },
+            };
             if n > 0 || out.is_empty() || self.0.get_mut().fill_buf()?.is_empty() {
                 return Ok(n);
             }
@@ -1786,6 +1818,39 @@ mod tests {
     }
 
     #[test]
+    fn an_lz4_objects_skippable_frames_are_skipped() {
+        let frame = |text: &[u8]| {
+            let mut lz4 = lz4_flex::frame::FrameEncoder::new(Vec::new());
+            lz4.write_all(text).unwrap();
+            lz4.finish().unwrap()
+        };
+        // A skippable frame: a magic number from 0x184D2A50 to 0x184D2A5F, the length of its data, and the data.
+        let skippable =
+            |magic: u32, data: &[u8]| [&magic.to_le_bytes()[..], &(data.len() as u32).to_le_bytes(), data].concat();
+        let object = [
+            skippable(0x184D_2A50, b"ignored"),
+            frame(b"first\n"),
+            skippable(0x184D_2A5F, &[0; 70_000]),
+            frame(b"second\n"),
+            skippable(0x184D_2A55, b""),
+        ]
+        .concat();
+        for capacity in [3, 8192] {
+            let mut out = String::new();
+            let raw = BufReader::with_capacity(capacity, &object[..]);
+            BufReader::new(Lz4Frames(lz4_flex::frame::FrameDecoder::new(raw)))
+                .read_to_string(&mut out)
+                .unwrap();
+            assert_eq!(out, "first\nsecond\n");
+        }
+        // An object that ends inside a skippable frame's data ends early.
+        let cut = skippable(0x184D_2A50, b"longer");
+        let mut out = Vec::new();
+        let read = Lz4Frames(lz4_flex::frame::FrameDecoder::new(&cut[..cut.len() - 2])).read_to_end(&mut out);
+        assert_eq!(read.unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
     fn each_decoder_holds_no_more_than_said() {
         let data: Vec<u8> = (0..8u32 << 20).map(|i| (i % 251) as u8 ^ (i >> 13) as u8).collect();
         let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(6));
@@ -1801,17 +1866,30 @@ mod tests {
             lz4.finish().unwrap()
         };
         let large = lz4(lz4_flex::frame::BlockSize::Max4MB);
+        // A frame of 4 MiB blocks, then a legacy frame: its magic number, then each block of up to 8 MiB, preceded by its
+        // compressed length.
+        let block = lz4_flex::block::compress(&data);
+        let legacy = [
+            &0x184C_2102_u32.to_le_bytes()[..],
+            &u32::try_from(block.len()).unwrap().to_le_bytes(),
+            &block,
+        ];
+        let both = [&large[..], &legacy.concat()].concat();
+        let mut read = Vec::new();
+        Lz4Frames(lz4_flex::frame::FrameDecoder::new(&both[..]))
+            .read_to_end(&mut read)
+            .unwrap();
+        assert!(read == [&data[..], &data].concat(), "both frames read whole");
 
         /// Opens a decoder over an object.
         type Open = fn(&'static [u8]) -> Box<dyn BufRead>;
+        let lz4_frames: Open = |o| Box::new(BufReader::new(Lz4Frames(lz4_flex::frame::FrameDecoder::new(o))));
         let decoders: [(&[u8], Open); 3] = [
             (&gzip, |o| {
                 Box::new(BufReader::new(flate2::bufread::MultiGzDecoder::new(o)))
             }),
             (&snappy, |o| Box::new(BufReader::new(snap::read::FrameDecoder::new(o)))),
-            (&large, |o| {
-                Box::new(BufReader::new(Lz4Frames(lz4_flex::frame::FrameDecoder::new(o))))
-            }),
+            (&both, lz4_frames),
         ];
         for (object, open) in decoders {
             let said = decoder_bytes(object) as usize;

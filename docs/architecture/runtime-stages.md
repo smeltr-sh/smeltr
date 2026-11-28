@@ -159,7 +159,16 @@ destination queues share the rest as one pool. Each queue holds one batch as
 its reserve and borrows above it as far as its pacing asks. While any queue
 wants more than the pool has, each holds an equal share at most, so a busy
 destination takes what idle ones leave and a slow one holds little. Receivers
-share a pool of their own the same way.
+share a pool of their own the same way. A file destination's open files hold
+their encoded records and their codecs' state within its buffer. While they
+fill it, the open file holding the most bytes uploads what it has encoded so
+far, and with nothing to upload it is closed early. So many partitions behind a
+codec with a large state are written as more, smaller files. A save refuses a
+buffer under twice what one file's codecs hold. A configuration already
+committed with such a buffer still loads on the leader, and a worker refuses to
+deploy it when the destination starts, so the worker keeps running what it ran.
+The destination also counts its table's own columns and, for Iceberg, the
+table's codec, so it can refuse a buffer a save accepted.
 
 Transform has one budget of its own, checked on allocation: the memory it
 takes to turn one batch into another, which no queue cap can see. The logs

@@ -640,9 +640,9 @@ fn size_setting(name: &str, default: usize) -> usize {
     }
 }
 
-/// The ceiling on columnar memory every reader in a worker shares (`worker::process_memory_budget`).
+/// The ceiling on columnar memory every reader in a worker shares (`worker::deploy::process_memory_budget`).
 pub(crate) fn memory_budget_bytes() -> usize {
-    size_setting("SMELTR_MEMORY_BUDGET_BYTES", crate::worker::MEMORY_BUDGET_BYTES)
+    size_setting("SMELTR_MEMORY_BUDGET_BYTES", crate::worker::deploy::MEMORY_BUDGET_BYTES)
 }
 
 /// Raw bytes a transform thread runs through its pipelines at once (`cpu_cache::slice_bytes`), unless
@@ -661,9 +661,12 @@ pub fn worker_memory_bytes() -> Option<usize> {
     env("SMELTR_WORKER_MEMORY").map(|_| size_setting("SMELTR_WORKER_MEMORY", 0))
 }
 
-/// The ceiling on columnar memory every preview in a leader shares (`runtime::preview_memory_budget`).
+/// The ceiling on columnar memory every preview in a leader shares (`runtime::preview::preview_memory_budget`).
 pub(crate) fn preview_budget_bytes() -> usize {
-    size_setting("SMELTR_PREVIEW_BUDGET_BYTES", crate::runtime::PREVIEW_BUDGET_BYTES)
+    size_setting(
+        "SMELTR_PREVIEW_BUDGET_BYTES",
+        crate::runtime::preview::PREVIEW_BUDGET_BYTES,
+    )
 }
 
 /// How long one `Code` block may spend inside `while` loops per pipeline run ([`crate::plan::exec::DEFAULT_LOOP_BUDGET`]).

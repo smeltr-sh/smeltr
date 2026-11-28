@@ -16,11 +16,13 @@ use std::time::{Duration, Instant};
 use mysql_async::prelude::Queryable as _;
 use smeltr::core::column::DataType;
 use smeltr::io::mysql::{MySqlConnection, MySqlDriver};
+use smeltr::io::secrets::HeldSecrets;
+use smeltr::io::settings::SecretRef;
 use smeltr::io::sql::{Dialect, Poll, Query, ReadFrom, Statement};
 use smeltr::io::sql_source::{Driver, Encrypted, Mode, Position, SqlSource, SqlSourceConfig, Start, Verdict};
 use smeltr::io::values::Value;
 use smeltr::io::{CommitMap, Progress, RecordObject, Source, SourceRecord, TopicPartition};
-use smeltr::plan::topology::{HeldSecrets, SecretRef, SourceMeta};
+use smeltr::plan::fields::SourceMeta;
 
 const OWNER: &str = "smeltr";
 const READER: &str = "smeltr_reader";
@@ -707,9 +709,9 @@ fn json_bytes_and_odd_types_arrive_as_their_declared_types() {
                 false,
             )
         };
+        // `doc` comes last: declared as an object, it is its leaves, a column each.
         let fields = [
             ("id", DataType::I64),
-            ("doc", doc.clone()),
             ("data", DataType::Bytes),
             ("body", DataType::Bytes),
             ("flags", DataType::I64),
@@ -723,50 +725,52 @@ fn json_bytes_and_odd_types_arrive_as_their_declared_types() {
             ("day", DataType::DateTime),
             ("at", DataType::DateTime),
             ("spot", DataType::Str),
+            ("doc", doc),
         ];
-        let query = format!("SELECT * FROM {table}");
+        let query = format!(
+            "SELECT id, data, body, flags, born, span, mood, tags, huge, ratio, exact, day, at, spot, doc FROM {table}"
+        );
         let mut s = source(&server, config(&query, Mode::EveryPoll, &fields));
         let read = records(&mut s);
         let chunk = &read[0].chunk;
         assert!(chunk.failed().is_empty(), "{}: {:?}", server.name, chunk.failed());
 
-        let doc_column = chunk.column(1);
         if server.mariadb() {
-            assert!(doc_column.var().unwrap().get(0).starts_with(b"{"), "JSON's text");
+            assert!(chunk.column(14).var().unwrap().get(0).starts_with(b"{"), "JSON's text");
         } else {
-            assert_eq!(doc_column.data_type(), doc);
             assert_eq!(
-                doc_column.field("at").unwrap().datetime().unwrap().values[0],
+                chunk.column(14).datetime().unwrap().values[0],
                 1_704_067_201_000_000,
                 "a time inside JSON is parsed as one"
             );
+            assert_eq!(chunk.column(15).var().unwrap().get(0), b"ann");
         }
-        assert_eq!(chunk.column(2).var().unwrap().get(0), [0xde, 0xad, 0x00]);
-        assert_eq!(chunk.column(3).var().unwrap().get(0), b"words");
-        assert_eq!(chunk.column(4).i64().unwrap().values[0], 5);
-        assert_eq!(chunk.column(5).i64().unwrap().values[0], 2024);
+        assert_eq!(chunk.column(1).var().unwrap().get(0), [0xde, 0xad, 0x00]);
+        assert_eq!(chunk.column(2).var().unwrap().get(0), b"words");
+        assert_eq!(chunk.column(3).i64().unwrap().values[0], 5);
+        assert_eq!(chunk.column(4).i64().unwrap().values[0], 2024);
         assert_eq!(
-            chunk.column(6).duration().unwrap().values[0],
+            chunk.column(5).duration().unwrap().values[0],
             -12 * 3600 * 1_000_000 - 500_000
         );
-        assert_eq!(chunk.column(7).var().unwrap().get(0), b"sad");
-        assert_eq!(chunk.column(8).var().unwrap().get(0), b"a,b");
+        assert_eq!(chunk.column(6).var().unwrap().get(0), b"sad");
+        assert_eq!(chunk.column(7).var().unwrap().get(0), b"a,b");
         assert_eq!(
-            chunk.column(9).var().unwrap().get(0),
+            chunk.column(8).var().unwrap().get(0),
             b"18446744073709551615",
             "past i64, kept whole as text"
         );
-        assert_eq!(chunk.column(10).f64().unwrap().values[0], 0.5);
-        assert_eq!(chunk.column(11).f64().unwrap().values[0], 0.25);
+        assert_eq!(chunk.column(9).f64().unwrap().values[0], 0.5);
+        assert_eq!(chunk.column(10).f64().unwrap().values[0], 0.25);
         // 2024-02-29 is 19_782 days after 1970-01-01.
-        assert_eq!(chunk.column(12).datetime().unwrap().values[0], 19_782 * 86_400_000_000);
+        assert_eq!(chunk.column(11).datetime().unwrap().values[0], 19_782 * 86_400_000_000);
         assert!(
-            !chunk.column(13).is_valid(0),
+            !chunk.column(12).is_valid(0),
             "{}: a zero date names no time",
             server.name
         );
         assert_eq!(
-            chunk.column(14).var().unwrap().get(0),
+            chunk.column(13).var().unwrap().get(0),
             b"POINT(1 2)",
             "a point is its text"
         );
@@ -912,7 +916,7 @@ fn run_describes_the_query_and_reads_before_any_field_is_declared() {
                 "query": format!("SELECT id, name FROM {table}"), "mode": mode, "fields": fields
             }))
             .unwrap();
-            let captures = std::sync::Arc::new(smeltr::worker::capture::Captures::default());
+            let captures = std::sync::Arc::new(smeltr::worker::capture::session::Captures::default());
             let admitted = captures.admit(&[smeltr::heartbeat::CaptureInvitation {
                 raw: false,
                 session: "s1".to_string(),
@@ -926,7 +930,7 @@ fn run_describes_the_query_and_reads_before_any_field_is_declared() {
                 max_bytes: 1 << 20,
                 deadline_secs: 30,
             }]);
-            smeltr::worker::capture::run_cold_capture(
+            smeltr::worker::capture::cold::run_cold_capture(
                 &captures,
                 &admitted[0],
                 &Arc::new(smeltr::metrics::Metrics::new()),

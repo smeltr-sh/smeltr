@@ -32,9 +32,10 @@ use rdkafka::types::{RDKafkaApiKey, RDKafkaRespErr};
 use rdkafka::{Offset, TopicPartitionList};
 use serde_json::{Map, Value, json};
 use smeltr::config_file::load_str;
+use smeltr::io::secrets::HeldSecrets;
+use smeltr::io::settings::{Acks, DestinationKind, KafkaDestinationConfig, KafkaService, SecretRef};
 use smeltr::io::{Destination, Dispatched, IoError, OutgoingRecord, OwnedRecord, Rejection};
 use smeltr::plan::config::Payload;
-use smeltr::plan::topology::{Acks, DestinationKind, HeldSecrets, KafkaDestinationConfig, KafkaService, SecretRef};
 
 use crate::harness::destination::{self, Broken, ClientTls, Pki, Reached, set_tls, unknown_key_taken};
 use crate::harness::fuzz::{self, Coverage, Rng};
@@ -607,7 +608,7 @@ fn check_loaded(draw: &Draw, c: &KafkaDestinationConfig) -> Result<(), String> {
     let compression = s("compression").unwrap_or_else(|| "none".into());
     expect("compression", compression, c.compression.as_property().to_string());
     let level = d.get("compressionLevel").and_then(Value::as_u64).map(|l| l as u8);
-    let default = (smeltr::plan::topology::Compression::ALL.into_iter())
+    let default = (smeltr::io::settings::Compression::ALL.into_iter())
         .find(|codec| codec.as_property() == c.compression.as_property())
         .and_then(|codec| codec.level());
     expect(

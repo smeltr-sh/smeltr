@@ -10,11 +10,11 @@ use std::time::{Duration, Instant};
 
 use smeltr::format::encoding::Encoding;
 use smeltr::io::kafka::{KafkaDestination, KafkaSource};
+use smeltr::io::settings::{KafkaDestinationConfig, KafkaSourceConfig, StartPosition};
 use smeltr::io::{Destination, OutgoingRecord, OwnedRecord, Source};
 use smeltr::leader::registry::Registry;
 use smeltr::leader::store::Store;
 use smeltr::leader::{AppState, router};
-use smeltr::plan::topology::{KafkaDestinationConfig, KafkaSourceConfig, StartPosition};
 use std::borrow::Cow;
 
 /// Hand `rows` to `dest` as one batch.
@@ -459,12 +459,12 @@ fn standalone_leader_runs_its_own_embedded_worker() {
     let mut dest = KafkaDestination::new(
         &KafkaDestinationConfig {
             payload: smeltr::plan::config::Payload::Record,
-            compression: smeltr::plan::topology::Compression::None,
-            acks: smeltr::plan::topology::Acks::All,
+            compression: smeltr::io::settings::Compression::None,
+            acks: smeltr::io::settings::Acks::All,
             stall_after: std::time::Duration::from_secs(30),
             brokers: brokers.clone(),
             default_topic: input_topic,
-            service: smeltr::plan::topology::KafkaService::Kafka,
+            service: smeltr::io::settings::KafkaService::Kafka,
             tls: None,
             buffer_bytes: 64 * 1024 * 1024,
             props: Default::default(),
@@ -480,7 +480,7 @@ fn standalone_leader_runs_its_own_embedded_worker() {
 
     let mut verify_source = KafkaSource::new(
         &KafkaSourceConfig {
-            service: smeltr::plan::topology::KafkaService::Kafka,
+            service: smeltr::io::settings::KafkaService::Kafka,
             encoding: Encoding::Auto,
             fetch_bytes: 64 * 1024 * 1024,
             brokers,
@@ -591,12 +591,12 @@ fn a_restarted_worker_runs_nothing_until_the_leader_answers() {
     let mut dest = KafkaDestination::new(
         &KafkaDestinationConfig {
             payload: smeltr::plan::config::Payload::Record,
-            compression: smeltr::plan::topology::Compression::None,
-            acks: smeltr::plan::topology::Acks::All,
+            compression: smeltr::io::settings::Compression::None,
+            acks: smeltr::io::settings::Acks::All,
             stall_after: std::time::Duration::from_secs(30),
             brokers: brokers.clone(),
             default_topic: input_topic.clone(),
-            service: smeltr::plan::topology::KafkaService::Kafka,
+            service: smeltr::io::settings::KafkaService::Kafka,
             tls: None,
             buffer_bytes: 64 * 1024 * 1024,
             props: Default::default(),
@@ -612,7 +612,7 @@ fn a_restarted_worker_runs_nothing_until_the_leader_answers() {
 
     let mut verify_source = KafkaSource::new(
         &KafkaSourceConfig {
-            service: smeltr::plan::topology::KafkaService::Kafka,
+            service: smeltr::io::settings::KafkaService::Kafka,
             encoding: Encoding::Auto,
             fetch_bytes: 64 * 1024 * 1024,
             brokers: brokers.clone(),
@@ -778,12 +778,12 @@ fn a_revoked_worker_keeps_processing_records_after_revocation() {
     let mut dest = KafkaDestination::new(
         &KafkaDestinationConfig {
             payload: smeltr::plan::config::Payload::Record,
-            compression: smeltr::plan::topology::Compression::None,
-            acks: smeltr::plan::topology::Acks::All,
+            compression: smeltr::io::settings::Compression::None,
+            acks: smeltr::io::settings::Acks::All,
             stall_after: std::time::Duration::from_secs(30),
             brokers: brokers.clone(),
             default_topic: input_topic,
-            service: smeltr::plan::topology::KafkaService::Kafka,
+            service: smeltr::io::settings::KafkaService::Kafka,
             tls: None,
             buffer_bytes: 64 * 1024 * 1024,
             props: Default::default(),
@@ -799,7 +799,7 @@ fn a_revoked_worker_keeps_processing_records_after_revocation() {
 
     let mut verify_source = KafkaSource::new(
         &KafkaSourceConfig {
-            service: smeltr::plan::topology::KafkaService::Kafka,
+            service: smeltr::io::settings::KafkaService::Kafka,
             encoding: Encoding::Auto,
             fetch_bytes: 64 * 1024 * 1024,
             brokers,

@@ -20,9 +20,9 @@ use crate::leader::envelope::{ApiError, Envelope, Refusal};
 use crate::plan;
 use crate::plan::compile::Plan;
 use crate::plan::config::CompileError;
+use crate::plan::fields::SourceMeta;
 use crate::plan::output::{RowFilter, run_to_json_marked};
 use crate::plan::resolve::Origin;
-use crate::plan::topology::SourceMeta;
 use crate::plan::tree;
 use crate::schema::Schema;
 use axum::http::StatusCode;
@@ -332,7 +332,7 @@ pub struct ExceptionOut {
 // -- route preview ------------------------------------------------------
 //
 // Where a sample's records would go: which routes match, what each matched pipeline produces, and which
-// destinations the delivery rules choose. `runtime::preview_routes` runs the transform's own routing and
+// destinations the delivery rules choose. `runtime::preview::preview_routes` runs the transform's own routing and
 // serialization and stops where it would dispatch, so nothing here opens a connection or stands in for a
 // destination.
 //
@@ -430,7 +430,7 @@ pub struct SampleRead {
 /// row under `meta`'s type for it, whatever the sample was captured under.
 pub fn read_sample(meta: &SourceMeta, table: &crate::heartbeat::CaptureBatch) -> Result<SampleRead, String> {
     let read = meta.read_table(table)?;
-    let raw = plan::topology::Entry::Field("_raw".into());
+    let raw = plan::fields::Entry::Field("_raw".into());
     let texts = (table.rows.iter().zip(&read))
         .map(|(row, read)| {
             let cells = crate::io::Cells {
@@ -503,14 +503,14 @@ pub fn run_route_preview(
         Err(e) => return Envelope::refused(Refusal::invalid(e)),
     };
 
-    let previewed = crate::runtime::preview_routes_at(
+    let previewed = crate::runtime::preview::preview_routes_at(
         &compiled,
-        &crate::runtime::Sample {
+        &crate::runtime::preview::Sample {
             source,
             records: &records,
             texts: &texts,
         },
-        crate::runtime::preview_memory_budget(),
+        crate::runtime::preview::preview_memory_budget(),
         taken_at(&sample.table),
     );
 
@@ -594,7 +594,7 @@ pub fn format_code(req: FormatRequest) -> Envelope<Formatted> {
 fn at_destination(
     system: &config_file::LoadedSystem,
     name: &str,
-) -> Result<(plan::topology::CompiledTopology, crate::core::id::DestId), String> {
+) -> Result<(crate::topology::CompiledTopology, crate::core::id::DestId), String> {
     let dest = (system.topology.destinations.iter())
         .find(|d| d.name == *name)
         .ok_or_else(|| format!("this config has no destination {name:?}"))?
@@ -611,7 +611,7 @@ fn at_destination(
 /// Route `r`'s pipeline, compiled over what its source gives, and that metadata.
 fn route_plan(
     system: &config_file::LoadedSystem,
-    r: &plan::topology::RouteConfig,
+    r: &crate::topology::RouteConfig,
 ) -> Result<(plan::compile::Plan, SourceMeta), String> {
     let meta = (system.topology.sources.iter())
         .find(|s| s.id == r.source)
@@ -663,11 +663,11 @@ fn after_dot(
     };
     // What `e` is over a route's pipeline's output. The pipeline compiles on its own: a half-typed expression after it
     // is not in it.
-    let over_output = |r: &plan::topology::RouteConfig, e: &crate::expr::ast::Expr| {
+    let over_output = |r: &crate::topology::RouteConfig, e: &crate::expr::ast::Expr| {
         let (plan, meta) = route_plan(system, r).ok()?;
         type_in(
             e,
-            &plan::topology::output_symbols(&plan, &r.on_exception.tag_field, &meta),
+            &crate::topology::output_symbols(&plan, &r.on_exception.tag_field, &meta),
         )
     };
     let ty = match &asked.at {
@@ -820,7 +820,7 @@ pub fn run_preview(
     let filter = match &req.filter {
         None => None,
         Some(src) => {
-            match plan::topology::output_condition(src, "a preview filter", &plan, &on_exception.tag_field, &meta) {
+            match crate::topology::output_condition(src, "a preview filter", &plan, &on_exception.tag_field, &meta) {
                 Ok((ir, patterns)) => Some(RowFilter { ir, patterns }),
                 Err(e) => {
                     // Text that does not parse is no expression, so the find box searches for it as written.
@@ -859,7 +859,7 @@ pub fn run_preview(
         });
     }
 
-    let mut pool = BufferPool::with_budget(crate::runtime::preview_memory_budget());
+    let mut pool = BufferPool::with_budget(crate::runtime::preview::preview_memory_budget());
     let mut errors = ErrorSink::new();
     // Outside the budget guard, like the errors: a refusal still leaves whatever the parse got to say.
     let mut tally = crate::core::tally::FieldTally::new();
@@ -1056,7 +1056,7 @@ fn as_sample(
     cut: &ShownCut,
     made: &[(crate::heartbeat::CaptureColumn, serde_json::Value)],
 ) -> crate::heartbeat::CaptureBatch {
-    let finished = crate::worker::capture::Finished::of(plan, tag_field);
+    let finished = crate::worker::capture::rows::Finished::of(plan, tag_field);
     let mut taken = Vec::new();
     for shown in rows.iter().filter(|r| cut.rows.contains(&r.row)) {
         let Some(doc) = &shown.json else {
@@ -1632,7 +1632,7 @@ mod tests {
 
     /// What row `row` of `table` holds at `path`, null where it holds nothing.
     fn cell(table: &crate::heartbeat::CaptureBatch, row: usize, path: &str) -> serde_json::Value {
-        let held = cells(table, row).of(&plan::topology::Entry::Field(path.to_string().into()), &[]);
+        let held = cells(table, row).of(&plan::fields::Entry::Field(path.to_string().into()), &[]);
         held.unwrap().map(|v| v.into_owned()).unwrap_or_default()
     }
 

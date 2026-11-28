@@ -14,13 +14,15 @@ use std::time::{Duration, Instant};
 
 use smeltr::core::column::DataType;
 use smeltr::io::postgres::{PostgresConnection, PostgresDriver};
+use smeltr::io::secrets::HeldSecrets;
+use smeltr::io::settings::{SecretRef, Tls};
 use smeltr::io::sql::{Dialect, Poll, Query, ReadFrom, Statement};
 use smeltr::io::sql_source::Encrypted;
 use smeltr::io::sql_source::{Driver, Mode, Position, SqlSource, SqlSourceConfig, Start, Verdict};
 use smeltr::io::trust::Side;
 use smeltr::io::values::Value;
 use smeltr::io::{CommitMap, Progress, RecordObject, Source, SourceRecord, TopicPartition};
-use smeltr::plan::topology::{HeldSecrets, SecretRef, SourceMeta, Tls};
+use smeltr::plan::fields::SourceMeta;
 
 const OWNER: &str = "smeltr";
 const READER: &str = "smeltr_reader";
@@ -618,13 +620,13 @@ fn an_array_and_an_object_arrive_as_their_declared_types() {
     let counts = chunk.column(2).list().unwrap();
     assert_eq!(counts.child.i64().unwrap().values, [3, 4]);
 
-    let doc_column = chunk.column(3);
-    assert_eq!(doc_column.data_type(), doc);
+    // `doc` is declared as its leaves, `doc.at` and `doc.name`, each read from inside the column's value.
     assert_eq!(
-        doc_column.field("at").unwrap().datetime().unwrap().values[0],
+        chunk.column(3).datetime().unwrap().values[0],
         1_704_067_201_000_000,
         "a time inside JSON is parsed as one"
     );
+    assert_eq!(chunk.column(4).var().unwrap().get(0), b"ann");
 }
 
 #[test]
@@ -832,7 +834,7 @@ fn run_describes_the_query_and_reads_before_any_field_is_declared() {
             "query": query, "mode": mode, "fields": fields, "batch": batch
         }))
         .unwrap();
-        let captures = std::sync::Arc::new(smeltr::worker::capture::Captures::default());
+        let captures = std::sync::Arc::new(smeltr::worker::capture::session::Captures::default());
         let admitted = captures.admit(&[smeltr::heartbeat::CaptureInvitation {
             raw: false,
             session: "s1".to_string(),
@@ -846,7 +848,7 @@ fn run_describes_the_query_and_reads_before_any_field_is_declared() {
             max_bytes: 1 << 20,
             deadline_secs: 30,
         }]);
-        smeltr::worker::capture::run_cold_capture(
+        smeltr::worker::capture::cold::run_cold_capture(
             &captures,
             &admitted[0],
             &Arc::new(smeltr::metrics::Metrics::new()),
