@@ -150,6 +150,30 @@ pub(crate) struct RawText<'a> {
     pub(crate) notes: Vec<(u32, ExceptionKind)>,
 }
 
+/// Decode every record's `__source.bytes` with the source's encoding into its `_raw`; a row, which has none, has no
+/// text. One pass per batch:
+/// `_raw` is rebuilt per route, but from this text, so nothing decodes twice and a note is recorded once.
+pub(crate) fn decode_records<'a>(records: &'a [SourceRecord], meta: &SourceMeta) -> RawText<'a> {
+    let encoding = meta.encoding();
+    let mut text = Vec::with_capacity(records.len());
+    let mut notes = Vec::new();
+    for (row, read) in meta.read_bytes_each(records).enumerate() {
+        let Some(bytes) = read else {
+            text.push(Cow::Borrowed(""));
+            continue;
+        };
+        let decoded = encoding.decode(bytes);
+        if decoded.replaced {
+            notes.push((row as u32, ExceptionKind::InvalidUtf8));
+        }
+        if let Some(guess) = decoded.guessed {
+            notes.push((row as u32, ExceptionKind::GuessedEncoding { encoding: guess.name() }));
+        }
+        text.push(decoded.text);
+    }
+    RawText { text, notes }
+}
+
 /// A record in the form `payload` names, for a row no pipeline made: what it read as it arrived, the document a
 /// pipeline with no steps would write for it, or one of that document's fields. `text` is a payload record's
 /// `_raw`. `None` for a field the record does not have.

@@ -1499,7 +1499,7 @@ fn drive<S: crate::io::Source + ?Sized>(
         }
         // The decode ingest would have done, with this source's own encoding: a captured record is text, however it
         // was captured.
-        let decoded = crate::runtime::decode_records(&records, meta);
+        let decoded = crate::runtime::encode::decode_records(&records, meta);
         let text: Vec<&str> = decoded.text.iter().map(AsRef::as_ref).collect();
         // Labeled by the source's own name rather than a positional id, which `Subjects::resolve` leaves as it is:
         // the source may be in no deployment.

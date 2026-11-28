@@ -20,15 +20,16 @@ use crate::plan::fields::SourceMeta;
 use crate::topology::{CompiledTopology, route_masks};
 
 use super::encode::{
-    Columnar, Egress, Encoded, Ingest, OutputFilter, RouteFilter, RouteTap, Senders, run_and_encode, source_form,
+    Columnar, Egress, Encoded, Ingest, OutputFilter, RouteFilter, RouteTap, Senders, decode_records, run_and_encode,
+    source_form,
 };
 use super::refusals::{RefusalRing, report_rejections};
 use super::seed::seed_ingest_batch;
 use super::{
     Attempt, DROPPED_EXCEPTION, DROPPED_REJECTED, DROPPED_UNMATCHED, DROPPED_UNPROCESSABLE, DestinationTarget, HandOff,
     Lane, Outcomes, Output, Owed, PANICKED, ParkedTake, Processed, Refused, RouteRows, Salvage, Transform, Turn,
-    UNMATCHED_MESSAGE, Waiting, block_reason, decode_records, dest_name, failed_block_reason, idle_capped_pool, slices,
-    undeliverable, unmatched_block_reason, unprocessable_block_reason,
+    UNMATCHED_MESSAGE, Waiting, block_reason, dest_name, failed_block_reason, idle_capped_pool, slices, undeliverable,
+    unmatched_block_reason, unprocessable_block_reason,
 };
 
 impl Transform {
