@@ -185,9 +185,10 @@ impl LoadedSystem {
         if errors.is_empty() { Ok(compiled) } else { Err(errors) }
     }
 
-    /// What a save refuses of a configuration that loads and compiles as `compiled`, and a committed one still runs
-    /// with: each file destination whose buffer is under twice what one file's codecs hold. Its destination refuses
-    /// it again when it starts (`io::files::CodecBytes::check`), so a committed one stops only that destination.
+    /// What a save refuses in a configuration that loads and compiles as `compiled`, though a committed one still
+    /// loads: each file destination whose buffer is under twice what one file's codecs hold. A worker refuses to
+    /// deploy a committed configuration with such a buffer when the destination starts
+    /// (`io::files::CodecBytes::check`), and keeps running what it ran.
     ///
     /// For Iceberg and Delta this is a lower bound. The destination also counts the table's own columns and, for
     /// Iceberg, the table's codec, which neither the record nor the configuration gives.
@@ -1089,7 +1090,7 @@ mod tests {
                 && e.field == Some("bufferBytes")),
             "{errors:?}"
         );
-        // A committed configuration loads, and only the destination refuses its buffer when it starts.
+        // A committed configuration with such a buffer still loads; a worker refuses it when the destination starts.
         assert!(validate(file, &load::DeclaredAt::new()).is_ok());
     }
 }
