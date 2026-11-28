@@ -9,9 +9,11 @@
 mod fields;
 mod read;
 mod routes;
+mod secrets;
 mod settings;
 mod stored;
 
 pub use fields::*;
 pub use routes::*;
+pub use secrets::*;
 pub use settings::*;

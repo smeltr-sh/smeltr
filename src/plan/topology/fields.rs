@@ -659,11 +659,6 @@ impl SourceMeta {
         self
     }
 
-    /// Whether this meta's record keeps the fields it does not declare (`opened`).
-    pub fn is_open(&self) -> bool {
-        self.record.contains(&(Entry::Unclaimed("".into()), DataType::Variant))
-    }
-
     /// `declaring`, allowing a field under an internal key where `internal` says so. A field declared as an object is
     /// its leaves, each a field of the record, and the object's unclaimed fields where it is open (Language).
     pub(super) fn declare(

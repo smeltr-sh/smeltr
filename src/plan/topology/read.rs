@@ -479,10 +479,10 @@ fn i64_column(pool: &mut crate::core::buffer::BufferPool, values: impl ExactSize
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::format::encoding::Encoding;
 
     use crate::core::buffer::BufferPool;
 
+    use crate::format::encoding::Encoding;
     use crate::heartbeat::pasted_from;
 
     #[test]
