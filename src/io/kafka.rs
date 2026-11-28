@@ -2374,45 +2374,87 @@ mod tests {
     /// How long a source is watched to see that it takes nothing more.
     const QUIET: Duration = Duration::from_millis(500);
 
-    /// Records the client takes off librdkafka a batch at a time fill an inbox to the record that crosses its cap and
-    /// no further, while their reader takes none. The partition is paused and its lag is still measured. The rest of
-    /// the batch is fetched again: the reader then reads every record once, in order.
-    #[test]
-    fn a_batch_fills_an_inbox_to_its_cap_and_its_rest_is_fetched_again() {
-        let topic = "batch-cap";
-        let mock = mock_cluster_with_topic(topic);
-        // 4 MB, under the 5 MB of a partition's newest records that the mock broker keeps.
-        let value = vec![b'x'; 10_000];
-        let n = 400;
+    /// The size of each record `fill_to_cap` produces.
+    const FILL_RECORD_BYTES: usize = 10_000;
+
+    /// Produces `n` records to each of `partitions` partitions of `topic`, then starts a source on them whose reader
+    /// takes nothing, and waits until its inbox is full. Batches fill an inbox to the record that crosses its cap and
+    /// no further: the inbox holds less than the cap plus two records. Returns the mock cluster and the source, which
+    /// reads from it.
+    fn fill_to_cap(
+        topic: &str,
+        partitions: i32,
+        n: usize,
+    ) -> (
+        rdkafka::mocking::MockCluster<'static, rdkafka::producer::DefaultProducerContext>,
+        KafkaSource,
+    ) {
+        let mock = rdkafka::mocking::MockCluster::new(1).unwrap();
+        mock.create_topic(topic, partitions, 1).unwrap();
+        let value = vec![b'x'; FILL_RECORD_BYTES];
         let producer: BaseProducer = ClientConfig::new()
             .set("bootstrap.servers", mock.bootstrap_servers())
             .create()
             .unwrap();
         for _ in 0..n {
-            producer
-                .send(BaseRecord::<(), [u8]>::to(topic).partition(0).payload(&value))
-                .unwrap();
+            for p in 0..partitions {
+                producer
+                    .send(BaseRecord::<(), [u8]>::to(topic).partition(p).payload(&value))
+                    .unwrap();
+            }
         }
         producer.flush(Duration::from_secs(10)).unwrap();
 
-        let mut config = range_config(&mock, &[topic], "batch-cap-group");
+        let mut config = range_config(&mock, &[topic], topic);
         config.stop = None;
         // An inbox of about a hundred records, fewer than a batch takes (`FETCH_BATCH`), so the inbox is what ends a
         // batch.
         config.fetch_bytes = 2 * 1024 * 1024;
-        let mut source = KafkaSource::new(&config, &Default::default()).unwrap();
+        let source = KafkaSource::new(&config, &Default::default()).unwrap();
         let cap = source.slot.cap;
         let deadline = Instant::now() + Duration::from_secs(30);
-        while source.slot.held() + value.len() <= cap {
+        while source.slot.held() + FILL_RECORD_BYTES <= cap {
             assert!(Instant::now() < deadline, "the inbox never filled");
             std::thread::sleep(Duration::from_millis(10));
         }
         std::thread::sleep(QUIET);
         let held = source.slot.held();
         assert!(
-            held < cap + 2 * value.len(),
+            held < cap + 2 * FILL_RECORD_BYTES,
             "the inbox holds {held} bytes, past its cap of {cap} by more than the record that crossed it"
         );
+        (mock, source)
+    }
+
+    /// Reads everything `fill_to_cap` produced, and checks that the reader read every record of every partition once,
+    /// in its partition's order; that holds because the rest of each batch past the cap was fetched again.
+    fn read_each_record_once(source: &mut KafkaSource, topic: &str, partitions: i32, n: usize) {
+        let total = n * partitions as usize;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut read = Vec::new();
+        while read.len() < total {
+            assert!(Instant::now() < deadline, "read {} of {total}", read.len());
+            read.extend(source.poll_batch(100, 1 << 20, Duration::from_millis(100)).unwrap());
+        }
+        read.extend(source.poll_batch(100, 1 << 20, QUIET).unwrap());
+        let want: Vec<i64> = (0..n as i64).collect();
+        for p in 0..partitions {
+            assert_eq!(
+                offsets_of(&read, topic, p),
+                want,
+                "partition {p}: every record once, in order"
+            );
+        }
+    }
+
+    /// A batch stops filling an inbox at the record that fills it, and the paused partition's lag is still measured.
+    /// The rest of the batch is fetched again.
+    #[test]
+    fn a_batch_fills_an_inbox_to_its_cap_and_its_rest_is_fetched_again() {
+        let topic = "batch-cap";
+        // 4 MB, under the 5 MB of a partition's newest records that the mock broker keeps.
+        let n = 400;
+        let (_mock, mut source) = fill_to_cap(topic, 1, n);
 
         // Paused and sought back, the partition has no position in librdkafka, and its lag counts from the record after
         // the one that filled the inbox.
@@ -2430,75 +2472,18 @@ mod tests {
         };
         assert_eq!(lag, n as i64 - next, "lag from the record after the inbox's last");
 
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let mut read = Vec::new();
-        while read.len() < n {
-            assert!(Instant::now() < deadline, "read {} of {n}", read.len());
-            read.extend(source.poll_batch(100, 1 << 20, Duration::from_millis(100)).unwrap());
-        }
-        read.extend(source.poll_batch(100, 1 << 20, QUIET).unwrap());
-        let want: Vec<i64> = (0..n as i64).collect();
-        assert_eq!(offsets_of(&read, topic, 0), want, "every record once, in order");
+        read_each_record_once(&mut source, topic, 1, n);
     }
 
     /// Across partitions, a batch stops filling an inbox at the record that fills it, and the rest of each partition is
-    /// fetched again, so the reader reads every record of every partition once, in its partition's order.
+    /// fetched again.
     #[test]
     fn a_batch_across_partitions_stops_at_the_cap_and_each_partition_is_fetched_again() {
         let topic = "batch-cap-partitions";
-        let mock = rdkafka::mocking::MockCluster::new(1).unwrap();
-        let partitions = 3;
-        mock.create_topic(topic, partitions, 1).unwrap();
         // 1.3 MB a partition, under the 5 MB of a partition's newest records that the mock broker keeps.
-        let value = vec![b'x'; 10_000];
         let n = 130;
-        let producer: BaseProducer = ClientConfig::new()
-            .set("bootstrap.servers", mock.bootstrap_servers())
-            .create()
-            .unwrap();
-        for _ in 0..n {
-            for p in 0..partitions {
-                producer
-                    .send(BaseRecord::<(), [u8]>::to(topic).partition(p).payload(&value))
-                    .unwrap();
-            }
-        }
-        producer.flush(Duration::from_secs(10)).unwrap();
-
-        let mut config = range_config(&mock, &[topic], "batch-cap-partitions-group");
-        config.stop = None;
-        // An inbox of about a hundred records, under one partition's worth.
-        config.fetch_bytes = 2 * 1024 * 1024;
-        let mut source = KafkaSource::new(&config, &Default::default()).unwrap();
-        let cap = source.slot.cap;
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while source.slot.held() + value.len() <= cap {
-            assert!(Instant::now() < deadline, "the inbox never filled");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        std::thread::sleep(QUIET);
-        let held = source.slot.held();
-        assert!(
-            held < cap + 2 * value.len(),
-            "the inbox holds {held} bytes, past its cap of {cap} by more than the record that crossed it"
-        );
-
-        let total = n * partitions as usize;
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let mut read = Vec::new();
-        while read.len() < total {
-            assert!(Instant::now() < deadline, "read {} of {total}", read.len());
-            read.extend(source.poll_batch(100, 1 << 20, Duration::from_millis(100)).unwrap());
-        }
-        read.extend(source.poll_batch(100, 1 << 20, QUIET).unwrap());
-        let want: Vec<i64> = (0..n as i64).collect();
-        for p in 0..partitions {
-            assert_eq!(
-                offsets_of(&read, topic, p),
-                want,
-                "partition {p}: every record once, in order"
-            );
-        }
+        let (_mock, mut source) = fill_to_cap(topic, 3, n);
+        read_each_record_once(&mut source, topic, 3, n);
     }
 
     /// The producer's half: a destination whose only broker goes down says so within seconds, not once a record's
