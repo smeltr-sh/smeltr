@@ -35,7 +35,7 @@ use rdkafka::ClientContext;
 use rdkafka::bindings;
 use rdkafka::config::ClientConfig;
 use rdkafka::consumer::{BaseConsumer, CommitMode, Consumer, ConsumerContext, Rebalance, RebalanceProtocol};
-use rdkafka::error::KafkaError;
+use rdkafka::error::{KafkaError, RDKafkaErrorCode};
 use rdkafka::message::{Header, Headers, Message};
 use rdkafka::topic_partition_list::{Offset, TopicPartitionList};
 use regex::Regex;
@@ -766,6 +766,14 @@ impl<'r> Drain<'r> {
                 state.refetch = true;
                 routes.request_refetch();
             }
+            if !state.sought.is_empty() {
+                for r in &records {
+                    let key = (r.topic.to_string(), r.partition);
+                    if state.sought.get(&key).is_some_and(|&at| r.offset >= at) {
+                        state.sought.remove(&key);
+                    }
+                }
+            }
             let (first, before) = (state.inbox.is_empty(), state.bytes);
             let after = before + records.iter().map(SourceRecord::size).sum::<usize>();
             state.bytes = after;
@@ -837,6 +845,9 @@ pub(super) struct SlotState {
     pub(super) unplaced: HashSet<(String, i32)>,
     /// Partitions the group took, oldest first, until the source takes them.
     pub(super) revoked: Vec<(String, i32)>,
+    /// Where each partition sought back (`seek_back`) reads next, until a record from there arrives: librdkafka knows
+    /// no position for it until then, and its lag is measured from this.
+    sought: HashMap<(String, i32), i64>,
     /// The tag each placed partition's commits carry (`resolve_starts`).
     pub(super) tags: HashMap<(String, i32), String>,
     /// Each commit's answer, oldest first, until `KafkaSource::commit` takes them.
@@ -891,6 +902,7 @@ impl Slot {
                 owned: HashSet::new(),
                 exhausted: HashSet::new(),
                 unplaced: HashSet::new(),
+                sought: HashMap::new(),
                 revoked: Vec::new(),
                 tags: HashMap::new(),
                 commit_results: Vec::new(),
@@ -1001,25 +1013,13 @@ impl Slot {
         if oldest.is_empty() {
             return;
         }
-        let mut seeks = TopicPartitionList::new();
-        for ((topic, partition), offset) in &oldest {
-            if let Err(e) = seeks.add_partition_offset(topic, *partition, Offset::Offset(*offset)) {
-                tracing::warn!(name: "refetch_failed", target: "sources", error = %e, "could not ask to fetch records again");
-                return;
+        let sought = seek_back(consumer, oldest.iter().map(|((t, p), o)| (t.as_ref(), *p, *o)));
+        for (key, offset) in oldest {
+            let key = (key.0.to_string(), key.1);
+            if sought.contains(&key) {
+                state.sought.insert(key, offset);
             }
         }
-        let sought: HashSet<(String, i32)> = match consumer.seek_partitions(seeks, PLACE_TIMEOUT) {
-            Ok(sought) => sought
-                .elements()
-                .iter()
-                .filter(|e| e.error().is_ok())
-                .map(|e| (e.topic().to_string(), e.partition()))
-                .collect(),
-            Err(e) => {
-                tracing::warn!(name: "refetch_failed", target: "sources", error = %e, "could not fetch records again with their headers");
-                return;
-            }
-        };
         state
             .inbox
             .retain(|r| !sought.contains(&(r.topic.to_string(), r.partition)));
@@ -1151,7 +1151,7 @@ impl Routes {
             // underneath) or says a partition is caught up, as on the poll path.
             let full = fetched.by_ref().any(|msg| msg.error().is_none() && drain.push(&msg));
             if full {
-                Self::fetch_again(consumer, drain, fetched.collect());
+                self.fetch_again(consumer, drain, fetched.collect());
                 return true;
             }
             if drain.rows >= crate::worker::TICK_MAX_ROWS {
@@ -1167,33 +1167,21 @@ impl Routes {
     /// filled an inbox, so the client fetches them again once their source resumes and the inbox stops at the record
     /// that filled it. The batch moved each partition past them, so a partition whose seek fails has its records
     /// pushed instead.
-    fn fetch_again(consumer: &BaseConsumer<Routes>, drain: &mut Drain<'_>, left: Vec<Fetched>) {
+    fn fetch_again(&self, consumer: &BaseConsumer<Routes>, drain: &mut Drain<'_>, left: Vec<Fetched>) {
         let left: Vec<Fetched> = left.into_iter().filter(|msg| msg.error().is_none()).collect();
         let mut first: HashMap<(&str, i32), i64> = HashMap::new();
         for msg in &left {
             first.entry((msg.topic(), msg.partition())).or_insert(msg.offset());
         }
-        if first.is_empty() {
-            return;
-        }
-        let mut seeks = TopicPartitionList::new();
-        for ((topic, partition), offset) in &first {
-            if let Err(e) = seeks.add_partition_offset(topic, *partition, Offset::Offset(*offset)) {
-                tracing::warn!(name: "fetch_again_failed", target: "sources", error = %e, "could not ask to fetch records again");
+        let sought = seek_back(consumer, first.iter().map(|((t, p), o)| (*t, *p, *o)));
+        for ((topic, partition), offset) in first {
+            let key = (topic.to_string(), partition);
+            if sought.contains(&key)
+                && let Some(slot) = self.slot_for(topic)
+            {
+                slot.lock().sought.insert(key, offset);
             }
         }
-        let sought: HashSet<(String, i32)> = match consumer.seek_partitions(seeks, PLACE_TIMEOUT) {
-            Ok(sought) => sought
-                .elements()
-                .iter()
-                .filter(|e| e.error().is_ok())
-                .map(|e| (e.topic().to_string(), e.partition()))
-                .collect(),
-            Err(e) => {
-                tracing::warn!(name: "fetch_again_failed", target: "sources", error = %e, "could not ask to fetch records again");
-                HashSet::new()
-            }
-        };
         for msg in &left {
             if !sought.contains(&(msg.topic().to_string(), msg.partition())) {
                 drain.push(msg);
@@ -1628,6 +1616,7 @@ impl ConsumerContext for Routes {
                 let mut state = slot.lock();
                 state.exhausted.remove(&key);
                 state.unplaced.remove(&key);
+                state.sought.remove(&key);
                 if held {
                     state.unplaced.insert(key.clone());
                 } else {
@@ -1683,6 +1672,7 @@ impl ConsumerContext for Routes {
             state.owned.remove(&key);
             state.exhausted.remove(&key);
             state.unplaced.remove(&key);
+            state.sought.remove(&key);
             state.tags.remove(&key);
             let before = state.inbox.len();
             state
@@ -1988,6 +1978,41 @@ impl Drop for Sampler {
 /// A partition and the offset this consumer reads next on it.
 type Position = (String, i32, i64);
 
+/// Seeks each partition to its offset in `to`, so the client fetches it again from there. Sent without waiting:
+/// librdkafka drops what each partition already fetched as the call is made, and its broker thread moves the fetch
+/// after. Answers the partitions sought; one the client does not know is not.
+fn seek_back<'t>(
+    consumer: &BaseConsumer<Routes>,
+    to: impl IntoIterator<Item = (&'t str, i32, i64)>,
+) -> HashSet<(String, i32)> {
+    let mut seeks = TopicPartitionList::new();
+    for (topic, partition, offset) in to {
+        if let Err(e) = seeks.add_partition_offset(topic, partition, Offset::Offset(offset)) {
+            tracing::warn!(name: "seek_failed", target: "sources", error = %e, %topic, partition, "could not ask to fetch records again");
+        }
+    }
+    if seeks.count() == 0 {
+        return HashSet::new();
+    }
+    match consumer.seek_partitions(seeks, Duration::ZERO) {
+        Ok(seeks) => seeks
+            .elements()
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e.error(),
+                    Ok(()) | Err(KafkaError::OffsetFetch(RDKafkaErrorCode::InProgress))
+                )
+            })
+            .map(|e| (e.topic().to_string(), e.partition()))
+            .collect(),
+        Err(e) => {
+            tracing::warn!(name: "seek_failed", target: "sources", error = %e, "could not ask to fetch records again");
+            HashSet::new()
+        }
+    }
+}
+
 /// Every assigned partition's lag against the offset this consumer reads next: how far reading is behind, whatever
 /// the destinations still hold. A blocked or rebalancing source still has a position and a broker to ask, so this
 /// reports through both -- exactly when lag is worth seeing grow. Each source's lag is handed to it as soon as its own
@@ -2018,12 +2043,16 @@ fn measure_lag(
     // Each source's partitions, with the offset read next on each.
     let mut by_slot: Vec<(Arc<Slot>, Vec<Position>)> = Vec::new();
     for elem in positions.elements() {
-        // Nothing read yet on this partition: nothing to measure it against.
-        let Offset::Offset(position) = elem.offset() else {
-            continue;
-        };
         let Some(slot) = routes.slot_for(elem.topic()) else {
             continue;
+        };
+        let position = match elem.offset() {
+            Offset::Offset(position) => position,
+            // Nothing read yet on this partition, unless it was sought back: nothing else to measure it against.
+            _ => match slot.lock().sought.get(&(elem.topic().to_string(), elem.partition())) {
+                Some(&position) => position,
+                None => continue,
+            },
         };
         let partition = (elem.topic().to_string(), elem.partition(), position);
         match by_slot.iter_mut().find(|(s, _)| Arc::ptr_eq(s, &slot)) {

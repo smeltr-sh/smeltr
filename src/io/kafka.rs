@@ -2272,8 +2272,8 @@ mod tests {
     const QUIET: Duration = Duration::from_millis(500);
 
     /// Records the client takes off librdkafka a batch at a time fill an inbox to the record that crosses its cap and
-    /// no further, while their reader takes none. The rest of the batch is fetched again: the reader then reads every
-    /// record once, in order.
+    /// no further, while their reader takes none, and the paused partition's lag is still measured. The rest of the
+    /// batch is fetched again: the reader then reads every record once, in order.
     #[test]
     fn a_batch_fills_an_inbox_to_its_cap_and_its_rest_is_fetched_again() {
         let topic = "batch-cap";
@@ -2310,6 +2310,22 @@ mod tests {
             held < cap + 2 * value.len(),
             "the inbox holds {held} bytes, past its cap of {cap} by more than the record that crossed it"
         );
+
+        // Paused and sought back, the partition has no position in librdkafka, and its lag counts from the record after
+        // the one that filled the inbox.
+        let next = source.slot.lock().inbox.back().expect("a full inbox").offset + 1;
+        let deadline = Instant::now() + 2 * LAG_SAMPLE_INTERVAL + Duration::from_secs(5);
+        let lag = loop {
+            assert!(
+                Instant::now() < deadline,
+                "the paused partition's lag was never measured"
+            );
+            if let Some(l) = source.lag().into_iter().find(|l| l.partition.partition == 0) {
+                break l.lag;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        assert_eq!(lag, n as i64 - next, "lag from the record after the inbox's last");
 
         let deadline = Instant::now() + Duration::from_secs(30);
         let mut read = Vec::new();
