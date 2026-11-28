@@ -630,7 +630,7 @@
               },
               {
                 "value": "escapedLines",
-                "what": "Gives one record per line, unescaped as a destination with newlines `escape` wrote it."
+                "what": "Gives one record per line, with `\\n`, `\\r` and `\\\\` read back as a newline, a carriage return and a backslash. It reads back text or bytes a smeltr destination wrote."
               },
               {
                 "value": "lengthPrefix",
@@ -907,7 +907,7 @@
               },
               {
                 "value": "escapedLines",
-                "what": "Gives one record per line, unescaped as a destination with newlines `escape` wrote it."
+                "what": "Gives one record per line, with `\\n`, `\\r` and `\\\\` read back as a newline, a carriage return and a backslash. It reads back text or bytes a smeltr destination wrote."
               },
               {
                 "value": "lengthPrefix",
@@ -1220,7 +1220,7 @@
               },
               {
                 "value": "escapedLines",
-                "what": "Gives one record per line, unescaped as a destination with newlines `escape` wrote it."
+                "what": "Gives one record per line, with `\\n`, `\\r` and `\\\\` read back as a newline, a carriage return and a backslash. It reads back text or bytes a smeltr destination wrote."
               },
               {
                 "value": "lengthPrefix",
@@ -1538,7 +1538,7 @@
               },
               {
                 "value": "escapedLines",
-                "what": "Gives one record per line, unescaped as a destination with newlines `escape` wrote it."
+                "what": "Gives one record per line, with `\\n`, `\\r` and `\\\\` read back as a newline, a carriage return and a backslash. It reads back text or bytes a smeltr destination wrote."
               },
               {
                 "value": "lengthPrefix",
@@ -1862,7 +1862,7 @@
               },
               {
                 "value": "escapedLines",
-                "what": "Gives one record per line, unescaped as a destination with newlines `escape` wrote it."
+                "what": "Gives one record per line, with `\\n`, `\\r` and `\\\\` read back as a newline, a carriage return and a backslash. It reads back text or bytes a smeltr destination wrote."
               },
               {
                 "value": "lengthPrefix",
@@ -2148,7 +2148,7 @@
               },
               {
                 "value": "escapedLines",
-                "what": "Gives one record per line, unescaped as a destination with newlines `escape` wrote it."
+                "what": "Gives one record per line, with `\\n`, `\\r` and `\\\\` read back as a newline, a carriage return and a backslash. It reads back text or bytes a smeltr destination wrote."
               },
               {
                 "value": "lengthPrefix",
@@ -2383,7 +2383,7 @@
               },
               {
                 "value": "escapedLines",
-                "what": "Gives one record per line, unescaped as a destination with newlines `escape` wrote it."
+                "what": "Gives one record per line, with `\\n`, `\\r` and `\\\\` read back as a newline, a carriage return and a backslash. It reads back text or bytes a smeltr destination wrote."
               },
               {
                 "value": "lengthPrefix",
@@ -4009,7 +4009,7 @@
               },
               {
                 "value": "escapedLines",
-                "what": "Gives one record per line, unescaped as a destination with newlines `escape` wrote it."
+                "what": "Gives one record per line, with `\\n`, `\\r` and `\\\\` read back as a newline, a carriage return and a backslash. It reads back text or bytes a smeltr destination wrote."
               },
               {
                 "value": "lengthPrefix",

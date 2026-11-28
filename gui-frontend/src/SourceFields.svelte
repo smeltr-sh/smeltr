@@ -293,8 +293,9 @@
       <code>lines</code>: one record per line, or per event where a line breaker cuts them.<br />
       <code>object</code>: everything is one record, such as a JSON document a pipeline unrolls;
       from a sender, all it sends before it hangs up.<br />
-      <code>escapedLines</code>: one record per line, unescaped as a destination with newlines
-      <code>escape</code> wrote it.<br />
+      <code>escapedLines</code>: one record per line, with <code>\n</code>, <code>\r</code> and
+      <code>\\</code> read back as a newline, a carriage return and a backslash. It reads back text
+      or bytes a smeltr destination wrote.<br />
       <code>lengthPrefix</code>: one record per message, each carrying its own length.<br />
       <code>fixed</code>: one record per so many bytes.<br />
       <code>syslog</code>: one record per syslog message, counted by the length before it or ended
