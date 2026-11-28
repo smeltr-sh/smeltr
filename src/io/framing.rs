@@ -107,7 +107,7 @@ pub(super) struct Framed {
 
 impl Default for Framed {
     fn default() -> Self {
-        /// One empty topic for every `Framed`, as a socket receiver makes one for each read.
+        /// One empty topic shared by every `Framed`, where a socket receiver makes one for each read.
         static NOWHERE: std::sync::LazyLock<Arc<str>> = std::sync::LazyLock::new(|| Arc::from(""));
         Framed {
             records: RecordChunkBuilder::new(),
