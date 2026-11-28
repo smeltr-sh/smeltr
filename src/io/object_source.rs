@@ -1353,7 +1353,7 @@ fn decoder_bytes(magic: &[u8]) -> u64 {
     if magic.starts_with(&[0x1f, 0x8b]) {
         GZIP_DECODER
     } else if magic.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
-        // Its window is held frame by frame (`ZstdFrames`).
+        // The object's windows are held frame by frame (`ZstdFrames`).
         ZSTD_DECODER
     } else if magic.starts_with(&[0x04, 0x22, 0x4d, 0x18]) {
         // A frame's blocks are its largest size at most, and the decoder keeps two: the block it decodes and the one
@@ -1367,8 +1367,8 @@ fn decoder_bytes(magic: &[u8]) -> u64 {
     }
 }
 
-/// A zstd object decoded one frame at a time, so a later frame that states a larger window than any before it is held
-/// room for before it is decoded.
+/// A zstd object, decoded one frame at a time. Before a frame that states a larger window than any before it is decoded,
+/// room is held for that window.
 struct ZstdFrames<R: BufRead, H> {
     frame: Option<Frame<R>>,
     /// The largest window held so far.
@@ -1403,8 +1403,8 @@ impl<R: BufRead, H: Fn(u64) -> Result<(), String>> Read for ZstdFrames<R, H> {
                         self.frame = Some(Frame::Between(raw));
                         return Ok(0);
                     }
-                    // A skippable frame states no window; a header cut short is taken at the largest the decoder
-                    // accepts, which refuses one larger.
+                    // A skippable frame states no window. A header that ends early is taken at the largest window the
+                    // decoder accepts, since the decoder refuses a larger one.
                     let window = match next.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
                         true => zstd_window(&next[4..]).unwrap_or(ZSTD_WINDOW).min(ZSTD_WINDOW),
                         false => 0,
@@ -1639,7 +1639,7 @@ mod tests {
         assert_eq!(zstd_window(&whole[4..]), Some(1 << 16));
     }
 
-    /// Each frame's window is held before it is decoded, beyond the largest held for the frames before it.
+    /// Before each frame is decoded, its window is held, as far as it exceeds the largest held for the frames before it.
     #[test]
     fn a_later_zstd_frame_with_a_larger_window_is_held_for() {
         let frame = |window_log, data: &[u8]| {
