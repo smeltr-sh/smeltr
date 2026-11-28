@@ -7,14 +7,12 @@
 //! Both call the same `step`, so a test that ticks and a deployment that threads run the same code.
 
 use crate::sync::Mutex;
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
 use crate::commit::CommitTracker;
 use crate::core::buffer::{self, BufferPool, MemoryBudget};
-use crate::core::error::ExceptionKind;
 use crate::core::id::{DestId, SourceId};
 use crate::core::time::DateTime;
 use crate::handoff::{Acks, BlockCause, Handed, Handoff, Ready, Reports};
@@ -24,14 +22,14 @@ use crate::plan::config::Answer;
 use crate::plan::topology::{CompiledTopology, Placement, SourceMeta};
 
 mod capture_copy;
-mod encode;
+pub(crate) mod encode;
 pub mod preview;
 mod reader;
 pub(crate) mod refusals;
 mod seed;
 mod transform;
 
-use encode::{Blocked, Cause, Columnar, RawText, RouteFilter};
+use encode::{Blocked, Cause, Columnar, RouteFilter, decode_records};
 use refusals::RefusalRing;
 
 /// The block reason for a destination that stopped taking records. The cause is quoted: a missing topic, an unreachable
@@ -310,30 +308,6 @@ struct Salvage {
     rows: Vec<OwnedRecord>,
     /// The DLQs that have not taken them yet.
     left: Vec<DestId>,
-}
-
-/// Decode every record's `__source.bytes` with the source's encoding into its `_raw`; a row, which has none, has no
-/// text. One pass per batch:
-/// `_raw` is rebuilt per route, but from this text, so nothing decodes twice and a note is recorded once.
-pub(crate) fn decode_records<'a>(records: &'a [SourceRecord], meta: &SourceMeta) -> RawText<'a> {
-    let encoding = meta.encoding();
-    let mut text = Vec::with_capacity(records.len());
-    let mut notes = Vec::new();
-    for (row, read) in meta.read_bytes_each(records).enumerate() {
-        let Some(bytes) = read else {
-            text.push(Cow::Borrowed(""));
-            continue;
-        };
-        let decoded = encoding.decode(bytes);
-        if decoded.replaced {
-            notes.push((row as u32, ExceptionKind::InvalidUtf8));
-        }
-        if let Some(guess) = decoded.guessed {
-            notes.push((row as u32, ExceptionKind::GuessedEncoding { encoding: guess.name() }));
-        }
-        text.push(decoded.text);
-    }
-    RawText { text, notes }
 }
 
 /// One source's side of transform: the facts every batch of its records is run against, and what is parked waiting to
@@ -777,7 +751,9 @@ mod tests {
     use crate::core::id::FunctionId;
     use crate::core::id::SlotId;
 
+    use crate::heartbeat::MAX_TEXT_LEN;
     use crate::plan::output::{RowException, row_exceptions};
+    use crate::runtime::refusals::truncate;
 
     #[test]
     fn a_batch_is_sliced_in_order_and_an_oversized_record_runs_alone() {
@@ -883,6 +859,38 @@ mod tests {
                 exception("DivideByZero", "a value, which () divided by"),
                 exception("Unparsable", "a value, which  could not parse in status"),
             ]
+        );
+    }
+
+    #[test]
+    fn the_block_reason_names_the_destination_and_quotes_the_cluster() {
+        let msg = block_reason("es-prod", "mapper_parsing_exception: failed to parse field [x]");
+        assert!(msg.contains("destination es-prod"), "{msg}");
+        assert!(msg.contains("mapper_parsing_exception"), "{msg}");
+    }
+
+    /// Cut to what a heartbeat carries, a block reason keeps both its fix and the whole of a long destination error,
+    /// and still names its fix however long the cause it quotes.
+    #[test]
+    fn a_block_reason_keeps_its_fix_and_cause_when_cut_to_a_heartbeat_fact() {
+        let mapping = format!(
+            "mapper_parsing_exception: failed to parse field [event.payload.attributes.duration] of type [long] in \
+             document with id 'Xk2-9a'. Preview of field's value: '{}'; caused by: illegal_argument_exception: For \
+             input string",
+            "1".repeat(150)
+        );
+        let refused = truncate(&block_reason("es-prod-cluster-west", &mapping), MAX_TEXT_LEN);
+        assert!(refused.ends_with("input string"), "{refused}");
+        let long = "x".repeat(MAX_TEXT_LEN * 2);
+        let refused = truncate(&block_reason("es-prod-cluster-west", &long), MAX_TEXT_LEN);
+        assert!(
+            refused.contains("fix the destination's schema or the pipeline"),
+            "{refused}"
+        );
+        let unprocessable = truncate(&unprocessable_block_reason(100_000, &long), MAX_TEXT_LEN);
+        assert!(
+            unprocessable.contains("answer Unprocessable with drop or deliver"),
+            "{unprocessable}"
         );
     }
 }

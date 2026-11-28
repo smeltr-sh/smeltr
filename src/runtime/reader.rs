@@ -524,7 +524,6 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use crate::runtime::refusals::truncate;
 
     use crate::core::id::SourceId;
     use crate::handoff::{BlockCause, Handoff, Report};
@@ -579,38 +578,6 @@ mod tests {
             .expect("rows_polled reported");
         assert!(polled.key.labels.contains(&("source", "7".to_string())));
         assert!(matches!(polled.value, crate::metrics::MetricValue::Counter(0)));
-    }
-
-    #[test]
-    fn the_block_reason_names_the_destination_and_quotes_the_cluster() {
-        let msg = block_reason("es-prod", "mapper_parsing_exception: failed to parse field [x]");
-        assert!(msg.contains("destination es-prod"), "{msg}");
-        assert!(msg.contains("mapper_parsing_exception"), "{msg}");
-    }
-
-    /// Cut to what a heartbeat carries, a block reason keeps both its fix and the whole of a long destination error,
-    /// and still names its fix however long the cause it quotes.
-    #[test]
-    fn a_block_reason_keeps_its_fix_and_cause_when_cut_to_a_heartbeat_fact() {
-        let mapping = format!(
-            "mapper_parsing_exception: failed to parse field [event.payload.attributes.duration] of type [long] in \
-             document with id 'Xk2-9a'. Preview of field's value: '{}'; caused by: illegal_argument_exception: For \
-             input string",
-            "1".repeat(150)
-        );
-        let refused = truncate(&block_reason("es-prod-cluster-west", &mapping), MAX_TEXT_LEN);
-        assert!(refused.ends_with("input string"), "{refused}");
-        let long = "x".repeat(MAX_TEXT_LEN * 2);
-        let refused = truncate(&block_reason("es-prod-cluster-west", &long), MAX_TEXT_LEN);
-        assert!(
-            refused.contains("fix the destination's schema or the pipeline"),
-            "{refused}"
-        );
-        let unprocessable = truncate(&unprocessable_block_reason(100_000, &long), MAX_TEXT_LEN);
-        assert!(
-            unprocessable.contains("answer Unprocessable with drop or deliver"),
-            "{unprocessable}"
-        );
     }
 
     /// A block reason rides every heartbeat once a source stays blocked, so it is bounded.
