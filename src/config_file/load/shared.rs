@@ -288,6 +288,7 @@ pub(crate) const RESERVED_KAFKA_PROPS: &[(&str, &str)] = &[
         "queued.max.messages.kbytes",
         "set from this source's `fetchBytes` field",
     ),
+    ("queued.min.messages", "set from this source's `fetchBytes` field"),
     // The producer holds half of that field, and the egress queue in front of it the other half.
     (
         "queue.buffering.max.kbytes",
@@ -304,12 +305,12 @@ pub(crate) const RESERVED_KAFKA_PROPS: &[(&str, &str)] = &[
         "queue.buffering.max.messages",
         "set to its maximum, so this destination's `bufferBytes` field bounds the queue",
     ),
-    // One fetch may carry half the queue, so a fetch always lands with room behind it.
+    // Each broker's fetch is sized so what it holds once it arrives stays within that field (`io::kafka::ClientSizing::ceiling`).
     ("fetch.max.bytes", "set from this source's `fetchBytes` field"),
     // librdkafka refuses a fetch larger than the message that carries it.
     (
         "receive.message.max.bytes",
-        "raised with the fetch size, which is set from this source's `fetchBytes` field",
+        "kept above the fetch size, as librdkafka requires; the fetch size is set from this source's `fetchBytes` field",
     ),
     // The same as `fetch.max.bytes`, so one hot partition may fill a fetch.
     ("fetch.message.max.bytes", "set from this source's `fetchBytes` field"),
@@ -1835,7 +1836,7 @@ pub(super) fn check_objects(id: &str, o: &ObjectSettingsDto, url: &str, tls: &Tl
             "destination {id:?} names variant, which only the \"parquet\" format reads"
         ));
     }
-    check_compression_level(id, o.compression, o.compression_level, false, errors);
+    check_compression_level(id, o.compression, o.compression_level, o.format.compressor(), errors);
     if o.format == ObjectFormatDto::Avro && o.compression == CompressionDto::Lz4 {
         errors.at("compression").push(format!(
             "destination {id:?} writes Avro compressed with lz4, which Avro has no codec for; use \"gzip\", \"snappy\", \"zstd\" or \"none\""
@@ -2894,18 +2895,18 @@ pub(super) fn to_http_core(
     }
 }
 
-/// Checks that a destination's `compressionLevel` is one its codec takes (`CompressionDto::levels`); `kafka` for a destination
-/// librdkafka compresses for.
+/// Checks that a destination's `compressionLevel` is one its codec takes where `by` compresses
+/// (`CompressionDto::levels`).
 pub(super) fn check_compression_level(
     id: &str,
     compression: CompressionDto,
     level: Option<u8>,
-    kafka: bool,
+    by: Compressor,
     errors: &mut ItemErrors<'_>,
 ) {
     let Some(level) = level else { return };
-    let codec = compression.to_plan(None).as_property();
-    match compression.levels(kafka) {
+    let codec = compression.to_plan(None, by).as_property();
+    match compression.levels(by) {
         Some((levels, _)) if levels.contains(&level) => {}
         Some((levels, _)) => errors.at("compressionLevel").push(format!(
             "destination {id:?} compresses with {codec} at level {level}; {codec} takes levels {} to {}",
@@ -2970,7 +2971,7 @@ pub(super) fn to_objects(
                 field: text_field(&o.field).into(),
             },
         },
-        compression: o.compression.to_plan(o.compression_level),
+        compression: o.compression.to_plan(o.compression_level, o.format.compressor()),
         storage_class: settings.storage_class.clone(),
         tls: to_tls(tls, of, Side::Client),
         in_flight: o.in_flight.0,

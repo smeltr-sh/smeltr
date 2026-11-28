@@ -76,6 +76,7 @@ const BODY_READ_SECS: u64 = 30;
 const RETRY_AFTER_SECS: &str = "1";
 
 /// The environment a supervisor names the sockets it hands a runtime in: `address=fd` pairs, comma-separated.
+#[cfg(unix)]
 pub(crate) const SOCKETS_ENV: &str = "SMELTR_RECEIVER_SOCKETS";
 
 /// What a receiver started from `config` keeps for its turn: the most one request holds, decoded where its protocol

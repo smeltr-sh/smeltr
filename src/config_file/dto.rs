@@ -1596,6 +1596,14 @@ pub(crate) enum ObjectFormatDto {
 }
 
 impl ObjectFormatDto {
+    /// Who compresses a file of this format.
+    pub(crate) fn compressor(self) -> Compressor {
+        match self {
+            ObjectFormatDto::Parquet => Compressor::Parquet,
+            _ => Compressor::Smeltr,
+        }
+    }
+
     fn is_default(&self) -> bool {
         *self == ObjectFormatDto::Ndjson
     }
@@ -1769,32 +1777,55 @@ impl CompressionDto {
         *self == CompressionDto::Zstd
     }
 
-    /// The levels this codec takes on a destination, lowest first, and the one it is given when none is set; `None`
-    /// for a codec that takes none. librdkafka (`kafka`) caps every level at 12, and only its lz4 takes one.
-    pub(crate) fn levels(self, kafka: bool) -> Option<(std::ops::RangeInclusive<u8>, u8)> {
-        let levels = match self {
-            CompressionDto::Gzip => 1..=9,
-            CompressionDto::Zstd => 1..=if kafka { 12 } else { 22 },
-            CompressionDto::Lz4 if kafka => 0..=12,
-            CompressionDto::None | CompressionDto::Snappy | CompressionDto::Lz4 => return None,
-        };
-        Some((levels, self.to_plan(None).level()?))
+    /// The levels this codec takes where `by` compresses, lowest first, and the one it is given when none is set;
+    /// `None` for a codec that takes none there.
+    pub(crate) fn levels(self, by: Compressor) -> Option<(std::ops::RangeInclusive<u8>, u8)> {
+        Some(match (self, by) {
+            (CompressionDto::Gzip, Compressor::Smeltr) => {
+                use crate::plan::topology::IgzipLevel;
+                (0..=IgzipLevel::MAX.get(), IgzipLevel::DEFAULT.get())
+            }
+            (CompressionDto::Gzip, Compressor::Librdkafka | Compressor::Parquet) => (1..=9, 6),
+            (CompressionDto::Zstd, Compressor::Librdkafka) => (1..=12, 3),
+            (CompressionDto::Zstd, Compressor::Smeltr | Compressor::Parquet) => (1..=22, 3),
+            (CompressionDto::Lz4, Compressor::Librdkafka) => (0..=12, 0),
+            (CompressionDto::None | CompressionDto::Snappy | CompressionDto::Lz4, _) => return None,
+        })
     }
 
-    /// The codec at `level`, or at its default (`Compression::ALL`) when `level` is `None`. The loader has checked
-    /// `level` against [`Self::levels`].
-    pub(crate) fn to_plan(self, level: Option<u8>) -> crate::plan::topology::Compression {
-        use crate::plan::topology::Compression;
-        let [none, gzip, snappy, lz4, zstd] = Compression::ALL;
-        let codec = match self {
-            CompressionDto::None => none,
-            CompressionDto::Gzip => gzip,
-            CompressionDto::Snappy => snappy,
-            CompressionDto::Lz4 => lz4,
-            CompressionDto::Zstd => zstd,
-        };
-        level.map_or(codec, |l| codec.at(l))
+    /// The codec at `level`, or at its default where `by` compresses (`Self::levels`) when `level` is `None`. The
+    /// loader has checked `level` against [`Self::levels`].
+    pub(crate) fn to_plan(self, level: Option<u8>, by: Compressor) -> crate::plan::topology::Compression {
+        use crate::plan::topology::{Compression, GzipLevel, IgzipLevel};
+        let level = level.or_else(|| Some(self.levels(by)?.1));
+        match self {
+            CompressionDto::None => Compression::None,
+            CompressionDto::Snappy => Compression::Snappy,
+            // lz4 takes a level only where librdkafka compresses; elsewhere it carries 0, which nothing reads.
+            CompressionDto::Lz4 => Compression::Lz4(level.unwrap_or(0)),
+            CompressionDto::Zstd | CompressionDto::Gzip => {
+                let level = level.expect("gzip and zstd take a level wherever they are compressed");
+                match (self, by) {
+                    (CompressionDto::Zstd, _) => Compression::Zstd(level),
+                    (_, Compressor::Smeltr) => Compression::Gzip(GzipLevel::Igzip(
+                        IgzipLevel::new(level).expect("a level the loader checked against `levels`"),
+                    )),
+                    (_, Compressor::Librdkafka | Compressor::Parquet) => Compression::Gzip(GzipLevel::Zlib(level)),
+                }
+            }
+        }
     }
+}
+
+/// Whose code compresses a destination's output, which decides the levels its codec takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Compressor {
+    /// smeltr itself: gzip through ISA-L, zstd through libzstd.
+    Smeltr,
+    /// librdkafka, for Kafka and Event Hubs.
+    Librdkafka,
+    /// The parquet writer, for Parquet files and Delta and Iceberg tables.
+    Parquet,
 }
 
 /// Bytes of documents one bulk request may carry before the destination sends early. Stated as a size (`"5 MiB"`) or
@@ -1843,10 +1874,6 @@ impl BufferBytes {
     /// An object store destination's: the memory of the largest memory-optimized cloud machine, 32 TiB (AWS
     /// u7in-32tb).
     pub(crate) const OBJECT_MAX: usize = 32 * 1024 * 1024 * 1024 * 1024;
-
-    pub fn is_default(&self) -> bool {
-        self.0 == Self::DEFAULT
-    }
 }
 
 impl Default for BufferBytes {
@@ -1855,11 +1882,9 @@ impl Default for BufferBytes {
     }
 }
 
-/// Bytes a Kafka source's client may hold fetched-but-unprocessed before it stops asking: the largest term in a
-/// reader's footprint. One queue per client, whatever the partition count or the sources sharing it. One fetch
-/// carries half of it, and a fetch already asked for still lands, so the client may hold this plus half of it per
-/// broker; each source's inbox pauses its partitions past one fetch, and with the record that crosses it holds up to
-/// two.
+/// Bytes a Kafka source's client may hold that are fetched and not yet processed: the largest part of a reader's
+/// footprint. One client per group of sources, whatever the partition count. Half of it is the client's queue and half
+/// the fetches in flight to its brokers (`io::kafka::ClientSizing`); each source's inbox holds up to that much again.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(transparent)]
 pub struct FetchBytes(#[serde(with = "super::bytes")] pub usize);
@@ -1870,10 +1895,6 @@ impl FetchBytes {
     /// One tick's batch.
     pub const MIN: usize = 4 * 1024 * 1024;
     pub const MAX: usize = 512 * 1024 * 1024;
-
-    pub fn is_default(&self) -> bool {
-        self.0 == Self::DEFAULT
-    }
 }
 
 impl Default for FetchBytes {

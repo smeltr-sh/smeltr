@@ -2,7 +2,6 @@
 //! the directive it gets back, and the blocking client that sends it. Every exchange is worker-initiated.
 
 use crate::core::time::millis;
-use std::collections::HashMap;
 
 use crate::core::time::DateTime;
 
@@ -112,7 +111,7 @@ pub(crate) enum FieldValueDto {
 
 impl From<&crate::logs::Event> for LogDto {
     fn from(event: &crate::logs::Event) -> LogDto {
-        use crate::runtime::truncate;
+        use crate::runtime::refusals::truncate;
         LogDto {
             seq: event.seq,
             timestamp_ms: event
@@ -205,7 +204,7 @@ impl FieldValueDto {
     /// A value cut to what the wire carries. Only a string can be long; a number is a number.
     fn bounded(value: &crate::logs::Value) -> FieldValueDto {
         match value {
-            crate::logs::Value::Str(s) => FieldValueDto::Str(crate::runtime::truncate(s, MAX_TEXT_LEN)),
+            crate::logs::Value::Str(s) => FieldValueDto::Str(crate::runtime::refusals::truncate(s, MAX_TEXT_LEN)),
             other => FieldValueDto::from(other),
         }
     }
@@ -250,7 +249,7 @@ pub enum MetricValueDto {
 impl MetricValueDto {
     /// A text fact, cut to [`MAX_TEXT_LEN`]: a fact rides every heartbeat while it stands, so none is longer.
     pub(crate) fn text(fact: &str) -> MetricValueDto {
-        MetricValueDto::Text(crate::runtime::truncate(fact, MAX_TEXT_LEN))
+        MetricValueDto::Text(crate::runtime::refusals::truncate(fact, MAX_TEXT_LEN))
     }
 }
 
@@ -306,25 +305,6 @@ fn intern(name: String) -> &'static str {
 /// once the request has landed, so a failed send leaves the window's counts owed.
 pub(crate) fn peek_for_heartbeat(metrics: &Metrics) -> Vec<MetricSample> {
     metrics.peek_delta(crate::metrics::SUBSCRIBER_HEARTBEAT)
-}
-
-/// Peeked samples as per-thread wire DTOs, keyed by the `thread` label. Every sample carries one: `MetricsHandle`
-/// pushes it on every write.
-pub fn split_by_thread(samples: &[MetricSample]) -> HashMap<String, Vec<MetricSampleDto>> {
-    let mut out: HashMap<String, Vec<MetricSampleDto>> = HashMap::new();
-    for sample in samples {
-        let thread = sample
-            .key
-            .labels
-            .iter()
-            .find(|(k, _)| *k == crate::metrics::THREAD_LABEL)
-            .map(|(_, v)| v.clone())
-            .unwrap_or_default();
-        out.entry(thread)
-            .or_default()
-            .push(MetricSampleDto::from(sample.clone()));
-    }
-    out
 }
 
 /// Advance the heartbeat's cursor past `sent`, once the request landed.
@@ -1869,12 +1849,12 @@ mod client {
         /// the leader keeps the first answer from each worker and ignores the rest, so a report arriving twice
         /// cannot double a sample.
         pub fn report_capture(&self, report: &super::CaptureReport) -> Result<(), HeartbeatError> {
-            let body = super::gzipped_json(report).map_err(|e| HeartbeatError::other(e.to_string()))?;
+            let body = super::zstd_json(report).map_err(|e| HeartbeatError::other(e.to_string()))?;
             self.capture_agent
                 .post(&self.capture_url)
                 .header("Authorization", &format!("Bearer {}", self.token))
                 .header("Content-Type", "application/json")
-                .header("Content-Encoding", "gzip")
+                .header("Content-Encoding", "zstd")
                 .send(&body[..])
                 .map(|_| ())
                 .map_err(|e| HeartbeatError::other(e.to_string()))
@@ -1896,7 +1876,7 @@ mod client {
         }
 
         fn send_once(&self, req: &HeartbeatRequest) -> Result<HeartbeatResponse, SendFailure> {
-            let body = super::gzipped_json(req).map_err(|e| SendFailure {
+            let body = super::zstd_json(req).map_err(|e| SendFailure {
                 retryable: false,
                 error: HeartbeatError::other(e.to_string()),
             })?;
@@ -1905,7 +1885,7 @@ mod client {
                 .post(&self.heartbeat_url)
                 .header("Authorization", &format!("Bearer {}", self.token))
                 .header("Content-Type", "application/json")
-                .header("Content-Encoding", "gzip")
+                .header("Content-Encoding", "zstd")
                 .send(&body[..])
                 .map_err(|e| SendFailure {
                     // The exchange did not complete, as opposed to the leader having answered.
@@ -1933,12 +1913,12 @@ mod client {
     }
 }
 
-/// `value` as JSON, gzipped, as a worker sends every body to its leader. A heartbeat is the same metric names and
-/// labels beat after beat, which gzip takes to a fraction.
-fn gzipped_json(value: &impl Serialize) -> std::io::Result<Vec<u8>> {
-    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-    serde_json::to_writer(&mut gz, value)?;
-    gz.finish()
+/// `value` as JSON in zstd, as a worker sends every body to its leader. A heartbeat is the same metric names and
+/// labels beat after beat, which zstd takes to a fraction.
+fn zstd_json(value: &impl Serialize) -> std::io::Result<Vec<u8>> {
+    let mut out = zstd::stream::write::Encoder::new(Vec::new(), zstd::DEFAULT_COMPRESSION_LEVEL)?;
+    serde_json::to_writer(&mut out, value)?;
+    out.finish()
 }
 
 pub use client::{HeartbeatClient, agent_trusting};
@@ -2185,7 +2165,27 @@ mod tests {
     use super::*;
 
     use crate::metrics::MetricsHandle;
+    use std::collections::HashMap;
     use std::sync::Arc;
+
+    /// Peeked samples as per-thread wire DTOs, keyed by the `thread` label. Every sample carries one: `MetricsHandle`
+    /// pushes it on every write.
+    fn split_by_thread(samples: &[MetricSample]) -> HashMap<String, Vec<MetricSampleDto>> {
+        let mut out: HashMap<String, Vec<MetricSampleDto>> = HashMap::new();
+        for sample in samples {
+            let thread = sample
+                .key
+                .labels
+                .iter()
+                .find(|(k, _)| *k == crate::metrics::THREAD_LABEL)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default();
+            out.entry(thread)
+                .or_default()
+                .push(MetricSampleDto::from(sample.clone()));
+        }
+        out
+    }
 
     /// A successful heartbeat: peek, ship, commit.
     fn heartbeat_ok(registry: &Metrics) -> HashMap<String, Vec<MetricSampleDto>> {
