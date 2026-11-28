@@ -453,7 +453,7 @@ mod tests {
 
     use std::time::{Duration, Instant};
 
-    use crate::heartbeat::{self};
+    use crate::heartbeat;
 
     use super::*;
 
