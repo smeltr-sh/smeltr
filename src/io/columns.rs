@@ -1,3 +1,5 @@
+//! How a source's records become a batch's columns: each field of its record, and each of its `__source` fields.
+
 use crate::core::batch::Batch;
 use crate::core::column::{Column, DataType, Scalar};
 use crate::core::error::ExceptionKind;

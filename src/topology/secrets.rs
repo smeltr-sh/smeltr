@@ -1,3 +1,5 @@
+//! The credentials a bundle names, and which of them this worker holds. Each is identified by its name and version.
+
 use crate::io::settings::{SecretRef, Tls};
 use crate::topology::TopologyConfig;
 

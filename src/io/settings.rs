@@ -1,3 +1,5 @@
+//! The settings of every kind of source and destination, as they are loaded from the config file.
+
 use std::collections::HashMap;
 
 use crate::core::id::{DestId, SourceId};

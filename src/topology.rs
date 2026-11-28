@@ -1,10 +1,6 @@
-//! Sources, destinations, and routes — the layer above a single compiled `Plan` that decides *which* pipeline a batch
-//! of raw records runs through, and where each pipeline's output goes. See the design doc's "Sources, destinations,
-//! routes" section for the full reasoning; this module is that section's config schema plus route compiling/evaluation.
-//!
-//! `SourceKind`/`DestinationKind` are config *shape* only in this pass — `io::kafka`'s actual runtime implementation
-//! (behind the `Source`/ `Destination` traits) is a deliberately separate, later step. Nothing here depends on it, and
-//! nothing here will need to change once it lands.
+//! Routes, and the topology they compile to: which pipeline each source's records run through, and which
+//! destinations each pipeline's output reaches. Each kind's settings are in `io::settings`, and what a source's
+//! records carry is in `plan::fields`.
 
 use std::collections::{HashMap, HashSet};
 

@@ -1,3 +1,6 @@
+//! What a source's records carry, as the fields a pipeline reads, and the `__destination` fields a pipeline sets
+//! for where a row goes. The compiler knows a source only by these.
+
 use crate::core::column::DataType;
 use crate::core::id::Id;
 use crate::format::encoding::Encoding;
