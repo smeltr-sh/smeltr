@@ -3,7 +3,7 @@
 
 use crate::harness::{wait_for, wait_until};
 use smeltr::io::pipelined::{Delivered, Pool, Sender};
-use smeltr::io::{Rejection, Undelivered};
+use smeltr::io::{Lender, Rejection, Undelivered};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -288,18 +288,30 @@ fn a_sender_that_has_answered_is_not_counted_busy() {
     assert_eq!(pool.poll().unwrap().len(), 4, "every answer is still reported");
 }
 
+/// Lends this many senders, and nothing else.
+struct Senders(AtomicUsize);
+
+impl Lender for Senders {
+    fn take_sender(&self) -> bool {
+        self.0
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+            .is_ok()
+    }
+
+    fn take(&self, _bytes: usize, _forced: bool) -> bool {
+        false
+    }
+
+    fn give(&self, _bytes: usize) {}
+}
+
 /// A sender past the start is spawned only when it is lent its memory; refused, a batch waits for a spawned sender
 /// to come free.
 #[test]
 fn a_sender_past_the_start_waits_to_be_lent_its_memory() {
     let gate = Arc::new(AtomicBool::new(false));
-    let lent = Arc::new(AtomicUsize::new(1));
     let mut pool = Pool::new((0..8).map(|_| Blocked(gate.clone())).collect(), 2);
-    let left = lent.clone();
-    pool.lend_senders(Box::new(move || {
-        left.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
-            .is_ok()
-    }));
+    pool.lend_senders(Arc::new(Senders(AtomicUsize::new(1))));
     for b in 0..3u64 {
         pool.submit(b, vec![()]).unwrap();
     }

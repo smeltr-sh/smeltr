@@ -104,7 +104,7 @@ pub struct Pool<S: Sender> {
     parked: Vec<S>,
     /// Asked before a sender past those spawned at the start gets its thread; a refusal leaves it parked, and a batch
     /// waits for a spawned sender to come free. `None` spawns freely.
-    lend: Option<crate::io::Lend>,
+    lend: Option<std::sync::Arc<dyn crate::io::Lender>>,
     /// Senders spawned at the start, which nothing is asked for.
     started: usize,
     /// Requests handed to a sender and not yet answered: never more than the senders spawned.
@@ -150,14 +150,14 @@ impl<S: Sender> Pool<S> {
     }
 
     /// Ask `lend` before each sender spawned past those spawned at the start.
-    pub fn lend_senders(&mut self, lend: crate::io::Lend) {
+    pub fn lend_senders(&mut self, lend: std::sync::Arc<dyn crate::io::Lender>) {
         self.lend = Some(lend);
     }
 
     /// Give one more sender its thread, if one is parked and, past those spawned at the start, `lend` allows it.
     fn spawn_one(&mut self) {
         if self.parked.is_empty()
-            || (self.handles.len() >= self.started && self.lend.as_mut().is_some_and(|lend| !lend()))
+            || (self.handles.len() >= self.started && self.lend.as_ref().is_some_and(|lend| !lend.take_sender()))
         {
             return;
         }

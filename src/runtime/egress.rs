@@ -94,9 +94,10 @@ struct QueueState {
     bytes: usize,
     /// What of `bytes` is above the reserve, and so borrowed from the [`QueuePool`].
     borrowed: usize,
-    /// Borrowed besides, for the senders the destination spawned past those it started with
-    /// ([`Egress::charging_senders`]). Held while the destination lives: a spawned sender is kept.
-    senders: usize,
+    /// Borrowed besides, for what the destination holds beyond `bytes` ([`crate::io::Lender`]): the senders it
+    /// spawned past those it started with ([`Egress::charging_senders`]), held while it lives, and the copies of rows
+    /// it keeps until they are acknowledged.
+    destination: usize,
     closed: bool,
 }
 
@@ -304,37 +305,23 @@ impl Queue {
                 && self.lend.get().is_none_or(|l| {
                     l.pool.fits(
                         l.id,
-                        st.borrowed + st.senders,
+                        st.borrowed + st.destination,
                         l.borrowed(st.bytes + bytes) - st.borrowed,
                     )
                 }))
     }
 
     /// The most a paced budget may be: the queue bytes whose borrowing fits this queue's share of the pool, less
-    /// what its senders borrow, plus the reserve, which is its own. Without a pool, the budget it was started with.
+    /// what its destination borrows, plus the reserve, which is its own. Without a pool, the budget it was started with.
     fn share(&self) -> usize {
         match self.lend.get() {
             Some(l) => {
-                let senders = self.state.lock().senders;
+                let destination = self.state.lock().destination;
                 l.reserve
-                    .saturating_add(l.pool.share(l.id).saturating_sub(senders) / l.charge)
+                    .saturating_add(l.pool.share(l.id).saturating_sub(destination) / l.charge)
             }
             None => self.most,
         }
-    }
-
-    /// Borrow what one more sender holds, if the pool lends it: the destination asks before it spawns one past
-    /// those it started with. Refused, the sender is not spawned and the pool is contended, as for a delivery unit.
-    fn take_sender(&self) -> bool {
-        let (Some(lend), Some(&bytes)) = (self.lend.get(), self.sender_bytes.get()) else {
-            return true;
-        };
-        let mut st = self.state.lock();
-        if !lend.pool.take(lend.id, st.borrowed + st.senders, bytes, false) {
-            return false;
-        }
-        st.senders += bytes;
-        true
     }
 
     /// Bytes this queue may hold now.
@@ -365,10 +352,12 @@ impl Queue {
         }
         if let Some(lend) = self.lend.get() {
             let borrowed = lend.borrowed(st.bytes + delivery_unit.bytes);
-            if !lend
-                .pool
-                .take(lend.id, st.borrowed + st.senders, borrowed - st.borrowed, st.bytes == 0)
-            {
+            if !lend.pool.take(
+                lend.id,
+                st.borrowed + st.destination,
+                borrowed - st.borrowed,
+                st.bytes == 0,
+            ) {
                 return Err(Refused::NoRoom(delivery_unit));
             }
             st.borrowed = borrowed;
@@ -420,7 +409,8 @@ impl Queue {
         st.bytes = st.bytes.saturating_sub(bytes);
         if let Some(lend) = self.lend.get() {
             let borrowed = lend.borrowed(st.bytes);
-            lend.pool.give(lend.id, borrowed + st.senders, st.borrowed - borrowed);
+            lend.pool
+                .give(lend.id, borrowed + st.destination, st.borrowed - borrowed);
             st.borrowed = borrowed;
         }
         drop(st);
@@ -438,11 +428,47 @@ impl Queue {
         st.closed = true;
         // The destination and its senders end with the queue.
         if let Some(lend) = self.lend.get() {
-            lend.pool.give(lend.id, st.borrowed, st.senders);
-            st.senders = 0;
+            lend.pool.give(lend.id, st.borrowed, st.destination);
+            st.destination = 0;
         }
         drop(st);
         self.work.notify_all();
+        if let Some(pool) = self.pool.lock().as_ref() {
+            pool.signal_all();
+        }
+    }
+}
+
+/// What the destination borrows comes from this queue's pool, beside the queue's own borrowing. A refusal contends
+/// the pool, as for a delivery unit.
+impl crate::io::Lender for Queue {
+    /// Borrow what one more sender holds: the destination asks before it spawns one past those it started with.
+    fn take_sender(&self) -> bool {
+        self.sender_bytes.get().is_none_or(|&bytes| self.take(bytes, false))
+    }
+
+    fn take(&self, bytes: usize, forced: bool) -> bool {
+        let Some(lend) = self.lend.get() else {
+            return true;
+        };
+        let mut st = self.state.lock();
+        if !lend.pool.take(lend.id, st.borrowed + st.destination, bytes, forced) {
+            return false;
+        }
+        st.destination += bytes;
+        true
+    }
+
+    /// What `close` already gave back is not given again.
+    fn give(&self, bytes: usize) {
+        let Some(lend) = self.lend.get() else {
+            return;
+        };
+        let mut st = self.state.lock();
+        let bytes = bytes.min(st.destination);
+        st.destination -= bytes;
+        lend.pool.give(lend.id, st.borrowed + st.destination, bytes);
+        drop(st);
         if let Some(pool) = self.pool.lock().as_ref() {
             pool.signal_all();
         }
@@ -668,9 +694,8 @@ fn run(
         if pacer.is_none()
             && let Some(&floor) = queue.paced.get()
         {
-            if queue.sender_bytes.get().is_some() {
-                let queue = queue.clone();
-                destination.lend_senders(Box::new(move || queue.take_sender()));
+            if queue.lend.get().is_some() {
+                destination.lend(queue.clone());
             }
             pacer = Some(Pacer::new(floor, queue, metrics, id));
         }
@@ -1464,6 +1489,7 @@ impl Destination for EgressHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::io::Lender;
 
     /// A stall is logged when it begins and again once its last log is [`crate::logs::RELOG_EVERY`] old, so the
     /// leader's warning for it never fades while it lasts.
@@ -1607,6 +1633,29 @@ mod tests {
         assert_eq!(pool.lent(), 4, "the senders end with the queue");
         queue.release(8);
         assert_eq!(pool.lent(), 0);
+    }
+
+    /// What a destination borrows narrows the queue's share and comes back when it gives it, or when the queue closes.
+    #[test]
+    fn what_a_destination_holds_borrows_from_the_pool_and_narrows_the_share() {
+        let pool = QueuePool::new(16);
+        let queue = borrowing(100, &pool, 4, 1);
+        assert!(queue.take(10, false));
+        assert_eq!(pool.lent(), 10);
+        assert_eq!(
+            queue.share(),
+            4 + 6,
+            "what the destination holds is not the queue's to hold"
+        );
+        assert!(!queue.take(7, false), "the pool lends no further");
+        assert!(queue.take(7, true), "unless forced");
+        assert_eq!(pool.lent(), 17);
+        queue.give(7);
+        assert_eq!(pool.lent(), 10);
+        queue.close();
+        assert_eq!(pool.lent(), 0, "the destination ends with the queue");
+        queue.give(10);
+        assert_eq!(pool.lent(), 0, "what close gave back is not given again");
     }
 
     #[test]

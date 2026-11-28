@@ -371,14 +371,12 @@ pub(super) fn fit(
     }
 }
 
-/// The bytes of memory each byte in a destination's egress queue stands for: twice for Kafka, whose producer holds a
-/// copy, and for an object store or table, whose open files encode what its buffer holds.
+/// The bytes of memory each byte in a destination's egress queue stands for: twice for an object store or table,
+/// whose open files encode what its buffer holds. A Kafka destination's producer borrows what it holds of its own
+/// (`io::kafka::RecordCost`).
 pub(super) fn queue_charge(kind: &DestinationKind) -> usize {
     match kind {
-        DestinationKind::Kafka(_)
-        | DestinationKind::Objects(_)
-        | DestinationKind::Iceberg(_)
-        | DestinationKind::Delta(_) => 2,
+        DestinationKind::Objects(_) | DestinationKind::Iceberg(_) | DestinationKind::Delta(_) => 2,
         _ => 1,
     }
 }
