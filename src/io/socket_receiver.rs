@@ -251,7 +251,7 @@ mod tests {
 
     fn strings(framed: Framed) -> Vec<String> {
         framed
-            .frames()
+            .payloads()
             .into_iter()
             .map(|m| String::from_utf8(m).unwrap())
             .collect()

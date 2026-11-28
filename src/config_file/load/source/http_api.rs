@@ -65,7 +65,7 @@ impl SourceSpec for HttpApiSourceDto {
                 dto: &self.framing,
                 default: FramingDto::Object,
                 id: &s.id,
-                max: crate::io::api::MAX_ANSWER_BYTES,
+                max: crate::io::api::MAX_ANSWER_BYTES as u64,
                 unit: "record",
             },
             errors,

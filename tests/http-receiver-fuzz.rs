@@ -379,7 +379,8 @@ fn random_body(
                 5 => filled(b"x", max),
                 _ => past,
             };
-            let read = match body.is_empty() {
+            // A body of nothing but whitespace holds no record.
+            let read = match body.iter().all(u8::is_ascii_whitespace) {
                 true => Ok(Vec::new()),
                 false => Ok(vec![body.clone()]),
             };
@@ -479,12 +480,7 @@ fn random_body(
             let taken: Vec<Vec<u8>> = elements.iter().map(|e| e.trim_ascii().as_bytes().to_vec()).collect();
             match kind {
                 0..=3 => (holding(rng, pointer, &array).into_bytes(), Ok(taken)),
-                // Only structure is read on the way to the array, so what is not JSON at the top is refused only
-                // where the array is the top.
-                4 => (
-                    b"not json".to_vec(),
-                    if pointer.is_empty() { Err(400) } else { Ok(Vec::new()) },
-                ),
+                4 => (b"not json".to_vec(), Err(400)),
                 // Cut short inside the array: what follows the array is read past, so a cut there is never seen.
                 5 => (holding(rng, pointer, &array[..array.len() - 1]).into_bytes(), Err(400)),
                 6 => {
