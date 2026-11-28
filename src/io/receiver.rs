@@ -2142,7 +2142,7 @@ async fn hec_raw(
         // An event per line where the sourcetype names no line breaker, as an indexer breaks one.
         let line_breaker = line_breaker.unwrap_or(LineBreaker::per_line()).clone();
         // A body is at most `MaxRequestBytes::MAX`, which is `INBOX_BYTES`, so no event is longer than a frame may be
-        // and breaking cannot fail.
+        // and framing cannot fail.
         let framed =
             frame_whole(Framing::LineBreaker(line_breaker), INBOX_BYTES, body).expect("a body within INBOX_BYTES");
         Ok(Cutter::Filed(framed, Arc::new(hec::raw_filed(&query))))
