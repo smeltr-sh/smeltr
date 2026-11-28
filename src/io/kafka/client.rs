@@ -845,8 +845,8 @@ pub(super) struct SlotState {
     pub(super) unplaced: HashSet<(String, i32)>,
     /// Partitions the group took, oldest first, until the source takes them.
     pub(super) revoked: Vec<(String, i32)>,
-    /// Where each partition sought back (`seek_back`) reads next, until a record from there arrives: librdkafka knows
-    /// no position for it until then, and its lag is measured from this.
+    /// Where each partition sought back (`seek_back`) reads next. Until a record from there arrives librdkafka knows
+    /// no position for the partition, so its lag is measured from this.
     sought: HashMap<(String, i32), i64>,
     /// The tag each placed partition's commits carry (`resolve_starts`).
     pub(super) tags: HashMap<(String, i32), String>,
@@ -1978,9 +1978,9 @@ impl Drop for Sampler {
 /// A partition and the offset this consumer reads next on it.
 type Position = (String, i32, i64);
 
-/// Seeks each partition to its offset in `to`, so the client fetches it again from there. Sent without waiting:
-/// librdkafka drops what each partition already fetched as the call is made, and its broker thread moves the fetch
-/// after. Answers the partitions sought; one the client does not know is not.
+/// Seeks each partition to its offset in `to`, so the client fetches from there again. Sent without waiting:
+/// librdkafka drops what each partition already fetched as the call is made, and moves its fetch position on its
+/// broker thread afterwards. Returns the partitions sought; one the client does not know is left out.
 fn seek_back<'t>(
     consumer: &BaseConsumer<Routes>,
     to: impl IntoIterator<Item = (&'t str, i32, i64)>,
@@ -2048,7 +2048,8 @@ fn measure_lag(
         };
         let position = match elem.offset() {
             Offset::Offset(position) => position,
-            // Nothing read yet on this partition, unless it was sought back: nothing else to measure it against.
+            // librdkafka has no position for this partition. If it was sought back, its lag is measured from where it
+            // was sought; if not, there is nothing to measure it against and it is skipped.
             _ => match slot.lock().sought.get(&(elem.topic().to_string(), elem.partition())) {
                 Some(&position) => position,
                 None => continue,

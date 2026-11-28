@@ -2272,8 +2272,8 @@ mod tests {
     const QUIET: Duration = Duration::from_millis(500);
 
     /// Records the client takes off librdkafka a batch at a time fill an inbox to the record that crosses its cap and
-    /// no further, while their reader takes none, and the paused partition's lag is still measured. The rest of the
-    /// batch is fetched again: the reader then reads every record once, in order.
+    /// no further, while their reader takes none. The partition is paused and its lag is still measured. The rest of
+    /// the batch is fetched again: the reader then reads every record once, in order.
     #[test]
     fn a_batch_fills_an_inbox_to_its_cap_and_its_rest_is_fetched_again() {
         let topic = "batch-cap";
