@@ -142,8 +142,8 @@ impl Framed {
 
 #[cfg(test)]
 impl Framed {
-    /// The frames it holds, in order.
-    pub(super) fn frames(self) -> Vec<Vec<u8>> {
+    /// The payloads it holds, in order.
+    pub(super) fn payloads(self) -> Vec<Vec<u8>> {
         let mut records = self.records;
         let mut frames = Vec::new();
         while let Some((raw, _)) = records.pop() {
@@ -688,7 +688,7 @@ mod tests {
 
     fn strings(framed: Framed) -> Vec<String> {
         framed
-            .frames()
+            .payloads()
             .into_iter()
             .map(|m| String::from_utf8(m).unwrap())
             .collect()
@@ -953,11 +953,11 @@ mod tests {
             framer.push(&sent[w[0]..w[1]]);
             let mut framed = Framed::default();
             framer.cut(&mut framed)?;
-            cut.extend(framed.frames());
+            cut.extend(framed.payloads());
         }
         let mut last = Framed::default();
         let partial = framer.finish(&mut last)?;
-        cut.extend(last.frames());
+        cut.extend(last.payloads());
         Ok((cut, partial))
     }
 
@@ -1065,7 +1065,7 @@ mod tests {
         framer.push(&[b'x'; MAX + 1]);
         let mut framed = Framed::default();
         framer.cut(&mut framed).unwrap();
-        assert_eq!(framed.frames(), [vec![b'x'; MAX]]);
+        assert_eq!(framed.payloads(), [vec![b'x'; MAX]]);
         assert_eq!(framer.truncations.count, 1);
     }
 
