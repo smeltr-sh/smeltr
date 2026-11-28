@@ -524,7 +524,6 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-
     use crate::core::id::SourceId;
     use crate::handoff::{BlockCause, Handoff, Report};
     use crate::heartbeat::MAX_TEXT_LEN;
