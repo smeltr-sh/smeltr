@@ -148,7 +148,7 @@ pub struct AtDestination {
 /// The fields a pipeline writes (`plan::dictionary::record_type`), as a source's record declares its own: each leaf,
 /// and each open object's unclaimed fields. None for a record that is not a struct: its rows are shown by their own
 /// keys.
-pub(crate) fn written_fields(record: &DataType) -> Vec<(Entry, DataType)> {
+fn written_fields(record: &DataType) -> Vec<(Entry, DataType)> {
     // An object a pipeline wrote with nothing in it declares no field: here it is an object that holds whatever
     // keys it has.
     fn holding(ty: &DataType) -> DataType {
@@ -265,7 +265,7 @@ pub(crate) fn place(
 /// holds the row's values of `internal` (`internal_columns`). Returns the columns and the row under them.
 ///
 /// A document `written` does not describe is shown by its own keys, each a variant.
-pub(crate) fn finished_row(
+fn finished_row(
     object: crate::io::RecordObject,
     written: &[(Entry, DataType)],
     internal: &[(CaptureColumn, crate::core::id::SlotId)],
@@ -321,8 +321,9 @@ pub(crate) fn held_row(record: &crate::io::OwnedRecord, why: &str) -> (Vec<Captu
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::worker::capture::session::tests::held;
 
     use std::collections::HashSet;
     use std::sync::Arc;
@@ -333,9 +334,7 @@ mod tests {
     use crate::plan::fields::SourceMeta;
     use crate::plan::tree::UNCLAIMED;
     use crate::worker::capture::session::Captures;
-    use crate::worker::capture::tests::{
-        at_destination, columns, held, invitation, object, record, records, refused, sent,
-    };
+    use crate::worker::capture::tests::{at_destination, columns, invitation, object, record, records, refused};
 
     /// A session reports the fields of the newest Avro writer's schema its records were read with.
     #[test]
@@ -589,5 +588,22 @@ mod tests {
                 "z".into()
             ]
         );
+    }
+
+    /// `object` as a capture at a destination shows it, under `written`, placed and identified, made by `route`.
+    pub(crate) fn sent(
+        v: serde_json::Value,
+        written: &[(&str, &str)],
+        route: &str,
+    ) -> (Vec<CaptureColumn>, CapturedRow) {
+        let destination = [
+            Some("orders-2026".to_string()),
+            Some("d1".to_string()),
+            Some(route.to_string()),
+            Some(format!("{route} name")),
+        ];
+        let mut sent = finished_row(object(v), &written_fields(&record(written)), &[], Vec::new());
+        place(&mut sent, destination);
+        sent
     }
 }

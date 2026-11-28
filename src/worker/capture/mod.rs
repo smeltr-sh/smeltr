@@ -27,10 +27,8 @@ pub(crate) mod tests {
     use crate::config_file::KafkaSourceDto;
     use crate::config_file::{SourceDto, SourceKindDto};
     use crate::core::column::DataType;
-    use crate::heartbeat::{CaptureBatch, CaptureColumn, CaptureInvitation, CapturedRow};
+    use crate::heartbeat::{CaptureBatch, CaptureColumn, CaptureInvitation};
     use crate::io::SourceRecord;
-    use crate::worker::capture::rows::{finished_row, place, written_fields};
-    use crate::worker::capture::session::Captures;
 
     pub(crate) fn kafka_source(id: &str) -> SourceDto {
         SourceDto {
@@ -129,28 +127,6 @@ pub(crate) mod tests {
             destination: Some(destination.to_string()),
             ..invitation(session, max_matches, 1_000_000, 60)
         }
-    }
-
-    /// `object` as a capture at a destination shows it, under `written`, placed and identified, made by `route`.
-    pub(crate) fn sent(
-        v: serde_json::Value,
-        written: &[(&str, &str)],
-        route: &str,
-    ) -> (Vec<CaptureColumn>, CapturedRow) {
-        let destination = [
-            Some("orders-2026".to_string()),
-            Some("d1".to_string()),
-            Some(route.to_string()),
-            Some(format!("{route} name")),
-        ];
-        let mut sent = finished_row(object(v), &written_fields(&record(written)), &[], Vec::new());
-        place(&mut sent, destination);
-        sent
-    }
-
-    /// What `session` holds so far.
-    pub(crate) fn held(captures: &Captures, session: &str) -> Vec<CaptureBatch> {
-        captures.sessions.lock()[session].batches.clone()
     }
 
     /// Records as a broker delivers them: consecutive offsets from `base`, which is what tells one apart from
