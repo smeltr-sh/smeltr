@@ -30,8 +30,8 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio_util::io::ReaderStream;
 
 use super::IoError;
+use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{SftpCredential, SftpStore};
-use crate::topology::secrets::HeldSecrets;
 
 const STORE: &str = "SFTP";
 

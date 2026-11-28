@@ -1060,7 +1060,7 @@ pub struct SecretDelivery {
     pub chain: Option<String>,
 }
 
-/// Names the version, never the value (`topology::secrets::HeldSecrets` does the same for the same reason). Written
+/// Names the version, never the value (`io::secrets::HeldSecrets` does the same for the same reason). Written
 /// here rather than on each type that carries one, so a container's derived `Debug` is safe without knowing it
 /// holds a secret -- every `{:?}` reaching a value has to pass through this.
 impl std::fmt::Debug for SecretDelivery {

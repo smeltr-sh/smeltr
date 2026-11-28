@@ -365,7 +365,7 @@ fn spawn_reader(
     kind: &crate::io::settings::SourceKind,
     shared: &Shared,
     depth: Depth,
-    secrets: &crate::topology::secrets::HeldSecrets,
+    secrets: &crate::io::secrets::HeldSecrets,
 ) -> Result<(ReaderHandle, Arc<Lane>), String> {
     let mut source: Box<dyn crate::io::Source> = match kind.single_worker() {
         Some(place) => {

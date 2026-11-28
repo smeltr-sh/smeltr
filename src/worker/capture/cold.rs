@@ -71,7 +71,7 @@ pub fn run_cold_capture(
     captures: &Arc<Captures>,
     admitted: &Admitted,
     registry: &Arc<crate::metrics::Metrics>,
-    secrets: &crate::topology::secrets::HeldSecrets,
+    secrets: &crate::io::secrets::HeldSecrets,
 ) {
     let invitation = &admitted.invitation;
     let session = invitation.session.clone();
@@ -140,7 +140,7 @@ pub fn run_cold_capture(
     // The capture's own certificate arrived with this invitation, lent for this session alone, so it is checked
     // here as a deploy checks the ones its commit names.
     if let Some(tls) = kind.tls()
-        && let Some(why) = crate::topology::secrets::certificate_error(tls, &secrets)
+        && let Some(why) = crate::io::secrets::certificate_error(tls, &secrets)
     {
         cold.fail(why);
         return;
@@ -233,11 +233,7 @@ fn drive<S: crate::io::Source + ?Sized>(
 /// has chosen anything.
 ///
 /// It reads from the beginning, at most the rows the capture wants a poll, and never commits.
-fn run_sql_capture(
-    cold: &Cold,
-    registry: &Arc<crate::metrics::Metrics>,
-    secrets: &crate::topology::secrets::HeldSecrets,
-) {
+fn run_sql_capture(cold: &Cold, registry: &Arc<crate::metrics::Metrics>, secrets: &crate::io::secrets::HeldSecrets) {
     use crate::io::settings::SqlDatabase;
     let invitation = &cold.admitted.invitation;
     let (kind, sql) = cold.config.kind.sql().expect("only an SQL source is run here");

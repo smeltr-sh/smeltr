@@ -227,6 +227,7 @@ mod tests {
             "parquet_variant",
             "pipelined",
             "reads",
+            "secrets",
             "senders",
             "settings",
             "stored",
