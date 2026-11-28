@@ -46,7 +46,9 @@
         "items": [
           "Kafka sources and destinations use less CPU per record, and Kafka sources read on several threads keep their batches full.",
           "Receivers gather small requests into larger batches, waiting at most 2 ms.",
-          "A pipeline with several routes builds each batch's source fields once for all of them."
+          "A pipeline with several routes builds each batch's source fields once for all of them.",
+          "A Kafka source now reads the records its brokers fetched in batches of up to 256, not one at a time.",
+          "Object sources and receivers decompress with ISA-L: gzip of 275-byte JSON log lines takes about 44% less CPU to decompress. Avro's deflate and Splunk S2S receivers' compressed data decompress with it too."
         ]
       }
     ],
@@ -60,7 +62,8 @@
           "When a destination has no room, a batch's records wait with their pipelines' output, then go only to the destinations still owed them, without running the pipelines again.",
           "A Prometheus remote_write 2.0 destination takes a 202 answer without counts as delivered, rather than stalling.",
           "An object source holds at most about 365 MiB of what it reads ahead, its decompressors included, where it could hold about 1.8 GiB, so many large compressed objects no longer exceed the worker's memory.",
-          "An object source reads every frame of an lz4 object, where it read only the first, and skips skippable frames. It reads legacy lz4 objects, as `lz4 -l` writes them, and lz4 or zstd objects that start with a skippable frame, which it read as raw bytes."
+          "An object source reads every frame of an lz4 object, where it read only the first, and skips skippable frames. It reads legacy lz4 objects, as `lz4 -l` writes them, and lz4 or zstd objects that start with a skippable frame, which it read as raw bytes.",
+          "A Splunk HEC destination with `endpoint` set to `event` sends a record's `_raw` as the event and its other fields as indexed fields, nested ones under dotted names. `_time`, `host`, `source` and `sourcetype` set those as before. It sent the whole record as the event, as JSON, with no indexed fields. A record with no `_raw`, or a blank one, is sent as the event `{}` with its fields."
         ]
       },
       {
@@ -75,34 +78,6 @@
         "title": "Security",
         "items": [
           "The parquet library is updated to 60.2.0 for RUSTSEC-2026-0595, which affects encrypted Parquet files. Smeltr does not write encrypted Parquet files."
-        ]
-      }
-    ],
-    "fixes": [
-      {
-        "title": "Sources and destinations",
-        "items": [
-          "A Splunk HEC destination with `endpoint` set to `event` sends a record's `_raw` as the event and its other fields as indexed fields, nested ones under dotted names. `_time`, `host`, `source` and `sourcetype` set those as before. It sent the whole record as the event, as JSON, with no indexed fields. A record with no `_raw`, or a blank one, is sent as the event `{}` with its fields."
-        ]
-      },
-      {
-        "title": "Faster",
-        "items": [
-          "A Kafka source now reads the records its brokers fetched in batches of up to 256, not one at a time."
-        ]
-      }
-    ],
-    "fixes": [
-      {
-        "title": "Sources and destinations",
-        "items": [
-          "When a destination is full, a batch it refuses waits for room with the rows its pipelines already made. Before, the batch ran through its pipelines again each time room freed, once per transform thread."
-        ]
-      },
-      {
-        "title": "Faster",
-        "items": [
-          "Object sources and receivers decompress with ISA-L: gzip of 275-byte JSON log lines takes about 44% less CPU to decompress. Avro's deflate and Splunk S2S receivers' compressed data decompress with it too."
         ]
       }
     ]
