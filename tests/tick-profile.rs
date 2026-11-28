@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use smeltr::core::buffer::MemoryBudget;
 use smeltr::io::kafka::{KafkaDestination, KafkaSource};
-use smeltr::io::settings::KafkaDestinationConfig;
+use smeltr::io::settings::{DestinationConfig, DestinationKind, KafkaDestinationConfig};
 use smeltr::io::{Destination, OutgoingRecord, OwnedRecord};
 use smeltr::metrics::{MetricValue, Metrics, MetricsHandle};
 use smeltr::runtime::{DestinationTarget, Worker};
