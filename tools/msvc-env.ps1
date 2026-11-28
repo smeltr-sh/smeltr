@@ -3,8 +3,9 @@
 # this one. With `print`, it writes each as NAME=value, which is how the justfile takes them.
 $ErrorActionPreference = 'Stop'
 $names = 'PATH', 'INCLUDE', 'LIB', 'LIBPATH'
-# A Developer PowerShell, or a shell this already ran in, has nmake; entering again would only lengthen PATH.
-if (-not (Get-Command nmake -ErrorAction SilentlyContinue)) {
+# A shell already in the x64 environment keeps it; entering again would only lengthen PATH. A Developer PowerShell
+# targets x86 unless told otherwise, and ISA-L does not link there.
+if ($env:VSCMD_ARG_TGT_ARCH -ne 'x64') {
     $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
     $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
     Import-Module (Join-Path $vs 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll')
