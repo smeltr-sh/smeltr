@@ -142,8 +142,10 @@
   <p>
     A batch Smeltr cannot process, including a record that exceeds its memory budget, is
     <code>Unprocessable</code>. Blocking waits for a new deployment. No pipeline finished the
-    record, so a destination writes it as it arrived. To keep a record too large to read within the
-    memory budget, use the <code>deliver</code> answer to send unprocessable records to a
-    destination that writes <code>__source.bytes</code>; any other destination refuses it.
+    record, so a destination that writes the record writes <code>{'{"_raw": …}'}</code>. A record
+    too large to read within the memory budget has no <code>_raw</code>: to keep it, use the
+    <code>deliver</code> answer to send unprocessable records to a destination with format
+    <code>bytes</code> that writes <code>__source.bytes</code>, its default field; any other
+    destination refuses it, which raises a <code>Refused</code> exception.
   </p>
 </GuideLayout>
