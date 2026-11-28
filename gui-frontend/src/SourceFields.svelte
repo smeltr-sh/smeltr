@@ -268,9 +268,11 @@
   {#if !('format' in source && source.format === 'avro')}
     <Field optional field="encoding" label="encoding">
       {#snippet help()}
-        How each record's bytes become <code>_raw</code>'s text. <code>auto</code> guesses, and
-        marks the row when it guessed. <code>none</code> decodes nothing, and the record is
-        <code>__source.bytes</code> alone.
+        <code>auto</code> is recommended: it detects each payload's text encoding. Otherwise, name
+        the one the data is in, such as <code>utf-8</code> or <code>shift_jis</code>. With
+        <code>auto</code>, only a payload it does not recognize, read as Windows-1252, is marked
+        <code>GuessedEncoding</code>. <code>none</code> is for data that is not text: the record is
+        kept as bytes, with no <code>_raw</code>.
       {/snippet}
       <input
         type="text"
