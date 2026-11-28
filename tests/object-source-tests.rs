@@ -109,10 +109,11 @@ impl Setup {
     }
 
     fn source(&self, framing: Framing, visibility: Duration) -> ObjectSource {
-        self.source_up_to(framing, visibility, smeltr::io::object_source::MAX_RECORD_BYTES)
+        self.source_up_to(framing, visibility, smeltr::io::PAYLOAD_RESERVE)
     }
 
-    fn source_up_to(&self, framing: Framing, visibility: Duration, max_record: u64) -> ObjectSource {
+    /// A source whose reserve holds a record of `reserved_record` bytes, and nothing to borrow above it.
+    fn source_up_to(&self, framing: Framing, visibility: Duration, reserved_record: u64) -> ObjectSource {
         let store: Arc<dyn ObjectStore> = self.store.clone();
         ObjectSource::new(
             Arc::new(self.queue.clone()),
@@ -120,7 +121,8 @@ impl Setup {
             self.runtime.clone(),
             framing,
             visibility,
-            max_record,
+            &smeltr::memory_bank::MemoryBank::new(0),
+            reserved_record,
         )
         .unwrap()
     }
@@ -424,7 +426,8 @@ fn objects_are_fetched_ahead_of_the_one_read() {
         s.runtime.clone(),
         Framing::Lines,
         HOUR,
-        smeltr::io::object_source::MAX_RECORD_BYTES,
+        &smeltr::memory_bank::MemoryBank::new(0),
+        smeltr::io::PAYLOAD_RESERVE,
     )
     .unwrap();
     let started = Instant::now();
@@ -632,7 +635,8 @@ fn a_listed_object_is_read_and_its_progress_taken_once_committed() {
             s.runtime.clone(),
             Framing::Lines,
             HOUR,
-            smeltr::io::object_source::MAX_RECORD_BYTES,
+            &smeltr::memory_bank::MemoryBank::new(0),
+            smeltr::io::PAYLOAD_RESERVE,
         )
         .unwrap()
     };

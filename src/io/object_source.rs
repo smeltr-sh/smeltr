@@ -27,11 +27,11 @@ use crate::io::avro::AvroReader;
 use crate::io::avro::Parsed;
 use crate::io::avro::container::Container;
 use crate::io::framing::{Framed, Framer, Framing};
-use crate::io::holdings::{Counted, Holdings};
+use crate::memory_bank::{MemoryAccount, MemoryBank, MemoryGrant};
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{AfterCommit, ListPlace, ObjectQueue, ObjectSourceConfig};
 use crate::io::{
-    ChunkRows, CommitMap, IoError, PartitionLag, Progress, RecordChunk, RecordChunkBuilder, Source, SourceRecord,
+    ChunkRows, CommitMap, IoError, PAYLOAD_RESERVE, PartitionLag, Progress, RecordChunk, RecordChunkBuilder, Source, SourceRecord,
     TopicPartition,
 };
 use crate::logs::Relog;
@@ -83,17 +83,20 @@ const ZSTD_WINDOW: u64 = 1 << 27;
 /// What a decoder holds at most: zstd's at its largest window.
 const LARGEST_DECODER: u64 = ZSTD_WINDOW + ZSTD_DECODER;
 
-/// What the object being read holds at most: its chunk, its queue, its decoder at its largest, and, twice over, a record
-/// as long as the longest with the push that ends it: once in its framer and once framed. Held for it above the room, so
-/// it is read whatever the objects fetched ahead hold.
-const READING: u64 = CHUNK + QUEUED + LARGEST_DECODER + 2 * (MAX_RECORD_BYTES + READ_AHEAD as u64);
+/// What the object being read holds at most with a record of `record` bytes: its chunk, its queue, its decoder at its
+/// largest, and, twice over, the record with the push that ends it: once in its framer and once framed.
+pub(crate) const fn reading(record: u64) -> u64 {
+    CHUNK + QUEUED + LARGEST_DECODER + 2 * (record + READ_AHEAD as u64)
+}
 
-/// The most an object source holds beyond its lane: the room, and what the object being read holds.
-pub(crate) const HELD_BYTES: u64 = ROOM + READING;
+/// The longest record the object being read holds in `bytes`: [`reading`] turned around.
+fn longest_record(bytes: u64) -> u64 {
+    (bytes.saturating_sub(CHUNK + QUEUED + LARGEST_DECODER) / 2).saturating_sub(READ_AHEAD as u64)
+}
 
-/// The longest record read: one record must fit in memory. A longer one, such as a decompression bomb's, makes its
-/// object unreadable, which leaves its message to the queue's redrive policy.
-pub const MAX_RECORD_BYTES: u64 = 64 * 1024 * 1024;
+/// The most an object source holds beyond its lane: the room, and its reserve, which holds what the object being read
+/// holds with a record of [`PAYLOAD_RESERVE`].
+pub(crate) const HELD_BYTES: u64 = ROOM + reading(PAYLOAD_RESERVE);
 
 /// What a queue announces and is told: received messages, kept hidden while held, deleted when done.
 /// Shared, because a receive waits on a thread of its own while the source extends and deletes.
@@ -192,7 +195,11 @@ pub struct ObjectRef {
 }
 
 /// Opens `config` as a live source.
-pub fn open(config: &ObjectSourceConfig, secrets: &HeldSecrets) -> Result<Box<dyn Source>, IoError> {
+pub fn open(
+    config: &ObjectSourceConfig,
+    secrets: &HeldSecrets,
+    sources: &Arc<MemoryBank>,
+) -> Result<Box<dyn Source>, IoError> {
     let runtime = crate::io::objects::runtime()?;
     let entered = runtime.clone();
     let (queue, stores): (Arc<dyn Queue>, Stores) = match &config.queue {
@@ -302,7 +309,8 @@ pub fn open(config: &ObjectSourceConfig, secrets: &HeldSecrets) -> Result<Box<dy
         runtime,
         config.framing.clone(),
         config.visibility,
-        MAX_RECORD_BYTES,
+        sources,
+        PAYLOAD_RESERVE,
     )?;
     Ok(Box::new(match &config.avro {
         Some(avro) => source.reading_avro(crate::io::avro::AvroReader::new(avro, config.tls.as_ref(), secrets)?),
@@ -379,7 +387,9 @@ pub struct ObjectSource {
     /// The partitions of objects ended since the last poll, whose schemas go once that poll's values are read.
     ended: Vec<i32>,
     visibility: Duration,
-    max_record: u64,
+    /// The longest record its reserve holds, and the longest Avro block it reads, which is read whole before it is
+    /// counted and so cannot borrow.
+    reserved_record: u64,
     held: HeldMap,
     /// Stops the thread that extends `held` when dropped, and that thread.
     keeper: Option<(Sender<()>, std::thread::JoinHandle<()>)>,
@@ -395,9 +405,10 @@ pub struct ObjectSource {
     waiting: VecDeque<(u64, ObjectRef)>,
     /// Objects being fetched, in the order they are read, with the message that named each.
     ahead: VecDeque<(u64, ObjectRef, Fetched)>,
-    /// What the objects fetched hold together, shared with their fetches: the room for those fetched ahead, and what
-    /// the one being read holds of it or above it.
-    holdings: Arc<Holdings>,
+    /// The room the objects fetched ahead share, a bank of their own: what they hold never waits on another source.
+    room: Arc<MemoryAccount>,
+    /// What the object being read holds: its reserve, and what it borrows of the sources' bank.
+    account: Arc<MemoryAccount>,
     /// How many objects to fetch ahead, from 1 to [`AHEAD`]. When an object is opened it doubles if that object had
     /// nothing ready for the reader, and falls by one if its fetch had to wait for the reader.
     ahead_target: usize,
@@ -422,15 +433,17 @@ pub struct ObjectSource {
 
 impl ObjectSource {
     /// Reads what `queue` announces from the store `stores` gives for each bucket, on `runtime`. A message is received
-    /// hidden for `visibility`, and extended before that runs out while it is held. An object with a record longer
-    /// than `max_record` bytes is unreadable; [`MAX_RECORD_BYTES`] but in tests.
+    /// hidden for `visibility`, and extended before that runs out while it is held. Its reserve in `sources` holds the
+    /// object being read with a record of `reserved_record` bytes; a longer record borrows, and one longer than it
+    /// could ever hold makes its object unreadable, which leaves its message to the queue's redrive policy.
     pub fn new(
         queue: Arc<dyn Queue>,
         stores: Stores,
         runtime: Arc<tokio::runtime::Runtime>,
         framing: Framing,
         visibility: Duration,
-        max_record: u64,
+        sources: &Arc<MemoryBank>,
+        reserved_record: u64,
     ) -> Result<ObjectSource, IoError> {
         let held = HeldMap::default();
         let (stop, stopped) = std::sync::mpsc::channel();
@@ -451,7 +464,7 @@ impl ObjectSource {
             avro: None,
             ended: Vec::new(),
             visibility,
-            max_record,
+            reserved_record,
             held,
             keeper: Some((stop, thread)),
             lag,
@@ -460,7 +473,9 @@ impl ObjectSource {
             next_message: 0,
             waiting: VecDeque::new(),
             ahead: VecDeque::new(),
-            holdings: Arc::new(Holdings::within(ROOM as usize, READING as usize)),
+            room: MemoryBank::new(ROOM as usize).open(0),
+            // A reserve fits in `usize` wherever a record of it could be held.
+            account: sources.open(usize::try_from(reading(reserved_record)).unwrap_or(usize::MAX)),
             ahead_target: 1,
             current: None,
             reads: HashMap::new(),
@@ -658,11 +673,14 @@ impl ObjectSource {
         let partition = self.next_partition;
         self.next_partition = self.next_partition.wrapping_add(1);
         let cutting = match self.avro {
-            Some(_) => Cutting::Avro(partition as u32, self.max_record),
-            None => Cutting::Frames(Framer::refusing(self.framing.clone(), self.max_record as usize)),
+            Some(_) => Cutting::Avro(partition as u32, self.reserved_record),
+            None => {
+                let longest = longest_record(self.account.largest() as u64);
+                Cutting::Frames(Framer::refusing(self.framing.clone(), usize::try_from(longest).unwrap_or(usize::MAX)))
+            }
         };
         let (tx, blocks) = std::sync::mpsc::channel();
-        let shared = Arc::new(Shared::new(self.holdings.clone()));
+        let shared = Arc::new(Shared::new(self.room.clone(), self.account.clone()));
         let (runtime, version, counted) = (self.runtime.clone(), object.version.clone(), shared.clone());
         std::thread::Builder::new()
             .name("object-source-fetch".to_string())
@@ -940,7 +958,7 @@ impl Source for ObjectSource {
             .iter()
             .map(|c| &c.fetched)
             .chain(self.ahead.iter().map(|(_, _, f)| f));
-        Some(untaken + fetches.map(|f| f.shared.waiting().counted.total() as u64).sum::<u64>())
+        Some(untaken + fetches.map(|f| f.shared.waiting().held()).sum::<u64>())
     }
 
     /// The queue's depth, as its sampler last measured it. Never a call to the queue on this thread.
@@ -1022,7 +1040,7 @@ fn fetch(
 }
 
 /// Frames `lines` into records with `framer`, sending each block's records as they are framed, and first taking what
-/// they hold of `shared`'s holdings. Err says why the object is unreadable: a record the framer refuses, one over the longest, or one the
+/// they hold of what `shared` may hold. Err says why the object is unreadable: a record the framer refuses, one over the longest, or one the
 /// object ends partway through.
 fn frames(
     lines: &mut dyn BufRead,
@@ -1182,35 +1200,59 @@ struct Shared {
     waiting: Mutex<Waiting>,
     /// Told when the reader takes a chunk or is gone.
     taken: Condvar,
+    /// Told when its object becomes the one read, or its reader is gone: a fetch waiting for room looks again.
+    changed: tokio::sync::Notify,
     /// The fetch found [`QUEUED`] bytes waiting and waited for the reader to take some.
     stalled: AtomicBool,
-    /// Whether its object is the one being read, which takes of the holdings' reserve where the room is spent.
+    /// Whether its object is the one being read, which takes of `reading` rather than `ahead`.
     current: AtomicBool,
-    /// What the objects its source fetches hold together.
-    holdings: Arc<Holdings>,
+    /// The room the objects its source fetches ahead share.
+    ahead: Arc<MemoryAccount>,
+    /// What the object being read takes of the sources' bank, above its reserve.
+    reading: Arc<MemoryAccount>,
 }
 
-#[derive(Default)]
 struct Waiting {
     /// The bytes of records sent and not yet taken.
     bytes: u64,
     /// The reader is dropped, so nothing more is taken.
     gone: bool,
-    /// What the fetch has taken of its source's holdings: what it holds, and the records it sent and are not yet
+    /// What the fetch took while its object was fetched ahead: what it holds, and the records it sent and are not yet
     /// taken.
-    counted: Counted,
-    /// Whether it holds the holdings' turn, which only the object being read takes.
-    turn: bool,
+    ahead: MemoryGrant,
+    /// What it took once its object was the one read.
+    reading: MemoryGrant,
+}
+
+impl Waiting {
+    fn held(&self) -> u64 {
+        (self.ahead.bytes() + self.reading.bytes()) as u64
+    }
+
+    /// Gives back `bytes` it holds, what it took ahead first, so the room ahead is free for the next fetch soonest.
+    fn give(&mut self, bytes: u64) {
+        let bytes = usize::try_from(bytes).expect("it gives back no more than it holds");
+        let ahead = bytes.min(self.ahead.bytes());
+        drop(self.ahead.split(ahead));
+        drop(self.reading.split(bytes - ahead));
+    }
 }
 
 impl Shared {
-    fn new(holdings: Arc<Holdings>) -> Shared {
+    fn new(ahead: Arc<MemoryAccount>, reading: Arc<MemoryAccount>) -> Shared {
         Shared {
-            waiting: Mutex::default(),
+            waiting: Mutex::new(Waiting {
+                bytes: 0,
+                gone: false,
+                ahead: ahead.grant(),
+                reading: reading.grant(),
+            }),
             taken: Condvar::default(),
+            changed: tokio::sync::Notify::new(),
             stalled: AtomicBool::default(),
             current: AtomicBool::default(),
-            holdings,
+            ahead,
+            reading,
         }
     }
 
@@ -1223,35 +1265,57 @@ impl Shared {
         self.waiting().bytes
     }
 
-    /// Takes `bytes` more of the holdings, waiting on `runtime` until they fit: while its object is fetched ahead, in
-    /// the room; once it is the one read, of the reserve too, which is sized for what that object holds at most
-    /// ([`READING`]). Err once its reader is gone.
+    /// Takes `bytes` more, waiting on `runtime` until they fit: while its object is fetched ahead, in the room ahead;
+    /// once it is the one read, of its reserve and what the sources' bank lends. Err once its reader is gone, or when
+    /// the object being read needs more than its source could ever hold.
     fn hold(&self, bytes: u64, runtime: &tokio::runtime::Runtime) -> Result<(), String> {
-        // More than the room and the reserve could ever hold never fits.
         let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
-        if !self
-            .holdings
-            .could_hold(self.waiting().counted.total().saturating_add(bytes))
-        {
-            return Err(format!("it needs {bytes} bytes more than the source may hold"));
-        }
         loop {
-            let mut freed = std::pin::pin!(self.holdings.freed.notified());
-            freed.as_mut().enable();
-            let mut waiting = self.waiting();
-            if waiting.gone {
-                return Err(READER_GONE.to_string());
+            // Enabled before it looks, so a change between the look and the wait still wakes it.
+            let mut changed = std::pin::pin!(self.changed.notified());
+            changed.as_mut().enable();
+            let current = self.current.load(Ordering::Relaxed);
+            {
+                let waiting = self.waiting();
+                if waiting.gone {
+                    return Err(READER_GONE.to_string());
+                }
+                // Each take is a grant of its own, so what it already holds is added here.
+                let most = self.reading.largest();
+                if current && waiting.reading.bytes().saturating_add(bytes) > most {
+                    return Err(format!(
+                        "it needs {} bytes, more than the {most} bytes this worker can hold for it",
+                        waiting.reading.bytes().saturating_add(bytes)
+                    ));
+                }
             }
-            let Waiting { counted, turn, .. } = &mut *waiting;
-            let took = match self.current.load(Ordering::Relaxed) {
-                true => self.holdings.take(bytes, counted, turn),
-                false => self.holdings.take_shared(bytes, counted),
+            let account = match current {
+                true => &self.reading,
+                false => &self.ahead,
             };
-            if took {
-                return Ok(());
+            let took = runtime.block_on(async {
+                tokio::select! {
+                    took = account.take(bytes) => Some(took),
+                    () = changed.as_mut() => None,
+                }
+            });
+            match took {
+                Some(Ok(grant)) => {
+                    let mut waiting = self.waiting();
+                    if waiting.gone {
+                        return Err(READER_GONE.to_string());
+                    }
+                    match current {
+                        true => waiting.reading.join(grant),
+                        false => waiting.ahead.join(grant),
+                    }
+                    return Ok(());
+                }
+                Some(Err(too_large)) if current => return Err(format!("it needs {too_large}")),
+                // More than the room ahead: it waits to be the one read.
+                Some(Err(_)) => runtime.block_on(changed),
+                None => {}
             }
-            drop(waiting);
-            runtime.block_on(freed);
         }
     }
 
@@ -1260,9 +1324,7 @@ impl Shared {
         let mut waiting = self.waiting();
         // Once its reader is gone, everything it held is given back already.
         if !waiting.gone {
-            let part = waiting.counted.split_off(bytes as usize);
-            drop(waiting);
-            self.holdings.give(part);
+            waiting.give(bytes);
         }
     }
 
@@ -1291,19 +1353,18 @@ impl Shared {
         }
     }
 
-    /// Its object is the one being read now, so it takes of the reserve where the room is spent.
+    /// Its object is the one being read now, so it takes of its reserve and the sources' bank.
     fn make_current(&self) {
         self.current.store(true, Ordering::Relaxed);
-        self.holdings.freed.notify_waiters();
+        self.changed.notify_waiters();
     }
 
     /// The reader took `bytes` of records it sent.
     fn take_queued(&self, bytes: u64) {
         let mut waiting = self.waiting();
         waiting.bytes -= bytes;
-        let part = waiting.counted.split_off(bytes as usize);
+        waiting.give(bytes);
         drop(waiting);
-        self.holdings.give(part);
         self.taken.notify_one();
     }
 
@@ -1313,26 +1374,20 @@ impl Shared {
         if waiting.gone {
             return;
         }
-        let held = waiting.counted.total() - waiting.bytes as usize;
-        let part = waiting.counted.split_off(held);
-        drop(waiting);
-        self.holdings.give(part);
+        let held = waiting.held() - waiting.bytes;
+        waiting.give(held);
     }
 
     /// Its reader is gone: everything it took is given back, what it queued dropped, and its fetch, should it wait for
-    /// the holdings or the reader, ends.
+    /// room or the reader, ends.
     fn forget(&self) {
         let mut waiting = self.waiting();
         waiting.gone = true;
         waiting.bytes = 0;
-        let counted = std::mem::take(&mut waiting.counted);
-        let turn = std::mem::take(&mut waiting.turn);
+        waiting.ahead = self.ahead.grant();
+        waiting.reading = self.reading.grant();
         drop(waiting);
-        self.holdings.give(counted);
-        if turn {
-            self.holdings.release();
-        }
-        self.holdings.freed.notify_waiters();
+        self.changed.notify_waiters();
         self.taken.notify_one();
     }
 }
@@ -1606,17 +1661,29 @@ mod tests {
     use super::*;
     use std::io::Write;
 
-    /// Fetches sharing one source's holdings, and the runtime they wait on.
-    fn fetches() -> (Arc<Holdings>, Arc<Shared>, Arc<Shared>, Arc<tokio::runtime::Runtime>) {
-        let holdings = Arc::new(Holdings::within(ROOM as usize, READING as usize));
+    /// What one source's fetches hold: the room ahead and the account of the object being read.
+    struct Accounts(Arc<MemoryAccount>, Arc<MemoryAccount>);
+
+    impl Accounts {
+        fn held(&self) -> u64 {
+            (self.0.held() + self.1.held()) as u64
+        }
+    }
+
+    /// Fetches of one source, whose object being read holds its reserve and nothing more, and the runtime they wait
+    /// on.
+    fn fetches() -> (Accounts, Arc<Shared>, Arc<Shared>, Arc<tokio::runtime::Runtime>) {
+        let room = MemoryBank::new(ROOM as usize).open(0);
+        let account = MemoryBank::new(0).open(reading(PAYLOAD_RESERVE) as usize);
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
+            .enable_time()
             .build()
             .unwrap();
         (
-            holdings.clone(),
-            Arc::new(Shared::new(holdings.clone())),
-            Arc::new(Shared::new(holdings)),
+            Accounts(room.clone(), account.clone()),
+            Arc::new(Shared::new(room.clone(), account.clone())),
+            Arc::new(Shared::new(room, account)),
             Arc::new(runtime),
         )
     }
@@ -1626,7 +1693,7 @@ mod tests {
 
     #[test]
     fn a_fetch_ahead_waits_for_room_until_its_object_is_read() {
-        let (holdings, first, second, runtime) = fetches();
+        let (accounts, first, second, runtime) = fetches();
         first.hold(ROOM - CHUNK, &runtime).unwrap();
         let waiter = {
             let (second, runtime) = (second.clone(), runtime.clone());
@@ -1637,18 +1704,18 @@ mod tests {
         second.make_current();
         waiter.join().unwrap().unwrap();
         assert_eq!(
-            holdings.held() as u64,
+            accounts.held(),
             ROOM + CHUNK,
             "the object read holds above the room"
         );
         first.release();
         second.release();
-        assert_eq!(holdings.held(), 0);
+        assert_eq!(accounts.held(), 0);
     }
 
     #[test]
     fn a_fetch_ahead_waiting_for_room_ends_once_its_reader_is_gone() {
-        let (holdings, first, second, runtime) = fetches();
+        let (accounts, first, second, runtime) = fetches();
         first.hold(ROOM, &runtime).unwrap();
         first.waiting().bytes += ROOM;
         let waiter = {
@@ -1659,35 +1726,35 @@ mod tests {
         second.forget();
         assert_eq!(waiter.join().unwrap(), Err(READER_GONE.to_string()));
         first.release();
-        assert_eq!(holdings.held() as u64, ROOM, "records queued are held until taken");
+        assert_eq!(accounts.held(), ROOM, "records queued are held until taken");
         first.forget();
-        assert_eq!(holdings.held(), 0, "what a reader never took is given back with it");
+        assert_eq!(accounts.held(), 0, "what a reader never took is given back with it");
     }
 
     #[test]
     fn a_fetch_that_could_never_hold_what_it_needs_ends() {
-        let (holdings, first, _, runtime) = fetches();
+        let (accounts, first, _, runtime) = fetches();
         first.make_current();
-        first.hold(READING, &runtime).unwrap();
+        first.hold(reading(PAYLOAD_RESERVE), &runtime).unwrap();
         assert!(first.hold(ROOM + 1, &runtime).is_err(), "it would wait forever");
         first.forget();
-        assert_eq!(holdings.held(), 0);
+        assert_eq!(accounts.held(), 0);
     }
 
     #[test]
     fn a_fetch_whose_reader_went_while_it_framed_gives_back_nothing_twice() {
-        let (holdings, first, _, runtime) = fetches();
+        let (accounts, first, _, runtime) = fetches();
         first.hold(CHUNK, &runtime).unwrap();
         first.forget();
         first.free(CHUNK);
         assert_eq!(first.queue(1), Err(READER_GONE.to_string()));
         first.release();
-        assert_eq!(holdings.held(), 0);
+        assert_eq!(accounts.held(), 0);
     }
 
     #[test]
     fn what_the_reader_takes_makes_room_for_a_fetch_ahead() {
-        let (holdings, first, second, runtime) = fetches();
+        let (accounts, first, second, runtime) = fetches();
         first.hold(ROOM, &runtime).unwrap();
         first.waiting().bytes += ROOM;
         let waiter = {
@@ -1698,7 +1765,7 @@ mod tests {
         assert!(!waiter.is_finished(), "a fetch ahead took more than the room");
         first.take_queued(CHUNK);
         waiter.join().unwrap().unwrap();
-        assert_eq!(holdings.held() as u64, ROOM);
+        assert_eq!(accounts.held(), ROOM);
     }
 
     #[test]

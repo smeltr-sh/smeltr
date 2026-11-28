@@ -28,7 +28,9 @@ use smeltr::format::encoding::Encoding;
 use smeltr::io::framing::Framing;
 use smeltr::io::framing::{ByteOrder, Counts, LengthPrefix};
 use smeltr::io::line_breaker::LineBreaker;
-use smeltr::io::object_source::{MAX_RECORD_BYTES, Message, ObjectRef, ObjectSource, Queue};
+use smeltr::io::PAYLOAD_RESERVE;
+use smeltr::io::object_source::{Message, ObjectRef, ObjectSource, Queue};
+use smeltr::memory_bank::MemoryBank;
 use smeltr::io::settings::{AfterCommit, ListPlace, ListStart, ObjectQueue, ObjectSourceConfig, SecretRef, SourceKind};
 use smeltr::io::{CommitMap, IoError, Source, SourceRecord, TopicPartition};
 
@@ -2008,7 +2010,8 @@ fn offline_seed(seed: u64, reached: &mut Reached, runtime: &Arc<tokio::runtime::
                 runtime.clone(),
                 framing,
                 visibility,
-                MAX_RECORD_BYTES,
+                &MemoryBank::new(0),
+                PAYLOAD_RESERVE,
             )
             .map_err(|e| format!("no source: {e:?}"))?;
             Ok(Box::new(reading(source, avro.as_ref())?) as Box<dyn Source>)
@@ -2036,7 +2039,8 @@ fn in_memory(
         runtime.clone(),
         c.framing.clone(),
         c.visibility,
-        MAX_RECORD_BYTES,
+        &MemoryBank::new(0),
+        PAYLOAD_RESERVE,
     )
     .map_err(|e| format!("no source: {e:?}"))?;
     Ok(Box::new(reading(source, c.avro.as_ref())?))

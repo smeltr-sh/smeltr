@@ -50,7 +50,7 @@ pub fn receiver(listen: SocketAddr, signal: Signal) -> Box<dyn Source> {
     };
     let registry = Arc::new(smeltr::metrics::Metrics::new());
     let subjects = Arc::new(smeltr::metrics::Subjects::default());
-    build_source(&SourceKind::Receiver(config), &registry, &subjects, &secrets, None).expect("opens")
+    build_source(&SourceKind::Receiver(config), &registry, &subjects, &secrets, &smeltr::memory_bank::MemoryBank::new(0)).expect("opens")
 }
 
 /// POSTs `body`, an OTLP export of `content_type`, to `at`, and answers the status.

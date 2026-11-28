@@ -33,7 +33,6 @@ pub mod files;
 pub mod framing;
 mod gzip;
 pub(crate) mod hec;
-mod holdings;
 pub mod http;
 mod http_api;
 pub mod http_post;
@@ -80,6 +79,10 @@ mod vended;
 
 pub use stored::{Cells, RecordObject, SourceFields, raw_object, unclaimed_of, value_at};
 
+/// The largest payload every worker takes from one source: what a source's reserve is sized to hold whatever the
+/// others hold. A larger payload borrows the rest from the sources' memory bank.
+pub const PAYLOAD_RESERVE: u64 = 64 * 1024 * 1024;
+
 /// Opens `kind` as a live source. `secrets` is what this worker can obtain a credential from; one it cannot is an
 /// error here, never a connection that silently fails to authenticate. A metrics source labels its subjects by the
 /// names in `subjects`. A receiver borrows above its reserve from `sources`, the bank the deployment's sources share.
@@ -97,7 +100,7 @@ pub fn build_source(
             crate::metrics::MetricsSource::new(registry.clone(), *cfg).with_subjects(subjects.clone()),
         )),
         SourceKind::Logs(cfg) => Ok(Box::new(logs::LogsSource::new(*cfg))),
-        SourceKind::Objects(cfg) => object_source::open(cfg, secrets),
+        SourceKind::Objects(cfg) => object_source::open(cfg, secrets, sources),
         SourceKind::Api(cfg) => api::open(cfg, secrets),
         SourceKind::Receiver(cfg) => receiver::open(cfg, secrets, sources),
         SourceKind::Sql(cfg) => match &cfg.database {

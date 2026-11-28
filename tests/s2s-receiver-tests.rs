@@ -47,7 +47,7 @@ fn receiver(listen: SocketAddr, token: Option<&str>, tls: Option<Tls>, secrets: 
     };
     let registry = Arc::new(smeltr::metrics::Metrics::new());
     let subjects = Arc::new(smeltr::metrics::Subjects::default());
-    build_source(&SourceKind::Receiver(config), &registry, &subjects, secrets, None).expect("opens")
+    build_source(&SourceKind::Receiver(config), &registry, &subjects, secrets, &smeltr::memory_bank::MemoryBank::new(0)).expect("opens")
 }
 
 fn nothing_arrives(source: &mut Box<dyn Source>) {
@@ -696,7 +696,7 @@ fn hec_receiver(listen: SocketAddr, max: usize) -> Box<dyn Source> {
     };
     let registry = Arc::new(smeltr::metrics::Metrics::new());
     let subjects = Arc::new(smeltr::metrics::Subjects::default());
-    build_source(&SourceKind::Receiver(config), &registry, &subjects, &secrets, None).expect("opens")
+    build_source(&SourceKind::Receiver(config), &registry, &subjects, &secrets, &smeltr::memory_bank::MemoryBank::new(0)).expect("opens")
 }
 
 const ACKER: &str = "7c1e9b04-2d6f-4a8e-b3c5-9f0a1d2e3b4c";

@@ -761,7 +761,7 @@ fn a_postgres_source_from_a_bundle_reads_its_record_and_resumes() {
             &Arc::new(smeltr::metrics::Metrics::new()),
             &Arc::new(smeltr::metrics::Subjects::default()),
             &secrets,
-            None,
+            &smeltr::memory_bank::MemoryBank::new(0),
         )
         .expect("opens")
     };

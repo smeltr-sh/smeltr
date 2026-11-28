@@ -111,7 +111,7 @@ impl MemoryBank {
 
     /// An account that keeps `reserve` bytes of the capacity for itself. It never fails: where the reserves exceed
     /// the capacity, the bank lends nothing, and `fit` has warned that the deployment does not fit its worker.
-    pub(crate) fn open(self: &Arc<Self>, reserve: usize) -> Arc<MemoryAccount> {
+    pub fn open(self: &Arc<Self>, reserve: usize) -> Arc<MemoryAccount> {
         let mut state = self.state.lock();
         let id = state.id();
         state.reserved += reserve;
@@ -140,7 +140,7 @@ impl MemoryBank {
 }
 
 /// What one source or egress queue holds of its stage's bank. Shared by its takers, such as a receiver's connections.
-pub(crate) struct MemoryAccount {
+pub struct MemoryAccount {
     bank: Arc<MemoryBank>,
     id: u64,
     reserve: usize,
@@ -215,6 +215,12 @@ impl MemoryAccount {
         let mut state = self.bank.state.lock();
         state.prune(Instant::now());
         self.reserve + state.share(self.id, self.bank.capacity)
+    }
+
+    /// The most one grant of it could ever hold: its reserve and all the bank lends. Growing past it is
+    /// [`TooLarge`].
+    pub(crate) fn largest(&self) -> usize {
+        self.reserve + self.bank.state.lock().lendable(self.bank.capacity)
     }
 
     /// What its grants hold now.
