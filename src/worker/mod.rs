@@ -1169,7 +1169,7 @@ fn spawn_reader(
     kind: &crate::io::settings::SourceKind,
     shared: &Shared,
     depth: Depth,
-    secrets: &crate::topology::secrets::HeldSecrets,
+    secrets: &crate::io::secrets::HeldSecrets,
 ) -> Result<(ReaderHandle, Arc<Lane>), String> {
     let mut source: Box<dyn crate::io::Source> = match kind.single_worker() {
         Some(place) => {
@@ -1969,7 +1969,7 @@ fn build_heartbeat_request(
     deployed: Option<&child::RuntimeState>,
     window: &Window,
     seq: u64,
-    secrets: &crate::topology::secrets::HeldSecrets,
+    secrets: &crate::io::secrets::HeldSecrets,
 ) -> HeartbeatRequest {
     let Reporting {
         worker_id,
@@ -2233,7 +2233,7 @@ pub fn run_worker(mut config: WorkerConfig) {
         repo_dir,
         captures,
         registry,
-        secrets: Mutex::new(crate::topology::secrets::HeldSecrets::default()),
+        secrets: Mutex::new(crate::io::secrets::HeldSecrets::default()),
         last_contact: Mutex::new(None),
         heartbeat_failing: Default::default(),
         log_levels: Default::default(),
@@ -2462,7 +2462,7 @@ struct Supervisor {
     registry: Arc<Metrics>,
     /// The credentials this worker can obtain. Worker-local ones are its own environment and are there from the
     /// start; the leader's arrive on the heartbeat and are read by a deployment deciding whether it can start.
-    secrets: Mutex<crate::topology::secrets::HeldSecrets>,
+    secrets: Mutex<crate::io::secrets::HeldSecrets>,
     /// When the leader last answered. `None` until it has answered once, which is what gates everything else:
     /// a worker runs nothing until it has checked in, and its clone buys speed rather than independence.
     last_contact: Mutex<Option<Instant>>,
@@ -2762,9 +2762,9 @@ impl Invitations {
 
 /// What the supervisor learned by loading a target it is about to run.
 struct Validated {
-    named: Vec<crate::topology::secrets::NamedSecret>,
+    named: Vec<crate::io::secrets::NamedSecret>,
     /// Every certificate the target names, which it runs at the version this worker holds.
-    presented: Vec<crate::topology::secrets::NamedCertificate>,
+    presented: Vec<crate::io::secrets::NamedCertificate>,
     /// The version of each certificate in `presented` that was checked, by name.
     checked: std::collections::HashMap<String, i64>,
     /// Every source the target reads. A cold capture this process opened against one of them ends when the
@@ -4938,7 +4938,7 @@ fn load_target(
     repo_dir: &Path,
     commit: &str,
     group_id: &str,
-    secrets: &crate::topology::secrets::HeldSecrets,
+    secrets: &crate::io::secrets::HeldSecrets,
 ) -> Result<(LoadedSystem, Arc<crate::topology::CompiledTopology>, ContentId), String> {
     // Whether the commit holds this group at all, which is what tells an unauthored group from an unreadable one.
     let content = content_id(repo_dir, commit, group_id)?;
@@ -5057,7 +5057,7 @@ fn serve_capture(
     captures: &Arc<capture::Captures>,
     invitation: crate::heartbeat::CaptureInvitation,
     registry: &Arc<Metrics>,
-    secrets: &crate::topology::secrets::HeldSecrets,
+    secrets: &crate::io::secrets::HeldSecrets,
 ) {
     for admitted in captures.admit(std::slice::from_ref(&invitation)) {
         if let Some(destination) = &admitted.invitation.destination {
@@ -6414,7 +6414,7 @@ mod tests {
             repo_dir: repo_dir(&state_dir),
             captures: Arc::new(capture::Captures::default()),
             registry: Arc::new(Metrics::new()),
-            secrets: Mutex::new(crate::topology::secrets::HeldSecrets::default()),
+            secrets: Mutex::new(crate::io::secrets::HeldSecrets::default()),
             last_contact: Mutex::new(None),
             heartbeat_failing: Default::default(),
             log_levels: Default::default(),

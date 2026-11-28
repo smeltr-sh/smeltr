@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use smeltr::core::column::DataType;
 use smeltr::io::postgres::{PostgresConnection, PostgresDriver};
+use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{SecretRef, Tls};
 use smeltr::io::sql::{Dialect, Poll, Query, ReadFrom, Statement};
 use smeltr::io::sql_source::Encrypted;
@@ -22,7 +23,6 @@ use smeltr::io::trust::Side;
 use smeltr::io::values::Value;
 use smeltr::io::{CommitMap, Progress, RecordObject, Source, SourceRecord, TopicPartition};
 use smeltr::plan::fields::SourceMeta;
-use smeltr::topology::secrets::HeldSecrets;
 
 const OWNER: &str = "smeltr";
 const READER: &str = "smeltr_reader";

@@ -667,7 +667,7 @@ fn a_bulk_request_asks_only_for_what_the_answer_is_read_for() {
         .unwrap();
         format!("{} {} HTTP/1.1", head.method, head.path)
     });
-    let config = smeltr::io::http::agent_config(None, &smeltr::topology::secrets::HeldSecrets::default()).unwrap();
+    let config = smeltr::io::http::agent_config(None, &smeltr::io::secrets::HeldSecrets::default()).unwrap();
     let mut transport = smeltr::io::elastic::transport(&url, None, &config);
     transport
         .post(Elastic::new("i").path(), b"{}\n", Duration::from_secs(5))
@@ -697,7 +697,7 @@ fn a_loopback_destination_skips_the_environment_proxy() {
         conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\nConnection: close\r\n\r\n{\"errors\":false}")
             .unwrap();
     });
-    let config = smeltr::io::http::agent_config(None, &smeltr::topology::secrets::HeldSecrets::default()).unwrap();
+    let config = smeltr::io::http::agent_config(None, &smeltr::io::secrets::HeldSecrets::default()).unwrap();
     smeltr::io::elastic::transport(&url, None, &config)
         .post(Elastic::new("i").path(), b"{}\n", Duration::from_secs(5))
         .unwrap();

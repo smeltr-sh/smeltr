@@ -898,18 +898,42 @@ impl WriteOptions {
     }
 }
 
+/// The columns a file of `schema` is written with: the schema's own, then the computed ones.
+fn file_schema(schema: &Schema) -> Arc<ArrowSchema> {
+    let own = schema.written.as_ref().unwrap_or(&schema.arrow);
+    if schema.computed.is_empty() {
+        return own.clone();
+    }
+    let fields: Vec<Arc<Field>> = (own.fields().iter().cloned())
+        .chain(schema.computed.iter().map(|c| c.field()))
+        .collect();
+    Arc::new(ArrowSchema::new_with_metadata(fields, own.metadata().clone()))
+}
+
+/// What the columns' codecs of a file of `schema` hold while a row group is in progress.
+pub(crate) fn codec_bytes(schema: &Schema, options: &WriteOptions) -> usize {
+    let props = options.properties();
+    let converted = (ArrowSchemaConverter::new().with_coerce_types(props.coerce_types()))
+        .convert(&file_schema(schema))
+        .expect("a writable schema");
+    columns_codec_bytes(converted.num_columns(), &props)
+}
+
+/// What the codecs of `columns`, written with `props`, hold while a row group is in progress. Each column compresses its pages
+/// with a codec of its own, and zstd's keeps its context between pages.
+fn columns_codec_bytes(columns: usize, props: &WriterProperties) -> usize {
+    match props.compression(&ColumnPath::new(Vec::new())) {
+        Codec::ZSTD(level) => {
+            columns * crate::io::files::zstd_bytes(level.compression_level(), Some(props.data_page_size_limit()))
+        }
+        _ => 0,
+    }
+}
+
 impl FileWriter {
     /// A writer for rows of chunks cut to `schema`, its bytes written as `options` say.
     pub(crate) fn open(schema: &Schema, options: &WriteOptions) -> FileWriter {
-        let own = schema.written.as_ref().unwrap_or(&schema.arrow);
-        let file = if schema.computed.is_empty() {
-            own.clone()
-        } else {
-            let fields: Vec<Arc<Field>> = (own.fields().iter().cloned())
-                .chain(schema.computed.iter().map(|c| c.field()))
-                .collect();
-            Arc::new(ArrowSchema::new_with_metadata(fields, own.metadata().clone()))
-        };
+        let file = file_schema(schema);
         FileWriter {
             written: schema.written.clone(),
             defaults: schema.defaults.clone(),
@@ -948,14 +972,7 @@ impl FileWriter {
         let converted = (ArrowSchemaConverter::new().with_coerce_types(props.coerce_types()))
             .convert(&schema)
             .expect("a writable schema");
-        // Each column compresses its pages with a codec of its own, and zstd's keeps its context between pages.
-        let codec_bytes = match props.compression(&ColumnPath::new(Vec::new())) {
-            Codec::ZSTD(level) => {
-                converted.num_columns()
-                    * crate::io::files::zstd_bytes(level.compression_level(), Some(props.data_page_size_limit()))
-            }
-            _ => 0,
-        };
+        let codec_bytes = columns_codec_bytes(converted.num_columns(), &props);
         if !annotations.is_empty() || variants {
             let root = annotate(&converted.root_schema_ptr(), annotations, variants);
             writer_options = writer_options.with_parquet_schema(SchemaDescriptor::new(root));
