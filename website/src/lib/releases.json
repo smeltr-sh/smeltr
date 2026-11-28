@@ -11,7 +11,8 @@
           "`queued.min.messages` in a Kafka source's properties: a config that sets it is refused, because smeltr now sets it from the source's `fetchBytes`. Remove it from the properties.",
           "Scripts that unpack the release extras: the Linux files have `linux` in their names, such as `smeltr-image-linux.tar.gz` in place of `smeltr-image.tar.gz`. Update the names in the script.",
           "Alerts and dashboards that match `4294967295` in the `function` label of `smeltr_rows_errored_total`: an exception raised while decoding a payload, before any step runs, now has the label `decode`. Match `decode` instead.",
-          "Samples and locked tests saved before 1.4.0: 1.4.0 cannot read them. The Samples page lists each such sample as a file it cannot read, and the Tests page leaves each such test out. Capture each sample and lock each test again after you upgrade."
+          "Samples and locked tests saved before 1.4.0: 1.4.0 cannot read them. The Samples page lists each such sample as a file it cannot read, and the Tests page leaves each such test out. Capture each sample and lock each test again after you upgrade.",
+          "Object, Delta and Iceberg destinations at zstd 20 to 22 (NDJSON, JSON, text or bytes files), or zstd Parquet with very many columns: at the default `bufferBytes` they are refused, because the buffer must now hold twice what one file's compression uses. Saving such a configuration is refused, and after the upgrade a worker refuses one already saved, so it runs nothing until it is fixed. Raise `bufferBytes` before you upgrade, or use zstd 19 or lower."
         ]
       },
       {
