@@ -10,9 +10,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{ConnectionLimits, Receiver, ReceiverConfig, SecretRef, SourceKind};
 use smeltr::io::{CommitMap, Source, SourceRecord, TopicPartition, build_source};
-use smeltr::topology::secrets::HeldSecrets;
 
 use crate::certs::{self, Authority, Issued};
 use crate::harness::fuzz::Rng;

@@ -1356,7 +1356,7 @@ fn hub_execute(plan: &HubPlan, namespace: &str) -> Result<BTreeSet<&'static str>
     check_loaded(plan, stop_at, &config, &mut reached)?;
     let stop = plan.stop.map(|_| cut.as_slice());
 
-    let mut secrets = smeltr::topology::secrets::HeldSecrets::default();
+    let mut secrets = smeltr::io::secrets::HeldSecrets::default();
     secrets.set_stored([("event-hubs".to_string(), 1, EVENT_HUBS_EMULATOR.to_string())]);
     let mut reader = HubReader {
         source: KafkaSource::new(&config, &secrets).map_err(|e| format!("the source did not open: {e}"))?,
