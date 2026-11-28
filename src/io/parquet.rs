@@ -49,7 +49,7 @@ use crate::core::variant::{self, Encoded, Value};
 use crate::format::json;
 use crate::format::record::{self, RecordView};
 use crate::format::tag;
-use crate::plan::topology::Compression;
+use crate::io::settings::Compression;
 
 /// The column an open struct keeps its unclaimed keys in.
 pub(crate) const REST: &str = "rest";
@@ -1624,7 +1624,7 @@ mod tests {
     fn a_file_carries_the_codec_and_the_bloom_filters_asked() {
         let schema = raw_schema();
         let options = WriteOptions {
-            codec: Compression::Gzip(crate::plan::topology::GzipLevel::Zlib(6)),
+            codec: Compression::Gzip(crate::io::settings::GzipLevel::Zlib(6)),
             level: Some(9),
             bloom_filters: vec![(vec!["_raw".into()], 0.05), (vec!["nowhere".into()], 0.05)],
         };
@@ -1636,7 +1636,7 @@ mod tests {
         assert!(column.bloom_filter_offset().is_some(), "a bloom filter for _raw");
         let mut plain = FileWriter::open(
             &schema,
-            &Compression::Gzip(crate::plan::topology::GzipLevel::Zlib(6)).into(),
+            &Compression::Gzip(crate::io::settings::GzipLevel::Zlib(6)).into(),
         );
         plain.write(&rows(&schema, &["a", "b"]));
         assert_eq!(plain.finish().1.row_group(0).column(0).bloom_filter_offset(), None);
@@ -1656,7 +1656,7 @@ mod tests {
         assert_eq!(w.codec_bytes(), 0);
         let mut gzip = FileWriter::open(
             &schema,
-            &Compression::Gzip(crate::plan::topology::GzipLevel::Zlib(6)).into(),
+            &Compression::Gzip(crate::io::settings::GzipLevel::Zlib(6)).into(),
         );
         gzip.write(&rows(&schema, &["a"]));
         assert_eq!(gzip.codec_bytes(), 0, "gzip keeps nothing between pages");

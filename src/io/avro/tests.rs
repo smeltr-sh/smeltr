@@ -8,7 +8,8 @@ use arrow_schema::{DataType as Arrow, Field};
 
 use super::*;
 use crate::io::RecordChunkBuilder;
-use crate::plan::topology::{SecretRef, SourceMeta};
+use crate::io::settings::SecretRef;
+use crate::plan::fields::SourceMeta;
 
 /// The integration tests' fake registry.
 #[allow(dead_code)]
@@ -677,12 +678,12 @@ fn a_read_carries_the_schemas_it_read_with_newest_last() {
 fn an_avro_codec_counts_once_for_each_encoder() {
     use crate::io::files::FileFormat;
     let record = crate::io::parquet::Schema::new(&DataType::Struct(vec![("a".into(), DataType::Str)], false)).unwrap();
-    let format = super::container::AvroFormat::new(vec![record], crate::plan::topology::Compression::Zstd(3)).unwrap();
+    let format = super::container::AvroFormat::new(vec![record], crate::io::settings::Compression::Zstd(3)).unwrap();
     let codecs = format.codec_bytes();
     assert_eq!(codecs.file, 0);
     assert_eq!(
         codecs.encoder,
-        crate::io::files::stream_codec_bytes(crate::plan::topology::Compression::Zstd(3))
+        crate::io::files::stream_codec_bytes(crate::io::settings::Compression::Zstd(3))
     );
     let partition = crate::io::files::Partition {
         part: 0,

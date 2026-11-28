@@ -32,7 +32,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 use super::framing::{Framer, Framing, Malformed, Messages, Truncations};
 use super::receiver::{Closed, Connection, Counted, Cutter, Held, STREAM_STEP};
-use crate::plan::topology::SocketReceiverConfig;
+use crate::io::settings::SocketReceiverConfig;
 
 /// How much one read of the socket takes.
 const READ_STEP: usize = 64 * 1024;

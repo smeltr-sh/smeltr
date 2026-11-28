@@ -30,7 +30,7 @@
 //! began. The commit happens when the interval has passed since the last one, when the bytes held since the last one
 //! reach [`commit_at`] of the egress budget, or when `flush` asks.
 
-use crate::plan::topology::{Compression, GzipLevel};
+use crate::io::settings::{Compression, GzipLevel};
 use crate::sync::Mutex;
 use std::borrow::Cow;
 use std::collections::HashMap;

@@ -11,7 +11,7 @@
 //! and the second receiver.
 
 use smeltr::core::id::DestId;
-use smeltr::plan::topology::{GzipLevel, IgzipLevel};
+use smeltr::io::settings::{GzipLevel, IgzipLevel};
 use smeltr::sync::Mutex;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -26,11 +26,11 @@ use smeltr::io::http::{
 };
 use smeltr::io::otlp::Encoding;
 use smeltr::io::otlp::export::Otlp;
+use smeltr::io::settings::{Compression, DestinationKind, HttpDestinationConfig, OtlpDestinationConfig};
 use smeltr::io::{IoError, OwnedRecord, Rejection, Source, SourceRecord, http_post};
 use smeltr::plan::config::Payload;
-use smeltr::plan::topology::{
-    Compression, DestinationKind, HeldSecrets, HttpDestinationConfig, OtlpDestinationConfig, Signal,
-};
+use smeltr::plan::fields::Signal;
+use smeltr::topology::secrets::HeldSecrets;
 
 use crate::certs;
 use crate::harness::destination::send_and_wait;
