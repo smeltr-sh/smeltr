@@ -4126,6 +4126,67 @@ test('A10: an HTTP destination batches text or bytes as a JSON array of strings'
   ]);
 });
 
+// A10, sources and destinations from a form. Text as lines may refuse a line break; a JSON array of text holds it
+// in its string, so the choice goes.
+test('A10: an HTTP destination of text lines refuses line breaks, and a text array drops the choice', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  await goto(admin, leader, '#/build/destinations');
+  await admin.getByRole('button', { name: '+ Add destination' }).click();
+  const dialog = admin.getByRole('dialog');
+  await dialog.getByRole('button', { name: 'HTTP', exact: true }).click();
+  await dialog.getByRole('textbox', { name: /^id/ }).fill('intake');
+  await dialog.getByRole('textbox', { name: /^url/ }).fill('https://intake.example.com/v1/lines');
+  await expect(dialog.getByRole('combobox', { name: /^newlines/ })).toHaveCount(0);
+  await dialog.getByRole('combobox', { name: /^format/ }).selectOption('text');
+  await dialog.getByRole('combobox', { name: /^newlines/ }).selectOption('refuse');
+  await dialog.screenshot({ path: test.info().outputPath('http-text-newlines.png') });
+  await dialog.getByRole('combobox', { name: /^format/ }).selectOption('textArray');
+  await expect(dialog.getByRole('combobox', { name: /^newlines/ })).toHaveCount(0);
+  await dialog.getByRole('combobox', { name: /^format/ }).selectOption('text');
+  await expect(dialog.getByRole('combobox', { name: /^newlines/ })).toHaveValue('escape');
+  await dialog.getByRole('combobox', { name: /^newlines/ }).selectOption('refuse');
+  await dialog.getByRole('button', { name: 'Add', exact: true }).click();
+  await expect(dialog).toBeHidden();
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+
+  const saved = await api.get(`/api/areas/shared${ON}`);
+  expect(saved.config.destinations).toEqual([
+    {
+      id: 'intake',
+      type: 'http',
+      url: 'https://intake.example.com/v1/lines',
+      format: 'text',
+      newlines: 'refuse',
+    },
+  ]);
+});
+
+// A10, sources and destinations from a form. A text object refuses line breaks as a bytes one does.
+test('A10: an S3 destination of text refuses line breaks', async ({ admin, leader, api }) => {
+  await goto(admin, leader, '#/build/destinations');
+  await admin.getByRole('button', { name: '+ Add destination' }).click();
+  const dialog = admin.getByRole('dialog');
+  await dialog.getByRole('button', { name: 'S3', exact: true }).click();
+  await dialog.getByRole('textbox', { name: /^id/ }).fill('archive');
+  await dialog.getByRole('textbox', { name: /^bucket/ }).fill('archive-zone');
+  await dialog.getByRole('combobox', { name: /^format/ }).selectOption('text');
+  await dialog.getByRole('combobox', { name: /^newlines/ }).selectOption('refuse');
+  await dialog.screenshot({ path: test.info().outputPath('s3-text-newlines.png') });
+  await dialog.getByRole('button', { name: 'Add', exact: true }).click();
+  await expect(dialog).toBeHidden();
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+
+  const saved = await api.get(`/api/areas/shared${ON}`);
+  expect(saved.config.destinations).toMatchObject([
+    { id: 'archive', type: 's3', format: 'text', newlines: 'refuse' },
+  ]);
+});
+
 // A10, sources and destinations from a form. Prometheus remote_write takes the HTTP form's URL, headers and
 // credentials; remote_write fixes the body, so there is no format to pick.
 test('A10: a Prometheus remote_write destination is added from its form, its Authorization as a credential', async ({
