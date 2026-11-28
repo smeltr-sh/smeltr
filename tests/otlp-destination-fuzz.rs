@@ -596,7 +596,9 @@ fn forwarded(
     std::thread::scope(|s| {
         let sent = s.spawn(|| {
             let answer = transport.post(smeltr::io::otlp::http_path(signal), body, Duration::from_secs(10));
-            answer.map_or(0, |r| r.status)
+            answer
+                .unwrap_or_else(|e| panic!("posting to the second receiver: {e}"))
+                .status
         });
         let records = taken(source, || sent.is_finished());
         (sent.join().unwrap(), records)
