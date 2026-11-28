@@ -186,9 +186,8 @@ impl Protocol for Post {
     }
 
     /// The record as JSON, or the text or bytes as they are. Under `lines` each line is one row, so text is kept to
-    /// one line as `newlines` says. In a JSON array text is a JSON string. Bytes that
-    /// share a request with other rows are base64, as JSON holds bytes: a JSON string in an array, a line of their
-    /// own in `lines`.
+    /// one line as `newlines` says. In a JSON array text is a JSON string. Bytes that share a request with other rows
+    /// are base64, as JSON holds bytes: a JSON string in an array, a line of their own in `lines`.
     fn admit(&self, row: &OwnedRecord) -> Result<Item, String> {
         let bytes = match (&row.payload, self.shape) {
             (Payload::Record, _) => row.value.trim_ascii().to_vec(),
