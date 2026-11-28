@@ -51,10 +51,11 @@ use super::parquet::Schema;
 use super::{IoError, OwnedRecord};
 use crate::core::column::DataType;
 use crate::format::json_scan::{Next, Reader};
-use crate::plan::topology::{
-    AssumedRole, AzureAccess, AzureCredential, AzureStore, Cloud, Compression, GcsAccess, GcsStore, HeldSecrets,
-    ObjectFormat, ObjectsDestinationConfig, Records, S3Access, S3Store, Tls,
+use crate::io::settings::{
+    AssumedRole, AzureAccess, AzureCredential, AzureStore, Cloud, Compression, GcsAccess, GcsStore, ObjectFormat,
+    ObjectsDestinationConfig, Records, S3Access, S3Store, Tls,
 };
+use crate::topology::secrets::HeldSecrets;
 
 /// The placeholders a configured prefix may hold, each filled from the write time.
 const PLACEHOLDERS: [char; 5] = ['Y', 'm', 'd', 'H', 'M'];
@@ -599,11 +600,6 @@ impl Aws {
             .build()
             .map_err(|e| IoError::transient(format!("s3 bucket {bucket}: {e}")))?;
         Ok(Arc::new(store))
-    }
-
-    /// The region every request is signed for.
-    pub fn region(&self) -> &str {
-        &self.region
     }
 
     /// Signs `request` for `service` with the current credentials.
@@ -1196,7 +1192,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::plan::topology::SecretRef;
+    use crate::io::settings::SecretRef;
 
     #[test]
     fn a_prefix_fills_its_placeholders_from_the_write_time() {

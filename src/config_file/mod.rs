@@ -1,6 +1,6 @@
 //! The config file: JSON in, a runnable topology out.
 //!
-//! `plan::config`/`plan::topology` key everything by small integer ids, which is what the compiler and the per-row
+//! `plan::config`, `io::settings` and `topology` key everything by small integer ids, which is what the compiler and the per-row
 //! destination bitmask need and what a file must not use: an integer id shifts when a source is inserted mid-list.
 //! `dto` is the file's own shape, keyed by string ids the GUI assigns and keeps stable; `load` converts it to the
 //! compiler's shape, allocating integer ids deterministically. That direction is the only one: a save edits the DTOs
@@ -45,8 +45,9 @@ use std::sync::Arc;
 use crate::core::column::DataType;
 use crate::core::error::ExceptionKind;
 use crate::core::id::{DestId, FunctionId};
+use crate::io::settings::{DestinationKind, Records};
 use crate::plan::config::{Answer, CompileError, PipelineConfig};
-use crate::plan::topology::{CompiledTopology, DestinationKind, Records, TopologyConfig};
+use crate::topology::{CompiledTopology, TopologyConfig};
 
 pub use bundle::{
     BundleError, DirFileSet, FileSet, GROK_PATTERNS_FILE, GROUPS_DIR, LOOKUPS_DIR, PIPELINES_DIR, RawBundle,
@@ -87,16 +88,11 @@ pub use test::{
 
 /// The `"version"` this build writes and reads. A change to the format bumps it and adds a converter from the
 /// version before it, so a file nobody has saved since still loads (`docs/architecture/control-plane.md`, Upgrades).
-pub const CURRENT_VERSION: u32 = 3;
+pub const CURRENT_VERSION: u32 = 4;
 
-/// Structural resolution, then compilation. The one check every write path runs.
-pub fn validate(file: FileConfig) -> Result<LoadedSystem, LoadError> {
-    validate_at(file, &load::DeclaredAt::new())
-}
-
-/// `validate` for a bundle read from a directory: `declared_at` says where each lookup table was declared, which is
-/// what a relative lookup path resolves against.
-pub(crate) fn validate_at(file: FileConfig, declared_at: &load::DeclaredAt) -> Result<LoadedSystem, LoadError> {
+/// Structural resolution, then compilation. The one check every write path runs. `declared_at` says where each lookup
+/// table was declared, which is what a relative lookup path resolves against.
+pub(crate) fn validate(file: FileConfig, declared_at: &load::DeclaredAt) -> Result<LoadedSystem, LoadError> {
     let mut system = load::from_file_config_at(file, declared_at)?;
     let compiled = system
         .compile_topology()
@@ -139,7 +135,7 @@ pub struct LoadedSystem {
 
 /// A route as `LoadedSystem::checked_routes` walks it.
 struct CheckedRoute<'a> {
-    route: &'a crate::plan::topology::CompiledRoute,
+    route: &'a crate::topology::CompiledRoute,
     pipeline: String,
     produces: &'a [Arc<crate::schema::Schema>],
     misfits: Option<(&'a crate::plan::compile::Plan, Vec<crate::schema::Finding>)>,
@@ -149,7 +145,7 @@ impl LoadedSystem {
     /// Compile every pipeline and route. Expression errors surface here, as a `CompileError` naming the function.
     pub fn compile_topology(&self) -> Result<CompiledTopology, Vec<CompileError>> {
         let metas = self.topology.sources.iter().map(|s| (s.id, s.kind.meta())).collect();
-        let mut compiled = crate::plan::topology::compile_topology_with(
+        let mut compiled = crate::topology::compile_topology_with(
             &self.topology.routes,
             &self.pipelines,
             self.topology.on_exception.clone(),
@@ -164,7 +160,7 @@ impl LoadedSystem {
             .collect();
         compiled.dlq_of = named
             .keys()
-            .map(|&d| (d, crate::plan::topology::dlq_chain(&named, d)))
+            .map(|&d| (d, crate::io::settings::dlq_chain(&named, d)))
             .collect();
         let mut errors = self.check_bytes_fields(&compiled);
         let (records, refused) = self.parquet_records(&compiled);
@@ -645,7 +641,7 @@ mod tests {
 
     fn validation_of(json: &str) -> Vec<ValidationError> {
         let file: FileConfig = serde_json::from_str(json).unwrap();
-        let LoadError::Validation(errors) = validate(file).unwrap_err() else {
+        let LoadError::Validation(errors) = validate(file, &load::DeclaredAt::new()).unwrap_err() else {
             panic!("expected a Validation error");
         };
         errors

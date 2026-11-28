@@ -9,10 +9,10 @@ use std::time::{Duration, Instant};
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
+use smeltr::io::framing::Framing;
 use smeltr::io::line_breaker::LineBreaker;
 use smeltr::io::object_source::{Message, ObjectRef, ObjectSource, Queue, Unread};
 use smeltr::io::{CommitMap, IoError, PartitionLag, Source, SourceRecord, TopicPartition};
-use smeltr::plan::topology::Framing;
 
 #[derive(Default)]
 struct Calls {
@@ -558,7 +558,7 @@ fn a_held_message_is_extended_past_half_its_time_and_while_blocked() {
 #[test]
 fn a_listed_object_is_read_and_its_progress_taken_once_committed() {
     use smeltr::io::listing::Listing;
-    use smeltr::plan::topology::{AfterCommit, ListStart};
+    use smeltr::io::settings::{AfterCommit, ListStart};
 
     let s = Setup::new();
     s.put("in/a.log", b"one\ntwo\n");

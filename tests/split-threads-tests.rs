@@ -5,17 +5,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::harness::fake::{AsyncDestination, FakeSource};
 use smeltr::config_file::KafkaSourceDto;
 use smeltr::core::buffer::MemoryBudget;
 use smeltr::core::id::{ById, DestId, FunctionId, SourceId};
 use smeltr::egress::Egress;
 use smeltr::handoff::{Handed, Handoff, Ready, Report, reports};
-use smeltr::io::fake::{AsyncDestination, FakeSource};
 use smeltr::io::{SourceRecord, TopicPartition};
 use smeltr::metrics::{Metrics, MetricsHandle};
 use smeltr::plan::config::{Answer, FunctionConfig, FunctionKind, PipelineConfig, Step};
-use smeltr::plan::topology::{DeliverRule, RouteConfig, compile_topology};
 use smeltr::runtime::{DestinationTarget, Lane, Polled, Transform, Worker};
+use smeltr::topology::{DeliverRule, RouteConfig, compile_topology};
 
 fn record(offset: i64) -> SourceRecord {
     SourceRecord {
@@ -73,7 +73,7 @@ fn worker(source: &FakeSource, dest: &AsyncDestination) -> Worker {
         name: "0".to_string(),
         destination: Box::new(dest.clone()),
         on_reject: Answer::Drop,
-        placement: Some(smeltr::plan::topology::Placement::Topic),
+        placement: Some(smeltr::plan::fields::Placement::Topic),
     });
     w
 }
@@ -147,7 +147,7 @@ fn async_target(id: DestId, dest: &AsyncDestination) -> DestinationTarget {
         name: id.to_string(),
         destination: Box::new(dest.clone()),
         on_reject: Answer::Drop,
-        placement: Some(smeltr::plan::topology::Placement::Topic),
+        placement: Some(smeltr::plan::fields::Placement::Topic),
     }
 }
 
@@ -283,7 +283,7 @@ fn a_lane_waiting_on_a_full_destination_leaves_the_pool_to_the_others() {
         name: "0".to_string(),
         destination: Box::new(egress.handle()),
         on_reject: Answer::Drop,
-        placement: Some(smeltr::plan::topology::Placement::Topic),
+        placement: Some(smeltr::plan::fields::Placement::Topic),
     };
     let (mut transform, lanes, acks) = two_lanes_to(
         vec![slow_handle, async_target(DestId::new(1), &fast)],

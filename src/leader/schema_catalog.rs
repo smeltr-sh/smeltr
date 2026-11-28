@@ -54,7 +54,7 @@ pub struct ReadRequest {
     pub(crate) cut: crate::schema::ocsf::Cut,
     /// The OpenTelemetry signal whose records an `otlp` schema holds.
     #[serde(default)]
-    signal: crate::plan::topology::Signal,
+    signal: crate::plan::fields::Signal,
     /// Which column of a CSV holds what; unsaid, its header says.
     #[serde(default)]
     pub(crate) columns: Option<crate::schema::csv::Columns>,
@@ -300,7 +300,7 @@ pub fn findings(
     declared_at: &crate::config_file::DeclaredAt,
     base: Option<(crate::config_file::FileConfig, crate::config_file::DeclaredAt)>,
 ) -> Result<Vec<crate::config_file::SchemaFinding>, String> {
-    let base = base.and_then(|(file, declared_at)| crate::config_file::validate_at(file, &declared_at).ok());
+    let base = base.and_then(|(file, declared_at)| crate::config_file::validate(file, &declared_at).ok());
     let (misfits, was) = match base
         .as_ref()
         .and_then(|system| Some((system, system.compiled.as_ref()?)))
@@ -308,7 +308,7 @@ pub fn findings(
         Some((system, compiled)) => (system.schema_misfits(compiled), system.schema_findings(compiled)),
         None => Default::default(),
     };
-    let system = crate::config_file::validate_at(file, declared_at).map_err(|e| e.to_string())?;
+    let system = crate::config_file::validate(file, declared_at).map_err(|e| e.to_string())?;
     let compiled = system.compiled.as_ref().ok_or("the bundle does not compile")?;
     Ok((system.schema_findings_beyond(compiled, &misfits).into_iter())
         .filter(|f| !was.contains(f))
@@ -480,7 +480,7 @@ mod tests {
         assert_eq!(schema.id, "spans");
         assert_eq!(
             schema.fields,
-            crate::schema::otlp::read(crate::plan::topology::Signal::Traces)
+            crate::schema::otlp::read(crate::plan::fields::Signal::Traces)
         );
     }
 

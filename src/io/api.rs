@@ -22,7 +22,8 @@ use super::line_breaker::{self, LineBreaker};
 use super::pacer::Pacer;
 use super::reads::Reads;
 use super::{CommitMap, IoError, Progress, ReadAt, Source, SourceRecord};
-use crate::plan::topology::{ApiSourceConfig, HeldSecrets};
+use crate::io::settings::ApiSourceConfig;
+use crate::topology::secrets::HeldSecrets;
 
 /// The most one answer may hold, and so the longest payload it frames. An answer is held whole until its records are
 /// handed out.
@@ -317,7 +318,7 @@ impl UreqFetch {
 
 /// Opens `config` as a live source.
 pub(crate) fn open(config: &ApiSourceConfig, secrets: &HeldSecrets) -> Result<Box<dyn Source>, IoError> {
-    use crate::plan::topology::Api as Kind;
+    use crate::io::settings::Api as Kind;
     let agent = super::http::agent_config(config.tls.as_ref(), secrets)?;
     match &config.api {
         Kind::HttpApi(c) => {
@@ -329,7 +330,7 @@ pub(crate) fn open(config: &ApiSourceConfig, secrets: &HeldSecrets) -> Result<Bo
             )?);
             let api = super::http_api::HttpApi::new(c).map_err(IoError::transient)?;
             let mut fetch = UreqFetch::new(&agent, headers);
-            if c.method == crate::plan::topology::ApiMethod::Post {
+            if c.method == crate::io::settings::ApiMethod::Post {
                 fetch = fetch.posting(c.body.clone());
             }
             if let Some(sign_in) = &c.sign_in {
@@ -338,7 +339,7 @@ pub(crate) fn open(config: &ApiSourceConfig, secrets: &HeldSecrets) -> Result<Bo
             Ok(Box::new(Poller::new(api, fetch, config.poll_interval)))
         }
         Kind::OktaLogs(c) => {
-            use crate::plan::topology::OktaSignIn;
+            use crate::io::settings::OktaSignIn;
             let what = "Okta System Log source";
             let mut headers = vec![("Accept".to_string(), "application/json".to_string())];
             let api = super::okta::OktaLogs::new(c).map_err(IoError::transient)?;
@@ -375,11 +376,11 @@ pub(crate) fn open(config: &ApiSourceConfig, secrets: &HeldSecrets) -> Result<Bo
 /// `sign_in` with its secrets read from `secrets`.
 fn app_sign_in(
     what: &str,
-    sign_in: &crate::plan::topology::AppSignIn,
+    sign_in: &crate::io::settings::AppSignIn,
     secrets: &HeldSecrets,
 ) -> Result<super::app_sign_in::AppSignIn, IoError> {
     use super::app_sign_in::{AppSignIn, Proof};
-    use crate::plan::topology::AppProof;
+    use crate::io::settings::AppProof;
     let proof = match &sign_in.proof {
         AppProof::Secret(secret) => Proof::Secret(super::held(secrets, secret, what, "client secret")?),
         AppProof::Key { private_key, key_id } => Proof::Key(

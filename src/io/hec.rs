@@ -60,7 +60,7 @@ impl Invalid {
     }
 }
 
-/// The records of an event endpoint's body, framed when the body was read, and what each is filed under.
+/// The payloads framed from an event endpoint's body when it was read, and what each is filed under.
 pub(crate) struct Events {
     framed: Framed,
     filed: Vec<Filed>,
@@ -85,13 +85,13 @@ impl Events {
         }
     }
 
-    /// The records framed, and what each is filed under, in order.
+    /// The payloads framed, and what each is filed under, in order.
     pub(super) fn into_parts(self) -> (Framed, Vec<Filed>) {
         (self.framed, self.filed)
     }
 }
 
-/// Frames into `out` the records of the envelopes `text` holds, and answers what each is filed under, or why HEC
+/// Frames into `out` the payloads of the envelopes `text` holds, and answers what each is filed under, or why HEC
 /// refuses the first it cannot take.
 fn read_all(text: &str, out: &mut Framed) -> Result<Vec<Filed>, Invalid> {
     let mut r = Reader::of_str(text);
@@ -104,7 +104,7 @@ fn read_all(text: &str, out: &mut Framed) -> Result<Vec<Filed>, Invalid> {
     Ok(filed)
 }
 
-/// An envelope's record, as the body writes it or with its string unescaped, and what it is filed under.
+/// An envelope's payload, as the body writes it or with its string unescaped, and what it is filed under.
 type Envelope<'d> = (Cow<'d, [u8]>, Filed);
 
 /// The envelope `r` is at, numbered `n`. `None` once only whitespace is left.

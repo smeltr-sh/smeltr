@@ -18,6 +18,7 @@ use crate::harness;
 use crate::harness::fuzz::{self, Coverage, Rng};
 use crate::live;
 use smeltr::core::id::DestId;
+use smeltr::io::settings::GzipLevel;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -29,11 +30,11 @@ use arrow_array::{Array, RecordBatch};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde_json::{Map, Value, json};
 use smeltr::io::parquet::Columns;
-use smeltr::io::{Destination, Dispatched, OwnedRecord};
-use smeltr::plan::topology::{
-    AccessKey, Compression, DeltaDestinationConfig, DestinationKind, HeldSecrets, S3Access, SecretRef,
-    UnityCatalogTable,
+use smeltr::io::settings::{
+    AccessKey, Compression, DeltaDestinationConfig, DestinationKind, S3Access, SecretRef, UnityCatalogTable,
 };
+use smeltr::io::{Destination, Dispatched, OwnedRecord};
+use smeltr::topology::secrets::HeldSecrets;
 use tokio_util::bytes::Bytes;
 
 const BUCKET: &str = "delta-live";
@@ -80,7 +81,7 @@ const TIMES: [&str; 3] = [
 const COMPRESSIONS: [(Compression, &str); 5] = [
     (Compression::None, "none"),
     (Compression::Snappy, "snappy"),
-    (Compression::Gzip(6), "gzip"),
+    (Compression::Gzip(GzipLevel::Zlib(6)), "gzip"),
     (Compression::Lz4(0), "lz4"),
     (Compression::Zstd(3), "zstd"),
 ];
@@ -379,7 +380,13 @@ fn case(seed: u64, rng: &mut Rng, coverage: &mut Coverage) -> Case {
     let compression = match compression.level() {
         Some(_) if codec != "lz4" && rng.chance(2) => {
             coverage.reach("compression level");
-            compression.at(1 + rng.below(9) as u8)
+            // The parquet writer's levels.
+            let level = 1 + rng.below(9) as u8;
+            match compression {
+                Compression::Gzip(_) => Compression::Gzip(GzipLevel::Zlib(level)),
+                Compression::Zstd(_) => Compression::Zstd(level),
+                other => other,
+            }
         }
         _ => compression,
     };
@@ -646,7 +653,7 @@ fn run(s3: &str, seed: u64, case: &Case) -> Seen {
         ("client-secret".to_string(), 1, "s3cr3t".to_string()),
     ]);
     let metrics = smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "live");
-    let records = smeltr::plan::topology::Records::from([(None, record)]);
+    let records = smeltr::io::settings::Records::from([(None, record)]);
     let build = || {
         smeltr::io::build_destination(
             &DestinationKind::Delta(config.clone()),
