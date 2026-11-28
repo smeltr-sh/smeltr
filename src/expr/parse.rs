@@ -101,14 +101,21 @@ impl AssignTarget {
         }
     }
 
-    fn assign(self, value: Expr) -> Stmt {
+    /// The statement that assigns `value` to this target; `target_span` is where the target's name is written.
+    fn assign(self, target_span: Span, value: Expr) -> Stmt {
         match self {
             AssignTarget::Field(target) => Stmt::Assign {
                 target,
+                target_span,
                 value,
                 typed: false,
             },
-            AssignTarget::Index { target, index } => Stmt::IndexAssign { target, index, value },
+            AssignTarget::Index { target, index } => Stmt::IndexAssign {
+                target,
+                target_span,
+                index,
+                value,
+            },
         }
     }
 }
@@ -264,20 +271,13 @@ pub(crate) fn parse_type(src: &str) -> Result<DataType, ParseError> {
 pub(crate) fn move_stmts(from: &str, to: &str, n: usize, span: Span) -> [Stmt; 3] {
     let tmp = format!("{MOVE_TEMP}{n}");
     [
-        Stmt::Let {
-            name: tmp.clone(),
-            value: Expr::new(span, ExprKind::Field(from.to_string())),
-        },
+        Stmt::local(tmp.clone(), Expr::new(span, ExprKind::Field(from.to_string()))),
         Stmt::Delete {
-            names: vec![from.to_string()],
+            names: vec![(from.to_string(), span)],
             clears: true,
             span,
         },
-        Stmt::Assign {
-            target: to.to_string(),
-            value: Expr::new(span, ExprKind::Field(tmp)),
-            typed: false,
-        },
+        Stmt::write(to.to_string(), Expr::new(span, ExprKind::Field(tmp))),
     ]
 }
 
@@ -506,11 +506,11 @@ impl<'s> Parser<'s> {
     ///
     /// One rule for `=`, `op=` and `++`/`--`: all three compile to the same two statements, so accepting an indexed
     /// target for one and not the others was a difference in the parser alone.
-    fn assign_target(&mut self, e: Expr, start: usize, what: &str) -> Result<AssignTarget, ParseError> {
+    fn assign_target(&mut self, e: Expr, start: usize, what: &str) -> Result<(AssignTarget, Span), ParseError> {
         let place = match e.kind {
-            ExprKind::Field(target) => Some(AssignTarget::Field(target)),
+            ExprKind::Field(target) => Some((AssignTarget::Field(target), e.span)),
             ExprKind::Index { base, index } => match base.kind {
-                ExprKind::Field(target) => Some(AssignTarget::Index { target, index: *index }),
+                ExprKind::Field(target) => Some((AssignTarget::Index { target, index: *index }, base.span)),
                 _ => None,
             },
             _ => None,
@@ -601,10 +601,11 @@ impl<'s> Parser<'s> {
 
     fn let_stmt(&mut self) -> Result<Stmt, ParseError> {
         self.advance(); // `let`
-        let name = match self.advance() {
+        let (name, name_span) = match self.advance() {
             Spanned {
-                token: Token::Ident(n), ..
-            } => n,
+                token: Token::Ident(n),
+                span,
+            } => (n, span),
             s => {
                 return Err(ParseError {
                     span: s.span,
@@ -623,7 +624,7 @@ impl<'s> Parser<'s> {
         self.expect_punct(Punct::Assign, "`=` after `let` binding")?;
         let value = self.expr_bp(0)?;
         let value = declared(&name, ty, value);
-        Ok(Stmt::Let { name, value })
+        Ok(Stmt::Let { name, name_span, value })
     }
 
     /// A statement that starts with an expression. Where no assigning form follows it, a call to `delete`, `drop`,
@@ -662,17 +663,22 @@ impl<'s> Parser<'s> {
                 let value = declared(&name, Some(ty), self.expr_bp(0)?);
                 return Ok(Stmt::Assign {
                     target: name,
+                    target_span: e.span,
                     value,
                     typed: true,
                 });
             }
-            return Ok(Stmt::Declare { name, ty });
+            return Ok(Stmt::Declare {
+                name,
+                name_span: e.span,
+                ty,
+            });
         }
 
         // `x++;` is `x = x + 1`. Statement position only: assignment is not an expression here.
         if let Some(op) = self.eat_incdec() {
             let span = e.span;
-            let target = self.assign_target(e, start, "`++`/`--`")?;
+            let (target, target_span) = self.assign_target(e, start, "`++`/`--`")?;
             let value = Expr {
                 kind: ExprKind::Binary {
                     op,
@@ -684,13 +690,13 @@ impl<'s> Parser<'s> {
                 },
                 span,
             };
-            return Ok(target.assign(value));
+            return Ok(target.assign(target_span, value));
         }
 
         // `x op= v` is `x = x op v`.
         if let Some(op) = self.eat_assign_op() {
             let span = e.span;
-            let target = self.assign_target(e, start, "a compound assignment")?;
+            let (target, target_span) = self.assign_target(e, start, "a compound assignment")?;
             let rhs = self.expr_bp(0)?;
             let value = Expr {
                 kind: ExprKind::Binary {
@@ -700,13 +706,13 @@ impl<'s> Parser<'s> {
                 },
                 span,
             };
-            return Ok(target.assign(value));
+            return Ok(target.assign(target_span, value));
         }
 
         if self.eat_punct(Punct::Assign) {
-            let target = self.assign_target(e, start, "`=`")?;
+            let (target, target_span) = self.assign_target(e, start, "`=`")?;
             let value = self.expr_bp(0)?;
-            return Ok(target.assign(value));
+            return Ok(target.assign(target_span, value));
         }
         // `Object.assign(p, a, b)` is a write to `p`; the compiler gives it `p`'s type, which only it knows.
         if let ExprKind::Call { name, args } = &e.kind
@@ -715,7 +721,7 @@ impl<'s> Parser<'s> {
             let (
                 Some(Expr {
                     kind: ExprKind::Field(target),
-                    ..
+                    span: target_span,
                 }),
                 true,
             ) = (args.first(), args.len() > 1)
@@ -727,6 +733,7 @@ impl<'s> Parser<'s> {
             };
             return Ok(Stmt::Assign {
                 target: target.clone(),
+                target_span: *target_span,
                 value: e.clone(),
                 typed: false,
             });
@@ -767,8 +774,8 @@ impl<'s> Parser<'s> {
                 }
                 let names = args
                     .iter()
-                    .map(|a| self.name_arg(a, "delete"))
-                    .collect::<Result<_, _>>()?;
+                    .map(|a| Ok((self.name_arg(a, "delete")?, a.span)))
+                    .collect::<Result<_, ParseError>>()?;
                 out.push(Stmt::Delete {
                     names,
                     clears: false,
@@ -892,8 +899,9 @@ impl<'s> Parser<'s> {
         }
         let var = match self.advance() {
             Spanned {
-                token: Token::Ident(n), ..
-            } if !n.contains('.') && n != "$" => n,
+                token: Token::Ident(n),
+                span,
+            } if !n.contains('.') && n != "$" => (n, span),
             Spanned {
                 token: Token::Ident(n),
                 span,
@@ -920,7 +928,7 @@ impl<'s> Parser<'s> {
             }
         }
         self.expect_punct(Punct::RParen, "`)` after the `catch` name")?;
-        self.catches.push(var.clone());
+        self.catches.push(var.0.clone());
         let body = self.stmt_block();
         self.catches.pop();
         Ok((Some(var), kinds, body?))
@@ -990,10 +998,10 @@ impl<'s> Parser<'s> {
             self.temps += 1;
             let tmp = format!("#switch{}", self.temps);
             let span = subject.span;
-            out.push(Stmt::Let {
-                name: tmp.clone(),
-                value: std::mem::replace(&mut subject, Expr::new(span, ExprKind::Field(tmp))),
-            });
+            out.push(Stmt::local(
+                tmp.clone(),
+                std::mem::replace(&mut subject, Expr::new(span, ExprKind::Field(tmp))),
+            ));
         }
         let open = self.expect_punct(Punct::LBrace, "`{` to open the `switch` body")?;
 
@@ -1163,10 +1171,11 @@ impl<'s> Parser<'s> {
     /// that type, and every `return` coerces to it.
     fn function_decl(&mut self) -> Result<Stmt, ParseError> {
         self.advance(); // `function`
-        let name = match self.advance() {
+        let (name, name_span) = match self.advance() {
             Spanned {
-                token: Token::Ident(n), ..
-            } => n,
+                token: Token::Ident(n),
+                span,
+            } => (n, span),
             s => {
                 return Err(ParseError {
                     span: s.span,
@@ -1178,24 +1187,25 @@ impl<'s> Parser<'s> {
             return Err(self.error("a function name cannot be dotted"));
         }
         self.expect_punct(Punct::LParen, "`(` after the function name")?;
-        let (params, param_types) = self.params()?;
-        let ret = self.return_type()?;
-        let body = self.function_body()?;
+        let mut function = self.params()?;
+        function.ret = self.return_type()?;
+        function.body = self.function_body()?;
         Ok(Stmt::Function {
             name,
-            function: Function {
-                params,
-                param_types,
-                ret,
-                body,
-            },
+            name_span,
+            function,
         })
     }
 
-    /// A parameter list, after its `(`: plain names, each with an optional `: type`.
-    fn params(&mut self) -> Result<(Vec<String>, Vec<Option<DataType>>), ParseError> {
-        let mut params: Vec<String> = Vec::new();
-        let mut types = Vec::new();
+    /// A parameter list, after its `(`: plain names, each with an optional `: type`. The function it begins has no
+    /// return type or body yet.
+    fn params(&mut self) -> Result<Function, ParseError> {
+        let mut f = Function {
+            params: Vec::new(),
+            param_types: Vec::new(),
+            ret: None,
+            body: Vec::new(),
+        };
         self.list(Punct::RParen, "`)` to close the parameter list", |p| {
             let (param, span) = match p.advance() {
                 Spanned {
@@ -1215,21 +1225,21 @@ impl<'s> Parser<'s> {
                     message: format!("a parameter is a plain name, found `{param}`"),
                 });
             }
-            if params.contains(&param) {
+            if f.param_names().any(|n| *n == param) {
                 return Err(ParseError {
                     span,
                     message: format!("duplicate parameter `{param}`"),
                 });
             }
-            types.push(if p.eat_punct(Punct::Colon) {
+            f.param_types.push(if p.eat_punct(Punct::Colon) {
                 Some(p.type_expr()?)
             } else {
                 None
             });
-            params.push(param);
+            f.params.push((param, span));
             Ok(())
         })?;
-        Ok((params, types))
+        Ok(f)
     }
 
     /// The `: type` after a parameter list, where one is written.
@@ -1451,10 +1461,11 @@ impl<'s> Parser<'s> {
             return Err(self.error("expected `let` after `for (`"));
         }
         self.advance();
-        let var = match self.advance() {
+        let (var, var_span) = match self.advance() {
             Spanned {
-                token: Token::Ident(n), ..
-            } => n,
+                token: Token::Ident(n),
+                span,
+            } => (n, span),
             s => {
                 return Err(ParseError {
                     span: s.span,
@@ -1479,7 +1490,12 @@ impl<'s> Parser<'s> {
         let iterable = self.expr_bp(0)?;
         self.expect_punct(Punct::RParen, "`)` after `for...of` iterable")?;
         let body = self.stmt_block()?;
-        Ok(Stmt::For { var, iterable, body })
+        Ok(Stmt::For {
+            var,
+            var_span,
+            iterable,
+            body,
+        })
     }
 
     /// `{ stmt; ... }`: a loop's, a function's and a `try`'s block always has braces.
@@ -1771,12 +1787,7 @@ impl<'s> Parser<'s> {
         let mark = self.shape.mark();
         self.advance(); // `(`
         let head = match (self.params(), self.return_type()) {
-            (Ok((params, param_types)), Ok(ret)) if self.peek() == &Token::Punct(Punct::FatArrow) => Some(Function {
-                params,
-                param_types,
-                ret,
-                body: Vec::new(),
-            }),
+            (Ok(f), Ok(ret)) if self.peek() == &Token::Punct(Punct::FatArrow) => Some(Function { ret, ..f }),
             _ => None,
         };
         if head.is_none() {
@@ -1837,7 +1848,7 @@ impl<'s> Parser<'s> {
                     }
                     return self.arrow(
                         Function {
-                            params: vec![name],
+                            params: vec![(name, sp)],
                             param_types: vec![None],
                             ret: None,
                             body: Vec::new(),
@@ -2033,8 +2044,15 @@ mod tests {
             }
             ExprKind::Regex(p) => format!("/{}/", p.source),
             ExprKind::Arrow(f) => match f.body.as_slice() {
-                [Stmt::Return(e)] => format!("({} => {})", f.params.join(", "), sexp(e)),
-                body => format!("({} => {body:?})", f.params.join(", ")),
+                [Stmt::Return(e)] => format!(
+                    "({} => {})",
+                    f.param_names().cloned().collect::<Vec<_>>().join(", "),
+                    sexp(e)
+                ),
+                body => format!(
+                    "({} => {body:?})",
+                    f.param_names().cloned().collect::<Vec<_>>().join(", ")
+                ),
             },
             ExprKind::Coerce { ty, value } => format!("({} as {ty})", sexp(value)),
             ExprKind::Check { ty, value, .. } => format!("({} is {ty})", sexp(value)),
@@ -2351,7 +2369,7 @@ mod tests {
     fn let_binding() {
         let s = parse_block("let x = 1 + 2").unwrap();
         match &s[0] {
-            Stmt::Let { name, value } => {
+            Stmt::Let { name, value, .. } => {
                 assert_eq!(name, "x");
                 assert_eq!(sexp(value), "(1 + 2)");
             }
@@ -2377,7 +2395,9 @@ mod tests {
     #[test]
     fn every_assigning_form_takes_an_indexed_target() {
         match &parse_block("counts[k] = 1").unwrap()[0] {
-            Stmt::IndexAssign { target, index, value } => {
+            Stmt::IndexAssign {
+                target, index, value, ..
+            } => {
                 assert_eq!(target, "counts");
                 assert_eq!(sexp(index), "k");
                 assert_eq!(sexp(value), "1");
@@ -2386,7 +2406,9 @@ mod tests {
         }
 
         match &parse_block("counts[k] += 1").unwrap()[0] {
-            Stmt::IndexAssign { target, index, value } => {
+            Stmt::IndexAssign {
+                target, index, value, ..
+            } => {
                 assert_eq!(target, "counts");
                 assert_eq!(sexp(index), "k");
                 assert_eq!(sexp(value), "(counts[k] + 1)", "reads the element it writes");
@@ -2395,7 +2417,9 @@ mod tests {
         }
 
         match &parse_block("counts[k]++").unwrap()[0] {
-            Stmt::IndexAssign { target, index, value } => {
+            Stmt::IndexAssign {
+                target, index, value, ..
+            } => {
                 assert_eq!(target, "counts");
                 assert_eq!(sexp(index), "k");
                 assert_eq!(sexp(value), "(counts[k] + 1)");
@@ -2426,9 +2450,12 @@ mod tests {
             for s in stmts {
                 let line = match s {
                     Stmt::Assign { target, value, .. } => format!("{target} = {}", sexp(value)),
-                    Stmt::Let { name, value } => format!("let {name} = {}", sexp(value)),
+                    Stmt::Let { name, value, .. } => format!("let {name} = {}", sexp(value)),
                     Stmt::Expr(e) => sexp(e),
-                    Stmt::Delete { names, .. } => format!("delete({})", names.join(", ")),
+                    Stmt::Delete { names, .. } => format!(
+                        "delete({})",
+                        names.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ")
+                    ),
                     Stmt::Drop(_) => "drop()".into(),
                     Stmt::Unroll { field, keep, .. } => format!("unroll({field}, {keep})"),
                     Stmt::Throw(e) => format!("throw {}", sexp(e)),
@@ -2451,7 +2478,7 @@ mod tests {
                         out.push_str(&format!("{pad}try\n"));
                         go(body, indent + 1, out);
                         for (var, _, catch) in catches {
-                            out.push_str(&format!("{pad}catch {}\n", var.as_deref().unwrap_or("_")));
+                            out.push_str(&format!("{pad}catch {}\n", var.as_ref().map_or("_", |v| v.0.as_str())));
                             go(catch, indent + 1, out);
                         }
                         if !finally.is_empty() {
@@ -2701,7 +2728,9 @@ mod tests {
     fn a_for_of_loop_over_a_literal_array() {
         let s = parse_block("for (let x of [1, 2, 3]) { y = x; }").unwrap();
         match &s[0] {
-            Stmt::For { var, iterable, body } => {
+            Stmt::For {
+                var, iterable, body, ..
+            } => {
                 assert_eq!(var, "x");
                 assert!(matches!(iterable.kind, ExprKind::Array(_)));
                 assert_eq!(body.len(), 1);
@@ -2931,10 +2960,10 @@ mod tests {
     fn exceptions_parse() {
         let s =
             parse_block("status: i64; source: {ip: str, port: i64}; tags: array<str> = split(raw, \",\");").unwrap();
-        assert!(matches!(&s[0], Stmt::Declare { name, ty } if name == "status" && *ty == DataType::I64));
+        assert!(matches!(&s[0], Stmt::Declare { name, ty, .. } if name == "status" && *ty == DataType::I64));
         assert!(matches!(
             &s[1],
-            Stmt::Declare { name, ty }
+            Stmt::Declare { name, ty, .. }
                 if name == "source"
                     && *ty == DataType::Struct(vec![("ip".into(), DataType::Str), ("port".into(), DataType::I64)], false)
         ));
@@ -2947,14 +2976,14 @@ mod tests {
         }
 
         let s = parse_block("let n: f64 = 0; let m = 1; $[\"@ts\"]: datetime;").unwrap();
-        assert!(matches!(&s[0], Stmt::Let { name, value } if name == "n" && sexp(value) == "(0 is f64)"));
-        assert!(matches!(&s[1], Stmt::Let { name, value } if name == "m" && sexp(value) == "1"));
-        assert!(matches!(&s[2], Stmt::Declare { name, ty } if name == "@ts" && *ty == DataType::DateTime));
+        assert!(matches!(&s[0], Stmt::Let { name, value, .. } if name == "n" && sexp(value) == "(0 is f64)"));
+        assert!(matches!(&s[1], Stmt::Let { name, value, .. } if name == "m" && sexp(value) == "1"));
+        assert!(matches!(&s[2], Stmt::Declare { name, ty, .. } if name == "@ts" && *ty == DataType::DateTime));
 
         let s = parse_block("function host(u: str, n: i64): str { return u; }").unwrap();
         match &s[0] {
             Stmt::Function { function, .. } => {
-                assert_eq!(function.params, ["u", "n"]);
+                assert_eq!(function.param_names().collect::<Vec<_>>(), ["u", "n"]);
                 assert_eq!(function.param_types, [Some(DataType::Str), Some(DataType::I64)]);
                 assert_eq!(function.ret, Some(DataType::Str));
             }
@@ -3056,8 +3085,8 @@ mod tests {
         assert!(e.message.contains("a type nests more than"), "{}", e.message);
         // `variant` is a type a declaration names.
         let s = parse_block("o: variant; let x: variant = 1;").unwrap();
-        assert!(matches!(&s[0], Stmt::Declare { name, ty } if name == "o" && *ty == DataType::Variant));
-        assert!(matches!(&s[1], Stmt::Let { name, value } if name == "x" && sexp(value) == "(1 is variant)"));
+        assert!(matches!(&s[0], Stmt::Declare { name, ty, .. } if name == "o" && *ty == DataType::Variant));
+        assert!(matches!(&s[1], Stmt::Let { name, value, .. } if name == "x" && sexp(value) == "(1 is variant)"));
         // A ternary's colon is the ternary's.
         assert_eq!(p("a ? b : c"), "(a ? b : c)");
     }

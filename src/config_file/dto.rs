@@ -1692,7 +1692,7 @@ pub(crate) struct RequestBytes<const DEFAULT: usize = { 1024 * 1024 }>(
 /// to the batch size does not change what a stored destination means.
 pub(crate) type HttpRequestBytes = RequestBytes<{ 4 * 1024 * 1024 }>;
 const _: () = assert!(
-    HttpRequestBytes::DEFAULT >= crate::worker::TICK_MAX_BYTES,
+    HttpRequestBytes::DEFAULT >= crate::worker::deploy::TICK_MAX_BYTES,
     "a batch is one request"
 );
 
@@ -1864,7 +1864,7 @@ pub struct BufferBytes(#[serde(with = "super::bytes")] pub usize);
 
 impl BufferBytes {
     pub(crate) const DEFAULT: usize = 64 * 1024 * 1024;
-    /// One tick's worth of source bytes (`worker::TICK_MAX_BYTES`); below it an ordinary batch reports a stall.
+    /// One tick's worth of source bytes (`worker::deploy::TICK_MAX_BYTES`); below it an ordinary batch reports a stall.
     pub(crate) const MIN: usize = 4 * 1024 * 1024;
     /// librdkafka's own default.
     pub(crate) const MAX: usize = 1024 * 1024 * 1024;

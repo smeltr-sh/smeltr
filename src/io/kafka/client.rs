@@ -433,7 +433,7 @@ fn run(consumer: &BaseConsumer<Routes>, routes: &Routes, stop: &AtomicBool, clie
                 None => break (routes.events_held(), false, None),
                 Some(Ok(msg)) => {
                     let full = drain.push(&msg);
-                    if full || drain.rows >= crate::worker::TICK_MAX_ROWS {
+                    if full || drain.rows >= crate::worker::deploy::TICK_MAX_ROWS {
                         break (true, full, None);
                     }
                 }
@@ -449,7 +449,7 @@ fn run(consumer: &BaseConsumer<Routes>, routes: &Routes, stop: &AtomicBool, clie
                 }
             }
         };
-        if fatal.is_none() && !full && drain.rows < crate::worker::TICK_MAX_ROWS {
+        if fatal.is_none() && !full && drain.rows < crate::worker::deploy::TICK_MAX_ROWS {
             more |= routes.take_fetched(consumer, &mut drain);
         }
         for slot in drain.hand_off(consumer) {
@@ -1162,7 +1162,7 @@ impl Routes {
         };
         let mut taken = [std::ptr::null_mut(); FETCH_BATCH];
         loop {
-            let want = FETCH_BATCH.min(crate::worker::TICK_MAX_ROWS.saturating_sub(drain.rows));
+            let want = FETCH_BATCH.min(crate::worker::deploy::TICK_MAX_ROWS.saturating_sub(drain.rows));
             // SAFETY: the queue is live while its lock is held, and `taken` holds `want` pointers.
             let n = unsafe {
                 bindings::rd_kafka_consume_batch_queue(queues.fetched.0.as_ptr(), 0, taken.as_mut_ptr(), want)
@@ -1183,7 +1183,7 @@ impl Routes {
                 self.fetch_again(consumer, drain, fetched.collect());
                 return true;
             }
-            if drain.rows >= crate::worker::TICK_MAX_ROWS {
+            if drain.rows >= crate::worker::deploy::TICK_MAX_ROWS {
                 return true;
             }
             if n < want {
