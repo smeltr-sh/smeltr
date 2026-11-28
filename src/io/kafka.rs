@@ -366,6 +366,10 @@ fn apply_props(config: &mut ClientConfig, props: &KafkaProps, secrets: &HeldSecr
 /// hands over (`client::resolve_starts`); `stop`, when set, ends each partition at it. Offsets are keyed by
 /// `io::TopicPartition`, so topics sharing a partition number commit independently.
 pub struct KafkaSource {
+    /// What it was opened with, to attach again with when its client is resized (`KafkaSource::resize_if_due`).
+    config: KafkaSourceConfig,
+    secrets: HeldSecrets,
+    clients: Arc<Clients>,
     client: Arc<client::Client>,
     /// What this source and the client thread share: its inbox, its partitions, and what the group did to them.
     slot: Arc<client::Slot>,
@@ -438,6 +442,9 @@ impl KafkaSource {
             .transpose()?;
         let (client, slot) = clients.attach(config, secrets)?;
         Ok(KafkaSource {
+            config: config.clone(),
+            secrets: secrets.clone(),
+            clients: Arc::clone(clients),
             avro,
             client,
             slot,
@@ -455,6 +462,32 @@ impl KafkaSource {
 
     fn consumer(&self) -> &BaseConsumer<client::Routes> {
         &self.client.consumer
+    }
+
+    /// Leaves its client for one sized for the memory its records were measured to take, once that is more than the
+    /// client is sized for. Every partition it owned is revoked for the reader, which forgets what it read from them;
+    /// the new client is assigned them again and reads on from what was committed.
+    fn resize_if_due(&mut self) -> Result<(), IoError> {
+        let Some(expansion) = self.client.routes.resize_due() else {
+            return Ok(());
+        };
+        self.clients.resize(&self.config, expansion);
+        let (left, blocked, keep_headers) = {
+            let mut state = self.slot.lock();
+            let mut left = std::mem::take(&mut state.revoked);
+            left.extend(state.owned.drain());
+            (left, state.blocked, state.keep_headers)
+        };
+        for (topic, partition) in left {
+            let topic = self.slot_topic(&topic);
+            self.revoked.push(TopicPartition::new(topic, partition));
+        }
+        self.client.detach(&self.slot);
+        (self.client, self.slot) = self.clients.attach(&self.config, &self.secrets)?;
+        // The new client pauses partitions and copies headers as the old one did (`Slot::sync`).
+        let mut state = self.slot.lock();
+        (state.blocked, state.keep_headers) = (blocked, keep_headers);
+        Ok(())
     }
 
     /// The reader is reading. A source whose reader had stopped goes back into the subscription.
@@ -716,6 +749,7 @@ impl Source for KafkaSource {
         if max_rows == 0 {
             return Ok(Vec::new());
         }
+        self.resize_if_due()?;
         self.touch();
         {
             let mut state = self.slot.lock();
@@ -1251,10 +1285,11 @@ pub struct KafkaDestination {
     _ticket: Option<kerberos::Held>,
 }
 
-/// What a Kafka source's client is sized to hold for each byte a fetch brings over the wire, once the fetch arrives: the
-/// decompressed records, librdkafka's own record for each (`FETCHED_RECORD_BYTES`), and the slack of the buffers it
-/// decompresses into, which grow by three quarters at a time. A fetch's size counts wire bytes, so compression is what
-/// multiplies it. lz4 records of about 270 bytes measured 8.7.
+/// What a Kafka source's client is first sized to hold for each byte a fetch brings over the wire, once the fetch
+/// arrives, until it measures what its own records take (`client::Routes::stats`): the decompressed records,
+/// librdkafka's own record for each (`FETCHED_RECORD_BYTES`), and the slack of the buffers it decompresses into, which
+/// grow by three quarters at a time. A fetch's size counts wire bytes, so compression is what multiplies it. lz4
+/// records of about 270 bytes measured 8.7 times the bytes fetched for them.
 const FETCH_EXPANSION: usize = 12;
 
 /// What librdkafka allocates for each record it fetches: its op, header and fetch member, 304 bytes in 2.16, in
@@ -1291,6 +1326,21 @@ pub(crate) struct ClientSizing {
     brokers: usize,
     /// The least a fetch request may carry ([`least_fetch_request_bytes`]).
     least: usize,
+    /// What the client holds for each byte a fetch brings over the wire, once it arrives: [`FETCH_EXPANSION`], or
+    /// more once the client measured more.
+    expansion: usize,
+}
+
+/// The sizing of a client that names no brokers and has no `fetchBytes`, as a client's routes are before it is built.
+impl Default for ClientSizing {
+    fn default() -> Self {
+        Self {
+            fetch_bytes: 0,
+            brokers: 1,
+            least: DEFAULT_BATCH_BYTES,
+            expansion: FETCH_EXPANSION,
+        }
+    }
 }
 
 impl ClientSizing {
@@ -1299,13 +1349,19 @@ impl ClientSizing {
             fetch_bytes: config.fetch_bytes,
             brokers: named_brokers(&config.brokers),
             least: least_fetch_request_bytes(&config.props),
+            expansion: FETCH_EXPANSION,
         }
     }
 
+    /// This sizing, for records that take `expansion` times the bytes fetched for them.
+    fn expanding(self, expansion: usize) -> Self {
+        Self { expansion, ..self }
+    }
+
     /// Bytes one fetch request to one broker may carry. Half of the client's ceiling is for the fetches in flight, one
-    /// per broker, each as large as [`FETCH_EXPANSION`] times its wire bytes once it arrives.
+    /// per broker, each taking `expansion` times the bytes it carried over the wire once it arrives.
     fn request(self) -> usize {
-        (self.fetch_bytes / 2 / (self.brokers * FETCH_EXPANSION)).max(self.least)
+        (self.fetch_bytes / 2 / (self.brokers * self.expansion)).max(self.least)
     }
 
     /// The decompressed payload librdkafka's queue may hold before it stops fetching: as much as fills a quarter of
@@ -1323,17 +1379,17 @@ impl ClientSizing {
     }
 
     /// The most the client holds: its queue, at half of `fetchBytes` with the records and buffers behind it, and the
-    /// fetch in flight to each broker, at [`FETCH_EXPANSION`] times the fetch's wire bytes. Only the queue's bounds stop
+    /// fetch in flight to each broker, at `expansion` times the fetch's wire bytes. Only the queue's bounds stop
     /// a fetch, so both halves can be full at once. It is `fetchBytes`, unless the least request is more than each
     /// broker's share of `fetchBytes`.
     pub(crate) fn ceiling(self) -> usize {
-        self.fetch_bytes / 2 + self.brokers * self.request() * FETCH_EXPANSION
+        self.fetch_bytes / 2 + self.brokers * self.request() * self.expansion
     }
 
     /// The most [`ClientSizing::ceiling`] can exceed `fetchBytes` by, whatever `fetchBytes` is: the least request in
-    /// flight to each broker, at [`FETCH_EXPANSION`] times its wire bytes.
+    /// flight to each broker, at `expansion` times the request's wire bytes.
     pub(crate) fn floor(self) -> usize {
-        self.brokers * self.least * FETCH_EXPANSION
+        self.brokers * self.least * self.expansion
     }
 }
 
@@ -1750,6 +1806,7 @@ mod tests {
             fetch_bytes,
             brokers,
             least: DEFAULT_BATCH_BYTES,
+            expansion: FETCH_EXPANSION,
         };
         assert_eq!(sized(fetch, 1).request(), 10 << 20);
         assert_eq!(sized(fetch, 5).request(), 2 << 20);
@@ -1788,6 +1845,7 @@ mod tests {
                         fetch_bytes: fetch,
                         brokers,
                         least,
+                        expansion: FETCH_EXPANSION,
                     };
                     let mut config = ClientConfig::new();
                     config
