@@ -87,7 +87,7 @@ document's systems.
 | Shared grok patterns (Config plane) | built (`grok-patterns.json`) |
 | Kafka client settings, derived sizes, the property passthrough (Control plane) | built |
 | Kafka sources share a client (Runtime stages) | built (`io::kafka::Clients`) |
-| A worker's zone, handed to connectors that can prefer their own zone (Config plane) | built for Kafka consumers, as their rack, and for Elasticsearch, Splunk HEC and HTTP POST destinations, as an address per zone, and for an Elasticsearch destination that sniffs, as the nodes it sends to first |
+| A worker's zone, handed to connectors that can prefer their own zone (Config plane) | built for Kafka consumers, as their rack, and for Elasticsearch, Splunk HEC, HTTP POST, OTLP and Prometheus destinations, as an address per zone, and for an Elasticsearch destination that sniffs, as the nodes it sends to first |
 | A receiver's listen address, from its worker (Config plane) | built |
 | A Kafka consumer's static membership, from its worker (Config plane) | built for Kafka; Event Hubs sources join as dynamic members |
 | Kafka topic patterns: a topic that starts with `^` (Runtime stages) | built |
