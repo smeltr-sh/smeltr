@@ -1282,7 +1282,7 @@ fn sftp_source(
     let kind = smeltr::io::settings::SourceKind::Objects(config);
     let registry = std::sync::Arc::new(smeltr::metrics::Metrics::new());
     let subjects = std::sync::Arc::new(smeltr::metrics::Subjects::default());
-    let mut source = smeltr::io::build_source(&kind, &registry, &subjects, &sftp_secrets(), None).expect("built");
+    let mut source = smeltr::io::build_source(&kind, &registry, &subjects, &sftp_secrets(), &smeltr::memory_bank::MemoryBank::new(0)).expect("built");
     source.resume(smeltr::io::Progress::default()).expect("resumed");
     source
 }

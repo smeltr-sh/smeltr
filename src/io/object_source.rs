@@ -1161,7 +1161,10 @@ fn open_object(
     let magic = raw.fill_buf().map_err(|e| e.to_string())?;
     hold(decoder_bytes(magic))?;
     Ok(if magic.starts_with(&[0x1f, 0x8b]) {
-        Box::new(BufReader::new(flate2::bufread::MultiGzDecoder::new(raw)))
+        Box::new(BufReader::new(crate::io::gzip::Inflating::new(
+            raw,
+            crate::io::gzip::Wrap::Gzip,
+        )))
     } else if magic.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
         Box::new(BufReader::new(ZstdFrames {
             frame: Some(Frame::Between(raw)),

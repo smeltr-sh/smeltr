@@ -101,7 +101,7 @@ impl Codec {
         let mut out = Vec::new();
         let read = match self {
             Codec::Null => return Ok(data.to_vec()),
-            Codec::Deflate => flate2::read::DeflateDecoder::new(data)
+            Codec::Deflate => crate::io::gzip::Inflating::new(data, crate::io::gzip::Wrap::Raw)
                 .take(max.saturating_add(1))
                 .read_to_end(&mut out),
             Codec::Snappy => {

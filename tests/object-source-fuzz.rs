@@ -1950,7 +1950,7 @@ fn offline_seed(seed: u64, reached: &mut Reached, runtime: &Arc<tokio::runtime::
     };
 
     let (secrets, unheld) = held(&draw.source);
-    match (smeltr::io::object_source::open(&c, &secrets), unheld) {
+    match (smeltr::io::object_source::open(&c, &secrets, &smeltr::memory_bank::MemoryBank::new(0)), unheld) {
         (Ok(_), false) => {}
         (Err(e), true) if format!("{e:?}").contains(UNSET_VARIABLE) => {}
         (Ok(_), true) => return Err(format!("built with a credential it does not hold\n{json}")),
@@ -2099,7 +2099,7 @@ fn live_fuzz(
             .expect("a live draw is never broken");
         let (secrets, _) = held(&draw.source);
         let stores = live_stores(&c, &secrets, &runtime, &made.buckets).map_err(|e| format!("{e:?}\n{json}"))?;
-        let open = || smeltr::io::object_source::open(&c, &secrets).map_err(|e| format!("does not build: {e:?}"));
+        let open = || smeltr::io::object_source::open(&c, &secrets, &smeltr::memory_bank::MemoryBank::new(0)).map_err(|e| format!("does not build: {e:?}"));
         let backend = Backend {
             stores,
             runtime: &runtime,
