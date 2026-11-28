@@ -898,6 +898,11 @@ impl WriteOptions {
     }
 }
 
+/// What the columns' codecs of a file of `schema` hold while a row group is in progress.
+pub(crate) fn codec_bytes(schema: &Schema, options: &WriteOptions) -> usize {
+    FileWriter::open(schema, options).codec_bytes
+}
+
 impl FileWriter {
     /// A writer for rows of chunks cut to `schema`, its bytes written as `options` say.
     pub(crate) fn open(schema: &Schema, options: &WriteOptions) -> FileWriter {

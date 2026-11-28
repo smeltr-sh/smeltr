@@ -202,8 +202,8 @@ pub(super) fn destination_parts(destination: &DestinationConfig) -> Vec<Part> {
         _ => None,
     };
     if let Some(in_flight) = in_flight {
-        // An open file's take, codec and upload are held within its buffer, except the codec of the file each
-        // encoder is writing (`io::files`).
+        // An open file's take, codec and upload are held within its buffer, unless the buffer is under twice one
+        // file's codec (`io::files::CodecBytes::fit`).
         parts.push(Part::destination(
             destination,
             "open files",

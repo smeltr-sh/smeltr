@@ -21,8 +21,8 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::file::metadata::ParquetMetaData;
 use smeltr::core::column::DataType;
 use smeltr::io::files::{
-    BACKOFF_MIN, CommitError, Committer, DataFile, FileConfig, FileDestination, FileEncoder, FileFormat, FileRow,
-    ParquetFormat, Partition, Partitioner, TAKE_BYTES, Unpartitioned,
+    BACKOFF_MIN, CodecBytes, CommitError, Committer, DataFile, FileConfig, FileDestination, FileEncoder, FileFormat,
+    FileRow, ParquetFormat, Partition, Partitioner, TAKE_BYTES, Unpartitioned,
 };
 use smeltr::io::parquet::{Chunk, Columns, Schema};
 use smeltr::io::{BatchCompletion, Destination, Dispatched, IoError, OwnedRecord, Rejection, held_bytes};
@@ -922,6 +922,13 @@ impl FileFormat for HeavyCodecLines {
             ..LineEncoder::default()
         })
     }
+
+    fn codec_bytes(&self) -> CodecBytes {
+        CodecBytes {
+            file: self.0,
+            encoder: 0,
+        }
+    }
 }
 
 impl FileFormat for Lines {
@@ -931,6 +938,10 @@ impl FileFormat for Lines {
 
     fn open(&self, _partition: &Partition) -> Box<dyn FileEncoder> {
         Box::new(LineEncoder::default())
+    }
+
+    fn codec_bytes(&self) -> CodecBytes {
+        CodecBytes::default()
     }
 }
 
@@ -944,6 +955,10 @@ impl FileFormat for SlowLines {
             pause: SLOW_WRITE,
             ..LineEncoder::default()
         })
+    }
+
+    fn codec_bytes(&self) -> CodecBytes {
+        CodecBytes::default()
     }
 }
 
@@ -1033,6 +1048,25 @@ fn an_open_files_codec_filling_the_buffer_closes_it_before_another_partition_is_
     let mut partitions: Vec<String> = commits[0].iter().map(|f| f.partition.path.join("/")).collect();
     partitions.sort();
     assert_eq!(partitions, ["k=a", "k=a", "k=b"]);
+}
+
+/// The codec of the file being written counts too: four files whose codecs each hold under a third of the buffer close
+/// one early, so writing to the four partitions twice makes more than four files.
+#[test]
+fn the_codec_of_the_file_being_written_counts_against_the_buffer() {
+    let schema = raw_schema();
+    let mut c = config(&schema, Arc::new(ByFirstChar));
+    c.format = Arc::new(HeavyCodecLines(c.buffer_bytes * 3 / 10));
+    c.commit_interval = LONG;
+    let mut t = table(c, &[]);
+    let texts = ["a-1", "b-1", "c-1", "d-1", "a-2", "b-2", "c-2", "d-2"];
+    for (batch, text) in (1..).zip(texts) {
+        assert!(t.deliver(batch, &partitioned_rows(&schema, &[text])).is_empty());
+    }
+    t.d.flush().unwrap();
+    assert_eq!(t.completed(8), (1..=8).collect::<Vec<_>>());
+    let commits = t.commits();
+    assert!(commits[0].len() > 4, "{} files", commits[0].len());
 }
 
 /// A file past one part goes up in parts and reads back whole. Every smaller file in this module is a single put.

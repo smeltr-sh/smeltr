@@ -83,6 +83,13 @@ impl FileFormat for CsvFormat {
         // `admit` let through only parts this format has a schema for.
         lines::encoder(self.compression, &self.headers[partition.part])
     }
+
+    fn codec_bytes(&self) -> super::files::CodecBytes {
+        super::files::CodecBytes {
+            file: super::files::stream_codec_bytes(self.compression),
+            encoder: 0,
+        }
+    }
 }
 
 /// The names of `ty`'s leaves under `path`, in the record's order.

@@ -47,6 +47,13 @@ impl FileFormat for LineFormat {
     fn open(&self, _partition: &Partition) -> Box<dyn FileEncoder> {
         Box::new(LineEncoder::open(self.format == ObjectFormat::Json, self.compression))
     }
+
+    fn codec_bytes(&self) -> super::files::CodecBytes {
+        super::files::CodecBytes {
+            file: super::files::stream_codec_bytes(self.compression),
+            encoder: 0,
+        }
+    }
 }
 
 /// A new file of lines, compressed as one stream, opening with `header`. A format that renders its own lines
