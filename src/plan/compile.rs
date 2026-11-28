@@ -1024,7 +1024,7 @@ fn independent<'a>(body: &'a [Stmt], var: &'a str, syms: &SymbolTable) -> Option
         for stmt in stmts {
             let local = |n: &str, scope: &[&str]| scope.contains(&tree::head(n));
             match stmt {
-                Stmt::Let { name, value } => {
+                Stmt::Let { name, value, .. } => {
                     read(value, w);
                     scope.push(name);
                     w.locals.push(name);
@@ -1034,11 +1034,14 @@ fn independent<'a>(body: &'a [Stmt], var: &'a str, syms: &SymbolTable) -> Option
                     target,
                     value,
                     typed: false,
+                    ..
                 } if !nested => {
                     read(fold_shape(target, value)?.1, w);
                     w.accs.push(target);
                 }
-                Stmt::IndexAssign { target, index, value } if local(target, scope) => {
+                Stmt::IndexAssign {
+                    target, index, value, ..
+                } if local(target, scope) => {
                     read(index, w);
                     read(value, w);
                 }
@@ -1054,7 +1057,9 @@ fn independent<'a>(body: &'a [Stmt], var: &'a str, syms: &SymbolTable) -> Option
                     to: Region::Loop | Region::Trip,
                     ..
                 } if nested => {}
-                Stmt::For { var, iterable, body } => {
+                Stmt::For {
+                    var, iterable, body, ..
+                } => {
                     read(iterable, w);
                     scope.push(var);
                     w.locals.push(var);
@@ -1614,7 +1619,7 @@ fn assigned(body: &[Stmt], out: &mut Vec<String>) {
             Stmt::Assign { target: name, .. } | Stmt::IndexAssign { target: name, .. } | Stmt::Declare { name, .. } => {
                 out.push(name.clone())
             }
-            Stmt::Delete { names, .. } => out.extend(names.iter().cloned()),
+            Stmt::Delete { names, .. } => out.extend(names.iter().map(|(n, _)| n.clone())),
             _ => {}
         }
         None
@@ -3159,7 +3164,7 @@ impl Compiler<'_> {
             // an exception.
             let took = guard.filter(|_| typed).map(|g| self.copy_guard(g, id));
             let mask = self.begin(Region::Block, guard, Some(taken), id);
-            let scope = var.as_deref().map(|v| {
+            let scope = var.as_ref().map(|(v, _)| {
                 self.catch_scopes.push(self.syms.local_count());
                 let scope = self.syms.open_scope(v);
                 self.syms.put_place(&Place::Leaf(format!("{v}.kind")), kind);
@@ -3953,7 +3958,7 @@ impl Compiler<'_> {
             Stmt::Assign { target, .. } | Stmt::IndexAssign { target, .. } | Stmt::Unroll { field: target, .. } => {
                 vec![target]
             }
-            Stmt::Delete { names, .. } => names.iter().collect(),
+            Stmt::Delete { names, .. } => names.iter().map(|(n, _)| n).collect(),
             _ => Vec::new(),
         };
         let caught = |n: &&String| (self.syms.local_index(n)).is_some_and(|i| self.catch_scopes.contains(&i));
@@ -4003,12 +4008,14 @@ impl Compiler<'_> {
                 }
                 // A `let` puts the name's own binding from before it out of reach, whatever its value binds. The scope
                 // puts it back when the block ends.
-                Stmt::Let { name, value } => self.assign(name, value, true, true, here),
+                Stmt::Let { name, value, .. } => self.assign(name, value, true, true, here),
                 Stmt::Assign { target, value, .. } if self.folding.last().is_some_and(|f| f.accs.contains(target)) => {
                     self.fold_write(target, value, here)
                 }
-                Stmt::Assign { target, value, typed } => self.assign(target, value, false, *typed, here),
-                Stmt::Declare { name, ty } => self.declare(name, ty, id),
+                Stmt::Assign {
+                    target, value, typed, ..
+                } => self.assign(target, value, false, *typed, here),
+                Stmt::Declare { name, ty, .. } => self.declare(name, ty, id),
                 // Checked, then discarded: there are no side effects.
                 Stmt::Expr(e) => {
                     self.answer_cut(e, id);
@@ -4016,7 +4023,9 @@ impl Compiler<'_> {
                 }
                 // A computed key writes a position of an array, or a key of an open object. A literal key is a name the
                 // parser folds into the target.
-                Stmt::IndexAssign { target, index, value } => {
+                Stmt::IndexAssign {
+                    target, index, value, ..
+                } => {
                     if self.holds_array(target) {
                         let write = ExprKind::SetElement {
                             array: Box::new(Expr::new(index.span, ExprKind::Field(target.clone()))),
@@ -4029,7 +4038,7 @@ impl Compiler<'_> {
                     }
                 }
                 Stmt::Delete { names, clears, .. } => {
-                    for name in names {
+                    for (name, _) in names {
                         self.delete(name, *clears, here);
                     }
                 }
@@ -4188,7 +4197,9 @@ impl Compiler<'_> {
             }
             Stmt::If { cond, then, else_ } => self.if_stmt(cond, [then, else_], "an `if` condition", here),
             Stmt::Body(body) => self.region(Region::Body, guard, None, body, id),
-            Stmt::For { var, iterable, body } => {
+            Stmt::For {
+                var, iterable, body, ..
+            } => {
                 let Some((array_slot, element_ty)) = self.resolve_array_iterable(iterable, here) else {
                     return;
                 };
@@ -4620,12 +4631,7 @@ impl Compiler<'_> {
                     let before = self.errors.len();
                     match parse(src, Some(id)) {
                         Ok(value) => {
-                            let assign = Stmt::Assign {
-                                target: target.clone(),
-                                value,
-                                typed: false,
-                            };
-                            self.code(&[assign], here);
+                            self.code(&[Stmt::write(target.clone(), value)], here);
                         }
                         Err(e) => self.errors.push(e),
                     }
@@ -4716,7 +4722,9 @@ impl Compiler<'_> {
         let Here { id, .. } = here;
         match crate::expr::inline::expand(stmts) {
             Ok(stmts) => self.settle(|c| c.code_block(&stmts, here)),
-            Err(e) => self.errors.push(CompileError::new(Some(id), e.message).at(e.span)),
+            Err(e) => self
+                .errors
+                .push(CompileError::new(Some(id), e.message).at(Some(e.span))),
         }
     }
 

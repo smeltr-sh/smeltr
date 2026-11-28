@@ -2344,3 +2344,93 @@ fn the_worker_sizing_table_matches_the_engine() {
     );
     assert_eq!(kinds_of(&["buffer", "objectBuffer"]), listed(&destinations.kinds));
 }
+
+/// A JSON value that refuses any object writing one key twice. Ordinary parsing keeps the last of the two, so a page
+/// built from the file silently loses what the first one held.
+#[derive(Debug)]
+struct NoDuplicateKeys;
+
+impl<'de> serde::Deserialize<'de> for NoDuplicateKeys {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_any(NoDuplicateKeys)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for NoDuplicateKeys {
+    type Value = NoDuplicateKeys;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("any JSON value")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut seen = std::collections::HashSet::new();
+        while let Some(key) = map.next_key::<String>()? {
+            map.next_value::<NoDuplicateKeys>()?;
+            if !seen.insert(key.clone()) {
+                return Err(serde::de::Error::custom(format!("the key `{key}` is written twice")));
+            }
+        }
+        Ok(NoDuplicateKeys)
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq.next_element::<NoDuplicateKeys>()?.is_some() {}
+        Ok(NoDuplicateKeys)
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(NoDuplicateKeys)
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(NoDuplicateKeys)
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(NoDuplicateKeys)
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(NoDuplicateKeys)
+    }
+    fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+        Ok(NoDuplicateKeys)
+    }
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(NoDuplicateKeys)
+    }
+}
+
+/// No JSON file the site builds from writes a key twice in one object, such as two `fixes` lists in one release's
+/// notes.
+#[test]
+fn no_website_json_file_writes_a_key_twice() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("website/src/lib");
+    let mut dirs = vec![dir.clone()];
+    let mut checked = 0;
+    while let Some(d) = dirs.pop() {
+        for entry in std::fs::read_dir(&d).unwrap_or_else(|e| panic!("read {}: {e}", d.display())) {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+                continue;
+            }
+            // TypeScript's config is not site data, and it holds comments, which JSON does not.
+            if path.extension().is_none_or(|e| e != "json") || path.ends_with("tsconfig.json") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+            serde_json::from_str::<NoDuplicateKeys>(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            checked += 1;
+        }
+    }
+    assert!(checked > 0, "no JSON files under {}", dir.display());
+}
+
+/// The check finds a key written twice however deep it is, and passes one written once.
+#[test]
+fn a_key_written_twice_is_found() {
+    let twice = r#"[{"version": "1.4.0", "fixes": [], "fixes": []}]"#;
+    let err = serde_json::from_str::<NoDuplicateKeys>(twice).expect_err("a duplicate key is refused");
+    assert!(err.to_string().contains("the key `fixes` is written twice"), "{err}");
+    serde_json::from_str::<NoDuplicateKeys>(r#"[{"fixes": [{"fixes": 1}]}, {"fixes": null}]"#)
+        .unwrap_or_else(|e| panic!("keys written once each are refused: {e}"));
+}
