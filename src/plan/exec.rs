@@ -1329,6 +1329,28 @@ mod tests {
         c
     }
 
+    /// An exception raised while decoding, before any step runs, is counted under the function label `decode`.
+    #[test]
+    fn a_decode_exception_is_counted_under_the_decode_label() {
+        let registry = std::sync::Arc::new(crate::metrics::Metrics::new());
+        let metrics = MetricsHandle::new(registry.clone(), "transform-0");
+        let mut errors = ErrorSink::new();
+        errors.raise(0, None, None, crate::core::error::ExceptionKind::InvalidUtf8);
+
+        record_error_metrics(&metrics, "0", &errors, 0);
+
+        let errored = registry
+            .snapshot()
+            .into_iter()
+            .find(|s| s.key.name == "smeltr_rows_errored_total")
+            .expect("the exception is counted");
+        assert!(
+            errored.key.labels.contains(&("function", "decode".to_string())),
+            "{:?}",
+            errored.key.labels
+        );
+    }
+
     /// An overflowing row of an `Add` fold is null and marked; the rows beside it keep their i64.
     #[test]
     fn an_overflowing_fold_row_is_null_and_marked_while_its_neighbours_keep_i64() {
