@@ -1723,6 +1723,7 @@ impl Transform {
             // go once.
             let mut delivered: HashSet<(usize, DestId)> = HashSet::new();
             let fields = self.topology.text_fields();
+            let kept = self.topology.kept_bytes(&lane.meta);
             let at_destinations = self.captures.as_ref().map_or_else(Vec::new, |c| c.at_destinations());
             self.capture_filters.retain(|(session, admission, _), _| {
                 at_destinations
@@ -1775,7 +1776,6 @@ impl Transform {
                         .targets()
                         .is_empty();
                 let last = masks.peek().is_none() && !unmatched_read;
-                let kept = self.topology.kept_bytes(&lane.meta);
                 let docs = buffer::catch_over_budget(|| {
                     run_and_encode(
                         plan,
