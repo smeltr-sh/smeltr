@@ -93,7 +93,7 @@ const DEFAULT_BATCH_RECORDS: usize = 10_000;
 const REQUEST_RECORD_BYTES: usize = 36;
 
 /// What librdkafka sets aside in a request for each piece it may be written in (`rd_segment_t`). A request has room
-/// for one piece per two records it may carry, and ten more.
+/// for one piece per two records it may carry, and ten more pieces.
 const REQUEST_PIECE_BYTES: usize = 72;
 
 /// The most memory an allocation of `bytes` takes: jemalloc rounds a size up to one of four sizes between each power
@@ -106,10 +106,10 @@ fn allocated(bytes: usize) -> usize {
 /// takes. librdkafka holds the record in its queue until its delivery report, and in the request that carries it until
 /// the broker answers. Each request allocates a buffer as large as `message.max.bytes` whenever it may copy payloads
 /// into it (`message.copy.max.bytes` above 0), however much of it the request fills, and a record pays its share of it:
-/// as much of it as the record is of `batch.size`, or of `batch.num.messages`, whichever is more. A compressed request
-/// also holds the compressed batch, which is never larger than what it compresses, since librdkafka sends a batch
-/// uncompressed when compressing would grow it. The `..._in_flight_hold_..._counted_at` tests keep this true across
-/// librdkafka upgrades.
+/// its fraction of a batch's bytes (`batch.size`) or of a batch's records (`batch.num.messages`), whichever is larger.
+/// A compressed request also holds the compressed batch, which is never larger than what it compresses, since
+/// librdkafka sends a batch uncompressed when compressing would grow it. `per_message_overhead` and
+/// `requests_in_flight_hold_what_records_are_counted_at` keep this true across librdkafka upgrades.
 #[derive(Clone, Copy, Debug)]
 struct RecordCost {
     /// What one request allocates.
@@ -123,7 +123,8 @@ struct RecordCost {
 }
 
 impl RecordCost {
-    /// The cost under the producer's own configuration, once its request sizes are set.
+    /// Read from the producer's configuration, so call it after that sets `message.max.bytes`, `batch.size` and
+    /// `batch.num.messages`.
     fn of(producer_config: &ClientConfig, compression: crate::io::settings::Compression) -> RecordCost {
         let size = |key, default: usize| {
             (producer_config.get(key))
@@ -1180,8 +1181,8 @@ struct DeliveryTracker {
     reach: Arc<Mutex<Reach>>,
     /// Whether this producer sends gzip to Event Hubs, whose Basic and Standard tiers refuse it.
     gzip_to_event_hubs: bool,
-    /// Bytes the queued records cost, by `cost`. Written by `produce` and the delivery reports, both on egress's
-    /// thread, since only its polls run them.
+    /// Bytes the records cost while librdkafka holds them, by `cost`. Written by `produce` and the delivery reports,
+    /// both on egress's thread, since only its polls run them.
     held: Arc<std::sync::atomic::AtomicUsize>,
     /// What each record adds to `held`.
     cost: RecordCost,
@@ -1840,8 +1841,8 @@ mod tests {
     }
 
     /// At librdkafka's defaults a request allocates 1,000,000 bytes and room for 5,010 pieces, rounded up by a
-    /// quarter: 1,700,900 bytes. A record pays its share of that by the bytes it takes of a 1,000,000-byte batch, or
-    /// by its count of 10,000 records where that is more, and its queued copy, rounded up by a quarter.
+    /// quarter: 1,700,900 bytes. A record pays its queued copy, rounded up by a quarter, and its share of that request:
+    /// its fraction of a 1,000,000-byte batch, or of 10,000 records where that is larger.
     #[test]
     fn a_record_costs_its_queued_copy_and_its_share_of_its_request() {
         let cost = uncompressed();
@@ -1854,13 +1855,13 @@ mod tests {
         assert_eq!(
             cost.in_request(1000, 10),
             1780,
-            "1,046 bytes of 1,000,000 of the request"
+            "1,046 of every 1,000,000 bytes of a batch"
         );
         assert_eq!(cost.held(1000, 10), 1543 + 1780);
         assert_eq!(
             cost.in_request(1, 0),
             171,
-            "a small record pays for one of 10,000 records"
+            "a small record pays one 10,000th of the request"
         );
         assert_eq!(
             cost.in_request(70_000, 0),
@@ -1916,7 +1917,7 @@ mod tests {
     }
 
     /// The environment variables that make a second run of `requests_in_flight_hold_what_records_are_counted_at`
-    /// measure one record size and codec, and a third host the broker it produces to.
+    /// measure one record size and codec, and a third run host the broker the second produces to.
     const MEASURE_IN_FLIGHT: &str = "SMELTR_TEST_MEASURE_IN_FLIGHT";
     const HOST_SLOW_BROKER: &str = "SMELTR_TEST_HOST_SLOW_BROKER";
 
@@ -1946,7 +1947,8 @@ mod tests {
         for _ in lines {}
     }
 
-    /// Records a producer has had delivered and has in requests waiting on an answer, as its statistics last said.
+    /// What a producer reports: the records its delivery reports have delivered, and the records in requests
+    /// awaiting an answer, as its last statistics said.
     #[derive(Clone, Default)]
     struct InFlight {
         delivered: Arc<std::sync::atomic::AtomicUsize>,
@@ -1968,7 +1970,7 @@ mod tests {
         }
     }
 
-    /// Runs the test again with `env` set, and returns what it printed.
+    /// Starts this test again in a process of its own, with `env` set to `value` and its stdout piped.
     fn run_again(env: &str, value: &str, stdin: std::process::Stdio) -> std::process::Child {
         std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", IN_FLIGHT_TEST, "--nocapture"])
@@ -2052,10 +2054,10 @@ mod tests {
         println!("measured={held} counted={}", cost.held(value_bytes, 0));
     }
 
-    /// A record whose request the broker has not answered holds no more than `RecordCost` counts it at, and not less
-    /// than half, for records small and large, copied into their request or not, compressed or not. Each is measured
-    /// as resident memory, as `per_message_overhead` is, in a run of this test of its own, with the broker in another.
-    /// A librdkafka that holds more per record fails it.
+    /// A record whose request the broker has not answered holds no more than `RecordCost` counts it at, which is no
+    /// more than twice what it holds, for records small and large, copied into their request or not, compressed or not.
+    /// Each is measured as resident memory, as `per_message_overhead` is, in a run of this test of its own, with the
+    /// broker in another. A librdkafka that holds more per record fails it.
     #[cfg(target_os = "linux")]
     #[test]
     fn requests_in_flight_hold_what_records_are_counted_at() {
@@ -3015,7 +3017,7 @@ mod tests {
             &Default::default(),
         )
         .unwrap();
-        // Sized by the requests its broker takes, which `uncompressed` does not know.
+        // The destination sizes its requests from what its broker allows, which `uncompressed` does not know.
         let fits = dest.budget / dest.cost.held(value.len(), 0);
         assert!(fits >= 50, "{fits}");
         mock.broker_down(1).unwrap();
