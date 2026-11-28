@@ -2,7 +2,7 @@
 //! and what goes on the wire.
 
 use smeltr::core::id::DestId;
-use smeltr::plan::topology::{GzipLevel, IgzipLevel};
+use smeltr::plan::topology::IgzipLevel;
 use smeltr::sync::Mutex;
 use std::borrow::Cow;
 use std::collections::VecDeque;
@@ -15,9 +15,7 @@ use smeltr::io::http::{HttpDestination, HttpDestinationBuilder, Response, Transp
 use smeltr::io::http_post::{Post, transport};
 use smeltr::io::{Destination, Dispatched, IoError, OwnedRecord, Rejection};
 use smeltr::plan::config::Payload;
-use smeltr::plan::topology::{
-    Compression, DestinationKind, HeldSecrets, HttpDestinationConfig, RequestBody, SecretRef,
-};
+use smeltr::plan::topology::{DestinationKind, HeldSecrets, HttpDestinationConfig, RequestBody, SecretRef};
 
 fn config(url: &str, body: RequestBody) -> HttpDestinationConfig {
     HttpDestinationConfig {
@@ -25,7 +23,7 @@ fn config(url: &str, body: RequestBody) -> HttpDestinationConfig {
         url: url.to_string(),
         body,
         payload: Payload::Record,
-        compression: Compression::None,
+        gzip: None,
         headers: Vec::new(),
         credentials: Vec::new(),
         tls: None,
@@ -415,7 +413,7 @@ fn answering(n: usize, status: &'static str) -> (String, std::thread::JoinHandle
 fn every_request_carries_the_headers_and_says_what_its_body_is() {
     let (url, served) = service(1);
     let c = HttpDestinationConfig {
-        compression: Compression::Gzip(GzipLevel::Igzip(IgzipLevel::DEFAULT)),
+        gzip: Some(IgzipLevel::DEFAULT),
         headers: vec![("X-Source".to_string(), "smeltr".to_string())],
         ..config(&url, RequestBody::JsonArray)
     };

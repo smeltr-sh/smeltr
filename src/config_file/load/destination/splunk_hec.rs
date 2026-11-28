@@ -178,7 +178,7 @@ impl DestinationSpec for SplunkHecDestinationDto {
                 AcknowledgementDto::Indexer => Acknowledgement::Indexer,
                 AcknowledgementDto::Receipt => Acknowledgement::Receipt,
             },
-            compression: compression.to_plan(*compression_level, Compressor::Smeltr),
+            gzip: compression.to_request_gzip(*compression_level),
             tls: to_tls(tls, of, Side::Client),
             in_flight: in_flight.start(affords(*buffer_bytes, max_request_bytes.0)),
             max_request_bytes: max_request_bytes.0,

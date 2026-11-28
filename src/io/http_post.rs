@@ -145,7 +145,7 @@ pub fn transport_as(
     // headers to wherever it points.
     HttpTransport::new(&config.url, content_type, headers, agent)
         .without_redirects()
-        .compressing(config.compression)
+        .compressing(config.gzip)
 }
 
 fn content_type(config: &HttpDestinationConfig) -> &'static str {

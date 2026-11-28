@@ -163,23 +163,22 @@ pub fn break_request_compression(
     "compressionLevel"
 }
 
-/// The compression drawn onto `d`, as a loaded destination holds it.
+/// The gzip level drawn onto `d`, as a loaded destination holds it: `None` for no compression.
 pub fn drawn_request_compression(
     d: &serde_json::Map<String, serde_json::Value>,
-) -> smeltr::plan::topology::Compression {
-    use smeltr::plan::topology::{Compression, GzipLevel, IgzipLevel};
+) -> Option<smeltr::plan::topology::IgzipLevel> {
+    use smeltr::plan::topology::IgzipLevel;
     match d.get("compression").and_then(serde_json::Value::as_str) {
-        Some("gzip") => Compression::Gzip(GzipLevel::Igzip(
-            d.get("compressionLevel")
-                .and_then(serde_json::Value::as_u64)
-                .map_or(IgzipLevel::DEFAULT, |l| {
-                    u8::try_from(l)
-                        .ok()
-                        .and_then(IgzipLevel::new)
-                        .expect("a drawn level is 0 to 3")
-                }),
+        Some("gzip") => Some(d.get("compressionLevel").and_then(serde_json::Value::as_u64).map_or(
+            IgzipLevel::DEFAULT,
+            |l| {
+                u8::try_from(l)
+                    .ok()
+                    .and_then(IgzipLevel::new)
+                    .expect("a drawn level is 0 to 3")
+            },
         )),
-        _ => Compression::None,
+        _ => None,
     }
 }
 

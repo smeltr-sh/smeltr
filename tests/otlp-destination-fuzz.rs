@@ -27,9 +27,7 @@ use smeltr::io::otlp::Encoding;
 use smeltr::io::otlp::export::Otlp;
 use smeltr::io::{IoError, OwnedRecord, Rejection, Source, SourceRecord, http_post};
 use smeltr::plan::config::Payload;
-use smeltr::plan::topology::{
-    Compression, DestinationKind, HeldSecrets, HttpDestinationConfig, OtlpDestinationConfig, Signal,
-};
+use smeltr::plan::topology::{DestinationKind, HeldSecrets, HttpDestinationConfig, OtlpDestinationConfig, Signal};
 
 use crate::certs;
 use crate::harness::destination::send_and_wait;
@@ -758,7 +756,7 @@ fn fuzz_one(seed: u64, receivers: &mut [Ends], coverage: &mut Coverage) -> Resul
             zone_urls: Default::default(),
             body: Default::default(),
             payload: Payload::Record,
-            compression: Compression::None,
+            gzip: None,
             headers: Vec::new(),
             credentials: Vec::new(),
             tls: None,

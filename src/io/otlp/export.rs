@@ -371,7 +371,7 @@ mod tests {
                 zone_urls: Default::default(),
                 body: Default::default(),
                 payload: Payload::Record,
-                compression: crate::plan::topology::Compression::None,
+                gzip: None,
                 headers: Vec::new(),
                 credentials: Vec::new(),
                 tls: None,

@@ -112,7 +112,7 @@ impl DestinationSpec for OtlpDestinationDto {
         } = self;
         DestinationKind::Otlp(OtlpDestinationConfig {
             http: HttpDestinationConfig {
-                compression: compression.to_plan(*compression_level, Compressor::Smeltr),
+                gzip: compression.to_request_gzip(*compression_level),
                 headers: headers.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
                 credentials: credentials.iter().map(|(k, r)| (k.clone(), to_secret_ref(r))).collect(),
                 ..to_http_core(

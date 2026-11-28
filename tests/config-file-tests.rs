@@ -1551,7 +1551,7 @@ fn a_missing_credential_environment_variable_is_refused_at_construction() {
             )),
             basic: None,
             action: Default::default(),
-            compression: smeltr::plan::topology::Compression::None,
+            gzip: None,
             id_field: None,
             in_flight: 4,
             max_bulk_bytes: 5 * 1024 * 1024,
@@ -2469,7 +2469,7 @@ fn a_minimal_splunk_hec_destination_loads_with_the_defaults() {
 /// codec.
 #[test]
 fn elasticsearch_and_splunk_hec_compress_with_gzip_alone() {
-    use smeltr::plan::topology::{Compression, DestinationKind, GzipLevel, IgzipLevel};
+    use smeltr::plan::topology::{DestinationKind, IgzipLevel};
 
     let es = |extra: &str| {
         cfg(
@@ -2478,9 +2478,9 @@ fn elasticsearch_and_splunk_hec_compress_with_gzip_alone() {
             r#"{"id":"r","source":"s","pipeline":"p","deliver":[{"to":["out"]}]}"#,
         )
     };
-    let compression = |json: &str| match &load_str(json).expect("must load").topology.destinations[0].kind {
-        DestinationKind::Elasticsearch(e) => e.compression,
-        DestinationKind::SplunkHec(h) => h.compression,
+    let gzip = |json: &str| match &load_str(json).expect("must load").topology.destinations[0].kind {
+        DestinationKind::Elasticsearch(e) => e.gzip,
+        DestinationKind::SplunkHec(h) => h.gzip,
         other => panic!("expected Elasticsearch or Splunk HEC, got {other:?}"),
     };
     let configs: [&dyn Fn(&str) -> String; 2] = [&es, &hec_config];
@@ -2490,12 +2490,11 @@ fn elasticsearch_and_splunk_hec_compress_with_gzip_alone() {
             let current = format!(r#""version":{}"#, smeltr::config_file::CURRENT_VERSION);
             config(extra).replacen(r#""version":1"#, &current, 1)
         };
-        assert_eq!(compression(&config("")), Compression::None);
-        let igzip = |level| Compression::Gzip(GzipLevel::Igzip(IgzipLevel::new(level).unwrap()));
-        assert_eq!(compression(&config(r#","compression":"gzip""#)), igzip(1));
+        assert_eq!(gzip(&config("")), None);
+        assert_eq!(gzip(&config(r#","compression":"gzip""#)), IgzipLevel::new(1));
         assert_eq!(
-            compression(&config(r#","compression":"gzip","compressionLevel":3"#)),
-            igzip(3)
+            gzip(&config(r#","compression":"gzip","compressionLevel":3"#)),
+            IgzipLevel::new(3)
         );
         for (extra, says) in [
             (r#","compression":"zstd""#, "none or gzip"),
@@ -2582,7 +2581,7 @@ fn http_config(url: &str, extra: &str) -> String {
 /// An HTTP destination needs only its URL: the rows go as NDJSON records, uncompressed, with no headers of its own.
 #[test]
 fn a_minimal_http_destination_loads_with_the_defaults() {
-    use smeltr::plan::topology::{Compression, RequestBody};
+    use smeltr::plan::topology::RequestBody;
 
     let json = http_config("https://intake.example/v1/logs", "");
     let system = load_str(&json).expect("must load");
@@ -2591,7 +2590,7 @@ fn a_minimal_http_destination_loads_with_the_defaults() {
     assert_eq!(h.url, "https://intake.example/v1/logs");
     assert_eq!(h.body, RequestBody::Lines);
     assert_eq!(h.payload, smeltr::plan::config::Payload::Record);
-    assert_eq!(h.compression, Compression::None);
+    assert_eq!(h.gzip, None);
     assert!(h.headers.is_empty() && h.credentials.is_empty());
     assert_eq!(h.max_request_bytes, 4 * 1024 * 1024);
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));

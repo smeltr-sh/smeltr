@@ -30,9 +30,7 @@ use smeltr::config_file::load_str;
 use smeltr::core::column::DataType;
 use smeltr::io::OwnedRecord;
 use smeltr::io::elastic_mapping::mapping;
-use smeltr::plan::topology::{
-    BulkAction, Compression, DestinationKind, ElasticDestinationConfig, HeldSecrets, SecretRef,
-};
+use smeltr::plan::topology::{BulkAction, DestinationKind, ElasticDestinationConfig, HeldSecrets, SecretRef};
 
 use crate::harness::destination::{
     self, Broken, ClientTls, Head, Pki, Reached, connector_secrets, read_request, set_tls, unknown_key_taken,
@@ -644,7 +642,7 @@ fn check_loaded(draw: &Draw, c: &ElasticDestinationConfig, named: &[SecretRef]) 
     expect(
         "compression",
         format!("{:?}", destination::drawn_request_compression(d)),
-        format!("{:?}", c.compression),
+        format!("{:?}", c.gzip),
     );
     expect(
         "zoneUrls",
@@ -1483,7 +1481,7 @@ fn offline_seed(seed: u64, reached: &mut Reached, pki: &Pki) -> Result<(), Strin
                 auth: draw.auth.clone(),
                 action: action(c.action),
                 max_bulk: c.max_bulk_bytes,
-                gzip: matches!(c.compression, Compression::Gzip(_)),
+                gzip: c.gzip.is_some(),
             },
             answers,
             policy: c.action,

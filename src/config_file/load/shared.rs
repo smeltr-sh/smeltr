@@ -2883,7 +2883,7 @@ pub(super) fn to_http_core(
         zone_urls: BTreeMap::new(),
         body: RequestBody::default(),
         payload: Payload::Record,
-        compression: crate::plan::topology::Compression::None,
+        gzip: None,
         headers: Vec::new(),
         credentials: Vec::new(),
         tls,

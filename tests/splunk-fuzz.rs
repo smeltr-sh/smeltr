@@ -26,8 +26,7 @@ use smeltr::config_file::load_str;
 use smeltr::io::{Destination, OwnedRecord, Rejection};
 use smeltr::plan::config::Payload;
 use smeltr::plan::topology::{
-    Acknowledgement, Compression, DestinationKind, Endpoint, HeldSecrets, SecretRef, SplunkHecDestinationConfig,
-    take_zone,
+    Acknowledgement, DestinationKind, Endpoint, HeldSecrets, SecretRef, SplunkHecDestinationConfig, take_zone,
 };
 
 use crate::harness::destination::{
@@ -697,7 +696,7 @@ fn check_loaded(draw: &Draw, c: &SplunkHecDestinationConfig, named: &[SecretRef]
     expect(
         "compression",
         format!("{:?}", destination::drawn_request_compression(d)),
-        format!("{:?}", c.compression),
+        format!("{:?}", c.gzip),
     );
     expect(
         "tls",
@@ -1690,7 +1689,7 @@ fn offline_seed(seed: u64, reached: &mut Reached) -> Result<(), String> {
     let hec = Hec {
         token: TOKEN.to_string(),
         acks_on: token_acks,
-        gzip: matches!(c.compression, Compression::Gzip(_)),
+        gzip: c.gzip.is_some(),
         base_path: draw.base_path,
         faults,
     };

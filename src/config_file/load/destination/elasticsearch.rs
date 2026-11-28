@@ -155,7 +155,7 @@ impl DestinationSpec for ElasticsearchDestinationDto {
             url: url.clone(),
             zone_urls: zone_urls.clone(),
             default_index: default_index.clone(),
-            compression: compression.to_plan(*compression_level, Compressor::Smeltr),
+            gzip: compression.to_request_gzip(*compression_level),
             auth: auth.as_ref().map(to_secret_ref),
             // Validation refused a username without a password, and a password without a username.
             basic: username.clone().zip(password.as_ref().map(to_secret_ref)),

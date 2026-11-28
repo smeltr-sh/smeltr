@@ -25,9 +25,7 @@ use serde_json::{Map, Value, json};
 use smeltr::config_file::load_str;
 use smeltr::io::{Destination, IoError, OwnedRecord, Rejection};
 use smeltr::plan::config::Payload;
-use smeltr::plan::topology::{
-    Compression, DestinationKind, HeldSecrets, HttpDestinationConfig, RequestBody, SecretRef, take_zone,
-};
+use smeltr::plan::topology::{DestinationKind, HeldSecrets, HttpDestinationConfig, RequestBody, SecretRef, take_zone};
 
 use crate::harness::destination::{
     self, Broken, ClientTls, Pki, Reached, connector_secrets, set_tls, unknown_key_taken,
@@ -738,7 +736,7 @@ fn check_loaded(draw: &Draw, c: &HttpDestinationConfig, named: &[SecretRef]) -> 
     expect(
         "compression",
         format!("{:?}", destination::drawn_request_compression(d)),
-        format!("{:?}", c.compression),
+        format!("{:?}", c.gzip),
     );
     let headers: Vec<(String, String)> = match d.get("headers") {
         Some(Value::Object(h)) => h
@@ -1154,11 +1152,7 @@ fn check_requests(
         if seen.header("content-type") != [content_type(c)] {
             wrong.push(format!("content-type {:?}", seen.header("content-type")));
         }
-        let encoding: &[&str] = if matches!(c.compression, Compression::Gzip(_)) {
-            &["gzip"]
-        } else {
-            &[]
-        };
+        let encoding: &[&str] = if c.gzip.is_some() { &["gzip"] } else { &[] };
         if seen.header("content-encoding") != encoding {
             wrong.push(format!("content-encoding {:?}", seen.header("content-encoding")));
         }

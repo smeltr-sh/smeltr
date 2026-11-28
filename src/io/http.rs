@@ -19,7 +19,7 @@ use super::pipelined::{self, Pool};
 use super::{BatchCompletion, BatchId, Destination, Dispatched, IoError, OwnedRecord, Rejection};
 use crate::core::id::DestId;
 use crate::metrics::MetricsHandle;
-use crate::plan::topology::{Compression, GzipLevel, HeldSecrets, IgzipLevel, Tls};
+use crate::plan::topology::{HeldSecrets, IgzipLevel, Tls};
 
 /// Total time one `flush` may spend, retries included.
 const DEFAULT_STALL_AFTER: Duration = Duration::from_secs(30);
@@ -718,13 +718,9 @@ impl HttpTransport {
         }
     }
 
-    /// Compresses every body with `compression`, which is `Gzip` or `None`: load takes no other codec.
-    pub fn compressing(mut self, compression: Compression) -> Self {
-        self.gzip = match compression {
-            Compression::Gzip(GzipLevel::Igzip(level)) => Some(level),
-            Compression::None => None,
-            other => unreachable!("an HTTP destination's compression is gzip or none, not {other:?}"),
-        };
+    /// Gzips every body at `gzip`'s level, or sends each plain when it is `None`.
+    pub fn compressing(mut self, gzip: Option<IgzipLevel>) -> Self {
+        self.gzip = gzip;
         self
     }
 
@@ -1057,18 +1053,18 @@ mod tests {
         (url, rx)
     }
 
-    /// What `compression` makes of a posted body, as the service gets it.
-    fn sent(compression: Compression) -> Received {
+    /// What gzipping at `gzip` makes of a posted body, as the service gets it.
+    fn sent(gzip: Option<IgzipLevel>) -> Received {
         let (url, got) = serve_one();
         let config = ureq::Agent::config_builder().proxy(None).build();
-        let mut t = HttpTransport::new(&url, "application/json", Vec::new(), &config).compressing(compression);
+        let mut t = HttpTransport::new(&url, "application/json", Vec::new(), &config).compressing(gzip);
         assert_eq!(t.post("/x", b"[1,2,3]", Duration::from_secs(5)).unwrap().status, 204);
         got.recv_timeout(Duration::from_secs(5)).unwrap()
     }
 
     #[test]
     fn a_gzip_transport_sends_the_body_gzipped_and_says_so() {
-        let got = sent(Compression::Gzip(GzipLevel::Igzip(IgzipLevel::DEFAULT)));
+        let got = sent(Some(IgzipLevel::DEFAULT));
         assert_eq!(got.encoding.as_deref(), Some("gzip"));
         let mut plain = Vec::new();
         flate2::read::GzDecoder::new(got.body.as_slice())
@@ -1080,7 +1076,7 @@ mod tests {
     #[test]
     fn a_transport_without_compression_sends_the_body_as_it_is() {
         assert_eq!(
-            sent(Compression::None),
+            sent(None),
             Received {
                 encoding: None,
                 body: b"[1,2,3]".to_vec()
