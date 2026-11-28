@@ -1506,8 +1506,8 @@ const ROWS_IN_METRIC: &str = "smeltr_rows_polled_total";
 /// `Transform::count_outcomes`' count of rows handed to a destination's queue (`runtime/transform.rs`). The destination
 /// page calls these received: they are not yet acknowledged.
 const ROWS_SENT_METRIC: &str = "smeltr_rows_sent_total";
-/// `egress::run`'s count of rows a destination has acknowledged (`egress.rs`), the "out" of E2 -- a real delivery,
-/// past `Dispatched::InFlight`.
+/// `runtime::egress::run`'s count of rows a destination has acknowledged (`runtime/egress.rs`), the "out" of E2 -- a
+/// real delivery, past `Dispatched::InFlight`.
 const ROWS_DELIVERED_METRIC: &str = "smeltr_rows_delivered_total";
 /// The wire name `Reader::lag` gauges, per source, topic and partition (E6). Only a source kind that overrides
 /// `Source::lag` ever reports it, so a source that cannot is simply absent from this metric rather than reporting
@@ -1518,7 +1518,7 @@ const BYTES_POLLED_METRIC: &str = "smeltr_bytes_polled_total";
 /// `Transform::count_outcomes`' count of rows each route's own condition matched (`runtime/transform.rs`), labeled with
 /// the route's id.
 const ROUTE_MATCHED_METRIC: &str = "smeltr_route_matched_total";
-/// `egress::note_delivered`'s bytes acknowledged, beside its row count: the weight of what a destination took.
+/// `runtime::egress::note_delivered`'s bytes acknowledged, beside its row count: the weight of what a destination took.
 const BYTES_DELIVERED_METRIC: &str = "smeltr_bytes_delivered_total";
 /// `Transform::place_unmatched`'s count of rows no route on their source matched (`runtime/transform.rs`), counted
 /// whether the deployment delivers them or drops them.

@@ -11,7 +11,8 @@
           "`queued.min.messages` in a Kafka source's properties: a config that sets it is refused, because smeltr now sets it from the source's `fetchBytes`. Remove it from the properties.",
           "Scripts that unpack the release extras: the Linux files have `linux` in their names, such as `smeltr-image-linux.tar.gz` in place of `smeltr-image.tar.gz`. Update the names in the script.",
           "Alerts and dashboards that match `4294967295` in the `function` label of `smeltr_rows_errored_total`: an exception raised while decoding a payload, before any step runs, now has the label `decode`. Match `decode` instead.",
-          "Samples and locked tests saved before 1.4.0: 1.4.0 cannot read them. The Samples page lists each such sample as a file it cannot read, and the Tests page leaves each such test out. Capture each sample and lock each test again after you upgrade."
+          "Samples and locked tests saved before 1.4.0: 1.4.0 cannot read them. The Samples page lists each such sample as a file it cannot read, and the Tests page leaves each such test out. Capture each sample and lock each test again after you upgrade.",
+          "Object, Delta and Iceberg destinations at zstd 20 to 22 (NDJSON, JSON, text or bytes files), or zstd Parquet with very many columns: at the default `bufferBytes` they are refused, because the buffer must now hold twice what one file's compression uses. Saving such a configuration is refused, and after the upgrade a worker refuses one already saved, so it runs nothing until it is fixed. Raise `bufferBytes` before you upgrade, or use zstd 19 or lower."
         ]
       },
       {
@@ -29,7 +30,8 @@
         "title": "Sources and destinations",
         "items": [
           "A Prometheus destination sends several requests at once, as many as its starting concurrency to begin with, and adapts from there. Its requests can now arrive out of order, so turn on the store's out-of-order window, or it may refuse a sample older than its series' newest.",
-          "An Elasticsearch receiver takes every `index` and `create` document as sent, including one that is not a JSON object, where it refused those."
+          "An Elasticsearch receiver takes every `index` and `create` document as sent, including one that is not a JSON object, where it refused those.",
+          "OTLP and Prometheus remote_write destinations take `zoneUrls`, an address per zone, as Elasticsearch, Splunk HEC and HTTP destinations do. A worker in a listed zone sends there instead of `url`."
         ]
       },
       {
@@ -54,9 +56,11 @@
         "items": [
           "A Kafka source keeps to its worker's memory limit with many brokers and lz4 or other compressed records. Its client asks each broker for a share of `fetchBytes` and bounds its queue by records as well as bytes, so 10 brokers no longer run a 4 GB worker out of memory.",
           "On Linux, a worker now returns the memory that the Kafka, TLS and compression libraries free to the system; before, it kept that memory.",
-          "A file or object destination writing many files at once with a heavy codec, such as zstd at a high level, no longer takes its worker past its memory limit. When its buffer fills, it uploads the open file holding the most, so some files come out smaller.",
+          "A file or object destination writing many files at once with heavy compression, such as zstd at a high level, no longer takes its worker past the worker's memory limit. It counts each open file's compression in `bufferBytes`, the file it is writing included, and when its buffer fills, it uploads the open file using the most memory, so some files come out smaller.",
           "When a destination has no room, a batch's records wait with their pipelines' output, then go only to the destinations still owed them, without running the pipelines again.",
-          "A Prometheus remote_write 2.0 destination takes a 202 answer without counts as delivered, rather than stalling."
+          "A Prometheus remote_write 2.0 destination takes a 202 answer without counts as delivered, rather than stalling.",
+          "An object source holds at most about 365 MiB of what it reads ahead, its decompressors included, where it could hold about 1.8 GiB, so many large compressed objects no longer exceed the worker's memory.",
+          "An object source reads every frame of an lz4 object, where it read only the first, and skips skippable frames. It reads legacy lz4 objects, as `lz4 -l` writes them, and lz4 or zstd objects that start with a skippable frame, which it read as raw bytes."
         ]
       },
       {
@@ -79,6 +83,26 @@
         "title": "Sources and destinations",
         "items": [
           "A Splunk HEC destination with `endpoint` set to `event` sends a record's `_raw` as the event and its other fields as indexed fields, nested ones under dotted names. `_time`, `host`, `source` and `sourcetype` set those as before. It sent the whole record as the event, as JSON, with no indexed fields. A record with no `_raw`, or a blank one, is sent as the event `{}` with its fields."
+        ]
+      },
+      {
+        "title": "Faster",
+        "items": [
+          "A Kafka source now reads the records its brokers fetched in batches of up to 256, not one at a time."
+        ]
+      }
+    ],
+    "fixes": [
+      {
+        "title": "Sources and destinations",
+        "items": [
+          "When a destination is full, a batch it refuses waits for room with the rows its pipelines already made. Before, the batch ran through its pipelines again each time room freed, once per transform thread."
+        ]
+      },
+      {
+        "title": "Faster",
+        "items": [
+          "Object sources and receivers decompress with ISA-L: gzip of 275-byte JSON log lines takes about 44% less CPU to decompress. Avro's deflate and Splunk S2S receivers' compressed data decompress with it too."
         ]
       }
     ]

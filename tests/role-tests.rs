@@ -132,20 +132,20 @@ fn a_worker_without_a_leader_url_refuses_to_start() {
 fn needs_an_enrollment_code_is_exactly_the_absence_of_a_credential() {
     let dir = temp_dir("predicate");
     assert!(
-        smeltr::worker::needs_an_enrollment_code(&dir),
+        smeltr::worker::enroll::needs_an_enrollment_code(&dir),
         "an empty state dir has never enrolled"
     );
 
     std::fs::write(dir.join("credential.token"), "a-persisted-token").unwrap();
     assert!(
-        !smeltr::worker::needs_an_enrollment_code(&dir),
+        !smeltr::worker::enroll::needs_an_enrollment_code(&dir),
         "a persisted credential is what authenticates a worker from then on"
     );
 
     // A blank file is what a truncated write leaves behind, not a credential.
     std::fs::write(dir.join("credential.token"), "   \n").unwrap();
     assert!(
-        smeltr::worker::needs_an_enrollment_code(&dir),
+        smeltr::worker::enroll::needs_an_enrollment_code(&dir),
         "a blank credential file must not count as enrolled"
     );
 }

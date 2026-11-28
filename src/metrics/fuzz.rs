@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use super::*;
 use crate::fuzz::{self, Coverage, Rng};
-use crate::worker::capture::CAPTURE_LABEL;
+use crate::worker::capture::cold::CAPTURE_LABEL;
 
 /// Metric names, some written as counters and as gauges both.
 const NAMES: [&str; 4] = ["rows_in", "bytes_out", "queue_depth", "lag"];

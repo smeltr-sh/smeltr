@@ -77,6 +77,14 @@ describe('the HTTP Advanced marker', () => {
     expect(httpModified({ ...http(), maxRequestBytes: '4 MiB' })).toBe(false);
     expect(httpModified({ ...http(), stallAfterSecs: 5 })).toBe(true);
   });
+
+  it('is on for a zone URL, on each kind that shows one', () => {
+    const zoneUrls = { 'us-east-1a': 'https://a' };
+    expect(httpModified({ ...http(), zoneUrls })).toBe(true);
+    expect(httpModified({ id: 'o', type: 'otlp', url: 'https://x', zoneUrls })).toBe(true);
+    expect(httpModified({ id: 'p', type: 'prometheus', url: 'https://x', zoneUrls })).toBe(true);
+    expect(httpModified({ id: 'p', type: 'prometheus', url: 'https://x' })).toBe(false);
+  });
 });
 
 describe('an Iceberg destination', () => {

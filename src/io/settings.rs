@@ -394,7 +394,10 @@ impl DestinationKind {
                 (&mut c.url, &mut c.zone_urls)
             }
             DestinationKind::SplunkHec(c) => (&mut c.url, &mut c.zone_urls),
-            DestinationKind::Http(c) => (&mut c.url, &mut c.zone_urls),
+            DestinationKind::Http(c) | DestinationKind::Otlp(OtlpDestinationConfig { http: c, .. }) => {
+                (&mut c.url, &mut c.zone_urls)
+            }
+            DestinationKind::Prometheus(c) => (&mut c.url, &mut c.zone_urls),
             _ => return,
         };
         take_zone(url, zone_urls, zone);
@@ -439,6 +442,7 @@ impl DestinationKind {
         }
     }
 
+    /// unacknowledged, and the reader depth in front of it (`worker::deploy::reader_depth`).
     /// Whether the destination writes files, and so acknowledges a batch only once the file holding it is
     /// committed: when it holds most of its buffer, or its interval passes.
     pub(crate) fn writes_files(&self) -> bool {
@@ -498,8 +502,8 @@ pub struct ElasticDestinationConfig {
     pub action: BulkAction,
     /// How many bulk requests this destination starts with outstanding, each on its own connection.
     ///
-    /// Where it begins, not where it stays: see `max_in_flight` for where it stops, and `egress::pacing` for what
-    /// moves it.
+    /// Where it begins, not where it stays: see `max_in_flight` for where it stops, and `runtime::egress::pacing` for
+    /// what moves it.
     ///
     /// Concurrency is what buys throughput here, because a bulk round trip costs about the same whatever the batch
     /// carries -- so a worker with one request outstanding cannot go faster than `1/round-trip` no matter what else is
@@ -708,6 +712,9 @@ pub enum EntraSignIn {
 pub struct PrometheusDestinationConfig {
     /// The whole address each request is POSTed to: a store's remote_write endpoint.
     pub url: String,
+    /// Zone -> the address a worker in that zone sends to instead of `url`. Emptied at deploy, once the worker has
+    /// taken its own zone's (`DestinationKind::take_zone`).
+    pub zone_urls: std::collections::BTreeMap<String, String>,
     /// The version of remote_write each request is sent in.
     pub version: RemoteWriteVersion,
     /// Headers sent on every request, by name, with their committed values.

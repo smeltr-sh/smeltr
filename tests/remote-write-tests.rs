@@ -149,6 +149,7 @@ mod wire {
 fn config(url: &str) -> PrometheusDestinationConfig {
     PrometheusDestinationConfig {
         url: url.to_string(),
+        zone_urls: Default::default(),
         version: RemoteWriteVersion::V1,
         headers: Vec::new(),
         credentials: Vec::new(),
