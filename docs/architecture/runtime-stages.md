@@ -154,12 +154,32 @@ on purpose.
 
 Where the worker does not know its memory, every queue has a fixed cap, so
 flow memory is linear in the number of sources and destinations. A worker that knows its memory
-sizes the caps to it instead: what the bundle fixes is set aside, and the
-destination queues share the rest as one pool. Each queue holds one batch as
-its reserve and borrows above it as far as its pacing asks. While any queue
-wants more than the pool has, each holds an equal share at most, so a busy
-destination takes what idle ones leave and a slow one holds little. Receivers
-share a pool of their own the same way. A file destination's open files hold
+sizes the caps to it instead: what the bundle fixes is set aside, and the rest
+is shared through memory banks ([definitions](../definitions.md#memory)), one
+for each stage that holds what it is sent.
+
+```mermaid
+flowchart LR
+  subgraph sb[sources' memory bank]
+    r1[receiver account] --- o1[object source account] --- a1[HTTP API and SQL accounts]
+  end
+  subgraph eb[egress memory bank]
+    q1[destination queue account] --- q2[destination queue account]
+  end
+  sb --> reader --> transform --> eb
+```
+
+Each source and each destination queue has a memory account in its stage's
+bank. Its reserve is its own whatever the others hold: for a source, the
+largest payload every worker takes; for a queue, one batch. Above it, the
+account borrows from the bank as far as its pacing asks, and waits when the
+bank has no room. While any account wants more than the bank has, each holds
+an equal share at most, so a busy one takes what idle ones leave and a slow
+one holds little. One account at a time grows past its reserve, so two large
+payloads never each hold half of what both need. A source and a queue never
+wait on the same bank, so a full queue can stop its sources but a source can
+never stop a queue from draining. A payload larger than its reserve and all
+its bank lends is refused. A file destination's open files hold
 their encoded records and their codecs' state within its buffer. While they
 fill it, the open file holding the most bytes uploads what it has encoded so
 far, and with nothing to upload it is closed early. So many partitions behind a

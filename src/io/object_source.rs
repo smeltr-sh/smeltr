@@ -34,7 +34,7 @@ use crate::io::{
     SourceRecord, TopicPartition,
 };
 use crate::logs::Relog;
-use crate::memory_bank::{MemoryAccount, MemoryBank, MemoryGrant};
+use crate::memory_bank::{MemoryAccount, MemoryBank, MemoryGrant, TooLarge};
 
 /// How much of an object one GET fetches: what the source holds of an object at most, before decompression.
 const CHUNK: u64 = 8 * 1024 * 1024;
@@ -1283,12 +1283,9 @@ impl Shared {
                     return Err(READER_GONE.to_string());
                 }
                 // Each take is a grant of its own, so what it already holds is added here.
-                let most = self.reading.largest();
-                if current && waiting.reading.bytes().saturating_add(bytes) > most {
-                    return Err(format!(
-                        "it needs {} bytes, more than the {most} bytes this worker can hold for it",
-                        waiting.reading.bytes().saturating_add(bytes)
-                    ));
+                let (needs, most) = (waiting.reading.bytes().saturating_add(bytes), self.reading.largest());
+                if current && needs > most {
+                    return Err(TooLarge { bytes: needs, most }.to_string());
                 }
             }
             let account = match current {
@@ -1313,7 +1310,7 @@ impl Shared {
                     }
                     return Ok(());
                 }
-                Some(Err(too_large)) if current => return Err(format!("it needs {too_large}")),
+                Some(Err(too_large)) if current => return Err(too_large.to_string()),
                 // More than the room ahead: it waits to be the one read.
                 Some(Err(_)) => runtime.block_on(changed),
                 None => {}
