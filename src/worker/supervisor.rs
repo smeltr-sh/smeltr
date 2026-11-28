@@ -2914,7 +2914,6 @@ mod tests {
     use crate::worker::tests::silent_leader;
     use crate::worker::tests::source_key;
     use crate::worker::tests::started_unanswered;
-    use crate::worker::tests::supervisor_for;
     use crate::worker::tests::temp_dir;
     use crate::worker::tests::write;
 
@@ -5210,5 +5209,31 @@ mod tests {
             "what a batch left behind is what the cap must still count -- taking the whole outbox at once left \
              nothing for a concurrent arrival to be capped against"
         );
+    }
+
+    fn supervisor_for(state_dir: PathBuf) -> Supervisor {
+        Supervisor::new(
+            WorkerConfig {
+                leader_url: "http://127.0.0.1:1".to_string(),
+                leader_ca_pem: None,
+                leader_trust_public: true,
+                leader_authority_dir: None,
+                group_id: "g".to_string(),
+                thread_limit: 1,
+                memory: None,
+                state_dir,
+                enrollment_code: None,
+                stop_after_unreachable_secs: None,
+                exit_after_blocked_secs: None,
+                in_leader: false,
+                metrics_endpoint: None,
+            },
+            "w1".to_string(),
+            "t".to_string(),
+            HeartbeatClient::new("http://127.0.0.1:1", "t", None, true).expect("a client that talks to nothing"),
+            None,
+            PathBuf::new(),
+            Duration::from_millis(50),
+        )
     }
 }

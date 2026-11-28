@@ -316,6 +316,68 @@ pub(crate) fn resolve_authority_waiting(config: &WorkerConfig) -> Option<Vec<u8>
     }
 }
 
+/// Enrolls with `config`'s enrollment code and saves the credential, waiting out a leader that is not up yet.
+/// Exits the process when the leader refuses the code or the credential cannot be saved.
+pub(crate) fn enroll_waiting(config: &WorkerConfig, worker_id: &str, leader_ca_pem: Option<&[u8]>) -> String {
+    // The binary checks `needs_an_enrollment_code` first and refuses to start with a message naming the
+    // setting.
+    let code = config.enrollment_code.as_deref().expect(
+        "no persisted credential in state_dir and no enrollment code provided -- \
+             pass one on this worker's very first run",
+    );
+    // A first-boot worker whose leader is not up yet is a startup race, not a misconfiguration.
+    let mut backoff = ENROLL_RETRY_MIN;
+    let t = loop {
+        match enroll(
+            &config.leader_url,
+            code,
+            worker_id,
+            leader_ca_pem,
+            config.leader_trust_public,
+        ) {
+            Ok(t) => break t,
+            Err(refused @ Unresolved::Refused(_)) => {
+                tracing::error!(
+                    name: "was_refused", target: "enrollment",
+                    error = %refused.message(),
+                    "this worker cannot enroll with the enrollment code it was given"
+                );
+                crate::logs::stop();
+                std::process::exit(1);
+            }
+            Err(unreachable) => {
+                tracing::warn!(
+                    name: "failed", target: "enrollment",
+                    error = %unreachable.message(),
+                    retry_in = ?backoff,
+                    "enrollment failed, and will be retried"
+                );
+                std::thread::sleep(backoff);
+                backoff = (backoff * 2).min(ENROLL_RETRY_MAX);
+            }
+        }
+    };
+    if let Err(e) = save_credential(&config.state_dir, &t) {
+        // The enrollment code is spent, and this token is the only thing that came back. Starting without it
+        // means enrolling again with an enrollment code that no longer works, so stopping here is what leaves
+        // an operator something to fix.
+        tracing::error!(
+            name: "credential_not_saved", target: "enrollment",
+            error = %e,
+            "this worker enrolled and could not keep the credential it was given, so it would have to \
+             enroll again with an enrollment code that is now spent"
+        );
+        crate::logs::stop();
+        std::process::exit(1);
+    }
+    tracing::info!(
+        name: "enrolled", target: "enrollment",
+        path = %config.state_dir.display(),
+        "enrolled, and the credential is saved"
+    );
+    t
+}
+
 /// Whether `pem` holds the certificate `fingerprint` names.
 pub(crate) fn holds(pem: &[u8], fingerprint: &str) -> bool {
     crate::leader::tls::describe_each(pem, "the authority kept here")
@@ -436,8 +498,8 @@ pub(crate) fn enroll(
 
 /// Backoff bounds for first-boot enrollment. The common failure is a leader seconds from ready (the all-in-one
 /// deployment spawns this worker while still binding its listener).
-pub(crate) const ENROLL_RETRY_MIN: Duration = Duration::from_millis(250);
-pub(crate) const ENROLL_RETRY_MAX: Duration = Duration::from_secs(10);
+const ENROLL_RETRY_MIN: Duration = Duration::from_millis(250);
+const ENROLL_RETRY_MAX: Duration = Duration::from_secs(10);
 
 #[cfg(test)]
 mod tests {
