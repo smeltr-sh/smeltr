@@ -666,7 +666,7 @@ impl ObjectSource {
         let (runtime, version, counted) = (self.runtime.clone(), object.version.clone(), shared.clone());
         std::thread::Builder::new()
             .name("object-source-fetch".to_string())
-            .spawn(move || fetch(store, runtime, path, version, cutting, &tx, &counted))
+            .spawn(move || fetch(store, runtime, path, version, cutting, &tx, counted))
             .map_err(|e| format!("could not start its fetch: {e}"))?;
         Ok(Fetched {
             blocks,
@@ -994,7 +994,7 @@ fn fetch(
     version: Option<String>,
     cutting: Cutting,
     tx: &Sender<Result<Fetch, String>>,
-    shared: &Shared,
+    shared: Arc<Shared>,
 ) {
     let send = |fetch: Fetch| -> Result<(), String> {
         if let Fetch::Rows(_, size) = &fetch {
@@ -1003,12 +1003,15 @@ fn fetch(
         }
         tx.send(Ok(fetch)).map_err(|_| READER_GONE.to_string())
     };
-    let hold = |bytes: u64| shared.hold(bytes, &runtime);
+    let hold = {
+        let (shared, runtime) = (shared.clone(), runtime.clone());
+        move |bytes: u64| shared.hold(bytes, &runtime)
+    };
     let cut = hold(CHUNK)
-        .and_then(|()| open_object(store, runtime.clone(), path, version, &hold))
+        .and_then(|()| open_object(store, runtime.clone(), path, version, hold.clone()))
         .and_then(|mut lines| match cutting {
-            Cutting::Frames(framer) => frames(&mut *lines, framer, &send, shared, &runtime),
-            Cutting::Avro(id, max_record) => values(&mut *lines, id, max_record, &send, shared, &runtime),
+            Cutting::Frames(framer) => frames(&mut *lines, framer, &send, &shared, &runtime),
+            Cutting::Avro(id, max_record) => values(&mut *lines, id, max_record, &send, &shared, &runtime),
         });
     shared.release();
     match cut {
@@ -1079,7 +1082,7 @@ fn values(
     let container = Container::open(lines)?;
     send(Fetch::Schema(container.schema.clone()))?;
     let prefix = avro::prefix(id);
-    while let Some(block) = container.block(lines, max_record, &mut |bytes| shared.hold(bytes, runtime))? {
+    while let Some(block) = container.block(lines, max_record, &|bytes| shared.hold(bytes, runtime))? {
         shared.free(block.gone);
         // A value may take no bytes, so a block's count alone can ask for any number of records. Each value beyond one a
         // byte frames to a header alone, and those must fit the longest record.
@@ -1130,7 +1133,7 @@ fn open_object(
     runtime: Arc<tokio::runtime::Runtime>,
     path: Path,
     version: Option<String>,
-    hold: &impl Fn(u64) -> Result<(), String>,
+    hold: impl Fn(u64) -> Result<(), String> + Send + 'static,
 ) -> Result<Box<dyn BufRead + Send>, String> {
     // One GET reads the first chunk, and the whole of an object no larger, with the size and version the ranges after
     // it need. Unranged, since a range of an empty object is refused, and some stores answer a range with all of it.
@@ -1168,9 +1171,7 @@ fn open_object(
     Ok(if magic.starts_with(&[0x1f, 0x8b]) {
         Box::new(BufReader::new(flate2::bufread::MultiGzDecoder::new(raw)))
     } else if magic.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
-        Box::new(BufReader::new(
-            zstd::stream::read::Decoder::with_buffer(raw).map_err(|e| e.to_string())?,
-        ))
+        Box::new(BufReader::new(zstd_frames(raw, hold)))
     } else if magic.starts_with(&[0x04, 0x22, 0x4d, 0x18]) {
         Box::new(BufReader::new(lz4_flex::frame::FrameDecoder::new(raw)))
     } else if magic.starts_with(b"\xff\x06\x00\x00sNaPpY") {
@@ -1376,8 +1377,8 @@ pub(crate) fn decoder_bytes(magic: &[u8]) -> u64 {
     if magic.starts_with(&[0x1f, 0x8b]) {
         GZIP_DECODER
     } else if magic.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
-        // The decoder refuses a larger window.
-        zstd_window(&magic[4..]).unwrap_or(ZSTD_WINDOW).min(ZSTD_WINDOW) + ZSTD_DECODER
+        // Its window is held frame by frame (`ZstdFrames`).
+        ZSTD_DECODER
     } else if magic.starts_with(&[0x04, 0x22, 0x4d, 0x18]) {
         // A frame's blocks are its largest size at most, and the decoder keeps two: the block it decodes and the one
         // before, which a linked block may refer to.
@@ -1387,6 +1388,74 @@ pub(crate) fn decoder_bytes(magic: &[u8]) -> u64 {
         SNAPPY_DECODER
     } else {
         0
+    }
+}
+
+/// `raw`, zstd frames one after another, decoded one frame at a time. Before a frame that states a larger window than
+/// any before it is decoded, that window is taken of `hold`.
+pub(crate) fn zstd_frames<R: BufRead>(raw: R, hold: impl Fn(u64) -> Result<(), String>) -> impl Read {
+    ZstdFrames {
+        frame: Some(Frame::Between(raw)),
+        window: 0,
+        hold,
+    }
+}
+
+/// A zstd object decoded one frame at a time, so a later frame that states a larger window than any before it is held
+/// room for before it is decoded.
+struct ZstdFrames<R: BufRead, H> {
+    frame: Option<Frame<R>>,
+    /// The largest window held so far.
+    window: u64,
+    hold: H,
+}
+
+enum Frame<R: BufRead> {
+    Between(R),
+    Within(zstd::stream::read::Decoder<'static, R>),
+}
+
+impl<R: BufRead, H: Fn(u64) -> Result<(), String>> Read for ZstdFrames<R, H> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            let Some(frame) = self.frame.take() else {
+                return Err(std::io::Error::other("its zstd decoder could not be made"));
+            };
+            match frame {
+                Frame::Within(mut decoder) => {
+                    let n = decoder.read(out);
+                    if matches!(n, Ok(0)) && !out.is_empty() {
+                        self.frame = Some(Frame::Between(decoder.finish()));
+                        continue;
+                    }
+                    self.frame = Some(Frame::Within(decoder));
+                    return n;
+                }
+                Frame::Between(mut raw) => {
+                    let next = raw.fill_buf()?;
+                    if next.is_empty() {
+                        self.frame = Some(Frame::Between(raw));
+                        return Ok(0);
+                    }
+                    // A skippable frame states no window; a header cut short is taken at the largest the decoder
+                    // accepts, which refuses one larger.
+                    let window = match next.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+                        true => zstd_window(&next[4..]).unwrap_or(ZSTD_WINDOW).min(ZSTD_WINDOW),
+                        false => 0,
+                    };
+                    if window > self.window {
+                        let held = (self.hold)(window - self.window);
+                        self.frame = Some(Frame::Between(raw));
+                        held.map_err(std::io::Error::other)?;
+                        self.window = window;
+                        continue;
+                    }
+                    self.frame = Some(Frame::Within(
+                        zstd::stream::read::Decoder::with_buffer(raw)?.single_frame(),
+                    ));
+                }
+            }
+        }
     }
 }
 
@@ -1598,15 +1667,46 @@ mod tests {
         stream.window_log(27).unwrap();
         stream.write_all(b"0.zst\n").unwrap();
         let tiny = stream.finish().unwrap();
-        assert!(decoder_bytes(&tiny) > ROOM);
+        assert!(zstd_window(&tiny[4..]).unwrap() > ROOM);
         // One segment, its size known before: the window is the content.
         let whole = zstd::bulk::compress(&data, 3).unwrap();
         assert_eq!(zstd_window(&whole[4..]), Some(1 << 16));
-        assert_eq!(
-            decoder_bytes(&whole[..4]),
-            ZSTD_WINDOW + ZSTD_DECODER,
-            "a header cut short"
-        );
+    }
+
+    /// Each frame's window is held before it is decoded, beyond the largest held for the frames before it.
+    #[test]
+    fn a_later_zstd_frame_with_a_larger_window_is_held_for() {
+        let frame = |window_log, data: &[u8]| {
+            let mut stream = zstd::stream::write::Encoder::new(Vec::new(), 3).unwrap();
+            stream.window_log(window_log).unwrap();
+            stream.write_all(data).unwrap();
+            stream.finish().unwrap()
+        };
+        let mut skippable = vec![0x50, 0x2a, 0x4d, 0x18, 3, 0, 0, 0];
+        skippable.extend_from_slice(b"pad");
+        let object = [
+            frame(20, b"first\n"),
+            skippable,
+            frame(22, b"second\n"),
+            frame(21, b"third\n"),
+        ]
+        .concat();
+        let held = Arc::new(Mutex::new(Vec::new()));
+        let mut frames = ZstdFrames {
+            frame: Some(Frame::Between(&object[..])),
+            window: 0,
+            hold: {
+                let held = held.clone();
+                move |bytes| {
+                    held.lock().push(bytes);
+                    Ok(())
+                }
+            },
+        };
+        let mut out = String::new();
+        frames.read_to_string(&mut out).unwrap();
+        assert_eq!(out, "first\nsecond\nthird\n");
+        assert_eq!(*held.lock(), [1 << 20, (1 << 22) - (1 << 20)]);
     }
 
     #[test]

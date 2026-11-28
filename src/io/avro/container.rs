@@ -9,6 +9,7 @@
 //! Read, each value's bytes are handed on whole, and `AvroReader` reads them with the file's schema. Written, each
 //! `take` is one block.
 
+use std::cell::Cell;
 use std::io::{BufRead, Read};
 use std::sync::Arc;
 
@@ -20,7 +21,7 @@ use parquet::file::metadata::ParquetMetaData;
 use super::{Parsed, parsed_schema_of, row_of};
 use crate::io::OwnedRecord;
 use crate::io::files::{FileEncoder, FileFormat, FileRow, Partition, admit_columns};
-use crate::io::object_source::decoder_bytes;
+use crate::io::object_source::{decoder_bytes, zstd_frames};
 use crate::io::parquet::Schema as Columns;
 use crate::plan::topology::Compression;
 
@@ -95,8 +96,8 @@ impl Codec {
         }
     }
 
-    /// What its decoder holds while it decompresses `data`. A zstandard decoder holds a window that the header of
-    /// `data`'s frame names.
+    /// What its decoder holds while it decompresses `data`, besides the window of each zstandard frame, which is held
+    /// as the frame is reached.
     fn decoder_bytes(self, data: &[u8]) -> u64 {
         match self {
             Codec::Null | Codec::Snappy => 0,
@@ -106,7 +107,9 @@ impl Codec {
     }
 
     /// `data` decompressed, at most `max` bytes of it, taking of `hold` each byte its buffer grows by before it grows.
-    fn decompress(self, data: Vec<u8>, max: u64, hold: &mut Hold) -> Result<Vec<u8>, String> {
+    /// Each zstandard frame's window is taken of `windows` before the frame is decoded: a second `Hold`, since a window
+    /// is given back once the block is decompressed and the buffer is not.
+    fn decompress(self, data: Vec<u8>, max: u64, hold: &Hold, windows: &Hold) -> Result<Vec<u8>, String> {
         match self {
             Codec::Null => Ok(data),
             Codec::Deflate => grown(self, flate2::read::DeflateDecoder::new(data.as_slice()), max, hold),
@@ -127,25 +130,20 @@ impl Codec {
                 }
                 Ok(out)
             }
-            Codec::Zstandard => grown(
-                self,
-                zstd::stream::read::Decoder::new(data.as_slice()).map_err(|e| e.to_string())?,
-                max,
-                hold,
-            ),
+            Codec::Zstandard => grown(self, zstd_frames(data.as_slice(), windows), max, hold),
         }
     }
 }
 
 /// Takes bytes of what a source may hold, before they are held. Err says why they cannot be taken.
-pub(crate) type Hold<'a> = dyn FnMut(u64) -> Result<(), String> + 'a;
+pub(crate) type Hold<'a> = dyn Fn(u64) -> Result<(), String> + 'a;
 
 /// The size a decompressed block's buffer first grows to; it doubles from there.
 const FIRST_GROWTH: usize = 64 * 1024;
 
 /// All of `input`, a `codec` decompressor, read, at most `max` bytes, taking of `hold` each byte the buffer grows by
 /// before it grows.
-fn grown(codec: Codec, mut input: impl Read, max: u64, hold: &mut Hold) -> Result<Vec<u8>, String> {
+fn grown(codec: Codec, mut input: impl Read, max: u64, hold: &Hold) -> Result<Vec<u8>, String> {
     // One past `max`, so an input longer than `max` is told from one exactly `max` long.
     let most = usize::try_from(max.saturating_add(1)).unwrap_or(usize::MAX);
     let mut out: Vec<u8> = Vec::new();
@@ -246,7 +244,7 @@ impl Container {
     /// The next block off `input`, decompressed, or `None` past the last block, taking of `hold` each byte it holds
     /// before it holds it. A block over `max` bytes, compressed or not, is Err; what it took of `hold` is then the
     /// caller's to give back.
-    pub(crate) fn block(&self, input: &mut dyn BufRead, max: u64, hold: &mut Hold) -> Result<Option<Block>, String> {
+    pub(crate) fn block(&self, input: &mut dyn BufRead, max: u64, hold: &Hold) -> Result<Option<Block>, String> {
         if input.fill_buf().map_err(|e| e.to_string())?.is_empty() {
             return Ok(None);
         }
@@ -270,18 +268,23 @@ impl Container {
         if sync != self.sync {
             return Err("an Avro block whose sync marker is not its file's".to_string());
         }
-        let decoder = self.codec.decoder_bytes(&data);
-        hold(decoder)?;
-        let mut grew = 0;
-        let data = self.codec.decompress(data, max, &mut |bytes| {
+        let (grew, state) = (Cell::new(0), Cell::new(size));
+        let decoder = |bytes: u64| {
             hold(bytes)?;
-            grew += bytes;
+            state.set(state.get() + bytes);
             Ok(())
-        })?;
+        };
+        let buffer = |bytes: u64| {
+            hold(bytes)?;
+            grew.set(grew.get() + bytes);
+            Ok(())
+        };
+        decoder(self.codec.decoder_bytes(&data))?;
+        let data = self.codec.decompress(data, max, &buffer, &decoder)?;
         // Uncompressed, its bytes are the ones already held.
         let (held, gone) = match self.codec {
             Codec::Null => (size, 0),
-            _ => (grew, size + decoder),
+            _ => (grew.get(), state.get()),
         };
         Ok(Some(Block {
             data,

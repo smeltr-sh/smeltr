@@ -479,7 +479,7 @@ fn container_values(file: &[u8]) -> Result<Vec<Vec<i64>>, String> {
     let container = container::Container::open(&mut input)?;
     let reader = GenericDatumReader::builder(container.schema.schema()).build().unwrap();
     let mut blocks = Vec::new();
-    while let Some(block) = container.block(&mut input, 1 << 20, &mut |_| Ok(()))? {
+    while let Some(block) = container.block(&mut input, 1 << 20, &|_| Ok(()))? {
         let mut values = Vec::new();
         container.values(&block, |mut v| {
             match reader.read_value(&mut v).unwrap() {
@@ -521,20 +521,59 @@ fn a_container_block_takes_of_hold_what_it_holds_before_it_holds_it() {
         let file = container_file(codec, &values);
         let mut input = &file[..];
         let container = container::Container::open(&mut input).unwrap();
-        let mut took = 0;
-        let block = (container.block(&mut input, 1 << 20, &mut |bytes| {
-            took += bytes;
+        let took = std::cell::Cell::new(0);
+        let block = (container.block(&mut input, 1 << 20, &|bytes| {
+            took.set(took.get() + bytes);
             Ok(())
         }))
         .unwrap()
         .unwrap();
-        assert_eq!(took, block.held + block.gone, "{codec:?}");
+        assert_eq!(took.get(), block.held + block.gone, "{codec:?}");
         assert!(block.held >= block.bytes() as u64, "{codec:?}");
         let mut input = &file[..];
         let container = container::Container::open(&mut input).unwrap();
-        let refused = container.block(&mut input, 1 << 20, &mut |_| Err("full".to_string()));
+        let refused = container.block(&mut input, 1 << 20, &|_| Err("full".to_string()));
         assert_eq!(refused.err(), Some("full".to_string()), "{codec:?}");
     }
+}
+
+#[test]
+fn a_zstandard_block_holds_the_window_of_each_frame_before_it_decodes_it() {
+    use std::io::Write;
+    /// An Avro long, positive: zig-zag, then base-128 varint.
+    fn long(out: &mut Vec<u8>, n: u64) {
+        let mut z = n << 1;
+        while z >= 0x80 {
+            out.push(z as u8 | 0x80);
+            z >>= 7;
+        }
+        out.push(z as u8);
+    }
+    // Each value a long of 0, one byte. The first frame states a small window, the second a larger one.
+    let values = vec![0; 1 << 16];
+    let mut data = zstd::bulk::compress(&values[..16], 3).unwrap();
+    let mut later = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
+    later.window_log(20).unwrap();
+    later.write_all(&values[16..]).unwrap();
+    data.extend(later.finish().unwrap());
+    let sync = [3; 16];
+    let mut file = container::header(r#""long""#, "zstandard", &[], &sync);
+    long(&mut file, values.len() as u64);
+    long(&mut file, data.len() as u64);
+    file.extend_from_slice(&data);
+    file.extend_from_slice(&sync);
+    let mut input = &file[..];
+    let container = container::Container::open(&mut input).unwrap();
+    let took = std::cell::RefCell::new(Vec::new());
+    let block = container
+        .block(&mut input, 1 << 20, &|bytes| {
+            took.borrow_mut().push(bytes);
+            Ok(())
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(block.count(), values.len());
+    assert!(took.borrow().iter().sum::<u64>() >= 1 << 20, "{:?}", took.borrow());
 }
 
 #[test]
@@ -575,7 +614,7 @@ fn a_container_file_that_does_not_hold_is_refused() {
     let header = container::Container::open(&mut input).unwrap();
     assert!(
         header
-            .block(&mut input, 1, &mut |_| Ok(()))
+            .block(&mut input, 1, &|_| Ok(()))
             .err()
             .unwrap()
             .contains("more than 1 bytes")
