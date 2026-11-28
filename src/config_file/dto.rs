@@ -1815,17 +1815,18 @@ impl CompressionDto {
             }
         }
     }
+}
 
-    /// An HTTP destination's gzip level at `level`, or gzip's default when `level` is `None`; `None` for no
-    /// compression. The loader has refused every other codec (`check_http_compression`) and checked `level`.
-    pub(crate) fn to_request_gzip(self, level: Option<u8>) -> Option<crate::plan::topology::IgzipLevel> {
-        use crate::plan::topology::{Compression, GzipLevel};
-        match self.to_plan(level, Compressor::Smeltr) {
-            Compression::Gzip(GzipLevel::Igzip(level)) => Some(level),
-            Compression::None => None,
-            other => unreachable!("an HTTP destination compresses with gzip or nothing, not {other:?}"),
-        }
-    }
+/// How a destination that POSTs requests compresses each body: `compression`, none (the default) or gzip, and gzip's
+/// `compressionLevel`. Checked and read by the loader (`load::shared`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RequestCompressionDto {
+    #[serde(default, skip_serializing_if = "CompressionDto::is_default")]
+    pub(crate) compression: CompressionDto,
+    /// When absent, gzip's default level (`CompressionDto::levels`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) compression_level: Option<u8>,
 }
 
 /// Whose code compresses a destination's output, which decides the levels its codec takes.

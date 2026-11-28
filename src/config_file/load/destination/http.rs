@@ -19,12 +19,8 @@ pub struct HttpDestinationDto {
     /// The field `"text"` or `"bytes"` writes. Absent is `_raw` for `"text"`, `__source.bytes` for `"bytes"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     field: Option<String>,
-    /// `"none"` (default) or `"gzip"`.
-    #[serde(default, skip_serializing_if = "CompressionDto::is_default")]
-    pub(crate) compression: CompressionDto,
-    /// When absent, the codec's default level is used (`CompressionDto::levels`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    compression_level: Option<u8>,
+    #[serde(flatten)]
+    compression: RequestCompressionDto,
     /// Header name -> its value, committed to the config repository.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     headers: BTreeMap<String, String>,
@@ -56,7 +52,6 @@ impl DestinationSpec for HttpDestinationDto {
             format,
             field,
             compression,
-            compression_level,
             headers,
             credentials,
             tls,
@@ -91,8 +86,7 @@ impl DestinationSpec for HttpDestinationDto {
             errors,
         );
         refuse_avro(*format, &d.id, errors);
-        check_http_compression(&d.id, compression, errors);
-        check_compression_level(&d.id, *compression, *compression_level, Compressor::Smeltr, errors);
+        compression.check(&d.id, errors);
         check_http_headers(
             &format!("destination {:?}", d.id),
             headers,
@@ -112,7 +106,6 @@ impl DestinationSpec for HttpDestinationDto {
             format,
             field,
             compression,
-            compression_level,
             headers,
             credentials,
             tls,
@@ -132,7 +125,7 @@ impl DestinationSpec for HttpDestinationDto {
                 RequestBodyDto::Single => RequestBody::Single,
             },
             payload: to_payload(*format, field),
-            gzip: compression.to_request_gzip(*compression_level),
+            gzip: compression.gzip(),
             headers: headers.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
             credentials: credentials.iter().map(|(k, r)| (k.clone(), to_secret_ref(r))).collect(),
             ..to_http_core(
