@@ -377,6 +377,11 @@ test('History lists the quiet spells a sparse source learned, and an editor pick
   await expect(band).toBeHidden();
   await expect(spell).toContainText('Normal');
   await shoot(admin, '8-history-wide');
+  // Escape declines the confirm dialog and leaves the panel wide.
+  await preset.getByRole('button', { name: 'Quiet' }).click();
+  await admin.keyboard.press('Escape');
+  await expect(admin.getByRole('dialog')).toBeHidden();
+  await expect(band).toBeHidden();
   await admin.keyboard.press('Escape');
   await expect(band).toBeVisible();
   await expect(panel.getByRole('link', { name: 'Widen' })).toBeVisible();
