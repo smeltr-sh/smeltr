@@ -10,6 +10,14 @@
           "Gzip that smeltr compresses itself, in HTTP, OTLP and Log Analytics destinations and in files that file and object destinations write, takes `compressionLevel` 0 to 3, default 1, where it took 1 to 9, default 6. A saved level above 3 becomes 3. Gzip that Kafka destinations and Parquet files compress keeps 1 to 9, default 6."
         ]
       }
+    ],
+    "fixes": [
+      {
+        "title": "Sources and destinations",
+        "items": [
+          "A Splunk HEC destination with `endpoint` set to `event` sends a record's `_raw` as the event and its other fields as indexed fields, nested ones under dotted names. `_time`, `host`, `source` and `sourcetype` set those as before. It sent the whole record as the event, as JSON, with no indexed fields. A record with no `_raw`, or a blank one, is sent as the event `{}` with its fields."
+        ]
+      }
     ]
   },
   {
