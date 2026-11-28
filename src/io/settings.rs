@@ -461,7 +461,7 @@ impl DestinationKind {
 
     /// Bytes egress may hold for this destination before a reader pushing to it waits: the egress queue's budget,
     /// which a batch holds from acceptance until the destination acknowledges it. So it also bounds what is sent and
-    /// unacknowledged, and the reader depth in front of it (`worker::reader_depth`).
+    /// unacknowledged, and the reader depth in front of it (`worker::deploy::reader_depth`).
     ///
     /// What the egress queue in front of this destination may hold. For an HTTP destination that is the whole of the
     /// destination's `bufferBytes`: the senders hold the same bytes the queue counts. A Kafka destination holds a

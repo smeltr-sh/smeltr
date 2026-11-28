@@ -1088,7 +1088,7 @@ fn unreachable_sources(snapshot: &[ThreadHealth]) -> HashMap<(String, String), S
 /// heartbeat that could possibly still mean it.
 ///
 /// `report.kind` must still say `Egress`: unlike the text facts above, this gauge lives in the metrics registry,
-/// and `worker::thread_reports` carries a registry's owed samples forward under their last thread id even once
+/// and `worker::report::thread_reports` carries a registry's owed samples forward under their last thread id even once
 /// that id is no longer running (`RuntimeReport::followed_by`) -- with no kind, since nothing running claims it.
 /// Such a leftover arrives timestamped by a perfectly current heartbeat, so staleness alone would not catch it.
 fn unreachable_destinations(snapshot: &[ThreadHealth], heartbeat_interval: Duration) -> HashSet<(String, String)> {
@@ -6201,7 +6201,7 @@ mod tests {
     }
 
     /// A redeploy that drops a destination leaves the registry's last gauge for its old thread id owed;
-    /// `worker::thread_reports` carries it forward under a perfectly current heartbeat, but with no kind, since
+    /// `worker::report::thread_reports` carries it forward under a perfectly current heartbeat, but with no kind, since
     /// nothing running claims that thread id any more (`RuntimeReport::followed_by`). Staleness alone would not
     /// catch this -- the row's age is zero -- so this must not raise either.
     #[test]

@@ -16,7 +16,7 @@ use crate::io::{BatchId, SourceRecord};
 
 /// Bytes of raw records one queue may hold before ingest waits, per batch of depth. A lane's depth is how many
 /// transform threads could be working on it at once, plus one of slack so the reader can poll while they do
-/// (`worker::lane_depth`).
+/// (`worker::deploy::lane_depth`).
 pub const HANDOFF_BYTES: usize = 4 * 1024 * 1024;
 
 /// One batch, numbered by the reader that polled it.

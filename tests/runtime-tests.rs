@@ -2689,7 +2689,7 @@ fn a_revoke_is_applied_by_a_commit_that_follows_no_step() {
     let (batch, _) = dest.units()[0].clone();
     src.revoke(tp(0));
     dest.complete(batch);
-    // What `worker::run_reader_loop` does once it is told to stop.
+    // What `worker::deploy::run_reader_loop` does once it is told to stop.
     w.transform.collect().unwrap();
     w.reader.apply(w.acks.drain());
     w.reader.retire_and_commit().unwrap();

@@ -1468,8 +1468,8 @@ fn drive<S: crate::io::Source + ?Sized>(
     // A deployment that starts reading the source serves the session from then on.
     while cold.open() && !cold.served() {
         let records = match source.poll_batch(
-            crate::worker::TICK_MAX_ROWS,
-            crate::worker::TICK_MAX_BYTES,
+            crate::worker::deploy::TICK_MAX_ROWS,
+            crate::worker::deploy::TICK_MAX_BYTES,
             POLL_TIMEOUT,
         ) {
             Ok(records) => records,
@@ -2972,7 +2972,7 @@ mod tests {
     fn a_capture_at_a_destination_not_sent_to_here_answers_so() {
         let captures = std::sync::Arc::new(Captures::default());
         let registry = std::sync::Arc::new(crate::metrics::Metrics::default());
-        crate::worker::serve_capture(
+        crate::worker::supervisor::serve_capture(
             &captures,
             at_destination("s1", "es", 10),
             &registry,

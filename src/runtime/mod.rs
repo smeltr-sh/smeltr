@@ -2,8 +2,8 @@
 //! queue, its report channel and its parked batches. Egress lives in `egress`; commit is `commit::CommitTracker`,
 //! driven by the reader.
 //!
-//! `Worker::tick` drives both halves on one thread; `worker::deploy` runs readers and a transform pool in their own
-//! loops over the same lanes.
+//! `Worker::tick` drives both halves on one thread; `worker::deploy::deploy` runs readers and a transform pool in their
+//! own loops over the same lanes.
 //! Both call the same `step`, so a test that ticks and a deployment that threads run the same code.
 
 use crate::sync::Mutex;
@@ -115,7 +115,7 @@ fn unprocessable_block_reason(rows: usize, why: &str) -> String {
 
 /// The fewest batches a reader may have outstanding for the acknowledgment round trip, on top of what the transform
 /// pool could be working on for it (`Reader::max_in_flight`). A deployed reader takes more when its destinations'
-/// queues hold more (`worker::reader_depth`).
+/// queues hold more (`worker::deploy::reader_depth`).
 ///
 /// A pipelining depth, not a memory bound: an outstanding batch costs the reader its offsets and nothing more, and the
 /// rows are bounded by the destination's egress queue.
