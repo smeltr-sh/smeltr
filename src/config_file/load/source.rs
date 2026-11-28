@@ -51,12 +51,12 @@ pub(super) trait SourceSpec {
     /// What records from this kind carry, before its read format and encoding are applied (`SourceKindDto::meta`).
     fn declared_meta(&self) -> SourceMeta;
     /// Whether one worker of the group reads this source at a time, the same answer
-    /// `plan::topology::SourceKind::single_worker` gives. Asked of a source on its way to a capture, which then goes
+    /// `io::settings::SourceKind::single_worker` gives. Asked of a source on its way to a capture, which then goes
     /// to one worker too.
     fn single_worker(&self) -> bool {
         false
     }
-    /// How this source's record bytes become text, the same answer `plan::topology::SourceKind::encoding` gives.
+    /// How this source's record bytes become text, the same answer `io::settings::SourceKind::encoding` gives.
     /// A label validation would have refused falls back to detection rather than failing here: this is asked of a
     /// source on its way to a capture, where refusing would lose records over a spelling.
     fn encoding(&self) -> Encoding {
@@ -172,7 +172,7 @@ impl SourceKindDto {
         self.spec().receiver_transport()
     }
 
-    /// What records from this kind carry, the same answer `plan::topology::SourceKind::meta` gives once a source is
+    /// What records from this kind carry, the same answer `io::settings::SourceKind::meta` gives once a source is
     /// loaded. Stated here too because a capture filter compiles against a source the author has only written down:
     /// nothing has loaded it, so there is no `SourceKind` to ask.
     pub fn meta(&self) -> SourceMeta {
@@ -190,13 +190,13 @@ impl SourceKindDto {
     }
 
     /// Whether one worker of the group reads this source at a time, the same answer
-    /// `plan::topology::SourceKind::single_worker` gives. Asked of a source on its way to a capture, which then goes
+    /// `io::settings::SourceKind::single_worker` gives. Asked of a source on its way to a capture, which then goes
     /// to one worker too.
     pub(crate) fn single_worker(&self) -> bool {
         self.spec().single_worker()
     }
 
-    /// How this source's record bytes become text, the same answer `plan::topology::SourceKind::encoding` gives.
+    /// How this source's record bytes become text, the same answer `io::settings::SourceKind::encoding` gives.
     /// A label validation would have refused falls back to detection rather than failing here: this is asked of a
     /// source on its way to a capture, where refusing would lose records over a spelling.
     pub(crate) fn encoding(&self) -> Encoding {

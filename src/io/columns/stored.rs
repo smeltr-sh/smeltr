@@ -1,8 +1,8 @@
 //! A source's records as a sample and a capture hold them, and back. Read once per request, or at most a capture's
 //! bound of rows, so `serde_json` holds them.
 
-use super::*;
 use crate::core::column::Column;
+use crate::plan::fields::{Entry, SOURCE_BYTES, SourceMeta};
 
 impl SourceMeta {
     /// `record` as its record object: `{"_raw": text}`, `{}` for a source that decodes none, or a row's fields. A

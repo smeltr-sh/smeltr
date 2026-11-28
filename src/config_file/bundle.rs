@@ -1010,7 +1010,7 @@ mod tests {
                 .sources
                 .iter()
                 .map(|s| match &s.kind {
-                    crate::plan::topology::SourceKind::Kafka(k) => k.group_id.as_str(),
+                    crate::io::settings::SourceKind::Kafka(k) => k.group_id.as_str(),
                     _ => unreachable!(),
                 })
                 .collect();

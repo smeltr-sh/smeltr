@@ -263,7 +263,7 @@ fn entitled(data_dir: &std::path::Path, cache: &Entitlements, group_id: &str) ->
 
 /// What `group_id`'s bundle quotes at `rev`, each once.
 fn secrets_at(repo: &std::path::Path, rev: &str, group_id: &str) -> Result<Quoted, crate::config_file::BundleError> {
-    use crate::plan::topology::SecretRef;
+    use crate::io::settings::SecretRef;
 
     let topology = tree::load_group_at(repo, rev, group_id)?.topology;
     // `named_secrets` and `named_certificates` name one per connector, on purpose -- `missing_secrets` reads every
@@ -1350,7 +1350,7 @@ fn deployed_certificates(
 /// What a group's connectors say about their TLS: the list entry each presents and the authorities each trusts.
 /// PEM the connector would refuse is passed over: a bundle holding one never validated, and the save that refused
 /// it is where that is said.
-fn tls_of(topology: &crate::plan::topology::TopologyConfig) -> Vec<DeployedTls> {
+fn tls_of(topology: &crate::topology::TopologyConfig) -> Vec<DeployedTls> {
     let sources =
         (topology.sources.iter()).filter_map(|s| Some((warnings::SubjectKind::Source, s.name.as_str(), s.kind.tls()?)));
     let destinations = (topology.destinations.iter())
@@ -3988,7 +3988,7 @@ mod deployed_certificate_tests {
     }
 
     /// A bundle whose Kafka source trusts `authorities`.
-    fn deployed(authorities: &str) -> crate::plan::topology::TopologyConfig {
+    fn deployed(authorities: &str) -> crate::topology::TopologyConfig {
         let json = example_json().replacen(
             r#""groupId": "smeltr""#,
             &format!(
