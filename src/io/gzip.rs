@@ -130,7 +130,7 @@ const RAW: u16 = isal::IGZIP_DEFLATE as u16;
 const ZLIB: u16 = isal::IGZIP_ZLIB as u16;
 
 /// How a deflate stream is wrapped: gzip's header and trailer, none, or zlib's.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Wrap {
     Gzip,
     Raw,
@@ -249,7 +249,7 @@ pub(crate) struct Inflater {
     wrap: Wrap,
     /// Whether the stream, or for gzip the member, has ended.
     ended: bool,
-    /// Why the stream did not inflate, which it answers every call after.
+    /// Why the stream did not inflate; every later call answers the same.
     failed: Option<Malformed>,
     total_in: u64,
 }
@@ -257,21 +257,22 @@ pub(crate) struct Inflater {
 // SAFETY: the state points into the caller's buffers only for the length of one call, and otherwise into nothing.
 unsafe impl Send for Inflater {}
 
-/// A stream that does not inflate, with igzip's reason.
+/// A stream that does not inflate: igzip's reason, and the wrap that was expected.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Malformed(i32);
+pub(crate) struct Malformed(i32, Wrap);
 
 impl std::fmt::Display for Malformed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self.0 {
+            isal::ISAL_INVALID_WRAPPER if self.1 == Wrap::Zlib => "its header is not a zlib header",
             isal::ISAL_INVALID_BLOCK => "a deflate block is invalid",
             isal::ISAL_INVALID_SYMBOL => "a deflate block holds an invalid code",
             isal::ISAL_INVALID_LOOKBACK => "a deflate block refers back past its start",
-            isal::ISAL_INVALID_WRAPPER => "its header is not a gzip or zlib header",
+            isal::ISAL_INVALID_WRAPPER => "its header is not a gzip header",
             isal::ISAL_UNSUPPORTED_METHOD => "its header names a method other than deflate",
             isal::ISAL_INCORRECT_CHECKSUM => "its checksum does not match",
             NEED_DICT => "it needs a preset dictionary",
-            _ => "it does not inflate",
+            _ => "it is corrupt",
         })
     }
 }
@@ -337,17 +338,19 @@ impl Inflater {
         state.next_in = std::ptr::null_mut();
         state.next_out = std::ptr::null_mut();
         if status != 0 {
-            // A failed call may leave `avail_in` counting igzip's own buffer, so the stream is spent where it failed.
+            // A failed call may leave `avail_in` counting igzip's own buffer, so `avail_in` cannot be trusted and the
+            // stream is treated as spent.
             self.total_in += avail_in as u64;
-            self.failed = Some(Malformed(status));
-            return Err(Malformed(status));
+            let failed = Malformed(status, self.wrap);
+            self.failed = Some(failed);
+            return Err(failed);
         }
         let mut read = avail_in - state.avail_in as usize;
         let wrote = avail_out - state.avail_out as usize;
         self.ended = state.block_state == isal::isal_block_state_ISAL_BLOCK_FINISH;
         if self.ended {
-            // igzip reads ahead a word at a time, and at a raw or zlib stream's end keeps the bytes after it unread
-            // in its bit buffer. They are given back, so a caller sees them as input after the end.
+            // igzip reads ahead a word at a time, and at a raw or zlib stream's end holds bytes after it that it has
+            // read but not used. They are given back, so a caller sees them as input after the end.
             let ahead = usize::try_from(state.read_in_length / 8).unwrap_or(0).min(read);
             read -= ahead;
             state.read_in = 0;
@@ -391,10 +394,12 @@ impl<R: std::io::BufRead> std::io::Read for Inflating<R> {
         loop {
             let input = self.inner.fill_buf()?;
             let spent = input.is_empty();
-            let (read, wrote) = self
-                .inflater
-                .inflate(input, buf)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            let (read, wrote) = self.inflater.inflate(input, buf).map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("the compressed stream does not decompress: {e}"),
+                )
+            })?;
             self.inner.consume(read);
             if wrote > 0 {
                 return Ok(wrote);
@@ -405,7 +410,8 @@ impl<R: std::io::BufRead> std::io::Read for Inflating<R> {
                     "the compressed stream stops short of its end",
                 ));
             }
-            // Spent at an end, or a raw or zlib stream ended with bytes after it, which are not its own.
+            // The stream is spent at an end, or when a raw or zlib stream ended and bytes follow it, which are not its
+            // own.
             if spent || read == 0 {
                 return Ok(0);
             }

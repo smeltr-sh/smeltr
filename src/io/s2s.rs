@@ -543,7 +543,7 @@ impl Inflate {
             let inflated = self.zlib.inflate(&self.input[self.read..], &mut out[len..]);
             let (read, wrote) = inflated.map_err(|e| Malformed {
                 at: self.zlib.total_in(),
-                what: format!("the compressed stream does not inflate: {e}"),
+                what: format!("the compressed stream does not decompress: {e}"),
             })?;
             out.truncate(len + wrote);
             self.read += read;

@@ -2909,7 +2909,7 @@ async fn read_into<'a>(
         }
         match &mut inflater {
             None => taken.take(&read)?,
-            // A small chunk can inflate to a whole request, which takes long enough to stall every other connection
+            // A small input can inflate to a whole request, which takes long enough to stall every other connection
             // this runtime serves.
             Some(inflater) => tokio::task::block_in_place(|| taken.inflate(inflater, &read))?,
         }
@@ -2922,7 +2922,7 @@ async fn read_into<'a>(
         taken.inflate(inflater, &[])?;
         if !inflater.ended() {
             return Err(Outcome::Unreadable(
-                "the body is not gzip: it stops short of its end".to_string(),
+                "the compressed stream stops short of its end".to_string(),
             ));
         }
     }
@@ -2955,7 +2955,7 @@ impl Taken<'_> {
         loop {
             let (read, wrote) = inflater
                 .inflate(compressed, &mut piece)
-                .map_err(|e| Outcome::Unreadable(format!("the body is not gzip: {e}")))?;
+                .map_err(|e| Outcome::Unreadable(format!("the compressed stream does not decompress: {e}")))?;
             compressed = &compressed[read..];
             self.take(&piece[..wrote])?;
             if wrote == 0 && (compressed.is_empty() || read == 0) {
