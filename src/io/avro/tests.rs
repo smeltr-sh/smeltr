@@ -578,7 +578,7 @@ fn a_zstandard_block_holds_the_window_of_each_frame_before_it_decodes_it() {
 }
 
 #[test]
-fn a_deflate_decoder_holds_about_what_deflate_decoder_says() {
+fn a_deflate_decoder_holds_about_what_gzip_decoder_says() {
     use std::io::{Read, Write};
     let data: Vec<u8> = (0..8u32 << 20).map(|i| (i % 251) as u8 ^ (i >> 13) as u8).collect();
     let mut deflate = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::new(6));
@@ -587,15 +587,15 @@ fn a_deflate_decoder_holds_about_what_deflate_decoder_says() {
     // Read as `Container::block` reads a block, into a buffer already allocated, so only the decoder's bytes are counted.
     let mut out = vec![0; 64 * 1024];
     let before = crate::core::buffer::allocated_bytes();
-    let mut decoder = flate2::read::DeflateDecoder::new(deflate.as_slice());
+    let mut decoder = crate::io::gzip::Inflating::new(deflate.as_slice(), crate::io::gzip::Wrap::Raw);
     let mut most = 0;
     while decoder.read(&mut out).unwrap() > 0 {
         most = most.max(crate::core::buffer::allocated_bytes().saturating_sub(before));
     }
-    let said = container::DEFLATE_DECODER as usize;
+    let said = crate::io::object_source::GZIP_DECODER as usize;
     assert!(
         (said / 2..=said).contains(&most),
-        "a deflate decoder held {most} bytes, DEFLATE_DECODER says {said}"
+        "a deflate decoder held {most} bytes, GZIP_DECODER says {said}"
     );
 }
 

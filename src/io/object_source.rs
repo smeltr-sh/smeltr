@@ -70,7 +70,7 @@ const RECEIVE_WAIT: Duration = Duration::from_secs(20);
 const ROOM: u64 = AHEAD as u64 * (CHUNK + QUEUED);
 
 /// What gzip's decoder holds, with the buffer it is read through, measured in this build.
-const GZIP_DECODER: u64 = 64 * 1024;
+pub(crate) const GZIP_DECODER: u64 = 96 * 1024;
 
 /// What snappy's frame decoder holds, with the buffer it is read through, measured in this build.
 const SNAPPY_DECODER: u64 = 160 * 1024;
@@ -1171,7 +1171,10 @@ fn open_object(
     let magic = raw.fill_buf().map_err(|e| e.to_string())?;
     hold(decoder_bytes(magic))?;
     Ok(if magic.starts_with(&[0x1f, 0x8b]) {
-        Box::new(BufReader::new(flate2::bufread::MultiGzDecoder::new(raw)))
+        Box::new(BufReader::new(crate::io::gzip::Inflating::new(
+            raw,
+            crate::io::gzip::Wrap::Gzip,
+        )))
     } else if magic.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
         Box::new(BufReader::new(zstd_frames(raw, hold)))
     } else if magic.starts_with(&[0x04, 0x22, 0x4d, 0x18]) || magic.starts_with(&[0x02, 0x21, 0x4c, 0x18]) {
@@ -1886,7 +1889,10 @@ mod tests {
         let lz4_frames: Open = |o| Box::new(BufReader::new(Lz4Frames(lz4_flex::frame::FrameDecoder::new(o))));
         let decoders: [(&[u8], Open); 3] = [
             (&gzip, |o| {
-                Box::new(BufReader::new(flate2::bufread::MultiGzDecoder::new(o)))
+                Box::new(BufReader::new(crate::io::gzip::Inflating::new(
+                    o,
+                    crate::io::gzip::Wrap::Gzip,
+                )))
             }),
             (&snappy, |o| Box::new(BufReader::new(snap::read::FrameDecoder::new(o)))),
             (&both, lz4_frames),

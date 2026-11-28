@@ -21,12 +21,9 @@ use parquet::file::metadata::ParquetMetaData;
 use super::{Parsed, parsed_schema_of, row_of};
 use crate::io::OwnedRecord;
 use crate::io::files::{FileEncoder, FileFormat, FileRow, Partition, admit_columns};
-use crate::io::object_source::{decoder_bytes, zstd_frames};
+use crate::io::object_source::{GZIP_DECODER, decoder_bytes, zstd_frames};
 use crate::io::parquet::Schema as Columns;
 use crate::io::settings::{Compression, GzipLevel};
-
-/// What deflate's decoder holds, with the buffer it reads through. A test measures it.
-pub(super) const DEFLATE_DECODER: u64 = 96 * 1024;
 
 /// What every container file starts with.
 const MAGIC: &[u8; 4] = b"Obj\x01";
@@ -106,7 +103,7 @@ impl Codec {
     fn decoder_bytes(self, data: &[u8]) -> u64 {
         match self {
             Codec::Null | Codec::Snappy => 0,
-            Codec::Deflate => DEFLATE_DECODER,
+            Codec::Deflate => GZIP_DECODER,
             Codec::Zstandard => decoder_bytes(data),
         }
     }
@@ -117,7 +114,12 @@ impl Codec {
     fn decompress(self, data: Vec<u8>, max: u64, hold: &Hold, windows: &Hold) -> Result<Vec<u8>, String> {
         match self {
             Codec::Null => Ok(data),
-            Codec::Deflate => grown(self, flate2::read::DeflateDecoder::new(data.as_slice()), max, hold),
+            Codec::Deflate => grown(
+                self,
+                crate::io::gzip::Inflating::new(data.as_slice(), crate::io::gzip::Wrap::Raw),
+                max,
+                hold,
+            ),
             Codec::Snappy => {
                 let Some((compressed, crc)) = data.split_last_chunk::<4>() else {
                     return Err("a snappy block too short to hold its checksum".to_string());

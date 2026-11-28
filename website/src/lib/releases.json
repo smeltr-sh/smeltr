@@ -97,6 +97,12 @@
         "items": [
           "When a destination is full, a batch it refuses waits for room with the rows its pipelines already made. Before, the batch ran through its pipelines again each time room freed, once per transform thread."
         ]
+      },
+      {
+        "title": "Faster",
+        "items": [
+          "Object sources and receivers decompress with ISA-L: gzip of 275-byte JSON log lines takes about 44% less CPU to decompress. Avro's deflate and Splunk S2S receivers' compressed data decompress with it too."
+        ]
       }
     ]
   },
