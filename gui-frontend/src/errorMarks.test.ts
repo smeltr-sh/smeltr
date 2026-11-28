@@ -66,6 +66,7 @@ describe('spanRuns', () => {
 
   it('marks the last character for an empty span past the text', () => {
     expect(marked(spanRuns('1 +\n', { start: 3, end: 3 }))).toEqual(['+']);
+    expect(marked(spanRuns('1 + 😀', { start: 8, end: 8 }))).toEqual(['😀']);
   });
 
   it('marks the same characters where the text is laid out in lines', () => {

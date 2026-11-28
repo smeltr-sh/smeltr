@@ -46,7 +46,8 @@ function unitRuns(text: string, start: number, end: number): { text: string; mar
   if (last === 0) return [];
   if (end <= start) {
     start = Math.min(start, last - 1);
-    end = start + 1;
+    if (start > 0 && /[\uDC00-\uDFFF]/.test(text[start])) start--;
+    end = start + String.fromCodePoint(text.codePointAt(start)!).length;
   }
   return [
     { text: text.slice(0, start), mark: false },
