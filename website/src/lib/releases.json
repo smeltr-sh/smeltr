@@ -94,6 +94,12 @@
     ],
     "fixes": [
       {
+        "title": "Run a fleet",
+        "items": [
+          "After a worker moves to another group, its \"Worker silent\" and \"Worker group not deployed\" warnings name its new group. Before, they could name its old one, so \"Worker group not deployed\" could be raised for the old group, or missed for the new one."
+        ]
+      },
+      {
         "title": "Sources and destinations",
         "items": [
           "When a destination is full, a batch it refuses waits for room with the rows its pipelines already made. Before, the batch ran through its pipelines again each time room freed, once per transform thread."
