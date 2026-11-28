@@ -212,6 +212,8 @@ impl Value {
 #[derive(Clone, Debug)]
 pub(crate) struct Function {
     pub(crate) params: Vec<String>,
+    /// Where each of `params` is written.
+    pub(crate) param_spans: Vec<Span>,
     pub(crate) param_types: Vec<Option<DataType>>,
     pub(crate) ret: Option<DataType>,
     pub(crate) body: Vec<Stmt>,
@@ -232,28 +234,32 @@ pub enum Region {
     Try { catches: bool },
 }
 
-/// A `catch`: its name, the kinds it takes by position in `ExceptionKind::KINDS` (none for every kind a `try`
+/// A `catch`: its name and where it is written, the kinds it takes by position in `ExceptionKind::KINDS` (none for every kind a `try`
 /// catches), and its body.
-pub(crate) type Catch = (Option<String>, Vec<usize>, Vec<Stmt>);
+pub(crate) type Catch = (Option<(String, Span)>, Vec<usize>, Vec<Stmt>);
 
 /// A statement in a `Code` block. Structural restrictions (where `return`, `break` and `target[index] = v` may appear)
-/// are checked by `expr::inline` and `plan::compile`, not by the parser.
+/// are checked by `expr::inline` and `plan::compile`, not by the parser. A statement that names something carries
+/// where that name is written, so an error about the name points at it.
 #[derive(Clone, Debug)]
 pub(crate) enum Stmt {
     /// `typed` for `name: type = value`, the one write that changes a bound name's type.
     Assign {
         target: String,
+        target_span: Span,
         value: Expr,
         typed: bool,
     },
     /// A block-scoped local, never a field.
     Let {
         name: String,
+        name_span: Span,
         value: Expr,
     },
     /// `name: type;`: the field is declared, and coerces to `ty` where it meets the record.
     Declare {
         name: String,
+        name_span: Span,
         ty: DataType,
     },
     Expr(Expr),
@@ -266,6 +272,7 @@ pub(crate) enum Stmt {
     /// `for (let var of iterable) { body }`: unrolled for a literal array, a loop over a real `Array` field otherwise.
     For {
         var: String,
+        var_span: Span,
         iterable: Expr,
         body: Vec<Stmt>,
     },
@@ -289,12 +296,14 @@ pub(crate) enum Stmt {
     /// struct-build shape.
     IndexAssign {
         target: String,
+        target_span: Span,
         index: Expr,
         value: Expr,
     },
     /// `function name(...) { ... }`: a function bound to `name`, hoisted.
     Function {
         name: String,
+        name_span: Span,
         function: Function,
     },
     Return(Expr),
@@ -328,6 +337,25 @@ pub(crate) enum Stmt {
 }
 
 impl Stmt {
+    /// `let name = value;` as a rewrite writes it: the name stands for `value`, so it is placed where `value` is.
+    pub(crate) fn local(name: String, value: Expr) -> Stmt {
+        Stmt::Let {
+            name,
+            name_span: value.span,
+            value,
+        }
+    }
+
+    /// `target = value;` as a rewrite writes it, placed where `value` is.
+    pub(crate) fn write(target: String, value: Expr) -> Stmt {
+        Stmt::Assign {
+            target,
+            target_span: value.span,
+            value,
+            typed: false,
+        }
+    }
+
     /// The expressions this statement holds itself, outside its blocks, in source order.
     pub(crate) fn exprs(&self) -> Vec<&Expr> {
         match self {
