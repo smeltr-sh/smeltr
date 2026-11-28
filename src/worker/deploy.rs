@@ -19,8 +19,8 @@ use super::report::{record_memory_parts, registry_gauge};
 /// How long one poll blocks before the thread checks `stop`.
 const TICK_TIMEOUT: Duration = Duration::from_millis(500);
 /// Rows in one batch, whichever of this and [`TICK_MAX_BYTES`] is reached first. A source hands over what is ready
-/// rather than wait to fill a batch (one whose records wait in memory waits a moment for [`LEAST_BATCH_BYTES`]), so
-/// this binds only under load.
+/// rather than wait to fill a batch (one whose records wait in memory waits a moment for
+/// [`LEAST_BATCH_BYTES`](super::memory::LEAST_BATCH_BYTES)), so this binds only under load.
 pub(crate) const TICK_MAX_ROWS: usize = 4000;
 
 /// Raw bytes in one batch, whatever the row size.
