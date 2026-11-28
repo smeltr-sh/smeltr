@@ -626,7 +626,7 @@
               },
               {
                 "value": "object",
-                "what": "Gives the whole object as one record, for a JSON document such as CloudTrail's that a pipeline unrolls."
+                "what": "Gives the whole object as one record, for a JSON document such as CloudTrail's that a pipeline unrolls. An object of nothing but whitespace gives no record."
               },
               {
                 "value": "escapedLines",
@@ -686,7 +686,7 @@
             "type": "string",
             "absent": "the object is the array",
             "examples": ["/Records"],
-            "what": "The [JSON pointer](https://www.rfc-editor.org/rfc/rfc6901) to the array `jsonArray` framing reads, such as `/Records`. Where the pointer finds nothing, or `null`, there are no records. Only with framing `jsonArray`."
+            "what": "The [JSON pointer](https://www.rfc-editor.org/rfc/rfc6901) to the array `jsonArray` framing reads, such as `/Records`. Where the pointer finds nothing, or `null`, there are no records. A value there that is not an array is refused. Only with framing `jsonArray`."
           },
           {
             "name": "certificate",
@@ -915,7 +915,7 @@
               },
               {
                 "value": "object",
-                "what": "Gives the whole object as one record, for a JSON document such as CloudTrail's that a pipeline unrolls."
+                "what": "Gives the whole object as one record, for a JSON document such as CloudTrail's that a pipeline unrolls. An object of nothing but whitespace gives no record."
               },
               {
                 "value": "escapedLines",
@@ -975,7 +975,7 @@
             "type": "string",
             "absent": "the object is the array",
             "examples": ["/Records"],
-            "what": "The [JSON pointer](https://www.rfc-editor.org/rfc/rfc6901) to the array `jsonArray` framing reads, such as `/Records`. Where the pointer finds nothing, or `null`, there are no records. Only with framing `jsonArray`."
+            "what": "The [JSON pointer](https://www.rfc-editor.org/rfc/rfc6901) to the array `jsonArray` framing reads, such as `/Records`. Where the pointer finds nothing, or `null`, there are no records. A value there that is not an array is refused. Only with framing `jsonArray`."
           },
           {
             "name": "certificate",
@@ -1240,7 +1240,7 @@
               },
               {
                 "value": "object",
-                "what": "Gives the whole object as one record, for a JSON document such as CloudTrail's that a pipeline unrolls."
+                "what": "Gives the whole object as one record, for a JSON document such as CloudTrail's that a pipeline unrolls. An object of nothing but whitespace gives no record."
               },
               {
                 "value": "escapedLines",
@@ -1300,7 +1300,7 @@
             "type": "string",
             "absent": "the object is the array",
             "examples": ["/Records"],
-            "what": "The [JSON pointer](https://www.rfc-editor.org/rfc/rfc6901) to the array `jsonArray` framing reads, such as `/Records`. Where the pointer finds nothing, or `null`, there are no records. Only with framing `jsonArray`."
+            "what": "The [JSON pointer](https://www.rfc-editor.org/rfc/rfc6901) to the array `jsonArray` framing reads, such as `/Records`. Where the pointer finds nothing, or `null`, there are no records. A value there that is not an array is refused. Only with framing `jsonArray`."
           },
           {
             "name": "certificate",
@@ -1570,7 +1570,7 @@
               },
               {
                 "value": "object",
-                "what": "Gives the whole object as one record, for a JSON document such as CloudTrail's that a pipeline unrolls."
+                "what": "Gives the whole object as one record, for a JSON document such as CloudTrail's that a pipeline unrolls. An object of nothing but whitespace gives no record."
               },
               {
                 "value": "escapedLines",
@@ -1630,7 +1630,7 @@
             "type": "string",
             "absent": "the object is the array",
             "examples": ["/Records"],
-            "what": "The [JSON pointer](https://www.rfc-editor.org/rfc/rfc6901) to the array `jsonArray` framing reads, such as `/Records`. Where the pointer finds nothing, or `null`, there are no records. Only with framing `jsonArray`."
+            "what": "The [JSON pointer](https://www.rfc-editor.org/rfc/rfc6901) to the array `jsonArray` framing reads, such as `/Records`. Where the pointer finds nothing, or `null`, there are no records. A value there that is not an array is refused. Only with framing `jsonArray`."
           },
           {
             "name": "certificate",
@@ -1906,7 +1906,7 @@
               },
               {
                 "value": "object",
-                "what": "Gives the whole file as one record, for a JSON document that a pipeline unrolls."
+                "what": "Gives the whole file as one record, for a JSON document that a pipeline unrolls. A file of nothing but whitespace gives no record."
               },
               {
                 "value": "escapedLines",
@@ -1966,7 +1966,7 @@
             "type": "string",
             "absent": "the file is the array",
             "examples": ["/data"],
-            "what": "The [JSON pointer](https://www.rfc-editor.org/rfc/rfc6901) to the array `jsonArray` framing reads, such as `/data`. Where the pointer finds nothing, or `null`, there are no records. Only with framing `jsonArray`."
+            "what": "The [JSON pointer](https://www.rfc-editor.org/rfc/rfc6901) to the array `jsonArray` framing reads, such as `/data`. Where the pointer finds nothing, or `null`, there are no records. A value there that is not an array is refused. Only with framing `jsonArray`."
           },
           {
             "name": "afterCommit",
@@ -2204,7 +2204,7 @@
               },
               {
                 "value": "object",
-                "what": "Gives the whole object as one record, for a JSON document such as CloudTrail's that a pipeline unrolls."
+                "what": "Gives the whole object as one record, for a JSON document such as CloudTrail's that a pipeline unrolls. An object of nothing but whitespace gives no record."
               },
               {
                 "value": "escapedLines",
@@ -2264,7 +2264,7 @@
             "type": "string",
             "absent": "the object is the array",
             "examples": ["/Records"],
-            "what": "The [JSON pointer](https://www.rfc-editor.org/rfc/rfc6901) to the array `jsonArray` framing reads, such as `/Records`. Where the pointer finds nothing, or `null`, there are no records. Only with framing `jsonArray`."
+            "what": "The [JSON pointer](https://www.rfc-editor.org/rfc/rfc6901) to the array `jsonArray` framing reads, such as `/Records`. Where the pointer finds nothing, or `null`, there are no records. A value there that is not an array is refused. Only with framing `jsonArray`."
           },
           {
             "name": "certificate",
@@ -2451,7 +2451,7 @@
               },
               {
                 "value": "object",
-                "what": "Gives the whole object as one record, for a JSON document such as CloudTrail's that a pipeline unrolls."
+                "what": "Gives the whole object as one record, for a JSON document such as CloudTrail's that a pipeline unrolls. An object of nothing but whitespace gives no record."
               },
               {
                 "value": "escapedLines",
@@ -2511,7 +2511,7 @@
             "type": "string",
             "absent": "the object is the array",
             "examples": ["/Records"],
-            "what": "The [JSON pointer](https://www.rfc-editor.org/rfc/rfc6901) to the array `jsonArray` framing reads, such as `/Records`. Where the pointer finds nothing, or `null`, there are no records. Only with framing `jsonArray`."
+            "what": "The [JSON pointer](https://www.rfc-editor.org/rfc/rfc6901) to the array `jsonArray` framing reads, such as `/Records`. Where the pointer finds nothing, or `null`, there are no records. A value there that is not an array is refused. Only with framing `jsonArray`."
           },
           {
             "name": "certificate",
@@ -2815,7 +2815,7 @@
               },
               {
                 "value": "object",
-                "what": "Gives the whole answer as one record."
+                "what": "Gives the whole answer as one record. An answer of nothing but whitespace gives no record."
               },
               {
                 "value": "escapedLines",
@@ -2875,7 +2875,7 @@
             "type": "string",
             "absent": "the answer is the array",
             "examples": ["/data", "/result/items"],
-            "what": "The [JSON pointer](https://www.rfc-editor.org/rfc/rfc6901) to the array `jsonArray` framing reads, such as `/data`. Where the pointer finds nothing, or `null`, there are no records. Only with framing `jsonArray`."
+            "what": "The [JSON pointer](https://www.rfc-editor.org/rfc/rfc6901) to the array `jsonArray` framing reads, such as `/data`. Where the pointer finds nothing, or `null`, there are no records. A value there that is not an array is refused. Only with framing `jsonArray`."
           },
           {
             "name": "followLinks",
@@ -3584,7 +3584,7 @@
               },
               {
                 "value": "object",
-                "what": "Gives the whole body as one record."
+                "what": "Gives the whole body as one record. A body of nothing but whitespace gives no record."
               },
               {
                 "value": "escapedLines",
@@ -3644,7 +3644,7 @@
             "type": "string",
             "absent": "the body is the array",
             "examples": ["/events", "/records"],
-            "what": "The [JSON pointer](https://www.rfc-editor.org/rfc/rfc6901) to the array `jsonArray` framing reads, such as `/events`. Where the pointer finds nothing, or `null`, there are no records. Only with framing `jsonArray`."
+            "what": "The [JSON pointer](https://www.rfc-editor.org/rfc/rfc6901) to the array `jsonArray` framing reads, such as `/events`. Where the pointer finds nothing, or `null`, there are no records. A value there that is not an array is refused. Only with framing `jsonArray`."
           },
           {
             "name": "maxRequestBytes",
@@ -4195,7 +4195,7 @@
               },
               {
                 "value": "object",
-                "what": "Gives all a sender sends before it hangs up as one record."
+                "what": "Gives all a sender sends before it hangs up as one record. A stream of nothing but whitespace gives no record."
               },
               {
                 "value": "escapedLines",
@@ -4255,7 +4255,7 @@
             "type": "string",
             "absent": "what a sender sends is the array",
             "examples": ["/data"],
-            "what": "The [JSON pointer](https://www.rfc-editor.org/rfc/rfc6901) to the array `jsonArray` framing reads, such as `/data`. Where the pointer finds nothing, or `null`, there are no records. Only with framing `jsonArray`."
+            "what": "The [JSON pointer](https://www.rfc-editor.org/rfc/rfc6901) to the array `jsonArray` framing reads, such as `/data`. Where the pointer finds nothing, or `null`, there are no records. A value there that is not an array is refused. Only with framing `jsonArray`."
           },
           {
             "name": "allowFrom",
