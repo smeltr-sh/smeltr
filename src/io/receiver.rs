@@ -2962,8 +2962,8 @@ impl Taken<'_> {
     }
 }
 
-impl From<crate::io::gzip::Malformed> for Outcome {
-    fn from(e: crate::io::gzip::Malformed) -> Outcome {
+impl From<crate::io::gzip::Corrupt> for Outcome {
+    fn from(e: crate::io::gzip::Corrupt) -> Outcome {
         Outcome::Unreadable(format!("the compressed stream does not decompress: {e}"))
     }
 }

@@ -250,34 +250,59 @@ pub(crate) struct Inflater {
     /// Whether the stream, or for gzip the member, has ended.
     ended: bool,
     /// Why the stream did not inflate; every later call answers the same.
-    failed: Option<Malformed>,
+    failed: Option<Corrupt>,
     total_in: u64,
 }
 
 // SAFETY: the state points into the caller's buffers only for the length of one call, and otherwise into nothing.
 unsafe impl Send for Inflater {}
 
-/// A stream that does not inflate: igzip's reason, and the wrap that was expected.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Malformed(i32, Wrap);
+/// Why a stream does not inflate, as igzip finds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Corrupt {
+    InvalidBlock,
+    InvalidCode,
+    LookbackPastStart,
+    NotGzipHeader,
+    NotDeflate,
+    ChecksumMismatch,
+    NeedsDictionary,
+    /// A status igzip returns only for what smeltr does not ask of it.
+    Other(i32),
+}
 
-impl std::fmt::Display for Malformed {
+impl Corrupt {
+    fn of(status: i32) -> Corrupt {
+        match status {
+            isal::ISAL_INVALID_BLOCK => Corrupt::InvalidBlock,
+            isal::ISAL_INVALID_SYMBOL => Corrupt::InvalidCode,
+            isal::ISAL_INVALID_LOOKBACK => Corrupt::LookbackPastStart,
+            // Only a gzip header gets it: igzip refuses a zlib header only for its method, as `NotDeflate`.
+            isal::ISAL_INVALID_WRAPPER => Corrupt::NotGzipHeader,
+            isal::ISAL_UNSUPPORTED_METHOD => Corrupt::NotDeflate,
+            isal::ISAL_INCORRECT_CHECKSUM => Corrupt::ChecksumMismatch,
+            NEED_DICT => Corrupt::NeedsDictionary,
+            other => Corrupt::Other(other),
+        }
+    }
+}
+
+impl std::fmt::Display for Corrupt {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self.0 {
-            isal::ISAL_INVALID_WRAPPER if self.1 == Wrap::Zlib => "its header is not a zlib header",
-            isal::ISAL_INVALID_BLOCK => "a deflate block is invalid",
-            isal::ISAL_INVALID_SYMBOL => "a deflate block holds an invalid code",
-            isal::ISAL_INVALID_LOOKBACK => "a deflate block refers back past its start",
-            isal::ISAL_INVALID_WRAPPER => "its header is not a gzip header",
-            isal::ISAL_UNSUPPORTED_METHOD => "its header names a method other than deflate",
-            isal::ISAL_INCORRECT_CHECKSUM => "its checksum does not match",
-            NEED_DICT => "it needs a preset dictionary",
-            _ => "it is corrupt",
+        f.write_str(match self {
+            Corrupt::InvalidBlock => "a deflate block is invalid",
+            Corrupt::InvalidCode => "a deflate block holds an invalid code",
+            Corrupt::LookbackPastStart => "a deflate block refers back past its start",
+            Corrupt::NotGzipHeader => "its header is not a gzip header",
+            Corrupt::NotDeflate => "its header names a method other than deflate",
+            Corrupt::ChecksumMismatch => "its checksum does not match",
+            Corrupt::NeedsDictionary => "it needs a preset dictionary",
+            Corrupt::Other(_) => "it is corrupt",
         })
     }
 }
 
-impl std::error::Error for Malformed {}
+impl std::error::Error for Corrupt {}
 
 /// igzip's `ISAL_NEED_DICT`, which the bindings give as a `u32` and its calls return as an `int`.
 const NEED_DICT: i32 = isal::ISAL_NEED_DICT as i32;
@@ -323,7 +348,7 @@ impl Inflater {
     /// stops when `input` is spent or `out` is full, so a caller bounds what a small input inflates to by the room it
     /// gives. Called with no input, it writes what it inflated before and had no room for. Once a raw or zlib stream
     /// has ended it reads nothing more; a gzip stream's next byte begins another member.
-    pub(crate) fn inflate(&mut self, input: &[u8], out: &mut [u8]) -> Result<(usize, usize), Malformed> {
+    pub(crate) fn inflate(&mut self, input: &[u8], out: &mut [u8]) -> Result<(usize, usize), Corrupt> {
         if let Some(failed) = self.failed {
             return Err(failed);
         }
@@ -352,7 +377,7 @@ impl Inflater {
         if status != 0 {
             // A failed call may leave `avail_in` counting igzip's own buffer, so `avail_in` cannot be trusted and the
             // stream is treated as spent. `total_in` stays where this call's input began.
-            let failed = Malformed(status, self.wrap);
+            let failed = Corrupt::of(status);
             self.failed = Some(failed);
             return Err(failed);
         }
@@ -383,7 +408,7 @@ impl Inflater {
 
     /// Inflates all of `input`, a piece of `piece`'s size at a time, and gives each piece to `take`. With no input, it
     /// gives what it inflated before and had no room for. A caller limits how much it takes in by refusing in `take`.
-    pub(crate) fn inflate_all<E: From<Malformed>>(
+    pub(crate) fn inflate_all<E: From<Corrupt>>(
         &mut self,
         mut input: &[u8],
         piece: &mut [u8],
@@ -538,8 +563,15 @@ mod tests {
         }
     }
 
+    /// Why [`inflated`] refused a stream.
+    #[derive(Debug, PartialEq)]
+    enum Refused {
+        Corrupt(Corrupt),
+        StopsShort,
+    }
+
     /// `compressed` inflated through an [`Inflater`] fed `step` bytes at a time into room of `room` bytes.
-    fn inflated(compressed: &[u8], wrap: Wrap, step: usize, room: usize) -> Result<Vec<u8>, String> {
+    fn inflated(compressed: &[u8], wrap: Wrap, step: usize, room: usize) -> Result<Vec<u8>, Refused> {
         let mut inflater = Inflater::new(wrap);
         let mut out = Vec::new();
         let mut piece = vec![0; room];
@@ -547,12 +579,12 @@ mod tests {
             inflater
                 .inflate_all(input, &mut piece, |bytes| {
                     out.extend_from_slice(bytes);
-                    Ok::<_, Malformed>(())
+                    Ok::<_, Corrupt>(())
                 })
-                .map_err(|e| e.to_string())?;
+                .map_err(Refused::Corrupt)?;
         }
         if !inflater.ended() {
-            return Err("stops short".to_string());
+            return Err(Refused::StopsShort);
         }
         Ok(out)
     }
@@ -583,18 +615,24 @@ mod tests {
         let data = lines();
         let whole = gzip(&data, at(1));
         assert_eq!(
-            inflated(&whole[..whole.len() - 3], Wrap::Gzip, 4096, 4096).unwrap_err(),
-            "stops short"
+            inflated(&whole[..whole.len() - 3], Wrap::Gzip, 4096, 4096),
+            Err(Refused::StopsShort)
         );
-        assert_eq!(inflated(&[], Wrap::Gzip, 4096, 4096).unwrap_err(), "stops short");
+        assert_eq!(inflated(&[], Wrap::Gzip, 4096, 4096), Err(Refused::StopsShort));
+        // 4 bytes are too short to be a header; 19 are long enough to be one, and are not.
         let junk = [&whole[..], b"junk"].concat();
-        assert!(inflated(&junk, Wrap::Gzip, 4096, 4096).is_err());
+        assert_eq!(inflated(&junk, Wrap::Gzip, 4096, 4096), Err(Refused::StopsShort));
+        let junk = [&whole[..], b"junk after a member"].concat();
+        assert_eq!(
+            inflated(&junk, Wrap::Gzip, 4096, 4096),
+            Err(Refused::Corrupt(Corrupt::NotGzipHeader))
+        );
         let mut flipped = whole.clone();
         let at_crc = flipped.len() - 8;
         flipped[at_crc] ^= 1;
         assert_eq!(
-            inflated(&flipped, Wrap::Gzip, 4096, 4096).unwrap_err(),
-            "its checksum does not match"
+            inflated(&flipped, Wrap::Gzip, 4096, 4096),
+            Err(Refused::Corrupt(Corrupt::ChecksumMismatch))
         );
     }
 
@@ -665,16 +703,16 @@ mod tests {
         let cut = Inflating::new(&raw[..raw.len() / 2], Wrap::Raw).read_to_end(&mut Vec::new());
         assert_eq!(cut.unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
         assert_eq!(
-            inflated(&gzip(&data, at(1)), Wrap::Zlib, 4096, 4096).unwrap_err(),
-            "its header names a method other than deflate"
+            inflated(&gzip(&data, at(1)), Wrap::Zlib, 4096, 4096),
+            Err(Refused::Corrupt(Corrupt::NotDeflate))
         );
         // A zlib header with FDICT set and its check bits (FCHECK) chosen so the header is otherwise valid.
         let mut header = [0x78, 0x20];
         header[1] += 31 - (u16::from_be_bytes(header) % 31) as u8;
         let dict = [&header[..], &[0, 0, 0, 1], &raw].concat();
         assert_eq!(
-            inflated(&dict, Wrap::Zlib, 4096, 4096).unwrap_err(),
-            "it needs a preset dictionary"
+            inflated(&dict, Wrap::Zlib, 4096, 4096),
+            Err(Refused::Corrupt(Corrupt::NeedsDictionary))
         );
     }
 }
