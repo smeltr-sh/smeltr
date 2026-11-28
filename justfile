@@ -21,13 +21,15 @@ export CFLAGS := env("CFLAGS", if os() == "linux" { "-std=gnu17" } else { "" })
 export WARN_CFLAGS := env("WARN_CFLAGS", if os() == "linux" { "-Wall" } else { "" })
 
 # ISA-L builds on Windows with nmake, from the MSVC environment `tools/msvc-env.ps1` sets, so every recipe runs in it
-# as though from a Developer PowerShell. Elsewhere each of PATH, INCLUDE, LIB and LIBPATH keeps its value, or is empty
-# where it had none.
+# as though from a Developer PowerShell. That environment includes VSCMD_ARG_TGT_ARCH, so a `just` that a recipe runs
+# finds it set and does not enter it again. Elsewhere each of PATH, INCLUDE, LIB, LIBPATH and VSCMD_ARG_TGT_ARCH keeps
+# its value, or is empty where it had none.
 msvc := if os_family() == "windows" { `powershell -NoProfile -ExecutionPolicy Bypass -File tools\msvc-env.ps1 print` } else { "" }
 export PATH := if msvc == "" { env("PATH") } else { replace_regex(msvc, '(?s)^PATH=([^\r\n]*).*', '$1') }
 export INCLUDE := if msvc == "" { env("INCLUDE", "") } else { replace_regex(msvc, '(?s).*\nINCLUDE=([^\r\n]*).*', '$1') }
 export LIB := if msvc == "" { env("LIB", "") } else { replace_regex(msvc, '(?s).*\nLIB=([^\r\n]*).*', '$1') }
 export LIBPATH := if msvc == "" { env("LIBPATH", "") } else { replace_regex(msvc, '(?s).*\nLIBPATH=([^\r\n]*).*', '$1') }
+export VSCMD_ARG_TGT_ARCH := if msvc == "" { env("VSCMD_ARG_TGT_ARCH", "") } else { replace_regex(msvc, '(?s).*\nVSCMD_ARG_TGT_ARCH=([^\r\n]*).*', '$1') }
 
 [private]
 default:
