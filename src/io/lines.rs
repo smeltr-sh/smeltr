@@ -344,7 +344,7 @@ mod tests {
             Compression::Lz4(0),
         ] {
             let before = crate::core::buffer::allocated_bytes();
-            let mut encoder = LineEncoder::open(false, codec);
+            let mut encoder = LineEncoder::open(Joiner::Lines, codec);
             // A first line longer than any lz4 block: lz4_flex, left to size its block by the first write, would take
             // 4 MiB.
             encoder.put(&line.repeat(1024));
@@ -368,8 +368,8 @@ mod tests {
                 "{codec:?} holds {held} bytes, said {said}"
             );
         }
-        assert_eq!(LineEncoder::open(false, Compression::None).codec_bytes(), 0);
-        let zstd = |level| LineEncoder::open(false, Compression::Zstd(level)).codec_bytes();
+        assert_eq!(LineEncoder::open(Joiner::Lines, Compression::None).codec_bytes(), 0);
+        let zstd = |level| LineEncoder::open(Joiner::Lines, Compression::Zstd(level)).codec_bytes();
         assert_eq!(zstd(3), crate::io::files::zstd_bytes(3, None));
         assert!(
             zstd(3) > 1 << 20 && zstd(19) > 16 * zstd(3),
