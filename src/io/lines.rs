@@ -7,7 +7,7 @@ use parquet::file::metadata::ParquetMetaData;
 
 use super::OwnedRecord;
 use super::files::{FileEncoder, FileFormat, FileRow, Partition};
-use crate::plan::topology::{Compression, GzipLevel, Newlines, ObjectFormat};
+use crate::io::settings::{Compression, GzipLevel, Newlines, ObjectFormat};
 
 /// Rows as lines: NDJSON, a JSON array, one field's text, or bytes as they arrived, compressed as a stream.
 pub struct LineFormat {
@@ -46,6 +46,13 @@ impl FileFormat for LineFormat {
             Joiner::Lines
         };
         Box::new(LineEncoder::open(joiner, self.compression))
+    }
+
+    fn codec_bytes(&self) -> super::files::CodecBytes {
+        super::files::CodecBytes {
+            file: super::files::stream_codec_bytes(self.compression),
+            encoder: 0,
+        }
     }
 }
 
@@ -320,7 +327,7 @@ mod tests {
     use std::io::Read;
 
     use super::*;
-    use crate::plan::topology::IgzipLevel;
+    use crate::io::settings::IgzipLevel;
 
     const CODECS: [Compression; 5] = [
         Compression::None,

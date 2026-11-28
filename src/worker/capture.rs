@@ -34,8 +34,8 @@ use crate::heartbeat::{CaptureBatch, CaptureColumn, CaptureEnd, CaptureInvitatio
 use crate::io::SourceRecord;
 use crate::plan::compile::parse;
 use crate::plan::compile::{compile_patterns, ingest_fields};
+use crate::plan::fields::{Entry, SourceMeta};
 use crate::plan::resolve::{ResourceBuilder, SymbolTable, resolve};
-use crate::plan::topology::{Entry, SourceMeta};
 
 /// A compiled filter, or nothing when the invitation carried none.
 #[derive(Debug)]
@@ -59,7 +59,7 @@ impl Filter {
         let ast = parse(src, None).map_err(|e| e.to_string())?;
         let mut syms = SymbolTable::new(&ingest_fields(&meta));
         let ir = flatten(resolve(&ast, &mut syms, &mut res).map_err(|e| e.to_string())?);
-        let ir = crate::plan::topology::condition(ir, src, "a capture filter").map_err(|e| e.to_string())?;
+        let ir = crate::topology::condition(ir, src, "a capture filter").map_err(|e| e.to_string())?;
         let patterns = compile_patterns(&res.patterns).map_err(|e| e.to_string())?;
         Ok(Filter {
             ir: Some(ir),
@@ -1055,7 +1055,7 @@ fn raw_row(read: crate::io::raw::RawRead<'_>, source: &str) -> (Vec<CaptureColum
         ("__source.remote", DataType::Str),
         ("__source.transport", DataType::Str),
         ("__source.tls", DataType::Bool),
-        (crate::plan::topology::SOURCE_BYTES, DataType::Bytes),
+        (crate::plan::fields::SOURCE_BYTES, DataType::Bytes),
     ];
     let (text, bytes) = match read.closed {
         Some(_) => (Value::Null, Value::Null),
@@ -1069,8 +1069,8 @@ fn raw_row(read: crate::io::raw::RawRead<'_>, source: &str) -> (Vec<CaptureColum
         }
     };
     let transport = match read.transport {
-        crate::plan::topology::Transport::Tcp => "tcp",
-        crate::plan::topology::Transport::Udp => "udp",
+        crate::io::settings::Transport::Tcp => "tcp",
+        crate::io::settings::Transport::Udp => "udp",
     };
     let mut values = vec![
         text,
@@ -1134,7 +1134,7 @@ fn written_fields(record: &DataType) -> Vec<(Entry, DataType)> {
     if let DataType::Struct(members, open) = holding(record) {
         for (key, ty) in &members {
             // A root key is a field's name as a path spells it, so a key holding a `.` stays one key.
-            crate::plan::topology::leaves(&crate::plan::tree::spell(key), ty, &mut written)
+            crate::plan::fields::leaves(&crate::plan::tree::spell(key), ty, &mut written)
                 .expect("every object holds a field or is open");
         }
         if open && !members.is_empty() {
@@ -1356,7 +1356,7 @@ pub fn run_cold_capture(
     captures: &Arc<Captures>,
     admitted: &Admitted,
     registry: &Arc<crate::metrics::Metrics>,
-    secrets: &crate::plan::topology::HeldSecrets,
+    secrets: &crate::io::secrets::HeldSecrets,
 ) {
     let invitation = &admitted.invitation;
     let session = invitation.session.clone();
@@ -1389,7 +1389,7 @@ pub fn run_cold_capture(
     // Opened here it would take requests and answer them, with nothing delivered: the sender would drop what it
     // sent. A receiver is captured where it is deployed, from the records its reader takes, or as sent, by a listener
     // that answers nothing.
-    if let crate::plan::topology::SourceKind::Receiver(config) = &kind {
+    if let crate::io::settings::SourceKind::Receiver(config) = &kind {
         if !invitation.raw {
             cold.fail(
                 "a receiver is captured only on a worker that runs it; deploy it, then capture again".to_string(),
@@ -1425,7 +1425,7 @@ pub fn run_cold_capture(
     // The capture's own certificate arrived with this invitation, lent for this session alone, so it is checked
     // here as a deploy checks the ones its commit names.
     if let Some(tls) = kind.tls()
-        && let Some(why) = crate::plan::topology::certificate_error(tls, &secrets)
+        && let Some(why) = crate::io::secrets::certificate_error(tls, &secrets)
     {
         cold.fail(why);
         return;
@@ -1518,8 +1518,8 @@ fn drive<S: crate::io::Source + ?Sized>(
 /// has chosen anything.
 ///
 /// It reads from the beginning, at most the rows the capture wants a poll, and never commits.
-fn run_sql_capture(cold: &Cold, registry: &Arc<crate::metrics::Metrics>, secrets: &crate::plan::topology::HeldSecrets) {
-    use crate::plan::topology::SqlDatabase;
+fn run_sql_capture(cold: &Cold, registry: &Arc<crate::metrics::Metrics>, secrets: &crate::io::secrets::HeldSecrets) {
+    use crate::io::settings::SqlDatabase;
     let invitation = &cold.admitted.invitation;
     let (kind, sql) = cold.config.kind.sql().expect("only an SQL source is run here");
     // A source with fields declared is loaded as a save loads it, own order and all (`source_kind_of`, below).
@@ -1617,7 +1617,7 @@ fn run_sql_capture_on<D: crate::io::sql_source::Driver + 'static>(
         (config, meta)
     } else {
         match source_kind_of(dto.clone()) {
-            Ok(crate::plan::topology::SourceKind::Sql(sql)) => {
+            Ok(crate::io::settings::SourceKind::Sql(sql)) => {
                 let mut config = sql.source;
                 if let Mode::Incrementing(p) | Mode::UpdatedAt(p) = &mut config.mode {
                     p.start = crate::io::sql_source::Start::Beginning;
@@ -1709,7 +1709,7 @@ const POLL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 ///
 /// Loaded as a one-source configuration rather than converted by hand, so a capture's source is validated exactly as
 /// a deployment's is and there is one conversion in the codebase rather than two.
-pub fn source_kind_of(dto: crate::config_file::SourceDto) -> Result<crate::plan::topology::SourceKind, String> {
+pub fn source_kind_of(dto: crate::config_file::SourceDto) -> Result<crate::io::settings::SourceKind, String> {
     let file = crate::config_file::FileConfig {
         version: crate::config_file::CURRENT_VERSION,
         sources: vec![dto],
@@ -2089,7 +2089,7 @@ mod tests {
     #[test]
     fn a_capture_as_sent_keeps_what_arrives_and_no_records() {
         use crate::io::raw::RawRead;
-        use crate::plan::topology::Transport;
+        use crate::io::settings::Transport;
 
         let captures = Arc::new(Captures::default());
         let mut inv = invitation("s1", 10, 1_000_000, 60);

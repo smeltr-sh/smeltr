@@ -14,7 +14,7 @@
 //! back.
 
 use smeltr::core::id::DestId;
-use smeltr::plan::topology::{GzipLevel, IgzipLevel};
+use smeltr::io::settings::{GzipLevel, IgzipLevel};
 use smeltr::sync::Mutex;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::TcpListener;
@@ -24,11 +24,12 @@ use std::time::Duration;
 use base64::Engine;
 use serde_json::{Map, Value, json};
 use smeltr::config_file::load_str;
+use smeltr::io::secrets::HeldSecrets;
+use smeltr::io::settings::{
+    Compression, DestinationKind, HttpDestinationConfig, Newlines, RequestBody, SecretRef, take_zone,
+};
 use smeltr::io::{Destination, IoError, OwnedRecord, Rejection};
 use smeltr::plan::config::Payload;
-use smeltr::plan::topology::{
-    Compression, DestinationKind, HeldSecrets, HttpDestinationConfig, Newlines, RequestBody, SecretRef, take_zone,
-};
 
 use crate::harness::destination::{
     self, Broken, ClientTls, Pki, Reached, connector_secrets, set_tls, unknown_key_taken,

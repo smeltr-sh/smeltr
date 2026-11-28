@@ -4519,7 +4519,7 @@
           },
           {
             "value": "refuse",
-            "what": "Refuses the record."
+            "what": "Refuses a record that holds a line break."
           }
         ]
       },
@@ -5516,7 +5516,7 @@
               },
               {
                 "value": "refuse",
-                "what": "Refuses the record."
+                "what": "Refuses a record that holds a line break."
               }
             ]
           },

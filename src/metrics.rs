@@ -358,7 +358,7 @@ pub(crate) const THREAD_LABEL: &str = "thread";
 /// The label that names a route beside its `route` label, its id (`Subjects::resolve`).
 const ROUTE_NAME_LABEL: &str = "route_name";
 
-/// Config for the smeltr metrics source (`plan::topology::SourceKind::Metrics`).
+/// Config for the smeltr metrics source (`io::settings::SourceKind::Metrics`).
 #[derive(Clone, Copy, Debug)]
 pub struct MetricsSourceConfig {
     /// How long to accumulate before draining a window of samples.

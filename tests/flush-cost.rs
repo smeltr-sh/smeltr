@@ -7,8 +7,8 @@ mod live;
 
 use smeltr::core::id::DestId;
 use smeltr::io::kafka::KafkaDestination;
+use smeltr::io::settings::{KafkaDestinationConfig, KafkaProps};
 use smeltr::io::{Destination, OutgoingRecord, OwnedRecord};
-use smeltr::plan::topology::{KafkaDestinationConfig, KafkaProps};
 use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
@@ -39,12 +39,12 @@ fn dest(brokers: &str, topic: &str, props: &[(&str, &str)]) -> KafkaDestination 
     KafkaDestination::new(
         &KafkaDestinationConfig {
             payload: smeltr::plan::config::Payload::Record,
-            compression: smeltr::plan::topology::Compression::None,
-            acks: smeltr::plan::topology::Acks::All,
+            compression: smeltr::io::settings::Compression::None,
+            acks: smeltr::io::settings::Acks::All,
             stall_after: std::time::Duration::from_secs(30),
             brokers: brokers.to_string(),
             default_topic: topic.to_string(),
-            service: smeltr::plan::topology::KafkaService::Kafka,
+            service: smeltr::io::settings::KafkaService::Kafka,
             tls: None,
             buffer_bytes: 64 * 1024 * 1024,
             props: KafkaProps {

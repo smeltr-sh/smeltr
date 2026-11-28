@@ -73,7 +73,7 @@ use super::prometheus::{
 };
 use super::{IoError, OwnedRecord};
 use crate::format::json_scan::{Next, Reader};
-use crate::plan::topology::{PrometheusDestinationConfig, RemoteWriteVersion};
+use crate::io::settings::{PrometheusDestinationConfig, RemoteWriteVersion};
 
 /// The `WriteRequest` this destination sends: its series, and each family's metadata once.
 #[derive(Clone, PartialEq, prost::Message)]
@@ -239,7 +239,7 @@ pub(crate) fn open(
     id: crate::core::id::DestId,
     name: &str,
     metrics: crate::metrics::MetricsHandle,
-    secrets: &crate::plan::topology::HeldSecrets,
+    secrets: &crate::io::secrets::HeldSecrets,
 ) -> Result<Box<dyn super::Destination>, IoError> {
     let credentials = super::http::credential_headers("prometheus destination", &c.credentials, secrets)?;
     let config = super::http::agent_config(c.tls.as_ref(), secrets)?;

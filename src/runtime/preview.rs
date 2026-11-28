@@ -10,7 +10,8 @@ use crate::core::time::DateTime;
 use crate::io::SourceRecord;
 use crate::metrics::MetricsHandle;
 use crate::plan::config::Answer;
-use crate::plan::topology::{CompiledTopology, Placement, route_masks};
+use crate::plan::fields::Placement;
+use crate::topology::{CompiledTopology, route_masks};
 
 use super::encode::{Cause, Egress, Ingest, RawText, run_and_encode};
 use super::seed::seed_ingest_batch;
@@ -83,7 +84,7 @@ pub fn preview_memory_budget() -> MemoryBudget {
 /// as UTF-8.
 pub fn preview_routes(
     topology: &CompiledTopology,
-    source: &crate::plan::topology::SourceConfig,
+    source: &crate::io::settings::SourceConfig,
     records: &[SourceRecord],
     budget: MemoryBudget,
 ) -> Vec<PreviewedRow> {
@@ -105,7 +106,7 @@ pub fn preview_routes(
 /// decodes nothing and no row can pick up a decode exception the real ingest would not have given it. A record's
 /// bytes are its payload as read.
 pub(crate) struct Sample<'a> {
-    pub(crate) source: &'a crate::plan::topology::SourceConfig,
+    pub(crate) source: &'a crate::io::settings::SourceConfig,
     pub(crate) records: &'a [SourceRecord],
     pub(crate) texts: &'a [String],
 }
@@ -342,7 +343,7 @@ mod tests {
 
     use crate::plan::config::{Answer, Payload};
 
-    use crate::plan::topology::SourceMeta;
+    use crate::plan::fields::SourceMeta;
 
     use crate::config_file;
     use crate::runtime::encode::source_form;
@@ -549,8 +550,8 @@ mod tests {
         let meta = SourceMeta::KAFKA
             .declaring(vec![("id".into(), DataType::I64), ("name".into(), DataType::Str)])
             .unwrap();
-        let metas = crate::plan::topology::SourceMetas::from([(source.id, meta.clone())]);
-        let compiled = crate::plan::topology::compile_topology_with(
+        let metas = crate::io::settings::SourceMetas::from([(source.id, meta.clone())]);
+        let compiled = crate::topology::compile_topology_with(
             &system.topology.routes,
             &system.pipelines,
             system.topology.on_exception.clone(),

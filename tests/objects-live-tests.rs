@@ -14,7 +14,7 @@
 use crate::harness;
 use crate::live;
 use smeltr::core::id::DestId;
-use smeltr::plan::topology::{GzipLevel, IgzipLevel};
+use smeltr::io::settings::{GzipLevel, IgzipLevel};
 
 use std::borrow::Cow;
 use std::io::Read;
@@ -24,11 +24,12 @@ use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
 use smeltr::core::column::DataType;
 use smeltr::io::parquet::Columns;
-use smeltr::io::{Destination, Dispatched, OwnedRecord};
-use smeltr::plan::topology::{
+use smeltr::io::secrets::HeldSecrets;
+use smeltr::io::settings::{
     AccessKey, AssumedRole, AzureAccess, AzureCredential, AzureStore, Cloud, Compression, DestinationKind, GcsAccess,
-    GcsStore, HeldSecrets, ObjectFormat, ObjectsDestinationConfig, S3Access, S3Store, SecretRef,
+    GcsStore, ObjectFormat, ObjectsDestinationConfig, S3Access, S3Store, SecretRef,
 };
+use smeltr::io::{Destination, Dispatched, OwnedRecord};
 
 /// Azurite's account, and a SAS for it signed with the account's published key, good until 2099.
 const AZURE_ACCOUNT: &str = "devstoreaccount1";
@@ -106,7 +107,7 @@ fn writing(config: ObjectsDestinationConfig, record: Option<&DataType>) -> Box<d
         ("sftp-ed25519".to_string(), 1, SFTP_ED25519.to_string()),
     ]);
     let metrics = smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "live");
-    let records = record.map(|r| smeltr::plan::topology::Records::from([(None, r.clone())]));
+    let records = record.map(|r| smeltr::io::settings::Records::from([(None, r.clone())]));
     smeltr::io::build_destination(
         &DestinationKind::Objects(config),
         DestId::new(0),
@@ -533,8 +534,8 @@ fn live_an_announced_object_is_read_and_its_message_deleted() {
         serde_json::json!({ "QueueUrl": queue, "MessageBody": event.to_string() }),
     );
 
-    let config = smeltr::plan::topology::ObjectSourceConfig {
-        queue: smeltr::plan::topology::ObjectQueue::Sqs {
+    let config = smeltr::io::settings::ObjectSourceConfig {
+        queue: smeltr::io::settings::ObjectQueue::Sqs {
             queue_url: queue.clone(),
             access: S3Access {
                 region: Some("us-east-1".to_string()),
@@ -548,7 +549,7 @@ fn live_an_announced_object_is_read_and_its_message_deleted() {
             },
         },
         tls: None,
-        framing: smeltr::plan::topology::Framing::Lines,
+        framing: smeltr::io::framing::Framing::Lines,
         encoding: smeltr::format::encoding::Encoding::Auto,
         avro: None,
         visibility: Duration::from_secs(30),
@@ -558,7 +559,7 @@ fn live_an_announced_object_is_read_and_its_message_deleted() {
         ("key-id".to_string(), 1, "test".to_string()),
         ("key".to_string(), 1, "test".to_string()),
     ]);
-    let kind = smeltr::plan::topology::SourceKind::Objects(config);
+    let kind = smeltr::io::settings::SourceKind::Objects(config);
     let registry = std::sync::Arc::new(smeltr::metrics::Metrics::new());
     let subjects = std::sync::Arc::new(smeltr::metrics::Subjects::default());
     let mut source = smeltr::io::build_source(&kind, &registry, &subjects, &secrets, None).expect("built");
@@ -623,9 +624,9 @@ fn live_a_listed_object_is_read_and_deleted_once_committed() {
         .send("elsewhere")
         .expect("object put");
 
-    let config = smeltr::plan::topology::ObjectSourceConfig {
-        queue: smeltr::plan::topology::ObjectQueue::List {
-            place: smeltr::plan::topology::ListPlace::S3 {
+    let config = smeltr::io::settings::ObjectSourceConfig {
+        queue: smeltr::io::settings::ObjectQueue::List {
+            place: smeltr::io::settings::ListPlace::S3 {
                 bucket: bucket.clone(),
                 access: S3Access {
                     region: Some("us-east-1".to_string()),
@@ -640,11 +641,11 @@ fn live_a_listed_object_is_read_and_deleted_once_committed() {
             },
             prefix: "in/2024".to_string(),
             poll_interval: Duration::from_secs(1),
-            start: smeltr::plan::topology::ListStart::Everything,
-            after_commit: smeltr::plan::topology::AfterCommit::Delete,
+            start: smeltr::io::settings::ListStart::Everything,
+            after_commit: smeltr::io::settings::AfterCommit::Delete,
         },
         tls: None,
-        framing: smeltr::plan::topology::Framing::Lines,
+        framing: smeltr::io::framing::Framing::Lines,
         encoding: smeltr::format::encoding::Encoding::Auto,
         avro: None,
         visibility: Duration::from_secs(30),
@@ -654,7 +655,7 @@ fn live_a_listed_object_is_read_and_deleted_once_committed() {
         ("key-id".to_string(), 1, "test".to_string()),
         ("key".to_string(), 1, "test".to_string()),
     ]);
-    let kind = smeltr::plan::topology::SourceKind::Objects(config);
+    let kind = smeltr::io::settings::SourceKind::Objects(config);
     let registry = std::sync::Arc::new(smeltr::metrics::Metrics::new());
     let subjects = std::sync::Arc::new(smeltr::metrics::Subjects::default());
     let mut source = smeltr::io::build_source(&kind, &registry, &subjects, &secrets, None).expect("built");
@@ -744,8 +745,8 @@ fn azure_count(queue: &str) -> Option<usize> {
 
 /// A Queue/Azure Blob source on `queue`, reading the blob service at `blobs` with Azurite's key.
 fn azure_source(queue: &str, blobs: &str, visibility: Duration, max_deliveries: u32) -> Box<dyn smeltr::io::Source> {
-    let config = smeltr::plan::topology::ObjectSourceConfig {
-        queue: smeltr::plan::topology::ObjectQueue::StorageQueue {
+    let config = smeltr::io::settings::ObjectSourceConfig {
+        queue: smeltr::io::settings::ObjectQueue::StorageQueue {
             queue_url: queue.to_string(),
             access: AzureAccess {
                 account: AZURE_ACCOUNT.to_string(),
@@ -756,14 +757,14 @@ fn azure_source(queue: &str, blobs: &str, visibility: Duration, max_deliveries: 
             max_deliveries,
         },
         tls: None,
-        framing: smeltr::plan::topology::Framing::Lines,
+        framing: smeltr::io::framing::Framing::Lines,
         encoding: smeltr::format::encoding::Encoding::Auto,
         avro: None,
         visibility,
     };
     let mut secrets = HeldSecrets::default();
     secrets.set_stored([("azure-key".to_string(), 1, AZURE_KEY.to_string())]);
-    let kind = smeltr::plan::topology::SourceKind::Objects(config);
+    let kind = smeltr::io::settings::SourceKind::Objects(config);
     let registry = std::sync::Arc::new(smeltr::metrics::Metrics::new());
     let subjects = std::sync::Arc::new(smeltr::metrics::Subjects::default());
     smeltr::io::build_source(&kind, &registry, &subjects, &secrets, None).expect("built")
@@ -931,8 +932,8 @@ fn live_an_announced_gcs_object_is_read_at_its_generation_and_acknowledged() {
     );
 
     let visibility = Duration::from_secs(2);
-    let config = smeltr::plan::topology::ObjectSourceConfig {
-        queue: smeltr::plan::topology::ObjectQueue::PubSub {
+    let config = smeltr::io::settings::ObjectSourceConfig {
+        queue: smeltr::io::settings::ObjectQueue::PubSub {
             subscription: subscription.clone(),
             endpoint: Some(endpoint.clone()),
             access: GcsAccess {
@@ -941,14 +942,14 @@ fn live_an_announced_gcs_object_is_read_at_its_generation_and_acknowledged() {
             },
         },
         tls: None,
-        framing: smeltr::plan::topology::Framing::Lines,
+        framing: smeltr::io::framing::Framing::Lines,
         encoding: smeltr::format::encoding::Encoding::Auto,
         avro: None,
         visibility,
     };
     let mut secrets = HeldSecrets::default();
     secrets.set_stored([("gcs-key".to_string(), 1, GCS_KEY.to_string())]);
-    let kind = smeltr::plan::topology::SourceKind::Objects(config);
+    let kind = smeltr::io::settings::SourceKind::Objects(config);
     let registry = std::sync::Arc::new(smeltr::metrics::Metrics::new());
     let subjects = std::sync::Arc::new(smeltr::metrics::Subjects::default());
     let mut source = smeltr::io::build_source(&kind, &registry, &subjects, &secrets, None).expect("built");
@@ -990,20 +991,20 @@ fn live_an_announced_gcs_object_is_read_at_its_generation_and_acknowledged() {
 
 /// A listing source on `place` under `prefix`, signed with the emulators' keys.
 fn listing_source(
-    place: smeltr::plan::topology::ListPlace,
+    place: smeltr::io::settings::ListPlace,
     prefix: &str,
-    after_commit: smeltr::plan::topology::AfterCommit,
+    after_commit: smeltr::io::settings::AfterCommit,
 ) -> Box<dyn smeltr::io::Source> {
-    let config = smeltr::plan::topology::ObjectSourceConfig {
-        queue: smeltr::plan::topology::ObjectQueue::List {
+    let config = smeltr::io::settings::ObjectSourceConfig {
+        queue: smeltr::io::settings::ObjectQueue::List {
             place,
             prefix: prefix.to_string(),
             poll_interval: Duration::from_secs(1),
-            start: smeltr::plan::topology::ListStart::Everything,
+            start: smeltr::io::settings::ListStart::Everything,
             after_commit,
         },
         tls: None,
-        framing: smeltr::plan::topology::Framing::Lines,
+        framing: smeltr::io::framing::Framing::Lines,
         encoding: smeltr::format::encoding::Encoding::Auto,
         avro: None,
         visibility: Duration::from_secs(30),
@@ -1013,7 +1014,7 @@ fn listing_source(
         ("gcs-key".to_string(), 1, GCS_KEY.to_string()),
         ("azure-key".to_string(), 1, AZURE_KEY.to_string()),
     ]);
-    let kind = smeltr::plan::topology::SourceKind::Objects(config);
+    let kind = smeltr::io::settings::SourceKind::Objects(config);
     let registry = std::sync::Arc::new(smeltr::metrics::Metrics::new());
     let subjects = std::sync::Arc::new(smeltr::metrics::Subjects::default());
     let mut source = smeltr::io::build_source(&kind, &registry, &subjects, &secrets, None).expect("built");
@@ -1090,9 +1091,9 @@ fn live_a_listed_gcs_object_is_read_and_deleted_once_committed() {
         },
     };
     let mut source = listing_source(
-        smeltr::plan::topology::ListPlace::Gcs(store),
+        smeltr::io::settings::ListPlace::Gcs(store),
         "in/2024",
-        smeltr::plan::topology::AfterCommit::Delete,
+        smeltr::io::settings::AfterCommit::Delete,
     );
     read_and_commit(source.as_mut(), &format!("{bucket}/in/2024-01.log"), &[b"one", b"two"]);
     assert_eq!(source.take_progress(), None, "a deleting listing keeps no ledger");
@@ -1133,9 +1134,9 @@ fn live_a_listed_blob_is_read_and_moved_once_committed() {
         },
     };
     let mut source = listing_source(
-        smeltr::plan::topology::ListPlace::Azure(store),
+        smeltr::io::settings::ListPlace::Azure(store),
         "in/",
-        smeltr::plan::topology::AfterCommit::Move {
+        smeltr::io::settings::AfterCommit::Move {
             prefix: "done/".to_string(),
         },
     );
@@ -1186,9 +1187,9 @@ fn live_an_append_blob_that_grows_is_read_again_whole() {
         },
     };
     let mut source = listing_source(
-        smeltr::plan::topology::ListPlace::Azure(store),
+        smeltr::io::settings::ListPlace::Azure(store),
         "",
-        smeltr::plan::topology::AfterCommit::Keep,
+        smeltr::io::settings::AfterCommit::Keep,
     );
     let topic = format!("{container}/app.log");
     read_and_commit(source.as_mut(), &topic, &[b"one"]);
@@ -1208,12 +1209,12 @@ const SFTP_OTHER_HOST_KEY: &str = include_str!("live/sftp/other_host_ed25519.pub
 /// pinned to `host_key`.
 fn sftp_store(
     address: &(String, u16),
-    credential: smeltr::plan::topology::SftpCredential,
+    credential: smeltr::io::settings::SftpCredential,
     host_key: &str,
-) -> smeltr::plan::topology::SftpStore {
-    smeltr::plan::topology::SftpStore {
+) -> smeltr::io::settings::SftpStore {
+    smeltr::io::settings::SftpStore {
         directory: unique("upload/smeltr-listing"),
-        access: smeltr::plan::topology::SftpAccess {
+        access: smeltr::io::settings::SftpAccess {
             host: address.0.clone(),
             port: address.1,
             username: "smeltr".to_string(),
@@ -1223,8 +1224,8 @@ fn sftp_store(
     }
 }
 
-fn sftp_password() -> smeltr::plan::topology::SftpCredential {
-    smeltr::plan::topology::SftpCredential::Password(stored("sftp-password"))
+fn sftp_password() -> smeltr::io::settings::SftpCredential {
+    smeltr::io::settings::SftpCredential::Password(stored("sftp-password"))
 }
 
 /// What the tests hold for the SFTP server, under the names `sftp_password` and the keys refer to.
@@ -1239,7 +1240,7 @@ fn sftp_secrets() -> HeldSecrets {
 }
 
 /// `store`'s directory as an object store, signed in with the password and pinned to the server's own key.
-fn sftp_writer(store: &smeltr::plan::topology::SftpStore) -> smeltr::io::sftp::Sftp {
+fn sftp_writer(store: &smeltr::io::settings::SftpStore) -> smeltr::io::sftp::Sftp {
     let mut store = store.clone();
     store.access.credential = sftp_password();
     store.access.host_key = SFTP_HOST_KEY.to_string();
@@ -1248,7 +1249,7 @@ fn sftp_writer(store: &smeltr::plan::topology::SftpStore) -> smeltr::io::sftp::S
 
 /// Writes `body` to `key` under `store`'s directory, which it makes when it is not there: a store's directory must
 /// be, as a bucket must.
-fn sftp_put(store: &smeltr::plan::topology::SftpStore, key: &str, body: &str) {
+fn sftp_put(store: &smeltr::io::settings::SftpStore, key: &str, body: &str) {
     let (parent, name) = store.directory.rsplit_once('/').expect("a directory under another");
     let mut upload = store.clone();
     upload.directory = parent.to_string();
@@ -1260,25 +1261,25 @@ fn sftp_put(store: &smeltr::plan::topology::SftpStore, key: &str, body: &str) {
 
 /// A listing source on an SFTP directory, holding the SFTP secrets.
 fn sftp_source(
-    store: smeltr::plan::topology::SftpStore,
+    store: smeltr::io::settings::SftpStore,
     prefix: &str,
-    after_commit: smeltr::plan::topology::AfterCommit,
+    after_commit: smeltr::io::settings::AfterCommit,
 ) -> Box<dyn smeltr::io::Source> {
-    let config = smeltr::plan::topology::ObjectSourceConfig {
-        queue: smeltr::plan::topology::ObjectQueue::List {
-            place: smeltr::plan::topology::ListPlace::Sftp(store),
+    let config = smeltr::io::settings::ObjectSourceConfig {
+        queue: smeltr::io::settings::ObjectQueue::List {
+            place: smeltr::io::settings::ListPlace::Sftp(store),
             prefix: prefix.to_string(),
             poll_interval: Duration::from_secs(1),
-            start: smeltr::plan::topology::ListStart::Everything,
+            start: smeltr::io::settings::ListStart::Everything,
             after_commit,
         },
         tls: None,
-        framing: smeltr::plan::topology::Framing::Lines,
+        framing: smeltr::io::framing::Framing::Lines,
         encoding: smeltr::format::encoding::Encoding::Auto,
         avro: None,
         visibility: Duration::from_secs(30),
     };
-    let kind = smeltr::plan::topology::SourceKind::Objects(config);
+    let kind = smeltr::io::settings::SourceKind::Objects(config);
     let registry = std::sync::Arc::new(smeltr::metrics::Metrics::new());
     let subjects = std::sync::Arc::new(smeltr::metrics::Subjects::default());
     let mut source = smeltr::io::build_source(&kind, &registry, &subjects, &sftp_secrets(), None).expect("built");
@@ -1302,7 +1303,7 @@ fn live_a_listed_sftp_file_is_read_and_moved_once_committed() {
     let mut source = sftp_source(
         store,
         "in/",
-        smeltr::plan::topology::AfterCommit::Move {
+        smeltr::io::settings::AfterCommit::Move {
             prefix: "done/".to_string(),
         },
     );
@@ -1324,12 +1325,12 @@ fn an_sftp_file_rewritten_is_read_again_whole(test: &str, key: &str) {
     let Some(address) = live::sftp(test) else {
         return;
     };
-    let credential = smeltr::plan::topology::SftpCredential::PrivateKey(stored(key));
+    let credential = smeltr::io::settings::SftpCredential::PrivateKey(stored(key));
     let store = sftp_store(&address, credential, SFTP_HOST_KEY);
     sftp_put(&store, "app.log", "one\n");
 
     let topic = format!("{}/app.log", store.directory);
-    let mut source = sftp_source(store.clone(), "", smeltr::plan::topology::AfterCommit::Keep);
+    let mut source = sftp_source(store.clone(), "", smeltr::io::settings::AfterCommit::Keep);
     read_and_commit(source.as_mut(), &topic, &[b"one"]);
     sftp_put(&store, "app.log", "one\ntwo");
     read_and_commit(source.as_mut(), &topic, &[b"one", b"two"]);
@@ -1357,7 +1358,7 @@ fn live_sftp_rows_land_as_one_file_per_prefix() {
     let Some(address) = live::sftp("live_sftp_rows_land_as_one_file_per_prefix") else {
         return;
     };
-    let credential = smeltr::plan::topology::SftpCredential::PrivateKey(stored("sftp-ed25519"));
+    let credential = smeltr::io::settings::SftpCredential::PrivateKey(stored("sftp-ed25519"));
     let store = sftp_store(&address, credential, SFTP_HOST_KEY);
     let reader = sftp_writer(&store);
     // The directory must be there, as a bucket must; the folders under it need not.
@@ -1375,7 +1376,7 @@ fn live_an_sftp_parquet_file_lands_whole() {
     let Some(address) = live::sftp("live_an_sftp_parquet_file_lands_whole") else {
         return;
     };
-    let credential = smeltr::plan::topology::SftpCredential::PrivateKey(stored("sftp-ed25519"));
+    let credential = smeltr::io::settings::SftpCredential::PrivateKey(stored("sftp-ed25519"));
     let store = sftp_store(&address, credential, SFTP_HOST_KEY);
     let reader = sftp_writer(&store);
     sftp_put(&store, "made", "");
@@ -1441,7 +1442,7 @@ fn live_an_sftp_server_s_rsa_host_key_can_be_pinned() {
     sftp_put(&store, "app.log", "one\n");
 
     let topic = format!("{}/app.log", store.directory);
-    let mut source = sftp_source(store, "", smeltr::plan::topology::AfterCommit::Keep);
+    let mut source = sftp_source(store, "", smeltr::io::settings::AfterCommit::Keep);
     read_and_commit(source.as_mut(), &topic, &[b"one"]);
 }
 
@@ -1454,7 +1455,7 @@ fn live_an_sftp_server_with_another_host_key_is_refused() {
     let store = sftp_store(&address, sftp_password(), SFTP_OTHER_HOST_KEY);
     sftp_put(&store, "app.log", "one\n");
 
-    let mut source = sftp_source(store, "", smeltr::plan::topology::AfterCommit::Keep);
+    let mut source = sftp_source(store, "", smeltr::io::settings::AfterCommit::Keep);
     let deadline = Instant::now() + Duration::from_secs(30);
     let error = loop {
         assert!(Instant::now() < deadline, "no error");

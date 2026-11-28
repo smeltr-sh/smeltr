@@ -17,8 +17,9 @@ use crate::metrics::MetricsHandle;
 use crate::plan::compile::Plan;
 use crate::plan::config::{Answer, Payload};
 use crate::plan::exec;
+use crate::plan::fields::{Placement, SourceMeta};
 use crate::plan::output::{RaisedIn, answer_rows, tag_column, tag_or_not};
-use crate::plan::topology::{CompiledRoute, CompiledTopology, Placement, SourceMeta};
+use crate::topology::{CompiledRoute, CompiledTopology};
 
 use super::DECLINED_MESSAGE;
 use super::capture_copy::{copy_for_captures, read_text};

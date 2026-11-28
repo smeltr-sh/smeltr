@@ -163,7 +163,7 @@ enum ToRuntime {
 #[derive(Clone, Default)]
 pub(crate) struct Runtime {
     pub(crate) captures: Arc<super::capture::Captures>,
-    pub(crate) secrets: crate::plan::topology::HeldSecrets,
+    pub(crate) secrets: crate::io::secrets::HeldSecrets,
     pub(crate) registry: Arc<crate::metrics::Metrics>,
     pub(crate) held: Arc<super::held::Held>,
     pub(crate) sender_fields: crate::streams::SenderEdits,
@@ -929,7 +929,7 @@ impl RuntimeHandle {
         spec: StartSpec,
         inbox: &Arc<RuntimeInbox>,
         sockets: &crate::io::receiver::Sockets,
-        listens: &[crate::plan::topology::Listen],
+        listens: &[crate::io::settings::Listen],
     ) -> std::io::Result<RuntimeHandle> {
         let mut cmd = std::process::Command::new(runtime_binary()?);
         cmd.env(RUNTIME_ENV, "1");
