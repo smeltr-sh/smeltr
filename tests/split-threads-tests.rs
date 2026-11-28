@@ -410,7 +410,7 @@ fn spawn(w: Worker) -> Running {
             while !stop.load(Ordering::Relaxed) {
                 let _ = transform.step(Duration::from_millis(5));
             }
-            // As `worker::run_transform_loop`: finish the queue, then
+            // As `worker::deploy::run_transform_loop`: finish the queue, then
             // report what the destinations said.
             let deadline = Instant::now() + Duration::from_secs(5);
             while Instant::now() < deadline && !lane.batches.is_empty() {

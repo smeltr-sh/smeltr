@@ -218,7 +218,7 @@ pub const COLUMNAR_BYTES_PER_THREAD: usize = 128 * 1024 * 1024;
 
 /// What [`fit`] gives a deployment to run under.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Fit {
+pub(crate) struct Fit {
     /// The columnar budget.
     pub(crate) columnar: usize,
     /// What the destination queues the bundle leaves unset may borrow above their reserves, together
@@ -277,7 +277,7 @@ pub(super) fn fit(
     let pooled = || destinations.iter().map(|&i| &topology.destinations[i].kind);
     let batches = lane_batches + pooled().map(queue_charge).sum::<usize>();
     let batch_bytes = (memory.saturating_sub(2 * BASELINE_BYTES) / 2 / batches.max(1))
-        .clamp(LEAST_BATCH_BYTES, crate::worker::TICK_MAX_BYTES)
+        .clamp(LEAST_BATCH_BYTES, crate::worker::deploy::TICK_MAX_BYTES)
         / LEAST_BATCH_BYTES
         * LEAST_BATCH_BYTES;
     let reserves: Vec<usize> = topology
@@ -939,7 +939,7 @@ mod tests {
                     let memory = gib * 1024 * MIB;
                     let mut topology = mix(sources, destinations, receiving);
                     let delivered = every(&topology);
-                    let lane_batches = sources * super::super::lane_depth(threads, sources);
+                    let lane_batches = sources * super::super::deploy::lane_depth(threads, sources);
                     let fitted = fit(&mut topology, &delivered, lane_batches, memory, threads, None);
                     let fixed = 2 * BASELINE_BYTES as u64 + (lane_batches * fitted.batch_bytes) as u64;
                     let reserves: u64 = topology

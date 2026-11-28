@@ -920,7 +920,7 @@ fn spawn_embedded_worker(
 
     // Only when there is nothing to enroll with. Minting on every start would leave a live enrollment code behind at
     // each one, outstanding on the Workers page and never spendable by anybody.
-    let code = smeltr::worker::needs_an_enrollment_code(&state_dir)
+    let code = smeltr::worker::enroll::needs_an_enrollment_code(&state_dir)
         .then(|| mint_embedded_enrollment_code(&store, &group_id, &smeltr::leader::tls::dir_of(data_dir)));
 
     smeltr::sync::spawn("smeltr-worker", move || {
@@ -1007,7 +1007,7 @@ fn start_worker(
     // behind in a unit file -- redacted, rotated, or minted by a leader of a newer age -- is not a reason to refuse
     // to start something already enrolled. It is kept, unread, for the worker to enroll again with if its leader
     // ever forgets it.
-    let needs_an_enrollment_code = smeltr::worker::needs_an_enrollment_code(&state_dir);
+    let needs_an_enrollment_code = smeltr::worker::enroll::needs_an_enrollment_code(&state_dir);
     if enrollment_code.is_none() && needs_an_enrollment_code {
         eprintln!(
             "smeltr: refusing to start -- this worker has never enrolled ({} holds no \
@@ -1031,7 +1031,7 @@ fn start_worker(
     // Every setting here can refuse, so all are read before anything says a worker is starting.
     cfg::worker_listen_address();
     let thread_limit = cfg::worker_thread_limit();
-    let memory = smeltr::worker::memory_to_fit();
+    let memory = smeltr::worker::deploy::memory_to_fit();
     let stop_after_unreachable_secs = cfg::worker_stop_after_unreachable_secs();
     let exit_after_blocked_secs = cfg::worker_exit_after_blocked_secs();
     let leader_trust_public = cfg::leader_trust_public();

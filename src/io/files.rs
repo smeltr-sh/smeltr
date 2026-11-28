@@ -56,7 +56,7 @@ use super::{BatchCompletion, BatchId, Destination, Dispatched, IoError, OwnedRec
 pub(crate) const MAX_OPEN_FILES: usize = 64;
 
 /// An encoder is behind when this many bytes of rows wait for it: a poll's worth.
-const BEHIND_BYTES: usize = crate::worker::TICK_MAX_BYTES;
+const BEHIND_BYTES: usize = crate::worker::deploy::TICK_MAX_BYTES;
 
 /// Bytes an encoder buffers before its output goes to the upload: a Parquet row group, or that much of lines. What
 /// the worker reserves for each open file.
@@ -137,7 +137,7 @@ const JOB_QUEUE: usize = 4;
 /// What a commit leaves free of the egress budget: room for the batch egress is handing over and the jobs queued
 /// behind it, each at most one poll. Egress refuses a batch past the budget, so a writer that waited for it to fill
 /// would never see the batch that fills it, and its sources would wait out the interval.
-const COMMIT_ROOM: usize = (JOB_QUEUE + 1) * crate::worker::TICK_MAX_BYTES;
+const COMMIT_ROOM: usize = (JOB_QUEUE + 1) * crate::worker::deploy::TICK_MAX_BYTES;
 
 /// How often the writer measures its open files when no batch comes.
 const MEASURE_EVERY: Duration = Duration::from_secs(1);

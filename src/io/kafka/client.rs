@@ -410,7 +410,7 @@ fn run(consumer: &BaseConsumer<Routes>, routes: &Routes, stop: &AtomicBool, clie
                 // The timeout, or an event the client handled on the way: a rebalance, a commit's answer, an error.
                 None => break None,
                 Some(Ok(msg)) => {
-                    if drain.push(&msg) || drain.rows >= crate::worker::TICK_MAX_ROWS {
+                    if drain.push(&msg) || drain.rows >= crate::worker::deploy::TICK_MAX_ROWS {
                         break None;
                     }
                 }
