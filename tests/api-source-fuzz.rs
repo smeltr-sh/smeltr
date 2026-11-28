@@ -17,10 +17,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use smeltr::io::framing::Framing;
 use smeltr::io::{CommitMap, Source, SourceRecord, TopicPartition, build_source};
 use smeltr::plan::topology::{
-    Api, ApiMethod, ApiRecords, ApiSourceConfig, AppProof, AppSignIn, HeldSecrets, HttpApiConfig, ListStart,
-    OktaLogsConfig, OktaSignIn, SecretRef, Since, SourceKind, TokenAt,
+    Api, ApiMethod, ApiSourceConfig, AppProof, AppSignIn, HeldSecrets, HttpApiConfig, ListStart, OktaLogsConfig,
+    OktaSignIn, SecretRef, Since, SourceKind, TokenAt,
 };
 
 use crate::harness::fuzz::{self, Coverage, Rng};
@@ -399,7 +400,7 @@ fn httpdate(at: SystemTime) -> String {
 /// What an HTTP API service holds and how it answers.
 struct GetService {
     events: Vec<Event>,
-    records: ApiRecords,
+    framing: Framing,
     /// Its `since` parameter, where the source names one.
     since: Option<String>,
     page_size: usize,
@@ -741,8 +742,8 @@ impl GetService {
     /// `events` as the source is set to cut them, and the records it must cut.
     fn render(&mut self, events: &[&Event]) -> (Vec<u8>, Cut) {
         let text = |e: &Event| TEXTS[e.id as usize % TEXTS.len()];
-        match &self.records {
-            ApiRecords::Body => {
+        match &self.framing {
+            Framing::Object => {
                 let body: String = events.iter().map(|e| format!("event {} {}\n", e.id, text(e))).collect();
                 let body = if body.is_empty() && self.firsts.len().is_multiple_of(2) {
                     " \r\n".to_string()
@@ -750,18 +751,20 @@ impl GetService {
                     body
                 };
                 let ids = events.iter().map(|e| e.id).collect();
-                match body.trim().is_empty() {
+                match body.is_empty() {
                     true => (body.into_bytes(), Vec::new()),
                     false => (body.clone().into_bytes(), vec![(body.into_bytes(), ids)]),
                 }
             }
-            ApiRecords::Lines => {
+            Framing::Lines => {
                 let mut body = Vec::new();
                 let mut records = Vec::new();
                 for (i, e) in events.iter().enumerate() {
                     let line = format!("event {} {}", e.id, text(e));
                     if i % 4 == 3 {
+                        // A blank line is a record of its own, of no event.
                         body.extend(b"  \r\n");
+                        records.push((b"  ".to_vec(), Vec::new()));
                     }
                     body.extend(line.as_bytes());
                     body.extend(if e.id % 2 == 0 { &b"\r\n"[..] } else { b"\n" });
@@ -769,7 +772,7 @@ impl GetService {
                 }
                 (body, records)
             }
-            ApiRecords::Array(pointer) => {
+            Framing::JsonArray(pointer) => {
                 let elements: Vec<String> = (events.iter())
                     .map(|e| {
                         format!(
@@ -798,6 +801,8 @@ impl GetService {
                     .collect();
                 (body.into_bytes(), records)
             }
+            // The other framings cut as they cut for every source, which the object and socket fuzzers exercise.
+            other => unreachable!("the fuzzer draws no {other:?}"),
         }
     }
 }
@@ -809,11 +814,11 @@ impl GetService {
 fn every_http_api_setting_delivers_each_page_once_and_every_event_in_the_end() {
     let mut cov = Coverage::new(
         [
-            "records Body",
-            "records Lines",
-            "records at \"\"",
-            "records at \"/data\"",
-            "records at \"/a~1b\"",
+            "framing Object",
+            "framing Lines",
+            "framing jsonArray at \"\"",
+            "framing jsonArray at \"/data\"",
+            "framing jsonArray at \"/a~1b\"",
         ]
         .into_iter()
         .chain(["no since", "since from everything", "since from new", "an overlap"])
@@ -862,15 +867,15 @@ fn every_http_api_setting_delivers_each_page_once_and_every_event_in_the_end() {
         let mut failures = failures_in_turn(seed, 4, 1, FAILURES.len());
         // Only records in an array can be unreadable.
         let unreadable = failures.contains(&(FAILURES.len() - 1));
-        let records = match rng.below(5) {
-            n @ (0 | 1) if unreadable => ApiRecords::Array(["", "/data"][n].to_string()),
-            0 => ApiRecords::Body,
-            1 => ApiRecords::Lines,
-            n => ApiRecords::Array(["", "/data", "/a~1b"][n - 2].to_string()),
+        let framing = match rng.below(5) {
+            n @ (0 | 1) if unreadable => Framing::JsonArray(["", "/data"][n].to_string()),
+            0 => Framing::Object,
+            1 => Framing::Lines,
+            n => Framing::JsonArray(["", "/data", "/a~1b"][n - 2].to_string()),
         };
-        cov.reach(match &records {
-            ApiRecords::Array(p) => format!("records at {p:?}"),
-            r => format!("records {r:?}"),
+        cov.reach(match &framing {
+            Framing::JsonArray(p) => format!("framing jsonArray at {p:?}"),
+            f => format!("framing {f:?}"),
         });
         let since = match rng.below(3) {
             0 => None,
@@ -970,7 +975,7 @@ fn every_http_api_setting_delivers_each_page_once_and_every_event_in_the_end() {
         });
         let state = Arc::new(Mutex::new(GetService {
             events: Vec::new(),
-            records: records.clone(),
+            framing: framing.clone(),
             since: since.as_ref().map(|s| s.param.clone()),
             page_size: 1 + rng.below(6),
             follow_links,
@@ -1025,7 +1030,7 @@ fn every_http_api_setting_delivers_each_page_once_and_every_event_in_the_end() {
         );
         state.lock().url = url.clone();
         let kind = SourceKind::Api(ApiSourceConfig {
-            api: Api::HttpApi(HttpApiConfig {
+            api: Api::HttpApi(Box::new(HttpApiConfig {
                 url: url.clone(),
                 method,
                 body,
@@ -1039,11 +1044,11 @@ fn every_http_api_setting_delivers_each_page_once_and_every_event_in_the_end() {
                         (name.clone(), secret)
                     })
                     .collect(),
-                records: records.clone(),
+                framing: framing.clone(),
                 follow_links,
                 since: since.clone(),
                 sign_in: app_sign_in,
-            }),
+            })),
             tls: None,
             poll_interval: Duration::from_millis(rng.below(80) as u64),
         });

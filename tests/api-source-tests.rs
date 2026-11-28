@@ -3,10 +3,11 @@
 use std::io::{BufRead, BufReader, Write};
 use std::time::Duration;
 
+use smeltr::io::framing::Framing;
 use smeltr::io::{CommitMap, Source, TopicPartition, build_source};
 use smeltr::plan::topology::{
-    Api, ApiRecords, ApiSourceConfig, HeldSecrets, HttpApiConfig, ListStart, OktaLogsConfig, OktaSignIn, SecretRef,
-    Since, SourceKind,
+    Api, ApiSourceConfig, HeldSecrets, HttpApiConfig, ListStart, OktaLogsConfig, OktaSignIn, SecretRef, Since,
+    SourceKind,
 };
 
 /// A service on a socket that answers each request with the next of `answers`, a status line ending in CRLF with any
@@ -44,7 +45,7 @@ fn service(answers: Vec<(&'static str, String)>) -> (String, std::thread::JoinHa
 
 fn source(url: String, follow_links: bool) -> Box<dyn Source> {
     let kind = SourceKind::Api(ApiSourceConfig {
-        api: Api::HttpApi(HttpApiConfig {
+        api: Api::HttpApi(Box::new(HttpApiConfig {
             url: format!("{url}/v1/events"),
             method: smeltr::plan::topology::ApiMethod::Get,
             body: None,
@@ -56,7 +57,7 @@ fn source(url: String, follow_links: bool) -> Box<dyn Source> {
                     version: 1,
                 },
             )],
-            records: ApiRecords::Array("/data".into()),
+            framing: Framing::JsonArray("/data".into()),
             follow_links,
             since: Some(Since {
                 param: "since".into(),
@@ -64,7 +65,7 @@ fn source(url: String, follow_links: bool) -> Box<dyn Source> {
                 start: ListStart::Everything,
             }),
             sign_in: None,
-        }),
+        })),
         tls: None,
         poll_interval: Duration::from_secs(3600),
     });
@@ -589,17 +590,17 @@ fn signed_in(
     poll_interval: Duration,
 ) -> Box<dyn Source> {
     let kind = SourceKind::Api(ApiSourceConfig {
-        api: Api::HttpApi(HttpApiConfig {
+        api: Api::HttpApi(Box::new(HttpApiConfig {
             url: format!("{url}/v1/events"),
             method: smeltr::plan::topology::ApiMethod::Get,
             body: None,
             headers: Vec::new(),
             credentials: Vec::new(),
-            records: ApiRecords::Array(String::new()),
+            framing: Framing::JsonArray(String::new()),
             follow_links: false,
             since: None,
             sign_in: Some(sign_in),
-        }),
+        })),
         tls: None,
         poll_interval,
     });

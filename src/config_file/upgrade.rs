@@ -18,6 +18,9 @@ pub(super) fn sources(version: u32, sources: &mut [Value]) {
     if version < 2 {
         sources.iter_mut().for_each(syslog_is_a_socket_receiver);
     }
+    if version < 3 {
+        sources.iter_mut().for_each(http_frames_as_every_source_does);
+    }
 }
 
 /// Brings a whole file to the current version. One of a version this build does not read is left as it is, for the
@@ -51,6 +54,32 @@ fn syslog_is_a_socket_receiver(source: &mut Value) {
     source.insert("framing".into(), "syslog".into());
 }
 
+/// Version 3: the two HTTP kinds frame their bodies by `framing`, as every source that reads bytes does. `records`
+/// becomes the framing it named, and `recordsAt` the array's pointer.
+fn http_frames_as_every_source_does(source: &mut Value) {
+    let Some(source) = source.as_object_mut() else {
+        return;
+    };
+    if !matches!(
+        source.get("type").and_then(Value::as_str),
+        Some("httpReceiver" | "httpApi")
+    ) {
+        return;
+    }
+    // `records: body` names no framing, since the whole body is each kind's own.
+    let framing = match source.remove("records").as_ref().and_then(Value::as_str) {
+        Some("lines") => Some("lines"),
+        Some("array") => Some("jsonArray"),
+        _ => None,
+    };
+    if let Some(framing) = framing {
+        source.insert("framing".into(), framing.into());
+    }
+    if let Some(at) = source.remove("recordsAt") {
+        source.insert("arrayAt".into(), at);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -69,6 +98,26 @@ mod tests {
                 {"id": "tcp", "type": "socketReceiver", "framing": "syslog", "port": 6514, "lineBreaker": "(\\x00)"},
                 {"id": "udp", "type": "socketReceiver", "framing": "syslog", "port": 514, "transport": "udp"},
                 {"id": "other", "type": "httpReceiver", "port": 8080}]})
+        );
+    }
+
+    #[test]
+    fn a_version_2_http_source_frames_by_framing() {
+        let mut v2 = json!({"version": 2, "sources": [
+            {"id": "a", "type": "httpApi", "url": "https://a/", "records": "array", "recordsAt": "/data"},
+            {"id": "b", "type": "httpReceiver", "port": 8080, "records": "lines"},
+            {"id": "c", "type": "httpReceiver", "port": 8081, "records": "body"},
+            {"id": "d", "type": "httpApi", "url": "https://d/", "records": "array"},
+            {"id": "e", "type": "socketReceiver", "port": 514, "records": "lines"}]});
+        file(&mut v2);
+        assert_eq!(
+            v2,
+            json!({"version": CURRENT_VERSION, "sources": [
+                {"id": "a", "type": "httpApi", "url": "https://a/", "framing": "jsonArray", "arrayAt": "/data"},
+                {"id": "b", "type": "httpReceiver", "port": 8080, "framing": "lines"},
+                {"id": "c", "type": "httpReceiver", "port": 8081},
+                {"id": "d", "type": "httpApi", "url": "https://d/", "framing": "jsonArray"},
+                {"id": "e", "type": "socketReceiver", "port": 514, "records": "lines"}]})
         );
     }
 

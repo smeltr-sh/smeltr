@@ -26,7 +26,7 @@ use object_store::{GetOptions, GetRange, ObjectStore};
 use crate::io::avro::AvroReader;
 use crate::io::avro::Parsed;
 use crate::io::avro::container::Container;
-use crate::io::framing::{Framed, Framer};
+use crate::io::framing::{Framed, Framer, unreadable};
 use crate::io::{
     ChunkRows, CommitMap, IoError, PartitionLag, Progress, RecordChunk, RecordChunkBuilder, Source, SourceRecord,
     TopicPartition,
@@ -1000,13 +1000,9 @@ fn frames(
             }
         };
         send_rows(framed.into_records(), send)?;
-        match cut {
-            Err(malformed) => return Err(format!("{}, at byte {}", malformed.what, malformed.at)),
-            Ok(partial) if partial > 0 => {
-                return Err(format!("it ends partway through a record, {partial} bytes of it"));
-            }
-            Ok(_) if n == 0 => return Ok(()),
-            Ok(_) => {}
+        unreadable(cut)?;
+        if n == 0 {
+            return Ok(());
         }
     }
 }

@@ -8,11 +8,11 @@ use std::net::{SocketAddr, TcpStream, UdpSocket};
 use std::sync::Arc;
 use std::time::Duration;
 
+use smeltr::io::framing::Framing;
 use smeltr::io::raw::{RawRead, RawTap};
 use smeltr::io::{Source, build_source};
 use smeltr::plan::topology::{
-    ApiRecords, HeldSecrets, HttpReceiverConfig, Receiver, ReceiverConfig, SocketReceiverConfig, SourceKind, Tls,
-    Transport,
+    HeldSecrets, HttpReceiverConfig, Receiver, ReceiverConfig, SocketReceiverConfig, SourceKind, Tls, Transport,
 };
 
 use crate::certs::Authority;
@@ -85,7 +85,7 @@ fn http(listen: SocketAddr) -> ReceiverConfig {
     ReceiverConfig {
         receiver: Receiver::Http(HttpReceiverConfig {
             path: "/ingest".into(),
-            records: ApiRecords::Lines,
+            framing: Framing::Lines,
         }),
         listen,
         tokens: Vec::new(),

@@ -1734,9 +1734,9 @@ fn a_worker_pulls_and_is_pushed_to(name: &str, reach: &Reach, pull: &str, sink: 
         // No `SMELTR_WORKER_LISTEN_ADDRESS`: the worker's own default is what is under test.
         standalone.deploy(
             &[
-                format!(r#"{{"id":"pulled","type":"httpApi","url":"http://{pulled}/","records":"lines","pollIntervalSecs":1}}"#),
+                format!(r#"{{"id":"pulled","type":"httpApi","url":"http://{pulled}/","framing":"lines","pollIntervalSecs":1}}"#),
                 format!(
-                    r#"{{"id":"pushed","type":"httpReceiver","port":{port},"records":"lines",
+                    r#"{{"id":"pushed","type":"httpReceiver","port":{port},"framing":"lines",
                          "tokens":{{"t":"SMELTR_WORKER_GROUP"}}}}"#
                 ),
             ],

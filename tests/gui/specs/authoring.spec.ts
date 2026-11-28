@@ -3216,7 +3216,7 @@ test('A10: HTTP, HEC, OTLP, Prometheus and Elasticsearch receivers are added fro
   await adding('HTTP receiver', 'ci-hooks');
   await dialog.getByRole('spinbutton', { name: /^port/ }).fill('8090');
   await dialog.getByRole('textbox', { name: /^path/ }).fill('/hooks/ci');
-  await dialog.getByRole('combobox', { name: /^records/ }).selectOption('lines');
+  await dialog.getByRole('combobox', { name: /^framing/ }).selectOption('lines');
   await token('ci', 'hook-token');
   await shot('http-receiver-form');
   await add();
@@ -3257,7 +3257,7 @@ test('A10: HTTP, HEC, OTLP, Prometheus and Elasticsearch receivers are added fro
       port: 8090,
       path: '/hooks/ci',
       tokens: { ci: { secret: 'hook-token', version: 1 } },
-      records: 'lines',
+      framing: 'lines',
     },
   ]);
 
@@ -3484,8 +3484,8 @@ test('A10: an HTTP API source is added from its form, reading an array and askin
   await dialog.getByRole('button', { name: '+ credential' }).click();
   await dialog.getByRole('textbox', { name: 'header name' }).fill('Authorization');
   await dialog.getByRole('combobox', { name: /source$/ }).selectOption('events-token');
-  await dialog.getByRole('combobox', { name: /^records(?! at)/ }).selectOption('array');
-  await dialog.getByRole('textbox', { name: /^records at/ }).fill('/data');
+  await dialog.getByRole('combobox', { name: /^framing/ }).selectOption('jsonArray');
+  await dialog.getByRole('textbox', { name: /^array at/ }).fill('/data');
   await dialog.getByRole('combobox', { name: /^pages/ }).selectOption('follow');
   await dialog.getByRole('textbox', { name: /^since parameter/ }).fill('since');
   await dialog.screenshot({ path: test.info().outputPath('http-api-source-form.png') });
@@ -3501,8 +3501,8 @@ test('A10: an HTTP API source is added from its form, reading an array and askin
       type: 'httpApi',
       url: 'https://api.example.com/v1/events',
       credentials: { Authorization: { secret: 'events-token', version: 1 } },
-      records: 'array',
-      recordsAt: '/data',
+      framing: 'jsonArray',
+      arrayAt: '/data',
       followLinks: true,
       sinceParam: 'since',
     },

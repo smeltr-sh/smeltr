@@ -1516,10 +1516,9 @@ mod tests {
                 .into_iter()
                 .flat_map(|(r, _)| r)
                 .collect();
-            let mut raw = crate::io::api::Records::broken(body.to_vec(), rules.get(sourcetype).cloned());
-            let raw: Vec<String> = std::iter::from_fn(|| raw.next_record())
-                .map(|r| String::from_utf8(r).unwrap())
-                .collect();
+            let mut raw = Vec::new();
+            crate::io::api::Records::broken(body.to_vec(), rules.get(sourcetype).cloned())
+                .each(|r| raw.push(String::from_utf8(r.to_vec()).unwrap()));
             assert_eq!(raw, streamed, "{sourcetype}");
         }
     }

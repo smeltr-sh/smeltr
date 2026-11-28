@@ -9,6 +9,7 @@
 //!   lengthPrefix   HEADER LENGTH REST     (LENGTH, at a fixed offset, counts REST or the whole frame)
 //!   fixed          MSG                    (every frame the same size)
 //!   object         MSG                    (all of the stream, once it ends)
+//!   jsonArray      [ MSG , MSG ]          (each element of the JSON array at a pointer: `json_array`)
 //!   syslog         MSG-LEN SP MSG         (octet counting, by a first byte of 1-9)
 //!                  MSG LF | MSG break     (otherwise; a blank message skipped)
 //! ```
@@ -16,6 +17,10 @@
 //! A frame longer than the largest keeps its first bytes, up to the largest, and the rest of it is discarded as it
 //! arrives: the stream reads on. A frame whose length is over [`INBOX_BYTES`], the most any receiver takes, is a
 //! misframed stream, and cutting refuses it.
+
+mod json_array;
+
+use json_array::ArrayAt;
 
 use super::line_breaker::{BREAK_SLACK, LineBreaker, Searched};
 use super::lines::unescape_line;
@@ -40,6 +45,9 @@ pub enum Framing {
     Fixed(usize),
     /// The whole stream is one frame.
     Object,
+    /// One frame per element of the JSON array at this JSON pointer, empty when the stream is the array. A stream
+    /// with nothing there, or `null`, holds no frame.
+    JsonArray(String),
     /// Syslog over TCP (RFC 6587): a frame that starts with a digit 1-9 is octet-counted, `MSG-LEN SP MSG`, and any
     /// other ends at a newline, or where its line breaker breaks it. A sender may mix them.
     Syslog(Option<LineBreaker>),
@@ -154,6 +162,83 @@ impl Framed {
     }
 }
 
+/// The payloads framed from `body`, the whole of a stream. Err says why it is unreadable, before any payload is
+/// handed on.
+pub(super) fn frame_whole(framing: Framing, max: usize, body: Vec<u8>) -> Result<Framed, String> {
+    let mut framer = Framer::holding(framing, max, body);
+    let mut framed = Framed::default();
+    let cut = framer.cut_whole(&mut framed).and_then(|()| framer.finish(&mut framed));
+    unreadable(cut)?;
+    Ok(framed)
+}
+
+/// Why a stream framed to its end is unreadable: a frame refused, or a frame it ends partway through, whose bytes
+/// `cut` counts.
+pub(super) fn unreadable(cut: Result<usize, Malformed>) -> Result<(), String> {
+    match cut {
+        Err(malformed) => Err(format!("{}, at byte {}", malformed.what, malformed.at)),
+        Ok(0) => Ok(()),
+        Ok(partial) => Err(format!("it ends partway through a record, {partial} bytes into it")),
+    }
+}
+
+/// A body held whole, its payloads framed one at a time as each is taken: the body is held once, never beside a copy
+/// of every payload.
+pub(crate) struct Body {
+    framer: Framer,
+    ended: bool,
+}
+
+impl std::fmt::Debug for Body {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Body")
+            .field("held", &self.held())
+            .field("ended", &self.ended)
+            .finish()
+    }
+}
+
+impl Body {
+    /// The payloads of `body`, framed by `framing`, none over `max` bytes. Err says why the body is unreadable: it is
+    /// framed to its end once first, so a body that is not what `framing` reads hands out no payload at all.
+    pub(crate) fn new(framing: Framing, max: usize, body: Vec<u8>) -> Result<Body, String> {
+        let mut check = Framer::holding(framing.clone(), max, body);
+        let mut one = Framed::default();
+        let cut = loop {
+            match check.cut_one(&mut one) {
+                Ok(true) => drop(one.records.pop()),
+                Ok(false) => break check.finish(&mut one),
+                Err(malformed) => break Err(malformed),
+            }
+        };
+        unreadable(cut)?;
+        Ok(Body {
+            framer: Framer::holding(framing, max, check.held),
+            ended: false,
+        })
+    }
+
+    /// The next payload, or `None` once there are none left.
+    pub(crate) fn next_payload(&mut self) -> Option<Vec<u8>> {
+        if self.ended {
+            return None;
+        }
+        let mut one = Framed::default();
+        // The same bytes framed the same way to their end already, so this framing cannot fail.
+        let more = self.framer.cut_one(&mut one).expect("a body framed whole once");
+        if !more {
+            self.ended = true;
+            self.framer.finish(&mut one).expect("a body framed whole once");
+        }
+        one.records.pop().map(|(payload, _)| payload)
+    }
+
+    /// The bytes it holds: all of the body, until it is dropped.
+    pub(crate) fn held(&self) -> usize {
+        self.framer.held.len()
+    }
+}
+
 /// How many frames were truncated, and how many of them a log has told: logged at the first, again every
 /// `RELOG_EVERY` while more are, and at a stream's end for any since.
 #[derive(Debug, Default)]
@@ -218,6 +303,7 @@ enum Cuts {
     Prefixed(LengthPrefix),
     Fixed(usize),
     Object,
+    JsonArray,
     Syslog,
 }
 
@@ -235,6 +321,8 @@ pub(super) struct Framer {
     cuts: Cuts,
     /// Where a frame ends that a line breaker ends.
     line_breaker: Option<LineBreaker>,
+    /// How far the framer has read toward the array at the pointer, and through it.
+    array: Option<Box<ArrayAt>>,
     /// How far the line breaker searched what follows `cut` in vain.
     searched: Searched,
     /// What is left of a truncated frame, discarded before the next.
@@ -254,7 +342,19 @@ impl Framer {
         Framer::truncating(framing, max, false)
     }
 
+    /// A framer that holds `body`, the whole of a stream, and refuses a frame over `max` bytes. It holds the body
+    /// as given, never a copy.
+    fn holding(framing: Framing, max: usize, body: Vec<u8>) -> Framer {
+        let mut framer = Framer::refusing(framing, max);
+        framer.held = body;
+        framer
+    }
+
     fn truncating(framing: Framing, max: usize, truncates: bool) -> Framer {
+        let array = match &framing {
+            Framing::JsonArray(pointer) => Some(Box::new(ArrayAt::new(pointer))),
+            _ => None,
+        };
         let (cuts, line_breaker) = match framing {
             Framing::Lines => (Cuts::Lines { escaped: false }, None),
             Framing::EscapedLines => (Cuts::Lines { escaped: true }, None),
@@ -266,6 +366,7 @@ impl Framer {
                 (Cuts::Fixed(size), None)
             }
             Framing::Object => (Cuts::Object, None),
+            Framing::JsonArray(_) => (Cuts::JsonArray, None),
             Framing::Syslog(line_breaker) => (Cuts::Syslog, line_breaker),
         };
         Framer {
@@ -276,6 +377,7 @@ impl Framer {
             offset: 0,
             cuts,
             line_breaker,
+            array,
             searched: Searched::default(),
             discarding: Discarding::Nothing,
             truncations: Truncations::default(),
@@ -322,6 +424,20 @@ impl Framer {
                 return Ok(());
             }
         }
+    }
+
+    /// Frames until one frame is added to `framed`, which holds none. `false` when all it holds is a frame not yet whole.
+    fn cut_one(&mut self, framed: &mut Framed) -> Result<bool, Malformed> {
+        while framed.is_empty() {
+            if !self.discard() {
+                return Ok(false);
+            }
+            let frame = self.frame()?;
+            if !self.take(frame, framed)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Adds a whole frame to `framed` and moves past it. `false` for a partial frame, which stays held. A frame over
@@ -432,6 +548,13 @@ impl Framer {
                 }
                 Ok(0)
             }
+            Cuts::JsonArray => {
+                let array = self.array.as_ref().expect("a JSON array framing's array");
+                array
+                    .finish(self.cut, self.held.len())
+                    .map_err(|(at, what)| self.malformed(at, what))?;
+                Ok(0)
+            }
             Cuts::Prefixed(_) | Cuts::Fixed(_) => Ok(self.held.len() - self.cut),
         }
     }
@@ -525,6 +648,12 @@ impl Framer {
                 true => Frame::Truncated(start, start + self.max, Discarding::All),
                 false => Frame::Partial,
             }),
+            Cuts::JsonArray => {
+                let array = self.array.as_mut().expect("a JSON array framing's array");
+                array
+                    .frame(&self.held, start, self.max)
+                    .map_err(|(at, what)| self.malformed(at, what))
+            }
         }
     }
 

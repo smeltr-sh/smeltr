@@ -16,8 +16,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
+use smeltr::io::framing::Framing;
 use smeltr::io::{Source, SourceRecord};
-use smeltr::plan::topology::{ApiRecords, ConnectionLimits, HttpReceiverConfig, Receiver, SourceMeta};
+use smeltr::plan::topology::{ConnectionLimits, HttpReceiverConfig, Receiver, SourceMeta};
 
 use crate::harness::docker::{Container, Hook, Scratch, container_logs, share};
 use crate::harness::fuzz::{self, Coverage, Rng};
@@ -33,7 +34,7 @@ struct Settings {
     max_request_bytes: usize,
     /// The path it takes requests at, as saved and as a sender writes it in a request.
     path: (&'static str, &'static str),
-    records: ApiRecords,
+    framing: Framing,
 }
 
 /// The limits a receiver is given, by the bound each is below.
@@ -63,10 +64,10 @@ fn random_settings(rng: &mut Rng, ipv6: bool) -> Settings {
     let port = receiver::free_port(connect);
     let tls = receiver::random_tls(rng);
     let tokens = receiver::random_tokens(rng, tls, |rng, i| format!("tok{i}-{:x}", rng.next_u64()));
-    let records = match rng.below(3) {
-        0 => ApiRecords::Body,
-        1 => ApiRecords::Lines,
-        _ => ApiRecords::Array(rng.pick(POINTERS).to_string()),
+    let framing = match rng.below(3) {
+        0 => Framing::Object,
+        1 => Framing::Lines,
+        _ => Framing::JsonArray(rng.pick(POINTERS).to_string()),
     };
     Settings {
         listen: SocketAddr::new(listen, port),
@@ -75,14 +76,14 @@ fn random_settings(rng: &mut Rng, ipv6: bool) -> Settings {
         tls,
         max_request_bytes: receiver::random_limit(rng, 11),
         path: *rng.pick(PATHS),
-        records,
+        framing,
     }
 }
 
 fn open(settings: &Settings, pki: &Pki, limits: ConnectionLimits) -> Box<dyn Source> {
     let http = Receiver::Http(HttpReceiverConfig {
         path: settings.path.0.to_string(),
-        records: settings.records.clone(),
+        framing: settings.framing.clone(),
     });
     let Settings {
         listen,
@@ -346,18 +347,18 @@ fn filled(body: &[u8], max: usize) -> Vec<u8> {
 /// What a body reads as: the records taken from it, or the status it is refused with.
 type BodyRead = Result<Vec<Vec<u8>>, u16>;
 
-/// A random body for a receiver that cuts records as `records` says and reads at most `max` bytes, and what it reads
+/// A random body for a receiver that cuts records as `framing` says and reads at most `max` bytes, and what it reads
 /// as. Its label goes in `labels`, at the stage the receiver acts on it.
 fn random_body(
     rng: &mut Rng,
-    records: &ApiRecords,
+    framing: &Framing,
     max: usize,
     well_sent: bool,
     labels: &mut Labels,
 ) -> (Vec<u8>, BodyRead) {
     let past = vec![b'x'; max + 1];
-    match records {
-        ApiRecords::Body => {
+    match framing {
+        Framing::Object => {
             let kind = if well_sent && !rng.chance(3) {
                 rng.below(3)
             } else {
@@ -378,13 +379,13 @@ fn random_body(
                 5 => filled(b"x", max),
                 _ => past,
             };
-            let read = match body.trim_ascii().is_empty() {
+            let read = match body.is_empty() {
                 true => Ok(Vec::new()),
                 false => Ok(vec![body.clone()]),
             };
             (body, read)
         }
-        ApiRecords::Lines => {
+        Framing::Lines => {
             let kind = if well_sent && !rng.chance(3) {
                 rng.below(7)
             } else {
@@ -393,7 +394,12 @@ fn random_body(
             let past_limit = kind == LINE_BODIES.len() - 1;
             labels.at(if past_limit { Stage::Read } else { Stage::Body }, LINE_BODIES[kind]);
             match kind {
-                7 => return (b" \n\r\n\t\n".to_vec(), Ok(Vec::new())),
+                7 => {
+                    return (
+                        b" \n\r\n\t\n".to_vec(),
+                        Ok(vec![b" ".to_vec(), Vec::new(), b"\t".to_vec()]),
+                    );
+                }
                 8 => return (Vec::new(), Ok(Vec::new())),
                 9 => {
                     let line = [b"x".as_slice(), &vec![b' '; max - 2], b"x"].concat();
@@ -405,8 +411,16 @@ fn random_body(
             let (mut body, mut taken) = (Vec::new(), Vec::new());
             for _ in 0..1 + rng.below(8) {
                 if kind == 2 && rng.chance(2) {
-                    body.extend(*rng.pick(&[&b""[..], b"  ", b"\t", b"\r"]));
-                    body.extend(if rng.chance(2) { &b"\r\n"[..] } else { b"\n" });
+                    // A blank line is a record, less the CR its line end drops.
+                    let blank = *rng.pick(&[&b""[..], b"  ", b"\t", b"\r"]);
+                    body.extend(blank);
+                    let crlf = rng.chance(2);
+                    body.extend(if crlf { &b"\r\n"[..] } else { b"\n" });
+                    let blank = match crlf {
+                        true => blank,
+                        false => blank.strip_suffix(b"\r").unwrap_or(blank),
+                    };
+                    taken.push(blank.to_vec());
                 }
                 let line = match kind {
                     4 => format!("{}\r{}", rng.pick(TEXTS), rng.pick(TEXTS)).into_bytes(),
@@ -429,7 +443,7 @@ fn random_body(
             }
             (body, Ok(taken))
         }
-        ApiRecords::Array(pointer) => {
+        Framing::JsonArray(pointer) => {
             // Only a pointer of two steps can step through a scalar, and few receivers hold one, so one that does draws
             // it often.
             let kind = loop {
@@ -465,36 +479,43 @@ fn random_body(
             let taken: Vec<Vec<u8>> = elements.iter().map(|e| e.trim_ascii().as_bytes().to_vec()).collect();
             match kind {
                 0..=3 => (holding(rng, pointer, &array).into_bytes(), Ok(taken)),
-                4 => (b"not json".to_vec(), Err(400)),
-                5 => {
-                    let whole = holding(rng, pointer, &array);
-                    (whole.as_bytes()[..whole.len() - 1].to_vec(), Err(400))
-                }
+                // Only structure is read on the way to the array, so what is not JSON at the top is refused only
+                // where the array is the top.
+                4 => (
+                    b"not json".to_vec(),
+                    if pointer.is_empty() { Err(400) } else { Ok(Vec::new()) },
+                ),
+                // Cut short inside the array: what follows the array is read past, so a cut there is never seen.
+                5 => (holding(rng, pointer, &array[..array.len() - 1]).into_bytes(), Err(400)),
                 6 => {
                     let whole = holding(rng, pointer, "[\"\u{e9}\"]").into_bytes();
-                    let at = whole.iter().position(|b| *b == 0xc3).unwrap();
+                    // What follows the element holds no `é`, though what comes before it may.
+                    let at = whole.iter().rposition(|b| *b == 0xc3).unwrap();
                     let mut spoiled = whole.clone();
                     spoiled[at] = 0xff;
-                    (spoiled, Err(400))
+                    // An element is handed on as written: decoding it is what finds it is not UTF-8.
+                    (spoiled, Ok(vec![b"\"\xff\xa9\"".to_vec()]))
                 }
-                7 => (b"{\"elsewhere\":[1],\"items\":[]}".to_vec(), Err(400)),
-                8 => (holding(rng, pointer, "null").into_bytes(), Err(400)),
+                7 => (b"{\"elsewhere\":[1],\"items\":[]}".to_vec(), Ok(Vec::new())),
+                8 => (holding(rng, pointer, "null").into_bytes(), Ok(Vec::new())),
                 9 => {
                     let other = *rng.pick(&["{}", "\"[1]\"", "7"]);
                     (holding(rng, pointer, other).into_bytes(), Err(400))
                 }
                 // Every pointer here starts with a name.
-                10 => (holding(rng, "", &array).into_bytes(), Err(400)),
+                10 => (holding(rng, "", &array).into_bytes(), Ok(Vec::new())),
                 11 => {
                     let first = &pointer[..pointer[1..].find('/').unwrap() + 1];
                     let scalar = *rng.pick(&["7", "null", "\"[1]\"", "true"]);
-                    (holding(rng, first, scalar).into_bytes(), Err(400))
+                    (holding(rng, first, scalar).into_bytes(), Ok(Vec::new()))
                 }
-                12 => (Vec::new(), Err(400)),
+                12 => (Vec::new(), Ok(Vec::new())),
                 13 => (filled(holding(rng, pointer, &array).as_bytes(), max), Ok(taken)),
                 _ => (past, Ok(Vec::new())),
             }
         }
+        // The other framings cut as they cut for every source, which the object and socket fuzzers exercise.
+        other => unreachable!("the fuzzer draws no {other:?}"),
     }
 }
 
@@ -570,7 +591,7 @@ fn random_request(rng: &mut Rng, settings: &Settings) -> Sent {
     let chunked = serves == Serves::Records && rng.chance(4);
     if serves == Serves::Records {
         let read;
-        (body, read) = random_body(rng, &settings.records, max, well_sent, &mut labels);
+        (body, read) = random_body(rng, &settings.framing, max, well_sent, &mut labels);
         taken = read;
         let (encoding, gzip) = match well_sent {
             true => ENCODINGS[rng.below(4)],
@@ -741,8 +762,8 @@ fn every_setting_answers_random_requests_and_cuts_their_records() {
             .chain((0..=3).map(|n| format!("tokens {n}")))
             .chain(RECEIVER_LIMITS.iter().map(|(_, name)| name.to_string()))
             .chain(PATHS.iter().map(|(_, sent)| format!("path {sent}")))
-            .chain(["records Body", "records Lines"].map(String::from))
-            .chain(POINTERS.iter().map(|p| format!("records at {p:?}")))
+            .chain(["framing Object", "framing Lines"].map(String::from))
+            .chain(POINTERS.iter().map(|p| format!("framing jsonArray at {p:?}")))
             .chain(ROUTES.iter().map(|(method, route)| format!("{method} {route}")))
             .chain(
                 (Tls::ALL.into_iter().filter(|tls| tls.checks_sender())).flat_map(|tls| {
@@ -779,9 +800,9 @@ fn every_setting_answers_random_requests_and_cuts_their_records() {
         cov.reach(format!("tls {:?}", settings.tls));
         cov.reach(format!("tokens {}", settings.tokens.len()));
         cov.reach(format!("path {}", settings.path.1));
-        cov.reach(match &settings.records {
-            ApiRecords::Array(pointer) => format!("records at {pointer:?}"),
-            records => format!("records {records:?}"),
+        cov.reach(match &settings.framing {
+            Framing::JsonArray(pointer) => format!("framing jsonArray at {pointer:?}"),
+            framing => format!("framing {framing:?}"),
         });
         let limit = RECEIVER_LIMITS
             .iter()
@@ -826,7 +847,7 @@ fn every_setting_answers_random_requests_and_cuts_their_records() {
                 sent.method,
                 sent.path,
                 settings.path.0,
-                settings.records,
+                settings.framing,
                 settings.tls,
                 sent.presents,
                 sent.body.len(),
@@ -974,10 +995,10 @@ fn live_fluent_bit_delivers_every_line_once_under_random_configurations() {
         // Each pair, under each way of serving TLS, within twenty-one seeds.
         let (format, records) = pairs[seed as usize % pairs.len()];
         settings.tls = [Tls::None, Tls::Served, Tls::Vouched][(seed as usize / pairs.len()) % 3];
-        settings.records = match records {
-            "Array" => ApiRecords::Array(String::new()),
-            "Body" => ApiRecords::Body,
-            _ => ApiRecords::Lines,
+        settings.framing = match records {
+            "Array" => Framing::JsonArray(String::new()),
+            "Body" => Framing::Object,
+            _ => Framing::Lines,
         };
         // Authorities alone admit a sender that presents no token.
         if settings.tls == Tls::Vouched && rng.chance(2) {
@@ -994,7 +1015,7 @@ fn live_fluent_bit_delivers_every_line_once_under_random_configurations() {
         cov.reach(if told.gzip { "gzip on" } else { "gzip off" });
         let what = format!(
             "Fluent Bit under {:?}, listening on {} at {:?} cutting {:?}, told {told:?}",
-            settings.tls, settings.listen, settings.path.0, settings.records
+            settings.tls, settings.listen, settings.path.0, settings.framing
         );
         let mut source = open(&settings, &pki, ConnectionLimits::default());
 

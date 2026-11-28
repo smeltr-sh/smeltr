@@ -19,8 +19,8 @@ use std::time::{Duration, Instant};
 use smeltr::io::SourceRecord;
 use smeltr::io::framing::Framing;
 use smeltr::plan::topology::{
-    ApiRecords, ConnectionLimits, HecReceiverConfig, HttpReceiverConfig, Receiver, S2sReceiverConfig, Signal,
-    SocketReceiverConfig, SourceMeta,
+    ConnectionLimits, HecReceiverConfig, HttpReceiverConfig, Receiver, S2sReceiverConfig, Signal, SocketReceiverConfig,
+    SourceMeta,
 };
 
 use crate::harness::docker::Hook;
@@ -56,7 +56,7 @@ impl Kind {
         match self {
             Kind::Http => Receiver::Http(HttpReceiverConfig {
                 path: "/ingest".into(),
-                records: ApiRecords::Lines,
+                framing: Framing::Lines,
             }),
             Kind::Hec => Receiver::Hec(HecReceiverConfig::default()),
             Kind::Otlp => Receiver::Otlp(Signal::Logs),

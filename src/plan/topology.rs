@@ -2385,11 +2385,12 @@ pub struct HecReceiverConfig {
     pub sourcetypes: std::collections::BTreeMap<String, crate::io::line_breaker::LineBreaker>,
 }
 
-/// A POST to `path`. Its body is one record, a record per line, or a record per element of a JSON array.
+/// A POST to `path`, its body framed into payloads.
 #[derive(Clone, Debug)]
 pub struct HttpReceiverConfig {
     pub path: String,
-    pub records: ApiRecords,
+    /// How its bodies are framed into payloads.
+    pub framing: crate::io::framing::Framing,
 }
 
 /// An SQL source: a query run against one database every poll, its rows read as the record its fields declare.
@@ -2454,7 +2455,7 @@ pub struct ApiSourceConfig {
 #[derive(Clone, Debug)]
 pub enum Api {
     /// Any address that answers a GET with JSON or lines of text.
-    HttpApi(HttpApiConfig),
+    HttpApi(Box<HttpApiConfig>),
     /// An Okta org's System Log.
     OktaLogs(OktaLogsConfig),
 }
@@ -2508,7 +2509,8 @@ pub struct HttpApiConfig {
     pub headers: Vec<(String, String)>,
     /// Headers whose values are credentials: the header's name, and where its value lives.
     pub credentials: Vec<(String, SecretRef)>,
-    pub records: ApiRecords,
+    /// How its bodies are framed into payloads.
+    pub framing: crate::io::framing::Framing,
     /// Whether a poll follows the answer's `Link: rel="next"` to the next page.
     pub follow_links: bool,
     /// The query parameter that asks for what is new. `None` reads everything every poll.
@@ -2557,17 +2559,6 @@ pub enum ApiMethod {
     Get,
     /// A POST of the source's body, for an API that is asked by what it is sent.
     Post,
-}
-
-/// Where an answer's records are.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ApiRecords {
-    /// The whole answer is one record.
-    Body,
-    /// One record per line.
-    Lines,
-    /// One record per element of the array at this JSON pointer. Empty is an answer that is the array.
-    Array(String),
 }
 
 /// A query parameter that asks for what happened since a time.
