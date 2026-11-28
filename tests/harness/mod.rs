@@ -246,8 +246,9 @@ pub fn record(plan: &Plan) -> smeltr::core::column::DataType {
 
 /// `Ok` when `records`, decoded as a source with `meta` decodes them, are what `encoding` reads; otherwise why not.
 /// With `none` there is no text. With `utf-8` the text is the bytes without their byte-order mark, any bytes that do
-/// not decode are replaced, and the record is marked. With `auto`, UTF-8 bytes with no NUL and no byte-order mark are
-/// read as they are, unmarked; other bytes `auto` reads are `format::encoding`'s to test.
+/// not decode are replaced, and the record is marked. With `auto`, bytes with no NUL and no byte-order mark are read
+/// as UTF-8 when they are UTF-8, and otherwise as Windows-1252, marked as a guess; other bytes `auto` reads are
+/// `format::encoding`'s to test.
 pub fn check_decoded(
     records: &[smeltr::io::SourceRecord],
     meta: &SourceMeta,
@@ -263,30 +264,34 @@ pub fn check_decoded(
             .map(|(_, k)| k)
             .collect();
         let wanted = match encoding {
-            Encoding::None => Some((String::new(), false)),
+            Encoding::None => Some((String::new(), None)),
             Encoding::Fixed(cs) if cs == encoding_rs::UTF_8 => {
                 let unmarked = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
-                let read = String::from_utf8_lossy(unmarked);
-                Some((read.to_string(), std::str::from_utf8(unmarked).is_err()))
+                let replaced = std::str::from_utf8(unmarked)
+                    .is_err()
+                    .then_some(ExceptionKind::InvalidUtf8);
+                Some((String::from_utf8_lossy(unmarked).to_string(), replaced))
             }
-            Encoding::Auto if !bytes.contains(&0) && !bytes.starts_with(b"\xEF\xBB\xBF") => {
-                std::str::from_utf8(bytes).ok().map(|read| (read.to_string(), false))
+            Encoding::Auto if !bytes.contains(&0) && encoding_rs::Encoding::for_bom(bytes).is_none() => {
+                Some(match std::str::from_utf8(bytes) {
+                    Ok(read) => (read.to_string(), None),
+                    Err(_) => (
+                        encoding_rs::WINDOWS_1252
+                            .decode_without_bom_handling(bytes)
+                            .0
+                            .to_string(),
+                        Some(ExceptionKind::GuessedEncoding {
+                            encoding: encoding_rs::WINDOWS_1252.name(),
+                        }),
+                    ),
+                })
             }
             _ => None,
         };
-        let Some((read, replaced)) = wanted else { continue };
-        if **text != *read
-            || marks
-                != (if replaced {
-                    vec![&ExceptionKind::InvalidUtf8]
-                } else {
-                    vec![]
-                })
-        {
+        let Some((read, mark)) = wanted else { continue };
+        if **text != *read || marks != mark.iter().collect::<Vec<_>>() {
             return Err(format!(
-                "{:?} read {bytes:?} as {text:?} marked {marks:?}, not {read:?}{}",
-                encoding,
-                if replaced { " marked InvalidUtf8" } else { "" }
+                "{encoding:?} read {bytes:?} as {text:?} marked {marks:?}, not {read:?} marked {mark:?}"
             ));
         }
     }
