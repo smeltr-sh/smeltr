@@ -21,13 +21,16 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 use smeltr::io::http::{
-    HttpDestination, HttpDestinationBuilder, Response, Transport, Unwritten, agent_config, credential_headers,
+    HttpDestination, HttpDestinationBuilder, HttpTransport, Response, Transport, Unwritten, agent_config,
+    credential_headers,
 };
 use smeltr::io::otlp::Encoding;
 use smeltr::io::otlp::export::Otlp;
 use smeltr::io::{IoError, OwnedRecord, Rejection, Source, SourceRecord, http_post};
 use smeltr::plan::config::Payload;
-use smeltr::plan::topology::{DestinationKind, HeldSecrets, HttpDestinationConfig, OtlpDestinationConfig, Signal};
+use smeltr::plan::topology::{
+    DestinationKind, HeldSecrets, HttpDestinationConfig, IgzipLevel, OtlpDestinationConfig, Signal,
+};
 
 use crate::certs;
 use crate::harness::destination::send_and_wait;
@@ -578,15 +581,38 @@ impl Transport for FuzzService {
 /// gave for it. The receiver answers once those are committed, so each was taken by the time the post returns.
 fn exchange(source: &mut Box<dyn Source>, at: SocketAddr, signal: Signal, body: Vec<u8>) -> (u16, Vec<SourceRecord>) {
     let sent = std::thread::spawn(move || post(at, signal, "application/x-protobuf", &body));
+    let records = taken(source, || sent.is_finished());
+    (sent.join().unwrap(), records)
+}
+
+/// [`exchange`], the body sent through `transport` as a destination's sender sends it, compressed as it compresses.
+fn forwarded(
+    source: &mut Box<dyn Source>,
+    transport: &mut HttpTransport,
+    signal: Signal,
+    body: &[u8],
+) -> (u16, Vec<SourceRecord>) {
+    std::thread::scope(|s| {
+        let sent = s.spawn(|| {
+            let answer = transport.post(smeltr::io::otlp::http_path(signal), body, Duration::from_secs(10));
+            answer.map_or(0, |r| r.status)
+        });
+        let records = taken(source, || sent.is_finished());
+        (sent.join().unwrap(), records)
+    })
+}
+
+/// Every record `source` gives, each batch committed, until `answered` and a poll gives none.
+fn taken(source: &mut Box<dyn Source>, answered: impl Fn() -> bool) -> Vec<SourceRecord> {
     let mut records = Vec::new();
     loop {
-        let answered = sent.is_finished();
+        let answered = answered();
         let batch = source.poll_batch(10_000, 1 << 26, Duration::from_millis(5)).unwrap();
         commit(source, &batch);
         let none = batch.is_empty();
         records.extend(batch);
         if answered && none {
-            return (sent.join().unwrap(), records);
+            return records;
         }
     }
 }
@@ -738,6 +764,15 @@ fn fuzz_one(seed: u64, receivers: &mut [Ends], coverage: &mut Coverage) -> Resul
     // Most are short, so the stall threshold is reached.
     let stall_after = *g.rng.pick(&[0, 2, 20, 50, 50, 50, 300]);
     coverage.reach(format!("stall {stall_after}ms"));
+    // The protocol hands its bodies on plain; the transport that carries them to the second receiver compresses.
+    let gzip = g
+        .rng
+        .pick(&[None, Some(0), Some(1), Some(2), Some(3)])
+        .map(|l| IgzipLevel::new(l).unwrap());
+    coverage.reach(match gzip {
+        Some(level) => format!("gzip {}", level.get()),
+        None => "no compression".into(),
+    });
     let landed = Landed::default();
     let answered = Answered::default();
     let oversized = Arc::default();
@@ -756,7 +791,7 @@ fn fuzz_one(seed: u64, receivers: &mut [Ends], coverage: &mut Coverage) -> Resul
             zone_urls: Default::default(),
             body: Default::default(),
             payload: Payload::Record,
-            gzip: None,
+            gzip,
             headers: Vec::new(),
             credentials: Vec::new(),
             tls: None,
@@ -771,6 +806,15 @@ fn fuzz_one(seed: u64, receivers: &mut [Ends], coverage: &mut Coverage) -> Resul
         smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "otlp-destination-fuzz"),
         DestId::new(0),
         "d",
+    );
+    let mut to_second = http_post::transport_as(
+        &HttpDestinationConfig {
+            url: format!("http://{to}"),
+            ..config.http.clone()
+        },
+        Encoding::Protobuf.content_type(),
+        &[("Authorization".into(), "Bearer s3cret".into())],
+        &agent_config(None, &HeldSecrets::default()).unwrap(),
     );
     let mut d = HttpDestinationBuilder::new(Otlp::new(&config).with_unwritten(unwritten))
         .with_max_request_bytes(max_request_bytes)
@@ -809,7 +853,7 @@ fn fuzz_one(seed: u64, receivers: &mut [Ends], coverage: &mut Coverage) -> Resul
         // What landed is what the second receiver takes, each body whole.
         let mut arrived = Vec::new();
         for body in std::mem::take(&mut *landed.lock()) {
-            let (status, records) = exchange(second, *to, signal, body.clone());
+            let (status, records) = forwarded(second, &mut to_second, signal, &body);
             if status != 200 {
                 return Err(format!(
                     "the receiver answered {status} to what the destination sent: {body:02x?}"
@@ -895,6 +939,11 @@ const ROW_OPTIONS: &[&str] = &[
     "signal logs",
     "signal metrics",
     "signal traces",
+    "no compression",
+    "gzip 0",
+    "gzip 1",
+    "gzip 2",
+    "gzip 3",
     "maxRequestBytes 64",
     "maxRequestBytes 512",
     "maxRequestBytes 4096",
