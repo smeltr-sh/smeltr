@@ -36,7 +36,7 @@ const MAX_INLINE_DEPTH: usize = 32;
 const MAX_INLINED_CALLS: usize = 10_000;
 
 pub struct InlineError {
-    /// The code at fault.
+    /// The part of the text the error underlines.
     pub span: Span,
     pub(crate) message: String,
 }

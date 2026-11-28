@@ -234,8 +234,8 @@ pub enum Region {
     Try { catches: bool },
 }
 
-/// A `catch`: its name and where it is written, the kinds it takes by position in `ExceptionKind::KINDS` (none for every kind a `try`
-/// catches), and its body.
+/// A `catch`: its name and where it is written, the kinds it takes as positions in `ExceptionKind::KINDS` (none: it
+/// takes every kind), and its body.
 pub(crate) type Catch = (Option<(String, Span)>, Vec<usize>, Vec<Stmt>);
 
 /// A statement in a `Code` block. Structural restrictions (where `return`, `break` and `target[index] = v` may appear)
@@ -337,7 +337,8 @@ pub(crate) enum Stmt {
 }
 
 impl Stmt {
-    /// `let name = value;` as a rewrite writes it: the name stands for `value`, so it is placed where `value` is.
+    /// `let name = value;` as a rewrite writes it. The statement has no text of its own, so `name` takes the span of
+    /// `value`, and an error about `name` points at `value`.
     pub(crate) fn local(name: String, value: Expr) -> Stmt {
         Stmt::Let {
             name,
@@ -346,7 +347,8 @@ impl Stmt {
         }
     }
 
-    /// `target = value;` as a rewrite writes it, placed where `value` is.
+    /// `target = value;` as a rewrite writes it. The statement has no text of its own, so `target` takes the span of
+    /// `value`.
     pub(crate) fn write(target: String, value: Expr) -> Stmt {
         Stmt::Assign {
             target,

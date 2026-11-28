@@ -101,7 +101,7 @@ impl AssignTarget {
         }
     }
 
-    /// The statement writing `value` here, `target_span` where the target's name is written.
+    /// The statement that assigns `value` to this target; `target_span` is where the target's name is written.
     fn assign(self, target_span: Span, value: Expr) -> Stmt {
         match self {
             AssignTarget::Field(target) => Stmt::Assign {
