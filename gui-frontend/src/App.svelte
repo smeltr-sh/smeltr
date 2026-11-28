@@ -20,6 +20,7 @@
     type Route,
   } from './nav';
   import AuthScreen from './AuthScreen.svelte';
+  import { escapeTaken } from './escape';
   import CrossIcon from './CrossIcon.svelte';
   import { store, stored } from './stored';
   import ErrorBar from './ErrorBar.svelte';
@@ -193,9 +194,7 @@
    * every other listener has run, since a menu that closes on Escape may
    * be listening on the window too. */
   function leaveOnEscape(e: KeyboardEvent) {
-    if (e.key !== 'Escape' || !exit) return;
-    if ((e.target as Element).closest('input, textarea, select, [contenteditable]')) return;
-    if (document.querySelector('dialog[open], :popover-open')) return;
+    if (e.key !== 'Escape' || !exit || escapeTaken(e)) return;
     const to = exit;
     setTimeout(() => {
       if (!e.defaultPrevented && exit === to) location.hash = to;

@@ -323,7 +323,7 @@ fn a_previewed_record_names_its_source() {
     let source = &system.topology.sources[0];
 
     let records = sample_records(&[("t", "{}")]);
-    let rows = smeltr::runtime::preview_routes(&compiled, source, &records, budget());
+    let rows = smeltr::runtime::preview::preview_routes(&compiled, source, &records, budget());
     let doc = &rows[0].through[0].documents[0];
     assert!(doc.document.contains(r#""from":"s/kafka""#), "{}", doc.document);
 }
@@ -345,7 +345,7 @@ fn a_routing_field_set_before_a_parser_survives_it() {
     let source = &system.topology.sources[0];
 
     let records = sample_records(&[("t", r#"{"a":1}"#)]);
-    let rows = smeltr::runtime::preview_routes(&compiled, source, &records, budget());
+    let rows = smeltr::runtime::preview::preview_routes(&compiled, source, &records, budget());
     let doc = &rows[0].through[0].documents[0];
     assert_eq!(
         doc.destination.get("topic").map(String::as_str),
@@ -1585,7 +1585,7 @@ fn a_route_delivers_to_every_one_of_many_destinations() {
     let source = &system.topology.sources[0];
 
     let records = sample_records(&[("t", "{}")]);
-    let rows = smeltr::runtime::preview_routes(&compiled, source, &records, budget());
+    let rows = smeltr::runtime::preview::preview_routes(&compiled, source, &records, budget());
     let mut every: Vec<DestId> = system.topology.destinations.iter().map(|d| d.id).collect();
     every.sort_unstable();
     assert_eq!(rows[0].through[0].documents[0].destinations, every);
@@ -2072,8 +2072,8 @@ fn a_destination_that_states_no_buffer_takes_the_default() {
 
 // -- route preview -------------------------------------------------------
 //
-// `runtime::preview_routes` answers where a sample's records would go without a destination existing. It runs the
-// transform's own routing and serialization and stops where a worker would dispatch, so these assertions are about
+// `runtime::preview::preview_routes` answers where a sample's records would go without a destination existing. It runs
+// the transform's own routing and encoding and stops where a worker would dispatch, so these assertions are about
 // the same code that moves production data.
 //
 // A route's condition is evaluated before any pipeline has run, so it reads `_raw` and what the source declares --
@@ -2133,7 +2133,7 @@ fn sample_records(rows: &[(&str, &str)]) -> Vec<smeltr::io::SourceRecord> {
 /// What a preview may hold. The leader's own ceiling in production; these tests name it so one that asks for more
 /// can be written.
 fn budget() -> smeltr::core::buffer::MemoryBudget {
-    smeltr::runtime::preview_memory_budget()
+    smeltr::runtime::preview::preview_memory_budget()
 }
 
 /// A record matching a non-final route reaches that route's destinations *and* stays eligible for later ones. Which
@@ -2147,7 +2147,7 @@ fn a_route_preview_says_where_each_record_would_go() {
     let source = &system.topology.sources[0];
 
     let records = sample_records(&[("orders", r#"{"total":250}"#), ("other", r#"{"total":40}"#)]);
-    let rows = smeltr::runtime::preview_routes(&compiled, source, &records, budget());
+    let rows = smeltr::runtime::preview::preview_routes(&compiled, source, &records, budget());
     assert_eq!(rows.len(), 2);
 
     // On `orders`, so the first route matches -- and it is not final, so the catch-all sees the row too.
@@ -2193,7 +2193,7 @@ fn a_route_preview_reports_each_routes_exceptions_and_answer() {
             .find(|d| d.name == "kafka-audit")
             .unwrap()
             .id;
-        let rows = smeltr::runtime::preview_routes(&compiled, &system.topology.sources[0], &records, budget());
+        let rows = smeltr::runtime::preview::preview_routes(&compiled, &system.topology.sources[0], &records, budget());
         (rows, audit)
     };
 
@@ -2253,7 +2253,7 @@ fn a_record_that_asks_past_the_preview_budget_is_refused_and_the_rest_still_prev
     );
     let records = sample_records(&[("orders", big.as_str()), ("orders", r#"{"items":[9]}"#)]);
     let tight = smeltr::core::buffer::MemoryBudget::new(64 * 1024);
-    let rows = smeltr::runtime::preview_routes(&compiled, source, &records, tight);
+    let rows = smeltr::runtime::preview::preview_routes(&compiled, source, &records, tight);
 
     assert_eq!(rows.len(), 2, "one entry per input record");
     let refused = rows[0].refused.as_deref().expect("the big record was refused");
@@ -2297,7 +2297,7 @@ fn a_pipeline_that_unrolls_attributes_every_document_to_the_record_it_came_from(
 
     // Two records with different fan-out, so a positional mapping would both overrun and misattribute.
     let records = sample_records(&[("orders", r#"{"items":[1,2,3]}"#), ("orders", r#"{"items":[9]}"#)]);
-    let rows = smeltr::runtime::preview_routes(&compiled, source, &records, budget());
+    let rows = smeltr::runtime::preview::preview_routes(&compiled, source, &records, budget());
 
     assert_eq!(rows.len(), 2, "one entry per input record, whatever the pipeline did");
     assert_eq!(rows[0].through.len(), 1, "one route kept it");
@@ -2329,7 +2329,7 @@ fn a_record_no_route_matches_is_distinguishable_from_a_dropped_one() {
     };
     let records = sample_records(&[("orders", r#"{"total":250}"#)]);
 
-    let rows = smeltr::runtime::preview_routes(&compiled, &unrouted, &records, budget());
+    let rows = smeltr::runtime::preview::preview_routes(&compiled, &unrouted, &records, budget());
     assert_eq!(rows.len(), 1);
     assert!(rows[0].matched.is_empty(), "no route selected it");
     assert!(rows[0].through.is_empty());

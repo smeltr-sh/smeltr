@@ -332,7 +332,7 @@ pub struct ExceptionOut {
 // -- route preview ------------------------------------------------------
 //
 // Where a sample's records would go: which routes match, what each matched pipeline produces, and which
-// destinations the delivery rules choose. `runtime::preview_routes` runs the transform's own routing and
+// destinations the delivery rules choose. `runtime::preview::preview_routes` runs the transform's own routing and
 // serialization and stops where it would dispatch, so nothing here opens a connection or stands in for a
 // destination.
 //
@@ -503,14 +503,14 @@ pub fn run_route_preview(
         Err(e) => return Envelope::refused(Refusal::invalid(e)),
     };
 
-    let previewed = crate::runtime::preview_routes_at(
+    let previewed = crate::runtime::preview::preview_routes_at(
         &compiled,
-        &crate::runtime::Sample {
+        &crate::runtime::preview::Sample {
             source,
             records: &records,
             texts: &texts,
         },
-        crate::runtime::preview_memory_budget(),
+        crate::runtime::preview::preview_memory_budget(),
         taken_at(&sample.table),
     );
 
@@ -859,7 +859,7 @@ pub fn run_preview(
         });
     }
 
-    let mut pool = BufferPool::with_budget(crate::runtime::preview_memory_budget());
+    let mut pool = BufferPool::with_budget(crate::runtime::preview::preview_memory_budget());
     let mut errors = ErrorSink::new();
     // Outside the budget guard, like the errors: a refusal still leaves whatever the parse got to say.
     let mut tally = crate::core::tally::FieldTally::new();

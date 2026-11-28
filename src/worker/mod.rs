@@ -895,7 +895,7 @@ struct Deployment {
     egress: Vec<Egress>,
     /// The most recent refusals per destination, shared by every thread that dispatches. What the heartbeat reports
     /// so the leader can name how a destination worded its refusal.
-    refusals: Arc<crate::runtime::RefusalRing>,
+    refusals: Arc<crate::runtime::refusals::RefusalRing>,
     /// The author's own names for what this deployment numbers by position. What tells a capture it can be served
     /// by tapping what is already flowing rather than opening a second consumer, and what a heartbeat's and a
     /// metrics source's subject labels resolve against. Every destination the bundle declares, not only the ones
@@ -924,7 +924,7 @@ struct DeployedFacts {
     readers: Vec<Arc<Mutex<child::ReaderReport>>>,
     pool_thread_ids: Vec<String>,
     egress_ids: Vec<crate::core::id::DestId>,
-    refusals: Arc<crate::runtime::RefusalRing>,
+    refusals: Arc<crate::runtime::refusals::RefusalRing>,
     subjects: Arc<crate::metrics::Subjects>,
     /// What the transform threads see of the deployment's streams, drained into each report.
     streams: Arc<crate::streams::Streams>,
@@ -1150,7 +1150,7 @@ fn reader_depth(
 struct Shared {
     registry: Arc<Metrics>,
     ready: Arc<Ready>,
-    refusals: Arc<crate::runtime::RefusalRing>,
+    refusals: Arc<crate::runtime::refusals::RefusalRing>,
     captures: Arc<capture::Captures>,
     subjects: Arc<crate::metrics::Subjects>,
     held: Arc<held::Held>,
@@ -1281,7 +1281,7 @@ fn deploy(
         sender_fields,
     } = runtime;
     let registry = registry.clone();
-    let refusals = Arc::new(crate::runtime::RefusalRing::default());
+    let refusals = Arc::new(crate::runtime::refusals::RefusalRing::default());
     // One tallied batch per route per heartbeat: what the leader sees of a stream arrives at the pace it hears
     // everything else.
     let streams = Arc::new(crate::streams::Streams::new(
@@ -2908,7 +2908,8 @@ impl Supervisor {
 
     /// Why the last attempt did not run, or `None` once one has. Cut to the length every reported string is.
     fn note_failure(&self, failure: Option<&str>) {
-        self.supervising.lock().failure = failure.map(|f| crate::runtime::truncate(f, heartbeat::MAX_TEXT_LEN));
+        self.supervising.lock().failure =
+            failure.map(|f| crate::runtime::refusals::truncate(f, heartbeat::MAX_TEXT_LEN));
     }
 
     /// Whether the leader has ever answered. Until it has, this worker runs nothing.
@@ -6087,7 +6088,7 @@ mod tests {
             readers: Vec::new(),
             pool: Vec::new(),
             egress: Vec::new(),
-            refusals: Arc::new(crate::runtime::RefusalRing::default()),
+            refusals: Arc::new(crate::runtime::refusals::RefusalRing::default()),
             streams: Arc::new(crate::streams::Streams::new(
                 0,
                 Vec::new(),
