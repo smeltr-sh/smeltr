@@ -68,9 +68,11 @@ input among workers is one of three things:
 Sources of one group and connection share one client, so a worker pays for
 one membership however many sources read through it, and a full source pauses
 only its own shards. A shared client sizes what it fetches at once
-to the memory its records were measured to take for each byte fetched; when
-they take more than it was sized for, its sources move to a client sized for
-what was measured, and the group hands their shards over again. A single-worker source hands over its progress after
+to the memory its records were measured to take for each byte fetched. When
+they take more than it was sized for, it stops fetching until a commit covers
+every batch its sources handed over, then closes and is built again for what
+was measured, so it reads on from that commit. Every source on it waits for
+the slowest of them. A single-worker source hands over its progress after
 each commit, and whichever worker holds it next resumes from there.
 
 A receiver answers a request once it is in the inbox, so a sender never waits

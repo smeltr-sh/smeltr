@@ -488,7 +488,7 @@ fn check_config(seed: u64, cov: &mut Coverage) -> Result<(), String> {
                 fetch_bytes,
                 ..g.expect.clone()
             };
-            let _ = client_config(&config, &Default::default(), ClientSizing::of(&config));
+            let _ = client_config(&config, &Default::default());
             let _ = Slot::new(&config, 0);
         }
     }
@@ -565,7 +565,7 @@ fn check_config(seed: u64, cov: &mut Coverage) -> Result<(), String> {
             return Err(format!("{:?} loads as\n{k:?}\nnot\n{e:?}\n{}", g.id, shown()));
         }
         if k.service == KafkaService::Kafka
-            && let Err(e) = client_config(k, &Default::default(), ClientSizing::of(k))
+            && let Err(e) = client_config(k, &Default::default())
         {
             return Err(format!("{:?} loads and its client cannot be configured: {e}", g.id));
         }
