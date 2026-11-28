@@ -1736,10 +1736,20 @@ mod client {
     /// agent built anywhere else waits on a leader that accepts and never answers for as long as the socket stays
     /// open.
     fn agent_with(tls: ureq::tls::TlsConfig, budget: std::time::Duration) -> ureq::Agent {
+        agent_accepting(tls, budget, ureq::config::AutoHeaderValue::default())
+    }
+
+    /// An agent as [`agent_with`] builds one, asking for answers in `encodings`.
+    fn agent_accepting(
+        tls: ureq::tls::TlsConfig,
+        budget: std::time::Duration,
+        encodings: ureq::config::AutoHeaderValue,
+    ) -> ureq::Agent {
         crate::io::http::agent(
             ureq::Agent::config_builder()
                 .timeout_global(Some(budget))
                 .tls_config(tls)
+                .accept_encoding(encodings)
                 .build(),
         )
     }
@@ -1804,15 +1814,17 @@ mod client {
             let tls_config = tls_trusting(leader_ca_pem, trust_public)
                 .map_err(|e| HeartbeatError::other(format!("the leader's certificate authority: {e}")))?;
             let base = leader_url.as_ref().trim_end_matches('/');
+            // Every answer this client reads goes through [`inflated`].
+            let zstd_agent = |tls, budget| agent_accepting(tls, budget, "zstd".into());
             Ok(HeartbeatClient {
                 heartbeat_url: format!("{base}/api/worker/heartbeat"),
                 capture_url: format!("{base}/api/worker/capture-report"),
                 token: token.into(),
-                agent: agent_with(tls_config.clone(), REQUEST_BUDGET),
-                capture_agent: agent_with(tls_config.clone(), CAPTURE_BUDGET),
+                agent: zstd_agent(tls_config.clone(), REQUEST_BUDGET),
+                capture_agent: zstd_agent(tls_config.clone(), CAPTURE_BUDGET),
                 lookup_url: format!("{base}/api/worker/lookup-store"),
                 ledger_url: format!("{base}/api/worker/ledger"),
-                lookup_agent: agent_with(tls_config, LOOKUP_FILE_BUDGET),
+                lookup_agent: zstd_agent(tls_config, LOOKUP_FILE_BUDGET),
             })
         }
 
@@ -1823,7 +1835,6 @@ mod client {
                 .lookup_agent
                 .get(format!("{}/{oid}", self.lookup_url))
                 .header("Authorization", &format!("Bearer {}", self.token))
-                .header("Accept-Encoding", "zstd")
                 .call()
                 .map_err(|e| HeartbeatError::other(e.to_string()))?;
             inflated(response).map_err(|e| HeartbeatError::other(e.to_string()))
@@ -1841,7 +1852,6 @@ mod client {
                 .query("source", &key.source)
                 .query("place", &key.place)
                 .header("Authorization", &format!("Bearer {}", self.token))
-                .header("Accept-Encoding", "zstd")
                 .call()
                 .map_err(|e| HeartbeatError::other(e.to_string()))?;
             inflated(response).map_err(|e| HeartbeatError::other(e.to_string()))
@@ -1890,7 +1900,6 @@ mod client {
                 .header("Authorization", &format!("Bearer {}", self.token))
                 .header("Content-Type", "application/json")
                 .header("Content-Encoding", "zstd")
-                .header("Accept-Encoding", "zstd")
                 .send(&body[..])
                 .map_err(|e| SendFailure {
                     // The exchange did not complete, as opposed to the leader having answered.
@@ -1957,6 +1966,43 @@ fn zstd_json(value: &impl Serialize) -> std::io::Result<Vec<u8>> {
 
 pub use client::{HeartbeatClient, agent_trusting};
 pub(crate) use client::{agent_without_verification, certificate_refused, leader_roots, untrusted_certificate};
+
+#[cfg(test)]
+mod encoding_tests {
+    use std::io::{Read, Write};
+
+    /// The worker asks its leader for zstd and inflates it: the request is read and the answer written off a socket,
+    /// since the leader would answer whatever it was asked for.
+    #[test]
+    fn a_worker_asks_for_zstd_and_reads_it() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let leader = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0];
+            while !head.ends_with(b"\r\n\r\n") {
+                socket.read_exact(&mut byte).unwrap();
+                head.push(byte[0]);
+            }
+            let body = zstd::bulk::compress(b"a lookup file", 3).unwrap();
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Encoding: zstd\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            socket.write_all(&body).unwrap();
+            String::from_utf8(head).unwrap().to_ascii_lowercase()
+        });
+        let client = super::HeartbeatClient::new(&base, "token", None, true).unwrap();
+        let mut file = String::new();
+        client.lookup_file("oid").unwrap().read_to_string(&mut file).unwrap();
+        assert_eq!(file, "a lookup file");
+        let head = leader.join().unwrap();
+        assert!(head.contains("\r\naccept-encoding: zstd\r\n"), "{head}");
+    }
+}
 
 #[cfg(test)]
 mod trust_tests {
