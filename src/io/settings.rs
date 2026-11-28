@@ -420,7 +420,7 @@ impl DestinationKind {
                 | ObjectFormat::Parquet { .. }
                 | ObjectFormat::Avro
                 | ObjectFormat::Csv => Payload::Record,
-                ObjectFormat::Text { field } => Payload::Text { field: field.clone() },
+                ObjectFormat::Text { field, .. } => Payload::Text { field: field.clone() },
                 ObjectFormat::Bytes { field, .. } => Payload::Bytes { field: field.clone() },
             },
             DestinationKind::Prometheus(_)
@@ -760,6 +760,8 @@ pub struct HttpDestinationConfig {
     pub body: RequestBody,
     /// What each row is: the record, one field's text, or the source's bytes.
     pub payload: Payload,
+    /// What is done with a text row holding a line break under [`RequestBody::Lines`]: it is escaped or refused.
+    pub newlines: Newlines,
     /// `None` or `Gzip`; load refuses the others.
     pub compression: Compression,
     /// Headers sent on every request, by name, with their committed values.
@@ -1475,7 +1477,10 @@ pub enum ObjectFormat {
     /// One JSON array of the rows.
     Json,
     /// One field's text per line.
-    Text { field: std::sync::Arc<str> },
+    Text {
+        field: std::sync::Arc<str>,
+        newlines: Newlines,
+    },
     /// One Parquet file, its columns the record of the route whose rows it holds (`CompiledTopology::records`). With
     /// `native_variants`, a variant is Parquet's variant rather than JSON text (`parquet::Schema::with_native_variants`).
     Parquet { native_variants: bool },
@@ -1508,7 +1513,7 @@ impl ObjectFormat {
     }
 }
 
-/// What a `Bytes` object does with a row whose bytes hold a line break.
+/// What a row written as one line does when its text or bytes hold a line break.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Newlines {
     /// `\` becomes `\\`, a newline `\n` and a carriage return `\r`. `Framing::EscapedLines` reverses it.

@@ -6,13 +6,15 @@
       {
         "title": "Before you upgrade",
         "items": [
+          "File and HTTP destinations writing text as lines now write a backslash as `\\\\`, a newline as `\\n` and a carriage return as `\\r`, so a record's text no longer spans lines and an HTTP destination's backslashes are doubled. With newlines refused, a record holding a line break is refused instead. A source reads these lines back with framing `escapedLines`.",
           "Workers and leaders: a 1.4.0 worker cannot report to a 1.3 leader, because it sends its heartbeats in zstd, which a 1.3 leader refuses. Upgrade the leader and its workers together.",
           "Gzip `compressionLevel` in HTTP, OTLP and Log Analytics destinations, and in files that file and object destinations write: it now takes 0 to 3, default 1, where it took 1 to 9, default 6. A saved level above 3 becomes 3. Gzip output can be somewhat larger than before, for much less CPU. Set a level from 0 to 3 to choose one yourself. Gzip in Kafka destinations and Parquet files is unchanged: 1 to 9, default 6.",
           "`queued.min.messages` in a Kafka source's properties: a config that sets it is refused, because smeltr now sets it from the source's `fetchBytes`. Remove it from the properties.",
           "Scripts that unpack the release extras: the Linux files have `linux` in their names, such as `smeltr-image-linux.tar.gz` in place of `smeltr-image.tar.gz`. Update the names in the script.",
           "Alerts and dashboards that match `4294967295` in the `function` label of `smeltr_rows_errored_total`: an exception raised while decoding a payload, before any step runs, now has the label `decode`. Match `decode` instead.",
           "Samples and locked tests saved before 1.4.0: 1.4.0 cannot read them. The Samples page lists each such sample as a file it cannot read, and the Tests page leaves each such test out. Capture each sample and lock each test again after you upgrade.",
-          "Object, Delta and Iceberg destinations at zstd 20 to 22 (NDJSON, JSON, text or bytes files), or zstd Parquet with very many columns: at the default `bufferBytes` they are refused, because the buffer must now hold twice what one file's compression uses. Saving such a configuration is refused, and after the upgrade a worker refuses one already saved, so it runs nothing until it is fixed. Raise `bufferBytes` before you upgrade, or use zstd 19 or lower."
+          "Object, Delta and Iceberg destinations at zstd 20 to 22 (NDJSON, JSON, text or bytes files), or zstd Parquet with very many columns: at the default `bufferBytes` they are refused, because the buffer must now hold twice what one file's compression uses. Saving such a configuration is refused, and after the upgrade a worker refuses one already saved, so it runs nothing until it is fixed. Raise `bufferBytes` before you upgrade, or use zstd 19 or lower.",
+          "Rolling a leader back to 1.3: once 1.4.0 has opened the leader's `registry.db`, a 1.3 leader refuses to start with it. Before you upgrade, stop the leader and copy `registry.db` from its data directory. To roll back, put that copy back; what the registry recorded since the upgrade is lost."
         ]
       },
       {
@@ -29,6 +31,7 @@
       {
         "title": "Sources and destinations",
         "items": [
+          "A file or HTTP destination writing text one record per line keeps each record on one line, with newlines escaped or refused, as it already did for bytes.",
           "A Prometheus destination sends several requests at once, as many as its starting concurrency to begin with, and adapts from there. Its requests can now arrive out of order, so turn on the store's out-of-order window, or it may refuse a sample older than its series' newest.",
           "An Elasticsearch receiver takes every `index` and `create` document as sent, including one that is not a JSON object, where it refused those.",
           "OTLP and Prometheus remote_write destinations take `zoneUrls`, an address per zone, as Elasticsearch, Splunk HEC and HTTP destinations do. A worker in a listed zone sends there instead of `url`."
@@ -46,7 +49,9 @@
         "items": [
           "Kafka sources and destinations use less CPU per record, and Kafka sources read on several threads keep their batches full.",
           "Receivers gather small requests into larger batches, waiting at most 2 ms.",
-          "A pipeline with several routes builds each batch's source fields once for all of them."
+          "A pipeline with several routes builds each batch's source fields once for all of them.",
+          "A Kafka source now reads the records its brokers fetched in batches of up to 256, not one at a time.",
+          "Object sources and receivers decompress with ISA-L: gzip of 275-byte JSON log lines takes about 44% less CPU to decompress. Avro's deflate and Splunk S2S receivers' compressed data decompress with it too."
         ]
       }
     ],
@@ -60,7 +65,8 @@
           "When a destination has no room, a batch's records wait with their pipelines' output, then go only to the destinations still owed them, without running the pipelines again.",
           "A Prometheus remote_write 2.0 destination takes a 202 answer without counts as delivered, rather than stalling.",
           "An object source holds at most about 365 MiB of what it reads ahead, its decompressors included, where it could hold about 1.8 GiB, so many large compressed objects no longer exceed the worker's memory.",
-          "An object source reads every frame of an lz4 object, where it read only the first, and skips skippable frames. It reads legacy lz4 objects, as `lz4 -l` writes them, and lz4 or zstd objects that start with a skippable frame, which it read as raw bytes."
+          "An object source reads every frame of an lz4 object, where it read only the first, and skips skippable frames. It reads legacy lz4 objects, as `lz4 -l` writes them, and lz4 or zstd objects that start with a skippable frame, which it read as raw bytes.",
+          "A Splunk HEC destination with `endpoint` set to `event` sends a record's `_raw` as the event and its other fields as indexed fields, nested ones under dotted names. `_time`, `host`, `source` and `sourcetype` set those as before. It sent the whole record as the event, as JSON, with no indexed fields. A record with no `_raw`, or a blank one, is sent as the event `{}` with its fields."
         ]
       },
       {
@@ -81,34 +87,6 @@
         "title": "Run a fleet",
         "items": [
           "On the Senders tab, a sender's Last 24 hours band is now judged over five minutes, as the band on the sender's own 24-hour chart is. A sender with too few rows to judge over five minutes shows no band on its row, where it showed one judged over 30 minutes or longer."
-        ]
-      }
-    ],
-    "fixes": [
-      {
-        "title": "Sources and destinations",
-        "items": [
-          "A Splunk HEC destination with `endpoint` set to `event` sends a record's `_raw` as the event and its other fields as indexed fields, nested ones under dotted names. `_time`, `host`, `source` and `sourcetype` set those as before. It sent the whole record as the event, as JSON, with no indexed fields. A record with no `_raw`, or a blank one, is sent as the event `{}` with its fields."
-        ]
-      },
-      {
-        "title": "Faster",
-        "items": [
-          "A Kafka source now reads the records its brokers fetched in batches of up to 256, not one at a time."
-        ]
-      }
-    ],
-    "fixes": [
-      {
-        "title": "Sources and destinations",
-        "items": [
-          "When a destination is full, a batch it refuses waits for room with the rows its pipelines already made. Before, the batch ran through its pipelines again each time room freed, once per transform thread."
-        ]
-      },
-      {
-        "title": "Faster",
-        "items": [
-          "Object sources and receivers decompress with ISA-L: gzip of 275-byte JSON log lines takes about 44% less CPU to decompress. Avro's deflate and Splunk S2S receivers' compressed data decompress with it too."
         ]
       }
     ]
