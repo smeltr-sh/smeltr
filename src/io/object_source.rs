@@ -1377,8 +1377,8 @@ fn decoder_bytes(magic: &[u8]) -> u64 {
         ZSTD_DECODER
     } else if magic.starts_with(&[0x04, 0x22, 0x4d, 0x18]) || magic.starts_with(&[0x02, 0x21, 0x4c, 0x18]) {
         // lz4_flex holds the compressed block it has read and the blocks it decodes into: for linked blocks, two decoded
-        // blocks and the 64 KiB window they may refer to. A frame's blocks are at most 4 MiB, a legacy frame's 8 MiB,
-        // and any frame may follow another, so both are held at the legacy frame's.
+        // blocks and the 64 KiB window they may refer to. A standard frame's blocks are at most 4 MiB, a legacy frame's
+        // 8 MiB, and any frame may follow another, so what it holds is sized for 8 MiB blocks.
         2 * (8 << 20) + 64 * 1024 + 16 * 1024
     } else if magic.starts_with(b"\xff\x06\x00\x00sNaPpY") {
         SNAPPY_DECODER
@@ -1832,7 +1832,7 @@ mod tests {
             lz4.finish().unwrap()
         };
         let large = lz4(lz4_flex::frame::BlockSize::Max4MB);
-        // A frame of 4 MiB blocks, then a legacy frame: its magic number, then each block of up to 8 MiB after its
+        // A frame of 4 MiB blocks, then a legacy frame: its magic number, then each block of up to 8 MiB, preceded by its
         // compressed length.
         let block = lz4_flex::block::compress(&data);
         let legacy = [

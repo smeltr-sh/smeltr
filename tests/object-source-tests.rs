@@ -203,7 +203,7 @@ fn lines_become_records_whatever_their_compression() {
     let skippable = [&0x184D_2A53_u32.to_le_bytes()[..], &3_u32.to_le_bytes(), b"abc"].concat();
     s.put("skip.frame.zst", &[&skippable[..], &zst].concat());
     s.put("skip.frame.lz4", &[&skippable[..], &lz4].concat());
-    // A legacy lz4 frame: its magic number, then each block after its compressed length.
+    // A legacy lz4 frame: its magic number, then each block preceded by its compressed length.
     let block = lz4_flex::block::compress(b"one\r\ntwo\n\nlast");
     let length = u32::try_from(block.len()).unwrap().to_le_bytes();
     s.put(
