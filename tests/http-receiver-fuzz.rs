@@ -316,7 +316,7 @@ fn bytes(rng: &mut Rng, lines: bool) -> Vec<u8> {
     bytes
 }
 
-/// Marks where `holding` places an array, so a body can be cut short there. No value the fuzzer makes holds it.
+/// Marks where `holding` places an array, so a body can end early there. No value the fuzzer makes contains it.
 const CUT: &str = "\u{1}cut\u{1}";
 
 /// A JSON document holding `array` where `pointer` points, as written, with members beside it.
@@ -488,8 +488,9 @@ fn random_body(
             match kind {
                 0..=3 => (holding(rng, pointer, &array).into_bytes(), Ok(taken)),
                 4 => (b"not json".to_vec(), Err(400)),
-                // The document ends inside the array, before its `]`. What follows the array is read past, so a cut
-                // there is never seen, and the `]` of an array holding it would close it.
+                // The document ends inside the array, before its `]`. It cannot end just after the array: what follows
+                // the array is read past, so such an ending is never seen, and the `]` of an enclosing array would
+                // close the array that ended early.
                 5 => {
                     let held = holding(rng, pointer, CUT);
                     let cut = format!(
