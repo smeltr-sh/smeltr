@@ -152,6 +152,13 @@ impl Framed {
         payloads.reverse();
         payloads
     }
+    /// The payloads it holds, in order, as text.
+    pub(super) fn strings(self) -> Vec<String> {
+        self.payloads()
+            .into_iter()
+            .map(|p| String::from_utf8(p).unwrap())
+            .collect()
+    }
 }
 
 /// How many frames were truncated, and how many of them a log has told: logged at the first, again every
@@ -681,17 +688,9 @@ mod tests {
             framer.push(push);
             let mut framed = Framed::default();
             framer.cut(&mut framed)?;
-            cuts.push(strings(framed));
+            cuts.push(framed.strings());
         }
         Ok(cuts)
-    }
-
-    fn strings(framed: Framed) -> Vec<String> {
-        framed
-            .payloads()
-            .into_iter()
-            .map(|m| String::from_utf8(m).unwrap())
-            .collect()
     }
 
     #[test]
@@ -802,11 +801,11 @@ mod tests {
             framer.push(push);
             let mut framed = Framed::default();
             framer.cut(&mut framed)?;
-            cuts.push(strings(framed));
+            cuts.push(framed.strings());
         }
         let mut last = Framed::default();
         framer.finish(&mut last)?;
-        Ok((cuts, strings(last)))
+        Ok((cuts, last.strings()))
     }
 
     #[test]
@@ -923,7 +922,7 @@ mod tests {
         let (mut cut, mut finished) = (Framed::default(), Framed::default());
         framer.cut(&mut cut).unwrap();
         let partial = framer.finish(&mut finished).unwrap();
-        (strings(cut), strings(finished), partial)
+        (cut.strings(), finished.strings(), partial)
     }
 
     #[test]
