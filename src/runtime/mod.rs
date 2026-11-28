@@ -19,7 +19,8 @@ use crate::handoff::{Acks, BlockCause, Handed, Handoff, Ready, Reports};
 use crate::io::{BatchId, Destination, IoError, OwnedRecord, Source, SourceRecord};
 use crate::metrics::MetricsHandle;
 use crate::plan::config::Answer;
-use crate::plan::topology::{CompiledTopology, Placement, SourceMeta};
+use crate::plan::fields::{Placement, SourceMeta};
+use crate::topology::CompiledTopology;
 
 mod capture_copy;
 pub(crate) mod encode;

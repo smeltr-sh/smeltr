@@ -62,7 +62,7 @@ pub(crate) struct Supervisor {
     pub(crate) registry: Arc<Metrics>,
     /// The credentials this worker can obtain. Worker-local ones are its own environment and are there from the
     /// start; the leader's arrive on the heartbeat and are read by a deployment deciding whether it can start.
-    pub(crate) secrets: Mutex<crate::plan::topology::HeldSecrets>,
+    pub(crate) secrets: Mutex<crate::topology::secrets::HeldSecrets>,
     /// When the leader last answered. `None` until it has answered once, which is what gates everything else:
     /// a worker runs nothing until it has checked in, and its clone buys speed rather than independence.
     pub(crate) last_contact: Mutex<Option<Instant>>,
@@ -362,9 +362,9 @@ impl Invitations {
 
 /// What the supervisor learned by loading a target it is about to run.
 struct Validated {
-    named: Vec<crate::plan::topology::NamedSecret>,
+    named: Vec<crate::topology::secrets::NamedSecret>,
     /// Every certificate the target names, which it runs at the version this worker holds.
-    presented: Vec<crate::plan::topology::NamedCertificate>,
+    presented: Vec<crate::topology::secrets::NamedCertificate>,
     /// The version of each certificate in `presented` that was checked, by name.
     checked: std::collections::HashMap<String, i64>,
     /// Every source the target reads. A cold capture this process opened against one of them ends when the
@@ -373,7 +373,7 @@ struct Validated {
     /// The oid of every lookup file the target names, each now in this host's store.
     lookup_files: std::collections::HashSet<String>,
     /// What every receiver the target reads listens on, which this process holds for each runtime it starts.
-    listens: Vec<crate::plan::topology::Listen>,
+    listens: Vec<crate::io::settings::Listen>,
     /// The same, by the source each is, as the heartbeat reports it once the target runs.
     listening: Vec<heartbeat::Listening>,
 }
@@ -470,7 +470,7 @@ impl Supervisor {
             lookup_files,
             listens: listening
                 .iter()
-                .map(|l| crate::plan::topology::Listen {
+                .map(|l| crate::io::settings::Listen {
                     transport: l.transport,
                     address: l.address,
                 })
@@ -2538,8 +2538,8 @@ fn load_target(
     repo_dir: &Path,
     commit: &str,
     group_id: &str,
-    secrets: &crate::plan::topology::HeldSecrets,
-) -> Result<(LoadedSystem, Arc<crate::plan::topology::CompiledTopology>, ContentId), String> {
+    secrets: &crate::topology::secrets::HeldSecrets,
+) -> Result<(LoadedSystem, Arc<crate::topology::CompiledTopology>, ContentId), String> {
     // Whether the commit holds this group at all, which is what tells an unauthored group from an unreadable one.
     let content = content_id(repo_dir, commit, group_id)?;
     let mut system = match crate::leader::tree::load_group_at(repo_dir, commit, group_id) {
@@ -2559,8 +2559,8 @@ fn load_target(
     let listen_address = crate::startup_config::worker_listen_address();
     for source in &mut system.topology.sources {
         match &mut source.kind {
-            crate::plan::topology::SourceKind::Kafka(kafka) => kafka.deployed_at = deployed_at,
-            crate::plan::topology::SourceKind::Receiver(receiver) => receiver.listen.set_ip(listen_address),
+            crate::io::settings::SourceKind::Kafka(kafka) => kafka.deployed_at = deployed_at,
+            crate::io::settings::SourceKind::Receiver(receiver) => receiver.listen.set_ip(listen_address),
             _ => {}
         }
     }
@@ -2609,8 +2609,8 @@ pub(crate) fn start_deployment(spec: &child::StartSpec, runtime: &child::Runtime
     // What differs between the workers of a group, which the bundle they all run cannot say.
     let zone = crate::startup_config::worker_zone();
     for source in &mut system.topology.sources {
-        if let crate::plan::topology::SourceKind::Kafka(kafka) = &mut source.kind
-            && kafka.service == crate::plan::topology::KafkaService::Kafka
+        if let crate::io::settings::SourceKind::Kafka(kafka) = &mut source.kind
+            && kafka.service == crate::io::settings::KafkaService::Kafka
         {
             kafka.member = Some(spec.worker_id.clone());
             kafka.rack = zone.clone();
@@ -2657,7 +2657,7 @@ pub(crate) fn serve_capture(
     captures: &Arc<capture::Captures>,
     invitation: crate::heartbeat::CaptureInvitation,
     registry: &Arc<Metrics>,
-    secrets: &crate::plan::topology::HeldSecrets,
+    secrets: &crate::topology::secrets::HeldSecrets,
 ) {
     for admitted in captures.admit(std::slice::from_ref(&invitation)) {
         if let Some(destination) = &admitted.invitation.destination {
@@ -2818,7 +2818,8 @@ mod tests {
         use crate::core::error::ExceptionKind;
         use crate::plan::config::{Answer, OnException};
         let to_kafka = || Answer::Deliver(vec![DestId::new(2)]);
-        use crate::plan::topology::*;
+        use crate::io::settings::*;
+        use crate::topology::{CompiledDeliverRule, CompiledRoute, CompiledTopology};
         let elastic = DestinationConfig {
             id: DestId::new(1),
             name: "es".into(),
@@ -2844,12 +2845,12 @@ mod tests {
             name: "dlq".into(),
             kind: DestinationKind::Kafka(KafkaDestinationConfig {
                 payload: crate::plan::config::Payload::Record,
-                compression: crate::plan::topology::Compression::None,
-                acks: crate::plan::topology::Acks::All,
+                compression: crate::io::settings::Compression::None,
+                acks: crate::io::settings::Acks::All,
                 stall_after: Duration::from_secs(30),
                 brokers: "k:9092".into(),
                 default_topic: "dlq".into(),
-                service: crate::plan::topology::KafkaService::Kafka,
+                service: crate::io::settings::KafkaService::Kafka,
                 tls: None,
                 buffer_bytes: 16_000_000,
                 props: KafkaProps {
@@ -4544,7 +4545,7 @@ mod tests {
         supervisor.supervising.lock().incarnation = Some(4);
         supervisor.supervising.lock().listens = vec![heartbeat::Listening {
             source: "in".to_string(),
-            transport: crate::plan::topology::Transport::Tcp,
+            transport: crate::io::settings::Transport::Tcp,
             address: "[::]:8088".parse().unwrap(),
         }];
         *supervisor.commit.lock() = Some("c0ffee".to_string());
@@ -4701,7 +4702,7 @@ mod tests {
         let listening = supervisor.validate(&head).unwrap().listening;
         assert_eq!(listening.len(), 1, "{listening:?}");
         assert_eq!(listening[0].source, "in");
-        assert_eq!(listening[0].transport, crate::plan::topology::Transport::Tcp);
+        assert_eq!(listening[0].transport, crate::io::settings::Transport::Tcp);
         assert_eq!(listening[0].address.port(), 18088);
     }
 

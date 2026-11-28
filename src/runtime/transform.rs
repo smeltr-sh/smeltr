@@ -16,7 +16,8 @@ use crate::io::parquet::{Chunk, Columns};
 use crate::io::{BatchId, Dispatched, HeldRefusal, IoError, OwnedRecord, Rejection, SalvageTarget, SourceRecord};
 use crate::metrics::MetricsHandle;
 use crate::plan::config::{Answer, Payload};
-use crate::plan::topology::{CompiledTopology, SourceMeta, route_masks};
+use crate::plan::fields::SourceMeta;
+use crate::topology::{CompiledTopology, route_masks};
 
 use super::encode::{
     Columnar, Egress, Encoded, Ingest, OutputFilter, RouteFilter, RouteTap, Senders, decode_records, run_and_encode,

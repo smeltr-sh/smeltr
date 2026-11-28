@@ -17,8 +17,9 @@ use serde_json::Value;
 use smeltr::format::encoding::Encoding;
 use smeltr::io::framing::{ByteOrder, Counts, Framing, LengthPrefix};
 use smeltr::io::line_breaker::{BREAK_SLACK, LineBreaker};
+use smeltr::io::settings::{ConnectionLimits, Receiver, SocketReceiverConfig, Transport};
 use smeltr::io::{Source, SourceRecord};
-use smeltr::plan::topology::{ConnectionLimits, Receiver, SocketReceiverConfig, SourceMeta, Transport};
+use smeltr::plan::fields::SourceMeta;
 
 use crate::harness::docker::{Container, Hook, Scratch, container_logs, share};
 use crate::harness::fuzz::{self, Coverage, Rng};
