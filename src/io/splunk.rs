@@ -218,6 +218,7 @@ impl<'d> Envelope<'d> {
         let mut r = Reader::of_str(text);
         r.value().ok()?;
         let mut filed = Envelope::default();
+        let mut name = String::new();
         while let Some(key) = r.key().ok()? {
             let member = match &*key {
                 "_time" => &mut filed.time,
@@ -226,7 +227,8 @@ impl<'d> Envelope<'d> {
                 "sourcetype" => &mut filed.sourcetype,
                 "_raw" => &mut filed.raw,
                 _ => {
-                    let mut name = key.into_owned();
+                    name.clear();
+                    name.push_str(&key);
                     push_indexed(&mut r, text, &mut name, &mut filed.fields).ok()?;
                     continue;
                 }
