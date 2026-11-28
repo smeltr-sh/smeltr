@@ -19,7 +19,8 @@ use serde::Deserialize;
 
 use crate::io::IoError;
 use crate::io::http::percent_encode;
-use crate::plan::topology::{HeldSecrets, SchemaRegistry, Tls};
+use crate::io::settings::{SchemaRegistry, Tls};
+use crate::topology::secrets::HeldSecrets;
 
 /// The most one answer may hold. A schema is a few kilobytes; this bounds what a broken server can make a worker hold.
 const MAX_ANSWER: u64 = 16 * 1024 * 1024;
@@ -37,16 +38,6 @@ pub enum Unread {
     Transient(IoError),
     /// The registry answered, and will answer the same again.
     Refused(String),
-}
-
-impl Unread {
-    /// As an error to retry, whichever it is.
-    pub fn into_error(self) -> IoError {
-        match self {
-            Unread::Transient(e) => e,
-            Unread::Refused(why) => IoError::transient(why),
-        }
-    }
 }
 
 /// A schema as the registry holds it: its Avro text, and each schema it references by name.

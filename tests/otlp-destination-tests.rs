@@ -12,12 +12,14 @@ use smeltr::core::batch::Batch;
 use smeltr::io::http::{HttpDestinationBuilder, agent_config};
 use smeltr::io::otlp::Encoding;
 use smeltr::io::otlp::export::Otlp;
+use smeltr::io::settings::{
+    Compression, DestinationKind, OtlpDestinationConfig, Receiver, ReceiverConfig, SecretRef, SourceKind,
+};
+use smeltr::io::settings::{GzipLevel, IgzipLevel};
 use smeltr::io::{Destination, OwnedRecord, Source, SourceRecord, build_source, http_post};
 use smeltr::plan::config::Payload;
-use smeltr::plan::topology::{
-    Compression, DestinationKind, HeldSecrets, OtlpDestinationConfig, Receiver, ReceiverConfig, SecretRef, Signal,
-    SourceKind, SourceMeta,
-};
+use smeltr::plan::fields::{Signal, SourceMeta};
+use smeltr::topology::secrets::HeldSecrets;
 
 use crate::harness::destination::send_and_wait;
 use crate::harness::receiver::free_loopback;
@@ -122,7 +124,7 @@ pub fn carried(signal: Signal, records: &[SourceRecord]) -> Vec<OwnedRecord> {
 /// An OTLP destination of `signal` sending to `to`.
 fn destination(to: SocketAddr, signal: Signal, compression: Compression) -> OtlpDestinationConfig {
     OtlpDestinationConfig {
-        http: smeltr::plan::topology::HttpDestinationConfig {
+        http: smeltr::io::settings::HttpDestinationConfig {
             url: format!("http://{to}"),
             zone_urls: Default::default(),
             body: Default::default(),
@@ -208,7 +210,10 @@ fn log_records_arrive_as_they_were_received() {
             {"body": {"kvlistValue": {"values": [{"key": "n", "value": {"intValue": "7"}}]}}},
         ])
     });
-    for compression in [Compression::None, Compression::Gzip(6)] {
+    for compression in [
+        Compression::None,
+        Compression::Gzip(GzipLevel::Igzip(IgzipLevel::DEFAULT)),
+    ] {
         let (received, arrived) = round_trip(Signal::Logs, &logs, 6, compression);
         assert_eq!(arrived, received, "{compression:?}");
     }
@@ -264,7 +269,12 @@ fn metric_points_arrive_as_they_were_received() {
                 "quantileValues": [{"quantile": 0.5, "value": 2.0}, {"quantile": 0.99, "value": 4.5}]}))]}},
         ])
     });
-    let (received, arrived) = round_trip(Signal::Metrics, &metrics, 18, Compression::Gzip(6));
+    let (received, arrived) = round_trip(
+        Signal::Metrics,
+        &metrics,
+        18,
+        Compression::Gzip(GzipLevel::Igzip(IgzipLevel::DEFAULT)),
+    );
     assert_eq!(arrived, received);
 }
 
@@ -354,7 +364,10 @@ fn an_otlp_destination_loads_from_a_bundle() {
         panic!("loads as {:?}", system.topology.destinations[0].kind);
     };
     assert_eq!(c.signal, Signal::Traces);
-    assert_eq!(c.http.compression, Compression::Gzip(6));
+    assert_eq!(
+        c.http.compression,
+        Compression::Gzip(GzipLevel::Igzip(IgzipLevel::DEFAULT))
+    );
     assert_eq!(c.http.url, "https://collector.example.com:4318/");
     assert_eq!(c.http.headers, vec![("X-Tenant".to_string(), "a".to_string())]);
 }

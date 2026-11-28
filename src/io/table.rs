@@ -14,8 +14,8 @@ use std::cmp::Ordering;
 use std::fmt;
 
 use crate::core::column::DataType;
+use crate::io::settings::Records;
 use crate::ops::civil::{MICROS_PER_DAY, civil_from_days, valid_date_days};
-use crate::plan::topology::Records;
 
 /// A row group's size where a table sets none: Iceberg's default, and Spark's for Delta.
 pub(crate) const ROW_GROUP_BYTES: usize = 128 * 1024 * 1024;

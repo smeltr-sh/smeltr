@@ -38,9 +38,10 @@ use arrow_schema::{DataType as Arrow, Fields, Schema as ArrowSchema, SchemaRef};
 use self::registry::{Registry, Unread};
 use crate::core::column::DataType;
 use crate::core::variant::{self, Encoded};
+use crate::io::settings::{AvroRead, SchemaRegistry, Tls};
 use crate::io::values::{self, Value};
 use crate::io::{IoError, RecordChunk, SourceRecord};
-use crate::plan::topology::{AvroRead, HeldSecrets, SchemaRegistry, Tls};
+use crate::topology::secrets::HeldSecrets;
 
 /// The byte a framed payload starts with.
 const MAGIC: u8 = 0;
@@ -86,7 +87,8 @@ impl Parsed {
     }
 
     /// The schema itself, without what it references.
-    pub fn schema(&self) -> &Schema {
+    #[cfg(test)]
+    pub(crate) fn schema(&self) -> &Schema {
         &self.schema
     }
 

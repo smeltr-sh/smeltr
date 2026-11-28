@@ -895,7 +895,7 @@ struct Deployment {
     egress: Vec<Egress>,
     /// The most recent refusals per destination, shared by every thread that dispatches. What the heartbeat reports
     /// so the leader can name how a destination worded its refusal.
-    refusals: Arc<crate::runtime::RefusalRing>,
+    refusals: Arc<crate::runtime::refusals::RefusalRing>,
     /// The author's own names for what this deployment numbers by position. What tells a capture it can be served
     /// by tapping what is already flowing rather than opening a second consumer, and what a heartbeat's and a
     /// metrics source's subject labels resolve against. Every destination the bundle declares, not only the ones
@@ -924,7 +924,7 @@ struct DeployedFacts {
     readers: Vec<Arc<Mutex<child::ReaderReport>>>,
     pool_thread_ids: Vec<String>,
     egress_ids: Vec<crate::core::id::DestId>,
-    refusals: Arc<crate::runtime::RefusalRing>,
+    refusals: Arc<crate::runtime::refusals::RefusalRing>,
     subjects: Arc<crate::metrics::Subjects>,
     /// What the transform threads see of the deployment's streams, drained into each report.
     streams: Arc<crate::streams::Streams>,
@@ -1131,10 +1131,10 @@ struct Depth {
 /// hold every reader to its size. A destination that is both a delivery target and a DLQ counts. No destination is
 /// 0, and the reader's batch floor (`runtime::MAX_IN_FLIGHT`) alone binds.
 fn reader_depth(
-    topology: &crate::plan::topology::CompiledTopology,
-    destinations: &[crate::plan::topology::DestinationConfig],
+    topology: &crate::topology::CompiledTopology,
+    destinations: &[crate::io::settings::DestinationConfig],
     source: SourceId,
-    queue_budget: impl Fn(&crate::plan::topology::DestinationConfig) -> usize,
+    queue_budget: impl Fn(&crate::io::settings::DestinationConfig) -> usize,
 ) -> usize {
     let delivered_to = topology.delivery_destinations_from(source);
     destinations
@@ -1150,7 +1150,7 @@ fn reader_depth(
 struct Shared {
     registry: Arc<Metrics>,
     ready: Arc<Ready>,
-    refusals: Arc<crate::runtime::RefusalRing>,
+    refusals: Arc<crate::runtime::refusals::RefusalRing>,
     captures: Arc<capture::Captures>,
     subjects: Arc<crate::metrics::Subjects>,
     held: Arc<held::Held>,
@@ -1163,13 +1163,13 @@ struct Shared {
 /// A reader thread for `source_id`, and the lane the pool takes its batches from. A single-worker source is read
 /// through a [`held::HeldSource`] on the same thread and lane, so it is opened only while the leader holds it here.
 fn spawn_reader(
-    topology: &crate::plan::topology::CompiledTopology,
+    topology: &crate::topology::CompiledTopology,
     source_id: SourceId,
     source_name: &str,
-    kind: &crate::plan::topology::SourceKind,
+    kind: &crate::io::settings::SourceKind,
     shared: &Shared,
     depth: Depth,
-    secrets: &crate::plan::topology::HeldSecrets,
+    secrets: &crate::topology::secrets::HeldSecrets,
 ) -> Result<(ReaderHandle, Arc<Lane>), String> {
     let mut source: Box<dyn crate::io::Source> = match kind.single_worker() {
         Some(place) => {
@@ -1190,7 +1190,7 @@ fn spawn_reader(
             ))
         }
         None => match kind {
-            crate::plan::topology::SourceKind::Kafka(config) => Box::new(
+            crate::io::settings::SourceKind::Kafka(config) => Box::new(
                 crate::io::kafka::KafkaSource::open(config, secrets, &shared.kafka).map_err(|e| e.to_string())?,
             ),
             _ => crate::io::build_source(
@@ -1207,7 +1207,7 @@ fn spawn_reader(
     let destinations: Vec<crate::core::id::DestId> =
         topology.destinations_reachable_from(source_id).into_iter().collect();
 
-    let stops_last = matches!(kind, crate::plan::topology::SourceKind::Metrics(_));
+    let stops_last = matches!(kind, crate::io::settings::SourceKind::Metrics(_));
     let stop = Arc::new(Stop::default());
     let thread_id = format!("reader-{source_id}");
     let report = Arc::new(Mutex::new(child::ReaderReport {
@@ -1267,7 +1267,7 @@ fn spawn_reader(
 /// deployment down -- see [`redeploy`]. It is read-only afterward, and every thread in the pool runs the same plans.
 fn deploy(
     system: &LoadedSystem,
-    topology: Arc<crate::plan::topology::CompiledTopology>,
+    topology: Arc<crate::topology::CompiledTopology>,
     thread_limit: usize,
     heartbeat_interval: Duration,
     fitted: Option<memory::Fit>,
@@ -1281,7 +1281,7 @@ fn deploy(
         sender_fields,
     } = runtime;
     let registry = registry.clone();
-    let refusals = Arc::new(crate::runtime::RefusalRing::default());
+    let refusals = Arc::new(crate::runtime::refusals::RefusalRing::default());
     // One tallied batch per route per heartbeat: what the leader sees of a stream arrives at the pace it hears
     // everything else.
     let streams = Arc::new(crate::streams::Streams::new(
@@ -1308,12 +1308,12 @@ fn deploy(
     // A destination sized to the worker's memory may borrow up to the whole pool, so the pool is the most it may hold
     // and what a reader may have outstanding toward it; its pacing holds it to what its throughput asks.
     let fitted_destinations = fitted.map(|_| &system.topology.fitted.destinations);
-    let queue_budget = |d: &crate::plan::topology::DestinationConfig| match (fitted, fitted_destinations) {
+    let queue_budget = |d: &crate::io::settings::DestinationConfig| match (fitted, fitted_destinations) {
         (Some(f), Some(fitted)) if fitted.contains(&d.id) => f.pool.max(f.batch_bytes),
         _ => d.kind.queue_bytes(),
     };
     let batch_bytes = fitted.map_or(TICK_MAX_BYTES, |f| f.batch_bytes);
-    let borrows = |d: &crate::plan::topology::DestinationConfig| {
+    let borrows = |d: &crate::io::settings::DestinationConfig| {
         queue_pool
             .as_ref()
             .filter(|_| system.topology.fitted.destinations.contains(&d.id))
@@ -1326,7 +1326,7 @@ fn deploy(
         // A paced HTTP destination is built with as many senders as its target could use, each spawned when every
         // one it has is busy and lent from the pool.
         let kind = match &d.kind {
-            crate::plan::topology::DestinationKind::Kafka(_) if borrows(d).is_some() => {
+            crate::io::settings::DestinationKind::Kafka(_) if borrows(d).is_some() => {
                 let mut kind = d.kind.clone();
                 kind.set_buffer_bytes(queue_budget(d).saturating_mul(2));
                 std::borrow::Cow::Owned(kind)
@@ -1596,10 +1596,7 @@ fn deploy(
 }
 
 /// Every destination a source of `system` reaches. One no route delivers to is never connected.
-fn delivered(
-    system: &LoadedSystem,
-    topology: &crate::plan::topology::CompiledTopology,
-) -> Vec<crate::core::id::DestId> {
+fn delivered(system: &LoadedSystem, topology: &crate::topology::CompiledTopology) -> Vec<crate::core::id::DestId> {
     let mut reached: Vec<crate::core::id::DestId> = system
         .topology
         .sources
@@ -1720,8 +1717,8 @@ fn resolve_subject_labels(metrics: &mut [crate::heartbeat::MetricSampleDto], sub
     }
 }
 
-/// The same grouping [`heartbeat::split_by_thread`] does, for samples that arrived over a pipe rather than from a
-/// registry: a runtime's own counters are already DTOs by the time this process sees them.
+/// Samples grouped by their `thread` label, for samples that arrived over a pipe rather than from a registry: a
+/// runtime's own counters are already DTOs by the time this process sees them.
 fn split_dtos_by_thread(
     samples: &[crate::heartbeat::MetricSampleDto],
 ) -> std::collections::HashMap<String, Vec<crate::heartbeat::MetricSampleDto>> {
@@ -1972,7 +1969,7 @@ fn build_heartbeat_request(
     deployed: Option<&child::RuntimeState>,
     window: &Window,
     seq: u64,
-    secrets: &crate::plan::topology::HeldSecrets,
+    secrets: &crate::topology::secrets::HeldSecrets,
 ) -> HeartbeatRequest {
     let Reporting {
         worker_id,
@@ -2236,7 +2233,7 @@ pub fn run_worker(mut config: WorkerConfig) {
         repo_dir,
         captures,
         registry,
-        secrets: Mutex::new(crate::plan::topology::HeldSecrets::default()),
+        secrets: Mutex::new(crate::topology::secrets::HeldSecrets::default()),
         last_contact: Mutex::new(None),
         heartbeat_failing: Default::default(),
         log_levels: Default::default(),
@@ -2465,7 +2462,7 @@ struct Supervisor {
     registry: Arc<Metrics>,
     /// The credentials this worker can obtain. Worker-local ones are its own environment and are there from the
     /// start; the leader's arrive on the heartbeat and are read by a deployment deciding whether it can start.
-    secrets: Mutex<crate::plan::topology::HeldSecrets>,
+    secrets: Mutex<crate::topology::secrets::HeldSecrets>,
     /// When the leader last answered. `None` until it has answered once, which is what gates everything else:
     /// a worker runs nothing until it has checked in, and its clone buys speed rather than independence.
     last_contact: Mutex<Option<Instant>>,
@@ -2765,9 +2762,9 @@ impl Invitations {
 
 /// What the supervisor learned by loading a target it is about to run.
 struct Validated {
-    named: Vec<crate::plan::topology::NamedSecret>,
+    named: Vec<crate::topology::secrets::NamedSecret>,
     /// Every certificate the target names, which it runs at the version this worker holds.
-    presented: Vec<crate::plan::topology::NamedCertificate>,
+    presented: Vec<crate::topology::secrets::NamedCertificate>,
     /// The version of each certificate in `presented` that was checked, by name.
     checked: std::collections::HashMap<String, i64>,
     /// Every source the target reads. A cold capture this process opened against one of them ends when the
@@ -2776,7 +2773,7 @@ struct Validated {
     /// The oid of every lookup file the target names, each now in this host's store.
     lookup_files: std::collections::HashSet<String>,
     /// What every receiver the target reads listens on, which this process holds for each runtime it starts.
-    listens: Vec<crate::plan::topology::Listen>,
+    listens: Vec<crate::io::settings::Listen>,
     /// The same, by the source each is, as the heartbeat reports it once the target runs.
     listening: Vec<heartbeat::Listening>,
 }
@@ -2873,7 +2870,7 @@ impl Supervisor {
             lookup_files,
             listens: listening
                 .iter()
-                .map(|l| crate::plan::topology::Listen {
+                .map(|l| crate::io::settings::Listen {
                     transport: l.transport,
                     address: l.address,
                 })
@@ -2908,7 +2905,8 @@ impl Supervisor {
 
     /// Why the last attempt did not run, or `None` once one has. Cut to the length every reported string is.
     fn note_failure(&self, failure: Option<&str>) {
-        self.supervising.lock().failure = failure.map(|f| crate::runtime::truncate(f, heartbeat::MAX_TEXT_LEN));
+        self.supervising.lock().failure =
+            failure.map(|f| crate::runtime::refusals::truncate(f, heartbeat::MAX_TEXT_LEN));
     }
 
     /// Whether the leader has ever answered. Until it has, this worker runs nothing.
@@ -4940,8 +4938,8 @@ fn load_target(
     repo_dir: &Path,
     commit: &str,
     group_id: &str,
-    secrets: &crate::plan::topology::HeldSecrets,
-) -> Result<(LoadedSystem, Arc<crate::plan::topology::CompiledTopology>, ContentId), String> {
+    secrets: &crate::topology::secrets::HeldSecrets,
+) -> Result<(LoadedSystem, Arc<crate::topology::CompiledTopology>, ContentId), String> {
     // Whether the commit holds this group at all, which is what tells an unauthored group from an unreadable one.
     let content = content_id(repo_dir, commit, group_id)?;
     let mut system = match crate::leader::tree::load_group_at(repo_dir, commit, group_id) {
@@ -4961,8 +4959,8 @@ fn load_target(
     let listen_address = crate::startup_config::worker_listen_address();
     for source in &mut system.topology.sources {
         match &mut source.kind {
-            crate::plan::topology::SourceKind::Kafka(kafka) => kafka.deployed_at = deployed_at,
-            crate::plan::topology::SourceKind::Receiver(receiver) => receiver.listen.set_ip(listen_address),
+            crate::io::settings::SourceKind::Kafka(kafka) => kafka.deployed_at = deployed_at,
+            crate::io::settings::SourceKind::Receiver(receiver) => receiver.listen.set_ip(listen_address),
             _ => {}
         }
     }
@@ -5011,8 +5009,8 @@ fn start_deployment(spec: &child::StartSpec, runtime: &child::Runtime) -> Result
     // What differs between the workers of a group, which the bundle they all run cannot say.
     let zone = crate::startup_config::worker_zone();
     for source in &mut system.topology.sources {
-        if let crate::plan::topology::SourceKind::Kafka(kafka) = &mut source.kind
-            && kafka.service == crate::plan::topology::KafkaService::Kafka
+        if let crate::io::settings::SourceKind::Kafka(kafka) = &mut source.kind
+            && kafka.service == crate::io::settings::KafkaService::Kafka
         {
             kafka.member = Some(spec.worker_id.clone());
             kafka.rack = zone.clone();
@@ -5059,7 +5057,7 @@ fn serve_capture(
     captures: &Arc<capture::Captures>,
     invitation: crate::heartbeat::CaptureInvitation,
     registry: &Arc<Metrics>,
-    secrets: &crate::plan::topology::HeldSecrets,
+    secrets: &crate::topology::secrets::HeldSecrets,
 ) {
     for admitted in captures.admit(std::slice::from_ref(&invitation)) {
         if let Some(destination) = &admitted.invitation.destination {
@@ -5662,7 +5660,8 @@ mod tests {
         use crate::core::error::ExceptionKind;
         use crate::plan::config::{Answer, OnException};
         let to_kafka = || Answer::Deliver(vec![DestId::new(2)]);
-        use crate::plan::topology::*;
+        use crate::io::settings::*;
+        use crate::topology::{CompiledDeliverRule, CompiledRoute, CompiledTopology};
         let elastic = DestinationConfig {
             id: DestId::new(1),
             name: "es".into(),
@@ -5688,12 +5687,12 @@ mod tests {
             name: "dlq".into(),
             kind: DestinationKind::Kafka(KafkaDestinationConfig {
                 payload: crate::plan::config::Payload::Record,
-                compression: crate::plan::topology::Compression::None,
-                acks: crate::plan::topology::Acks::All,
+                compression: crate::io::settings::Compression::None,
+                acks: crate::io::settings::Acks::All,
                 stall_after: Duration::from_secs(30),
                 brokers: "k:9092".into(),
                 default_topic: "dlq".into(),
-                service: crate::plan::topology::KafkaService::Kafka,
+                service: crate::io::settings::KafkaService::Kafka,
                 tls: None,
                 buffer_bytes: 16_000_000,
                 props: KafkaProps {
@@ -6086,7 +6085,7 @@ mod tests {
             readers: Vec::new(),
             pool: Vec::new(),
             egress: Vec::new(),
-            refusals: Arc::new(crate::runtime::RefusalRing::default()),
+            refusals: Arc::new(crate::runtime::refusals::RefusalRing::default()),
             streams: Arc::new(crate::streams::Streams::new(
                 0,
                 Vec::new(),
@@ -6415,7 +6414,7 @@ mod tests {
             repo_dir: repo_dir(&state_dir),
             captures: Arc::new(capture::Captures::default()),
             registry: Arc::new(Metrics::new()),
-            secrets: Mutex::new(crate::plan::topology::HeldSecrets::default()),
+            secrets: Mutex::new(crate::topology::secrets::HeldSecrets::default()),
             last_contact: Mutex::new(None),
             heartbeat_failing: Default::default(),
             log_levels: Default::default(),
@@ -8327,7 +8326,7 @@ mod tests {
         supervisor.supervising.lock().incarnation = Some(4);
         supervisor.supervising.lock().listens = vec![heartbeat::Listening {
             source: "in".to_string(),
-            transport: crate::plan::topology::Transport::Tcp,
+            transport: crate::io::settings::Transport::Tcp,
             address: "[::]:8088".parse().unwrap(),
         }];
         *supervisor.commit.lock() = Some("c0ffee".to_string());
@@ -8812,7 +8811,7 @@ mod tests {
         let listening = supervisor.validate(&head).unwrap().listening;
         assert_eq!(listening.len(), 1, "{listening:?}");
         assert_eq!(listening[0].source, "in");
-        assert_eq!(listening[0].transport, crate::plan::topology::Transport::Tcp);
+        assert_eq!(listening[0].transport, crate::io::settings::Transport::Tcp);
         assert_eq!(listening[0].address.port(), 18088);
     }
 
