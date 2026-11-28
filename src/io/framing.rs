@@ -187,6 +187,8 @@ pub(super) fn unreadable(cut: Result<usize, Malformed>) -> Result<(), String> {
 pub(crate) struct Body {
     framer: Framer,
     ended: bool,
+    /// What the body's end framed and is not yet handed out, last first.
+    last: Vec<Vec<u8>>,
 }
 
 impl std::fmt::Debug for Body {
@@ -215,22 +217,26 @@ impl Body {
         Ok(Body {
             framer: Framer::holding(framing, max, check.held),
             ended: false,
+            last: Vec::new(),
         })
     }
 
     /// The next payload, or `None` once there are none left.
     pub(crate) fn next_payload(&mut self) -> Option<Vec<u8>> {
-        if self.ended {
-            return None;
-        }
-        let mut one = Framed::default();
-        // The same bytes framed the same way to their end already, so this framing cannot fail.
-        let more = self.framer.cut_one(&mut one).expect("a body framed whole once");
-        if !more {
+        if !self.ended {
+            let mut one = Framed::default();
+            // The same bytes framed the same way to their end already, so this framing cannot fail.
+            if self.framer.cut_one(&mut one).expect("a body framed whole once") {
+                return one.records.pop().map(|(payload, _)| payload);
+            }
             self.ended = true;
+            // The end can frame several: a line breaker's match held back until more arrives, then what follows it.
             self.framer.finish(&mut one).expect("a body framed whole once");
+            while let Some((payload, _)) = one.records.pop() {
+                self.last.push(payload);
+            }
         }
-        one.records.pop().map(|(payload, _)| payload)
+        self.last.pop()
     }
 
     /// The bytes it holds: all of the body, until it is dropped.
@@ -1203,5 +1209,12 @@ mod tests {
         let framing = Framing::LineBreaker(line_breaker(r"(\x00)"));
         let (cut, partial) = frames_however_split(&framing, b"5 abcdef\x00 \x00g").unwrap();
         assert_eq!((cut, partial), (vec![b"5 abcdef".to_vec(), b"g".to_vec()], 0));
+    }
+    #[test]
+    fn a_body_hands_out_every_payload_its_end_frames() {
+        // The break before the last event is found only once the end shows nothing more follows it.
+        let mut body = Body::new(Framing::LineBreaker(line_breaker(r"(\n)\d")), MAX, b"a\n1".to_vec()).unwrap();
+        let payloads: Vec<_> = std::iter::from_fn(|| body.next_payload()).collect();
+        assert_eq!(payloads, [b"a".to_vec(), b"1".to_vec()]);
     }
 }
