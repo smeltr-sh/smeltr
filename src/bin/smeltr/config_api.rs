@@ -977,7 +977,7 @@ fn refuse_broken_merge_of(writing: &Writing, parts: &[AreaEdits]) -> Result<(), 
         })?;
     }
 
-    let starts = |groups: &[(String, smeltr::plan::topology::TopologyConfig)]| {
+    let starts = |groups: &[(String, smeltr::topology::TopologyConfig)]| {
         let groups: Vec<_> = groups
             .iter()
             .map(|(group, topology)| (group.clone(), topology))

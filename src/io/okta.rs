@@ -6,8 +6,8 @@ use std::time::{Duration, SystemTime};
 
 use super::api::{Answer, Api, First, MAX_ANSWER_BYTES, Page, at_micros, next_link};
 use super::framing::{Body, Framing};
+use crate::io::settings::{ListStart, OktaLogsConfig};
 use crate::logs::stamp;
-use crate::plan::topology::{ListStart, OktaLogsConfig};
 
 /// The most events Okta returns in one page.
 const PAGE: &str = "1000";
@@ -83,7 +83,7 @@ impl Api for OktaLogs {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plan::topology::{OktaSignIn, SecretRef};
+    use crate::io::settings::{OktaSignIn, SecretRef};
 
     fn okta(start: ListStart) -> OktaLogs {
         OktaLogs::new(&OktaLogsConfig {

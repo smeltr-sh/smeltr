@@ -19,11 +19,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use smeltr::format::encoding::Encoding;
 use smeltr::io::framing::Framing;
-use smeltr::io::{CommitMap, Source, SourceRecord, TopicPartition, build_source};
-use smeltr::plan::topology::{
-    Api, ApiMethod, ApiSourceConfig, AppProof, AppSignIn, HeldSecrets, HttpApiConfig, ListStart, OktaLogsConfig,
-    OktaSignIn, SecretRef, Since, SourceConfig, SourceKind, TokenAt,
+use smeltr::io::secrets::HeldSecrets;
+use smeltr::io::settings::{
+    Api, ApiMethod, ApiSourceConfig, AppProof, AppSignIn, HttpApiConfig, ListStart, OktaLogsConfig, OktaSignIn,
+    SecretRef, Since, SourceConfig, SourceKind, TokenAt,
 };
+use smeltr::io::{CommitMap, Source, SourceRecord, TopicPartition, build_source};
 
 use crate::harness::check_decoded;
 use crate::harness::fuzz::{self, Coverage, Rng};

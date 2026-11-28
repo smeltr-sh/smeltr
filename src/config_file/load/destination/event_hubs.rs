@@ -70,7 +70,13 @@ impl DestinationSpec for EventHubsDestinationDto {
                 d.id
             ));
         } else {
-            check_compression_level(&d.id, self.compression, self.compression_level, true, errors);
+            check_compression_level(
+                &d.id,
+                self.compression,
+                self.compression_level,
+                Compressor::Librdkafka,
+                errors,
+            );
         }
     }
 
@@ -95,8 +101,8 @@ impl DestinationSpec for EventHubsDestinationDto {
             props: event_hubs_props(&brokers, connection_string.as_ref(), sign_in),
             brokers,
             default_topic: default_event_hub.clone(),
-            compression: compression.to_plan(*compression_level),
-            acks: crate::plan::topology::Acks::All,
+            compression: compression.to_plan(*compression_level, Compressor::Librdkafka),
+            acks: crate::io::settings::Acks::All,
             service: KafkaService::EventHubs,
             avro: avro_write(*format, schema_registry),
         })

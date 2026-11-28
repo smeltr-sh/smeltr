@@ -19,8 +19,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 use smeltr::io::kafka::KafkaSource;
+use smeltr::io::secrets::HeldSecrets;
+use smeltr::io::settings::{Compression, DestinationKind, KafkaService, SourceKind};
 use smeltr::io::{CommitMap, Destination, Dispatched, OutgoingRecord, OwnedRecord, Source, TopicPartition};
-use smeltr::plan::topology::{Compression, DestinationKind, HeldSecrets, KafkaService, SourceKind};
 
 /// The emulator's published connection string, the same on every install.
 const CONNECTION_STRING: &str = "Endpoint=sb://localhost;SharedAccessKeyName=RootManageSharedAccessKey;\
@@ -181,7 +182,7 @@ fn write(
         return Err(format!("loaded as {:?}", config.service));
     }
     let metrics = smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "fuzz");
-    let mut dest = crate::harness::kafka_destination(&system.topology.destinations[0], metrics, secrets)
+    let mut dest = smeltr::io::kafka::KafkaDestination::new(&system.topology.destinations[0], metrics, secrets)
         .map_err(|e| format!("building: {e}"))?;
 
     let marker = format!("{}-{seed}:", std::process::id());

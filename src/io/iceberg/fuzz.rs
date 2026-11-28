@@ -50,8 +50,8 @@ use crate::io::iceberg::metadata::{
 use crate::io::iceberg::transform::apply;
 use crate::io::parquet::{Chunk, Columns};
 use crate::io::parquet_variant::tests::read as read_variant;
+use crate::io::settings::{Compression, DestinationConfig, SecretRef};
 use crate::io::{BatchCompletion, Destination, Dispatched, OwnedRecord};
-use crate::plan::topology::{Compression, SecretRef};
 
 /// The seeds a run takes.
 const SEEDS: std::ops::Range<u64> = 1..241;
@@ -1092,7 +1092,7 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
     }
     let (compression, codec) = *rng.pick(&[
         (Compression::None, "none"),
-        (Compression::Gzip(6), "gzip"),
+        (Compression::Gzip(crate::io::settings::GzipLevel::Zlib(6)), "gzip"),
         (Compression::Snappy, "snappy"),
         (Compression::Lz4(0), "lz4"),
         (Compression::Zstd(3), "zstd"),
@@ -1101,7 +1101,13 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
     let compression = match compression.level() {
         Some(_) if codec != "lz4" && rng.chance(2) => {
             reached.push("compression level".into());
-            compression.at(1 + rng.below(9) as u8)
+            // The parquet writer's levels.
+            let level = 1 + rng.below(9) as u8;
+            match compression {
+                Compression::Gzip(_) => Compression::Gzip(crate::io::settings::GzipLevel::Zlib(level)),
+                Compression::Zstd(_) => Compression::Zstd(level),
+                other => other,
+            }
         }
         _ => compression,
     };
@@ -1148,7 +1154,7 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
     let d = DestinationConfig {
         id: crate::core::id::DestId::new(0),
         name: "d".into(),
-        kind: crate::plan::topology::DestinationKind::Iceberg(config.clone()),
+        kind: crate::io::settings::DestinationKind::Iceberg(config.clone()),
         on_reject: crate::plan::config::Answer::Block,
         tls: None,
         buffer_bytes: (4 << 20) + rng.below(4 << 20),

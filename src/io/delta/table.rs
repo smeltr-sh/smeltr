@@ -38,13 +38,14 @@ use crate::io::files::{
     CommitError, Committer, DataFile, FileConfig, FileDestination, Lost, MAX_CONFLICT_RETRIES, ParquetFormat,
     Partition, Partitioner,
 };
+use crate::io::secrets::HeldSecrets;
+use crate::io::settings::{DeltaDestinationConfig, DestinationConfig, Records, UnityCatalogTable};
 use crate::io::table::{
     Kind, Literal, ROW_GROUP_BYTES, column_at, column_stats, iso_date, one_record, read, url_encode,
 };
 use crate::io::vended::Vended;
 use crate::io::{IoError, OwnedRecord, objects, parquet};
 use crate::ops::civil::MICROS_PER_DAY;
-use crate::plan::topology::{DeltaDestinationConfig, DestinationConfig, HeldSecrets, Records, UnityCatalogTable};
 
 /// The writer features of a table this writer can write. A table needing any other is refused.
 const WRITER_FEATURES: [&str; 19] = [
@@ -1809,7 +1810,7 @@ mod tests {
 
         let mut writer = parquet::FileWriter::open(
             &schema,
-            &parquet::WriteOptions::from(crate::plan::topology::Compression::None),
+            &parquet::WriteOptions::from(crate::io::settings::Compression::None),
         );
         writer.write(&rows);
         let (bytes, footer) = writer.finish();
@@ -1999,7 +2000,7 @@ mod tests {
         assert_eq!(partition.path, ["p=x"]);
         assert_eq!(partition.values, [("p".to_string(), "x".to_string())]);
 
-        let options = parquet::WriteOptions::from(crate::plan::topology::Compression::None);
+        let options = parquet::WriteOptions::from(crate::io::settings::Compression::None);
         let mut writer = parquet::FileWriter::of_partition(&schema, &options, &partition.values);
         writer.write(&rows);
         let (bytes, footer) = writer.finish();

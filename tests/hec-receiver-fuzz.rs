@@ -18,8 +18,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use smeltr::io::line_breaker::LineBreaker;
+use smeltr::io::settings::{ConnectionLimits, HecReceiverConfig, Receiver};
 use smeltr::io::{Source, SourceRecord};
-use smeltr::plan::topology::{ConnectionLimits, HecReceiverConfig, Receiver, SourceMeta};
+use smeltr::plan::fields::SourceMeta;
 
 use crate::harness::docker::{Container, Hook, Scratch, container_logs, share};
 use crate::harness::fuzz::{self, Coverage, Rng};

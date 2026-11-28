@@ -19,7 +19,7 @@ use std::task::{Context, Poll};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use crate::plan::topology::Transport;
+use crate::io::settings::Transport;
 
 /// One thing that arrived at a receiver: a read of a connection or a datagram, before any framing, or a connection the
 /// receiver closed before reading it.

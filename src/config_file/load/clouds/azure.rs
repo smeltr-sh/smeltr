@@ -3,7 +3,8 @@
 use super::super::{ItemErrors, QUEUE_NAME_MAX, azure_dials, blank, check_entra_sign_in, check_queue, to_azure_access};
 use super::{AccessDto, AnnouncedDto, ContainerDto, DefaultEncryptionDto, NameRule, QueueDto, plain_name};
 use crate::config_file::dto::{AZURE_ENDPOINT, AzureAccessDto, MaxDeliveries, SecretRefDto, VisibilitySecs};
-use crate::plan::topology::{AzureStore, Cloud, ListPlace, ObjectQueue, SourceMeta};
+use crate::io::settings::{AzureStore, Cloud, ListPlace, ObjectQueue};
+use crate::plan::fields::SourceMeta;
 use serde::{Deserialize, Serialize};
 
 impl AccessDto for AzureAccessDto {

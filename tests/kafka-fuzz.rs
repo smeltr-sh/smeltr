@@ -36,8 +36,8 @@ use rdkafka::producer::{BaseProducer, BaseRecord, Producer};
 use rdkafka::util::Timeout;
 use smeltr::format::encoding::Encoding;
 use smeltr::io::kafka::{Clients, KafkaSource};
+use smeltr::io::settings::{KafkaService, KafkaSourceConfig, SourceConfig, SourceKind, StartPosition, StopPosition};
 use smeltr::io::{CommitMap, Source, SourceRecord, TopicPartition};
-use smeltr::plan::topology::{KafkaService, KafkaSourceConfig, SourceConfig, SourceKind, StartPosition, StopPosition};
 
 use crate::harness::fuzz::{self, Coverage, Rng};
 use crate::live;
@@ -1360,7 +1360,7 @@ fn hub_execute(plan: &HubPlan, namespace: &str) -> Result<BTreeSet<&'static str>
     };
     let stop = plan.stop.map(|_| cut.as_slice());
 
-    let mut secrets = smeltr::plan::topology::HeldSecrets::default();
+    let mut secrets = smeltr::io::secrets::HeldSecrets::default();
     secrets.set_stored([("event-hubs".to_string(), 1, EVENT_HUBS_EMULATOR.to_string())]);
     let mut reader = HubReader {
         source: KafkaSource::new(config, loaded.tls.as_ref(), &secrets)

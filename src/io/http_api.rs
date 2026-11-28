@@ -7,9 +7,9 @@ use std::time::SystemTime;
 
 use super::api::{Answer, Api, First, MAX_ANSWER_BYTES, Page, at_micros, next_link};
 use super::framing::{Body, Framing};
+use crate::io::settings::{HttpApiConfig, ListStart, Since};
 use crate::logs::stamp;
 use crate::ops::timeparse::parse_with_format;
-use crate::plan::topology::{HttpApiConfig, ListStart, Since};
 
 pub(crate) struct HttpApi {
     url: reqwest::Url,
@@ -84,7 +84,7 @@ mod tests {
     fn config(framing: Framing, since: Option<Since>) -> HttpApiConfig {
         HttpApiConfig {
             url: "https://api.x/events?limit=100".into(),
-            method: crate::plan::topology::ApiMethod::Get,
+            method: crate::io::settings::ApiMethod::Get,
             body: None,
             headers: Vec::new(),
             credentials: Vec::new(),
