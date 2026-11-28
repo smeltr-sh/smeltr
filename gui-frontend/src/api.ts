@@ -2791,7 +2791,7 @@ export function runTests(
 //
 // Where a sample's records would go: which routes match, what each matched
 // pipeline produces, and which destinations the delivery rules choose
-// (`runtime::preview_routes`). Distinct from `preview/pipeline`, which runs one
+// (`runtime::preview::preview_routes`). Distinct from `preview/pipeline`, which runs one
 // pipeline over a sample and answers rows in, rows out.
 
 /** One document a route produced, and where it would go. */

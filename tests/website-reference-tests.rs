@@ -17,8 +17,8 @@ use smeltr::ops::stdfuncs;
 use smeltr::ops::{BinOp, UnOp};
 use smeltr::plan::compile::compile;
 use smeltr::plan::config::PipelineConfig;
+use smeltr::plan::fields::{Placement, SourceMeta};
 use smeltr::plan::output::{run_to_json, run_to_json_marked};
-use smeltr::plan::topology::{Placement, SourceMeta};
 
 use crate::harness;
 use crate::harness::receiver::free_loopback;

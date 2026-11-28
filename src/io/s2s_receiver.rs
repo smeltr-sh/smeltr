@@ -33,7 +33,7 @@ use super::line_breaker::{self, BREAK_SLACK, LineBreaker, Searched};
 use super::receiver::{Closed, Connection, Cutter, Held, Inlet, STREAM_STEP};
 use super::s2s::{self, Decoder, Escapes, Event, Format, Inflate, Key, Message, Value};
 use crate::core::variant;
-use crate::plan::topology::S2sReceiverConfig;
+use crate::io::settings::S2sReceiverConfig;
 
 /// How long a channel of a connection with acks may go without a chunk before the bytes it holds are its last event:
 /// a file that stopped mid-line. A forwarder whose window a held line fills sends heartbeats instead, which ack the

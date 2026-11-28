@@ -994,7 +994,7 @@ mod tests {
         );
         let columns: Vec<_> = taken.into_iter().map(|(c, _)| c).collect();
         let meta =
-            crate::plan::topology::SourceMeta::of_columns(&columns).expect("a sample reads its `__capture` columns");
+            crate::plan::fields::SourceMeta::of_columns(&columns).expect("a sample reads its `__capture` columns");
         assert!(
             meta.fields().any(|(name, _)| name == "__capture.config"),
             "a pipeline reads them"

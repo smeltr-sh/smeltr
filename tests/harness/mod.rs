@@ -29,8 +29,8 @@ use smeltr::core::error::ErrorSink;
 use smeltr::core::id::{FunctionId, SlotId};
 use smeltr::plan::compile::{Plan, compile};
 use smeltr::plan::config::{CompileError, FunctionConfig, FunctionKind, PipelineConfig, Step};
+use smeltr::plan::fields::SourceMeta;
 use smeltr::plan::output::run_to_json;
-use smeltr::plan::topology::SourceMeta;
 
 // What `src/fake.rs` reaches the library through.
 use smeltr::{io, plan, sync};
