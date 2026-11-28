@@ -779,7 +779,7 @@ impl SourceMeta {
     }
 
     /// Whether this source's record is `_raw`: each payload read as text in the source's text encoding.
-    pub fn raw_record(&self) -> bool {
+    pub(crate) fn raw_record(&self) -> bool {
         self.reads_text() && !self.record.is_empty()
     }
 
@@ -797,7 +797,7 @@ impl SourceMeta {
     /// Whether this source hands over each record's payload as it read it, as `__source.bytes`: its batches are
     /// payloads, which transform decodes into its record by its format. A source that does not hands over its
     /// record's columns.
-    pub fn reads_bytes(&self) -> bool {
+    pub(crate) fn reads_bytes(&self) -> bool {
         self.source.iter().any(|(name, _)| *name == SOURCE_BYTES)
     }
 
@@ -1043,11 +1043,11 @@ pub struct DecodedBatch {
     /// What `SourceMeta::decode` noted while building them.
     pub noted: Vec<Noted>,
     /// What decoding a payload's text repaired or guessed, by row.
-    pub repairs: Vec<(u32, ExceptionKind)>,
+    pub(crate) repairs: Vec<(u32, ExceptionKind)>,
     /// The writers' schemas an Avro source's payloads were decoded with.
-    pub writers: Option<std::sync::Arc<crate::io::avro::Writers>>,
+    pub(crate) writers: Option<std::sync::Arc<crate::io::avro::Writers>>,
     /// Of them, the one its last payload that read was read with.
-    pub writer: Option<std::sync::Arc<crate::io::avro::Parsed>>,
+    pub(crate) writer: Option<std::sync::Arc<crate::io::avro::Parsed>>,
 }
 
 impl SourceMeta {
@@ -1095,7 +1095,7 @@ impl DecodedBatch {
     /// Puts the record's fields and each `__source` field `wanted` names into `batch`, a route's. They are copied, or
     /// moved when `last` says nothing reads them here again, but for each record field `kept` names: a destination
     /// reads its bytes here. Returns what was noted against the slots it put.
-    pub fn give(
+    pub(crate) fn give(
         &mut self,
         batch: &mut Batch,
         meta: &SourceMeta,
@@ -1104,8 +1104,7 @@ impl DecodedBatch {
         kept: &[bool],
         pool: &mut crate::core::buffer::BufferPool,
     ) -> Vec<Noted> {
-        let record =
-            (0..meta.record_len()).map(|field| crate::core::id::SlotId::at(crate::core::batch::PREFIX_SLOTS + field));
+        let record = (0..meta.record_len()).map(record_slot);
         let source = (0..meta.source.len())
             .filter(|field| wanted(*field))
             .map(|field| meta.source_slot(field));
@@ -1125,7 +1124,7 @@ impl DecodedBatch {
     /// The record's fields, as columns under the names `meta` declares for them.
     fn record<'a>(&'a self, meta: &'a SourceMeta) -> crate::format::record::RecordView<'a> {
         crate::format::record::RecordView::from_places(meta.record.iter().enumerate().map(|(field, (entry, _))| {
-            let slot = crate::core::id::SlotId::at(crate::core::batch::PREFIX_SLOTS + field);
+            let slot = record_slot(field);
             (entry.place(), self.batch.peek(slot))
         }))
     }
@@ -1142,22 +1141,22 @@ impl DecodedBatch {
 
     /// The text of row `row`'s field `field`, as a destination writing one field's text takes it. `None` for a
     /// field the record does not have, or a null.
-    pub fn record_text(&self, meta: &SourceMeta, row: usize, field: &str) -> Option<Vec<u8>> {
+    pub(crate) fn record_text(&self, meta: &SourceMeta, row: usize, field: &str) -> Option<Vec<u8>> {
         self.record(meta).text(field, row).map(String::into_bytes)
     }
 
     /// The bytes of row `row`'s field `field`, a `bytes` field of its record, as a destination writing that field's
     /// bytes takes them. `None` for a null, or for a field the record does not have (loading refuses a destination
     /// that names one, `check_bytes_fields`).
-    pub fn record_bytes(&self, meta: &SourceMeta, row: usize, field: &str) -> Option<Vec<u8>> {
+    pub(crate) fn record_bytes(&self, meta: &SourceMeta, row: usize, field: &str) -> Option<Vec<u8>> {
         let bytes = |(entry, t): &(Entry, DataType)| entry.field() == Some(field) && *t == DataType::Bytes;
-        let slot = crate::core::id::SlotId::at(crate::core::batch::PREFIX_SLOTS + meta.record.iter().position(bytes)?);
+        let slot = record_slot(meta.record.iter().position(bytes)?);
         let column = self.batch.peek(slot);
         (column.is_valid(row)).then(|| column.varlen().expect("a bytes column").get(row).to_vec())
     }
 
     /// Each record's `_raw`, or no text for a record that has none.
-    pub fn raw(&self, meta: &SourceMeta) -> Vec<&str> {
+    pub(crate) fn raw(&self, meta: &SourceMeta) -> Vec<&str> {
         let rows = self.batch.rows();
         if !meta.raw_record() {
             return vec![""; rows];
@@ -3575,7 +3574,6 @@ impl CompiledTopology {
         kept
     }
 
-    /// Every field a destination writes as text, each once, sorted.
     /// By `meta`'s record field, whether a destination writes it as bytes, as the source read it.
     pub(crate) fn kept_bytes(&self, meta: &SourceMeta) -> Vec<bool> {
         let written =
@@ -3585,6 +3583,7 @@ impl CompiledTopology {
             .collect()
     }
 
+    /// Every field a destination writes as text, each once, sorted.
     pub(crate) fn text_fields(&self) -> Vec<String> {
         let mut fields: Vec<String> = Vec::new();
         for p in self.payloads.values() {
