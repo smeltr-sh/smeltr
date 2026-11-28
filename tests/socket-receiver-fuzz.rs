@@ -57,7 +57,6 @@ const FRAMINGS: &[&str] = &[
     "lengthPrefix",
     "fixed",
     "object",
-    "jsonArray",
 ];
 
 /// A line breaker that ends each event with a NUL.
@@ -92,7 +91,6 @@ fn random_framing(rng: &mut Rng, max: usize, labels: &mut Vec<String>) -> Framin
             })
         }
         "fixed" => Framing::Fixed(1 + rng.below(max.min(256))),
-        "jsonArray" => Framing::JsonArray(String::new()),
         _ => Framing::Object,
     }
 }
@@ -341,28 +339,6 @@ fn connection(rng: &mut Rng, n: usize, framing: &Framing, max: usize, labels: &m
                 }
             }
         }
-        Framing::JsonArray(_) => {
-            bytes.push(b'[');
-            for i in 0..records {
-                if i > 0 {
-                    bytes.extend_from_slice(rng.pick(&[&b","[..], b", ", b",\n "]));
-                }
-                let element = match rng.below(8) {
-                    0 => {
-                        labels.push("a frame over the limit".into());
-                        format!("\"{}\"", "o".repeat(max + rng.below(max)))
-                    }
-                    1 => format!(r#"{{"n": {n}, "i": {i}, "a": ["]", {{}}]}}"#),
-                    _ => format!("\"c{n} r{i} \\\" ]\""),
-                };
-                bytes.extend(element.as_bytes());
-                taken.push(element.as_bytes()[..element.len().min(max)].to_vec());
-            }
-            bytes.push(b']');
-            if records > 0 {
-                labels.push("a JSON array".into());
-            }
-        }
         Framing::Syslog(_) => unreachable!("a socket receiver draws no syslog framing"),
     }
     let pieces = pieces(rng, bytes.len(), labels);
@@ -516,7 +492,6 @@ fn options(ipv6: bool) -> impl Iterator<Item = String> {
             "a header before the length",
             "a blank line",
             "escaped lines",
-            "a JSON array",
             "an unterminated last frame",
             "a frame over the limit",
             "a length shorter than its header",
@@ -742,21 +717,11 @@ fn bulk(framing: &Framing, max: usize) -> (Vec<u8>, Vec<Vec<u8>>) {
                 taken.push(frame);
                 continue;
             }
-            Framing::JsonArray(_) => {
-                bytes.push(if i == 0 { b'[' } else { b',' });
-                let element = [b"\"".as_slice(), &message, b"\""].concat();
-                bytes.extend(&element);
-                taken.push(element);
-                continue;
-            }
             Framing::Object | Framing::Syslog(_) => unreachable!("no bulk for one record"),
         }
         let mut kept = message;
         kept.truncate(max);
         taken.push(kept);
-    }
-    if matches!(framing, Framing::JsonArray(_)) {
-        bytes.push(b']');
     }
     (bytes, taken)
 }

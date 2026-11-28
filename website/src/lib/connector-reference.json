@@ -643,10 +643,6 @@
               {
                 "value": "syslog",
                 "what": "Gives one record per syslog message (RFC 6587): one that starts with a digit 1 to 9 is counted by the length before it, and any other ends at a line end, or where `lineBreaker` ends it."
-              },
-              {
-                "value": "jsonArray",
-                "what": "Gives one record per element of the JSON array at `arrayAt`."
               }
             ]
           },
@@ -680,13 +676,6 @@
             "absent": "none",
             "examples": [64, 512],
             "what": "How many bytes every record is, for framing `fixed`, and required there."
-          },
-          {
-            "name": "arrayAt",
-            "type": "string",
-            "absent": "the object is the array",
-            "examples": ["/Records"],
-            "what": "The [JSON pointer](https://www.rfc-editor.org/rfc/rfc6901) to the array `jsonArray` framing reads, such as `/Records`. Where the pointer finds nothing, or `null`, there are no records. A value there that is not an array is refused. Only with framing `jsonArray`."
           },
           {
             "name": "certificate",
@@ -837,7 +826,6 @@
               "lineBreaker",
               "lengthPrefix",
               "fixedBytes",
-              "arrayAt",
               "certificate",
               "trustedAuthorities",
               "trustPublic"
@@ -932,10 +920,6 @@
               {
                 "value": "syslog",
                 "what": "Gives one record per syslog message (RFC 6587): one that starts with a digit 1 to 9 is counted by the length before it, and any other ends at a line end, or where `lineBreaker` ends it."
-              },
-              {
-                "value": "jsonArray",
-                "what": "Gives one record per element of the JSON array at `arrayAt`."
               }
             ]
           },
@@ -969,13 +953,6 @@
             "absent": "none",
             "examples": [64, 512],
             "what": "How many bytes every record is, for framing `fixed`, and required there."
-          },
-          {
-            "name": "arrayAt",
-            "type": "string",
-            "absent": "the object is the array",
-            "examples": ["/Records"],
-            "what": "The [JSON pointer](https://www.rfc-editor.org/rfc/rfc6901) to the array `jsonArray` framing reads, such as `/Records`. Where the pointer finds nothing, or `null`, there are no records. A value there that is not an array is refused. Only with framing `jsonArray`."
           },
           {
             "name": "certificate",
@@ -1172,7 +1149,6 @@
               "lineBreaker",
               "lengthPrefix",
               "fixedBytes",
-              "arrayAt",
               "certificate",
               "trustedAuthorities",
               "trustPublic",
@@ -1257,10 +1233,6 @@
               {
                 "value": "syslog",
                 "what": "Gives one record per syslog message (RFC 6587): one that starts with a digit 1 to 9 is counted by the length before it, and any other ends at a line end, or where `lineBreaker` ends it."
-              },
-              {
-                "value": "jsonArray",
-                "what": "Gives one record per element of the JSON array at `arrayAt`."
               }
             ]
           },
@@ -1294,13 +1266,6 @@
             "absent": "none",
             "examples": [64, 512],
             "what": "How many bytes every record is, for framing `fixed`, and required there."
-          },
-          {
-            "name": "arrayAt",
-            "type": "string",
-            "absent": "the object is the array",
-            "examples": ["/Records"],
-            "what": "The [JSON pointer](https://www.rfc-editor.org/rfc/rfc6901) to the array `jsonArray` framing reads, such as `/Records`. Where the pointer finds nothing, or `null`, there are no records. A value there that is not an array is refused. Only with framing `jsonArray`."
           },
           {
             "name": "certificate",
@@ -1457,7 +1422,6 @@
               "lineBreaker",
               "lengthPrefix",
               "fixedBytes",
-              "arrayAt",
               "certificate",
               "trustedAuthorities",
               "trustPublic",
@@ -1587,10 +1551,6 @@
               {
                 "value": "syslog",
                 "what": "Gives one record per syslog message (RFC 6587): one that starts with a digit 1 to 9 is counted by the length before it, and any other ends at a line end, or where `lineBreaker` ends it."
-              },
-              {
-                "value": "jsonArray",
-                "what": "Gives one record per element of the JSON array at `arrayAt`."
               }
             ]
           },
@@ -1624,13 +1584,6 @@
             "absent": "none",
             "examples": [64, 512],
             "what": "How many bytes every record is, for framing `fixed`, and required there."
-          },
-          {
-            "name": "arrayAt",
-            "type": "string",
-            "absent": "the object is the array",
-            "examples": ["/Records"],
-            "what": "The [JSON pointer](https://www.rfc-editor.org/rfc/rfc6901) to the array `jsonArray` framing reads, such as `/Records`. Where the pointer finds nothing, or `null`, there are no records. A value there that is not an array is refused. Only with framing `jsonArray`."
           },
           {
             "name": "certificate",
@@ -1803,7 +1756,6 @@
               "lineBreaker",
               "lengthPrefix",
               "fixedBytes",
-              "arrayAt",
               "certificate",
               "trustedAuthorities",
               "trustPublic",
@@ -1923,10 +1875,6 @@
               {
                 "value": "syslog",
                 "what": "Gives one record per syslog message (RFC 6587): one that starts with a digit 1 to 9 is counted by the length before it, and any other ends at a line end, or where `lineBreaker` ends it."
-              },
-              {
-                "value": "jsonArray",
-                "what": "Gives one record per element of the JSON array at `arrayAt`."
               }
             ]
           },
@@ -1960,13 +1908,6 @@
             "absent": "none",
             "examples": [64, 512],
             "what": "How many bytes every record is, for framing `fixed`, and required there."
-          },
-          {
-            "name": "arrayAt",
-            "type": "string",
-            "absent": "the file is the array",
-            "examples": ["/data"],
-            "what": "The [JSON pointer](https://www.rfc-editor.org/rfc/rfc6901) to the array `jsonArray` framing reads, such as `/data`. Where the pointer finds nothing, or `null`, there are no records. A value there that is not an array is refused. Only with framing `jsonArray`."
           },
           {
             "name": "afterCommit",
@@ -2098,7 +2039,6 @@
               "lineBreaker",
               "lengthPrefix",
               "fixedBytes",
-              "arrayAt",
               "afterCommit",
               "movePrefix"
             ]
@@ -2221,10 +2161,6 @@
               {
                 "value": "syslog",
                 "what": "Gives one record per syslog message (RFC 6587): one that starts with a digit 1 to 9 is counted by the length before it, and any other ends at a line end, or where `lineBreaker` ends it."
-              },
-              {
-                "value": "jsonArray",
-                "what": "Gives one record per element of the JSON array at `arrayAt`."
               }
             ]
           },
@@ -2258,13 +2194,6 @@
             "absent": "none",
             "examples": [64, 512],
             "what": "How many bytes every record is, for framing `fixed`, and required there."
-          },
-          {
-            "name": "arrayAt",
-            "type": "string",
-            "absent": "the object is the array",
-            "examples": ["/Records"],
-            "what": "The [JSON pointer](https://www.rfc-editor.org/rfc/rfc6901) to the array `jsonArray` framing reads, such as `/Records`. Where the pointer finds nothing, or `null`, there are no records. A value there that is not an array is refused. Only with framing `jsonArray`."
           },
           {
             "name": "certificate",
@@ -2398,7 +2327,6 @@
               "lineBreaker",
               "lengthPrefix",
               "fixedBytes",
-              "arrayAt",
               "certificate",
               "trustedAuthorities",
               "trustPublic"
@@ -2468,10 +2396,6 @@
               {
                 "value": "syslog",
                 "what": "Gives one record per syslog message (RFC 6587): one that starts with a digit 1 to 9 is counted by the length before it, and any other ends at a line end, or where `lineBreaker` ends it."
-              },
-              {
-                "value": "jsonArray",
-                "what": "Gives one record per element of the JSON array at `arrayAt`."
               }
             ]
           },
@@ -2505,13 +2429,6 @@
             "absent": "none",
             "examples": [64, 512],
             "what": "How many bytes every record is, for framing `fixed`, and required there."
-          },
-          {
-            "name": "arrayAt",
-            "type": "string",
-            "absent": "the object is the array",
-            "examples": ["/Records"],
-            "what": "The [JSON pointer](https://www.rfc-editor.org/rfc/rfc6901) to the array `jsonArray` framing reads, such as `/Records`. Where the pointer finds nothing, or `null`, there are no records. A value there that is not an array is refused. Only with framing `jsonArray`."
           },
           {
             "name": "certificate",
@@ -2629,7 +2546,6 @@
               "lineBreaker",
               "lengthPrefix",
               "fixedBytes",
-              "arrayAt",
               "certificate",
               "trustedAuthorities",
               "trustPublic"
@@ -2806,7 +2722,7 @@
             "name": "framing",
             "type": "string",
             "absent": "object",
-            "examples": ["jsonArray"],
+            "examples": ["lines"],
             "what": "How an answer becomes records.",
             "values": [
               {
@@ -2832,10 +2748,6 @@
               {
                 "value": "syslog",
                 "what": "Gives one record per syslog message (RFC 6587): one that starts with a digit 1 to 9 is counted by the length before it, and any other ends at a line end, or where `lineBreaker` ends it."
-              },
-              {
-                "value": "jsonArray",
-                "what": "Gives one record per element of the JSON array at `arrayAt`."
               }
             ]
           },
@@ -2869,13 +2781,6 @@
             "absent": "none",
             "examples": [64, 512],
             "what": "How many bytes every record is, for framing `fixed`, and required there."
-          },
-          {
-            "name": "arrayAt",
-            "type": "string",
-            "absent": "the answer is the array",
-            "examples": ["/data", "/result/items"],
-            "what": "The [JSON pointer](https://www.rfc-editor.org/rfc/rfc6901) to the array `jsonArray` framing reads, such as `/data`. Where the pointer finds nothing, or `null`, there are no records. A value there that is not an array is refused. Only with framing `jsonArray`."
           },
           {
             "name": "followLinks",
@@ -2940,7 +2845,6 @@
               "lineBreaker",
               "lengthPrefix",
               "fixedBytes",
-              "arrayAt",
               "followLinks",
               "sinceParam"
             ]
@@ -3575,7 +3479,7 @@
             "name": "framing",
             "type": "string",
             "absent": "object",
-            "examples": ["jsonArray"],
+            "examples": ["lines"],
             "what": "How a request body becomes records.",
             "values": [
               {
@@ -3601,10 +3505,6 @@
               {
                 "value": "syslog",
                 "what": "Gives one record per syslog message (RFC 6587): one that starts with a digit 1 to 9 is counted by the length before it, and any other ends at a line end, or where `lineBreaker` ends it."
-              },
-              {
-                "value": "jsonArray",
-                "what": "Gives one record per element of the JSON array at `arrayAt`."
               }
             ]
           },
@@ -3638,13 +3538,6 @@
             "absent": "none",
             "examples": [64, 512],
             "what": "How many bytes every record is, for framing `fixed`, and required there."
-          },
-          {
-            "name": "arrayAt",
-            "type": "string",
-            "absent": "the body is the array",
-            "examples": ["/events", "/records"],
-            "what": "The [JSON pointer](https://www.rfc-editor.org/rfc/rfc6901) to the array `jsonArray` framing reads, such as `/events`. Where the pointer finds nothing, or `null`, there are no records. A value there that is not an array is refused. Only with framing `jsonArray`."
           },
           {
             "name": "maxRequestBytes",
@@ -3692,8 +3585,7 @@
               "framing",
               "lineBreaker",
               "lengthPrefix",
-              "fixedBytes",
-              "arrayAt"
+              "fixedBytes"
             ]
           },
           {
@@ -4212,10 +4104,6 @@
               {
                 "value": "syslog",
                 "what": "Gives one record per syslog message (RFC 6587): one that starts with a digit 1 to 9 is counted by the length before it, and any other ends at a line end, or where `lineBreaker` ends it. A sender may mix them. Over UDP, one record per datagram, a line end that closes it dropped."
-              },
-              {
-                "value": "jsonArray",
-                "what": "Gives one record per element of the JSON array at `arrayAt`."
               }
             ]
           },
@@ -4249,13 +4137,6 @@
             "absent": "none",
             "examples": [64, 512],
             "what": "How many bytes every message is, for framing `fixed`, and required there."
-          },
-          {
-            "name": "arrayAt",
-            "type": "string",
-            "absent": "what a sender sends is the array",
-            "examples": ["/data"],
-            "what": "The [JSON pointer](https://www.rfc-editor.org/rfc/rfc6901) to the array `jsonArray` framing reads, such as `/data`. Where the pointer finds nothing, or `null`, there are no records. A value there that is not an array is refused. Only with framing `jsonArray`."
           },
           {
             "name": "allowFrom",
@@ -4358,7 +4239,6 @@
               "lineBreaker",
               "lengthPrefix",
               "fixedBytes",
-              "arrayAt",
               "allowFrom"
             ]
           },
@@ -5998,6 +5878,21 @@
             "what": "The store's remote_write endpoint, `http://` or `https://`. It sends a credential only over `https://`, or to localhost."
           },
           {
+            "name": "zoneUrls",
+            "type": "map",
+            "absent": "none",
+            "examples": [
+              {
+                "us-east-1a": "https://prometheus-a.example.com/api/v1/write"
+              },
+              {
+                "us-east-1a": "https://prometheus-a.example.com/api/v1/write",
+                "us-east-1b": "https://prometheus-b.example.com/api/v1/write"
+              }
+            ],
+            "what": "An address per zone. A worker in a listed [zone](/docs/reference#settings) sends there instead of `url`."
+          },
+          {
             "name": "version",
             "type": "string",
             "default": "1.0",
@@ -6102,7 +5997,8 @@
               "inFlight",
               "maxRequestBytes",
               "bufferBytes",
-              "stallAfterSecs"
+              "stallAfterSecs",
+              "zoneUrls"
             ]
           }
         ]
@@ -6118,6 +6014,21 @@
             "required": true,
             "examples": ["https://otel-collector.example.com:4318"],
             "what": "The OTLP endpoint, `http://` or `https://`. Each request goes to the signal's path added to this URL: `/v1/logs`, `/v1/metrics` or `/v1/traces`. It sends a credential only over `https://`, or to localhost."
+          },
+          {
+            "name": "zoneUrls",
+            "type": "map",
+            "absent": "none",
+            "examples": [
+              {
+                "us-east-1a": "https://otel-collector-a.example.com:4318"
+              },
+              {
+                "us-east-1a": "https://otel-collector-a.example.com:4318",
+                "us-east-1b": "https://otel-collector-b.example.com:4318"
+              }
+            ],
+            "what": "An endpoint per zone. A worker in a listed [zone](/docs/reference#settings) sends there instead of `url`, with the signal's path added as it is to `url`."
           },
           {
             "name": "signal",
@@ -6258,7 +6169,8 @@
               "inFlight",
               "maxRequestBytes",
               "bufferBytes",
-              "stallAfterSecs"
+              "stallAfterSecs",
+              "zoneUrls"
             ]
           }
         ]

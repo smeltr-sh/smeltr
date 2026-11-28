@@ -37,7 +37,8 @@ fn config(format: ObjectFormat, compression: Compression) -> ObjectsDestinationC
         tls: None,
         in_flight: 1,
         max_object_bytes: 1024 * 1024,
-        buffer_bytes: 1024 * 1024,
+        // Twice what a zstd stream at level 3 holds.
+        buffer_bytes: 8 * 1024 * 1024,
         stall_after: Duration::from_secs(5),
         file_interval: Duration::from_secs(60),
     }

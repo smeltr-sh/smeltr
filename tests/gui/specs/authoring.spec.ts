@@ -3484,8 +3484,7 @@ test('A10: an HTTP API source is added from its form, reading an array and askin
   await dialog.getByRole('button', { name: '+ credential' }).click();
   await dialog.getByRole('textbox', { name: 'header name' }).fill('Authorization');
   await dialog.getByRole('combobox', { name: /source$/ }).selectOption('events-token');
-  await dialog.getByRole('combobox', { name: /^framing/ }).selectOption('jsonArray');
-  await dialog.getByRole('textbox', { name: /^array at/ }).fill('/data');
+  await dialog.getByRole('combobox', { name: /^framing/ }).selectOption('lines');
   await dialog.getByRole('combobox', { name: /^pages/ }).selectOption('follow');
   await dialog.getByRole('textbox', { name: /^since parameter/ }).fill('since');
   await dialog.screenshot({ path: test.info().outputPath('http-api-source-form.png') });
@@ -3501,8 +3500,7 @@ test('A10: an HTTP API source is added from its form, reading an array and askin
       type: 'httpApi',
       url: 'https://api.example.com/v1/events',
       credentials: { Authorization: { secret: 'events-token', version: 1 } },
-      framing: 'jsonArray',
-      arrayAt: '/data',
+      framing: 'lines',
       followLinks: true,
       sinceParam: 'since',
     },
@@ -4379,6 +4377,62 @@ test('A10: an Elasticsearch destination sends from each zone to its own address,
     },
   ]);
 });
+
+// A10, sources and destinations from a form.
+for (const [kind, button, url, zoneA, zoneB] of [
+  [
+    'otlp',
+    'OTLP',
+    'https://otel-collector.internal:4318',
+    'https://otel-collector-a.internal:4318',
+    'https://otel-collector-b.internal:4318',
+  ],
+  [
+    'prometheus',
+    'Prometheus remote_write',
+    'https://prometheus.internal/api/v1/write',
+    'https://prometheus-a.internal/api/v1/write',
+    'https://prometheus-b.internal/api/v1/write',
+  ],
+] as const) {
+  test(`A10: ${button === 'OTLP' ? 'an' : 'a'} ${button} destination sends from each zone to its own address`, async ({
+    admin,
+    leader,
+    api,
+  }) => {
+    await goto(admin, leader, '#/build/destinations');
+    await expect(admin.getByRole('heading', { name: 'Destinations' })).toBeVisible();
+    await admin.getByRole('button', { name: '+ Add destination' }).click();
+    const dialog = admin.getByRole('dialog');
+    await dialog.getByRole('button', { name: button, exact: true }).click();
+    await dialog.getByRole('textbox', { name: /^id/ }).fill('metrics');
+    await dialog.getByRole('textbox', { name: /^url/ }).fill(url);
+    await dialog.getByRole('button', { name: /^Advanced(?! TLS)/ }).click();
+
+    const zones = dialog.getByRole('textbox', { name: 'zone', exact: true });
+    const urls = dialog.getByRole('textbox', { name: 'zone URL', exact: true });
+    await dialog.getByRole('button', { name: '+ zone' }).click();
+    await expect(urls.last()).toHaveAttribute('placeholder', zoneA);
+    await zones.last().fill('us-east-1a');
+    await expect(dialog.getByText('Give this zone a URL.')).toBeVisible();
+    await urls.last().fill(zoneA);
+    await expect(dialog.getByText('Give this zone a URL.')).toBeHidden();
+    await dialog.getByRole('button', { name: '+ zone' }).click();
+    await zones.last().fill('us-east-1b');
+    await urls.last().fill(zoneB);
+    await urls.last().scrollIntoViewIfNeeded();
+    await dialog.screenshot({ path: test.info().outputPath(`${kind}-zone-urls.png`) });
+    await dialog.getByRole('button', { name: 'Add', exact: true }).click();
+    await expect(dialog).toBeHidden();
+    await admin.getByRole('button', { name: 'Save', exact: true }).click();
+    await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+
+    const saved = await api.get(`/api/areas/shared${ON}`);
+    expect(saved.config.destinations).toEqual([
+      { id: 'metrics', type: kind, url, zoneUrls: { 'us-east-1a': zoneA, 'us-east-1b': zoneB } },
+    ]);
+  });
+}
 
 // A10, sources and destinations from a form.
 test('A10: an S3 destination writes unmodified source bytes, which an S3 source reads back as escaped lines', async ({
