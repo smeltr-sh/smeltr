@@ -30,8 +30,8 @@ use smeltr::config_file::load_str;
 use smeltr::core::column::DataType;
 use smeltr::io::OwnedRecord;
 use smeltr::io::elastic_mapping::mapping;
+use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{BulkAction, DestinationKind, ElasticDestinationConfig, SecretRef};
-use smeltr::topology::secrets::HeldSecrets;
 
 use crate::harness::destination::{
     self, Broken, ClientTls, Head, Pki, Reached, connector_secrets, read_request, set_tls, unknown_key_taken,

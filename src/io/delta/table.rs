@@ -38,6 +38,7 @@ use crate::io::files::{
     CommitError, Committer, DataFile, FileConfig, FileDestination, Lost, MAX_CONFLICT_RETRIES, ParquetFormat,
     Partition, Partitioner,
 };
+use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{DeltaDestinationConfig, Records, UnityCatalogTable};
 use crate::io::table::{
     Kind, Literal, ROW_GROUP_BYTES, column_at, column_stats, iso_date, one_record, read, url_encode,
@@ -45,7 +46,6 @@ use crate::io::table::{
 use crate::io::vended::Vended;
 use crate::io::{IoError, OwnedRecord, objects, parquet};
 use crate::ops::civil::MICROS_PER_DAY;
-use crate::topology::secrets::HeldSecrets;
 
 /// The writer features of a table this writer can write. A table needing any other is refused.
 const WRITER_FEATURES: [&str; 19] = [

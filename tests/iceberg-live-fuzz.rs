@@ -33,12 +33,12 @@ use smeltr::io::iceberg::manifest::{Status, read_manifest, read_manifest_list};
 use smeltr::io::iceberg::metadata::{Literal, NestedField, TableMetadata, Type};
 use smeltr::io::iceberg::transform::{apply, partition_name, partition_term};
 use smeltr::io::parquet::Columns;
+use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
     AccessKey, CatalogSignIn, Compression, DestinationKind, IcebergDestinationConfig, S3Access, SecretRef,
 };
 use smeltr::io::{Destination, Dispatched, OwnedRecord};
 use smeltr::ops::civil::{MICROS_PER_DAY, civil_from_days, days_from_civil};
-use smeltr::topology::secrets::HeldSecrets;
 use tokio_util::bytes::Bytes;
 
 /// The bucket the fixture's warehouse is in (`tests/live/compose.live.yaml`).

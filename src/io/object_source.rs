@@ -27,14 +27,14 @@ use crate::io::avro::AvroReader;
 use crate::io::avro::Parsed;
 use crate::io::avro::container::Container;
 use crate::io::framing::Framing;
-use crate::io::framing::{Framer, Messages};
+use crate::io::framing::{Framed, Framer};
+use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{AfterCommit, ListPlace, ObjectQueue, ObjectSourceConfig};
 use crate::io::{
     ChunkRows, CommitMap, IoError, PartitionLag, Progress, RecordChunk, RecordChunkBuilder, Source, SourceRecord,
     TopicPartition,
 };
 use crate::logs::Relog;
-use crate::topology::secrets::HeldSecrets;
 
 /// How much of an object one GET fetches: what the source holds of an object at most, before decompression.
 const CHUNK: u64 = 8 * 1024 * 1024;
@@ -989,22 +989,19 @@ fn frames(
     mut framer: Framer,
     send: &impl Fn(Fetch) -> Result<(), String>,
 ) -> Result<(), String> {
-    let nowhere: Arc<str> = Arc::from("");
     loop {
         let ready = lines.fill_buf().map_err(|e| e.to_string())?;
         let n = ready.len().min(READ_AHEAD);
-        let mut frames = Messages::default();
+        let mut framed = Framed::default();
         let cut = match n {
-            0 => framer.finish(&mut frames),
+            0 => framer.finish(&mut framed),
             n => {
                 framer.push(&ready[..n]);
                 lines.consume(n);
-                framer.cut(&mut frames).map(|()| 0)
+                framer.cut(&mut framed).map(|()| 0)
             }
         };
-        let mut out = RecordChunkBuilder::new();
-        frames.each(|record| out.push(record, 0, 0, nowhere.clone(), None));
-        send_rows(out, send)?;
+        send_rows(framed.into_records(), send)?;
         match cut {
             Err(malformed) => return Err(format!("{}, at byte {}", malformed.what, malformed.at)),
             Ok(partial) if partial > 0 => {

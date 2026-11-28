@@ -23,13 +23,13 @@ use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
 use serde_json::{Map, Value, json};
 use smeltr::config_file::load_str;
+use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
     Cloud, Compression, DestinationKind, Newlines, ObjectFormat, ObjectsDestinationConfig, Records, SecretRef,
     SftpCredential,
 };
 use smeltr::io::{OwnedRecord, Rejection};
 use smeltr::plan::config::Payload;
-use smeltr::topology::secrets::HeldSecrets;
 
 use crate::harness::destination;
 use crate::harness::fuzz::Rng;
