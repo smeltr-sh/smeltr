@@ -1,5 +1,26 @@
 [
   {
+    "version": "1.4.0",
+    "summary": "",
+    "features": [
+      {
+        "title": "Before you upgrade",
+        "items": [
+          "Upgrade the leader and its workers together. A 1.4.0 worker sends its heartbeats in zstd, which a 1.3 leader refuses, so a 1.4.0 worker cannot report to a 1.3 leader.",
+          "Gzip that smeltr compresses itself, in HTTP, OTLP and Log Analytics destinations and in files that file and object destinations write, takes `compressionLevel` 0 to 3, default 1, where it took 1 to 9, default 6. A saved level above 3 becomes 3. Gzip that Kafka destinations and Parquet files compress keeps 1 to 9, default 6."
+        ]
+      }
+    ],
+    "fixes": [
+      {
+        "title": "Sources and destinations",
+        "items": [
+          "When a destination is full, a batch it refuses waits for room with the rows its pipelines already made. Before, the batch ran through its pipelines again each time room freed, once per transform thread."
+        ]
+      }
+    ]
+  },
+  {
     "version": "1.3.1",
     "date": "2026-11-22",
     "summary": "Smeltr runs on Arm64 Linux, and a busy object writer no longer outgrows its container's memory.",
