@@ -2356,4 +2356,75 @@ mod tests {
             "it names the other source's brokers: {why}"
         );
     }
+
+    /// What librdkafka's statistics say of each broker: its node id (-1 for a broker known only from the bootstrap list)
+    /// and the bytes received from it.
+    fn statistics(brokers: &[(i32, u64)]) -> rdkafka::Statistics {
+        rdkafka::Statistics {
+            brokers: brokers
+                .iter()
+                .enumerate()
+                .map(|(i, &(nodeid, rxbytes))| {
+                    let broker = rdkafka::statistics::Broker {
+                        nodeid,
+                        rxbytes,
+                        ..Default::default()
+                    };
+                    (format!("b{i}"), broker)
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    fn routes_naming(named: usize) -> Routes {
+        Routes(Arc::new(RoutesInner {
+            named,
+            ..RoutesInner::default()
+        }))
+    }
+
+    #[test]
+    fn records_taking_more_than_fetch_expansion_per_byte_received_raise_the_warning_until_they_take_less() {
+        let routes = routes_naming(1);
+        let fetched = EXPANSION_SAMPLE_BYTES;
+        routes
+            .0
+            .taken
+            .store(fetched * FETCH_EXPANSION as u64, Ordering::Relaxed);
+        routes.stats(statistics(&[(1, fetched)]));
+        assert_eq!(
+            routes.0.expansion.lock().over.why(),
+            None,
+            "no warning at the expansion memory is sized for"
+        );
+
+        routes
+            .0
+            .taken
+            .fetch_add(fetched * FETCH_EXPANSION as u64 + 1, Ordering::Relaxed);
+        routes.stats(statistics(&[(1, 2 * fetched)]));
+        assert!(routes.0.expansion.lock().over.why().is_some(), "a warning past it");
+
+        routes.0.taken.fetch_add(fetched, Ordering::Relaxed);
+        routes.stats(statistics(&[(1, 3 * fetched)]));
+        assert_eq!(routes.0.expansion.lock().over.why(), None, "no warning back within it");
+    }
+
+    #[test]
+    fn too_few_bytes_received_raise_no_expansion_warning() {
+        let routes = routes_naming(1);
+        routes.0.taken.store(u64::MAX / 2, Ordering::Relaxed);
+        routes.stats(statistics(&[(1, EXPANSION_SAMPLE_BYTES - 1)]));
+        assert_eq!(routes.0.expansion.lock().over.why(), None);
+    }
+
+    #[test]
+    fn brokers_learned_beyond_the_named_raise_the_warning_and_the_named_are_not_counted() {
+        let routes = routes_naming(2);
+        routes.stats(statistics(&[(-1, 0), (-1, 0), (1, 0), (2, 0)]));
+        assert_eq!(routes.0.expansion.lock().unnamed.why(), None);
+        routes.stats(statistics(&[(-1, 0), (-1, 0), (1, 0), (2, 0), (3, 0)]));
+        assert!(routes.0.expansion.lock().unnamed.why().is_some());
+    }
 }
