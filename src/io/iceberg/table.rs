@@ -141,14 +141,7 @@ fn assemble(
         parts_in_flight: config.in_flight,
         encoders: crate::startup_config::worker_thread_limit(),
     };
-    Ok(FileDestination::new(
-        "iceberg",
-        subject,
-        files,
-        store,
-        runtime,
-        Box::new(committer),
-    ))
+    FileDestination::new("iceberg", subject, files, store, runtime, Box::new(committer)).map_err(IoError::transient)
 }
 
 /// A client of the catalog `config` names, signed in as it says. An AWS signature is made on `runtime`.

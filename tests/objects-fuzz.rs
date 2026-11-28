@@ -102,6 +102,7 @@ const OPTIONS: &[&str] = &[
     "inFlight",
     "maxObjectBytes",
     "bufferBytes",
+    "bufferBytes.refused",
     "stallAfterSecs",
     "fileIntervalSecs",
     "storageClass",
@@ -1073,8 +1074,21 @@ fn offline_seed(
 
     let store = Arc::new(InMemory::new());
     let parquet = c.format.writes_columns();
-    let mut d = smeltr::io::objects::destination(&c, "d", parquet.then_some(records), store.clone(), runtime.clone())
-        .map_err(|e| format!("no destination: {e}\n{json}"))?;
+    let mut d =
+        match smeltr::io::objects::destination(&c, "d", parquet.then_some(records), store.clone(), runtime.clone()) {
+            Ok(d) => d,
+            // A buffer under twice what a file's codecs hold is refused, with the size it needs.
+            Err(e) if e.contains("bufferBytes must be at least") => {
+                let need: usize = (e.rsplit(' ').next().and_then(|n| n.parse().ok()))
+                    .ok_or_else(|| format!("a refusal that names no size: {e}\n{json}"))?;
+                if c.compression == Compression::None || need <= c.buffer_bytes {
+                    return Err(format!("a buffer of {} bytes was refused: {e}\n{json}", c.buffer_bytes));
+                }
+                reached.reach("bufferBytes.refused");
+                return Ok(());
+            }
+            Err(e) => return Err(format!("no destination: {e}\n{json}")),
+        };
     let sent = batches_for(&mut rng, reached, &c, Some(plan));
     let batches: Vec<Vec<OwnedRecord>> = sent.iter().map(|b| b.iter().map(|s| s.row.clone()).collect()).collect();
     let start = SystemTime::now();

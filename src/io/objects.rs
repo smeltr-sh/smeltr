@@ -276,7 +276,7 @@ pub fn destination(
         parts_in_flight: config.in_flight,
         encoders: crate::startup_config::worker_thread_limit(),
     };
-    Ok(FileDestination::new(
+    FileDestination::new(
         cloud_name(&config.cloud),
         subject,
         files,
@@ -285,7 +285,7 @@ pub fn destination(
         Box::new(ObjectsCommitter {
             extension: extension(&config.format, config.compression),
         }),
-    ))
+    )
 }
 
 /// A row's partition: the prefix its file goes under, and for Parquet, Avro and CSV its record's part.

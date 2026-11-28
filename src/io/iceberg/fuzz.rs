@@ -137,6 +137,7 @@ const COVERED: &[&str] = &[
     "compression lz4",
     "compression zstd",
     "compression level",
+    "buffer refused",
     "inFlight 1",
     "inFlight several",
     "maxObjectBytes small",
@@ -1149,7 +1150,11 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
         tls: None,
         in_flight,
         max_object_bytes,
-        buffer_bytes: (4 << 20) + rng.below(4 << 20),
+        // Each zstd column keeps a context of up to about 11 MiB, so a zstd table mostly takes a buffer that holds them.
+        buffer_bytes: match codec == "zstd" && rng.below(4) > 0 {
+            true => (512 << 20) + rng.below(4 << 20),
+            false => (4 << 20) + rng.below(4 << 20),
+        },
         stall_after: Duration::from_secs(5 + rng.below(6) as u64),
         file_interval: Duration::from_secs(60),
     };
@@ -1413,6 +1418,18 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
                 if fake.table.as_ref().is_some_and(|t| t.current_snapshot().is_some()) {
                     return Err(format!("a refused writer committed: {e:?}"));
                 }
+                return Ok(());
+            }
+            // A buffer under twice what a file's codecs hold is refused, with the size it needs.
+            Err(e) if e.message.contains("bufferBytes must be at least") => {
+                let need: usize = (e.message.rsplit(' ').next())
+                    .and_then(|n| n.parse().ok())
+                    .ok_or_else(|| format!("a refusal that names no size: {e:?}"))?;
+                // An earlier table's properties may set zstd whatever was drawn.
+                if need <= config.buffer_bytes {
+                    return Err(format!("a buffer of {} bytes was refused: {e:?}", config.buffer_bytes));
+                }
+                reached.push("buffer refused".into());
                 return Ok(());
             }
             Err(e) => return Err(format!("does not build: {e:?}")),

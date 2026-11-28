@@ -294,7 +294,8 @@ fn table(config: FileConfig, answers: &[Answer]) -> Table {
             answers: answers.iter().copied().collect(),
             record: record.clone(),
         }),
-    );
+    )
+    .unwrap();
     Table {
         d,
         store,
@@ -900,6 +901,9 @@ const SLOW_WRITE: Duration = Duration::from_millis(200);
 /// `Lines`, each file's codec holding this many bytes while it is open.
 struct HeavyCodecLines(usize);
 
+/// `HeavyCodecLines` whose writes take `SLOW_WRITE`, as `SlowLines`.
+struct SlowHeavyCodecLines(usize);
+
 #[derive(Default)]
 struct LineEncoder {
     /// How long each write takes.
@@ -919,6 +923,27 @@ impl FileFormat for HeavyCodecLines {
     fn open(&self, _partition: &Partition) -> Box<dyn FileEncoder> {
         Box::new(LineEncoder {
             codec: self.0,
+            ..LineEncoder::default()
+        })
+    }
+
+    fn codec_bytes(&self) -> CodecBytes {
+        CodecBytes {
+            file: self.0,
+            encoder: 0,
+        }
+    }
+}
+
+impl FileFormat for SlowHeavyCodecLines {
+    fn admit(&self, row: &OwnedRecord, partition: &Partition) -> Result<FileRow, String> {
+        Lines.admit(row, partition)
+    }
+
+    fn open(&self, _partition: &Partition) -> Box<dyn FileEncoder> {
+        Box::new(LineEncoder {
+            codec: self.0,
+            pause: SLOW_WRITE,
             ..LineEncoder::default()
         })
     }
@@ -1029,13 +1054,13 @@ fn a_format_other_than_parquet_writes_its_own_bytes() {
     assert_eq!(file.size_bytes, bytes.len() as u64);
 }
 
-/// Codecs count against the buffer as takes do: a file whose codec fills it is closed when another partition's opens,
-/// so writing to `a`, `b` and `a` again makes three files.
+/// Codecs count against the buffer as takes do: two files whose codecs fill it close the one not being written, so
+/// writing to `a`, `b` and `a` again makes three files.
 #[test]
 fn an_open_files_codec_filling_the_buffer_closes_it_before_another_partition_is_written() {
     let schema = raw_schema();
     let mut c = config(&schema, Arc::new(ByFirstChar));
-    c.format = Arc::new(HeavyCodecLines(c.buffer_bytes));
+    c.format = Arc::new(HeavyCodecLines(c.buffer_bytes / 2));
     c.commit_interval = LONG;
     let mut t = table(c, &[]);
     for (batch, text) in [(1, "a-one"), (2, "b-one"), (3, "a-two")] {
@@ -1067,6 +1092,55 @@ fn the_codec_of_the_file_being_written_counts_against_the_buffer() {
     assert_eq!(t.completed(8), (1..=8).collect::<Vec<_>>());
     let commits = t.commits();
     assert!(commits[0].len() > 4, "{} files", commits[0].len());
+}
+
+/// A buffer under twice one file's codecs is refused, with the size it would need.
+#[test]
+fn a_buffer_too_small_for_its_codec_is_refused() {
+    let schema = raw_schema();
+    let mut c = config(&schema, Arc::new(Unpartitioned));
+    c.format = Arc::new(HeavyCodecLines(c.buffer_bytes / 2 + 1));
+    let need = c.buffer_bytes + 2;
+    let refused = FileDestination::new(
+        "table",
+        "d",
+        c,
+        Arc::new(Unsteady::default()),
+        smeltr::io::objects::runtime().unwrap(),
+        Box::new(Recording {
+            answers: Default::default(),
+            record: Arc::default(),
+        }),
+    )
+    .err()
+    .expect("refused");
+    assert!(refused.ends_with(&format!("at least {need}")), "{refused}");
+}
+
+/// Encoders behind start no other once the next one's share could not hold a file's codec twice: with each codec
+/// two fifths of the buffer, the one encoder writes every row.
+#[test]
+fn an_encoder_starts_only_while_its_share_holds_a_files_codec() {
+    let schema = raw_schema();
+    let mut c = config(&schema, Arc::new(Unpartitioned));
+    c.buffer_bytes = 1024 * 1024 * 1024;
+    c.format = Arc::new(SlowHeavyCodecLines(c.buffer_bytes * 2 / 5));
+    c.commit_interval = LONG;
+    // So one encoder's rows make one file.
+    c.max_file_bytes = c.buffer_bytes;
+    c.encoders = 3;
+    let mut t = table(c, &[]);
+    // As `an_encoder_behind_starts_another_and_the_commit_carries_every_file` sends them, which starts three.
+    let batches = 70;
+    for batch in 0..batches {
+        let text = format!("{batch}-{}", "x".repeat(1024 * 1024));
+        assert!(t.deliver(batch, &rows(&schema, &[&text])).is_empty());
+        std::thread::sleep(SLOW_WRITE / 4);
+    }
+    t.d.flush().unwrap();
+    assert_eq!(t.completed(batches as usize), (0..batches).collect::<Vec<_>>());
+    let commits = t.commits();
+    assert_eq!(commits[0].len(), 1, "one encoder's file: {:?}", commits[0]);
 }
 
 /// A file past one part goes up in parts and reads back whole. Every smaller file in this module is a single put.

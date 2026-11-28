@@ -506,6 +506,7 @@ pub struct FileDestination {
 impl FileDestination {
     /// Starts the writer thread. `store` and `runtime` are the table location's (`io::objects::store`,
     /// `io::objects::runtime`); `name` names the destination's kind in errors, `subject` the destination in its lines.
+    /// Err is a buffer too small for its codecs (`CodecBytes::fit`).
     pub fn new(
         name: &'static str,
         subject: &str,
@@ -513,17 +514,15 @@ impl FileDestination {
         store: Arc<dyn ObjectStore>,
         runtime: Arc<tokio::runtime::Runtime>,
         committer: Box<dyn Committer>,
-    ) -> FileDestination {
+    ) -> Result<FileDestination, String> {
         let format = config.format.clone();
         let codecs = format.codec_bytes();
         if !codecs.fit(config.buffer_bytes) {
-            tracing::warn!(
-                name: "buffer_under_codec", target: "destinations",
-                subject = %subject,
-                buffer_bytes = config.buffer_bytes,
-                codec_bytes = codecs.file + codecs.encoder,
-                "the buffer is under twice what the codec holds for one file, so the codec of the file being written is held beyond the buffer"
-            );
+            return Err(format!(
+                "its buffer of {} bytes is under twice what its compression holds for one file: bufferBytes must be at least {}",
+                config.buffer_bytes,
+                2 * (codecs.file + codecs.encoder)
+            ));
         }
         let partitioner = config.partitioner.clone();
         let (jobs, inbox) = sync_channel(JOB_QUEUE);
@@ -565,7 +564,7 @@ impl FileDestination {
             writer.run(inbox, reports);
         })
         .expect("a thread for the table writer");
-        FileDestination {
+        Ok(FileDestination {
             format,
             partitioner,
             jobs: Some(jobs),
@@ -576,7 +575,7 @@ impl FileDestination {
             generation: 0,
             open_bytes,
             finishing,
-        }
+        })
     }
 
     fn stopped(&self) -> IoError {
@@ -1283,25 +1282,17 @@ impl Encoder {
     /// How much more this encoder's open files may hold, within its share of the destination's buffer. A file holds its
     /// take and its codec's state, and the encoder holds its own codec's. While they hold all of the share, the file
     /// that holds most gives back: its take is uploaded, or with none to upload, it is closed. The file `writing` is
-    /// never closed here, so each encoder always keeps the file it is writing. A share too small for the codecs of the
-    /// file it writes (`CodecBytes::fit`) does not count them, as the destination warned when it started.
+    /// never closed here, so each encoder always keeps the file it is writing; the share holds its codecs
+    /// (`CodecBytes::fit`), as encoders start only while it does.
     fn make_room(&mut self, writing: &Partition) -> Result<usize, String> {
         let share = self.shared.config.buffer_bytes / self.shared.started.load(Ordering::Relaxed).max(1);
-        let codecs = self.shared.config.format.codec_bytes();
-        let fits = codecs.fit(share);
-        let held = |partition: &Partition, file: &OpenFile| {
-            let codec = match partition == writing && !fits {
-                true => 0,
-                false => file.encoder.codec_bytes(),
-            };
-            file.encoder.in_progress_bytes() + codec
-        };
+        let encoder = self.shared.config.format.codec_bytes().encoder;
+        let held = |file: &OpenFile| file.encoder.in_progress_bytes() + file.encoder.codec_bytes();
         loop {
-            let encoder = if fits { codecs.encoder } else { 0 };
-            let total = encoder + self.open.iter().map(|(p, f)| held(p, f)).sum::<usize>();
+            let total = encoder + self.open.values().map(held).sum::<usize>();
             let most = (self.open.iter())
-                .filter(|(p, f)| held(p, f) > 0 && (*p != writing || f.encoder.in_progress_bytes() > 0))
-                .max_by_key(|(p, f)| held(p, f))
+                .filter(|(p, f)| held(f) > 0 && (*p != writing || f.encoder.in_progress_bytes() > 0))
+                .max_by_key(|(_, f)| held(f))
                 .map(|(p, _)| p.clone());
             let Some(most) = most.filter(|_| total >= share) else {
                 return Ok(share.saturating_sub(total));
