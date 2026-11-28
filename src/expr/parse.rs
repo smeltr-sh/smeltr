@@ -273,8 +273,7 @@ pub(crate) fn move_stmts(from: &str, to: &str, n: usize, span: Span) -> [Stmt; 3
     [
         Stmt::local(tmp.clone(), Expr::new(span, ExprKind::Field(from.to_string()))),
         Stmt::Delete {
-            names: vec![from.to_string()],
-            name_spans: vec![span],
+            names: vec![(from.to_string(), span)],
             clears: true,
             span,
         },
@@ -775,11 +774,10 @@ impl<'s> Parser<'s> {
                 }
                 let names = args
                     .iter()
-                    .map(|a| self.name_arg(a, "delete"))
-                    .collect::<Result<_, _>>()?;
+                    .map(|a| Ok((self.name_arg(a, "delete")?, a.span)))
+                    .collect::<Result<_, ParseError>>()?;
                 out.push(Stmt::Delete {
                     names,
-                    name_spans: args.iter().map(|a| a.span).collect(),
                     clears: false,
                     span,
                 });
@@ -1204,7 +1202,6 @@ impl<'s> Parser<'s> {
     fn params(&mut self) -> Result<Function, ParseError> {
         let mut f = Function {
             params: Vec::new(),
-            param_spans: Vec::new(),
             param_types: Vec::new(),
             ret: None,
             body: Vec::new(),
@@ -1228,7 +1225,7 @@ impl<'s> Parser<'s> {
                     message: format!("a parameter is a plain name, found `{param}`"),
                 });
             }
-            if f.params.contains(&param) {
+            if f.param_names().any(|n| *n == param) {
                 return Err(ParseError {
                     span,
                     message: format!("duplicate parameter `{param}`"),
@@ -1239,8 +1236,7 @@ impl<'s> Parser<'s> {
             } else {
                 None
             });
-            f.params.push(param);
-            f.param_spans.push(span);
+            f.params.push((param, span));
             Ok(())
         })?;
         Ok(f)
@@ -1852,8 +1848,7 @@ impl<'s> Parser<'s> {
                     }
                     return self.arrow(
                         Function {
-                            params: vec![name],
-                            param_spans: vec![sp],
+                            params: vec![(name, sp)],
                             param_types: vec![None],
                             ret: None,
                             body: Vec::new(),
@@ -2049,8 +2044,15 @@ mod tests {
             }
             ExprKind::Regex(p) => format!("/{}/", p.source),
             ExprKind::Arrow(f) => match f.body.as_slice() {
-                [Stmt::Return(e)] => format!("({} => {})", f.params.join(", "), sexp(e)),
-                body => format!("({} => {body:?})", f.params.join(", ")),
+                [Stmt::Return(e)] => format!(
+                    "({} => {})",
+                    f.param_names().cloned().collect::<Vec<_>>().join(", "),
+                    sexp(e)
+                ),
+                body => format!(
+                    "({} => {body:?})",
+                    f.param_names().cloned().collect::<Vec<_>>().join(", ")
+                ),
             },
             ExprKind::Coerce { ty, value } => format!("({} as {ty})", sexp(value)),
             ExprKind::Check { ty, value, .. } => format!("({} is {ty})", sexp(value)),
@@ -2450,7 +2452,10 @@ mod tests {
                     Stmt::Assign { target, value, .. } => format!("{target} = {}", sexp(value)),
                     Stmt::Let { name, value, .. } => format!("let {name} = {}", sexp(value)),
                     Stmt::Expr(e) => sexp(e),
-                    Stmt::Delete { names, .. } => format!("delete({})", names.join(", ")),
+                    Stmt::Delete { names, .. } => format!(
+                        "delete({})",
+                        names.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ")
+                    ),
                     Stmt::Drop(_) => "drop()".into(),
                     Stmt::Unroll { field, keep, .. } => format!("unroll({field}, {keep})"),
                     Stmt::Throw(e) => format!("throw {}", sexp(e)),
@@ -2978,7 +2983,7 @@ mod tests {
         let s = parse_block("function host(u: str, n: i64): str { return u; }").unwrap();
         match &s[0] {
             Stmt::Function { function, .. } => {
-                assert_eq!(function.params, ["u", "n"]);
+                assert_eq!(function.param_names().collect::<Vec<_>>(), ["u", "n"]);
                 assert_eq!(function.param_types, [Some(DataType::Str), Some(DataType::I64)]);
                 assert_eq!(function.ret, Some(DataType::Str));
             }

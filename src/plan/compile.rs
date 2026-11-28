@@ -1621,7 +1621,7 @@ fn assigned(body: &[Stmt], out: &mut Vec<String>) {
             Stmt::Assign { target: name, .. } | Stmt::IndexAssign { target: name, .. } | Stmt::Declare { name, .. } => {
                 out.push(name.clone())
             }
-            Stmt::Delete { names, .. } => out.extend(names.iter().cloned()),
+            Stmt::Delete { names, .. } => out.extend(names.iter().map(|(n, _)| n.clone())),
             _ => {}
         }
         None
@@ -3960,7 +3960,7 @@ impl Compiler<'_> {
             Stmt::Assign { target, .. } | Stmt::IndexAssign { target, .. } | Stmt::Unroll { field: target, .. } => {
                 vec![target]
             }
-            Stmt::Delete { names, .. } => names.iter().collect(),
+            Stmt::Delete { names, .. } => names.iter().map(|(n, _)| n).collect(),
             _ => Vec::new(),
         };
         let caught = |n: &&String| (self.syms.local_index(n)).is_some_and(|i| self.catch_scopes.contains(&i));
@@ -4040,7 +4040,7 @@ impl Compiler<'_> {
                     }
                 }
                 Stmt::Delete { names, clears, .. } => {
-                    for name in names {
+                    for (name, _) in names {
                         self.delete(name, *clears, here);
                     }
                 }

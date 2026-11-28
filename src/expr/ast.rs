@@ -211,12 +211,18 @@ impl Value {
 /// with a type must have it at every call; one without takes its value's type, as a `let` does.
 #[derive(Clone, Debug)]
 pub(crate) struct Function {
-    pub(crate) params: Vec<String>,
-    /// Where each of `params` is written.
-    pub(crate) param_spans: Vec<Span>,
+    /// Each parameter's name, with where it is written.
+    pub(crate) params: Vec<(String, Span)>,
     pub(crate) param_types: Vec<Option<DataType>>,
     pub(crate) ret: Option<DataType>,
     pub(crate) body: Vec<Stmt>,
+}
+
+impl Function {
+    /// The parameters' names, in order.
+    pub(crate) fn param_names(&self) -> impl Iterator<Item = &String> {
+        self.params.iter().map(|(n, _)| n)
+    }
 }
 
 /// A block a row can leave before its end. A row leaves every region from the innermost out to the one it leaves.
@@ -311,9 +317,8 @@ pub(crate) enum Stmt {
     /// `move`'s or a Remove's, which clears a bound name on the rows an `if` selects where a written `delete` is
     /// refused.
     Delete {
-        names: Vec<String>,
-        /// Where each of `names` is written.
-        name_spans: Vec<Span>,
+        /// Each name, with where it is written.
+        names: Vec<(String, Span)>,
         clears: bool,
         span: Span,
     },
@@ -420,8 +425,10 @@ impl Stmt {
             | Stmt::Drop(s) => vec![s],
             Stmt::Function {
                 name_span, function, ..
-            } => std::iter::once(name_span).chain(&mut function.param_spans).collect(),
-            Stmt::Delete { name_spans, span, .. } => std::iter::once(span).chain(name_spans).collect(),
+            } => std::iter::once(name_span)
+                .chain(function.params.iter_mut().map(|(_, s)| s))
+                .collect(),
+            Stmt::Delete { names, span, .. } => std::iter::once(span).chain(names.iter_mut().map(|(_, s)| s)).collect(),
             Stmt::Try { catches, .. } => catches
                 .iter_mut()
                 .filter_map(|c| c.0.as_mut().map(|(_, s)| s))

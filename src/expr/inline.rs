@@ -326,7 +326,7 @@ fn named_by_functions(stmts: &[Stmt]) -> HashSet<String> {
                 Stmt::Assign { target, .. } | Stmt::IndexAssign { target, .. } | Stmt::Unroll { field: target, .. } => {
                     out.insert(tree::head(target).to_string());
                 }
-                Stmt::Delete { names, .. } => out.extend(names.iter().map(|n| tree::head(n).to_string())),
+                Stmt::Delete { names, .. } => out.extend(names.iter().map(|(n, _)| tree::head(n).to_string())),
                 _ => {}
             }
             for e in s.exprs() {
@@ -370,7 +370,7 @@ fn writes(body: &[Stmt], name: &str) -> bool {
                 tree::head(target) == name
             }
             Stmt::Let { name: n, .. } | Stmt::For { var: n, .. } => n == name,
-            Stmt::Delete { names, .. } => names.iter().any(|n| tree::head(n) == name),
+            Stmt::Delete { names, .. } => names.iter().any(|(n, _)| tree::head(n) == name),
             _ => false,
         };
         written || arrow_in(s, name)
@@ -434,7 +434,7 @@ fn reserved_name(stmts: &[Stmt]) -> Option<(String, Span)> {
                 name_span,
                 function,
             } => std::iter::once((name, *name_span)).chain(params(function)).collect(),
-            Stmt::Delete { names, name_spans, .. } => names.iter().zip(name_spans.iter().copied()).collect(),
+            Stmt::Delete { names, .. } => names.iter().map(|(n, s)| (n, *s)).collect(),
             Stmt::Unroll { field, span, .. } => vec![(field, *span)],
             Stmt::Try { catches, .. } => catches
                 .iter()
@@ -460,7 +460,7 @@ fn reserved_name(stmts: &[Stmt]) -> Option<(String, Span)> {
 
 /// A function's parameters, each with where it is written.
 fn params(f: &Function) -> impl Iterator<Item = (&String, Span)> {
-    f.params.iter().zip(f.param_spans.iter().copied())
+    f.params.iter().map(|(n, s)| (n, *s))
 }
 
 /// Refuses a built-in's name for a pipeline's own function, declared or `let`-bound.
@@ -972,7 +972,7 @@ impl Inliner {
         let mut params = Scope::new();
         let mut renames: HashMap<String, String> = HashMap::new();
         let mut key = bound.id.clone();
-        for ((param, ty), arg) in f.params.iter().zip(&f.param_types).zip(args) {
+        for ((param, ty), arg) in f.param_names().zip(&f.param_types).zip(args) {
             if let Some(value) = self.function_argument(name, param, ty.as_ref(), arg)? {
                 key = format!("{key} {}", value.id);
                 params.insert(param.clone(), value);
@@ -1021,7 +1021,7 @@ impl Inliner {
         }
         let locals = self.rename_body(&mut body, &renames, &holds);
         if let Some(bad) = declared_local(&f.body, &|n| renames.contains_key(n) || locals.contains(n)) {
-            let what = if f.params.iter().any(|p| p == tree::head(bad)) {
+            let what = if f.param_names().any(|p| p == tree::head(bad)) {
                 "a parameter"
             } else {
                 "a local"
@@ -1114,6 +1114,7 @@ impl Inliner {
             body,
             ..
         } = (*bound.function).clone();
+        let params: Vec<String> = params.into_iter().map(|(n, _)| n).collect();
         if args.len() != params.len() {
             return Err(InlineError {
                 span,
@@ -1580,7 +1581,7 @@ fn rename(
             // where it is called.
             Stmt::Function { function, .. } => {
                 let mut inner = map.clone().into_owned();
-                for name in &function.params {
+                for name in function.param_names() {
                     inner.remove(name);
                 }
                 rename(&mut function.body, &inner, &mut own_locals);
@@ -1603,7 +1604,7 @@ fn rename(
                 continue;
             }
             Stmt::Assign { target, .. } | Stmt::IndexAssign { target, .. } => vec![target],
-            Stmt::Delete { names, .. } => names.iter_mut().collect(),
+            Stmt::Delete { names, .. } => names.iter_mut().map(|(n, _)| n).collect(),
             Stmt::Unroll { field, .. } => vec![field],
             // A `catch` variable is a local of its `catch` block, as a loop's variable is of its body.
             Stmt::Try { body, catches, finally } => {
@@ -1678,7 +1679,7 @@ fn rename_expr(e: &mut Expr, map: &HashMap<String, String>) {
         // own, renamed where it is called.
         ExprKind::Arrow(f) => {
             let mut inner = map.clone();
-            for name in &f.params {
+            for name in f.param_names() {
                 inner.remove(name);
             }
             return rename(&mut f.body, &inner, &mut |_, _| None);
