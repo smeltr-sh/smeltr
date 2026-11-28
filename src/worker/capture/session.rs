@@ -363,7 +363,7 @@ pub struct Captures {
     reading: AtomicUsize,
     at_destinations: AtomicUsize,
     /// How many of the sessions reading a source read it as sent. What a receiver's tap asks on every read.
-    pub(crate) reading_raw: AtomicUsize,
+    reading_raw: AtomicUsize,
     /// The names in what this worker's deployment runs. Its sources decide whether a capture is served by tapping
     /// what is already flowing or by opening a consumer of its own, and a capture of a metrics source labels by it.
     pub(crate) deployed: Mutex<Arc<crate::metrics::Subjects>>,
