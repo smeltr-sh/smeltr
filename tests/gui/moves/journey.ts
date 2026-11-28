@@ -1772,8 +1772,8 @@ const admitSenders: Move = {
         .isVisible())
     )
       await page.getByText(id, { exact: true }).first().click();
-    const advanced = page.getByRole('button', { name: /^Advanced(?! TLS)/ }).last();
-    if ((await advanced.getAttribute('aria-expanded')) === 'false') await advanced.click();
+    const tls = page.getByRole('button', { name: /^TLS\b/ }).last();
+    if ((await tls.getAttribute('aria-expanded')) === 'false') await tls.click();
     await page
       .getByRole('combobox', { name: /^server certificate\b/ })
       .last()

@@ -127,17 +127,25 @@
     );
   }
 
-  /** As `streamModified`, for a receiver. */
-  function receiverModified(s: ReceiverSource): boolean {
+  /** As `streamModified`, for a receiver's TLS. */
+  const receiverTlsModified = (s: ReceiverSource): boolean => overTcp(s) && tlsSet(s);
+
+  /** As `streamModified`, for a receiver's limits. */
+  function receiverLimitsModified(s: ReceiverSource): boolean {
     return (
-      tlsSet(s) ||
       (s.maxRequestBytes ?? LIMITS.receiverRequestBytes.default) !==
         LIMITS.receiverRequestBytes.default ||
-      s.answerAfterDelivery === true ||
       (overTcp(s) &&
         (s.maxConnections !== undefined ||
           s.maxConnectionsPerSender !== undefined ||
-          s.idleTimeoutSecs !== undefined)) ||
+          s.idleTimeoutSecs !== undefined))
+    );
+  }
+
+  /** As `streamModified`, for the rest of a receiver's settings. */
+  function receiverModified(s: ReceiverSource): boolean {
+    return (
+      s.answerAfterDelivery === true ||
       ((s.type === 'socketReceiver' || s.type === 'httpReceiver') &&
         (s.encoding ?? 'auto') !== 'auto') ||
       (s.type === 'hecReceiver' && s.sourcetypes !== undefined)
@@ -1135,18 +1143,12 @@
   {#if source.type === 'httpReceiver'}
     {@render framingField(source, 'object')}
   {/if}
-  <Advanced label="Advanced" modified={receiverModified(source)}>
-    {#if overTcp(source)}
+  {#if overTcp(source)}
+    <Advanced label="TLS" modified={receiverTlsModified(source)}>
       <TlsFields value={source} farEnd="sender" />
-    {/if}
-    {#if source.type === 'hecReceiver'}
-      <ReceiverSourcetypes value={source}>
-        {#snippet help()}
-          Where each raw request's records end, by its <code>sourcetype</code>. The first capture
-          group is required and will be dropped. A sourcetype not named here is a record per line.
-        {/snippet}
-      </ReceiverSourcetypes>
-    {/if}
+    </Advanced>
+  {/if}
+  <Advanced label="Limits" modified={receiverLimitsModified(source)}>
     <Field
       optional
       field="maxRequestBytes"
@@ -1170,37 +1172,50 @@
         onchange={(n) => (source.maxRequestBytes = n)}
       />
     </Field>
-    {#if source.type !== 's2sReceiver' && source.type !== 'socketReceiver'}
-      <Field field="answerAfterDelivery" label="answer after delivery">
-        {#snippet help()}
-          <p>
-            Off, the default: a request is answered as soon as it is received, so the sender never
-            waits on a destination. If the worker crashes before the records are delivered, they are
-            lost.
-          </p>
-          <p>
-            On: a request is answered only once every destination has its records, so a crash loses
-            nothing. But a destination can hold records for minutes before it delivers them, and
-            many senders give up sooner: they send the request again, the records arrive more than
-            once, and the sender can fall behind.
-          </p>
-        {/snippet}
-        <Toggle
-          bind:checked={
-            () => source.answerAfterDelivery === true,
-            (on) => (source.answerAfterDelivery = on ? true : undefined)
-          }
-          ariaLabel="answer after delivery"
-        />
-      </Field>
-    {/if}
     {#if overTcp(source)}
       {@render connectionLimits(source)}
     {/if}
-    {#if source.type === 'socketReceiver' || source.type === 'httpReceiver'}
-      {@render encodingField(source)}
-    {/if}
   </Advanced>
+  <!-- An S2S receiver's other settings are on the form above, so its Advanced fold would be empty. -->
+  {#if source.type !== 's2sReceiver'}
+    <Advanced label="Advanced" modified={receiverModified(source)}>
+      {#if source.type === 'hecReceiver'}
+        <ReceiverSourcetypes value={source}>
+          {#snippet help()}
+            Where each raw request's records end, by its <code>sourcetype</code>. The first capture
+            group is required and will be dropped. A sourcetype not named here is a record per line.
+          {/snippet}
+        </ReceiverSourcetypes>
+      {/if}
+      {#if source.type !== 'socketReceiver'}
+        <Field field="answerAfterDelivery" label="answer after delivery">
+          {#snippet help()}
+            <p>
+              Off, the default: a request is answered as soon as it is received, so the sender never
+              waits on a destination. If the worker crashes before the records are delivered, they
+              are lost.
+            </p>
+            <p>
+              On: a request is answered only once every destination has its records, so a crash
+              loses nothing. But a destination can hold records for minutes before it delivers them,
+              and many senders give up sooner: they send the request again, the records arrive more
+              than once, and the sender can fall behind.
+            </p>
+          {/snippet}
+          <Toggle
+            bind:checked={
+              () => source.answerAfterDelivery === true,
+              (on) => (source.answerAfterDelivery = on ? true : undefined)
+            }
+            ariaLabel="answer after delivery"
+          />
+        </Field>
+      {/if}
+      {#if source.type === 'socketReceiver' || source.type === 'httpReceiver'}
+        {@render encodingField(source)}
+      {/if}
+    </Advanced>
+  {/if}
 {/snippet}
 
 <!-- How many connections a receiver holds open over TCP, and how long it keeps an idle one. -->

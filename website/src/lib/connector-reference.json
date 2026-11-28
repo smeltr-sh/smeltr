@@ -3740,19 +3740,21 @@
             ]
           },
           {
-            "section": "Advanced",
+            "section": "TLS",
+            "settings": ["certificate", "trustedAuthorities", "senderFingerprints", "senderNames"]
+          },
+          {
+            "section": "Limits",
             "settings": [
-              "certificate",
-              "trustedAuthorities",
-              "senderFingerprints",
-              "senderNames",
               "maxRequestBytes",
-              "answerAfterDelivery",
               "maxConnections",
               "maxConnectionsPerSender",
-              "idleTimeoutSecs",
-              "encoding"
+              "idleTimeoutSecs"
             ]
+          },
+          {
+            "section": "Advanced",
+            "settings": ["answerAfterDelivery", "encoding"]
           }
         ]
       },
@@ -3890,19 +3892,21 @@
             "settings": ["port", "tokens"]
           },
           {
-            "section": "Advanced",
+            "section": "TLS",
+            "settings": ["certificate", "trustedAuthorities", "senderFingerprints", "senderNames"]
+          },
+          {
+            "section": "Limits",
             "settings": [
-              "certificate",
-              "trustedAuthorities",
-              "senderFingerprints",
-              "senderNames",
-              "sourcetypes",
               "maxRequestBytes",
-              "answerAfterDelivery",
               "maxConnections",
               "maxConnectionsPerSender",
               "idleTimeoutSecs"
             ]
+          },
+          {
+            "section": "Advanced",
+            "settings": ["sourcetypes", "answerAfterDelivery"]
           }
         ]
       },
@@ -4034,12 +4038,12 @@
             "settings": ["port", "tokens", "sourcetypes"]
           },
           {
-            "section": "Advanced",
+            "section": "TLS",
+            "settings": ["certificate", "trustedAuthorities", "senderFingerprints", "senderNames"]
+          },
+          {
+            "section": "Limits",
             "settings": [
-              "certificate",
-              "trustedAuthorities",
-              "senderFingerprints",
-              "senderNames",
               "maxRequestBytes",
               "maxConnections",
               "maxConnectionsPerSender",
@@ -4182,18 +4186,21 @@
             "settings": ["port", "signal", "tokens"]
           },
           {
-            "section": "Advanced",
+            "section": "TLS",
+            "settings": ["certificate", "trustedAuthorities", "senderFingerprints", "senderNames"]
+          },
+          {
+            "section": "Limits",
             "settings": [
-              "certificate",
-              "trustedAuthorities",
-              "senderFingerprints",
-              "senderNames",
               "maxRequestBytes",
-              "answerAfterDelivery",
               "maxConnections",
               "maxConnectionsPerSender",
               "idleTimeoutSecs"
             ]
+          },
+          {
+            "section": "Advanced",
+            "settings": ["answerAfterDelivery"]
           }
         ]
       },
@@ -4407,18 +4414,21 @@
             ]
           },
           {
-            "section": "Advanced",
+            "section": "TLS",
+            "settings": ["certificate", "trustedAuthorities", "senderFingerprints", "senderNames"]
+          },
+          {
+            "section": "Limits",
             "settings": [
-              "certificate",
-              "trustedAuthorities",
-              "senderFingerprints",
-              "senderNames",
               "maxRequestBytes",
               "maxConnections",
               "maxConnectionsPerSender",
-              "idleTimeoutSecs",
-              "encoding"
+              "idleTimeoutSecs"
             ]
+          },
+          {
+            "section": "Advanced",
+            "settings": ["encoding"]
           }
         ]
       },
@@ -4527,18 +4537,21 @@
             "settings": ["port", "tokens"]
           },
           {
-            "section": "Advanced",
+            "section": "TLS",
+            "settings": ["certificate", "trustedAuthorities", "senderFingerprints", "senderNames"]
+          },
+          {
+            "section": "Limits",
             "settings": [
-              "certificate",
-              "trustedAuthorities",
-              "senderFingerprints",
-              "senderNames",
               "maxRequestBytes",
-              "answerAfterDelivery",
               "maxConnections",
               "maxConnectionsPerSender",
               "idleTimeoutSecs"
             ]
+          },
+          {
+            "section": "Advanced",
+            "settings": ["answerAfterDelivery"]
           }
         ]
       },
@@ -4655,18 +4668,21 @@
             "settings": ["port", "tokens"]
           },
           {
-            "section": "Advanced",
+            "section": "TLS",
+            "settings": ["certificate", "trustedAuthorities", "senderFingerprints", "senderNames"]
+          },
+          {
+            "section": "Limits",
             "settings": [
-              "certificate",
-              "trustedAuthorities",
-              "senderFingerprints",
-              "senderNames",
               "maxRequestBytes",
-              "answerAfterDelivery",
               "maxConnections",
               "maxConnectionsPerSender",
               "idleTimeoutSecs"
             ]
+          },
+          {
+            "section": "Advanced",
+            "settings": ["answerAfterDelivery"]
           }
         ]
       }
