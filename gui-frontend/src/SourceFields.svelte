@@ -25,6 +25,7 @@
   import AvroRead from './AvroRead.svelte';
   import BytesInput from './BytesInput.svelte';
   import { headerValueRefusal, tlsSet } from './http';
+  import { validationContext } from './validation.svelte';
   import {
     currentScope,
     SHARED_SCOPE,
@@ -150,6 +151,21 @@
         (s.encoding ?? 'auto') !== 'auto') ||
       (s.type === 'hecReceiver' && s.sourcetypes !== undefined)
     );
+  }
+
+  /** The fields each of a receiver's folds holds, by the names the leader's save errors use. */
+  const RECEIVER_FOLDS = {
+    tls: ['certificate', 'trustedAuthorities', 'senderFingerprints', 'senderNames', 'trustPublic'],
+    limits: ['maxRequestBytes', 'maxConnections', 'maxConnectionsPerSender', 'idleTimeoutSecs'],
+    advanced: ['sourcetypes', 'answerAfterDelivery', 'encoding'],
+  };
+
+  const validation = validationContext();
+  /** How many of `fields` the last save refused, so a fold folded again still says it holds an error. */
+  function refused(fields: string[]): number {
+    if (!validation) return 0;
+    const id = validation.id();
+    return fields.filter((f) => validation.validation.message(id, f) !== null).length;
   }
 
   /** Whether `s`'s senders connect over TCP, so it holds their connections to its connection limits. */
@@ -1144,11 +1160,19 @@
     {@render framingField(source, 'object')}
   {/if}
   {#if overTcp(source)}
-    <Advanced label="TLS" modified={receiverTlsModified(source)}>
+    <Advanced
+      label="TLS"
+      modified={receiverTlsModified(source)}
+      errors={refused(RECEIVER_FOLDS.tls)}
+    >
       <TlsFields value={source} farEnd="sender" />
     </Advanced>
   {/if}
-  <Advanced label="Limits" modified={receiverLimitsModified(source)}>
+  <Advanced
+    label="Limits"
+    modified={receiverLimitsModified(source)}
+    errors={refused(RECEIVER_FOLDS.limits)}
+  >
     <Field
       optional
       field="maxRequestBytes"
@@ -1178,7 +1202,11 @@
   </Advanced>
   <!-- An S2S receiver's other settings are on the form above, so its Advanced fold would be empty. -->
   {#if source.type !== 's2sReceiver'}
-    <Advanced label="Advanced" modified={receiverModified(source)}>
+    <Advanced
+      label="Advanced"
+      modified={receiverModified(source)}
+      errors={refused(RECEIVER_FOLDS.advanced)}
+    >
       {#if source.type === 'hecReceiver'}
         <ReceiverSourcetypes value={source}>
           {#snippet help()}

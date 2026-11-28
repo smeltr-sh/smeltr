@@ -191,3 +191,35 @@ test('a refused delivery condition keeps its mark on its own rule as the rules c
   await expect(when.first()).toHaveAttribute('aria-invalid', 'true');
   await expect(when.last()).toHaveAttribute('aria-invalid', 'false');
 });
+
+test('a refused receiver setting is counted on the fold that holds it, folded or not', async ({
+  admin,
+  api,
+  leader,
+}) => {
+  await api.put('/api/areas/shared/sources?branch=work', [
+    { id: 'hook', type: 'httpReceiver', port: 8088, tokens: { ci: 'HOOK_TOKEN' } },
+  ]);
+  await goto(admin, leader, '#/build/sources');
+  await admin.getByRole('button', { name: /^hook\b/ }).click();
+  const advanced = admin.getByRole('button', { name: /^Advanced\b/ });
+  await advanced.click();
+  const encoding = admin.getByRole('textbox', { name: 'encoding', exact: true });
+  await encoding.fill('klingon');
+  await advanced.click();
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+
+  await expect(admin.locator('.advanced').getByText(/declares encoding "klingon"/)).toBeVisible();
+  await expect(advanced).toContainText('1 error');
+  await expect(admin.getByRole('button', { name: /^Limits\b/ })).not.toContainText('error');
+  await expect(admin.getByRole('button', { name: /^TLS\b/ })).not.toContainText('error');
+
+  // Folded again, the fold still shows its error count.
+  await advanced.click();
+  await expect(encoding).toBeHidden();
+  await expect(advanced).toContainText('1 error');
+
+  await advanced.click();
+  await encoding.fill('utf-8');
+  await expect(advanced).not.toContainText('error');
+});
