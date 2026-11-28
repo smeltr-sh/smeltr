@@ -7,7 +7,7 @@ mod live;
 
 use smeltr::core::id::DestId;
 use smeltr::io::kafka::KafkaDestination;
-use smeltr::io::settings::{KafkaDestinationConfig, KafkaProps};
+use smeltr::io::settings::{DestinationConfig, DestinationKind, KafkaDestinationConfig, KafkaProps};
 use smeltr::io::{Destination, OutgoingRecord, OwnedRecord};
 use std::borrow::Cow;
 use std::time::{Duration, Instant};
