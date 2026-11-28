@@ -440,8 +440,9 @@ pub(crate) struct Target {
 }
 
 impl Supervisor {
-    /// A worker that has enrolled as `worker_id` and holds `token`, before it has heard from its leader. `trusting`
-    /// is the leader's authority `client` verifies with, and `git_roots` the file git's fetch is verified by.
+    /// A worker that has enrolled as `worker_id` and holds `token`, before it has heard from its leader. `trusting` is
+    /// the authority of the leader that `client` verifies against, and `git_roots` is the file of roots that git
+    /// verifies a fetch with.
     pub(crate) fn new(
         config: WorkerConfig,
         worker_id: String,
