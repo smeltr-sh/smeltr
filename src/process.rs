@@ -243,14 +243,14 @@ mod windows {
 
     /// A job object holding one process tree. Dropping it kills what it holds, which is what contains a runtime
     /// child when its supervisor dies.
-    struct Job(HANDLE);
+    pub(super) struct Job(HANDLE);
 
     // SAFETY: a job handle is not thread-affine, and `Drop` closes it exactly once.
     unsafe impl Send for Job {}
     unsafe impl Sync for Job {}
 
     impl Job {
-        fn create() -> io::Result<Job> {
+        pub(super) fn create() -> io::Result<Job> {
             // SAFETY: an unnamed job with default security, which is what both null arguments ask for.
             let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
             if handle.is_null() {
@@ -274,7 +274,7 @@ mod windows {
             Ok(job)
         }
 
-        fn adopt(&self, child: &Child) -> io::Result<()> {
+        pub(super) fn adopt(&self, child: &Child) -> io::Result<()> {
             // SAFETY: a live job handle and a live process handle the `Child` still owns.
             if unsafe { AssignProcessToJobObject(self.0, child.as_raw_handle() as HANDLE) } == 0 {
                 return Err(io::Error::last_os_error());
@@ -282,7 +282,7 @@ mod windows {
             Ok(())
         }
 
-        fn terminate(&self) -> io::Result<()> {
+        pub(super) fn terminate(&self) -> io::Result<()> {
             // SAFETY: a live job handle. Terminating an empty job succeeds.
             if unsafe { TerminateJobObject(self.0, 1) } == 0 {
                 return Err(io::Error::last_os_error());
