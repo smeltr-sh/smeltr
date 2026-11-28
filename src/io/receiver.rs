@@ -1141,15 +1141,14 @@ impl Rest {
                     filed.push(under.clone());
                 })
             }),
-            Cutter::Events(mut events) => Framed::of(|out| {
-                while let Some((record, under)) = events.next_record() {
-                    out.push(&record);
-                    filed.push(Arc::new(under));
-                }
-            }),
+            Cutter::Events(events) => {
+                let (framed, under) = events.into_parts();
+                filed.extend(under.into_iter().map(Arc::new));
+                framed
+            }
             Cutter::Documents(mut documents) => Framed::of(|out| {
                 while let Some((record, under)) = documents.next_record() {
-                    out.push(&record);
+                    out.push(record);
                     filed.push(Arc::new(under));
                 }
             }),
