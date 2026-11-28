@@ -1,13 +1,17 @@
-# Sets the x64 MSVC environment a Developer PowerShell sets (PATH with nmake and cl, INCLUDE, LIB), which ISA-L's
-# build needs: in this PowerShell, so `./tools/msvc-env.ps1` readies a plain one for cargo, and in a GitHub job's
-# environment, for the steps after this one.
+# Sets the x64 MSVC environment a Developer PowerShell has (PATH with nmake and cl, INCLUDE, LIB), which ISA-L's
+# build needs. It sets it in this PowerShell, so a plain one can run cargo, and, in a GitHub job, for the steps after
+# this one. With `print`, it writes each as NAME=value, which is how the justfile takes them.
 $ErrorActionPreference = 'Stop'
-$vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-$vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-Import-Module (Join-Path $vs 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll')
-Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
-if ($env:GITHUB_ENV) {
-    foreach ($name in 'PATH', 'INCLUDE', 'LIB', 'LIBPATH') {
-        "$name=$([Environment]::GetEnvironmentVariable($name))" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
-    }
+$names = 'PATH', 'INCLUDE', 'LIB', 'LIBPATH'
+# A Developer PowerShell, or a shell this already ran in, has nmake; entering again would only lengthen PATH.
+if (-not (Get-Command nmake -ErrorAction SilentlyContinue)) {
+    $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+    $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+    Import-Module (Join-Path $vs 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll')
+    Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64' | Out-Null
+}
+foreach ($name in $names) {
+    $line = "$name=$([Environment]::GetEnvironmentVariable($name))"
+    if ($args -contains 'print') { $line }
+    elseif ($env:GITHUB_ENV) { $line | Out-File -Append -Encoding utf8 $env:GITHUB_ENV }
 }
