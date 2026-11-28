@@ -2929,8 +2929,8 @@ impl Acks {
 /// Which HEC endpoint a destination sends to.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Endpoint {
-    /// `/services/collector/event`: each document in an envelope, its time, host, source and sourcetype read from the
-    /// document itself.
+    /// `/services/collector/event`: each document in an envelope, where its `_raw` is the event, its time, host, source
+    /// and sourcetype are read from the document, and every other member is an indexed field.
     #[default]
     Event,
     /// `/services/collector/raw`: each document as one line of text, which Splunk breaks and timestamps by its
