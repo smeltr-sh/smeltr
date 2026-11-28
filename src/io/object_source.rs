@@ -1378,7 +1378,7 @@ struct ZstdFrames<R: BufRead, H> {
     hold: H,
 }
 
-/// The most a zstd frame's header holds: its magic number, descriptor, window, dictionary id and content size.
+/// The most bytes a zstd frame's header takes: its magic number, descriptor, window, dictionary id and content size.
 const ZSTD_HEADER: usize = 18;
 
 enum Frame<R: BufRead> {
@@ -1396,7 +1396,7 @@ impl<R: BufRead, H: Fn(u64) -> Result<(), String>> Read for ZstdFrames<R, H> {
                 Frame::Within(mut decoder) => {
                     let n = decoder.read(out);
                     if matches!(n, Ok(0)) && !out.is_empty() {
-                        // A frame shorter than a header leaves the next frame's first bytes unread.
+                        // A frame shorter than a header leaves the next frame's first bytes in `header`, taken and not yet decoded.
                         let (header, raw) = decoder.finish().into_inner();
                         let at = header.position() as usize;
                         self.header = header.into_inner().split_off(at);
@@ -1450,8 +1450,8 @@ fn fill_header(raw: &mut impl BufRead, header: &mut Vec<u8>) -> std::io::Result<
     Ok(())
 }
 
-/// An lz4 object of one or more frames. lz4_flex's decoder reads as ended at each frame's end, and reads the next
-/// frame once asked again.
+/// An lz4 object of one or more frames. lz4_flex's decoder reports the end of the stream at the end of each frame, and
+/// reads the next frame when asked again.
 struct Lz4Frames<R: BufRead>(lz4_flex::frame::FrameDecoder<R>);
 
 impl<R: BufRead> Read for Lz4Frames<R> {
