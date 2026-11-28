@@ -408,8 +408,8 @@ fn built(case: &Case, system: &super::LoadedSystem) -> Result<(), String> {
     let DestinationKind::Kafka(k) = &dest.kind else {
         return Err(format!("built {:?}, not a Kafka destination", dest.kind));
     };
-    if k.service != KafkaService::EventHubs || k.tls.is_some() {
-        return Err(format!("built service {:?}, TLS {:?}", k.service, k.tls));
+    if k.service != KafkaService::EventHubs || dest.tls.is_some() {
+        return Err(format!("built service {:?}, TLS {:?}", k.service, dest.tls));
     }
     let namespace = text(case, "namespace").unwrap_or_default();
     let expected_brokers = super::load::event_hubs_brokers(&namespace);
@@ -495,16 +495,13 @@ fn built(case: &Case, system: &super::LoadedSystem) -> Result<(), String> {
     if !payload_ok {
         return Err(format!("format {format:?} built payload {:?}", k.payload));
     }
-    let in_range = (BufferBytes::MIN..=BufferBytes::MAX).contains(&k.buffer_bytes)
-        && (StallAfter::MIN..=StallAfter::MAX).contains(&k.stall_after.as_secs());
+    let in_range = (BufferBytes::MIN..=BufferBytes::MAX).contains(&dest.buffer_bytes)
+        && (StallAfter::MIN..=StallAfter::MAX).contains(&dest.stall_after.as_secs());
     if !in_range {
-        return Err(format!("built limits out of range: {k:?}"));
+        return Err(format!("built limits out of range: {dest:?}"));
     }
     // What egress and the worker's memory budget read from the kind.
     let _ = (dest.kind.payload(), dest.kind.id_field());
-    if dest.kind.stall_after() != k.stall_after || dest.kind.buffer_bytes() != k.buffer_bytes {
-        return Err("the kind reports other limits than its config".to_string());
-    }
     system
         .compile_topology()
         .map_err(|e| format!("the accepted bundle does not compile: {e:?}"))?;

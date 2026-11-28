@@ -10,7 +10,6 @@
 
 use crate::harness::wait_for;
 use crate::live;
-use smeltr::core::id::DestId;
 
 use std::time::Duration;
 
@@ -52,11 +51,8 @@ fn config(s: &live::Splunk, acknowledgement: Acknowledgement) -> SplunkHecDestin
         host: None,
         endpoint: Endpoint::Event,
         acknowledgement,
-        tls: None,
         in_flight: 2,
         max_request_bytes: 1024 * 1024,
-        buffer_bytes: 4 * 1024 * 1024,
-        stall_after: Duration::from_secs(60),
     }
 }
 
@@ -65,9 +61,11 @@ fn open(config: SplunkHecDestinationConfig, token: &str) -> Box<dyn Destination>
     secrets.set_stored([("hec".to_string(), 1, token.to_string())]);
     let metrics = smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "live");
     smeltr::io::build_destination(
-        &DestinationKind::SplunkHec(config),
-        DestId::new(0),
-        "d",
+        &smeltr::plan::topology::DestinationConfig {
+            stall_after: Duration::from_secs(60),
+            buffer_bytes: 4 * 1024 * 1024,
+            ..crate::harness::destination(DestinationKind::SplunkHec(config))
+        },
         metrics,
         &secrets,
         None,

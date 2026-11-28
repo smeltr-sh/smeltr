@@ -75,33 +75,34 @@ mod vended;
 
 pub use stored::{Cells, RecordObject, SourceFields, raw_object, unclaimed_of, value_at};
 
-/// Opens `kind` as a live source. `secrets` is what this worker can obtain a credential from; one it cannot is an
+/// Opens `source` as a live source. `secrets` is what this worker can obtain a credential from; one it cannot is an
 /// error here, never a connection that silently fails to authenticate. A metrics source labels its subjects by the
 /// names in `subjects`. A receiver borrows above its reserve from `receivers`, when given.
 pub fn build_source(
-    kind: &crate::plan::topology::SourceKind,
+    source: &crate::plan::topology::SourceConfig,
     registry: &std::sync::Arc<crate::metrics::Metrics>,
     subjects: &std::sync::Arc<crate::metrics::Subjects>,
     secrets: &crate::plan::topology::HeldSecrets,
     receivers: Option<&std::sync::Arc<crate::egress::QueuePool>>,
 ) -> Result<Box<dyn Source>, IoError> {
     use crate::plan::topology::SourceKind;
-    match kind {
-        SourceKind::Kafka(cfg) => Ok(Box::new(kafka::KafkaSource::new(cfg, secrets)?)),
+    let tls = source.tls.as_ref();
+    match &source.kind {
+        SourceKind::Kafka(cfg) => Ok(Box::new(kafka::KafkaSource::new(cfg, tls, secrets)?)),
         SourceKind::Metrics(cfg) => Ok(Box::new(
             crate::metrics::MetricsSource::new(registry.clone(), *cfg).with_subjects(subjects.clone()),
         )),
         SourceKind::Logs(cfg) => Ok(Box::new(logs::LogsSource::new(*cfg))),
-        SourceKind::Objects(cfg) => object_source::open(cfg, secrets),
-        SourceKind::Api(cfg) => api::open(cfg, secrets),
-        SourceKind::Receiver(cfg) => receiver::open(cfg, secrets, receivers),
+        SourceKind::Objects(cfg) => object_source::open(cfg, tls, secrets),
+        SourceKind::Api(cfg) => api::open(cfg, tls, secrets),
+        SourceKind::Receiver(cfg) => receiver::open(cfg, tls, secrets, receivers),
         SourceKind::Sql(cfg) => match &cfg.database {
             crate::plan::topology::SqlDatabase::Postgres(connection) => Ok(Box::new(sql_source::SqlSource::new(
-                postgres::PostgresDriver::new(connection.clone(), secrets)?,
+                postgres::PostgresDriver::new(connection.clone(), tls, secrets)?,
                 cfg.source.clone(),
             ))),
             crate::plan::topology::SqlDatabase::MySql(connection) => Ok(Box::new(sql_source::SqlSource::new(
-                mysql::MySqlDriver::new(connection.clone(), secrets)?,
+                mysql::MySqlDriver::new(connection.clone(), tls, secrets)?,
                 cfg.source.clone(),
             ))),
         },
@@ -111,32 +112,32 @@ pub fn build_source(
 /// Leave to spawn one more sender: see [`Destination::lend_senders`].
 type Lend = Box<dyn FnMut() -> bool + Send>;
 
-/// Opens `kind` as a live destination. `records` is what it writes, route by route, which only a Parquet destination
-/// needs (`CompiledTopology::records`). Every kind is compiled into every build, so any binary can run any bundle.
+/// Opens `destination` as a live destination. `records` is what it writes, route by route, which only a Parquet
+/// destination needs (`CompiledTopology::records`). Every kind is compiled into every build, so any binary can run any
+/// bundle.
 ///
 /// `metrics` reaches a transport that reports on itself: librdkafka's statistics arrive on its own thread, and an HTTP
 /// destination's senders each run on one, not on the egress thread that owns this client. What an Elasticsearch or
 /// Prometheus store says it did not write is in its answer, which only the protocol reads.
 pub fn build_destination(
-    kind: &crate::plan::topology::DestinationKind,
-    id: crate::core::id::DestId,
-    name: &str,
+    destination: &crate::plan::topology::DestinationConfig,
     metrics: crate::metrics::MetricsHandle,
     secrets: &crate::plan::topology::HeldSecrets,
     records: Option<&crate::plan::topology::Records>,
 ) -> Result<Box<dyn Destination>, IoError> {
     use crate::plan::topology::DestinationKind;
-    match kind {
-        DestinationKind::Kafka(c) => Ok(Box::new(kafka::KafkaDestination::new(c, id, metrics, secrets)?)),
-        DestinationKind::Elasticsearch(c) => elastic::open(c, id, name, metrics, secrets),
-        DestinationKind::SplunkHec(c) => splunk::open(c, id, name, metrics, secrets),
-        DestinationKind::Http(c) => http_post::open(c, id, name, metrics, secrets),
-        DestinationKind::LogAnalytics(c) => http_post::open_log_analytics(c, id, name, metrics, secrets),
-        DestinationKind::Otlp(c) => otlp::export::open(c, id, name, metrics, secrets),
-        DestinationKind::Prometheus(c) => remote_write::open(c, id, name, metrics, secrets),
-        DestinationKind::Objects(c) => objects::open(c, name, records, secrets),
-        DestinationKind::Iceberg(c) => Ok(Box::new(iceberg::table::destination(c, name, records, secrets)?)),
-        DestinationKind::Delta(c) => Ok(Box::new(delta::table::destination(c, name, records, secrets)?)),
+    let d = destination;
+    match &d.kind {
+        DestinationKind::Kafka(c) => Ok(Box::new(kafka::KafkaDestination::new(c, d, metrics, secrets)?)),
+        DestinationKind::Elasticsearch(c) => elastic::open(c, d, metrics, secrets),
+        DestinationKind::SplunkHec(c) => splunk::open(c, d, metrics, secrets),
+        DestinationKind::Http(c) => http_post::open(c, d, metrics, secrets),
+        DestinationKind::LogAnalytics(c) => http_post::open_log_analytics(c, d, metrics, secrets),
+        DestinationKind::Otlp(c) => otlp::export::open(c, d, metrics, secrets),
+        DestinationKind::Prometheus(c) => remote_write::open(c, d, metrics, secrets),
+        DestinationKind::Objects(c) => objects::open(c, d, records, secrets),
+        DestinationKind::Iceberg(c) => Ok(Box::new(iceberg::table::destination(c, d, records, secrets)?)),
+        DestinationKind::Delta(c) => Ok(Box::new(delta::table::destination(c, d, records, secrets)?)),
     }
 }
 

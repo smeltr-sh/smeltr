@@ -13,7 +13,6 @@
 
 use crate::harness;
 use crate::live;
-use smeltr::core::id::DestId;
 
 use std::borrow::Cow;
 use std::io::Read;
@@ -25,8 +24,9 @@ use smeltr::core::column::DataType;
 use smeltr::io::parquet::Columns;
 use smeltr::io::{Destination, Dispatched, OwnedRecord};
 use smeltr::plan::topology::{
-    AccessKey, AssumedRole, AzureAccess, AzureCredential, AzureStore, Cloud, Compression, DestinationKind, GcsAccess,
-    GcsStore, HeldSecrets, ObjectFormat, ObjectsDestinationConfig, S3Access, S3Store, SecretRef,
+    AccessKey, AssumedRole, AzureAccess, AzureCredential, AzureStore, Cloud, Compression, DestinationConfig,
+    DestinationKind, GcsAccess, GcsStore, HeldSecrets, ObjectFormat, ObjectsDestinationConfig, S3Access, S3Store,
+    SecretRef,
 };
 
 /// Azurite's account, and a SAS for it signed with the account's published key, good until 2099.
@@ -81,11 +81,8 @@ fn on(cloud: Cloud) -> ObjectsDestinationConfig {
         format: ObjectFormat::Ndjson,
         compression: Compression::Gzip(6),
         storage_class: None,
-        tls: None,
         in_flight: 2,
         max_object_bytes: 1024 * 1024,
-        buffer_bytes: 4 * 1024 * 1024,
-        stall_after: Duration::from_secs(60),
         file_interval: Duration::from_secs(60),
     }
 }
@@ -106,15 +103,12 @@ fn writing(config: ObjectsDestinationConfig, record: Option<&DataType>) -> Box<d
     ]);
     let metrics = smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "live");
     let records = record.map(|r| smeltr::plan::topology::Records::from([(None, r.clone())]));
-    smeltr::io::build_destination(
-        &DestinationKind::Objects(config),
-        DestId::new(0),
-        "d",
-        metrics,
-        &secrets,
-        records.as_ref(),
-    )
-    .expect("built")
+    let destination = DestinationConfig {
+        buffer_bytes: 4 * 1024 * 1024,
+        stall_after: Duration::from_secs(60),
+        ..crate::harness::destination(DestinationKind::Objects(config))
+    };
+    smeltr::io::build_destination(&destination, metrics, &secrets, records.as_ref()).expect("built")
 }
 
 fn row(value: &str, prefix: Option<&str>) -> OwnedRecord {
@@ -321,7 +315,7 @@ fn live_an_avro_object_lands_and_is_read_back() {
         }],
     });
     let system = smeltr::config_file::load_str(&json.to_string()).expect("loaded");
-    let kind = &system.topology.sources[0].kind;
+    let loaded = &system.topology.sources[0];
     let mut secrets = HeldSecrets::default();
     secrets.set_stored([
         ("key-id".to_string(), 1, "test".to_string()),
@@ -329,7 +323,7 @@ fn live_an_avro_object_lands_and_is_read_back() {
     ]);
     let registry = std::sync::Arc::new(smeltr::metrics::Metrics::new());
     let subjects = std::sync::Arc::new(smeltr::metrics::Subjects::default());
-    let mut source = smeltr::io::build_source(kind, &registry, &subjects, &secrets, None).expect("built");
+    let mut source = smeltr::io::build_source(loaded, &registry, &subjects, &secrets, None).expect("built");
     source.resume(smeltr::io::Progress::default()).expect("resumed");
     let mut records = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -341,7 +335,7 @@ fn live_an_avro_object_lands_and_is_read_back() {
                 .expect("polled"),
         );
     }
-    let meta = kind.meta();
+    let meta = loaded.meta();
     let rows: Vec<serde_json::Value> = (records.iter())
         .map(|r| serde_json::from_slice(&meta.record_json(r, "")).unwrap())
         .collect();
@@ -546,9 +540,7 @@ fn live_an_announced_object_is_read_and_its_message_deleted() {
                 role: None,
             },
         },
-        tls: None,
         framing: smeltr::plan::topology::Framing::Lines,
-        encoding: smeltr::format::encoding::Encoding::Auto,
         avro: None,
         visibility: Duration::from_secs(30),
     };
@@ -557,10 +549,13 @@ fn live_an_announced_object_is_read_and_its_message_deleted() {
         ("key-id".to_string(), 1, "test".to_string()),
         ("key".to_string(), 1, "test".to_string()),
     ]);
-    let kind = smeltr::plan::topology::SourceKind::Objects(config);
+    let source = smeltr::plan::topology::SourceConfig {
+        encoding: smeltr::format::encoding::Encoding::Auto,
+        ..crate::harness::source(smeltr::plan::topology::SourceKind::Objects(config))
+    };
     let registry = std::sync::Arc::new(smeltr::metrics::Metrics::new());
     let subjects = std::sync::Arc::new(smeltr::metrics::Subjects::default());
-    let mut source = smeltr::io::build_source(&kind, &registry, &subjects, &secrets, None).expect("built");
+    let mut source = smeltr::io::build_source(&source, &registry, &subjects, &secrets, None).expect("built");
     let name = queue.rsplit('/').next().unwrap();
     assert_eq!(
         first_lag(source.as_mut()),
@@ -642,9 +637,7 @@ fn live_a_listed_object_is_read_and_deleted_once_committed() {
             start: smeltr::plan::topology::ListStart::Everything,
             after_commit: smeltr::plan::topology::AfterCommit::Delete,
         },
-        tls: None,
         framing: smeltr::plan::topology::Framing::Lines,
-        encoding: smeltr::format::encoding::Encoding::Auto,
         avro: None,
         visibility: Duration::from_secs(30),
     };
@@ -653,10 +646,13 @@ fn live_a_listed_object_is_read_and_deleted_once_committed() {
         ("key-id".to_string(), 1, "test".to_string()),
         ("key".to_string(), 1, "test".to_string()),
     ]);
-    let kind = smeltr::plan::topology::SourceKind::Objects(config);
+    let source = smeltr::plan::topology::SourceConfig {
+        encoding: smeltr::format::encoding::Encoding::Auto,
+        ..crate::harness::source(smeltr::plan::topology::SourceKind::Objects(config))
+    };
     let registry = std::sync::Arc::new(smeltr::metrics::Metrics::new());
     let subjects = std::sync::Arc::new(smeltr::metrics::Subjects::default());
-    let mut source = smeltr::io::build_source(&kind, &registry, &subjects, &secrets, None).expect("built");
+    let mut source = smeltr::io::build_source(&source, &registry, &subjects, &secrets, None).expect("built");
     source.resume(smeltr::io::Progress::default()).expect("resumed");
 
     let mut records = Vec::new();
@@ -754,18 +750,19 @@ fn azure_source(queue: &str, blobs: &str, visibility: Duration, max_deliveries: 
             },
             max_deliveries,
         },
-        tls: None,
         framing: smeltr::plan::topology::Framing::Lines,
-        encoding: smeltr::format::encoding::Encoding::Auto,
         avro: None,
         visibility,
     };
     let mut secrets = HeldSecrets::default();
     secrets.set_stored([("azure-key".to_string(), 1, AZURE_KEY.to_string())]);
-    let kind = smeltr::plan::topology::SourceKind::Objects(config);
+    let source = smeltr::plan::topology::SourceConfig {
+        encoding: smeltr::format::encoding::Encoding::Auto,
+        ..crate::harness::source(smeltr::plan::topology::SourceKind::Objects(config))
+    };
     let registry = std::sync::Arc::new(smeltr::metrics::Metrics::new());
     let subjects = std::sync::Arc::new(smeltr::metrics::Subjects::default());
-    smeltr::io::build_source(&kind, &registry, &subjects, &secrets, None).expect("built")
+    smeltr::io::build_source(&source, &registry, &subjects, &secrets, None).expect("built")
 }
 
 /// An Event Grid `BlobCreated` event for `url`, base64-encoded as Azure's SDKs write a queue message.
@@ -939,18 +936,19 @@ fn live_an_announced_gcs_object_is_read_at_its_generation_and_acknowledged() {
                 service_account_key: Some(stored("gcs-key")),
             },
         },
-        tls: None,
         framing: smeltr::plan::topology::Framing::Lines,
-        encoding: smeltr::format::encoding::Encoding::Auto,
         avro: None,
         visibility,
     };
     let mut secrets = HeldSecrets::default();
     secrets.set_stored([("gcs-key".to_string(), 1, GCS_KEY.to_string())]);
-    let kind = smeltr::plan::topology::SourceKind::Objects(config);
+    let source = smeltr::plan::topology::SourceConfig {
+        encoding: smeltr::format::encoding::Encoding::Auto,
+        ..crate::harness::source(smeltr::plan::topology::SourceKind::Objects(config))
+    };
     let registry = std::sync::Arc::new(smeltr::metrics::Metrics::new());
     let subjects = std::sync::Arc::new(smeltr::metrics::Subjects::default());
-    let mut source = smeltr::io::build_source(&kind, &registry, &subjects, &secrets, None).expect("built");
+    let mut source = smeltr::io::build_source(&source, &registry, &subjects, &secrets, None).expect("built");
 
     let mut records = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -1001,9 +999,7 @@ fn listing_source(
             start: smeltr::plan::topology::ListStart::Everything,
             after_commit,
         },
-        tls: None,
         framing: smeltr::plan::topology::Framing::Lines,
-        encoding: smeltr::format::encoding::Encoding::Auto,
         avro: None,
         visibility: Duration::from_secs(30),
     };
@@ -1012,10 +1008,13 @@ fn listing_source(
         ("gcs-key".to_string(), 1, GCS_KEY.to_string()),
         ("azure-key".to_string(), 1, AZURE_KEY.to_string()),
     ]);
-    let kind = smeltr::plan::topology::SourceKind::Objects(config);
+    let source = smeltr::plan::topology::SourceConfig {
+        encoding: smeltr::format::encoding::Encoding::Auto,
+        ..crate::harness::source(smeltr::plan::topology::SourceKind::Objects(config))
+    };
     let registry = std::sync::Arc::new(smeltr::metrics::Metrics::new());
     let subjects = std::sync::Arc::new(smeltr::metrics::Subjects::default());
-    let mut source = smeltr::io::build_source(&kind, &registry, &subjects, &secrets, None).expect("built");
+    let mut source = smeltr::io::build_source(&source, &registry, &subjects, &secrets, None).expect("built");
     source.resume(smeltr::io::Progress::default()).expect("resumed");
     source
 }
@@ -1271,16 +1270,17 @@ fn sftp_source(
             start: smeltr::plan::topology::ListStart::Everything,
             after_commit,
         },
-        tls: None,
         framing: smeltr::plan::topology::Framing::Lines,
-        encoding: smeltr::format::encoding::Encoding::Auto,
         avro: None,
         visibility: Duration::from_secs(30),
     };
-    let kind = smeltr::plan::topology::SourceKind::Objects(config);
+    let source = smeltr::plan::topology::SourceConfig {
+        encoding: smeltr::format::encoding::Encoding::Auto,
+        ..crate::harness::source(smeltr::plan::topology::SourceKind::Objects(config))
+    };
     let registry = std::sync::Arc::new(smeltr::metrics::Metrics::new());
     let subjects = std::sync::Arc::new(smeltr::metrics::Subjects::default());
-    let mut source = smeltr::io::build_source(&kind, &registry, &subjects, &sftp_secrets(), None).expect("built");
+    let mut source = smeltr::io::build_source(&source, &registry, &subjects, &sftp_secrets(), None).expect("built");
     source.resume(smeltr::io::Progress::default()).expect("resumed");
     source
 }

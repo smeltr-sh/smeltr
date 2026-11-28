@@ -34,11 +34,8 @@ fn config(url: &str, acknowledgement: Acknowledgement) -> SplunkHecDestinationCo
         host: None,
         endpoint: Endpoint::Event,
         acknowledgement,
-        tls: None,
         in_flight: 1,
         max_request_bytes: 1024 * 1024,
-        buffer_bytes: 1024 * 1024,
-        stall_after: Duration::from_secs(5),
     }
 }
 

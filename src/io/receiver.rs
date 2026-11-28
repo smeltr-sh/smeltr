@@ -59,7 +59,7 @@ use crate::egress::QueuePool;
 use crate::format::json::write_json_string;
 use crate::format::json_scan::{Next, Reader};
 use crate::plan::topology::{
-    ConnectionLimits, HeldSecrets, Listen, Receiver, ReceiverConfig, Signal, SourceMeta, Transport,
+    ConnectionLimits, HeldSecrets, Listen, Receiver, ReceiverConfig, Signal, SourceMeta, Tls, Transport,
 };
 
 /// Where a receiver answers whether it takes requests: 200 while it does, 503 while it is busy, blocked or stopping.
@@ -97,6 +97,7 @@ pub(super) const STREAM_STEP: usize = 256 * 1024;
 /// `pool`, it holds one request of its own and borrows above that from `pool`, which the deployment's receivers share.
 pub(crate) fn open(
     config: &ReceiverConfig,
+    tls: Option<&Tls>,
     secrets: &HeldSecrets,
     pool: Option<&Arc<QueuePool>>,
 ) -> Result<Box<dyn Source>, IoError> {
@@ -142,7 +143,7 @@ pub(crate) fn open(
     use axum::routing::{get, post};
     let (speaks, router) = match &config.receiver {
         Receiver::Otlp(signal) => {
-            let joined = OtlpPort::join(config, *signal, server(Speaks::Otlp, tokens), secrets)?;
+            let joined = OtlpPort::join(config, *signal, server(Speaks::Otlp, tokens), tls, secrets)?;
             return Ok(Box::new(ReceiverSource {
                 shared,
                 serving: None,
@@ -178,12 +179,12 @@ pub(crate) fn open(
             let tokens = tokens.into_iter().map(|admits| admits.token).collect();
             let handler = Arc::new(s2s_receiver::Handler::new(s2s, tokens, config.max_request_bytes));
             let handle = move |connection| handler.clone().serve(connection);
-            return open_streams(config, secrets, shared, Vec::new(), handle);
+            return open_streams(config, tls, secrets, shared, Vec::new(), handle);
         }
         Receiver::Socket(socket) => {
             let handler = Arc::new(socket_receiver::Handler::new(socket, config.max_request_bytes));
             let handle = move |connection| handler.clone().serve(connection);
-            return open_streams(config, secrets, shared, socket.allow_from.clone(), handle);
+            return open_streams(config, tls, secrets, shared, socket.allow_from.clone(), handle);
         }
         Receiver::Http(http) => {
             // A client percent-encodes what it must of a path, so a path that is not plain ASCII is asked encoded
@@ -252,7 +253,7 @@ pub(crate) fn open(
     let listener = TcpListener::from(bound(config.listens())?);
     let server = serve_router(
         listener,
-        http_tls(config, secrets)?,
+        http_tls(tls, secrets)?,
         router,
         config.listen,
         "receiver",
@@ -266,10 +267,11 @@ pub(crate) fn open(
     }))
 }
 
-/// Serves `config`'s address as a receiver that streams: `handle` takes each connection, after TLS where `config`
-/// serves it, from a peer in `allow_from`; an empty `allow_from` admits every peer.
+/// Serves `config`'s address as a receiver that streams: `handle` takes each connection, after `tls` where
+/// it serves any, from a peer in `allow_from`; an empty `allow_from` admits every peer.
 fn open_streams<H, F>(
     config: &ReceiverConfig,
+    tls: Option<&Tls>,
     secrets: &HeldSecrets,
     shared: Arc<Shared>,
     allow_from: Vec<ipnetwork::IpNetwork>,
@@ -281,7 +283,7 @@ where
 {
     let runtime = receiver_runtime()?;
     let listener = TcpListener::from(bound(config.listens())?);
-    let tls = match &config.tls {
+    let tls = match tls {
         Some(tls) => Some(server_tls(tls, secrets)?),
         None => None,
     };
@@ -313,7 +315,7 @@ where
 ///
 /// Binds the address afresh rather than taking a socket the supervisor handed over, so a port a deployment's receiver
 /// holds is refused rather than split between the two.
-pub fn open_raw(config: &ReceiverConfig, secrets: &HeldSecrets) -> Result<Box<dyn Source>, IoError> {
+pub fn open_raw(config: &ReceiverConfig, tls: Option<&Tls>, secrets: &HeldSecrets) -> Result<Box<dyn Source>, IoError> {
     let listen = config.listens();
     let unserved = |e: std::io::Error| {
         IoError::transient(format!(
@@ -349,7 +351,7 @@ pub fn open_raw(config: &ReceiverConfig, secrets: &HeldSecrets) -> Result<Box<dy
             ))
         }
         Transport::Tcp => {
-            let tls = match &config.tls {
+            let tls = match tls {
                 Some(tls) => Some(server_tls(tls, secrets)?),
                 None => None,
             };
@@ -391,8 +393,8 @@ fn bound(listen: Listen) -> Result<socket2::Socket, IoError> {
 }
 
 /// The TLS an HTTP receiver serves, offering HTTP/2, which gRPC needs, and HTTP/1.1.
-fn http_tls(config: &ReceiverConfig, secrets: &HeldSecrets) -> Result<Option<Arc<rustls::ServerConfig>>, IoError> {
-    let Some(tls) = &config.tls else {
+fn http_tls(tls: Option<&Tls>, secrets: &HeldSecrets) -> Result<Option<Arc<rustls::ServerConfig>>, IoError> {
+    let Some(tls) = tls else {
         return Ok(None);
     };
     let mut tls = server_tls(tls, secrets)?;
@@ -687,13 +689,14 @@ impl OtlpPort {
         config: &ReceiverConfig,
         signal: Signal,
         server: Arc<Server>,
+        tls: Option<&Tls>,
         secrets: &HeldSecrets,
     ) -> Result<Joined, IoError> {
         let mut ports = otlp_ports().lock();
         let port = match ports.get(&config.listen).and_then(Weak::upgrade) {
             Some(port) => port,
             None => {
-                let port = Arc::new(OtlpPort::serve(config, secrets)?);
+                let port = Arc::new(OtlpPort::serve(config, tls, secrets)?);
                 ports.insert(config.listen, Arc::downgrade(&port));
                 port
             }
@@ -711,11 +714,11 @@ impl OtlpPort {
         Ok(Joined { port, signal, server })
     }
 
-    fn serve(config: &ReceiverConfig, secrets: &HeldSecrets) -> Result<OtlpPort, IoError> {
+    fn serve(config: &ReceiverConfig, tls: Option<&Tls>, secrets: &HeldSecrets) -> Result<OtlpPort, IoError> {
         use axum::routing::{get, post};
 
         let listener = TcpListener::from(bound(config.listens())?);
-        let tls = http_tls(config, secrets)?;
+        let tls = http_tls(tls, secrets)?;
         let receivers = Arc::new(OtlpReceivers::default());
         let mut router = axum::Router::new().route(HEALTH_PATH, get(otlp_health));
         for signal in [Signal::Logs, Signal::Metrics, Signal::Traces] {

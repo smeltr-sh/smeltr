@@ -50,9 +50,9 @@ impl SourceSpec for SqlSourceDto {
         read.check(&s.id, kind.dialect(), kind.meta(), errors);
     }
 
-    fn to_kind(&self, of: &str) -> SourceKind {
+    fn to_kind(&self) -> SourceKind {
         let (kind, sql) = (self.kind, self);
-        let database = sql_database(sql, of);
+        let database = sql_database(sql);
         let topic = database.address();
         let read = SqlRead {
             query: &sql.query,

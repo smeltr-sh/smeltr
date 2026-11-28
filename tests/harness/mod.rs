@@ -24,11 +24,12 @@ use smeltr::core::buffer::BufferPool;
 use smeltr::core::column::{StrBuilder, VarType};
 use smeltr::core::ctx::Ctx;
 use smeltr::core::error::ErrorSink;
-use smeltr::core::id::{FunctionId, SlotId};
+use smeltr::core::id::{DestId, FunctionId, SlotId, SourceId};
+use smeltr::format::encoding::Encoding;
 use smeltr::plan::compile::{Plan, compile};
-use smeltr::plan::config::{CompileError, FunctionConfig, FunctionKind, PipelineConfig, Step};
+use smeltr::plan::config::{Answer, CompileError, FunctionConfig, FunctionKind, PipelineConfig, Step};
 use smeltr::plan::output::run_to_json;
-use smeltr::plan::topology::SourceMeta;
+use smeltr::plan::topology::{DestinationConfig, DestinationKind, SourceConfig, SourceKind, SourceMeta};
 
 /// How long a waiting test leaves between two looks.
 const LOOK_EVERY: Duration = Duration::from_millis(10);
@@ -53,6 +54,44 @@ pub fn wait_until(what: &str, within: Duration, mut holds: impl FnMut() -> bool)
     if let Err(late) = wait_for(what, within, || holds().then_some(())) {
         panic!("{late}");
     }
+}
+
+/// `kind` as source 0, `s`, with no TLS, reading UTF-8. A test that needs other shared settings sets them over this
+/// one.
+pub fn source(kind: SourceKind) -> SourceConfig {
+    SourceConfig {
+        id: SourceId::new(0),
+        name: "s".into(),
+        kind,
+        tls: None,
+        encoding: Encoding::Fixed(encoding_rs::UTF_8),
+    }
+}
+
+/// `kind` as destination 0, `d`, with no TLS, a 30-second stall and a 64 MiB buffer. A test that needs other shared
+/// settings sets them over this one.
+pub fn destination(kind: DestinationKind) -> DestinationConfig {
+    DestinationConfig {
+        id: DestId::new(0),
+        name: "d".into(),
+        kind,
+        on_reject: Answer::Block,
+        tls: None,
+        stall_after: Duration::from_secs(30),
+        buffer_bytes: 64 * 1024 * 1024,
+    }
+}
+
+/// Opens `d`, a Kafka destination, counting into `metrics`.
+pub fn kafka_destination(
+    d: &DestinationConfig,
+    metrics: smeltr::metrics::MetricsHandle,
+    secrets: &smeltr::plan::topology::HeldSecrets,
+) -> Result<smeltr::io::kafka::KafkaDestination, smeltr::io::IoError> {
+    let DestinationKind::Kafka(config) = &d.kind else {
+        panic!("{d:?} is not a Kafka destination")
+    };
+    smeltr::io::kafka::KafkaDestination::new(config, d, metrics, secrets)
 }
 
 pub fn func(id: u32, kind: FunctionKind) -> Step {

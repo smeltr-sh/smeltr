@@ -148,7 +148,7 @@ struct CheckedRoute<'a> {
 impl LoadedSystem {
     /// Compile every pipeline and route. Expression errors surface here, as a `CompileError` naming the function.
     pub fn compile_topology(&self) -> Result<CompiledTopology, Vec<CompileError>> {
-        let metas = self.topology.sources.iter().map(|s| (s.id, s.kind.meta())).collect();
+        let metas = self.topology.sources.iter().map(|s| (s.id, s.meta())).collect();
         let mut compiled = crate::plan::topology::compile_topology_with(
             &self.topology.routes,
             &self.pipelines,
@@ -492,7 +492,7 @@ impl LoadedSystem {
     fn check_bytes_fields(&self, compiled: &CompiledTopology) -> Vec<CompileError> {
         let mut errors = Vec::new();
         for source in &self.topology.sources {
-            let meta = source.kind.meta();
+            let meta = source.meta();
             for to in compiled.destinations_reachable_from(source.id) {
                 let Some(dest) = self.topology.destinations.iter().find(|d| d.id == to) else {
                     continue;

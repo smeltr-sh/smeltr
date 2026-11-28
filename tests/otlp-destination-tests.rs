@@ -41,14 +41,20 @@ pub fn receiver(listen: SocketAddr, signal: Signal) -> Box<dyn Source> {
                 version: 1,
             },
         )],
-        tls: None,
         max_request_bytes: 1 << 20,
         answer_after_delivery: true,
         connections: Default::default(),
     };
     let registry = Arc::new(smeltr::metrics::Metrics::new());
     let subjects = Arc::new(smeltr::metrics::Subjects::default());
-    build_source(&SourceKind::Receiver(config), &registry, &subjects, &secrets, None).expect("opens")
+    build_source(
+        &crate::harness::source(SourceKind::Receiver(config)),
+        &registry,
+        &subjects,
+        &secrets,
+        None,
+    )
+    .expect("opens")
 }
 
 /// POSTs `body`, an OTLP export of `content_type`, to `at`, and answers the status.
@@ -130,11 +136,8 @@ fn destination(to: SocketAddr, signal: Signal, compression: Compression) -> Otlp
             compression,
             headers: vec![("Authorization".into(), "Bearer s3cret".into())],
             credentials: Vec::new(),
-            tls: None,
             in_flight: 1,
             max_request_bytes: 1 << 20,
-            buffer_bytes: 1 << 22,
-            stall_after: Duration::from_secs(20),
         },
         signal,
     }

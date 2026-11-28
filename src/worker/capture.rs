@@ -1376,8 +1376,8 @@ pub fn run_cold_capture(
         return run_sql_capture(&cold, registry, secrets);
     }
 
-    let kind = match source_kind_of(cold.config.clone()) {
-        Ok(kind) => kind,
+    let loaded = match source_config_of(cold.config.clone()) {
+        Ok(loaded) => loaded,
         Err(e) => {
             tracing::warn!(
                 name: "source_kind_unknown", target: "captures",
@@ -1392,7 +1392,7 @@ pub fn run_cold_capture(
     // Opened here it would take requests and answer them, with nothing delivered: the sender would drop what it
     // sent. A receiver is captured where it is deployed, from the records its reader takes, or as sent, by a listener
     // that answers nothing.
-    if let crate::plan::topology::SourceKind::Receiver(config) = &kind {
+    if let crate::plan::topology::SourceKind::Receiver(config) = &loaded.kind {
         if !invitation.raw {
             cold.fail(
                 "a receiver is captured only on a worker that runs it; deploy it, then capture again".to_string(),
@@ -1401,7 +1401,7 @@ pub fn run_cold_capture(
         }
         let mut secrets = secrets.clone();
         secrets.take(invitation.secrets.clone());
-        let mut source = match crate::io::receiver::open_raw(config, &secrets) {
+        let mut source = match crate::io::receiver::open_raw(config, loaded.tls.as_ref(), &secrets) {
             Ok(source) => source,
             Err(e) => {
                 cold.fail(format!("opening the receiver failed: {e}"));
@@ -1413,10 +1413,10 @@ pub fn run_cold_capture(
             at: RawAt::cold(admitted),
         }));
         let metrics = crate::metrics::MetricsHandle::new(registry.clone(), CAPTURE_LABEL);
-        drive(&cold, source.as_mut(), &kind.meta(), &metrics, None);
+        drive(&cold, source.as_mut(), &loaded.meta(), &metrics, None);
         return;
     }
-    let meta = kind.meta();
+    let meta = loaded.meta();
     let metrics = crate::metrics::MetricsHandle::new(registry.clone(), CAPTURE_LABEL);
 
     // The worker's own credentials, plus the ones this invitation brought for this source alone. A local copy: it
@@ -1427,7 +1427,7 @@ pub fn run_cold_capture(
 
     // The capture's own certificate arrived with this invitation, lent for this session alone, so it is checked
     // here as a deploy checks the ones its commit names.
-    if let Some(tls) = kind.tls()
+    if let Some(tls) = &loaded.tls
         && let Some(why) = crate::plan::topology::certificate_error(tls, &secrets)
     {
         cold.fail(why);
@@ -1437,7 +1437,7 @@ pub fn run_cold_capture(
     // A metrics or logs source reads the process this runs in: the runtime when one was running as the capture
     // arrived, the supervisor otherwise.
     let subjects = captures.deployed.lock().clone();
-    let mut source = match crate::io::build_source(&kind, registry, &subjects, &secrets, None) {
+    let mut source = match crate::io::build_source(&loaded, registry, &subjects, &secrets, None) {
         Ok(source) => source,
         Err(e) => {
             tracing::warn!(
@@ -1525,7 +1525,8 @@ fn run_sql_capture(cold: &Cold, registry: &Arc<crate::metrics::Metrics>, secrets
     use crate::plan::topology::SqlDatabase;
     let invitation = &cold.admitted.invitation;
     let (kind, sql) = cold.config.kind.sql().expect("only an SQL source is run here");
-    // A source with fields declared is loaded as a save loads it, own order and all (`source_kind_of`, below).
+    // A source with fields declared is loaded as a save loads it, in the order its declaration gives
+    // (`source_config_of`, below).
     let query = match crate::io::sql::Query::parse_for_run(&sql.query, kind.dialect()) {
         Ok(query) => query,
         Err(why) => return cold.fail(format!("the query: {why}")),
@@ -1534,11 +1535,14 @@ fn run_sql_capture(cold: &Cold, registry: &Arc<crate::metrics::Metrics>, secrets
     let mut secrets = secrets.clone();
     secrets.take(invitation.secrets.clone());
     let database = crate::config_file::sql_connection(&cold.config).expect("an SQL source names a database");
+    let tls = cold.config.loaded_tls();
     let place = database.address();
     let opened = match database {
-        SqlDatabase::Postgres(connection) => crate::io::postgres::PostgresDriver::new(connection, &secrets)
-            .map(|driver| run_sql_capture_on(cold, registry, driver, query, place)),
-        SqlDatabase::MySql(connection) => crate::io::mysql::MySqlDriver::new(connection, &secrets)
+        SqlDatabase::Postgres(connection) => {
+            crate::io::postgres::PostgresDriver::new(connection, tls.as_ref(), &secrets)
+                .map(|driver| run_sql_capture_on(cold, registry, driver, query, place))
+        }
+        SqlDatabase::MySql(connection) => crate::io::mysql::MySqlDriver::new(connection, tls.as_ref(), &secrets)
             .map(|driver| run_sql_capture_on(cold, registry, driver, query, place)),
     };
     if let Err(e) = opened {
@@ -1619,7 +1623,7 @@ fn run_sql_capture_on<D: crate::io::sql_source::Driver + 'static>(
         };
         (config, meta)
     } else {
-        match source_kind_of(dto.clone()) {
+        match source_config_of(dto.clone()).map(|s| s.kind) {
             Ok(crate::plan::topology::SourceKind::Sql(sql)) => {
                 let mut config = sql.source;
                 if let Mode::Incrementing(p) | Mode::UpdatedAt(p) = &mut config.mode {
@@ -1708,11 +1712,11 @@ impl Cold<'_> {
 /// How long a cold capture waits on one poll. Short enough that a deadline is noticed promptly on a silent source.
 const POLL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 
-/// One source DTO as the compiler's `SourceKind`.
+/// One source DTO as it loads.
 ///
 /// Loaded as a one-source configuration rather than converted by hand, so a capture's source is validated exactly as
 /// a deployment's is and there is one conversion in the codebase rather than two.
-pub fn source_kind_of(dto: crate::config_file::SourceDto) -> Result<crate::plan::topology::SourceKind, String> {
+pub fn source_config_of(dto: crate::config_file::SourceDto) -> Result<crate::plan::topology::SourceConfig, String> {
     let file = crate::config_file::FileConfig {
         version: crate::config_file::CURRENT_VERSION,
         sources: vec![dto],
@@ -1732,7 +1736,6 @@ pub fn source_kind_of(dto: crate::config_file::SourceDto) -> Result<crate::plan:
         .sources
         .into_iter()
         .next()
-        .map(|s| s.kind)
         .ok_or_else(|| "the capture's source did not load".to_string())
 }
 

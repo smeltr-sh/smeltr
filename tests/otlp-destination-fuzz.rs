@@ -350,13 +350,13 @@ fn settle(json: &str, secrets: &HeldSecrets) -> Result<Reached, String> {
         return Ok(Reached::Refused);
     }
     let system = loaded.map_err(|e| format!("passes the check and does not load: {e}"))?;
-    let kind = &system.topology.destinations[0].kind;
-    let DestinationKind::Otlp(c) = kind else {
-        return Err(format!("loads as {kind:?}"));
+    let destination = &system.topology.destinations[0];
+    let DestinationKind::Otlp(c) = &destination.kind else {
+        return Err(format!("loads as {:?}", destination.kind));
     };
     let (Ok(credentials), Ok(agent)) = (
         credential_headers("otlp destination", &c.http.credentials, secrets),
-        agent_config(c.http.tls.as_ref(), secrets),
+        agent_config(destination.tls.as_ref(), secrets),
     ) else {
         return Ok(Reached::Unresolved);
     };
@@ -370,7 +370,7 @@ fn settle(json: &str, secrets: &HeldSecrets) -> Result<Reached, String> {
     };
     let mut d = HttpDestinationBuilder::new(Otlp::new(c))
         .with_max_request_bytes(c.http.max_request_bytes)
-        .with_stall_after(c.http.stall_after)
+        .with_stall_after(destination.stall_after)
         .with_senders(vec![service], 1);
     let refused =
         deliver(&mut d, vec![row(sample(c.signal).to_vec())]).map_err(|e| format!("delivering a row: {e}"))?;
@@ -770,11 +770,8 @@ fn fuzz_one(seed: u64, receivers: &mut [Ends], coverage: &mut Coverage) -> Resul
             compression: if gzip { Compression::Gzip(6) } else { Compression::None },
             headers: Vec::new(),
             credentials: Vec::new(),
-            tls: None,
             in_flight: 1,
             max_request_bytes,
-            buffer_bytes: max_request_bytes,
-            stall_after: Duration::from_millis(stall_after),
         },
         signal,
     };
@@ -785,7 +782,7 @@ fn fuzz_one(seed: u64, receivers: &mut [Ends], coverage: &mut Coverage) -> Resul
     );
     let mut d = HttpDestinationBuilder::new(Otlp::new(&config).with_unwritten(unwritten))
         .with_max_request_bytes(max_request_bytes)
-        .with_stall_after(config.http.stall_after)
+        .with_stall_after(Duration::from_millis(stall_after))
         .with_senders(vec![service], 1);
     if wild {
         coverage.reach("rows made wrong");
@@ -1162,9 +1159,8 @@ fn live_a_collector_passes_on_what_the_fuzzed_destination_sends() {
             settings,
         );
         let system = smeltr::config_file::load_str(&json).map_err(|e| format!("does not load: {e}\n{json}"))?;
-        let kind = &system.topology.destinations[0].kind;
         let metrics = smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "otlp-live");
-        let mut d = smeltr::io::build_destination(kind, DestId::new(0), "collector", metrics, &secrets, None)
+        let mut d = smeltr::io::build_destination(&system.topology.destinations[0], metrics, &secrets, None)
             .map_err(|e| format!("does not build: {e}\n{json}"))?;
         let rows = given.clone();
         // The collector answers each request once the receiver has committed what it passed on, so the receiver is

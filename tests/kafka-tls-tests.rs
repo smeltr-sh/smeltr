@@ -10,15 +10,16 @@
 //! -- see `tests/live/mod.rs`.
 
 use crate::live;
-use smeltr::core::id::DestId;
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use smeltr::format::encoding::Encoding;
-use smeltr::io::kafka::{KafkaDestination, KafkaSource, total_partitions};
+use smeltr::io::kafka::{KafkaSource, total_partitions};
 use smeltr::io::{Destination, OutgoingRecord, OwnedRecord};
-use smeltr::plan::topology::{HeldSecrets, KafkaDestinationConfig, KafkaProps, KafkaSourceConfig, StartPosition, Tls};
+use smeltr::plan::topology::{
+    DestinationConfig, DestinationKind, HeldSecrets, KafkaDestinationConfig, KafkaProps, KafkaSourceConfig,
+    StartPosition, Tls,
+};
 use std::borrow::Cow;
 
 use rdkafka::config::ClientConfig;
@@ -81,15 +82,13 @@ fn tls_props() -> KafkaProps {
     }
 }
 
-fn source(brokers: &str, tls: Option<Tls>) -> KafkaSourceConfig {
+fn source(brokers: &str) -> KafkaSourceConfig {
     KafkaSourceConfig {
         service: smeltr::plan::topology::KafkaService::Kafka,
-        encoding: Encoding::Auto,
         fetch_bytes: smeltr::config_file::FetchBytes::MIN,
         brokers: brokers.to_string(),
         topics: vec![topic()],
         group_id: "smeltr-tls-tests".to_string(),
-        tls,
         start: StartPosition::Earliest,
         stop: None,
         deployed_at: 0,
@@ -112,16 +111,16 @@ fn a_source_under_a_certificate_connects_through_the_paths_deploy_uses() {
     let Some((brokers, tls, secrets)) = rig(name) else {
         return;
     };
-    let config = source(&brokers, Some(tls));
+    let config = source(&brokers);
 
     // `up.sh` gave the topic two partitions: a refused connection returns `None`, and an auto-created topic would
     // have one, so the count is what tells a real answer from either.
     assert_eq!(
-        total_partitions(&config, &secrets),
+        total_partitions(&config, Some(&tls), &secrets),
         Some(2),
         "counting partitions needs a completed mutual-TLS handshake"
     );
-    KafkaSource::new(&config, &secrets).expect("open a source under a certificate");
+    KafkaSource::new(&config, Some(&tls), &secrets).expect("open a source under a certificate");
 }
 
 /// The producer is the other call site that configures a client, and the reason both go through one function. A
@@ -134,19 +133,22 @@ fn a_destination_under_a_certificate_delivers_to_a_broker_that_demands_one() {
     };
     let config = KafkaDestinationConfig {
         payload: smeltr::plan::config::Payload::Record,
-        tls: Some(tls),
         brokers,
         props: tls_props(),
         default_topic: topic(),
         service: smeltr::plan::topology::KafkaService::Kafka,
         compression: smeltr::plan::topology::Compression::None,
         acks: smeltr::plan::topology::Acks::All,
+        avro: None,
+    };
+    let destination = DestinationConfig {
+        tls: Some(tls),
         // `flush` fails once a record sits undelivered this long. Short, so a refused handshake fails fast.
         stall_after: Duration::from_secs(10),
         buffer_bytes: 16 * 1024 * 1024,
-        avro: None,
+        ..crate::harness::destination(DestinationKind::Kafka(config))
     };
-    let mut dest = KafkaDestination::new(&config, DestId::new(0), metrics(), &secrets).expect("open a destination");
+    let mut dest = crate::harness::kafka_destination(&destination, metrics(), &secrets).expect("open a destination");
     hand(&mut dest, &[OutgoingRecord::new(b"under-a-certificate")]);
     dest.flush()
         .expect("delivering a record needs a completed mutual-TLS handshake");
@@ -195,7 +197,7 @@ fn trust_alone_is_refused_by_a_broker_that_demands_a_certificate() {
     };
 
     assert_eq!(
-        total_partitions(&source(&brokers, Some(trust_only)), &HeldSecrets::default()),
+        total_partitions(&source(&brokers), Some(&trust_only), &HeldSecrets::default()),
         None,
         "a client presenting no certificate counted partitions on a broker that demands one"
     );

@@ -82,7 +82,7 @@ impl SourceSpec for OktaLogsSourceDto {
         }
     }
 
-    fn to_kind(&self, of: &str) -> SourceKind {
+    fn to_kind(&self) -> SourceKind {
         let Self {
             unknown: _,
             org,
@@ -90,7 +90,7 @@ impl SourceSpec for OktaLogsSourceDto {
             client_id,
             private_key,
             key_id,
-            tls,
+            tls: _,
             poll_interval_secs,
             start,
         } = self;
@@ -115,7 +115,6 @@ impl SourceSpec for OktaLogsSourceDto {
                     ListStartDto::New => ListStart::New,
                 },
             }),
-            tls: to_tls(tls, of, Side::Client),
             poll_interval: Duration::from_secs(poll_interval_secs.0),
         })
     }

@@ -1943,8 +1943,8 @@ impl Default for StallAfter {
 pub(crate) struct InFlight(pub(crate) usize);
 
 impl InFlight {
-    /// Where the loop starts, not where it stops: a destination climbs from here to what its buffer affords
-    /// (`plan::topology::ElasticDestinationConfig::max_in_flight`).
+    /// Where pacing starts, not where it stops: a destination climbs from here to what its buffer affords
+    /// (`plan::topology::max_in_flight`).
     pub(crate) const DEFAULT: usize = 4;
 
     pub(crate) fn is_default(&self) -> bool {

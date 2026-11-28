@@ -271,7 +271,14 @@ fn open(
 ) -> Result<Box<dyn Source>, String> {
     let registry = Arc::new(smeltr::metrics::Metrics::new());
     let subjects = Arc::new(smeltr::metrics::Subjects::default());
-    let mut source = build_source(kind, &registry, &subjects, secrets, None).map_err(|e| e.message)?;
+    let mut source = build_source(
+        &crate::harness::source(kind.clone()),
+        &registry,
+        &subjects,
+        secrets,
+        None,
+    )
+    .map_err(|e| e.message)?;
     if let Some(progress) = progress {
         source.resume(progress).map_err(|e| e.message)?;
     }
@@ -1049,7 +1056,6 @@ fn every_http_api_setting_delivers_each_page_once_and_every_event_in_the_end() {
                 since: since.clone(),
                 sign_in: app_sign_in,
             })),
-            tls: None,
             poll_interval: Duration::from_millis(rng.below(80) as u64),
         });
         let mut secrets = HeldSecrets::default();
@@ -1707,7 +1713,6 @@ fn every_okta_setting_delivers_each_event_in_order_and_resumes_after_what_it_del
                 },
                 start,
             }),
-            tls: None,
             poll_interval: Duration::from_millis(rng.below(80) as u64),
         });
         let mut secrets = HeldSecrets::default();

@@ -10,7 +10,6 @@
 
 use crate::harness;
 use crate::live;
-use smeltr::core::id::DestId;
 
 use std::borrow::Cow;
 use std::time::Duration;
@@ -127,11 +126,8 @@ fn live_rows_are_committed_as_snapshots_of_a_table_it_creates() {
             role: None,
         }),
         compression: Compression::Zstd(3),
-        tls: None,
         in_flight: 2,
         max_object_bytes: 1024 * 1024,
-        buffer_bytes: 4 * 1024 * 1024,
-        stall_after: Duration::from_secs(30),
         file_interval: Duration::from_secs(60),
     };
     let mut secrets = HeldSecrets::default();
@@ -142,9 +138,10 @@ fn live_rows_are_committed_as_snapshots_of_a_table_it_creates() {
     let metrics = smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "live");
     let records = smeltr::plan::topology::Records::from([(None, record)]);
     let mut d = smeltr::io::build_destination(
-        &DestinationKind::Iceberg(config),
-        DestId::new(0),
-        "d",
+        &smeltr::plan::topology::DestinationConfig {
+            buffer_bytes: 4 * 1024 * 1024,
+            ..crate::harness::destination(DestinationKind::Iceberg(config))
+        },
         metrics,
         &secrets,
         Some(&records),
@@ -304,11 +301,8 @@ fn live_a_table_made_with_narrower_columns_takes_rows_as_its_types() {
             role: None,
         }),
         compression: Compression::Zstd(3),
-        tls: None,
         in_flight: 2,
         max_object_bytes: 1024 * 1024,
-        buffer_bytes: 4 * 1024 * 1024,
-        stall_after: Duration::from_secs(30),
         file_interval: Duration::from_secs(60),
     };
     let mut secrets = HeldSecrets::default();
@@ -319,9 +313,10 @@ fn live_a_table_made_with_narrower_columns_takes_rows_as_its_types() {
     let metrics = smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "live");
     let records = smeltr::plan::topology::Records::from([(None, record)]);
     let mut d = smeltr::io::build_destination(
-        &DestinationKind::Iceberg(config),
-        DestId::new(0),
-        "d",
+        &smeltr::plan::topology::DestinationConfig {
+            buffer_bytes: 4 * 1024 * 1024,
+            ..crate::harness::destination(DestinationKind::Iceberg(config))
+        },
         metrics,
         &secrets,
         Some(&records),

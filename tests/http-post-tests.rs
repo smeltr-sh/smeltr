@@ -1,7 +1,6 @@
 //! The HTTP destination's protocol (`io::http_post`) over the HTTP core: how rows make a body, what each answer means,
 //! and what goes on the wire.
 
-use smeltr::core::id::DestId;
 use smeltr::sync::Mutex;
 use std::borrow::Cow;
 use std::collections::VecDeque;
@@ -27,11 +26,8 @@ fn config(url: &str, body: RequestBody) -> HttpDestinationConfig {
         compression: Compression::None,
         headers: Vec::new(),
         credentials: Vec::new(),
-        tls: None,
         in_flight: 1,
         max_request_bytes: 1024 * 1024,
-        buffer_bytes: 1024 * 1024,
-        stall_after: Duration::from_secs(5),
     }
 }
 
@@ -489,8 +485,16 @@ fn a_credential_holding_a_line_break_is_refused_when_built() {
     let mut secrets = HeldSecrets::default();
     secrets.set_stored([("dd".to_string(), 1, "k-123\n".to_string())]);
     let metrics = smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "test");
-    let Err(e) = smeltr::io::build_destination(&DestinationKind::Http(c), DestId::new(0), "d", metrics, &secrets, None)
-    else {
+    let Err(e) = smeltr::io::build_destination(
+        &smeltr::plan::topology::DestinationConfig {
+            stall_after: Duration::from_secs(5),
+            buffer_bytes: 1024 * 1024,
+            ..crate::harness::destination(DestinationKind::Http(c))
+        },
+        metrics,
+        &secrets,
+        None,
+    ) else {
         panic!("a header value holding a line break must not build");
     };
     assert!(

@@ -8,7 +8,7 @@ mod live;
 use smeltr::core::id::DestId;
 use smeltr::io::kafka::KafkaDestination;
 use smeltr::io::{Destination, OutgoingRecord, OwnedRecord};
-use smeltr::plan::topology::{KafkaDestinationConfig, KafkaProps};
+use smeltr::plan::topology::{DestinationConfig, DestinationKind, KafkaDestinationConfig, KafkaProps};
 use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
@@ -36,28 +36,29 @@ fn row(i: usize) -> String {
 }
 
 fn dest(brokers: &str, topic: &str, props: &[(&str, &str)]) -> KafkaDestination {
-    KafkaDestination::new(
-        &KafkaDestinationConfig {
-            payload: smeltr::plan::config::Payload::Record,
-            compression: smeltr::plan::topology::Compression::None,
-            acks: smeltr::plan::topology::Acks::All,
-            stall_after: std::time::Duration::from_secs(30),
-            brokers: brokers.to_string(),
-            default_topic: topic.to_string(),
-            service: smeltr::plan::topology::KafkaService::Kafka,
-            tls: None,
-            buffer_bytes: 64 * 1024 * 1024,
-            props: KafkaProps {
-                literal: props.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
-                credentials: Vec::new(),
-            },
-            avro: None,
+    let config = KafkaDestinationConfig {
+        payload: smeltr::plan::config::Payload::Record,
+        compression: smeltr::plan::topology::Compression::None,
+        acks: smeltr::plan::topology::Acks::All,
+        brokers: brokers.to_string(),
+        default_topic: topic.to_string(),
+        service: smeltr::plan::topology::KafkaService::Kafka,
+        props: KafkaProps {
+            literal: props.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            credentials: Vec::new(),
         },
-        DestId::new(0),
-        kafka_metrics(),
-        &Default::default(),
-    )
-    .expect("producer")
+        avro: None,
+    };
+    let destination = DestinationConfig {
+        id: DestId::new(0),
+        name: "d".into(),
+        kind: DestinationKind::Kafka(config.clone()),
+        on_reject: smeltr::plan::config::Answer::Block,
+        tls: None,
+        stall_after: Duration::from_secs(30),
+        buffer_bytes: 64 * 1024 * 1024,
+    };
+    KafkaDestination::new(&config, &destination, kafka_metrics(), &Default::default()).expect("producer")
 }
 
 /// Hand over `rows`, then time `flush()` alone, `reps` times against one

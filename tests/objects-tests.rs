@@ -33,11 +33,8 @@ fn config(format: ObjectFormat, compression: Compression) -> ObjectsDestinationC
         format,
         compression,
         storage_class: None,
-        tls: None,
         in_flight: 1,
         max_object_bytes: 1024 * 1024,
-        buffer_bytes: 1024 * 1024,
-        stall_after: Duration::from_secs(5),
         file_interval: Duration::from_secs(60),
     }
 }
@@ -79,7 +76,12 @@ fn completed_within(f: &mut Fixture, what: &str) -> Vec<smeltr::io::BatchComplet
 fn open(config: &ObjectsDestinationConfig, records: Option<&Records>) -> Fixture {
     let store = Arc::new(InMemory::new());
     let runtime = smeltr::io::objects::runtime().unwrap();
-    let destination = smeltr::io::objects::destination(config, "d", records, store.clone(), runtime.clone()).unwrap();
+    let d = smeltr::plan::topology::DestinationConfig {
+        stall_after: Duration::from_secs(5),
+        buffer_bytes: 1024 * 1024,
+        ..crate::harness::destination(smeltr::plan::topology::DestinationKind::Objects(config.clone()))
+    };
+    let destination = smeltr::io::objects::destination(config, &d, records, store.clone(), runtime.clone()).unwrap();
     Fixture {
         store,
         runtime,

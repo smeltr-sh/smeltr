@@ -1160,25 +1160,24 @@ struct Shared {
     kafka: Arc<crate::io::kafka::Clients>,
 }
 
-/// A reader thread for `source_id`, and the lane the pool takes its batches from. A single-worker source is read
+/// A reader thread for `config`, and the lane the pool takes its batches from. A single-worker source is read
 /// through a [`held::HeldSource`] on the same thread and lane, so it is opened only while the leader holds it here.
 fn spawn_reader(
     topology: &crate::plan::topology::CompiledTopology,
-    source_id: SourceId,
-    source_name: &str,
-    kind: &crate::plan::topology::SourceKind,
+    config: &crate::plan::topology::SourceConfig,
     shared: &Shared,
     depth: Depth,
     secrets: &crate::plan::topology::HeldSecrets,
 ) -> Result<(ReaderHandle, Arc<Lane>), String> {
+    let (source_id, source_name, kind) = (config.id, config.name.as_str(), &config.kind);
     let mut source: Box<dyn crate::io::Source> = match kind.single_worker() {
         Some(place) => {
             let key = heartbeat::SourceKey {
                 source: source_name.to_string(),
                 place,
             };
-            let (kind, registry, subjects, secrets, receivers) = (
-                kind.clone(),
+            let (config, registry, subjects, secrets, receivers) = (
+                config.clone(),
                 shared.registry.clone(),
                 shared.subjects.clone(),
                 secrets.clone(),
@@ -1186,15 +1185,16 @@ fn spawn_reader(
             );
             Box::new(shared.held.source(
                 key,
-                Box::new(move || crate::io::build_source(&kind, &registry, &subjects, &secrets, receivers.as_ref())),
+                Box::new(move || crate::io::build_source(&config, &registry, &subjects, &secrets, receivers.as_ref())),
             ))
         }
         None => match kind {
-            crate::plan::topology::SourceKind::Kafka(config) => Box::new(
-                crate::io::kafka::KafkaSource::open(config, secrets, &shared.kafka).map_err(|e| e.to_string())?,
+            crate::plan::topology::SourceKind::Kafka(kafka) => Box::new(
+                crate::io::kafka::KafkaSource::open(kafka, config.tls.as_ref(), secrets, &shared.kafka)
+                    .map_err(|e| e.to_string())?,
             ),
             _ => crate::io::build_source(
-                kind,
+                config,
                 &shared.registry,
                 &shared.subjects,
                 secrets,
@@ -1310,7 +1310,7 @@ fn deploy(
     let fitted_destinations = fitted.map(|_| &system.topology.fitted.destinations);
     let queue_budget = |d: &crate::plan::topology::DestinationConfig| match (fitted, fitted_destinations) {
         (Some(f), Some(fitted)) if fitted.contains(&d.id) => f.pool.max(f.batch_bytes),
-        _ => d.kind.queue_bytes(),
+        _ => d.queue_bytes(),
     };
     let batch_bytes = fitted.map_or(TICK_MAX_BYTES, |f| f.batch_bytes);
     let borrows = |d: &crate::plan::topology::DestinationConfig| {
@@ -1325,29 +1325,24 @@ fn deploy(
         //
         // A paced HTTP destination is built with as many senders as its target could use, each spawned when every
         // one it has is busy and lent from the pool.
-        let kind = match &d.kind {
+        let built = match &d.kind {
             crate::plan::topology::DestinationKind::Kafka(_) if borrows(d).is_some() => {
-                let mut kind = d.kind.clone();
-                kind.set_buffer_bytes(queue_budget(d).saturating_mul(2));
-                std::borrow::Cow::Owned(kind)
+                std::borrow::Cow::Owned(crate::plan::topology::DestinationConfig {
+                    buffer_bytes: queue_budget(d).saturating_mul(2),
+                    ..d.clone()
+                })
             }
-            kind if borrows(d).is_some() && memory::senders_bytes(kind) > 0 => {
-                let mut kind = kind.clone();
-                kind.set_buffer_bytes(queue_budget(d).max(kind.buffer_bytes()));
-                std::borrow::Cow::Owned(kind)
+            _ if borrows(d).is_some() && memory::senders_bytes(d) > 0 => {
+                std::borrow::Cow::Owned(crate::plan::topology::DestinationConfig {
+                    buffer_bytes: queue_budget(d).max(d.buffer_bytes),
+                    ..d.clone()
+                })
             }
-            kind => std::borrow::Cow::Borrowed(kind),
+            _ => std::borrow::Cow::Borrowed(d),
         };
-        let client = crate::io::build_destination(
-            &kind,
-            d.id,
-            &d.name,
-            handle.clone(),
-            secrets,
-            topology.records.get(&d.id),
-        )
-        .map_err(|e| format!("destination {:?} could not be built: {e}", d.name))?;
-        let stage = Egress::start(d.id, &d.name, client, d.kind.stall_after(), queue_budget(d), handle)
+        let client = crate::io::build_destination(&built, handle.clone(), secrets, topology.records.get(&d.id))
+            .map_err(|e| format!("destination {:?} could not be built: {e}", d.name))?;
+        let stage = Egress::start(d.id, &d.name, client, d.stall_after, queue_budget(d), handle)
             .with_pool(ready.clone())
             .with_captures(captures.clone());
         let stage = match borrows(d) {
@@ -1422,9 +1417,7 @@ fn deploy(
     for source_cfg in &system.topology.sources {
         match spawn_reader(
             &topology,
-            source_cfg.id,
-            &source_cfg.name,
-            &source_cfg.kind,
+            source_cfg,
             &shared,
             Depth {
                 lane: depth,
@@ -1551,7 +1544,7 @@ fn deploy(
                     "reserve",
                     batch_bytes * memory::queue_charge(&d.kind),
                 ));
-                let senders = memory::starting_senders_bytes(&d.kind);
+                let senders = memory::starting_senders_bytes(d);
                 if senders > 0 {
                     ceilings.push(memory::Part::destination(d, "senders", senders));
                 }
@@ -5671,17 +5664,17 @@ mod tests {
                 zone_urls: Default::default(),
                 sniff: None,
                 default_index: "i".into(),
-                tls: None,
                 auth: None,
                 basic: None,
                 action: BulkAction::default(),
                 in_flight: 4,
                 max_bulk_bytes: 5 * 1024 * 1024,
-                buffer_bytes: 64 * 1024 * 1024,
-                stall_after: Duration::from_secs(30),
                 id_field: None,
             }),
             on_reject: to_kafka(),
+            tls: None,
+            stall_after: Duration::from_secs(30),
+            buffer_bytes: 64 * 1024 * 1024,
         };
         let kafka_dlq = DestinationConfig {
             id: DestId::new(2),
@@ -5690,12 +5683,9 @@ mod tests {
                 payload: crate::plan::config::Payload::Record,
                 compression: crate::plan::topology::Compression::None,
                 acks: crate::plan::topology::Acks::All,
-                stall_after: Duration::from_secs(30),
                 brokers: "k:9092".into(),
                 default_topic: "dlq".into(),
                 service: crate::plan::topology::KafkaService::Kafka,
-                tls: None,
-                buffer_bytes: 16_000_000,
                 props: KafkaProps {
                     literal: Vec::new(),
                     credentials: Vec::new(),
@@ -5703,6 +5693,9 @@ mod tests {
                 avro: None,
             }),
             on_reject: Answer::Block,
+            tls: None,
+            stall_after: Duration::from_secs(30),
+            buffer_bytes: 16_000_000,
         };
         let route = |to: Vec<crate::core::id::DestId>| CompiledRoute {
             id: "r".into(),
@@ -5741,20 +5734,20 @@ mod tests {
         // it for every batch, and its buffer holds four polls, but the flow goes to Elasticsearch and that queue is
         // what sizes the reader.
         assert_eq!(
-            reader_depth(&topology, &destinations, SourceId::new(0), |d| d.kind.queue_bytes()),
+            reader_depth(&topology, &destinations, SourceId::new(0), |d| d.queue_bytes()),
             64 * 1024 * 1024
         );
         // Deliver to it as well and it is a destination like any other: the largest queue rules, so a destination
         // that acknowledges late can fill before the reader stops, and the smaller queue still binds on its own.
         topology.routes = vec![route(vec![DestId::new(1), DestId::new(2)])];
-        assert!(destinations[1].kind.queue_bytes() < 64 * 1024 * 1024);
+        assert!(destinations[1].queue_bytes() < 64 * 1024 * 1024);
         assert_eq!(
-            reader_depth(&topology, &destinations, SourceId::new(0), |d| d.kind.queue_bytes()),
+            reader_depth(&topology, &destinations, SourceId::new(0), |d| d.queue_bytes()),
             64 * 1024 * 1024
         );
         // A source with no routes has no flow to size for: its batch floor alone binds.
         assert_eq!(
-            reader_depth(&topology, &destinations, SourceId::new(5), |d| d.kind.queue_bytes()),
+            reader_depth(&topology, &destinations, SourceId::new(5), |d| d.queue_bytes()),
             0
         );
     }

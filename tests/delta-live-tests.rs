@@ -8,7 +8,6 @@
 
 use crate::harness;
 use crate::live;
-use smeltr::core::id::DestId;
 
 use std::borrow::Cow;
 use std::time::{Duration, Instant};
@@ -129,11 +128,8 @@ fn live_rows_are_committed_to_a_delta_log_it_creates() {
             role: None,
         },
         compression: Compression::Zstd(3),
-        tls: None,
         in_flight: 2,
         max_object_bytes: 1024 * 1024,
-        buffer_bytes: 4 * 1024 * 1024,
-        stall_after: Duration::from_secs(30),
         file_interval: Duration::from_secs(60),
     };
     let mut secrets = HeldSecrets::default();
@@ -145,9 +141,10 @@ fn live_rows_are_committed_to_a_delta_log_it_creates() {
     let records = smeltr::plan::topology::Records::from([(None, record)]);
     let build = || {
         smeltr::io::build_destination(
-            &DestinationKind::Delta(config.clone()),
-            DestId::new(0),
-            "d",
+            &smeltr::plan::topology::DestinationConfig {
+                buffer_bytes: 4 * 1024 * 1024,
+                ..crate::harness::destination(DestinationKind::Delta(config.clone()))
+            },
             metrics.clone(),
             &secrets,
             Some(&records),
@@ -325,11 +322,8 @@ fn live_a_unity_catalog_table_is_written_with_the_credentials_it_vends() {
             role: None,
         },
         compression: Compression::Zstd(3),
-        tls: None,
         in_flight: 2,
         max_object_bytes: 1024 * 1024,
-        buffer_bytes: 4 * 1024 * 1024,
-        stall_after: Duration::from_secs(30),
         file_interval: Duration::from_secs(60),
     };
     let mut secrets = HeldSecrets::default();
@@ -337,9 +331,10 @@ fn live_a_unity_catalog_table_is_written_with_the_credentials_it_vends() {
     let metrics = smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "live");
     let records = smeltr::plan::topology::Records::from([(None, record)]);
     let mut d = smeltr::io::build_destination(
-        &DestinationKind::Delta(config),
-        DestId::new(0),
-        "d",
+        &smeltr::plan::topology::DestinationConfig {
+            buffer_bytes: 4 * 1024 * 1024,
+            ..crate::harness::destination(DestinationKind::Delta(config))
+        },
         metrics,
         &secrets,
         Some(&records),

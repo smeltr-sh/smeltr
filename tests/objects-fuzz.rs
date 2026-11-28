@@ -11,7 +11,6 @@
 //! Live, the same draws, pointed at the emulators `just live-up` runs and signed with what they take, write there and
 //! read back the same.
 
-use smeltr::core::id::DestId;
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::sync::Arc;
@@ -25,8 +24,8 @@ use smeltr::config_file::load_str;
 use smeltr::io::{OwnedRecord, Rejection};
 use smeltr::plan::config::Payload;
 use smeltr::plan::topology::{
-    Cloud, Compression, DestinationKind, HeldSecrets, Newlines, ObjectFormat, ObjectsDestinationConfig, Records,
-    SecretRef, SftpCredential,
+    Cloud, Compression, DestinationConfig, DestinationKind, HeldSecrets, Newlines, ObjectFormat,
+    ObjectsDestinationConfig, Records, SecretRef, SftpCredential,
 };
 
 use crate::harness::destination;
@@ -445,26 +444,38 @@ fn pipeline_steps(code: &str) -> Value {
 // -- what the save says ------------------------------------------------------------------------------------------
 
 /// The destination `json` loads as.
-fn loaded(json: &str) -> Result<(ObjectsDestinationConfig, Vec<SecretRef>), String> {
+fn loaded(json: &str) -> Result<(DestinationConfig, Vec<SecretRef>), String> {
     let system = load_str(json).map_err(|e| format!("{e:?}"))?;
-    match &system.topology.destinations[0].kind {
-        DestinationKind::Objects(c) => Ok((c.clone(), connector_secrets(&system.topology))),
-        other => Err(format!("loaded as {other:?}")),
+    match &system.topology.destinations[0] {
+        d @ DestinationConfig {
+            kind: DestinationKind::Objects(_),
+            ..
+        } => Ok((d.clone(), connector_secrets(&system.topology))),
+        other => Err(format!("loaded as {:?}", other.kind)),
     }
+}
+
+/// The settings `d` has as its own kind, as [`loaded`] has checked.
+fn objects(d: &DestinationConfig) -> &ObjectsDestinationConfig {
+    let DestinationKind::Objects(c) = &d.kind else {
+        unreachable!("loaded only answers this kind")
+    };
+    c
 }
 
 /// Checks the save: a broken draw is refused on its field, and an unbroken one is accepted, loads as drawn, and
 /// loads the same once saved.
-fn check_save(draw: &Draw, json: &str) -> Result<Option<ObjectsDestinationConfig>, String> {
+fn check_save(draw: &Draw, json: &str) -> Result<Option<DestinationConfig>, String> {
     let config = store_access::check_save(json, draw.broken.map(Broken::Field), destination::loads, loaded)?;
     if let Some((c, named)) = &config {
         check_loaded(draw, c, named)?;
     }
-    Ok(config.map(|(c, _)| c))
+    Ok(config.map(|(d, _)| d))
 }
 
 /// What `draw` says, against what it loaded as.
-fn check_loaded(draw: &Draw, c: &ObjectsDestinationConfig, named: &[SecretRef]) -> Result<(), String> {
+fn check_loaded(draw: &Draw, loaded: &DestinationConfig, named: &[SecretRef]) -> Result<(), String> {
+    let c = objects(loaded);
     let d = &draw.destination;
     let mut cmp = Compare::default();
     cmp.expect("prefix", text(d, "prefix").unwrap_or("%Y/%m/%d/%H/".into()), &c.prefix);
@@ -505,15 +516,19 @@ fn check_loaded(draw: &Draw, c: &ObjectsDestinationConfig, named: &[SecretRef]) 
         uint(d, "maxObjectBytes", 64 * MIB),
         c.max_object_bytes,
     );
-    cmp.expect("bufferBytes", uint(d, "bufferBytes", 256 * MIB), c.buffer_bytes);
-    cmp.expect("stallAfterSecs", uint(d, "stallAfterSecs", 30), c.stall_after.as_secs());
+    cmp.expect("bufferBytes", uint(d, "bufferBytes", 256 * MIB), loaded.buffer_bytes);
+    cmp.expect(
+        "stallAfterSecs",
+        uint(d, "stallAfterSecs", 30),
+        loaded.stall_after.as_secs(),
+    );
     cmp.expect(
         "fileIntervalSecs",
         uint(d, "fileIntervalSecs", 300),
         c.file_interval.as_secs(),
     );
     cmp.expect("storageClass", text(d, "storageClass"), &c.storage_class);
-    cmp.expect("tls", draw.tls, c.tls.is_some());
+    cmp.expect("tls", draw.tls, loaded.tls.is_some());
     match &c.cloud {
         Cloud::S3(s3) => {
             cmp.expect("bucket", text(d, "bucket").unwrap(), &s3.bucket);
@@ -1047,12 +1062,13 @@ fn offline_seed(
         }
         return Ok(());
     }
-    let Some(c) = check_save(&draw, &json).map_err(|e| format!("{e}\n{json}"))? else {
+    let Some(config) = check_save(&draw, &json).map_err(|e| format!("{e}\n{json}"))? else {
         return Ok(());
     };
+    let c = objects(&config);
 
     let (secrets, unheld) = held(&draw.destination);
-    match (smeltr::io::objects::store(&c, &secrets, runtime), unheld) {
+    match (smeltr::io::objects::store(c, &config, &secrets, runtime), unheld) {
         (Ok(_), false) => {}
         (Err(e), true) if format!("{e:?}").contains(UNSET_VARIABLE) => {}
         (Ok(_), true) => return Err(format!("built with a credential it does not hold\n{json}")),
@@ -1061,17 +1077,18 @@ fn offline_seed(
 
     let store = Arc::new(InMemory::new());
     let parquet = c.format.writes_columns();
-    let mut d = smeltr::io::objects::destination(&c, "d", parquet.then_some(records), store.clone(), runtime.clone())
-        .map_err(|e| format!("no destination: {e}\n{json}"))?;
-    let sent = batches_for(&mut rng, reached, &c, Some(plan));
+    let mut d =
+        smeltr::io::objects::destination(c, &config, parquet.then_some(records), store.clone(), runtime.clone())
+            .map_err(|e| format!("no destination: {e}\n{json}"))?;
+    let sent = batches_for(&mut rng, reached, c, Some(plan));
     let batches: Vec<Vec<OwnedRecord>> = sent.iter().map(|b| b.iter().map(|s| s.row.clone()).collect()).collect();
     let start = SystemTime::now();
     let refused = destination::write(&mut d, &batches, Duration::from_secs(30)).map_err(|e| format!("{e}\n{json}"))?;
     let objects = read_all(store.as_ref(), runtime);
-    if several_under_one_prefix(&c, &objects) {
+    if several_under_one_prefix(c, &objects) {
         reached.reach("objects.several");
     }
-    check_written(&c, &sent, &refused, &objects, (start, SystemTime::now())).map_err(|e| format!("{e}\n{json}"))
+    check_written(c, &sent, &refused, &objects, (start, SystemTime::now())).map_err(|e| format!("{e}\n{json}"))
 }
 
 /// Whether two objects share a prefix: what was written there outgrew one.
@@ -1111,22 +1128,16 @@ fn live_fuzz(
         let mut draw = draw(&mut rng, reached, Target::Live(address), Some(store));
         make(&mut draw.destination);
         let json = bundle(&draw, "").to_string();
-        let c = check_save(&draw, &json)
+        let config = check_save(&draw, &json)
             .map_err(|e| format!("{e}\n{json}"))?
             .expect("a live draw is never broken");
+        let c = objects(&config);
         let (secrets, _) = held(&draw.destination);
         let metrics = smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "fuzz");
         let parquet = c.format.writes_columns();
-        let mut d = smeltr::io::build_destination(
-            &DestinationKind::Objects(c.clone()),
-            DestId::new(0),
-            "d",
-            metrics,
-            &secrets,
-            parquet.then_some(&records),
-        )
-        .map_err(|e| format!("does not build: {e:?}\n{json}"))?;
-        let sent = batches_for(&mut rng, reached, &c, Some(&plan));
+        let mut d = smeltr::io::build_destination(&config, metrics, &secrets, parquet.then_some(&records))
+            .map_err(|e| format!("does not build: {e:?}\n{json}"))?;
+        let sent = batches_for(&mut rng, reached, c, Some(&plan));
         let batches: Vec<Vec<OwnedRecord>> = sent.iter().map(|b| b.iter().map(|s| s.row.clone()).collect()).collect();
         let start = SystemTime::now();
         let refused =
@@ -1135,7 +1146,7 @@ fn live_fuzz(
             .into_iter()
             .filter(|(k, _)| !k.ends_with(".keep"))
             .collect();
-        check_written(&c, &sent, &refused, &objects, (start, SystemTime::now())).map_err(|e| format!("{e}\n{json}"))
+        check_written(c, &sent, &refused, &objects, (start, SystemTime::now())).map_err(|e| format!("{e}\n{json}"))
     });
 }
 

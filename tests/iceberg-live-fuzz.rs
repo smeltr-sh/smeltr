@@ -17,7 +17,6 @@
 use crate::harness;
 use crate::harness::fuzz::{self, Coverage, Rng};
 use crate::live;
-use smeltr::core::id::DestId;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -522,11 +521,8 @@ fn run(catalog: &str, s3: &str, seed: u64, case: &Case) -> Seen {
             role: None,
         }),
         compression: case.compression,
-        tls: None,
         in_flight: case.in_flight,
         max_object_bytes: case.max_object_bytes,
-        buffer_bytes: case.buffer_bytes,
-        stall_after: Duration::from_secs(30),
         file_interval: Duration::from_secs(60),
     };
     let mut secrets = HeldSecrets::default();
@@ -539,9 +535,10 @@ fn run(catalog: &str, s3: &str, seed: u64, case: &Case) -> Seen {
         let plan = plan(columns);
         let records = smeltr::plan::topology::Records::from([(None, harness::record(&plan))]);
         let d = smeltr::io::build_destination(
-            &DestinationKind::Iceberg(config.clone()),
-            DestId::new(0),
-            "d",
+            &smeltr::plan::topology::DestinationConfig {
+                buffer_bytes: case.buffer_bytes,
+                ..crate::harness::destination(DestinationKind::Iceberg(config.clone()))
+            },
             metrics.clone(),
             &secrets,
             Some(&records),

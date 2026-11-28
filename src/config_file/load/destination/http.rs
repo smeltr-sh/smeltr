@@ -103,7 +103,7 @@ impl DestinationSpec for HttpDestinationDto {
         );
     }
 
-    fn to_kind(&self, of: &str) -> DestinationKind {
+    fn to_kind(&self) -> DestinationKind {
         let Self {
             unknown: _,
             url,
@@ -115,11 +115,11 @@ impl DestinationSpec for HttpDestinationDto {
             compression_level,
             headers,
             credentials,
-            tls,
+            tls: _,
             in_flight,
             max_request_bytes,
             buffer_bytes,
-            stall_after_secs,
+            stall_after_secs: _,
         } = self;
         DestinationKind::Http(HttpDestinationConfig {
             zone_urls: zone_urls
@@ -135,14 +135,7 @@ impl DestinationSpec for HttpDestinationDto {
             compression: compression.to_plan(*compression_level),
             headers: headers.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
             credentials: credentials.iter().map(|(k, r)| (k.clone(), to_secret_ref(r))).collect(),
-            ..to_http_core(
-                as_parsed(url),
-                to_tls(tls, of, Side::Client),
-                in_flight,
-                max_request_bytes.0,
-                *buffer_bytes,
-                stall_after_secs,
-            )
+            ..to_http_core(as_parsed(url), in_flight, max_request_bytes.0, *buffer_bytes)
         })
     }
 
@@ -166,5 +159,13 @@ impl DestinationSpec for HttpDestinationDto {
 
     fn states_buffer(&self) -> bool {
         self.buffer_bytes.is_some()
+    }
+
+    fn stall_after(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.stall_after_secs.0)
+    }
+
+    fn buffer_bytes(&self) -> usize {
+        effective_buffer_bytes(self.buffer_bytes, self.max_request_bytes.0)
     }
 }

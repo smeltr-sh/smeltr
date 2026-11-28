@@ -174,7 +174,7 @@ pub(super) fn to_stop(stop: StopPositionDto) -> StopPosition {
 pub(super) const DEFAULT_GROUP_ID: &str = "smeltr";
 
 /// The database an SQL source connects to, from its connection settings alone.
-pub(super) fn sql_database(sql: &SqlSourceDto, of: &str) -> crate::plan::topology::SqlDatabase {
+pub(super) fn sql_database(sql: &SqlSourceDto) -> crate::plan::topology::SqlDatabase {
     let kind = sql.kind;
     let (host, port, database, user) = (
         sql.host.trim().to_string(),
@@ -187,7 +187,6 @@ pub(super) fn sql_database(sql: &SqlSourceDto, of: &str) -> crate::plan::topolog
         SqlTlsDto::Require => crate::io::sql_source::Encrypted::Require,
         SqlTlsDto::Disable => crate::io::sql_source::Encrypted::Disable,
     };
-    let tls = to_tls(&sql.tls, of, Side::Client);
     match kind {
         SqlKind::Postgres => crate::plan::topology::SqlDatabase::Postgres(crate::io::postgres::PostgresConnection {
             host,
@@ -196,7 +195,6 @@ pub(super) fn sql_database(sql: &SqlSourceDto, of: &str) -> crate::plan::topolog
             user,
             password,
             encrypted,
-            tls,
         }),
         SqlKind::MySql => crate::plan::topology::SqlDatabase::MySql(crate::io::mysql::MySqlConnection {
             host,
@@ -205,7 +203,6 @@ pub(super) fn sql_database(sql: &SqlSourceDto, of: &str) -> crate::plan::topolog
             user,
             password,
             encrypted,
-            tls,
         }),
     }
 }
@@ -409,18 +406,10 @@ pub(super) fn to_line_breaker(pattern: &str) -> Option<LineBreaker> {
 }
 
 /// A listing source of `queue`. Nothing hides a listed object, so its visibility is the queue kinds' default.
-pub(super) fn listed(
-    queue: ObjectQueue,
-    tls: Option<Tls>,
-    framing: &FramingSettingsDto,
-    encoding: &EncodingLabel,
-) -> SourceKind {
+pub(super) fn listed(queue: ObjectQueue, framing: &FramingSettingsDto) -> SourceKind {
     SourceKind::Objects(ObjectSourceConfig {
         queue,
-        tls,
         framing: to_framing(framing, FramingDto::Lines),
-        // Validation refused an unknown label before any of this ran, so the fallback is unreachable.
-        encoding: Encoding::for_label(&encoding.0).unwrap_or_default(),
         avro: None,
         visibility: Duration::from_secs(VisibilitySecs::DEFAULT),
     })
@@ -949,19 +938,13 @@ pub(super) fn receiver_config<'a>(
     receiver: crate::plan::topology::Receiver,
     answer_after_delivery: bool,
     listener: &ReceiverSettingsDto,
-    tls: &ServedTlsDto,
     tokens: impl Iterator<Item = (&'a String, &'a SecretRefDto)>,
     connections: crate::plan::topology::ConnectionLimits,
-    of: &str,
 ) -> SourceKind {
     SourceKind::Receiver(crate::plan::topology::ReceiverConfig {
         receiver,
         listen: std::net::SocketAddr::new(std::net::Ipv6Addr::UNSPECIFIED.into(), listener.port),
         tokens: tokens.map(|(k, r)| (k.clone(), to_secret_ref(r))).collect(),
-        tls: to_tls(&tls.tls(), of, Side::Server).map(|served| Tls {
-            senders: to_senders(tls),
-            ..served
-        }),
         max_request_bytes: usize::try_from(listener.max_request_bytes.0).unwrap_or(usize::MAX),
         answer_after_delivery,
         connections,
@@ -2880,15 +2863,14 @@ pub(super) fn is_token_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
 }
 
-/// A destination over the HTTP core, sending records to `url` with no headers of its own, as its sizes and stall
-/// threshold say. Each kind sets what it sends on top of it.
+/// A destination over the HTTP core, sending to `url` with no headers, at most `max_request_bytes` to a request, and
+/// starting with as many requests outstanding as `in_flight` asks for and `buffer_bytes` holds. Each kind sets what it
+/// sends on top of it.
 pub(super) fn to_http_core(
     url: String,
-    tls: Option<Tls>,
     in_flight: &InFlight,
     max_request_bytes: usize,
     buffer_bytes: Option<BufferBytes>,
-    stall_after_secs: &StallAfter,
 ) -> HttpDestinationConfig {
     HttpDestinationConfig {
         url,
@@ -2898,11 +2880,8 @@ pub(super) fn to_http_core(
         compression: crate::plan::topology::Compression::None,
         headers: Vec::new(),
         credentials: Vec::new(),
-        tls,
         in_flight: in_flight.start(affords(buffer_bytes, max_request_bytes)),
         max_request_bytes,
-        buffer_bytes: effective_buffer_bytes(buffer_bytes, max_request_bytes),
-        stall_after: std::time::Duration::from_secs(stall_after_secs.0),
     }
 }
 
@@ -2953,13 +2932,7 @@ pub(super) fn effective_buffer_bytes(stated: Option<BufferBytes>, request_bytes:
     }
 }
 
-pub(super) fn to_objects(
-    cloud: Cloud,
-    o: &ObjectSettingsDto,
-    settings: &CloudSettingsDto,
-    tls: &TlsDto,
-    of: &str,
-) -> DestinationKind {
+pub(super) fn to_objects(cloud: Cloud, o: &ObjectSettingsDto, settings: &CloudSettingsDto) -> DestinationKind {
     DestinationKind::Objects(ObjectsDestinationConfig {
         cloud,
         prefix: o.prefix.0.clone(),
@@ -2984,11 +2957,8 @@ pub(super) fn to_objects(
         },
         compression: o.compression.to_plan(o.compression_level),
         storage_class: settings.storage_class.clone(),
-        tls: to_tls(tls, of, Side::Client),
         in_flight: o.in_flight.0,
         max_object_bytes: o.max_object_bytes.0,
-        buffer_bytes: o.buffer_bytes.map_or(BufferBytes::OBJECT_DEFAULT, |b| b.0),
-        stall_after: std::time::Duration::from_secs(o.stall_after_secs.0),
         file_interval: std::time::Duration::from_secs(o.file_interval_secs.0),
     })
 }
