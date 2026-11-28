@@ -82,13 +82,13 @@ pub use stored::{Cells, RecordObject, SourceFields, raw_object, unclaimed_of, va
 
 /// Opens `kind` as a live source. `secrets` is what this worker can obtain a credential from; one it cannot is an
 /// error here, never a connection that silently fails to authenticate. A metrics source labels its subjects by the
-/// names in `subjects`. A receiver borrows above its reserve from `receivers`, when given.
+/// names in `subjects`. A receiver borrows above its reserve from `sources`, the bank the deployment's sources share.
 pub fn build_source(
     kind: &crate::io::settings::SourceKind,
     registry: &std::sync::Arc<crate::metrics::Metrics>,
     subjects: &std::sync::Arc<crate::metrics::Subjects>,
     secrets: &crate::io::secrets::HeldSecrets,
-    receivers: Option<&std::sync::Arc<crate::egress::QueuePool>>,
+    sources: &std::sync::Arc<crate::memory_bank::MemoryBank>,
 ) -> Result<Box<dyn Source>, IoError> {
     use crate::io::settings::SourceKind;
     match kind {
@@ -99,7 +99,7 @@ pub fn build_source(
         SourceKind::Logs(cfg) => Ok(Box::new(logs::LogsSource::new(*cfg))),
         SourceKind::Objects(cfg) => object_source::open(cfg, secrets),
         SourceKind::Api(cfg) => api::open(cfg, secrets),
-        SourceKind::Receiver(cfg) => receiver::open(cfg, secrets, receivers),
+        SourceKind::Receiver(cfg) => receiver::open(cfg, secrets, sources),
         SourceKind::Sql(cfg) => match &cfg.database {
             crate::io::settings::SqlDatabase::Postgres(connection) => Ok(Box::new(sql_source::SqlSource::new(
                 postgres::PostgresDriver::new(connection.clone(), secrets)?,

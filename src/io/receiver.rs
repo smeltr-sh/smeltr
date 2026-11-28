@@ -48,7 +48,6 @@ use super::connections::{self, Connections, Marked};
 use super::elastic_receiver;
 use super::framing::Framed;
 use super::hec;
-use super::holdings::{Counted, Holdings};
 use super::line_breaker::LineBreaker;
 use super::otlp;
 use super::prometheus;
@@ -56,7 +55,7 @@ use super::raw::{RawRead, RawTap, Tapped, Tapping, offer_closed};
 use super::s2s_receiver;
 use super::socket_receiver;
 use super::{ChunkRows, CommitMap, IoError, RecordChunk, Source, SourceRecord};
-use crate::egress::QueuePool;
+use crate::memory_bank::{MemoryAccount, MemoryBank, MemoryGrant};
 use crate::format::json::write_json_string;
 use crate::format::json_scan::{Next, Reader};
 use crate::io::secrets::HeldSecrets;
@@ -95,12 +94,12 @@ pub(crate) fn reserve(config: &ReceiverConfig) -> usize {
 /// what that read may add to its buffers.
 pub(super) const STREAM_STEP: usize = 256 * 1024;
 
-/// Opens a receiver: takes its socket, from this process's supervisor when it handed one over, and serves it. With
-/// `pool`, it holds one request of its own and borrows above that from `pool`, which the deployment's receivers share.
+/// Opens a receiver: takes its socket, from this process's supervisor when it handed one over, and serves it. It holds
+/// one request of its own and borrows above that from `bank`, which the deployment's sources share.
 pub(crate) fn open(
     config: &ReceiverConfig,
     secrets: &HeldSecrets,
-    pool: Option<&Arc<QueuePool>>,
+    bank: &Arc<MemoryBank>,
 ) -> Result<Box<dyn Source>, IoError> {
     let acknowledging = |name: &String| match &config.receiver {
         Receiver::Hec(hec) => hec.acknowledging.contains(name),
@@ -128,10 +127,7 @@ pub(crate) fn open(
             }
         })
         .collect::<Result<Vec<_>, IoError>>()?;
-    let shared = Arc::new(Shared {
-        holdings: Holdings::reserving(reserve(config), pool.cloned()),
-        ..Shared::default()
-    });
+    let shared = Arc::new(Shared::new(bank.open(reserve(config))));
     let server = |speaks, tokens| {
         Arc::new(Server {
             shared: shared.clone(),
@@ -832,11 +828,11 @@ impl Source for ReceiverSource {
     }
 
     fn take_full(&mut self) -> u64 {
-        self.shared.holdings.full.swap(0, std::sync::atomic::Ordering::Relaxed)
+        self.shared.full.swap(0, std::sync::atomic::Ordering::Relaxed)
     }
 
     fn held_bytes(&self) -> Option<u64> {
-        Some(self.shared.holdings.held() as u64)
+        Some(self.shared.account.held() as u64)
     }
 
     fn take_refused(&mut self) -> Vec<(&'static str, u64)> {
@@ -992,11 +988,12 @@ fn rows_chunk(taken: Vec<Queued>, meta: &SourceMeta) -> Vec<SourceRecord> {
 }
 
 /// What the server and the reader share.
-#[derive(Default)]
 struct Shared {
     state: Mutex<Inbox>,
     /// Everything the receiver holds: what its inbox queues, the bodies it reads and what its connections hold.
-    holdings: Holdings,
+    account: Arc<MemoryAccount>,
+    /// Times a taker found no room, once for each wait, since the reader last asked.
+    full: std::sync::atomic::AtomicU64,
     arrived: Condvar,
     /// Woken when the inbox may take what it could not: bytes taken, the source released, or the receiver closed.
     room: Notify,
@@ -1005,6 +1002,13 @@ struct Shared {
     refused: Mutex<Refused>,
     /// Where what arrives is copied before it is framed, once the deployment reading this receiver has attached it.
     raw: OnceLock<Arc<dyn RawTap>>,
+}
+
+impl Default for Shared {
+    /// A receiver alone: no reserve, and a bank of its own the size of one request's largest.
+    fn default() -> Shared {
+        Shared::new(MemoryBank::new(INBOX_BYTES).open(0))
+    }
 }
 
 impl RawTap for Shared {
@@ -1032,8 +1036,8 @@ struct Refused {
 struct Inbox {
     /// Requests whose records the reader has not all taken, oldest first.
     queued: VecDeque<Request>,
-    /// What `queued` holds in memory, taken from the receiver's holdings.
-    queued_bytes: Counted,
+    /// What `queued` holds in memory, of the receiver's account.
+    queued_bytes: usize,
     /// When the reader hands `queued` over.
     wait: BatchWait,
     /// The offset the next record takes. One sequence per receiver, so the watermark is one number.
@@ -1056,16 +1060,16 @@ impl Inbox {
     /// Queues a request. Whether a reader waiting on `arrived` needs waking ([`BatchWait::arrived`]).
     fn queue(&mut self, request: Request) -> bool {
         let first = self.queued.is_empty();
-        let before = self.queued_bytes.total();
-        self.queued_bytes.add(request.bytes);
+        let before = self.queued_bytes;
+        self.queued_bytes += request.bytes.bytes();
         self.queued.push_back(request);
-        self.wait.arrived(first, before, self.queued_bytes.total())
+        self.wait.arrived(first, before, self.queued_bytes)
     }
 }
 
 struct Request {
     records: Rest,
-    bytes: Counted,
+    bytes: MemoryGrant,
     remote: Arc<str>,
     answer: Answer,
 }
@@ -1286,7 +1290,7 @@ impl Shared {
     }
 
     /// Offers a request whose body, of `bytes`, `records` cuts. One on a `channel` is given an `ackId` there rather
-    /// than held. `charge` is what the caller already took of the holdings for it, which passes to the inbox: the rest
+    /// than held. `charge` is what the caller already took of the account for it, which passes to the inbox: the rest
     /// is taken here, and what it took beyond `bytes`, or beyond what its records hold once cut where that is more,
     /// or all of it when the request is not queued, is given back.
     fn admit(
@@ -1295,7 +1299,7 @@ impl Shared {
         bytes: usize,
         remote: Arc<str>,
         channel: Option<&Arc<str>>,
-        mut charge: Charge<'_>,
+        mut charge: MemoryGrant,
     ) -> Admitted {
         let records = Rest::of(records);
         let mut inbox = self.state.lock();
@@ -1313,8 +1317,8 @@ impl Shared {
         if !inbox.open() {
             return Admitted::Busy;
         }
-        if !charge.resize(bytes.max(cut)) {
-            self.holdings.note_full();
+        if !resize(&mut charge, bytes.max(cut)) {
+            self.note_full();
             return Admitted::Busy;
         }
         let (answer, admitted) = match channel {
@@ -1329,7 +1333,7 @@ impl Shared {
         };
         let wake = inbox.queue(Request {
             records,
-            bytes: charge.keep(),
+            bytes: self.finished(charge),
             remote,
             answer,
         });
@@ -1345,12 +1349,12 @@ impl Shared {
     async fn admit_waiting(
         &self,
         records: Cutter,
-        bytes: Counted,
+        bytes: MemoryGrant,
         remote: Arc<str>,
     ) -> Result<oneshot::Receiver<()>, Closed> {
         let (answer, delivered) = oneshot::channel();
         let Some((records, _)) = Rest::of(records) else {
-            self.holdings.give(bytes);
+            drop(bytes);
             let _ = answer.send(());
             return Ok(delivered);
         };
@@ -1367,8 +1371,6 @@ impl Shared {
             {
                 let mut inbox = self.state.lock();
                 if inbox.closed {
-                    drop(inbox);
-                    self.holdings.give(bytes);
                     return Err(Closed);
                 }
                 if inbox.open() {
@@ -1398,7 +1400,7 @@ impl Shared {
             inbox = self.arrived.wait_timeout(inbox, left).0;
         }
         loop {
-            let left = inbox.wait.left(inbox.queued_bytes.total());
+            let left = inbox.wait.left(inbox.queued_bytes);
             if left.is_zero() {
                 break;
             }
@@ -1431,8 +1433,7 @@ impl Shared {
             });
             if last {
                 let done = inbox.queued.pop_front().expect("the front was there");
-                inbox.queued_bytes.split_off(done.bytes.total());
-                self.holdings.give(done.bytes);
+                inbox.queued_bytes -= done.bytes.bytes();
                 inbox.answers.insert(offset, done.answer);
                 freed = true;
             }
@@ -1474,7 +1475,7 @@ impl Shared {
         let mut inbox = self.state.lock();
         inbox.closed = true;
         inbox.queued.clear();
-        self.holdings.give(std::mem::take(&mut inbox.queued_bytes));
+        inbox.queued_bytes = 0;
         inbox.answers.clear();
         inbox.acks = hec::Acks::default();
         drop(inbox);
@@ -1484,60 +1485,44 @@ impl Shared {
 
     fn ready(&self) -> bool {
         let inbox = self.state.lock();
-        inbox.open() && (inbox.queued.is_empty() || self.holdings.has_room())
+        inbox.open() && (inbox.queued.is_empty() || self.account.held() < self.account.most())
     }
-}
 
-/// Bytes taken from a receiver's holdings for one request, given back when dropped.
-struct Charge<'a> {
-    holdings: &'a Holdings,
-    counted: Counted,
-    turn: bool,
-}
-
-impl<'a> Charge<'a> {
-    fn new(holdings: &'a Holdings) -> Charge<'a> {
-        Charge {
-            holdings,
-            counted: Counted::default(),
-            turn: false,
+    fn new(account: Arc<MemoryAccount>) -> Shared {
+        Shared {
+            state: Mutex::default(),
+            account,
+            full: std::sync::atomic::AtomicU64::default(),
+            arrived: Condvar::default(),
+            room: Notify::default(),
+            dropped: std::sync::atomic::AtomicU64::default(),
+            refused: Mutex::default(),
+            raw: OnceLock::default(),
         }
     }
 
-    fn bytes(&self) -> usize {
-        self.counted.total()
+    /// Counts a taker that found no room.
+    fn note_full(&self) {
+        self.full.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Takes `bytes` more, of the reserve with the turn when nothing is shared.
-    fn take(&mut self, bytes: usize) -> bool {
-        self.holdings.take(bytes, &mut self.counted, &mut self.turn)
-    }
-
-    /// Holds `bytes` in all, taking or giving the difference. Whether it does.
-    fn resize(&mut self, bytes: usize) -> bool {
-        match bytes.checked_sub(self.bytes()) {
-            Some(more) => self.take(more),
-            None => {
-                let less = self.bytes() - bytes;
-                self.holdings.give(self.counted.split_off(less));
-                true
-            }
-        }
-    }
-
-    /// Its bytes, no longer given back when it is dropped: whoever keeps them gives them back. Its turn is let go.
-    fn keep(&mut self) -> Counted {
-        if std::mem::take(&mut self.turn) {
-            self.holdings.release();
-        }
-        std::mem::take(&mut self.counted)
+    /// `grant`, done growing: the inbox holds it until the reader takes its records, and its turn on the reserve is
+    /// let go for the next request.
+    fn finished(&self, grant: MemoryGrant) -> MemoryGrant {
+        let mut finished = self.account.grant();
+        finished.join(grant);
+        finished
     }
 }
 
-impl Drop for Charge<'_> {
-    fn drop(&mut self) {
-        let counted = self.keep();
-        self.holdings.give(counted);
+/// Holds `bytes` in all, taking or giving back the difference. Whether it does.
+fn resize(grant: &mut MemoryGrant, bytes: usize) -> bool {
+    match bytes.checked_sub(grant.bytes()) {
+        Some(more) => grant.try_grow(more).unwrap_or(false),
+        None => {
+            drop(grant.split(grant.bytes() - bytes));
+            true
+        }
     }
 }
 
@@ -1551,7 +1536,7 @@ struct Server {
     speaks: Speaks,
     /// Each token a sender may present. Empty admits whoever TLS admitted, and holds each request.
     tokens: Vec<Admits>,
-    /// The largest body it reads. A request takes each chunk's bytes from the receiver's holdings as it arrives.
+    /// The largest body it reads. A request takes each chunk's bytes of the receiver's account as it arrives.
     max_request_bytes: usize,
     /// Whether a request held for its answer waits for its records' commit, or is answered once it is in the inbox.
     answer_after_delivery: bool,
@@ -2561,6 +2546,7 @@ async fn answer_request(
     };
     let mut holding = Holding {
         reading,
+        shared: &server.shared,
         taken: body.len(),
         bytes: body.len(),
     };
@@ -2602,7 +2588,8 @@ enum Incoming {
 /// What a request holds while it is cut: the read budget it has taken, and what the inbox counts it as once
 /// admitted. Both are its body, or more where its protocol decodes it into more.
 struct Holding<'a> {
-    reading: Charge<'a>,
+    reading: MemoryGrant,
+    shared: &'a Shared,
     taken: usize,
     bytes: usize,
 }
@@ -2612,7 +2599,7 @@ impl Holding<'_> {
     /// `INBOX_BYTES`.
     fn hold(&mut self, bytes: usize) -> Result<(), Outcome> {
         if let Some(more) = bytes.checked_sub(self.taken).filter(|n| *n > 0) {
-            budget(&mut self.reading, more)?;
+            budget(&mut self.reading, self.shared, more)?;
             self.taken = bytes;
         }
         Ok(())
@@ -2630,7 +2617,7 @@ async fn read_body<'a>(
     body: axum::body::Body,
     encoding: Option<&str>,
     server: &'a Server,
-) -> Result<(Vec<u8>, Charge<'a>), Outcome> {
+) -> Result<(Vec<u8>, MemoryGrant), Outcome> {
     let gzip = match encoding.map(str::trim) {
         None | Some("") => false,
         Some(e) if e.eq_ignore_ascii_case("identity") => false,
@@ -2651,7 +2638,7 @@ async fn read_grpc<'a>(
     body: axum::body::Body,
     headers: &HeaderMap,
     server: &'a Server,
-) -> Result<(Vec<u8>, Charge<'a>), Outcome> {
+) -> Result<(Vec<u8>, MemoryGrant), Outcome> {
     let named = headers
         .get("grpc-encoding")
         .and_then(|v| v.to_str().ok())
@@ -2721,11 +2708,11 @@ async fn read_into<'a>(
     exactly: Option<usize>,
     deadline: tokio::time::Instant,
     server: &'a Server,
-) -> Result<(Vec<u8>, Charge<'a>), Outcome> {
+) -> Result<(Vec<u8>, MemoryGrant), Outcome> {
     let taken = Taken {
         body: Vec::new(),
         server,
-        reading: Charge::new(&server.shared.holdings),
+        reading: server.shared.account.grant(),
         refused: None,
     };
     let mut into = match gzip {
@@ -2758,7 +2745,7 @@ async fn read_into<'a>(
 struct Taken<'a> {
     body: Vec<u8>,
     server: &'a Server,
-    reading: Charge<'a>,
+    reading: MemoryGrant,
     /// Why a write was refused, which the writer's error cannot carry.
     refused: Option<Outcome>,
 }
@@ -2767,7 +2754,7 @@ impl std::io::Write for Taken<'_> {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         let refused = match self.body.len() + bytes.len() > self.server.max_request_bytes {
             true => Some(Outcome::TooLarge),
-            false => budget(&mut self.reading, bytes.len()).err(),
+            false => budget(&mut self.reading, &self.server.shared, bytes.len()).err(),
         };
         if let Some(refused) = refused {
             self.refused = Some(refused);
@@ -2822,15 +2809,14 @@ impl<'a> Into<'a> {
     }
 }
 
-/// Takes `bytes` of the receiver's holdings into `reading`, or answers busy when it has no room for them.
-fn budget(reading: &mut Charge<'_>, bytes: usize) -> Result<(), Outcome> {
-    if !reading.holdings.could_hold(reading.bytes() + bytes) {
-        return Err(Outcome::TooLarge);
-    }
-    match reading.take(bytes) {
-        true => Ok(()),
-        false => {
-            reading.holdings.note_full();
+/// Grows `reading` by `bytes`, or answers busy when the receiver's account has no room for them, and too large when it
+/// never could.
+fn budget(reading: &mut MemoryGrant, shared: &Shared, bytes: usize) -> Result<(), Outcome> {
+    match reading.try_grow(bytes) {
+        Err(_) => Err(Outcome::TooLarge),
+        Ok(true) => Ok(()),
+        Ok(false) => {
+            shared.note_full();
             Err(Outcome::Busy)
         }
     }
@@ -2947,76 +2933,67 @@ impl Inlet {
     pub(super) fn admit(
         &self,
         records: Cutter,
-        bytes: Counted,
+        bytes: MemoryGrant,
     ) -> impl Future<Output = Result<oneshot::Receiver<()>, Closed>> + Send + 'static {
         // Holds no borrow, so a handler awaits it while its stream is split and written elsewhere.
         let (shared, remote) = (self.shared.clone(), self.remote.clone());
         async move { shared.admit_waiting(records, bytes, remote).await }
     }
 
-    /// What the connection holds between requests, charged to the receiver's holdings.
+    /// What the connection holds between requests, taken of the receiver's account.
     pub(super) fn held(&self) -> Held {
         Held {
+            grant: self.shared.account.grant(),
             shared: self.shared.clone(),
-            counted: Counted::default(),
-            turn: false,
         }
     }
 }
 
 /// What one connection of a receiver that streams holds: its partial frames and events, its buffers, and room for what
-/// its next step adds. Taken from the receiver's holdings before the connection reads, and given back when dropped.
+/// its next step adds. Taken of the receiver's account before the connection reads, and given back when dropped.
 pub(super) struct Held {
+    grant: MemoryGrant,
     shared: Arc<Shared>,
-    counted: Counted,
-    turn: bool,
 }
 
 impl Held {
     /// Holds `bytes` in all: what the connection holds and what its next step may add, so it reads only into room it
     /// took. Waits while the receiver has no room for them, so a full receiver stops reading and the sender's window
-    /// fills. A connection short of room takes the receiver's turn when it is free, so one connection always moves.
+    /// fills.
     pub(super) async fn hold(&mut self, bytes: usize) -> Result<(), Closed> {
-        let holdings = &self.shared.holdings;
-        let Some(more) = bytes.checked_sub(self.counted.total()) else {
-            holdings.give(self.counted.split_off(self.counted.total() - bytes));
-            self.release_unused();
+        let Some(more) = bytes.checked_sub(self.grant.bytes()) else {
+            drop(self.grant.split(self.grant.bytes() - bytes));
             return Ok(());
         };
         let mut waited = false;
         loop {
-            // Enabled before it looks, so room made between the look and the wait still wakes it.
+            // Enabled before it looks, so a stop between the look and the wait still wakes it.
             let mut room = std::pin::pin!(self.shared.room.notified());
             room.as_mut().enable();
-            let mut freed = std::pin::pin!(holdings.freed.notified());
-            freed.as_mut().enable();
             if self.shared.state.lock().closed {
                 return Err(Closed);
             }
-            if holdings.take(more, &mut self.counted, &mut self.turn) {
-                return Ok(());
+            match self.grant.try_grow(more) {
+                Ok(true) => return Ok(()),
+                // A connection whose next step this worker could never hold ends rather than wait for room that never
+                // comes.
+                Err(_) => return Err(Closed),
+                Ok(false) => {}
             }
             if !waited {
-                holdings.note_full();
+                self.shared.note_full();
                 waited = true;
             }
-            holdings.wait(room, freed).await;
+            tokio::select! {
+                grown = self.grant.grow(more) => return grown.map_err(|_| Closed),
+                () = room => {}
+            }
         }
     }
 
     /// `bytes` of what it holds, which pass to the records it admits.
-    pub(super) fn part(&mut self, bytes: usize) -> Counted {
-        let part = self.counted.split_off(bytes.min(self.counted.total()));
-        self.release_unused();
-        part
-    }
-
-    /// Lets the turn go once nothing it holds is of the reserve.
-    fn release_unused(&mut self) {
-        if self.turn && self.counted.reserved == 0 {
-            self.turn = false;
-            self.shared.holdings.release();
-        }
+    pub(super) fn part(&mut self, bytes: usize) -> MemoryGrant {
+        self.grant.split(bytes.min(self.grant.bytes()))
     }
 }
 
@@ -3024,19 +3001,10 @@ impl Held {
 impl Held {
     /// Held for a receiver of its own, which nothing else fills.
     pub(super) fn alone() -> Held {
+        let shared = Arc::new(Shared::default());
         Held {
-            shared: Arc::new(Shared::default()),
-            counted: Counted::default(),
-            turn: false,
-        }
-    }
-}
-
-impl Drop for Held {
-    fn drop(&mut self) {
-        self.shared.holdings.give(std::mem::take(&mut self.counted));
-        if self.turn {
-            self.shared.holdings.release();
+            grant: shared.account.grant(),
+            shared,
         }
     }
 }
@@ -3114,7 +3082,7 @@ impl Shared {
     /// Offers a datagram of `length` bytes from `peer`, or drops and counts it when the inbox has no room.
     fn admit_datagram(&self, records: Cutter, length: usize, peer: std::net::IpAddr) {
         // Nothing waits on delivery: there is no one to tell.
-        let charge = Charge::new(&self.holdings);
+        let charge = self.account.grant();
         let remote = Arc::from(peer.to_string());
         if let Admitted::Busy = self.admit(records, length + DATAGRAM_COST, remote, None, charge) {
             self.dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3635,7 +3603,7 @@ mod tests {
             bytes,
             remote(),
             None,
-            Charge::new(&shared.holdings),
+            shared.account.grant(),
         )
     }
 
@@ -3643,14 +3611,9 @@ mod tests {
         std::iter::from_fn(|| records.next_record()).collect()
     }
 
-    /// `bytes` taken of `shared`'s holdings, as a connection takes them before it admits a request.
-    fn taken(shared: &Shared, bytes: usize) -> Counted {
-        let (mut counted, mut turn) = (Counted::default(), false);
-        assert!(shared.holdings.take(bytes, &mut counted, &mut turn));
-        if turn {
-            shared.holdings.release();
-        }
-        counted
+    /// `bytes` taken of `shared`'s account, as a connection takes them before it admits a request.
+    fn taken(shared: &Shared, bytes: usize) -> MemoryGrant {
+        shared.account.try_take(bytes).unwrap().expect("room for them")
     }
 
     fn remote() -> Arc<str> {
@@ -3774,7 +3737,7 @@ mod tests {
         };
         assert_eq!(shared.take(2, 1 << 20, Duration::ZERO).len(), 2);
         assert_eq!(
-            shared.state.lock().queued_bytes.total(),
+            shared.state.lock().queued_bytes,
             9,
             "its body is held until its last record is taken"
         );
@@ -3782,7 +3745,7 @@ mod tests {
         assert!(!answered(&mut held));
         let last = shared.take(10, 1 << 20, Duration::ZERO);
         assert_eq!(last.iter().map(|q| q.offset).collect::<Vec<_>>(), [2]);
-        assert_eq!(shared.state.lock().queued_bytes.total(), 0);
+        assert_eq!(shared.state.lock().queued_bytes, 0);
         shared.answer_through(2);
         assert!(answered(&mut held));
     }
@@ -3799,7 +3762,7 @@ mod tests {
                 6,
                 remote(),
                 None,
-                Charge::new(&shared.holdings)
+                shared.account.grant()
             ),
             Admitted::Later(_)
         ));
@@ -3812,12 +3775,12 @@ mod tests {
         let shared = Shared::default();
         let filed = vec![("host".to_string(), vec![b'h'; 1000])];
         let lines = Records::lines(b"a\nb\nc\n".to_vec());
-        let charge = Charge::new(&shared.holdings);
+        let charge = shared.account.grant();
         assert!(matches!(
             shared.admit(Cutter::Filed(lines, Arc::new(filed)), 6, remote(), None, charge),
             Admitted::Later(_)
         ));
-        assert!(shared.state.lock().queued_bytes.total() < 1100);
+        assert!(shared.state.lock().queued_bytes < 1100);
     }
 
     /// A poll's rows are one chunk, which carries what they are filed under for them all.
@@ -3838,7 +3801,7 @@ mod tests {
                 body.len(),
                 remote(),
                 None,
-                Charge::new(&shared.holdings)
+                shared.account.grant()
             ),
             Admitted::Later(_)
         ));
@@ -3877,7 +3840,7 @@ mod tests {
                 body.len(),
                 remote(),
                 None,
-                Charge::new(&shared.holdings)
+                shared.account.grant()
             ),
             Admitted::Later(_)
         ));
@@ -3928,14 +3891,11 @@ mod tests {
         assert!(matches!(admit(&shared, records(1)), Admitted::Later(_)));
     }
 
-    /// A connection takes room before it reads on, and waits while the receiver has none. One short of room takes the
-    /// receiver's turn and its reserve, so one connection reads on whatever the others hold.
+    /// A connection takes room before it reads on, and waits while the receiver has none. One short of what the bank
+    /// lends takes the receiver's reserve, so one connection reads on whatever the others hold.
     #[tokio::test]
-    async fn a_connection_reads_on_into_shared_room_or_with_the_turn() {
-        let shared = Arc::new(Shared {
-            holdings: Holdings::within(100, 50),
-            ..Shared::default()
-        });
+    async fn a_connection_reads_on_into_borrowed_room_or_its_reserve() {
+        let shared = Arc::new(Shared::new(MemoryBank::new(150).open(50)));
         let inlet = Inlet {
             remote: remote(),
             shared: shared.clone(),
@@ -3944,56 +3904,57 @@ mod tests {
         first.hold(80).await.unwrap();
         let mut second = inlet.held();
         second.hold(40).await.unwrap();
-        assert!(second.turn, "short of shared room, it takes the turn");
-        assert_eq!(shared.holdings.held(), 120);
+        assert_eq!(shared.account.held(), 120, "short of what the bank lends, it takes the reserve");
 
         let mut third = inlet.held();
         let waiting = tokio::time::timeout(Duration::from_millis(50), third.hold(30)).await;
-        assert!(waiting.is_err(), "no shared room, and the turn is taken");
-        assert_eq!(shared.holdings.full.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert!(waiting.is_err(), "nothing to borrow, and another connection holds the reserve");
+        assert_eq!(shared.full.load(std::sync::atomic::Ordering::Relaxed), 1);
 
-        let records = second.part(40);
-        assert!(
-            !second.turn,
-            "nothing it holds is of the reserve, so the turn is let go"
-        );
-        shared.holdings.give(records);
+        drop(second.part(40));
         drop(first);
         third.hold(30).await.unwrap();
-        assert!(!third.turn, "the shared room was let go");
         drop(second);
         drop(third);
-        assert_eq!(shared.holdings.held(), 0);
+        assert_eq!(shared.account.held(), 0);
     }
 
-    /// A receiver shares from the pool, and its turn takes its reserve once the pool is spent.
-    #[test]
-    fn a_receiver_shares_the_pool_and_its_turn_takes_its_reserve() {
-        let pool = QueuePool::new(10);
-        let shared = Shared {
-            holdings: Holdings::reserving(6, Some(pool.clone())),
-            ..Shared::default()
+    /// A connection whose next step is more than its receiver could ever hold ends, rather than wait.
+    #[tokio::test]
+    async fn a_connection_past_what_its_receiver_could_hold_ends() {
+        let shared = Arc::new(Shared::new(MemoryBank::new(150).open(50)));
+        let inlet = Inlet {
+            remote: remote(),
+            shared,
         };
-        let mut first = Charge::new(&shared.holdings);
-        assert!(first.take(4));
-        let mut second = Charge::new(&shared.holdings);
-        assert!(second.take(6));
-        assert_eq!(pool.lent(), 10);
-        let mut third = Charge::new(&shared.holdings);
-        assert!(third.take(5), "the pool is spent, so it takes the turn");
-        assert_eq!(pool.lent(), 10, "the reserve is not borrowed");
-        let mut fourth = Charge::new(&shared.holdings);
-        assert!(!fourth.take(1), "the turn is taken");
+        assert!(matches!(inlet.held().hold(151).await, Err(Closed)));
+    }
+
+    /// A receiver borrows from its bank, and takes its reserve once the bank has nothing to lend.
+    #[test]
+    fn a_receiver_borrows_from_its_bank_then_takes_its_reserve() {
+        let bank = MemoryBank::new(16);
+        let shared = Shared::new(bank.open(6));
+        let mut first = shared.account.grant();
+        assert!(first.try_grow(4).unwrap());
+        let mut second = shared.account.grant();
+        assert!(second.try_grow(6).unwrap());
+        assert_eq!(bank.lent(), 10);
+        let mut third = shared.account.grant();
+        assert!(third.try_grow(5).unwrap(), "the bank lends nothing more, so it takes the reserve");
+        assert_eq!(bank.lent(), 10, "the reserve is not lent");
+        let mut fourth = shared.account.grant();
+        assert!(!fourth.try_grow(1).unwrap(), "another grant holds the reserve");
         drop(third);
-        assert!(fourth.take(1), "the turn was let go");
+        assert!(fourth.try_grow(1).unwrap(), "the reserve was let go");
         drop(first);
         drop(second);
         drop(fourth);
-        assert_eq!(pool.lent(), 0);
-        assert_eq!(shared.holdings.held(), 0);
+        assert_eq!(bank.lent(), 0);
+        assert_eq!(shared.account.held(), 0);
         assert!(
-            !shared.holdings.could_hold(11),
-            "more than its reserve and the whole pool"
+            shared.account.grant().try_grow(17).is_err(),
+            "more than its reserve and all the bank lends"
         );
     }
 
@@ -4043,7 +4004,7 @@ mod tests {
             "two records of two bytes each"
         );
         assert_eq!(shared.take(10, 1 << 20, Duration::ZERO).len(), 1);
-        assert_eq!(shared.state.lock().queued_bytes.total(), 0);
+        assert_eq!(shared.state.lock().queued_bytes, 0);
     }
 
     #[test]
@@ -4063,7 +4024,7 @@ mod tests {
         assert!(split(&ApiRecords::Array("/events".into()), b"{}".to_vec()).is_err());
     }
 
-    /// A body takes from the receiver's holdings what it sent, not what it may send, and keeps it until it is let go.
+    /// A body takes from the receiver's account what it sent, not what it may send, and keeps it until it is let go.
     #[tokio::test]
     async fn a_body_takes_the_budget_its_bytes_need() {
         let server = server(Speaks::Http(ApiRecords::Body), &[], 10);
@@ -4071,16 +4032,16 @@ mod tests {
 
         let (first, held) = read_body(body(8), None, &server).await.ok().unwrap();
         assert_eq!(first.len(), 8);
-        assert_eq!(server.shared.holdings.held(), 8);
+        assert_eq!(server.shared.account.held(), 8);
         let busy = read_body(body(8), None, &server).await.err().unwrap();
         assert!(matches!(busy, Outcome::Busy));
         drop(held);
-        assert_eq!(server.shared.holdings.held(), 0);
+        assert_eq!(server.shared.account.held(), 0);
 
         let large = read_body(body(1025), None, &server).await.err().unwrap();
         assert!(matches!(large, Outcome::TooLarge));
         assert_eq!(
-            server.shared.holdings.held(),
+            server.shared.account.held(),
             0,
             "a refused body gives back what it took"
         );
@@ -4098,7 +4059,7 @@ mod tests {
         let server = server(Speaks::Http(ApiRecords::Body), &[], INBOX_BYTES);
         let (inflated, held) = read_body(gzip(b"a\nb\n"), Some("gzip"), &server).await.ok().unwrap();
         assert_eq!(inflated, b"a\nb\n");
-        assert!(server.shared.holdings.held() > 0);
+        assert!(server.shared.account.held() > 0);
         drop(held);
 
         let bomb = read_body(gzip(&[0; 2048]), Some("gzip"), &server).await.err().unwrap();
@@ -4113,7 +4074,7 @@ mod tests {
             read_body(br, Some("br"), &server).await.err().unwrap(),
             Outcome::Unsupported(_)
         ));
-        assert_eq!(server.shared.holdings.held(), 0);
+        assert_eq!(server.shared.account.held(), 0);
 
         let whole = {
             let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
@@ -4134,16 +4095,13 @@ mod tests {
         let tight = super::tests::server(Speaks::Http(ApiRecords::Body), &[], 1000);
         let (inflated, held) = read_body(gzip(&[0; 1000]), Some("gzip"), &tight).await.ok().unwrap();
         assert_eq!(inflated.len(), 1000, "what it inflates to is all the budget it needs");
-        assert_eq!(tight.shared.holdings.held(), 1000);
+        assert_eq!(tight.shared.account.held(), 1000);
         drop(held);
     }
 
     /// A server whose receiver holds at most `ceiling`.
     fn server(speaks: Speaks, tokens: &[&str], ceiling: usize) -> Server {
-        let shared = Shared {
-            holdings: Holdings::within(ceiling, 0),
-            ..Shared::default()
-        };
+        let shared = Shared::new(MemoryBank::new(ceiling).open(0));
         Server {
             shared: Arc::new(shared),
             speaks,
@@ -4419,27 +4377,24 @@ mod tests {
         source.release().unwrap();
         assert!(waiting.await.unwrap().is_ok());
         assert_eq!(take_all(&shared, 1).await[0].bytes(), b"b");
-        assert_eq!(shared.holdings.held(), 0);
+        assert_eq!(shared.account.held(), 0);
     }
 
     /// What the source says it holds is what its takers hold: a charge's bytes while it is taken, none once given
     /// back.
     #[test]
     fn a_receiver_holds_what_its_charges_take() {
-        let shared = Arc::new(Shared {
-            holdings: Holdings::reserving(1024, None),
-            ..Shared::default()
-        });
+        let shared = Arc::new(Shared::new(MemoryBank::new(0).open(1024)));
         let source = ReceiverSource {
             shared: shared.clone(),
             serving: None,
             port: None,
         };
         assert_eq!(source.held_bytes(), Some(0));
-        let mut charge = Charge::new(&shared.holdings);
-        assert!(charge.take(300));
+        let mut charge = shared.account.grant();
+        assert!(charge.try_grow(300).unwrap());
         assert_eq!(source.held_bytes(), Some(300));
-        assert!(charge.resize(100));
+        assert!(resize(&mut charge, 100));
         assert_eq!(source.held_bytes(), Some(100));
         drop(charge);
         assert_eq!(source.held_bytes(), Some(0));
@@ -4462,7 +4417,7 @@ mod tests {
         let empty = Cutter::Records(Records::lines(Vec::new()));
         let mut now = shared.admit_waiting(empty, taken(&shared, 1), remote()).await.unwrap();
         assert!(answered(&mut now), "a request of no records is answered at once");
-        assert_eq!(shared.holdings.held(), 0, "what each took is given back");
+        assert_eq!(shared.account.held(), 0, "what each took is given back");
     }
 
     /// One connection's failed handshake ends that connection, and the next sender is served.

@@ -37,7 +37,7 @@ use crate::sync::Mutex;
 const WANTING_FOR: Duration = Duration::from_secs(1);
 
 /// One stage's memory, shared by the accounts opened on it.
-pub(crate) struct MemoryBank {
+pub struct MemoryBank {
     capacity: usize,
     state: Mutex<BankState>,
     /// Woken whenever bytes are given back or a turn is let go, so a grant waiting for room looks again.
@@ -101,7 +101,7 @@ impl BankState {
 }
 
 impl MemoryBank {
-    pub(crate) fn new(capacity: usize) -> Arc<MemoryBank> {
+    pub fn new(capacity: usize) -> Arc<MemoryBank> {
         Arc::new(MemoryBank {
             capacity,
             state: Mutex::new(BankState::default()),

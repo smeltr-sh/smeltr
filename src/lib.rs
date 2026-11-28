@@ -25,7 +25,7 @@ pub mod heartbeat;
 pub mod io;
 pub mod leader;
 pub mod logs;
-mod memory_bank;
+pub mod memory_bank;
 pub mod lookup;
 pub mod metrics;
 pub mod ops;

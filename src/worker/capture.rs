@@ -1434,7 +1434,14 @@ pub fn run_cold_capture(
     // A metrics or logs source reads the process this runs in: the runtime when one was running as the capture
     // arrived, the supervisor otherwise.
     let subjects = captures.deployed.lock().clone();
-    let mut source = match crate::io::build_source(&kind, registry, &subjects, &secrets, None) {
+    let mut source = match crate::io::build_source(
+        &kind,
+        registry,
+        &subjects,
+        &secrets,
+        // A capture's source holds only its reserve.
+        &crate::memory_bank::MemoryBank::new(0),
+    ) {
         Ok(source) => source,
         Err(e) => {
             tracing::warn!(

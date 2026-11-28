@@ -35,6 +35,7 @@ pub mod metrics_endpoint;
 
 use crate::config_file::LoadedSystem;
 use crate::core::buffer::MemoryBudget;
+use crate::memory_bank::MemoryBank;
 use crate::core::id::SourceId;
 use crate::egress::Egress;
 use crate::handoff::{Acks, BlockCause, Ready};
@@ -909,7 +910,7 @@ struct Deployment {
     memory_warning: Option<memory::Overcommit>,
     /// The pools sized to the worker's memory, the destination queues' and the receivers', and where what they have
     /// lent is reported ([`Deployment::note_pools`]).
-    pools: [Option<Arc<crate::egress::QueuePool>>; 2],
+    pools: (Option<Arc<crate::egress::QueuePool>>, Option<Arc<MemoryBank>>),
     registry: Arc<Metrics>,
 }
 
@@ -941,7 +942,7 @@ impl Deployment {
     /// Reports what each pool has lent and what the process's allocations hold, for the runtime's report loop to call
     /// each pass. A pool lent to its limit is memory, not a destination or a sender, setting the pace.
     fn note_pools(&self) {
-        let ([destinations, receivers], registry) = (&self.pools, &self.registry);
+        let ((destinations, receivers), registry) = (&self.pools, &self.registry);
         if let Some(pool) = destinations {
             registry_gauge(registry, "smeltr_destination_pool_bytes", pool.lent() as f64);
         }
@@ -1154,8 +1155,8 @@ struct Shared {
     captures: Arc<capture::Captures>,
     subjects: Arc<crate::metrics::Subjects>,
     held: Arc<held::Held>,
-    /// What the receivers sized to the worker's memory borrow from above their reserves (`memory::fit`).
-    receivers: Option<Arc<crate::egress::QueuePool>>,
+    /// What the deployment's sources borrow from above their reserves (`memory::fit`).
+    sources: Arc<MemoryBank>,
     /// The Kafka clients the deployment's Kafka sources share: one for each client configuration.
     kafka: Arc<crate::io::kafka::Clients>,
 }
@@ -1177,16 +1178,16 @@ fn spawn_reader(
                 source: source_name.to_string(),
                 place,
             };
-            let (kind, registry, subjects, secrets, receivers) = (
+            let (kind, registry, subjects, secrets, sources) = (
                 kind.clone(),
                 shared.registry.clone(),
                 shared.subjects.clone(),
                 secrets.clone(),
-                shared.receivers.clone(),
+                shared.sources.clone(),
             );
             Box::new(shared.held.source(
                 key,
-                Box::new(move || crate::io::build_source(&kind, &registry, &subjects, &secrets, receivers.as_ref())),
+                Box::new(move || crate::io::build_source(&kind, &registry, &subjects, &secrets, &sources)),
             ))
         }
         None => match kind {
@@ -1198,7 +1199,7 @@ fn spawn_reader(
                 &shared.registry,
                 &shared.subjects,
                 secrets,
-                shared.receivers.as_ref(),
+                &shared.sources,
             )
             .map_err(|e| e.to_string())?,
         },
@@ -1304,7 +1305,7 @@ fn deploy(
     // The destinations sized to the worker's memory borrow from one pool above their reserves (`memory::fit`).
     let queue_pool = fitted.map(|f| crate::egress::QueuePool::new(f.pool));
     // And the receivers from one of their own.
-    let receiver_pool = fitted.map(|f| crate::egress::QueuePool::new(f.receivers));
+    let receiver_pool = fitted.map(|f| MemoryBank::new(f.receivers));
     // A destination sized to the worker's memory may borrow up to the whole pool, so the pool is the most it may hold
     // and what a reader may have outstanding toward it; its pacing holds it to what its throughput asks.
     let fitted_destinations = fitted.map(|_| &system.topology.fitted.destinations);
@@ -1413,7 +1414,8 @@ fn deploy(
         captures: captures.clone(),
         subjects: subjects.clone(),
         held: held.clone(),
-        receivers: receiver_pool.clone(),
+        // Unfitted, a source holds only its reserve.
+        sources: receiver_pool.clone().unwrap_or_else(|| MemoryBank::new(0)),
         kafka: Arc::default(),
     };
     let depth = lane_depth(thread_limit, system.topology.sources.len());
@@ -1446,7 +1448,7 @@ fn deploy(
                     subjects,
                     streams: streams.clone(),
                     memory_warning: None,
-                    pools: [None, None],
+                    pools: (None, None),
                     registry: registry.clone(),
                 });
                 return Err(format!(
@@ -1473,7 +1475,7 @@ fn deploy(
                         subjects,
                         streams: streams.clone(),
                         memory_warning: None,
-                        pools: [None, None],
+                        pools: (None, None),
                         registry: registry.clone(),
                     });
                     return Err(e);
@@ -1512,7 +1514,7 @@ fn deploy(
                         subjects,
                         streams: streams.clone(),
                         memory_warning: None,
-                        pools: [None, None],
+                        pools: (None, None),
                         registry: registry.clone(),
                     });
                     return Err(format!("transform thread {i} did not start: {e}"));
@@ -1566,14 +1568,14 @@ fn deploy(
             pool.limit(),
         ));
     }
-    if let Some(pool) = receiver_pool.as_ref().filter(|p| p.limit() > 0) {
-        ceilings.push(memory::Part::worker("receiver pool", "receiver pool", pool.limit()));
+    if let Some(pool) = receiver_pool.as_ref().filter(|p| p.capacity() > 0) {
+        ceilings.push(memory::Part::worker("receiver pool", "receiver pool", pool.capacity()));
     }
     if let Some(pool) = &queue_pool {
         registry_gauge(&registry, "smeltr_destination_pool_budget_bytes", pool.limit() as f64);
     }
     if let Some(pool) = &receiver_pool {
-        registry_gauge(&registry, "smeltr_receiver_pool_budget_bytes", pool.limit() as f64);
+        registry_gauge(&registry, "smeltr_receiver_pool_budget_bytes", pool.capacity() as f64);
     }
     // Only the transform threads spend the columnar budget, and a deployment with no source starts none.
     if let Some(limit) = memory.limit().filter(|_| !pool.is_empty()) {
@@ -1590,7 +1592,7 @@ fn deploy(
         subjects,
         streams,
         memory_warning,
-        pools: [queue_pool, receiver_pool],
+        pools: (queue_pool, receiver_pool),
         registry,
     })
 }
@@ -6104,7 +6106,7 @@ mod tests {
                 ]],
             }),
             memory_warning: None,
-            pools: [None, None],
+            pools: (None, None),
             registry: registry.clone(),
         });
 
