@@ -21,9 +21,9 @@ use super::test_fixtures::example_json;
 use crate::fuzz::Rng;
 use crate::heartbeat::SecretDelivery;
 use crate::io::line_breaker::PER_LINE;
+use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{Receiver, SecretRef, SourceKind, Transport};
 use crate::plan::fields::SourceMeta;
-use crate::topology::secrets::HeldSecrets;
 
 /// The source's id in every generated file.
 const HEC: &str = "hec";

@@ -51,11 +51,11 @@ use super::parquet::Schema;
 use super::{IoError, OwnedRecord};
 use crate::core::column::DataType;
 use crate::format::json_scan::{Next, Reader};
+use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{
     AssumedRole, AzureAccess, AzureCredential, AzureStore, Cloud, Compression, GcsAccess, GcsStore, ObjectFormat,
     ObjectsDestinationConfig, Records, S3Access, S3Store, Tls,
 };
-use crate::topology::secrets::HeldSecrets;
 
 /// The placeholders a configured prefix may hold, each filled from the write time.
 const PLACEHOLDERS: [char; 5] = ['Y', 'm', 'd', 'H', 'M'];

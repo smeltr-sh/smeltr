@@ -80,9 +80,9 @@ pub(crate) struct Documents {
 
 impl Documents {
     /// The next taken document, as sent, and what it is filed under.
-    pub(crate) fn next_record(&mut self) -> Option<(Vec<u8>, Filed)> {
+    pub(crate) fn next_record(&mut self) -> Option<(&[u8], Filed)> {
         let (range, filed) = self.taken.next()?;
-        Some((self.body[range].to_vec(), filed))
+        Some((&self.body[range], filed))
     }
 }
 
@@ -362,9 +362,11 @@ mod tests {
     }
 
     fn records(documents: &mut Documents) -> Vec<(String, Filed)> {
-        std::iter::from_fn(|| documents.next_record())
-            .map(|(record, filed)| (String::from_utf8(record).unwrap(), filed))
-            .collect()
+        let mut records = Vec::new();
+        while let Some((record, filed)) = documents.next_record() {
+            records.push((String::from_utf8(record.to_vec()).unwrap(), filed));
+        }
+        records
     }
 
     fn filed(pairs: &[(&str, &str)]) -> Filed {

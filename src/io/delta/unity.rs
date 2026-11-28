@@ -432,8 +432,8 @@ mod tests {
         use super::*;
         use crate::fuzz::{Coverage, Rng};
         use crate::io::objects::{self, CatalogGrant};
+        use crate::io::secrets::HeldSecrets;
         use crate::io::settings::S3Access;
-        use crate::topology::secrets::HeldSecrets;
 
         /// The first of `values` half the time, else any.
         fn mostly<'a, T>(rng: &mut Rng, values: &'a [T]) -> &'a T {

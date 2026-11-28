@@ -59,9 +59,9 @@ use super::{ChunkRows, CommitMap, IoError, RecordChunk, Source, SourceRecord};
 use crate::egress::QueuePool;
 use crate::format::json::write_json_string;
 use crate::format::json_scan::{Next, Reader};
+use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{ApiRecords, ConnectionLimits, Listen, Receiver, ReceiverConfig, Transport};
 use crate::plan::fields::{Signal, SourceMeta};
-use crate::topology::secrets::HeldSecrets;
 
 /// Where a receiver answers whether it takes requests: 200 while it does, 503 while it is busy, blocked or stopping.
 /// What a balancer's health check or a Kubernetes readiness probe asks.
@@ -1142,15 +1142,14 @@ impl Rest {
                     filed.push(under.clone());
                 })
             }),
-            Cutter::Events(mut events) => Framed::of(|out| {
-                while let Some((record, under)) = events.next_record() {
-                    out.push(&record);
-                    filed.push(Arc::new(under));
-                }
-            }),
+            Cutter::Events(events) => {
+                let (framed, under) = events.into_parts();
+                filed.extend(under.into_iter().map(Arc::new));
+                framed
+            }
             Cutter::Documents(mut documents) => Framed::of(|out| {
                 while let Some((record, under)) = documents.next_record() {
-                    out.push(&record);
+                    out.push(record);
                     filed.push(Arc::new(under));
                 }
             }),

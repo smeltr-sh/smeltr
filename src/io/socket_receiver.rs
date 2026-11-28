@@ -90,8 +90,8 @@ impl Handler {
     pub(super) async fn serve(self: Arc<Self>, connection: Connection) {
         let Connection { mut stream, inlet } = connection;
         let remote = &*inlet.remote;
-        let admit = |messages, bytes| {
-            let admitted = inlet.admit(Cutter::Framed(messages), bytes);
+        let admit = |framed, bytes| {
+            let admitted = inlet.admit(Cutter::Framed(framed), bytes);
             // Syslog has no acknowledgement, so delivery is not waited for.
             async move { admitted.await.map(drop) }
         };
@@ -153,9 +153,9 @@ impl Handler {
         if message.is_empty() {
             return None;
         }
-        let mut messages = Framed::default();
-        messages.push(message);
-        Some(Cutter::Framed(messages))
+        let mut framed = Framed::default();
+        framed.push(message);
+        Some(Cutter::Framed(framed))
     }
 
     /// Reads `reader`, the connection from `remote`, until it ends: the messages each read completes admitted before
@@ -179,7 +179,7 @@ impl Handler {
                 true => tokio::time::timeout(self.quiet, reading).await.ok(),
                 false => Some(reading.await),
             };
-            let mut messages = Framed::default();
+            let mut framed = Framed::default();
             let mut broke = false;
             let cut = match read {
                 Some(Ok(0)) => break,
@@ -187,20 +187,20 @@ impl Handler {
                 Some(Err(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
                 Some(Ok(n)) => {
                     framer.push(&buf[..n]);
-                    framer.cut(&mut messages)
+                    framer.cut(&mut framed)
                 }
                 // The connection broke. Messages held whole are kept; the unfinished one is dropped.
                 Some(Err(_)) => {
                     broke = true;
-                    framer.cut_whole(&mut messages)
+                    framer.cut_whole(&mut framed)
                 }
                 // The sender went quiet: nothing more is coming for what is held.
-                None => framer.flush(&mut messages),
+                None => framer.flush(&mut framed),
             };
             // The messages before one the framer refused are whole, so they are admitted before the connection ends.
-            if !messages.is_empty() {
-                let bytes = held.part(messages.size());
-                if let Err(closed) = admit(messages, bytes).await {
+            if !framed.is_empty() {
+                let bytes = held.part(framed.size());
+                if let Err(closed) = admit(framed, bytes).await {
                     return closed.into();
                 }
             }
@@ -213,15 +213,15 @@ impl Handler {
                 return End::Gone { partial: 0 };
             }
         }
-        let mut messages = Framed::default();
-        let ended = match framer.finish(&mut messages) {
+        let mut framed = Framed::default();
+        let ended = match framer.finish(&mut framed) {
             Ok(partial) => End::Gone { partial },
             Err(malformed) => End::Malformed(malformed),
         };
         self.log_truncated(&mut framer, remote, true);
-        if !messages.is_empty() {
-            let bytes = held.part(messages.size());
-            if let Err(closed) = admit(messages, bytes).await {
+        if !framed.is_empty() {
+            let bytes = held.part(framed.size());
+            if let Err(closed) = admit(framed, bytes).await {
                 return closed.into();
             }
         }
@@ -249,16 +249,6 @@ mod tests {
     use super::*;
 
     const MAX: usize = 64;
-
-    fn strings(messages: Framed) -> Vec<String> {
-        let mut records = messages.into_records();
-        let mut strings = Vec::new();
-        while let Some((raw, _)) = records.pop() {
-            strings.push(String::from_utf8(raw).unwrap());
-        }
-        strings.reverse();
-        strings
-    }
 
     /// `n` bytes of `b`, as a string.
     fn run(b: char, n: usize) -> String {
@@ -289,8 +279,8 @@ mod tests {
             .read(
                 receiver,
                 "127.0.0.1",
-                |messages: Framed, bytes: Counted| {
-                    admitted.push((strings(messages), bytes.total()));
+                |framed: Framed, bytes: Counted| {
+                    admitted.push((framed.strings(), bytes.total()));
                     async { Ok(()) }
                 },
                 &mut Held::alone(),
@@ -302,7 +292,7 @@ mod tests {
     /// The message `datagram` holds from a loopback sender, or `None` where the handler refuses it.
     fn datagram(datagram: &[u8]) -> Option<Vec<String>> {
         match handler().datagram(datagram, "127.0.0.1".parse().unwrap())? {
-            Cutter::Framed(messages) => Some(strings(messages)),
+            Cutter::Framed(framed) => Some(framed.strings()),
             _ => panic!("a syslog datagram is cut into messages"),
         }
     }
@@ -365,10 +355,10 @@ mod tests {
     #[test]
     fn a_socket_receiver_keeps_a_datagram_as_it_was_sent() {
         let kept = socket(Framing::Lines).datagram(b"5 a\r\n", "127.0.0.1".parse().unwrap());
-        let Some(Cutter::Framed(messages)) = kept else {
+        let Some(Cutter::Framed(framed)) = kept else {
             panic!("a datagram is a record")
         };
-        assert_eq!(strings(messages), ["5 a\r\n"]);
+        assert_eq!(framed.strings(), ["5 a\r\n"]);
     }
 
     #[tokio::test]
@@ -417,8 +407,8 @@ mod tests {
             .read(
                 receiver,
                 "127.0.0.1",
-                |messages: Framed, _| {
-                    let messages = strings(messages);
+                |framed: Framed, _| {
+                    let messages = framed.strings();
                     let last = messages.contains(&"<13>b".to_string());
                     admitted.push(messages);
                     async move { if last { Err(Closed) } else { Ok(()) } }
@@ -471,8 +461,8 @@ mod tests {
                     std::io::ErrorKind::ConnectionReset,
                 ),
                 "127.0.0.1",
-                |messages: Framed, _| {
-                    admitted.extend(strings(messages));
+                |framed: Framed, _| {
+                    admitted.extend(framed.strings());
                     async { Ok(()) }
                 },
                 &mut Held::alone(),
@@ -490,8 +480,8 @@ mod tests {
             .read(
                 Breaks([b"<13>a\n<13>b".to_vec()].into(), std::io::ErrorKind::UnexpectedEof),
                 "127.0.0.1",
-                |messages: Framed, _| {
-                    admitted.extend(strings(messages));
+                |framed: Framed, _| {
+                    admitted.extend(framed.strings());
                     async { Ok(()) }
                 },
                 &mut Held::alone(),

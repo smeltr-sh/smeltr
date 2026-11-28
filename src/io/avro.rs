@@ -38,10 +38,10 @@ use arrow_schema::{DataType as Arrow, Fields, Schema as ArrowSchema, SchemaRef};
 use self::registry::{Registry, Unread};
 use crate::core::column::DataType;
 use crate::core::variant::{self, Encoded};
+use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{AvroRead, SchemaRegistry, Tls};
 use crate::io::values::{self, Value};
 use crate::io::{IoError, RecordChunk, SourceRecord};
-use crate::topology::secrets::HeldSecrets;
 
 /// The byte a framed payload starts with.
 const MAGIC: u8 = 0;

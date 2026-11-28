@@ -11,9 +11,9 @@ use crate::live;
 
 use std::time::{Duration, Instant};
 
+use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{Api, ApiSourceConfig, ListStart, OktaLogsConfig, OktaSignIn, SecretRef, SourceKind};
 use smeltr::io::{Progress, Source, build_source};
-use smeltr::topology::secrets::HeldSecrets;
 
 /// A PEM key, or one in base64 on a line, as an environment variable can hold it.
 fn pem(value: &str) -> String {
