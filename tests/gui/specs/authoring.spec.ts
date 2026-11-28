@@ -3150,8 +3150,8 @@ test('A10: a MySQL source takes its own port, and a Run that cannot connect says
   await expect(dialog.getByRole('button', { name: 'Add', exact: true })).toBeDisabled();
 });
 
-// A10, sources and destinations from a form. Receivers share one form: a port and tokens, and under Limits how large
-// a request they read. HTTP adds its path and framing; a HEC token its acknowledgement.
+// A10, sources and destinations from a form. Receivers share one form: a port and tokens. HTTP adds its path and
+// framing; a HEC token its acknowledgement.
 test('A10: HTTP, HEC, OTLP, Prometheus and Elasticsearch receivers are added from their forms and saved as the leader accepts them', async ({
   admin,
   leader,
