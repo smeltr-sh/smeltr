@@ -1150,7 +1150,7 @@ fn open_object(
             hold,
         }))
     } else if magic.starts_with(&[0x04, 0x22, 0x4d, 0x18]) {
-        Box::new(BufReader::new(lz4_flex::frame::FrameDecoder::new(raw)))
+        Box::new(BufReader::new(Lz4Frames(lz4_flex::frame::FrameDecoder::new(raw))))
     } else if magic.starts_with(b"\xff\x06\x00\x00sNaPpY") {
         Box::new(BufReader::new(snap::read::FrameDecoder::new(raw)))
     } else {
@@ -1450,6 +1450,21 @@ fn fill_header(raw: &mut impl BufRead, header: &mut Vec<u8>) -> std::io::Result<
     Ok(())
 }
 
+/// An lz4 object of one or more frames. lz4_flex's decoder reads as ended at each frame's end, and reads the next
+/// frame once asked again.
+struct Lz4Frames<R: BufRead>(lz4_flex::frame::FrameDecoder<R>);
+
+impl<R: BufRead> Read for Lz4Frames<R> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            let n = self.0.read(out)?;
+            if n > 0 || out.is_empty() || self.0.get_mut().fill_buf()?.is_empty() {
+                return Ok(n);
+            }
+        }
+    }
+}
+
 /// The window a zstd frame states in `header`, its bytes after the magic number (RFC 8878, 3.1.1.1). A frame in one
 /// segment needs a window as large as its content.
 fn zstd_window(header: &[u8]) -> Option<u64> {
@@ -1711,6 +1726,22 @@ mod tests {
         assert_eq!(read(BufReader::with_capacity(3, &object[..])), whole);
     }
 
+    /// Every frame of an lz4 object is read, not only the first.
+    #[test]
+    fn an_lz4_object_of_several_frames_reads_whole() {
+        let frame = |text: &[u8]| {
+            let mut lz4 = lz4_flex::frame::FrameEncoder::new(Vec::new());
+            lz4.write_all(text).unwrap();
+            lz4.finish().unwrap()
+        };
+        let object = [frame(b"first\n"), frame(b"second\n")].concat();
+        let mut out = String::new();
+        BufReader::new(Lz4Frames(lz4_flex::frame::FrameDecoder::new(&object[..])))
+            .read_to_string(&mut out)
+            .unwrap();
+        assert_eq!(out, "first\nsecond\n");
+    }
+
     #[test]
     fn each_decoder_holds_no_more_than_said() {
         let data: Vec<u8> = (0..8u32 << 20).map(|i| (i % 251) as u8 ^ (i >> 13) as u8).collect();
@@ -1736,7 +1767,7 @@ mod tests {
             }),
             (&snappy, |o| Box::new(BufReader::new(snap::read::FrameDecoder::new(o)))),
             (&large, |o| {
-                Box::new(BufReader::new(lz4_flex::frame::FrameDecoder::new(o)))
+                Box::new(BufReader::new(Lz4Frames(lz4_flex::frame::FrameDecoder::new(o))))
             }),
         ];
         for (object, open) in decoders {
