@@ -25,12 +25,12 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 use smeltr::config_file::load_str;
+use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
     Compression, DestinationKind, EntraSignIn, LogAnalyticsDestinationConfig, RequestBody, SecretRef,
 };
 use smeltr::io::{Destination, IoError, OwnedRecord, Rejection};
 use smeltr::plan::config::Payload;
-use smeltr::topology::secrets::HeldSecrets;
 
 use crate::harness::destination::{self, AUTHORITIES, Broken, Pki, Reached, connector_secrets, unknown_key_taken};
 use crate::harness::fuzz::Rng;

@@ -1,7 +1,6 @@
 //! The credentials a bundle names, and which of them this worker holds. Each is identified by its name and version.
 
 use crate::io::settings::{SecretRef, Tls};
-use crate::topology::TopologyConfig;
 
 /// One credential a bundle names but does not carry: where its value lives, and what needs it.
 #[derive(Clone, Debug)]
@@ -166,10 +165,10 @@ impl HeldSecrets {
 
 /// Why `tls`'s certificate cannot be presented from the side its bundle presents it, once the worker holds it.
 /// `None` when there is nothing to check yet: no certificate named, or one this holder does not have at all, which
-/// is [`TopologyConfig::missing_secrets`]' concern.
+/// is [`crate::topology::TopologyConfig::missing_secrets`]' concern.
 ///
 /// A free function rather than a method, so [`crate::worker::capture`]'s cold path -- which builds one source and
-/// never has a whole [`TopologyConfig`] to ask -- can run the same check on the one it has.
+/// never has a whole [`crate::topology::TopologyConfig`] to ask -- can run the same check on the one it has.
 pub(crate) fn certificate_error(tls: &Tls, held: &HeldSecrets) -> Option<String> {
     let (chain, _) = held.certificate(tls.certificate.as_ref()?)?;
     crate::io::trust::refuse_unless_usable(&chain, tls.side)
@@ -184,67 +183,23 @@ pub(crate) fn certificate_error(tls: &Tls, held: &HeldSecrets) -> Option<String>
         })
 }
 
-impl TopologyConfig {
-    /// The TLS every connector of this bundle speaks, where it speaks any of its own.
-    fn tls(&self) -> impl Iterator<Item = &Tls> {
-        let sources = self.sources.iter().filter_map(|s| s.kind.tls());
-        let destinations = self.destinations.iter().filter_map(|d| d.kind.tls());
-        sources.chain(destinations)
-    }
-
-    /// The named credentials and certificates this worker cannot obtain, as ready-to-print lines. Empty means the
-    /// bundle can be deployed here.
-    pub(crate) fn missing_secrets(&self, held: &HeldSecrets) -> Vec<String> {
-        let secrets = self
-            .named_secrets
-            .iter()
-            .filter(|s| held.value(&s.reference).is_none())
-            .map(|s| {
-                format!(
-                    "{} names {}, which this worker does not have",
-                    s.what,
-                    s.reference.describe()
-                )
-            });
-        let certificates = self
-            .named_certificates
-            .iter()
-            .filter(|c| held.certificate(&c.name).is_none())
-            .map(|c| {
-                format!(
-                    "{} names the certificate {:?}, which this worker does not have",
-                    c.what, c.name
-                )
-            });
-        secrets.chain(certificates).collect()
-    }
-
-    /// Every connector whose certificate cannot be presented the way it presents it, among the certificates this
-    /// worker holds. Checked wherever a commit is about to run, so a certificate a far end would refuse is refused
-    /// before anything is torn down rather than discovered at the handshake, after it already has been.
-    pub(crate) fn certificate_errors(&self, held: &HeldSecrets) -> Vec<String> {
-        self.tls().filter_map(|tls| certificate_error(tls, held)).collect()
-    }
-}
-
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::io::settings::{SecretRef, Tls};
-    use crate::topology::TopologyConfig;
 
-    fn local(var: &str) -> SecretRef {
+    pub(crate) fn local(var: &str) -> SecretRef {
         SecretRef::WorkerLocal(var.to_string())
     }
 
-    fn stored(name: &str, version: i64) -> SecretRef {
+    pub(crate) fn stored(name: &str, version: i64) -> SecretRef {
         SecretRef::LeaderStored {
             name: name.to_string(),
             version,
         }
     }
 
-    fn held(values: &[(&str, i64, &str)]) -> HeldSecrets {
+    pub(crate) fn held(values: &[(&str, i64, &str)]) -> HeldSecrets {
         let mut h = HeldSecrets::default();
         h.set_stored(
             values
@@ -252,32 +207,6 @@ mod tests {
                 .map(|(n, v, value)| (n.to_string(), *v, (*value).to_string())),
         );
         h
-    }
-
-    /// A bundle naming `reference` for `what`.
-    fn naming(what: &str, reference: SecretRef) -> TopologyConfig {
-        TopologyConfig {
-            named_secrets: vec![NamedSecret {
-                reference,
-                what: what.to_string(),
-            }],
-            ..Default::default()
-        }
-    }
-
-    /// The message has to name the credential *and* what wanted it. An operator reading it is being asked to supply
-    /// something, and "a secret is missing" does not say which secret or on whose behalf.
-    #[test]
-    fn a_missing_secret_is_reported_with_its_credential_and_owner() {
-        let t = naming(
-            r#"destination "prod-es": auth"#,
-            local("SMELTR_TEST_DEFINITELY_UNSET_AUTH"),
-        );
-        let missing = t.missing_secrets(&HeldSecrets::default());
-        assert_eq!(missing.len(), 1, "{missing:?}");
-        assert!(missing[0].contains("prod-es"), "{missing:?}");
-        assert!(missing[0].contains("auth"), "{missing:?}");
-        assert!(missing[0].contains("SMELTR_TEST_DEFINITELY_UNSET_AUTH"), "{missing:?}");
     }
 
     /// A certificate and its key, its Extended Key Usage naming `purposes` where any are given.
@@ -289,7 +218,7 @@ mod tests {
     }
 
     /// A connector presenting `acme`'s certificate from `side`.
-    fn presenting(side: crate::io::trust::Side) -> Tls {
+    pub(crate) fn presenting(side: crate::io::trust::Side) -> Tls {
         Tls {
             of: "source \"in\"".to_string(),
             certificate: Some("acme".to_string()),
@@ -301,7 +230,7 @@ mod tests {
     }
 
     /// What a worker holds once the leader has sent it the certificate `acme` at version 1.
-    fn holding_certificate(chain: String, key: String) -> HeldSecrets {
+    pub(crate) fn holding_certificate(chain: String, key: String) -> HeldSecrets {
         let mut h = HeldSecrets::default();
         h.take([crate::heartbeat::SecretDelivery {
             name: "acme".to_string(),
@@ -335,26 +264,6 @@ mod tests {
         let held = holding_certificate(chain, key);
         assert!(certificate_error(&presenting(Side::Client), &held).is_none());
         assert!(certificate_error(&presenting(Side::Server), &held).is_none());
-    }
-
-    /// A certificate this worker does not have yet is `missing_secrets`' concern.
-    #[test]
-    fn a_certificate_this_worker_lacks_is_not_this_checks_concern() {
-        assert!(certificate_error(&presenting(crate::io::trust::Side::Client), &HeldSecrets::default()).is_none());
-        let t = TopologyConfig {
-            named_certificates: vec![NamedCertificate {
-                name: "acme".to_string(),
-                what: "source \"in\"".to_string(),
-            }],
-            ..Default::default()
-        };
-        let missing = t.missing_secrets(&HeldSecrets::default());
-        assert_eq!(missing.len(), 1, "{missing:?}");
-        assert!(missing[0].contains("certificate \"acme\""), "{missing:?}");
-        assert!(
-            t.missing_secrets(&holding_certificate("chain".into(), "key".into()))
-                .is_empty()
-        );
     }
 
     /// The chain travels with its key, and both reach the runtime; the newest version is the one held, and a
@@ -392,22 +301,6 @@ mod tests {
         assert_eq!(held.certificate("acme"), None);
     }
 
-    /// A deployment runs the version its bundle quotes or it does not run. Neither an older value nor a newer one
-    /// stands in: storing a value is staging it, and the commit quoting the number is what deploys it.
-    #[test]
-    fn a_bundle_runs_the_version_it_quotes_and_no_other() {
-        let t = naming(r#"destination "prod-es": auth"#, stored("es-auth", 7));
-        assert!(t.missing_secrets(&held(&[("es-auth", 7, "ApiKey abc")])).is_empty());
-        assert_eq!(
-            t.missing_secrets(&held(&[("es-auth", 8, "ApiKey abc")])).len(),
-            1,
-            "a newer value is not what this bundle was built for"
-        );
-        assert_eq!(t.missing_secrets(&held(&[("es-auth", 6, "ApiKey abc")])).len(), 1);
-        assert_eq!(t.missing_secrets(&held(&[("other", 7, "x")])).len(), 1);
-        assert_eq!(t.missing_secrets(&HeldSecrets::default()).len(), 1);
-    }
-
     /// Holding both is the ordinary state mid-rotation: the version that is running, and the one the next commit
     /// will quote.
     #[test]
@@ -416,16 +309,6 @@ mod tests {
         assert_eq!(h.value(&stored("es-auth", 7)).as_deref(), Some("old"));
         assert_eq!(h.value(&stored("es-auth", 8)).as_deref(), Some("new"));
         assert_eq!(h.value(&stored("es-auth", 9)), None);
-    }
-
-    /// What a deployment does not name is dropped, so a worker carries the credentials something runs on rather
-    /// than every one it has ever been sent.
-    #[test]
-    fn keeping_only_what_a_deployment_names_drops_the_rest() {
-        let mut h = held(&[("es-auth", 7, "old"), ("es-auth", 8, "new"), ("gone", 1, "x")]);
-        let t = naming(r#"destination "prod-es": auth"#, stored("es-auth", 8));
-        h.keep_only(&t.named_secrets, &[]);
-        assert_eq!(h.versions(), vec![("es-auth".to_string(), 8)]);
     }
 
     #[test]

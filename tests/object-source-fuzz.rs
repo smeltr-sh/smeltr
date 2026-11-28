@@ -2233,7 +2233,7 @@ fn live_options(kind: Kind) -> Vec<String> {
 /// A writer to each of `buckets`, or to the one a listing lists, signed as `c`'s source is.
 fn live_stores(
     c: &ObjectSourceConfig,
-    secrets: &smeltr::topology::secrets::HeldSecrets,
+    secrets: &smeltr::io::secrets::HeldSecrets,
     runtime: &Arc<tokio::runtime::Runtime>,
     buckets: &[String],
 ) -> Result<BTreeMap<String, Arc<dyn ObjectStore>>, IoError> {
@@ -2570,7 +2570,7 @@ fn live_sftp_fuzz() {
     let runtime = smeltr::io::objects::runtime().unwrap();
     live_fuzz(Kind::Sftp, &format!("{host}:{port}"), |_, d| {
         // The server's upload directory is there already; one under it is made by putting a file in it.
-        let mut secrets = smeltr::topology::secrets::HeldSecrets::default();
+        let mut secrets = smeltr::io::secrets::HeldSecrets::default();
         secrets.set_stored([("sftp-password".to_string(), 1, SFTP_PASSWORD.to_string())]);
         let upload = smeltr::io::settings::SftpStore {
             directory: "upload".to_string(),

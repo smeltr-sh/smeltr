@@ -61,6 +61,7 @@ pub mod receiver;
 pub mod remote_write;
 pub mod s2s;
 mod s2s_receiver;
+pub mod secrets;
 pub mod senders;
 pub mod settings;
 pub mod sftp;
@@ -85,7 +86,7 @@ pub fn build_source(
     kind: &crate::io::settings::SourceKind,
     registry: &std::sync::Arc<crate::metrics::Metrics>,
     subjects: &std::sync::Arc<crate::metrics::Subjects>,
-    secrets: &crate::topology::secrets::HeldSecrets,
+    secrets: &crate::io::secrets::HeldSecrets,
     receivers: Option<&std::sync::Arc<crate::egress::QueuePool>>,
 ) -> Result<Box<dyn Source>, IoError> {
     use crate::io::settings::SourceKind;
@@ -125,7 +126,7 @@ pub fn build_destination(
     id: crate::core::id::DestId,
     name: &str,
     metrics: crate::metrics::MetricsHandle,
-    secrets: &crate::topology::secrets::HeldSecrets,
+    secrets: &crate::io::secrets::HeldSecrets,
     records: Option<&crate::io::settings::Records>,
 ) -> Result<Box<dyn Destination>, IoError> {
     use crate::io::settings::DestinationKind;
@@ -777,7 +778,7 @@ pub(crate) fn entra_authority(address: &str) -> &'static str {
 /// The value of the credential `what` takes its `name` from. One this worker cannot obtain is an error, in the one
 /// sentence every connector gives for it, never a connection that silently goes without.
 fn held(
-    secrets: &crate::topology::secrets::HeldSecrets,
+    secrets: &crate::io::secrets::HeldSecrets,
     reference: &crate::io::settings::SecretRef,
     what: &str,
     name: &str,

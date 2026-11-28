@@ -17,9 +17,9 @@ use std::time::Duration;
 use std::borrow::Cow;
 
 use smeltr::format::bytes_text::BytesForm;
+use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{Acknowledgement, DestinationKind, Endpoint, SecretRef, SplunkHecDestinationConfig};
 use smeltr::io::{Destination, Dispatched, IoError, OwnedRecord, Rejection};
-use smeltr::topology::secrets::HeldSecrets;
 
 /// A marker no earlier run wrote, so a search sees this test's events alone.
 fn unique(prefix: &str) -> String {

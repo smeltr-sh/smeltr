@@ -4,11 +4,11 @@ use std::io::{BufRead, BufReader, Write};
 use std::time::Duration;
 
 use smeltr::io::framing::Framing;
+use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
     Api, ApiSourceConfig, HttpApiConfig, ListStart, OktaLogsConfig, OktaSignIn, SecretRef, Since, SourceKind,
 };
 use smeltr::io::{CommitMap, Source, TopicPartition, build_source};
-use smeltr::topology::secrets::HeldSecrets;
 
 /// A service on a socket that answers each request with the next of `answers`, a status line ending in CRLF with any
 /// headers after it, and a body. Gives back each request's head, lowercased.

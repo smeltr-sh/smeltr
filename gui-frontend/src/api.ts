@@ -475,7 +475,7 @@ export function sqlStatement(source: SourceDto): Promise<SqlStatementsResult> {
 }
 
 /** Which of OpenTelemetry's signals an OTLP receiver takes or an OTLP destination sends, mirroring
- * `plan::topology::Signal`. */
+ * `plan::fields::Signal`. */
 export type OtlpSignal = 'logs' | 'metrics' | 'traces';
 
 /** The bulk action an Elasticsearch destination writes each document with: what a second document with the same

@@ -13,12 +13,12 @@ use crate::harness::{wait_for, wait_until};
 use smeltr::heartbeat::pasted_from;
 use smeltr::io::framing::Framing;
 use smeltr::io::line_breaker::LineBreaker;
+use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
     HecReceiverConfig, HttpReceiverConfig, Receiver, ReceiverConfig, SecretRef, SourceKind, Tls,
 };
 use smeltr::io::{CommitMap, Source, SourceRecord, TopicPartition, build_source};
 use smeltr::plan::fields::Signal;
-use smeltr::topology::secrets::HeldSecrets;
 
 /// How long a test waits for what it expects.
 const WITHIN: Duration = Duration::from_secs(5);
