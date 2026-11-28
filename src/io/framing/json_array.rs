@@ -380,7 +380,7 @@ mod tests {
         }
         let dropped = framer.finish(&mut framed)?;
         let mut out: Vec<String> = framed
-            .frames()
+            .payloads()
             .into_iter()
             .map(|m| String::from_utf8(m).unwrap())
             .collect();
@@ -479,6 +479,6 @@ mod tests {
         framer.push(br#"", "data": [1]}"#);
         framer.cut(&mut framed).unwrap();
         assert!(framer.capacity() < 1000, "held {}", framer.capacity());
-        assert_eq!(framed.frames(), [b"1".to_vec()]);
+        assert_eq!(framed.payloads(), [b"1".to_vec()]);
     }
 }
