@@ -5,10 +5,10 @@ use smeltr::core::id::DestId;
 use std::time::Duration;
 
 use crate::harness::fake::{AsyncDestination, FakeDestination};
-use smeltr::egress::Egress;
-use smeltr::handoff::Ready;
 use smeltr::io::{BatchId, Destination, Dispatched, OutgoingRecord, OwnedRecord, SalvageTarget};
 use smeltr::metrics::{Metrics, MetricsHandle};
+use smeltr::runtime::egress::Egress;
+use smeltr::runtime::handoff::Ready;
 use std::borrow::Cow;
 use std::sync::Arc;
 
@@ -823,7 +823,10 @@ fn a_rows_salvage_plan_counts_against_the_budget() {
 }
 
 /// Wait for `handle`'s completions, up to `within`, and answer what came back.
-fn completions_within(handle: &mut smeltr::egress::EgressHandle, within: Duration) -> Vec<smeltr::io::BatchCompletion> {
+fn completions_within(
+    handle: &mut smeltr::runtime::egress::EgressHandle,
+    within: Duration,
+) -> Vec<smeltr::io::BatchCompletion> {
     wait_for("a batch to complete", within, || {
         Some(handle.poll_completions().unwrap()).filter(|got| !got.is_empty())
     })
@@ -943,7 +946,7 @@ fn a_blocking_dlq_holds_a_salvaged_row_it_refuses() {
 #[test]
 fn dropping_an_egress_ends_the_capture_at_its_destination() {
     use smeltr::heartbeat::CaptureInvitation;
-    use smeltr::worker::capture::Captures;
+    use smeltr::worker::capture::session::Captures;
 
     let captures = Arc::new(Captures::default());
     let egress = Egress::start(
@@ -985,7 +988,8 @@ fn dropping_an_egress_ends_the_capture_at_its_destination() {
 #[test]
 fn a_capture_at_a_blocking_destination_sees_its_held_rows_once() {
     use smeltr::heartbeat::CaptureInvitation;
-    use smeltr::worker::capture::{Captures, EXCEPTION_MESSAGE};
+    use smeltr::worker::capture::rows::EXCEPTION_MESSAGE;
+    use smeltr::worker::capture::session::Captures;
 
     let dest = FakeDestination::new();
     // Refused twice, so the row waits twice; it is shown on the first wait only.
@@ -1113,7 +1117,7 @@ fn budget(registry: &Metrics, id: u32) -> Option<usize> {
 fn a_paced_queue_grows_from_one_batch_while_its_source_presses() {
     let registry = Arc::new(Metrics::new());
     let row = vec![b'x'; 64 * 1024];
-    let pool = smeltr::egress::QueuePool::new(64 * 1024 * 1024);
+    let pool = smeltr::runtime::egress::QueuePool::new(64 * 1024 * 1024);
     let dest = AsyncDestination::new();
     let mut egress = Egress::start(
         DestId::new(0),
@@ -1151,7 +1155,7 @@ fn a_paced_queue_grows_from_one_batch_while_its_source_presses() {
 fn paced_queues_on_one_pool_settle_near_an_equal_share_and_a_stall_starves_neither() {
     let registry = Arc::new(Metrics::new());
     let row = vec![b'x'; 64 * 1024];
-    let pool = smeltr::egress::QueuePool::new(8 * 64 * 1024);
+    let pool = smeltr::runtime::egress::QueuePool::new(8 * 64 * 1024);
     let batches = pool.limit() / row.len();
     let dests = [AsyncDestination::new(), AsyncDestination::new()];
     let mut egresses: Vec<Egress> = dests

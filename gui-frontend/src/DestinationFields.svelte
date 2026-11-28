@@ -765,14 +765,16 @@
           service accepts, or it refuses the request.
         {/snippet}
       </RequestDelivery>
-      {#if h.type === 'http'}
-        <ZoneUrls
-          value={h}
-          sends={sendsCredential(h)}
-          placeholder="https://collector-a.internal/ingest"
-          help={zoneHelp}
-        />
-      {/if}
+      <ZoneUrls
+        value={h}
+        sends={sendsCredential(h)}
+        placeholder={h.type === 'prometheus'
+          ? 'https://prometheus-a.internal/api/v1/write'
+          : h.type === 'otlp'
+            ? 'https://otel-collector-a.internal:4318'
+            : 'https://collector-a.internal/ingest'}
+        help={zoneHelp}
+      />
     </Advanced>
   {:else if destination.type === 'iceberg'}
     <IcebergFields value={destination} {secrets} />
