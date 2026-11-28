@@ -398,7 +398,10 @@ impl DestinationKind {
                 (&mut c.url, &mut c.zone_urls)
             }
             DestinationKind::SplunkHec(c) => (&mut c.url, &mut c.zone_urls),
-            DestinationKind::Http(c) => (&mut c.url, &mut c.zone_urls),
+            DestinationKind::Http(c) | DestinationKind::Otlp(OtlpDestinationConfig { http: c, .. }) => {
+                (&mut c.url, &mut c.zone_urls)
+            }
+            DestinationKind::Prometheus(c) => (&mut c.url, &mut c.zone_urls),
             _ => return,
         };
         take_zone(url, zone_urls, zone);
@@ -461,7 +464,7 @@ impl DestinationKind {
 
     /// Bytes egress may hold for this destination before a reader pushing to it waits: the egress queue's budget,
     /// which a batch holds from acceptance until the destination acknowledges it. So it also bounds what is sent and
-    /// unacknowledged, and the reader depth in front of it (`worker::reader_depth`).
+    /// unacknowledged, and the reader depth in front of it (`worker::deploy::reader_depth`).
     ///
     /// What the egress queue in front of this destination may hold. For an HTTP destination that is the whole of the
     /// destination's `bufferBytes`: the senders hold the same bytes the queue counts. A Kafka destination holds a
@@ -569,8 +572,8 @@ pub struct ElasticDestinationConfig {
     pub action: BulkAction,
     /// How many bulk requests this destination starts with outstanding, each on its own connection.
     ///
-    /// Where it begins, not where it stays: see `max_in_flight` for where it stops, and `egress::pacing` for what
-    /// moves it.
+    /// Where it begins, not where it stays: see `max_in_flight` for where it stops, and `runtime::egress::pacing` for
+    /// what moves it.
     ///
     /// Concurrency is what buys throughput here, because a bulk round trip costs about the same whatever the batch
     /// carries -- so a worker with one request outstanding cannot go faster than `1/round-trip` no matter what else is
@@ -823,6 +826,9 @@ pub enum EntraSignIn {
 pub struct PrometheusDestinationConfig {
     /// The whole address each request is POSTed to: a store's remote_write endpoint.
     pub url: String,
+    /// Zone -> the address a worker in that zone sends to instead of `url`. Emptied at deploy, once the worker has
+    /// taken its own zone's (`DestinationKind::take_zone`).
+    pub zone_urls: std::collections::BTreeMap<String, String>,
     /// The version of remote_write each request is sent in.
     pub version: RemoteWriteVersion,
     /// Headers sent on every request, by name, with their committed values.

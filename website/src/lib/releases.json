@@ -30,7 +30,8 @@
         "title": "Sources and destinations",
         "items": [
           "A Prometheus destination sends several requests at once, as many as its starting concurrency to begin with, and adapts from there. Its requests can now arrive out of order, so turn on the store's out-of-order window, or it may refuse a sample older than its series' newest.",
-          "An Elasticsearch receiver takes every `index` and `create` document as sent, including one that is not a JSON object, where it refused those."
+          "An Elasticsearch receiver takes every `index` and `create` document as sent, including one that is not a JSON object, where it refused those.",
+          "OTLP and Prometheus remote_write destinations take `zoneUrls`, an address per zone, as Elasticsearch, Splunk HEC and HTTP destinations do. A worker in a listed zone sends there instead of `url`."
         ]
       },
       {
@@ -96,6 +97,12 @@
         "title": "Sources and destinations",
         "items": [
           "When a destination is full, a batch it refuses waits for room with the rows its pipelines already made. Before, the batch ran through its pipelines again each time room freed, once per transform thread."
+        ]
+      },
+      {
+        "title": "Faster",
+        "items": [
+          "Object sources and receivers decompress with ISA-L: gzip of 275-byte JSON log lines takes about 44% less CPU to decompress. Avro's deflate and Splunk S2S receivers' compressed data decompress with it too."
         ]
       }
     ]

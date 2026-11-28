@@ -56,12 +56,12 @@ use super::raw::{RawRead, RawTap, Tapped, Tapping, offer_closed};
 use super::s2s_receiver;
 use super::socket_receiver;
 use super::{ChunkRows, CommitMap, IoError, RecordChunk, Source, SourceRecord};
-use crate::egress::QueuePool;
 use crate::format::json::write_json_string;
 use crate::format::json_scan::{Next, Reader};
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{ApiRecords, ConnectionLimits, Listen, Receiver, ReceiverConfig, Transport};
 use crate::plan::fields::{Signal, SourceMeta};
+use crate::runtime::egress::QueuePool;
 
 /// Where a receiver answers whether it takes requests: 200 while it does, 503 while it is busy, blocked or stopping.
 /// What a balancer's health check or a Kubernetes readiness probe asks.
@@ -2722,16 +2722,16 @@ async fn read_into<'a>(
     deadline: tokio::time::Instant,
     server: &'a Server,
 ) -> Result<(Vec<u8>, Charge<'a>), Outcome> {
-    let taken = Taken {
+    let mut taken = Taken {
         body: Vec::new(),
         server,
         reading: Charge::new(&server.shared.holdings),
-        refused: None,
     };
-    let mut into = match gzip {
-        true => Into::Gzip(Box::new(flate2::write::MultiGzDecoder::new(taken))),
-        false => Into::Plain(taken),
-    };
+    // The inflater's state is charged while it inflates, and given back once the body is whole.
+    if gzip {
+        budget(&mut taken.reading, crate::io::gzip::INFLATE_STATE_BYTES)?;
+    }
+    let mut inflater = gzip.then(|| crate::io::gzip::Inflater::new(crate::io::gzip::Wrap::Gzip));
     let mut sent = 0usize;
     let mut chunk = Some(first);
     while let Some(read) = chunk {
@@ -2742,13 +2742,27 @@ async fn read_into<'a>(
         if exactly.is_some_and(|length| sent > length) {
             return Err(Outcome::Unreadable("a gRPC request carries one message".to_string()));
         }
-        into.write(&read)?;
+        match &mut inflater {
+            None => taken.take(&read)?,
+            // A small input can inflate to a whole request, which takes long enough to stall every other connection
+            // this runtime serves.
+            Some(inflater) => tokio::task::block_in_place(|| taken.inflate(inflater, &read))?,
+        }
         chunk = next_chunk(&mut chunks, deadline).await?;
     }
     if exactly.is_some_and(|length| sent < length) {
         return Err(Outcome::Unreadable("the gRPC message broke off".to_string()));
     }
-    let taken = into.finish()?;
+    if let Some(mut inflater) = inflater {
+        taken.inflate(&mut inflater, &[])?;
+        if !inflater.ended() {
+            return Err(Outcome::Unreadable(
+                "the compressed stream stops short of its end".to_string(),
+            ));
+        }
+        drop(inflater);
+        taken.reading.resize(taken.body.len());
+    }
     Ok((taken.body, taken.reading))
 }
 
@@ -2759,66 +2773,29 @@ struct Taken<'a> {
     body: Vec<u8>,
     server: &'a Server,
     reading: Charge<'a>,
-    /// Why a write was refused, which the writer's error cannot carry.
-    refused: Option<Outcome>,
 }
 
-impl std::io::Write for Taken<'_> {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        let refused = match self.body.len() + bytes.len() > self.server.max_request_bytes {
-            true => Some(Outcome::TooLarge),
-            false => budget(&mut self.reading, bytes.len()).err(),
-        };
-        if let Some(refused) = refused {
-            self.refused = Some(refused);
-            return Err(std::io::Error::other("refused"));
+impl Taken<'_> {
+    fn take(&mut self, bytes: &[u8]) -> Result<(), Outcome> {
+        if self.body.len() + bytes.len() > self.server.max_request_bytes {
+            return Err(Outcome::TooLarge);
         }
+        budget(&mut self.reading, bytes.len())?;
         self.body.extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
+
+    /// Takes what `compressed` inflates to, and with no input, what `inflater` inflated before and had no room for.
+    fn inflate(&mut self, inflater: &mut crate::io::gzip::Inflater, compressed: &[u8]) -> Result<(), Outcome> {
+        // Inflated a piece at a time, so each is budgeted before the body grows by it.
+        let mut piece = [0u8; 16 * 1024];
+        inflater.inflate_all(compressed, &mut piece, |bytes| self.take(bytes))
+    }
 }
 
-/// A body as it is sent, or inflated as it arrives.
-enum Into<'a> {
-    Plain(Taken<'a>),
-    Gzip(Box<flate2::write::MultiGzDecoder<Taken<'a>>>),
-}
-
-impl<'a> Into<'a> {
-    fn write(&mut self, chunk: &[u8]) -> Result<(), Outcome> {
-        use std::io::Write;
-        let wrote = match self {
-            Into::Plain(taken) => taken.write_all(chunk),
-            // A small chunk can inflate to a whole request, which takes long enough to stall every other connection
-            // this runtime serves.
-            Into::Gzip(gzip) => tokio::task::block_in_place(|| gzip.write_all(chunk)),
-        };
-        wrote.map_err(|e| self.refused(e))
-    }
-
-    fn finish(mut self) -> Result<Taken<'a>, Outcome> {
-        if let Into::Gzip(gzip) = &mut self {
-            gzip.try_finish().map_err(|e| self.refused(e))?;
-        }
-        match self {
-            Into::Plain(taken) => Ok(taken),
-            Into::Gzip(gzip) => (*gzip)
-                .finish()
-                .map_err(|e| Outcome::Unreadable(format!("the body is not gzip: {e}"))),
-        }
-    }
-
-    /// Why a write failed: what `Taken` refused, or else a body that is not gzip.
-    fn refused(&mut self, e: std::io::Error) -> Outcome {
-        let taken = match self {
-            Into::Plain(taken) => taken,
-            Into::Gzip(gzip) => gzip.get_mut(),
-        };
-        (taken.refused.take()).unwrap_or_else(|| Outcome::Unreadable(format!("the body is not gzip: {e}")))
+impl From<crate::io::gzip::Corrupt> for Outcome {
+    fn from(e: crate::io::gzip::Corrupt) -> Outcome {
+        Outcome::Unreadable(format!("the compressed stream does not decompress: {e}"))
     }
 }
 
@@ -4131,10 +4108,18 @@ mod tests {
             Outcome::Unreadable(_)
         ));
 
-        let tight = super::tests::server(Speaks::Http(ApiRecords::Body), &[], 1000);
+        // What it inflates to, and the inflater's state while it inflates, is all the budget it needs.
+        let state = crate::io::gzip::INFLATE_STATE_BYTES;
+        let short = super::tests::server(Speaks::Http(ApiRecords::Body), &[], 999 + state);
+        assert!(read_body(gzip(&[0; 1000]), Some("gzip"), &short).await.is_err());
+        let tight = super::tests::server(Speaks::Http(ApiRecords::Body), &[], 1000 + state);
         let (inflated, held) = read_body(gzip(&[0; 1000]), Some("gzip"), &tight).await.ok().unwrap();
-        assert_eq!(inflated.len(), 1000, "what it inflates to is all the budget it needs");
-        assert_eq!(tight.shared.holdings.held(), 1000);
+        assert_eq!(inflated.len(), 1000);
+        assert_eq!(
+            tight.shared.holdings.held(),
+            1000,
+            "the state is given back once the body is whole"
+        );
         drop(held);
     }
 

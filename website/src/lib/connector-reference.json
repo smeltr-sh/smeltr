@@ -5796,6 +5796,21 @@
             "what": "The store's remote_write endpoint, `http://` or `https://`. It sends a credential only over `https://`, or to localhost."
           },
           {
+            "name": "zoneUrls",
+            "type": "map",
+            "absent": "none",
+            "examples": [
+              {
+                "us-east-1a": "https://prometheus-a.example.com/api/v1/write"
+              },
+              {
+                "us-east-1a": "https://prometheus-a.example.com/api/v1/write",
+                "us-east-1b": "https://prometheus-b.example.com/api/v1/write"
+              }
+            ],
+            "what": "An address per zone. A worker in a listed [zone](/docs/reference#settings) sends there instead of `url`."
+          },
+          {
             "name": "version",
             "type": "string",
             "default": "1.0",
@@ -5900,7 +5915,8 @@
               "inFlight",
               "maxRequestBytes",
               "bufferBytes",
-              "stallAfterSecs"
+              "stallAfterSecs",
+              "zoneUrls"
             ]
           }
         ]
@@ -5916,6 +5932,21 @@
             "required": true,
             "examples": ["https://otel-collector.example.com:4318"],
             "what": "The OTLP endpoint, `http://` or `https://`. Each request goes to the signal's path added to this URL: `/v1/logs`, `/v1/metrics` or `/v1/traces`. It sends a credential only over `https://`, or to localhost."
+          },
+          {
+            "name": "zoneUrls",
+            "type": "map",
+            "absent": "none",
+            "examples": [
+              {
+                "us-east-1a": "https://otel-collector-a.example.com:4318"
+              },
+              {
+                "us-east-1a": "https://otel-collector-a.example.com:4318",
+                "us-east-1b": "https://otel-collector-b.example.com:4318"
+              }
+            ],
+            "what": "An endpoint per zone. A worker in a listed [zone](/docs/reference#settings) sends there instead of `url`, with the signal's path added as it is to `url`."
           },
           {
             "name": "signal",
@@ -6056,7 +6087,8 @@
               "inFlight",
               "maxRequestBytes",
               "bufferBytes",
-              "stallAfterSecs"
+              "stallAfterSecs",
+              "zoneUrls"
             ]
           }
         ]
