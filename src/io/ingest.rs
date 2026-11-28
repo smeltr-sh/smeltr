@@ -3,8 +3,9 @@ use crate::core::column::{Column, DataType, Scalar};
 use crate::core::error::ExceptionKind;
 use crate::core::id::Id;
 use crate::core::variant::EncodedBuf;
+use crate::plan::fields::{SOURCE_BYTES, SourceMeta, TOPIC_FIELDS};
 
-use super::*;
+mod stored;
 
 /// The bucket and key an SQS/S3 record's topic, `bucket/key`, names.
 fn object_of(record: &crate::io::SourceRecord) -> (&[u8], &[u8]) {
@@ -479,6 +480,7 @@ fn i64_column(pool: &mut crate::core::buffer::BufferPool, values: impl ExactSize
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plan::fields::{SOURCE_BYTES, SourceMeta};
 
     use crate::core::buffer::BufferPool;
 
@@ -666,8 +668,7 @@ mod tests {
             table: crate::heartbeat::CaptureBatch,
             records: Vec<crate::io::RecordObject>,
         }
-        let cases: Vec<Case> =
-            serde_json::from_str(include_str!("../../../tests/fixtures/table-records.json")).unwrap();
+        let cases: Vec<Case> = serde_json::from_str(include_str!("../../tests/fixtures/table-records.json")).unwrap();
         for case in cases {
             let meta = SourceMeta::of_columns(&case.table.columns).unwrap();
             let read = crate::leader::preview::read_sample(&meta, &case.table).unwrap();

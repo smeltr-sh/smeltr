@@ -36,6 +36,7 @@ pub mod http;
 mod http_api;
 pub mod http_post;
 pub mod iceberg;
+mod ingest;
 pub mod kafka;
 pub mod line_breaker;
 pub mod lines;
@@ -61,6 +62,7 @@ pub mod remote_write;
 pub mod s2s;
 mod s2s_receiver;
 pub mod senders;
+pub mod settings;
 pub mod sftp;
 mod socket_receiver;
 pub mod splunk;
@@ -80,13 +82,13 @@ pub use stored::{Cells, RecordObject, SourceFields, raw_object, unclaimed_of, va
 /// error here, never a connection that silently fails to authenticate. A metrics source labels its subjects by the
 /// names in `subjects`. A receiver borrows above its reserve from `receivers`, when given.
 pub fn build_source(
-    kind: &crate::plan::topology::SourceKind,
+    kind: &crate::io::settings::SourceKind,
     registry: &std::sync::Arc<crate::metrics::Metrics>,
     subjects: &std::sync::Arc<crate::metrics::Subjects>,
-    secrets: &crate::plan::topology::HeldSecrets,
+    secrets: &crate::topology::secrets::HeldSecrets,
     receivers: Option<&std::sync::Arc<crate::egress::QueuePool>>,
 ) -> Result<Box<dyn Source>, IoError> {
-    use crate::plan::topology::SourceKind;
+    use crate::io::settings::SourceKind;
     match kind {
         SourceKind::Kafka(cfg) => Ok(Box::new(kafka::KafkaSource::new(cfg, secrets)?)),
         SourceKind::Metrics(cfg) => Ok(Box::new(
@@ -97,11 +99,11 @@ pub fn build_source(
         SourceKind::Api(cfg) => api::open(cfg, secrets),
         SourceKind::Receiver(cfg) => receiver::open(cfg, secrets, receivers),
         SourceKind::Sql(cfg) => match &cfg.database {
-            crate::plan::topology::SqlDatabase::Postgres(connection) => Ok(Box::new(sql_source::SqlSource::new(
+            crate::io::settings::SqlDatabase::Postgres(connection) => Ok(Box::new(sql_source::SqlSource::new(
                 postgres::PostgresDriver::new(connection.clone(), secrets)?,
                 cfg.source.clone(),
             ))),
-            crate::plan::topology::SqlDatabase::MySql(connection) => Ok(Box::new(sql_source::SqlSource::new(
+            crate::io::settings::SqlDatabase::MySql(connection) => Ok(Box::new(sql_source::SqlSource::new(
                 mysql::MySqlDriver::new(connection.clone(), secrets)?,
                 cfg.source.clone(),
             ))),
@@ -119,14 +121,14 @@ type Lend = Box<dyn FnMut() -> bool + Send>;
 /// destination's senders each run on one, not on the egress thread that owns this client. What an Elasticsearch or
 /// Prometheus store says it did not write is in its answer, which only the protocol reads.
 pub fn build_destination(
-    kind: &crate::plan::topology::DestinationKind,
+    kind: &crate::io::settings::DestinationKind,
     id: crate::core::id::DestId,
     name: &str,
     metrics: crate::metrics::MetricsHandle,
-    secrets: &crate::plan::topology::HeldSecrets,
-    records: Option<&crate::plan::topology::Records>,
+    secrets: &crate::topology::secrets::HeldSecrets,
+    records: Option<&crate::io::settings::Records>,
 ) -> Result<Box<dyn Destination>, IoError> {
-    use crate::plan::topology::DestinationKind;
+    use crate::io::settings::DestinationKind;
     match kind {
         DestinationKind::Kafka(c) => Ok(Box::new(kafka::KafkaDestination::new(c, id, metrics, secrets)?)),
         DestinationKind::Elasticsearch(c) => elastic::open(c, id, name, metrics, secrets),
@@ -143,7 +145,7 @@ pub fn build_destination(
 
 /// One record read from a source: its row of the chunk its poll's records share, and the coordinates it commits
 /// against. Which of those coordinates a pipeline may read is the source kind's to declare
-/// (`plan::topology::SourceMeta`). `topic` is an `Arc<str>` so a source interns each name once per poll.
+/// (`plan::fields::SourceMeta`). `topic` is an `Arc<str>` so a source interns each name once per poll.
 #[derive(Clone, Debug)]
 pub struct SourceRecord {
     /// What the source read, as one row of `chunk`. Every record one `Source::poll_batch` of typed rows returns points
@@ -776,8 +778,8 @@ pub(crate) fn entra_authority(address: &str) -> &'static str {
 /// The value of the credential `what` takes its `name` from. One this worker cannot obtain is an error, in the one
 /// sentence every connector gives for it, never a connection that silently goes without.
 fn held(
-    secrets: &crate::plan::topology::HeldSecrets,
-    reference: &crate::plan::topology::SecretRef,
+    secrets: &crate::topology::secrets::HeldSecrets,
+    reference: &crate::io::settings::SecretRef,
     what: &str,
     name: &str,
 ) -> Result<String, IoError> {

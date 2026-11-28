@@ -18,7 +18,7 @@ use crate::{collect, repository};
 const ALLOWED: &[(&str, &str)] = &[
     // Once per request to the leader, poll, commit or connection.
     ("src/io/stored.rs", "a stored record, read once per request"),
-    ("src/plan/topology/stored.rs", "a stored record, read once per request"),
+    ("src/io/ingest/stored.rs", "a stored record, read once per request"),
     ("src/worker/capture.rs", "a captured row, at most a capture's bound"),
     ("src/bin/smeltr/", "the leader's API, one request at a time"),
     ("src/bin/smeltr-demo/", "the demo's preview API, one request at a time"),
@@ -35,7 +35,7 @@ const ALLOWED: &[(&str, &str)] = &[
         "a path's quoted keys, read when a pipeline compiles",
     ),
     (
-        "src/plan/topology/read.rs",
+        "src/io/ingest.rs",
         "a stream's route condition, written once per onboarding proposal",
     ),
     (

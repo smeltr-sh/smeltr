@@ -18,8 +18,8 @@ use super::dto::{BufferBytes, StallAfter};
 use super::fuzz_loader::{self, Fuzzed, Pool, Verdict, garbage_value, parse, random_text, random_value};
 use super::test_fixtures::example_json;
 use crate::fuzz::Rng;
+use crate::io::settings::{Compression, DestinationKind, KafkaService, SecretRef};
 use crate::plan::config::Payload;
-use crate::plan::topology::{Compression, DestinationKind, KafkaService, SecretRef};
 
 /// The destination's id in every generated file.
 const HUB: &str = "hub";

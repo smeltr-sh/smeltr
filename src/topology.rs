@@ -1,3 +1,11 @@
+//! Sources, destinations, and routes — the layer above a single compiled `Plan` that decides *which* pipeline a batch
+//! of raw records runs through, and where each pipeline's output goes. See the design doc's "Sources, destinations,
+//! routes" section for the full reasoning; this module is that section's config schema plus route compiling/evaluation.
+//!
+//! `SourceKind`/`DestinationKind` are config *shape* only in this pass — `io::kafka`'s actual runtime implementation
+//! (behind the `Source`/ `Destination` traits) is a deliberately separate, later step. Nothing here depends on it, and
+//! nothing here will need to change once it lands.
+
 use std::collections::{HashMap, HashSet};
 
 use crate::core::batch::{Batch, SLOT_LIVE};
@@ -8,13 +16,16 @@ use crate::core::id::{DestId, SourceId};
 use crate::expr::ast::Span;
 use crate::expr::eval::eval;
 use crate::expr::ir::{Ir, IrKind, flatten};
+use crate::io::settings::{DestinationConfig, Records, SourceConfig, SourceMetas, meta_of};
 use crate::ops::BinOp;
 use crate::plan::compile::parse;
 use crate::plan::compile::{Plan, compile, ingest_fields};
 use crate::plan::config::{CompileError, OnException, Payload, PipelineConfig};
+use crate::plan::fields::SourceMeta;
 use crate::plan::resolve::{ResourceBuilder, SymbolTable, resolve};
+use crate::topology::secrets::{NamedCertificate, NamedSecret};
 
-use super::*;
+pub mod secrets;
 
 /// One entry in a source's ordered route list — design doc, Scope: "Multiple routes per source."
 #[derive(Clone, Debug)]
@@ -651,6 +662,8 @@ pub fn route_masks<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::io::settings::SourceMetas;
+    use crate::plan::fields::SourceMeta;
 
     use crate::core::bits;
     use crate::core::buffer::BufferPool;

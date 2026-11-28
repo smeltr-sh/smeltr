@@ -3,7 +3,7 @@
 
 use isal_sys::igzip_lib as isal;
 
-use crate::plan::topology::IgzipLevel;
+use crate::io::settings::IgzipLevel;
 
 /// `data` gzipped whole at `level`.
 pub(crate) fn gzip(data: &[u8], level: IgzipLevel) -> Vec<u8> {

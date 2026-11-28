@@ -1,4 +1,5 @@
-use super::*;
+use crate::io::settings::{SecretRef, Tls};
+use crate::topology::TopologyConfig;
 
 /// One credential a bundle names but does not carry: where its value lives, and what needs it.
 #[derive(Clone, Debug)]
@@ -227,6 +228,8 @@ impl TopologyConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::io::settings::{SecretRef, Tls};
+    use crate::topology::TopologyConfig;
 
     fn local(var: &str) -> SecretRef {
         SecretRef::WorkerLocal(var.to_string())

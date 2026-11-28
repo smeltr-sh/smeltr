@@ -45,9 +45,10 @@ use crate::io::files::{
 };
 use crate::io::objects::{self, RENEW_BEFORE, Signing};
 use crate::io::parquet;
+use crate::io::settings::{CatalogSignIn, Compression, IcebergDestinationConfig, Records, S3Access};
 use crate::io::table::{ROW_GROUP_BYTES, one_record};
 use crate::io::vended::Vended;
-use crate::plan::topology::{CatalogSignIn, Compression, HeldSecrets, IcebergDestinationConfig, Records, S3Access};
+use crate::topology::secrets::HeldSecrets;
 
 /// The schemes of an S3 location.
 const S3_SCHEMES: [&str; 3] = ["s3", "s3a", "s3n"];
@@ -1112,13 +1113,13 @@ mod tests {
     use object_store::memory::InMemory;
     use serde_json::{Value, json};
 
-    use crate::plan::topology::SecretRef;
+    use crate::io::settings::SecretRef;
 
     use super::*;
     use crate::io::files::Partition;
     use crate::io::iceberg::manifest::Status;
     use crate::io::iceberg::metadata::Literal;
-    use crate::plan::topology::{AccessKey, Compression};
+    use crate::io::settings::{AccessKey, Compression};
 
     /// What goes wrong with the fake catalog's next commit.
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2018,7 +2019,7 @@ mod tests {
                     id: key("id"),
                     secret: key("secret"),
                 }),
-                role: Some(crate::plan::topology::AssumedRole {
+                role: Some(crate::io::settings::AssumedRole {
                     arn: "arn:aws:iam::123456789012:role/writer".into(),
                     external_id: None,
                 }),
