@@ -331,7 +331,14 @@ fn live_an_avro_object_lands_and_is_read_back() {
     ]);
     let registry = std::sync::Arc::new(smeltr::metrics::Metrics::new());
     let subjects = std::sync::Arc::new(smeltr::metrics::Subjects::default());
-    let mut source = smeltr::io::build_source(kind, &registry, &subjects, &secrets, &smeltr::memory_bank::MemoryBank::new(0)).expect("built");
+    let mut source = smeltr::io::build_source(
+        kind,
+        &registry,
+        &subjects,
+        &secrets,
+        &smeltr::memory_bank::MemoryBank::new(0),
+    )
+    .expect("built");
     source.resume(smeltr::io::Progress::default()).expect("resumed");
     let mut records = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -562,7 +569,14 @@ fn live_an_announced_object_is_read_and_its_message_deleted() {
     let kind = smeltr::io::settings::SourceKind::Objects(config);
     let registry = std::sync::Arc::new(smeltr::metrics::Metrics::new());
     let subjects = std::sync::Arc::new(smeltr::metrics::Subjects::default());
-    let mut source = smeltr::io::build_source(&kind, &registry, &subjects, &secrets, &smeltr::memory_bank::MemoryBank::new(0)).expect("built");
+    let mut source = smeltr::io::build_source(
+        &kind,
+        &registry,
+        &subjects,
+        &secrets,
+        &smeltr::memory_bank::MemoryBank::new(0),
+    )
+    .expect("built");
     let name = queue.rsplit('/').next().unwrap();
     assert_eq!(
         first_lag(source.as_mut()),
@@ -658,7 +672,14 @@ fn live_a_listed_object_is_read_and_deleted_once_committed() {
     let kind = smeltr::io::settings::SourceKind::Objects(config);
     let registry = std::sync::Arc::new(smeltr::metrics::Metrics::new());
     let subjects = std::sync::Arc::new(smeltr::metrics::Subjects::default());
-    let mut source = smeltr::io::build_source(&kind, &registry, &subjects, &secrets, &smeltr::memory_bank::MemoryBank::new(0)).expect("built");
+    let mut source = smeltr::io::build_source(
+        &kind,
+        &registry,
+        &subjects,
+        &secrets,
+        &smeltr::memory_bank::MemoryBank::new(0),
+    )
+    .expect("built");
     source.resume(smeltr::io::Progress::default()).expect("resumed");
 
     let mut records = Vec::new();
@@ -767,7 +788,14 @@ fn azure_source(queue: &str, blobs: &str, visibility: Duration, max_deliveries: 
     let kind = smeltr::io::settings::SourceKind::Objects(config);
     let registry = std::sync::Arc::new(smeltr::metrics::Metrics::new());
     let subjects = std::sync::Arc::new(smeltr::metrics::Subjects::default());
-    smeltr::io::build_source(&kind, &registry, &subjects, &secrets, &smeltr::memory_bank::MemoryBank::new(0)).expect("built")
+    smeltr::io::build_source(
+        &kind,
+        &registry,
+        &subjects,
+        &secrets,
+        &smeltr::memory_bank::MemoryBank::new(0),
+    )
+    .expect("built")
 }
 
 /// An Event Grid `BlobCreated` event for `url`, base64-encoded as Azure's SDKs write a queue message.
@@ -952,7 +980,14 @@ fn live_an_announced_gcs_object_is_read_at_its_generation_and_acknowledged() {
     let kind = smeltr::io::settings::SourceKind::Objects(config);
     let registry = std::sync::Arc::new(smeltr::metrics::Metrics::new());
     let subjects = std::sync::Arc::new(smeltr::metrics::Subjects::default());
-    let mut source = smeltr::io::build_source(&kind, &registry, &subjects, &secrets, &smeltr::memory_bank::MemoryBank::new(0)).expect("built");
+    let mut source = smeltr::io::build_source(
+        &kind,
+        &registry,
+        &subjects,
+        &secrets,
+        &smeltr::memory_bank::MemoryBank::new(0),
+    )
+    .expect("built");
 
     let mut records = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -1017,7 +1052,14 @@ fn listing_source(
     let kind = smeltr::io::settings::SourceKind::Objects(config);
     let registry = std::sync::Arc::new(smeltr::metrics::Metrics::new());
     let subjects = std::sync::Arc::new(smeltr::metrics::Subjects::default());
-    let mut source = smeltr::io::build_source(&kind, &registry, &subjects, &secrets, &smeltr::memory_bank::MemoryBank::new(0)).expect("built");
+    let mut source = smeltr::io::build_source(
+        &kind,
+        &registry,
+        &subjects,
+        &secrets,
+        &smeltr::memory_bank::MemoryBank::new(0),
+    )
+    .expect("built");
     source.resume(smeltr::io::Progress::default()).expect("resumed");
     source
 }
@@ -1282,7 +1324,14 @@ fn sftp_source(
     let kind = smeltr::io::settings::SourceKind::Objects(config);
     let registry = std::sync::Arc::new(smeltr::metrics::Metrics::new());
     let subjects = std::sync::Arc::new(smeltr::metrics::Subjects::default());
-    let mut source = smeltr::io::build_source(&kind, &registry, &subjects, &sftp_secrets(), &smeltr::memory_bank::MemoryBank::new(0)).expect("built");
+    let mut source = smeltr::io::build_source(
+        &kind,
+        &registry,
+        &subjects,
+        &sftp_secrets(),
+        &smeltr::memory_bank::MemoryBank::new(0),
+    )
+    .expect("built");
     source.resume(smeltr::io::Progress::default()).expect("resumed");
     source
 }

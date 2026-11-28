@@ -145,7 +145,7 @@ impl Server for Postgres {
             tls: None,
         };
         let driver = PostgresDriver::new(connection, &secrets()).expect("a driver");
-        Box::new(SqlSource::new(driver, config))
+        Box::new(SqlSource::new(driver, config, &smeltr::memory_bank::MemoryBank::new(0)))
     }
 }
 
@@ -210,7 +210,7 @@ impl Server for MySql {
             tls: None,
         };
         let driver = MySqlDriver::new(connection, &secrets()).expect("a driver");
-        Box::new(SqlSource::new(driver, config))
+        Box::new(SqlSource::new(driver, config, &smeltr::memory_bank::MemoryBank::new(0)))
     }
 }
 

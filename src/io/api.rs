@@ -21,10 +21,10 @@ use super::line_breaker::{self, LineBreaker};
 use super::pacer::Pacer;
 use super::reads::Reads;
 use super::{CommitMap, IoError, PAYLOAD_RESERVE, Progress, ReadAt, Source, SourceRecord};
-use crate::memory_bank::{MemoryAccount, MemoryBank, MemoryGrant};
 use crate::format::json_scan::Reader;
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::ApiSourceConfig;
+use crate::memory_bank::{MemoryAccount, MemoryBank, MemoryGrant};
 
 /// How long one request may take, connecting and reading the answer included. Long enough to read an answer of
 /// [`PAYLOAD_RESERVE`] at about 1 MiB/s.
@@ -395,8 +395,7 @@ impl UreqFetch {
                 break;
             }
             // Taken before the body grows by it, waiting while the sources' bank has no room.
-            held
-                .grow_blocking(HELD_PER_BYTE * read)
+            held.grow_blocking(HELD_PER_BYTE * read)
                 .map_err(|e| IoError::transient(format!("the answer is too large: {e}")))?;
             body.extend_from_slice(&piece[..read]);
         }
@@ -433,12 +432,7 @@ impl Fetch for UreqFetch {
 impl UreqFetch {
     /// A request with `sign_in`'s token. A 401 naming a nonce, and one refusing a token used before, are each asked
     /// again: the API's nonces and tokens change while it runs.
-    fn signed(
-        &self,
-        sign_in: &mut Box<dyn Authorize>,
-        url: &str,
-        held: &mut MemoryGrant,
-    ) -> Result<Answer, IoError> {
+    fn signed(&self, sign_in: &mut Box<dyn Authorize>, url: &str, held: &mut MemoryGrant) -> Result<Answer, IoError> {
         let mut refusals = 0;
         loop {
             let auth = sign_in.authorize(&self.agent, REQUEST_TIMEOUT, url)?;
@@ -982,7 +976,15 @@ mod tests {
             answers: answers.into(),
             asked: asked.clone(),
         };
-        (Poller::new(Lines, fetch, Duration::from_secs(3600), MemoryBank::new(1 << 20).open(0)), asked)
+        (
+            Poller::new(
+                Lines,
+                fetch,
+                Duration::from_secs(3600),
+                MemoryBank::new(1 << 20).open(0),
+            ),
+            asked,
+        )
     }
 
     /// A poll whose deadline passes before its first step returns empty, so a deadline a busy machine can overrun
@@ -1157,7 +1159,15 @@ mod tests {
             answers: answers.into_iter().map(Ok).collect(),
             asked: asked.clone(),
         };
-        (Poller::new(Onward, fetch, Duration::from_secs(3600), MemoryBank::new(1 << 20).open(0)), asked)
+        (
+            Poller::new(
+                Onward,
+                fetch,
+                Duration::from_secs(3600),
+                MemoryBank::new(1 << 20).open(0),
+            ),
+            asked,
+        )
     }
 
     #[test]

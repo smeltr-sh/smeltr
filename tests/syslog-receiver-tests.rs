@@ -57,7 +57,14 @@ fn open(
     };
     let registry = Arc::new(smeltr::metrics::Metrics::new());
     let subjects = Arc::new(smeltr::metrics::Subjects::default());
-    build_source(&SourceKind::Receiver(config), &registry, &subjects, secrets, &smeltr::memory_bank::MemoryBank::new(0)).expect("opens")
+    build_source(
+        &SourceKind::Receiver(config),
+        &registry,
+        &subjects,
+        secrets,
+        &smeltr::memory_bank::MemoryBank::new(0),
+    )
+    .expect("opens")
 }
 
 /// A socket sending datagrams to `to` from the loopback address.

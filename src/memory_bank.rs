@@ -81,7 +81,8 @@ impl BankState {
     }
 
     fn prune(&mut self, now: Instant) {
-        self.wanting.retain(|_, at| now.saturating_duration_since(*at) < WANTING_FOR);
+        self.wanting
+            .retain(|_, at| now.saturating_duration_since(*at) < WANTING_FOR);
     }
 
     /// The most `account` may borrow now: everything while no other account waits, else an equal share among those
@@ -226,16 +227,13 @@ impl MemoryAccount {
     /// What its grants hold now.
     pub(crate) fn held(&self) -> usize {
         let state = self.bank.state.lock();
-        state
-            .accounts
-            .get(&self.id)
-            .map_or(0, |a| a.of_reserve + a.borrowed)
+        state.accounts.get(&self.id).map_or(0, |a| a.of_reserve + a.borrowed)
     }
 }
 
 /// Bytes granted to one payload, request, delivery unit or sender. They go wherever it goes and are given back when it
 /// is dropped.
-pub(crate) struct MemoryGrant {
+pub struct MemoryGrant {
     account: Arc<MemoryAccount>,
     id: u64,
     of_reserve: usize,
@@ -300,11 +298,15 @@ impl MemoryGrant {
             state.wanting.insert(self.account.id, now);
             return Ok(false);
         }
-        let account = state.accounts.get(&self.account.id).expect("an account is open while it has grants");
-        let lends = state
-            .lendable(bank.capacity)
-            .saturating_sub(state.lent)
-            .min(state.share(self.account.id, bank.capacity).saturating_sub(account.borrowed));
+        let account = state
+            .accounts
+            .get(&self.account.id)
+            .expect("an account is open while it has grants");
+        let lends = state.lendable(bank.capacity).saturating_sub(state.lent).min(
+            state
+                .share(self.account.id, bank.capacity)
+                .saturating_sub(account.borrowed),
+        );
         let borrowed = bytes.min(lends);
         let of_reserve = bytes - borrowed;
         let reserves = of_reserve == 0
@@ -333,7 +335,10 @@ impl MemoryGrant {
     /// # Panics
     /// When `other` is of another account: memory is never moved between accounts.
     pub(crate) fn join(&mut self, mut other: MemoryGrant) {
-        assert!(Arc::ptr_eq(&self.account, &other.account), "a grant joins only one of its own account");
+        assert!(
+            Arc::ptr_eq(&self.account, &other.account),
+            "a grant joins only one of its own account"
+        );
         other.done_growing();
         self.of_reserve += std::mem::take(&mut other.of_reserve);
         self.borrowed += std::mem::take(&mut other.borrowed);
@@ -388,6 +393,15 @@ impl MemoryGrant {
     }
 }
 
+impl std::fmt::Debug for MemoryGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MemoryGrant")
+            .field("of_reserve", &self.of_reserve)
+            .field("borrowed", &self.borrowed)
+            .finish()
+    }
+}
+
 impl Drop for MemoryGrant {
     fn drop(&mut self) {
         self.done_growing();
@@ -419,7 +433,11 @@ mod tests {
         let mixed = account.try_take(15).unwrap().expect("10 lent, 5 of the reserve");
         assert_eq!((bank.lent(), account.held()), (90, 95));
         drop((borrowed, mixed));
-        assert_eq!((bank.lent(), account.held()), (0, 0), "dropping them gives everything back");
+        assert_eq!(
+            (bank.lent(), account.held()),
+            (0, 0),
+            "dropping them gives everything back"
+        );
     }
 
     #[test]
@@ -439,7 +457,10 @@ mod tests {
         let account = bank.open(20);
         let refused = account.try_take(101).err().expect("too large");
         assert_eq!(refused, TooLarge { bytes: 101, most: 100 });
-        assert!(account.try_take(100).unwrap().is_some(), "the reserve and all the bank lends fit");
+        assert!(
+            account.try_take(100).unwrap().is_some(),
+            "the reserve and all the bank lends fit"
+        );
     }
 
     #[test]
@@ -461,7 +482,10 @@ mod tests {
         assert!(first.try_grow(4).unwrap(), "the bank is dry, so it takes the turn");
         let mut second = account.grant();
         assert!(!second.try_grow(4).unwrap(), "the turn is taken");
-        assert!(first.try_grow(6).unwrap(), "the turn's grant grows into the rest of the reserve");
+        assert!(
+            first.try_grow(6).unwrap(),
+            "the turn's grant grows into the rest of the reserve"
+        );
         drop(first);
         assert!(second.try_grow(4).unwrap(), "the turn was let go");
         drop(lent);
@@ -473,7 +497,10 @@ mod tests {
         let account = bank.open(10);
         let whole = account.try_take(4).unwrap().expect("of the reserve");
         let mut growing = account.grant();
-        assert!(growing.try_grow(6).unwrap(), "the rest of the reserve is free for the next grant");
+        assert!(
+            growing.try_grow(6).unwrap(),
+            "the rest of the reserve is free for the next grant"
+        );
         drop(whole);
     }
 
@@ -487,7 +514,10 @@ mod tests {
         inbox.join(request);
         assert_eq!((inbox.bytes(), account.held()), (6, 6));
         let mut next = account.grant();
-        assert!(next.try_grow(4).unwrap(), "the next request takes what is left of the reserve");
+        assert!(
+            next.try_grow(4).unwrap(),
+            "the next request takes what is left of the reserve"
+        );
     }
 
     #[test]
@@ -511,7 +541,10 @@ mod tests {
         assert!(connection.try_grow(6).unwrap());
         let request = connection.split(6);
         let mut other = account.grant();
-        assert!(other.try_grow(4).unwrap(), "the connection holds none of the reserve, so its turn is free");
+        assert!(
+            other.try_grow(4).unwrap(),
+            "the connection holds none of the reserve, so its turn is free"
+        );
         drop(request);
     }
 

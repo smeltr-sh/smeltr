@@ -27,14 +27,14 @@ use crate::io::avro::AvroReader;
 use crate::io::avro::Parsed;
 use crate::io::avro::container::Container;
 use crate::io::framing::{Framed, Framer, Framing};
-use crate::memory_bank::{MemoryAccount, MemoryBank, MemoryGrant};
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{AfterCommit, ListPlace, ObjectQueue, ObjectSourceConfig};
 use crate::io::{
-    ChunkRows, CommitMap, IoError, PAYLOAD_RESERVE, PartitionLag, Progress, RecordChunk, RecordChunkBuilder, Source, SourceRecord,
-    TopicPartition,
+    ChunkRows, CommitMap, IoError, PAYLOAD_RESERVE, PartitionLag, Progress, RecordChunk, RecordChunkBuilder, Source,
+    SourceRecord, TopicPartition,
 };
 use crate::logs::Relog;
+use crate::memory_bank::{MemoryAccount, MemoryBank, MemoryGrant};
 
 /// How much of an object one GET fetches: what the source holds of an object at most, before decompression.
 const CHUNK: u64 = 8 * 1024 * 1024;
@@ -676,7 +676,10 @@ impl ObjectSource {
             Some(_) => Cutting::Avro(partition as u32, self.reserved_record),
             None => {
                 let longest = longest_record(self.account.largest() as u64);
-                Cutting::Frames(Framer::refusing(self.framing.clone(), usize::try_from(longest).unwrap_or(usize::MAX)))
+                Cutting::Frames(Framer::refusing(
+                    self.framing.clone(),
+                    usize::try_from(longest).unwrap_or(usize::MAX),
+                ))
             }
         };
         let (tx, blocks) = std::sync::mpsc::channel();
@@ -1706,11 +1709,7 @@ mod tests {
         assert!(!waiter.is_finished(), "a fetch ahead took more than the room");
         second.make_current();
         waiter.join().unwrap().unwrap();
-        assert_eq!(
-            accounts.held(),
-            ROOM + CHUNK,
-            "the object read holds above the room"
-        );
+        assert_eq!(accounts.held(), ROOM + CHUNK, "the object read holds above the room");
         first.release();
         second.release();
         assert_eq!(accounts.held(), 0);

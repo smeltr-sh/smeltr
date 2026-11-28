@@ -59,8 +59,8 @@ use crate::format::json::write_json_string;
 use crate::format::json_scan::{Next, Reader};
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{ApiRecords, ConnectionLimits, Listen, Receiver, ReceiverConfig, Transport};
-use crate::plan::fields::{Signal, SourceMeta};
 use crate::memory_bank::{MemoryAccount, MemoryBank, MemoryGrant};
+use crate::plan::fields::{Signal, SourceMeta};
 
 /// Where a receiver answers whether it takes requests: 200 while it does, 503 while it is busy, blocked or stopping.
 /// What a balancer's health check or a Kubernetes readiness probe asks.
@@ -3575,13 +3575,7 @@ mod tests {
     }
 
     fn admit(shared: &Shared, (records, bytes): (Records, usize)) -> Admitted {
-        shared.admit(
-            Cutter::Records(records),
-            bytes,
-            remote(),
-            None,
-            shared.account.grant(),
-        )
+        shared.admit(Cutter::Records(records), bytes, remote(), None, shared.account.grant())
     }
 
     fn all(mut records: Records) -> Vec<Vec<u8>> {
@@ -3773,13 +3767,7 @@ mod tests {
         let body = format!(r#"{{"resourceLogs": [{}, {}]}}"#, resource("r1"), resource("r2"));
         let logs = otlp::Export::json(Signal::Logs, body.as_bytes()).unwrap();
         assert!(matches!(
-            shared.admit(
-                Cutter::Otlp(logs),
-                body.len(),
-                remote(),
-                None,
-                shared.account.grant()
-            ),
+            shared.admit(Cutter::Otlp(logs), body.len(), remote(), None, shared.account.grant()),
             Admitted::Later(_)
         ));
         for _ in ["r1", "r2"] {
@@ -3812,13 +3800,7 @@ mod tests {
         let shared = Shared::default();
         let export = otlp::Export::json(Signal::Metrics, body.as_bytes()).unwrap();
         assert!(matches!(
-            shared.admit(
-                Cutter::Otlp(export),
-                body.len(),
-                remote(),
-                None,
-                shared.account.grant()
-            ),
+            shared.admit(Cutter::Otlp(export), body.len(), remote(), None, shared.account.grant()),
             Admitted::Later(_)
         ));
         let records = rows_chunk(shared.take(10, 1 << 20, Duration::ZERO), &meta);
@@ -3881,11 +3863,18 @@ mod tests {
         first.hold(80).await.unwrap();
         let mut second = inlet.held();
         second.hold(40).await.unwrap();
-        assert_eq!(shared.account.held(), 120, "short of what the bank lends, it takes the reserve");
+        assert_eq!(
+            shared.account.held(),
+            120,
+            "short of what the bank lends, it takes the reserve"
+        );
 
         let mut third = inlet.held();
         let waiting = tokio::time::timeout(Duration::from_millis(50), third.hold(30)).await;
-        assert!(waiting.is_err(), "nothing to borrow, and another connection holds the reserve");
+        assert!(
+            waiting.is_err(),
+            "nothing to borrow, and another connection holds the reserve"
+        );
         assert_eq!(shared.full.load(std::sync::atomic::Ordering::Relaxed), 1);
 
         drop(second.part(40));
@@ -3918,7 +3907,10 @@ mod tests {
         assert!(second.try_grow(6).unwrap());
         assert_eq!(bank.lent(), 10);
         let mut third = shared.account.grant();
-        assert!(third.try_grow(5).unwrap(), "the bank lends nothing more, so it takes the reserve");
+        assert!(
+            third.try_grow(5).unwrap(),
+            "the bank lends nothing more, so it takes the reserve"
+        );
         assert_eq!(bank.lent(), 10, "the reserve is not lent");
         let mut fourth = shared.account.grant();
         assert!(!fourth.try_grow(1).unwrap(), "another grant holds the reserve");

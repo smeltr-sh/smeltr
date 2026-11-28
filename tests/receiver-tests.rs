@@ -42,7 +42,14 @@ fn token() -> SecretRef {
 fn open(config: ReceiverConfig, secrets: &HeldSecrets) -> Box<dyn Source> {
     let registry = Arc::new(smeltr::metrics::Metrics::new());
     let subjects = Arc::new(smeltr::metrics::Subjects::default());
-    build_source(&SourceKind::Receiver(config), &registry, &subjects, secrets, &smeltr::memory_bank::MemoryBank::new(0)).expect("opens")
+    build_source(
+        &SourceKind::Receiver(config),
+        &registry,
+        &subjects,
+        secrets,
+        &smeltr::memory_bank::MemoryBank::new(0),
+    )
+    .expect("opens")
 }
 
 fn receiver(listen: SocketAddr, records: ApiRecords) -> Box<dyn Source> {

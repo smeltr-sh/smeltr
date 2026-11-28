@@ -390,14 +390,8 @@ fn spawn_reader(
             crate::io::settings::SourceKind::Kafka(config) => Box::new(
                 crate::io::kafka::KafkaSource::open(config, secrets, &shared.kafka).map_err(|e| e.to_string())?,
             ),
-            _ => crate::io::build_source(
-                kind,
-                &shared.registry,
-                &shared.subjects,
-                secrets,
-                &shared.sources,
-            )
-            .map_err(|e| e.to_string())?,
+            _ => crate::io::build_source(kind, &shared.registry, &shared.subjects, secrets, &shared.sources)
+                .map_err(|e| e.to_string())?,
         },
     };
     source.tap_raw(shared.captures.raw_tap(source_name));

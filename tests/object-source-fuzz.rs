@@ -25,14 +25,14 @@ use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 use serde_json::{Map, Value, json};
 use smeltr::config_file::load_str;
 use smeltr::format::encoding::Encoding;
+use smeltr::io::PAYLOAD_RESERVE;
 use smeltr::io::framing::Framing;
 use smeltr::io::framing::{ByteOrder, Counts, LengthPrefix};
 use smeltr::io::line_breaker::LineBreaker;
-use smeltr::io::PAYLOAD_RESERVE;
 use smeltr::io::object_source::{Message, ObjectRef, ObjectSource, Queue};
-use smeltr::memory_bank::MemoryBank;
 use smeltr::io::settings::{AfterCommit, ListPlace, ListStart, ObjectQueue, ObjectSourceConfig, SecretRef, SourceKind};
 use smeltr::io::{CommitMap, IoError, Source, SourceRecord, TopicPartition};
+use smeltr::memory_bank::MemoryBank;
 
 use crate::harness::destination::{self, loads};
 use crate::harness::fuzz::{self, Coverage, Rng};
@@ -1950,7 +1950,10 @@ fn offline_seed(seed: u64, reached: &mut Reached, runtime: &Arc<tokio::runtime::
     };
 
     let (secrets, unheld) = held(&draw.source);
-    match (smeltr::io::object_source::open(&c, &secrets, &smeltr::memory_bank::MemoryBank::new(0)), unheld) {
+    match (
+        smeltr::io::object_source::open(&c, &secrets, &smeltr::memory_bank::MemoryBank::new(0)),
+        unheld,
+    ) {
         (Ok(_), false) => {}
         (Err(e), true) if format!("{e:?}").contains(UNSET_VARIABLE) => {}
         (Ok(_), true) => return Err(format!("built with a credential it does not hold\n{json}")),
@@ -2099,7 +2102,10 @@ fn live_fuzz(
             .expect("a live draw is never broken");
         let (secrets, _) = held(&draw.source);
         let stores = live_stores(&c, &secrets, &runtime, &made.buckets).map_err(|e| format!("{e:?}\n{json}"))?;
-        let open = || smeltr::io::object_source::open(&c, &secrets, &smeltr::memory_bank::MemoryBank::new(0)).map_err(|e| format!("does not build: {e:?}"));
+        let open = || {
+            smeltr::io::object_source::open(&c, &secrets, &smeltr::memory_bank::MemoryBank::new(0))
+                .map_err(|e| format!("does not build: {e:?}"))
+        };
         let backend = Backend {
             stores,
             runtime: &runtime,

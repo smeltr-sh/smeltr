@@ -361,7 +361,7 @@ fn run_sql_capture_on<D: crate::io::sql_source::Driver + 'static>(
             start: crate::io::sql_source::Start::Beginning,
         });
     }
-    let mut source = SqlSource::new(driver, config);
+    let mut source = SqlSource::new(driver, config, &crate::memory_bank::MemoryBank::new(0));
     // Only a mode that reads past the last row can be served by an index; the others read the whole result by design.
     let verdict = match reads_past.then(|| source.plan()).flatten() {
         Some(Ok(crate::io::sql_source::Verdict::Indexed { indexes, rows })) => {

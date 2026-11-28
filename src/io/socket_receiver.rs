@@ -31,9 +31,9 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 use super::framing::{Framed, Framer, Framing, Malformed, Truncations};
-use crate::memory_bank::MemoryGrant;
 use super::receiver::{Closed, Connection, Cutter, Held, STREAM_STEP};
 use crate::io::settings::SocketReceiverConfig;
+use crate::memory_bank::MemoryGrant;
 
 /// How much one read of the socket takes.
 const READ_STEP: usize = 64 * 1024;

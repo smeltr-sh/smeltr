@@ -107,10 +107,12 @@ pub fn build_source(
             crate::io::settings::SqlDatabase::Postgres(connection) => Ok(Box::new(sql_source::SqlSource::new(
                 postgres::PostgresDriver::new(connection.clone(), secrets)?,
                 cfg.source.clone(),
+                sources,
             ))),
             crate::io::settings::SqlDatabase::MySql(connection) => Ok(Box::new(sql_source::SqlSource::new(
                 mysql::MySqlDriver::new(connection.clone(), secrets)?,
                 cfg.source.clone(),
+                sources,
             ))),
         },
     }
