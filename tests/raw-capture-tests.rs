@@ -9,11 +9,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use smeltr::io::raw::{RawRead, RawTap};
+use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
     ApiRecords, HttpReceiverConfig, Receiver, ReceiverConfig, SocketReceiverConfig, SourceKind, Tls, Transport,
 };
 use smeltr::io::{Source, build_source};
-use smeltr::topology::secrets::HeldSecrets;
 
 use crate::certs::Authority;
 use crate::harness::receiver::free_loopback;

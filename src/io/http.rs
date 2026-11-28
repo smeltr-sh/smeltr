@@ -18,9 +18,9 @@ use std::time::{Duration, Instant};
 use super::pipelined::{self, Pool};
 use super::{BatchCompletion, BatchId, Destination, Dispatched, IoError, OwnedRecord, Rejection};
 use crate::core::id::DestId;
+use crate::io::secrets::HeldSecrets;
 use crate::io::settings::Tls;
 use crate::metrics::MetricsHandle;
-use crate::topology::secrets::HeldSecrets;
 
 /// Total time one `flush` may spend, retries included.
 const DEFAULT_STALL_AFTER: Duration = Duration::from_secs(30);

@@ -348,7 +348,7 @@ pub(crate) fn open(
     id: crate::core::id::DestId,
     name: &str,
     metrics: crate::metrics::MetricsHandle,
-    secrets: &crate::topology::secrets::HeldSecrets,
+    secrets: &crate::io::secrets::HeldSecrets,
 ) -> Result<Box<dyn crate::io::Destination>, IoError> {
     use crate::io::{http, http_post};
     let credentials = http::credential_headers("otlp destination", &c.http.credentials, secrets)?;
