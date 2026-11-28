@@ -1513,7 +1513,7 @@ const ROWS_DELIVERED_METRIC: &str = "smeltr_rows_delivered_total";
 /// `Source::lag` ever reports it, so a source that cannot is simply absent from this metric rather than reporting
 /// zero.
 const SOURCE_LAG_METRIC: &str = "smeltr_source_lag";
-/// `Transform::poll`'s payload bytes read, beside its row count (`runtime/transform.rs`).
+/// `Reader::step`'s payload bytes read, beside its row count (`runtime/reader.rs`).
 const BYTES_POLLED_METRIC: &str = "smeltr_bytes_polled_total";
 /// `Transform::count_outcomes`' count of rows each route's own condition matched (`runtime/transform.rs`), labeled with
 /// the route's id.

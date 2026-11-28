@@ -34,7 +34,7 @@ use super::{
     BYTES_DELIVERED_METRIC, BYTES_POLLED_METRIC, ROUTE_MATCHED_METRIC, ROWS_DELIVERED_METRIC, ROWS_IN_METRIC,
     ROWS_SENT_METRIC, ROWS_UNMATCHED_METRIC, SOURCE_LAG_METRIC,
 };
-/// `Transform::poll`'s time inside the source's own read, labeled with the source (`runtime/transform.rs`).
+/// `Reader::step`'s time inside the source's own read, labeled with the source (`runtime/reader.rs`).
 const TICK_POLL_SECONDS_METRIC: &str = "smeltr_tick_poll_seconds_total";
 /// `plan::exec`'s per-step counts, labeled with the pipeline and the step within it.
 const FUNCTION_SECONDS_METRIC: &str = "smeltr_function_seconds_total";
