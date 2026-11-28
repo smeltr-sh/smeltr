@@ -1595,7 +1595,7 @@ impl KafkaDestination {
     /// Queue one record with librdkafka under the batch being handed over. `record.doc_id` is ignored. `key` is the
     /// partition key, and routing a document id into it would change partitioning and ordering on every Kafka
     /// destination in a deployment that only meant to turn on Elasticsearch dedupe.
-    /// Answers what the record adds to `held`.
+    /// Returns what the record adds to `held`.
     fn produce(&mut self, row: usize, out: OutgoingRecord<'_>) -> Result<usize, IoError> {
         use std::sync::atomic::Ordering::Relaxed;
         let topic = out.placement.unwrap_or(&self.default_topic);
@@ -1607,7 +1607,7 @@ impl KafkaDestination {
         // Read only once the queue is full: a clock read per record is a measurable share of the egress thread.
         let mut deadline = None;
         loop {
-            // A record larger than the whole budget goes alone, rather than never. A lent destination borrowed it.
+            // A record larger than the whole budget goes alone, rather than never. A lent destination has already borrowed its cost.
             let queued = self.held.load(Relaxed);
             if self.lender.is_some() || queued == 0 || queued + held <= self.budget {
                 match self.producer.send(record) {
@@ -3151,8 +3151,8 @@ mod tests {
     const GIVEN_BACK_WITHIN: Duration = Duration::from_secs(10);
 
     /// A lent destination borrows what a batch's records cost before queuing any, and gives each back once it is
-    /// delivered, or at once when it is refused. What the lender will not lend waits, and fails the batch as a full
-    /// queue does, though its own budget has room.
+    /// delivered, or at once when it is refused. A batch the lender will not lend for waits, and fails as a full queue
+    /// does, though the destination's own budget has room.
     #[test]
     fn a_lent_destination_borrows_a_batch_and_gives_it_back_as_it_is_delivered() {
         use std::sync::atomic::Ordering::Relaxed;

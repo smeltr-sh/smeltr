@@ -116,13 +116,13 @@ pub fn build_source(
 /// Where a destination borrows the memory it holds beyond the rows its egress queue counts, from the pool that queue
 /// borrows from: see [`Destination::lend`].
 pub trait Lender: Send + Sync {
-    /// Leave to spawn one more sender past those the destination started with. Its memory is lent for as long as the
-    /// destination lives.
+    /// Borrow what one more sender holds, past those the destination started with. Held for as long as the destination
+    /// lives.
     fn take_sender(&self) -> bool;
     /// Borrow `bytes` if the pool lends them, or anyway when `forced`: a destination holding nothing it borrowed can
-    /// always move.
+    /// always send a batch. Returns whether they were lent.
     fn take(&self, bytes: usize, forced: bool) -> bool;
-    /// Give back `bytes` it took.
+    /// Give back `bytes` that `take` lent.
     fn give(&self, bytes: usize);
 }
 
