@@ -467,9 +467,9 @@ impl KafkaSource {
     /// Leaves its client for one sized for the memory its records were measured to take, once that is more than the
     /// client is sized for. Every partition it owned is revoked for the reader, which forgets what it read from them;
     /// the new client is assigned them again and reads on from what was committed.
-    fn resize_if_due(&mut self) -> Result<(), IoError> {
+    fn resize_if_due(&mut self) -> Result<bool, IoError> {
         let Some(expansion) = self.client.routes.resize_due() else {
-            return Ok(());
+            return Ok(false);
         };
         self.clients.resize(&self.config, expansion);
         let (left, blocked, keep_headers) = {
@@ -484,10 +484,13 @@ impl KafkaSource {
         }
         self.client.detach(&self.slot);
         (self.client, self.slot) = self.clients.attach(&self.config, &self.secrets)?;
-        // The new client pauses partitions and copies headers as the old one did (`Slot::sync`).
-        let mut state = self.slot.lock();
-        (state.blocked, state.keep_headers) = (blocked, keep_headers);
-        Ok(())
+        // The new client takes what the old one had set: paused partitions and header copying. Without it, it would
+        // fetch partitions the reader paused, and hand over records without their headers.
+        if blocked {
+            crate::io::Source::block(self)?;
+        }
+        crate::io::Source::keep_headers(self, keep_headers);
+        Ok(true)
     }
 
     /// The reader is reading. A source whose reader had stopped goes back into the subscription.
@@ -749,7 +752,12 @@ impl Source for KafkaSource {
         if max_rows == 0 {
             return Ok(Vec::new());
         }
-        self.resize_if_due()?;
+        // Return an empty batch so the reader takes the old client's revokes before any record of the new client's;
+        // otherwise the reader would forget the new client's records along with the revoked partitions, and a later
+        // batch could commit past them before they are delivered.
+        if self.resize_if_due()? {
+            return Ok(Vec::new());
+        }
         self.touch();
         {
             let mut state = self.slot.lock();
