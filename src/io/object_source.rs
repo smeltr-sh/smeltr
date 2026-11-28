@@ -1357,9 +1357,9 @@ fn decoder_bytes(magic: &[u8]) -> u64 {
         // The object's windows are held frame by frame (`ZstdFrames`).
         ZSTD_DECODER
     } else if magic.starts_with(&[0x04, 0x22, 0x4d, 0x18]) {
-        // The decoder keeps two blocks: the one it decodes and the one before, which a linked block may refer to. A
-        // later frame may state larger blocks than the first, so both are held at the largest, 4 MiB.
-        2 * (4 << 20) + 16 * 1024
+        // lz4_flex keeps a block read and, for linked blocks, room for two decoded and the 64 KiB window they may refer
+        // to. A later frame may state larger blocks than the first, so all are held at the largest, 4 MiB.
+        3 * (4 << 20) + 64 * 1024 + 16 * 1024
     } else if magic.starts_with(b"\xff\x06\x00\x00sNaPpY") {
         SNAPPY_DECODER
     } else {
