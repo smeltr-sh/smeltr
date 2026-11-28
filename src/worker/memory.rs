@@ -123,7 +123,7 @@ fn source_part(source: &SourceConfig) -> Option<Part> {
         SourceKind::Api(_) => Some(Part::source(
             source,
             "answer",
-            2 * crate::io::api::MAX_ANSWER_BYTES as usize,
+            crate::io::api::RESERVE as usize,
         )),
         SourceKind::Sql(_) => Some(Part::source(source, "result", crate::io::sql_source::MAX_RESULT_BYTES)),
         SourceKind::Metrics(_) | SourceKind::Logs(_) => None,

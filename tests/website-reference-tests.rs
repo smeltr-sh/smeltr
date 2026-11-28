@@ -2296,7 +2296,7 @@ fn the_worker_sizing_table_matches_the_engine() {
         ),
         (
             "apiAnswer",
-            (Some(2 * smeltr::io::api::MAX_ANSWER_BYTES as usize), None),
+            (Some(smeltr::io::api::RESERVE as usize), None),
         ),
         ("sqlResult", (Some(smeltr::io::sql_source::MAX_RESULT_BYTES), None)),
         ("buffer", (None, None)),

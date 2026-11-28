@@ -260,6 +260,27 @@ impl MemoryGrant {
         }
     }
 
+    /// Takes `bytes` more, blocking this thread until there is room: for a source that reads on a thread of its own,
+    /// outside any runtime.
+    pub(crate) fn grow_blocking(&mut self, bytes: usize) -> Result<(), TooLarge> {
+        /// Wakes the thread that waits.
+        struct Unpark(std::thread::Thread);
+        impl std::task::Wake for Unpark {
+            fn wake(self: Arc<Self>) {
+                self.0.unpark();
+            }
+        }
+        let waker = std::task::Waker::from(Arc::new(Unpark(std::thread::current())));
+        let mut context = std::task::Context::from_waker(&waker);
+        let mut grow = std::pin::pin!(self.grow(bytes));
+        loop {
+            if let std::task::Poll::Ready(grown) = grow.as_mut().poll(&mut context) {
+                return grown;
+            }
+            std::thread::park();
+        }
+    }
+
     /// Takes `bytes` more if there is room now: what the bank lends it, and the rest of the reserve, taking the turn, so
     /// the reserve is there for whichever grant needs it once the bank runs dry. All or nothing: `false`
     /// takes nothing, and marks the account as waiting.

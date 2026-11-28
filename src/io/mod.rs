@@ -101,7 +101,7 @@ pub fn build_source(
         )),
         SourceKind::Logs(cfg) => Ok(Box::new(logs::LogsSource::new(*cfg))),
         SourceKind::Objects(cfg) => object_source::open(cfg, secrets, sources),
-        SourceKind::Api(cfg) => api::open(cfg, secrets),
+        SourceKind::Api(cfg) => api::open(cfg, secrets, sources),
         SourceKind::Receiver(cfg) => receiver::open(cfg, secrets, sources),
         SourceKind::Sql(cfg) => match &cfg.database {
             crate::io::settings::SqlDatabase::Postgres(connection) => Ok(Box::new(sql_source::SqlSource::new(
