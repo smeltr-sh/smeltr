@@ -1259,6 +1259,7 @@ impl Encoder {
             if file.encoder.in_progress_bytes() > 0 {
                 upload_taken(file)?;
             } else {
+                tracing::debug!(name: "closed_for_room", target: "destinations", subject = %self.shared.subject, "an idle open file was closed early: the open files' codecs filled the encoder's share of the buffer");
                 let file = self.open.remove(&most).expect("found just now");
                 self.close(vec![file])?;
             }
