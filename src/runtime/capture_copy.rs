@@ -8,7 +8,7 @@ use crate::core::id::SlotId;
 use crate::core::time::DateTime;
 use crate::format::json::scalar_text;
 use crate::plan::compile::Plan;
-use crate::plan::topology::CompiledRoute;
+use crate::topology::CompiledRoute;
 
 use super::encode::{Placed, RouteTap};
 

@@ -18,7 +18,7 @@ use super::dto::{BufferBytes, ObjectBytes};
 use super::fuzz_loader::{self, Fuzzed, Pool, Verdict, garbage_value, parse, random_text, random_value};
 use super::test_fixtures::example_json;
 use crate::fuzz::Rng;
-use crate::plan::topology::{DestinationKind, MAX_SENDERS};
+use crate::io::settings::{DestinationKind, MAX_SENDERS};
 
 /// The destination's id in every generated file.
 const LAKE: &str = "lake";

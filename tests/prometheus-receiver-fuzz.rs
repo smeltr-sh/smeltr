@@ -16,7 +16,7 @@ use prost::Message;
 use smeltr::io::Source;
 use smeltr::io::prometheus::{self, Samples, Version, Written};
 use smeltr::io::receiver::INBOX_BYTES;
-use smeltr::plan::topology::{ConnectionLimits, Receiver};
+use smeltr::io::settings::{ConnectionLimits, Receiver};
 
 use crate::harness::docker::{Container, Hook, share};
 use crate::harness::fuzz::{self, Coverage, Rng};
@@ -1440,7 +1440,7 @@ fn live_prometheus_remote_writes_under_random_configurations() {
     let mut prometheus: Option<Container> = None;
     // The receiver of the seed before, until Prometheus has reloaded away from it.
     let mut last: Option<Box<dyn Source>> = None;
-    let meta = smeltr::plan::topology::SourceMeta::prometheus_receiver();
+    let meta = smeltr::plan::fields::SourceMeta::prometheus_receiver();
     let pki = Pki::new();
     let ipv6 = receiver::ipv6();
     let toggles = ["2.0", "native histograms", "exemplars", "metadata"];

@@ -21,7 +21,7 @@ use super::{Parsed, parsed_schema_of, row_of};
 use crate::io::OwnedRecord;
 use crate::io::files::{FileEncoder, FileFormat, FileRow, Partition, admit_columns};
 use crate::io::parquet::Schema as Columns;
-use crate::plan::topology::{Compression, GzipLevel};
+use crate::io::settings::{Compression, GzipLevel};
 
 /// What every container file starts with.
 const MAGIC: &[u8; 4] = b"Obj\x01";
