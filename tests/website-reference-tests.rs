@@ -2289,7 +2289,7 @@ fn the_worker_sizing_table_matches_the_engine() {
         ),
         ("lanes", (Some(m::LEAST_BATCH_BYTES), Some(m::deploy::TICK_MAX_BYTES))),
         ("kafka", (Some(FetchBytes::MIN), Some(FetchBytes::MAX))),
-        ("receiver", (None, Some(smeltr::io::receiver::INBOX_BYTES))),
+        ("receiver", (None, None)),
         ("objectRecord", (Some(smeltr::io::PAYLOAD_RESERVE as usize), None)),
         ("apiAnswer", (Some(smeltr::io::api::RESERVE as usize), None)),
         ("sqlResult", (Some(smeltr::io::PAYLOAD_RESERVE as usize), None)),

@@ -66,7 +66,7 @@ const RECEIVE_WAIT: Duration = Duration::from_secs(20);
 
 /// What the objects fetched ahead of the one being read may hold together: their chunks, decoders, framers, the records
 /// they frame and those they queued. A fetch ahead waits for room.
-const ROOM: u64 = AHEAD as u64 * (CHUNK + QUEUED);
+pub(crate) const ROOM: u64 = AHEAD as u64 * (CHUNK + QUEUED);
 
 /// What gzip's decoder holds, with the buffer it is read through, measured in this build.
 const GZIP_DECODER: u64 = 64 * 1024;
@@ -93,10 +93,6 @@ pub(crate) const fn reading(record: u64) -> u64 {
 fn longest_record(bytes: u64) -> u64 {
     (bytes.saturating_sub(CHUNK + QUEUED + LARGEST_DECODER) / 2).saturating_sub(READ_AHEAD as u64)
 }
-
-/// The most an object source holds beyond its lane: the room, and its reserve, which holds what the object being read
-/// holds with a record of [`PAYLOAD_RESERVE`].
-pub(crate) const HELD_BYTES: u64 = ROOM + reading(PAYLOAD_RESERVE);
 
 /// What a queue announces and is told: received messages, kept hidden while held, deleted when done.
 /// Shared, because a receive waits on a thread of its own while the source extends and deletes.

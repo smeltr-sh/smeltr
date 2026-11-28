@@ -112,26 +112,32 @@ fn source_part(source: &SourceConfig) -> Option<Part> {
         // Its inbox, which pauses its partitions once it passes half a fetch, so the record that crosses it, as large
         // as half a fetch, can take it to a whole one.
         SourceKind::Kafka(k) => Some(Part::source(source, "inbox", k.fetch_bytes)),
-        SourceKind::Receiver(_) => Some(Part::source(source, "requests", crate::io::receiver::INBOX_BYTES)),
+        // The objects fetched ahead of the one being read, in a bank of their own.
         SourceKind::Objects(_) => Some(Part::source(
             source,
             "fetches",
-            crate::io::object_source::HELD_BYTES as usize,
+            crate::io::object_source::ROOM as usize,
         )),
-        // The whole answer is held while it is cut into records, and a record as large as the answer is copied once
-        // more as it is handed out.
-        SourceKind::Api(_) => Some(Part::source(source, "answer", crate::io::api::RESERVE as usize)),
-        SourceKind::Sql(_) => Some(Part::source(source, "result", crate::io::PAYLOAD_RESERVE as usize)),
+        // What the rest hold is their memory account: its reserve here, and what it borrows of the sources' bank.
+        SourceKind::Receiver(_) | SourceKind::Api(_) | SourceKind::Sql(_) => None,
         SourceKind::Metrics(_) | SourceKind::Logs(_) => None,
     }
 }
 
-/// What a receiver keeps for its turn whatever the others do (`io::receiver::reserve`). `None`
-/// for a source that is no receiver.
-pub(super) fn receiver_reserve(kind: &SourceKind) -> Option<usize> {
+/// The reserve of `kind`'s memory account in the sources' bank: what it can always hold, whatever the other sources
+/// hold. `None` for a kind that holds no account.
+pub(super) fn source_reserve(kind: &SourceKind) -> Option<usize> {
     match kind {
         SourceKind::Receiver(r) => Some(crate::io::receiver::reserve(r)),
-        _ => None,
+        // A reserve fits in `usize` wherever a record of it could be held.
+        SourceKind::Objects(_) => {
+            usize::try_from(crate::io::object_source::reading(crate::io::PAYLOAD_RESERVE)).ok()
+        }
+        // The whole answer is held while it is cut into records, and a record as large as the answer is copied once
+        // more as it is handed out.
+        SourceKind::Api(_) => usize::try_from(crate::io::api::RESERVE).ok(),
+        SourceKind::Sql(_) => usize::try_from(crate::io::PAYLOAD_RESERVE).ok(),
+        SourceKind::Kafka(_) | SourceKind::Metrics(_) | SourceKind::Logs(_) => None,
     }
 }
 
@@ -222,8 +228,8 @@ pub(crate) struct Fit {
     pub(crate) pool: usize,
     /// The most raw bytes one batch holds. A lane holds its batches, and a destination queue left unset reserves one.
     pub(crate) batch_bytes: usize,
-    /// What the receivers may hold above their reserves, together (`io::receiver::Holdings`). 0 when there are none.
-    pub(crate) receivers: usize,
+    /// What the sources' memory bank lends above their reserves, together. 0 when no source holds an account.
+    pub(crate) sources: usize,
 }
 
 /// The least a batch may be cut to when memory is short: below it the work per batch outweighs the batch.
@@ -236,21 +242,22 @@ pub const LEAST_BATCH_BYTES: usize = 512 * 1024;
 /// - the fetch queue and buffer of every source and destination that states one;
 /// - the reserve of each destination queue the bundle leaves out (`TopologyConfig::fitted`), one batch, and the
 ///   senders each starts with;
-/// - each receiver's reserve, one request of the largest it reads.
+/// - the reserve of each source's memory account (`source_reserve`), which holds the largest payload every worker
+///   takes ([`crate::io::PAYLOAD_RESERVE`]).
 ///
 /// Those grow with the count of sources and destinations, so the batch is cut when memory is short: 4 MiB, cut down
 /// to 512 KiB when the lanes and reserves would otherwise take more than half the memory.
 ///
 /// The rest is shared: the columnar budget, the fetch queues the bundle leaves out, the pool those destination queues
-/// borrow from above their reserves, and the pool the receivers borrow from above theirs. The columnar budget takes
+/// borrow from above their reserves, and the sources' memory bank, which their accounts borrow from above theirs. The columnar budget takes
 /// half, unless `stated_columnar` fixes it, and below 128 MiB for each of its `threads` transform threads. A queue's
 /// share follows its default, so an object store's buffer, which sets how large its files grow, weighs four times
-/// another's; a receiver weighs as one default queue. A claim held at a bound gives the rest what its share would have
+/// another's; a source's account weighs as one default queue. A claim held at a bound gives the rest what its share would have
 /// exceeded.
 ///
 /// The queue of a destination left out holds what raises its throughput (`runtime::egress::pacing`), borrowing from the
-/// pool as far as its share of it, so a busy one takes what idle ones leave and a slow one holds little. A receiver
-/// grows as far as its share of the receivers' pool. Only `delivered` destinations are sized: the rest are never built.
+/// pool as far as its share of it, so a busy one takes what idle ones leave and a slow one holds little. A source's
+/// account grows as far as its share of the sources' bank. Only `delivered` destinations are sized: the rest are never built.
 ///
 /// Lookup tables are left out: they are mapped files, whose pages the kernel drops under pressure.
 pub(super) fn fit(
@@ -279,7 +286,7 @@ pub(super) fn fit(
     let reserves: Vec<usize> = topology
         .sources
         .iter()
-        .filter_map(|s| receiver_reserve(&s.kind))
+        .filter_map(|s| source_reserve(&s.kind))
         .collect();
     // A worker is two processes, its supervisor and the runtime running the deployment.
     let fixed = 2 * BASELINE_BYTES as u64
@@ -287,7 +294,7 @@ pub(super) fn fit(
             topology
                 .sources
                 .iter()
-                .filter(|s| !topology.fitted.sources.contains(&s.id) && receiver_reserve(&s.kind).is_none()),
+                .filter(|s| !topology.fitted.sources.contains(&s.id)),
         )
         .iter()
         .map(|p| p.bytes)
@@ -318,8 +325,9 @@ pub(super) fn fit(
             most: usize::MAX,
         });
     }
-    // The receivers weigh as many default queues: each receiver holds about as much as one. Nothing bounds them
-    // above: a receiver buffers what it is sent into the memory the worker has, as a destination's queue does.
+    // The sources with memory accounts weigh as many default queues: each holds about as much as one. Nothing bounds
+    // them above: a source holds what it is sent or reads into the memory the worker has, as a destination's queue
+    // does.
     if !reserves.is_empty() {
         claims.push(Claim {
             weight: 2 * reserves.len() as u64,
@@ -354,16 +362,16 @@ pub(super) fn fit(
     } else {
         0
     };
-    let receivers = if reserves.is_empty() {
+    let sources = if reserves.is_empty() {
         0
     } else {
-        sizes.next().expect("the receivers' size")
+        sizes.next().expect("the sources' bank's size")
     };
     Fit {
         columnar: stated_columnar.unwrap_or_else(|| sizes.next().expect("the columnar budget's size")),
         pool,
         batch_bytes,
-        receivers,
+        sources,
     }
 }
 
@@ -901,13 +909,13 @@ mod tests {
             + topology
                 .sources
                 .iter()
-                .filter_map(|s| receiver_reserve(&s.kind))
+                .filter_map(|s| source_reserve(&s.kind))
                 .sum::<usize>() as u64
-            + source_parts(topology.sources.iter().filter(|s| receiver_reserve(&s.kind).is_none()))
+            + source_parts(topology.sources.iter().filter(|s| !topology.fitted.sources.contains(&s.id)))
                 .iter()
                 .map(|p| p.bytes)
                 .sum::<u64>()
-            + fitted.receivers as u64
+            + fitted.sources as u64
             + (lane_batches * fitted.batch_bytes) as u64
             + topology
                 .destinations
@@ -923,7 +931,7 @@ mod tests {
     /// holds stays within its memory. Run with `--nocapture` for the table.
     #[test]
     fn every_likely_mix_fits_its_memory() {
-        println!("sources dests threads memory | batch KiB fixed reserves columnar fetch pool receivers | held fits");
+        println!("sources dests threads memory | batch KiB fixed reserves columnar fetch pool sources | held fits");
         let mixes = [1, 10, 100]
             .into_iter()
             .flat_map(|s| [1, 3, 20].map(|d| (s, d)))
@@ -946,7 +954,7 @@ mod tests {
                         + topology
                             .sources
                             .iter()
-                            .filter_map(|s| receiver_reserve(&s.kind))
+                            .filter_map(|s| source_reserve(&s.kind))
                             .sum::<usize>() as u64;
                     let total = held(&topology, lane_batches, fitted);
                     let least = fixed
@@ -975,7 +983,7 @@ mod tests {
                             _ => 0,
                         },
                         fitted.pool / MIB,
-                        fitted.receivers / MIB,
+                        fitted.sources / MIB,
                         total / MIB as u64,
                         total <= memory as u64,
                     );

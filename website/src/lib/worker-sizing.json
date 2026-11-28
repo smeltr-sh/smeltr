@@ -45,9 +45,9 @@
         "elasticReceiver"
       ],
       "least": "one request",
-      "most": "64 MiB",
+      "most": "what is left",
       "each": "source",
-      "what": "Bodies being read and bodies admitted."
+      "what": "Bodies being read and bodies admitted. One request of the largest it takes is its own; more borrows from what the sources share."
     },
     {
       "id": "objectRecord",
@@ -62,24 +62,27 @@
         "gcsPubSub"
       ],
       "least": "64 MiB",
+      "most": "what is left",
       "each": "source",
-      "what": "The largest record it reads from an object."
+      "what": "One record of 64 MiB is its own, with what reading it holds: its decoder and a copy of the record. A longer record borrows from what the sources share."
     },
     {
       "id": "apiAnswer",
       "part": "Answer",
       "kinds": ["httpApi", "oktaLogs"],
-      "least": "512 MiB",
+      "least": "128 MiB",
+      "most": "what is left",
       "each": "source",
-      "what": "Twice the largest answer it takes: a whole answer is held while it is framed into payloads."
+      "what": "Twice an answer of 64 MiB is its own: a whole answer is held while it is framed into payloads. A larger answer borrows from what the sources share."
     },
     {
       "id": "sqlResult",
       "part": "Result",
       "kinds": ["postgres", "mysql"],
-      "least": "256 MiB",
+      "least": "64 MiB",
+      "most": "what is left",
       "each": "source",
-      "what": "The largest result one poll takes. A whole result is held while it is handed out; a larger one fails the poll."
+      "what": "A result of 64 MiB is its own: a whole result is held while it is handed out. A larger one borrows from what the sources share, and one larger than the worker can hold fails the poll."
     },
     {
       "id": "buffer",
