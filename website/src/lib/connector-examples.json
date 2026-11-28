@@ -91,8 +91,8 @@
     "type": "httpApi",
     "url": "https://api.example.com/v1/events?limit=500",
     "credentials": { "Authorization": "API_TOKEN" },
-    "records": "array",
-    "recordsAt": "/data",
+    "framing": "jsonArray",
+    "arrayAt": "/data",
     "followLinks": true,
     "sinceParam": "since"
   },
@@ -103,7 +103,7 @@
     "path": "/hooks/ci",
     "tokens": { "ci": "HOOK_TOKEN" },
     "certificate": "receiver-tls",
-    "records": "lines"
+    "framing": "lines"
   },
   "hecReceiverSource": {
     "id": "otel-logs",
