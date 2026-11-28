@@ -97,7 +97,7 @@
         "title": "Sources and destinations",
         "items": [
           "When a destination is full, a batch it refuses waits for room with the rows its pipelines already made. Before, the batch ran through its pipelines again each time room freed, once per transform thread.",
-          "A Kafka destination that sets `bufferBytes` stays within it. Before, it could hold up to about twice as much while its broker had not yet answered. It now has fewer records waiting on the broker at a time, so a distant broker may need a larger `bufferBytes` to keep its throughput."
+          "A Kafka destination stays within its memory: the `bufferBytes` it sets, or its share of the worker's memory when it sets none. Before, it could hold up to about twice what it counted while its broker had not yet answered. One that sets `bufferBytes` now has fewer records waiting on the broker at a time, so a distant broker may need a larger `bufferBytes` to keep its throughput."
         ]
       },
       {
