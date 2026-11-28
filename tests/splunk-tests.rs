@@ -10,11 +10,11 @@ use std::time::Duration;
 
 use crate::harness::destination::send_and_wait;
 use smeltr::io::http::{HttpDestination, HttpDestinationBuilder, Response, Transport, agent_config};
+use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{Acknowledgement, Endpoint, SecretRef, SplunkHecDestinationConfig};
 use smeltr::io::splunk::{Collector, Hec, transport, write_epoch_seconds};
 use smeltr::io::{IoError, OwnedRecord, Rejection};
 use smeltr::plan::config::Payload;
-use smeltr::topology::secrets::HeldSecrets;
 
 const EVENT: &str = "/services/collector/event";
 const ACK: &str = "/services/collector/ack";

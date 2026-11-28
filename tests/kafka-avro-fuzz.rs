@@ -27,11 +27,11 @@ use rdkafka::producer::{BaseProducer, BaseRecord, DefaultProducerContext, Produc
 use serde_json::{Map, Value, json};
 use smeltr::config_file::load_str;
 use smeltr::io::kafka::KafkaSource;
+use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{DestinationKind, SourceKind};
 use smeltr::io::{CommitMap, OwnedRecord, Source, SourceRecord, TopicPartition};
 use smeltr::plan::config::Payload;
 use smeltr::plan::fields::SourceMeta;
-use smeltr::topology::secrets::HeldSecrets;
 
 use crate::harness::destination::{self, Broken, Reached};
 use crate::harness::fuzz::{self, Coverage, Rng};

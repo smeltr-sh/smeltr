@@ -93,7 +93,7 @@ pub(crate) fn open(
     id: crate::core::id::DestId,
     name: &str,
     metrics: crate::metrics::MetricsHandle,
-    secrets: &crate::topology::secrets::HeldSecrets,
+    secrets: &crate::io::secrets::HeldSecrets,
 ) -> Result<Box<dyn super::Destination>, IoError> {
     let token = super::http::credential("splunk destination", "token", &c.token, secrets)?;
     let config = super::http::agent_config(c.tls.as_ref(), secrets)?;

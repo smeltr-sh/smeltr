@@ -35,9 +35,9 @@ use rdkafka::util::Timeout;
 use regex::Regex;
 
 use crate::io::batch_wait::BatchWait;
+use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{KafkaSourceConfig, StartPosition};
 use crate::io::{IoError, PartitionLag, SourceRecord, TopicPartition};
-use crate::topology::secrets::HeldSecrets;
 
 use super::{
     CLIENT_ID, ClientSizing, DECOMPRESS_SLACK_QUARTERS, FETCH_EXPANSION, FETCHED_RECORD_BYTES, LAG_QUERY_TIMEOUT,
