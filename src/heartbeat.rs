@@ -111,7 +111,7 @@ pub(crate) enum FieldValueDto {
 
 impl From<&crate::logs::Event> for LogDto {
     fn from(event: &crate::logs::Event) -> LogDto {
-        use crate::runtime::truncate;
+        use crate::runtime::refusals::truncate;
         LogDto {
             seq: event.seq,
             timestamp_ms: event
@@ -204,7 +204,7 @@ impl FieldValueDto {
     /// A value cut to what the wire carries. Only a string can be long; a number is a number.
     fn bounded(value: &crate::logs::Value) -> FieldValueDto {
         match value {
-            crate::logs::Value::Str(s) => FieldValueDto::Str(crate::runtime::truncate(s, MAX_TEXT_LEN)),
+            crate::logs::Value::Str(s) => FieldValueDto::Str(crate::runtime::refusals::truncate(s, MAX_TEXT_LEN)),
             other => FieldValueDto::from(other),
         }
     }
@@ -249,7 +249,7 @@ pub enum MetricValueDto {
 impl MetricValueDto {
     /// A text fact, cut to [`MAX_TEXT_LEN`]: a fact rides every heartbeat while it stands, so none is longer.
     pub(crate) fn text(fact: &str) -> MetricValueDto {
-        MetricValueDto::Text(crate::runtime::truncate(fact, MAX_TEXT_LEN))
+        MetricValueDto::Text(crate::runtime::refusals::truncate(fact, MAX_TEXT_LEN))
     }
 }
 

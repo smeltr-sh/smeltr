@@ -1501,10 +1501,10 @@ impl FlowResponse {
 
 /// The group label `registry::subject_key` stamps on every series subject.
 const GROUP_LABEL: &str = "group";
-/// `Reader::step`'s count of records read from the source (`runtime.rs`), the "in" of E2.
+/// `Reader::step`'s count of records read from the source (`runtime/reader.rs`), the "in" of E2.
 const ROWS_IN_METRIC: &str = "smeltr_rows_polled_total";
-/// `Transform::count_outcomes`' count of rows handed to a destination's queue (`runtime.rs`). The destination page
-/// calls these received: they are not yet acknowledged.
+/// `Transform::count_outcomes`' count of rows handed to a destination's queue (`runtime/transform.rs`). The destination
+/// page calls these received: they are not yet acknowledged.
 const ROWS_SENT_METRIC: &str = "smeltr_rows_sent_total";
 /// `egress::run`'s count of rows a destination has acknowledged (`egress.rs`), the "out" of E2 -- a real delivery,
 /// past `Dispatched::InFlight`.
@@ -1513,18 +1513,18 @@ const ROWS_DELIVERED_METRIC: &str = "smeltr_rows_delivered_total";
 /// `Source::lag` ever reports it, so a source that cannot is simply absent from this metric rather than reporting
 /// zero.
 const SOURCE_LAG_METRIC: &str = "smeltr_source_lag";
-/// `Transform::poll`'s payload bytes read, beside its row count (`runtime.rs`).
+/// `Transform::poll`'s payload bytes read, beside its row count (`runtime/transform.rs`).
 const BYTES_POLLED_METRIC: &str = "smeltr_bytes_polled_total";
-/// `Transform::count_outcomes`' count of rows each route's own condition matched (`runtime.rs`), labeled with the
-/// route's id.
+/// `Transform::count_outcomes`' count of rows each route's own condition matched (`runtime/transform.rs`), labeled with
+/// the route's id.
 const ROUTE_MATCHED_METRIC: &str = "smeltr_route_matched_total";
 /// `egress::note_delivered`'s bytes acknowledged, beside its row count: the weight of what a destination took.
 const BYTES_DELIVERED_METRIC: &str = "smeltr_bytes_delivered_total";
-/// `Transform::place_unmatched`'s count of rows no route on their source matched (`runtime.rs`), counted whether the
-/// deployment delivers them or drops them.
+/// `Transform::place_unmatched`'s count of rows no route on their source matched (`runtime/transform.rs`), counted
+/// whether the deployment delivers them or drops them.
 const ROWS_UNMATCHED_METRIC: &str = "smeltr_rows_unmatched_total";
 /// `Transform::divert_unprocessable`'s count of batches sent to each of the deployment's unprocessable destinations
-/// (`runtime.rs`) -- batches, not rows: nothing processed one, so it has no rows to count.
+/// (`runtime/transform.rs`) -- batches, not rows: nothing processed one, so it has no rows to count.
 const BATCHES_DLQ_METRIC: &str = "smeltr_batches_dlq_total";
 
 /// One label's value out of a series subject key (`registry::subject_key`'s output, opaque to `series` itself).
