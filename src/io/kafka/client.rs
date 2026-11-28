@@ -39,9 +39,9 @@ use crate::io::{IoError, PartitionLag, SourceRecord, TopicPartition};
 use crate::plan::topology::{HeldSecrets, KafkaSourceConfig, StartPosition};
 
 use super::{
-    CLIENT_ID, DECOMPRESS_SLACK_QUARTERS, FETCH_EXPANSION, FETCHED_RECORD_BYTES, LAG_QUERY_TIMEOUT,
-    LAG_SAMPLE_INTERVAL, MAX_POLL_INTERVAL, PLACE_TIMEOUT, STATS_INTERVAL, apply_client_config, fetch_request_bytes,
-    headers_of, least_fetch_request_bytes, named_brokers, queue_payload_bytes, queue_records, topic_pattern,
+    CLIENT_ID, ClientSizing, DECOMPRESS_SLACK_QUARTERS, FETCH_EXPANSION, FETCHED_RECORD_BYTES, LAG_QUERY_TIMEOUT,
+    LAG_SAMPLE_INTERVAL, MAX_POLL_INTERVAL, PLACE_TIMEOUT, STATS_INTERVAL, apply_client_config, headers_of,
+    topic_pattern,
 };
 
 /// How long the client thread waits in one poll: how soon it sees a stop, a subscription to send, or a reader that
@@ -257,34 +257,35 @@ fn instance_id(member: &str, place: usize) -> String {
         .collect()
 }
 
+/// Sets what bounds the memory `sizing` holds the client to.
+pub(super) fn set_sizing(client_config: &mut ClientConfig, sizing: ClientSizing) {
+    client_config
+        // The client's queue, before its records are routed to each source's inbox. Its bounds count payloads and
+        // records, and stop the next fetch, never one in flight (`ClientSizing::ceiling`).
+        .set(
+            "queued.max.messages.kbytes",
+            (sizing.queue_payload_bytes() / 1024).to_string(),
+        )
+        .set("queued.min.messages", sizing.queue_records().to_string())
+        // Both caps the same: one hot partition may fill a request.
+        .set("fetch.max.bytes", sizing.request().to_string())
+        .set("fetch.message.max.bytes", sizing.request().to_string());
+}
+
 /// The configuration every source reading `config` through one client shares: what makes two sources' clients the
 /// same client.
 fn client_config(config: &KafkaSourceConfig, secrets: &HeldSecrets) -> Result<ClientConfig, IoError> {
-    let request = fetch_request_bytes(
-        config.fetch_bytes,
-        named_brokers(&config.brokers),
-        least_fetch_request_bytes(&config.props),
-    );
     let mut client_config = ClientConfig::new();
+    set_sizing(&mut client_config, ClientSizing::of(config));
     client_config
         .set("bootstrap.servers", &config.brokers)
         .set("group.id", &config.group_id)
         // The runtime commits explicitly, once a batch's destinations have all flushed (design doc, Runtime
         // stages).
         .set("enable.auto.commit", "false")
-        // The client's queue, before its records are routed to each source's inbox. Its bounds count payloads and
-        // records, and stop the next fetch, never one in flight (`consumer_ceiling`).
-        .set(
-            "queued.max.messages.kbytes",
-            (queue_payload_bytes(config.fetch_bytes) / 1024).to_string(),
-        )
-        .set("queued.min.messages", queue_records(config.fetch_bytes).to_string())
         // librdkafka's default waits a second to fetch again once that queue is full, which idles a source whose
         // transform drains it in less: Kafka passthrough on one core went from 181k to 306k rows a second.
         .set("fetch.queue.backoff.ms", "10")
-        // Both caps the same: one hot partition may fill a request.
-        .set("fetch.max.bytes", request.to_string())
-        .set("fetch.message.max.bytes", request.to_string())
         // What the client received, for `Routes::stats` to weigh against what it took.
         .set("statistics.interval.ms", STATS_INTERVAL.as_millis().to_string())
         .set("max.poll.interval.ms", MAX_POLL_INTERVAL.as_millis().to_string())
@@ -338,7 +339,7 @@ impl Client {
         let routes = Routes(Arc::new(RoutesInner {
             group: config.group_id.clone(),
             brokers: config.brokers.clone(),
-            named: named_brokers(&config.brokers),
+            named: ClientSizing::of(config).brokers,
             ..RoutesInner::default()
         }));
         let ticket = super::kerberos::hold(client_config)?;
@@ -870,7 +871,7 @@ struct RoutesInner {
     /// Every record the client thread took off librdkafka, counted at its payload and key, the slack of the buffer they
     /// were decompressed into ([`DECOMPRESS_SLACK_QUARTERS`]) and librdkafka's record for it, [`FETCHED_RECORD_BYTES`].
     taken: AtomicU64,
-    /// The brokers the bootstrap list names: what the client's memory is sized for (`io::kafka::consumer_ceiling`).
+    /// The brokers the bootstrap list names: what the client's memory is sized for (`io::kafka::ClientSizing::ceiling`).
     named: usize,
     /// What `stats` last weighed.
     expansion: Mutex<Expansion>,

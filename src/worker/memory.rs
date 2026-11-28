@@ -85,11 +85,7 @@ pub(super) fn source_parts<'a>(sources: impl IntoIterator<Item = &'a SourceConfi
             parts.push(Part::source(
                 source,
                 "kafka client",
-                crate::io::kafka::consumer_ceiling(
-                    k.fetch_bytes,
-                    crate::io::kafka::named_brokers(&k.brokers),
-                    crate::io::kafka::least_fetch_request_bytes(&k.props),
-                ),
+                crate::io::kafka::ClientSizing::of(k).ceiling(),
             ));
         }
     }
@@ -392,7 +388,7 @@ pub(super) fn queue_charge(kind: &DestinationKind) -> usize {
 struct FetchClaims {
     /// Each source's claim, in the order given.
     claims: Vec<Claim>,
-    /// What each client to many brokers can hold beyond its `fetchBytes` (`io::kafka::consumer_floor_bytes`), summed:
+    /// What each client to many brokers can hold beyond its `fetchBytes` (`io::kafka::ClientSizing::floor`), summed:
     /// set aside before any claim is sized.
     floor: u64,
 }
@@ -409,9 +405,7 @@ fn fetch_claims<'a>(sources: impl IntoIterator<Item = &'a SourceKind>) -> FetchC
             let client: u64 = match kind {
                 SourceKind::Kafka(k) if !clients.iter().any(|c| one_client(c, k)) => {
                     clients.push(k);
-                    let least = crate::io::kafka::least_fetch_request_bytes(&k.props);
-                    floor += crate::io::kafka::consumer_floor_bytes(crate::io::kafka::named_brokers(&k.brokers), least)
-                        as u64;
+                    floor += crate::io::kafka::ClientSizing::of(k).floor() as u64;
                     2
                 }
                 _ => 0,
@@ -605,7 +599,10 @@ mod tests {
 
     /// What the bundle fixes: the process, the source's client and inbox, and the stated buffer.
     fn fixed() -> usize {
-        2 * BASELINE_BYTES + 64 * MIB + crate::io::kafka::consumer_ceiling(64 * MIB, 1, 1_000_000) + 8 * MIB
+        let SourceKind::Kafka(k) = &bundle().sources[0].kind else {
+            panic!("a Kafka source")
+        };
+        2 * BASELINE_BYTES + 64 * MIB + crate::io::kafka::ClientSizing::of(k).ceiling() + 8 * MIB
     }
 
     #[test]
@@ -699,8 +696,10 @@ mod tests {
         .expect("the bundle loads")
         .topology;
         let delivered = every(&topology);
-        let left =
-            1024 * MIB - 2 * BASELINE_BYTES - 4 * MIB - SENDERS - crate::io::kafka::consumer_floor_bytes(2, 1_000_000);
+        let SourceKind::Kafka(k) = &topology.sources[0].kind else {
+            panic!("a Kafka source")
+        };
+        let left = 1024 * MIB - 2 * BASELINE_BYTES - 4 * MIB - SENDERS - crate::io::kafka::ClientSizing::of(k).floor();
         let fitted = fit(&mut topology, &delivered, 0, 1024 * MIB, 8, None);
         let SourceKind::Kafka(k) = &topology.sources[0].kind else {
             panic!("a Kafka source")

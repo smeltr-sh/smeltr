@@ -1263,7 +1263,7 @@ const FETCHED_RECORD_BYTES: usize = 320;
 
 /// The least a fetch request may carry: librdkafka refuses one below `message.max.bytes`, which is 1,000,000 unless
 /// the operator's `props` set it.
-pub(crate) fn least_fetch_request_bytes(props: &KafkaProps) -> usize {
+fn least_fetch_request_bytes(props: &KafkaProps) -> usize {
     props
         .literal
         .iter()
@@ -1272,47 +1272,69 @@ pub(crate) fn least_fetch_request_bytes(props: &KafkaProps) -> usize {
         .unwrap_or(DEFAULT_BATCH_BYTES)
 }
 
-/// The brokers a client's bootstrap list names, one at least. A cluster with more brokers than it names fetches from
-/// each of them, and can hold more than [`consumer_ceiling`].
-pub(crate) fn named_brokers(brokers: &str) -> usize {
+/// The brokers a client's bootstrap list names, one at least.
+fn named_brokers(brokers: &str) -> usize {
     brokers.split(',').filter(|b| !b.trim().is_empty()).count().max(1)
-}
-
-/// Bytes one fetch request to one broker may carry. Half of the client's ceiling is for the fetches in flight, one per
-/// broker, each as large as [`FETCH_EXPANSION`] times its wire bytes once it arrives.
-fn fetch_request_bytes(fetch_bytes: usize, brokers: usize, least: usize) -> usize {
-    (fetch_bytes / 2 / (brokers * FETCH_EXPANSION)).max(least)
 }
 
 /// The bytes a decompressed buffer can hold for each four bytes of records in it: librdkafka grows it by three quarters
 /// of its size at a time, so it can hold three quarters more than its records, seven quarters in all.
 const DECOMPRESS_SLACK_QUARTERS: usize = 7;
 
-/// The decompressed payload librdkafka's queue may hold before it stops fetching: as much as fills a quarter of
-/// `fetchBytes` once its buffers' slack is counted. librdkafka's own record for each message takes the other quarter
-/// ([`queue_records`], at [`FETCHED_RECORD_BYTES`] each), and both bounds can be full at once.
-fn queue_payload_bytes(fetch_bytes: usize) -> usize {
-    fetch_bytes / DECOMPRESS_SLACK_QUARTERS
+/// How a Kafka source's client is sized from its `fetchBytes`: the request it asks of each broker, its queue's bounds,
+/// and the most it holds.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ClientSizing {
+    fetch_bytes: usize,
+    /// The brokers the bootstrap list names. A cluster with more brokers than it names fetches from each of them, and
+    /// can hold more than [`ClientSizing::ceiling`].
+    brokers: usize,
+    /// The least a fetch request may carry ([`least_fetch_request_bytes`]).
+    least: usize,
 }
 
-/// The records librdkafka's queue may hold before it stops fetching: as many as a quarter of `fetchBytes` holds at
-/// [`FETCHED_RECORD_BYTES`] each, within librdkafka's range for `queued.min.messages`.
-fn queue_records(fetch_bytes: usize) -> usize {
-    (fetch_bytes / 4 / FETCHED_RECORD_BYTES).clamp(1, 10_000_000)
-}
+impl ClientSizing {
+    pub(crate) fn of(config: &KafkaSourceConfig) -> Self {
+        Self {
+            fetch_bytes: config.fetch_bytes,
+            brokers: named_brokers(&config.brokers),
+            least: least_fetch_request_bytes(&config.props),
+        }
+    }
 
-/// The most a Kafka source's client reading with `fetch_bytes` from `brokers` named brokers holds: its queue, at half
-/// of `fetchBytes` with the records and buffers behind it, and the fetch in flight to each broker, at
-/// [`FETCH_EXPANSION`] times its wire bytes. Only the queue's bounds stop a fetch, so both halves can be full at once.
-/// It is `fetchBytes` unless the least request outweighs the share of it each broker would get.
-pub(crate) fn consumer_ceiling(fetch_bytes: usize, brokers: usize, least: usize) -> usize {
-    fetch_bytes / 2 + brokers * fetch_request_bytes(fetch_bytes, brokers, least) * FETCH_EXPANSION
-}
+    /// Bytes one fetch request to one broker may carry. Half of the client's ceiling is for the fetches in flight, one
+    /// per broker, each as large as [`FETCH_EXPANSION`] times its wire bytes once it arrives.
+    fn request(self) -> usize {
+        (self.fetch_bytes / 2 / (self.brokers * FETCH_EXPANSION)).max(self.least)
+    }
 
-/// What [`consumer_ceiling`] can hold beyond `fetchBytes` for `brokers` named brokers, at most, whatever `fetchBytes` is:
-/// the least request in flight to each.
-pub(crate) fn consumer_floor_bytes(brokers: usize, least: usize) -> usize {
-    brokers * least * FETCH_EXPANSION
+    /// The decompressed payload librdkafka's queue may hold before it stops fetching: as much as fills a quarter of
+    /// `fetchBytes` once its buffers' slack is counted. librdkafka's own record for each message takes the other
+    /// quarter ([`ClientSizing::queue_records`], at [`FETCHED_RECORD_BYTES`] each), and both bounds can be full at
+    /// once.
+    fn queue_payload_bytes(self) -> usize {
+        self.fetch_bytes / DECOMPRESS_SLACK_QUARTERS
+    }
+
+    /// The records librdkafka's queue may hold before it stops fetching: as many as a quarter of `fetchBytes` holds at
+    /// [`FETCHED_RECORD_BYTES`] each, within librdkafka's range for `queued.min.messages`.
+    fn queue_records(self) -> usize {
+        (self.fetch_bytes / 4 / FETCHED_RECORD_BYTES).clamp(1, 10_000_000)
+    }
+
+    /// The most the client holds: its queue, at half of `fetchBytes` with the records and buffers behind it, and the
+    /// fetch in flight to each broker, at [`FETCH_EXPANSION`] times its wire bytes. Only the queue's bounds stop a
+    /// fetch, so both halves can be full at once. It is `fetchBytes` unless the least request outweighs the share of it
+    /// each broker would get.
+    pub(crate) fn ceiling(self) -> usize {
+        self.fetch_bytes / 2 + self.brokers * self.request() * FETCH_EXPANSION
+    }
+
+    /// What [`ClientSizing::ceiling`] can hold beyond `fetchBytes`, at most, whatever `fetchBytes` is: the least
+    /// request in flight to each broker.
+    pub(crate) fn floor(self) -> usize {
+        self.brokers * self.least * FETCH_EXPANSION
+    }
 }
 
 /// The Kafka message ceiling: the topic's effective `max.message.bytes`, asked before the producer is built, with
@@ -1724,25 +1746,24 @@ mod tests {
     #[test]
     fn a_consumer_holds_fetch_bytes_split_between_its_queue_and_each_brokers_fetch() {
         let fetch = 240 << 20;
-        assert_eq!(fetch_request_bytes(fetch, 1, DEFAULT_BATCH_BYTES), 10 << 20);
-        assert_eq!(fetch_request_bytes(fetch, 5, DEFAULT_BATCH_BYTES), 2 << 20);
-        assert_eq!(consumer_ceiling(fetch, 1, DEFAULT_BATCH_BYTES), fetch);
-        assert_eq!(consumer_ceiling(fetch, 5, DEFAULT_BATCH_BYTES), fetch);
+        let sized = |fetch_bytes, brokers| ClientSizing {
+            fetch_bytes,
+            brokers,
+            least: DEFAULT_BATCH_BYTES,
+        };
+        assert_eq!(sized(fetch, 1).request(), 10 << 20);
+        assert_eq!(sized(fetch, 5).request(), 2 << 20);
+        assert_eq!(sized(fetch, 1).ceiling(), fetch);
+        assert_eq!(sized(fetch, 5).ceiling(), fetch);
         assert_eq!(
-            fetch_request_bytes(fetch, 100, DEFAULT_BATCH_BYTES),
+            sized(fetch, 100).request(),
             DEFAULT_BATCH_BYTES,
             "librdkafka takes no request below a message"
         );
-        assert_eq!(
-            consumer_ceiling(fetch, 100, DEFAULT_BATCH_BYTES),
-            fetch / 2 + consumer_floor_bytes(100, DEFAULT_BATCH_BYTES)
-        );
-        assert!(
-            consumer_ceiling(4 << 20, 1, DEFAULT_BATCH_BYTES)
-                <= (4 << 20) + consumer_floor_bytes(1, DEFAULT_BATCH_BYTES)
-        );
-        let queue =
-            queue_payload_bytes(fetch) * DECOMPRESS_SLACK_QUARTERS / 4 + queue_records(fetch) * FETCHED_RECORD_BYTES;
+        assert_eq!(sized(fetch, 100).ceiling(), fetch / 2 + sized(fetch, 100).floor());
+        assert!(sized(4 << 20, 1).ceiling() <= (4 << 20) + sized(4 << 20, 1).floor());
+        let queue = sized(fetch, 1).queue_payload_bytes() * DECOMPRESS_SLACK_QUARTERS / 4
+            + sized(fetch, 1).queue_records() * FETCHED_RECORD_BYTES;
         assert!(
             queue <= fetch / 2,
             "the queue's two bounds, both full, hold half of `fetchBytes`"
@@ -1763,19 +1784,17 @@ mod tests {
             for fetch in [crate::config_file::FetchBytes::MIN, crate::config_file::FetchBytes::MAX] {
                 for brokers in [1, 100] {
                     let least = least_fetch_request_bytes(&props);
-                    let request = fetch_request_bytes(fetch, brokers, least);
+                    let sizing = ClientSizing {
+                        fetch_bytes: fetch,
+                        brokers,
+                        least,
+                    };
                     let mut config = ClientConfig::new();
                     config
                         .set("bootstrap.servers", "127.0.0.1:1")
                         .set("group.id", "g")
-                        .set("message.max.bytes", least.to_string())
-                        .set(
-                            "queued.max.messages.kbytes",
-                            (queue_payload_bytes(fetch) / 1024).to_string(),
-                        )
-                        .set("queued.min.messages", queue_records(fetch).to_string())
-                        .set("fetch.max.bytes", request.to_string())
-                        .set("fetch.message.max.bytes", request.to_string());
+                        .set("message.max.bytes", least.to_string());
+                    client::set_sizing(&mut config, sizing);
                     config.create_native_config().expect("librdkafka accepts the bounds");
                 }
             }

@@ -305,7 +305,7 @@ pub const RESERVED_KAFKA_PROPS: &[(&str, &str)] = &[
         "queue.buffering.max.messages",
         "set to its maximum, so this destination's `bufferBytes` field bounds the queue",
     ),
-    // Each broker's fetch is sized so what it holds once it arrives stays within that field (`io::kafka::consumer_ceiling`).
+    // Each broker's fetch is sized so what it holds once it arrives stays within that field (`io::kafka::ClientSizing::ceiling`).
     ("fetch.max.bytes", "set from this source's `fetchBytes` field"),
     // librdkafka refuses a fetch larger than the message that carries it.
     (
