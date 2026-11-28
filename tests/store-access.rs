@@ -6,9 +6,8 @@
 //! into that object.
 
 use serde_json::{Map, Value, json};
-use smeltr::plan::topology::{
-    AzureAccess, AzureCredential, GcsAccess, HeldSecrets, S3Access, SecretRef, SftpAccess, SftpCredential,
-};
+use smeltr::io::secrets::HeldSecrets;
+use smeltr::io::settings::{AzureAccess, AzureCredential, GcsAccess, S3Access, SecretRef, SftpAccess, SftpCredential};
 
 pub use crate::harness::destination::{Broken, Reached, check_save, connector_secrets, refusals};
 use crate::harness::fuzz::Rng;

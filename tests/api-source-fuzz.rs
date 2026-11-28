@@ -17,11 +17,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use smeltr::io::{CommitMap, Source, SourceRecord, TopicPartition, build_source};
-use smeltr::plan::topology::{
-    Api, ApiMethod, ApiRecords, ApiSourceConfig, AppProof, AppSignIn, HeldSecrets, HttpApiConfig, ListStart,
-    OktaLogsConfig, OktaSignIn, SecretRef, Since, SourceKind, TokenAt,
+use smeltr::io::secrets::HeldSecrets;
+use smeltr::io::settings::{
+    Api, ApiMethod, ApiRecords, ApiSourceConfig, AppProof, AppSignIn, HttpApiConfig, ListStart, OktaLogsConfig,
+    OktaSignIn, SecretRef, Since, SourceKind, TokenAt,
 };
+use smeltr::io::{CommitMap, Source, SourceRecord, TopicPartition, build_source};
 
 use crate::harness::fuzz::{self, Coverage, Rng};
 

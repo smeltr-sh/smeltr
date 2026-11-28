@@ -15,11 +15,12 @@ use object_store::path::Path;
 use object_store::{Attribute, Attributes, ObjectStore, ObjectStoreExt};
 use smeltr::core::column::DataType;
 use smeltr::io::parquet::{Chunk, Columns};
-use smeltr::io::{BatchId, Destination, Dispatched, OwnedRecord};
-use smeltr::plan::compile::Plan;
-use smeltr::plan::topology::{
+use smeltr::io::settings::{
     Cloud, Compression, Newlines, ObjectFormat, ObjectsDestinationConfig, Records, S3Access, S3Store,
 };
+use smeltr::io::settings::{GzipLevel, IgzipLevel};
+use smeltr::io::{BatchId, Destination, Dispatched, OwnedRecord};
+use smeltr::plan::compile::Plan;
 
 /// The destination is the same for every cloud; S3 stands in for them all.
 fn config(format: ObjectFormat, compression: Compression) -> ObjectsDestinationConfig {
@@ -36,7 +37,8 @@ fn config(format: ObjectFormat, compression: Compression) -> ObjectsDestinationC
         tls: None,
         in_flight: 1,
         max_object_bytes: 1024 * 1024,
-        buffer_bytes: 1024 * 1024,
+        // Twice what a zstd stream at level 3 holds.
+        buffer_bytes: 8 * 1024 * 1024,
         stall_after: Duration::from_secs(5),
         file_interval: Duration::from_secs(60),
     }
@@ -175,7 +177,10 @@ fn decode(codec: Compression, bytes: &[u8]) -> Vec<u8> {
 /// format writes every route's rows alike.
 #[test]
 fn each_prefix_gets_an_object_of_its_own() {
-    let mut f = fixture(&config(ObjectFormat::Ndjson, Compression::Gzip(6)));
+    let mut f = fixture(&config(
+        ObjectFormat::Ndjson,
+        Compression::Gzip(GzipLevel::Igzip(IgzipLevel::DEFAULT)),
+    ));
     let refused = f.deliver(vec![
         row(r#"{"n":1}"#, Some("a/")),
         row(r#"{"n":2}"#, Some("b/")),
@@ -235,7 +240,7 @@ type LineCase<'a> = (ObjectFormat, &'a str, &'a str, Vec<OwnedRecord>, Vec<&'a [
 #[test]
 fn every_line_format_and_codec_names_types_and_reads_back() {
     let bytes = ObjectFormat::Bytes {
-        field: smeltr::plan::topology::SOURCE_BYTES.into(),
+        field: smeltr::plan::fields::SOURCE_BYTES.into(),
         newlines: Newlines::Escape,
     };
     let formats: [LineCase; 4] = [
@@ -280,7 +285,11 @@ fn every_line_format_and_codec_names_types_and_reads_back() {
     for (format, stem, plain_type, rows, lines) in formats {
         for (codec, suffix, packed_type) in [
             (Compression::None, "", plain_type),
-            (Compression::Gzip(6), ".gz", "application/gzip"),
+            (
+                Compression::Gzip(GzipLevel::Igzip(IgzipLevel::DEFAULT)),
+                ".gz",
+                "application/gzip",
+            ),
             (Compression::Snappy, ".sz", "application/x-snappy-framed"),
             (Compression::Lz4(0), ".lz4", "application/x-lz4"),
             (Compression::Zstd(3), ".zst", "application/zstd"),
@@ -392,7 +401,7 @@ fn source_bytes(bytes: &[u8]) -> OwnedRecord {
 #[test]
 fn a_source_bytes_object_holds_them_unmodified() {
     let raw = ObjectFormat::Bytes {
-        field: smeltr::plan::topology::SOURCE_BYTES.into(),
+        field: smeltr::plan::fields::SOURCE_BYTES.into(),
         newlines: Newlines::Escape,
     };
     let mut f = fixture(&config(raw, Compression::None));
@@ -407,7 +416,7 @@ fn a_source_bytes_object_holds_them_unmodified() {
 #[test]
 fn a_source_bytes_object_may_refuse_line_breaks() {
     let raw = ObjectFormat::Bytes {
-        field: smeltr::plan::topology::SOURCE_BYTES.into(),
+        field: smeltr::plan::fields::SOURCE_BYTES.into(),
         newlines: Newlines::Refuse,
     };
     let mut f = fixture(&config(raw, Compression::None));
@@ -488,7 +497,10 @@ fn batches_within_the_interval_share_one_line_object() {
         (ObjectFormat::Ndjson, "{\"n\":1}\n{\"n\":2}\n{\"n\":3}\n"),
         (ObjectFormat::Json, "[{\"n\":1},{\"n\":2},{\"n\":3}]\n"),
     ] {
-        let mut f = fixture(&config(format.clone(), Compression::Gzip(6)));
+        let mut f = fixture(&config(
+            format.clone(),
+            Compression::Gzip(GzipLevel::Igzip(IgzipLevel::DEFAULT)),
+        ));
         assert!(f.hand_over(1, vec![row(r#"{"n":1}"#, None)]).is_empty());
         assert!(
             f.hand_over(2, vec![row(r#"{"n":2}"#, None), row(r#"{"n":3}"#, None)])
@@ -588,7 +600,10 @@ fn a_parquet_object_holds_the_records_columns() {
     let chunk = harness::cut(&plan, &[r#"{"n":1,"msg":"a"}"#, r#"{"n":2,"smeltr":5}"#, r#"{"n":3}"#]);
     let record = harness::record(&plan);
     let mut f = writing(
-        &config(ObjectFormat::Parquet { native_variants: false }, Compression::Gzip(6)),
+        &config(
+            ObjectFormat::Parquet { native_variants: false },
+            Compression::Gzip(GzipLevel::Zlib(6)),
+        ),
         &record,
     );
     let refused = f.hand_over(0, (0..3).map(|at| cut_row(&chunk, at, None)).collect());
@@ -765,7 +780,13 @@ fn a_csv_object_holds_the_records_leaves() {
         ],
     );
     let record = harness::record(&plan);
-    let mut f = writing(&config(ObjectFormat::Csv, Compression::Gzip(6)), &record);
+    let mut f = writing(
+        &config(
+            ObjectFormat::Csv,
+            Compression::Gzip(GzipLevel::Igzip(IgzipLevel::DEFAULT)),
+        ),
+        &record,
+    );
     let refused = f.hand_over(0, (0..2).map(|at| cut_row(&chunk, at, None)).collect());
     assert!(refused.is_empty(), "{refused:?}");
     assert_eq!(f.finish(), [0]);
