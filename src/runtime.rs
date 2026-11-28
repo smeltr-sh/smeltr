@@ -1216,47 +1216,44 @@ impl Transform {
                 stall_after: destination.stall_after(),
                 hold_reported: false,
             };
-            // Asked before `send`, which drops the rows it has no room for: kept, they wait for room without the
-            // pipelines running again. Every pool thread is woken when room frees, so a batch run again for each
-            // would be run once per thread. An unprocessable batch keeps none: its answer is made again cheaply.
-            if !these.is_empty() && !destination.has_room(bytes) {
-                rows.insert(dest_id, these);
-                let processed = (!unprocessable).then(|| Processed {
-                    dests: dests[at..].to_vec(),
-                    rows,
-                    outcomes,
-                });
-                self.lanes[lane].park_waiting(id, records, waiting, unprocessable, processed);
-                return Ok(HandOff::Parked);
-            }
-            match self.destinations[i].destination.send(id, Cow::Owned(these)) {
-                // Room taken since `has_room` was asked: the rows come back and wait for room as above. Running the
-                // pipelines again would cost a batch's transform each time two threads race for the same room.
-                Ok((Dispatched::NoRoom { bytes, rows: these }, _)) => {
-                    rows.insert(dest_id, these);
-                    let processed = (!unprocessable).then(|| Processed {
-                        dests: dests[at..].to_vec(),
-                        rows,
-                        outcomes,
-                    });
-                    let waiting = Waiting { bytes, ..waiting };
-                    self.lanes[lane].park_waiting(id, records, waiting, unprocessable, processed);
-                    return Ok(HandOff::Parked);
+            // `has_room` is asked before `send`, so rows with no room wait for it without the pipelines running again.
+            // Every pool thread is woken when room frees, so a batch that ran its pipelines again on each wake would
+            // run them once per thread. An unprocessable batch keeps no rows: its answer is made again cheaply.
+            let (kept, bytes) = if !these.is_empty() && !destination.has_room(bytes) {
+                (these, bytes)
+            } else {
+                match self.destinations[i].destination.send(id, Cow::Owned(these)) {
+                    // `send` finds the room taken since `has_room` was asked and gives the rows back: they wait for room
+                    // the same way.
+                    Ok((Dispatched::NoRoom { bytes, rows }, _)) => (rows, bytes),
+                    Ok((dispatched, refused)) => {
+                        self.handed(lane, id, dest_id, dispatched, refused);
+                        continue;
+                    }
+                    Err(e) => {
+                        let dest_label = dest_id.to_string();
+                        self.metrics.incr(
+                            "smeltr_rows_send_failed_total",
+                            &[("destination", dest_label.as_str())],
+                            count,
+                        );
+                        // Only this batch is run again: the batches already handed over are egress's to re-send. A
+                        // destination earlier in this loop may already hold this one, so the re-run duplicates there,
+                        // as at-least-once delivery allows.
+                        self.lanes[lane].park_retry(id, records, unprocessable);
+                        return Err(e);
+                    }
                 }
-                Ok((dispatched, refused)) => self.handed(lane, id, dest_id, dispatched, refused),
-                Err(e) => {
-                    let dest_label = dest_id.to_string();
-                    self.metrics.incr(
-                        "smeltr_rows_send_failed_total",
-                        &[("destination", dest_label.as_str())],
-                        count,
-                    );
-                    // Only this batch: the ones already handed over are egress's to re-send. A destination earlier in
-                    // this loop may already hold it, and the re-run duplicates there -- at-least-once, as specified.
-                    self.lanes[lane].park_retry(id, records, unprocessable);
-                    return Err(e);
-                }
-            }
+            };
+            rows.insert(dest_id, kept);
+            let processed = (!unprocessable).then(|| Processed {
+                dests: dests[at..].to_vec(),
+                rows,
+                outcomes,
+            });
+            let waiting = Waiting { bytes, ..waiting };
+            self.lanes[lane].park_waiting(id, records, waiting, unprocessable, processed);
+            return Ok(HandOff::Parked);
         }
         Ok(HandOff::Delivered(outcomes))
     }
