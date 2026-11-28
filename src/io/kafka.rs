@@ -79,9 +79,9 @@ const MESSAGE_CEILING_TIMEOUT: Duration = Duration::from_secs(5);
 /// librdkafka's own `batch.size` and `message.max.bytes`. A producer keeps this batch unless its broker takes less.
 const DEFAULT_BATCH_BYTES: usize = 1_000_000;
 
-/// What librdkafka holds for each queued record beyond its payload and key. librdkafka's own
-/// bounds count payloads alone, or records whatever their size, so the producer counts each record at this much more
-/// against its share of `bufferBytes` (`RecordCost`). `per_message_overhead` keeps it true across librdkafka upgrades.
+/// What librdkafka holds for each queued record beyond its payload and key, part of what the record costs
+/// (`RecordCost::queued`). librdkafka's own bounds count payloads alone, or records whatever their size.
+/// `per_message_overhead` keeps it true across librdkafka upgrades.
 const MESSAGE_OVERHEAD_BYTES: usize = 225;
 
 /// librdkafka's defaults for `message.copy.max.bytes` and `batch.num.messages`.
@@ -96,6 +96,11 @@ const REQUEST_RECORD_BYTES: usize = 36;
 /// for one piece per two records it may carry, and ten more pieces.
 const REQUEST_PIECE_BYTES: usize = 72;
 
+/// How many batches' worth of a request's buffer is resident at most, where `message.max.bytes` allows a larger one.
+/// librdkafka sizes the buffer up to `message.max.bytes` but fills only one batch of it. Measured, not read from
+/// librdkafka: at an 8 MB limit and a 1 MB batch, a request held about twice its batch.
+const REQUEST_BATCHES: usize = 2;
+
 /// The most memory an allocation of `bytes` takes: jemalloc rounds a size up to one of four sizes between each power
 /// of two and the next, so by less than a quarter.
 fn allocated(bytes: usize) -> usize {
@@ -104,8 +109,8 @@ fn allocated(bytes: usize) -> usize {
 
 /// What a record costs the producer's share of `bufferBytes` while librdkafka holds it, measured as the memory it
 /// takes. librdkafka holds the record in its queue until its delivery report, and in the request that carries it until
-/// the broker answers. Each request allocates a buffer as large as `message.max.bytes` whenever it may copy payloads
-/// into it (`message.copy.max.bytes` above 0), however much of it the request fills, and a record pays its share of it:
+/// the broker answers. Each request holds a buffer as large as `message.max.bytes`, up to `REQUEST_BATCHES` batches,
+/// whenever it may copy payloads into it (`message.copy.max.bytes` above 0), and a record pays its share of it:
 /// its fraction of a batch's bytes (`batch.size`) or of a batch's records (`batch.num.messages`), whichever is larger.
 /// A compressed request also holds the compressed batch, which is never larger than what it compresses, since
 /// librdkafka sends a batch uncompressed when compressing would grow it. `per_message_overhead` and
@@ -139,14 +144,15 @@ impl RecordCost {
             .and_then(|bytes| bytes.parse::<usize>().ok())
             .unwrap_or(DEFAULT_COPY_MAX_BYTES)
             > 0;
+        let batch_bytes = size("batch.size", DEFAULT_BATCH_BYTES).min(message_bytes);
         let buffer = if copies {
-            message_bytes
+            message_bytes.min(REQUEST_BATCHES * batch_bytes)
         } else {
             (REQUEST_RECORD_BYTES * batch_records).min(message_bytes)
         };
         RecordCost {
             request_bytes: allocated(buffer + (batch_records / 2 + 10) * REQUEST_PIECE_BYTES),
-            batch_bytes: size("batch.size", DEFAULT_BATCH_BYTES).min(message_bytes),
+            batch_bytes,
             batch_records,
             compressed: compression != crate::io::settings::Compression::None,
         }
@@ -1791,6 +1797,14 @@ mod tests {
         assert_eq!(request_sizes(usize::MAX), (MAX_MESSAGE_BYTES, DEFAULT_BATCH_BYTES));
     }
 
+    /// This process's resident memory, read from `/proc/self/status`.
+    #[cfg(target_os = "linux")]
+    fn resident() -> usize {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let line = status.lines().find(|l| l.starts_with("VmRSS:")).unwrap();
+        line.split_whitespace().nth(1).unwrap().parse::<usize>().unwrap() * 1024
+    }
+
     /// What a queued record costs is no more than `RecordCost::queued` counts it at: librdkafka's own share of a
     /// record, and its delivery tag, measured as the resident memory a queue of one-byte records takes. Queued for a
     /// broker that is never reached, so every record stays queued. A librdkafka that holds more per record fails it.
@@ -1800,11 +1814,6 @@ mod tests {
     #[test]
     fn per_message_overhead() {
         const RECORDS: usize = 500_000;
-        fn resident() -> usize {
-            let status = std::fs::read_to_string("/proc/self/status").unwrap();
-            let line = status.lines().find(|l| l.starts_with("VmRSS:")).unwrap();
-            line.split_whitespace().nth(1).unwrap().parse::<usize>().unwrap() * 1024
-        }
         let tracker = DeliveryTracker {
             state: Arc::default(),
             metrics: MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "test"),
@@ -1897,7 +1906,11 @@ mod tests {
             RecordCost::of(&config, compression)
         };
         let larger = cost(&[("message.max.bytes", "10000000")], Compression::None);
-        assert_eq!(larger.request_bytes, allocated(10_000_000 + 5010 * REQUEST_PIECE_BYTES));
+        assert_eq!(
+            larger.request_bytes,
+            allocated(REQUEST_BATCHES * 1_000_000 + 5010 * REQUEST_PIECE_BYTES),
+            "a larger limit than the batch holds `REQUEST_BATCHES` batches of buffer"
+        );
         assert_eq!(
             larger.batch_bytes, DEFAULT_BATCH_BYTES,
             "the batch stays at `batch.size`"
@@ -1921,191 +1934,194 @@ mod tests {
         }
     }
 
-    /// The environment variables that make a second run of `requests_in_flight_hold_what_records_are_counted_at`
-    /// measure one record size and codec, and a third run host the broker the second produces to.
-    const MEASURE_IN_FLIGHT: &str = "SMELTR_TEST_MEASURE_IN_FLIGHT";
-    const HOST_SLOW_BROKER: &str = "SMELTR_TEST_HOST_SLOW_BROKER";
-
-    /// The test whose further runs measure and host.
-    const IN_FLIGHT_TEST: &str = "io::kafka::tests::requests_in_flight_hold_what_records_are_counted_at";
-
-    /// The round trip the hosted broker takes once slowed: longer than any test waits, so every request stays in
-    /// flight.
-    const SLOW_ROUND_TRIP: Duration = Duration::from_secs(300);
-
-    /// How long a measurement waits for its requests to be in flight.
-    const IN_FLIGHT_DEADLINE: Duration = Duration::from_secs(60);
-
-    /// The run of the test that hosts the broker: a mock broker that prints its address, then answers slowly once
-    /// told to on stdin, until stdin closes. A process of its own, so what it holds of the requests it reads is not
-    /// the producer's.
-    fn host_slow_broker() {
-        use std::io::{BufRead, Write};
-        let mock = mock_cluster_with_topic("slow");
-        println!("bootstrap={}", mock.bootstrap_servers());
-        std::io::stdout().flush().unwrap();
-        let mut lines = std::io::stdin().lock().lines();
-        let _ = lines.next();
-        mock.broker_round_trip_time(1, SLOW_ROUND_TRIP).unwrap();
-        println!("slowed");
-        std::io::stdout().flush().unwrap();
-        for _ in lines {}
-    }
-
-    /// What a producer reports: the records its delivery reports have delivered, and the records in requests
-    /// awaiting an answer, as its last statistics said.
-    #[derive(Clone, Default)]
-    struct InFlight {
-        delivered: Arc<std::sync::atomic::AtomicUsize>,
-        waiting: Arc<std::sync::atomic::AtomicI64>,
-    }
-
-    impl ClientContext for InFlight {
-        fn stats(&self, stats: Statistics) {
-            let waiting = stats.brokers.values().map(|b| b.waitresp_msg_cnt).sum();
-            self.waiting.store(waiting, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
-
-    impl ProducerContext for InFlight {
-        type DeliveryOpaque = ();
-
-        fn delivery(&self, _: &DeliveryResult<'_>, _: ()) {
-            self.delivered.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
-
-    /// Starts this test again in a process of its own, with `env` set to `value` and its stdout piped.
-    fn run_again(env: &str, value: &str, stdin: std::process::Stdio) -> std::process::Child {
-        std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", IN_FLIGHT_TEST, "--nocapture"])
-            .env(env, value)
-            .stdin(stdin)
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap()
-    }
-
-    /// The run of the test that measures: prints the resident memory each record of `value_bytes` takes once 64 MiB
-    /// of them, produced with `codec`, are all in requests a broker has not answered, and what `RecordCost` counts.
+    /// The resident-memory measurements, which read `/proc/self/status`.
     #[cfg(target_os = "linux")]
-    fn measure_in_flight(value_bytes: usize, codec: &str) {
-        use std::io::{BufRead, Write};
-        use std::sync::atomic::Ordering::Relaxed;
-        fn resident() -> usize {
-            let status = std::fs::read_to_string("/proc/self/status").unwrap();
-            let line = status.lines().find(|l| l.starts_with("VmRSS:")).unwrap();
-            line.split_whitespace().nth(1).unwrap().parse::<usize>().unwrap() * 1024
+    mod in_flight {
+        use super::*;
+
+        /// The environment variables that make a second run of `requests_in_flight_hold_what_records_are_counted_at`
+        /// measure one record size, codec and `message.max.bytes`, and a third run host the broker the second produces to.
+        const MEASURE_IN_FLIGHT: &str = "SMELTR_TEST_MEASURE_IN_FLIGHT";
+        const HOST_SLOW_BROKER: &str = "SMELTR_TEST_HOST_SLOW_BROKER";
+
+        /// The test whose further runs measure and host.
+        const IN_FLIGHT_TEST: &str = "io::kafka::tests::in_flight::requests_in_flight_hold_what_records_are_counted_at";
+
+        /// The round trip the hosted broker takes once slowed: longer than any test waits, so every request stays in
+        /// flight.
+        const SLOW_ROUND_TRIP: Duration = Duration::from_secs(300);
+
+        /// How long a measurement waits for its requests to be in flight.
+        const IN_FLIGHT_DEADLINE: Duration = Duration::from_secs(60);
+
+        /// The run of the test that hosts the broker: a mock broker that prints its address, then answers slowly once
+        /// told to on stdin, until stdin closes. A process of its own, so what it holds of the requests it reads is not
+        /// the producer's.
+        fn host_slow_broker() {
+            use std::io::{BufRead, Write};
+            let mock = mock_cluster_with_topic("slow");
+            println!("bootstrap={}", mock.bootstrap_servers());
+            std::io::stdout().flush().unwrap();
+            let mut lines = std::io::stdin().lock().lines();
+            let _ = lines.next();
+            mock.broker_round_trip_time(1, SLOW_ROUND_TRIP).unwrap();
+            println!("slowed");
+            std::io::stdout().flush().unwrap();
+            for _ in lines {}
         }
-        let records = (64 << 20) / value_bytes;
-        let value = vec![b'x'; value_bytes];
-        let mut broker = run_again(HOST_SLOW_BROKER, "1", std::process::Stdio::piped());
-        let mut said = std::io::BufReader::new(broker.stdout.take().unwrap()).lines();
-        let mut next_said = |prefix: &str| {
-            said.by_ref()
-                .map(Result::unwrap)
-                .find_map(|l| l.strip_prefix(prefix).map(str::to_string))
-                .unwrap_or_else(|| panic!("the broker never said {prefix:?}"))
-        };
-        let bootstrap = next_said("bootstrap=");
-        let context = InFlight::default();
-        let mut config = ClientConfig::new();
-        config
-            .set("bootstrap.servers", &bootstrap)
-            .set("compression.type", codec)
-            .set("queue.buffering.max.messages", i32::MAX.to_string())
-            .set("queue.buffering.max.kbytes", i32::MAX.to_string())
-            .set("message.timeout.ms", "900000")
-            .set("request.timeout.ms", "900000")
-            .set("statistics.interval.ms", "50");
-        let compression = crate::io::settings::Compression::ALL
-            .into_iter()
-            .find(|c| c.as_property() == codec)
-            .unwrap();
-        let cost = RecordCost::of(&config, compression);
-        let producer: BaseProducer<InFlight> = config.create_with_context(context.clone()).unwrap();
-        let send = |producer: &BaseProducer<InFlight>| {
-            producer
-                .send(BaseRecord::<(), [u8], ()>::to("slow").payload(&value[..]))
-                .map_err(|(e, _)| e)
+
+        /// What a producer reports: the records its delivery reports have delivered, and the records in requests
+        /// awaiting an answer, as its last statistics said.
+        #[derive(Clone, Default)]
+        struct InFlight {
+            delivered: Arc<std::sync::atomic::AtomicUsize>,
+            waiting: Arc<std::sync::atomic::AtomicI64>,
+        }
+
+        impl ClientContext for InFlight {
+            fn stats(&self, stats: Statistics) {
+                let waiting = stats.brokers.values().map(|b| b.waitresp_msg_cnt).sum();
+                self.waiting.store(waiting, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+
+        impl ProducerContext for InFlight {
+            type DeliveryOpaque = ();
+
+            fn delivery(&self, _: &DeliveryResult<'_>, _: ()) {
+                self.delivered.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+
+        /// Starts this test again in a process of its own, with `env` set to `value` and its stdout piped.
+        fn run_again(env: &str, value: &str, stdin: std::process::Stdio) -> std::process::Child {
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", IN_FLIGHT_TEST, "--nocapture"])
+                .env(env, value)
+                .stdin(stdin)
+                .stdout(std::process::Stdio::piped())
+                .spawn()
                 .unwrap()
-        };
-        // One record delivered first, so the producer has the broker's metadata before its answers slow.
-        send(&producer);
-        let deadline = Instant::now() + IN_FLIGHT_DEADLINE;
-        while context.delivered.load(Relaxed) == 0 {
-            assert!(Instant::now() < deadline, "the first record was never delivered");
-            producer.poll(Duration::from_millis(10));
         }
-        let mut stdin = broker.stdin.take().unwrap();
-        writeln!(stdin, "slow").unwrap();
-        next_said("slowed");
-        let before = resident();
-        for _ in 0..records {
-            send(&producer);
-        }
-        while context.waiting.load(Relaxed) < records as i64 {
-            assert!(
-                Instant::now() < deadline,
-                "only {} of {records} records reached a request",
-                context.waiting.load(Relaxed)
-            );
-            producer.poll(Duration::from_millis(10));
-        }
-        let held = (resident() - before) / records;
-        drop(stdin);
-        broker.kill().unwrap();
-        broker.wait().unwrap();
-        println!("measured={held} counted={}", cost.held(value_bytes, 0));
-    }
 
-    /// A record whose request the broker has not answered holds no more than `RecordCost` counts it at, which is no
-    /// more than twice what it holds, for records small and large, copied into their request or not, compressed or not.
-    /// Each is measured as resident memory, as `per_message_overhead` is, in a run of this test of its own, with the
-    /// broker in another. A librdkafka that holds more per record fails it.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn requests_in_flight_hold_what_records_are_counted_at() {
-        use std::io::Read;
-        if std::env::var_os(HOST_SLOW_BROKER).is_some() {
-            return host_slow_broker();
+        /// The run of the test that measures: prints the resident memory each record of `value_bytes` takes once 64 MiB
+        /// of them, produced with `codec`, are all in requests a broker has not answered, and what `RecordCost` counts.
+        fn measure_in_flight(value_bytes: usize, codec: &str, message_bytes: usize) {
+            use std::io::{BufRead, Write};
+            use std::sync::atomic::Ordering::Relaxed;
+            let records = (64 << 20) / value_bytes;
+            let value = vec![b'x'; value_bytes];
+            let mut broker = run_again(HOST_SLOW_BROKER, "1", std::process::Stdio::piped());
+            let mut said = std::io::BufReader::new(broker.stdout.take().unwrap()).lines();
+            let mut next_said = |prefix: &str| {
+                said.by_ref()
+                    .map(Result::unwrap)
+                    .find_map(|l| l.strip_prefix(prefix).map(str::to_string))
+                    .unwrap_or_else(|| panic!("the broker never said {prefix:?}"))
+            };
+            let bootstrap = next_said("bootstrap=");
+            let context = InFlight::default();
+            let mut config = ClientConfig::new();
+            config
+                .set("bootstrap.servers", &bootstrap)
+                .set("compression.type", codec)
+                .set("queue.buffering.max.messages", i32::MAX.to_string())
+                .set("queue.buffering.max.kbytes", i32::MAX.to_string())
+                .set("message.timeout.ms", "900000")
+                .set("request.timeout.ms", "900000")
+                .set("statistics.interval.ms", "50")
+                .set("message.max.bytes", message_bytes.to_string());
+            let compression = crate::io::settings::Compression::ALL
+                .into_iter()
+                .find(|c| c.as_property() == codec)
+                .unwrap();
+            let cost = RecordCost::of(&config, compression);
+            let producer: BaseProducer<InFlight> = config.create_with_context(context.clone()).unwrap();
+            let send = |producer: &BaseProducer<InFlight>| {
+                producer
+                    .send(BaseRecord::<(), [u8], ()>::to("slow").payload(&value[..]))
+                    .map_err(|(e, _)| e)
+                    .unwrap()
+            };
+            // One record delivered first, so the producer has the broker's metadata before its answers slow.
+            send(&producer);
+            let deadline = Instant::now() + IN_FLIGHT_DEADLINE;
+            while context.delivered.load(Relaxed) == 0 {
+                assert!(Instant::now() < deadline, "the first record was never delivered");
+                producer.poll(Duration::from_millis(10));
+            }
+            let mut stdin = broker.stdin.take().unwrap();
+            writeln!(stdin, "slow").unwrap();
+            next_said("slowed");
+            let before = resident();
+            for _ in 0..records {
+                send(&producer);
+            }
+            let records_waiting = i64::try_from(records).unwrap();
+            while context.waiting.load(Relaxed) < records_waiting {
+                assert!(
+                    Instant::now() < deadline,
+                    "only {} of {records} records reached a request",
+                    context.waiting.load(Relaxed)
+                );
+                producer.poll(Duration::from_millis(10));
+            }
+            let held = (resident() - before) / records;
+            drop(stdin);
+            broker.kill().unwrap();
+            broker.wait().unwrap();
+            println!("measured={held} counted={}", cost.held(value_bytes, 0));
         }
-        if let Ok(case) = std::env::var(MEASURE_IN_FLIGHT) {
-            let (bytes, codec) = case.split_once(' ').unwrap();
-            return measure_in_flight(bytes.parse().unwrap(), codec);
-        }
-        for (bytes, codec) in [
-            (100, "none"),
-            (1000, "none"),
-            (20_000, "none"),
-            (70_000, "none"),
-            (1000, "lz4"),
-            (20_000, "lz4"),
-            (1000, "zstd"),
-        ] {
-            let mut run = run_again(
-                MEASURE_IN_FLIGHT,
-                &format!("{bytes} {codec}"),
-                std::process::Stdio::null(),
-            );
-            let mut said = String::new();
-            run.stdout.take().unwrap().read_to_string(&mut said).unwrap();
-            assert!(
-                run.wait().unwrap().success(),
-                "measuring {bytes} {codec} failed: {said}"
-            );
-            let line = said.lines().find_map(|l| l.strip_prefix("measured=")).unwrap();
-            let (measured, counted) = line.split_once(" counted=").unwrap();
-            let (measured, counted): (usize, usize) = (measured.parse().unwrap(), counted.parse().unwrap());
-            eprintln!("a {bytes}-byte record, {codec}, in flight holds {measured} bytes, counted at {counted}");
-            assert!(
-                measured <= counted,
-                "a {bytes}-byte record, {codec}, in flight holds {measured} bytes, where it is counted at {counted}"
-            );
-            assert!(
-                counted <= 2 * measured,
-                "a {bytes}-byte record, {codec}, is counted at {counted} bytes, more than twice the {measured} it holds"
-            );
+
+        /// A record whose request the broker has not answered holds no more than `RecordCost` counts it at, which is no
+        /// more than twice what it holds, for records small and large, copied into their request or not, compressed or not.
+        /// Each is measured as resident memory, as `per_message_overhead` is, in a run of this test of its own, with the
+        /// broker in another. A librdkafka that holds more per record fails it.
+        #[test]
+        fn requests_in_flight_hold_what_records_are_counted_at() {
+            use std::io::Read;
+            if std::env::var_os(HOST_SLOW_BROKER).is_some() {
+                return host_slow_broker();
+            }
+            if let Ok(case) = std::env::var(MEASURE_IN_FLIGHT) {
+                let [bytes, codec, message_bytes] = case.split(' ').collect::<Vec<_>>()[..] else {
+                    panic!("{case}");
+                };
+                return measure_in_flight(bytes.parse().unwrap(), codec, message_bytes.parse().unwrap());
+            }
+            const MB: usize = 1_000_000;
+            for (bytes, codec, message_bytes) in [
+                (100, "none", MB),
+                (1000, "none", MB),
+                (20_000, "none", MB),
+                (70_000, "none", MB),
+                (1000, "lz4", MB),
+                (20_000, "lz4", MB),
+                (1000, "zstd", MB),
+                (1000, "none", 8 * MB),
+                (70_000, "none", 8 * MB),
+                (1000, "lz4", 8 * MB),
+            ] {
+                let case = format!("{bytes} {codec} {message_bytes}");
+                let mut run = run_again(MEASURE_IN_FLIGHT, &case, std::process::Stdio::null());
+                let mut said = String::new();
+                run.stdout.take().unwrap().read_to_string(&mut said).unwrap();
+                assert!(run.wait().unwrap().success(), "measuring {case} failed: {said}");
+                let line = said.lines().find_map(|l| l.strip_prefix("measured=")).unwrap();
+                let (measured, counted) = line.split_once(" counted=").unwrap();
+                let (measured, counted): (usize, usize) = (measured.parse().unwrap(), counted.parse().unwrap());
+                eprintln!(
+                    "a {bytes}-byte record, {codec}, {message_bytes}-byte limit, in flight holds {measured} bytes, counted at {counted}"
+                );
+                assert!(
+                    measured <= counted,
+                    "a {bytes}-byte record, {codec}, {message_bytes}-byte limit, in flight holds {measured} bytes, where it is counted at {counted}"
+                );
+                assert!(
+                    counted <= 2 * measured,
+                    "a {bytes}-byte record, {codec}, {message_bytes}-byte limit, is counted at {counted} bytes, more than twice the {measured} it holds"
+                );
+            }
         }
     }
 
