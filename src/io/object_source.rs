@@ -1461,7 +1461,7 @@ fn fill_header(raw: &mut impl BufRead, header: &mut Vec<u8>) -> std::io::Result<
 
 /// An lz4 object of one or more frames, skippable frames among them. lz4_flex's decoder reports the end of the stream
 /// at the end of each frame, and reads the next frame when asked again. At a skippable frame it fails, having read the
-/// frame's header, so the frame's data is what its reader holds next.
+/// skippable frame's header, so what the decoder's reader holds next is that frame's data.
 struct Lz4Frames<R: BufRead>(lz4_flex::frame::FrameDecoder<R>);
 
 impl<R: BufRead> Read for Lz4Frames<R> {
@@ -1790,7 +1790,7 @@ mod tests {
                 .unwrap();
             assert_eq!(out, "first\nsecond\n");
         }
-        // An object that ends inside a skippable frame's data is cut short.
+        // An object that ends inside a skippable frame's data ends early.
         let cut = skippable(0x184D_2A50, b"longer");
         let mut out = Vec::new();
         let read = Lz4Frames(lz4_flex::frame::FrameDecoder::new(&cut[..cut.len() - 2])).read_to_end(&mut out);
