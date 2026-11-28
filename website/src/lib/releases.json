@@ -55,7 +55,7 @@
         "items": [
           "A Kafka source keeps to its worker's memory limit with many brokers and lz4 or other compressed records. Its client asks each broker for a share of `fetchBytes` and bounds its queue by records as well as bytes, so 10 brokers no longer run a 4 GB worker out of memory.",
           "On Linux, a worker now returns the memory that the Kafka, TLS and compression libraries free to the system; before, it kept that memory.",
-          "A file or object destination writing many files at once with a heavy codec, such as zstd at a high level, no longer takes its worker past its memory limit. When its buffer fills, it uploads the open file holding the most, so some files come out smaller.",
+          "A file or object destination writing many files at once with heavy compression, such as zstd at a high level, no longer takes its worker past the worker's memory limit. It counts each open file's compression in `bufferBytes`, the file it is writing included, and when its buffer fills, it uploads the open file using the most memory, so some files come out smaller.",
           "When a destination has no room, a batch's records wait with their pipelines' output, then go only to the destinations still owed them, without running the pipelines again.",
           "A Prometheus remote_write 2.0 destination takes a 202 answer without counts as delivered, rather than stalling."
         ]
