@@ -1266,6 +1266,7 @@ impl Routes {
             let owned = std::mem::take(&mut state.owned);
             state.exhausted.clear();
             state.unplaced.clear();
+            state.sought.clear();
             state.tags.clear();
             state.revoked.extend(owned);
         }
@@ -2334,11 +2335,16 @@ mod tests {
             }
             state.exhausted.insert(("a".to_string(), 0));
             state.unplaced.insert(("a".to_string(), 1));
+            state.sought.insert(("a".to_string(), 1), 5);
         }
         routes.refuse(&slot, "refused".to_string());
 
         let mut state = slot.lock();
         assert!(state.owned.is_empty() && state.exhausted.is_empty() && state.unplaced.is_empty());
+        assert!(
+            state.sought.is_empty(),
+            "nothing is measured from a seek it no longer owns"
+        );
         state.revoked.sort();
         assert_eq!(state.revoked, [("a".to_string(), 0), ("a".to_string(), 1)]);
     }
@@ -2659,5 +2665,165 @@ mod tests {
             why.contains("127.0.0.1:1"),
             "it names the other source's brokers: {why}"
         );
+    }
+
+    /// How long a wait is given to show it waits.
+    const QUIET: Duration = Duration::from_millis(200);
+
+    /// A wake before the client thread waits ends its next wait at once, and that wait uses it up.
+    #[test]
+    fn a_wake_ends_the_next_wait_once() {
+        let wake = Wake::default();
+        wake.wake();
+        let started = Instant::now();
+        wake.wait(Duration::from_secs(30));
+        assert!(started.elapsed() < Duration::from_secs(5), "the wake ended the wait");
+        let started = Instant::now();
+        wake.wait(QUIET);
+        assert!(started.elapsed() >= QUIET, "the wake was used up");
+    }
+
+    /// Only a partition the client knows is sought: one it was never assigned is left out, so its records are pushed
+    /// rather than lost.
+    #[test]
+    fn seek_back_leaves_out_a_partition_the_client_does_not_know() {
+        let routes = Routes::default();
+        let consumer: BaseConsumer<Routes> = ClientConfig::new()
+            .set("group.id", "seek")
+            .create_with_context(routes.clone())
+            .unwrap();
+        let mut assigned = TopicPartitionList::new();
+        assigned.add_partition_offset("a", 0, Offset::Offset(0)).unwrap();
+        consumer.assign(&assigned).unwrap();
+
+        let sought = seek_back(&consumer, [("a", 0, 5), ("b", 0, 5)]);
+        assert_eq!(sought, HashSet::from([("a".to_string(), 0)]));
+    }
+
+    /// A partition sought back keeps where it was sought until a record from there reaches the inbox. Records from
+    /// before it, taken in the same pass as the seek, do not clear it.
+    #[test]
+    fn a_record_from_where_a_partition_was_sought_ends_its_sought_offset() {
+        let routes = Routes::default();
+        let slot = Arc::new(Slot::new(&config(&["a"]), 0));
+        routes.attach(&slot);
+        let consumer: BaseConsumer<Routes> = ClientConfig::new().create_with_context(routes.clone()).unwrap();
+        slot.lock().sought.insert(("a".to_string(), 0), 5);
+        let pass = |records: &[rdkafka::message::OwnedMessage]| {
+            let mut drain = Drain::new(&routes);
+            for r in records {
+                drain.push(r);
+            }
+            drain.hand_off(&consumer);
+        };
+
+        pass(&[message(0, 3, 1), message(0, 4, 1), message(1, 9, 1)]);
+        assert_eq!(
+            slot.lock().sought.get(&("a".to_string(), 0)),
+            Some(&5),
+            "records from before the seek"
+        );
+        pass(&[message(0, 5, 1)]);
+        assert!(slot.lock().sought.is_empty(), "the record it was sought to");
+    }
+
+    /// A revoked partition is measured from no seek: it is no longer this client's to read.
+    #[test]
+    fn a_revoke_ends_a_partitions_sought_offset() {
+        let routes = Routes::default();
+        let slot = Arc::new(Slot::new(&config(&["a"]), 0));
+        routes.attach(&slot);
+        let consumer: BaseConsumer<Routes> = ClientConfig::new().create_with_context(routes.clone()).unwrap();
+        {
+            let mut state = slot.lock();
+            state.owned.insert(("a".to_string(), 0));
+            state.owned.insert(("a".to_string(), 1));
+            state.sought.insert(("a".to_string(), 0), 5);
+            state.sought.insert(("a".to_string(), 1), 7);
+        }
+        let mut revoked = TopicPartitionList::new();
+        revoked.add_partition("a", 0);
+        routes.pre_rebalance(&consumer, &Rebalance::Revoke(&revoked));
+
+        let state = slot.lock();
+        assert_eq!(state.sought, HashMap::from([(("a".to_string(), 1), 7)]));
+    }
+
+    /// The group handing a partition over again ends where it was sought: it is placed afresh.
+    #[test]
+    fn an_assignment_ends_a_partitions_sought_offset() {
+        let routes = Routes::default();
+        let slot = Arc::new(Slot::new(&config(&["a"]), 0));
+        routes.attach(&slot);
+        let consumer: BaseConsumer<Routes> = ClientConfig::new()
+            .set("group.id", "seek")
+            .create_with_context(routes.clone())
+            .unwrap();
+        slot.lock().sought.insert(("a".to_string(), 0), 5);
+        let mut assigned = TopicPartitionList::new();
+        assigned.add_partition("a", 0);
+        routes.rebalance(
+            &consumer,
+            bindings::rd_kafka_resp_err_t::RD_KAFKA_RESP_ERR__ASSIGN_PARTITIONS,
+            &mut assigned,
+        );
+
+        let state = slot.lock();
+        assert!(state.owned.contains(&("a".to_string(), 0)));
+        assert!(state.sought.is_empty());
+    }
+
+    /// An assigned partition delivers its records to the client's own queue, which wakes the client and which a
+    /// batch takes them from. Records left on the consumer's queue would never reach a batch.
+    #[test]
+    fn an_assigned_partition_delivers_to_the_clients_own_queue() {
+        let mock = rdkafka::mocking::MockCluster::new(1).unwrap();
+        mock.create_topic("a", 1, 1).unwrap();
+        use rdkafka::producer::Producer;
+        let producer: rdkafka::producer::BaseProducer = ClientConfig::new()
+            .set("bootstrap.servers", mock.bootstrap_servers())
+            .create()
+            .unwrap();
+        for _ in 0..3 {
+            producer
+                .send(
+                    rdkafka::producer::BaseRecord::<(), [u8]>::to("a")
+                        .partition(0)
+                        .payload(b"x"),
+                )
+                .unwrap();
+        }
+        producer.flush(Duration::from_secs(10)).unwrap();
+
+        let routes = Routes::default();
+        let slot = Arc::new(Slot::new(&config(&["a"]), 0));
+        routes.attach(&slot);
+        let mut consumer: BaseConsumer<Routes> = ClientConfig::new()
+            .set("bootstrap.servers", mock.bootstrap_servers())
+            .set("group.id", "own-queue")
+            .create_with_context(routes.clone())
+            .unwrap();
+        routes.open_queues(&mut consumer);
+        let mut assigned = TopicPartitionList::new();
+        assigned.add_partition_offset("a", 0, Offset::Beginning).unwrap();
+        routes.deliver_to_own_queue(consumer.client().native_ptr(), &assigned);
+        consumer.assign(&assigned).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut taken = Vec::new();
+        while taken.len() < 3 {
+            assert!(
+                Instant::now() < deadline,
+                "took {} of 3 off the client's own queue",
+                taken.len()
+            );
+            routes.0.wake.wait(Duration::from_secs(1));
+            let mut drain = Drain::new(&routes);
+            routes.take_fetched(&consumer, &mut drain);
+            drain.hand_off(&consumer);
+            taken.extend(slot.lock().inbox.drain(..).map(|r| r.offset));
+        }
+        assert_eq!(taken, [0, 1, 2]);
+        routes.close_queues();
     }
 }
