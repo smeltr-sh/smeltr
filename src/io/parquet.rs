@@ -898,7 +898,7 @@ impl WriteOptions {
     }
 }
 
-/// The columns a file of `schema` is written with: its own, then those computed.
+/// The columns a file of `schema` is written with: the schema's own, then the computed ones.
 fn file_schema(schema: &Schema) -> Arc<ArrowSchema> {
     let own = schema.written.as_ref().unwrap_or(&schema.arrow);
     if schema.computed.is_empty() {
@@ -919,7 +919,7 @@ pub(crate) fn codec_bytes(schema: &Schema, options: &WriteOptions) -> usize {
     columns_codec_bytes(converted.num_columns(), &props)
 }
 
-/// What `columns` codecs written with `props` hold while a row group is in progress. Each column compresses its pages
+/// What the codecs of `columns`, written with `props`, hold while a row group is in progress. Each column compresses its pages
 /// with a codec of its own, and zstd's keeps its context between pages.
 fn columns_codec_bytes(columns: usize, props: &WriterProperties) -> usize {
     match props.compression(&ColumnPath::new(Vec::new())) {

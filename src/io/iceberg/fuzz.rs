@@ -1150,7 +1150,7 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
         tls: None,
         in_flight,
         max_object_bytes,
-        // Each zstd column keeps a context of up to about 11 MiB, so a zstd table mostly takes a buffer that holds them.
+        // Each zstd column keeps a context of up to about 11 MiB, so a zstd table is mostly drawn with a buffer that holds them.
         buffer_bytes: match codec == "zstd" && rng.below(4) > 0 {
             true => (512 << 20) + rng.below(4 << 20),
             false => (4 << 20) + rng.below(4 << 20),
@@ -1425,7 +1425,7 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
                 let need: usize = (e.message.rsplit(' ').next())
                     .and_then(|n| n.parse().ok())
                     .ok_or_else(|| format!("a refusal that names no size: {e:?}"))?;
-                // An earlier table's properties may set zstd whatever was drawn.
+                // An earlier table's properties may set zstd, whatever compression was drawn for this table.
                 if need <= config.buffer_bytes {
                     return Err(format!("a buffer of {} bytes was refused: {e:?}", config.buffer_bytes));
                 }

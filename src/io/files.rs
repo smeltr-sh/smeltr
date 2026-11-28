@@ -1282,8 +1282,8 @@ impl Encoder {
     /// How much more this encoder's open files may hold, within its share of the destination's buffer. A file holds its
     /// take and its codec's state, and the encoder holds its own codec's. While they hold all of the share, the file
     /// that holds most gives back: its take is uploaded, or with none to upload, it is closed. The file `writing` is
-    /// never closed here, so each encoder always keeps the file it is writing; the share holds its codecs
-    /// (`CodecBytes::fit`), as encoders start only while it does.
+    /// never closed here, so each encoder always keeps the file it is writing, and the share always holds that file's
+    /// codecs (`CodecBytes::fit`), since an encoder starts only while the share can.
     fn make_room(&mut self, writing: &Partition) -> Result<usize, String> {
         let share = self.shared.config.buffer_bytes / self.shared.started.load(Ordering::Relaxed).max(1);
         let encoder = self.shared.config.format.codec_bytes().encoder;

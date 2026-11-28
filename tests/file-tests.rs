@@ -1117,8 +1117,8 @@ fn a_buffer_too_small_for_its_codec_is_refused() {
     assert!(refused.ends_with(&format!("at least {need}")), "{refused}");
 }
 
-/// Encoders behind start no other once the next one's share could not hold a file's codec twice: with each codec
-/// two fifths of the buffer, the one encoder writes every row.
+/// No further encoder starts once its share could not hold a file's codec twice: with each codec two fifths of the
+/// buffer, one encoder writes every row.
 #[test]
 fn an_encoder_starts_only_while_its_share_holds_a_files_codec() {
     let schema = raw_schema();
