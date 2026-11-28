@@ -2412,6 +2412,25 @@ mod tests {
     }
 
     #[test]
+    fn a_broker_leaving_the_statistics_raises_no_expansion_warning() {
+        let routes = routes_naming(2);
+        let fetched = EXPANSION_SAMPLE_BYTES;
+        routes.0.taken.store(fetched, Ordering::Relaxed);
+        routes.stats(statistics(&[(1, fetched), (2, fetched)]));
+        routes
+            .0
+            .taken
+            .fetch_add(fetched * FETCH_EXPANSION as u64, Ordering::Relaxed);
+        routes.stats(statistics(&[(1, fetched)]));
+        assert_eq!(
+            routes.0.expansion.lock().over.why(),
+            None,
+            "no warning when a broker leaves and the received total drops"
+        );
+        assert_eq!(routes.0.expansion.lock().received, fetched);
+    }
+
+    #[test]
     fn too_few_bytes_received_raise_no_expansion_warning() {
         let routes = routes_naming(1);
         routes.0.taken.store(u64::MAX / 2, Ordering::Relaxed);
