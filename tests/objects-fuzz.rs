@@ -462,22 +462,18 @@ fn loaded(json: &str) -> Result<(ObjectsDestinationConfig, Vec<SecretRef>), Stri
 
 /// Checks the save: a broken draw is refused on its field, and an unbroken one is accepted, loads as drawn, and
 /// loads the same once saved.
-/// A whole draw whose buffer is under twice what one file's codecs hold is refused on `bufferBytes` when it compiles,
+/// A whole draw whose buffer is under twice what one file's codecs hold is refused on `bufferBytes` when it is saved,
 /// so the draw yields `None`.
 fn check_save(draw: &Draw, json: &str, reached: &mut Reached) -> Result<Option<ObjectsDestinationConfig>, String> {
     if draw.broken.is_none()
-        && let Ok(mut system) = load_str(json)
-        && let DestinationKind::Objects(c) = system.topology.destinations[0].kind.clone()
+        && let Ok(system) = load_str(json)
+        && let DestinationKind::Objects(c) = &system.topology.destinations[0].kind
     {
-        // The routes' records, as the leader compiles them with a buffer so large that compiling refuses none.
-        if let DestinationKind::Objects(o) = &mut system.topology.destinations[0].kind {
-            o.buffer_bytes = usize::MAX / 4;
-        }
         let compiled = system.compile_topology().ok();
         let records = compiled
             .as_ref()
             .and_then(|t| t.records.get(&system.topology.destinations[0].id));
-        if let Err(under) = smeltr::io::objects::codec_bytes(&c, records)?.check(c.buffer_bytes) {
+        if let Err(under) = smeltr::io::objects::codec_bytes(c, records)?.check(c.buffer_bytes) {
             let expected = vec![(Some("bufferBytes"), format!("destination `lake`: {under}"))];
             if c.compression == Compression::None || destination::refusals(json)? != expected {
                 return Err(format!(

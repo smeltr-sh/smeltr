@@ -182,14 +182,16 @@ impl LoadedSystem {
             .filter_map(|d| d.kind.id_field().map(|f| (d.id, f.to_string())))
             .collect();
         errors.extend(refused);
-        errors.extend(self.check_buffers(&compiled.records));
         if errors.is_empty() { Ok(compiled) } else { Err(errors) }
     }
 
-    /// Refuses each file destination whose buffer is under twice what one file's codecs hold. Its worker would refuse
-    /// it when it starts (`io::files::CodecBytes::check`). An Iceberg table's properties can choose another codec, so
-    /// for Iceberg this checks the configured one; the worker checks the table's.
-    fn check_buffers(&self, records: &HashMap<DestId, Records>) -> Vec<CompileError> {
+    /// What a save refuses of a configuration that loads and compiles as `compiled`, and a committed one still runs
+    /// with: each file destination whose buffer is under twice what one file's codecs hold. Its destination refuses
+    /// it again when it starts (`io::files::CodecBytes::check`), so a committed one stops only that destination.
+    ///
+    /// For Iceberg and Delta this is a lower bound. The destination also counts the table's own columns and, for
+    /// Iceberg, the table's codec, which neither the record nor the configuration gives.
+    pub(crate) fn refused_on_save(&self, compiled: &CompiledTopology) -> Vec<load::ValidationError> {
         use crate::io::files::{FileFormat, ParquetFormat};
         let table = |record: Option<&Records>, compression: Compression| -> Result<_, String> {
             let schemas = (record.into_iter().flat_map(|r| r.values()))
@@ -199,7 +201,7 @@ impl LoadedSystem {
         };
         (self.topology.destinations.iter())
             .filter_map(|d| {
-                let records = records.get(&d.id);
+                let records = compiled.records.get(&d.id);
                 let (codecs, buffer) = match &d.kind {
                     DestinationKind::Objects(o) => (crate::io::objects::codec_bytes(o, records), o.buffer_bytes),
                     DestinationKind::Iceberg(i) => (table(records, i.compression), i.buffer_bytes),
@@ -208,10 +210,14 @@ impl LoadedSystem {
                 };
                 // A record that cannot be written has no codecs to check: `parquet_records` refuses it.
                 let why = codecs.ok()?.check(buffer).err()?;
-                Some(
-                    CompileError::new(None, format!("destination `{}`: {why}", d.name))
-                        .on_destination(d.id, "bufferBytes"),
-                )
+                Some(load::ValidationError {
+                    item: Some(load::ItemRef {
+                        section: "destinations",
+                        id: d.name.clone(),
+                    }),
+                    field: Some("bufferBytes"),
+                    ..load::ValidationError::from(format!("destination `{}`: {why}", d.name))
+                })
             })
             .collect()
     }
@@ -241,20 +247,11 @@ impl LoadedSystem {
             step: self.step_id_for(e.pipeline, e.function),
             function: e.function,
             assignment_index: e.assignment_index,
-            item: route
-                .map(|r| load::ItemRef {
-                    section: "routes",
-                    id: r.id.clone(),
-                })
-                .or_else(|| {
-                    e.destination.map(|(d, _)| load::ItemRef {
-                        section: "destinations",
-                        id: self.destination_name(d).to_string(),
-                    })
-                }),
-            field: route
-                .map(|_| if e.rule.is_some() { "deliver.when" } else { "condition" })
-                .or(e.destination.map(|(_, field)| field)),
+            item: route.map(|r| load::ItemRef {
+                section: "routes",
+                id: r.id.clone(),
+            }),
+            field: route.map(|_| if e.rule.is_some() { "deliver.when" } else { "condition" }),
             rule: route.and(e.rule),
             ..load::ValidationError::from(message)
         }
@@ -1072,5 +1069,27 @@ mod tests {
                 && e.contains("no target field")),
             "{errors:?}"
         );
+    }
+
+    #[test]
+    fn a_buffer_too_small_for_its_codecs_is_refused_by_a_save_and_still_loads() {
+        let json = serde_json::json!({
+            "version": CURRENT_VERSION,
+            "sources": [{"id": "s", "type": "kafka", "brokers": "b:9092", "topics": ["t"], "groupId": "g"}],
+            "destinations": [{"id": "lake", "type": "s3", "bucket": "logs", "region": "us-east-1",
+                              "format": "ndjson", "compression": "zstd", "compressionLevel": 22,
+                              "bufferBytes": "256 MiB"}],
+            "pipelines": [{"id": "p", "name": "p", "steps": []}],
+            "routes": [{"id": "r", "source": "s", "pipeline": "p", "deliver": [{"to": ["lake"]}]}],
+        });
+        let file: FileConfig = serde_json::from_value(json).unwrap();
+        let errors = validation_errors(file.clone());
+        assert!(
+            matches!(&errors[..], [e] if e.item.as_ref().is_some_and(|i| i.id == "lake")
+                && e.field == Some("bufferBytes")),
+            "{errors:?}"
+        );
+        // A committed configuration loads, and only the destination refuses its buffer when it starts.
+        assert!(validate(file, &load::DeclaredAt::new()).is_ok());
     }
 }

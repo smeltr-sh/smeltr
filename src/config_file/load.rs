@@ -50,8 +50,9 @@ pub fn load_str_at(json: &str, declared_at: &DeclaredAt) -> Result<super::Loaded
     from_file_config_at(file, declared_at)
 }
 
-/// Every problem `validate` would report for `file`, structural first and compile errors only once the structure
-/// resolves. Empty means `file` is runnable.
+/// Every problem a save refuses `file` for: what `validate` reports, structural first and compile errors only once
+/// the structure resolves, then what only a save refuses (`LoadedSystem::refused_on_save`). Empty means `file` can be
+/// saved.
 pub fn validation_errors(file: FileConfig) -> Vec<ValidationError> {
     validation_errors_at(file, &DeclaredAt::new())
 }
@@ -59,7 +60,7 @@ pub fn validation_errors(file: FileConfig) -> Vec<ValidationError> {
 /// `validation_errors` for a bundle read from a directory, so a relative lookup path resolves.
 pub fn validation_errors_at(file: FileConfig, declared_at: &DeclaredAt) -> Vec<ValidationError> {
     match super::validate(file, declared_at) {
-        Ok(_) => Vec::new(),
+        Ok(system) => system.refused_on_save(system.compiled.as_ref().expect("`validate` compiles what it loads")),
         Err(LoadError::Validation(errs)) => errs,
         Err(e) => vec![e.to_string().into()],
     }
