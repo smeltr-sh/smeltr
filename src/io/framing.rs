@@ -297,14 +297,26 @@ impl Framer {
             self.held.drain(..self.cut);
             self.cut = 0;
         }
-        let needed = self.held.len() + bytes.len();
-        if needed > self.held.capacity() {
-            // Doubled, but not past the longest frame the framer accepts unless this push needs more, so a long frame is
-            // held once.
-            let grown = needed.max((2 * self.held.capacity()).min(self.max));
-            self.held.reserve_exact(grown - self.held.len());
-        }
+        let grows = self.growth(bytes.len());
+        self.held.reserve_exact(self.held.capacity() + grows - self.held.len());
         self.held.extend_from_slice(bytes);
+    }
+
+    /// How many bytes its buffer grows by when `bytes` more are pushed: to twice what it was, but not past the longest
+    /// frame the framer accepts, so a long frame is held once; or to what it must hold, where that is more.
+    pub(super) fn growth(&self, bytes: usize) -> usize {
+        let needed = self.held.len() - self.cut + bytes;
+        let capacity = self.held.capacity();
+        if needed <= capacity {
+            0
+        } else {
+            needed.max((2 * capacity).min(self.max)) - capacity
+        }
+    }
+
+    /// How many bytes it holds that frames come from: the most the frames its next push completes can hold.
+    pub(super) fn held(&self) -> usize {
+        self.held.len() - self.cut
     }
 
     /// How many bytes its buffer holds room for, which a reader charges against what it may hold.
@@ -427,7 +439,8 @@ impl Framer {
             Cuts::Syslog if matches!(self.held.get(self.cut), Some(b'1'..=b'9')) => Ok(self.held.len() - self.cut),
             Cuts::Syslog | Cuts::Lines { .. } | Cuts::Breaks => {
                 if self.cut < self.held.len() {
-                    self.held.push(b'\n');
+                    // Grown as any push is, which `growth` tells before.
+                    self.push(b"\n");
                     let frame = self.line(self.cut);
                     self.take(frame, framed)?;
                 }
@@ -669,6 +682,16 @@ impl Framer {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_last_line_grows_its_framer_by_what_growth_says() {
+        let mut framer = Framer::refusing(Framing::Lines, 1000);
+        for _ in 0..10 {
+            framer.push(&[b'x'; 100]);
+        }
+        let grows = framer.growth(1);
+        framer.finish(&mut Framed::default()).unwrap();
+        assert_eq!(framer.capacity(), 1000 + grows, "a pushed newline doubles to 2000");
+    }
     use super::*;
 
     const MAX: usize = 64;

@@ -33,6 +33,7 @@ pub mod files;
 pub mod framing;
 mod gzip;
 pub(crate) mod hec;
+mod holdings;
 pub mod http;
 mod http_api;
 pub mod http_post;
