@@ -20,6 +20,17 @@ set shell := ["cmd.exe", "/c"]
 export CFLAGS := env("CFLAGS", if os() == "linux" { "-std=gnu17" } else { "" })
 export WARN_CFLAGS := env("WARN_CFLAGS", if os() == "linux" { "-Wall" } else { "" })
 
+# ISA-L builds on Windows with nmake, from the MSVC environment `tools/msvc-env.ps1` sets, so every recipe runs in it
+# as though from a Developer PowerShell. That environment includes VSCMD_ARG_TGT_ARCH, so a `just` that a recipe runs
+# finds it set and does not enter it again. Elsewhere each of PATH, INCLUDE, LIB, LIBPATH and VSCMD_ARG_TGT_ARCH keeps
+# its value, or is empty where it had none.
+msvc := if os_family() == "windows" { `powershell -NoProfile -ExecutionPolicy Bypass -File tools\msvc-env.ps1 print` } else { "" }
+export PATH := if msvc == "" { env("PATH") } else { replace_regex(msvc, '(?s)^PATH=([^\r\n]*).*', '$1') }
+export INCLUDE := if msvc == "" { env("INCLUDE", "") } else { replace_regex(msvc, '(?s).*\nINCLUDE=([^\r\n]*).*', '$1') }
+export LIB := if msvc == "" { env("LIB", "") } else { replace_regex(msvc, '(?s).*\nLIB=([^\r\n]*).*', '$1') }
+export LIBPATH := if msvc == "" { env("LIBPATH", "") } else { replace_regex(msvc, '(?s).*\nLIBPATH=([^\r\n]*).*', '$1') }
+export VSCMD_ARG_TGT_ARCH := if msvc == "" { env("VSCMD_ARG_TGT_ARCH", "") } else { replace_regex(msvc, '(?s).*\nVSCMD_ARG_TGT_ARCH=([^\r\n]*).*', '$1') }
+
 [private]
 default:
     @just --list
@@ -771,6 +782,17 @@ bench-log:
 [env("SMELTR_ALLOW_STALE_FRONTENDS", "1")]
 connector-speed: live-up
     cargo test --profile optimized --test connector-speed -- --ignored --exact speed --nocapture
+
+# Smeltr beside Logstash, Vector and NiFi: each engine in a container on the same cores and memory, fed the same
+# records over HTTP and from Kafka, its output checked before it is timed. `ENGINES`, `ENGINE_PIPELINES` and
+# `ENGINE_TRANSPORTS` (http, kafka) pick by name,
+# `ENGINE_THREADS=2,4,8` sets the hardware threads each row gives the engine, in whole cores (one core's, then two's, when unset), `ENGINE_ROWS` (2,000,000) the
+# records each row times, `ENGINE_ROUNDS` (3) how often each row runs, and `ENGINE_MEMORY_GB` (4) the container's
+# memory.
+[doc("Smeltr, Logstash, Vector and NiFi timed on the same cores, memory and records.")]
+[group("dev")]
+engine-speed:
+    cargo test --profile optimized --test connector-speed -- --ignored --exact engines::speed --nocapture
 
 # Build the benchmarks: they are `test = false` targets, which no check builds.
 [doc("Build every benchmark.")]
