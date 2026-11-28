@@ -1501,10 +1501,10 @@ impl FlowResponse {
 
 /// The group label `registry::subject_key` stamps on every series subject.
 const GROUP_LABEL: &str = "group";
-/// `Reader::step`'s count of records read from the source (`runtime.rs`), the "in" of E2.
+/// `Reader::step`'s count of records read from the source (`runtime/reader.rs`), the "in" of E2.
 const ROWS_IN_METRIC: &str = "smeltr_rows_polled_total";
-/// `Transform::count_outcomes`' count of rows handed to a destination's queue (`runtime.rs`). The destination page
-/// calls these received: they are not yet acknowledged.
+/// `Transform::count_outcomes`' count of rows handed to a destination's queue (`runtime/transform.rs`). The destination
+/// page calls these received: they are not yet acknowledged.
 const ROWS_SENT_METRIC: &str = "smeltr_rows_sent_total";
 /// `egress::run`'s count of rows a destination has acknowledged (`egress.rs`), the "out" of E2 -- a real delivery,
 /// past `Dispatched::InFlight`.
@@ -1513,18 +1513,18 @@ const ROWS_DELIVERED_METRIC: &str = "smeltr_rows_delivered_total";
 /// `Source::lag` ever reports it, so a source that cannot is simply absent from this metric rather than reporting
 /// zero.
 const SOURCE_LAG_METRIC: &str = "smeltr_source_lag";
-/// `Transform::poll`'s payload bytes read, beside its row count (`runtime.rs`).
+/// `Reader::step`'s payload bytes read, beside its row count (`runtime/reader.rs`).
 const BYTES_POLLED_METRIC: &str = "smeltr_bytes_polled_total";
-/// `Transform::count_outcomes`' count of rows each route's own condition matched (`runtime.rs`), labeled with the
-/// route's id.
+/// `Transform::count_outcomes`' count of rows each route's own condition matched (`runtime/transform.rs`), labeled with
+/// the route's id.
 const ROUTE_MATCHED_METRIC: &str = "smeltr_route_matched_total";
 /// `egress::note_delivered`'s bytes acknowledged, beside its row count: the weight of what a destination took.
 const BYTES_DELIVERED_METRIC: &str = "smeltr_bytes_delivered_total";
-/// `Transform::place_unmatched`'s count of rows no route on their source matched (`runtime.rs`), counted whether the
-/// deployment delivers them or drops them.
+/// `Transform::place_unmatched`'s count of rows no route on their source matched (`runtime/transform.rs`), counted
+/// whether the deployment delivers them or drops them.
 const ROWS_UNMATCHED_METRIC: &str = "smeltr_rows_unmatched_total";
 /// `Transform::divert_unprocessable`'s count of batches sent to each of the deployment's unprocessable destinations
-/// (`runtime.rs`) -- batches, not rows: nothing processed one, so it has no rows to count.
+/// (`runtime/transform.rs`) -- batches, not rows: nothing processed one, so it has no rows to count.
 const BATCHES_DLQ_METRIC: &str = "smeltr_batches_dlq_total";
 
 /// One label's value out of a series subject key (`registry::subject_key`'s output, opaque to `series` itself).
@@ -3924,16 +3924,16 @@ pub fn compose(state: AppState, admin: Router<AppState>) -> Router {
 /// [`compose`] with no operator gate, for the integration tests. Every request is an administrator's, since the
 /// handlers that answer per area read the caller's access the gate would otherwise have set.
 pub fn router(state: AppState) -> Router {
-    gzipped(compose(
+    compressed(compose(
         state.clone(),
         admin_router().layer(axum::Extension(access::Access::Administrator)),
     ))
 }
 
-/// `app` answering gzipped to a client that takes it, by tower-http's defaults, and taking a gzipped request on every
-/// route. A route's body limit holds the body as inflated, so a small gzipped body cannot become a large one. A zip
-/// is already compressed, so it is sent as it is.
-pub fn gzipped(app: Router) -> Router {
+/// `app` answering in zstd or gzip to a client that takes either, zstd where it takes both, and taking a request in
+/// zstd, as a worker sends one, or gzip, as the GUI does, on every route. A route's body limit holds the body as
+/// inflated, so a small body cannot become a large one. A zip is already compressed, so it is sent as it is.
+pub fn compressed(app: Router) -> Router {
     use tower_http::compression::{DefaultPredicate, Predicate, predicate::NotForContentType};
     let zipped = NotForContentType::const_new("application/zip");
     app.layer(tower_http::compression::CompressionLayer::new().compress_when(DefaultPredicate::new().and(zipped)))
@@ -3941,20 +3941,20 @@ pub fn gzipped(app: Router) -> Router {
 }
 
 #[cfg(test)]
-mod gzipped_tests {
+mod compressed_tests {
     use axum::{body::Body, http::Request, routing::get};
     use tower_service::Service;
 
     use super::*;
 
-    async fn encoding(content_type: &'static str) -> Option<String> {
+    async fn encoding(content_type: &'static str, accept: &str) -> Option<String> {
         let body = "x".repeat(1000);
-        let mut app = gzipped(Router::new().route(
+        let mut app = compressed(Router::new().route(
             "/",
             get(move || async move { ([("content-type", content_type)], body) }),
         ));
         let req = Request::get("/")
-            .header("accept-encoding", "gzip")
+            .header("accept-encoding", accept)
             .body(Body::empty())
             .unwrap();
         let res = app.call(req).await.unwrap();
@@ -3962,9 +3962,12 @@ mod gzipped_tests {
     }
 
     #[tokio::test]
-    async fn a_zip_is_sent_as_it_is_and_the_rest_gzipped() {
-        assert_eq!(encoding("application/json").await.as_deref(), Some("gzip"));
-        assert_eq!(encoding("application/zip").await, None);
+    async fn a_zip_is_sent_as_it_is_and_the_rest_in_zstd_where_the_client_takes_it() {
+        // What a current browser offers.
+        let browser = "gzip, deflate, br, zstd";
+        assert_eq!(encoding("application/json", browser).await.as_deref(), Some("zstd"));
+        assert_eq!(encoding("application/json", "gzip").await.as_deref(), Some("gzip"));
+        assert_eq!(encoding("application/zip", browser).await, None);
     }
 }
 
