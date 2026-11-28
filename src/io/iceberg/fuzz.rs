@@ -1420,7 +1420,8 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
                 }
                 return Ok(());
             }
-            // A buffer under twice what a file's codecs hold is refused. Only a zstd table drawn a small buffer is.
+            // A buffer under twice what a file's codecs hold is refused; in this draw, only a zstd table with a small
+            // buffer falls under it.
             Err(e) if e.message.contains("bufferBytes must be at least") => {
                 // An earlier table's properties may set zstd, whatever compression was drawn for this table.
                 let table_codec = (fake.lock().table.as_ref())

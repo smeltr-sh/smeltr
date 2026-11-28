@@ -163,9 +163,9 @@ share a pool of their own the same way. A file destination's open files hold
 their encoded records and their codecs' state within its buffer. While they
 fill it, the open file holding the most bytes uploads what it has encoded so
 far, and with nothing to upload it is closed early. So many partitions behind a
-codec with a large state are written as more, smaller files. A buffer under
-twice what one file's codecs hold is refused: by the leader, as it compiles the
-configuration, and by the destination when it starts, against the codec an
+codec with a large state are written as more, smaller files. The leader
+refuses a buffer under twice what one file's codecs hold when it compiles the
+configuration. The destination refuses one when it starts, against the codec an
 Iceberg table's properties choose.
 
 Transform has one budget of its own, checked on allocation: the memory it

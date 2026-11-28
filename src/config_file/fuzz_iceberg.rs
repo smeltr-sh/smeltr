@@ -475,8 +475,8 @@ fn known(rng: &mut Rng) -> Case {
     }
 
     let routed = rng.chance(2);
-    // Once the fields load, the leader refuses a buffer that cannot hold the codecs of the route's columns: at the
-    // smallest buffer, zstd's (the default) are too many.
+    // Once the fields load, the leader refuses a buffer under twice what the route's column codecs hold. At the
+    // smallest buffer, the default zstd codecs hold more than fits.
     let zstd = dest.get("compression").is_none_or(|c| c == "zstd");
     if routed && zstd && dest.get("bufferBytes") == Some(&json!(4194304)) && refused.is_empty() && !duplicate {
         refused.insert("bufferBytes");

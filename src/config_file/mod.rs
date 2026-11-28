@@ -185,9 +185,9 @@ impl LoadedSystem {
         if errors.is_empty() { Ok(compiled) } else { Err(errors) }
     }
 
-    /// Refuses each file destination whose buffer cannot hold one file's codecs, which its worker would refuse when
-    /// it starts (`io::files::CodecBytes::check`). An Iceberg table's properties can choose another codec, so for
-    /// Iceberg this checks the configured one; the worker checks the table's.
+    /// Refuses each file destination whose buffer is under twice what one file's codecs hold. Its worker would refuse
+    /// it when it starts (`io::files::CodecBytes::check`). An Iceberg table's properties can choose another codec, so
+    /// for Iceberg this checks the configured one; the worker checks the table's.
     fn check_buffers(&self, records: &HashMap<DestId, Records>) -> Vec<CompileError> {
         use crate::io::files::{FileFormat, ParquetFormat};
         let table = |record: Option<&Records>, compression: Compression| -> Result<_, String> {
@@ -205,7 +205,7 @@ impl LoadedSystem {
                     DestinationKind::Delta(t) => (table(records, t.compression), t.buffer_bytes),
                     _ => return None,
                 };
-                // A record that cannot be written is reported by `parquet_records`.
+                // A record that cannot be written has no codecs to check: `parquet_records` refuses it.
                 let why = codecs.ok()?.check(buffer).err()?;
                 Some(
                     CompileError::new(None, format!("destination `{}`: {why}", d.name))

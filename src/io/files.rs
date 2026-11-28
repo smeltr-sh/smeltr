@@ -309,7 +309,7 @@ impl CodecBytes {
         2 * (self.file + self.encoder) <= share
     }
 
-    /// Refuses a destination's `buffer` that cannot hold one file's codecs ([`CodecBytes::fit`]).
+    /// Refuses a destination's `buffer` under twice what one file's codecs hold ([`CodecBytes::fit`]).
     pub fn check(self, buffer: usize) -> Result<(), BufferUnderCodecs> {
         if self.fit(buffer) {
             Ok(())
@@ -322,7 +322,7 @@ impl CodecBytes {
     }
 }
 
-/// A destination's buffer too small for its codecs: `need` is the least `bufferBytes` it takes.
+/// A destination's buffer under twice what one file's codecs hold: `need` is the least `bufferBytes` it accepts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BufferUnderCodecs {
     pub buffer: usize,

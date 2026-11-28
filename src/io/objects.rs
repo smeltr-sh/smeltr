@@ -266,7 +266,8 @@ pub fn destination(
     .map_err(|e| e.to_string())
 }
 
-/// What the codecs of `config`'s files hold, which the leader checks its buffer against before it deploys.
+/// The bytes the codecs of `config`'s files hold. The leader checks the destination's buffer against them before it
+/// deploys.
 pub fn codec_bytes(config: &ObjectsDestinationConfig, records: Option<&Records>) -> Result<CodecBytes, String> {
     Ok(format(config, records)?.0.codec_bytes())
 }
@@ -312,7 +313,7 @@ struct ObjectsPartitioner {
     part_of: Option<PartOf>,
 }
 
-/// Each route's record, as its index in the destination's schemas: routes writing one record share files.
+/// Each route's record, as its index in the destination's schemas: routes whose records are the same share files.
 type PartOf = HashMap<Option<u32>, usize>;
 
 impl Partitioner for ObjectsPartitioner {

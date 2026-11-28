@@ -566,7 +566,7 @@ pub struct CompileError {
     /// The route's delivery rule whose `when` this came from, by its position in the route's own list. `None` on a
     /// route's error means its own condition.
     pub rule: Option<u32>,
-    /// The destination this came from, and the field of it that is refused.
+    /// The destination this came from, and the field of that destination that is refused.
     pub(crate) destination: Option<(DestId, &'static str)>,
     pub message: String,
 }

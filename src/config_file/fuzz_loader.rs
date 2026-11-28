@@ -114,7 +114,7 @@ fn check<C: Fuzzed>(case: &C, json: &str) -> Result<Verdict, String> {
         }
     }
     let loaded = load_str(json);
-    // What loads can still be refused when it compiles, as every write path does (`validate`).
+    // A config that loads can still be refused when the leader compiles it, as on every write path (`validate`).
     let compiles = |system: &super::LoadedSystem| match system.compile_topology() {
         Ok(_) => Vec::new(),
         Err(errs) => errs.into_iter().map(|e| system.to_validation_error(e)).collect(),

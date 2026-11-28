@@ -461,13 +461,14 @@ fn loaded(json: &str) -> Result<(ObjectsDestinationConfig, Vec<SecretRef>), Stri
 
 /// Checks the save: a broken draw is refused on its field, and an unbroken one is accepted, loads as drawn, and
 /// loads the same once saved.
-/// A whole draw whose buffer cannot hold its codecs is refused on `bufferBytes` when it compiles, and is `None` too.
+/// A whole draw whose buffer is under twice what one file's codecs hold is refused on `bufferBytes` when it compiles,
+/// so the draw yields `None`.
 fn check_save(draw: &Draw, json: &str, reached: &mut Reached) -> Result<Option<ObjectsDestinationConfig>, String> {
     if draw.broken.is_none()
         && let Ok(mut system) = load_str(json)
         && let DestinationKind::Objects(c) = system.topology.destinations[0].kind.clone()
     {
-        // The records the leader checks the buffer against, as it compiles them with a buffer that holds any codec.
+        // The routes' records, as the leader compiles them with a buffer so large that compiling refuses none.
         if let DestinationKind::Objects(o) = &mut system.topology.destinations[0].kind {
             o.buffer_bytes = usize::MAX / 4;
         }
@@ -1174,7 +1175,7 @@ fn live_fuzz(
         let mut draw = draw(&mut rng, reached, Target::Live(address), Some(store));
         make(&mut draw.destination);
         let json = bundle(&draw, "").to_string();
-        // A live draw is never broken, so `None` is a buffer refused for its codecs.
+        // A live draw is never broken, so a `None` can only mean its buffer was refused for its codecs.
         let Some(c) = check_save(&draw, &json, reached).map_err(|e| format!("{e}\n{json}"))? else {
             return Ok(());
         };
