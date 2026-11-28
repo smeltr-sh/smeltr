@@ -998,7 +998,7 @@ fn fetch(
     let send = |fetch: Fetch| -> Result<(), String> {
         if let Fetch::Rows(_, size) = &fetch {
             shared.wait_for_reader()?;
-            shared.waiting().bytes += *size as u64;
+            shared.queue(*size as u64)?;
         }
         tx.send(Ok(fetch)).map_err(|_| READER_GONE.to_string())
     };
@@ -1232,8 +1232,23 @@ impl Shared {
 
     /// Gives back `bytes` it held.
     fn free(&self, bytes: u64) {
-        let part = self.waiting().counted.split_off(bytes as usize);
-        self.holdings.give(part);
+        let mut waiting = self.waiting();
+        // Once its reader is gone, everything it held is given back already.
+        if !waiting.gone {
+            let part = waiting.counted.split_off(bytes as usize);
+            drop(waiting);
+            self.holdings.give(part);
+        }
+    }
+
+    /// Queues `bytes` of records it holds for the reader. Err once the reader is gone.
+    fn queue(&self, bytes: u64) -> Result<(), String> {
+        let mut waiting = self.waiting();
+        if waiting.gone {
+            return Err(READER_GONE.to_string());
+        }
+        waiting.bytes += bytes;
+        Ok(())
     }
 
     /// Waits while [`QUEUED`] bytes of records wait for the reader. Err once it is gone.
@@ -1270,6 +1285,9 @@ impl Shared {
     /// Its fetch has ended: what it held besides the records it queued is given back.
     fn release(&self) {
         let mut waiting = self.waiting();
+        if waiting.gone {
+            return;
+        }
         let held = waiting.counted.total() - waiting.bytes as usize;
         let part = waiting.counted.split_off(held);
         drop(waiting);
@@ -1509,6 +1527,17 @@ mod tests {
         first.hold(READING, &runtime).unwrap();
         assert!(first.hold(ROOM + 1, &runtime).is_err(), "it would wait forever");
         first.forget();
+        assert_eq!(holdings.held(), 0);
+    }
+
+    #[test]
+    fn a_fetch_whose_reader_went_while_it_framed_gives_back_nothing_twice() {
+        let (holdings, first, _, runtime) = fetches();
+        first.hold(CHUNK, &runtime).unwrap();
+        first.forget();
+        first.free(CHUNK);
+        assert_eq!(first.queue(1), Err(READER_GONE.to_string()));
+        first.release();
         assert_eq!(holdings.held(), 0);
     }
 
