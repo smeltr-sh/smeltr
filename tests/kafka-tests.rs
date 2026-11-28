@@ -53,7 +53,7 @@ fn unique(prefix: &str) -> String {
 
 /// A `KafkaDestination` with `topic` as its default.
 fn dest_for(brokers: &str, topic: &str) -> KafkaDestination {
-    crate::harness::kafka_destination(
+    smeltr::io::kafka::KafkaDestination::new(
         &DestinationConfig {
             id: DestId::new(0),
             ..crate::harness::destination(DestinationKind::Kafka(KafkaDestinationConfig {
@@ -162,7 +162,7 @@ fn kafka_source_construction_does_not_require_a_reachable_broker() {
 fn operator_properties_reach_the_producer() {
     let mut props = smeltr::io::settings::KafkaProps::default();
     props.literal.push(("compression.type".into(), "not-a-codec".into()));
-    let err = crate::harness::kafka_destination(
+    let err = smeltr::io::kafka::KafkaDestination::new(
         &DestinationConfig {
             id: DestId::new(0),
             ..crate::harness::destination(DestinationKind::Kafka(KafkaDestinationConfig {
@@ -200,7 +200,7 @@ fn a_credential_this_worker_cannot_obtain_is_a_clear_error() {
         "sasl.password".into(),
         smeltr::io::settings::SecretRef::WorkerLocal("SMELTR_TEST_DEFINITELY_UNSET_VAR".into()),
     ));
-    let err = crate::harness::kafka_destination(
+    let err = smeltr::io::kafka::KafkaDestination::new(
         &DestinationConfig {
             id: DestId::new(0),
             ..crate::harness::destination(DestinationKind::Kafka(KafkaDestinationConfig {
@@ -242,7 +242,7 @@ fn a_stored_credential_the_leader_has_not_sent_yet_is_a_clear_error() {
     stale.set_stored([("kafka-west-sasl".to_string(), 6, "old".to_string())]);
 
     for held in [smeltr::io::secrets::HeldSecrets::default(), stale] {
-        let err = crate::harness::kafka_destination(
+        let err = smeltr::io::kafka::KafkaDestination::new(
             &DestinationConfig {
                 id: DestId::new(0),
                 ..crate::harness::destination(DestinationKind::Kafka(KafkaDestinationConfig {
@@ -282,7 +282,7 @@ fn kafka_destination_construction_does_not_require_a_reachable_broker() {
         props: Default::default(),
         avro: None,
     };
-    crate::harness::kafka_destination(
+    smeltr::io::kafka::KafkaDestination::new(
         &crate::harness::destination(DestinationKind::Kafka(config)),
         kafka_metrics(),
         &Default::default(),
@@ -1046,7 +1046,7 @@ fn live_a_read_from_a_time_with_no_stop_stays_open() {
 /// librdkafka's own range check refuses is refused here.
 #[test]
 fn the_producer_buffer_bound_reaches_librdkafka() {
-    let ok = crate::harness::kafka_destination(
+    let ok = smeltr::io::kafka::KafkaDestination::new(
         &DestinationConfig {
             id: DestId::new(0),
             buffer_bytes: 8 * 1024 * 1024,
@@ -1067,7 +1067,7 @@ fn the_producer_buffer_bound_reaches_librdkafka() {
     assert!(ok.is_ok(), "{:?}", ok.err().map(|e| e.to_string()));
 
     // librdkafka's own minimum for this property is 1 kbyte.
-    let err = crate::harness::kafka_destination(
+    let err = smeltr::io::kafka::KafkaDestination::new(
         &DestinationConfig {
             id: DestId::new(0),
             buffer_bytes: 0,
@@ -1904,7 +1904,7 @@ fn live_an_event_hubs_source_reads_and_commits_through_the_kafka_endpoint() {
     let mut props = config.props.clone();
     props.credentials.clear();
     props.literal.push(("sasl.password".into(), EVENT_HUBS_EMULATOR.into()));
-    let mut dest = crate::harness::kafka_destination(
+    let mut dest = smeltr::io::kafka::KafkaDestination::new(
         &DestinationConfig {
             id: DestId::new(0),
             ..crate::harness::destination(DestinationKind::Kafka(KafkaDestinationConfig {
@@ -2178,7 +2178,7 @@ fn live_an_event_hubs_start_moved_to_a_time_skips_what_came_before() {
     let mut props = config.props.clone();
     props.credentials.clear();
     props.literal.push(("sasl.password".into(), EVENT_HUBS_EMULATOR.into()));
-    let mut dest = crate::harness::kafka_destination(
+    let mut dest = smeltr::io::kafka::KafkaDestination::new(
         &DestinationConfig {
             id: DestId::new(0),
             ..crate::harness::destination(DestinationKind::Kafka(KafkaDestinationConfig {

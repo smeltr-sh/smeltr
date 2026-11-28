@@ -89,18 +89,6 @@ pub fn destination(kind: DestinationKind) -> DestinationConfig {
     }
 }
 
-/// Opens `d`, a Kafka destination, counting into `metrics`.
-pub fn kafka_destination(
-    d: &DestinationConfig,
-    metrics: smeltr::metrics::MetricsHandle,
-    secrets: &smeltr::io::secrets::HeldSecrets,
-) -> Result<smeltr::io::kafka::KafkaDestination, smeltr::io::IoError> {
-    let DestinationKind::Kafka(config) = &d.kind else {
-        panic!("{d:?} is not a Kafka destination")
-    };
-    smeltr::io::kafka::KafkaDestination::new(config, d, metrics, secrets)
-}
-
 pub fn func(id: u32, kind: FunctionKind) -> Step {
     let id = FunctionId::new(id);
     Step::Function(FunctionConfig::new(id, kind))

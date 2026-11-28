@@ -132,7 +132,7 @@ pub fn build_destination(
     use crate::io::settings::DestinationKind;
     let d = destination;
     match &d.kind {
-        DestinationKind::Kafka(c) => Ok(Box::new(kafka::KafkaDestination::new(c, d, metrics, secrets)?)),
+        DestinationKind::Kafka(_) => Ok(Box::new(kafka::KafkaDestination::new(d, metrics, secrets)?)),
         DestinationKind::Elasticsearch(c) => elastic::open(c, d, metrics, secrets),
         DestinationKind::SplunkHec(c) => splunk::open(c, d, metrics, secrets),
         DestinationKind::Http(c) => http_post::open(c, d, metrics, secrets),

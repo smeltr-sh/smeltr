@@ -20,9 +20,7 @@ use rdkafka::statistics::Statistics;
 use rdkafka::topic_partition_list::{Offset, TopicPartitionList};
 
 use crate::io::secrets::HeldSecrets;
-use crate::io::settings::{
-    DestinationConfig, KafkaDestinationConfig, KafkaProps, KafkaSourceConfig, StopPosition, Tls,
-};
+use crate::io::settings::{DestinationConfig, DestinationKind, KafkaProps, KafkaSourceConfig, StopPosition, Tls};
 use crate::io::{
     BatchCompletion, BatchId, CommitMap, Destination, Dispatched, IoError, OutgoingRecord, OwnedRecord, PartitionLag,
     Rejection, Source, SourceRecord, TopicPartition, Undelivered,
@@ -1378,13 +1376,15 @@ fn request_sizes(ceiling: usize) -> (usize, usize) {
 }
 
 impl KafkaDestination {
-    /// Destination `d` with its kind's settings `config`, counting into `metrics` as `d`.
+    /// Destination `d`, counting into `metrics` as `d`. Panics when `d` is not a Kafka destination.
     pub fn new(
-        config: &KafkaDestinationConfig,
         d: &DestinationConfig,
         metrics: MetricsHandle,
         secrets: &HeldSecrets,
     ) -> Result<KafkaDestination, IoError> {
+        let DestinationKind::Kafka(config) = &d.kind else {
+            panic!("destination {} is not a Kafka destination", d.id)
+        };
         let id = d.id;
         let tracker = DeliveryTracker {
             state: Arc::new(Mutex::new(Completion::default())),
@@ -1658,7 +1658,7 @@ impl Destination for KafkaDestination {
 mod tests {
     use super::*;
     use crate::core::id::DestId;
-    use crate::io::settings::{DestinationKind, StartPosition};
+    use crate::io::settings::{KafkaDestinationConfig, StartPosition};
     use rdkafka::consumer::ConsumerContext;
 
     /// `config` as destination 7, with no TLS, a 30-second stall and a 64 MiB buffer.
@@ -1672,18 +1672,6 @@ mod tests {
             stall_after: Duration::from_secs(30),
             buffer_bytes: 64 * 1024 * 1024,
         }
-    }
-
-    /// Opens `d`, a Kafka destination, counting into `metrics`.
-    fn opened(
-        d: &DestinationConfig,
-        metrics: MetricsHandle,
-        secrets: &HeldSecrets,
-    ) -> Result<KafkaDestination, IoError> {
-        let DestinationKind::Kafka(config) = &d.kind else {
-            panic!("{d:?} is not a Kafka destination")
-        };
-        KafkaDestination::new(config, d, metrics, secrets)
     }
 
     /// The reason a save gives for refusing `max.poll.interval.ms` names this interval in minutes; it is text, so
@@ -2407,7 +2395,7 @@ mod tests {
     #[test]
     fn a_destination_reports_its_broker_down_and_back_without_sending() {
         let mock = mock_cluster_with_topic("down-topic");
-        let mut dest = opened(
+        let mut dest = KafkaDestination::new(
             &destination(KafkaDestinationConfig {
                 payload: crate::plan::config::Payload::Record,
                 compression: crate::io::settings::Compression::None,
@@ -2489,7 +2477,7 @@ mod tests {
     fn a_failed_record_comes_back_with_its_own_batch() {
         use rdkafka::types::{RDKafkaApiKey, RDKafkaRespErr};
         let mock = mock_cluster_with_topic("failing-topic");
-        let mut dest = opened(
+        let mut dest = KafkaDestination::new(
             &DestinationConfig {
                 stall_after: Duration::from_secs(10),
                 ..destination(KafkaDestinationConfig {
@@ -2548,7 +2536,7 @@ mod tests {
         let mock = mock_cluster_with_topic("full-topic");
         let value = [b'x'; 1000];
         let fits = 100;
-        let mut dest = opened(
+        let mut dest = KafkaDestination::new(
             &DestinationConfig {
                 stall_after: Duration::from_secs(1),
                 buffer_bytes: 2 * fits * held_bytes(value.len(), 0),
@@ -2737,7 +2725,7 @@ mod tests {
 
         let mock = mock_cluster_with_topic("stats-topic");
         let registry = Arc::new(Metrics::new());
-        let mut dest = opened(
+        let mut dest = KafkaDestination::new(
             &destination(KafkaDestinationConfig {
                 payload: crate::plan::config::Payload::Record,
                 compression: crate::io::settings::Compression::None,

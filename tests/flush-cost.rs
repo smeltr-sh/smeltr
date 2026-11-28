@@ -52,13 +52,13 @@ fn dest(brokers: &str, topic: &str, props: &[(&str, &str)]) -> KafkaDestination 
     let destination = DestinationConfig {
         id: DestId::new(0),
         name: "d".into(),
-        kind: DestinationKind::Kafka(config.clone()),
+        kind: DestinationKind::Kafka(config),
         on_reject: smeltr::plan::config::Answer::Block,
         tls: None,
         stall_after: Duration::from_secs(30),
         buffer_bytes: 64 * 1024 * 1024,
     };
-    KafkaDestination::new(&config, &destination, kafka_metrics(), &Default::default()).expect("producer")
+    KafkaDestination::new(&destination, kafka_metrics(), &Default::default()).expect("producer")
 }
 
 /// Hand over `rows`, then time `flush()` alone, `reps` times against one

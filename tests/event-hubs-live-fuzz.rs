@@ -182,7 +182,7 @@ fn write(
         return Err(format!("loaded as {:?}", config.service));
     }
     let metrics = smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "fuzz");
-    let mut dest = crate::harness::kafka_destination(&system.topology.destinations[0], metrics, secrets)
+    let mut dest = smeltr::io::kafka::KafkaDestination::new(&system.topology.destinations[0], metrics, secrets)
         .map_err(|e| format!("building: {e}"))?;
 
     let marker = format!("{}-{seed}:", std::process::id());

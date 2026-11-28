@@ -457,7 +457,7 @@ fn standalone_leader_runs_its_own_embedded_worker() {
     let bundle = passthrough_bundle(&brokers, &input_topic, &output_topic, &kafka_group);
     deploy_to_group(&data_dir, group_id, &bundle);
 
-    let mut dest = crate::harness::kafka_destination(
+    let mut dest = smeltr::io::kafka::KafkaDestination::new(
         &DestinationConfig {
             id: DestId::new(0),
             ..crate::harness::destination(DestinationKind::Kafka(KafkaDestinationConfig {
@@ -587,7 +587,7 @@ fn a_restarted_worker_runs_nothing_until_the_leader_answers() {
     // works at all before we ever pull the leader out from under it.
     let mut worker = spawn_worker(Some(enroll_code));
 
-    let mut dest = crate::harness::kafka_destination(
+    let mut dest = smeltr::io::kafka::KafkaDestination::new(
         &DestinationConfig {
             id: DestId::new(0),
             ..crate::harness::destination(DestinationKind::Kafka(KafkaDestinationConfig {
@@ -772,7 +772,7 @@ fn a_revoked_worker_keeps_processing_records_after_revocation() {
     // own offline handling.
     std::thread::sleep(A_FEW_BEATS);
 
-    let mut dest = crate::harness::kafka_destination(
+    let mut dest = smeltr::io::kafka::KafkaDestination::new(
         &DestinationConfig {
             id: DestId::new(0),
             ..crate::harness::destination(DestinationKind::Kafka(KafkaDestinationConfig {
