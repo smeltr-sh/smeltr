@@ -769,6 +769,7 @@ fn fuzz_one(seed: u64, receivers: &mut [Ends], coverage: &mut Coverage) -> Resul
             zone_urls: Default::default(),
             body: Default::default(),
             payload: Payload::Record,
+            newlines: Default::default(),
             compression: if gzip {
                 Compression::Gzip(GzipLevel::Igzip(IgzipLevel::DEFAULT))
             } else {

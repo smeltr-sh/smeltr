@@ -630,7 +630,7 @@
               },
               {
                 "value": "escapedLines",
-                "what": "Gives one record per line, unescaped as a destination with format `bytes` and newlines `escape` wrote it."
+                "what": "Gives one record per line, unescaped as a destination with newlines `escape` wrote it."
               },
               {
                 "value": "lengthPrefix",
@@ -907,7 +907,7 @@
               },
               {
                 "value": "escapedLines",
-                "what": "Gives one record per line, unescaped as a destination with format `bytes` and newlines `escape` wrote it."
+                "what": "Gives one record per line, unescaped as a destination with newlines `escape` wrote it."
               },
               {
                 "value": "lengthPrefix",
@@ -1220,7 +1220,7 @@
               },
               {
                 "value": "escapedLines",
-                "what": "Gives one record per line, unescaped as a destination with format `bytes` and newlines `escape` wrote it."
+                "what": "Gives one record per line, unescaped as a destination with newlines `escape` wrote it."
               },
               {
                 "value": "lengthPrefix",
@@ -1538,7 +1538,7 @@
               },
               {
                 "value": "escapedLines",
-                "what": "Gives one record per line, unescaped as a destination with format `bytes` and newlines `escape` wrote it."
+                "what": "Gives one record per line, unescaped as a destination with newlines `escape` wrote it."
               },
               {
                 "value": "lengthPrefix",
@@ -1862,7 +1862,7 @@
               },
               {
                 "value": "escapedLines",
-                "what": "Gives one record per line, unescaped as a destination with format `bytes` and newlines `escape` wrote it."
+                "what": "Gives one record per line, unescaped as a destination with newlines `escape` wrote it."
               },
               {
                 "value": "lengthPrefix",
@@ -2148,7 +2148,7 @@
               },
               {
                 "value": "escapedLines",
-                "what": "Gives one record per line, unescaped as a destination with format `bytes` and newlines `escape` wrote it."
+                "what": "Gives one record per line, unescaped as a destination with newlines `escape` wrote it."
               },
               {
                 "value": "lengthPrefix",
@@ -2383,7 +2383,7 @@
               },
               {
                 "value": "escapedLines",
-                "what": "Gives one record per line, unescaped as a destination with format `bytes` and newlines `escape` wrote it."
+                "what": "Gives one record per line, unescaped as a destination with newlines `escape` wrote it."
               },
               {
                 "value": "lengthPrefix",
@@ -4009,7 +4009,7 @@
               },
               {
                 "value": "escapedLines",
-                "what": "Gives one record per line, unescaped as a destination with format `bytes` and newlines `escape` wrote it."
+                "what": "Gives one record per line, unescaped as a destination with newlines `escape` wrote it."
               },
               {
                 "value": "lengthPrefix",
@@ -4511,11 +4511,11 @@
         "type": "string",
         "absent": "`escape`",
         "examples": ["refuse"],
-        "what": "What a `bytes` object does with a record holding a line break. Only with format `bytes`.",
+        "what": "What a `text` or `bytes` object does with a record holding a line break. Only with format `text` or `bytes`.",
         "values": [
           {
             "value": "escape",
-            "what": "Writes `\\`, newline and carriage return as `\\\\`, `\\n` and `\\r`, which a source with framing `escapedLines` reverses."
+            "what": "Keeps each record on one line by writing a newline as `\\n`, a carriage return as `\\r` and a backslash as `\\\\`."
           },
           {
             "value": "refuse",
@@ -5488,7 +5488,7 @@
               },
               {
                 "value": "text",
-                "what": "Writes one field's text, from `field`. Under body `lines` it writes each line break in the text as `\\n`; under `jsonArray` it writes each as a JSON string."
+                "what": "Writes one field's text, from `field`. Under body `lines` it keeps each record to one line, as `newlines` says; under `jsonArray` it writes each text as a JSON string."
               },
               {
                 "value": "bytes",
@@ -5502,6 +5502,23 @@
             "absent": "`_raw` for `text`, `__source.bytes` for `bytes`",
             "examples": ["message"],
             "what": "The field each `text` or `bytes` record writes. Only with format `text` or `bytes`."
+          },
+          {
+            "name": "newlines",
+            "type": "string",
+            "absent": "`escape`",
+            "examples": ["refuse"],
+            "what": "What `text` under body `lines` does with a record holding a line break. Only with format `text` and body `lines`.",
+            "values": [
+              {
+                "value": "escape",
+                "what": "Keeps each record on one line by writing a newline as `\\n`, a carriage return as `\\r` and a backslash as `\\\\`."
+              },
+              {
+                "value": "refuse",
+                "what": "Refuses the record."
+              }
+            ]
           },
           {
             "name": "headers",
@@ -5611,7 +5628,7 @@
         "reads": [],
         "form": [
           {
-            "settings": ["url", "body", "format", "field", "headers", "credentials"]
+            "settings": ["url", "body", "format", "field", "newlines", "headers", "credentials"]
           },
           {
             "section": "Advanced",

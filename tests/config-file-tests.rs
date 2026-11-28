@@ -2572,6 +2572,7 @@ fn an_http_destination_names_its_credential_headers_as_secrets() {
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
     let h = http(&system);
     assert_eq!(h.body, smeltr::plan::topology::RequestBody::JsonArray);
+    assert_eq!(h.newlines, smeltr::plan::topology::Newlines::Escape);
     assert_eq!(h.headers, vec![("X-Source".to_string(), "smeltr".to_string())]);
     let key = SecretRef::LeaderStored {
         name: "dd".into(),
@@ -2671,6 +2672,16 @@ fn an_http_destination_with_bad_settings_is_refused() {
             at,
             r#","headers":{"x-team":"a"},"credentials":{"X-Team":{"secret":"t","version":1}}"#,
             "twice",
+        ),
+        (
+            at,
+            r#","newlines":"refuse""#,
+            "only the \"text\" format under the body \"lines\" reads",
+        ),
+        (
+            at,
+            r#","format":"text","body":"jsonArray","newlines":"refuse""#,
+            "only the \"text\" format under the body \"lines\" reads",
         ),
     ] {
         let e = refusal(&http_config(url, extra));
@@ -3011,7 +3022,8 @@ fn an_s3_access_key_is_two_secrets_and_a_role_is_assumed_with_it() {
     assert_eq!(
         objects(&system).format,
         smeltr::plan::topology::ObjectFormat::Text {
-            field: "message".into()
+            field: "message".into(),
+            newlines: smeltr::plan::topology::Newlines::Escape,
         }
     );
     let named = &system.topology.named_secrets;
@@ -3072,7 +3084,9 @@ fn an_s3_destination_with_bad_settings_is_refused() {
     let e = refusal(&s3_config(r#","field":"msg""#));
     assert!(e.contains("only the \"text\" and \"bytes\" formats read"), "{e}");
     let e = refusal(&s3_config(r#","newlines":"refuse""#));
-    assert!(e.contains("only the \"bytes\" format reads"), "{e}");
+    assert!(e.contains("only the \"text\" and \"bytes\" formats read"), "{e}");
+    let e = refusal(&s3_config(r#","format":"text","newlines":"refuse""#));
+    assert!(e.is_empty(), "{e}");
     let e = refusal(&s3_config(r#","storageClass":"COLD""#));
     assert!(e.contains("COLD"), "{e}");
     let e = refusal(&s3_config(r#","storageClass":"GLACIER_IR""#));

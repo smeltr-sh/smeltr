@@ -1410,7 +1410,7 @@ pub(crate) struct ObjectSettingsDto {
     /// The field `"text"` or `"bytes"` writes. Absent is `_raw` for `"text"`, `__source.bytes` for `"bytes"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) field: Option<String>,
-    /// What `"bytes"` does with a row that holds a line break. Absent is `"escape"`.
+    /// What `"text"` or `"bytes"` does with a row that holds a line break. Absent is `"escape"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) newlines: Option<NewlinesDto>,
     /// How `"parquet"` writes a variant. Absent is `"json"`.
