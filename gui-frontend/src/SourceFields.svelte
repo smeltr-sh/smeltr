@@ -156,7 +156,10 @@
   /** The fields each of a receiver's folds holds, by the names the leader's save errors use. */
   const RECEIVER_FOLDS = {
     tls: ['certificate', 'trustedAuthorities', 'senderFingerprints', 'senderNames', 'trustPublic'],
-    limits: ['maxRequestBytes', 'maxConnections', 'maxConnectionsPerSender', 'idleTimeoutSecs'],
+    limits: ['maxRequestBytes'],
+    /** These settings are in Limits; their errors are counted there only over TCP. Over UDP they are not shown, so
+     * their errors stay in the error bar. */
+    connections: ['maxConnections', 'maxConnectionsPerSender', 'idleTimeoutSecs'],
     advanced: ['sourcetypes', 'answerAfterDelivery', 'encoding'],
   };
 
@@ -1171,7 +1174,8 @@
   <Advanced
     label="Limits"
     modified={receiverLimitsModified(source)}
-    errors={refused(RECEIVER_FOLDS.limits)}
+    errors={refused(RECEIVER_FOLDS.limits) +
+      (overTcp(source) ? refused(RECEIVER_FOLDS.connections) : 0)}
   >
     <Field
       optional
