@@ -499,7 +499,7 @@ impl Supervisor {
             presenting: Mutex::new(Vec::new()),
             holds: Arc::new(Mutex::new(Holds::default())),
             receiver_sockets: Mutex::new(crate::io::receiver::Sockets::default()),
-            heartbeat_interval_ms: AtomicU64::new(heartbeat_interval.as_millis() as u64),
+            heartbeat_interval_ms: AtomicU64::new(u64::try_from(heartbeat_interval.as_millis()).unwrap_or(u64::MAX)),
             config,
         }
     }
