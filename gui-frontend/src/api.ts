@@ -4,6 +4,8 @@
 // is a framework rejection (a request body the handler could not deserialize).
 // Both surface as a thrown error.
 
+import type { ByteSpan } from './errorMarks';
+
 export interface ApiError {
   /** The pipeline this came from, by its id, where one is known. */
   pipeline: string | null;
@@ -25,6 +27,8 @@ export interface ApiError {
   /** The route's delivery rule `field` is a setting of, by its position in
    * the route's `deliver`. */
   rule: number | null;
+  /** The part of `field`'s text at fault, where the compiler places it. */
+  span: ByteSpan | null;
   message: string;
 }
 
@@ -569,6 +573,8 @@ export const LIMITS = {
 type HttpRequestsDto = TlsDto & {
   id: string;
   exceptions?: ExceptionsDto;
+  /** Zone to the address a worker in that zone sends to instead of `url`. */
+  zoneUrls?: Record<string, string>;
   /** Header name to its value, committed to the config repository. */
   headers?: Record<string, string>;
   /** Header name to where its value lives. */
@@ -680,8 +686,6 @@ export type DestinationDto = {
       type: 'http';
       /** The whole address each request is POSTed to. */
       url: string;
-      /** Zone to the address a worker in that zone sends to instead of `url`. */
-      zoneUrls?: Record<string, string>;
       /** How a batch goes into requests. Absent is `lines`. */
       body?: HttpBody;
       /** How each record is written. Absent is `json`. A JSON array holds only `json`; `bytes` goes only

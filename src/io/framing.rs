@@ -179,7 +179,7 @@ pub(super) fn unreadable(cut: Result<usize, Malformed>) -> Result<(), String> {
     match cut {
         Err(malformed) => Err(format!("{}, at byte {}", malformed.what, malformed.at)),
         Ok(0) => Ok(()),
-        Ok(partial) => Err(format!("it ends partway through a record, {partial} bytes into it")),
+        Ok(partial) => Err(format!("it ends partway through a record, {partial} bytes of it")),
     }
 }
 
@@ -388,14 +388,26 @@ impl Framer {
             self.held.drain(..self.cut);
             self.cut = 0;
         }
-        let needed = self.held.len() + bytes.len();
-        if needed > self.held.capacity() {
-            // Doubled, but not past the longest frame the framer accepts unless this push needs more, so a long frame is
-            // held once.
-            let grown = needed.max((2 * self.held.capacity()).min(self.max));
-            self.held.reserve_exact(grown - self.held.len());
-        }
+        let grows = self.growth(bytes.len());
+        self.held.reserve_exact(self.held.capacity() + grows - self.held.len());
         self.held.extend_from_slice(bytes);
+    }
+
+    /// How many bytes its buffer grows by when `bytes` more are pushed: to twice what it was, but not past the longest
+    /// frame the framer accepts, so a long frame is held once; or to what it must hold, where that is more.
+    pub(super) fn growth(&self, bytes: usize) -> usize {
+        let needed = self.held.len() - self.cut + bytes;
+        let capacity = self.held.capacity();
+        if needed <= capacity {
+            0
+        } else {
+            needed.max((2 * capacity).min(self.max)) - capacity
+        }
+    }
+
+    /// How many bytes it holds that frames come from: the most the frames its next push completes can hold.
+    pub(super) fn held(&self) -> usize {
+        self.held.len() - self.cut
     }
 
     /// How many bytes its buffer holds room for, which a reader charges against what it may hold.
@@ -777,6 +789,15 @@ impl Framer {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_last_line_grows_its_framer_by_nothing() {
+        let mut framer = Framer::refusing(Framing::Lines, 1000);
+        for _ in 0..10 {
+            framer.push(&[b'x'; 100]);
+        }
+        framer.finish(&mut Framed::default()).unwrap();
+        assert_eq!(framer.capacity(), 1000, "a newline pushed on would double the framer's 1000 bytes to 2000");
+    }
     use super::*;
 
     const MAX: usize = 64;
