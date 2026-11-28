@@ -54,7 +54,7 @@ pub struct ReadRequest {
     pub(crate) cut: crate::schema::ocsf::Cut,
     /// The OpenTelemetry signal whose records an `otlp` schema holds.
     #[serde(default)]
-    signal: crate::plan::topology::Signal,
+    signal: crate::plan::fields::Signal,
     /// Which column of a CSV holds what; unsaid, its header says.
     #[serde(default)]
     pub(crate) columns: Option<crate::schema::csv::Columns>,
@@ -480,7 +480,7 @@ mod tests {
         assert_eq!(schema.id, "spans");
         assert_eq!(
             schema.fields,
-            crate::schema::otlp::read(crate::plan::topology::Signal::Traces)
+            crate::schema::otlp::read(crate::plan::fields::Signal::Traces)
         );
     }
 

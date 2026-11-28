@@ -382,7 +382,7 @@ pub struct Supervising {
 pub(crate) struct Listening {
     /// The source the receiver is.
     pub(crate) source: String,
-    pub(crate) transport: crate::plan::topology::Transport,
+    pub(crate) transport: crate::io::settings::Transport,
     /// Every address of the host when its IP is unspecified.
     pub(crate) address: std::net::SocketAddr,
 }
@@ -1060,7 +1060,7 @@ pub struct SecretDelivery {
     pub chain: Option<String>,
 }
 
-/// Names the version, never the value (`plan::topology::HeldSecrets` does the same for the same reason). Written
+/// Names the version, never the value (`topology::secrets::HeldSecrets` does the same for the same reason). Written
 /// here rather than on each type that carries one, so a container's derived `Debug` is safe without knowing it
 /// holds a secret -- every `{:?}` reaching a value has to pass through this.
 impl std::fmt::Debug for SecretDelivery {
@@ -1092,7 +1092,7 @@ pub struct CaptureInvitation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub destination: Option<String>,
     /// A `Bool` expression over the record and the source's declared fields, compiled the way a route condition is
-    /// (`plan::topology`). `None` keeps everything.
+    /// (`topology`). `None` keeps everything.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter: Option<String>,
     /// Where a stream source's capture starts reading, when its author chose a start other than the latest. A
@@ -1849,12 +1849,12 @@ mod client {
         /// the leader keeps the first answer from each worker and ignores the rest, so a report arriving twice
         /// cannot double a sample.
         pub fn report_capture(&self, report: &super::CaptureReport) -> Result<(), HeartbeatError> {
-            let body = super::gzipped_json(report).map_err(|e| HeartbeatError::other(e.to_string()))?;
+            let body = super::zstd_json(report).map_err(|e| HeartbeatError::other(e.to_string()))?;
             self.capture_agent
                 .post(&self.capture_url)
                 .header("Authorization", &format!("Bearer {}", self.token))
                 .header("Content-Type", "application/json")
-                .header("Content-Encoding", "gzip")
+                .header("Content-Encoding", "zstd")
                 .send(&body[..])
                 .map(|_| ())
                 .map_err(|e| HeartbeatError::other(e.to_string()))
@@ -1876,7 +1876,7 @@ mod client {
         }
 
         fn send_once(&self, req: &HeartbeatRequest) -> Result<HeartbeatResponse, SendFailure> {
-            let body = super::gzipped_json(req).map_err(|e| SendFailure {
+            let body = super::zstd_json(req).map_err(|e| SendFailure {
                 retryable: false,
                 error: HeartbeatError::other(e.to_string()),
             })?;
@@ -1885,7 +1885,7 @@ mod client {
                 .post(&self.heartbeat_url)
                 .header("Authorization", &format!("Bearer {}", self.token))
                 .header("Content-Type", "application/json")
-                .header("Content-Encoding", "gzip")
+                .header("Content-Encoding", "zstd")
                 .send(&body[..])
                 .map_err(|e| SendFailure {
                     // The exchange did not complete, as opposed to the leader having answered.
@@ -1913,12 +1913,12 @@ mod client {
     }
 }
 
-/// `value` as JSON, gzipped, as a worker sends every body to its leader. A heartbeat is the same metric names and
-/// labels beat after beat, which gzip takes to a fraction.
-fn gzipped_json(value: &impl Serialize) -> std::io::Result<Vec<u8>> {
-    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-    serde_json::to_writer(&mut gz, value)?;
-    gz.finish()
+/// `value` as JSON in zstd, as a worker sends every body to its leader. A heartbeat is the same metric names and
+/// labels beat after beat, which zstd takes to a fraction.
+fn zstd_json(value: &impl Serialize) -> std::io::Result<Vec<u8>> {
+    let mut out = zstd::stream::write::Encoder::new(Vec::new(), zstd::DEFAULT_COMPRESSION_LEVEL)?;
+    serde_json::to_writer(&mut out, value)?;
+    out.finish()
 }
 
 pub use client::{HeartbeatClient, agent_trusting};
@@ -2376,7 +2376,7 @@ mod tests {
             failure: Some("a reason".to_string()),
             listens: vec![Listening {
                 source: "web".to_string(),
-                transport: crate::plan::topology::Transport::Tcp,
+                transport: crate::io::settings::Transport::Tcp,
                 address: "0.0.0.0:8088".parse().unwrap(),
             }],
             host_name: Some("host-a".to_string()),

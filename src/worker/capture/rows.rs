@@ -2,7 +2,7 @@ use crate::core::batch::Batch;
 use crate::core::column::DataType;
 use crate::heartbeat::{CaptureColumn, CapturedRow};
 use crate::io::SourceRecord;
-use crate::plan::topology::{Entry, SourceMeta};
+use crate::plan::fields::{Entry, SourceMeta};
 
 /// The column a record a block holds says why it blocked in: an exception's failure, or why the batch was held. Not a
 /// field of the record, so a sample's preview leaves it out.
@@ -85,7 +85,7 @@ pub(crate) fn raw_row(read: crate::io::raw::RawRead<'_>, source: &str) -> (Vec<C
         ("__source.remote", DataType::Str),
         ("__source.transport", DataType::Str),
         ("__source.tls", DataType::Bool),
-        (crate::plan::topology::SOURCE_BYTES, DataType::Bytes),
+        (crate::plan::fields::SOURCE_BYTES, DataType::Bytes),
     ];
     let (text, bytes) = match read.closed {
         Some(_) => (Value::Null, Value::Null),
@@ -99,8 +99,8 @@ pub(crate) fn raw_row(read: crate::io::raw::RawRead<'_>, source: &str) -> (Vec<C
         }
     };
     let transport = match read.transport {
-        crate::plan::topology::Transport::Tcp => "tcp",
-        crate::plan::topology::Transport::Udp => "udp",
+        crate::io::settings::Transport::Tcp => "tcp",
+        crate::io::settings::Transport::Udp => "udp",
     };
     let mut values = vec![
         text,
@@ -164,7 +164,7 @@ pub(crate) fn written_fields(record: &DataType) -> Vec<(Entry, DataType)> {
     if let DataType::Struct(members, open) = holding(record) {
         for (key, ty) in &members {
             // A root key is a field's name as a path spells it, so a key holding a `.` stays one key.
-            crate::plan::topology::leaves(&crate::plan::tree::spell(key), ty, &mut written)
+            crate::plan::fields::leaves(&crate::plan::tree::spell(key), ty, &mut written)
                 .expect("every object holds a field or is open");
         }
         if open && !members.is_empty() {
@@ -330,7 +330,7 @@ mod tests {
     use crate::core::column::DataType;
     use crate::heartbeat::pasted_from;
     use crate::heartbeat::{CaptureReport, CapturedRow};
-    use crate::plan::topology::SourceMeta;
+    use crate::plan::fields::SourceMeta;
     use crate::plan::tree::UNCLAIMED;
     use crate::worker::capture::session::Captures;
     use crate::worker::capture::tests::{

@@ -332,10 +332,10 @@ struct Depth {
 /// hold every reader to its size. A destination that is both a delivery target and a DLQ counts. No destination is
 /// 0, and the reader's batch floor (`runtime::MAX_IN_FLIGHT`) alone binds.
 pub(crate) fn reader_depth(
-    topology: &crate::plan::topology::CompiledTopology,
-    destinations: &[crate::plan::topology::DestinationConfig],
+    topology: &crate::topology::CompiledTopology,
+    destinations: &[crate::io::settings::DestinationConfig],
     source: SourceId,
-    queue_budget: impl Fn(&crate::plan::topology::DestinationConfig) -> usize,
+    queue_budget: impl Fn(&crate::io::settings::DestinationConfig) -> usize,
 ) -> usize {
     let delivered_to = topology.delivery_destinations_from(source);
     destinations
@@ -364,13 +364,13 @@ struct Shared {
 /// A reader thread for `source_id`, and the lane the pool takes its batches from. A single-worker source is read
 /// through a [`held::HeldSource`] on the same thread and lane, so it is opened only while the leader holds it here.
 fn spawn_reader(
-    topology: &crate::plan::topology::CompiledTopology,
+    topology: &crate::topology::CompiledTopology,
     source_id: SourceId,
     source_name: &str,
-    kind: &crate::plan::topology::SourceKind,
+    kind: &crate::io::settings::SourceKind,
     shared: &Shared,
     depth: Depth,
-    secrets: &crate::plan::topology::HeldSecrets,
+    secrets: &crate::topology::secrets::HeldSecrets,
 ) -> Result<(ReaderHandle, Arc<Lane>), String> {
     let mut source: Box<dyn crate::io::Source> = match kind.single_worker() {
         Some(place) => {
@@ -391,7 +391,7 @@ fn spawn_reader(
             ))
         }
         None => match kind {
-            crate::plan::topology::SourceKind::Kafka(config) => Box::new(
+            crate::io::settings::SourceKind::Kafka(config) => Box::new(
                 crate::io::kafka::KafkaSource::open(config, secrets, &shared.kafka).map_err(|e| e.to_string())?,
             ),
             _ => crate::io::build_source(
@@ -408,7 +408,7 @@ fn spawn_reader(
     let destinations: Vec<crate::core::id::DestId> =
         topology.destinations_reachable_from(source_id).into_iter().collect();
 
-    let stops_last = matches!(kind, crate::plan::topology::SourceKind::Metrics(_));
+    let stops_last = matches!(kind, crate::io::settings::SourceKind::Metrics(_));
     let stop = Arc::new(Stop::default());
     let thread_id = format!("reader-{source_id}");
     let report = Arc::new(Mutex::new(child::ReaderReport {
@@ -468,7 +468,7 @@ fn spawn_reader(
 /// deployment down -- see [`redeploy`]. It is read-only afterward, and every thread in the pool runs the same plans.
 pub(crate) fn deploy(
     system: &LoadedSystem,
-    topology: Arc<crate::plan::topology::CompiledTopology>,
+    topology: Arc<crate::topology::CompiledTopology>,
     thread_limit: usize,
     heartbeat_interval: Duration,
     fitted: Option<memory::Fit>,
@@ -509,12 +509,12 @@ pub(crate) fn deploy(
     // A destination sized to the worker's memory may borrow up to the whole pool, so the pool is the most it may hold
     // and what a reader may have outstanding toward it; its pacing holds it to what its throughput asks.
     let fitted_destinations = fitted.map(|_| &system.topology.fitted.destinations);
-    let queue_budget = |d: &crate::plan::topology::DestinationConfig| match (fitted, fitted_destinations) {
+    let queue_budget = |d: &crate::io::settings::DestinationConfig| match (fitted, fitted_destinations) {
         (Some(f), Some(fitted)) if fitted.contains(&d.id) => f.pool.max(f.batch_bytes),
         _ => d.kind.queue_bytes(),
     };
     let batch_bytes = fitted.map_or(TICK_MAX_BYTES, |f| f.batch_bytes);
-    let borrows = |d: &crate::plan::topology::DestinationConfig| {
+    let borrows = |d: &crate::io::settings::DestinationConfig| {
         queue_pool
             .as_ref()
             .filter(|_| system.topology.fitted.destinations.contains(&d.id))
@@ -527,7 +527,7 @@ pub(crate) fn deploy(
         // A paced HTTP destination is built with as many senders as its target could use, each spawned when every
         // one it has is busy and lent from the pool.
         let kind = match &d.kind {
-            crate::plan::topology::DestinationKind::Kafka(_) if borrows(d).is_some() => {
+            crate::io::settings::DestinationKind::Kafka(_) if borrows(d).is_some() => {
                 let mut kind = d.kind.clone();
                 kind.set_buffer_bytes(queue_budget(d).saturating_mul(2));
                 std::borrow::Cow::Owned(kind)
@@ -799,7 +799,7 @@ pub(crate) fn deploy(
 /// Every destination a source of `system` reaches. One no route delivers to is never connected.
 pub(crate) fn delivered(
     system: &LoadedSystem,
-    topology: &crate::plan::topology::CompiledTopology,
+    topology: &crate::topology::CompiledTopology,
 ) -> Vec<crate::core::id::DestId> {
     let mut reached: Vec<crate::core::id::DestId> = system
         .topology

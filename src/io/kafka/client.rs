@@ -35,8 +35,9 @@ use rdkafka::util::Timeout;
 use regex::Regex;
 
 use crate::io::batch_wait::BatchWait;
+use crate::io::settings::{KafkaSourceConfig, StartPosition};
 use crate::io::{IoError, PartitionLag, SourceRecord, TopicPartition};
-use crate::plan::topology::{HeldSecrets, KafkaSourceConfig, StartPosition};
+use crate::topology::secrets::HeldSecrets;
 
 use super::{
     CLIENT_ID, ClientSizing, DECOMPRESS_SLACK_QUARTERS, FETCH_EXPANSION, FETCHED_RECORD_BYTES, LAG_QUERY_TIMEOUT,
@@ -1866,7 +1867,7 @@ mod tests {
 
     fn config(topics: &[&str]) -> KafkaSourceConfig {
         KafkaSourceConfig {
-            service: crate::plan::topology::KafkaService::Kafka,
+            service: crate::io::settings::KafkaService::Kafka,
             encoding: crate::format::encoding::Encoding::Auto,
             fetch_bytes: 64 * 1024 * 1024,
             brokers: "127.0.0.1:1".to_string(),

@@ -12,8 +12,8 @@ use smeltr::core::id::{DestId, SourceId};
 use smeltr::io::SourceRecord;
 use smeltr::metrics::{MetricValue, Metrics, MetricsHandle};
 use smeltr::plan::config::{Answer, PipelineConfig, Step};
-use smeltr::plan::topology::{DeliverRule, RouteConfig, compile_topology};
 use smeltr::runtime::{DestinationTarget, Worker};
+use smeltr::topology::{DeliverRule, RouteConfig, compile_topology};
 
 use crate::harness;
 use harness::*;
@@ -67,7 +67,7 @@ fn target(id: DestId, dest: &FakeDestination) -> DestinationTarget {
         name: id.to_string(),
         destination: Box::new(dest.clone()),
         on_reject: Answer::Drop,
-        placement: Some(smeltr::plan::topology::Placement::Topic),
+        placement: Some(smeltr::plan::fields::Placement::Topic),
     }
 }
 

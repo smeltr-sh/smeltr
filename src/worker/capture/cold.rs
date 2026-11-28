@@ -1,6 +1,6 @@
 use crate::core::column::DataType;
 use crate::io::SourceRecord;
-use crate::plan::topology::SourceMeta;
+use crate::plan::fields::SourceMeta;
 use std::sync::Arc;
 
 use super::session::{Admitted, Captures, RawAt, RawCapture};
@@ -71,7 +71,7 @@ pub fn run_cold_capture(
     captures: &Arc<Captures>,
     admitted: &Admitted,
     registry: &Arc<crate::metrics::Metrics>,
-    secrets: &crate::plan::topology::HeldSecrets,
+    secrets: &crate::topology::secrets::HeldSecrets,
 ) {
     let invitation = &admitted.invitation;
     let session = invitation.session.clone();
@@ -104,7 +104,7 @@ pub fn run_cold_capture(
     // Opened here it would take requests and answer them, with nothing delivered: the sender would drop what it
     // sent. A receiver is captured where it is deployed, from the records its reader takes, or as sent, by a listener
     // that answers nothing.
-    if let crate::plan::topology::SourceKind::Receiver(config) = &kind {
+    if let crate::io::settings::SourceKind::Receiver(config) = &kind {
         if !invitation.raw {
             cold.fail(
                 "a receiver is captured only on a worker that runs it; deploy it, then capture again".to_string(),
@@ -140,7 +140,7 @@ pub fn run_cold_capture(
     // The capture's own certificate arrived with this invitation, lent for this session alone, so it is checked
     // here as a deploy checks the ones its commit names.
     if let Some(tls) = kind.tls()
-        && let Some(why) = crate::plan::topology::certificate_error(tls, &secrets)
+        && let Some(why) = crate::topology::secrets::certificate_error(tls, &secrets)
     {
         cold.fail(why);
         return;
@@ -233,8 +233,12 @@ fn drive<S: crate::io::Source + ?Sized>(
 /// has chosen anything.
 ///
 /// It reads from the beginning, at most the rows the capture wants a poll, and never commits.
-fn run_sql_capture(cold: &Cold, registry: &Arc<crate::metrics::Metrics>, secrets: &crate::plan::topology::HeldSecrets) {
-    use crate::plan::topology::SqlDatabase;
+fn run_sql_capture(
+    cold: &Cold,
+    registry: &Arc<crate::metrics::Metrics>,
+    secrets: &crate::topology::secrets::HeldSecrets,
+) {
+    use crate::io::settings::SqlDatabase;
     let invitation = &cold.admitted.invitation;
     let (kind, sql) = cold.config.kind.sql().expect("only an SQL source is run here");
     // A source with fields declared is loaded as a save loads it, own order and all (`source_kind_of`, below).
@@ -332,7 +336,7 @@ fn run_sql_capture_on<D: crate::io::sql_source::Driver + 'static>(
         (config, meta)
     } else {
         match source_kind_of(dto.clone()) {
-            Ok(crate::plan::topology::SourceKind::Sql(sql)) => {
+            Ok(crate::io::settings::SourceKind::Sql(sql)) => {
                 let mut config = sql.source;
                 if let Mode::Incrementing(p) | Mode::UpdatedAt(p) = &mut config.mode {
                     p.start = crate::io::sql_source::Start::Beginning;
@@ -424,7 +428,7 @@ const POLL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 ///
 /// Loaded as a one-source configuration rather than converted by hand, so a capture's source is validated exactly as
 /// a deployment's is and there is one conversion in the codebase rather than two.
-pub fn source_kind_of(dto: crate::config_file::SourceDto) -> Result<crate::plan::topology::SourceKind, String> {
+pub fn source_kind_of(dto: crate::config_file::SourceDto) -> Result<crate::io::settings::SourceKind, String> {
     let file = crate::config_file::FileConfig {
         version: crate::config_file::CURRENT_VERSION,
         sources: vec![dto],

@@ -344,7 +344,7 @@ pub(crate) fn build_heartbeat_request(
     deployed: Option<&child::RuntimeState>,
     window: &Window,
     seq: u64,
-    secrets: &crate::plan::topology::HeldSecrets,
+    secrets: &crate::topology::secrets::HeldSecrets,
 ) -> HeartbeatRequest {
     let Reporting {
         worker_id,

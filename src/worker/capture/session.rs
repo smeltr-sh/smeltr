@@ -10,8 +10,8 @@ use crate::heartbeat::{CaptureBatch, CaptureColumn, CaptureEnd, CaptureInvitatio
 use crate::io::SourceRecord;
 use crate::plan::compile::parse;
 use crate::plan::compile::{compile_patterns, ingest_fields};
+use crate::plan::fields::SourceMeta;
 use crate::plan::resolve::{ResourceBuilder, SymbolTable, resolve};
-use crate::plan::topology::SourceMeta;
 use crate::sync::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -42,7 +42,7 @@ impl Filter {
         let ast = parse(src, None).map_err(|e| e.to_string())?;
         let mut syms = SymbolTable::new(&ingest_fields(&meta));
         let ir = flatten(resolve(&ast, &mut syms, &mut res).map_err(|e| e.to_string())?);
-        let ir = crate::plan::topology::condition(ir, src, "a capture filter").map_err(|e| e.to_string())?;
+        let ir = crate::topology::condition(ir, src, "a capture filter").map_err(|e| e.to_string())?;
         let patterns = compile_patterns(&res.patterns).map_err(|e| e.to_string())?;
         Ok(Filter {
             ir: Some(ir),
@@ -970,7 +970,7 @@ mod tests {
     use std::sync::Arc;
 
     use crate::heartbeat::{CaptureBatch, CaptureEnd, CaptureInvitation};
-    use crate::plan::topology::SourceMeta;
+    use crate::plan::fields::SourceMeta;
     use crate::worker::capture::tests::{
         at_destination, column, held, invitation, kafka_source, records, refused, rows, sent, syslog_receiver,
     };
@@ -1099,7 +1099,7 @@ mod tests {
     #[test]
     fn a_capture_as_sent_keeps_what_arrives_and_no_records() {
         use crate::io::raw::RawRead;
-        use crate::plan::topology::Transport;
+        use crate::io::settings::Transport;
 
         let captures = Arc::new(Captures::default());
         let mut inv = invitation("s1", 10, 1_000_000, 60);
