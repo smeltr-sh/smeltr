@@ -1699,12 +1699,19 @@ mod tests {
     #[test]
     fn the_prelude_expands_at_the_call() {
         let src = "y = [1].map(x => x);";
-        let out = expand(&parse::parse_block(src).unwrap()).unwrap_or_else(|e| panic!("{}", e.message));
+        let mut out = expand(&parse::parse_block(src).unwrap()).unwrap_or_else(|e| panic!("{}", e.message));
         let past_the_text = Stmt::find_map(&out, &|_| true, &mut |s| {
             (s.exprs().into_iter())
                 .find_map(|e| e.find_map(&mut |e| (e.span.end as usize > src.len()).then_some(e.span)))
         });
         assert_eq!(past_the_text, None);
+        fn names_past(stmts: &mut [Stmt], len: usize) -> Option<Span> {
+            stmts.iter_mut().find_map(|s| {
+                let own = s.spans_mut().into_iter().map(|s| *s).find(|s| s.end as usize > len);
+                own.or_else(|| s.blocks_mut().into_iter().find_map(|b| names_past(b, len)))
+            })
+        }
+        assert_eq!(names_past(&mut out, src.len()), None);
     }
 
     /// An error about a name a statement binds or writes underlines that name.

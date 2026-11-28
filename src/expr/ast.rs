@@ -404,6 +404,32 @@ impl Stmt {
         }
     }
 
+    /// The spans this statement carries itself, outside its expressions and its blocks: where its names are written,
+    /// and where a `delete`, `drop`, `unroll`, `break`, `continue` or inlined `return` is.
+    pub(crate) fn spans_mut(&mut self) -> Vec<&mut Span> {
+        match self {
+            Stmt::Assign { target_span: s, .. }
+            | Stmt::IndexAssign { target_span: s, .. }
+            | Stmt::Let { name_span: s, .. }
+            | Stmt::Declare { name_span: s, .. }
+            | Stmt::For { var_span: s, .. }
+            | Stmt::Leave { span: s, .. }
+            | Stmt::Delete { span: s, .. }
+            | Stmt::Unroll { span: s, .. }
+            | Stmt::Drop(s) => vec![s],
+            Stmt::Function {
+                name_span, function, ..
+            } => std::iter::once(name_span).chain(&mut function.param_spans).collect(),
+            Stmt::Try { catches, .. } => catches
+                .iter_mut()
+                .filter_map(|c| c.0.as_mut().map(|(_, s)| s))
+                .collect(),
+            Stmt::Expr(_) | Stmt::If { .. } | Stmt::While { .. } | Stmt::Body(_) | Stmt::Return(_) | Stmt::Throw(_) => {
+                Vec::new()
+            }
+        }
+    }
+
     /// The blocks nested in this statement: an `if`'s two branches, a loop's body and a `while`'s `next`, a
     /// function's body.
     fn blocks(&self) -> Vec<&[Stmt]> {
