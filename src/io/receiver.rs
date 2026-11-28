@@ -1515,7 +1515,7 @@ impl Shared {
     }
 }
 
-/// Holds `bytes` in all, taking or giving back the difference. Whether it does.
+/// Holds `bytes` in all, taking or giving back the difference. Returns whether it could.
 fn resize(grant: &mut MemoryGrant, bytes: usize) -> bool {
     match bytes.checked_sub(grant.bytes()) {
         Some(more) => grant.try_grow(more).unwrap_or(false),
@@ -1536,7 +1536,7 @@ struct Server {
     speaks: Speaks,
     /// Each token a sender may present. Empty admits whoever TLS admitted, and holds each request.
     tokens: Vec<Admits>,
-    /// The largest body it reads. A request takes each chunk's bytes of the receiver's account as it arrives.
+    /// The largest body it reads. A request takes each read's bytes of the receiver's account as they arrive.
     max_request_bytes: usize,
     /// Whether a request held for its answer waits for its records' commit, or is answered once it is in the inbox.
     answer_after_delivery: bool,

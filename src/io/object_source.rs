@@ -83,7 +83,7 @@ const ZSTD_WINDOW: u64 = 1 << 27;
 /// What a decoder holds at most: zstd's at its largest window.
 const LARGEST_DECODER: u64 = ZSTD_WINDOW + ZSTD_DECODER;
 
-/// What the object being read holds at most with a record of `record` bytes: its chunk, its queue, its decoder at its
+/// What the object being read holds at most with a record of `record` bytes: its read from the store, its queue, its decoder at its
 /// largest, and, twice over, the record with the push that ends it: once in its framer and once framed.
 pub(crate) const fn reading(record: u64) -> u64 {
     CHUNK + QUEUED + LARGEST_DECODER + 2 * (record + READ_AHEAD as u64)

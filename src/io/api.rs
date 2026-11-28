@@ -298,12 +298,13 @@ impl Records {
 
 /// Sends one request: a GET of an address, or a POST of the source's body to it.
 trait Fetch: Send {
-    /// Its answer to `url`, its body taken into `held` as it is read, twice over: once read and once handed out.
+    /// Its answer to `url`, its body taken into `held` as it is read, twice over: once read and once handed over to the
+    /// reader.
     fn ask(&mut self, url: &str, held: &mut MemoryGrant) -> Result<Answer, IoError>;
 }
 
-/// What an answer's body holds per byte: once whole while its records are cut, and once more for a record as large as
-/// the answer, copied as it is handed out.
+/// What an answer's body holds per byte: once whole while it is framed into records, and once more for a record as
+/// large as the answer, copied as it is handed over to the reader.
 const HELD_PER_BYTE: usize = 2;
 
 /// What an API source keeps for itself: an answer of [`PAYLOAD_RESERVE`], held as [`HELD_PER_BYTE`] says. A larger
@@ -1006,7 +1007,7 @@ mod tests {
         p.commit(&map).unwrap();
     }
 
-    /// A page's answer is held twice over until its last record is handed out, and then given back.
+    /// A page's answer is held twice over until its last record is handed over to the reader, and then given back.
     #[test]
     fn a_page_holds_its_answer_until_its_last_record_goes() {
         let body = "a\nb\n";

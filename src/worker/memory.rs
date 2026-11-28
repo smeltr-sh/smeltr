@@ -133,7 +133,7 @@ pub(super) fn source_reserve(kind: &SourceKind) -> Option<usize> {
         SourceKind::Objects(_) => {
             usize::try_from(crate::io::object_source::reading(crate::io::PAYLOAD_RESERVE)).ok()
         }
-        // The whole answer is held while it is cut into records, and a record as large as the answer is copied once
+        // The whole answer is held while it is framed into records, and a record as large as the answer is copied once
         // more as it is handed out.
         SourceKind::Api(_) => usize::try_from(crate::io::api::RESERVE).ok(),
         SourceKind::Sql(_) => usize::try_from(crate::io::PAYLOAD_RESERVE).ok(),

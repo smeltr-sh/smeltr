@@ -175,8 +175,8 @@ largest payload every worker takes; for a queue, one batch. Above it, the
 account borrows from the bank as far as its pacing asks, and waits when the
 bank has no room. While any account wants more than the bank has, each holds
 an equal share at most, so a busy one takes what idle ones leave and a slow
-one holds little. One account at a time grows past its reserve, so two large
-payloads never each hold half of what both need. A source and a queue never
+one holds little. One grant at a time in a bank grows past its account's
+reserve, so two large payloads never each hold half of what both need. A source and a queue never
 wait on the same bank, so a full queue can stop its sources but a source can
 never stop a queue from draining. A payload larger than its reserve and all
 its bank lends is refused. A file destination's open files hold

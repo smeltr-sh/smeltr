@@ -494,7 +494,7 @@ pub(crate) fn deploy(
     let wanted = delivered(system, &topology);
     // The destinations sized to the worker's memory borrow from one pool above their reserves (`memory::fit`).
     let queue_pool = fitted.map(|f| crate::runtime::egress::QueuePool::new(f.pool));
-    // The sources from a bank of their own, which holds their reserves and lends the rest.
+    // The sources share a bank of their own, which holds their reserves and lends the rest.
     let reserves: usize = system.topology.sources.iter().filter_map(|s| memory::source_reserve(&s.kind)).sum();
     let receiver_pool = fitted.map(|f| MemoryBank::new(reserves.saturating_add(f.sources)));
     // A destination sized to the worker's memory may borrow up to the whole pool, so the pool is the most it may hold

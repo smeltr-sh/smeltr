@@ -47,7 +47,7 @@
       "least": "one request",
       "most": "what is left",
       "each": "source",
-      "what": "Bodies being read and bodies admitted. One request of the largest it takes is its own; more borrows from what the sources share."
+      "what": "Bodies being read and bodies admitted. One request as large as its `maxRequestBytes` is reserved for it. More borrows from what is left, and a request larger than the worker can hold is refused."
     },
     {
       "id": "objectRecord",
@@ -64,7 +64,7 @@
       "least": "64 MiB",
       "most": "what is left",
       "each": "source",
-      "what": "One record of 64 MiB is its own, with what reading it holds: its decoder and a copy of the record. A longer record borrows from what the sources share."
+      "what": "A record of 64 MiB is reserved for it, with its decoder and a copy of the record. A larger record borrows from what is left, and one larger than the worker can hold makes its object unreadable."
     },
     {
       "id": "apiAnswer",
@@ -73,7 +73,7 @@
       "least": "128 MiB",
       "most": "what is left",
       "each": "source",
-      "what": "Twice an answer of 64 MiB is its own: a whole answer is held while it is framed into payloads. A larger answer borrows from what the sources share."
+      "what": "Twice 64 MiB is reserved for it, since a whole answer is held while it is framed into payloads. A larger answer borrows from what is left, and one larger than the worker can hold fails the poll."
     },
     {
       "id": "sqlResult",
@@ -82,7 +82,7 @@
       "least": "64 MiB",
       "most": "what is left",
       "each": "source",
-      "what": "A result of 64 MiB is its own: a whole result is held while it is handed out. A larger one borrows from what the sources share, and one larger than the worker can hold fails the poll."
+      "what": "A result of 64 MiB is reserved for it, since a whole result is held while it is handed out. A larger one borrows from what is left, and one larger than the worker can hold fails the poll."
     },
     {
       "id": "buffer",

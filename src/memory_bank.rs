@@ -17,8 +17,8 @@
 //! Two rules keep every stage moving whatever the others hold:
 //!
 //! 1. A grant borrows what the bank lends, and only the rest of its account's reserve, so the reserve is there for
-//!    whichever grant needs it once the bank runs dry. One grant at a time grows into the reserve: the turn. It takes
-//!    the turn with its first reserve bytes, and lets it go once it holds none, is joined into another, or is dropped.
+//!    whichever grant needs it once the bank runs dry. One grant at a time grows into the reserve: the reserve's turn.
+//!    It takes the turn with its first reserve bytes, and lets it go once it holds none, is joined into another, or is dropped.
 //!    A grant taken whole never holds it. So the reserve always lets one payload of up to its size finish.
 //! 2. One grant at a time in a bank grows past its account's reserve: the bank's turn. A grant any larger waits for
 //!    it. So two large payloads never each hold half of what both need.
@@ -199,7 +199,7 @@ impl MemoryAccount {
         })
     }
 
-    /// A grant of nothing yet, for something that grows as it arrives, such as a request read chunk by chunk.
+    /// A grant of nothing yet, for something that grows as it arrives, such as a request whose body arrives read by read.
     pub(crate) fn grant(self: &Arc<Self>) -> MemoryGrant {
         let id = self.bank.state.lock().id();
         MemoryGrant {
@@ -344,8 +344,9 @@ impl MemoryGrant {
         self.borrowed += std::mem::take(&mut other.borrowed);
     }
 
-    /// Splits off `bytes`, of the reserve first so that the reserve frees soonest. The part holds no turn: whatever
-    /// keeps growing stays with this one, until it holds nothing of the reserve, or no more than the reserve.
+    /// Splits off `bytes` as a new grant, taken of the reserve first so that the reserve frees soonest. The new grant
+    /// holds no turn. This grant keeps the reserve's turn while it still holds reserve bytes, and the bank's turn while
+    /// it still holds more than its account's reserve.
     ///
     /// # Panics
     /// When `bytes` is more than it holds.

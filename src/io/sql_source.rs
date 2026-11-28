@@ -74,7 +74,7 @@ pub(crate) fn held_whole(account: &Arc<MemoryAccount>, rows: Rows) -> Result<(Ro
 /// Why a driver stops reading a result its source could never hold.
 pub(crate) fn too_large(e: &TooLarge) -> String {
     format!(
-        "this poll's result is too large: {e}; read fewer rows a poll with a smaller batch, or fewer or narrower fields"
+        "this poll's result is too large: {e}; make `batch` smaller so a poll reads fewer rows, or read fewer or narrower fields"
     )
 }
 
