@@ -1135,15 +1135,14 @@ impl Rest {
                 filed = vec![under; framed.len()];
                 framed
             }
-            Cutter::Events(mut events) => Framed::of(|out| {
-                while let Some((record, under)) = events.next_record() {
-                    out.push(&record);
-                    filed.push(Arc::new(under));
-                }
-            }),
+            Cutter::Events(events) => {
+                let (framed, under) = events.into_parts();
+                filed.extend(under.into_iter().map(Arc::new));
+                framed
+            }
             Cutter::Documents(mut documents) => Framed::of(|out| {
                 while let Some((record, under)) = documents.next_record() {
-                    out.push(&record);
+                    out.push(record);
                     filed.push(Arc::new(under));
                 }
             }),
@@ -2142,8 +2141,10 @@ async fn hec_raw(
         };
         // An event per line where the sourcetype names no line breaker, as an indexer breaks one.
         let line_breaker = line_breaker.unwrap_or(LineBreaker::per_line()).clone();
-        // The body is held whole, so no event is longer than the most a receiver takes, and breaking cannot fail.
-        let framed = frame_whole(Framing::LineBreaker(line_breaker), INBOX_BYTES, body).expect("a body held whole");
+        // A body is at most `MaxRequestBytes::MAX`, which is `INBOX_BYTES`, so no event is longer than a frame may be
+        // and breaking cannot fail.
+        let framed =
+            frame_whole(Framing::LineBreaker(line_breaker), INBOX_BYTES, body).expect("a body within INBOX_BYTES");
         Ok(Cutter::Filed(framed, Arc::new(hec::raw_filed(&query))))
     };
     let named = hec_channel(&headers, &query);
