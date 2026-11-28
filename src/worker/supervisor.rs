@@ -56,7 +56,7 @@ pub(crate) struct Supervisor {
     /// and only for a worker inside the leader's own process: see `WorkerConfig::leader_authority_dir`.
     trusting: Mutex<Option<Vec<u8>>>,
     authority_expires_millis: Mutex<Option<i64>>,
-    captures: Arc<capture::Captures>,
+    captures: Arc<capture::session::Captures>,
     registry: Arc<Metrics>,
     /// The credentials this worker can obtain. Worker-local ones are its own environment and are there from the
     /// start; the leader's arrive on the heartbeat and are read by a deployment deciding whether it can start.
@@ -465,7 +465,7 @@ impl Supervisor {
             repo_dir: repo_dir(&config.state_dir),
             // The process's, not a deployment's: a capture in flight when a redeploy lands is one somebody is still
             // watching, and losing it would be losing their records rather than restarting their session.
-            captures: Arc::new(capture::Captures::default()),
+            captures: Arc::new(capture::session::Captures::default()),
             // The supervisor's own, for the life of the process. Its heartbeat reports from it, and a capture this
             // process serves reads it and reports into it under its own label, so a worker running nothing still has
             // somewhere to report from. A runtime builds a registry of its own.
@@ -2715,7 +2715,7 @@ pub(crate) fn start_deployment(spec: &child::StartSpec, runtime: &child::Runtime
 /// never commits. A destination is
 /// tapped by its egress thread, and one nothing here sends to is answered as such: a capture there opens nothing.
 pub(crate) fn serve_capture(
-    captures: &Arc<capture::Captures>,
+    captures: &Arc<capture::session::Captures>,
     invitation: crate::heartbeat::CaptureInvitation,
     registry: &Arc<Metrics>,
     secrets: &crate::io::secrets::HeldSecrets,
@@ -2742,7 +2742,7 @@ pub(crate) fn serve_capture(
         let driven = admitted.clone();
         if let Err(e) = std::thread::Builder::new()
             .name(name)
-            .spawn(move || capture::run_cold_capture(&thread_captures, &driven, &registry, &secrets))
+            .spawn(move || capture::cold::run_cold_capture(&thread_captures, &driven, &registry, &secrets))
         {
             tracing::warn!(
                 name: "thread_failed", target: "captures",
