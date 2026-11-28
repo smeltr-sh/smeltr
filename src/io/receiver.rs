@@ -2949,19 +2949,16 @@ impl Taken<'_> {
     }
 
     /// Takes what `compressed` inflates to, and with no input, what `inflater` inflated before and had no room for.
-    fn inflate(&mut self, inflater: &mut crate::io::gzip::Inflater, mut compressed: &[u8]) -> Result<(), Outcome> {
+    fn inflate(&mut self, inflater: &mut crate::io::gzip::Inflater, compressed: &[u8]) -> Result<(), Outcome> {
         // Inflated a piece at a time, so each is budgeted before the body grows by it.
         let mut piece = [0u8; 16 * 1024];
-        loop {
-            let (read, wrote) = inflater
-                .inflate(compressed, &mut piece)
-                .map_err(|e| Outcome::Unreadable(format!("the compressed stream does not decompress: {e}")))?;
-            compressed = &compressed[read..];
-            self.take(&piece[..wrote])?;
-            if wrote == 0 && (compressed.is_empty() || read == 0) {
-                return Ok(());
-            }
-        }
+        inflater.inflate_all(compressed, &mut piece, |bytes| self.take(bytes))
+    }
+}
+
+impl From<crate::io::gzip::Malformed> for Outcome {
+    fn from(e: crate::io::gzip::Malformed) -> Outcome {
+        Outcome::Unreadable(format!("the compressed stream does not decompress: {e}"))
     }
 }
 

@@ -509,7 +509,7 @@ impl Inflate {
     }
 
     /// Whether the zlib stream has ended.
-    pub(crate) fn ended(&self) -> bool {
+    fn ended(&self) -> bool {
         self.zlib.ended()
     }
 
