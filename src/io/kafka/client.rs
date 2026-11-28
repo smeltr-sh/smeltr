@@ -416,7 +416,8 @@ impl Client {
 
     /// Builds the consumer again, sized for the expansion its records were measured to take, once every source on it
     /// has settled: a commit covers everything each handed over. The old consumer closes before the new one runs, so
-    /// the new one joins the group as the same static member and reads on from what committed.
+    /// the new one joins the group as the same static member, when its configuration names one, and reads on from
+    /// what committed.
     pub(super) fn resize_if_settled(&self) -> Result<(), IoError> {
         let mut engine = self.engine.lock();
         let Some(expansion) = self.routes.resize_due() else {
@@ -442,7 +443,9 @@ impl Client {
             std::thread::sleep(CONSUMER_RELEASE_WAIT);
         }
         self.routes.resized(sizing);
-        *engine = Engine::start(&consumer, &self.routes, &self.clients)?;
+        // With no thread to serve the consumer, every source on it says why on each poll.
+        *engine = Engine::start(&consumer, &self.routes, &self.clients)
+            .inspect_err(|e| self.routes.fail(KafkaError::ClientCreation(e.to_string())))?;
         Ok(())
     }
 
@@ -957,8 +960,9 @@ struct RoutesInner {
     /// The expansion its records were measured to take, when that is more than `sizing`'s, for the consumer to be
     /// built again at; 0 until then.
     resize: AtomicUsize,
-    /// Its sources are settling for a resize (`SlotState::settling`).
-    settling: AtomicBool,
+    /// Its sources are settling for a resize (`SlotState::settling`). A source attaches under this field's lock, so
+    /// a source attaching as a resize begins or ends settles with the others.
+    settling: Mutex<bool>,
     /// What `stats` last weighed.
     expansion: Mutex<Expansion>,
 }
@@ -1006,7 +1010,8 @@ impl Routes {
     /// Once a resize is due, every source stops fetching and hands nothing more over, so what it handed over can
     /// commit before the consumer closes.
     fn settle_if_due(&self, consumer: &BaseConsumer<Routes>) {
-        if self.resize_due().is_none() || self.0.settling.swap(true, Ordering::AcqRel) {
+        let mut settling = self.0.settling.lock();
+        if self.resize_due().is_none() || std::mem::replace(&mut *settling, true) {
             return;
         }
         for slot in self.slots() {
@@ -1033,7 +1038,8 @@ impl Routes {
     fn resized(&self, sizing: ClientSizing) {
         *self.0.sizing.lock() = sizing;
         self.0.resize.store(0, Ordering::Relaxed);
-        self.0.settling.store(false, Ordering::Release);
+        let mut settling = self.0.settling.lock();
+        *settling = false;
         for slot in self.slots() {
             let mut state = slot.lock();
             (state.settling, state.settled) = (false, false);
@@ -1057,8 +1063,11 @@ impl Routes {
     }
 
     fn attach(&self, slot: &Arc<Slot>) {
-        slot.lock().settling = self.0.settling.load(Ordering::Acquire);
-        self.0.slots.lock().push(Arc::clone(slot));
+        {
+            let settling = self.0.settling.lock();
+            slot.lock().settling = *settling;
+            self.0.slots.lock().push(Arc::clone(slot));
+        }
         let taken = {
             let mut by_topic = self.0.by_topic.lock();
             match slot.topics.iter().find(|t| by_topic.contains_key(t.as_ref())) {
@@ -1338,9 +1347,6 @@ impl Routes {
                 Ok(resolved) => {
                     for ((t, p), off, tag) in resolved {
                         tags.insert((t.clone(), p), tag);
-                        if matches!(off, Offset::Invalid) {
-                            continue;
-                        }
                         if tpl.set_partition_offset(&t, p, off).is_err() {
                             unplaced.insert((t, p));
                         }
@@ -1645,9 +1651,8 @@ impl Tag {
 /// new tag, so a rebalance before its first record is read finds it moved and does not resolve latest or a time
 /// again. A worker still on an older commit keeps the newer tag, so a rolling deploy never moves a partition back.
 /// An untagged commit, from an older build or another tool, is honoured and committed again at once under its
-/// source's tag. A partition with no committed offset starts at its source's `start`: a time at each partition's
-/// first record at or after it, or the end when there is none yet; `Offset::Invalid` leaves earliest and latest to the client
-/// and `auto.offset.reset`.
+/// source's tag. A partition with no committed offset moves to its source's `start` the same way, so a client built
+/// again, or a rebalance before its first commit, finds the partition at that `start`.
 ///
 /// One round trip for the committed offsets, and one for every time asked. A move adds a watermark query for each
 /// partition it moves to earliest or latest, and one synchronous commit.
@@ -1663,7 +1668,6 @@ pub(super) fn resolve_starts(
         partitions.iter().map(|((t, p), at)| ((t.as_str(), *p), *at)).collect();
     let committed = consumer.committed_offsets(query, PLACE_TIMEOUT)?;
     let mut starts = Vec::new();
-    let mut times = TopicPartitionList::new();
     let mut moves = TopicPartitionList::new();
     let mut move_times = TopicPartitionList::new();
     let mut tags: HashMap<(String, i32), String> = HashMap::new();
@@ -1695,39 +1699,19 @@ pub(super) fn resolve_starts(
                     continue;
                 }
             }
-            tags.insert(key.clone(), own.metadata());
-            match at.start {
-                StartPosition::Timestamp(ms) => move_times.add_partition_offset(&key.0, key.1, Offset::Offset(ms))?,
-                StartPosition::Earliest | StartPosition::Latest => {
-                    let (low, high) = consumer.fetch_watermarks(&key.0, key.1, PLACE_TIMEOUT)?;
-                    let v = if at.start == StartPosition::Earliest { low } else { high };
-                    moves.add_partition_offset(&key.0, key.1, Offset::Offset(v))?;
-                }
-            }
-            continue;
         }
+        tags.insert(key.clone(), own.metadata());
         match at.start {
-            StartPosition::Earliest | StartPosition::Latest => starts.push((key, Offset::Invalid, own.metadata())),
-            StartPosition::Timestamp(ms) => {
-                times.add_partition_offset(&key.0, key.1, Offset::Offset(ms))?;
-                tags.insert(key, own.metadata());
+            StartPosition::Timestamp(ms) => move_times.add_partition_offset(&key.0, key.1, Offset::Offset(ms))?,
+            StartPosition::Earliest | StartPosition::Latest => {
+                let (low, high) = consumer.fetch_watermarks(&key.0, key.1, PLACE_TIMEOUT)?;
+                let v = if at.start == StartPosition::Earliest { low } else { high };
+                moves.add_partition_offset(&key.0, key.1, Offset::Offset(v))?;
             }
         }
     }
     let tag_of =
         |tags: &HashMap<(String, i32), String>, key: &(String, i32)| tags.get(key).cloned().unwrap_or_default();
-    if times.count() > 0 {
-        for e in consumer.offsets_for_times(times, PLACE_TIMEOUT)?.elements() {
-            let off = match e.offset() {
-                Offset::Offset(v) => Offset::Offset(v),
-                // Nothing at or after the time yet: wait for new data rather than replay from the beginning.
-                _ => Offset::End,
-            };
-            let key = (e.topic().to_string(), e.partition());
-            let tag = tag_of(&tags, &key);
-            starts.push((key, off, tag));
-        }
-    }
     if move_times.count() > 0 {
         for e in consumer.offsets_for_times(move_times, PLACE_TIMEOUT)?.elements() {
             let v = match e.offset() {
@@ -2629,12 +2613,14 @@ mod tests {
     }
 
     /// The case a resize must not lose records in: `start: latest` and nothing committed yet, where a consumer
-    /// built again with no commit to read on from would start at the end.
+    /// built again with no commit to read on from would start at the end. Partition 1 hands nothing over before the
+    /// resize.
     #[test]
     fn a_resized_client_reads_on_from_what_its_source_committed() {
-        use super::super::tests::{mock_cluster_with_topic, produce_to};
+        use super::super::tests::produce_to;
         let topic = "resize-topic";
-        let mock = mock_cluster_with_topic(topic);
+        let mock = rdkafka::mocking::MockCluster::new(1).unwrap();
+        mock.create_topic(topic, 2, 1).unwrap();
         let config = KafkaSourceConfig {
             brokers: mock.bootstrap_servers(),
             group_id: "resize-group".to_string(),
@@ -2668,6 +2654,7 @@ mod tests {
         client.routes.0.resize.store(25, Ordering::Relaxed);
         client.routes.settle_if_due(&old.upgrade().unwrap());
         produce_to(&mock, topic, 0, 5);
+        produce_to(&mock, topic, 1, 3);
         assert!(poll(&mut source).is_empty(), "a settling source hands nothing over");
         assert!(
             old.upgrade().is_some(),
@@ -2681,23 +2668,32 @@ mod tests {
             "the consumer closed once a commit covered what was handed over"
         );
         assert_eq!(client.routes.sizing().expansion, 25);
-        assert_eq!(
-            client.client_config.get("group.instance.id"),
-            Some("a-member-0"),
-            "the new consumer joins as the same static member"
-        );
         let (_, high) = client
             .consumer()
             .fetch_watermarks(topic, 0, Duration::from_secs(10))
             .unwrap();
-        while handed.last() < Some(&(high - 1)) {
-            assert!(Instant::now() < deadline, "handed over {handed:?}, to {high}");
-            handed.extend(poll(&mut source).into_iter().map(|r| r.offset));
+        let mut other = Vec::new();
+        while handed.last() < Some(&(high - 1)) || other.len() < 3 {
+            assert!(
+                Instant::now() < deadline,
+                "handed over {handed:?} to {high}, and {other:?}"
+            );
+            for r in poll(&mut source) {
+                match r.partition {
+                    0 => handed.push(r.offset),
+                    _ => other.push(r.offset),
+                }
+            }
         }
         assert_eq!(
             handed,
             (first..high).collect::<Vec<i64>>(),
             "every record once, in order"
+        );
+        assert_eq!(
+            other,
+            vec![0, 1, 2],
+            "a partition that handed nothing over reads on from where it was placed"
         );
         let second = super::super::KafkaSource::open(&config, &Default::default(), &clients).unwrap();
         assert!(

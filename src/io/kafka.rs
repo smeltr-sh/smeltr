@@ -494,9 +494,8 @@ impl KafkaSource {
     fn note_rebalance(&mut self, state: &mut client::SlotState) -> Result<bool, IoError> {
         let revoked = std::mem::take(&mut state.revoked);
         for (topic, partition) in &revoked {
-            let tp = TopicPartition::new(self.slot_topic(topic), *partition);
-            self.uncommitted.remove(&tp);
-            self.revoked.push(tp);
+            self.revoked
+                .push(TopicPartition::new(self.slot_topic(topic), *partition));
         }
         Ok(!revoked.is_empty())
     }
@@ -544,12 +543,7 @@ impl KafkaSource {
         let mut tags = HashMap::new();
         for ((topic, partition), off, tag) in resolved {
             tags.insert((topic.clone(), partition), tag);
-            if matches!(off, Offset::Invalid) {
-                // Nothing to seek to: the partition starts where the client puts it.
-                placed.push((topic, partition));
-            } else {
-                seeks.add_partition_offset(&topic, partition, off)?;
-            }
+            seeks.add_partition_offset(&topic, partition, off)?;
         }
         if seeks.count() > 0 {
             match self.consumer().seek_partitions(seeks, PLACE_TIMEOUT) {
@@ -880,9 +874,15 @@ impl Source for KafkaSource {
         let revoked = std::mem::take(&mut state.revoked);
         drop(state);
         for (topic, partition) in revoked {
-            let tp = TopicPartition::new(self.slot_topic(&topic), partition);
-            self.uncommitted.remove(&tp);
-            self.revoked.push(tp);
+            self.revoked
+                .push(TopicPartition::new(self.slot_topic(&topic), partition));
+        }
+        // Cleared here, when the reader takes the revokes, not as each revoke arrives: a batch under way can hold
+        // records of a partition revoked meanwhile, and hands them over with the batch. Cleared sooner, the batch would
+        // add their offsets to `uncommitted` again for a partition the source no longer owns, which never commits, so a
+        // resize would wait forever.
+        for tp in &self.revoked {
+            self.uncommitted.remove(tp);
         }
         std::mem::take(&mut self.revoked)
     }
