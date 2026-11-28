@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::core::column::DataType;
-use crate::expr::ast::{Expr, ExprKind, Function, Region, Site, Span, Stmt, Value};
+use crate::expr::ast::{Expr, ExprKind, Function, Parameter, Region, Site, Span, Stmt, Value};
 use crate::expr::{parse, unpack};
 use crate::ops::{BinOp, UnOp};
 use crate::plan::{resolve, tree};
@@ -460,7 +460,7 @@ fn reserved_name(stmts: &[Stmt]) -> Option<(String, Span)> {
 
 /// A function's parameters, each with where it is written.
 fn params(f: &Function) -> impl Iterator<Item = (&String, Span)> {
-    f.params.iter().map(|(n, s)| (n, *s))
+    f.params.iter().map(|p| (&p.name, p.span))
 }
 
 /// Refuses a built-in's name for a pipeline's own function, declared or `let`-bound.
@@ -972,7 +972,7 @@ impl Inliner {
         let mut params = Scope::new();
         let mut renames: HashMap<String, String> = HashMap::new();
         let mut key = bound.id.clone();
-        for ((param, ty), arg) in f.param_names().zip(&f.param_types).zip(args) {
+        for (Parameter { name: param, ty, .. }, arg) in f.params.iter().zip(args) {
             if let Some(value) = self.function_argument(name, param, ty.as_ref(), arg)? {
                 key = format!("{key} {}", value.id);
                 params.insert(param.clone(), value);
@@ -1109,12 +1109,11 @@ impl Inliner {
     ) -> Result<Expr, InlineError> {
         let Function {
             params,
-            param_types,
             ret: ret_ty,
             body,
-            ..
         } = (*bound.function).clone();
-        let params: Vec<String> = params.into_iter().map(|(n, _)| n).collect();
+        let (params, param_types): (Vec<String>, Vec<Option<DataType>>) =
+            params.into_iter().map(|p| (p.name, p.ty)).unzip();
         if args.len() != params.len() {
             return Err(InlineError {
                 span,
