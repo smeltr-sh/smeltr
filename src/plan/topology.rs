@@ -1318,7 +1318,7 @@ impl SourceKind {
     }
 
     /// What a record from this kind carries, beyond its bytes and their text encoding (`SourceConfig::meta`).
-    pub(crate) fn declared_meta(&self) -> SourceMeta {
+    fn declared_meta(&self) -> SourceMeta {
         match self {
             SourceKind::Kafka(KafkaSourceConfig { avro: Some(a), .. })
             | SourceKind::Objects(ObjectSourceConfig { avro: Some(a), .. }) => a.meta.clone(),
