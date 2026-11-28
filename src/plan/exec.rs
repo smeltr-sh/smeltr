@@ -508,7 +508,7 @@ fn record_error_metrics(
         *counts.entry((a.function, a.kind.label())).or_insert(0) += 1;
     }
     for ((function, kind), count) in counts {
-        let function_label = function.map_or_else(|| crate::core::error::INGEST_LABEL.to_string(), |f| f.to_string());
+        let function_label = function.map_or_else(|| crate::core::error::DECODE_LABEL.to_string(), |f| f.to_string());
         metrics.incr(
             "smeltr_rows_errored_total",
             &[
