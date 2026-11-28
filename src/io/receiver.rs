@@ -772,7 +772,8 @@ struct ReceiverSource {
     shared: Arc<Shared>,
     /// Dropped with the source, which ends the server and every connection it holds.
     serving: Option<Serving>,
-    /// An OTLP receiver's place on the port it shares with the receivers of other signals.
+    /// An OTLP receiver's place on the port it shares with the receivers of other signals. Nothing reads it: it is held
+    /// so that dropping the source leaves the port, which closes when its last receiver leaves.
     _port: Option<Joined>,
 }
 
