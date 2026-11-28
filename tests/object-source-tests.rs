@@ -189,15 +189,37 @@ fn lines_become_records_whatever_their_compression() {
     let s = Setup::new();
     s.put("plain.log", b"one\r\ntwo\n\nlast");
     s.put("multi.gz", &gzip(&[b"one\r\ntwo\n", b"\nlast"]));
-    s.put("frame.zst", &zstd::bulk::compress(b"one\r\ntwo\n\nlast", 3).unwrap());
+    let zst = zstd::bulk::compress(b"one\r\ntwo\n\nlast", 3).unwrap();
+    s.put("frame.zst", &zst);
     let mut lz4 = lz4_flex::frame::FrameEncoder::new(Vec::new());
     lz4.write_all(b"one\r\ntwo\n\nlast").unwrap();
-    s.put("frame.lz4", &lz4.finish().unwrap());
+    let lz4 = lz4.finish().unwrap();
+    s.put("frame.lz4", &lz4);
     let mut snappy = snap::write::FrameEncoder::new(Vec::new());
     snappy.write_all(b"one\r\ntwo\n\nlast").unwrap();
     s.put("frame.sz", &snappy.into_inner().unwrap());
+    // A skippable frame, which lz4 and zstd share: a magic number from 0x184D2A50 to 0x184D2A5F, the length of its
+    // data, and the data.
+    let skippable = [&0x184D_2A53_u32.to_le_bytes()[..], &3_u32.to_le_bytes(), b"abc"].concat();
+    s.put("skip.frame.zst", &[&skippable[..], &zst].concat());
+    s.put("skip.frame.lz4", &[&skippable[..], &lz4].concat());
+    // A legacy lz4 frame: its magic number, then each block after its compressed length.
+    let block = lz4_flex::block::compress(b"one\r\ntwo\n\nlast");
+    let length = u32::try_from(block.len()).unwrap().to_le_bytes();
+    s.put(
+        "legacy.lz4",
+        &[&0x184C_2102_u32.to_le_bytes()[..], &length, &block].concat(),
+    );
     s.put("empty.log", b"");
-    for key in ["plain.log", "multi.gz", "frame.zst", "frame.lz4", "frame.sz"] {
+    for key in [
+        "plain.log",
+        "multi.gz",
+        "frame.zst",
+        "frame.lz4",
+        "frame.sz",
+        "skip.frame.zst",
+        "skip.frame.lz4",
+    ] {
         s.announce(key, &[key]);
         let records = poll(&mut s.source(Framing::Lines, HOUR));
         assert_eq!(raw(&records), ["one", "two", "", "last"], "{key}");
