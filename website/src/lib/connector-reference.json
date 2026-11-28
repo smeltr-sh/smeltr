@@ -4511,7 +4511,7 @@
         "type": "string",
         "absent": "`escape`",
         "examples": ["refuse"],
-        "what": "What a `text` or `bytes` object does with a record holding a line break. Only with format `text` or `bytes`.",
+        "what": "Whether a `text` or `bytes` object has its newlines escaped or refused. Only with format `text` or `bytes`.",
         "values": [
           {
             "value": "escape",
@@ -5488,7 +5488,7 @@
               },
               {
                 "value": "text",
-                "what": "Writes one field's text, from `field`. Under body `lines` it keeps each record to one line, as `newlines` says; under `jsonArray` it writes each text as a JSON string."
+                "what": "Writes one field's text, from `field`. Under body `lines` each record stays one line, with newlines escaped or refused; under `jsonArray` it writes each text as a JSON string."
               },
               {
                 "value": "bytes",
@@ -5508,7 +5508,7 @@
             "type": "string",
             "absent": "`escape`",
             "examples": ["refuse"],
-            "what": "What `text` under body `lines` does with a record holding a line break. Only with format `text` and body `lines`.",
+            "what": "Whether `text` under body `lines` has its newlines escaped or refused. Only with format `text` and body `lines`.",
             "values": [
               {
                 "value": "escape",
