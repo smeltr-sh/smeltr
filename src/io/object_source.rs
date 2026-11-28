@@ -1357,8 +1357,9 @@ fn decoder_bytes(magic: &[u8]) -> u64 {
         // The object's windows are held frame by frame (`ZstdFrames`).
         ZSTD_DECODER
     } else if magic.starts_with(&[0x04, 0x22, 0x4d, 0x18]) {
-        // lz4_flex keeps a block read and, for linked blocks, room for two decoded and the 64 KiB window they may refer
-        // to. A later frame may state larger blocks than the first, so all are held at the largest, 4 MiB.
+        // lz4_flex holds the compressed block it has read and, for linked blocks, two decoded blocks and the 64 KiB
+        // window they may refer to. A later frame may state larger blocks than the first, so the blocks are held at the
+        // largest, 4 MiB.
         3 * (4 << 20) + 64 * 1024 + 16 * 1024
     } else if magic.starts_with(b"\xff\x06\x00\x00sNaPpY") {
         SNAPPY_DECODER
@@ -1398,7 +1399,7 @@ impl<R: BufRead, H: Fn(u64) -> Result<(), String>> Read for ZstdFrames<R, H> {
                     if matches!(n, Ok(0)) && !out.is_empty() {
                         // A frame shorter than a header leaves the next frame's first bytes in `header`, taken and not yet decoded.
                         let (header, raw) = decoder.finish().into_inner();
-                        let at = header.position() as usize;
+                        let at = usize::try_from(header.position()).expect("within a header's bytes");
                         self.header = header.into_inner().split_off(at);
                         self.frame = Some(Frame::Between(raw));
                         continue;
@@ -1406,33 +1407,41 @@ impl<R: BufRead, H: Fn(u64) -> Result<(), String>> Read for ZstdFrames<R, H> {
                     self.frame = Some(Frame::Within(decoder));
                     return n;
                 }
-                Frame::Between(mut raw) => {
-                    let filled = fill_header(&mut raw, &mut self.header);
-                    self.frame = Some(Frame::Between(raw));
-                    filled?;
-                    if self.header.is_empty() {
-                        return Ok(0);
+                Frame::Between(mut raw) => match self.begin(&mut raw) {
+                    Ok(true) => {
+                        let header = std::io::Cursor::new(std::mem::take(&mut self.header));
+                        self.frame = Some(Frame::Within(
+                            zstd::stream::read::Decoder::with_buffer(header.chain(raw))?.single_frame(),
+                        ));
                     }
-                    // A skippable frame states no window. A header that ends early is taken at the largest window the
-                    // decoder accepts, since the decoder refuses a larger one.
-                    let window = match self.header.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
-                        true => zstd_window(&self.header[4..]).unwrap_or(ZSTD_WINDOW).min(ZSTD_WINDOW),
-                        false => 0,
-                    };
-                    if window > self.window {
-                        (self.hold)(window - self.window).map_err(std::io::Error::other)?;
-                        self.window = window;
+                    ended => {
+                        self.frame = Some(Frame::Between(raw));
+                        return ended.map(|_| 0);
                     }
-                    let Some(Frame::Between(raw)) = self.frame.take() else {
-                        unreachable!("set above")
-                    };
-                    let header = std::io::Cursor::new(std::mem::take(&mut self.header));
-                    self.frame = Some(Frame::Within(
-                        zstd::stream::read::Decoder::with_buffer(header.chain(raw))?.single_frame(),
-                    ));
-                }
+                },
             }
         }
+    }
+}
+
+impl<R: BufRead, H: Fn(u64) -> Result<(), String>> ZstdFrames<R, H> {
+    /// Takes the next frame's header from `raw` and holds its window. False once the object has ended.
+    fn begin(&mut self, raw: &mut R) -> std::io::Result<bool> {
+        fill_header(raw, &mut self.header)?;
+        if self.header.is_empty() {
+            return Ok(false);
+        }
+        // A skippable frame states no window. A header that ends early is taken at the largest window the decoder
+        // accepts, since the decoder refuses a larger one.
+        let window = match self.header.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+            true => zstd_window(&self.header[4..]).unwrap_or(ZSTD_WINDOW).min(ZSTD_WINDOW),
+            false => 0,
+        };
+        if window > self.window {
+            (self.hold)(window - self.window).map_err(std::io::Error::other)?;
+            self.window = window;
+        }
+        Ok(true)
     }
 }
 
