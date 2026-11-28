@@ -790,8 +790,8 @@
    * is taking the key. */
   function onWindowKey(e: KeyboardEvent) {
     if (e.key !== 'Escape' || !stats || e.defaultPrevented) return;
-    // An open help popover takes this Escape for itself.
-    if (document.querySelector(':popover-open')) return;
+    // An open dialog or help popover takes this Escape for itself.
+    if (document.querySelector('dialog[open], :popover-open')) return;
     if ((e.target as Element).closest('input, textarea, select, [contenteditable]')) return;
     location.hash = wide && selected ? hashOf(selected, panelTab, lastRange, false) : '#/map';
   }
