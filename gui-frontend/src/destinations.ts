@@ -44,7 +44,7 @@ export function objectModified(d: ObjectDestination): boolean {
 export function httpModified(d: HeaderedDestination): boolean {
   return (
     tlsSet(d) ||
-    (d.type === 'http' && d.zoneUrls !== undefined) ||
+    d.zoneUrls !== undefined ||
     (d.type !== 'prometheus' && compressionModified(d)) ||
     requestDeliveryModified(
       d,

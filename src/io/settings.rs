@@ -398,7 +398,10 @@ impl DestinationKind {
                 (&mut c.url, &mut c.zone_urls)
             }
             DestinationKind::SplunkHec(c) => (&mut c.url, &mut c.zone_urls),
-            DestinationKind::Http(c) => (&mut c.url, &mut c.zone_urls),
+            DestinationKind::Http(c) | DestinationKind::Otlp(OtlpDestinationConfig { http: c, .. }) => {
+                (&mut c.url, &mut c.zone_urls)
+            }
+            DestinationKind::Prometheus(c) => (&mut c.url, &mut c.zone_urls),
             _ => return,
         };
         take_zone(url, zone_urls, zone);
@@ -827,6 +830,9 @@ pub enum EntraSignIn {
 pub struct PrometheusDestinationConfig {
     /// The whole address each request is POSTed to: a store's remote_write endpoint.
     pub url: String,
+    /// Zone -> the address a worker in that zone sends to instead of `url`. Emptied at deploy, once the worker has
+    /// taken its own zone's (`DestinationKind::take_zone`).
+    pub zone_urls: std::collections::BTreeMap<String, String>,
     /// The version of remote_write each request is sent in.
     pub version: RemoteWriteVersion,
     /// Headers sent on every request, by name, with their committed values.
