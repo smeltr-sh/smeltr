@@ -455,6 +455,7 @@ pub fn source_kind_of(dto: crate::config_file::SourceDto) -> Result<crate::io::s
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::worker::capture::session::tests::{deployed_here, held};
 
     use std::collections::HashSet;
     use std::sync::Arc;
@@ -462,9 +463,7 @@ mod tests {
 
     use crate::config_file::{KafkaSourceDto, LogsSourceDto, MetricsSourceDto, SourceDto, SourceKindDto};
     use crate::heartbeat::{CaptureEnd, CaptureInvitation};
-    use crate::worker::capture::tests::{
-        column, deployed, held, invitation, kafka_source, records, rows, syslog_receiver,
-    };
+    use crate::worker::capture::tests::{column, deployed, invitation, kafka_source, records, rows, syslog_receiver};
 
     /// A capture's certificate is delivered fresh with the invitation, so it is checked here as a deploy checks the
     /// ones its commit names, before the source is ever opened: a Kafka source presents it as a client.
@@ -684,10 +683,10 @@ mod tests {
     fn a_cold_capture_is_retired_once_a_deployment_reads_its_source() {
         let captures = Arc::new(Captures::default());
         let s1 = captures.admit(&[invitation("s1", 10, 1_000_000, 60)]).remove(0);
-        assert!(!captures.is_deployed("orders"), "nothing is running it yet");
+        assert!(!deployed_here(&captures, "orders"), "nothing is running it yet");
 
         captures.set_deployed(&deployed(&["orders"]));
-        assert!(captures.is_deployed("orders"));
+        assert!(deployed_here(&captures, "orders"));
         assert!(
             !captures.open(&s1),
             "the cold session outlived the source it was reading"

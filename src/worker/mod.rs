@@ -32,10 +32,9 @@ pub mod fetch;
 pub mod metrics_endpoint;
 mod report;
 mod supervisor;
-use enroll::{ENROLL_RETRY_MAX, ENROLL_RETRY_MIN};
 use enroll::{
-    Unresolved, enroll, git_roots_path, load_credential, load_or_create_worker_id, resolve_authority_waiting,
-    save_credential, write_git_roots,
+    enroll_waiting, git_roots_path, load_credential, load_or_create_worker_id, resolve_authority_waiting,
+    write_git_roots,
 };
 use supervisor::Supervisor;
 
@@ -100,65 +99,7 @@ pub fn run_worker(mut config: WorkerConfig) {
 
     let token = match load_credential(&config.state_dir) {
         Some(t) => t,
-        None => {
-            // The binary checks `needs_an_enrollment_code` first and refuses to start with a message naming the
-            // setting.
-            let code = config.enrollment_code.as_deref().expect(
-                "no persisted credential in state_dir and no enrollment code provided -- \
-                     pass one on this worker's very first run",
-            );
-            // A first-boot worker whose leader is not up yet is a startup race, not a misconfiguration.
-            let mut backoff = ENROLL_RETRY_MIN;
-            let t = loop {
-                match enroll(
-                    &config.leader_url,
-                    code,
-                    &worker_id,
-                    leader_ca_pem.as_deref(),
-                    config.leader_trust_public,
-                ) {
-                    Ok(t) => break t,
-                    Err(refused @ Unresolved::Refused(_)) => {
-                        tracing::error!(
-                            name: "was_refused", target: "enrollment",
-                            error = %refused.message(),
-                            "this worker cannot enroll with the enrollment code it was given"
-                        );
-                        crate::logs::stop();
-                        std::process::exit(1);
-                    }
-                    Err(unreachable) => {
-                        tracing::warn!(
-                            name: "failed", target: "enrollment",
-                            error = %unreachable.message(),
-                            retry_in = ?backoff,
-                            "enrollment failed, and will be retried"
-                        );
-                        std::thread::sleep(backoff);
-                        backoff = (backoff * 2).min(ENROLL_RETRY_MAX);
-                    }
-                }
-            };
-            if let Err(e) = save_credential(&config.state_dir, &t) {
-                // The enrollment code is spent, and this token is the only thing that came back. Starting without it
-                // means enrolling again with an enrollment code that no longer works, so stopping here is what leaves
-                // an operator something to fix.
-                tracing::error!(
-                    name: "credential_not_saved", target: "enrollment",
-                    error = %e,
-                    "this worker enrolled and could not keep the credential it was given, so it would have to \
-                     enroll again with an enrollment code that is now spent"
-                );
-                crate::logs::stop();
-                std::process::exit(1);
-            }
-            tracing::info!(
-                name: "enrolled", target: "enrollment",
-                path = %config.state_dir.display(),
-                "enrolled, and the credential is saved"
-            );
-            t
-        }
+        None => enroll_waiting(&config, &worker_id, leader_ca_pem.as_deref()),
     };
 
     // Git's TLS trust config wants a path, not bytes.
@@ -279,7 +220,7 @@ pub(crate) mod tests {
 
     use std::time::{Duration, Instant};
 
-    use crate::heartbeat::{self, HeartbeatClient, HeartbeatRequest};
+    use crate::heartbeat::{self, HeartbeatRequest};
     use crate::leader::git::content_id;
     use crate::metrics::Metrics;
 
@@ -801,31 +742,5 @@ pub(crate) mod tests {
         git_ok(&["add", "-A"], dir);
         git_ok(&["commit", "--quiet", "-m", message], dir);
         head_of(dir)
-    }
-
-    pub(crate) fn supervisor_for(state_dir: PathBuf) -> Supervisor {
-        Supervisor::new(
-            WorkerConfig {
-                leader_url: "http://127.0.0.1:1".to_string(),
-                leader_ca_pem: None,
-                leader_trust_public: true,
-                leader_authority_dir: None,
-                group_id: "g".to_string(),
-                thread_limit: 1,
-                memory: None,
-                state_dir,
-                enrollment_code: None,
-                stop_after_unreachable_secs: None,
-                exit_after_blocked_secs: None,
-                in_leader: false,
-                metrics_endpoint: None,
-            },
-            "w1".to_string(),
-            "t".to_string(),
-            HeartbeatClient::new("http://127.0.0.1:1", "t", None, true).expect("a client that talks to nothing"),
-            None,
-            PathBuf::new(),
-            Duration::from_millis(50),
-        )
     }
 }

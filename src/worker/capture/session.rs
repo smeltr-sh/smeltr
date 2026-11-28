@@ -102,7 +102,7 @@ impl Filter {
 }
 
 /// One capture in progress on this worker: what it keeps, what it has kept, and what stops it.
-pub(crate) struct Session {
+struct Session {
     pub(crate) invitation: CaptureInvitation,
     /// Which admission of its id this is. See [`Admitted`].
     pub(crate) admission: u64,
@@ -112,7 +112,7 @@ pub(crate) struct Session {
     filter: Option<Arc<Filter>>,
     started: Instant,
     /// What it has kept: one batch per distinct column list, in the order each first appeared.
-    pub(crate) batches: Vec<CaptureBatch>,
+    batches: Vec<CaptureBatch>,
     /// How many rows `batches` holds in all.
     rows: usize,
     bytes: usize,
@@ -357,7 +357,7 @@ const REPORT_GRACE: Duration = Duration::from_secs(60);
 /// inside one, so evaluating a session's expression never paces another lane.
 #[derive(Default)]
 pub struct Captures {
-    pub(crate) sessions: Mutex<HashMap<String, Session>>,
+    sessions: Mutex<HashMap<String, Session>>,
     /// How many sessions in the map read a source, and how many watch a destination, written under the same lock that
     /// changes it. Kept apart so a capture of one kind costs the other kind's threads nothing.
     reading: AtomicUsize,
@@ -637,7 +637,7 @@ impl Captures {
     }
 
     /// Whether a deployment is reading `source` right now.
-    pub(crate) fn is_deployed(&self, source: &str) -> bool {
+    fn is_deployed(&self, source: &str) -> bool {
         self.deployed.lock().sources.iter().any(|s| s == source)
     }
 
@@ -963,8 +963,9 @@ impl crate::io::raw::RawTap for RawCapture {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::worker::capture::rows::tests::sent;
 
     use std::collections::HashSet;
     use std::sync::Arc;
@@ -972,7 +973,7 @@ mod tests {
     use crate::heartbeat::{CaptureBatch, CaptureEnd, CaptureInvitation};
     use crate::plan::fields::SourceMeta;
     use crate::worker::capture::tests::{
-        at_destination, column, held, invitation, kafka_source, records, refused, rows, sent, syslog_receiver,
+        at_destination, column, invitation, kafka_source, records, refused, rows, syslog_receiver,
     };
 
     #[test]
@@ -1448,5 +1449,15 @@ mod tests {
             captures.finished("w1")[0].finished,
             Some(CaptureEnd::Failed(_))
         ));
+    }
+
+    /// What `session` holds so far.
+    pub(crate) fn held(captures: &Captures, session: &str) -> Vec<CaptureBatch> {
+        captures.sessions.lock()[session].batches.clone()
+    }
+
+    /// Whether `captures` counts `source` as read by a running deployment.
+    pub(crate) fn deployed_here(captures: &Captures, source: &str) -> bool {
+        captures.is_deployed(source)
     }
 }
