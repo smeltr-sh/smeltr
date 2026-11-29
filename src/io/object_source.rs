@@ -994,8 +994,54 @@ enum Cutting {
     Avro(u32, u64),
 }
 
-/// Why a fetch stops early: its reader is gone.
-const READER_GONE: &str = "its reader is gone";
+/// Why a fetch stops before its object's end. Carried through [`Read`] as itself, inside an [`std::io::Error`], so a
+/// hold refused while a decoder reads is told from a stream that does not decompress.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Stop {
+    /// Its reader is gone, so nothing it reads is wanted: it ends without an error.
+    ReaderGone,
+    /// Why its object is unreadable.
+    Unreadable(String),
+}
+
+impl Stop {
+    /// `e`, a read's error: the stop it carries, or else unreadable as `describe` says.
+    pub(crate) fn reading(e: std::io::Error, describe: impl FnOnce(std::io::Error) -> String) -> Stop {
+        match e.downcast::<Stop>() {
+            Ok(stop) => stop,
+            Err(e) => Stop::Unreadable(describe(e)),
+        }
+    }
+}
+
+impl From<String> for Stop {
+    fn from(why: String) -> Stop {
+        Stop::Unreadable(why)
+    }
+}
+
+impl From<&str> for Stop {
+    fn from(why: &str) -> Stop {
+        Stop::Unreadable(why.to_string())
+    }
+}
+
+impl From<std::io::Error> for Stop {
+    fn from(e: std::io::Error) -> Stop {
+        Stop::reading(e, |e| e.to_string())
+    }
+}
+
+impl std::fmt::Display for Stop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Stop::ReaderGone => f.write_str("its reader is gone"),
+            Stop::Unreadable(why) => f.write_str(why),
+        }
+    }
+}
+
+impl std::error::Error for Stop {}
 
 /// Reads the object at `path` to its end, decompressed, frames it as `cutting` says and sends it into `tx`, counting in
 /// `shared` the bytes sent and not yet taken, whether it waited for the reader, and what it holds besides. An error,
@@ -1009,12 +1055,12 @@ fn fetch(
     tx: &Sender<Result<Fetch, String>>,
     shared: Arc<Shared>,
 ) {
-    let send = |fetch: Fetch| -> Result<(), String> {
+    let send = |fetch: Fetch| -> Result<(), Stop> {
         if let Fetch::Rows(_, size) = &fetch {
             shared.wait_for_reader()?;
             shared.queue(*size as u64)?;
         }
-        tx.send(Ok(fetch)).map_err(|_| READER_GONE.to_string())
+        tx.send(Ok(fetch)).map_err(|_| Stop::ReaderGone)
     };
     let hold = {
         let (shared, runtime) = (shared.clone(), runtime.clone());
@@ -1029,8 +1075,8 @@ fn fetch(
     shared.release();
     match cut {
         Ok(()) => drop(send(Fetch::End)),
-        Err(why) if why == READER_GONE => {}
-        Err(why) => drop(tx.send(Err(why))),
+        Err(Stop::ReaderGone) => {}
+        Err(Stop::Unreadable(why)) => drop(tx.send(Err(why))),
     }
 }
 
@@ -1040,12 +1086,12 @@ fn fetch(
 fn frames(
     lines: &mut dyn BufRead,
     mut framer: Framer,
-    send: &impl Fn(Fetch) -> Result<(), String>,
+    send: &impl Fn(Fetch) -> Result<(), Stop>,
     shared: &Shared,
     runtime: &tokio::runtime::Runtime,
-) -> Result<(), String> {
+) -> Result<(), Stop> {
     loop {
-        let ready = lines.fill_buf().map_err(|e| e.to_string())?;
+        let ready = lines.fill_buf()?;
         let n = ready.len().min(READ_AHEAD);
         if n > 0 {
             shared.hold(framer.growth(n) as u64, runtime)?;
@@ -1078,11 +1124,11 @@ fn values(
     lines: &mut dyn BufRead,
     id: u32,
     max_record: u64,
-    send: &impl Fn(Fetch) -> Result<(), String>,
+    send: &impl Fn(Fetch) -> Result<(), Stop>,
     shared: &Shared,
     runtime: &tokio::runtime::Runtime,
-) -> Result<(), String> {
-    if lines.fill_buf().map_err(|e| e.to_string())?.is_empty() {
+) -> Result<(), Stop> {
+    if lines.fill_buf()?.is_empty() {
         return Ok(());
     }
     let container = Container::open(lines)?;
@@ -1098,7 +1144,8 @@ fn values(
                 "an Avro block of {} values in {} bytes, too many to frame within {max_record} bytes",
                 block.count(),
                 block.bytes()
-            ));
+            )
+            .into());
         }
         // Bytes held for values not yet framed, taken READ_AHEAD at a time so one hold serves many.
         let mut ahead = 0;
@@ -1124,7 +1171,7 @@ fn values(
 }
 
 /// Sends the records pushed to `out` as one chunk, if there are any.
-fn send_rows(out: RecordChunkBuilder, send: &impl Fn(Fetch) -> Result<(), String>) -> Result<(), String> {
+fn send_rows(out: RecordChunkBuilder, send: &impl Fn(Fetch) -> Result<(), Stop>) -> Result<(), Stop> {
     if out.is_empty() {
         return Ok(());
     }
@@ -1139,8 +1186,8 @@ fn open_object(
     runtime: Arc<tokio::runtime::Runtime>,
     path: Path,
     version: Option<String>,
-    hold: impl Fn(u64) -> Result<(), String> + Send + 'static,
-) -> Result<Box<dyn BufRead + Send>, String> {
+    hold: impl Fn(u64) -> Result<(), Stop> + Send + 'static,
+) -> Result<Box<dyn BufRead + Send>, Stop> {
     // One GET reads the first chunk, and the whole of an object no larger, with the size and version the ranges after
     // it need. Unranged, since a range of an empty object is refused, and some stores answer a range with all of it.
     let get = GetOptions {
@@ -1172,8 +1219,8 @@ fn open_object(
         chunk: chunk.into(),
         taken: 0,
     };
-    skip_skippable(&mut raw).map_err(|e| e.to_string())?;
-    let magic = raw.fill_buf().map_err(|e| e.to_string())?;
+    skip_skippable(&mut raw)?;
+    let magic = raw.fill_buf()?;
     hold(decoder_bytes(magic))?;
     Ok(if magic.starts_with(&[0x1f, 0x8b]) {
         Box::new(BufReader::new(crate::io::gzip::Inflating::new(
@@ -1281,7 +1328,7 @@ impl Shared {
     /// Takes `bytes` more, waiting on `runtime` until they fit: while its object is fetched ahead, in the room ahead;
     /// once it is the one read, of its reserve and what the sources' bank lends. Err once its reader is gone, or when
     /// the object being read needs more than its source could ever hold.
-    fn hold(&self, bytes: u64, runtime: &tokio::runtime::Runtime) -> Result<(), String> {
+    fn hold(&self, bytes: u64, runtime: &tokio::runtime::Runtime) -> Result<(), Stop> {
         let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
         loop {
             // Enabled before it looks, so a change between the look and the wait still wakes it.
@@ -1291,12 +1338,12 @@ impl Shared {
             {
                 let waiting = self.waiting();
                 if waiting.gone {
-                    return Err(READER_GONE.to_string());
+                    return Err(Stop::ReaderGone);
                 }
                 // Each take is a grant of its own, so what it already holds is added here.
                 let (needs, most) = (waiting.reading.bytes().saturating_add(bytes), self.reading.largest());
                 if current && needs > most {
-                    return Err(TooLarge { bytes: needs, most }.to_string());
+                    return Err(TooLarge { bytes: needs, most }.to_string().into());
                 }
             }
             let account = match current {
@@ -1313,7 +1360,7 @@ impl Shared {
                 Some(Ok(grant)) => {
                     let mut waiting = self.waiting();
                     if waiting.gone {
-                        return Err(READER_GONE.to_string());
+                        return Err(Stop::ReaderGone);
                     }
                     match current {
                         true => waiting.reading.join(grant),
@@ -1321,7 +1368,7 @@ impl Shared {
                     }
                     return Ok(());
                 }
-                Some(Err(too_large)) if current => return Err(too_large.to_string()),
+                Some(Err(too_large)) if current => return Err(too_large.to_string().into()),
                 // More than the room ahead: it waits to be the one read.
                 Some(Err(_)) => runtime.block_on(changed),
                 None => {}
@@ -1339,17 +1386,17 @@ impl Shared {
     }
 
     /// Queues `bytes` of records it holds for the reader. Err once the reader is gone.
-    fn queue(&self, bytes: u64) -> Result<(), String> {
+    fn queue(&self, bytes: u64) -> Result<(), Stop> {
         let mut waiting = self.waiting();
         if waiting.gone {
-            return Err(READER_GONE.to_string());
+            return Err(Stop::ReaderGone);
         }
         waiting.bytes += bytes;
         Ok(())
     }
 
     /// Waits while [`QUEUED`] bytes of records wait for the reader. Err once it is gone.
-    fn wait_for_reader(&self) -> Result<(), String> {
+    fn wait_for_reader(&self) -> Result<(), Stop> {
         let mut waiting = self.waiting();
         if waiting.bytes >= QUEUED {
             self.stalled.store(true, Ordering::Relaxed);
@@ -1358,7 +1405,7 @@ impl Shared {
             waiting = self.taken.wait(waiting);
         }
         match waiting.gone {
-            true => Err(READER_GONE.to_string()),
+            true => Err(Stop::ReaderGone),
             false => Ok(()),
         }
     }
@@ -1452,22 +1499,9 @@ fn decoder_bytes(magic: &[u8]) -> u64 {
     }
 }
 
-/// Why a hold made while reading was refused, carried through [`Read`] as itself, so the caller can tell it from a
-/// stream that does not decompress.
-#[derive(Debug)]
-pub(crate) struct Unheld(pub(crate) String);
-
-impl std::fmt::Display for Unheld {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for Unheld {}
-
 /// `raw`, zstd frames one after another, decoded one frame at a time. Before a frame that states a larger window than
 /// any before it is decoded, that window is taken of `hold`.
-pub(crate) fn zstd_frames<R: BufRead>(raw: R, hold: impl Fn(u64) -> Result<(), String>) -> impl Read {
+pub(crate) fn zstd_frames<R: BufRead>(raw: R, hold: impl Fn(u64) -> Result<(), Stop>) -> impl Read {
     ZstdFrames {
         frame: Some(Frame::Between(raw)),
         header: Vec::new(),
@@ -1495,7 +1529,7 @@ enum Frame<R: BufRead> {
     Within(zstd::stream::read::Decoder<'static, std::io::Chain<std::io::Cursor<Vec<u8>>, R>>),
 }
 
-impl<R: BufRead, H: Fn(u64) -> Result<(), String>> Read for ZstdFrames<R, H> {
+impl<R: BufRead, H: Fn(u64) -> Result<(), Stop>> Read for ZstdFrames<R, H> {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
         loop {
             let Some(frame) = self.frame.take() else {
@@ -1532,7 +1566,7 @@ impl<R: BufRead, H: Fn(u64) -> Result<(), String>> Read for ZstdFrames<R, H> {
     }
 }
 
-impl<R: BufRead, H: Fn(u64) -> Result<(), String>> ZstdFrames<R, H> {
+impl<R: BufRead, H: Fn(u64) -> Result<(), Stop>> ZstdFrames<R, H> {
     /// Takes the next frame's header from `raw` and holds its window. False once the object has ended.
     fn begin(&mut self, raw: &mut R) -> std::io::Result<bool> {
         fill_header(raw, &mut self.header)?;
@@ -1546,7 +1580,7 @@ impl<R: BufRead, H: Fn(u64) -> Result<(), String>> ZstdFrames<R, H> {
             false => 0,
         };
         if window > self.window {
-            (self.hold)(window - self.window).map_err(|why| std::io::Error::other(Unheld(why)))?;
+            (self.hold)(window - self.window).map_err(std::io::Error::other)?;
             self.window = window;
         }
         Ok(true)
@@ -1754,7 +1788,7 @@ mod tests {
         };
         std::thread::sleep(SETTLE);
         second.forget();
-        assert_eq!(waiter.join().unwrap(), Err(READER_GONE.to_string()));
+        assert_eq!(waiter.join().unwrap(), Err(Stop::ReaderGone));
         first.release();
         assert_eq!(accounts.held(), ROOM, "records queued are held until taken");
         first.forget();
@@ -1777,7 +1811,7 @@ mod tests {
         first.hold(CHUNK, &runtime).unwrap();
         first.forget();
         first.free(CHUNK);
-        assert_eq!(first.queue(1), Err(READER_GONE.to_string()));
+        assert_eq!(first.queue(1), Err(Stop::ReaderGone));
         first.release();
         assert_eq!(accounts.held(), 0);
     }
@@ -2025,7 +2059,7 @@ mod tests {
         let read = values(&mut &file[..], 1, PAYLOAD_RESERVE, &send, &shared, &runtime);
         shared.release();
         assert_eq!(accounts.held(), 0, "what it held is given back");
-        read.map(|()| sizes.into_inner())
+        read.map(|()| sizes.into_inner()).map_err(|e| e.to_string())
     }
 
     #[test]
@@ -2047,37 +2081,25 @@ mod tests {
     /// How long a fetch is given to reach a hold it must wait on.
     const REACH: Duration = Duration::from_secs(10);
 
-    #[test]
-    fn an_avro_fetch_whose_reader_goes_while_it_waits_for_a_zstd_window_ends_without_an_error() {
+    /// What a fetch of `file`, cut as `cutting` says, sent before its reader went while it waited for a zstd window
+    /// there is no room for, once it held more than `before`. Asserts that it waited, and that everything it held is
+    /// given back.
+    fn sent_once_the_reader_goes(file: Vec<u8>, cutting: Cutting, before: u64) -> Vec<Result<Fetch, String>> {
         let (accounts, first, second, runtime) = fetches();
-        // Room for the chunk, the block and its decoder, not for the block's 32 MiB window.
+        // Room for the chunk, a block and the decoder, not for a 32 MiB window.
         first.hold(ROOM - 2 * CHUNK, &runtime).unwrap();
-        let mut block = zstd::stream::write::Encoder::new(Vec::new(), 3).unwrap();
-        block.window_log(25).unwrap();
-        block.write_all(&[0; 1000]).unwrap();
-        let file = avro_file_of("zstandard", r#""long""#, 1000, &block.finish().unwrap());
         let store = Arc::new(object_store::memory::InMemory::new());
-        let path = Path::from("values.avro");
+        let path = Path::from("object");
         runtime
             .block_on(object_store::ObjectStoreExt::put(&*store, &path, file.into()))
             .unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let fetching = {
             let (second, runtime) = (second.clone(), runtime.clone());
-            std::thread::spawn(move || {
-                fetch(
-                    store,
-                    runtime,
-                    path,
-                    None,
-                    Cutting::Avro(1, PAYLOAD_RESERVE),
-                    &tx,
-                    second,
-                );
-            })
+            std::thread::spawn(move || fetch(store, runtime, path, None, cutting, &tx, second))
         };
         let deadline = Instant::now() + REACH;
-        while second.waiting().held() <= CHUNK + ZSTD_DECODER {
+        while second.waiting().held() <= before {
             assert!(Instant::now() < deadline, "the fetch never reached the window");
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -2085,14 +2107,41 @@ mod tests {
         assert!(!fetching.is_finished(), "the fetch took a window there is no room for");
         second.forget();
         fetching.join().unwrap();
+        first.release();
+        assert_eq!(accounts.held(), 0);
+        rx.try_iter().collect()
+    }
+
+    /// `data` compressed as one zstd frame that states a 32 MiB window.
+    fn zstd_with_a_large_window(data: &[u8]) -> Vec<u8> {
+        let mut frame = zstd::stream::write::Encoder::new(Vec::new(), 3).unwrap();
+        frame.window_log(25).unwrap();
+        frame.write_all(data).unwrap();
+        frame.finish().unwrap()
+    }
+
+    #[test]
+    fn an_avro_fetch_whose_reader_goes_while_it_waits_for_a_zstd_window_ends_without_an_error() {
+        let block = zstd_with_a_large_window(&[0; 1000]);
+        let file = avro_file_of("zstandard", r#""long""#, 1000, &block);
+        let sent = sent_once_the_reader_goes(file, Cutting::Avro(1, PAYLOAD_RESERVE), CHUNK + ZSTD_DECODER);
         // The fetch sends the schema before its first block, then nothing: no error, and no end.
-        let sent: Vec<_> = rx.try_iter().collect();
         assert!(
             matches!(sent[..], [Ok(Fetch::Schema(_))]),
             "a fetch whose reader had gone sent {:?}",
             sent.iter().map(|f| f.as_ref().map(|_| ())).collect::<Vec<_>>()
         );
-        first.release();
-        assert_eq!(accounts.held(), 0);
+    }
+
+    #[test]
+    fn a_zstd_object_whose_reader_goes_while_it_waits_for_its_window_ends_without_an_error() {
+        let file = zstd_with_a_large_window(b"a\nb\n");
+        let framer = Framer::refusing(Framing::Lines, 1024);
+        let sent = sent_once_the_reader_goes(file, Cutting::Frames(framer), CHUNK);
+        assert!(
+            sent.is_empty(),
+            "a fetch whose reader had gone sent {:?}",
+            sent.iter().map(|f| f.as_ref().map(|_| ())).collect::<Vec<_>>()
+        );
     }
 }
