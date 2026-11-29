@@ -9,6 +9,9 @@
 //! object, and an object all of whose fields are null disappears too. Array elements are the exception: a null element
 //! is written as `null`, since omitting it would shift every later index.
 //!
+//! An object none of whose leaves or unclaimed fields is valid on a row is skipped on that row, without being visited
+//! (`record::Present`).
+//!
 //! A variant writes each row's value as it is.
 //!
 //! `DateTime` writes as ISO 8601 (`"1970-01-01T00:00:00.000000Z"`);
@@ -21,7 +24,7 @@ use crate::core::bits;
 use crate::core::column::{Column, DataType, Scalar};
 use crate::core::variant::{self, Encoded, Value};
 use crate::format::bytes_text::BytesForm;
-use crate::format::record::{At, Field, Leaf, Object, RecordView, View};
+use crate::format::record::{At, Field, Leaf, Object, Present, RecordView, View};
 
 /// How deep a key sits in a document before a dotted name stops nesting, counted from the row's own object: the
 /// objects the data nests and the objects a dotted name makes count alike. A name reaching this level keeps its
@@ -68,10 +71,20 @@ pub(crate) fn write_object(
 ) -> bool {
     let own = o.unclaimed_at(row, inherited);
     let own_object = own.filter(|v| variant::is_object(*v));
+    // Each object under `o` takes its rows from `o`, so they are made here only when a write starts at `o`. In that
+    // case `Every` stands in for `o`'s parent: there is none to say where `o`'s inherited unclaimed fields can be.
+    o.present(&Present::Every);
     let start = out.len();
     out.push(b'{');
     let mut wrote_any = false;
     for (key, field) in &o.fields {
+        // An object with nothing on this row is skipped without a visit. On the Suricata reference 23 of 38 object visits
+        // per row wrote nothing.
+        if let Field::Object(child) = field
+            && !child.can_write(row)
+        {
+            continue;
+        }
         let before = out.len();
         if wrote_any {
             out.push(b',');
@@ -930,6 +943,68 @@ mod tests {
         assert_eq!(s.row(1), br#"{"tag":{"failed":false,"n":1}}"#);
         flag.reclaim(&mut pool);
         record.reclaim(&mut pool);
+    }
+
+    /// The object that the record's root holds at `key`.
+    fn object_at<'s, 'a>(s: &'s RecordView<'a>, key: &str) -> &'s Object<'a> {
+        match s.root.field(key) {
+            Some(Field::Object(o)) => o,
+            _ => panic!("no object at {key}"),
+        }
+    }
+
+    /// An object is skipped on a row where all its leaves are null; a leaf with no bitmap, such as a constant, is valid
+    /// on every row.
+    #[test]
+    fn an_object_whose_leaves_are_null_on_a_row_is_skipped_there() {
+        let mut pool = BufferPool::new();
+        let a = i64_col(&mut pool, &[Some(1), None]);
+        let b = Column::constant(Scalar::I64(2), 2);
+        let s = over_tree(&[("o.a", &a), ("p.b", &b)], None, false);
+        assert_eq!(s.row(0), br#"{"o":{"a":1},"p":{"b":2}}"#);
+        assert_eq!(s.row(1), br#"{"p":{"b":2}}"#);
+        let (o, p) = (object_at(&s, "o"), object_at(&s, "p"));
+        assert!(o.can_write(0));
+        assert!(!o.can_write(1));
+        assert!(p.can_write(1));
+        a.reclaim(&mut pool);
+        b.reclaim(&mut pool);
+    }
+
+    /// An object that inherits its unclaimed fields is skipped on the rows where its parent's unclaimed fields are null.
+    #[test]
+    fn an_inheriting_object_is_skipped_where_its_parents_unclaimed_fields_are_null() {
+        let mut pool = BufferPool::new();
+        let b = i64_col(&mut pool, &[None, None]);
+        let inner = Tag::Object(vec![("k".into(), Tag::I64(1))]);
+        let rest = crate::format::tag::encode_column(&[Some(Tag::Object(vec![("o".into(), inner)])), None], &mut pool);
+        let s = RecordView::from_places([
+            (tree::Place::Unclaimed(String::new()), &rest),
+            (tree::Place::Leaf("o.b".into()), &b),
+        ]);
+        assert_eq!(s.row(0), br#"{"o":{"k":1}}"#);
+        assert_eq!(s.row(1), b"{}");
+        let o = object_at(&s, "o");
+        assert!(o.can_write(0));
+        assert!(!o.can_write(1));
+        b.reclaim(&mut pool);
+        rest.reclaim(&mut pool);
+    }
+
+    /// A field put after a write makes its object present on the field's own rows, as `with_field` puts the exception
+    /// tag field (`tag_field`) in an object of null fields.
+    #[test]
+    fn a_field_put_after_a_write_is_written_on_its_rows() {
+        let mut pool = BufferPool::new();
+        let a = i64_col(&mut pool, &[None, None]);
+        let flag = bool_col(&mut pool, &[true, false]);
+        let s = over_tree(&[("o.a", &a)], None, false);
+        assert_eq!(s.row(0), b"{}");
+        let s = s.with_field("o.failed", &flag);
+        assert_eq!(s.row(0), br#"{"o":{"failed":true}}"#);
+        assert_eq!(s.row(1), br#"{"o":{"failed":false}}"#);
+        a.reclaim(&mut pool);
+        flag.reclaim(&mut pool);
     }
 
     /// `text` reads a field, or a key of the unclaimed fields of the deepest object on the way.
