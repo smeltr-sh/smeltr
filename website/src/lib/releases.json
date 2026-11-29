@@ -167,6 +167,10 @@
             "prs": [1040]
           },
           {
+            "text": "An object source reading Avro container files stays within its worker's memory. Before, a 64 MiB block of one-byte values could take about 1.4 GiB. A block of nulls or other values that take no bytes is now unreadable when it claims more than about 13 million of them.",
+            "prs": [1056]
+          },
+          {
             "text": "On Linux, a worker now returns the memory that the Kafka, TLS and compression libraries free to the system; before, it kept that memory.",
             "prs": [1035]
           },
