@@ -123,7 +123,7 @@ fn pipeline(body: Vec<Step>) -> PipelineConfig {
 }
 
 fn ok(body: Vec<Step>) -> Plan {
-    compile(&pipeline(body), &smeltr::plan::topology::SourceMeta::KAFKA).unwrap_or_else(|e| {
+    compile(&pipeline(body), &smeltr::plan::fields::SourceMeta::KAFKA).unwrap_or_else(|e| {
         panic!(
             "compile failed: {}",
             e.iter().map(|x| x.to_string()).collect::<Vec<_>>().join("; ")
@@ -132,7 +132,7 @@ fn ok(body: Vec<Step>) -> Plan {
 }
 
 fn err(body: Vec<Step>) -> String {
-    match compile(&pipeline(body), &smeltr::plan::topology::SourceMeta::KAFKA) {
+    match compile(&pipeline(body), &smeltr::plan::fields::SourceMeta::KAFKA) {
         Ok(_) => panic!("expected a compile error"),
         Err(e) => e.iter().map(|x| x.to_string()).collect::<Vec<_>>().join("; "),
     }

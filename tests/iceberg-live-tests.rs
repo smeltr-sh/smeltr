@@ -17,10 +17,11 @@ use std::time::Duration;
 
 use smeltr::io::iceberg::manifest::{read_manifest, read_manifest_list};
 use smeltr::io::parquet::Columns;
-use smeltr::io::{Destination, Dispatched, OwnedRecord};
-use smeltr::plan::topology::{
-    AccessKey, CatalogSignIn, Compression, DestinationKind, HeldSecrets, IcebergDestinationConfig, S3Access, SecretRef,
+use smeltr::io::secrets::HeldSecrets;
+use smeltr::io::settings::{
+    AccessKey, CatalogSignIn, Compression, DestinationKind, IcebergDestinationConfig, S3Access, SecretRef,
 };
+use smeltr::io::{Destination, Dispatched, OwnedRecord};
 
 /// The bucket the fixture's warehouse is in (`tests/live/compose.live.yaml`).
 const BUCKET: &str = "iceberg-live";
@@ -140,7 +141,7 @@ fn live_rows_are_committed_as_snapshots_of_a_table_it_creates() {
         ("key".to_string(), 1, "test".to_string()),
     ]);
     let metrics = smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "live");
-    let records = smeltr::plan::topology::Records::from([(None, record)]);
+    let records = smeltr::io::settings::Records::from([(None, record)]);
     let mut d = smeltr::io::build_destination(
         &DestinationKind::Iceberg(config),
         DestId::new(0),
@@ -317,7 +318,7 @@ fn live_a_table_made_with_narrower_columns_takes_rows_as_its_types() {
         ("key".to_string(), 1, "test".to_string()),
     ]);
     let metrics = smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "live");
-    let records = smeltr::plan::topology::Records::from([(None, record)]);
+    let records = smeltr::io::settings::Records::from([(None, record)]);
     let mut d = smeltr::io::build_destination(
         &DestinationKind::Iceberg(config),
         DestId::new(0),

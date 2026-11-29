@@ -29,7 +29,7 @@ fn pipeline(body: Vec<Step>) -> PipelineConfig {
 }
 
 fn ok(body: Vec<Step>) -> Plan {
-    compile(&pipeline(body), &smeltr::plan::topology::SourceMeta::KAFKA).unwrap_or_else(|e| {
+    compile(&pipeline(body), &smeltr::plan::fields::SourceMeta::KAFKA).unwrap_or_else(|e| {
         panic!(
             "compile failed: {}",
             e.iter().map(|x| x.to_string()).collect::<Vec<_>>().join("; ")
@@ -39,7 +39,7 @@ fn ok(body: Vec<Step>) -> Plan {
 
 /// The errors a config that must not compile produces.
 fn err(body: Vec<Step>) -> Vec<smeltr::plan::config::CompileError> {
-    compile(&pipeline(body), &smeltr::plan::topology::SourceMeta::KAFKA)
+    compile(&pipeline(body), &smeltr::plan::fields::SourceMeta::KAFKA)
         .err()
         .unwrap_or_else(|| panic!("expected a compile error"))
 }
@@ -198,7 +198,7 @@ fn a_parser_carrying_a_filter_compiles() {
     }
     let plan = compile(
         &pipeline(vec![json("flag: bool; body: str;"), parser]),
-        &smeltr::plan::topology::SourceMeta::KAFKA,
+        &smeltr::plan::fields::SourceMeta::KAFKA,
     )
     .unwrap();
     assert!(plan.instrs.iter().any(|i| matches!(i.op, Op::Call { .. })));
@@ -407,7 +407,7 @@ fn reserved_slots_come_first_then_the_sources_own_fields() {
     assert_eq!(p.provenance[SLOT_LIVE].name, "__live");
     assert_eq!(p.provenance[SLOT_RAW].name, "_raw");
     assert_eq!(p.slot_layout.as_slice()[..RAW_SLOTS], raw_layout()[..]);
-    for (i, (name, ty)) in smeltr::plan::topology::SourceMeta::KAFKA
+    for (i, (name, ty)) in smeltr::plan::fields::SourceMeta::KAFKA
         .source_fields()
         .iter()
         .enumerate()
@@ -884,7 +884,7 @@ fn a_parser_that_names_fields_from_the_record_declares_whatever_it_likes() {
             },
         );
         assert!(
-            compile(&pipeline(vec![step]), &smeltr::plan::topology::SourceMeta::KAFKA).is_ok(),
+            compile(&pipeline(vec![step]), &smeltr::plan::fields::SourceMeta::KAFKA).is_ok(),
             "{kind:?} names fields from the record, so it must accept this"
         );
     }

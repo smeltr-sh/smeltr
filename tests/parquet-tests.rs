@@ -7,8 +7,8 @@ use std::sync::Arc;
 use arrow_array::{Array, RecordBatch, cast::AsArray, types};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use smeltr::io::parquet::{Chunk, Columns, write};
-use smeltr::plan::topology::Compression;
-use smeltr::plan::topology::GzipLevel;
+use smeltr::io::settings::Compression;
+use smeltr::io::settings::GzipLevel;
 
 use harness::{code, compile_ok, cut};
 

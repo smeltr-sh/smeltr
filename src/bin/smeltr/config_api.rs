@@ -977,7 +977,7 @@ fn refuse_broken_merge_of(writing: &Writing, parts: &[AreaEdits]) -> Result<(), 
         })?;
     }
 
-    let starts = |groups: &[(String, smeltr::plan::topology::TopologyConfig)]| {
+    let starts = |groups: &[(String, smeltr::topology::TopologyConfig)]| {
         let groups: Vec<_> = groups
             .iter()
             .map(|(group, topology)| (group.clone(), topology))
@@ -2708,7 +2708,7 @@ mod tests {
             serde_json::json!({
                 "pipeline": null, "function": null, "step": null, "assignmentIndex": null,
                 "item": { "section": "destinations", "id": "archive" },
-                "field": "bucket", "rule": null,
+                "field": "bucket", "rule": null, "span": null,
                 "message": "destination \"archive\" names no bucket",
             })
         );

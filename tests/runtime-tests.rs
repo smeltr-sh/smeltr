@@ -8,9 +8,8 @@ use crate::harness::fake::{AsyncDestination, FakeDestination, FakeSource};
 use smeltr::core::buffer::MemoryBudget;
 use smeltr::core::error::ExceptionKind;
 use smeltr::core::id::{DestId, FunctionId, SourceId};
-use smeltr::egress::Egress;
 use smeltr::format::encoding::Encoding;
-use smeltr::handoff::{BlockCause, Handoff, reports};
+use smeltr::io::settings::SourceMetas;
 use smeltr::io::{
     BatchId, CommitMap, Destination, IoError, OwnedRecord, PartitionLag, Rejection, Source, SourceRecord,
     TopicPartition,
@@ -18,12 +17,13 @@ use smeltr::io::{
 use smeltr::metrics::{MetricValue, Metrics, MetricsHandle};
 use smeltr::plan::compile::compile;
 use smeltr::plan::config::{Answer, OnException, Payload, PipelineConfig, Step};
-use smeltr::plan::topology::{
-    CompiledTopology, DeliverRule, RouteConfig, SourceMeta, SourceMetas, compile_topology, compile_topology_with,
-};
+use smeltr::plan::fields::SourceMeta;
+use smeltr::runtime::egress::Egress;
+use smeltr::runtime::handoff::{BlockCause, Handoff, reports};
 use smeltr::runtime::{
     DROPPED_REJECTED, DROPPED_UNPROCESSABLE, DestinationTarget, MAX_IN_FLIGHT, Polled, Reader, TRACKED_BYTES, Worker,
 };
+use smeltr::topology::{CompiledTopology, DeliverRule, RouteConfig, compile_topology, compile_topology_with};
 
 use crate::harness;
 use harness::*;
@@ -267,7 +267,7 @@ fn target_with(id: DestId, dest: impl Destination + 'static, on_reject: Answer) 
         name: format!("dest-{id}"),
         destination: Box::new(dest),
         on_reject,
-        placement: Some(smeltr::plan::topology::Placement::Topic),
+        placement: Some(smeltr::plan::fields::Placement::Topic),
     }
 }
 
@@ -278,7 +278,7 @@ fn keyed(id: DestId, dest: impl Destination + 'static) -> DestinationTarget {
         name: format!("dest-{id}"),
         destination: Box::new(dest),
         on_reject: Answer::Block,
-        placement: Some(smeltr::plan::topology::Placement::Index),
+        placement: Some(smeltr::plan::fields::Placement::Index),
     }
 }
 
@@ -685,7 +685,7 @@ fn a_route_condition_on_topic_splits_a_poll_and_offsets_commit_per_topic() {
 /// supply it, that is a compile error.
 #[test]
 fn a_source_declaring_no_metadata_refuses_a_pipeline_that_reads_it() {
-    use smeltr::plan::topology::SourceMeta;
+    use smeltr::plan::fields::SourceMeta;
     let plan = compile(&pipeline(0, vec![code(0, "t = __source.topic;")]), &SourceMeta::NONE);
     let errs = plan.expect_err("__source.topic is not a field this source carries");
     assert!(
@@ -2689,7 +2689,7 @@ fn a_revoke_is_applied_by_a_commit_that_follows_no_step() {
     let (batch, _) = dest.units()[0].clone();
     src.revoke(tp(0));
     dest.complete(batch);
-    // What `worker::run_reader_loop` does once it is told to stop.
+    // What `worker::deploy::run_reader_loop` does once it is told to stop.
     w.transform.collect().unwrap();
     w.reader.apply(w.acks.drain());
     w.reader.retire_and_commit().unwrap();
@@ -3913,6 +3913,87 @@ fn a_batch_waiting_for_room_is_handed_over_without_running_again() {
     );
 }
 
+/// A destination whose `has_room` always says yes, so `send` meets a full queue, as when another transform takes the
+/// room between the two.
+struct RoomTakenBetween(Box<dyn Destination>);
+
+impl Destination for RoomTakenBetween {
+    fn send(
+        &mut self,
+        batch: BatchId,
+        rows: std::borrow::Cow<'_, [OwnedRecord]>,
+    ) -> Result<(smeltr::io::Dispatched, Vec<Rejection>), IoError> {
+        self.0.send(batch, rows)
+    }
+
+    fn flush(&mut self) -> Result<(), IoError> {
+        self.0.flush()
+    }
+
+    fn poll_completions(&mut self) -> Result<Vec<smeltr::io::BatchCompletion>, IoError> {
+        self.0.poll_completions()
+    }
+
+    fn take_held(&mut self) -> Vec<smeltr::io::HeldRefusal> {
+        self.0.take_held()
+    }
+
+    fn stall_after(&self) -> Duration {
+        self.0.stall_after()
+    }
+
+    fn has_room(&self, _bytes: usize) -> bool {
+        true
+    }
+}
+
+/// A batch whose `send` finds no room after `has_room` said there was keeps the rows its pipelines made, and is handed
+/// them once there is room without running again.
+#[test]
+fn a_batch_refused_for_room_after_asking_is_handed_over_without_running_again() {
+    let dest = AsyncDestination::new();
+    let src = FakeSource::new([record("a", 10, 0), record("b", 11, 0)]);
+    // A one-byte queue: the first batch goes in alone, and the second is refused until the first is acknowledged.
+    let mut stage = Egress::start(
+        DestId::new(0),
+        "d",
+        Box::new(dest.clone()),
+        Duration::from_secs(5),
+        1,
+        MetricsHandle::new(Arc::new(Metrics::new()), "test"),
+    );
+    let mut w = worker(plain_route(), vec![pipeline(0, vec![])], &src);
+    w.add_destination(target(DestId::new(0), RoomTakenBetween(Box::new(stage.handle()))));
+    let one = |w: &mut Worker| w.tick(1, 1 << 20, Duration::from_millis(1));
+
+    one(&mut w).unwrap();
+    wait_until("the batch to reach the destination", Duration::from_secs(5), || {
+        !dest.outstanding().is_empty()
+    });
+    let first = dest.outstanding()[0];
+    one(&mut w).unwrap();
+    assert_eq!(
+        counter(&w, "smeltr_batches_waiting_for_room_total", &[("source", "0")]),
+        Some(1),
+        "the second batch was refused and waits for room"
+    );
+    one(&mut w).unwrap();
+
+    dest.complete(first);
+    wait_until("both batches to be committed", Duration::from_secs(5), || {
+        let _ = one(&mut w);
+        if let Some(&second) = dest.outstanding().first() {
+            dest.complete(second);
+        }
+        src.committed().len() == 2
+    });
+    assert_eq!(
+        counter(&w, "smeltr_tick_batches_total", &[("source", "0")]),
+        Some(2),
+        "each batch ran its pipelines once"
+    );
+}
+
 /// A worker over `routes` whose topology knows each destination's DLQs, as a deployed one does: the serializer reads a
 /// DLQ's identity field only for a DLQ it knows of.
 fn worker_with_dlqs(
@@ -4046,8 +4127,8 @@ fn a_parquet_destination_is_handed_columns_and_no_json() {
     use arrow_array::cast::AsArray;
     use arrow_array::types::Int64Type;
     use smeltr::io::parquet::write;
+    use smeltr::io::settings::Compression;
     use smeltr::plan::config::DEFAULT_TAG_FIELD;
-    use smeltr::plan::topology::Compression;
 
     let deliver = vec![
         rule(None, &[DestId::new(0)]),

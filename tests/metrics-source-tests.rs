@@ -8,10 +8,12 @@ use crate::harness::fake::FakeDestination;
 use smeltr::core::buffer::MemoryBudget;
 use smeltr::core::id::{DestId, FunctionId, SourceId};
 use smeltr::io::Source;
+use smeltr::io::settings::SourceMetas;
 use smeltr::metrics::{Metrics, MetricsHandle, MetricsSource, MetricsSourceConfig};
 use smeltr::plan::config::{Answer, FunctionConfig, FunctionKind, PipelineConfig, Step};
-use smeltr::plan::topology::{DeliverRule, RouteConfig, SourceMeta, SourceMetas, compile_topology_with};
+use smeltr::plan::fields::SourceMeta;
 use smeltr::runtime::{DestinationTarget, Worker};
+use smeltr::topology::{DeliverRule, RouteConfig, compile_topology_with};
 
 fn code(id: u32, body: &str) -> Step {
     let id = FunctionId::new(id);
@@ -67,7 +69,7 @@ fn a_worker_around_a_metrics_source_ships_real_counters_as_ordinary_json_rows() 
         name: "0".to_string(),
         destination: Box::new(dest.clone()),
         on_reject: Answer::Block,
-        placement: Some(smeltr::plan::topology::Placement::Topic),
+        placement: Some(smeltr::plan::fields::Placement::Topic),
     });
 
     // Beside it ride the worker's own counters for source 9, started at 0.
@@ -128,7 +130,7 @@ fn a_worker_around_a_metrics_source_ships_real_counters_as_ordinary_json_rows() 
 #[test]
 fn a_route_can_select_metrics_rows_by_their_topic() {
     use smeltr::plan::compile::compile;
-    use smeltr::plan::topology::SourceMeta;
+    use smeltr::plan::fields::SourceMeta;
 
     let p = PipelineConfig {
         id: 0,

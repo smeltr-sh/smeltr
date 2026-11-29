@@ -180,7 +180,7 @@ pub(crate) fn methods_for(ty: &DataType) -> Vec<Method> {
 mod tests {
     use super::*;
     use crate::plan::compile::ingest_fields;
-    use crate::plan::topology::SourceMeta;
+    use crate::plan::fields::SourceMeta;
 
     /// What the dot ending `src` follows, as a name, a call's name, `[]` or `unread`.
     fn before(src: &str) -> Option<String> {

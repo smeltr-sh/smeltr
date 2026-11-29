@@ -477,7 +477,7 @@ struct Kept {
 }
 
 /// Which records a capture at a source keeps, by the filter a worker would compile for it
-/// (`worker::capture::Filter`).
+/// (`worker::capture::session::Filter`).
 async fn capture_filter(State(service): State<Service>, Json(body): Json<CaptureFilterBody>) -> Envelope<Kept> {
     if let Err(e) = refuse_oversized(body.bundle.files(), [&body.sample]) {
         return Envelope::refused(e);
@@ -493,11 +493,14 @@ async fn capture_filter(State(service): State<Service>, Json(body): Json<Capture
                 return Envelope::refused(Refusal::invalid(message));
             };
             let meta = source.kind.meta();
-            let filter =
-                match smeltr::worker::capture::Filter::compile(body.filter.as_deref(), meta.clone(), &source.id) {
-                    Ok(filter) => filter,
-                    Err(e) => return Envelope::refused(Refusal::invalid(e)),
-                };
+            let filter = match smeltr::worker::capture::session::Filter::compile(
+                body.filter.as_deref(),
+                meta.clone(),
+                &source.id,
+            ) {
+                Ok(filter) => filter,
+                Err(e) => return Envelope::refused(Refusal::invalid(e)),
+            };
             let read = match smeltr::leader::preview::read_sample(&meta, &body.sample.table) {
                 Ok(read) => read,
                 Err(e) => return Envelope::refused(Refusal::invalid(e)),

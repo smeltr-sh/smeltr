@@ -1,6 +1,6 @@
 //! The config file: JSON in, a runnable topology out.
 //!
-//! `plan::config`/`plan::topology` key everything by small integer ids, which is what the compiler and the per-row
+//! `plan::config`, `io::settings` and `topology` key everything by small integer ids, which is what the compiler and the per-row
 //! destination bitmask need and what a file must not use: an integer id shifts when a source is inserted mid-list.
 //! `dto` is the file's own shape, keyed by string ids the GUI assigns and keeps stable; `load` converts it to the
 //! compiler's shape, allocating integer ids deterministically. That direction is the only one: a save edits the DTOs
@@ -45,8 +45,9 @@ use std::sync::Arc;
 use crate::core::column::DataType;
 use crate::core::error::ExceptionKind;
 use crate::core::id::{DestId, FunctionId};
+use crate::io::settings::{Compression, DestinationKind, Records};
 use crate::plan::config::{Answer, CompileError, PipelineConfig};
-use crate::plan::topology::{CompiledTopology, DestinationKind, Records, TopologyConfig};
+use crate::topology::{CompiledTopology, TopologyConfig};
 
 pub use bundle::{
     BundleError, DirFileSet, FileSet, GROK_PATTERNS_FILE, GROUPS_DIR, LOOKUPS_DIR, PIPELINES_DIR, RawBundle,
@@ -87,7 +88,7 @@ pub use test::{
 
 /// The `"version"` this build writes and reads. A change to the format bumps it and adds a converter from the
 /// version before it, so a file nobody has saved since still loads (`docs/architecture/control-plane.md`, Upgrades).
-pub const CURRENT_VERSION: u32 = 3;
+pub const CURRENT_VERSION: u32 = 4;
 
 /// Structural resolution, then compilation. The one check every write path runs. `declared_at` says where each lookup
 /// table was declared, which is what a relative lookup path resolves against.
@@ -134,7 +135,7 @@ pub struct LoadedSystem {
 
 /// A route as `LoadedSystem::checked_routes` walks it.
 struct CheckedRoute<'a> {
-    route: &'a crate::plan::topology::CompiledRoute,
+    route: &'a crate::topology::CompiledRoute,
     pipeline: String,
     produces: &'a [Arc<crate::schema::Schema>],
     misfits: Option<(&'a crate::plan::compile::Plan, Vec<crate::schema::Finding>)>,
@@ -144,7 +145,7 @@ impl LoadedSystem {
     /// Compile every pipeline and route. Expression errors surface here, as a `CompileError` naming the function.
     pub fn compile_topology(&self) -> Result<CompiledTopology, Vec<CompileError>> {
         let metas = self.topology.sources.iter().map(|s| (s.id, s.kind.meta())).collect();
-        let mut compiled = crate::plan::topology::compile_topology_with(
+        let mut compiled = crate::topology::compile_topology_with(
             &self.topology.routes,
             &self.pipelines,
             self.topology.on_exception.clone(),
@@ -159,7 +160,7 @@ impl LoadedSystem {
             .collect();
         compiled.dlq_of = named
             .keys()
-            .map(|&d| (d, crate::plan::topology::dlq_chain(&named, d)))
+            .map(|&d| (d, crate::io::settings::dlq_chain(&named, d)))
             .collect();
         let mut errors = self.check_bytes_fields(&compiled);
         let (records, refused) = self.parquet_records(&compiled);
@@ -182,6 +183,44 @@ impl LoadedSystem {
             .collect();
         errors.extend(refused);
         if errors.is_empty() { Ok(compiled) } else { Err(errors) }
+    }
+
+    /// What a save refuses in a configuration that loads and compiles as `compiled`, though a committed one still
+    /// loads: each file destination whose buffer is under twice what one file's codecs hold. A worker refuses to
+    /// deploy a committed configuration with such a buffer when the destination starts
+    /// (`io::files::CodecBytes::check`), and keeps running what it ran.
+    ///
+    /// For Iceberg and Delta this is a lower bound. The destination also counts the table's own columns and, for
+    /// Iceberg, the table's codec, which neither the record nor the configuration gives.
+    pub(crate) fn refused_on_save(&self, compiled: &CompiledTopology) -> Vec<load::ValidationError> {
+        use crate::io::files::{FileFormat, ParquetFormat};
+        let table = |record: Option<&Records>, compression: Compression| -> Result<_, String> {
+            let schemas = (record.into_iter().flat_map(|r| r.values()))
+                .map(crate::io::parquet::Schema::new)
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(ParquetFormat::new(schemas, compression.into()).codec_bytes())
+        };
+        (self.topology.destinations.iter())
+            .filter_map(|d| {
+                let records = compiled.records.get(&d.id);
+                let (codecs, buffer) = match &d.kind {
+                    DestinationKind::Objects(o) => (crate::io::objects::codec_bytes(o, records), o.buffer_bytes),
+                    DestinationKind::Iceberg(i) => (table(records, i.compression), i.buffer_bytes),
+                    DestinationKind::Delta(t) => (table(records, t.compression), t.buffer_bytes),
+                    _ => return None,
+                };
+                // A record that cannot be written has no codecs to check: `parquet_records` refuses it.
+                let why = codecs.ok()?.check(buffer).err()?;
+                Some(load::ValidationError {
+                    item: Some(load::ItemRef {
+                        section: "destinations",
+                        id: d.name.clone(),
+                    }),
+                    field: Some("bufferBytes"),
+                    ..load::ValidationError::from(format!("destination `{}`: {why}", d.name))
+                })
+            })
+            .collect()
     }
 
     /// A `CompileError`'s `pipeline` and `function` are the compiler's indices; this is what a caller reports, keyed
@@ -213,8 +252,13 @@ impl LoadedSystem {
                 section: "routes",
                 id: r.id.clone(),
             }),
-            field: route.map(|_| if e.rule.is_some() { "deliver.when" } else { "condition" }),
+            field: match route {
+                Some(_) if e.rule.is_some() => Some("deliver.when"),
+                Some(_) => Some("condition"),
+                None => e.field,
+            },
             rule: route.and(e.rule),
+            span: e.span,
             ..load::ValidationError::from(message)
         }
     }
@@ -762,7 +806,9 @@ mod tests {
         assert!(
             errors.iter().any(|e| e.pipeline.as_deref() == Some("second")
                 && e.function == Some(FunctionId::new(1))
-                && e.step.as_deref() == Some("e2")),
+                && e.step.as_deref() == Some("e2")
+                && e.field == Some("expr")
+                && e.span.is_some()),
             "{errors:?}"
         );
     }
@@ -1031,5 +1077,27 @@ mod tests {
                 && e.contains("no target field")),
             "{errors:?}"
         );
+    }
+
+    #[test]
+    fn a_buffer_too_small_for_its_codecs_is_refused_by_a_save_and_still_loads() {
+        let json = serde_json::json!({
+            "version": CURRENT_VERSION,
+            "sources": [{"id": "s", "type": "kafka", "brokers": "b:9092", "topics": ["t"], "groupId": "g"}],
+            "destinations": [{"id": "lake", "type": "s3", "bucket": "logs", "region": "us-east-1",
+                              "format": "ndjson", "compression": "zstd", "compressionLevel": 22,
+                              "bufferBytes": "256 MiB"}],
+            "pipelines": [{"id": "p", "name": "p", "steps": []}],
+            "routes": [{"id": "r", "source": "s", "pipeline": "p", "deliver": [{"to": ["lake"]}]}],
+        });
+        let file: FileConfig = serde_json::from_value(json).unwrap();
+        let errors = validation_errors(file.clone());
+        assert!(
+            matches!(&errors[..], [e] if e.item.as_ref().is_some_and(|i| i.id == "lake")
+                && e.field == Some("bufferBytes")),
+            "{errors:?}"
+        );
+        // A committed configuration with such a buffer still loads; a worker refuses it when the destination starts.
+        assert!(validate(file, &load::DeclaredAt::new()).is_ok());
     }
 }

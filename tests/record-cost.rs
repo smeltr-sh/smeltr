@@ -12,16 +12,18 @@ use std::time::{Duration, Instant};
 
 use smeltr::core::buffer::MemoryBudget;
 use smeltr::core::column::DataType;
+use smeltr::io::settings::SourceMetas;
 use smeltr::io::{CommitMap, IoError, RecordChunk, RecordObject, Source, SourceRecord};
 use smeltr::metrics::{Metrics, MetricsHandle};
-use smeltr::plan::topology::{SourceMeta, SourceMetas, compile_topology_with};
+use smeltr::plan::fields::SourceMeta;
 use smeltr::runtime::{DestinationTarget, Worker};
+use smeltr::topology::compile_topology_with;
 
 const ROWS: u64 = 400_000;
 const BATCH: usize = 5_000;
 const RUNS: usize = 7;
 
-fn fields() -> Vec<(smeltr::plan::topology::Entry, DataType)> {
+fn fields() -> Vec<(smeltr::plan::fields::Entry, DataType)> {
     [
         ("id", DataType::I64),
         ("service", DataType::Str),
@@ -30,7 +32,7 @@ fn fields() -> Vec<(smeltr::plan::topology::Entry, DataType)> {
         ("status", DataType::I64),
     ]
     .into_iter()
-    .map(|(n, t)| (smeltr::plan::topology::Entry::Field(n.into()), t))
+    .map(|(n, t)| (smeltr::plan::fields::Entry::Field(n.into()), t))
     .collect()
 }
 
@@ -114,7 +116,7 @@ fn time(bundle: &str, source: Box<dyn Source>, meta: SourceMeta) -> (f64, refere
         name: system.topology.destinations[0].name.clone(),
         destination: Box::new(sink.clone()),
         on_reject: system.topology.destinations[0].on_reject.clone(),
-        placement: Some(smeltr::plan::topology::Placement::Topic),
+        placement: Some(smeltr::plan::fields::Placement::Topic),
     }];
     let mut worker = Worker::new(
         system.topology.sources[0].id,

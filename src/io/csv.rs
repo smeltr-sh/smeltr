@@ -21,7 +21,7 @@ use super::lines;
 use super::parquet::{REST, Schema, at};
 use crate::core::column::{DataType, Scalar};
 use crate::format::json::{write_json_string, write_scalar};
-use crate::plan::topology::Compression;
+use crate::io::settings::Compression;
 
 /// Rows as CSV, each part's file headed by its record's leaves.
 pub(crate) struct CsvFormat {
@@ -82,6 +82,13 @@ impl FileFormat for CsvFormat {
     fn open(&self, partition: &Partition) -> Box<dyn FileEncoder> {
         // `admit` let through only parts this format has a schema for.
         lines::encoder(self.compression, &self.headers[partition.part])
+    }
+
+    fn codec_bytes(&self) -> super::files::CodecBytes {
+        super::files::CodecBytes {
+            file: super::files::stream_codec_bytes(self.compression),
+            encoder: 0,
+        }
     }
 }
 

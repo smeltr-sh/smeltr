@@ -35,7 +35,7 @@ pub struct Ctx<'a> {
     pub(crate) loop_owner: Option<FunctionId>,
     pub(crate) loop_spent: std::time::Duration,
     /// Regex literals for whatever is executing, indexed by `PatternId`. Set by `plan::exec::run_scoped` from the plan,
-    /// and by `plan::topology::route_masks` from each route's own table.
+    /// and by `topology::route_masks` from each route's own table.
     pub(crate) patterns: &'a ById<PatternId, CompiledPattern>,
     /// `errors.len()` when this `Ctx` was made, so `Op::Unroll` can remap only this batch's exceptions when it
     /// renumbers rows — never an earlier route's, which live in an unrelated row space. Set here rather than at the

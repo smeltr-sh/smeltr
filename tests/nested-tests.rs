@@ -2,7 +2,7 @@
 //! whose code steps build and read `Array`/`Struct` columns, JSON out.
 
 use smeltr::core::batch::Batch;
-use smeltr::plan::topology::SourceMeta;
+use smeltr::plan::fields::SourceMeta;
 
 use smeltr::core::column::{Column, DataType};
 use smeltr::core::error::ExceptionKind;

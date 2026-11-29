@@ -30,7 +30,8 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio_util::io::ReaderStream;
 
 use super::IoError;
-use crate::plan::topology::{HeldSecrets, SftpCredential, SftpStore};
+use crate::io::secrets::HeldSecrets;
+use crate::io::settings::{SftpCredential, SftpStore};
 
 const STORE: &str = "SFTP";
 
@@ -774,7 +775,7 @@ mod tests {
     use super::*;
     use object_store::ObjectStoreExt;
 
-    use crate::plan::topology::SecretRef;
+    use crate::io::settings::SecretRef;
 
     const KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB";
     const RSA: &str = include_str!("../../tests/live/sftp/ssh_host_rsa_key.pub");
@@ -901,7 +902,7 @@ mod tests {
         };
         let store = SftpStore {
             directory: "upload".to_string(),
-            access: crate::plan::topology::SftpAccess {
+            access: crate::io::settings::SftpAccess {
                 host: host.to_string(),
                 port: port.parse().expect("SFTP_TEST_HOST's port"),
                 username: "smeltr".to_string(),

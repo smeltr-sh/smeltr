@@ -14,13 +14,15 @@ use std::time::{Duration, Instant};
 
 use smeltr::core::column::DataType;
 use smeltr::io::postgres::{PostgresConnection, PostgresDriver};
+use smeltr::io::secrets::HeldSecrets;
+use smeltr::io::settings::{SecretRef, Tls};
 use smeltr::io::sql::{Dialect, Poll, Query, ReadFrom, Statement};
 use smeltr::io::sql_source::Encrypted;
 use smeltr::io::sql_source::{Driver, Mode, Position, SqlSource, SqlSourceConfig, Start, Verdict};
 use smeltr::io::trust::Side;
 use smeltr::io::values::Value;
 use smeltr::io::{CommitMap, Progress, RecordObject, Source, SourceRecord, TopicPartition};
-use smeltr::plan::topology::{HeldSecrets, SecretRef, SourceMeta, Tls};
+use smeltr::plan::fields::SourceMeta;
 
 const OWNER: &str = "smeltr";
 const READER: &str = "smeltr_reader";
@@ -832,7 +834,7 @@ fn run_describes_the_query_and_reads_before_any_field_is_declared() {
             "query": query, "mode": mode, "fields": fields, "batch": batch
         }))
         .unwrap();
-        let captures = std::sync::Arc::new(smeltr::worker::capture::Captures::default());
+        let captures = std::sync::Arc::new(smeltr::worker::capture::session::Captures::default());
         let admitted = captures.admit(&[smeltr::heartbeat::CaptureInvitation {
             raw: false,
             session: "s1".to_string(),
@@ -846,7 +848,7 @@ fn run_describes_the_query_and_reads_before_any_field_is_declared() {
             max_bytes: 1 << 20,
             deadline_secs: 30,
         }]);
-        smeltr::worker::capture::run_cold_capture(
+        smeltr::worker::capture::cold::run_cold_capture(
             &captures,
             &admitted[0],
             &Arc::new(smeltr::metrics::Metrics::new()),
