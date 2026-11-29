@@ -348,14 +348,15 @@ impl TickDriver {
         }
     }
 
-    /// Collect what egress has acknowledged and commit it, until the reader has no batch outstanding or is blocked.
+    /// Answer what egress gave back, and commit what it acknowledged, until the reader has no batch outstanding or is
+    /// blocked.
     pub fn settle(&mut self) -> Result<(), IoError> {
         self.settle_until("every batch to be committed or the reader blocked", |r| {
             r.commits.is_empty() || r.block_reason.is_some()
         })
     }
 
-    /// Collect what egress has acknowledged and commit it, until `done` holds of the reader. Errs, naming `what`,
+    /// Answer what egress gave back, and commit what it acknowledged, until `done` holds of the reader. Errs, naming `what`,
     /// once [`SETTLE_WITHIN`] has passed.
     pub fn settle_until(&mut self, what: &str, mut done: impl FnMut(&Reader) -> bool) -> Result<(), IoError> {
         let Built {
@@ -369,9 +370,9 @@ impl TickDriver {
             if done(reader) {
                 return Some(());
             }
-            let collected = transform.collect();
+            transform.answer_returned();
             reader.apply(acks.drain());
-            match collected.and_then(|()| reader.retire_and_commit()) {
+            match reader.retire_and_commit() {
                 Ok(()) => done(reader).then_some(()),
                 Err(e) => {
                     failed = Some(e);
