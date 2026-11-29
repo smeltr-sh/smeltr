@@ -874,7 +874,7 @@ pub fn run_preview(
         // stored -- a paste arrives as text and a capture decodes with its source's encoding, so nothing decodes here.
         let raw = meta
             .raw_record()
-            .then(|| crate::plan::topology::str_column(&mut pool, texts.iter().map(|t| Some(t.as_bytes()))));
+            .then(|| crate::io::str_column(&mut pool, texts.iter().map(|t| Some(t.as_bytes()))));
         // Each record's `__source` fields are its own columns, so no source names the batch.
         meta.ingest(&mut batch, &sourced, raw, None, None, &mut pool);
 

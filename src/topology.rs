@@ -740,7 +740,7 @@ mod tests {
         let mut batch = Batch::new(&layout, records.len(), 0);
         let raw = meta
             .raw_record()
-            .then(|| str_column(&mut pool, records.iter().map(|_| Some(&b""[..]))));
+            .then(|| crate::io::str_column(&mut pool, records.iter().map(|_| Some(&b""[..]))));
         meta.ingest(&mut batch, records, raw, None, None, &mut pool);
         let mut live = Column::alloc(&mut pool, &DataType::Bool, records.len());
         bits::fill_valid(live.bool_mut().unwrap().values, records.len());
