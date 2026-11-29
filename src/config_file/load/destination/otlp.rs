@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OtlpDestinationDto {
-    /// The endpoint, which each request goes to with its signal's path, `/v1/logs`, `/v1/metrics` or
-    /// `/v1/traces`, after it; and each zone's.
+    /// The endpoint. Each request goes to it with its signal's path after it, `/v1/logs`, `/v1/metrics` or
+    /// `/v1/traces`. Each zone may have its own.
     #[serde(flatten)]
     address: AddressDto,
     /// The signal it sends. Absent is logs.

@@ -85,7 +85,8 @@ pub fn draw_zones(
 /// The zone of the worker that runs a drawn destination, and the address it must send to there.
 pub struct Taken {
     pub zone: Option<&'static str>,
-    /// The drawn `url`, which [`draw_taken`] may move to the worker's own zone in `zoneUrls`.
+    /// The drawn `url`: where the worker must send, whether [`draw_taken`] left it as `url` or moved it to the
+    /// worker's own zone in `zoneUrls`.
     pub url: String,
     /// Which way the worker's zone was drawn: `own`, `other` or `noZone`.
     pub outcome: &'static str,
@@ -103,8 +104,8 @@ pub fn loaded_url(url: &str) -> String {
     reqwest::Url::parse(url.trim()).map_or_else(|_| url.trim().to_string(), String::from)
 }
 
-/// Draws `zoneUrls` onto `d` as [`draw_zones`] does, always, and says what the worker must send to. `None` where `d`
-/// has no `url` to draw them from.
+/// Draws `zoneUrls` onto `d` as [`draw_zones`] does, except that it always draws them, where `draw_zones` draws
+/// none two times in three, and says what the worker must send to. `None` where `d` has no `url` to draw them from.
 pub fn draw_taken(rng: &mut Rng, d: &mut serde_json::Map<String, serde_json::Value>) -> Option<Taken> {
     let url = d.get("url")?.as_str()?.to_string();
     let (zone, outcome) = draw_zone_urls(rng, d);

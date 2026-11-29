@@ -2050,7 +2050,7 @@ impl AddressDto {
         }
     }
 
-    /// `url` and each zone's address, by the field naming it.
+    /// `url` and each zone's address, each with the name of the field it came from.
     pub(super) fn urls(&self) -> impl Iterator<Item = (&'static str, &str)> {
         std::iter::once(("url", self.url.as_str())).chain(self.zone_urls.values().map(|u| ("zoneUrls", u.as_str())))
     }

@@ -418,7 +418,7 @@ impl DestinationKind {
         }
     }
 
-    /// Sends to `zone`'s own address where the destination names one ([`Address::take_zone`]), and has a sniffing
+    /// Points the destination at `zone`'s own address where it names one ([`Address::take_zone`]), and has a sniffing
     /// Elasticsearch destination prefer `zone`'s nodes.
     pub fn take_zone(&mut self, zone: Option<&str>) {
         if let DestinationKind::Elasticsearch(ElasticDestinationConfig { sniff: Some(sniff), .. }) = self {
@@ -729,7 +729,7 @@ pub enum EntraSignIn {
 /// out-of-order window to take them all.
 #[derive(Clone, Debug)]
 pub struct PrometheusDestinationConfig {
-    /// The whole address each request is POSTed to, a store's remote_write endpoint, and each zone's.
+    /// The whole address each request is POSTed to, a store's `remote_write` endpoint. Each zone may have its own.
     pub address: Address,
     /// The version of remote_write each request is sent in.
     pub version: RemoteWriteVersion,
