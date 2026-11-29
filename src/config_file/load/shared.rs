@@ -281,7 +281,7 @@ pub(crate) const RESERVED_KAFKA_PROPS: &[(&str, &str)] = &[
         "set from this source's `fetchBytes` field",
     ),
     ("queued.min.messages", "set from this source's `fetchBytes` field"),
-    // The producer holds half of that field, and the egress queue in front of it the other half.
+    // That field bounds the producer's queue.
     (
         "queue.buffering.max.kbytes",
         "set from this destination's `bufferBytes` field",

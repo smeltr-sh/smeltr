@@ -10,9 +10,7 @@ use crate::core::error::{ErrorSink, ExceptionKind};
 use crate::core::id::{ById, DestId, Id};
 use crate::core::time::DateTime;
 use crate::io::parquet::{Chunk, Columns};
-use crate::io::{
-    BatchId, Dispatched, HeldRefusal, IoError, OwnedRecord, Rejection, RejectionKind, SalvageTarget, SourceRecord,
-};
+use crate::io::{BatchId, HeldRefusal, IoError, OwnedRecord, Rejection, RejectionKind, SalvageTarget, SourceRecord};
 use crate::memory_bank::{MemoryGrant, TooLarge};
 use crate::metrics::MetricsHandle;
 use crate::plan::config::{Answer, Payload};
@@ -105,8 +103,8 @@ impl Transform {
             let i = self.next_lane;
             self.next_lane = (self.next_lane + 1) % self.lanes.len();
             let destinations = &self.destinations;
-            let take_room = |dest: DestId, bytes: usize| match destinations.iter().find(|d| d.id == dest) {
-                Some(d) => d.destination.try_take(bytes),
+            let take_room = |dest: DestId, rows: &[OwnedRecord]| match destinations.iter().find(|d| d.id == dest) {
+                Some(d) => d.destination.try_take(rows),
                 None => Ok(Some(MemoryGrant::nothing())),
             };
             match self.lanes[i].take_parked(take_room) {
@@ -353,33 +351,39 @@ impl Transform {
             let mut taken = room.take().filter(|_| at == 0);
             // The rows past the part handed over now, where they go in parts.
             let mut rest: Vec<OwnedRecord> = Vec::new();
+            // A batch with nothing for a destination is done with it at once, without being handed to it.
+            if these.is_empty() {
+                self.owe(lane, id, dest_id);
+                self.settle(lane, id, dest_id);
+                continue;
+            }
             loop {
                 let bytes = crate::io::held_bytes(&these);
-                // A batch with nothing for a destination is still handed over, so that it completes there.
                 let room = match taken.take_if(|r| r.bytes == bytes) {
                     Some(r) => Ok(Some(r.grant)),
-                    None if these.is_empty() => Ok(Some(MemoryGrant::nothing())),
-                    None => self.destinations[i].destination.try_take(bytes),
+                    None => self.destinations[i].destination.try_take(&these),
                 };
                 let grant = match room {
                     Ok(Some(grant)) => grant,
                     // Room is taken before `send`, so rows with no room wait for it without the pipelines running
                     // again. Every pool thread is woken when room frees, so a batch that ran its pipelines again on
-                    // each wake would run them once per thread. An unprocessable batch keeps no rows: its answer is
-                    // made again cheaply.
+                    // each wake would run them once per thread. The rows are kept even for an unprocessable batch,
+                    // whose answer is made again, since room is measured from them.
                     Ok(None) => {
+                        let part = these.len();
                         these.append(&mut rest);
                         // The room this part needs, not the rest's too: that could be more than the destination ever
                         // holds, and the wait would end at once.
                         let waiting = Waiting {
                             dest: dest_id,
                             bytes,
+                            rows: part,
                             since: waiting_since.unwrap_or_else(std::time::Instant::now),
                             stall_after,
                             hold_reported: false,
                         };
                         rows.insert(dest_id, these);
-                        let processed = (!unprocessable).then(|| Processed {
+                        let processed = Some(Processed {
                             dests: dests[at..].to_vec(),
                             rows,
                             outcomes,
@@ -409,7 +413,8 @@ impl Transform {
                 };
                 let count = these.len() as u64;
                 match self.destinations[i].destination.send(id, these, grant) {
-                    Ok(dispatched) => self.handed(lane, id, dest_id, dispatched),
+                    // Recorded before anything can report it: `collect_completions` has only the batch id to go on.
+                    Ok(()) => self.owe(lane, id, dest_id),
                     Err(e) => {
                         let dest_label = dest_id.to_string();
                         self.metrics.incr(
@@ -435,16 +440,6 @@ impl Transform {
             }
         }
         Ok(HandOff::Delivered(outcomes))
-    }
-
-    /// `dest` took a delivery unit of `batch`, for which it owes an answer until its completion comes back. One with
-    /// no rows is complete at once.
-    fn handed(&mut self, lane: usize, batch: BatchId, dest: DestId, dispatched: Dispatched) {
-        // Recorded before anything can report it: `collect_completions` has only the batch id to go on.
-        self.owe(lane, batch, dest);
-        if dispatched == Dispatched::Complete {
-            self.settle(lane, batch, dest);
-        }
     }
 
     /// Ask every destination what it has finished with, answer for what each refused, and tell the reader.
@@ -719,7 +714,6 @@ impl Transform {
             if rows.is_empty() {
                 continue;
             }
-            let bytes = crate::io::held_bytes(&rows);
             let offered: u64 = rows.iter().map(OwnedRecord::rows).sum();
             // No handle for a DLQ is a transform built by hand with a short list; a deployed one holds every
             // destination its source reaches, DLQs included.
@@ -728,7 +722,7 @@ impl Transform {
                 continue;
             };
             let handle = &mut self.destinations[slot].destination;
-            let grant = match handle.try_take(bytes) {
+            let grant = match handle.try_take(&rows) {
                 Ok(Some(grant)) => grant,
                 Ok(None) => {
                     still.push(dlq);
@@ -747,12 +741,12 @@ impl Transform {
                 }
             };
             match handle.send(s.batch, rows, grant) {
-                Ok(dispatched) => {
+                Ok(()) => {
                     reports.send(Report::Owes {
                         batch: s.batch,
                         dest: dlq,
                     });
-                    self.handed(s.lane, s.batch, dlq, dispatched);
+                    self.owe(s.lane, s.batch, dlq);
                 }
                 Err(_) => still.push(dlq),
             }
