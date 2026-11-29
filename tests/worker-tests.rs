@@ -463,7 +463,7 @@ fn standalone_leader_runs_its_own_embedded_worker() {
             ..crate::harness::destination(DestinationKind::Kafka(KafkaDestinationConfig {
                 payload: smeltr::plan::config::Payload::Record,
                 compression: smeltr::io::settings::Compression::None,
-                acks: smeltr::io::settings::Acks::All,
+                delivery: smeltr::io::settings::KafkaDelivery::Acks(smeltr::io::settings::Acks::All),
                 brokers: brokers.clone(),
                 default_topic: input_topic,
                 service: smeltr::io::settings::KafkaService::Kafka,
@@ -594,7 +594,7 @@ fn a_restarted_worker_runs_nothing_until_the_leader_answers() {
             ..crate::harness::destination(DestinationKind::Kafka(KafkaDestinationConfig {
                 payload: smeltr::plan::config::Payload::Record,
                 compression: smeltr::io::settings::Compression::None,
-                acks: smeltr::io::settings::Acks::All,
+                delivery: smeltr::io::settings::KafkaDelivery::Acks(smeltr::io::settings::Acks::All),
                 brokers: brokers.clone(),
                 default_topic: input_topic.clone(),
                 service: smeltr::io::settings::KafkaService::Kafka,
@@ -780,7 +780,7 @@ fn a_revoked_worker_keeps_processing_records_after_revocation() {
             ..crate::harness::destination(DestinationKind::Kafka(KafkaDestinationConfig {
                 payload: smeltr::plan::config::Payload::Record,
                 compression: smeltr::io::settings::Compression::None,
-                acks: smeltr::io::settings::Acks::All,
+                delivery: smeltr::io::settings::KafkaDelivery::Acks(smeltr::io::settings::Acks::All),
                 brokers: brokers.clone(),
                 default_topic: input_topic,
                 service: smeltr::io::settings::KafkaService::Kafka,

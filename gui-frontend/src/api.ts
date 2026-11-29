@@ -613,6 +613,7 @@ export type DestinationDto = {
       compressionLevel?: number;
       /** Absent is `all`. */
       acks?: Acks;
+      idempotent?: boolean;
       stallAfterSecs?: number;
       bufferBytes?: ByteCount;
       /** Where `format` is `avro`: the registry each route's record is registered with. */

@@ -1497,6 +1497,26 @@ impl Acks {
     }
 }
 
+/// What a Kafka producer waits for before a batch counts as acknowledged, and whether its own retries may repeat a
+/// record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KafkaDelivery {
+    /// Acknowledged once `Acks` say so. librdkafka's own retry of a request may write a record twice, or out of order.
+    Acks(Acks),
+    /// Acknowledged once every in-sync replica holds it, and librdkafka's own retries write each record once, in order,
+    /// within its partition. A batch smeltr sends again may still repeat records.
+    Idempotent,
+}
+
+impl KafkaDelivery {
+    pub fn acks(self) -> Acks {
+        match self {
+            KafkaDelivery::Acks(acks) => acks,
+            KafkaDelivery::Idempotent => Acks::All,
+        }
+    }
+}
+
 /// Which HEC endpoint a destination sends to.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Endpoint {
@@ -1551,7 +1571,7 @@ pub struct KafkaDestinationConfig {
     /// What each message's value is.
     pub payload: Payload,
     pub compression: Compression,
-    pub acks: Acks,
+    pub delivery: KafkaDelivery,
     pub brokers: String,
     /// Used when a row has no live `__destination.topic` (see the design doc's "Pipeline-set config variables") — the
     /// destination's own default, not a per-row override.
@@ -1592,7 +1612,7 @@ mod tests {
         let k = KafkaDestinationConfig {
             payload: crate::plan::config::Payload::Record,
             compression: Compression::None,
-            acks: Acks::All,
+            delivery: KafkaDelivery::Acks(Acks::All),
             brokers: "k:9092".into(),
             default_topic: "t".into(),
             service: crate::io::settings::KafkaService::Kafka,

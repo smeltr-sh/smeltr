@@ -138,7 +138,7 @@ fn a_destination_under_a_certificate_delivers_to_a_broker_that_demands_one() {
         default_topic: topic(),
         service: smeltr::io::settings::KafkaService::Kafka,
         compression: smeltr::io::settings::Compression::None,
-        acks: smeltr::io::settings::Acks::All,
+        delivery: smeltr::io::settings::KafkaDelivery::Acks(smeltr::io::settings::Acks::All),
         avro: None,
     };
     let destination = DestinationConfig {

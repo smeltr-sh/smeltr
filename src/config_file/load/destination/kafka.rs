@@ -21,6 +21,9 @@ pub struct KafkaDestinationDto {
     pub(crate) compression_level: Option<u8>,
     #[serde(default, skip_serializing_if = "AcksDto::is_default")]
     pub(crate) acks: AcksDto,
+    /// librdkafka's `enable.idempotence`, which needs `acks` all.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) idempotent: bool,
     /// Seconds one batch may take to deliver before it is a stall.
     #[serde(default, skip_serializing_if = "StallAfter::is_default")]
     pub(crate) stall_after_secs: StallAfter,
@@ -57,6 +60,18 @@ impl DestinationSpec for KafkaDestinationDto {
         validate_kafka_props(&self.props, &format!("destination {:?}", d.id), errors);
         check_kafka_tls(&self.tls, &self.props, &format!("destination {:?}", d.id), errors);
         check_kafka_buffer(self.buffer_bytes, &d.id, errors);
+        if self.idempotent && self.acks != AcksDto::All {
+            errors
+                .at("acks")
+                .push(format!("destination {:?} is idempotent, which needs `acks` all", d.id));
+        }
+        for refusal in crate::io::kafka::idempotence_refusals(
+            &to_kafka_props(&self.props),
+            self.idempotent,
+            &format!("destination {:?}", d.id),
+        ) {
+            errors.at("properties").push(refusal);
+        }
         if blank(&self.brokers) {
             errors
                 .at("brokers")
@@ -79,6 +94,7 @@ impl DestinationSpec for KafkaDestinationDto {
             compression,
             compression_level,
             acks,
+            idempotent,
             stall_after_secs: _,
             buffer_bytes: _,
             format,
@@ -91,7 +107,10 @@ impl DestinationSpec for KafkaDestinationDto {
             props: to_kafka_props(props),
             default_topic: default_topic.clone(),
             compression: compression.to_plan(*compression_level, Compressor::Librdkafka),
-            acks: acks.to_plan(),
+            delivery: match idempotent {
+                true => KafkaDelivery::Idempotent,
+                false => KafkaDelivery::Acks(acks.to_plan()),
+            },
             service: KafkaService::Kafka,
             avro: avro_write(*format, schema_registry),
         })
@@ -133,5 +152,60 @@ impl DestinationSpec for KafkaDestinationDto {
 
     fn buffer_bytes(&self) -> usize {
         self.buffer_bytes.map_or(BufferBytes::DEFAULT, |b| b.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kind(json: serde_json::Value) -> DestinationKind {
+        serde_json::from_value::<KafkaDestinationDto>(json).unwrap().to_kind()
+    }
+
+    /// `idempotent` makes the producer idempotent; without it, the producer waits for `acks`.
+    #[test]
+    fn idempotent_decides_the_delivery() {
+        let delivery = |json| match kind(json) {
+            DestinationKind::Kafka(k) => k.delivery,
+            other => panic!("{other:?}"),
+        };
+        let base = serde_json::json!({"brokers": "b:9092", "defaultTopic": "t"});
+        let with = |extra: serde_json::Value| {
+            let mut d = base.clone();
+            d.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            d
+        };
+        assert_eq!(
+            delivery(with(serde_json::json!({"idempotent": true}))),
+            KafkaDelivery::Idempotent
+        );
+        assert_eq!(
+            delivery(base.clone()),
+            KafkaDelivery::Acks(crate::io::settings::Acks::All)
+        );
+        assert_eq!(
+            delivery(with(serde_json::json!({"acks": "one"}))),
+            KafkaDelivery::Acks(crate::io::settings::Acks::One)
+        );
+    }
+
+    /// An idempotent destination saves its field, and one that is not saves none.
+    #[test]
+    fn idempotent_is_saved_only_when_on() {
+        for (json, saved) in [
+            (
+                serde_json::json!({"brokers": "b", "defaultTopic": "t", "idempotent": true}),
+                true,
+            ),
+            (
+                serde_json::json!({"brokers": "b", "defaultTopic": "t", "idempotent": false}),
+                false,
+            ),
+        ] {
+            let dto: KafkaDestinationDto = serde_json::from_value(json).unwrap();
+            let out = serde_json::to_value(&dto).unwrap();
+            assert_eq!(out.get("idempotent").is_some(), saved, "{out}");
+        }
     }
 }

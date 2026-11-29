@@ -59,7 +59,7 @@ fn dest_for(brokers: &str, topic: &str) -> KafkaDestination {
             ..crate::harness::destination(DestinationKind::Kafka(KafkaDestinationConfig {
                 payload: smeltr::plan::config::Payload::Record,
                 compression: smeltr::io::settings::Compression::None,
-                acks: smeltr::io::settings::Acks::All,
+                delivery: smeltr::io::settings::KafkaDelivery::Acks(smeltr::io::settings::Acks::All),
                 brokers: brokers.to_string(),
                 default_topic: topic.to_string(),
                 service: smeltr::io::settings::KafkaService::Kafka,
@@ -169,7 +169,7 @@ fn operator_properties_reach_the_producer() {
             ..crate::harness::destination(DestinationKind::Kafka(KafkaDestinationConfig {
                 payload: smeltr::plan::config::Payload::Record,
                 compression: smeltr::io::settings::Compression::None,
-                acks: smeltr::io::settings::Acks::All,
+                delivery: smeltr::io::settings::KafkaDelivery::Acks(smeltr::io::settings::Acks::All),
                 brokers: UNREACHABLE.into(),
                 default_topic: "t".into(),
                 service: smeltr::io::settings::KafkaService::Kafka,
@@ -208,7 +208,7 @@ fn a_credential_this_worker_cannot_obtain_is_a_clear_error() {
             ..crate::harness::destination(DestinationKind::Kafka(KafkaDestinationConfig {
                 payload: smeltr::plan::config::Payload::Record,
                 compression: smeltr::io::settings::Compression::None,
-                acks: smeltr::io::settings::Acks::All,
+                delivery: smeltr::io::settings::KafkaDelivery::Acks(smeltr::io::settings::Acks::All),
                 brokers: UNREACHABLE.into(),
                 default_topic: "t".into(),
                 service: smeltr::io::settings::KafkaService::Kafka,
@@ -251,7 +251,7 @@ fn a_stored_credential_the_leader_has_not_sent_yet_is_a_clear_error() {
                 ..crate::harness::destination(DestinationKind::Kafka(KafkaDestinationConfig {
                     payload: smeltr::plan::config::Payload::Record,
                     compression: smeltr::io::settings::Compression::None,
-                    acks: smeltr::io::settings::Acks::All,
+                    delivery: smeltr::io::settings::KafkaDelivery::Acks(smeltr::io::settings::Acks::All),
                     brokers: UNREACHABLE.into(),
                     default_topic: "t".into(),
                     service: smeltr::io::settings::KafkaService::Kafka,
@@ -279,7 +279,7 @@ fn kafka_destination_construction_does_not_require_a_reachable_broker() {
     let config = KafkaDestinationConfig {
         payload: smeltr::plan::config::Payload::Record,
         compression: smeltr::io::settings::Compression::None,
-        acks: smeltr::io::settings::Acks::All,
+        delivery: smeltr::io::settings::KafkaDelivery::Acks(smeltr::io::settings::Acks::All),
         brokers: UNREACHABLE.to_string(),
         default_topic: "out".to_string(),
         service: smeltr::io::settings::KafkaService::Kafka,
@@ -1058,7 +1058,7 @@ fn the_producer_buffer_bound_reaches_librdkafka() {
             ..crate::harness::destination(DestinationKind::Kafka(KafkaDestinationConfig {
                 payload: smeltr::plan::config::Payload::Record,
                 compression: smeltr::io::settings::Compression::None,
-                acks: smeltr::io::settings::Acks::All,
+                delivery: smeltr::io::settings::KafkaDelivery::Acks(smeltr::io::settings::Acks::All),
                 brokers: UNREACHABLE.into(),
                 default_topic: "t".into(),
                 service: smeltr::io::settings::KafkaService::Kafka,
@@ -1080,7 +1080,7 @@ fn the_producer_buffer_bound_reaches_librdkafka() {
             ..crate::harness::destination(DestinationKind::Kafka(KafkaDestinationConfig {
                 payload: smeltr::plan::config::Payload::Record,
                 compression: smeltr::io::settings::Compression::None,
-                acks: smeltr::io::settings::Acks::All,
+                delivery: smeltr::io::settings::KafkaDelivery::Acks(smeltr::io::settings::Acks::All),
                 brokers: UNREACHABLE.into(),
                 default_topic: "t".into(),
                 service: smeltr::io::settings::KafkaService::Kafka,
@@ -1917,7 +1917,7 @@ fn live_an_event_hubs_source_reads_and_commits_through_the_kafka_endpoint() {
             ..crate::harness::destination(DestinationKind::Kafka(KafkaDestinationConfig {
                 payload: smeltr::plan::config::Payload::Record,
                 compression: smeltr::io::settings::Compression::None,
-                acks: smeltr::io::settings::Acks::All,
+                delivery: smeltr::io::settings::KafkaDelivery::Acks(smeltr::io::settings::Acks::All),
                 brokers: config.brokers.clone(),
                 default_topic: hub.to_string(),
                 service: smeltr::io::settings::KafkaService::Kafka,
@@ -2192,7 +2192,7 @@ fn live_an_event_hubs_start_moved_to_a_time_skips_what_came_before() {
             ..crate::harness::destination(DestinationKind::Kafka(KafkaDestinationConfig {
                 payload: smeltr::plan::config::Payload::Record,
                 compression: smeltr::io::settings::Compression::None,
-                acks: smeltr::io::settings::Acks::All,
+                delivery: smeltr::io::settings::KafkaDelivery::Acks(smeltr::io::settings::Acks::All),
                 brokers: config.brokers.clone(),
                 default_topic: hub.to_string(),
                 service: smeltr::io::settings::KafkaService::Kafka,

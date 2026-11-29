@@ -39,7 +39,7 @@ fn dest(brokers: &str, topic: &str, props: &[(&str, &str)]) -> KafkaDestination 
     let config = KafkaDestinationConfig {
         payload: smeltr::plan::config::Payload::Record,
         compression: smeltr::io::settings::Compression::None,
-        acks: smeltr::io::settings::Acks::All,
+        delivery: smeltr::io::settings::KafkaDelivery::Acks(smeltr::io::settings::Acks::All),
         brokers: brokers.to_string(),
         default_topic: topic.to_string(),
         service: smeltr::io::settings::KafkaService::Kafka,
@@ -129,7 +129,7 @@ fn flush_fixed_cost() {
     };
 
     let configs: [(&str, &[(&str, &str)]); 5] = [
-        ("defaults (idempotent, acks=all)", &[]),
+        ("defaults (acks=all)", &[]),
         ("linger.ms=0", &[("linger.ms", "0")]),
         ("linger.ms=100", &[("linger.ms", "100")]),
         (
