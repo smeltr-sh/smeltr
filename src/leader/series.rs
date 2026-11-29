@@ -1857,11 +1857,15 @@ impl RegistryStore {
             "DELETE FROM series_points WHERE tier = ?1 AND bucket_ms < ?2",
             params![Tier::OneHour.code(), cutoff],
         )?;
-        // A warning older than the last tier keeps is older than any chart. One about a source is kept a year: its
-        // source's gap learns a year of quiet spells, less those it warned through (`throughput`).
+        // A warning older than the last tier keeps is older than any chart. One about a source or one of its senders
+        // is kept a year, because two things read that year: the source's gap learns from a year of quiet spells, less
+        // the spells the source warned through; and an editor marks each warning of the past year Normal or Outage
+        // (`throughput`).
         let about_a_source: Vec<String> = super::warnings::SOURCE_SPANS
             .iter()
-            .map(|(condition, _)| format!("'{}'", condition.name()))
+            .map(|(condition, _)| condition.name())
+            .chain([super::warnings::Fact::SenderRowsBelow.name()])
+            .map(|name| format!("'{name}'"))
             .collect();
         tx.execute(
             &format!(
@@ -4659,6 +4663,23 @@ mod tests {
         assert_eq!(store.fact_spans(&["sourceBlocked"], "7", 0).unwrap().len(), 1);
         store.maintain(2_000 + YEAR_MS + 1).unwrap();
         assert!(store.fact_spans(&["sourceBlocked"], "7", 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_warning_about_a_sender_is_kept_a_year() {
+        let store = memory_store();
+        let fact = || {
+            vec![(
+                super::super::warnings::Fact::SenderRowsBelow.name().to_string(),
+                "7".to_string(),
+            )]
+        };
+        store.sync_fact_clock(&[], &fact(), 1_000).unwrap();
+        store.sync_fact_clock(&fact(), &[], 2_000).unwrap();
+        store.maintain(2_000 + Tier::OneHour.retention_ms() + 1).unwrap();
+        assert_eq!(store.facts_started(&fact()[0].0, 1_000).unwrap(), ["7"]);
+        store.maintain(2_000 + YEAR_MS + 1).unwrap();
+        assert!(store.facts_started(&fact()[0].0, 1_000).unwrap().is_empty());
     }
 
     #[test]
