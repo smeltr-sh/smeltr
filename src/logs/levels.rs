@@ -223,6 +223,7 @@ mod tests {
             "line_breaker",
             "lines",
             "logs",
+            "other_keys",
             "pacer",
             "parquet",
             "parquet_variant",
