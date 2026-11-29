@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 /// A security event by its line's fields: `actor`, `action`, `subject` and `outcome` among them.
 pub(crate) type Recorded = std::collections::BTreeMap<String, String>;
 
-/// The security events this process logs from the moment it is opened.
+/// The security events this process logs from the moment the tap is opened.
 pub(crate) struct Heard(smeltr::logs::Tap, RefCell<Vec<Recorded>>);
 
 impl Heard {
