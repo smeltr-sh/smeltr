@@ -100,7 +100,7 @@
       "least": "one batch, two for Kafka",
       "most": "the shared memory for destinations",
       "each": "destination",
-      "what": "Rows not yet delivered. A Kafka destination also counts its client's copies of them, and keeps one batch more for those copies, so one batch always goes."
+      "what": "Rows not yet delivered. A Kafka destination also counts its client's copies of them. It keeps one batch more for those copies, so it can always send one batch."
     },
     {
       "id": "senders",
