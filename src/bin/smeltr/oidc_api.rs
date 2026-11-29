@@ -973,21 +973,14 @@ async fn write_settings(auth: &Auth, actor: Actor, request: PutSettings) -> Enve
         claim => claim,
     };
     let secret_moved = secret.held(was.client_secret.as_deref()) != was.client_secret.as_deref();
-    let changed: Vec<&str> = [
+    let what = accounts::changed(&[
         (request.enabled && !was.enabled, "turned on"),
         (!request.enabled && was.enabled, "turned off"),
         (issuer != was.issuer, "issuer"),
         (client_id != was.client_id, "client id"),
         (secret_moved, "client secret"),
         (claim_now != was.groups_claim, "groups claim"),
-    ]
-    .into_iter()
-    .filter_map(|(moved, name)| moved.then_some(name))
-    .collect();
-    let what = match changed.is_empty() {
-        true => "nothing".to_string(),
-        false => changed.join(", "),
-    };
+    ]);
     let event = accounts::event_for(&actor, "oidc-change", &what, "ok");
     let store = auth.store.clone();
     let written = blocking(move || {
