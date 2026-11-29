@@ -32,7 +32,9 @@ use rdkafka::{Offset, TopicPartitionList};
 use serde_json::{Map, Value, json};
 use smeltr::config_file::load_str;
 use smeltr::io::secrets::HeldSecrets;
-use smeltr::io::settings::{Acks, DestinationConfig, DestinationKind, KafkaDestinationConfig, KafkaService, SecretRef};
+use smeltr::io::settings::{
+    Acks, DestinationConfig, DestinationKind, KafkaDelivery, KafkaDestinationConfig, KafkaService, SecretRef,
+};
 use smeltr::io::{Destination, Dispatched, IoError, OutgoingRecord, OwnedRecord, Rejection};
 use smeltr::plan::config::Payload;
 
@@ -40,7 +42,7 @@ use crate::harness::destination::{self, Broken, ClientTls, Pki, Reached, set_tls
 use crate::harness::fuzz::{self, Coverage, Rng};
 use crate::live;
 
-const SEEDS: u64 = 400;
+const SEEDS: u64 = 500;
 const LIVE_SEEDS: u64 = 24;
 
 /// A worker-local credential no test sets, so a destination naming it cannot build.
@@ -79,6 +81,7 @@ const OPTIONS: &[&str] = &[
     "acks.all",
     "acks.one",
     "acks.none",
+    "idempotent",
     "stallAfterSecs",
     "bufferBytes",
     "bufferBytes.text",
@@ -108,6 +111,8 @@ const OPTIONS: &[&str] = &[
     "broken.tls.material",
     "broken.tls.plaintext",
     "broken.properties.reserved",
+    "broken.properties.idempotence",
+    "broken.idempotent.acks",
     "broken.properties.credential",
     "broken.properties.pem",
     "broken.properties.unknown",
@@ -233,6 +238,11 @@ fn draw(rng: &mut Rng, cov: &mut Reached, target: Target) -> Draw {
         cov.reach(format!("acks.{acks}"));
         d.insert("acks".into(), json!(acks));
     }
+    // Idempotence takes `acks` all alone; a deliberate break gives it another.
+    if matches!(acks, "" | "all") && rng.chance(3) {
+        cov.reach("idempotent");
+        d.insert("idempotent".into(), json!(true));
+    }
     if rng.chance(2) {
         cov.reach("stallAfterSecs");
         d.insert("stallAfterSecs".into(), json!(rng.pick(&[1, 5, 30, 120])));
@@ -355,6 +365,8 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> &'static str 
         "tls.material",
         "tls.plaintext",
         "properties.reserved",
+        "properties.idempotence",
+        "idempotent.acks",
         "properties.credential",
         "properties.pem",
         "properties.unknown",
@@ -434,6 +446,29 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> &'static str 
             ]);
             object(d, "properties").insert(k.into(), json!(v));
             "properties"
+        }
+        // A property librdkafka holds to idempotence, broken: past what an idempotent producer takes, or gap-less
+        // delivery on one that is not.
+        "properties.idempotence" => {
+            let idempotent = d.get("idempotent") == Some(&json!(true));
+            let (k, v) = match idempotent {
+                true => *rng.pick(&[
+                    ("max.in.flight", "6"),
+                    ("max.in.flight.requests.per.connection", "100"),
+                    ("retries", "0"),
+                    ("message.send.max.retries", "0"),
+                    ("queue.buffering.backpressure.threshold", "2"),
+                    ("queuing.strategy", "lifo"),
+                ]),
+                false => ("enable.gapless.guarantee", "true"),
+            };
+            object(d, "properties").insert(k.into(), json!(v));
+            "properties"
+        }
+        "idempotent.acks" => {
+            d.insert("idempotent".into(), json!(true));
+            d.insert("acks".into(), json!(rng.pick(&["none", "one"])));
+            "acks"
         }
         "properties.credential" => {
             let k = *rng.pick(&["sasl.password", "ssl.key.password", "sasl.oauthbearer.client.secret"]);
@@ -628,7 +663,13 @@ fn check_loaded(draw: &Draw, loaded: &DestinationConfig) -> Result<(), String> {
         format!("{:?}", c.compression.level()),
     );
     let acks = s("acks").unwrap_or_else(|| "all".into());
-    expect("acks", acks, format!("{:?}", c.acks).to_lowercase());
+    expect("acks", acks, format!("{:?}", c.delivery.acks()).to_lowercase());
+    let idempotent = d.get("idempotent") == Some(&json!(true));
+    expect(
+        "idempotent",
+        idempotent.to_string(),
+        (c.delivery == KafkaDelivery::Idempotent).to_string(),
+    );
     let stall = d.get("stallAfterSecs").map_or(30, |v| v.as_u64().unwrap());
     expect(
         "stallAfterSecs",
@@ -1161,13 +1202,15 @@ fn offline_seed(seed: u64, reached: &mut Reached, pki: &Pki) -> Result<(), Strin
         }
     }
     destination::check_refused(&held, &refused, |s| s.topic.is_none()).map_err(fail)?;
-    if failed == Some(false) && sent_again == 0 && c.acks != Acks::None {
+    if failed == Some(false) && sent_again == 0 && c.delivery.acks() != Acks::None {
         return Err(fail("a produce request failed, and no row was sent again".to_string()));
     }
-    let lossy = (retried || failed.is_some()) && c.acks == Acks::None;
+    let lossy = (retried || failed.is_some()) && c.delivery.acks() == Acks::None;
     let expect = (!lossy).then(|| held.iter().flatten().filter(|s| s.topic.is_some()).count());
     let read = read_back(&bootstrap, &[DEFAULT_TOPIC, OTHER_TOPIC], &marker, expect).map_err(fail)?;
-    check_held(&held, &read, lossy, retried).map_err(fail)?;
+    // An idempotent producer's own retries write each row once.
+    let repeats = retried && c.delivery != KafkaDelivery::Idempotent;
+    check_held(&held, &read, lossy, repeats).map_err(fail)?;
     if retried {
         reached.reach("fault.produceRetried");
     }
@@ -1288,7 +1331,7 @@ fn live_seed(seed: u64, brokers: &str, reached: &mut Reached, pki: &Pki) -> Resu
         drop(d);
         destination::check_refused(&sent, &refused, |s| s.topic.is_none())?;
         let read = read_back(brokers, &[&default_topic, &other_topic], &marker, None)?;
-        check_held(&sent, &read, c.acks == Acks::None, false)
+        check_held(&sent, &read, c.delivery.acks() == Acks::None, false)
     })();
     checked.map_err(|e| format!("{e}\n{json}"))
 }

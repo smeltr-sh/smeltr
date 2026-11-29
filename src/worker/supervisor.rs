@@ -3011,7 +3011,7 @@ mod tests {
             kind: DestinationKind::Kafka(KafkaDestinationConfig {
                 payload: crate::plan::config::Payload::Record,
                 compression: crate::io::settings::Compression::None,
-                acks: crate::io::settings::Acks::All,
+                delivery: crate::io::settings::KafkaDelivery::Acks(crate::io::settings::Acks::All),
                 brokers: "k:9092".into(),
                 default_topic: "dlq".into(),
                 service: crate::io::settings::KafkaService::Kafka,

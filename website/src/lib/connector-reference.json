@@ -4962,6 +4962,13 @@
             ]
           },
           {
+            "name": "idempotent",
+            "type": "bool",
+            "default": false,
+            "examples": [true],
+            "what": "Keeps each partition's records in order, and stops the client's own retries from writing a record twice. Needs acks all, and sends at most five requests at a time to each broker, which slows delivery to a distant broker."
+          },
+          {
             "name": "stallAfterSecs",
             "type": "integer",
             "default": 30,
@@ -5028,6 +5035,7 @@
               "compression",
               "compressionLevel",
               "acks",
+              "idempotent",
               "stallAfterSecs",
               "bufferBytes",
               "properties",

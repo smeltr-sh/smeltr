@@ -737,6 +737,7 @@ mod tests {
                 compression: Default::default(),
                 compression_level: None,
                 acks: Default::default(),
+                idempotent: false,
                 stall_after_secs: Default::default(),
                 buffer_bytes: Default::default(),
                 props: Default::default(),

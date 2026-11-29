@@ -159,6 +159,10 @@
           {
             "text": "A destination that sets `bufferBytes` now has it reserved, and borrows above it from the shared memory for destinations, as one without `bufferBytes` does. Before, it held no more than its `bufferBytes`. When every destination sets `bufferBytes`, transform now shares what the worker has left with them, so on a worker short of memory transform may get less.",
             "prs": [1135]
+          },
+          {
+            "text": "A Kafka destination can be idempotent, so the client's own retries write each record once and keep each partition's records in order. Turn on `idempotent`. It needs `acks` set to `all`, and sends at most five requests at a time to each broker, which slows delivery to a distant broker.",
+            "prs": [1146]
           }
         ]
       },
@@ -234,6 +238,10 @@
       {
         "title": "Sources and destinations",
         "items": [
+          {
+            "text": "A Kafka destination whose properties set `enable.gapless.guarantee` is refused when saved, unless `idempotent` is on. Before, the save took it, and the destination failed to start.",
+            "prs": [1146]
+          },
           {
             "text": "A Kafka source keeps to its worker's memory limit with many brokers and lz4 or other compressed records. Its client asks each broker for a share of `fetchBytes` and bounds its queue by records as well as bytes, so 10 brokers no longer run a 4 GB worker out of memory.",
             "prs": [1040]

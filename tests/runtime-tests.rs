@@ -2635,16 +2635,13 @@ fn a_reader_that_can_take_no_work_keeps_its_sources_membership() {
     for (after, keeps) in [(Duration::from_secs(3600), false), (Duration::ZERO, true)] {
         let src = FakeSource::new((0..5).map(|i| record("{}", i, 0)));
         let metrics = MetricsHandle::new(Arc::new(Metrics::new()), "test");
-        let mut reader = Reader::new(
-            SourceId::new(0),
-            Box::new(src.clone()),
-            vec![DestId::new(0)],
-            1,
-            metrics,
-        );
+        let mut reader = Reader::new(SourceId::new(0), Box::new(src.clone()), 1, metrics);
         reader.membership_after = after;
         let handoff = Handoff::new();
-        let (_reports, acks) = reports();
+        let (_reports, acks) = reports(
+            smeltr::core::id::SourceId::new(0),
+            Arc::new(smeltr::runtime::handoff::Ready::new()),
+        );
 
         let mut full = 0;
         for _ in 0..6 {
@@ -3889,16 +3886,17 @@ fn a_blocking_destination_blocks_the_source_until_its_refused_row_lands() {
     let dest = FakeDestination::new();
     dest.reject_next_sends(1);
     let src = FakeSource::new([record("a", 7, 0)]);
+    let mut w = worker(plain_route(), vec![pipeline(0, vec![])], &src);
+    // The worker's own registry: egress counts the refusals it keeps.
     let stage = Egress::start(
         DestId::new(0),
         "d",
         Box::new(dest.clone()),
         Duration::from_secs(5),
         16_000_000,
-        MetricsHandle::new(Arc::new(Metrics::new()), "test"),
+        w.metrics().clone(),
     )
     .holding_refusals();
-    let mut w = worker(plain_route(), vec![pipeline(0, vec![])], &src);
     w.add_destination(Target::of(DestId::new(0), stage));
 
     let _ = turn(&mut w);

@@ -117,7 +117,7 @@ impl DestinationSpec for EventHubsDestinationDto {
             brokers,
             default_topic: default_event_hub.clone(),
             compression: compression.to_plan(*compression_level, Compressor::Librdkafka),
-            acks: crate::io::settings::Acks::All,
+            delivery: crate::io::settings::KafkaDelivery::Acks(crate::io::settings::Acks::All),
             service: KafkaService::EventHubs,
             avro: avro_write(*format, schema_registry, to_other_keys(*other_keys, other_keys_column)),
         })
