@@ -469,6 +469,9 @@ pub struct KafkaSource {
     topic: String,
     /// Partitions the group took since `take_revoked` last reported, for the reader.
     revoked: Vec<TopicPartition>,
+    /// The last offset of what was handed over from each partition, until a commit covers it or the partition is
+    /// revoked.
+    uncommitted: CommitMap,
     /// Where each partition ends, before the record there. `None` never ends.
     stop: Option<StopPosition>,
     /// When `place_held` may next ask the broker.
@@ -485,7 +488,7 @@ pub struct KafkaSource {
     /// The broker's latest word on this source's commits: `Ok` once one landed or was dropped as stale, the refusal
     /// otherwise. `commit` answers with it, so a refusal is reported on every call until a later commit lands.
     commit_verdict: Result<(), KafkaError>,
-    /// How its payloads read, where they are Avro.
+    /// Where it asks for the writers' schemas its payloads name, where they are Avro.
     avro: Option<crate::io::avro::AvroReader>,
 }
 
@@ -541,6 +544,7 @@ impl KafkaSource {
             slot,
             topic: config.topics[0].clone(),
             revoked: Vec::new(),
+            uncommitted: CommitMap::new(),
             stop: config.stop,
             place_retry_at: Instant::now(),
             place_failing: crate::logs::Relog::new(),
@@ -551,8 +555,24 @@ impl KafkaSource {
         })
     }
 
-    fn consumer(&self) -> &BaseConsumer<client::Routes> {
-        &self.client.consumer
+    fn consumer(&self) -> Arc<BaseConsumer<client::Routes>> {
+        self.client.consumer()
+    }
+
+    /// Settles this source for its client's resize once a commit covers everything it handed over, and rebuilds the
+    /// client once every source on it has settled (`Client::resize_if_settled`).
+    fn settle_if_due(&mut self) -> Result<(), IoError> {
+        if !self.uncommitted.is_empty() {
+            return Ok(());
+        }
+        {
+            let mut state = self.slot.lock();
+            if !state.settling {
+                return Ok(());
+            }
+            state.settled = true;
+        }
+        self.client.resize_if_settled()
     }
 
     /// The reader is reading. A source whose reader had stopped goes back into the subscription.
@@ -603,7 +623,7 @@ impl KafkaSource {
                 .collect()
         };
         self.place_retry_at = Instant::now() + PLACE_RETRY_EVERY;
-        let resolved = match client::resolve_starts(self.consumer(), &held) {
+        let resolved = match client::resolve_starts(&self.consumer(), &held) {
             Ok(resolved) => resolved,
             Err(e) => {
                 let due = self
@@ -620,12 +640,7 @@ impl KafkaSource {
         let mut tags = HashMap::new();
         for ((topic, partition), off, tag) in resolved {
             tags.insert((topic.clone(), partition), tag);
-            if matches!(off, Offset::Invalid) {
-                // Nothing to seek to: the partition starts where the client puts it.
-                placed.push((topic, partition));
-            } else {
-                seeks.add_partition_offset(&topic, partition, off)?;
-            }
+            seeks.add_partition_offset(&topic, partition, off)?;
         }
         if seeks.count() > 0 {
             match self.consumer().seek_partitions(seeks, PLACE_TIMEOUT) {
@@ -659,14 +674,14 @@ impl KafkaSource {
             let tag = tags.get(&key).cloned().unwrap_or_default();
             state.tags.insert(key, tag);
         }
-        self.slot.sync(self.consumer(), &state)
+        self.slot.sync(&self.consumer(), &state)
     }
 
     /// Marks a partition exhausted and pauses it so librdkafka stops fetching from it. Idempotent.
     fn mark_exhausted(&self, state: &mut client::SlotState, topic: &str, partition: i32) -> Result<(), IoError> {
         if state.exhausted.insert((topic.to_string(), partition)) {
             tracing::info!(name: "partition_at_stop", target: "sources", group = %self.client.routes.group(), topic, partition, "a partition reached the stop time set for the source, so it is no longer fetched");
-            self.slot.sync(self.consumer(), state)?;
+            self.slot.sync(&self.consumer(), state)?;
         }
         Ok(())
     }
@@ -698,8 +713,9 @@ impl KafkaSource {
     /// `Routes::commit_callback`. The client's own asynchronous commit mode names no reply queue, and librdkafka
     /// then posts the answer only to a legacy callback the client never registers: nobody would hear it.
     fn commit_async(&self, tpl: &TopicPartitionList) -> Result<(), KafkaError> {
-        let rk = self.consumer().client().native_ptr();
-        // SAFETY: `rk` is the live client `self.client` owns, and `tpl` outlives the call, which copies the list
+        let consumer = self.consumer();
+        let rk = consumer.client().native_ptr();
+        // SAFETY: `rk` is the live client `consumer` holds, and `tpl` outlives the call, which copies the list
         // before it returns. The queue handle is one more reference to the consumer queue, taken and released here;
         // the answer goes to the queue itself, which lives as long as the consumer.
         let err = unsafe {
@@ -814,12 +830,13 @@ impl Source for KafkaSource {
         if max_rows == 0 {
             return Ok(Vec::new());
         }
+        self.settle_if_due()?;
         self.touch();
         {
             let mut state = self.slot.lock();
             if state.keeping {
                 state.keeping = false;
-                self.slot.sync(self.consumer(), &state)?;
+                self.slot.sync(&self.consumer(), &state)?;
             }
         }
         self.place_held()?;
@@ -828,6 +845,7 @@ impl Source for KafkaSource {
         // The client thread built each record into a chunk already, so the reader only moves them out.
         let (mut taken, mut taken_bytes): (Vec<SourceRecord>, usize) = (Vec::new(), 0);
         let slot = Arc::clone(&self.slot);
+        let consumer = self.consumer();
         let mut state = slot.lock();
         'poll: loop {
             if let Some(e) = state.fatal.clone() {
@@ -846,7 +864,8 @@ impl Source for KafkaSource {
                 }
             }
             // The first always goes out, however large, as a fresh one would; the rest only while they fit.
-            while !state.refetch && taken.len() < max_rows {
+            // A settling source hands nothing over, so what it handed before can commit.
+            while !state.refetch && !state.settling && taken.len() < max_rows {
                 let Some(len) = state.inbox.front().map(SourceRecord::size) else {
                     break;
                 };
@@ -862,12 +881,12 @@ impl Source for KafkaSource {
                 if !state.unplaced.is_empty() && state.unplaced.contains(&(topic.to_string(), partition))
                     || self.past_stop(&mut state, &topic, partition, timestamp)?
                 {
-                    slot.take(self.consumer(), &mut state);
+                    slot.take(&consumer, &mut state);
                     continue;
                 }
                 // The registry is asked before the record leaves the inbox, so a registry that does not answer
                 // leaves it there to be read again.
-                let unasked = (self.avro.as_ref())
+                let unasked = (self.avro.as_mut())
                     .and_then(|a| a.unasked(state.inbox.front().expect("a front").bytes().unwrap_or_default()));
                 if let (Some(id), Some(avro)) = (unasked, self.avro.as_mut()) {
                     drop(state);
@@ -879,7 +898,7 @@ impl Source for KafkaSource {
                         Err(e) => return Err(e),
                     }
                 }
-                taken.push(slot.take(self.consumer(), &mut state).expect("a front"));
+                taken.push(slot.take(&consumer, &mut state).expect("a front"));
                 taken_bytes += len;
             }
             // Records in hand go out: the inbox held a batch's worth, or its oldest waited its time.
@@ -890,10 +909,13 @@ impl Source for KafkaSource {
             state = slot.arrived.wait_timeout(state, remaining).0;
         }
         drop(state);
-        Ok(match &self.avro {
-            Some(avro) if !taken.is_empty() => avro.read(taken),
-            _ => taken,
-        })
+        // Each partition's records are in order, so the last of each run is the last handed over from it.
+        for (i, r) in taken.iter().enumerate() {
+            if (taken.get(i + 1)).is_none_or(|n| n.partition != r.partition || !Arc::ptr_eq(&n.topic, &r.topic)) {
+                (self.uncommitted).insert(TopicPartition::new(Arc::clone(&r.topic), r.partition), r.offset);
+            }
+        }
+        Ok(taken)
     }
 
     /// Pauses every partition this source owns, and each one the group assigns while blocked. The client keeps
@@ -901,7 +923,7 @@ impl Source for KafkaSource {
     fn block(&mut self) -> Result<(), IoError> {
         let mut state = self.slot.lock();
         state.blocked = true;
-        self.slot.sync(self.consumer(), &state)
+        self.slot.sync(&self.consumer(), &state)
     }
 
     /// Records already in the inbox when headers are first asked for were copied without them: the client fetches
@@ -918,19 +940,20 @@ impl Source for KafkaSource {
     fn release(&mut self) -> Result<(), IoError> {
         let mut state = self.slot.lock();
         state.blocked = false;
-        self.slot.sync(self.consumer(), &state)
+        self.slot.sync(&self.consumer(), &state)
     }
 
     /// Pauses every partition this source owns until the next `poll_batch`. The client thread serves the group's
     /// rebalances and the poll interval, so there is nothing more to serve here. What arrives anyway waits in the
     /// inbox for that call.
     fn keep_membership(&mut self, timeout: Duration) -> Result<(), IoError> {
+        self.settle_if_due()?;
         self.touch();
         {
             let mut state = self.slot.lock();
             if !state.keeping {
                 state.keeping = true;
-                self.slot.sync(self.consumer(), &state)?;
+                self.slot.sync(&self.consumer(), &state)?;
             }
         }
         if !timeout.is_zero() {
@@ -947,6 +970,13 @@ impl Source for KafkaSource {
         for (topic, partition) in revoked {
             self.revoked
                 .push(TopicPartition::new(self.slot_topic(&topic), partition));
+        }
+        // Cleared here, when the reader takes the revokes, not as each revoke arrives: a batch under way can hold
+        // records of a partition revoked meanwhile, and hands them over with the batch. Cleared sooner, the batch would
+        // add their offsets to `uncommitted` again for a partition the source no longer owns, which never commits, so a
+        // resize would wait forever.
+        for tp in &self.revoked {
+            self.uncommitted.remove(tp);
         }
         std::mem::take(&mut self.revoked)
     }
@@ -1003,13 +1033,25 @@ impl Source for KafkaSource {
             }
             // `Ok` here means handed over, not landed; only the callback's answer counts as landed. Nothing left to
             // commit sends nothing: an empty list is an error to the client.
-            if !kept.is_empty()
-                && let Err(e) = self.commit_async(&tpl)
-                && let Some(e) = self.settle_commit(Err(e))
-            {
-                refused = Some(e);
+            if !kept.is_empty() {
+                match self.commit_async(&tpl) {
+                    // The client's close waits for a commit in flight, so a resize may follow this one.
+                    Ok(()) => {
+                        for (tp, offset) in &kept {
+                            if self.uncommitted.get(tp).is_some_and(|last| last <= offset) {
+                                self.uncommitted.remove(tp);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(e) = self.settle_commit(Err(e)) {
+                            refused = Some(e);
+                        }
+                    }
+                }
             }
         }
+        self.settle_if_due()?;
         match refused {
             Some(e) => Err(e.into()),
             None => self.commit_verdict.clone().map_err(IoError::from),
@@ -1363,10 +1405,11 @@ pub struct KafkaDestination {
     _ticket: Option<kerberos::Held>,
 }
 
-/// What a Kafka source's client is sized to hold for each byte a fetch brings over the wire, once the fetch arrives: the
-/// decompressed records, librdkafka's own record for each (`FETCHED_RECORD_BYTES`), and the slack of the buffers it
-/// decompresses into, which grow by three quarters at a time. A fetch's size counts wire bytes, so compression is what
-/// multiplies it. lz4 records of about 270 bytes measured 8.7.
+/// What a Kafka source's client is first sized to hold for each byte a fetch brings over the wire, once the fetch
+/// arrives, until it measures what its own records take (`client::Routes::stats`): the decompressed records,
+/// librdkafka's own record for each (`FETCHED_RECORD_BYTES`), and the slack of the buffers it decompresses into, which
+/// grow by three quarters at a time. A fetch's size counts wire bytes, so compression is what multiplies it. lz4
+/// records of about 270 bytes measured 8.7 times the bytes fetched for them.
 const FETCH_EXPANSION: usize = 12;
 
 /// What librdkafka allocates for each record it fetches: its op, header and fetch member, 304 bytes in 2.16, in
@@ -1403,6 +1446,21 @@ pub(crate) struct ClientSizing {
     brokers: usize,
     /// The least a fetch request may carry ([`least_fetch_request_bytes`]).
     least: usize,
+    /// What the client holds for each byte a fetch brings over the wire, once it arrives: [`FETCH_EXPANSION`], or
+    /// more once the client measured more.
+    expansion: usize,
+}
+
+/// The sizing of a client that names no brokers and has no `fetchBytes`, as a client's routes are before it is built.
+impl Default for ClientSizing {
+    fn default() -> Self {
+        Self {
+            fetch_bytes: 0,
+            brokers: 1,
+            least: DEFAULT_BATCH_BYTES,
+            expansion: FETCH_EXPANSION,
+        }
+    }
 }
 
 impl ClientSizing {
@@ -1411,13 +1469,19 @@ impl ClientSizing {
             fetch_bytes: config.fetch_bytes,
             brokers: named_brokers(&config.brokers),
             least: least_fetch_request_bytes(&config.props),
+            expansion: FETCH_EXPANSION,
         }
     }
 
+    /// This sizing, for records that take `expansion` times the bytes fetched for them.
+    fn expanding(self, expansion: usize) -> Self {
+        Self { expansion, ..self }
+    }
+
     /// Bytes one fetch request to one broker may carry. Half of the client's ceiling is for the fetches in flight, one
-    /// per broker, each as large as [`FETCH_EXPANSION`] times its wire bytes once it arrives.
+    /// per broker, each taking `expansion` times the bytes it carried over the wire once it arrives.
     fn request(self) -> usize {
-        (self.fetch_bytes / 2 / (self.brokers * FETCH_EXPANSION)).max(self.least)
+        (self.fetch_bytes / 2 / (self.brokers * self.expansion)).max(self.least)
     }
 
     /// The decompressed payload librdkafka's queue may hold before it stops fetching: as much as fills a quarter of
@@ -1435,17 +1499,17 @@ impl ClientSizing {
     }
 
     /// The most the client holds: its queue, at half of `fetchBytes` with the records and buffers behind it, and the
-    /// fetch in flight to each broker, at [`FETCH_EXPANSION`] times the fetch's wire bytes. Only the queue's bounds stop
+    /// fetch in flight to each broker, at `expansion` times the fetch's wire bytes. Only the queue's bounds stop
     /// a fetch, so both halves can be full at once. It is `fetchBytes`, unless the least request is more than each
     /// broker's share of `fetchBytes`.
     pub(crate) fn ceiling(self) -> usize {
-        self.fetch_bytes / 2 + self.brokers * self.request() * FETCH_EXPANSION
+        self.fetch_bytes / 2 + self.brokers * self.request() * self.expansion
     }
 
     /// The most [`ClientSizing::ceiling`] can exceed `fetchBytes` by, whatever `fetchBytes` is: the least request in
-    /// flight to each broker, at [`FETCH_EXPANSION`] times its wire bytes.
+    /// flight to each broker, at `expansion` times the request's wire bytes.
     pub(crate) fn floor(self) -> usize {
-        self.brokers * self.least * FETCH_EXPANSION
+        self.brokers * self.least * self.expansion
     }
 }
 
@@ -2254,6 +2318,7 @@ mod tests {
             fetch_bytes,
             brokers,
             least: DEFAULT_BATCH_BYTES,
+            expansion: FETCH_EXPANSION,
         };
         assert_eq!(sized(fetch, 1).request(), 10 << 20);
         assert_eq!(sized(fetch, 5).request(), 2 << 20);
@@ -2292,6 +2357,7 @@ mod tests {
                         fetch_bytes: fetch,
                         brokers,
                         least,
+                        expansion: FETCH_EXPANSION,
                     };
                     let mut config = ClientConfig::new();
                     config
@@ -2393,7 +2459,7 @@ mod tests {
 
     /// A single-broker mock cluster (`rdkafka::mocking`, no Docker needed) with `topic` already created, so a
     /// source that subscribes to it can rebalance and be assigned the moment the broker is reachable.
-    fn mock_cluster_with_topic(
+    pub(super) fn mock_cluster_with_topic(
         topic: &str,
     ) -> rdkafka::mocking::MockCluster<'static, rdkafka::producer::DefaultProducerContext> {
         let mock = rdkafka::mocking::MockCluster::new(1).unwrap();
@@ -2859,7 +2925,7 @@ mod tests {
     }
 
     /// Produces `n` one-byte records to one partition of `topic` on `mock` and waits for every delivery.
-    fn produce_to(
+    pub(super) fn produce_to(
         mock: &rdkafka::mocking::MockCluster<'static, rdkafka::producer::DefaultProducerContext>,
         topic: &str,
         partition: i32,
@@ -3402,7 +3468,7 @@ mod tests {
         };
         let mut source = KafkaSource::new(&config, None, &Default::default()).unwrap();
         let _ = source.poll_batch(10, 1_000_000, Duration::from_millis(300));
-        let consumer = Arc::downgrade(&source.client.consumer);
+        let consumer = Arc::downgrade(&source.client.consumer());
 
         let started = Instant::now();
         drop(source);
@@ -3552,10 +3618,9 @@ mod tests {
             let _ = source.poll_batch(10, 1_000_000, Duration::from_millis(200));
         }
         assert_eq!(source.slot.lock().commit_results, vec![Ok(())]);
-        let committed = source
-            .client
-            .consumer
-            .committed_offsets(source.client.consumer.assignment().unwrap(), Duration::from_secs(10))
+        let consumer = source.client.consumer();
+        let committed = consumer
+            .committed_offsets(consumer.assignment().unwrap(), Duration::from_secs(10))
             .unwrap();
         assert_eq!(
             committed.elements()[0].offset(),

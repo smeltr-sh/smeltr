@@ -24,8 +24,7 @@ use object_store::path::Path;
 use object_store::{GetOptions, GetRange, ObjectStore};
 
 use crate::io::avro;
-use crate::io::avro::AvroReader;
-use crate::io::avro::Parsed;
+use crate::io::avro::SchemaId;
 use crate::io::avro::container::Container;
 use crate::io::framing::{Framed, Framer, Framing, unreadable};
 use crate::io::secrets::HeldSecrets;
@@ -311,7 +310,7 @@ pub fn open(
         PAYLOAD_RESERVE,
     )?;
     Ok(Box::new(match &config.avro {
-        Some(avro) => source.reading_avro(crate::io::avro::AvroReader::new(avro, tls, secrets)?),
+        Some(_) => source.reading_avro(),
         None => source,
     }))
 }
@@ -348,17 +347,11 @@ struct Current {
 }
 
 impl Current {
-    /// Whether a row is ready in `rows`, waiting on the fetch for one; `false` at the end of the object. A schema the
-    /// fetch sends is told to `avro`.
-    fn ready(&mut self, avro: &mut Option<AvroReader>) -> Result<bool, String> {
+    /// Whether a row is ready in `rows`, waiting on the fetch for one; `false` at the end of the object.
+    fn ready(&mut self) -> Result<bool, String> {
         while self.rows.as_ref().is_none_or(ChunkRows::is_done) {
             match self.fetched.recv()? {
                 Fetch::Rows(chunk, _) => self.rows = Some(ChunkRows::new(chunk)),
-                Fetch::Schema(schema) => {
-                    if let Some(avro) = avro {
-                        avro.tell(self.partition as u32, schema);
-                    }
-                }
                 Fetch::End => return Ok(false),
             }
         }
@@ -379,11 +372,9 @@ pub struct ObjectSource {
     built: HashMap<String, Arc<dyn ObjectStore>>,
     runtime: Arc<tokio::runtime::Runtime>,
     framing: Framing,
-    /// How each object reads where it is an Avro container file, in place of `framing`: by the schema in its header,
-    /// told as the object's partition (`AvroReader::tell`).
-    avro: Option<AvroReader>,
-    /// The partitions of objects ended since the last poll, whose schemas go once that poll's values are read.
-    ended: Vec<i32>,
+    /// Where each object is an Avro container file, read in place of `framing`: the id the next one's schema is framed
+    /// with. Each object's chunks carry its schema, so the id need only tell apart the objects of one batch.
+    avro: Option<u32>,
     visibility: Duration,
     held: HeldMap,
     /// Stops the thread that extends `held` when dropped, and that thread.
@@ -457,7 +448,6 @@ impl ObjectSource {
             runtime,
             framing,
             avro: None,
-            ended: Vec::new(),
             visibility,
             held,
             keeper: Some((stop, thread)),
@@ -484,9 +474,9 @@ impl ObjectSource {
         })
     }
 
-    /// This source reading each object as an Avro container file with `reader`.
-    pub fn reading_avro(mut self, reader: AvroReader) -> ObjectSource {
-        self.avro = Some(reader);
+    /// This source reading each object as an Avro container file.
+    pub fn reading_avro(mut self) -> ObjectSource {
+        self.avro = Some(0);
         self
     }
 
@@ -667,8 +657,12 @@ impl ObjectSource {
         let partition = self.next_partition;
         self.next_partition = self.next_partition.wrapping_add(1);
         let longest = longest_record(self.account.largest() as u64);
-        let cutting = match self.avro {
-            Some(_) => Cutting::Avro(partition as u32, longest),
+        let cutting = match &mut self.avro {
+            Some(next) => {
+                let id = SchemaId::new(*next);
+                *next = next.wrapping_add(1);
+                Cutting::Avro(id, longest)
+            }
             None => Cutting::Frames(Framer::refusing(
                 self.framing.clone(),
                 usize::try_from(longest).unwrap_or(usize::MAX),
@@ -705,7 +699,6 @@ impl ObjectSource {
     /// Ends `current`: read to the end, so done once committed up to its last record.
     fn end_current(&mut self) {
         let partition = self.current.take().expect("a current object").partition;
-        self.ended.push(partition);
         if let Some(read) = self.reads.get_mut(&partition) {
             read.ended = true;
         }
@@ -861,7 +854,7 @@ impl Source for ObjectSource {
                 continue;
             }
             let current = self.current.as_mut().expect("current");
-            match current.ready(&mut self.avro) {
+            match current.ready() {
                 Ok(true) => {
                     let rows = current.rows.as_mut().expect("a row ready");
                     let size = rows.next_size();
@@ -887,23 +880,12 @@ impl Source for ObjectSource {
                 Ok(false) => self.end_current(),
                 Err(why) => {
                     let partition = self.current.take().expect("current").partition;
-                    self.ended.push(partition);
                     let read = self.reads.remove(&partition).expect("a read per current object");
                     let (bucket, key) = read.topic.split_once('/').unwrap_or((&read.topic, ""));
                     let (bucket, key) = (bucket.to_string(), key.to_string());
                     self.give_up(read.message, &bucket, &key, &why);
                 }
             }
-        }
-        let Some(avro) = &mut self.avro else {
-            return Ok(records);
-        };
-        let records = match records.is_empty() {
-            true => records,
-            false => avro.read(records),
-        };
-        for partition in self.ended.drain(..) {
-            avro.forget(partition as u32);
         }
         Ok(records)
     }
@@ -982,16 +964,14 @@ impl Source for ObjectSource {
 enum Fetch {
     /// Its next records, and what they hold.
     Rows(RecordChunk, usize),
-    /// Its schema, before its first value, where it is an Avro container file.
-    Schema(Arc<Parsed>),
     End,
 }
 
 /// How a fetch cuts an object into records.
 enum Cutting {
     Frames(Framer),
-    /// As an Avro container file: each value framed with this schema id, none longer than this many bytes.
-    Avro(u32, u64),
+    /// As an Avro container file: each value framed with this id for its schema, none longer than this many bytes.
+    Avro(SchemaId, u64),
 }
 
 /// Why a fetch stops before its object's end. Carried through [`Read`] as itself, inside an [`std::io::Error`], so a
@@ -1116,13 +1096,13 @@ fn frames(
     }
 }
 
-/// Reads `lines` as an Avro container file, sending its schema and then its values framed with `id`, about
-/// [`READ_AHEAD`] bytes of them at a time, and first taking what each block and its records hold of `shared`. A block
+/// Reads `lines` as an Avro container file, its values framed with `id` about [`READ_AHEAD`] bytes of them at a time,
+/// in chunks that carry the file's schema, first taking what each block and its records hold of `shared`. A block
 /// whose values outnumber its bytes makes the object unreadable if the surplus values, framed, would take more than
 /// `max_record` bytes. An empty object sends nothing.
 fn values(
     lines: &mut dyn BufRead,
-    id: u32,
+    id: SchemaId,
     max_record: u64,
     send: &impl Fn(Fetch) -> Result<(), Stop>,
     shared: &Shared,
@@ -1132,7 +1112,17 @@ fn values(
         return Ok(());
     }
     let container = Container::open(lines)?;
-    send(Fetch::Schema(container.schema.clone()))?;
+    // Each chunk carries the file's schema, so the schema is held only while the file's records are.
+    let rows = |out: RecordChunkBuilder| {
+        if out.is_empty() {
+            return Ok(());
+        }
+        let size = out.size();
+        send(Fetch::Rows(
+            out.into_chunk().written_with(id, container.schema.clone()),
+            size,
+        ))
+    };
     let prefix = avro::prefix(id);
     while let Some(block) = container.block(lines, max_record, &|bytes| shared.hold(bytes, runtime))? {
         shared.free(block.gone);
@@ -1160,11 +1150,11 @@ fn values(
             ahead -= size;
             records.push_parts(&[&prefix, value]);
             match records.size() >= READ_AHEAD {
-                true => send_rows(std::mem::take(&mut records).into_records(), send),
+                true => rows(std::mem::take(&mut records).into_records()),
                 false => Ok(()),
             }
         })?;
-        send_rows(records.into_records(), send)?;
+        rows(records.into_records())?;
         shared.free(ahead + block.held);
     }
     Ok(())
@@ -2093,7 +2083,14 @@ mod tests {
             }
             Ok(())
         };
-        let read = values(&mut &file[..], 1, PAYLOAD_RESERVE, &send, &shared, &runtime);
+        let read = values(
+            &mut &file[..],
+            SchemaId::new(1),
+            PAYLOAD_RESERVE,
+            &send,
+            &shared,
+            &runtime,
+        );
         shared.release();
         assert_eq!(accounts.held(), 0, "what it held is given back");
         read.map(|()| sizes.into_inner()).map_err(|e| e.to_string())
@@ -2161,10 +2158,14 @@ mod tests {
     fn an_avro_fetch_whose_reader_goes_while_it_waits_for_a_zstd_window_ends_without_an_error() {
         let block = zstd_with_a_large_window(&[0; 1000]);
         let file = avro_file_of("zstandard", r#""long""#, 1000, &block);
-        let sent = sent_once_the_reader_goes(file, Cutting::Avro(1, PAYLOAD_RESERVE), CHUNK + ZSTD_DECODER);
-        // The fetch sends the schema before its first block, then nothing: no error, and no end.
+        let sent = sent_once_the_reader_goes(
+            file,
+            Cutting::Avro(SchemaId::new(1), PAYLOAD_RESERVE),
+            CHUNK + ZSTD_DECODER,
+        );
+        // The fetch sends nothing: no error, and no end.
         assert!(
-            matches!(sent[..], [Ok(Fetch::Schema(_))]),
+            sent.is_empty(),
             "a fetch whose reader had gone sent {:?}",
             sent.iter().map(|f| f.as_ref().map(|_| ())).collect::<Vec<_>>()
         );

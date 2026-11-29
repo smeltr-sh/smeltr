@@ -44,8 +44,8 @@
   <pre><code>{@html highlight(json(examples.azureBlobListSource))}</code></pre>
   <ProductScreenshot
     source="azure-blob-list-source-form"
-    height={2800}
-    crop={{ x: 608, y: 490, width: 1664, height: 1820 }}
+    height={3000}
+    crop={{ x: 608, y: 314, width: 1664, height: 2372 }}
     alt="The Azure Blob listing form on the Sources page: id container-export, account acmelogs, container logs, prefix app/, after commit move to done/, framing lines."
     caption="The same source in the Sources page's add dialog, as it is added."
   />

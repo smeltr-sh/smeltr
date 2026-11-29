@@ -33,7 +33,7 @@
   <ProductScreenshot
     source="azure-blob-destination-form"
     height={2500}
-    crop={{ x: 608, y: 578, width: 1664, height: 1344 }}
+    crop={{ x: 608, y: 396, width: 1664, height: 1708 }}
     alt="The Azure Blob Storage form on the Destinations page: id archive, account acmelogs, container events, format ndjson."
     caption="The same destination on the Destinations page."
   />

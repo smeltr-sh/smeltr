@@ -1,5 +1,6 @@
+use crate::core::buffer::BufferPool;
 use crate::core::column::DataType;
-use crate::io::SourceRecord;
+use crate::io::{DecodedBatch, SourceRecord};
 use crate::plan::fields::SourceMeta;
 use std::sync::Arc;
 
@@ -125,7 +126,14 @@ pub fn run_cold_capture(
             at: RawAt::cold(admitted),
         }));
         let metrics = crate::metrics::MetricsHandle::new(registry.clone(), CAPTURE_LABEL);
-        drive(&cold, source.as_mut(), &loaded.meta(), &metrics, None);
+        drive(
+            &cold,
+            source.as_mut(),
+            &loaded.meta(),
+            loaded.kind.avro_writers(),
+            &metrics,
+            None,
+        );
         return;
     }
     let meta = loaded.meta();
@@ -149,6 +157,7 @@ pub fn run_cold_capture(
     // A metrics or logs source reads the process this runs in: the runtime when one was running as the capture
     // arrived, the supervisor otherwise.
     let subjects = captures.deployed.lock().clone();
+    let writers = loaded.kind.avro_writers();
     let mut source = match crate::io::build_source(
         &loaded,
         registry,
@@ -169,17 +178,18 @@ pub fn run_cold_capture(
             return;
         }
     };
-    drive(&cold, source.as_mut(), &meta, &metrics, None);
+    drive(&cold, source.as_mut(), &meta, writers, &metrics, None);
 }
 
 /// Poll `source` into `cold`'s session until the session closes or a deployment starts reading the source. A session
 /// that reads its source itself (`CaptureInvitation::reads_source_itself`) reads on whatever is deployed. An SQL Run
 /// passes `run`, and ends once `run` says it has read all it reads; a connection error ends it with that as the
-/// reason.
+/// reason. `writers` are the schemas an Avro source's payloads name.
 fn drive<S: crate::io::Source + ?Sized>(
     cold: &Cold,
     source: &mut S,
     meta: &SourceMeta,
+    writers: Option<Arc<crate::io::avro::Writers>>,
     metrics: &crate::metrics::MetricsHandle,
     run: Option<fn(&S) -> bool>,
 ) {
@@ -221,8 +231,14 @@ fn drive<S: crate::io::Source + ?Sized>(
         }
         // The decode ingest would have done, with this source's own encoding: a captured record is text, however it
         // was captured.
-        let decoded = crate::runtime::encode::decode_records(&records, meta);
-        let text: Vec<&str> = decoded.text.iter().map(AsRef::as_ref).collect();
+        let mut pool = BufferPool::new();
+        let decoded = meta.decode(
+            &records,
+            None::<&[&str]>,
+            writers.as_ref(),
+            Some(&cold.config.id),
+            &mut pool,
+        );
         // Labeled by the source's own name rather than a positional id, which `Subjects::resolve` leaves as it is:
         // the source may be in no deployment.
         metrics.incr(
@@ -230,7 +246,8 @@ fn drive<S: crate::io::Source + ?Sized>(
             &[("source", &cold.config.id)],
             records.len() as u64,
         );
-        cold.offer(&records, &text);
+        cold.offer(&records, meta, &decoded);
+        decoded.batch.reclaim(&mut pool);
     }
 }
 
@@ -391,7 +408,7 @@ fn run_sql_capture_on<D: crate::io::sql_source::Driver + 'static>(
         declares_none.then(|| meta.clone()),
     );
     let metrics = crate::metrics::MetricsHandle::new(registry.clone(), CAPTURE_LABEL);
-    drive(cold, &mut source, &meta, &metrics, Some(SqlSource::read_once));
+    drive(cold, &mut source, &meta, None, &metrics, Some(SqlSource::read_once));
 }
 
 /// A session this worker reads a source of its own for, and the source as it reads it (`cold_source_config`). Built
@@ -411,8 +428,8 @@ impl Cold<'_> {
         self.captures.served(self.admitted)
     }
 
-    fn offer(&self, records: &[SourceRecord], text: &[&str]) {
-        self.captures.offer(self.admitted, records, text)
+    fn offer(&self, records: &[SourceRecord], meta: &SourceMeta, decoded: &DecodedBatch) {
+        self.captures.offer(self.admitted, records, meta, decoded)
     }
 
     fn describe(&self, run: crate::heartbeat::SqlRun, meta: Option<SourceMeta>) {
@@ -469,7 +486,9 @@ mod tests {
 
     use crate::config_file::{KafkaSourceDto, LogsSourceDto, MetricsSourceDto, SourceDto, SourceKindDto};
     use crate::heartbeat::{CaptureEnd, CaptureInvitation};
-    use crate::worker::capture::tests::{column, deployed, invitation, kafka_source, records, rows, syslog_receiver};
+    use crate::worker::capture::tests::{
+        column, deployed, invitation, kafka_source, offer, records, rows, syslog_receiver, tap,
+    };
 
     /// A capture's certificate is delivered fresh with the invitation, so it is checked here as a deploy checks the
     /// ones its commit names, before the source is ever opened: a Kafka source presents it as a client.
@@ -782,7 +801,7 @@ mod tests {
 
         captures.set_deployed(&deployed(&["orders"]));
         assert!(captures.open(&s1), "a deployment reading the source retired it");
-        captures.tap("orders", &records(0, &["now"]), &["now"]);
+        tap(&captures, &records(0, &["now"]), &["now"]);
         assert!(held(&captures, "s1").is_empty(), "it took what the deployment read");
     }
 
@@ -828,7 +847,7 @@ mod tests {
             !captures.open(&first),
             "a driver let go of took a later admission for its own"
         );
-        captures.offer(&first, &records(0, &["one"]), &["one"]);
+        offer(&captures, &first, &records(0, &["one"]), &["one"]);
         captures.fail(&first, "polling failed");
 
         assert!(

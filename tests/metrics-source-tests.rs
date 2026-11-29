@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::harness::fake::FakeDestination;
+use crate::harness::tick::TickDriver;
 use smeltr::core::buffer::MemoryBudget;
 use smeltr::core::id::{DestId, FunctionId, SourceId};
 use smeltr::io::Source;
@@ -12,7 +13,7 @@ use smeltr::io::settings::SourceMetas;
 use smeltr::metrics::{Metrics, MetricsHandle, MetricsSource, MetricsSourceConfig};
 use smeltr::plan::config::{Answer, FunctionConfig, FunctionKind, PipelineConfig, Step};
 use smeltr::plan::fields::SourceMeta;
-use smeltr::runtime::{DestinationTarget, Worker};
+use smeltr::runtime::DestinationTarget;
 use smeltr::topology::{DeliverRule, RouteConfig, compile_topology_with};
 
 fn code(id: u32, body: &str) -> Step {
@@ -52,7 +53,7 @@ fn a_worker_around_a_metrics_source_ships_real_counters_as_ordinary_json_rows() 
     let metas = SourceMetas::from([(SourceId::new(9), SourceMeta::METRICS)]);
     let topology = compile_topology_with(&routes, &pipelines, Default::default(), &metas).unwrap();
 
-    let mut w = Worker::new(
+    let mut w = TickDriver::new(
         SourceId::new(9),
         Box::new(MetricsSource::new(
             metrics.clone(),

@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -23,7 +22,8 @@ use crate::topology::{CompiledRoute, CompiledTopology};
 
 use super::DECLINED_MESSAGE;
 use super::capture_copy::{copy_for_captures, read_text};
-use super::seed::Seeded;
+use crate::io::DecodedBatch;
+use crate::plan::fields::SOURCE_BYTES;
 
 /// One route's output: its rows, and the distinct destination sets they go to. A row names its set by index, so the
 /// common route -- one rule, one destination -- costs every row a copy of one integer and the table one entry.
@@ -115,16 +115,16 @@ impl EncodedRecord {
     }
 }
 
-/// One batch as it arrived: the records, their text, what their source says they carry, and the instant it is
-/// processed at.
+/// One batch as it arrived: its records, what their source says they carry, and the instant it is processed at.
 pub(crate) struct Ingest<'a> {
-    pub(crate) records: &'a [SourceRecord],
-    pub(crate) raw: &'a RawText<'a>,
     pub(crate) meta: &'a SourceMeta,
     /// The records' columns, as routing read them.
-    pub(crate) seeded: &'a mut Seeded,
-    /// Whether no later route reads `seeded`, so this one takes its columns.
+    pub(crate) decoded: &'a mut DecodedBatch,
+    /// Whether nothing reads `decoded` after this route, so it takes its columns: no later route, and no row left
+    /// unmatched.
     pub(crate) last: bool,
+    /// By the record's field, whether a destination writes it as bytes: it stays in `decoded`, which it is read from.
+    pub(crate) kept: &'a [bool],
     /// What `now()` reads for every row and every route of these records. See [`Ctx::now`].
     pub(crate) now: DateTime,
     /// Where each Parser tallies the fields it produces, for the one batch an interval describes to the leader
@@ -142,46 +142,41 @@ pub(crate) struct Senders<'a> {
     pub(crate) first: usize,
 }
 
-/// A batch's records as text, decoded once per attempt.
-pub struct RawText<'a> {
-    pub text: Vec<Cow<'a, str>>,
-    /// What a decode had to do, per row. Replayed into every route's exception window, so a repaired or guessed-at
-    /// row is marked wherever it is delivered.
-    pub notes: Vec<(u32, ExceptionKind)>,
+/// Records as they arrived, and the batch decoding made of them: what a row no pipeline made is written from, in each
+/// destination's form. `decoded` is `None` for records not decoded; they have only their `__source.bytes` to write.
+pub(crate) struct Arrived<'a> {
+    pub(crate) meta: &'a SourceMeta,
+    pub(crate) records: &'a [SourceRecord],
+    pub(crate) decoded: Option<&'a DecodedBatch>,
 }
 
-/// Decode every record's `__source.bytes` with the source's encoding into its `_raw`; a row, which has none, has no
-/// text. One pass per batch:
-/// `_raw` is rebuilt per route, but from this text, so nothing decodes twice and a note is recorded once.
-pub fn decode_records<'a>(records: &'a [SourceRecord], meta: &SourceMeta) -> RawText<'a> {
-    let encoding = meta.encoding();
-    let mut text = Vec::with_capacity(records.len());
-    let mut notes = Vec::new();
-    for (row, read) in meta.read_bytes_each(records).enumerate() {
-        let Some(bytes) = read else {
-            text.push(Cow::Borrowed(""));
-            continue;
-        };
-        let decoded = encoding.decode(bytes);
-        if decoded.replaced {
-            notes.push((row as u32, ExceptionKind::InvalidUtf8));
-        }
-        if let Some(guess) = decoded.guessed {
-            notes.push((row as u32, ExceptionKind::GuessedEncoding { encoding: guess.name() }));
-        }
-        text.push(decoded.text);
+impl Arrived<'_> {
+    /// Where in `records` row `row`'s payload is. Undecoded, each row is its own.
+    pub(crate) fn payload_of(&self, row: usize) -> usize {
+        self.decoded.map_or(row, |decoded| decoded.payload[row] as usize)
     }
-    RawText { text, notes }
-}
 
-/// A record in the form `payload` names, for a row no pipeline made: what it read as it arrived, the document a
-/// pipeline with no steps would write for it, or one of that document's fields. `text` is a payload record's
-/// `_raw`. `None` for a field the record does not have.
-pub(crate) fn source_form(payload: &Payload, meta: &SourceMeta, record: &SourceRecord, text: &str) -> Option<Vec<u8>> {
-    match payload {
-        Payload::Bytes { field } => meta.field_bytes(record, field),
-        Payload::Record => Some(meta.record_json(record, text)),
-        Payload::Text { field } => meta.record_text(record, text, field),
+    /// Row `row` in the form `payload` names: the record as it arrived, the document a pipeline with no steps would
+    /// write for it, or one of that document's fields. `None` for a field the record does not have.
+    pub(crate) fn form(&self, payload: &Payload, row: usize) -> Option<Vec<u8>> {
+        match (payload, self.decoded) {
+            (Payload::Bytes { field }, _) => self.bytes(row, field),
+            (_, None) => None,
+            (Payload::Record, Some(decoded)) => Some(decoded.record_json(self.meta, row)),
+            (Payload::Text { field }, Some(decoded)) => decoded.record_text(self.meta, row, field),
+        }
+    }
+
+    /// What a destination writing `field`'s bytes takes of row `row`: its `__source.bytes`, read off its record as
+    /// the source read it, or a `bytes` field of its record.
+    pub(crate) fn bytes(&self, row: usize, field: &str) -> Option<Vec<u8>> {
+        if field == SOURCE_BYTES {
+            return self
+                .meta
+                .read_bytes(&self.records[self.payload_of(row)])
+                .map(<[u8]>::to_vec);
+        }
+        self.decoded?.record_bytes(self.meta, row, field)
     }
 }
 
@@ -367,7 +362,15 @@ pub(crate) fn run_and_encode(
 
     let blocked = rows_answered(|a| *a == Answer::Block);
     if blocked > 0 {
-        let blocked = marked_block(plan, &batch, entries, &answers, on_exception, blocked);
+        let blocked = marked_block(
+            plan,
+            &batch,
+            &ingest.decoded.payload,
+            entries,
+            &answers,
+            on_exception,
+            blocked,
+        );
         batch.reclaim(pool);
         return Encoded::blocked(blocked, answers, raised);
     }
@@ -421,7 +424,11 @@ pub(crate) fn run_and_encode(
             .collect();
         if !declined.is_empty() {
             // By record, as a marked row's block is.
-            let records: std::collections::BTreeSet<usize> = declined.iter().map(|&row| origin[row] as usize).collect();
+            let payload = &ingest.decoded.payload;
+            let records: std::collections::BTreeSet<usize> = declined
+                .iter()
+                .map(|&row| payload[origin[row] as usize] as usize)
+                .collect();
             let blocked = Blocked {
                 rows: declined.len(),
                 cause: Cause::Declined {
@@ -510,7 +517,8 @@ pub(crate) fn run_and_encode(
         placed.push(out, row, reads.columns, watched, counted);
     }
     if let Some(Senders { tally, fields, first }) = ingest.senders {
-        let record = |row: usize| first + origin[row] as usize;
+        let payload = &ingest.decoded.payload;
+        let record = |row: usize| first + payload[origin[row] as usize] as usize;
         for field in fields {
             match field.slot {
                 Some(slot) => tally.count_column(&field.name, batch.peek(slot), &placed.delivered, record),
@@ -581,8 +589,8 @@ fn run_plan(
     metrics: &MetricsHandle,
     egress: &Egress<'_>,
 ) -> Batch {
-    let (records, raw, meta) = (ingest.records, ingest.raw, ingest.meta);
-    let rows = records.len();
+    let meta = ingest.meta;
+    let rows = ingest.decoded.rows();
     let mut batch = Batch::new(&plan.delivery_layout(), rows, 0);
     let mut origin = Column::alloc(pool, &DataType::I64, rows);
     for (row, at) in origin.i64_mut().unwrap().values.iter_mut().enumerate() {
@@ -597,13 +605,15 @@ fn run_plan(
     let watched = !egress.taps.is_empty();
     let wanted =
         |i: usize| watched || plan.reads_meta[i] || egress.id_fields.iter().any(|(_, field)| field == fields[i].0);
-    let noted = ingest.seeded.give(&mut batch, meta, wanted, ingest.last, pool);
+    let noted = ingest
+        .decoded
+        .give(&mut batch, meta, wanted, ingest.last, ingest.kept, pool);
 
     let mut ctx = Ctx::at(pool, errors, ingest.now);
     ctx.fields = ingest.tally.take();
     // Ingest's repairs, inside this route's window so a repaired row is marked wherever it goes and an `Unroll`
     // remaps it with the rest.
-    for (row, kind) in &raw.notes {
+    for (row, kind) in &ingest.decoded.repairs {
         let raw = ctx.errors.raise(*row as usize, None, Some(SLOT_RAW), kind.clone());
         raw.read = vec![Read::new(Some((SLOT_RAW, String::new())), None)];
     }
@@ -617,11 +627,12 @@ fn run_plan(
     batch
 }
 
-/// The rows of `batch` whose answer is block, as a block: each record with its first exception. `blocked` is how many
-/// there are.
+/// The rows of `batch` whose answer is block, as a block: each record's payload, by `payload`, with its first
+/// exception. `blocked` is how many there are.
 fn marked_block(
     plan: &Plan,
     batch: &Batch,
+    payload: &[u32],
     entries: &[crate::core::error::Exception],
     answers: &[Answer],
     on_exception: &crate::plan::config::OnException,
@@ -639,12 +650,13 @@ fn marked_block(
         answers.get(a.row as usize) == Some(&Answer::Block) && *on_exception.answer(&a.kind) == Answer::Block
     });
     let first = blocking.clone().next().map(exception).unwrap_or_default();
-    // By record, not row: an `Unroll` may have made several rows of one record, and a capture shows records.
+    // By payload, not row: an `Unroll` may have made several rows of one record, and decode several records of one
+    // payload, and a block holds payloads.
     let origin = batch.peek(plan.origin_slot()).i64().unwrap().values;
     let mut by_record: std::collections::BTreeMap<usize, String> = std::collections::BTreeMap::new();
     for a in blocking {
         by_record
-            .entry(origin[a.row as usize] as usize)
+            .entry(payload[origin[a.row as usize] as usize] as usize)
             .or_insert_with(|| exception(a));
     }
     Blocked {

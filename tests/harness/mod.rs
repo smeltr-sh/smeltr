@@ -19,6 +19,7 @@ pub mod receiver;
 pub mod registry;
 pub mod sender;
 pub mod sizing;
+pub mod tick;
 
 use std::time::{Duration, Instant};
 
@@ -251,11 +252,13 @@ pub fn check_decoded(
     encoding: Encoding,
 ) -> Result<(), String> {
     use smeltr::core::error::ExceptionKind;
-    let raw = smeltr::runtime::decode_records(records, meta);
+    let mut pool = smeltr::core::buffer::BufferPool::new();
+    let decoded = meta.decode(records, None::<&[&str]>, None, None, &mut pool);
     for (row, record) in records.iter().enumerate() {
         let bytes = record.bytes().unwrap();
-        let text = &raw.text[row];
-        let marks: Vec<&ExceptionKind> = (raw.notes.iter())
+        let object = decoded.record_object(meta, row);
+        let text = object.get("_raw").and_then(|raw| raw.as_str()).unwrap_or_default();
+        let marks: Vec<&ExceptionKind> = (decoded.repairs.iter())
             .filter(|(r, _)| *r as usize == row)
             .map(|(_, k)| k)
             .collect();
@@ -285,11 +288,12 @@ pub fn check_decoded(
             _ => None,
         };
         let Some((read, mark)) = wanted else { continue };
-        if **text != *read || marks != mark.iter().collect::<Vec<_>>() {
-            return Err(format!(
-                "{encoding:?} read {bytes:?} as {text:?} marked {marks:?}, not {read:?} marked {mark:?}"
-            ));
+        if text != read || marks != mark.iter().collect::<Vec<_>>() {
+            let why = format!("{encoding:?} read {bytes:?} as {text:?} marked {marks:?}, not {read:?} marked {mark:?}");
+            decoded.batch.reclaim(&mut pool);
+            return Err(why);
         }
     }
+    decoded.batch.reclaim(&mut pool);
     Ok(())
 }

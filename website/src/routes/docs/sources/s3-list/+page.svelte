@@ -45,7 +45,7 @@
   <ProductScreenshot
     source="s3-list-source-form"
     height={2800}
-    crop={{ x: 608, y: 556, width: 1664, height: 1688 }}
+    crop={{ x: 608, y: 282, width: 1664, height: 2236 }}
     alt="The S3 listing form on the Sources page: id bucket-export, bucket acme-logs, prefix app/, after commit move to done/, framing lines."
     caption="The same source in the Sources page's add dialog, before you set its region."
   />

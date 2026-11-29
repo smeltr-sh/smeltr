@@ -42,7 +42,7 @@
   <ProductScreenshot
     source="metrics-source-form"
     height={2000}
-    crop={{ x: 608, y: 768, width: 1664, height: 464 }}
+    crop={{ x: 608, y: 756, width: 1664, height: 488 }}
     alt="The smeltr metrics form on the Sources page: id worker-metrics, bucket seconds 10."
     caption="The same source in the Sources page's add dialog, as it is added."
   />

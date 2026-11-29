@@ -50,7 +50,7 @@
   <ProductScreenshot
     source="http-api-source-form"
     height={2300}
-    crop={{ x: 608, y: 419, width: 1664, height: 1462 }}
+    crop={{ x: 608, y: 380, width: 1664, height: 1540 }}
     alt="The HTTP API form on the Sources page: id events, the URL, pages follow next links, since parameter since."
     caption="The same source in the Sources page's add dialog, before you add its credential."
   />

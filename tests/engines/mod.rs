@@ -630,6 +630,10 @@ fn rows() -> u64 {
 /// hot paths as they run.
 const WARM_SECS: u64 = 20;
 
+/// The zstd level of every Kafka producer: the seeded input, the ceiling and each engine's Kafka destination. 3 is
+/// the Java clients' own level, which Logstash's and NiFi's Kafka outputs cannot change.
+const ZSTD_LEVEL: u8 = 3;
+
 /// Seconds an engine keeps adding to an object before it writes it: smeltr's file interval, Vector's batch timeout.
 const STORE_SECS: u64 = 5;
 
@@ -639,6 +643,9 @@ const RUN_LIMIT: Duration = Duration::from_secs(20 * 60);
 
 /// Records the check sends each engine.
 const CHECK_ROWS: u64 = 20_000;
+
+/// The broker every Kafka row runs against.
+const KAFKA_IMAGE: &str = "apache/kafka:4.4.0";
 
 /// The password the sender presents to engines that take a user and password, as `BASIC` carries it.
 const PASSWORD: &str = RECEIVER_TOKEN;
@@ -880,7 +887,7 @@ impl Broker {
                         "-e",
                         "KAFKA_SOCKET_SEND_BUFFER_BYTES=-1",
                     ])
-                    .arg("apache/kafka:4.4.0");
+                    .arg(KAFKA_IMAGE);
                 Container::run(docker, &name, None)
             })
             .collect();
@@ -953,6 +960,8 @@ impl Broker {
             .set("bootstrap.servers", &self.brokers)
             .set("linger.ms", "20")
             .set("queue.buffering.max.messages", "1000000")
+            .set("compression.type", "zstd")
+            .set("compression.level", ZSTD_LEVEL.to_string())
             .create()
             .expect("a Kafka producer");
         let partitions = partitions();
@@ -1032,6 +1041,8 @@ impl Broker {
                     let producer: BaseProducer = rdkafka::ClientConfig::new()
                         .set("bootstrap.servers", &brokers)
                         .set("acks", "all")
+                        .set("compression.type", "zstd")
+                        .set("compression.level", ZSTD_LEVEL.to_string())
                         .create()
                         .expect("a Kafka producer");
                     while !stop.load(Ordering::Relaxed) {
@@ -1273,7 +1284,8 @@ fn start(engine: Engine, w: &Workload, run: &str, cpus: &[usize], ends: &Ends) -
                     Out::Kafka | Out::S3 | Out::AzureBlob => unreachable!("{to:?} is no sink"),
                 },
                 Give::Kafka { brokers, topic } => {
-                    json!({"id": "out", "type": "kafka", "brokers": brokers, "defaultTopic": topic})
+                    json!({"id": "out", "type": "kafka", "brokers": brokers, "defaultTopic": topic,
+                           "compression": "zstd", "compressionLevel": ZSTD_LEVEL})
                 }
                 Give::Store(store) => {
                     // Its files are finished as often as Vector's batches, so neither holds the run's last records
@@ -1305,10 +1317,7 @@ fn start(engine: Engine, w: &Workload, run: &str, cpus: &[usize], ends: &Ends) -
                     _ => destination["format"] = json!("text"),
                 }
             }
-            let steps = (w.steps)();
-            let bundle = json!({"sources": [&source], "destinations": [&destination], "steps": &steps});
-            std::fs::write(dir.join("smeltr.json"), serde_json::to_string_pretty(&bundle).unwrap()).unwrap();
-            deploy(&dir, source, destination, steps, &(w.tables)(), &lookups);
+            deploy(&dir, source, destination, w.name, (w.steps)(), &(w.tables)(), &lookups);
         }
         Engine::Nifi | Engine::NifiGroovy => nifi::build(&container, run, api_port, ends, w, cores, engine),
         Engine::Logstash | Engine::Vector => {}
@@ -1334,6 +1343,7 @@ fn start(engine: Engine, w: &Workload, run: &str, cpus: &[usize], ends: &Ends) -
     Running { container, push }
 }
 
+mod results;
 mod suricata;
 
 /// Logstash's pipeline and settings, as its performance tuning guide sets them for throughput.
@@ -1388,7 +1398,7 @@ mod logstash {
                     ),
                     format!(
                         "kafka {{ bootstrap_servers => \"{brokers}\" topic_id => \"{to}\" codec => {codec} \
-                         acks => \"all\" linger_ms => 5 batch_size => 1000000 }}"
+                         acks => \"all\" linger_ms => 5 batch_size => 1000000 compression_type => \"zstd\" }}"
                     ),
                 )
             }
@@ -1482,7 +1492,8 @@ mod vector {
             },
             Give::Kafka { brokers, topic } => {
                 json!({"type": "kafka", "bootstrap_servers": brokers, "topic": topic, "encoding": {"codec": encoding},
-                       "acknowledgements": {"enabled": true}})
+                       "acknowledgements": {"enabled": true}, "compression": "zstd",
+                       "librdkafka_options": {"compression.level": ZSTD_LEVEL.to_string()}})
             }
             // Both its batches and smeltr's files end every `STORE_SECS`, and are gzipped, as both do by default.
             Give::Store(store) => {
@@ -1741,13 +1752,7 @@ fn check(
 ) {
     let from = transport.from;
     let mut want: Vec<String> = (0..CHECK_ROWS)
-        .filter_map(|i| {
-            if w.forwards {
-                Some(from.sent(i, w.records))
-            } else {
-                (w.expect)(&(w.records.line)(i))
-            }
-        })
+        .filter_map(|i| expected(w, from, i))
         .map(|d| canonical(&d))
         .collect();
     let made = made(engine, w, run, cpus, rest, transport, services);
@@ -1770,23 +1775,35 @@ fn check(
     publish(engine, w, run, transport, &made);
 }
 
+/// The document a row of `w` must make of record `i` sent `from`, or none when the pipeline drops the record.
+fn expected(w: &Workload, from: In, i: u64) -> Option<Value> {
+    if w.forwards {
+        Some(from.sent(i, w.records))
+    } else {
+        (w.expect)(&(w.records.line)(i))
+    }
+}
+
 /// How many of the records sent and the documents made a row publishes.
 const SAMPLE: usize = 20;
 
 /// Keeps what `engine` ran with for the row of `w` over `transport`, which `run` checked and found `made` right:
-/// its container's arguments, its configuration as the engine read it, and the first records sent and documents
-/// made, under `target/engine-speed/published/{pipeline}/{transport}/{engine}`.
+/// its container's arguments, its configuration as the engine read it, smeltr's as it was deployed, the lookup files,
+/// the first records sent, the documents they must make, and the first documents made, under
+/// `target/engine-speed/published/{pipeline}/{transport}/{engine}`.
 fn publish(engine: Engine, w: &Workload, run: &str, transport: Transport, made: &[Value]) {
     let from = repo().join("target/engine-speed").join(run);
-    let to = (repo().join("target/engine-speed/published"))
-        .join(w.name)
-        .join(transport.label())
-        .join(engine.label());
+    let to = published_dir(w, transport, engine);
     let _ = std::fs::remove_dir_all(&to);
     std::fs::create_dir_all(&to).unwrap();
+    let pipeline = format!("deployed/pipelines/{}.json", w.name);
     let files = [
         "docker-run.txt",
-        "smeltr.json",
+        "deployed/sources.json",
+        "deployed/destinations.json",
+        "deployed/lookup-tables.json",
+        pipeline.as_str(),
+        "deployed/routes.json",
         "vector.json",
         "logstash.yml",
         "pipeline/p.conf",
@@ -1795,26 +1812,55 @@ fn publish(engine: Engine, w: &Workload, run: &str, transport: Transport, made: 
     for file in files.iter().filter(|f| from.join(f).exists()) {
         std::fs::copy(from.join(file), to.join(file.replace('/', "-"))).unwrap();
     }
+    // The lookup files every engine read, for a reader to load beside the configuration.
+    if let Ok(lookups) = std::fs::read_dir(from.join("lookups")) {
+        std::fs::create_dir_all(to.join("lookups")).unwrap();
+        for file in lookups.flatten() {
+            std::fs::copy(file.path(), to.join("lookups").join(file.file_name())).unwrap();
+        }
+    }
     let lines = |docs: &mut dyn Iterator<Item = Value>| docs.map(|d| d.to_string() + "\n").collect::<String>();
     let sent = lines(&mut (0..SAMPLE as u64).map(|i| transport.from.sent(i, w.records)));
     std::fs::write(to.join("sent.ndjson"), sent).unwrap();
+    // Line for line with `sent.ndjson`: what every engine must make of each record, `null` for one it drops.
+    let mut expected = (0..SAMPLE as u64).map(|i| expected(w, transport.from, i).unwrap_or(Value::Null));
+    std::fs::write(to.join("expected.ndjson"), lines(&mut expected)).unwrap();
     std::fs::write(to.join("made.ndjson"), lines(&mut made.iter().take(SAMPLE).cloned())).unwrap();
 }
 
+/// Where `publish` keeps what an engine ran with for the row of `w` over `transport`.
+fn published_dir(w: &Workload, transport: Transport, engine: Engine) -> PathBuf {
+    (repo().join("target/engine-speed/published"))
+        .join(w.name)
+        .join(transport.label())
+        .join(engine.label())
+}
+
 /// What a row cost, between the end of its warm-up and its last record.
-#[derive(Clone)]
+#[derive(Clone, Debug, serde::Serialize)]
 struct Timed {
     /// Input records a second.
+    #[serde(rename = "records_per_sec")]
     rows_per_sec: f64,
     /// Cores the container used, on average.
+    #[serde(rename = "threads_used")]
     cpu: f64,
     /// The most memory the container held, from its start.
+    #[serde(rename = "peak_bytes")]
     peak: u64,
     /// Cores the service at the other end used, on average: the broker under Kafka, or a store.
+    #[serde(rename = "service_cores")]
     broker: f64,
     /// How busy the harness's cores were, the broker's included: near 100%, the harness, not the engine, set the
     /// row's speed.
+    #[serde(rename = "harness_busy")]
     harness: f64,
+    /// Documents delivered while the clock ran.
+    documents: u64,
+    /// How long the clock ran.
+    seconds: f64,
+    /// Documents delivered in the whole run, each once: every one the pipeline makes of the records the engine took.
+    delivered: u64,
 }
 
 /// A row faster than this share of the harness's ceiling ([`ceiling`]) may be the harness's speed rather than the
@@ -1991,12 +2037,15 @@ fn time(
     wait_for(run, (docs + window).min(most), count, &mut each);
     let wall = at.elapsed().as_secs_f64();
     let (docs, (cpu_after, peak)) = (count() - docs, running.container.usage());
-    let timed = Timed {
+    let mut timed = Timed {
         rows_per_sec: docs as f64 / kept / wall,
         cpu: (cpu_after - cpu) / wall,
         peak,
         broker: (peer(broker) - b_cpu) / wall,
         harness: 1.0 - (idle(rest) - idle_before) / wall / rest.len() as f64,
+        documents: docs,
+        seconds: wall,
+        delivered: 0,
     };
     // Every record the engine took is delivered once: the count holds no loss and no duplicate.
     let want = match &sender {
@@ -2019,6 +2068,7 @@ fn time(
     wait_for(&format!("{run} delivering the rest"), want, count, &mut each);
     std::thread::sleep(Duration::from_secs(2));
     assert_eq!(count(), want, "{run}: records delivered, against records taken");
+    timed.delivered = want;
     timed
 }
 
@@ -2166,6 +2216,7 @@ fn speed() {
         }
     }
 
+    let hosts = results::hosts(&engines);
     let mut timed: Vec<(Case, Engine, usize, Result<Timed, String>)> = Vec::new();
     for round in 0..rounds {
         // Each round starts with another engine and runs the core counts the other way, so a host that slows as it
@@ -2214,11 +2265,18 @@ fn speed() {
                         ),
                     }
                     timed.push(((w, t), e, n, result));
+                    results::write(&results::collect(
+                        false, &hosts, &engines, &cases, &timed, &refused, &ceilings,
+                    ));
                 }
             }
         }
     }
     println!("\n{}", table(&cases, &engines, &counts, &timed, &refused, &ceilings));
+    results::write(&results::collect(
+        true, &hosts, &engines, &cases, &timed, &refused, &ceilings,
+    ));
+    println!("results: {}", results::path().display());
     let failed = timed.iter().filter(|t| t.3.is_err()).count() + refused.len();
     assert_eq!(
         failed, 0,
@@ -2547,7 +2605,7 @@ mod nifi {
                     api.processor(
                         "org.apache.nifi.kafka.processors.PublishKafka",
                         json!({"Kafka Connection Service": kafka, "Topic Name": to, "Message Demarcator": "\n",
-                               "Transactions Enabled": "false"}),
+                               "Transactions Enabled": "false", "compression.type": "zstd"}),
                         &["success"],
                         2 * cores,
                     ),
@@ -3111,5 +3169,25 @@ mod stores {
             let body = response.bytes().await.ok()?.to_vec();
             ok.then_some((body, gzipped))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_record_is_expected_as_sent_when_forwarded_and_as_none_when_dropped() {
+        let forwards = WORKLOADS.iter().find(|w| w.forwards).unwrap();
+        assert_eq!(
+            expected(forwards, In::Kafka, 0),
+            Some(In::Kafka.sent(0, forwards.records))
+        );
+        let json_app = WORKLOADS.iter().find(|w| w.name == "json_app").unwrap();
+        assert!(expected(json_app, In::Kafka, 0).is_some());
+        assert!(
+            (0..100).any(|i| expected(json_app, In::Kafka, i).is_none()),
+            "json_app drops its debug records"
+        );
     }
 }

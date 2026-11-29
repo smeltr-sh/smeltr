@@ -31,7 +31,7 @@ use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{Address, DestinationKind, HttpDestinationConfig, OtlpDestinationConfig};
 use smeltr::io::{IoError, OwnedRecord, Rejection, Source, SourceRecord, http_post};
 use smeltr::plan::config::Payload;
-use smeltr::plan::fields::Signal;
+use smeltr::plan::fields::{Signal, SourceMeta};
 
 use crate::certs;
 use crate::harness::destination::{self, Taken, send_and_wait};
@@ -621,7 +621,7 @@ impl Transport for FuzzService {
 /// gave for it. The receiver answers once those are committed, so each was taken by the time the post returns.
 fn exchange(source: &mut Box<dyn Source>, at: SocketAddr, signal: Signal, body: Vec<u8>) -> (u16, Vec<SourceRecord>) {
     let sent = std::thread::spawn(move || post(at, signal, "application/x-protobuf", &body));
-    let records = taken(source, || sent.is_finished());
+    let records = taken(source, signal, || sent.is_finished());
     (sent.join().unwrap(), records)
 }
 
@@ -639,20 +639,20 @@ fn forwarded(
                 .unwrap_or_else(|e| panic!("posting to the second receiver: {e}"))
                 .status
         });
-        let records = taken(source, || sent.is_finished());
+        let records = taken(source, signal, || sent.is_finished());
         (sent.join().unwrap(), records)
     })
 }
 
-/// Every record `source` gives, each batch committed, until `answered` and a poll gives none.
-fn taken(source: &mut Box<dyn Source>, answered: impl Fn() -> bool) -> Vec<SourceRecord> {
+/// Every record `source` gives, each batch committed and decoded as `signal`, until `answered` and a poll gives none.
+fn taken(source: &mut Box<dyn Source>, signal: Signal, answered: impl Fn() -> bool) -> Vec<SourceRecord> {
     let mut records = Vec::new();
     loop {
         let answered = answered();
         let batch = source.poll_batch(10_000, 1 << 26, Duration::from_millis(5)).unwrap();
         commit(source, &batch);
         let none = batch.is_empty();
-        records.extend(batch);
+        records.extend(crate::harness::receiver::decoded(&SourceMeta::otlp(signal), &batch));
         if answered && none {
             return records;
         }
