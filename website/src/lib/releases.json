@@ -240,11 +240,11 @@
           },
           {
             "text": "HTTP, Log Analytics, Elasticsearch, Splunk HEC, OTLP and Prometheus remote_write destinations count the memory each request holds on its way out: four times `maxRequestBytes` for OTLP and Prometheus remote_write, four times `maxBulkBytes` for Elasticsearch, and three times `maxRequestBytes` for the others. Before, they counted a fixed 6 MiB, so large requests could take a worker past its memory limit. A worker sized to its memory now sends fewer such requests at once.",
-            "prs": [PRNUM]
+            "prs": [1124]
           },
           {
             "text": "OTLP and Prometheus remote_write destinations hold a fraction of the memory they did. Before, they could hold a request's records in up to 17 times the request's size.",
-            "prs": [PRNUM]
+            "prs": [1124]
           }
         ]
       },
