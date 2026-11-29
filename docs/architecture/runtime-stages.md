@@ -139,9 +139,9 @@ asked for, so the model hears a throttle within the round trip that drew it, as
 TCP hears a loss. A destination that delivers a batch in order waits a throttle
 out itself, since its rows cannot go back behind those after them.
 
-Transform takes room on a destination's queue before it hands the batch over.
-A full queue has none, at once, and never holds the thread that asked. The
-batch waits and transform passes over that source until the queue has room. Once the wait outlasts the destination's stall threshold, the
+A full queue refuses a batch at once and never holds the thread that offered
+it. The refused batch waits and transform passes over that source until the
+queue has room. Once the wait outlasts the destination's stall threshold, the
 source's reader is told, which stops the source. So a stalled destination stops every source
 feeding it and nothing else.
 
@@ -157,46 +157,24 @@ on purpose.
 
 ## Queues are the memory budget
 
-Where the worker does not know its memory, every queue holds an account of its
-own the size of its buffer, so flow memory is linear in the number of sources
-and destinations. A worker that knows its memory
-sizes the caps to it instead: what the bundle fixes is set aside, and the rest
-is shared through memory banks ([definitions](../definitions.md#memory)), one
-for each stage that holds what it is sent.
-
-```mermaid
-flowchart LR
-  subgraph sb[sources' memory bank]
-    r1[receiver account] --- o1[object source account] --- a1[HTTP API and SQL accounts]
-  end
-  subgraph eb[egress memory bank]
-    q1[destination queue account] --- q2[destination queue account]
-  end
-  sb --> reader --> transform --> eb
-```
-
-Each source and each destination queue has a memory account in its stage's
-bank. Its reserve is its own whatever the others hold: for a source, the
-largest payload every worker takes; for a queue, one batch. Above it, the
-account borrows from the bank as far as its pacing asks, and waits when the
-bank has no room. While any account wants more than the bank has, each holds
-an equal share at most, so a busy one takes what idle ones leave and a slow
-one holds little. One grant at a time in a bank grows past its account's
-reserve, so two large payloads never each hold half of what both need. A source and a queue never
-wait on the same bank, so a full queue can stop its sources but a source can
-never stop a queue from draining. A payload larger than its reserve and all
-its bank lends is refused. A delivery unit that large goes to its destination
-in parts that fit, each waiting for room, and its batch commits once every part
-is acknowledged; a record too large alone meets the `Unprocessable` answer. A file destination's open files hold
-their encoded records and their codecs' state within its buffer. While they
-fill it, the open file holding the most bytes uploads what it has encoded so
-far, and with nothing to upload it is closed early. So many partitions behind a
-codec with a large state are written as more, smaller files. A save refuses a
-buffer under twice what one file's codecs hold. A configuration already
-committed with such a buffer still loads on the leader, and a worker refuses to
-deploy it when the destination starts, so the worker keeps running what it ran.
-The destination also counts its table's own columns and, for Iceberg, the
-table's codec, so it can refuse a buffer a save accepted.
+Where the worker does not know its memory, each queue's account is its buffer,
+so flow memory is linear in the number of sources and destinations. A worker
+that knows its memory sets aside what the bundle fixes and shares the rest
+through two memory banks ([definitions](../definitions.md#memory)), one for
+sources and one for egress queues, so a source never stops a queue from
+draining. `memory_bank` states the bank's rules. Pacing keeps each queue to its
+share of its bank, so a busy destination takes what idle ones leave. A delivery
+unit too large for its account goes in parts that fit; a record too large alone
+meets the `Unprocessable` answer. A file destination's open files hold their
+encoded records and their codecs' state within its buffer. While they fill it,
+the open file holding the most bytes uploads what it has encoded so far, and
+with nothing to upload it is closed early. So many partitions behind a codec
+with a large state are written as more, smaller files. A save refuses a buffer
+under twice what one file's codecs hold. A configuration already committed with
+such a buffer still loads on the leader, and a worker refuses to deploy it when
+the destination starts, so the worker keeps running what it ran. The
+destination also counts its table's own columns and, for Iceberg, the table's
+codec, so it can refuse a buffer a save accepted.
 
 Transform has one budget of its own, checked on allocation: the memory it
 takes to turn one batch into another, which no queue cap can see. The logs
