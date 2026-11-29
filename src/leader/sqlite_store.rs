@@ -542,7 +542,7 @@ fn keep_previous(conn: &Connection, path: &Path) -> Result<(), String> {
     let partial = PathBuf::from(partial);
     let _ = std::fs::remove_file(&partial);
     // `VACUUM INTO` writes into an empty file, so the mode is set before any byte lands.
-    drop(super::private_file::create(&partial).map_err(|e| format!("{}: {e}", partial.display()))?);
+    drop(crate::disk::create_private(&partial).map_err(|e| format!("{}: {e}", partial.display()))?);
     let into = partial
         .to_str()
         .ok_or_else(|| format!("{} is not UTF-8", partial.display()))?;
