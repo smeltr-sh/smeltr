@@ -31,6 +31,8 @@ struct Leader {
     pub origin: String,
     /// The one-time password its bootstrap printed.
     pub password: String,
+    /// Where it keeps what it stores.
+    data_dir: std::path::PathBuf,
 }
 
 impl Drop for Leader {
@@ -153,6 +155,7 @@ fn serve(dir: &std::path::Path, extra: &[(&str, &str)]) -> Result<Leader, String
         base: format!("http://{ORIGIN_HOST}:{port}"),
         origin: format!("http://{ORIGIN_HOST}:{port}"),
         password: String::new(),
+        data_dir: dir.join("leader"),
     };
 
     // The console says it is listening just before it binds, so the log is not the readiness signal -- a
@@ -187,6 +190,29 @@ fn serve(dir: &std::path::Path, extra: &[(&str, &str)]) -> Result<Leader, String
 impl Leader {
     fn console(&self) -> String {
         self.console.lock().clone()
+    }
+
+    /// Make every `statement` on `table` fail from now on, as a store that cannot be written would.
+    fn fail_writes(&self, statement: &str, table: &str) {
+        let db = rusqlite::Connection::open(self.data_dir.join("leader.db")).unwrap();
+        db.execute_batch(&format!(
+            "CREATE TRIGGER failing_{table} BEFORE {statement} ON {table} BEGIN SELECT RAISE(ABORT, 'refused'); END;"
+        ))
+        .unwrap();
+    }
+
+    /// Waits for the console to hold a line of the class and type `named` that says `message`.
+    fn said_eventually(&self, named: &str, message: &str) {
+        let found = crate::harness::wait_for(message, std::time::Duration::from_secs(15), || {
+            let console = self.console();
+            console
+                .lines()
+                .any(|line| line.contains(&format!(" {named} ")) && line.contains(&format!("): {message}")))
+                .then_some(())
+        });
+        if let Err(late) = found {
+            panic!("{late}. The console:\n{}", self.console());
+        }
     }
 
     /// Sign in and keep the cookie and the CSRF value, the way the GUI does.
@@ -2305,6 +2331,23 @@ fn a_key_scrapes_the_warnings_as_prometheus_reads_them() {
     );
 }
 
+/// A key whose last use cannot be written still works, and the failure is logged under `accounts`, with the other sign-in lines.
+#[test]
+fn a_keys_last_use_that_cannot_be_written_logs_under_accounts() {
+    let leader = start("key-last-use");
+    let op = operator(&leader);
+    let id = key_account(
+        &leader,
+        &op,
+        serde_json::json!({ "displayName": "prometheus", "roles": ["administrator"] }),
+    );
+    let (key, _) = key_for(&leader, &op, &id);
+    leader.fail_writes("UPDATE", "api_keys");
+    let (status, body) = with_key(&leader, &key, "GET", "/api/accounts", None);
+    assert_eq!(status, 200, "{body}");
+    leader.said_eventually("accounts identity_unavailable", "a key's last use could not be written");
+}
+
 /// A key holds what its account's roles give, and nothing it does not.
 #[test]
 fn a_key_calls_the_api_with_what_its_accounts_roles_give() {
@@ -3107,6 +3150,19 @@ fn a_provider_sign_in_ends_in_a_session_like_a_password_one() {
 
     // And a password still signs in, whatever the provider does.
     leader.sign_in("admin", SETTLED_PASSWORD);
+}
+
+/// A sign-in the store cannot record is turned away, and the failure is logged under `accounts`, with the other sign-in lines.
+#[test]
+fn a_sign_in_that_cannot_be_recorded_logs_under_accounts() {
+    let leader = start("oidc-unrecorded");
+    let op = operator(&leader);
+    let provider = Provider::start(ada());
+    configure_oidc(&leader, &op, &provider, "smeltr-admins");
+    leader.fail_writes("INSERT", "oidc_identities");
+    let (_, session) = oidc_sign_in(&leader);
+    assert_eq!(session, None, "a sign-in the store did not record has a session");
+    leader.said_eventually("accounts identity_unavailable", "an OIDC sign-in could not be recorded");
 }
 
 /// A flow is finished only by the browser that started it, and only once: a link carrying somebody else's code and

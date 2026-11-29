@@ -170,12 +170,24 @@
         "title": "Run a fleet",
         "items": [
           {
+            "text": "When the leader cannot read or write its accounts while signing someone in, it logs the failure under the class `accounts`, with its other sign-in lines. Before, it logged it under `enrollment`.",
+            "prs": [1118]
+          },
+          {
             "text": "After a worker moves to another group, its \"Worker silent\" and \"Worker group not deployed\" warnings name its new group. Before, they could name its old one, so \"Worker group not deployed\" could be raised for the old group, or missed for the new one.",
             "prs": [1098]
           },
           {
             "text": "The leader logs \"an issue began\" and \"an issue cleared\" once for each \"Worker group not deployed\", \"Deployed config does not load\" and \"Not deploying its target\" warning, where it logged each twice. For \"Senders below normal\", it logs those lines once for the warning, and no longer again for each sender the warning names. For \"Test failing\", it logs those lines once for each pipeline, and no longer again for each failing test.",
             "prs": [1107]
+          },
+          {
+            "text": "On the Senders tab, a sender's Last 24 hours band is now judged over five minutes, as the band on the sender's own 24-hour chart is. A sender with too few rows to judge over five minutes shows no band on its row, where it showed one judged over 30 minutes or longer.",
+            "prs": [1101]
+          },
+          {
+            "text": "A sender's times below normal are kept a year, as a source's warnings are, so each can be marked Normal or Outage for up to a year. Before, they were kept 30 days, and an older one could not be marked.",
+            "prs": [1109]
           }
         ]
       },
@@ -185,6 +197,10 @@
           {
             "text": "A Kafka source keeps to its worker's memory limit with many brokers and lz4 or other compressed records. Its client asks each broker for a share of `fetchBytes` and bounds its queue by records as well as bytes, so 10 brokers no longer run a 4 GB worker out of memory.",
             "prs": [1040]
+          },
+          {
+            "text": "A Kafka source whose records take more memory than it expected, such as small records that compress well, no longer risks running past the worker's memory: it pauses, then reads on, fetching less at a time, without skipping a record.",
+            "prs": [1079]
           },
           {
             "text": "An object source reading Avro container files stays within its worker's memory. Before, a 64 MiB block of one-byte values could take about 1.4 GiB. A block of nulls or other values that take no bytes is now unreadable when it claims more than about 13 million of them.",
@@ -249,17 +265,12 @@
         "title": "Security",
         "items": [
           {
+            "text": "A display name, a key's label or a role's name is refused when it holds a character that shows nothing on screen, such as a right-to-left override. Such a character could make the roster show a name other than the one saved. Names saved before stay as they are.",
+            "prs": [1116]
+          },
+          {
             "text": "The parquet library is updated to 60.2.0 for RUSTSEC-2026-0595, which affects encrypted Parquet files. Smeltr does not write encrypted Parquet files.",
             "prs": [955]
-          }
-        ]
-      },
-      {
-        "title": "Run a fleet",
-        "items": [
-          {
-            "text": "On the Senders tab, a sender's Last 24 hours band is now judged over five minutes, as the band on the sender's own 24-hour chart is. A sender with too few rows to judge over five minutes shows no band on its row, where it showed one judged over 30 minutes or longer.",
-            "prs": [1101]
           }
         ]
       }

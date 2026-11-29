@@ -2440,11 +2440,19 @@ struct ReleaseNotes {
     features: Vec<NoteGroup>,
     #[serde(default)]
     fixes: Vec<NoteGroup>,
+    #[serde(default)]
+    highlights: Vec<Highlight>,
 }
 
 #[derive(serde::Deserialize)]
 struct NoteGroup {
+    title: String,
     items: Vec<Note>,
+}
+
+#[derive(serde::Deserialize)]
+struct Highlight {
+    title: String,
 }
 
 #[derive(serde::Deserialize)]
@@ -2490,6 +2498,54 @@ fn every_release_note_names_its_pull_requests() {
         "these notes in {} name no pull request in `prs`; add their numbers: {missing:#?}",
         path.display()
     );
+}
+
+/// Each title written twice in one list of a release: its highlights, its feature groups or its fix groups. The
+/// release page keys each list by title, so a title written twice fails the page.
+fn repeated_titles(releases: &[ReleaseNotes]) -> Vec<String> {
+    let mut repeated = Vec::new();
+    for r in releases {
+        let lists: [(&str, Vec<&str>); 3] = [
+            ("highlights", r.highlights.iter().map(|h| h.title.as_str()).collect()),
+            ("features", r.features.iter().map(|g| g.title.as_str()).collect()),
+            ("fixes", r.fixes.iter().map(|g| g.title.as_str()).collect()),
+        ];
+        for (list, titles) in lists {
+            let mut seen = std::collections::HashSet::new();
+            for title in titles.into_iter().filter(|t| !seen.insert(*t)) {
+                repeated.push(format!("{} {list}: {title}", r.version));
+            }
+        }
+    }
+    repeated
+}
+
+/// No release writes one title twice in a list, so its page renders.
+#[test]
+fn every_title_in_a_release_list_is_written_once() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("website/src/lib/releases.json");
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let releases: Vec<ReleaseNotes> = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let repeated = repeated_titles(&releases);
+    assert!(
+        repeated.is_empty(),
+        "these titles in {} are written twice in one list; join their groups: {repeated:#?}",
+        path.display()
+    );
+}
+
+/// A title written twice in one list is found, and the same title in two lists is not.
+#[test]
+fn a_title_written_twice_in_a_list_is_found() {
+    let releases: Vec<ReleaseNotes> = serde_json::from_str(
+        r#"[
+            {"version": "1.4.0",
+             "features": [{"title": "a", "items": []}],
+             "fixes": [{"title": "a", "items": []}, {"title": "b", "items": []}, {"title": "a", "items": []}]}
+        ]"#,
+    )
+    .expect("the notes parse");
+    assert_eq!(repeated_titles(&releases), ["1.4.0 fixes: a"]);
 }
 
 /// A note with no `prs`, or an empty list, is found from the first release with them on, and not before it.
