@@ -1685,11 +1685,14 @@ impl Compiler<'_> {
             return None;
         }
         let DataType::Array(element_ty) = iterable_ir.ty.clone() else {
-            self.err(
-                Some(id),
-                "`for...of` needs a literal array (e.g. `[1, 2, 3]`) or a field \
-                 of a declared `Array` type — this is neither (a dynamically-typed \
-                 field included: declare its type on the parser that produces it)",
+            self.errors.push(
+                CompileError::new(
+                    Some(id),
+                    "`for...of` needs a literal array (e.g. `[1, 2, 3]`) or a field \
+                     of a declared `Array` type — this is neither (a dynamically-typed \
+                     field included: declare its type on the parser that produces it)",
+                )
+                .at(Some(iterable.span)),
             );
             return None;
         };
@@ -3924,10 +3927,12 @@ impl Compiler<'_> {
         // By the name the user wrote: two `let`s of one name are two locals once the inliner renames them.
         let mut names: Vec<std::borrow::Cow<str>> = Vec::new();
         for stmt in stmts {
-            if let Stmt::Let { name, .. } = stmt {
+            if let Stmt::Let { name, name_span, .. } = stmt {
                 let name = crate::expr::inline::user_names(name);
                 if names.contains(&name) {
-                    self.err(Some(id), format!("`{name}` is already declared in this code block"));
+                    let message = format!("`{name}` is already declared in this code block");
+                    self.errors
+                        .push(CompileError::new(Some(id), message).at(Some(*name_span)));
                     return;
                 }
                 names.push(name);
@@ -3950,8 +3955,18 @@ impl Compiler<'_> {
         self.scope_marks.pop();
     }
 
-    /// Compile one statement under `here`'s guard.
+    /// Compile one statement under `here`'s guard. An error with no place of its own is the statement's.
     fn statement(&mut self, stmt: &Stmt, here: Here) {
+        let before = self.errors.len();
+        self.statement_parts(stmt, here);
+        if let Some(head) = stmt.head_span() {
+            for e in self.errors[before..].iter_mut().filter(|e| e.span.is_none()) {
+                e.span = Some(head);
+            }
+        }
+    }
+
+    fn statement_parts(&mut self, stmt: &Stmt, here: Here) {
         let Here { guard, id } = here;
         // A caught exception is read, never written: `throw` gives back what its `catch` took.
         let written: Vec<&String> = match stmt {
@@ -5440,6 +5455,28 @@ mod tests {
             at_fault(&eval_pipeline(&[("y", "1 + nope(2)")]), "1 + nope(2)"),
             "nope(2)"
         );
+    }
+
+    /// An error about a statement, rather than one of its expressions, underlines the name it writes or the
+    /// condition it tests.
+    #[test]
+    fn a_statement_error_underlines_its_name_or_condition() {
+        let at_fault = |body: &str| {
+            let errs = compile(&code_pipeline(body), &SourceMeta::NONE).unwrap_err();
+            assert_eq!(errs.len(), 1, "{errs:?}");
+            let span = errs[0].span.unwrap_or_else(|| panic!("no span: {}", errs[0].message));
+            body[span.start as usize..span.end as usize].to_string()
+        };
+        for (body, fault) in [
+            ("x = null;", "x"),
+            ("y = 1;\ny = \"s\";", "y"),
+            ("let a = 1;\nlet a = 2;", "a"),
+            ("if (1) { y = 1; }", "1"),
+            ("for (let v of 3) { y = v; }", "3"),
+            ("unroll(nope, false);", "unroll(nope, false)"),
+        ] {
+            assert_eq!(at_fault(body), fault, "{body}");
+        }
     }
 
     /// An error about an assignment's target is the target setting's, not the expression's.
