@@ -156,6 +156,10 @@
           {
             "text": "The leader logs \"an issue began\" and \"an issue cleared\" once for each \"Worker group not deployed\", \"Deployed config does not load\" and \"Not deploying its target\" warning, where it logged each twice. For \"Senders below normal\", it logs those lines once for the warning, and no longer again for each sender the warning names. For \"Test failing\", it logs those lines once for each pipeline, and no longer again for each failing test.",
             "prs": [1107]
+          },
+          {
+            "text": "A sender's times below normal are kept a year, as a source's warnings are, so each can be marked Normal or Outage for up to a year. Before, they were kept 30 days, and an older one could not be marked.",
+            "prs": [1109]
           }
         ]
       },
