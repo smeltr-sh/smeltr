@@ -58,6 +58,17 @@ impl SecretRefDto {
     }
 }
 
+/// Where a destination sends, as its own fields: `url`, and the address a worker in a listed zone sends to in its
+/// place.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct AddressDto {
+    pub(crate) url: String,
+    /// Zone -> the address a worker in that zone sends to instead of `url`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) zone_urls: BTreeMap<String, String>,
+}
+
 /// The TLS a source or destination connects out under, as its own fields: the certificate it presents, an entry of the
 /// leader's certificate list by name, and the authorities it verifies the far end by. A worker presents the entry's
 /// newest version.

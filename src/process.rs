@@ -74,7 +74,7 @@ impl Contained {
     }
 
     /// This child's process id, which on unix is also its process group's.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn id(&self) -> u32 {
         self.child.id()
     }
@@ -247,6 +247,7 @@ mod windows {
 
     // SAFETY: a job handle is not thread-affine, and `Drop` closes it exactly once.
     unsafe impl Send for Job {}
+    // SAFETY: every method passes the handle to a job object call, and each of those is safe from any thread.
     unsafe impl Sync for Job {}
 
     impl Job {

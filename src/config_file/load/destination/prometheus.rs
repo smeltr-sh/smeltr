@@ -6,11 +6,9 @@ use std::collections::BTreeMap;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PrometheusDestinationDto {
-    /// The whole address each request is POSTed to.
-    url: String,
-    /// Zone -> the address a worker in that zone sends to instead of `url`.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    zone_urls: BTreeMap<String, String>,
+    /// The whole address each request is POSTed to, and each zone's.
+    #[serde(flatten)]
+    address: AddressDto,
     /// `"1.0"` (default) or `"2.0"`.
     #[serde(default, skip_serializing_if = "RemoteWriteVersionDto::is_default")]
     version: RemoteWriteVersionDto,
@@ -39,8 +37,7 @@ pub struct PrometheusDestinationDto {
 impl DestinationSpec for PrometheusDestinationDto {
     fn check(&self, d: &DestinationDto, errors: &mut ItemErrors<'_>) {
         let Self {
-            url,
-            zone_urls,
+            address,
             version: _,
             headers,
             credentials,
@@ -54,9 +51,7 @@ impl DestinationSpec for PrometheusDestinationDto {
         check_http_delivery(
             &HttpDelivery {
                 id: &d.id,
-                url,
-                url_field: "url",
-                zone_urls: Some(zone_urls),
+                address: Addressed::Zoned(address),
                 request_field: "maxRequestBytes",
                 tls,
                 in_flight: Some(*in_flight),
@@ -82,8 +77,7 @@ impl DestinationSpec for PrometheusDestinationDto {
     fn to_kind(&self) -> DestinationKind {
         let Self {
             unknown: _,
-            url,
-            zone_urls,
+            address,
             version,
             headers,
             credentials,
@@ -94,11 +88,7 @@ impl DestinationSpec for PrometheusDestinationDto {
             stall_after_secs: _,
         } = self;
         DestinationKind::Prometheus(PrometheusDestinationConfig {
-            url: url.trim().to_string(),
-            zone_urls: zone_urls
-                .iter()
-                .map(|(zone, url)| (zone.clone(), url.trim().to_string()))
-                .collect(),
+            address: address.to_address(),
             version: match version {
                 RemoteWriteVersionDto::V1 => RemoteWriteVersion::V1,
                 RemoteWriteVersionDto::V2 => RemoteWriteVersion::V2,
@@ -111,9 +101,7 @@ impl DestinationSpec for PrometheusDestinationDto {
     }
 
     fn urls(&self) -> Vec<(&'static str, &str)> {
-        std::iter::once(("url", self.url.as_str()))
-            .chain(self.zone_urls.values().map(|u| ("zoneUrls", u.as_str())))
-            .collect()
+        self.address.urls().collect()
     }
 
     fn secrets(&self) -> Vec<(&'static str, &SecretRefDto)> {

@@ -579,6 +579,34 @@ pub(crate) const STEPS: &[&str] = &[
      ALTER TABLE stream_fields DROP COLUMN objects;
      ALTER TABLE stream_fields DROP COLUMN failed;
      ALTER TABLE stream_fields DROP COLUMN times;",
+    // 19 -- an issue's facts kept under its condition's name (`warnings::Fact`), the one name the log and the
+    // catalog give it. Where a fact is held under both names, the one under the old name timed the issue, so it is
+    // kept and the other goes.
+    "CREATE TEMP TABLE renamed (old TEXT PRIMARY KEY, new TEXT NOT NULL);
+     INSERT INTO renamed (old, new) VALUES
+         ('source_blocked', 'sourceBlocked'),
+         ('source_refused', 'sourceRefused'),
+         ('source_waiting', 'sourceWaiting'),
+         ('source_unreachable', 'sourceUnreachable'),
+         ('destination_refusing', 'destinationRefusing'),
+         ('destination_unreachable', 'destinationUnreachable'),
+         ('source_rows_below', 'sourceRowsBelow'),
+         ('source_rows_above', 'sourceRowsAbove'),
+         ('group_not_deployed', 'groupNotDeployed'),
+         ('deploy_does_not_load', 'deployDoesNotLoad'),
+         ('deploy_breaks_schemas', 'deployBreaksSchemas');
+     DELETE FROM fact_clock WHERE EXISTS (
+         SELECT 1 FROM renamed r JOIN fact_clock o ON o.entry = r.old
+         WHERE r.new = fact_clock.entry AND o.subject = fact_clock.subject);
+     UPDATE fact_clock SET entry = (SELECT new FROM renamed WHERE old = fact_clock.entry)
+         WHERE entry IN (SELECT old FROM renamed);
+     DELETE FROM fact_history WHERE EXISTS (
+         SELECT 1 FROM renamed r JOIN fact_history o ON o.entry = r.old
+         WHERE r.new = fact_history.entry AND o.subject = fact_history.subject
+             AND o.started_ms = fact_history.started_ms);
+     UPDATE fact_history SET entry = (SELECT new FROM renamed WHERE old = fact_history.entry)
+         WHERE entry IN (SELECT old FROM renamed);
+     DROP TABLE renamed;",
 ];
 
 /// Gives each log a build before lines had types wrote, before step 12 or after a rollback to it, its class and
@@ -1833,7 +1861,7 @@ impl RegistryStore {
         // source's gap learns a year of quiet spells, less those it warned through (`throughput`).
         let about_a_source: Vec<String> = super::warnings::SOURCE_SPANS
             .iter()
-            .map(|(entry, _, _)| format!("'{entry}'"))
+            .map(|(condition, _)| format!("'{}'", condition.name()))
             .collect();
         tx.execute(
             &format!(
@@ -3127,6 +3155,51 @@ mod tests {
                 .unwrap()
             })
             .collect()
+    }
+
+    /// Step 19 keeps an issue's facts under its condition's name, with their starts, ends and reasons. Where the
+    /// issue's own name already held a fact for the subject, the one under the old name stays.
+    #[test]
+    fn a_store_at_step_18_keeps_its_facts_under_their_conditions_names() {
+        let path = temp_path("step-18");
+        {
+            let mut conn = Connection::open(&path).unwrap();
+            super::super::steps::upgrade_sqlite(&mut conn, "registry.db", &STEPS[..18]).unwrap();
+            conn.execute_batch(
+                "INSERT INTO fact_clock (entry, subject, started_ms, reason) VALUES
+                     ('source_rows_below', 's', 1000, 'why'),
+                     ('group_not_deployed', 'w1', 2000, NULL),
+                     ('groupNotDeployed', 'w1', 5000, NULL),
+                     ('sender_rows_below', 'x', 3000, NULL);
+                 INSERT INTO fact_history (entry, subject, started_ms, ended_ms, reason) VALUES
+                     ('destination_refusing', 'd', 100, 200, NULL),
+                     ('deploy_breaks_schemas', 't', 300, 400, NULL),
+                     ('deployBreaksSchemas', 't', 300, 450, NULL);",
+            )
+            .unwrap();
+        }
+        let store = RegistryStore::open(&path).unwrap();
+        let mut clock = store.load_fact_clock().unwrap();
+        clock.sort();
+        assert_eq!(
+            clock,
+            [
+                ("groupNotDeployed".to_string(), "w1".to_string(), 2000),
+                ("sender_rows_below".to_string(), "x".to_string(), 3000),
+                ("sourceRowsBelow".to_string(), "s".to_string(), 1000),
+            ]
+        );
+        let spans = store.fact_spans(&["sourceRowsBelow"], "s", 0).unwrap();
+        assert_eq!(spans[0].reason.as_deref(), Some("why"));
+        let ended = |entry: &str, subject: &str| {
+            let spans = store.fact_spans(&[entry], subject, 0).unwrap();
+            spans.iter().map(|s| (s.started_ms, s.ended_ms)).collect::<Vec<_>>()
+        };
+        assert_eq!(ended("destinationRefusing", "d"), [(100, Some(200))]);
+        assert_eq!(ended("deployBreaksSchemas", "t"), [(300, Some(400))]);
+        assert!(!super::super::steps::is_additive(STEPS[18]), "a rename is breaking");
+        drop(store);
+        cleanup(&path);
     }
 
     /// What a Parser read and what each of its fields held is counted in its day rows alone.
@@ -4501,15 +4574,15 @@ mod tests {
     fn fact_clock_sync_inserts_new_and_removes_gone_facts() {
         let store = memory_store();
         store
-            .sync_fact_clock(&[], &[("source_blocked".to_string(), "7".to_string())], 1_000)
+            .sync_fact_clock(&[], &[("sourceBlocked".to_string(), "7".to_string())], 1_000)
             .unwrap();
         assert_eq!(
             store.load_fact_clock().unwrap(),
-            vec![("source_blocked".to_string(), "7".to_string(), 1_000)]
+            vec![("sourceBlocked".to_string(), "7".to_string(), 1_000)]
         );
 
         store
-            .sync_fact_clock(&[("source_blocked".to_string(), "7".to_string())], &[], 2_000)
+            .sync_fact_clock(&[("sourceBlocked".to_string(), "7".to_string())], &[], 2_000)
             .unwrap();
         assert!(store.load_fact_clock().unwrap().is_empty());
     }
@@ -4517,37 +4590,37 @@ mod tests {
     #[test]
     fn a_fact_that_ends_is_kept_with_its_span_until_the_last_tier_forgets_it() {
         let store = memory_store();
-        let fact = || vec![("destination_refusing".to_string(), "7".to_string())];
+        let fact = || vec![("destinationRefusing".to_string(), "7".to_string())];
         store.sync_fact_clock(&[], &fact(), 1_000).unwrap();
         store.sync_fact_clock(&fact(), &[], 2_000).unwrap();
         store.sync_fact_clock(&[], &fact(), 3_000).unwrap();
 
         let span = |started_ms, ended_ms| FactSpan {
-            entry: "destination_refusing".to_string(),
+            entry: "destinationRefusing".to_string(),
             started_ms,
             ended_ms,
             reason: None,
         };
         assert_eq!(
-            store.fact_spans(&["destination_refusing"], "7", 0).unwrap(),
+            store.fact_spans(&["destinationRefusing"], "7", 0).unwrap(),
             vec![span(1_000, Some(2_000)), span(3_000, None)],
             "the ended span and the active one, oldest first"
         );
         assert_eq!(
-            store.fact_spans(&["destination_refusing"], "7", 2_500).unwrap().len(),
+            store.fact_spans(&["destinationRefusing"], "7", 2_500).unwrap().len(),
             1,
             "one that ended before"
         );
         assert!(
             store
-                .fact_spans(&["destination_unreachable"], "7", 0)
+                .fact_spans(&["destinationUnreachable"], "7", 0)
                 .unwrap()
                 .is_empty(),
             "another entry"
         );
         store.maintain(2_000 + Tier::OneHour.retention_ms() + 1).unwrap();
         assert_eq!(
-            store.fact_spans(&["destination_refusing"], "7", 0).unwrap(),
+            store.fact_spans(&["destinationRefusing"], "7", 0).unwrap(),
             vec![span(3_000, None)],
             "past the last tier, an ended span is gone; an active one stays"
         );
@@ -4557,14 +4630,14 @@ mod tests {
     #[test]
     fn a_fact_keeps_the_reason_it_began_for() {
         let store = memory_store();
-        let fact = || vec![("source_rows_below".to_string(), "7".to_string())];
-        let reason = |r: &str| [("source_rows_below".to_string(), "7".to_string(), r.to_string())];
+        let fact = || vec![("sourceRowsBelow".to_string(), "7".to_string())];
+        let reason = |r: &str| [("sourceRowsBelow".to_string(), "7".to_string(), r.to_string())];
         store.keep_reasons(&reason("before")).unwrap();
         store.sync_fact_clock(&[], &fact(), 1_000).unwrap();
         store.keep_reasons(&reason("first")).unwrap();
         store.keep_reasons(&reason("second")).unwrap();
         let reasons = |store: &RegistryStore| -> Vec<Option<String>> {
-            let spans = store.fact_spans(&["source_rows_below"], "7", 0).unwrap();
+            let spans = store.fact_spans(&["sourceRowsBelow"], "7", 0).unwrap();
             spans.into_iter().map(|s| s.reason).collect()
         };
         assert_eq!(
@@ -4579,13 +4652,13 @@ mod tests {
     #[test]
     fn a_warning_about_a_source_is_kept_a_year() {
         let store = memory_store();
-        let fact = || vec![("source_blocked".to_string(), "7".to_string())];
+        let fact = || vec![("sourceBlocked".to_string(), "7".to_string())];
         store.sync_fact_clock(&[], &fact(), 1_000).unwrap();
         store.sync_fact_clock(&fact(), &[], 2_000).unwrap();
         store.maintain(2_000 + Tier::OneHour.retention_ms() + 1).unwrap();
-        assert_eq!(store.fact_spans(&["source_blocked"], "7", 0).unwrap().len(), 1);
+        assert_eq!(store.fact_spans(&["sourceBlocked"], "7", 0).unwrap().len(), 1);
         store.maintain(2_000 + YEAR_MS + 1).unwrap();
-        assert!(store.fact_spans(&["source_blocked"], "7", 0).unwrap().is_empty());
+        assert!(store.fact_spans(&["sourceBlocked"], "7", 0).unwrap().is_empty());
     }
 
     #[test]
@@ -4632,11 +4705,11 @@ mod tests {
     fn fact_clock_sync_does_not_overwrite_an_existing_start() {
         let store = memory_store();
         store
-            .sync_fact_clock(&[], &[("source_blocked".to_string(), "7".to_string())], 1_000)
+            .sync_fact_clock(&[], &[("sourceBlocked".to_string(), "7".to_string())], 1_000)
             .unwrap();
         // Inserted again, as `Registry::observe_facts` would while the fact is still active.
         store
-            .sync_fact_clock(&[], &[("source_blocked".to_string(), "7".to_string())], 9_000)
+            .sync_fact_clock(&[], &[("sourceBlocked".to_string(), "7".to_string())], 9_000)
             .unwrap();
         assert_eq!(store.load_fact_clock().unwrap()[0].2, 1_000);
     }
@@ -4648,7 +4721,7 @@ mod tests {
             let store = RegistryStore::open(&path).unwrap();
             store.record_delta("smeltr_rows_polled_total", "k", 0, 5.0).unwrap();
             store
-                .sync_fact_clock(&[], &[("source_blocked".to_string(), "7".to_string())], 1_000)
+                .sync_fact_clock(&[], &[("sourceBlocked".to_string(), "7".to_string())], 1_000)
                 .unwrap();
         }
         let store = RegistryStore::open(&path).unwrap();
@@ -4658,7 +4731,7 @@ mod tests {
         );
         assert_eq!(
             store.load_fact_clock().unwrap(),
-            vec![("source_blocked".to_string(), "7".to_string(), 1_000)]
+            vec![("sourceBlocked".to_string(), "7".to_string(), 1_000)]
         );
         cleanup(&path);
     }

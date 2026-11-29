@@ -2936,23 +2936,31 @@ mod tests {
         );
     }
 
-    /// The JSON of a destination of `kind`, a kind that takes `zoneUrls`, with its `url` and then `extra`, as
+    /// A kind that takes `zoneUrls`, and the fields it needs besides them.
+    type Zoned = (&'static str, &'static str);
+    const SPLUNK_HEC: Zoned = (
+        "splunkHec",
+        r#""url": "https://es:9200", "token": {"secret": "hec", "version": 1}"#,
+    );
+    const OTLP: Zoned = ("otlp", r#""url": "https://es:9200""#);
+    /// Each kind that takes `zoneUrls`.
+    const ZONED: [Zoned; 5] = [
+        ("elasticsearch", r#""url": "https://es:9200", "defaultIndex": "rows""#),
+        SPLUNK_HEC,
+        ("http", r#""url": "https://es:9200""#),
+        ("prometheus", r#""url": "https://es:9200""#),
+        OTLP,
+    ];
+
+    /// The JSON of a destination of `kind` with `fields`, as [`ZONED`] lists them, and then `extra`, as
     /// `{"id": "d", ...}`.
-    fn zoned_destination(kind: &str, extra: &str) -> String {
-        let fields = match kind {
-            "elasticsearch" => r#""url": "https://es:9200", "defaultIndex": "rows""#,
-            "splunkHec" => r#""url": "https://es:9200", "token": {"secret": "hec", "version": 1}"#,
-            "http" | "prometheus" | "otlp" => r#""url": "https://es:9200""#,
-            _ => unreachable!("{kind} takes no zoneUrls"),
-        };
+    fn zoned_destination((kind, fields): Zoned, extra: &str) -> String {
         format!(r#"{{"id": "d", "type": "{kind}", {fields}, {extra}}}"#)
     }
 
-    const ZONED_KINDS: [&str; 5] = ["elasticsearch", "splunkHec", "http", "prometheus", "otlp"];
-
     #[test]
     fn a_zone_url_is_checked_like_the_url() {
-        for kind in ZONED_KINDS {
+        for kind in ZONED {
             for (zone_urls, expect) in [
                 (r#"{" ": "https://es-a:9200"}"#, "names a zone by a blank name"),
                 (r#"{"us-east-1a": " "}"#, "has no URL for the zone"),
@@ -2973,7 +2981,7 @@ mod tests {
         for path in ["/v1/logs", "/v1/metrics/", "/v1/traces"] {
             let mut file: FileConfig = serde_json::from_str(example_json()).unwrap();
             let d = zoned_destination(
-                "otlp",
+                OTLP,
                 &format!(r#""zoneUrls": {{"us-east-1a": "https://es-a:4318{path}"}}"#),
             );
             file.destinations.push(serde_json::from_str(&d).unwrap());
@@ -3038,11 +3046,28 @@ mod tests {
         );
     }
 
+    /// A zone's Splunk HEC address is refused when it names a collector endpoint, as `url` is.
+    #[test]
+    fn a_splunk_zone_url_names_no_collector_endpoint() {
+        let mut file: FileConfig = serde_json::from_str(example_json()).unwrap();
+        let d = zoned_destination(
+            SPLUNK_HEC,
+            r#""zoneUrls": {"us-east-1a": "https://hec-a:8088/services/collector/event"}"#,
+        );
+        file.destinations.push(serde_json::from_str(&d).unwrap());
+        let errors = validation_errors(file);
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("names a collector endpoint") && e.contains("\"https://hec-a:8088\"")),
+            "{d}: {errors:?}"
+        );
+    }
+
     /// A worker sends to its own zone's address, and to `url` when its zone has none or it has no zone.
     #[test]
     fn a_worker_takes_its_own_zones_url() {
-        use crate::io::settings::{DestinationKind as K, OtlpDestinationConfig};
-        for kind in ZONED_KINDS {
+        for kind in ZONED {
             let mut file: FileConfig = serde_json::from_str(example_json()).unwrap();
             let d = zoned_destination(
                 kind,
@@ -3052,24 +3077,17 @@ mod tests {
             let loaded = load_str(&serde_json::to_string(&file).unwrap()).unwrap_or_else(|e| panic!("{d}: {e}"));
             let at = loaded.topology.destinations.iter().find(|d| d.name == "d").unwrap();
             for (zone, expect) in [
-                (Some("us-east-1b"), "https://es-b:9200"),
-                (Some("eu-west-1a"), "https://es:9200"),
-                (None, "https://es:9200"),
+                (Some("us-east-1b"), "https://es-b:9200/"),
+                (Some("eu-west-1a"), "https://es:9200/"),
+                (None, "https://es:9200/"),
             ] {
                 let mut taken = at.kind.clone();
                 taken.take_zone(zone);
-                let (url, zone_urls) = match &taken {
-                    K::Elasticsearch(c) => (&c.url, &c.zone_urls),
-                    K::SplunkHec(c) => (&c.url, &c.zone_urls),
-                    K::Http(c) | K::Otlp(OtlpDestinationConfig { http: c, .. }) => (&c.url, &c.zone_urls),
-                    K::Prometheus(c) => (&c.url, &c.zone_urls),
-                    other => unreachable!("{other:?}"),
-                };
+                let address = taken.address_mut().unwrap_or_else(|| panic!("{d} has no address"));
                 assert_eq!(
-                    // Some kinds load a `url` parsed, which ends a bare host in `/`.
-                    (url.trim_end_matches('/'), zone_urls.len()),
+                    (address.url.as_str(), address.zone_urls.len()),
                     (expect, 0),
-                    "{kind} in {zone:?}"
+                    "{d} in {zone:?}"
                 );
             }
         }

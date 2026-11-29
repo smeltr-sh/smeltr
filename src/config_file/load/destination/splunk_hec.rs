@@ -1,16 +1,13 @@
 use super::super::shared::*;
 use super::DestinationSpec;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SplunkHecDestinationDto {
-    /// The collector's base address; the destination adds the endpoint paths itself.
-    url: String,
-    /// Zone -> the address a worker in that zone sends to instead of `url`.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    zone_urls: BTreeMap<String, String>,
+    /// The collector's base address, and each zone's.
+    #[serde(flatten)]
+    address: AddressDto,
     /// The credential holding the HEC token, never the token itself.
     token: SecretRefDto,
     /// Where a row with no `__destination.index` goes. Absent leaves the token's own default index. The raw
@@ -56,8 +53,7 @@ pub struct SplunkHecDestinationDto {
 impl DestinationSpec for SplunkHecDestinationDto {
     fn check(&self, d: &DestinationDto, errors: &mut ItemErrors<'_>) {
         let Self {
-            url,
-            zone_urls,
+            address,
             index,
             sourcetype,
             source,
@@ -91,9 +87,7 @@ impl DestinationSpec for SplunkHecDestinationDto {
         check_http_delivery(
             &HttpDelivery {
                 id: &d.id,
-                url,
-                url_field: "url",
-                zone_urls: Some(zone_urls),
+                address: Addressed::Zoned(address),
                 request_field: "maxRequestBytes",
                 tls,
                 in_flight: Some(*in_flight),
@@ -109,13 +103,15 @@ impl DestinationSpec for SplunkHecDestinationDto {
         );
         // The event and ack paths are joined to the base address, so a pasted endpoint would get its path
         // twice and every request a 404.
-        if let Some(at) = url.find("/services/collector") {
-            errors.at("url").push(format!(
-                "destination {:?} is reached at {url:?}, which names a collector endpoint. Give the base \
+        for (field, url) in address.urls() {
+            if let Some(at) = url.find("/services/collector") {
+                errors.at(field).push(format!(
+                    "destination {:?} is reached at {url:?}, which names a collector endpoint. Give the base \
                      address, {:?}: the destination adds the endpoint itself",
-                d.id,
-                &url[..at]
-            ));
+                    d.id,
+                    &url[..at]
+                ));
+            }
         }
         // Unset is the way to say "none"; an empty one is a field left half-filled.
         for (what, value) in [
@@ -136,8 +132,7 @@ impl DestinationSpec for SplunkHecDestinationDto {
     fn to_kind(&self) -> DestinationKind {
         let Self {
             unknown: _,
-            url,
-            zone_urls,
+            address,
             token,
             index,
             sourcetype,
@@ -156,8 +151,7 @@ impl DestinationSpec for SplunkHecDestinationDto {
         } = self;
         DestinationKind::SplunkHec(SplunkHecDestinationConfig {
             payload: to_payload(*format, field),
-            url: url.clone(),
-            zone_urls: zone_urls.clone(),
+            address: address.to_address(),
             token: to_secret_ref(token),
             index: index.clone(),
             sourcetype: sourcetype.clone(),
@@ -178,9 +172,7 @@ impl DestinationSpec for SplunkHecDestinationDto {
     }
 
     fn urls(&self) -> Vec<(&'static str, &str)> {
-        std::iter::once(("url", self.url.as_str()))
-            .chain(self.zone_urls.values().map(|u| ("zoneUrls", u.as_str())))
-            .collect()
+        self.address.urls().collect()
     }
 
     fn secrets(&self) -> Vec<(&'static str, &SecretRefDto)> {

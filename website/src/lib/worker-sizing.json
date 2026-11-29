@@ -97,7 +97,7 @@
       "least": "one batch",
       "most": "what is left",
       "each": "destination",
-      "what": "Rows sent and not yet acknowledged. Kafka holds twice its queue, for its client's own copy. `bufferBytes` fixes it."
+      "what": "Rows not yet delivered. A Kafka destination also counts its client's copies of them."
     },
     {
       "id": "senders",
