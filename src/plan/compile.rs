@@ -3955,7 +3955,7 @@ impl Compiler<'_> {
         self.scope_marks.pop();
     }
 
-    /// Compile one statement under `here`'s guard. An error with no place of its own is the statement's.
+    /// Compile one statement under `here`'s guard. An error with no place of its own takes the statement's.
     fn statement(&mut self, stmt: &Stmt, here: Here) {
         let before = self.errors.len();
         self.statement_parts(stmt, here);

@@ -418,7 +418,7 @@ impl Stmt {
     }
 
     /// Where an error about this statement, rather than one of its expressions, is shown: the name it writes, or the
-    /// condition or expression it is built around. `None` for a block, which is about its statements.
+    /// condition or expression it is built around. `None` for a block, whose errors belong to its statements.
     pub(crate) fn head_span(&self) -> Option<Span> {
         match self {
             Stmt::Assign { target_span: s, .. }
