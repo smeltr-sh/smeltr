@@ -126,7 +126,7 @@ fn unprocessable_block_reason(rows: usize, why: &str) -> String {
 pub const MAX_IN_FLIGHT: usize = 4;
 
 /// What one outstanding batch costs the commit tracker, at most: its entry and its offsets. Each outstanding batch is
-/// charged this much against the reader's byte budget, so batches that read nothing stop it too. The charge is kept apart from what the batches read: a destination that finishes a file when its buffer
+/// charged this much against the reader's byte budget, so batches that read nothing still stop the reader. The charge is kept apart from what the batches read: a destination that finishes a file when its buffer
 /// fills must see the reader reach that much.
 pub const TRACKED_BYTES: usize = 1024;
 
