@@ -393,10 +393,10 @@ pub(crate) fn open(
     let protocol = Elastic::new(c.default_index.clone())
         .with_action(c.action)
         .with_unwritten(Unwritten::new(metrics.clone(), d.id, name));
-    let make = || transport(&c.url, auth.clone(), &config).compressing(c.gzip);
+    let make = || transport(&c.address.url, auth.clone(), &config).compressing(c.gzip);
     Ok(match &c.sniff {
         Some(sniff) => {
-            let nodes = Nodes::new(&c.url, sniff, auth.clone(), &config, name.to_string());
+            let nodes = Nodes::new(&c.address.url, sniff, auth.clone(), &config, name.to_string());
             sending(|| Sniffing::new(nodes.clone(), make()), protocol, c, d, metrics)
         }
         None => sending(make, protocol, c, d, metrics),

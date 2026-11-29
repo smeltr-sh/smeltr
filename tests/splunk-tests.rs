@@ -11,7 +11,7 @@ use std::time::Duration;
 use crate::harness::destination::send_and_wait;
 use smeltr::io::http::{HttpDestination, HttpDestinationBuilder, Response, Transport, agent_config};
 use smeltr::io::secrets::HeldSecrets;
-use smeltr::io::settings::{Acknowledgement, Endpoint, SecretRef, SplunkHecDestinationConfig};
+use smeltr::io::settings::{Acknowledgement, Address, Endpoint, SecretRef, SplunkHecDestinationConfig};
 use smeltr::io::splunk::{Collector, Hec, transport, write_epoch_seconds};
 use smeltr::io::{IoError, OwnedRecord, Rejection};
 use smeltr::plan::config::Payload;
@@ -23,8 +23,7 @@ const SUCCESS: &str = r#"{"text":"Success","code":0}"#;
 fn config(url: &str, acknowledgement: Acknowledgement) -> SplunkHecDestinationConfig {
     SplunkHecDestinationConfig {
         payload: smeltr::plan::config::Payload::Record,
-        zone_urls: Default::default(),
-        url: url.to_string(),
+        address: Address::new(url),
         token: SecretRef::LeaderStored {
             name: "hec-token".to_string(),
             version: 1,
@@ -250,7 +249,10 @@ fn the_raw_endpoint_sends_lines_under_the_destination_s_fields() {
     // answer it wants.
     let (url, served) = collector(1, "");
     let agent = agent_config(None, &HeldSecrets::default()).unwrap();
-    let c = SplunkHecDestinationConfig { url, ..c };
+    let c = SplunkHecDestinationConfig {
+        address: Address::new(url),
+        ..c
+    };
     let mut t = transport(&c, "t", &agent);
     let e = t.post(path, b"x", Duration::from_secs(5)).unwrap_err();
     assert!(e.to_string().contains("indexer acknowledgement on"), "{e}");

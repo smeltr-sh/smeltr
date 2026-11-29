@@ -28,13 +28,13 @@ use smeltr::io::http::{
 use smeltr::io::otlp::Encoding;
 use smeltr::io::otlp::export::Otlp;
 use smeltr::io::secrets::HeldSecrets;
-use smeltr::io::settings::{DestinationKind, HttpDestinationConfig, OtlpDestinationConfig};
+use smeltr::io::settings::{Address, DestinationKind, HttpDestinationConfig, OtlpDestinationConfig};
 use smeltr::io::{IoError, OwnedRecord, Rejection, Source, SourceRecord, http_post};
 use smeltr::plan::config::Payload;
 use smeltr::plan::fields::Signal;
 
 use crate::certs;
-use crate::harness::destination::{self, send_and_wait};
+use crate::harness::destination::{self, Taken, send_and_wait};
 use crate::harness::docker::{Container, Scratch, container_logs, share};
 use crate::harness::fuzz::{self, Coverage, Rng};
 use crate::harness::receiver::{commit, free_loopback};
@@ -161,7 +161,7 @@ fn size(rng: &mut Rng) -> Value {
 
 /// A system with one OTLP destination of random settings, and the settings it sets. Half the systems take every
 /// setting from values the check passes, so valid ones are reached as often as refused ones.
-fn random_system(rng: &mut Rng, authority: &str) -> (String, Vec<String>, Taken) {
+fn random_system(rng: &mut Rng, authority: &str) -> (String, Vec<String>, Option<Taken>) {
     let wild = rng.chance(2);
     // Whether this setting may be anything at all.
     let loose = |rng: &mut Rng| wild && rng.chance(2);
@@ -176,7 +176,7 @@ fn random_system(rng: &mut Rng, authority: &str) -> (String, Vec<String>, Taken)
         d.insert("url".into(), json!(rng.pick(&URLS[..2])));
     }
     // Each zone's address is checked as `url` is, and a worker takes its own: the drawn `url` is where rows go.
-    let mut taken = Taken::default();
+    let mut taken = None;
     if rng.chance(3) {
         if loose(rng) {
             if rng.chance(2) {
@@ -193,16 +193,8 @@ fn random_system(rng: &mut Rng, authority: &str) -> (String, Vec<String>, Taken)
                 );
                 d.insert("zoneUrls".into(), zones);
             }
-        } else if let Some(url) = d.get("url").and_then(Value::as_str).map(str::to_string) {
-            let mut drawn = destination::Reached::default();
-            let zone = destination::draw_zones(rng, &mut drawn, &mut d);
-            taken = Taken {
-                zone,
-                url: Some(url),
-                drawn: ["own", "other", "noZone"]
-                    .into_iter()
-                    .find(|outcome| drawn.reached(&format!("zoneUrls.{outcome}"))),
-            };
+        } else {
+            taken = destination::draw_taken(rng, &mut d);
         }
     }
     if rng.chance(2) {
@@ -345,21 +337,10 @@ fn random_system(rng: &mut Rng, authority: &str) -> (String, Vec<String>, Taken)
         "pipelines": [{"id": "p", "name": "p", "steps": []}],
         "routes": [{"id": "r", "source": "s", "pipeline": "p", "deliver": [{"to": ["collector"]}]}],
     });
-    if let Some(outcome) = taken.drawn {
-        set.push(format!("zoneUrls {outcome}"));
+    if let Some(taken) = &taken {
+        set.push(format!("zoneUrls {}", taken.outcome));
     }
     (system.to_string(), set, taken)
-}
-
-/// The zone of the worker that runs a drawn destination, and the address it must send to there.
-#[derive(Default)]
-struct Taken {
-    zone: Option<&'static str>,
-    /// The address the worker must send to: the drawn `url`, which `draw_zones` may move to the worker's own zone
-    /// in `zoneUrls`. `None` where no `zoneUrls` were drawn.
-    url: Option<String>,
-    /// Which way the worker's zone was drawn: `own`, `other` or `noZone` (`destination::draw_zones`).
-    drawn: Option<&'static str>,
 }
 
 /// How far a bundle's settings got.
@@ -386,7 +367,7 @@ fn sample(signal: Signal) -> &'static [u8] {
 
 /// Checks `json` as a save does and, where it passes, loads it, builds its destination and its transport, and
 /// delivers one row through the destination to a service that takes it.
-fn settle(json: &str, secrets: &HeldSecrets, taken: &Taken) -> Result<Reached, String> {
+fn settle(json: &str, secrets: &HeldSecrets, taken: Option<&Taken>) -> Result<Reached, String> {
     let Ok(file) = serde_json::from_str::<smeltr::config_file::FileConfig>(json) else {
         return Ok(Reached::Unparsed);
     };
@@ -399,16 +380,16 @@ fn settle(json: &str, secrets: &HeldSecrets, taken: &Taken) -> Result<Reached, S
     let destination = &system.topology.destinations[0];
     // What the worker runs: its own zone's address, taken at deploy.
     let mut kind = destination.kind.clone();
-    kind.take_zone(taken.zone);
+    kind.take_zone(taken.and_then(|t| t.zone));
     let DestinationKind::Otlp(c) = &kind else {
         return Err(format!("loads as {kind:?}"));
     };
-    if let Some(url) = &taken.url {
-        let expect = reqwest::Url::parse(url.trim()).map_or_else(|_| url.trim().to_string(), String::from);
-        if c.http.url != expect {
+    if let Some(taken) = taken {
+        let expect = taken.expected_url();
+        if c.http.address.url != expect {
             return Err(format!(
                 "a worker in zone {:?} sends to {}, not {expect}",
-                taken.zone, c.http.url
+                taken.zone, c.http.address.url
             ));
         }
     }
@@ -524,7 +505,7 @@ fn random_settings_are_refused_or_build_a_destination_that_delivers() {
     fuzz::run(1..10_000, |seed| {
         let mut rng = Rng::seeded(seed);
         let (json, set, taken) = random_system(&mut rng, &authority.pem);
-        let reached = match catch_unwind(AssertUnwindSafe(|| settle(&json, &secrets, &taken))) {
+        let reached = match catch_unwind(AssertUnwindSafe(|| settle(&json, &secrets, taken.as_ref()))) {
             Ok(Ok(reached)) => reached,
             Ok(Err(e)) => return Err(format!("{e}\n{json}")),
             Err(_) => return Err(format!("panicked on {json}")),
@@ -848,8 +829,7 @@ fn fuzz_one(seed: u64, receivers: &mut [Ends], coverage: &mut Coverage) -> Resul
     };
     let config = OtlpDestinationConfig {
         http: HttpDestinationConfig {
-            url: "http://collector:4318".into(),
-            zone_urls: Default::default(),
+            address: Address::new("http://collector:4318"),
             body: Default::default(),
             payload: Payload::Record,
             newlines: Default::default(),
@@ -868,7 +848,7 @@ fn fuzz_one(seed: u64, receivers: &mut [Ends], coverage: &mut Coverage) -> Resul
     );
     let mut to_second = http_post::transport_as(
         &HttpDestinationConfig {
-            url: format!("http://{to}"),
+            address: Address::new(format!("http://{to}")),
             ..config.http.clone()
         },
         Encoding::Protobuf.content_type(),
