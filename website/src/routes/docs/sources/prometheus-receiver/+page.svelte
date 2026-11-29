@@ -68,7 +68,7 @@ job = attributes["job"] as str;`;
   <ProductScreenshot
     source="prometheus-receiver-source-form"
     height={2000}
-    crop={{ x: 608, y: 638, width: 1664, height: 724 }}
+    crop={{ x: 608, y: 490, width: 1664, height: 1020 }}
     alt="The Prometheus receiver form on the Sources page: id prometheus, port 9090, no tokens yet."
     caption="The same source in the Sources page's add dialog, before you add its token and certificate."
   />

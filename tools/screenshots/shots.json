@@ -182,7 +182,7 @@
     "scope": "apps",
     "branch": "work",
     "themes": ["light", "dark"],
-    "height": 1050,
+    "height": 1300,
     "steps": [
       { "delay": 2500 },
       { "text": "+ Add source" },
@@ -201,7 +201,7 @@
     "scope": "apps",
     "branch": "work",
     "themes": ["light", "dark"],
-    "height": 1050,
+    "height": 1300,
     "steps": [
       { "delay": 2500 },
       { "text": "+ Add source" },
@@ -224,7 +224,7 @@
     "scope": "apps",
     "branch": "work",
     "themes": ["light", "dark"],
-    "height": 1050,
+    "height": 1300,
     "steps": [
       { "delay": 2500 },
       { "text": "+ Add source" },
@@ -248,7 +248,7 @@
     "scope": "apps",
     "branch": "work",
     "themes": ["light", "dark"],
-    "height": 1050,
+    "height": 1300,
     "steps": [
       { "delay": 2500 },
       { "text": "+ Add source" },
@@ -488,7 +488,7 @@
     "scope": "apps",
     "branch": "work",
     "themes": ["light", "dark"],
-    "height": 1400,
+    "height": 1500,
     "steps": [
       { "delay": 2500 },
       { "text": "+ Add source" },
@@ -613,7 +613,7 @@
     "scope": "apps",
     "branch": "work",
     "themes": ["light", "dark"],
-    "height": 1100,
+    "height": 1300,
     "steps": [
       { "delay": 2500 },
       { "text": "+ Add source" },
@@ -622,10 +622,10 @@
       { "fill": ["dialog label:has(> .name :text-is('id')) input", "auth-events"] },
       { "fill": ["dialog label:has(> .name :text-is('host')) input", "db.internal"] },
       { "fill": ["dialog label:has(> .name :text-is('database')) input", "auth"] },
-      { "fill": ["dialog label:has(> .name:text-matches('^user')) input", "smeltr_reader"] },
+      { "fill": ["dialog label:has(> .name :text-matches('^user')) input", "smeltr_reader"] },
       {
         "fill": [
-          "dialog [role=group]:has(> .name:text-matches('^query')) textarea",
+          "dialog [role=group]:has(> .name :text-matches('^query')) textarea",
           "SELECT event_id, occurred_at, user_name FROM auth.events"
         ]
       },
@@ -639,7 +639,7 @@
     "scope": "apps",
     "branch": "work",
     "themes": ["light", "dark"],
-    "height": 1100,
+    "height": 1300,
     "steps": [
       { "delay": 2500 },
       { "text": "+ Add source" },
@@ -648,10 +648,10 @@
       { "fill": ["dialog label:has(> .name :text-is('id')) input", "auth-events"] },
       { "fill": ["dialog label:has(> .name :text-is('host')) input", "db.internal"] },
       { "fill": ["dialog label:has(> .name :text-is('database')) input", "auth"] },
-      { "fill": ["dialog label:has(> .name:text-matches('^user')) input", "smeltr_reader"] },
+      { "fill": ["dialog label:has(> .name :text-matches('^user')) input", "smeltr_reader"] },
       {
         "fill": [
-          "dialog [role=group]:has(> .name:text-matches('^query')) textarea",
+          "dialog [role=group]:has(> .name :text-matches('^query')) textarea",
           "SELECT event_id, occurred_at, user_name FROM events"
         ]
       },

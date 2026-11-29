@@ -84,7 +84,7 @@ export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer%20$OTEL_TOKEN"`;
   <ProductScreenshot
     source="otlp-receiver-source-form"
     height={2000}
-    crop={{ x: 608, y: 552, width: 1664, height: 896 }}
+    crop={{ x: 608, y: 424, width: 1664, height: 1152 }}
     alt="The OTLP receiver form on the Sources page: id otel-logs, port 4318, signal logs, no tokens yet."
     caption="The same source in the Sources page's add dialog, before you add its token and certificate."
   />

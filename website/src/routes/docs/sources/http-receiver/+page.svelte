@@ -48,7 +48,7 @@
   <ProductScreenshot
     source="http-receiver-source-form"
     height={2000}
-    crop={{ x: 608, y: 486, width: 1664, height: 1028 }}
+    crop={{ x: 608, y: 292, width: 1664, height: 1416 }}
     alt="The HTTP receiver form on the Sources page: id ci-hooks, port 8088, path /hooks/ci, framing one per line, no tokens yet."
     caption="The same source in the Sources page's add dialog, before you add its token and certificate."
   />
