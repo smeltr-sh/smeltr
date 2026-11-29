@@ -49,7 +49,7 @@
   <ProductScreenshot
     source="capture-form"
     height={1800}
-    crop={{ x: 608, y: 516, width: 1664, height: 768 }}
+    crop={{ x: 608, y: 452, width: 1664, height: 896 }}
     alt="Capture setup with the Network security group, panw-firewalls source, a raw-text filter, a 200-record limit, a 30-second limit, and Start."
     caption="Choose a capture target, narrow the sample with an optional filter, and set record and time limits before starting."
   />
@@ -88,7 +88,7 @@
   <ProductScreenshot
     source="capture-running"
     height={2200}
-    crop={{ x: 992, y: 1204, width: 896, height: 872 }}
+    crop={{ x: 608, y: 62, width: 1664, height: 2076 }}
     alt="Capture in progress, showing incoming firewall records from two workers, the record limit, time remaining, and Stop capture button."
     caption="Capture in progress using sample traffic. Worker counts show where the records came from; select a worker to inspect its records."
   />

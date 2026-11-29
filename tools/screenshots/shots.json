@@ -5,7 +5,8 @@
     "themes": ["light", "dark"],
     "full": true,
     "delay": 2500,
-    "steps": [{ "delay": 2500 }, { "text": "15m" }, { "delay": 3000 }]
+    "steps": [{ "delay": 2500 }, { "click": "button[aria-label='Chart range'] >> nth=0" },
+      { "text": "10 min" }, { "delay": 3000 }]
   },
   { "name": "03-logs", "hash": "#/status/logs", "themes": ["light", "dark"], "delay": 2500 },
   {
@@ -74,7 +75,9 @@
       { "delay": 500 },
       { "card": 4, "expand": true, "diff": true },
       { "delay": 2500 },
-      { "text": "Changed only" },
+      { "click": "button[aria-label='View']" },
+      { "text": "Only changed fields" },
+      { "press": "Escape" },
       { "delay": 800 },
       { "click": "button[aria-label='row 0']" },
       { "click": "button[aria-label='row 2']" },
@@ -133,7 +136,9 @@
       { "delay": 500 },
       { "card": 2, "expand": true, "diff": true },
       { "delay": 2500 },
-      { "text": "Changed only" },
+      { "click": "button[aria-label='View']" },
+      { "text": "Only changed fields" },
+      { "press": "Escape" },
       { "delay": 800 },
       { "click": "button[aria-label='row 3']" },
       { "click": "button[aria-label='row 6']" },
@@ -795,7 +800,7 @@
     "delay": 2000,
     "steps": [
       { "delay": 2000 },
-      { "click": "button[aria-label='Choose a sample']" },
+      { "click": "button[aria-label^='Choose a sample']" },
       { "text": "Storefront access log" },
       { "text": "Run" },
       { "delay": 3000 }
@@ -810,7 +815,7 @@
     "delay": 2000,
     "steps": [
       { "delay": 2000 },
-      { "click": "button[aria-label='Choose a sample']" },
+      { "click": "button[aria-label^='Choose a sample']" },
       { "text": "FortiGate forward traffic" },
       { "text": "Run" },
       { "delay": 3000 }
@@ -834,18 +839,18 @@
     "themes": ["light", "dark"],
     "steps": [
       { "delay": 1500 },
-      { "text": "Add sample" },
+      { "text": "+ Add sample" },
       { "click": "dialog button.tile:has-text('Capture')" },
-      { "select": ["dialog label:has(> .name :text-is('Group')) select", "network"] },
+      { "select": ["dialog label:has(> .name :text-is('Worker group')) select", "network"] },
       { "select": ["dialog label:has(> .name :text-is('Capture target')) select", "panw-firewalls"] },
       {
         "fill": [
-          "dialog label:has(> .name :text-is('Keep records where')) input",
+          "dialog >> internal:role=textbox[name=\"Keep records where\"s]",
           "_raw.includes(\"block-high-risk-apps\")"
         ]
       },
       { "fill": ["dialog input[aria-label='records']", "200"] },
-      { "text": "Leave it empty to keep everything." }
+      { "blur": true }
     ]
   },
   {
@@ -854,18 +859,17 @@
     "hash": "#/build",
     "scope": "network",
     "branch": "work",
-    "height": 1640,
-    "clip": { "x": 0, "y": 0, "width": 1440, "height": 1100 },
+    "height": 1100,
     "themes": ["light", "dark"],
     "steps": [
       { "delay": 1500 },
-      { "text": "Add sample" },
+      { "text": "+ Add sample" },
       { "click": "dialog button.tile:has-text('Capture')" },
-      { "select": ["dialog label:has(> .name :text-is('Group')) select", "network"] },
+      { "select": ["dialog label:has(> .name :text-is('Worker group')) select", "network"] },
       { "select": ["dialog label:has(> .name :text-is('Capture target')) select", "panw-firewalls"] },
       {
         "fill": [
-          "dialog label:has(> .name :text-is('Keep records where')) input",
+          "dialog >> internal:role=textbox[name=\"Keep records where\"s]",
           "_raw.includes(\"block-high-risk-apps\")"
         ]
       },
@@ -884,19 +888,19 @@
     "themes": ["light", "dark"],
     "steps": [
       { "delay": 1500 },
-      { "text": "Add sample" },
+      { "text": "+ Add sample" },
       { "click": "dialog button.tile:has-text('Capture')" },
-      { "select": ["dialog label:has(> .name :text-is('Group')) select", "network"] },
+      { "select": ["dialog label:has(> .name :text-is('Worker group')) select", "network"] },
       { "select": ["dialog label:has(> .name :text-is('Capture target')) select", "panw-firewalls"] },
       {
         "fill": [
-          "dialog label:has(> .name :text-is('Keep records where')) input",
+          "dialog >> internal:role=textbox[name=\"Keep records where\"s]",
           "_raw.includes(\"block-high-risk-apps\")"
         ]
       },
       { "fill": ["dialog input[aria-label='records']", "200"] },
       { "click": "dialog button[type=submit]:has-text('Start')" },
-      { "wait": "text=Save the capture" }
+      { "wait": "text=/Finished\\. \\d+ records/" }
     ]
   },
   {
