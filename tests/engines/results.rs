@@ -184,15 +184,17 @@ fn rows<'a>(
                         })
                 })
                 .collect();
+            let check_failed = (refused.iter())
+                .find(|r| same(r.0, (w, t)) && r.1 == e)
+                .map(|r| r.2.as_str());
             out.push(Row {
                 pipeline: w.name,
                 transport: t.label(),
                 engine: e.label(),
-                check_failed: (refused.iter())
-                    .find(|r| same(r.0, (w, t)) && r.1 == e)
-                    .map(|r| r.2.as_str()),
+                check_failed,
                 runs,
-                published: published(w, t, e),
+                // A row that failed its check published nothing this sweep; what its directory holds is older.
+                published: check_failed.map_or_else(|| published(w, t, e), |_| BTreeMap::new()),
             });
         }
     }
@@ -325,11 +327,14 @@ mod tests {
         let w = &WORKLOADS[0];
         let t = TRANSPORTS[0];
         let refused = vec![((w, t), Engine::Vector, "3 documents, want 4".to_string())];
-        let rows = rows(&[Engine::Vector], &[(w, t)], &[], &refused, 1, |_, _, _| {
-            BTreeMap::new()
-        });
+        let stale = |_: &Workload, _, _| BTreeMap::from([("vector.json".to_string(), "{}".to_string())]);
+        let rows = rows(&[Engine::Vector], &[(w, t)], &[], &refused, 1, stale);
         assert_eq!(rows[0].check_failed, Some("3 documents, want 4"));
         assert!(rows[0].runs.is_empty());
+        assert!(
+            rows[0].published.is_empty(),
+            "an older sweep's files are not this row's"
+        );
     }
 
     #[test]
