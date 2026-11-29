@@ -429,9 +429,6 @@ fn the_requests_a_destination_has_open_are_reported_and_only_when_it_opens_its_o
         ) -> Result<(Dispatched, Vec<smeltr::io::Rejection>), smeltr::io::IoError> {
             Ok((Dispatched::Complete, Vec::new()))
         }
-        fn flush(&mut self) -> Result<(), smeltr::io::IoError> {
-            Ok(())
-        }
         fn concurrency(&mut self) -> Option<usize> {
             *self.0.lock()
         }

@@ -28,7 +28,7 @@
 //!
 //! Every open file closes at the commit, so the batches a commit completes are exactly the ones delivered before it
 //! began. The commit happens when the interval has passed since the last one, when the bytes held since the last one
-//! reach [`commit_at`] of the egress budget, or when `flush` asks.
+//! reach [`commit_at`] of the egress budget, or once the destination is told to finish.
 
 use crate::io::settings::{Compression, GzipLevel};
 use crate::sync::Mutex;
@@ -505,23 +505,13 @@ struct Job {
     generation: u64,
 }
 
-/// What the egress thread sends the writer thread.
-enum Message {
-    Job(Job),
-    /// Commit now, and answer on the channel instead of the results channel.
-    Barrier(Sender<Result<Vec<BatchCompletion>, IoError>>),
-}
-
 pub struct FileDestination {
     format: Arc<dyn FileFormat>,
     partitioner: Arc<dyn Partitioner>,
     /// `None` once dropping has closed the channel, which ends the writer thread.
-    jobs: Option<SyncSender<Message>>,
+    jobs: Option<SyncSender<Job>>,
     results: Receiver<Result<Vec<BatchCompletion>, IoError>>,
     thread: Option<JoinHandle<()>>,
-    /// Completions a barrier `flush` collected, held for the next `poll_completions`; dropping them would leave
-    /// those batches uncommitted.
-    drained: Vec<BatchCompletion>,
     /// A failure `poll_completions` read beside completions it returned first, held for the next call.
     failed: Option<IoError>,
     /// Counts the failures reported to the caller; each job carries the count at its hand-over.
@@ -592,7 +582,6 @@ impl FileDestination {
             jobs: Some(jobs),
             results,
             thread: Some(thread),
-            drained: Vec::new(),
             failed: None,
             generation: 0,
             open_bytes,
@@ -654,39 +643,14 @@ impl Destination for FileDestination {
         }
         let jobs = self.jobs.as_ref().ok_or_else(|| self.stopped())?;
         let generation = self.generation;
-        jobs.send(Message::Job(Job {
+        jobs.send(Job {
             batch,
             groups,
             bytes,
             generation,
-        }))
+        })
         .map_err(|_| self.stopped())?;
         Ok((Dispatched::InFlight, refused))
-    }
-
-    /// Commits now and waits for it. `flush` cannot return the completions, so they are held for the next
-    /// `poll_completions`.
-    fn flush(&mut self) -> Result<(), IoError> {
-        let (reply, answer) = channel();
-        let jobs = self.jobs.as_ref().ok_or_else(|| self.stopped())?;
-        jobs.send(Message::Barrier(reply)).map_err(|_| self.stopped())?;
-        let answer = answer.recv().map_err(|_| self.stopped())?;
-        // The writer answered the barrier after every earlier commit's result was sent, so all of those are here.
-        let mut failed = None;
-        while let Ok(result) = self.results.try_recv() {
-            match result {
-                Ok(done) => self.drained.extend(done),
-                Err(e) => failed = Some(e),
-            }
-        }
-        match answer {
-            Ok(done) => self.drained.extend(done),
-            Err(e) => failed = Some(e),
-        }
-        match failed {
-            Some(e) => Err(self.report(e)),
-            None => Ok(()),
-        }
     }
 
     fn open_bytes(&self) -> Option<usize> {
@@ -699,12 +663,6 @@ impl Destination for FileDestination {
     }
 
     fn poll_completions(&mut self) -> Result<Vec<BatchCompletion>, IoError> {
-        // What a barrier saw land is reported before the writer is asked: a failure there would otherwise take it
-        // back.
-        let drained = std::mem::take(&mut self.drained);
-        if !drained.is_empty() {
-            return Ok(drained);
-        }
         if let Some(e) = self.failed.take() {
             return Err(self.report(e));
         }
@@ -838,8 +796,8 @@ struct Writer {
 }
 
 impl Writer {
-    fn run(&mut self, inbox: Receiver<Message>, reports: Sender<Result<Vec<BatchCompletion>, IoError>>) {
-        // A message taken from the inbox ahead of a commit, handled before any other.
+    fn run(&mut self, inbox: Receiver<Job>, reports: Sender<Result<Vec<BatchCompletion>, IoError>>) {
+        // A job taken from the inbox ahead of a commit, handled before any other.
         let mut next = None;
         loop {
             // Woken at least every `MEASURE_EVERY`, so a `finish` is seen. A finishing writer's commit is always due,
@@ -853,16 +811,12 @@ impl Writer {
                     .saturating_duration_since(Instant::now())
                     .min(MEASURE_EVERY),
             };
-            let message = match next.take() {
-                Some(message) => Ok(message),
+            let job = match next.take() {
+                Some(job) => Ok(job),
                 None => inbox.recv_timeout(wait),
             };
-            let failed = match message {
-                Ok(Message::Job(job)) => self.take(job).err(),
-                Ok(Message::Barrier(reply)) => {
-                    let _ = reply.send(self.commit());
-                    None
-                }
+            let failed = match job {
+                Ok(job) => self.take(job).err(),
                 Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => break,
             };
@@ -878,8 +832,8 @@ impl Writer {
             if due && !full && finishing {
                 // A finishing writer takes what is queued before it commits, so the queue lands as one commit rather
                 // than one per batch.
-                if let Ok(message) = inbox.try_recv() {
-                    next = Some(message);
+                if let Ok(job) = inbox.try_recv() {
+                    next = Some(job);
                     due = false;
                 }
             }

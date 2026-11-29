@@ -143,16 +143,18 @@ fn a_destination_under_a_certificate_delivers_to_a_broker_that_demands_one() {
     };
     let destination = DestinationConfig {
         tls: Some(tls),
-        // `flush` fails once a record sits undelivered this long. Short, so a refused handshake fails fast.
-        stall_after: Duration::from_secs(10),
         buffer_bytes: 16 * 1024 * 1024,
         ..crate::harness::destination(DestinationKind::Kafka(config))
     };
     let mut dest =
         smeltr::io::kafka::KafkaDestination::new(&destination, metrics(), &secrets, None).expect("open a destination");
     hand(&mut dest, &[OutgoingRecord::new(b"under-a-certificate")]);
-    dest.flush()
-        .expect("delivering a record needs a completed mutual-TLS handshake");
+    let done = crate::harness::fake::answered(&mut dest, 1).expect("the destination answers");
+    assert!(
+        done[0].undelivered.is_none(),
+        "delivering a record needs a completed mutual-TLS handshake: {:?}",
+        done[0].undelivered
+    );
 }
 
 /// Without this the test above could pass against a broker that asked for no certificate, which is the one way a

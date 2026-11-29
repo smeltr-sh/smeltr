@@ -285,18 +285,6 @@ impl<S: Sender> Pool<S> {
         }
     }
 
-    /// Wait for everything outstanding: the barrier, for `Destination::flush`. The completions are held for the next
-    /// `poll`.
-    pub fn drain(&mut self) -> Result<(), IoError> {
-        while self.outstanding > 0 {
-            match self.done.recv() {
-                Ok((batch, outcome)) => self.answered(batch, outcome),
-                Err(_) => return Err(IoError::transient("every destination sender thread has stopped")),
-            }
-        }
-        Ok(())
-    }
-
     pub fn outstanding(&self) -> usize {
         self.outstanding
     }

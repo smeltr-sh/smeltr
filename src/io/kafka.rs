@@ -1069,9 +1069,9 @@ impl Source for KafkaSource {
     }
 }
 
-/// Per-batch delivery accounting for the producer. `ProducerContext`'s default `delivery` callback is a no-op and
-/// `Producer::flush` returns once the queue is empty whether or not each message arrived; the runtime commits only once
-/// a batch is acknowledged (design doc, Runtime stages), so failures are recorded here.
+/// Per-batch delivery accounting for the producer. `ProducerContext`'s default `delivery` callback is a no-op, and the
+/// runtime commits only once a batch is acknowledged (design doc, Runtime stages), so each record's answer is recorded
+/// here.
 #[derive(Default)]
 struct Completion {
     /// Unreported records per send-sequence. Keyed by sequence rather than batch id: records are counted before they
@@ -1372,12 +1372,12 @@ impl ProducerContext for DeliveryTracker {
 
 /// A Kafka producer.
 ///
-/// `BaseProducer`, not `ThreadedProducer`: the threaded one's background poll races `flush`'s for the same delivery
-/// events. Nothing polls this producer except `send`, `poll_completions` and `flush`.
+/// `BaseProducer`, not `ThreadedProducer`: the threaded one's background poll races `poll_completions` for the same
+/// delivery events. Nothing polls this producer except `send` and `poll_completions`.
 pub struct KafkaDestination {
     producer: BaseProducer<DeliveryTracker>,
     default_topic: Arc<str>,
-    /// Budget for one `flush`, and for one record blocked on a full queue.
+    /// How long one record may wait on a full queue.
     stall_after: Duration,
     /// Shared with the producer's own `DeliveryTracker`.
     state: Arc<Mutex<Completion>>,
@@ -1871,31 +1871,6 @@ impl Destination for KafkaDestination {
         self.seq = self.seq.wrapping_add(1);
         self.poll(Duration::ZERO);
         Ok((Dispatched::InFlight, rejections))
-    }
-
-    fn flush(&mut self) -> Result<(), IoError> {
-        // Bounded: a flush that never returns is a consumer that never polls (`MAX_POLL_INTERVAL`). Timing out fails
-        // the tick; the batch stays uncommitted and is retried.
-        //
-        // Not `BaseProducer::flush`: it polls in 100ms slices and `poll` waits out each one, so every flush with
-        // anything in flight would cost at least 100ms.
-        let deadline = Instant::now() + self.stall_after;
-        while self.producer.in_flight_count() > 0 {
-            if Instant::now() >= deadline {
-                return Err(KafkaError::Flush(RDKafkaErrorCode::OperationTimedOut).into());
-            }
-            self.poll(Duration::from_millis(1));
-        }
-        // The barrier form: everything sent so far is reported, so settle whatever is still waiting. A record that
-        // failed comes back with its batch's completion.
-        let mut state = self.state.lock();
-        state.outstanding.clear();
-        state.abandoned.clear();
-        let sealed: Vec<Seq> = state.sealed.keys().copied().collect();
-        for seq in sealed {
-            state.settle(seq);
-        }
-        Ok(())
     }
 
     fn poll_completions(&mut self) -> Result<Vec<BatchCompletion>, IoError> {
@@ -3152,7 +3127,7 @@ mod tests {
                     default_topic: "failing-topic".to_string(),
                     service: crate::io::settings::KafkaService::Kafka,
                     // The two records of a batch go in one request, which the injected error answers, however late the
-                    // second is queued: `flush` sends them.
+                    // second is queued: the linger sends them together.
                     props: crate::io::settings::KafkaProps {
                         literal: vec![("linger.ms".to_string(), "1000".to_string())],
                         ..Default::default()
@@ -3172,8 +3147,7 @@ mod tests {
                 mock.request_errors(RDKafkaApiKey::Produce, &[error]);
             }
             dest.send(batch, Cow::Owned(rows(2))).unwrap();
-            dest.flush().unwrap();
-            let done = dest.poll_completions().expect("a failed record fails no poll");
+            let done = crate::fake::answered(&mut dest, 1).expect("a failed record fails no poll");
             assert_eq!(done.iter().map(|c| c.batch).collect::<Vec<_>>(), vec![batch]);
             let c = &done[0];
             (

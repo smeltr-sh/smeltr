@@ -105,7 +105,7 @@ fn produce_with(brokers: &str, topic: &str, n: usize, row: impl Fn(usize) -> Vec
         .map(|i| OwnedRecord::from(&OutgoingRecord::new(&row(i))))
         .collect();
     dest.send(0, Cow::Owned(rows)).expect("deliver");
-    dest.flush().expect("flush");
+    crate::harness::fake::answered(&mut dest, 1).expect("acknowledged");
 }
 
 /// A pipeline that parses and does a little work, so this measures more

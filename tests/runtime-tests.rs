@@ -2549,7 +2549,7 @@ fn an_unprocessable_destination_that_fails_holds_the_commit_until_it_takes_the_b
     );
     // `FakeDestination::send` flushes, so a flush that fails is a send the destination would not take.
     let dlq = FakeDestination::new();
-    dlq.fail_next_flushes(1);
+    dlq.fail_next_acknowledgments(1);
     w.add_destination(target(DestId::new(0), FakeDestination::new()));
     poison(&mut w);
     w.add_destination(target(DestId::new(1), dlq.clone()));
@@ -3074,7 +3074,7 @@ fn rows_a_dlq_takes_before_a_partial_failure_are_counted_salvaged() {
 fn a_rejection_reported_after_the_flush_is_counted_and_committed_past() {
     let src = FakeSource::new([record("a", 10, 0), record("b", 11, 0), record("c", 12, 0)]);
     let dest = FakeDestination::new();
-    dest.reject_on_flush(&[1]);
+    dest.reject_when_acknowledged(&[1]);
     let mut w = worker(plain_route(), vec![pipeline(0, vec![])], &src);
     w.add_destination(target_with(DestId::new(0), dest.clone(), Answer::Drop));
 
