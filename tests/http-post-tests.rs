@@ -13,14 +13,13 @@ use crate::harness::destination::send_and_wait;
 use smeltr::io::http::{HttpDestination, HttpDestinationBuilder, Response, Transport, agent_config};
 use smeltr::io::http_post::{Post, transport};
 use smeltr::io::secrets::HeldSecrets;
-use smeltr::io::settings::{DestinationKind, HttpDestinationConfig, Newlines, RequestBody, SecretRef};
+use smeltr::io::settings::{Address, DestinationKind, HttpDestinationConfig, Newlines, RequestBody, SecretRef};
 use smeltr::io::{Destination, Dispatched, IoError, OwnedRecord, Rejection};
 use smeltr::plan::config::Payload;
 
 fn config(url: &str, body: RequestBody) -> HttpDestinationConfig {
     HttpDestinationConfig {
-        zone_urls: Default::default(),
-        url: url.to_string(),
+        address: Address::new(url),
         body,
         payload: Payload::Record,
         newlines: Newlines::Escape,

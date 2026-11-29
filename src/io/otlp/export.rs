@@ -366,8 +366,7 @@ mod tests {
     fn protocol(signal: Signal) -> Otlp {
         Otlp::new(&OtlpDestinationConfig {
             http: HttpDestinationConfig {
-                url: "http://collector:4318".into(),
-                zone_urls: Default::default(),
+                address: crate::io::settings::Address::new("http://collector:4318"),
                 body: Default::default(),
                 payload: Payload::Record,
                 newlines: crate::io::settings::Newlines::Escape,

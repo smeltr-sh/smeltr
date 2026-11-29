@@ -68,9 +68,10 @@ impl DestinationSpec for DeltaDestinationDto {
         check_http_delivery(
             &HttpDelivery {
                 id,
-                url: access.endpoint.as_deref().unwrap_or(S3_ENDPOINT),
-                url_field: "endpoint",
-                zone_urls: None,
+                address: Addressed::One {
+                    field: "endpoint",
+                    url: access.endpoint.as_deref().unwrap_or(S3_ENDPOINT),
+                },
                 request_field: "maxObjectBytes",
                 tls,
                 // A file's parts, not requests: checked below.
