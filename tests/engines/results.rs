@@ -148,18 +148,26 @@ pub fn collect<'a>(
                 image: e.image(),
             })
             .collect(),
-        ceilings: (ceilings.iter())
-            .map(|&(input, pipeline, records_per_sec)| Ceiling {
-                input: input.label(),
-                pipeline,
-                records_per_sec,
-            })
-            .collect(),
+        ceilings: by_pipeline(cases, ceilings),
         pipelines: pipelines(cases),
         rows: rows(engines, cases, timed, refused, threads_per_core(), |w, t, e| {
             published(&published_dir(w, t, e))
         }),
     }
+}
+
+/// The harness's ceiling for each case: measured once for each input and corpus, so pipelines over one corpus share it.
+fn by_pipeline<'a>(cases: &[Case], ceilings: &[(In, &str, f64)]) -> Vec<Ceiling<'a>> {
+    (cases.iter())
+        .filter_map(|&(w, t)| {
+            let &(input, _, records_per_sec) = ceilings.iter().find(|c| (c.0, c.1) == (t.from, w.records.name))?;
+            Some(Ceiling {
+                input: input.label(),
+                pipeline: w.name,
+                records_per_sec,
+            })
+        })
+        .collect()
 }
 
 fn pipelines(cases: &[Case]) -> Vec<Pipeline> {
@@ -394,5 +402,28 @@ mod tests {
             ])
         );
         assert!(published(&dir).is_empty(), "a row never checked publishes nothing");
+    }
+
+    #[test]
+    fn a_ceiling_is_named_for_each_pipeline_over_its_corpus_and_input() {
+        let t = TRANSPORTS[0];
+        let over: Vec<&Workload> = WORKLOADS
+            .iter()
+            .filter(|w| w.records.name == WORKLOADS[1].records.name)
+            .collect();
+        let cases: Vec<Case> = over.iter().map(|&w| (w, t)).collect();
+        let measured = [
+            (t.from, WORKLOADS[1].records.name, 9.0),
+            (t.from, "another corpus", 1.0),
+        ];
+        let named: Vec<_> = (by_pipeline(&cases, &measured).iter())
+            .map(|c| (c.input, c.pipeline, c.records_per_sec))
+            .collect();
+        let want: Vec<_> = over.iter().map(|w| (t.from.label(), w.name, 9.0)).collect();
+        assert_eq!(named, want);
+        assert_ne!(
+            WORKLOADS[1].records.name, WORKLOADS[1].name,
+            "a corpus is named apart from its pipelines"
+        );
     }
 }
