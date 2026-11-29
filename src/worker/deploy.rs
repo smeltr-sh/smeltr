@@ -145,10 +145,10 @@ impl Deployment {
     pub(crate) fn note_pools(&self) {
         let ((destinations, receivers), registry) = (&self.pools, &self.registry);
         if let Some(pool) = destinations {
-            registry_gauge(registry, "smeltr_destination_pool_bytes", pool.lent() as f64);
+            registry_gauge(registry, "smeltr_destination_shared_memory_bytes", pool.lent() as f64);
         }
         if let Some(pool) = receivers {
-            registry_gauge(registry, "smeltr_receiver_pool_bytes", pool.lent() as f64);
+            registry_gauge(registry, "smeltr_source_shared_memory_bytes", pool.lent() as f64);
         }
         let allocated = crate::core::buffer::allocated_bytes();
         registry_gauge(registry, "smeltr_memory_allocated_bytes", allocated as f64);
@@ -512,7 +512,7 @@ pub(crate) fn deploy(
         .iter()
         .filter_map(|s| memory::source_reserve(&s.kind))
         .sum();
-    let receiver_pool = fitted.map(|f| MemoryBank::new(reserves.saturating_add(f.sources)));
+    let source_pool = fitted.map(|f| MemoryBank::new(reserves.saturating_add(f.sources)));
     // A destination sized to the worker's memory may borrow up to the whole pool, so the pool is the most it may hold
     // and what a reader may have outstanding toward it; its pacing holds it to what its throughput asks.
     let fitted_destinations = fitted.map(|_| &system.topology.fitted.destinations);
@@ -625,7 +625,7 @@ pub(crate) fn deploy(
         subjects: subjects.clone(),
         held: held.clone(),
         // Unfitted, a source holds only its reserve.
-        sources: receiver_pool.clone().unwrap_or_else(|| MemoryBank::new(0)),
+        sources: source_pool.clone().unwrap_or_else(|| MemoryBank::new(0)),
         kafka: Arc::default(),
     };
     let depth = lane_depth(thread_limit, system.topology.sources.len());
@@ -779,11 +779,15 @@ pub(crate) fn deploy(
     }
     // The reserves are counted above, each its source's.
     if let Some(lends) = fitted.map(|f| f.sources).filter(|&lends| lends > 0) {
-        ceilings.push(memory::Part::worker("receiver pool", "receiver pool", lends));
+        ceilings.push(memory::Part::worker("source pool", "source pool", lends));
     }
     if let Some(f) = fitted {
-        registry_gauge(&registry, "smeltr_destination_pool_budget_bytes", f.egress as f64);
-        registry_gauge(&registry, "smeltr_receiver_pool_budget_bytes", f.sources as f64);
+        registry_gauge(
+            &registry,
+            "smeltr_destination_shared_memory_budget_bytes",
+            f.egress as f64,
+        );
+        registry_gauge(&registry, "smeltr_source_shared_memory_budget_bytes", f.sources as f64);
     }
     // Only the transform threads spend the columnar budget, and a deployment with no source starts none.
     if let Some(limit) = memory.limit().filter(|_| !pool.is_empty()) {
@@ -800,7 +804,7 @@ pub(crate) fn deploy(
         subjects,
         streams,
         memory_warning,
-        pools: (queue_pool, receiver_pool),
+        pools: (queue_pool, source_pool),
         registry,
     })
 }

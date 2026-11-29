@@ -41,7 +41,7 @@ const WORKER_PARTS = [
   'lanes',
   'columnar',
   'destination pool',
-  'receiver pool',
+  'source pool',
 ];
 const SOURCE_PARTS = ['inbox', 'kafka client', 'requests', 'reserve', 'record', 'answer', 'result'];
 const DESTINATION_PARTS = ['buffer', 'reserve', 'senders', 'open files'];
@@ -130,9 +130,9 @@ export function workerMemory(threads: ThreadHealth[]): WorkerMemory | null {
         // other part too, so it measures the runtime as a whole, not its own part.
         currentBytes = latest(fresh, 'smeltr_process_memory_bytes', 'process', 'supervisor');
       } else if (owner === null && part === 'destination pool') {
-        currentBytes = latest(fresh, 'smeltr_destination_pool_bytes');
-      } else if (owner === null && part === 'receiver pool') {
-        currentBytes = latest(fresh, 'smeltr_receiver_pool_bytes');
+        currentBytes = latest(fresh, 'smeltr_destination_shared_memory_bytes');
+      } else if (owner === null && part === 'source pool') {
+        currentBytes = latest(fresh, 'smeltr_source_shared_memory_bytes');
       } else if (owner === null && part === 'columnar') {
         currentBytes = columnarPeak;
         peak = currentBytes !== null;
