@@ -229,6 +229,10 @@
         "title": "Security",
         "items": [
           {
+            "text": "A display name, a key's label or a role's name is refused when it holds a character that shows nothing on screen, such as a right-to-left override. Such a character could make the roster show a name other than the one saved. Names saved before stay as they are.",
+            "prs": [1116]
+          },
+          {
             "text": "The parquet library is updated to 60.2.0 for RUSTSEC-2026-0595, which affects encrypted Parquet files. Smeltr does not write encrypted Parquet files.",
             "prs": [955]
           }
