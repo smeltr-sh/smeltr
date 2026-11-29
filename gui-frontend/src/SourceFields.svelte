@@ -32,7 +32,6 @@
     type SourceDto,
     type KafkaFacts,
     type SecretDto,
-    type ApiRecords,
     type OtlpSignal,
     type ListStart,
     type Framing,
@@ -286,13 +285,16 @@
   {/if}
 {/snippet}
 
-<!-- Where one record ends and the next starts in an object, or in what a socket receiver's sender sends. -->
-{#snippet framingField(source: FramingSettings)}
+<!-- Where one record ends and the next starts in an object, in what a socket receiver's sender sends, in an HTTP
+     receiver's request body or in an HTTP API's answer. The two HTTP kinds' own framing is object. -->
+{#snippet framingField(source: FramingSettings, kindDefault: Framing = 'lines')}
+  {@const framing = source.framing ?? kindDefault}
   <Field field="framing" label="framing">
     {#snippet help()}
       <code>lines</code>: one record per line, or per event where a line breaker cuts them.<br />
-      <code>object</code>: everything is one record, such as a JSON document a pipeline unrolls;
-      from a sender, all it sends before it hangs up.<br />
+      <code>object</code>: all of a stream is one record, such as a JSON document a pipeline
+      unrolls. A stream is an object source's object, a request's body, an answer, or all a sender
+      sends before it hangs up.<br />
       <code>escapedLines</code>: one record per line, with <code>\n</code>, <code>\r</code> and
       <code>\\</code> read back as a newline, a carriage return and a backslash. It reads back text
       or bytes a smeltr destination wrote.<br />
@@ -302,8 +304,8 @@
       by a line end, as syslog senders send it.
     {/snippet}
     <select
-      value={source.framing ?? 'lines'}
-      onchange={(e) => setFraming(source, e.currentTarget.value as Framing)}
+      value={framing}
+      onchange={(e) => setFraming(source, e.currentTarget.value as Framing, kindDefault)}
     >
       <option value="lines">lines</option>
       <option value="object">object</option>
@@ -313,11 +315,11 @@
       <option value="syslog">syslog</option>
     </select>
   </Field>
-  {#if (source.framing ?? 'lines') === 'lines' || source.framing === 'syslog'}
+  {#if framing === 'lines' || framing === 'syslog'}
     <Nested>
       <LineBreakerField value={source.lineBreaker} onchange={(v) => (source.lineBreaker = v)} />
     </Nested>
-  {:else if source.framing === 'lengthPrefix' && source.lengthPrefix}
+  {:else if framing === 'lengthPrefix' && source.lengthPrefix}
     {@const prefix = source.lengthPrefix}
     <Nested>
       <Field field="lengthPrefix" label="length size">
@@ -382,7 +384,7 @@
         </select>
       </Field>
     </Nested>
-  {:else if source.framing === 'fixed'}
+  {:else if framing === 'fixed'}
     <Nested>
       <Field field="fixedBytes" label="record size">
         {#snippet help()}
@@ -566,43 +568,7 @@
     {/snippet}
   </PropsEditor>
   {@render httpSignInFields(source)}
-  <Field field="records" label="records">
-    {#snippet help()}
-      Where an answer's records are: the whole answer is one record, each line is one, or each
-      element of a JSON array is one.
-    {/snippet}
-    <select
-      value={source.records ?? 'body'}
-      onchange={(e) => {
-        const v = e.currentTarget.value as ApiRecords;
-        source.records = v === 'body' ? undefined : v;
-        if (v !== 'array') source.recordsAt = undefined;
-      }}
-    >
-      <option value="body">body &mdash; the whole answer</option>
-      <option value="lines">lines &mdash; one per line</option>
-      <option value="array">array &mdash; one per element</option>
-    </select>
-  </Field>
-  {#if source.records === 'array'}
-    <Nested>
-      <Field optional field="recordsAt" label="records at">
-        {#snippet help()}
-          The JSON pointer to the array, such as <code>/data</code>. Empty is an answer that is the
-          array.
-        {/snippet}
-        <input
-          type="text"
-          value={source.recordsAt ?? ''}
-          oninput={(e) => {
-            if (source.type === 'httpApi')
-              source.recordsAt = e.currentTarget.value.trim() || undefined;
-          }}
-          placeholder="/data"
-        />
-      </Field>
-    </Nested>
-  {/if}
+  {@render framingField(source, 'object')}
   <Field field="followLinks" label="pages">
     {#snippet help()}
       Whether a poll follows each answer's <code>Link: rel="next"</code> to the next page, on the same
@@ -1141,44 +1107,7 @@
     </ReceiverSourcetypes>
   {/if}
   {#if source.type === 'httpReceiver'}
-    <Field field="records" label="records">
-      {#snippet help()}
-        Where a request's records are: the whole body is one record, each line is one, or each
-        element of a JSON array is one.
-      {/snippet}
-      <select
-        value={source.records ?? 'body'}
-        onchange={(e) => {
-          if (source.type !== 'httpReceiver') return;
-          const v = e.currentTarget.value as ApiRecords;
-          source.records = v === 'body' ? undefined : v;
-          if (v !== 'array') source.recordsAt = undefined;
-        }}
-      >
-        <option value="body">body &mdash; the whole body</option>
-        <option value="lines">lines &mdash; one per line</option>
-        <option value="array">array &mdash; one per element</option>
-      </select>
-    </Field>
-    {#if source.records === 'array'}
-      <Nested>
-        <Field optional field="recordsAt" label="records at">
-          {#snippet help()}
-            The JSON pointer to the array, such as <code>/events</code>. Empty is a body that is the
-            array.
-          {/snippet}
-          <input
-            type="text"
-            value={source.recordsAt ?? ''}
-            oninput={(e) => {
-              if (source.type === 'httpReceiver')
-                source.recordsAt = e.currentTarget.value.trim() || undefined;
-            }}
-            placeholder="/events"
-          />
-        </Field>
-      </Nested>
-    {/if}
+    {@render framingField(source, 'object')}
   {/if}
   <Advanced label="Advanced" modified={receiverModified(source)}>
     {#if overTcp(source)}

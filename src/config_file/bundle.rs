@@ -1282,7 +1282,7 @@ mod tests {
         .unwrap();
         let is_syslog = |s: &SourceDto| {
             matches!(&s.kind, super::super::dto::SourceKindDto::SocketReceiver(r)
-                if r.framing.framing == super::super::dto::FramingDto::Syslog)
+                if r.framing.framing == Some(super::super::dto::FramingDto::Syslog))
         };
         let system = load_bundle_dir(&dir).unwrap();
         assert_eq!(system.topology.sources.len(), 1);

@@ -1513,7 +1513,7 @@ mod tests {
         assert_eq!(records, ["a", "b", "ERROR one", "ERROR two"]);
     }
 
-    /// A raw HEC body is broken as a stream of its sourcetype that ends with it, so the same bytes make the same events.
+    /// A raw HEC body is framed as a stream of its sourcetype that ends with it, so the same bytes make the same events.
     #[test]
     fn a_raw_hec_body_makes_the_events_a_channel_of_its_sourcetype_makes_of_the_same_bytes() {
         let rules = rule(AT_ERROR);
@@ -1526,10 +1526,17 @@ mod tests {
                 .into_iter()
                 .flat_map(|(r, _)| r)
                 .collect();
-            let mut raw = crate::io::api::Records::broken(body.to_vec(), rules.get(sourcetype).cloned());
-            let raw: Vec<String> = std::iter::from_fn(|| raw.next_record())
-                .map(|r| String::from_utf8(r).unwrap())
-                .collect();
+            let line_breaker = rules.get(sourcetype).unwrap_or(LineBreaker::per_line()).clone();
+            let raw: Vec<String> = (crate::io::framing::frame_whole(
+                crate::io::framing::Framing::LineBreaker(line_breaker),
+                1 << 20,
+                body.to_vec(),
+            ))
+            .unwrap()
+            .payloads()
+            .into_iter()
+            .map(|r| String::from_utf8(r).unwrap())
+            .collect();
             assert_eq!(raw, streamed, "{sourcetype}");
         }
     }
