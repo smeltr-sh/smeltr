@@ -176,6 +176,10 @@
           {
             "text": "On the Senders tab, a sender's Last 24 hours band is now judged over five minutes, as the band on the sender's own 24-hour chart is. A sender with too few rows to judge over five minutes shows no band on its row, where it showed one judged over 30 minutes or longer.",
             "prs": [1101]
+          },
+          {
+            "text": "A sender's times below normal are kept a year, as a source's warnings are, so each can be marked Normal or Outage for up to a year. Before, they were kept 30 days, and an older one could not be marked.",
+            "prs": [1109]
           }
         ]
       },
