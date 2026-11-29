@@ -41,7 +41,7 @@ pub fn run_to_payloads<'a>(
     payload: &crate::plan::config::Payload,
 ) -> Vec<Result<Vec<u8>, String>> {
     run(plan, batch, ctx);
-    // A record Avro cannot write refuses every row.
+    // A record type Avro cannot write refuses every row.
     let avro = (*payload == crate::plan::config::Payload::Avro)
         .then(|| {
             let record = crate::plan::dictionary::record_type(plan, crate::plan::config::DEFAULT_TAG_FIELD);

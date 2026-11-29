@@ -1226,7 +1226,7 @@ pub(crate) fn encode_fields(
         Payload::RemoteWrite => Some(remote_write::payload(record)),
         Payload::Avro => Some(match avro {
             Some(schema) => schema.write(record, now),
-            None => Err("its route's record cannot be written as Avro".to_string()),
+            None => Err("the route's record type cannot be written as Avro".to_string()),
         }),
         Payload::Record | Payload::Text { .. } | Payload::Bytes { .. } => None,
     }
