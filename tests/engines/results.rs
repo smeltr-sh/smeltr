@@ -15,6 +15,8 @@ pub fn path() -> PathBuf {
 
 #[derive(Serialize)]
 pub struct Results<'a> {
+    /// Whether every run of the sweep ran.
+    complete: bool,
     /// The commit the harness and smeltr were built from.
     commit: String,
     /// Whether the checkout differed from `commit` in a file git tracks.
@@ -90,7 +92,26 @@ struct Run<'a> {
 
 /// The sweep's results. `timed` holds each round's runs in the order they ran, so a row's runs at one thread count
 /// are its rounds in order.
+/// Writes `results` to [`path`].
+pub fn write(results: &Results) {
+    std::fs::write(path(), serde_json::to_string_pretty(results).unwrap()).unwrap();
+}
+
+/// The engine's host and the harness's, read once a sweep, after the engines' images are on the engine's host.
+pub fn hosts(engines: &[Engine]) -> (Host, Host) {
+    let harness_host = this_host();
+    let engine_host = match (engine_host(), engines.first()) {
+        (Some(remote), Some(e)) => host_through(&remote, e.image()),
+        _ => harness_host.clone(),
+    };
+    (engine_host, harness_host)
+}
+
+/// The sweep's results so far: `complete` once every run has run, so a sweep stopped early still leaves what it
+/// measured.
 pub fn collect<'a>(
+    complete: bool,
+    (engine_host, harness_host): &(Host, Host),
     engines: &[Engine],
     cases: &[Case],
     timed: &'a [(Case, Engine, usize, Result<Timed, String>)],
@@ -105,12 +126,8 @@ pub fn collect<'a>(
             .expect("git runs");
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     };
-    let harness_host = this_host();
-    let engine_host = match (engine_host(), engines.first()) {
-        (Some(remote), Some(e)) => host_through(&remote, e.image()),
-        _ => harness_host.clone(),
-    };
     Results {
+        complete,
         commit: git(&["rev-parse", "HEAD"]),
         changed: !git(&["status", "--porcelain", "--untracked-files=no"]).is_empty(),
         finished_unix_s: std::time::SystemTime::now()
@@ -119,8 +136,8 @@ pub fn collect<'a>(
             .as_secs(),
         settings: std::env::vars().filter(|(k, _)| k.starts_with("ENGINE")).collect(),
         threads_per_core: threads_per_core(),
-        engine_host,
-        harness_host,
+        engine_host: engine_host.clone(),
+        harness_host: harness_host.clone(),
         kafka_image: KAFKA_IMAGE,
         engines: (engines.iter())
             .map(|e| Image {

@@ -2199,6 +2199,7 @@ fn speed() {
         }
     }
 
+    let hosts = results::hosts(&engines);
     let mut timed: Vec<(Case, Engine, usize, Result<Timed, String>)> = Vec::new();
     for round in 0..rounds {
         // Each round starts with another engine and runs the core counts the other way, so a host that slows as it
@@ -2247,13 +2248,17 @@ fn speed() {
                         ),
                     }
                     timed.push(((w, t), e, n, result));
+                    results::write(&results::collect(
+                        false, &hosts, &engines, &cases, &timed, &refused, &ceilings,
+                    ));
                 }
             }
         }
     }
     println!("\n{}", table(&cases, &engines, &counts, &timed, &refused, &ceilings));
-    let results = results::collect(&engines, &cases, &timed, &refused, &ceilings);
-    std::fs::write(results::path(), serde_json::to_string_pretty(&results).unwrap()).unwrap();
+    results::write(&results::collect(
+        true, &hosts, &engines, &cases, &timed, &refused, &ceilings,
+    ));
     println!("results: {}", results::path().display());
     let failed = timed.iter().filter(|t| t.3.is_err()).count() + refused.len();
     assert_eq!(
