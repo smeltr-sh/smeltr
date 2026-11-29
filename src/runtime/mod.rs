@@ -2,8 +2,8 @@
 //! queue, its report channel and its parked batches. Egress lives in `egress`; commit is `commit::CommitTracker`,
 //! driven by the reader.
 //!
-//! `Worker::tick` drives both halves on one thread; `worker::deploy` runs readers and a transform pool in their own
-//! loops over the same lanes.
+//! `Worker::tick` drives both halves on one thread; `worker::deploy::deploy` runs readers and a transform pool in their
+//! own loops over the same lanes.
 //! Both call the same `step`, so a test that ticks and a deployment that threads run the same code.
 
 use crate::sync::Mutex;
@@ -11,21 +11,26 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::commit::CommitTracker;
 use crate::core::buffer::{self, BufferPool, MemoryBudget};
 use crate::core::id::{DestId, SourceId};
 use crate::core::time::DateTime;
-use crate::handoff::{Acks, BlockCause, Handed, Handoff, Ready, Reports};
 use crate::io::{BatchId, Destination, IoError, OwnedRecord, Source, SourceRecord};
 use crate::metrics::MetricsHandle;
 use crate::plan::config::Answer;
-use crate::plan::topology::{CompiledTopology, Placement, SourceMeta};
+use crate::plan::fields::{Placement, SourceMeta};
+use crate::runtime::commit::CommitTracker;
+use crate::runtime::handoff::{Acks, BlockCause, Handed, Handoff, Ready, Reports};
+use crate::topology::CompiledTopology;
 
 mod capture_copy;
-mod encode;
+mod commit;
+pub mod egress;
+pub(crate) mod encode;
+pub mod handoff;
 pub mod preview;
 mod reader;
 pub(crate) mod refusals;
+pub mod streams;
 mod transform;
 
 use encode::{Blocked, Cause, Columnar, RouteFilter};
@@ -113,7 +118,7 @@ fn unprocessable_block_reason(rows: usize, why: &str) -> String {
 
 /// The fewest batches a reader may have outstanding for the acknowledgment round trip, on top of what the transform
 /// pool could be working on for it (`Reader::max_in_flight`). A deployed reader takes more when its destinations'
-/// queues hold more (`worker::reader_depth`).
+/// queues hold more (`worker::deploy::reader_depth`).
 ///
 /// A pipelining depth, not a memory bound: an outstanding batch costs the reader its offsets and nothing more, and the
 /// rows are bounded by the destination's egress queue.
@@ -243,7 +248,7 @@ struct Undelivered {
     processed: Option<Processed>,
     /// While `held`: that this worker holds records for a capture of the source, until the batch is gone. Kept for its
     /// drop.
-    _hold: Option<crate::worker::capture::Holding>,
+    _hold: Option<crate::worker::capture::session::Holding>,
 }
 
 /// What one run of a batch's pipelines made and has not handed over yet.
@@ -416,7 +421,7 @@ impl Lane {
 
     /// Show the records the held batch blocked on to each capture of `name` that has not been shown them. Under the
     /// lock, so two threads serving this source cannot show a capture the same records twice.
-    fn show_held(&self, captures: &crate::worker::capture::Captures, name: &str) {
+    fn show_held(&self, captures: &crate::worker::capture::session::Captures, name: &str) {
         let mut parked = self.parked.lock();
         let Some(held) = parked.retry.front_mut().filter(|u| u.held) else {
             return;
@@ -442,12 +447,12 @@ impl Lane {
         batch: BatchId,
         mut records: Vec<SourceRecord>,
         blocking: Vec<(usize, String)>,
-        captures: Option<&Arc<crate::worker::capture::Captures>>,
+        captures: Option<&Arc<crate::worker::capture::session::Captures>>,
     ) {
         crate::io::own_rows(&mut records);
         let hold = captures
             .zip(self.source_name.as_ref())
-            .map(|(c, name)| c.holding(crate::worker::capture::HeldAt::Source(name.clone())));
+            .map(|(c, name)| c.holding(crate::worker::capture::session::HeldAt::Source(name.clone())));
         self.parked.lock().retry.push_front(Undelivered {
             batch,
             records,
@@ -519,7 +524,7 @@ pub struct Transform {
     /// Kept across attempts, so a batch reuses the buffers the last one gave back.
     pool: BufferPool,
     /// Capture sessions this worker is running, if any. `None` outside a deployment.
-    captures: Option<Arc<crate::worker::capture::Captures>>,
+    captures: Option<Arc<crate::worker::capture::session::Captures>>,
     /// Each capture at a destination's filter, compiled against each route feeding it, by session, admission and route
     /// index. Compiled once per session rather than per batch: a parser has no place on the hot path.
     capture_filters: HashMap<(String, u64, usize), RouteFilter>,
@@ -529,7 +534,7 @@ pub struct Transform {
     refusals: Arc<RefusalRing>,
     /// What this deployment sees of its streams (design doc, Observability), shared by every thread of it. `None`
     /// outside a deployment: a preview and the tick driver report to no leader.
-    streams: Option<Arc<crate::streams::Streams>>,
+    streams: Option<Arc<crate::runtime::streams::Streams>>,
     /// Raw bytes of a batch run through the pipelines at once (`startup_config::slice_bytes`), so what a step writes is
     /// still in cache when the next reads it.
     pub slice_bytes: usize,
@@ -641,7 +646,7 @@ struct Outcomes {
     over_budget: u64,
     /// By reason.
     dropped: HashMap<&'static str, u64>,
-    senders: crate::streams::SenderTally,
+    senders: crate::runtime::streams::SenderTally,
 }
 
 #[derive(Default)]
@@ -680,7 +685,7 @@ impl Worker {
         memory: MemoryBudget,
         metrics: MetricsHandle,
     ) -> Worker {
-        let (reports, acks) = crate::handoff::reports();
+        let (reports, acks) = crate::runtime::handoff::reports();
         let lane = Arc::new(Lane::new(
             source_id,
             None,
@@ -758,7 +763,9 @@ mod tests {
     use crate::core::id::FunctionId;
     use crate::core::id::SlotId;
 
+    use crate::heartbeat::MAX_TEXT_LEN;
     use crate::plan::output::{RowException, row_exceptions};
+    use crate::runtime::refusals::truncate;
 
     #[test]
     fn a_batch_is_sliced_in_order_and_an_oversized_record_runs_alone() {
@@ -864,6 +871,38 @@ mod tests {
                 exception("DivideByZero", "a value, which () divided by"),
                 exception("Unparsable", "a value, which  could not parse in status"),
             ]
+        );
+    }
+
+    #[test]
+    fn the_block_reason_names_the_destination_and_quotes_the_cluster() {
+        let msg = block_reason("es-prod", "mapper_parsing_exception: failed to parse field [x]");
+        assert!(msg.contains("destination es-prod"), "{msg}");
+        assert!(msg.contains("mapper_parsing_exception"), "{msg}");
+    }
+
+    /// Cut to what a heartbeat carries, a block reason keeps both its fix and the whole of a long destination error,
+    /// and still names its fix however long the cause it quotes.
+    #[test]
+    fn a_block_reason_keeps_its_fix_and_cause_when_cut_to_a_heartbeat_fact() {
+        let mapping = format!(
+            "mapper_parsing_exception: failed to parse field [event.payload.attributes.duration] of type [long] in \
+             document with id 'Xk2-9a'. Preview of field's value: '{}'; caused by: illegal_argument_exception: For \
+             input string",
+            "1".repeat(150)
+        );
+        let refused = truncate(&block_reason("es-prod-cluster-west", &mapping), MAX_TEXT_LEN);
+        assert!(refused.ends_with("input string"), "{refused}");
+        let long = "x".repeat(MAX_TEXT_LEN * 2);
+        let refused = truncate(&block_reason("es-prod-cluster-west", &long), MAX_TEXT_LEN);
+        assert!(
+            refused.contains("fix the destination's schema or the pipeline"),
+            "{refused}"
+        );
+        let unprocessable = truncate(&unprocessable_block_reason(100_000, &long), MAX_TEXT_LEN);
+        assert!(
+            unprocessable.contains("answer Unprocessable with drop or deliver"),
+            "{unprocessable}"
         );
     }
 }

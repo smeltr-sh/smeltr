@@ -1010,7 +1010,7 @@ mod tests {
                 .sources
                 .iter()
                 .map(|s| match &s.kind {
-                    crate::plan::topology::SourceKind::Kafka(k) => k.group_id.as_str(),
+                    crate::io::settings::SourceKind::Kafka(k) => k.group_id.as_str(),
                     _ => unreachable!(),
                 })
                 .collect();
@@ -1282,7 +1282,7 @@ mod tests {
         .unwrap();
         let is_syslog = |s: &SourceDto| {
             matches!(&s.kind, super::super::dto::SourceKindDto::SocketReceiver(r)
-                if r.framing.framing == super::super::dto::FramingDto::Syslog)
+                if r.framing.framing == Some(super::super::dto::FramingDto::Syslog))
         };
         let system = load_bundle_dir(&dir).unwrap();
         assert_eq!(system.topology.sources.len(), 1);

@@ -4,6 +4,8 @@
 // is a framework rejection (a request body the handler could not deserialize).
 // Both surface as a thrown error.
 
+import type { ByteSpan } from './errorMarks';
+
 export interface ApiError {
   /** The pipeline this came from, by its id, where one is known. */
   pipeline: string | null;
@@ -25,6 +27,8 @@ export interface ApiError {
   /** The route's delivery rule `field` is a setting of, by its position in
    * the route's `deliver`. */
   rule: number | null;
+  /** The part of `field`'s text at fault, where the compiler places it. */
+  span: ByteSpan | null;
   message: string;
 }
 
@@ -239,42 +243,39 @@ export type SourceDto =
         /** Absolute, or under the user's home directory. Absent is the home directory. */
         directory?: string;
       })
-  | (ApiSettings & {
-      id: string;
-      type: 'httpApi';
-      /** The whole address asked, with any fixed query parameters. */
-      url: string;
-      /** Absent is `GET`. */
-      method?: 'GET' | 'POST';
-      /** The JSON every POST carries. Absent is a POST of nothing. */
-      body?: unknown;
-      /** Header name to its value, committed to the config repository. */
-      headers?: Record<string, string>;
-      /** Header name to where its value lives. */
-      credentials?: Record<string, SecretRef>;
-      /** Absent is `body`. */
-      records?: ApiRecords;
-      /** The JSON pointer to the array `array` reads. Absent is an answer that is the array. */
-      recordsAt?: string;
-      /** Whether a poll follows each answer's `Link: rel="next"`. Absent is not. */
-      followLinks?: boolean;
-      /** The query parameter that asks for what happened since a time. Absent reads everything every poll. */
-      sinceParam?: string;
-      /** Seconds before the last poll's start `sinceParam` asks from. Absent is 0. */
-      sinceOverlapSecs?: number;
-      /** The OAuth client it signs in as, with `clientSecret` or `privateKey`. Absent sends only its headers. */
-      clientId?: string;
-      clientSecret?: SecretRef;
-      /** An RSA key as PEM PKCS#8, in place of `clientSecret`. */
-      privateKey?: SecretRef;
-      /** Which of the client's keys `privateKey` is, for a client with several. */
-      keyId?: string;
-      /** Where the token is obtained. A sign-in names `tokenUrl` or `issuer`, never both. */
-      tokenUrl?: string;
-      /** The OpenID issuer whose discovery document names the token endpoint. */
-      issuer?: string;
-      scope?: string;
-    })
+  | (ApiSettings &
+      FramingSettings & {
+        id: string;
+        type: 'httpApi';
+        /** The whole address asked, with any fixed query parameters. */
+        url: string;
+        /** Absent is `GET`. */
+        method?: 'GET' | 'POST';
+        /** The JSON every POST carries. Absent is a POST of nothing. */
+        body?: unknown;
+        /** Header name to its value, committed to the config repository. */
+        headers?: Record<string, string>;
+        /** Header name to where its value lives. */
+        credentials?: Record<string, SecretRef>;
+        /** Whether a poll follows each answer's `Link: rel="next"`. Absent is not. */
+        followLinks?: boolean;
+        /** The query parameter that asks for what happened since a time. Absent reads everything every poll. */
+        sinceParam?: string;
+        /** Seconds before the last poll's start `sinceParam` asks from. Absent is 0. */
+        sinceOverlapSecs?: number;
+        /** The OAuth client it signs in as, with `clientSecret` or `privateKey`. Absent sends only its headers. */
+        clientId?: string;
+        clientSecret?: SecretRef;
+        /** An RSA key as PEM PKCS#8, in place of `clientSecret`. */
+        privateKey?: SecretRef;
+        /** Which of the client's keys `privateKey` is, for a client with several. */
+        keyId?: string;
+        /** Where the token is obtained. A sign-in names `tokenUrl` or `issuer`, never both. */
+        tokenUrl?: string;
+        /** The OpenID issuer whose discovery document names the token endpoint. */
+        issuer?: string;
+        scope?: string;
+      })
   | (ApiSettings & {
       id: string;
       type: 'oktaLogs';
@@ -289,17 +290,14 @@ export type SourceDto =
       keyId?: string;
     })
   | (ReceiverSettings &
-      ConnectionLimits & {
+      ConnectionLimits &
+      FramingSettings & {
         id: string;
         type: 'httpReceiver';
         /** The path senders POST to. Absent is `/`. */
         path?: string;
         /** Token name to the credential holding a token a sender presents as `Authorization: Bearer`. */
         tokens?: Record<string, SecretRef>;
-        /** Absent is `body`. */
-        records?: ApiRecords;
-        /** The JSON pointer to the array `array` reads. Absent is a body that is the array. */
-        recordsAt?: string;
       })
   | (ReceiverSettings &
       ConnectionLimits & {
@@ -481,7 +479,7 @@ export function sqlStatement(source: SourceDto): Promise<SqlStatementsResult> {
 }
 
 /** Which of OpenTelemetry's signals an OTLP receiver takes or an OTLP destination sends, mirroring
- * `plan::topology::Signal`. */
+ * `plan::fields::Signal`. */
 export type OtlpSignal = 'logs' | 'metrics' | 'traces';
 
 /** The bulk action an Elasticsearch destination writes each document with: what a second document with the same
@@ -575,6 +573,8 @@ export const LIMITS = {
 type HttpRequestsDto = TlsDto & {
   id: string;
   exceptions?: ExceptionsDto;
+  /** Zone to the address a worker in that zone sends to instead of `url`. */
+  zoneUrls?: Record<string, string>;
   /** Header name to its value, committed to the config repository. */
   headers?: Record<string, string>;
   /** Header name to where its value lives. */
@@ -686,8 +686,6 @@ export type DestinationDto = {
       type: 'http';
       /** The whole address each request is POSTed to. */
       url: string;
-      /** Zone to the address a worker in that zone sends to instead of `url`. */
-      zoneUrls?: Record<string, string>;
       /** How a batch goes into requests. Absent is `lines`. */
       body?: HttpBody;
       /** How each record is written. Absent is `json`. A JSON array holds only `json`; `bytes` goes only
@@ -696,6 +694,8 @@ export type DestinationDto = {
       /** The field `text` or `bytes` writes, and only those. Absent is `_raw` for `text`, `__source.bytes` for
        * `bytes`. */
       field?: string;
+      /** What `text` in `lines` does with a row that holds a line break, and only that. Absent is `escape`. */
+      newlines?: Newlines;
       /** Absent is `none`. */
       compression?: HttpCompression;
       compressionLevel?: number;
@@ -933,10 +933,6 @@ export type ListStart = 'everything' | 'new';
  * its ledger, deletes it, or moves it under `movePrefix`. */
 export type AfterCommit = 'keep' | 'delete' | 'move';
 
-/** Where an API's answer holds its records: the whole answer, a record per line, or a record per element of a JSON
- * array. */
-export type ApiRecords = 'body' | 'lines' | 'array';
-
 /** What every receiver takes, mirroring `config_file::dto::ReceiverSettingsDto`: where it listens, the TLS it serves
  * and how large a request it reads. Every worker of the group listens on `port`, at the address its own startup
  * settings name. */
@@ -1003,16 +999,20 @@ export interface ListingSettings extends ReadFormat, FramingSettings {
   movePrefix?: string;
 }
 
-/** How a stream's bytes become records, an object source's objects or what a socket receiver's senders send over
- * TCP: one per line, the whole stream as one, one per line unescaped as a `bytes` object destination wrote it, one
- * per message or record that says its own length, one per so many bytes, or one per syslog message (RFC 6587).
+/** What a row written as one line does when it holds a line break. */
+export type Newlines = 'escape' | 'refuse';
+
+/** How a stream's bytes become records, an object source's objects, what a socket receiver's senders send over
+ * TCP, an HTTP receiver's request bodies or an HTTP API's answers: one per line, the whole stream as one, one per
+ * line, its escapes read back as a smeltr destination wrote them, one per message or record that says its own
+ * length, one per so many bytes, or one per syslog message (RFC 6587).
  * `lines` and `syslog` take the source's `lineBreaker`, a regex whose first capture group is where a record ends,
  * the group dropped, as Splunk's `LINE_BREAKER`; absent, a record ends at a line end. */
 export type Framing = 'lines' | 'object' | 'escapedLines' | 'lengthPrefix' | 'fixed' | 'syslog';
 
 /** Mirrors `config_file::dto::FramingSettingsDto`. */
 export interface FramingSettings {
-  /** Absent is `lines`. */
+  /** Absent is the kind's own: `object` for the two HTTP kinds, `lines` for the rest. */
   framing?: Framing;
   lineBreaker?: string;
   /** `lengthPrefix` only, and required there. */
@@ -1051,8 +1051,8 @@ export interface ObjectSettings {
   /** The field `text` or `bytes` writes, and only those. Absent is `_raw` for `text`, `__source.bytes` for
    * `bytes`. */
   field?: string;
-  /** What `bytes` does with a row that holds a line break. Absent is `escape`. */
-  newlines?: 'escape' | 'refuse';
+  /** What `text` or `bytes` does with a row that holds a line break. Absent is `escape`. */
+  newlines?: Newlines;
   /** How `parquet` holds a variant: its JSON text, or Parquet's own variant. Absent is `json`. */
   variant?: 'json' | 'native';
   /** Absent is `gzip`. */

@@ -1,12 +1,14 @@
+//! How a source's records become a batch's columns: each field of its record, and each of its `__source` fields.
+
 use crate::core::batch::{Batch, SLOT_LIVE};
 use crate::core::column::{Column, DataType, Scalar};
 use crate::core::error::ExceptionKind;
 use crate::core::id::Id;
 use crate::core::variant::EncodedBuf;
-use crate::format::encoding::Encoding;
 use crate::plan::compile::ingest_fields;
+use crate::plan::fields::{Entry, Format, SOURCE_BYTES, SourceMeta, TOPIC_FIELDS};
 
-use super::*;
+mod stored;
 
 /// The bucket and key an SQS/S3 record's topic, `bucket/key`, names.
 fn object_of(record: &crate::io::SourceRecord) -> (&[u8], &[u8]) {
@@ -33,21 +35,6 @@ fn object_prefix(key: &[u8]) -> std::borrow::Cow<'_, str> {
 }
 
 impl SourceMeta {
-    /// A source of `kind` whose payloads are text, in the text encoding it detects.
-    pub(super) const fn new(
-        kind: &'static str,
-        record: RecordFields,
-        source: &'static [(&'static str, DataType)],
-    ) -> SourceMeta {
-        SourceMeta {
-            kind,
-            record,
-            source,
-            encoding: Encoding::Auto,
-            format: Format::Text,
-        }
-    }
-
     /// What its kind files `record` under, for the leader to tell one stream reaching a source from another
     /// (`heartbeat::UnmatchedStreams`): a HEC or S2S sender's sourcetype, an Elasticsearch sender's index, an
     /// object's bucket and directory prefix (`object_prefix`), and otherwise the record's topic, which a receiver
@@ -69,7 +56,7 @@ impl SourceMeta {
     }
 
     /// The `__source` field that names what [`Self::stream_key`] files a record under, where a sender is counted
-    /// under it (`streams::SenderTally`). `None` where the kind declares none.
+    /// under it (`runtime::streams::SenderTally`). `None` where the kind declares none.
     pub(crate) fn stream_field(&self) -> Option<&'static str> {
         let declares = |field: &str| self.source.iter().any(|(f, _)| *f == field);
         match self.kind {
@@ -643,6 +630,7 @@ fn i64_column(pool: &mut crate::core::buffer::BufferPool, values: impl ExactSize
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plan::fields::{SOURCE_BYTES, SourceMeta};
 
     use crate::core::buffer::BufferPool;
 
@@ -843,8 +831,7 @@ mod tests {
             table: crate::heartbeat::CaptureBatch,
             records: Vec<crate::io::RecordObject>,
         }
-        let cases: Vec<Case> =
-            serde_json::from_str(include_str!("../../../tests/fixtures/table-records.json")).unwrap();
+        let cases: Vec<Case> = serde_json::from_str(include_str!("../../tests/fixtures/table-records.json")).unwrap();
         for case in cases {
             let meta = SourceMeta::of_columns(&case.table.columns).unwrap();
             let read = crate::leader::preview::read_sample(&meta, &case.table).unwrap();

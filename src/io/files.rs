@@ -30,7 +30,7 @@
 //! began. The commit happens when the interval has passed since the last one, when the bytes held since the last one
 //! reach [`commit_at`] of the egress budget, or when `flush` asks.
 
-use crate::plan::topology::{Compression, GzipLevel};
+use crate::io::settings::{Compression, GzipLevel};
 use crate::sync::Mutex;
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -56,7 +56,7 @@ use super::{BatchCompletion, BatchId, Destination, Dispatched, IoError, OwnedRec
 pub(crate) const MAX_OPEN_FILES: usize = 64;
 
 /// An encoder is behind when this many bytes of rows wait for it: a poll's worth.
-const BEHIND_BYTES: usize = crate::worker::TICK_MAX_BYTES;
+const BEHIND_BYTES: usize = crate::worker::deploy::TICK_MAX_BYTES;
 
 /// Bytes an encoder buffers before its output goes to the upload: a Parquet row group, or that much of lines. What
 /// the worker reserves for each open file.
@@ -137,7 +137,7 @@ const JOB_QUEUE: usize = 4;
 /// What a commit leaves free of the egress budget: room for the batch egress is handing over and the jobs queued
 /// behind it, each at most one poll. Egress refuses a batch past the budget, so a writer that waited for it to fill
 /// would never see the batch that fills it, and its sources would wait out the interval.
-const COMMIT_ROOM: usize = (JOB_QUEUE + 1) * crate::worker::TICK_MAX_BYTES;
+const COMMIT_ROOM: usize = (JOB_QUEUE + 1) * crate::worker::deploy::TICK_MAX_BYTES;
 
 /// How often the writer measures its open files when no batch comes.
 const MEASURE_EVERY: Duration = Duration::from_secs(1);
@@ -288,6 +288,55 @@ pub trait FileFormat: Send + Sync + 'static {
     fn admit(&self, row: &OwnedRecord, partition: &Partition) -> Result<FileRow, String>;
     /// A new file's encoder for `partition`.
     fn open(&self, partition: &Partition) -> Box<dyn FileEncoder>;
+    /// What its codecs hold besides the bytes they encode.
+    fn codec_bytes(&self) -> CodecBytes;
+}
+
+/// What a format's codecs hold besides the bytes they encode.
+#[derive(Clone, Copy, Default)]
+pub struct CodecBytes {
+    /// The most one open file's codec holds ([`FileEncoder::codec_bytes`]).
+    pub file: usize,
+    /// What an encoder's codec holds once for all its files, for a codec that compresses each take on the encoder's
+    /// thread.
+    pub encoder: usize,
+}
+
+impl CodecBytes {
+    /// Whether `share` can hold the codecs of the file the encoder is writing and still leave at least half of itself
+    /// for takes.
+    fn fit(self, share: usize) -> bool {
+        2 * (self.file + self.encoder) <= share
+    }
+
+    /// Refuses a destination's `buffer` under twice what one file's codecs hold ([`CodecBytes::fit`]).
+    pub fn check(self, buffer: usize) -> Result<(), BufferUnderCodecs> {
+        if self.fit(buffer) {
+            Ok(())
+        } else {
+            Err(BufferUnderCodecs {
+                buffer,
+                need: 2 * (self.file + self.encoder),
+            })
+        }
+    }
+}
+
+/// A destination's buffer under twice what one file's codecs hold: `need` is the least `bufferBytes` it accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BufferUnderCodecs {
+    pub buffer: usize,
+    pub need: usize,
+}
+
+impl std::fmt::Display for BufferUnderCodecs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "its buffer of {} bytes is under twice what its compression holds for one file: bufferBytes must be at least {}",
+            self.buffer, self.need
+        )
+    }
 }
 
 /// One file being written.
@@ -314,11 +363,21 @@ pub struct ParquetFormat {
     /// The records the destination writes, one per part. A table has one.
     schemas: Vec<Schema>,
     options: WriteOptions,
+    /// What a file of the part whose schema has the most columns holds in its columns' codecs.
+    codec_bytes: usize,
 }
 
 impl ParquetFormat {
     pub fn new(schemas: Vec<Schema>, options: WriteOptions) -> ParquetFormat {
-        ParquetFormat { schemas, options }
+        let codec_bytes = (schemas.iter())
+            .map(|schema| super::parquet::codec_bytes(schema, &options))
+            .max()
+            .unwrap_or(0);
+        ParquetFormat {
+            schemas,
+            options,
+            codec_bytes,
+        }
     }
 }
 
@@ -361,6 +420,13 @@ impl FileFormat for ParquetFormat {
             &self.options,
             &partition.values,
         )))
+    }
+
+    fn codec_bytes(&self) -> CodecBytes {
+        CodecBytes {
+            file: self.codec_bytes,
+            encoder: 0,
+        }
     }
 }
 
@@ -469,6 +535,7 @@ pub struct FileDestination {
 impl FileDestination {
     /// Starts the writer thread. `store` and `runtime` are the table location's (`io::objects::store`,
     /// `io::objects::runtime`); `name` names the destination's kind in errors, `subject` the destination in its lines.
+    /// Err is a buffer too small for its codecs.
     pub fn new(
         name: &'static str,
         subject: &str,
@@ -476,8 +543,9 @@ impl FileDestination {
         store: Arc<dyn ObjectStore>,
         runtime: Arc<tokio::runtime::Runtime>,
         committer: Box<dyn Committer>,
-    ) -> FileDestination {
+    ) -> Result<FileDestination, BufferUnderCodecs> {
         let format = config.format.clone();
+        format.codec_bytes().check(config.buffer_bytes)?;
         let partitioner = config.partitioner.clone();
         let (jobs, inbox) = sync_channel(JOB_QUEUE);
         let (reports, results) = channel();
@@ -518,7 +586,7 @@ impl FileDestination {
             writer.run(inbox, reports);
         })
         .expect("a thread for the table writer");
-        FileDestination {
+        Ok(FileDestination {
             format,
             partitioner,
             jobs: Some(jobs),
@@ -529,7 +597,7 @@ impl FileDestination {
             generation: 0,
             open_bytes,
             finishing,
-        }
+        })
     }
 
     fn stopped(&self) -> IoError {
@@ -863,6 +931,8 @@ impl Writer {
             (None, Some(i))
                 if queued(&self.encoders[i]) < BEHIND_BYTES
                     || self.encoders.len() >= self.shared.config.encoders.max(1)
+                    || !(self.shared.config.format.codec_bytes())
+                        .fit(self.shared.config.buffer_bytes / (self.encoders.len() + 1))
                     || !self.core_free() =>
             {
                 i
@@ -1232,29 +1302,23 @@ impl Encoder {
     }
 
     /// How much more this encoder's open files may hold, within its share of the destination's buffer. A file holds its
-    /// take and its codec's state. While they hold all of the share, the file that holds most gives back: its take is
-    /// uploaded, or with none to upload, it is closed. The file `writing` is never closed here, and its codec is left
-    /// out of the share, so one file per encoder is always written whatever its codec holds.
+    /// take and its codec's state, and the encoder holds its own codec's. While they hold all of the share, the file
+    /// that holds most gives back: its take is uploaded, or with none to upload, it is closed. The file `writing` is
+    /// never closed here, so each encoder always keeps the file it is writing, and the share always holds that file's
+    /// codecs (`CodecBytes::fit`), since an encoder starts only while the share can.
     fn make_room(&mut self, writing: &Partition) -> Result<usize, String> {
         let share = self.shared.config.buffer_bytes / self.shared.started.load(Ordering::Relaxed).max(1);
-        let held = |partition: &Partition, file: &OpenFile| {
-            let codec = if partition == writing {
-                0
-            } else {
-                file.encoder.codec_bytes()
-            };
-            file.encoder.in_progress_bytes() + codec
-        };
+        let encoder = self.shared.config.format.codec_bytes().encoder;
+        let held = |file: &OpenFile| file.encoder.in_progress_bytes() + file.encoder.codec_bytes();
         loop {
-            let total: usize = self.open.iter().map(|(p, f)| held(p, f)).sum();
-            if total < share || total == 0 {
-                return Ok(share.saturating_sub(total));
-            }
+            let total = encoder + self.open.values().map(held).sum::<usize>();
             let most = (self.open.iter())
-                .filter(|(p, f)| held(p, f) > 0)
-                .max_by_key(|(p, f)| held(p, f))
-                .map(|(p, _)| p.clone())
-                .expect("a full share has a file holding some of it");
+                .filter(|(p, f)| held(f) > 0 && (*p != writing || f.encoder.in_progress_bytes() > 0))
+                .max_by_key(|(_, f)| held(f))
+                .map(|(p, _)| p.clone());
+            let Some(most) = most.filter(|_| total >= share) else {
+                return Ok(share.saturating_sub(total));
+            };
             let file = self.open.get_mut(&most).expect("found just now");
             if file.encoder.in_progress_bytes() > 0 {
                 upload_taken(file)?;

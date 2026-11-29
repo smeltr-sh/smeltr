@@ -4,19 +4,19 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::commit::WaitsOn;
 use crate::core::bits;
 use crate::core::buffer::{self, BufferPool, MemoryBudget};
 use crate::core::ctx::Ctx;
 use crate::core::error::{ErrorSink, ExceptionKind};
 use crate::core::id::{ById, DestId, Id};
 use crate::core::time::DateTime;
-use crate::handoff::{BlockCause, Ready, Report, Taken};
 use crate::io::parquet::{Chunk, Columns};
 use crate::io::{BatchId, Dispatched, HeldRefusal, IoError, OwnedRecord, Rejection, SalvageTarget, SourceRecord};
 use crate::metrics::MetricsHandle;
 use crate::plan::config::{Answer, Payload};
-use crate::plan::topology::{CompiledTopology, route_masks};
+use crate::runtime::commit::WaitsOn;
+use crate::runtime::handoff::{BlockCause, Ready, Report, Taken};
+use crate::topology::{CompiledTopology, route_masks};
 
 use super::encode::{
     Arrived, Columnar, Egress, Encoded, Ingest, OutputFilter, RouteFilter, RouteTap, Senders, run_and_encode,
@@ -28,7 +28,8 @@ use super::{
     UNMATCHED_MESSAGE, Waiting, block_reason, dest_name, failed_block_reason, idle_capped_pool, slices, undeliverable,
     unmatched_block_reason, unprocessable_block_reason,
 };
-use crate::plan::topology::{DecodedBatch, SOURCE_BYTES};
+use crate::io::DecodedBatch;
+use crate::plan::fields::SOURCE_BYTES;
 
 impl Transform {
     /// One thread of the transform pool, draining `lanes`. `start_at` staggers where each thread begins its scan, so
@@ -65,14 +66,14 @@ impl Transform {
 
     /// Account what this thread's Parsers produce and what its sources receive unmatched to `streams`, which the
     /// deployment's report drains. Attached like `captures`, since only a deployment has a leader to report to.
-    pub fn with_streams(mut self, streams: Arc<crate::streams::Streams>) -> Transform {
+    pub fn with_streams(mut self, streams: Arc<crate::runtime::streams::Streams>) -> Transform {
         self.streams = Some(streams);
         self
     }
 
     /// Watch `captures` for sessions naming any of this thread's lanes. Attached rather than taken by `new`, since
     /// only a deployment ever has one -- the tick driver has no leader to be invited by.
-    pub fn with_captures(mut self, captures: Arc<crate::worker::capture::Captures>) -> Transform {
+    pub fn with_captures(mut self, captures: Arc<crate::worker::capture::session::Captures>) -> Transform {
         self.captures = Some(captures);
         self
     }
@@ -354,42 +355,44 @@ impl Transform {
                 stall_after: destination.stall_after(),
                 hold_reported: false,
             };
-            // Asked before `send`, which drops the rows it has no room for: kept, they wait for room without the
-            // pipelines running again. Every pool thread is woken when room frees, so a batch run again for each
-            // would be run once per thread. An unprocessable batch keeps none: its answer is made again cheaply.
-            if !these.is_empty() && !destination.has_room(bytes) {
-                rows.insert(dest_id, these);
-                let processed = (!unprocessable).then(|| Processed {
-                    dests: dests[at..].to_vec(),
-                    rows,
-                    outcomes,
-                });
-                self.lanes[lane].park_waiting(id, records, waiting, unprocessable, processed);
-                return Ok(HandOff::Parked);
-            }
-            match self.destinations[i].destination.send(id, Cow::Owned(these)) {
-                // Room taken since it was asked: the rows are gone, so the batch runs again once there is room. A
-                // destination earlier in this loop may already hold it, and the re-run duplicates there --
-                // at-least-once, as specified.
-                Ok((Dispatched::NoRoom { bytes }, _)) => {
-                    let waiting = Waiting { bytes, ..waiting };
-                    self.lanes[lane].park_waiting(id, records, waiting, unprocessable, None);
-                    return Ok(HandOff::Parked);
+            // `has_room` is asked before `send`, so rows with no room wait for it without the pipelines running again.
+            // Every pool thread is woken when room frees, so a batch that ran its pipelines again on each wake would
+            // run them once per thread. An unprocessable batch keeps no rows: its answer is made again cheaply.
+            let (kept, bytes) = if !these.is_empty() && !destination.has_room(bytes) {
+                (these, bytes)
+            } else {
+                match self.destinations[i].destination.send(id, Cow::Owned(these)) {
+                    // `send` finds the room taken since `has_room` was asked and gives the rows back: they wait for room
+                    // the same way.
+                    Ok((Dispatched::NoRoom { bytes, rows }, _)) => (rows, bytes),
+                    Ok((dispatched, refused)) => {
+                        self.handed(lane, id, dest_id, dispatched, refused);
+                        continue;
+                    }
+                    Err(e) => {
+                        let dest_label = dest_id.to_string();
+                        self.metrics.incr(
+                            "smeltr_rows_send_failed_total",
+                            &[("destination", dest_label.as_str())],
+                            count,
+                        );
+                        // Only this batch is run again: the batches already handed over are egress's to re-send. A
+                        // destination earlier in this loop may already hold this one, so the re-run duplicates there,
+                        // as at-least-once delivery allows.
+                        self.lanes[lane].park_retry(id, records, unprocessable);
+                        return Err(e);
+                    }
                 }
-                Ok((dispatched, refused)) => self.handed(lane, id, dest_id, dispatched, refused),
-                Err(e) => {
-                    let dest_label = dest_id.to_string();
-                    self.metrics.incr(
-                        "smeltr_rows_send_failed_total",
-                        &[("destination", dest_label.as_str())],
-                        count,
-                    );
-                    // Only this batch: the ones already handed over are egress's to re-send. A destination earlier in
-                    // this loop may already hold it, and the re-run duplicates there -- at-least-once, as specified.
-                    self.lanes[lane].park_retry(id, records, unprocessable);
-                    return Err(e);
-                }
-            }
+            };
+            rows.insert(dest_id, kept);
+            let processed = (!unprocessable).then(|| Processed {
+                dests: dests[at..].to_vec(),
+                rows,
+                outcomes,
+            });
+            let waiting = Waiting { bytes, ..waiting };
+            self.lanes[lane].park_waiting(id, records, waiting, unprocessable, processed);
+            return Ok(HandOff::Parked);
         }
         Ok(HandOff::Delivered(outcomes))
     }
@@ -900,8 +903,8 @@ impl Transform {
                     &self.topology,
                     route_idx,
                 );
-                // The one batch this interval describes for the leader (`streams::Streams::due`): its Parsers tally
-                // what they produce, which every other batch skips. A batch the route took no row of is not it.
+                // The one batch this interval describes for the leader (`runtime::streams::Streams::due`): its Parsers
+                // tally what they produce, which every other batch skips. A batch the route took no row of is not it.
                 let taken_by_route = mask.bool().expect("a route mask is Bool").values;
                 let matched = bits::popcount(taken_by_route) as u64;
                 let mut took = Vec::with_capacity(matched as usize);
@@ -1032,9 +1035,9 @@ impl Transform {
     /// compiles on none of them ends its capture, saying why for each. `filters` keeps what each route makes of it.
     fn route_taps(
         filters: &mut HashMap<(String, u64, usize), RouteFilter>,
-        captures: Option<&crate::worker::capture::Captures>,
+        captures: Option<&crate::worker::capture::session::Captures>,
         destinations: &[DestinationTarget],
-        at: &[crate::worker::capture::AtDestination],
+        at: &[crate::worker::capture::rows::AtDestination],
         topology: &CompiledTopology,
         route_idx: usize,
     ) -> Vec<RouteTap> {

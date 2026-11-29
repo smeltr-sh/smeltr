@@ -15,12 +15,12 @@ use object_store::path::Path;
 use object_store::{Attribute, Attributes, ObjectStore, ObjectStoreExt};
 use smeltr::core::column::DataType;
 use smeltr::io::parquet::{Chunk, Columns};
-use smeltr::io::{BatchId, Destination, Dispatched, OwnedRecord};
-use smeltr::plan::compile::Plan;
-use smeltr::plan::topology::{
+use smeltr::io::settings::{
     Cloud, Compression, Newlines, ObjectFormat, ObjectsDestinationConfig, Records, S3Access, S3Store,
 };
-use smeltr::plan::topology::{GzipLevel, IgzipLevel};
+use smeltr::io::settings::{GzipLevel, IgzipLevel};
+use smeltr::io::{BatchId, Destination, Dispatched, OwnedRecord};
+use smeltr::plan::compile::Plan;
 
 /// The destination is the same for every cloud; S3 stands in for them all.
 fn config(format: ObjectFormat, compression: Compression) -> ObjectsDestinationConfig {
@@ -37,7 +37,8 @@ fn config(format: ObjectFormat, compression: Compression) -> ObjectsDestinationC
         tls: None,
         in_flight: 1,
         max_object_bytes: 1024 * 1024,
-        buffer_bytes: 1024 * 1024,
+        // Twice what a zstd stream at level 3 holds.
+        buffer_bytes: 8 * 1024 * 1024,
         stall_after: Duration::from_secs(5),
         file_interval: Duration::from_secs(60),
     }
@@ -239,7 +240,7 @@ type LineCase<'a> = (ObjectFormat, &'a str, &'a str, Vec<OwnedRecord>, Vec<&'a [
 #[test]
 fn every_line_format_and_codec_names_types_and_reads_back() {
     let bytes = ObjectFormat::Bytes {
-        field: smeltr::plan::topology::SOURCE_BYTES.into(),
+        field: smeltr::plan::fields::SOURCE_BYTES.into(),
         newlines: Newlines::Escape,
     };
     let formats: [LineCase; 4] = [
@@ -258,7 +259,10 @@ fn every_line_format_and_codec_names_types_and_reads_back() {
             vec![br#"{"n":1}"#, br#"{"n":2}"#],
         ),
         (
-            ObjectFormat::Text { field: "_raw".into() },
+            ObjectFormat::Text {
+                field: "_raw".into(),
+                newlines: Newlines::Escape,
+            },
             "txt",
             "text/plain; charset=utf-8",
             vec![text(" first line ", None), text("second", None)],
@@ -368,7 +372,10 @@ fn json_writes_one_array_and_text_writes_one_field() {
     assert!(objects[0].0.ends_with(".json"), "{}", objects[0].0);
     assert_eq!(String::from_utf8_lossy(&objects[0].1), "[{\"n\":1},{\"n\":2}]\n");
 
-    let plain = ObjectFormat::Text { field: "_raw".into() };
+    let plain = ObjectFormat::Text {
+        field: "_raw".into(),
+        newlines: Newlines::Escape,
+    };
     let mut f = fixture(&config(plain, Compression::Zstd(3)));
     let lacking = OwnedRecord {
         unfit: Some("it has no _raw to write as text".to_string()),
@@ -400,7 +407,7 @@ fn source_bytes(bytes: &[u8]) -> OwnedRecord {
 #[test]
 fn a_source_bytes_object_holds_them_unmodified() {
     let raw = ObjectFormat::Bytes {
-        field: smeltr::plan::topology::SOURCE_BYTES.into(),
+        field: smeltr::plan::fields::SOURCE_BYTES.into(),
         newlines: Newlines::Escape,
     };
     let mut f = fixture(&config(raw, Compression::None));
@@ -415,7 +422,7 @@ fn a_source_bytes_object_holds_them_unmodified() {
 #[test]
 fn a_source_bytes_object_may_refuse_line_breaks() {
     let raw = ObjectFormat::Bytes {
-        field: smeltr::plan::topology::SOURCE_BYTES.into(),
+        field: smeltr::plan::fields::SOURCE_BYTES.into(),
         newlines: Newlines::Refuse,
     };
     let mut f = fixture(&config(raw, Compression::None));
@@ -429,7 +436,7 @@ fn a_source_bytes_object_may_refuse_line_breaks() {
     assert!(
         refused[0]
             .reason
-            .contains("it holds a line break, which this bytes object refuses"),
+            .contains("it holds a line break, which this destination refuses"),
         "{}",
         refused[0].reason
     );

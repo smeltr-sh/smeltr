@@ -5,10 +5,12 @@
 //! else as its JSON. What the envelope files the event under rides with the record as its `__source` fields. The raw
 //! endpoint takes a record per line, each filed under what the request's query names.
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use super::framing::Framed;
 use crate::format::json_scan::{Malformed, Next, Reader};
 
 /// Where a HEC receiver answers whether it takes requests, as Splunk does.
@@ -58,9 +60,11 @@ impl Invalid {
     }
 }
 
-/// The records of an event endpoint's body, each with what it is filed under, cut when the body was read.
-#[derive(Debug)]
-pub(crate) struct Events(std::vec::IntoIter<(Vec<u8>, Filed)>);
+/// The payloads framed from an event endpoint's body when it was read, and what each is filed under.
+pub(crate) struct Events {
+    framed: Framed,
+    filed: Vec<Filed>,
+}
 
 impl Events {
     /// `body`'s envelopes, or why HEC refuses it. Every envelope is read here, so none of a refused body is taken.
@@ -71,39 +75,46 @@ impl Events {
             Err(e) => {
                 let valid = e.utf8_error().valid_up_to();
                 let text = std::str::from_utf8(&e.as_bytes()[..valid]).expect("UTF-8 up to here");
-                return Err(Invalid::format(read_all(text)?.len()));
+                return Err(Invalid::format(read_all(text, &mut Framed::default())?.len()));
             }
         };
-        match read_all(&body)? {
-            records if records.is_empty() => Err(Invalid::NO_DATA),
-            records => Ok(Events(records.into_iter())),
+        let mut framed = Framed::default();
+        match read_all(&body, &mut framed)? {
+            filed if filed.is_empty() => Err(Invalid::NO_DATA),
+            filed => Ok(Events { framed, filed }),
         }
     }
 
-    /// The next envelope's record and what it is filed under.
-    pub(crate) fn next_record(&mut self) -> Option<(Vec<u8>, Filed)> {
-        self.0.next()
+    /// The payloads framed, and what each is filed under, in order.
+    pub(super) fn into_parts(self) -> (Framed, Vec<Filed>) {
+        (self.framed, self.filed)
     }
 }
 
-/// The records of the envelopes `text` holds, or why HEC refuses the first it cannot take.
-fn read_all(text: &str) -> Result<Vec<(Vec<u8>, Filed)>, Invalid> {
+/// Frames into `out` the payloads of the envelopes `text` holds, and answers what each is filed under, or why HEC
+/// refuses the first it cannot take.
+fn read_all(text: &str, out: &mut Framed) -> Result<Vec<Filed>, Invalid> {
     let mut r = Reader::of_str(text);
-    let mut records = Vec::new();
-    while let Some(envelope) = cut(&mut r, records.len()) {
-        records.push(envelope?);
+    let mut filed = Vec::new();
+    while let Some(envelope) = cut(&mut r, filed.len()) {
+        let (record, under) = envelope?;
+        out.push(&record);
+        filed.push(under);
     }
-    Ok(records)
+    Ok(filed)
 }
+
+/// An envelope's payload, as the body writes it or with its string unescaped, and what it is filed under.
+type Envelope<'d> = (Cow<'d, [u8]>, Filed);
 
 /// The envelope `r` is at, numbered `n`. `None` once only whitespace is left.
-fn cut(r: &mut Reader, n: usize) -> Option<Result<(Vec<u8>, Filed), Invalid>> {
+fn cut<'d>(r: &mut Reader<'d>, n: usize) -> Option<Result<Envelope<'d>, Invalid>> {
     (!r.end()).then(|| envelope(r, n))
 }
 
 /// An envelope's members, each as the document writes it. The whole envelope is read before any member is judged,
 /// so a body that is no JSON is refused as such whatever it names.
-fn envelope(r: &mut Reader, n: usize) -> Result<(Vec<u8>, Filed), Invalid> {
+fn envelope<'d>(r: &mut Reader<'d>, n: usize) -> Result<Envelope<'d>, Invalid> {
     let bad = |_: Malformed| Invalid::format(n);
     if r.value().map_err(bad)? != Next::Object {
         return Err(Invalid::format(n));
@@ -146,8 +157,9 @@ fn envelope(r: &mut Reader, n: usize) -> Result<(Vec<u8>, Filed), Invalid> {
         }
     }
     let record = match event {
-        Some(Event::Text(text)) => text.into_owned().into_bytes(),
-        Some(Event::Json(json)) if json != "null" => json.as_bytes().to_vec(),
+        Some(Event::Text(Cow::Borrowed(text))) => Cow::Borrowed(text.as_bytes()),
+        Some(Event::Text(Cow::Owned(text))) => Cow::Owned(text.into_bytes()),
+        Some(Event::Json(json)) if json != "null" => Cow::Borrowed(json.as_bytes()),
         _ => return Err(Invalid::at(12, "Event field is required", n)),
     };
     if record.is_empty() {
@@ -180,7 +192,7 @@ fn envelope(r: &mut Reader, n: usize) -> Result<(Vec<u8>, Filed), Invalid> {
 
 /// An envelope's `event`: a string's text, or anything else as the document writes it.
 enum Event<'d> {
-    Text(std::borrow::Cow<'d, str>),
+    Text(Cow<'d, str>),
     Json(&'d str),
 }
 
@@ -371,10 +383,8 @@ mod tests {
     use super::*;
 
     fn all(body: &str) -> Result<Vec<(String, Filed)>, Invalid> {
-        let mut events = Events::new(body.as_bytes().to_vec())?;
-        Ok(std::iter::from_fn(|| events.next_record())
-            .map(|(record, filed)| (String::from_utf8(record).unwrap(), filed))
-            .collect())
+        let (framed, filed) = Events::new(body.as_bytes().to_vec())?.into_parts();
+        Ok(framed.strings().into_iter().zip(filed).collect())
     }
 
     fn text(filed: &Filed, key: &str) -> Option<String> {
@@ -443,7 +453,7 @@ mod tests {
         let mut body = br#"{"event":"a"} {"event":""#.to_vec();
         body.extend_from_slice(b"\xff\"}");
         assert_eq!(
-            Events::new(body).unwrap_err(),
+            Events::new(body).err().expect("refused"),
             Invalid::format(1),
             "the envelope holding what is no UTF-8"
         );
