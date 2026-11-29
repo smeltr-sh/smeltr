@@ -624,8 +624,11 @@ pub(crate) fn deploy(
         captures: captures.clone(),
         subjects: subjects.clone(),
         held: held.clone(),
-        // Unfitted, a source holds only its reserve.
-        sources: source_pool.clone().unwrap_or_else(|| MemoryBank::new(0)),
+        // Unfitted, the sources share one inbox above their reserves: a stream receiver's connection holds more than
+        // its reserve while it frames.
+        sources: source_pool
+            .clone()
+            .unwrap_or_else(|| MemoryBank::new(reserves + crate::io::receiver::INBOX_BYTES)),
         kafka: Arc::default(),
     };
     let depth = lane_depth(thread_limit, system.topology.sources.len());

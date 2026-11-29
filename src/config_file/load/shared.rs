@@ -14,8 +14,8 @@ pub(super) use crate::io::framing::{ByteOrder, Counts, LengthPrefix};
 pub(super) use crate::io::line_breaker::{LineBreaker, PER_LINE};
 pub(super) use crate::io::logs::LogsSourceConfig;
 pub(super) use crate::io::settings::{
-    AccessKey, Acknowledgement, AfterCommit, ApiRecords, AssumedRole, AzureAccess, AzureCredential, BulkAction,
-    CatalogSignIn, Cloud, ConnectionLimits, DeltaDestinationConfig, DestinationKind, Endpoint, EntraSignIn, GcsAccess,
+    AccessKey, Acknowledgement, AfterCommit, AssumedRole, AzureAccess, AzureCredential, BulkAction, CatalogSignIn,
+    Cloud, ConnectionLimits, DeltaDestinationConfig, DestinationKind, Endpoint, EntraSignIn, GcsAccess,
     HttpDestinationConfig, IcebergDestinationConfig, KafkaDestinationConfig, KafkaProps, KafkaService,
     KafkaSourceConfig, ListPlace, ListStart, LogAnalyticsDestinationConfig, Newlines, ObjectFormat, ObjectQueue,
     ObjectSourceConfig, ObjectsDestinationConfig, OktaSignIn, OtlpDestinationConfig, PrometheusDestinationConfig,
@@ -363,8 +363,9 @@ pub(super) fn to_kafka_props(dto: &crate::config_file::dto::KafkaPropsDto) -> cr
     }
 }
 
-pub(super) fn to_framing(dto: &FramingSettingsDto) -> Framing {
-    match dto.framing {
+/// The framing `dto` names, or `default`, the kind's own.
+pub(super) fn to_framing(dto: &FramingSettingsDto, default: FramingDto) -> Framing {
+    match dto.framing_or(default) {
         // Validation refused a pattern that does not compile before any of this ran, so the fallback is unreachable.
         FramingDto::Lines => dto
             .line_breaker
@@ -421,7 +422,7 @@ pub(super) fn listed(
     SourceKind::Objects(ObjectSourceConfig {
         queue,
         tls,
-        framing: to_framing(framing),
+        framing: to_framing(framing, FramingDto::Lines),
         // Validation refused an unknown label before any of this ran, so the fallback is unreachable.
         encoding: Encoding::for_label(&encoding.0).unwrap_or_default(),
         avro: None,
@@ -1225,7 +1226,7 @@ pub(super) fn check_read(kind: &SourceKindDto, id: &str, errors: &mut ItemErrors
             EncodingLabel::DEFAULT
         ));
     }
-    if framing.is_some_and(|f| !f.framing.is_default() || f.line_breaker.is_some()) {
+    if framing.is_some_and(|f| f.framing_or(FramingDto::Lines) != FramingDto::Lines || f.line_breaker.is_some()) {
         errors.at("framing").push(format!(
             "{what} reads Avro container files, each its own records; remove framing and lineBreaker"
         ));
@@ -1248,13 +1249,34 @@ pub(super) fn check_encoding(encoding: &EncodingLabel, id: &str, errors: &mut It
     }
 }
 
-/// Refuses a line breaker on any framing but lines, and one `check_line_breaker` refuses; a length prefix and a fixed
-/// size on any framing but their own, absent from their own, or that no message or record of `max` bytes could hold.
-/// `unit` is the reader's word for it: a receiver's "message", an object's "record".
-pub(super) fn check_framing(dto: &FramingSettingsDto, id: &str, max: u64, unit: &str, errors: &mut ItemErrors<'_>) {
+/// What `check_framing` checks a source's framing settings against: the source's id, its kind's own framing, and
+/// the longest frame.
+pub(super) struct FramingCheck<'a> {
+    pub(super) dto: &'a FramingSettingsDto,
+    pub(super) default: FramingDto,
+    pub(super) id: &'a str,
+    /// The longest message or record: no setting may need longer.
+    pub(super) max: u64,
+    /// The reader's word for a frame: a receiver's "message", an object's "record".
+    pub(super) unit: &'a str,
+}
+
+/// Refuses a setting on a framing that does not read it: a line breaker off lines and syslog, a length prefix, a fixed
+/// size or an array's pointer off its own framing. Also refuses a line breaker `check_line_breaker` refuses, a length
+/// prefix or fixed size that is absent or that no frame of the longest could hold, and a pointer that is not a JSON
+/// pointer.
+pub(super) fn check_framing(check: FramingCheck<'_>, errors: &mut ItemErrors<'_>) {
+    let FramingCheck {
+        dto,
+        default,
+        id,
+        max,
+        unit,
+    } = check;
+    let framing = dto.framing_or(default);
     let what = format!("source {id:?}");
     if let Some(line_breaker) = &dto.line_breaker {
-        if let FramingDto::Lines | FramingDto::Syslog = dto.framing {
+        if let FramingDto::Lines | FramingDto::Syslog = framing {
             check_line_breaker(&what, line_breaker, errors.at("lineBreaker"));
         } else {
             errors.at("lineBreaker").push(format!(
@@ -1262,7 +1284,7 @@ pub(super) fn check_framing(dto: &FramingSettingsDto, id: &str, max: u64, unit: 
             ));
         }
     }
-    match (dto.framing, dto.length_prefix) {
+    match (framing, dto.length_prefix) {
         (FramingDto::LengthPrefix, None) => errors.at("lengthPrefix").push(format!(
             "{what} cuts {unit}s by a length prefix; give the length's size in bytes, and its offset if any, in lengthPrefix"
         )),
@@ -1285,7 +1307,7 @@ pub(super) fn check_framing(dto: &FramingSettingsDto, id: &str, max: u64, unit: 
         )),
         (_, None) => {}
     }
-    match (dto.framing, dto.fixed_bytes) {
+    match (framing, dto.fixed_bytes) {
         (FramingDto::Fixed, None) => errors.at("fixedBytes").push(format!(
             "{what} cuts {unit}s by a fixed size; give how many bytes in fixedBytes"
         )),
@@ -1830,9 +1852,9 @@ pub(super) fn check_objects(id: &str, o: &ObjectSettingsDto, url: &str, tls: &Tl
         &o.field,
         errors,
     );
-    if o.newlines.is_some() && o.format != ObjectFormatDto::Bytes {
+    if o.newlines.is_some() && !matches!(o.format, ObjectFormatDto::Text | ObjectFormatDto::Bytes) {
         errors.at("newlines").push(format!(
-            "destination {id:?} names newlines, which only the \"bytes\" format reads"
+            "destination {id:?} names newlines, which only the \"text\" and \"bytes\" formats read"
         ));
     }
     if o.variant.is_some() && o.format != ObjectFormatDto::Parquet {
@@ -2130,26 +2152,6 @@ pub(super) fn check_http_delivery(d: &HttpDelivery<'_>, errors: &mut ItemErrors<
              so a start above what it affords can never be reached",
             in_flight.0, affords
         ));
-    }
-}
-
-/// Refuses a `recordsAt` that is not a JSON pointer, or that names an array a source set to `body` or `lines` never
-/// reads.
-pub(super) fn check_records_at(
-    what: &str,
-    records: ApiRecordsDto,
-    records_at: &Option<String>,
-    errors: &mut ItemErrors<'_>,
-) {
-    match (records, records_at) {
-        (ApiRecordsDto::Array, Some(at)) if !at.is_empty() && !at.starts_with('/') => errors.at("recordsAt").push(
-            format!("{what} reads its records at {at:?}, which is not a JSON pointer; one starts with /, as /data"),
-        ),
-        (ApiRecordsDto::Body | ApiRecordsDto::Lines, Some(_)) => errors.at("recordsAt").push(format!(
-            "{what} says where an array of records is, and does not read an array; set records to \"array\" or \
-             leave recordsAt out"
-        )),
-        _ => {}
     }
 }
 
@@ -2888,6 +2890,7 @@ pub(super) fn to_http_core(
         zone_urls: BTreeMap::new(),
         body: RequestBody::default(),
         payload: Payload::Record,
+        newlines: Newlines::Escape,
         compression: crate::io::settings::Compression::None,
         headers: Vec::new(),
         credentials: Vec::new(),
@@ -2946,6 +2949,14 @@ pub(super) fn effective_buffer_bytes(stated: Option<BufferBytes>, request_bytes:
     }
 }
 
+/// What `newlines` names, where absent is `escape`.
+pub(super) fn to_newlines(newlines: Option<NewlinesDto>) -> Newlines {
+    match newlines {
+        None | Some(NewlinesDto::Escape) => Newlines::Escape,
+        Some(NewlinesDto::Refuse) => Newlines::Refuse,
+    }
+}
+
 pub(super) fn to_objects(
     cloud: Cloud,
     o: &ObjectSettingsDto,
@@ -2966,13 +2977,11 @@ pub(super) fn to_objects(
             ObjectFormatDto::Csv => ObjectFormat::Csv,
             ObjectFormatDto::Bytes => ObjectFormat::Bytes {
                 field: bytes_field(&o.field).into(),
-                newlines: match o.newlines {
-                    None | Some(NewlinesDto::Escape) => Newlines::Escape,
-                    Some(NewlinesDto::Refuse) => Newlines::Refuse,
-                },
+                newlines: to_newlines(o.newlines),
             },
             ObjectFormatDto::Text => ObjectFormat::Text {
                 field: text_field(&o.field).into(),
+                newlines: to_newlines(o.newlines),
             },
         },
         compression: o.compression.to_plan(o.compression_level, o.format.compressor()),

@@ -2338,3 +2338,176 @@ fn the_worker_sizing_table_matches_the_engine() {
     );
     assert_eq!(kinds_of(&["buffer", "objectBuffer"]), listed(&destinations.kinds));
 }
+
+/// A JSON value that refuses any object writing one key twice. Ordinary parsing keeps the last of the two, so a page
+/// built from the file silently loses what the first one held.
+#[derive(Debug)]
+struct NoDuplicateKeys;
+
+impl<'de> serde::Deserialize<'de> for NoDuplicateKeys {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_any(NoDuplicateKeys)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for NoDuplicateKeys {
+    type Value = NoDuplicateKeys;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("any JSON value")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut seen = std::collections::HashSet::new();
+        while let Some(key) = map.next_key::<String>()? {
+            map.next_value::<NoDuplicateKeys>()?;
+            if !seen.insert(key.clone()) {
+                return Err(serde::de::Error::custom(format!("the key `{key}` is written twice")));
+            }
+        }
+        Ok(NoDuplicateKeys)
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq.next_element::<NoDuplicateKeys>()?.is_some() {}
+        Ok(NoDuplicateKeys)
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(NoDuplicateKeys)
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(NoDuplicateKeys)
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(NoDuplicateKeys)
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(NoDuplicateKeys)
+    }
+    fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+        Ok(NoDuplicateKeys)
+    }
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(NoDuplicateKeys)
+    }
+}
+
+/// No JSON file the site builds from writes a key twice in one object, such as two `fixes` lists in one release's
+/// notes.
+#[test]
+fn no_website_json_file_writes_a_key_twice() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("website/src/lib");
+    let mut dirs = vec![dir.clone()];
+    let mut checked = 0;
+    while let Some(d) = dirs.pop() {
+        for entry in std::fs::read_dir(&d).unwrap_or_else(|e| panic!("read {}: {e}", d.display())) {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+                continue;
+            }
+            // TypeScript's config is not site data, and it holds comments, which JSON does not.
+            if path.extension().is_none_or(|e| e != "json") || path.ends_with("tsconfig.json") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+            serde_json::from_str::<NoDuplicateKeys>(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            checked += 1;
+        }
+    }
+    assert!(checked > 0, "no JSON files under {}", dir.display());
+}
+
+/// The check finds a key written twice however deep it is, and passes one written once.
+#[test]
+fn a_key_written_twice_is_found() {
+    let twice = r#"[{"version": "1.4.0", "fixes": [], "fixes": []}]"#;
+    let err = serde_json::from_str::<NoDuplicateKeys>(twice).expect_err("a duplicate key is refused");
+    assert!(err.to_string().contains("the key `fixes` is written twice"), "{err}");
+    serde_json::from_str::<NoDuplicateKeys>(r#"[{"fixes": [{"fixes": 1}]}, {"fixes": null}]"#)
+        .unwrap_or_else(|e| panic!("keys written once each are refused: {e}"));
+}
+
+/// A release's notes, as `website/src/lib/releases.json` holds them, read for the pull requests each names.
+#[derive(serde::Deserialize)]
+struct ReleaseNotes {
+    version: String,
+    #[serde(default)]
+    features: Vec<NoteGroup>,
+    #[serde(default)]
+    fixes: Vec<NoteGroup>,
+}
+
+#[derive(serde::Deserialize)]
+struct NoteGroup {
+    items: Vec<Note>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Note {
+    text: String,
+    #[serde(default)]
+    prs: Vec<u32>,
+}
+
+/// The first release whose notes each name their pull requests. The notes of earlier releases were published
+/// without them.
+const FIRST_RELEASE_WITH_PRS: [u32; 3] = [1, 4, 0];
+
+/// The text of each note, from `FIRST_RELEASE_WITH_PRS` on, that names no pull request.
+fn notes_without_prs(releases: &[ReleaseNotes]) -> Vec<&str> {
+    releases
+        .iter()
+        .filter(|r| {
+            let parts: Vec<u32> = r
+                .version
+                .split('.')
+                .map(|p| p.parse().expect("a version is numbers"))
+                .collect();
+            parts.as_slice() >= FIRST_RELEASE_WITH_PRS.as_slice()
+        })
+        .flat_map(|r| r.features.iter().chain(&r.fixes))
+        .flat_map(|g| &g.items)
+        .filter(|n| n.prs.is_empty())
+        .map(|n| n.text.as_str())
+        .collect()
+}
+
+/// Every release note names the pull requests that made its change, so a reader can follow it to them.
+#[test]
+fn every_release_note_names_its_pull_requests() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("website/src/lib/releases.json");
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let releases: Vec<ReleaseNotes> = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let missing = notes_without_prs(&releases);
+    assert!(
+        missing.is_empty(),
+        "these notes in {} name no pull request in `prs`; add their numbers: {missing:#?}",
+        path.display()
+    );
+}
+
+/// A note with no `prs`, or an empty list, is found from the first release with them on, and not before it.
+#[test]
+fn a_note_without_pull_requests_is_found() {
+    let releases: Vec<ReleaseNotes> = serde_json::from_str(
+        r#"[
+            {"version": "1.10.0", "fixes": [{"title": "a", "items": [{"text": "none"}, {"text": "linked", "prs": [7]}]}]},
+            {"version": "1.4.0", "features": [{"title": "b", "items": [{"text": "empty", "prs": []}]}]},
+            {"version": "1.3.1", "fixes": [{"title": "c", "items": [{"text": "older"}]}]}
+        ]"#,
+    )
+    .expect("the notes parse");
+    assert_eq!(notes_without_prs(&releases), ["none", "empty"]);
+}
+
+/// A note's key spelt wrong, such as `pr` for `prs`, is refused rather than read as naming none.
+#[test]
+fn a_note_with_an_unknown_key_is_refused() {
+    let err = serde_json::from_str::<Note>(r#"{"text": "a", "pr": [1]}"#)
+        .err()
+        .expect("an unknown key is refused");
+    assert!(err.to_string().contains("unknown field `pr`"), "{err}");
+}

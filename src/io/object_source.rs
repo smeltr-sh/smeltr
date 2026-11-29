@@ -26,7 +26,7 @@ use object_store::{GetOptions, GetRange, ObjectStore};
 use crate::io::avro::AvroReader;
 use crate::io::avro::Parsed;
 use crate::io::avro::container::Container;
-use crate::io::framing::{Framed, Framer, Framing};
+use crate::io::framing::{Framed, Framer, Framing, unreadable};
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{AfterCommit, ListPlace, ObjectQueue, ObjectSourceConfig};
 use crate::io::{
@@ -1055,9 +1055,6 @@ fn frames(
             shared.hold(framer.growth(n) as u64, runtime)?;
             framer.push(&ready[..n]);
             lines.consume(n);
-        } else {
-            // Finishing may end the last line with a newline.
-            shared.hold(framer.growth(1) as u64, runtime)?;
         }
         // The records framed are a copy of what the framer holds, sent once the reader has room for them.
         shared.wait_for_reader()?;
@@ -1070,13 +1067,9 @@ fn frames(
         };
         shared.free(copy - records.size() as u64);
         send_rows(records.into_records(), send)?;
-        match cut {
-            Err(malformed) => return Err(format!("{}, at byte {}", malformed.what, malformed.at)),
-            Ok(partial) if partial > 0 => {
-                return Err(format!("it ends partway through a record, {partial} bytes of it"));
-            }
-            Ok(_) if n == 0 => return Ok(()),
-            Ok(_) => {}
+        unreadable(cut)?;
+        if n == 0 {
+            return Ok(());
         }
     }
 }

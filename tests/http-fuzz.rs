@@ -25,7 +25,9 @@ use base64::Engine;
 use serde_json::{Map, Value, json};
 use smeltr::config_file::load_str;
 use smeltr::io::secrets::HeldSecrets;
-use smeltr::io::settings::{Compression, DestinationKind, HttpDestinationConfig, RequestBody, SecretRef, take_zone};
+use smeltr::io::settings::{
+    Compression, DestinationKind, HttpDestinationConfig, Newlines, RequestBody, SecretRef, take_zone,
+};
 use smeltr::io::{Destination, IoError, OwnedRecord, Rejection};
 use smeltr::plan::config::Payload;
 
@@ -110,6 +112,8 @@ const OPTIONS: &[&str] = &[
     "format.bytes",
     "format.sourceBytes",
     "field",
+    "newlines.escape",
+    "newlines.refuse",
     "compression.none",
     "compression.gzip",
     "compressionLevel",
@@ -131,6 +135,7 @@ const OPTIONS: &[&str] = &[
     "row.padded",
     "row.unfit",
     "row.lineBreak",
+    "row.lineBreakRefused",
     "answer.2xx",
     "answer.retry",
     "answer.retryAfter",
@@ -269,6 +274,11 @@ fn draw(rng: &mut Rng, cov: &mut Reached, target: Target, stored: &mut Stored) -
         cov.reach("field");
         let field = if format == "text" { "message" } else { "__source.bytes" };
         d.insert("field".into(), json!(field));
+    }
+    if format == "text" && body == "lines" && rng.chance(2) {
+        let newlines = *rng.pick(&["escape", "refuse"]);
+        cov.reach(format!("newlines.{newlines}"));
+        d.insert("newlines".into(), json!(newlines));
     }
     let compression = *rng.pick(&["none", "gzip"]);
     cov.reach(format!("compression.{compression}"));
@@ -472,6 +482,10 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> &'static str 
         "stallAfterSecs",
     ];
     breaks.push(if format == "json" { "field.json" } else { "field.blank" });
+    let body = d.get("body").and_then(Value::as_str).unwrap_or("lines");
+    if format != "text" || body != "lines" {
+        breaks.push("newlines");
+    }
     breaks.push("zoneUrls");
     let what = *rng.pick(&breaks);
     cov.reach(format!("broken.{what}"));
@@ -520,6 +534,10 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> &'static str 
         "field.blank" => {
             d.insert("field".into(), json!(rng.pick(&["", " "])));
             "field"
+        }
+        "newlines" => {
+            d.insert("newlines".into(), json!(rng.pick(&["escape", "refuse"])));
+            "newlines"
         }
         "compression" => {
             d.remove("compressionLevel");
@@ -754,6 +772,11 @@ fn check_loaded(draw: &Draw, c: &HttpDestinationConfig, named: &[SecretRef]) -> 
         },
     };
     expect("format", format!("{payload:?}"), format!("{:?}", c.payload));
+    let newlines = match s("newlines") {
+        Some("refuse") => Newlines::Refuse,
+        _ => Newlines::Escape,
+    };
+    expect("newlines", format!("{newlines:?}"), format!("{:?}", c.newlines));
     let compression = match s("compression").unwrap_or("none") {
         "gzip" => {
             let level = d.get("compressionLevel").and_then(Value::as_u64).map(|l| l as u8);
@@ -855,14 +878,16 @@ fn text(rng: &mut Rng, cov: &mut Reached, len: usize, live: bool) -> String {
     s
 }
 
-/// What `row` is as one item of a request under `c`: a record as it is, text on one line in `lines` and a JSON
-/// string in an array, bytes as base64 wherever they share a body.
+/// What `row` is as one item of a request under `c`: a record as it is, text on one line in `lines` (`\`, a line
+/// feed and a carriage return escaped) and a JSON string in an array, bytes as base64 wherever they share a body.
 fn item(c: &HttpDestinationConfig, row: &OwnedRecord) -> Vec<u8> {
     let b64 = |v: &[u8]| base64::engine::general_purpose::STANDARD.encode(v);
     match (&row.payload, c.body) {
         (Payload::Record, _) => row.value.trim_ascii().to_vec(),
+        (Payload::Text { .. }, RequestBody::Lines) if c.newlines == Newlines::Refuse => row.value.clone(),
         (Payload::Text { .. }, RequestBody::Lines) => String::from_utf8(row.value.clone())
             .unwrap()
+            .replace('\\', "\\\\")
             .replace('\n', "\\n")
             .replace('\r', "\\r")
             .into_bytes(),
@@ -873,6 +898,16 @@ fn item(c: &HttpDestinationConfig, row: &OwnedRecord) -> Vec<u8> {
         (Payload::Bytes { .. }, RequestBody::JsonArray) => format!("\"{}\"", b64(&row.value)).into_bytes(),
         (_, RequestBody::Single) => row.value.clone(),
     }
+}
+
+/// Why `c` refuses `row` for a line break, if it does: text under `lines` with `newlines` refusing.
+fn line_break_refused(cov: &mut Reached, c: &HttpDestinationConfig, row: &OwnedRecord) -> Option<String> {
+    let refuses = c.newlines == Newlines::Refuse && c.body == RequestBody::Lines;
+    let broken = row.value.iter().any(|b| matches!(b, b'\n' | b'\r'));
+    (refuses && broken && matches!(row.payload, Payload::Text { .. })).then(|| {
+        cov.reach("row.lineBreakRefused");
+        "it holds a line break, which this destination refuses".to_string()
+    })
 }
 
 /// The row `id`, carrying its id where any service shows it, under a tag no other row's starts with.
@@ -950,9 +985,11 @@ fn batches_for(
                         cov.reach("row.unfit");
                         row.unfit = Some("nested too deep".to_string());
                     }
-                    let poison = poison && row.unfit.is_none() && rng.chance(5);
+                    let refused = row.unfit.clone().or_else(|| line_break_refused(cov, c, &row));
+                    let poison = poison && refused.is_none() && rng.chance(5);
                     Sent {
                         item: item(c, &row),
+                        refused,
                         row,
                         poison,
                     }
@@ -1263,7 +1300,7 @@ fn check_delivered(
 /// [`http::requests_for`] counts.
 fn requests_for(c: &HttpDestinationConfig, rows: &[Sent]) -> usize {
     match c.body {
-        RequestBody::Single => rows.iter().filter(|s| s.row.unfit.is_none()).count(),
+        RequestBody::Single => rows.iter().filter(|s| s.refused.is_none()).count(),
         _ => http::requests_for(c.max_request_bytes, rows),
     }
 }
@@ -1521,8 +1558,8 @@ fn live_http_fuzz() {
         let batches: Vec<Vec<OwnedRecord>> = sent.iter().map(|b| b.iter().map(|s| s.row.clone()).collect()).collect();
         let refused = destination::write(d.as_mut(), &batches, Duration::from_secs(120))
             .map_err(|e| context(format!("stalled: {e}")))?;
-        destination::check_refused(&sent, &refused, |s| s.row.unfit.is_some()).map_err(context)?;
-        let landing: Vec<&Sent> = sent.iter().flatten().filter(|s| s.row.unfit.is_none()).collect();
+        destination::check_refused(&sent, &refused, |s| s.refused.is_some()).map_err(context)?;
+        let landing: Vec<&Sent> = sent.iter().flatten().filter(|s| s.refused.is_none()).collect();
         let items: Vec<&[u8]> = landing.iter().map(|s| s.item.as_slice()).collect();
         let all = filed(&s, &sourcetype, &items).map_err(context)?;
         for s in landing {
@@ -1532,7 +1569,7 @@ fn live_http_fuzz() {
                 return Err(context(format!("{item:?} filed {times} times in:\n{all}")));
             }
         }
-        for s in sent.iter().flatten().filter(|s| s.row.unfit.is_some()) {
+        for s in sent.iter().flatten().filter(|s| s.refused.is_some()) {
             if all.contains(&spaced(&String::from_utf8_lossy(&s.item))) {
                 return Err(context(format!(
                     "a refused row was filed: {:?}",

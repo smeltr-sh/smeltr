@@ -233,16 +233,17 @@ fn draw_objects(rng: &mut Rng, cov: &mut Reached, store: Store, d: &mut Map<Stri
             cov.reach("field.text");
             d.insert("field".into(), json!(rng.pick(&["_raw", "message"])));
         }
-        "bytes" => {
-            if rng.chance(2) {
-                cov.reach("field.bytes");
-                d.insert("field".into(), json!("__source.bytes"));
-            }
-            if rng.chance(2) {
-                let newlines = *rng.pick(&["escape", "refuse"]);
-                cov.reach(format!("newlines.{newlines}"));
-                d.insert("newlines".into(), json!(newlines));
-            }
+        "bytes" if rng.chance(2) => {
+            cov.reach("field.bytes");
+            d.insert("field".into(), json!("__source.bytes"));
+        }
+        _ => {}
+    }
+    match format {
+        "text" | "bytes" if rng.chance(2) => {
+            let newlines = *rng.pick(&["escape", "refuse"]);
+            cov.reach(format!("newlines.{newlines}"));
+            d.insert("newlines".into(), json!(newlines));
         }
         "parquet" if rng.chance(2) => {
             let variant = *rng.pick(&["json", "native"]);
@@ -314,10 +315,7 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> Option<&'stat
         "fileIntervalSecs",
     ];
     if !matches!(format.as_str(), "text" | "bytes") {
-        breaks.push("field");
-    }
-    if format != "bytes" {
-        breaks.push("newlines");
+        breaks.extend(["field", "newlines"]);
     }
     if format != "parquet" {
         breaks.push("variant");
@@ -515,6 +513,10 @@ fn check_loaded(draw: &Draw, c: &ObjectsDestinationConfig, named: &[SecretRef]) 
     };
     cmp.expect("compression", compression, c.compression);
     let field = text(d, "field");
+    let newlines = match text(d, "newlines").as_deref() {
+        Some("refuse") => Newlines::Refuse,
+        _ => Newlines::Escape,
+    };
     let format = match text(d, "format").as_deref().unwrap_or("ndjson") {
         "ndjson" => ObjectFormat::Ndjson,
         "json" => ObjectFormat::Json,
@@ -525,13 +527,11 @@ fn check_loaded(draw: &Draw, c: &ObjectsDestinationConfig, named: &[SecretRef]) 
         "csv" => ObjectFormat::Csv,
         "text" => ObjectFormat::Text {
             field: field.unwrap_or("_raw".to_string()).into(),
+            newlines,
         },
         _ => ObjectFormat::Bytes {
             field: field.unwrap_or("__source.bytes".to_string()).into(),
-            newlines: match text(d, "newlines").as_deref() {
-                Some("refuse") => Newlines::Refuse,
-                _ => Newlines::Escape,
-            },
+            newlines,
         },
     };
     cmp.expect("format", format, &c.format);
@@ -599,6 +599,19 @@ fn raw_bytes(rng: &mut Rng) -> Vec<u8> {
     (0..1 + rng.below(16))
         .map(|_| *rng.pick(&[b'a', b'0', b' ', b'\\', b'\n', b'\r', 0xe9, 0xff, 0x00, b'%']))
         .collect()
+}
+
+/// The line `value` is written as, `None` where `newlines` refuses it.
+fn one_line(value: &[u8], newlines: Newlines, cov: &mut Reached) -> Option<Vec<u8>> {
+    let broken = value.iter().any(|b| matches!(b, b'\n' | b'\r'));
+    match newlines {
+        Newlines::Refuse if broken => {
+            cov.reach("row.lineBreakRefused");
+            None
+        }
+        Newlines::Refuse => Some(value.to_vec()),
+        Newlines::Escape => Some(escaped(value)),
+    }
 }
 
 fn escaped(bytes: &[u8]) -> Vec<u8> {
@@ -688,25 +701,14 @@ fn rows_for(
                         let (padded, body, _) = record_text(rng, first + i);
                         (padded.into_bytes(), Payload::Record, Some(body.into_bytes()))
                     }
-                    ObjectFormat::Text { field } => {
-                        let text = record_text(rng, first + i).1;
-                        (
-                            text.clone().into_bytes(),
-                            Payload::Text { field: field.clone() },
-                            Some(text.into_bytes()),
-                        )
+                    ObjectFormat::Text { field, newlines } => {
+                        let text = record_text(rng, first + i).2.into_bytes();
+                        let line = one_line(&text, *newlines, cov);
+                        (text, Payload::Text { field: field.clone() }, line)
                     }
                     ObjectFormat::Bytes { field, newlines } => {
                         let bytes = raw_bytes(rng);
-                        let broken = bytes.iter().any(|b| matches!(b, b'\n' | b'\r'));
-                        let line = match newlines {
-                            Newlines::Refuse if broken => {
-                                cov.reach("row.lineBreakRefused");
-                                None
-                            }
-                            Newlines::Refuse => Some(bytes.clone()),
-                            Newlines::Escape => Some(escaped(&bytes)),
-                        };
+                        let line = one_line(&bytes, *newlines, cov);
                         (bytes, Payload::Bytes { field: field.clone() }, line)
                     }
                     ObjectFormat::Parquet { .. } | ObjectFormat::Avro | ObjectFormat::Csv => unreachable!(),

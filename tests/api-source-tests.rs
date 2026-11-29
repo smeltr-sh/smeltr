@@ -3,10 +3,10 @@
 use std::io::{BufRead, BufReader, Write};
 use std::time::Duration;
 
+use smeltr::io::framing::Framing;
 use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
-    Api, ApiRecords, ApiSourceConfig, HttpApiConfig, ListStart, OktaLogsConfig, OktaSignIn, SecretRef, Since,
-    SourceKind,
+    Api, ApiSourceConfig, HttpApiConfig, ListStart, OktaLogsConfig, OktaSignIn, SecretRef, Since, SourceKind,
 };
 use smeltr::io::{CommitMap, Source, TopicPartition, build_source};
 
@@ -45,7 +45,7 @@ fn service(answers: Vec<(&'static str, String)>) -> (String, std::thread::JoinHa
 
 fn source(url: String, follow_links: bool) -> Box<dyn Source> {
     let kind = SourceKind::Api(ApiSourceConfig {
-        api: Api::HttpApi(HttpApiConfig {
+        api: Api::HttpApi(Box::new(HttpApiConfig {
             url: format!("{url}/v1/events"),
             method: smeltr::io::settings::ApiMethod::Get,
             body: None,
@@ -57,7 +57,7 @@ fn source(url: String, follow_links: bool) -> Box<dyn Source> {
                     version: 1,
                 },
             )],
-            records: ApiRecords::Array("/data".into()),
+            framing: Framing::Object,
             follow_links,
             since: Some(Since {
                 param: "since".into(),
@@ -65,7 +65,7 @@ fn source(url: String, follow_links: bool) -> Box<dyn Source> {
                 start: ListStart::Everything,
             }),
             sign_in: None,
-        }),
+        })),
         tls: None,
         poll_interval: Duration::from_secs(3600),
     });
@@ -96,13 +96,17 @@ fn a_poll_asks_with_the_credential_follows_the_next_link_and_moves_on_delivery()
     ]);
     let mut s = source(url.clone(), true);
     let mut records = Vec::new();
-    while records.len() < 3 {
+    while records.len() < 2 {
         records.extend(s.poll_batch(100, 1 << 20, Duration::from_millis(200)).unwrap());
     }
+    // Each answer is one payload, which a pipeline unrolls.
     let raw: Vec<&[u8]> = records.iter().map(|r| r.bytes().unwrap()).collect();
-    assert_eq!(raw, [br#"{"n":1}"#.as_slice(), br#"{"n":2}"#, br#"{"n":3}"#]);
+    assert_eq!(
+        raw,
+        [br#"{"data":[{"n":1},{"n":2}]}"#.as_slice(), br#"{"data":[{"n":3}]}"#]
+    );
     assert_eq!(&*records[0].topic, format!("{url}/v1/events"));
-    assert_eq!(&*records[2].topic, format!("{url}/v1/events?page=2"));
+    assert_eq!(&*records[1].topic, format!("{url}/v1/events?page=2"));
 
     let heads = served.join().unwrap();
     assert!(heads[0].starts_with("get /v1/events http/1.1"), "{}", heads[0]);
@@ -203,15 +207,14 @@ fn okta_is_read_in_order_to_a_page_of_nothing_new_and_resumes_at_its_next_link()
         ),
     ]);
     let mut s = okta(url.clone());
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
     let mut records = Vec::new();
-    while records.len() < 2 {
+    while !served.is_finished() && std::time::Instant::now() < deadline {
         records.extend(s.poll_batch(100, 1 << 20, Duration::from_millis(200)).unwrap());
     }
-    assert!(
-        s.poll_batch(100, 1 << 20, Duration::from_millis(200))
-            .unwrap()
-            .is_empty()
-    );
+    records.extend(s.poll_batch(100, 1 << 20, Duration::from_millis(200)).unwrap());
+    // The first page is one payload; the page of nothing new gives none.
+    assert_eq!(records.len(), 1);
     let heads = served.join().unwrap();
     assert!(
         heads[0].starts_with("get /api/v1/logs?sortorder=ascending&limit=1000 "),
@@ -618,17 +621,17 @@ fn signed_in(
     poll_interval: Duration,
 ) -> Box<dyn Source> {
     let kind = SourceKind::Api(ApiSourceConfig {
-        api: Api::HttpApi(HttpApiConfig {
+        api: Api::HttpApi(Box::new(HttpApiConfig {
             url: format!("{url}/v1/events"),
             method: smeltr::io::settings::ApiMethod::Get,
             body: None,
             headers: Vec::new(),
             credentials: Vec::new(),
-            records: ApiRecords::Array(String::new()),
+            framing: Framing::Object,
             follow_links: false,
             since: None,
             sign_in: Some(sign_in),
-        }),
+        })),
         tls: None,
         poll_interval,
     });

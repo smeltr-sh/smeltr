@@ -631,6 +631,7 @@ fn batches_for(
                     let poison = poison && row.unfit.is_none() && rng.chance(5);
                     Sent {
                         item: row.value.trim_ascii().to_vec(),
+                        refused: row.unfit.clone(),
                         row,
                         poison,
                     }
@@ -960,7 +961,7 @@ fn offline_seed(seed: u64, reached: &mut Reached) -> Result<(), String> {
     drop((service, token_service));
     let script = script.lock();
     // A batch whose every row is unfit sends nothing to be stalled by.
-    let sends = sent.iter().flatten().any(|s| s.row.unfit.is_none());
+    let sends = sent.iter().flatten().any(|s| s.refused.is_none());
     if let Some(status) = stall.filter(|_| sends) {
         check_requests(&c, &draw.destination, &secret, &sent, &script).map_err(context)?;
         reached.reach("answer.stall");
@@ -1102,7 +1103,7 @@ fn live_log_analytics_fuzz() {
         let batches: Vec<Vec<OwnedRecord>> = sent.iter().map(|b| b.iter().map(|s| s.row.clone()).collect()).collect();
         let refused = destination::write(d.as_mut(), &batches, Duration::from_secs(120))
             .map_err(|e| context(format!("stalled: {e}")))?;
-        destination::check_refused(&sent, &refused, |s| s.row.unfit.is_some()).map_err(context)?;
+        destination::check_refused(&sent, &refused, |s| s.refused.is_some()).map_err(context)?;
         let message = |s: &Sent| -> (String, String) {
             let v: Value = serde_json::from_slice(&s.row.value).unwrap();
             (
@@ -1111,7 +1112,7 @@ fn live_log_analytics_fuzz() {
             )
         };
         let landing: BTreeMap<String, String> = (sent.iter().flatten())
-            .filter(|s| s.row.unfit.is_none())
+            .filter(|s| s.refused.is_none())
             .map(message)
             .collect();
         let found = filed(&s, &run, &landing.keys().cloned().collect()).map_err(context)?;
@@ -1123,7 +1124,7 @@ fn live_log_analytics_fuzz() {
                 )));
             }
         }
-        for s in sent.iter().flatten().filter(|s| s.row.unfit.is_some()) {
+        for s in sent.iter().flatten().filter(|s| s.refused.is_some()) {
             let (tag, _) = message(s);
             if found.contains_key(&tag) {
                 return Err(context(format!("a refused row was filed: {tag}")));

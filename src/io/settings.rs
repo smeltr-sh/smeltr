@@ -420,7 +420,7 @@ impl DestinationKind {
                 | ObjectFormat::Parquet { .. }
                 | ObjectFormat::Avro
                 | ObjectFormat::Csv => Payload::Record,
-                ObjectFormat::Text { field } => Payload::Text { field: field.clone() },
+                ObjectFormat::Text { field, .. } => Payload::Text { field: field.clone() },
                 ObjectFormat::Bytes { field, .. } => Payload::Bytes { field: field.clone() },
             },
             DestinationKind::Prometheus(_)
@@ -760,6 +760,8 @@ pub struct HttpDestinationConfig {
     pub body: RequestBody,
     /// What each row is: the record, one field's text, or the source's bytes.
     pub payload: Payload,
+    /// What is done with a text row holding a line break under [`RequestBody::Lines`]: it is escaped or refused.
+    pub newlines: Newlines,
     /// `None` or `Gzip`; load refuses the others.
     pub compression: Compression,
     /// Headers sent on every request, by name, with their committed values.
@@ -1073,11 +1075,12 @@ pub struct HecReceiverConfig {
     pub sourcetypes: std::collections::BTreeMap<String, crate::io::line_breaker::LineBreaker>,
 }
 
-/// A POST to `path`. Its body is one record, a record per line, or a record per element of a JSON array.
+/// A POST to `path`, its body framed into payloads.
 #[derive(Clone, Debug)]
 pub struct HttpReceiverConfig {
     pub path: String,
-    pub records: ApiRecords,
+    /// How its bodies are framed into payloads.
+    pub framing: crate::io::framing::Framing,
 }
 
 /// An SQL source: a query run against one database every poll, its rows read as the record its fields declare.
@@ -1142,7 +1145,7 @@ pub struct ApiSourceConfig {
 #[derive(Clone, Debug)]
 pub enum Api {
     /// Any address that answers a GET with JSON or lines of text.
-    HttpApi(HttpApiConfig),
+    HttpApi(Box<HttpApiConfig>),
     /// An Okta org's System Log.
     OktaLogs(OktaLogsConfig),
 }
@@ -1196,7 +1199,8 @@ pub struct HttpApiConfig {
     pub headers: Vec<(String, String)>,
     /// Headers whose values are credentials: the header's name, and where its value lives.
     pub credentials: Vec<(String, SecretRef)>,
-    pub records: ApiRecords,
+    /// How its bodies are framed into payloads.
+    pub framing: crate::io::framing::Framing,
     /// Whether a poll follows the answer's `Link: rel="next"` to the next page.
     pub follow_links: bool,
     /// The query parameter that asks for what is new. `None` reads everything every poll.
@@ -1245,17 +1249,6 @@ pub enum ApiMethod {
     Get,
     /// A POST of the source's body, for an API that is asked by what it is sent.
     Post,
-}
-
-/// Where an answer's records are.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ApiRecords {
-    /// The whole answer is one record.
-    Body,
-    /// One record per line.
-    Lines,
-    /// One record per element of the array at this JSON pointer. Empty is an answer that is the array.
-    Array(String),
 }
 
 /// A query parameter that asks for what happened since a time.
@@ -1475,7 +1468,10 @@ pub enum ObjectFormat {
     /// One JSON array of the rows.
     Json,
     /// One field's text per line.
-    Text { field: std::sync::Arc<str> },
+    Text {
+        field: std::sync::Arc<str>,
+        newlines: Newlines,
+    },
     /// One Parquet file, its columns the record of the route whose rows it holds (`CompiledTopology::records`). With
     /// `native_variants`, a variant is Parquet's variant rather than JSON text (`parquet::Schema::with_native_variants`).
     Parquet { native_variants: bool },
@@ -1508,7 +1504,7 @@ impl ObjectFormat {
     }
 }
 
-/// What a `Bytes` object does with a row whose bytes hold a line break.
+/// What a row written as one line does when its text or bytes hold a line break.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Newlines {
     /// `\` becomes `\\`, a newline `\n` and a carriage return `\r`. `Framing::EscapedLines` reverses it.

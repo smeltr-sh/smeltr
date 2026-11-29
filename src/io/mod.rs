@@ -329,7 +329,6 @@ impl RecordChunkBuilder {
     }
 
     /// Take back the record last pushed: its bytes, and its offset, partition, topic and headers.
-    #[cfg(test)]
     pub(crate) fn pop(&mut self) -> Option<(Vec<u8>, ReadAt)> {
         let at = self.at.pop()?;
         self.time.pop();

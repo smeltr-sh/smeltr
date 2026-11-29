@@ -2572,6 +2572,7 @@ fn an_http_destination_names_its_credential_headers_as_secrets() {
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
     let h = http(&system);
     assert_eq!(h.body, smeltr::io::settings::RequestBody::JsonArray);
+    assert_eq!(h.newlines, smeltr::io::settings::Newlines::Escape);
     assert_eq!(h.headers, vec![("X-Source".to_string(), "smeltr".to_string())]);
     let key = SecretRef::LeaderStored {
         name: "dd".into(),
@@ -2671,6 +2672,16 @@ fn an_http_destination_with_bad_settings_is_refused() {
             at,
             r#","headers":{"x-team":"a"},"credentials":{"X-Team":{"secret":"t","version":1}}"#,
             "twice",
+        ),
+        (
+            at,
+            r#","newlines":"refuse""#,
+            "only the \"text\" format under the body \"lines\" reads",
+        ),
+        (
+            at,
+            r#","format":"text","body":"jsonArray","newlines":"refuse""#,
+            "only the \"text\" format under the body \"lines\" reads",
         ),
     ] {
         let e = refusal(&http_config(url, extra));
@@ -3011,7 +3022,8 @@ fn an_s3_access_key_is_two_secrets_and_a_role_is_assumed_with_it() {
     assert_eq!(
         objects(&system).format,
         smeltr::io::settings::ObjectFormat::Text {
-            field: "message".into()
+            field: "message".into(),
+            newlines: smeltr::io::settings::Newlines::Escape,
         }
     );
     let named = &system.topology.named_secrets;
@@ -3072,7 +3084,9 @@ fn an_s3_destination_with_bad_settings_is_refused() {
     let e = refusal(&s3_config(r#","field":"msg""#));
     assert!(e.contains("only the \"text\" and \"bytes\" formats read"), "{e}");
     let e = refusal(&s3_config(r#","newlines":"refuse""#));
-    assert!(e.contains("only the \"bytes\" format reads"), "{e}");
+    assert!(e.contains("only the \"text\" and \"bytes\" formats read"), "{e}");
+    let e = refusal(&s3_config(r#","format":"text","newlines":"refuse""#));
+    assert!(e.is_empty(), "{e}");
     let e = refusal(&s3_config(r#","storageClass":"COLD""#));
     assert!(e.contains("COLD"), "{e}");
     let e = refusal(&s3_config(r#","storageClass":"GLACIER_IR""#));
@@ -4967,7 +4981,8 @@ fn http_api(system: &smeltr::config_file::LoadedSystem) -> &smeltr::io::settings
 /// An HTTP API source needs only its URL: the answer is one record, read again every minute, with no headers.
 #[test]
 fn a_minimal_http_api_source_loads_with_the_defaults() {
-    use smeltr::io::settings::{ApiRecords, SourceKind};
+    use smeltr::io::framing::Framing;
+    use smeltr::io::settings::SourceKind;
     use smeltr::plan::fields::SourceMeta;
 
     let json = http_api_config("https://api.example/v1/status", "");
@@ -4976,7 +4991,7 @@ fn a_minimal_http_api_source_loads_with_the_defaults() {
     system.compile_topology().expect("must compile");
     let h = http_api(&system);
     assert_eq!(h.url, "https://api.example/v1/status");
-    assert_eq!(h.records, ApiRecords::Body);
+    assert_eq!(h.framing, Framing::Object);
     assert!(!h.follow_links && h.since.is_none());
     assert!(h.headers.is_empty() && h.credentials.is_empty());
     let kind = &system.topology.sources[0].kind;
@@ -5025,19 +5040,20 @@ fn an_http_api_source_posts_its_body() {
 
 #[test]
 fn an_http_api_source_loads_with_every_field() {
-    use smeltr::io::settings::{ApiRecords, ListStart, SecretRef};
+    use smeltr::io::framing::Framing;
+    use smeltr::io::settings::{ListStart, SecretRef};
 
     let json = http_api_config(
         "https://api.example/v1/events?limit=500",
         r#","headers":{"Accept":"application/json"},
            "credentials":{"Authorization":{"secret":"api","version":3}},
-           "records":"array","recordsAt":"/data","followLinks":true,
+           "framing":"lines","followLinks":true,
            "sinceParam":"since","sinceOverlapSecs":30,"start":"new","pollIntervalSecs":15"#,
     );
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
     let system = load_str(&json).expect("must load");
     let h = http_api(&system);
-    assert_eq!(h.records, ApiRecords::Array("/data".into()));
+    assert_eq!(h.framing, Framing::Lines);
     assert!(h.follow_links);
     let since = h.since.as_ref().expect("since");
     assert_eq!(since.param, "since");
@@ -5073,13 +5089,7 @@ fn an_http_api_source_with_bad_settings_is_refused() {
             "smeltr sets itself",
         ),
         (at, r#","headers":{"X-A":"one\ntwo"}"#, "headers", "line break"),
-        (
-            at,
-            r#","records":"array","recordsAt":"data""#,
-            "recordsAt",
-            "not a JSON pointer",
-        ),
-        (at, r#","recordsAt":"/data""#, "recordsAt", "does not read an array"),
+        (at, r#","fixedBytes":4"#, "fixedBytes", "only fixed framing reads"),
         (at, r#","pollIntervalSecs":0"#, "pollIntervalSecs", "at least 1"),
         (at, r#","sinceParam":"since date""#, "sinceParam", "letters, digits"),
         (
@@ -5304,7 +5314,8 @@ const RECEIVER_TOKEN: &str = r#","tokens":{"ci":{"secret":"hook","version":1}}"#
 /// A receiver needs a port and a token: it listens on every address, takes POSTs at `/`, and reads each body whole.
 #[test]
 fn a_minimal_http_receiver_loads_with_the_defaults() {
-    use smeltr::io::settings::{ApiRecords, Receiver, SourceKind};
+    use smeltr::io::framing::Framing;
+    use smeltr::io::settings::{Receiver, SourceKind};
     use smeltr::plan::fields::SourceMeta;
 
     let json = http_receiver_config(8088, RECEIVER_TOKEN);
@@ -5319,7 +5330,7 @@ fn a_minimal_http_receiver_loads_with_the_defaults() {
         panic!("expected an HTTP receiver, got {:?}", r.receiver)
     };
     assert_eq!(h.path, "/");
-    assert_eq!(h.records, ApiRecords::Body);
+    assert_eq!(h.framing, Framing::Object);
     assert_eq!(r.listen, "[::]:8088".parse().unwrap());
     assert_eq!(r.tokens.len(), 1);
     assert_eq!(r.max_request_bytes, 10 * 1024 * 1024);
@@ -5334,13 +5345,14 @@ fn a_minimal_http_receiver_loads_with_the_defaults() {
 
 #[test]
 fn an_http_receiver_loads_with_every_field() {
-    use smeltr::io::settings::{ApiRecords, Receiver, SourceKind};
+    use smeltr::io::framing::Framing;
+    use smeltr::io::settings::{Receiver, SourceKind};
 
     let json = http_receiver_config(
         9000,
         &format!(
-            r#"{RECEIVER_TOKEN},"path":"/hooks/ci","records":"array",
-               "recordsAt":"/events","maxRequestBytes":2048,"answerAfterDelivery":true"#
+            r#"{RECEIVER_TOKEN},"path":"/hooks/ci","framing":"lines",
+               "maxRequestBytes":2048,"answerAfterDelivery":true"#
         ),
     );
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
@@ -5352,7 +5364,7 @@ fn an_http_receiver_loads_with_every_field() {
         panic!("expected an HTTP receiver, got {:?}", r.receiver)
     };
     assert_eq!(h.path, "/hooks/ci");
-    assert_eq!(h.records, ApiRecords::Array("/events".into()));
+    assert_eq!(h.framing, Framing::Lines);
     assert_eq!(r.listen, "[::]:9000".parse().unwrap());
     assert_eq!(r.max_request_bytes, 2048);
     assert!(r.answer_after_delivery);
@@ -5386,9 +5398,9 @@ fn an_http_receiver_with_a_bad_address_path_or_size_is_refused() {
     assert!(e.contains("maxRequestBytes is between"), "{e}");
     let e = refusal(&http_receiver_config(
         8088,
-        &format!(r#"{RECEIVER_TOKEN},"recordsAt":"/events""#),
+        &format!(r#"{RECEIVER_TOKEN},"fixedBytes":4"#),
     ));
-    assert!(e.contains("does not read an array"), "{e}");
+    assert!(e.contains("only fixed framing reads"), "{e}");
     let e = refusal(&http_receiver_config(
         8088,
         &format!(r#"{RECEIVER_TOKEN},"path":"/in/*rest""#),

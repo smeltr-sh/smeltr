@@ -473,25 +473,6 @@ impl ApiMethodDto {
     }
 }
 
-/// Where an API's answer holds its records.
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub(crate) enum ApiRecordsDto {
-    /// The whole answer is one record.
-    #[default]
-    Body,
-    /// One record per line.
-    Lines,
-    /// One record per element of a JSON array.
-    Array,
-}
-
-impl ApiRecordsDto {
-    pub(crate) fn is_default(&self) -> bool {
-        *self == ApiRecordsDto::Body
-    }
-}
-
 impl SourceKindDto {
     /// Whether this is an SQL source that declares no fields yet. Run reads it all the same: the worker declares
     /// every column the query returns, so its record is known only once the worker has described the query.
@@ -894,13 +875,14 @@ pub struct ListingDto {
     pub(crate) move_prefix: Option<String>,
 }
 
-/// How a stream's bytes become records: an object source's objects, or what a socket receiver's senders send over
-/// TCP. Flattened into each.
+/// How a stream's bytes are framed into payloads: an object source's objects, what a socket receiver's senders send
+/// over TCP, an HTTP receiver's request bodies and an HTTP API's answers. Flattened into each.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct FramingSettingsDto {
-    #[serde(default, skip_serializing_if = "FramingDto::is_default")]
-    pub(crate) framing: FramingDto,
+    /// Absent is the kind's own: the whole body for the two HTTP kinds, lines for the rest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) framing: Option<FramingDto>,
     /// `"lines"` and `"syslog"` only: a pattern whose first capture group is where an event ends, the group dropped, as
     /// Splunk's `LINE_BREAKER`. Without one, an event ends at a line end.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -963,9 +945,14 @@ impl CountsDto {
 }
 
 impl FramingSettingsDto {
-    /// Whether it says anything but the default, a line per record.
+    /// The framing it names, or `default`, the kind's own, when it names none.
+    pub(crate) fn framing_or(&self, default: FramingDto) -> FramingDto {
+        self.framing.unwrap_or(default)
+    }
+
+    /// Whether it says anything but a socket receiver's default, a line per record.
     fn is_set(&self) -> bool {
-        !self.framing.is_default()
+        self.framing_or(FramingDto::Lines) != FramingDto::Lines
             || self.line_breaker.is_some()
             || self.length_prefix.is_some()
             || self.fixed_bytes.is_some()
@@ -975,7 +962,7 @@ impl FramingSettingsDto {
     /// whose message over UDP is a datagram (RFC 5426).
     pub(crate) fn reads_datagrams(&self) -> bool {
         match self.framing {
-            FramingDto::Syslog => {
+            Some(FramingDto::Syslog) => {
                 self.line_breaker.is_none() && self.length_prefix.is_none() && self.fixed_bytes.is_none()
             }
             _ => !self.is_set(),
@@ -1001,12 +988,6 @@ pub(crate) enum FramingDto {
     /// One record per syslog message (RFC 6587): one that starts with a digit 1 to 9 is counted by the length before
     /// it, and any other ends at a line end, or where `lineBreaker` breaks it. A sender may mix them.
     Syslog,
-}
-
-impl FramingDto {
-    pub(crate) fn is_default(&self) -> bool {
-        *self == FramingDto::Lines
-    }
 }
 
 /// Seconds a received SQS message stays hidden from every other worker.
@@ -1410,7 +1391,7 @@ pub(crate) struct ObjectSettingsDto {
     /// The field `"text"` or `"bytes"` writes. Absent is `_raw` for `"text"`, `__source.bytes` for `"bytes"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) field: Option<String>,
-    /// What `"bytes"` does with a row that holds a line break. Absent is `"escape"`.
+    /// What `"text"` or `"bytes"` does with a row that holds a line break. Absent is `"escape"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) newlines: Option<NewlinesDto>,
     /// How `"parquet"` writes a variant. Absent is `"json"`.

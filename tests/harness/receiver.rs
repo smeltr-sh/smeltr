@@ -397,7 +397,7 @@ pub fn configured(
     (config, secrets)
 }
 
-/// `config` opened with `secrets`.
+/// `config` opened with `secrets`, its sources' bank that of a worker whose memory is unknown.
 pub fn opened(config: ReceiverConfig, secrets: &HeldSecrets) -> Box<dyn Source> {
     let registry = Arc::new(smeltr::metrics::Metrics::new());
     let subjects = Arc::new(smeltr::metrics::Subjects::default());
@@ -406,7 +406,7 @@ pub fn opened(config: ReceiverConfig, secrets: &HeldSecrets) -> Box<dyn Source> 
         &registry,
         &subjects,
         secrets,
-        &smeltr::memory_bank::MemoryBank::new(0),
+        &smeltr::memory_bank::MemoryBank::new(smeltr::io::receiver::INBOX_BYTES),
     )
     .expect("opens")
 }

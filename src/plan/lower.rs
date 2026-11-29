@@ -114,7 +114,7 @@ pub(crate) fn remove(fields: &[String]) -> Vec<Stmt> {
         return Vec::new();
     }
     vec![Stmt::Delete {
-        names,
+        names: names.into_iter().map(|n| (n, Span::default())).collect(),
         clears: true,
         span: Span::default(),
     }]
@@ -226,11 +226,7 @@ fn rebuild(input: &str, kind: &ParserKind) -> Option<Stmt> {
         }
         _ => return None,
     };
-    Some(Stmt::Assign {
-        target: input.to_string(),
-        value,
-        typed: false,
-    })
+    Some(Stmt::write(input.to_string(), value))
 }
 
 /// `Object.assign($, lookup(table, input, {…}))`, after a declaration of each output.
@@ -300,11 +296,13 @@ fn declare_around<'f>(
         |name: &str, ty: DataType| match tree::ancestors(name).any(|above| matches!(held(above), Held::Bound(_))) {
             true => Stmt::Assign {
                 target: name.to_string(),
+                target_span: Span::default(),
                 value: declared(name, Some(ty), null()),
                 typed: true,
             },
             false => Stmt::Declare {
                 name: name.to_string(),
+                name_span: Span::default(),
                 ty,
             },
         };
@@ -318,6 +316,7 @@ fn declare_around<'f>(
         },
         Held::Key => lowered.body.push(Stmt::Assign {
             target: into.to_string(),
+            target_span: Span::default(),
             value: declared(into, Some(open()), field(into)),
             typed: true,
         }),
@@ -336,6 +335,7 @@ fn declare_around<'f>(
             Held::Bound(t) if t == ty => {}
             Held::Bound(_) => lowered.body.push(Stmt::Declare {
                 name: name.to_string(),
+                name_span: Span::default(),
                 ty: ty.clone(),
             }),
             Held::Free => {
@@ -356,6 +356,7 @@ fn declare_around<'f>(
                 let staged = format.map_or_else(|| ty.clone(), |_| DataType::Str);
                 let convert = Stmt::Assign {
                     target: name.to_string(),
+                    target_span: Span::default(),
                     value: declared(name, Some(staged), field(name)),
                     typed: true,
                 };
@@ -367,6 +368,7 @@ fn declare_around<'f>(
                     let read = call("parseTime", vec![field(name), string(format)]);
                     lowered.after.push(Stmt::Assign {
                         target: name.to_string(),
+                        target_span: Span::default(),
                         value: declared(name, Some(ty), read),
                         typed: true,
                     });
@@ -388,11 +390,10 @@ fn declare_around<'f>(
         declare(name, ty)
     });
     lowered.body.splice(0..0, objects);
-    lowered.body.push(Stmt::Assign {
-        target: into.to_string(),
-        value: call("Object.assign", vec![field(into), parse]),
-        typed: false,
-    });
+    lowered.body.push(Stmt::write(
+        into.to_string(),
+        call("Object.assign", vec![field(into), parse]),
+    ));
     lowered
 }
 
