@@ -50,7 +50,8 @@ job = attributes["job"] as str;`;
   <h1>Prometheus receiver</h1>
   <p class="lede">
     Takes the samples Prometheus sends over remote_write to its port. It answers each request as
-    soon as it is received.
+    soon as it is received, or, with <code>answerAfterDelivery</code> on, once every destination has its
+    samples.
   </p>
   <p>
     Prometheus and any agent that speaks remote_write 1.0 or 2.0 send to it. Every worker in the

@@ -52,7 +52,8 @@ service:
   <h1>HEC receiver</h1>
   <p class="lede">
     Takes what Splunk HTTP Event Collector (HEC) clients send to its port, at Splunk's paths. It
-    answers each request as soon as it is received.
+    answers each request as soon as it is received, or, with <code>answerAfterDelivery</code> on, once
+    every destination has its records.
   </p>
   <p>
     OpenTelemetry Collectors, Fluent Bit, Vector, logging libraries and Splunk forwarders' <code
