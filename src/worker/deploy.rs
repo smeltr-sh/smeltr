@@ -317,8 +317,8 @@ pub(crate) fn lane_depth(threads: usize, lanes: usize) -> usize {
 ///
 /// Only the destinations the routes deliver to count. A batch also waits on the DLQs its refused rows go to, but they
 /// carry only the rows destinations refuse, a trickle, so their queues are never the ones that bind, and a DLQ sized
-/// small for that trickle would hold every reader to its size. A destination that is both a delivery target and a DLQ counts. No destination is
-/// 0, and the reader's batch floor (`runtime::MAX_IN_FLIGHT`) alone binds.
+/// small for that trickle would hold every reader to its size. A destination that is both a delivery target and a DLQ
+/// counts. With no destination, the depth is 0, and the reader's batch floor (`runtime::MAX_IN_FLIGHT`) alone binds.
 pub(crate) fn reader_depth(
     topology: &crate::topology::CompiledTopology,
     destinations: &[crate::io::settings::DestinationConfig],
