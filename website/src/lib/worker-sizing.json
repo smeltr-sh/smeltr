@@ -114,10 +114,10 @@
       "id": "objectBuffer",
       "part": "Queue and open files",
       "kinds": ["s3", "gcs", "azureBlob", "sftp", "iceberg", "delta"],
-      "least": "its `bufferBytes`, or two batches without it",
+      "least": "its `bufferBytes`, or one batch without it",
       "most": "the shared memory for destinations",
       "each": "destination",
-      "what": "Rows not yet uploaded, and as much again for the open files encoding and uploading them. Its `bufferBytes` is reserved for it, or two batches without it. More borrows from the shared memory for destinations."
+      "what": "Rows not yet uploaded, and as much again for the open files encoding and uploading them. Its `bufferBytes` is reserved for it, or one batch without it. More borrows from the shared memory for destinations."
     }
   ]
 }
