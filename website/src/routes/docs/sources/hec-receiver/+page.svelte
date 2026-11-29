@@ -52,7 +52,7 @@ service:
   <h1>HEC receiver</h1>
   <p class="lede">
     Takes what Splunk HTTP Event Collector (HEC) clients send to its port, at Splunk's paths. It
-    answers each request once every destination has its records.
+    answers each request as soon as it is received.
   </p>
   <p>
     OpenTelemetry Collectors, Fluent Bit, Vector, logging libraries and Splunk forwarders' <code
@@ -185,13 +185,16 @@ service:
   <h2 id="answers">What it answers</h2>
   <p>
     The receiver answers in HEC's JSON, <code>{'{"text": ..., "code": ...}'}</code>. The receiver
-    answers success only once every destination has the request's records, so a sender that retries
-    an unanswered request loses nothing.
+    answers success as soon as a request is received, so the sender never waits on a destination. If
+    the worker crashes before its records are delivered, they are lost. With
+    <code>answerAfterDelivery</code> on, it answers success only once every destination has the request's
+    records, so a sender that retries an unanswered request loses nothing.
   </p>
   <dl>
     <dt><strong>200</strong>, code <code>0</code></dt>
     <dd>
-      <code>{'{"text":"Success","code":0}'}</code>: every destination has the request's records.
+      <code>{'{"text":"Success","code":0}'}</code>: the request is received. With
+      <code>answerAfterDelivery</code> on, every destination has its records.
     </dd>
     <dt><strong>503</strong>, code <code>9</code>, with <code>Retry-After</code></dt>
     <dd>
@@ -267,9 +270,11 @@ service:
     connections on one worker, so a channel's requests and its ack queries reach the same worker.
   </p>
   <p>
-    The receiver holds the request of a sender whose token lacks <code>acknowledgement</code> until
-    its events are delivered, whether or not it names a channel. A sender that names a channel but
-    never asks after an <code>ackId</code> needs such a token.
+    The receiver answers the request of a sender whose token lacks <code>acknowledgement</code> as
+    <a href="#answers">any other request</a>, whether or not it names a channel. A sender that names
+    a channel but never asks after an <code>ackId</code> needs such a token: with
+    <code>acknowledgement</code>, it is answered at once with an <code>ackId</code>, whatever
+    <code>answerAfterDelivery</code> says, and never learns whether its events were delivered.
   </p>
 
   <h2 id="health">Health check</h2>
@@ -329,7 +334,7 @@ service:
   <h2 id="verify">Verify</h2>
   <p>
     POST an event you can recognize, as in the <a href="#example">example</a>. The receiver answers
-    <code>{'{"text":"Success","code":0}'}</code> once every destination has it. Then find it at the destination.
+    <code>{'{"text":"Success","code":0}'}</code> once it is received. Then find it at the destination.
   </p>
 
   <h2 id="troubleshooting">Troubleshooting</h2>
