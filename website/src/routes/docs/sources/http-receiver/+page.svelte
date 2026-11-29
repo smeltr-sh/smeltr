@@ -50,7 +50,7 @@
     source="http-receiver-source-form"
     height={2000}
     crop={{ x: 608, y: 486, width: 1664, height: 1028 }}
-    alt="The HTTP receiver form on the Sources page: id ci-hooks, port 8088, path /hooks/ci, records one per line, no tokens yet."
+    alt="The HTTP receiver form on the Sources page: id ci-hooks, port 8088, path /hooks/ci, framing one per line, no tokens yet."
     caption="The same source in the Sources page's add dialog, before you add its token and certificate."
   />
   <p>A sender posts a file of lines like this:</p>
@@ -132,8 +132,8 @@
     <dd>The request presents none of the receiver's tokens.</dd>
     <dt><strong>400</strong></dt>
     <dd>
-      The body does not read as <code>records</code> says, such as one with no array at
-      <code>recordsAt</code>. It is refused whole: none of its records is taken.
+      The body does not read as <code>framing</code> says, such as one that ends partway through a record.
+      It is refused whole: none of its records is kept.
     </dd>
     <dt><strong>413</strong></dt>
     <dd>The body, or what it inflates to, is larger than <code>maxRequestBytes</code>.</dd>
