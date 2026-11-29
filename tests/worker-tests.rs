@@ -18,10 +18,11 @@ use smeltr::leader::store::Store;
 use smeltr::leader::{AppState, router};
 use std::borrow::Cow;
 
-/// Hand `rows` to `dest` as one batch.
+/// Hands `rows` over as one batch and waits until it is acknowledged.
 fn hand(dest: &mut dyn Destination, rows: &[OutgoingRecord<'_>]) {
     let rows: Vec<OwnedRecord> = rows.iter().map(OwnedRecord::from).collect();
     dest.send(0, Cow::Owned(rows)).unwrap();
+    crate::harness::fake::answered(dest, 1).unwrap();
 }
 
 /// A destination reports librdkafka's statistics through a handle; these tests do not read them.
@@ -477,7 +478,6 @@ fn standalone_leader_runs_its_own_embedded_worker() {
     )
     .unwrap();
     hand(&mut dest, &[OutgoingRecord::new(b"hello-from-standalone-mode")]);
-    dest.flush().unwrap();
 
     let mut verify_source = KafkaSource::new(
         &KafkaSourceConfig {
@@ -608,7 +608,6 @@ fn a_restarted_worker_runs_nothing_until_the_leader_answers() {
     )
     .unwrap();
     hand(&mut dest, &[OutgoingRecord::new(b"hello-before-leader-goes-away")]);
-    dest.flush().unwrap();
 
     let mut verify_source = KafkaSource::new(
         &KafkaSourceConfig {
@@ -664,7 +663,6 @@ fn a_restarted_worker_runs_nothing_until_the_leader_answers() {
     std::thread::sleep(A_FEW_BEATS);
 
     hand(&mut dest, &[OutgoingRecord::new(b"hello-after-leader-is-gone")]);
-    dest.flush().unwrap();
 
     // Nothing should come out. The window is generous on purpose: a worker that was going to start from its cache
     // would have done so within a second, and the first worker's consumer group is not even involved, since nothing
@@ -794,7 +792,6 @@ fn a_revoked_worker_keeps_processing_records_after_revocation() {
     )
     .unwrap();
     hand(&mut dest, &[OutgoingRecord::new(b"hello-after-revocation")]);
-    dest.flush().unwrap();
 
     let mut verify_source = KafkaSource::new(
         &KafkaSourceConfig {

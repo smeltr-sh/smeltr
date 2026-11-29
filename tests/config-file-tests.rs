@@ -1943,9 +1943,8 @@ fn every_destination_states_its_buffer_ceiling_in_bytes() {
         32 * mib
     );
     let loaded = load_str(&json).expect("loads");
-    let ceilings: Vec<usize> = loaded.topology.destinations.iter().map(|d| d.queue_bytes()).collect();
-    // Kafka's `bufferBytes` is the whole a worker holds, half of it in egress; Elasticsearch's is egress's alone.
-    assert_eq!(ceilings, vec![4 * mib, 32 * mib]);
+    let ceilings: Vec<usize> = loaded.topology.destinations.iter().map(|d| d.buffer_bytes).collect();
+    assert_eq!(ceilings, vec![8 * mib, 32 * mib]);
 }
 
 /// An HTTP destination loads its URL as the save parsed it, percent-encoded, a user or password in it included.
@@ -2055,7 +2054,7 @@ fn a_destination_that_states_no_buffer_takes_the_default() {
             "routes":[{"id":"r","source":"in","pipeline":"p","deliver":[{"to":["e"]}]}]}"#;
     let loaded = load_str(json).expect("loads");
     assert_eq!(
-        loaded.topology.destinations[0].queue_bytes(),
+        loaded.topology.destinations[0].buffer_bytes,
         64 * 1024 * 1024,
         "one request in flight does not shrink the buffer"
     );

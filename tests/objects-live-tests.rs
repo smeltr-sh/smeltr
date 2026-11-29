@@ -128,8 +128,8 @@ fn deliver(d: &mut dyn Destination, rows: Vec<OwnedRecord>) {
     if dispatched == Dispatched::Complete {
         return;
     }
-    // A file is finished at its interval or here.
-    d.flush().expect("flushed");
+    // A file is finished at its interval, or once the destination is told to finish.
+    d.finish();
     let done = harness::wait_for("the batch to finish", Duration::from_secs(90), || {
         d.poll_completions().expect("landed").into_iter().find(|c| c.batch == 1)
     })

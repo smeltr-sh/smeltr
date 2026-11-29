@@ -5,11 +5,12 @@ use smeltr::core::id::DestId;
 use std::time::Duration;
 
 use crate::harness::fake::{AsyncDestination, FakeDestination};
-use smeltr::io::{BatchId, Destination, Dispatched, OutgoingRecord, OwnedRecord, SalvageTarget};
+use smeltr::io::{
+    BatchCompletion, BatchId, Destination, Dispatched, IoError, OutgoingRecord, OwnedRecord, SalvageTarget,
+};
 use smeltr::memory_bank::MemoryBank;
-use smeltr::metrics::{Metrics, MetricsHandle};
-use smeltr::runtime::DeliveryQueue;
-use smeltr::runtime::egress::Egress;
+use smeltr::metrics::{MetricValue, Metrics, MetricsHandle};
+use smeltr::runtime::egress::{Egress, EgressHandle};
 use smeltr::runtime::handoff::Ready;
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -29,25 +30,43 @@ fn timeout() -> Duration {
 const SETTLED: Duration = Duration::from_millis(50);
 
 /// Hand `rows` to `h` as `batch` if it has room for them now, taking the room first as a transform thread does.
-/// `None` while it has none.
-fn offer(h: &mut dyn DeliveryQueue, batch: u64, rows: &[OutgoingRecord<'_>]) -> Option<Dispatched> {
+/// Returns false while it has none.
+fn offer(h: &mut EgressHandle, batch: u64, rows: &[OutgoingRecord<'_>]) -> bool {
     let rows: Vec<OwnedRecord> = rows.iter().map(OwnedRecord::from).collect();
-    let room = h
-        .try_take(smeltr::io::held_bytes(&rows))
-        .expect("the destination could hold the rows")?;
-    let (dispatched, refused) = h.send(batch, rows, room).unwrap();
-    assert!(refused.is_empty(), "a handle refuses nothing itself");
-    Some(dispatched)
+    let Some(room) = h.try_take(&rows).expect("the destination could hold the rows") else {
+        return false;
+    };
+    h.send(batch, rows, room).unwrap();
+    true
 }
 
 /// Hand `rows` to `h` as `batch`, which has room for them.
-fn hand(h: &mut dyn DeliveryQueue, batch: u64, rows: &[OutgoingRecord<'_>]) -> Dispatched {
-    offer(h, batch, rows).expect("the destination has room")
+fn hand(h: &mut EgressHandle, batch: u64, rows: &[OutgoingRecord<'_>]) {
+    assert!(offer(h, batch, rows), "the destination has room");
 }
 
-/// Whether `h` has room for a delivery unit of `bytes` now. The room is given back at once.
-fn has_room(h: &dyn DeliveryQueue, bytes: usize) -> bool {
-    matches!(h.try_take(bytes), Ok(Some(_)))
+/// Whether `h` has room for a delivery unit of one row of `bytes` now. The room is given back at once.
+fn has_room(h: &EgressHandle, bytes: usize) -> bool {
+    let row = OwnedRecord {
+        value: vec![0; bytes],
+        ..OwnedRecord::default()
+    };
+    matches!(h.try_take(std::slice::from_ref(&row)), Ok(Some(_)))
+}
+
+/// What `h` reports once `n` batches have completed on it, or the first failure it reports. Waits up to
+/// `timeout()`.
+fn completions(h: &mut EgressHandle, n: usize) -> Result<Vec<BatchCompletion>, IoError> {
+    let mut done = Vec::new();
+    let mut failed = None;
+    wait_until(&format!("{n} batches to complete"), timeout(), || {
+        match h.poll_completions() {
+            Ok(got) => done.extend(got),
+            Err(e) => failed = Some(e),
+        }
+        failed.is_some() || done.len() >= n
+    });
+    failed.map_or(Ok(done), Err)
 }
 
 /// One client, however many readers.
@@ -66,7 +85,7 @@ fn every_reader_shares_one_destination_client() {
     let mut readers: Vec<_> = (0..3).map(|_| egress.handle()).collect();
     for (i, h) in readers.iter_mut().enumerate() {
         hand(h, i as u64, &[OutgoingRecord::new(format!("row-{i}").as_bytes())]);
-        h.flush().unwrap();
+        completions(h, 1).unwrap();
     }
 
     let mut sent: Vec<String> = dest
@@ -108,12 +127,9 @@ fn completions_go_back_to_the_reader_that_dispatched_them() {
         dest.complete(b);
     }
 
-    first.flush().unwrap();
-    second.flush().unwrap();
-
     // Each reader is told about its own batch 7, exactly once.
     for (label, h) in [("first", &mut first), ("second", &mut second)] {
-        let done = h.poll_completions().unwrap();
+        let done = completions(h, 1).unwrap();
         assert!(
             done.iter().all(|c| c.batch == 7),
             "{label} got a completion for someone else's batch: {:?}",
@@ -148,52 +164,32 @@ fn a_finishing_destination_acknowledges_what_it_holds_without_waiting() {
     );
 
     egress.finish();
-    reader.flush().unwrap();
-    let done = reader.poll_completions().unwrap();
+    let done = completions(&mut reader, 1).unwrap();
     assert_eq!(done.iter().map(|c| c.batch).collect::<Vec<_>>(), vec![1]);
 }
 
-/// A batch that sent nothing here never touches the queue.
+/// A destination that will not take records is reported stalled, and its batch stays unacknowledged.
 #[test]
-fn a_batch_with_no_rows_for_this_destination_stays_off_the_queue() {
-    let dest = FakeDestination::new();
+fn a_destination_that_never_drains_is_stalled_and_acknowledges_nothing() {
+    let registry = Arc::new(Metrics::new());
     let mut egress = Egress::start(
         DestId::new(0),
         "d",
-        Box::new(dest.clone()),
-        timeout(),
-        BUDGET,
-        metrics(),
-    );
-    let mut h = egress.handle();
-
-    assert!(matches!(hand(&mut h, 1, &[]), smeltr::io::Dispatched::Complete));
-    h.flush().unwrap();
-    assert!(dest.sent().is_empty());
-    assert_eq!(dest.flushes(), 0, "the destination was never asked");
-}
-
-/// A destination that will not take records fails the reader rather than
-/// growing the queue.
-#[test]
-fn a_destination_that_never_drains_fails_the_reader() {
-    let dest = FakeDestination::always_failing();
-    let mut egress = Egress::start(
-        DestId::new(0),
-        "d",
-        Box::new(dest),
+        Box::new(FakeDestination::always_failing()),
         Duration::from_millis(200),
         BUDGET,
-        metrics(),
+        MetricsHandle::new(registry.clone(), "egress-0"),
     );
     let mut h = egress.handle();
 
     hand(&mut h, 1, &[OutgoingRecord::new(b"row")]);
 
-    let err = h
-        .flush()
-        .expect_err("a destination refusing every record must reach the reader");
-    assert!(!err.to_string().is_empty());
+    wait_until("the destination to be reported stalled", timeout(), || {
+        registry.snapshot().into_iter().any(|s| {
+            s.key.name == "smeltr_destination_stalls_total" && matches!(s.value, MetricValue::Counter(n) if n > 0)
+        })
+    });
+    assert!(h.poll_completions().unwrap().is_empty(), "nothing was delivered");
 }
 
 /// A delivery failure is re-sent from here, not re-run upstream.
@@ -214,14 +210,13 @@ fn a_transient_failure_is_re_sent_from_here_not_re_run_upstream() {
 
     hand(&mut h, 1, &[OutgoingRecord::new(b"row")]);
 
-    h.flush()
-        .expect("egress re-sends until it lands, without telling the reader to re-run");
+    let done = completions(&mut h, 1)
+        .expect("egress re-sends until the destination takes it, without telling the reader to re-run");
     assert_eq!(
         dest.sent().len(),
         1,
         "delivered exactly once, from the rows egress kept"
     );
-    let done = h.poll_completions().unwrap();
     assert_eq!(done.iter().map(|c| c.batch).collect::<Vec<_>>(), vec![1]);
 }
 
@@ -252,7 +247,7 @@ fn each_destination_holds_its_own_budget() {
 
     let started = std::time::Instant::now();
     assert!(
-        offer(&mut h, 2, &[OutgoingRecord::new(&big)]).is_none(),
+        !offer(&mut h, 2, &[OutgoingRecord::new(&big)]),
         "this destination's own budget is full"
     );
     assert!(
@@ -285,7 +280,7 @@ fn freed_room_wakes_the_pool() {
         dest.outstanding().len() == 1
     });
     assert!(
-        offer(&mut h, 2, &[OutgoingRecord::new(b"row")]).is_none(),
+        !offer(&mut h, 2, &[OutgoingRecord::new(b"row")]),
         "the one unit fills the budget"
     );
     let bytes = 1;
@@ -330,7 +325,7 @@ fn rows_sent_but_not_acknowledged_still_count_against_the_budget() {
     assert_eq!(dest.outstanding().len(), 2, "both were sent");
 
     assert!(
-        offer(&mut h, 2, &[OutgoingRecord::new(&big)]).is_none(),
+        !offer(&mut h, 2, &[OutgoingRecord::new(&big)]),
         "the budget is full of unacknowledged rows"
     );
     assert!(!has_room(&h, big.len()));
@@ -342,38 +337,7 @@ fn rows_sent_but_not_acknowledged_still_count_against_the_budget() {
         h.poll_completions().map(|c| !c.is_empty()).unwrap_or(false)
     });
     assert!(has_room(&h, big.len()), "room again once the rows are acknowledged");
-    assert_eq!(hand(&mut h, 3, &[OutgoingRecord::new(&big)]), Dispatched::InFlight);
-}
-
-/// Shutting the stage down releases a reader waiting on it.
-#[test]
-fn dropping_the_stage_releases_a_waiting_reader() {
-    let dest = AsyncDestination::new();
-    let mut egress = Egress::start(
-        DestId::new(0),
-        "d",
-        Box::new(dest),
-        Duration::from_secs(30),
-        BUDGET,
-        metrics(),
-    );
-    let mut h = egress.handle();
-
-    hand(&mut h, 1, &[OutgoingRecord::new(b"row")]);
-
-    drop(egress);
-
-    let waiter = std::thread::spawn(move || h.flush());
-    let start = std::time::Instant::now();
-    let outcome = waiter.join().expect("the flush thread must not panic");
-    assert!(
-        outcome.is_err(),
-        "a batch nothing will ever acknowledge has to fail, not wait"
-    );
-    assert!(
-        start.elapsed() < Duration::from_secs(20),
-        "it waited out the stall threshold instead of noticing the shutdown"
-    );
+    hand(&mut h, 3, &[OutgoingRecord::new(&big)]);
 }
 
 /// An idle destination still gets polled for completions.
@@ -400,14 +364,8 @@ fn a_batch_acknowledged_while_the_queue_is_idle_still_comes_back() {
         dest.complete(b);
     }
 
-    h.flush()
-        .expect("the acknowledgment has to arrive with no further traffic");
-    let done = h.poll_completions().unwrap();
-    assert_eq!(
-        done.iter().map(|c| c.batch).collect::<Vec<_>>(),
-        vec![3],
-        "a completion `flush` consumed still has to reach the commit tracker"
-    );
+    let done = completions(&mut h, 1).expect("the acknowledgment has to arrive with no further traffic");
+    assert_eq!(done.iter().map(|c| c.batch).collect::<Vec<_>>(), vec![3]);
 }
 
 /// A refused record is a rejection against its row, not a failed batch.
@@ -431,8 +389,7 @@ fn a_refused_record_comes_back_as_a_rejection_not_a_failed_batch() {
         &[OutgoingRecord::new(b"refused"), OutgoingRecord::new(b"fine")],
     );
 
-    h.flush().expect("a refused record must not fail the whole batch");
-    let done = h.poll_completions().unwrap();
+    let done = completions(&mut h, 1).expect("a refused record must not fail the whole batch");
     let all: Vec<_> = done.into_iter().flat_map(|c| c.rejections).collect();
     assert_eq!(all.len(), 1, "the refusal is reported, once");
     assert_eq!(all[0].doc, 0, "against the row it refused");
@@ -455,9 +412,6 @@ fn the_requests_a_destination_has_open_are_reported_and_only_when_it_opens_its_o
             _rows: Cow<'_, [OwnedRecord]>,
         ) -> Result<(Dispatched, Vec<smeltr::io::Rejection>), smeltr::io::IoError> {
             Ok((Dispatched::Complete, Vec::new()))
-        }
-        fn flush(&mut self) -> Result<(), smeltr::io::IoError> {
-            Ok(())
         }
         fn concurrency(&mut self) -> Option<usize> {
             *self.0.lock()
@@ -483,7 +437,7 @@ fn the_requests_a_destination_has_open_are_reported_and_only_when_it_opens_its_o
     );
     let mut h = egress.handle();
     hand(&mut h, 1, &[OutgoingRecord::new(b"row")]);
-    h.flush().unwrap();
+    completions(&mut h, 1).unwrap();
     wait_until("the destination to report the level it allows", timeout(), || {
         gauge(&registry).is_some()
     });
@@ -501,7 +455,7 @@ fn the_requests_a_destination_has_open_are_reported_and_only_when_it_opens_its_o
     );
     let mut h = egress.handle();
     hand(&mut h, 1, &[OutgoingRecord::new(b"row")]);
-    h.flush().unwrap();
+    completions(&mut h, 1).unwrap();
     std::thread::sleep(SETTLED);
     assert_eq!(gauge(&quiet), None, "no loop, no series");
 }
@@ -525,7 +479,7 @@ fn a_stall_and_its_recovery_are_reported_on_the_destination_gauge() {
     let mut h = egress.handle();
 
     hand(&mut h, 1, &[OutgoingRecord::new(b"row")]);
-    h.flush().unwrap();
+    completions(&mut h, 1).unwrap();
 
     let gauge = |name: &str| {
         registry.snapshot().into_iter().find_map(|s| match s.value {
@@ -698,11 +652,11 @@ fn an_in_flight_dispatch_alone_never_reports_recovered() {
     assert_eq!(gauge("smeltr_destination_healthy"), Some(1.0));
 }
 
-/// A completion collected alongside a shutdown failure still reaches the
-/// caller: the batch is off egress's books and would never commit
-/// otherwise.
+/// A completion the egress thread sent before it stopped still reaches the caller: the batch is off egress's books
+/// and would never commit otherwise.
 #[test]
 fn a_completion_that_arrived_before_the_stage_stopped_is_not_lost() {
+    let registry = Arc::new(Metrics::new());
     let dest = AsyncDestination::new();
     let mut egress = Egress::start(
         DestId::new(0),
@@ -710,7 +664,7 @@ fn a_completion_that_arrived_before_the_stage_stopped_is_not_lost() {
         Box::new(dest.clone()),
         timeout(),
         BUDGET,
-        metrics(),
+        MetricsHandle::new(registry.clone(), "egress-0"),
     );
     let mut h = egress.handle();
 
@@ -721,7 +675,13 @@ fn a_completion_that_arrived_before_the_stage_stopped_is_not_lost() {
     for b in dest.outstanding() {
         dest.complete(b);
     }
-    h.flush().unwrap();
+    wait_until("the batch to be delivered", timeout(), || {
+        registry
+            .snapshot()
+            .into_iter()
+            .any(|s| s.key.name == "smeltr_rows_delivered_total" && matches!(s.value, MetricValue::Counter(n) if n > 0))
+    });
+    // Joins the egress thread, so the completion it sent is on the channel before the thread is gone.
     drop(egress);
 
     let mut seen = Vec::new();
@@ -1179,7 +1139,7 @@ fn a_paced_queue_grows_from_one_batch_while_its_source_presses() {
         lends,
         MetricsHandle::new(registry.clone(), "egress-0"),
     )
-    .borrowing(bank.open(row.len()), 1)
+    .borrowing(bank.open(row.len()))
     .paced(row.len());
     let mut h = egress.handle();
 
@@ -1189,7 +1149,7 @@ fn a_paced_queue_grows_from_one_batch_while_its_source_presses() {
     let mut batch = 0;
     let mut most = 0;
     while started.elapsed() < Duration::from_secs(2) {
-        while let Some(Dispatched::InFlight) = offer(&mut h, batch, &[OutgoingRecord::new(&row)]) {
+        while offer(&mut h, batch, &[OutgoingRecord::new(&row)]) {
             batch += 1;
         }
         std::thread::sleep(Duration::from_millis(1));
@@ -1224,7 +1184,7 @@ fn paced_queues_on_one_pool_settle_near_an_equal_share_and_a_stall_starves_neith
                 lends,
                 metrics,
             )
-            .borrowing(bank.open(row.len()), 1)
+            .borrowing(bank.open(row.len()))
             .paced(row.len())
         })
         .collect();
@@ -1238,7 +1198,7 @@ fn paced_queues_on_one_pool_settle_near_an_equal_share_and_a_stall_starves_neith
         let (mut held, mut samples, mut delivered) = ([0usize; 2], 0, [0usize; 2]);
         while started.elapsed() < Duration::from_secs(secs) {
             for &i in pressing {
-                while let Some(Dispatched::InFlight) = offer(&mut handles[i], next[i], &[OutgoingRecord::new(&row)]) {
+                while offer(&mut handles[i], next[i], &[OutgoingRecord::new(&row)]) {
                     next[i] += 1;
                 }
             }
@@ -1312,10 +1272,7 @@ fn a_destination_answering_inside_deliver_leaves_the_pacing_model_as_it_began() 
     .unwrap();
 
     for batch in 0..20 {
-        assert!(matches!(
-            hand(&mut h, batch, &[OutgoingRecord::new(&row)]),
-            Dispatched::InFlight
-        ));
+        hand(&mut h, batch, &[OutgoingRecord::new(&row)]);
         wait_until("the batch to be answered", timeout(), || {
             dest.sent().len() == batch as usize + 1
         });

@@ -44,7 +44,7 @@ fn deliver(d: &mut dyn Destination, batch: u64, rows: Vec<OwnedRecord>) {
     if dispatched == Dispatched::Complete {
         return;
     }
-    d.flush().expect("flushed");
+    d.finish();
     let deadline = Instant::now() + Duration::from_secs(90);
     loop {
         if let Some(c) = d
