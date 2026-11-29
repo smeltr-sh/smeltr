@@ -407,7 +407,7 @@ pub struct Lane {
     parts: Mutex<HashMap<(BatchId, DestId), Parts>>,
 }
 
-/// Whose acknowledgment a batch waits for, of a destination its rows go to in parts.
+/// Whose acknowledgments a batch waits on, for a destination its rows go to in parts.
 struct Parts {
     /// Rows not handed over yet.
     rest: bool,

@@ -97,10 +97,10 @@
         "otlp",
         "prometheus"
       ],
-      "least": "one batch",
-      "most": "the shared memory for sources",
+      "least": "one batch, two for Kafka",
+      "most": "the shared memory for destinations",
       "each": "destination",
-      "what": "Rows sent and not yet acknowledged. Kafka holds twice its queue, for its client's own copy. `bufferBytes` fixes it."
+      "what": "Rows not yet delivered. A Kafka destination also counts its client's copies of them, and keeps one batch more for those copies, so one batch always goes."
     },
     {
       "id": "senders",
@@ -115,7 +115,7 @@
       "part": "Queue and open files",
       "kinds": ["s3", "gcs", "azureBlob", "sftp", "iceberg", "delta"],
       "least": "two batches",
-      "most": "the shared memory for sources",
+      "most": "the shared memory for destinations",
       "each": "destination",
       "what": "Rows not yet in the bucket, and as much again for the open files encoding and uploading them. `bufferBytes` fixes the queue."
     }

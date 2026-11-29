@@ -501,7 +501,7 @@ pub(crate) fn deploy(
             .destinations
             .iter()
             .filter(|d| wanted.contains(&d.id) && fitted_ids.contains(&d.id))
-            .map(|d| f.batch_bytes * memory::queue_charge(&d.kind))
+            .map(|d| f.batch_bytes * memory::reserve_batches(&d.kind))
             .sum()
     });
     let egress_bank = fitted.map(|f| MemoryBank::new(egress_reserves.saturating_add(f.egress)));
@@ -556,9 +556,13 @@ pub(crate) fn deploy(
         let stage = match borrows(d) {
             Some(bank) => {
                 let charge = memory::queue_charge(&d.kind);
-                stage
+                let stage = stage
                     .borrowing(bank.open(batch_bytes * charge), charge)
-                    .charging_senders(memory::SENDER_BYTES)
+                    .charging_senders(memory::SENDER_BYTES);
+                match memory::producer_batches(&d.kind) {
+                    0 => stage,
+                    batches => stage.lending(bank.open(batch_bytes * batches)),
+                }
             }
             None => stage,
         };
@@ -755,7 +759,7 @@ pub(crate) fn deploy(
                 ceilings.push(memory::Part::destination(
                     d,
                     "reserve",
-                    batch_bytes * memory::queue_charge(&d.kind),
+                    batch_bytes * memory::reserve_batches(&d.kind),
                 ));
                 let senders = memory::starting_senders_bytes(d);
                 if senders > 0 {

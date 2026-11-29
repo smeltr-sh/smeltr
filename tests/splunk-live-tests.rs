@@ -17,7 +17,9 @@ use std::borrow::Cow;
 
 use smeltr::format::bytes_text::BytesForm;
 use smeltr::io::secrets::HeldSecrets;
-use smeltr::io::settings::{Acknowledgement, DestinationKind, Endpoint, SecretRef, SplunkHecDestinationConfig};
+use smeltr::io::settings::{
+    Acknowledgement, Address, DestinationKind, Endpoint, SecretRef, SplunkHecDestinationConfig,
+};
 use smeltr::io::{Destination, Dispatched, IoError, OwnedRecord, Rejection};
 
 /// A marker no earlier run wrote, so a search sees this test's events alone.
@@ -38,8 +40,7 @@ fn build(s: &live::Splunk, acknowledgement: Acknowledgement, token: &str) -> Box
 fn config(s: &live::Splunk, acknowledgement: Acknowledgement) -> SplunkHecDestinationConfig {
     SplunkHecDestinationConfig {
         payload: smeltr::plan::config::Payload::Record,
-        zone_urls: Default::default(),
-        url: s.hec.clone(),
+        address: Address::new(s.hec.clone()),
         token: SecretRef::LeaderStored {
             name: "hec".to_string(),
             version: 1,

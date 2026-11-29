@@ -681,7 +681,7 @@ impl Supervisor {
         // start -- so a crash between the two loses git's copy and nothing else, while the other order leaves the
         // restart resolving the old authority and writing it back over the new one.
         let kept = pinned_path(&self.config.state_dir);
-        if let Err(e) = crate::leader::private_file::replace(&kept, &pem) {
+        if let Err(e) = crate::disk::write_whole(&kept, &pem, crate::disk::Readers::Owner) {
             tracing::warn!(
                 name: "authority_not_kept", target: "enrollment",
                 error = %e,
@@ -2989,8 +2989,7 @@ mod tests {
             id: DestId::new(1),
             name: "es".into(),
             kind: DestinationKind::Elasticsearch(ElasticDestinationConfig {
-                url: "http://es:9200".into(),
-                zone_urls: Default::default(),
+                address: crate::io::settings::Address::new("http://es:9200"),
                 sniff: None,
                 default_index: "i".into(),
                 auth: None,

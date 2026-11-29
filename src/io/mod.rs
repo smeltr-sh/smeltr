@@ -119,8 +119,18 @@ pub fn build_source(
     }
 }
 
-/// Leave to spawn one more sender: see [`Destination::lend_senders`].
-type Lend = Box<dyn FnMut() -> bool + Send>;
+/// Where a destination borrows the memory it holds beyond the rows its egress queue counts, from the pool that queue
+/// borrows from: see [`Destination::lend`].
+pub trait Lender: Send + Sync {
+    /// Borrow what one more sender holds, past those the destination started with. Held for as long as the destination
+    /// lives.
+    fn take_sender(&self) -> bool;
+    /// Borrow `bytes` if the pool lends them, or anyway when `forced`: a destination holding nothing it borrowed can
+    /// always send a batch. Returns whether they were lent.
+    fn take(&self, bytes: usize, forced: bool) -> bool;
+    /// Give back `bytes` that `take` lent.
+    fn give(&self, bytes: usize);
+}
 
 /// Opens `destination` as a live destination. `records` is what it writes, route by route, which only a Parquet
 /// destination needs (`CompiledTopology::records`). Every kind is compiled into every build, so any binary can run any
@@ -1307,10 +1317,10 @@ pub trait Destination: Send {
         Vec::new()
     }
 
-    /// Where a destination that spawns a sender when every one it has is busy gets leave to spawn one past those it
-    /// started with: `lend` answers whether the memory it holds is lent. Given once, before the first delivery. One
-    /// that spawns none ignores it.
-    fn lend_senders(&mut self, _lend: Lend) {}
+    /// Where a destination borrows what it holds beyond the rows its queue counts: a sender it spawns past those it
+    /// started with, and the copies of rows it keeps until they are acknowledged. Given once, before the first
+    /// delivery, and only when its queue borrows from a pool. One that holds nothing more ignores it.
+    fn lend(&mut self, _lender: std::sync::Arc<dyn Lender>) {}
 
     /// Its deployment is stopping: from now on, finish what it holds as soon as it can, rather than when its own
     /// interval says. Returns at once; what is delivered is reported by `poll_completions`. The default does nothing: a

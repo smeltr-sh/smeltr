@@ -14,8 +14,8 @@ pub(super) use crate::io::framing::{ByteOrder, Counts, LengthPrefix};
 pub(super) use crate::io::line_breaker::{LineBreaker, PER_LINE};
 pub(super) use crate::io::logs::LogsSourceConfig;
 pub(super) use crate::io::settings::{
-    AccessKey, Acknowledgement, AfterCommit, AssumedRole, AzureAccess, AzureCredential, BulkAction, CatalogSignIn,
-    Cloud, ConnectionLimits, DeltaDestinationConfig, DestinationKind, Endpoint, EntraSignIn, GcsAccess,
+    AccessKey, Acknowledgement, Address, AfterCommit, AssumedRole, AzureAccess, AzureCredential, BulkAction,
+    CatalogSignIn, Cloud, ConnectionLimits, DeltaDestinationConfig, DestinationKind, Endpoint, EntraSignIn, GcsAccess,
     HttpDestinationConfig, IcebergDestinationConfig, KafkaDestinationConfig, KafkaProps, KafkaService,
     KafkaSourceConfig, ListPlace, ListStart, LogAnalyticsDestinationConfig, Newlines, ObjectFormat, ObjectQueue,
     ObjectSourceConfig, ObjectsDestinationConfig, OktaSignIn, OtlpDestinationConfig, PrometheusDestinationConfig,
@@ -1806,9 +1806,7 @@ pub(super) fn check_objects(id: &str, o: &ObjectSettingsDto, url: &str, tls: &Tl
     check_http_delivery(
         &HttpDelivery {
             id,
-            url,
-            url_field: "endpoint",
-            zone_urls: None,
+            address: Addressed::One { field: "endpoint", url },
             request_field: "maxObjectBytes",
             tls,
             // A file's parts, not requests: checked below.
@@ -2039,14 +2037,68 @@ pub(super) fn as_parsed(url: &str) -> String {
     reqwest::Url::parse(url.trim()).map_or_else(|_| url.trim().to_string(), String::from)
 }
 
+impl AddressDto {
+    /// The addresses a worker may send to, each as parsed ([`as_parsed`]).
+    pub(super) fn to_address(&self) -> Address {
+        Address {
+            url: as_parsed(&self.url),
+            zone_urls: (self.zone_urls.iter())
+                .map(|(zone, url)| (zone.clone(), as_parsed(url)))
+                .collect(),
+        }
+    }
+
+    /// `url` and each zone's address, each with the name of the field it came from.
+    pub(super) fn urls(&self) -> impl Iterator<Item = (&'static str, &str)> {
+        std::iter::once(("url", self.url.as_str())).chain(self.zone_urls.values().map(|u| ("zoneUrls", u.as_str())))
+    }
+
+    /// Refuses a zone with a blank name, and a zone with no address.
+    fn check_zones(&self, id: &str, errors: &mut ItemErrors<'_>) {
+        for (zone, url) in &self.zone_urls {
+            if zone.trim().is_empty() {
+                errors
+                    .at("zoneUrls")
+                    .push(format!("destination {id:?} names a zone by a blank name"));
+            } else if url.trim().is_empty() {
+                errors
+                    .at("zoneUrls")
+                    .push(format!("destination {id:?} has no URL for the zone {zone:?}"));
+            }
+        }
+    }
+}
+
+/// Where a destination over `io::http` sends, as its file states it.
+pub(super) enum Addressed<'a> {
+    /// `url`, and each zone's own address.
+    Zoned(&'a AddressDto),
+    /// One address, in the field the file names.
+    One { field: &'static str, url: &'a str },
+}
+
+impl Addressed<'_> {
+    /// The address every zone without its own sends to, with the name of the field it came from.
+    fn url(&self) -> (&'static str, &str) {
+        match self {
+            Addressed::Zoned(address) => ("url", address.url.as_str()),
+            Addressed::One { field, url } => (*field, *url),
+        }
+    }
+
+    /// Each address, with the name of the field it came from.
+    fn urls(&self) -> Vec<(&'static str, &str)> {
+        match self {
+            Addressed::Zoned(address) => address.urls().collect(),
+            Addressed::One { field, url } => vec![(*field, *url)],
+        }
+    }
+}
+
 /// The delivery settings every destination over `io::http` shares, and the words its own limits are stated in.
 pub(super) struct HttpDelivery<'a> {
     pub(super) id: &'a str,
-    pub(super) url: &'a str,
-    /// The name the file gives `url`.
-    pub(super) url_field: &'static str,
-    /// Zone -> the address a worker there sends to instead, checked as `url` is.
-    pub(super) zone_urls: Option<&'a BTreeMap<String, String>>,
+    pub(super) address: Addressed<'a>,
     /// The name the file gives `request_bytes`.
     pub(super) request_field: &'static str,
     pub(super) tls: &'a TlsDto,
@@ -2062,24 +2114,15 @@ pub(super) struct HttpDelivery<'a> {
 
 pub(super) fn check_http_delivery(d: &HttpDelivery<'_>, errors: &mut ItemErrors<'_>) {
     let id = d.id;
-    if d.url.trim().is_empty() {
-        errors.at(d.url_field).push(format!("destination {id:?} has no URL"));
+    let (field, url) = d.address.url();
+    if url.trim().is_empty() {
+        errors.at(field).push(format!("destination {id:?} has no URL"));
     }
-    let zone_urls = d.zone_urls.into_iter().flatten();
-    for (zone, url) in zone_urls.clone() {
-        if zone.trim().is_empty() {
-            errors
-                .at("zoneUrls")
-                .push(format!("destination {id:?} names a zone by a blank name"));
-        } else if url.trim().is_empty() {
-            errors
-                .at("zoneUrls")
-                .push(format!("destination {id:?} has no URL for the zone {zone:?}"));
-        }
+    if let Addressed::Zoned(address) = d.address {
+        address.check_zones(id, errors);
     }
     // http:// never negotiates TLS, so TLS settings on one are configuration nothing reads.
-    let addresses = std::iter::once((d.url_field, d.url)).chain(zone_urls.map(|(_, url)| ("zoneUrls", url.as_str())));
-    for (field, url) in addresses {
+    for (field, url) in d.address.urls() {
         check_tls_reaches(d.tls, &[(field, url)], &format!("destination {id:?}"), errors);
     }
     check_stall_after(d.stall_after, id, errors);
@@ -2858,18 +2901,17 @@ pub(super) fn is_token_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
 }
 
-/// A destination over the HTTP core, sending to `url` with no headers, at most `max_request_bytes` to a request, and
+/// A destination over the HTTP core, sending to `address` with no headers, at most `max_request_bytes` to a request, and
 /// starting with as many requests outstanding as `in_flight` asks for and `buffer_bytes` holds. Each kind sets what it
 /// sends on top of it.
 pub(super) fn to_http_core(
-    url: String,
+    address: Address,
     in_flight: &InFlight,
     max_request_bytes: usize,
     buffer_bytes: Option<BufferBytes>,
 ) -> HttpDestinationConfig {
     HttpDestinationConfig {
-        url,
-        zone_urls: BTreeMap::new(),
+        address,
         body: RequestBody::default(),
         payload: Payload::Record,
         newlines: Newlines::Escape,

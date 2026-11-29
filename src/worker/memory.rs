@@ -276,7 +276,7 @@ pub(super) fn fit(
         })
         .collect();
     let fitted_destinations = || destinations.iter().map(|&i| &topology.destinations[i]);
-    let batches = lane_batches + fitted_destinations().map(|d| queue_charge(&d.kind)).sum::<usize>();
+    let batches = lane_batches + fitted_destinations().map(|d| reserve_batches(&d.kind)).sum::<usize>();
     let batch_bytes = (memory.saturating_sub(2 * BASELINE_BYTES) / 2 / batches.max(1))
         .clamp(LEAST_BATCH_BYTES, crate::worker::deploy::TICK_MAX_BYTES)
         / LEAST_BATCH_BYTES
@@ -307,7 +307,7 @@ pub(super) fn fit(
             .map(|p| p.bytes)
             .sum::<u64>()
         + fitted_destinations()
-            .map(|d| (batch_bytes * queue_charge(&d.kind) + starting_senders_bytes(d)) as u64)
+            .map(|d| (batch_bytes * reserve_batches(&d.kind) + starting_senders_bytes(d)) as u64)
             .sum::<u64>();
     let FetchClaims { mut claims, floor } = fetch_claims(sources.iter().map(|&i| &topology.sources[i]));
     let left = (memory as u64).saturating_sub(fixed + floor) as usize;
@@ -375,14 +375,23 @@ pub(super) fn fit(
     }
 }
 
-/// The bytes of memory each byte in a destination's egress queue stands for: twice for Kafka, whose producer holds a
-/// copy, and for an object store or table, whose open files encode what its buffer holds.
+/// The bytes of memory each byte in a destination's egress queue stands for: twice for an object store or table,
+/// whose open files encode what its buffer holds. A Kafka destination's producer borrows for what it holds itself
+/// (`io::kafka::RecordCost`).
 pub(super) fn queue_charge(kind: &DestinationKind) -> usize {
-    if kind.writes_files() || matches!(kind, DestinationKind::Kafka(_)) {
-        2
-    } else {
-        1
-    }
+    if kind.writes_files() { 2 } else { 1 }
+}
+
+/// The batches a destination sized to the worker's memory keeps for itself: its queue's reserve, one batch at its
+/// charge, and for a Kafka destination one batch more for what its producer holds of a batch (`io::kafka::RecordCost`),
+/// so one batch always goes whatever its queue holds.
+pub(super) fn reserve_batches(kind: &DestinationKind) -> usize {
+    queue_charge(kind) + producer_batches(kind)
+}
+
+/// The batches a destination's producer holds a reserve of its own for, beside its queue's: a Kafka destination's.
+pub(super) fn producer_batches(kind: &DestinationKind) -> usize {
+    usize::from(matches!(kind, DestinationKind::Kafka(_)))
 }
 
 /// What the Kafka sources being fitted hold of their `fetchBytes`, and what their clients hold whatever `fetchBytes` is.
@@ -923,7 +932,7 @@ mod tests {
             + topology
                 .destinations
                 .iter()
-                .map(|d| (fitted.batch_bytes * queue_charge(&d.kind) + starting_senders_bytes(d)) as u64)
+                .map(|d| (fitted.batch_bytes * reserve_batches(&d.kind) + starting_senders_bytes(d)) as u64)
                 .sum::<u64>()
             + fitted.egress as u64
             + fitted.columnar as u64
@@ -952,7 +961,7 @@ mod tests {
                     let reserves: u64 = topology
                         .destinations
                         .iter()
-                        .map(|d| (fitted.batch_bytes * queue_charge(&d.kind) + starting_senders_bytes(d)) as u64)
+                        .map(|d| (fitted.batch_bytes * reserve_batches(&d.kind) + starting_senders_bytes(d)) as u64)
                         .sum::<u64>()
                         + topology
                             .sources
