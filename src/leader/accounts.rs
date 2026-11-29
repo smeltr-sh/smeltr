@@ -424,6 +424,20 @@ pub fn event_for(actor: &Actor, action: &str, target: &str, outcome: &str) -> Se
     }
 }
 
+/// What a settings save changed, for its security event: the name of each field that moved, in the order given, joined
+/// with ", ", or "nothing". Each of `fields` is whether the field moved, then its name.
+pub fn changed(fields: &[(bool, &str)]) -> String {
+    let moved: Vec<&str> = fields
+        .iter()
+        .filter(|(moved, _)| *moved)
+        .map(|(_, name)| *name)
+        .collect();
+    match moved.is_empty() {
+        true => "nothing".to_string(),
+        false => moved.join(", "),
+    }
+}
+
 /// Say one security event on its own, for something with no write of its own to ride along with: a sign-in, a
 /// sign-out, a refused attempt. A write says its own once its transaction commits.
 pub fn record(store: &Store, actor: &Actor, action: &str, target: &str, outcome: &str) {
@@ -449,6 +463,16 @@ pub async fn record_async(store: std::sync::Arc<Store>, actor: &Actor, action: &
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_save_names_the_fields_that_moved_in_order_or_nothing() {
+        assert_eq!(changed(&[(false, "issuer"), (false, "client id")]), "nothing");
+        assert_eq!(changed(&[]), "nothing");
+        assert_eq!(
+            changed(&[(true, "issuer"), (false, "client id"), (true, "client secret")]),
+            "issuer, client secret"
+        );
+    }
 
     /// Cheap parameters. The tests here are about what the code decides, not about how long Argon2 takes, and the
     /// real cost is what makes a suite that hashes dozens of times unusable.

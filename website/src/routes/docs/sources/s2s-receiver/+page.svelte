@@ -50,7 +50,7 @@ token = 0d2a5f6c-4b1e-4c3a-9f7d-2e8b6a1c5d40`;
   <ProductScreenshot
     source="s2s-receiver-source-form"
     height={2000}
-    crop={{ x: 608, y: 508, width: 1664, height: 988 }}
+    crop={{ x: 608, y: 426, width: 1664, height: 1148 }}
     alt="The S2S receiver form on the Sources page: id forwarders, port 9997, no tokens yet, the sourcetype java:app with its date line breaker, and access_combined with ([\r\n]+)."
     caption="The same source in the Sources page's add dialog, with its sourcetypes, before you add its token and certificate."
   />

@@ -29,9 +29,8 @@
 >
   <h1>HTTP receiver</h1>
   <p class="lede">
-    Takes what senders POST to a path on its port. By default it answers each request as soon as it
-    is received. With <code>answerAfterDelivery</code> on, it answers only once every destination has
-    the request's records.
+    Takes what senders POST to a path on its port, and answers each request as soon as it is
+    received.
   </p>
   <p>
     A webhook, a log shipper or a script sends to it. Every worker of the group listens on the
@@ -49,7 +48,7 @@
   <ProductScreenshot
     source="http-receiver-source-form"
     height={2000}
-    crop={{ x: 608, y: 486, width: 1664, height: 1028 }}
+    crop={{ x: 608, y: 292, width: 1664, height: 1416 }}
     alt="The HTTP receiver form on the Sources page: id ci-hooks, port 8088, path /hooks/ci, framing one per line, no tokens yet."
     caption="The same source in the Sources page's add dialog, before you add its token and certificate."
   />

@@ -5,8 +5,9 @@
 //! never from the body: a caller naming themselves in JSON is naming nothing.
 //!
 //! An account signs in with a password, through an OpenID provider, or with a key (`key_accounts_api`). A local
-//! account is an administrator. An OIDC account holds what its roles give (`roles_api`), which the roster reports
-//! beside it. A key account holds the roles it is given here, or everything when it is made an administrator.
+//! account holds the roles it is given here. An OIDC account holds the roles its provider's groups give it
+//! (`roles_api`), which the roster reports beside it. A key account holds the roles it is given here, or
+//! everything when it is made an administrator.
 
 use axum::Json;
 use axum::extract::{Path, State};

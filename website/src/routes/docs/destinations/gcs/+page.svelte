@@ -36,7 +36,7 @@
   <ProductScreenshot
     source="gcs-destination-form"
     height={2500}
-    crop={{ x: 608, y: 644, width: 1664, height: 1212 }}
+    crop={{ x: 608, y: 464, width: 1664, height: 1574 }}
     alt="The Google Cloud Storage form on the Destinations page: id archive, bucket acme-logs, format ndjson."
     caption="A Google Cloud Storage destination on the Destinations page, signed in with the host's Application Default Credentials."
   />
