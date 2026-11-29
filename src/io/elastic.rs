@@ -7,11 +7,11 @@
 use super::elastic_nodes::{Nodes, Sniffing};
 use super::http::{self, HttpTransport, Outcome, Protocol, Response, Transport, Unwritten, push_json_string};
 use super::{Destination, IoError, OwnedRecord};
-use crate::core::id::DestId;
+
 use crate::format::json_scan::{Malformed, Next, Reader};
-use crate::io::settings::{BulkAction, ElasticDestinationConfig};
+use crate::io::secrets::HeldSecrets;
+use crate::io::settings::{BulkAction, DestinationConfig, ElasticDestinationConfig, max_in_flight};
 use crate::metrics::MetricsHandle;
-use crate::topology::secrets::HeldSecrets;
 
 /// One document waiting to be indexed, kept until the cluster confirms it. The bulk body is rebuilt from these on every
 /// attempt, because a retry must contain only the documents that failed.
@@ -361,14 +361,15 @@ pub fn transport(url: &str, auth: Option<String>, config: &ureq::config::Config)
     HttpTransport::new(url, "application/x-ndjson", headers, config)
 }
 
-/// Opens `c` as a live destination, named `name` in its log lines and counting into `metrics` as destination `id`.
+/// Opens destination `d` with its kind's settings `c`; it names itself `d` in its log lines and counts into `metrics`
+/// as `d`.
 pub(crate) fn open(
     c: &ElasticDestinationConfig,
-    id: DestId,
-    name: &str,
+    d: &DestinationConfig,
     metrics: MetricsHandle,
     secrets: &HeldSecrets,
 ) -> Result<Box<dyn Destination>, IoError> {
+    let name = d.name.as_str();
     // A credential this worker cannot obtain is an error, never a silent unauthenticated connection.
     let auth = match (&c.auth, &c.basic) {
         (Some(reference), _) => Some(authorization(http::credential(
@@ -388,17 +389,17 @@ pub(crate) fn open(
     };
     // What this destination presents and trusts, resolved once: every transport below shares it, so an
     // certificate is parsed once rather than once per sender.
-    let config = http::agent_config(c.tls.as_ref(), secrets)?;
+    let config = http::agent_config(d.tls.as_ref(), secrets)?;
     let protocol = Elastic::new(c.default_index.clone())
         .with_action(c.action)
-        .with_unwritten(Unwritten::new(metrics.clone(), id, name));
-    let make = || transport(&c.url, auth.clone(), &config);
+        .with_unwritten(Unwritten::new(metrics.clone(), d.id, name));
+    let make = || transport(&c.address.url, auth.clone(), &config).compressing(c.gzip);
     Ok(match &c.sniff {
         Some(sniff) => {
-            let nodes = Nodes::new(&c.url, sniff, auth.clone(), &config, name.to_string());
-            sending(|| Sniffing::new(nodes.clone(), make()), protocol, c, id, name, metrics)
+            let nodes = Nodes::new(&c.address.url, sniff, auth.clone(), &config, name.to_string());
+            sending(|| Sniffing::new(nodes.clone(), make()), protocol, c, d, metrics)
         }
-        None => sending(make, protocol, c, id, name, metrics),
+        None => sending(make, protocol, c, d, metrics),
     })
 }
 
@@ -410,17 +411,16 @@ fn sending<T: Transport + 'static>(
     make: impl Fn() -> T,
     protocol: Elastic,
     c: &ElasticDestinationConfig,
-    id: DestId,
-    name: &str,
+    d: &DestinationConfig,
     metrics: MetricsHandle,
 ) -> Box<dyn Destination> {
     Box::new(
         http::HttpDestinationBuilder::new(protocol)
-            .with_subject(name)
-            .with_metrics(metrics, id)
+            .with_subject(&d.name)
+            .with_metrics(metrics, d.id)
             .with_max_request_bytes(c.max_bulk_bytes)
-            .with_stall_after(c.stall_after)
-            .with_senders_from(make, c.max_in_flight(), c.in_flight),
+            .with_stall_after(d.stall_after)
+            .with_senders_from(make, max_in_flight(d.buffer_bytes, c.max_bulk_bytes), c.in_flight),
     )
 }
 

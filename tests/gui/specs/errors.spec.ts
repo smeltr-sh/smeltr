@@ -147,6 +147,30 @@ test('a refused route is marked on its condition, which the error bar opens its 
   await expect(card.locator(':scope > .head')).not.toContainText('error');
 });
 
+test('a parse error underlines only the text the parser stopped at', async ({
+  admin,
+  api,
+  leader,
+}) => {
+  const on = '?branch=work';
+  await api.put(`/api/areas/shared/sources${on}`, [
+    { id: 'm1', type: 'metrics', bucketSeconds: 10 },
+  ]);
+  await api.put(`/api/areas/shared/pipelines/p${on}`, { id: 'p', name: 'p', steps: [] });
+  await api.put(`/api/areas/shared/routes${on}`, [
+    { id: 'r1', source: 'm1', condition: 'true', pipeline: 'p', deliver: [] },
+  ]);
+
+  await goto(admin, leader, '#/build/routes');
+  await admin.getByRole('button', { name: /^m1/ }).first().click();
+  const condition = admin.getByRole('textbox', { name: 'takes rows where', exact: true });
+  await condition.fill('name == "up" && value >) ');
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+
+  await expect(condition).toHaveAttribute('aria-invalid', 'true');
+  await expect(admin.locator('.box.cond .squiggle')).toHaveText([')']);
+});
+
 test('a refused delivery condition keeps its mark on its own rule as the rules change', async ({
   admin,
   api,
@@ -190,4 +214,47 @@ test('a refused delivery condition keeps its mark on its own rule as the rules c
   await expect(when.first()).toHaveValue('ipVersion()');
   await expect(when.first()).toHaveAttribute('aria-invalid', 'true');
   await expect(when.last()).toHaveAttribute('aria-invalid', 'false');
+});
+
+test('a refused receiver setting is counted on the fold that holds it, folded or not', async ({
+  admin,
+  api,
+  leader,
+}) => {
+  await api.put('/api/areas/shared/sources?branch=work', [
+    { id: 'hook', type: 'httpReceiver', port: 8088, tokens: { ci: 'HOOK_TOKEN' } },
+  ]);
+  await goto(admin, leader, '#/build/sources');
+  await admin.getByRole('button', { name: /^hook\b/ }).click();
+  const advanced = admin.getByRole('button', { name: /^Advanced\b/ });
+  await advanced.click();
+  const encoding = admin.getByRole('textbox', { name: 'encoding', exact: true });
+  await encoding.fill('klingon');
+  await advanced.click();
+  const limits = admin.getByRole('button', { name: /^Limits\b/ });
+  await limits.click();
+  // The form bounds each field as it is typed, so the test puts a per-sender limit above the total by lowering the
+  // total after it.
+  const most = admin.getByRole('spinbutton', { name: 'max connections', exact: true });
+  await most.fill('100');
+  await admin
+    .getByRole('spinbutton', { name: 'max connections per sender', exact: true })
+    .fill('50');
+  await most.fill('10');
+  await limits.click();
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+
+  await expect(admin.locator('.advanced').getByText(/declares encoding "klingon"/)).toBeVisible();
+  await expect(advanced).toContainText('1 error');
+  await expect(limits).toContainText('1 error');
+  await expect(admin.getByRole('button', { name: /^TLS\b/ })).not.toContainText('error');
+
+  // Folded again, the fold still shows its error count.
+  await advanced.click();
+  await expect(encoding).toBeHidden();
+  await expect(advanced).toContainText('1 error');
+
+  await advanced.click();
+  await encoding.fill('utf-8');
+  await expect(advanced).not.toContainText('error');
 });

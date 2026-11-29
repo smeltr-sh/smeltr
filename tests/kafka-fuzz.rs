@@ -36,7 +36,7 @@ use rdkafka::producer::{BaseProducer, BaseRecord, Producer};
 use rdkafka::util::Timeout;
 use smeltr::format::encoding::Encoding;
 use smeltr::io::kafka::{Clients, KafkaSource};
-use smeltr::io::settings::{KafkaService, KafkaSourceConfig, StartPosition, StopPosition};
+use smeltr::io::settings::{KafkaService, KafkaSourceConfig, SourceConfig, SourceKind, StartPosition, StopPosition};
 use smeltr::io::{CommitMap, Source, SourceRecord, TopicPartition};
 
 use crate::harness::fuzz::{self, Coverage, Rng};
@@ -747,12 +747,10 @@ fn execute(plan: &Plan, brokers: &str) -> Result<BTreeSet<&'static str>, String>
                 .collect();
             let config = KafkaSourceConfig {
                 service: KafkaService::Kafka,
-                encoding: Encoding::Auto,
                 fetch_bytes: spec.fetch_bytes,
                 brokers: brokers[spec.brokers].clone(),
                 topics,
                 group_id: groups[spec.group].clone(),
-                tls: None,
                 start: match spec.start {
                     Start::Earliest => StartPosition::Earliest,
                     Start::Time(n) => StartPosition::Timestamp(stamp(broker.base, n as usize) - 500),
@@ -766,7 +764,7 @@ fn execute(plan: &Plan, brokers: &str) -> Result<BTreeSet<&'static str>, String>
                 props: Default::default(),
                 avro: None,
             };
-            let source = KafkaSource::open(&config, &Default::default(), &clients)
+            let source = KafkaSource::open(&config, None, &Default::default(), &clients)
                 .map_err(|e| format!("source {s} did not open: {e}"))?;
             readers.push(Reader {
                 source,
@@ -1302,13 +1300,16 @@ fn hub_execute(plan: &HubPlan, namespace: &str) -> Result<BTreeSet<&'static str>
 
     // Sent with the settings the source signs in with, the password written out. The partitions' ends are read
     // first, so each record sent is counted at its offset; the stop is one of them.
-    let loaded = load_hub_source(&source_json)?;
+    let signing_in = load_hub_source(&source_json)?;
+    let SourceKind::Kafka(signing_in) = &signing_in.kind else {
+        unreachable!("load_hub_source only answers a Kafka source")
+    };
     let mut producer_config = ClientConfig::new();
     producer_config
-        .set("bootstrap.servers", &loaded.brokers)
+        .set("bootstrap.servers", &signing_in.brokers)
         // One request in flight, so a retry cannot reorder what is sent.
         .set("max.in.flight.requests.per.connection", "1");
-    for (k, v) in &loaded.props.literal {
+    for (k, v) in &signing_in.props.literal {
         producer_config.set(k, v);
     }
     producer_config.set("sasl.password", EVENT_HUBS_EMULATOR);
@@ -1352,14 +1353,18 @@ fn hub_execute(plan: &HubPlan, namespace: &str) -> Result<BTreeSet<&'static str>
     if let Some(millis) = stop_at {
         source_json["stop"] = serde_json::json!({"type": "timestamp", "millis": millis});
     }
-    let config = load_hub_source(&source_json)?;
-    check_loaded(plan, stop_at, &config, &mut reached)?;
+    let loaded = load_hub_source(&source_json)?;
+    check_loaded(plan, stop_at, &loaded, &mut reached)?;
+    let SourceKind::Kafka(config) = &loaded.kind else {
+        unreachable!("load_hub_source only answers a Kafka source")
+    };
     let stop = plan.stop.map(|_| cut.as_slice());
 
-    let mut secrets = smeltr::topology::secrets::HeldSecrets::default();
+    let mut secrets = smeltr::io::secrets::HeldSecrets::default();
     secrets.set_stored([("event-hubs".to_string(), 1, EVENT_HUBS_EMULATOR.to_string())]);
     let mut reader = HubReader {
-        source: KafkaSource::new(&config, &secrets).map_err(|e| format!("the source did not open: {e}"))?,
+        source: KafkaSource::new(config, loaded.tls.as_ref(), &secrets)
+            .map_err(|e| format!("the source did not open: {e}"))?,
         keep: false,
         ever_kept: false,
         next: HashMap::new(),
@@ -1464,7 +1469,7 @@ fn hub_execute(plan: &HubPlan, namespace: &str) -> Result<BTreeSet<&'static str>
 }
 
 /// The one source a config file holding `source` loads.
-fn load_hub_source(source: &serde_json::Value) -> Result<KafkaSourceConfig, String> {
+fn load_hub_source(source: &serde_json::Value) -> Result<SourceConfig, String> {
     let json = serde_json::json!({
         "version": 1,
         "sources": [source],
@@ -1474,8 +1479,11 @@ fn load_hub_source(source: &serde_json::Value) -> Result<KafkaSourceConfig, Stri
     });
     let system =
         smeltr::config_file::load_str(&json.to_string()).map_err(|e| format!("{source} does not load: {e}"))?;
-    match &system.topology.sources[0].kind {
-        smeltr::io::settings::SourceKind::Kafka(config) => Ok(config.clone()),
+    match &system.topology.sources[0] {
+        loaded @ SourceConfig {
+            kind: SourceKind::Kafka(_),
+            ..
+        } => Ok(loaded.clone()),
         _ => Err(format!("{source} does not load as a Kafka source")),
     }
 }
@@ -1484,9 +1492,12 @@ fn load_hub_source(source: &serde_json::Value) -> Result<KafkaSourceConfig, Stri
 fn check_loaded(
     plan: &HubPlan,
     stop: Option<i64>,
-    config: &KafkaSourceConfig,
+    loaded: &SourceConfig,
     reached: &mut BTreeSet<&'static str>,
 ) -> Result<(), String> {
+    let SourceKind::Kafka(config) = &loaded.kind else {
+        unreachable!("load_hub_source only answers a Kafka source")
+    };
     let mismatch = |what: &str, got: String| Err(format!("the source loads with {what} {got}"));
     if config.service != KafkaService::EventHubs {
         return mismatch("service", format!("{:?}", config.service));
@@ -1494,8 +1505,8 @@ fn check_loaded(
     if config.topics != [HUB] || config.group_id != HUB_GROUP {
         return mismatch("topics and group", format!("{:?} {:?}", config.topics, config.group_id));
     }
-    if Some(config.encoding) != Encoding::for_label(plan.encoding) {
-        return mismatch("encoding", format!("{:?} for {:?}", config.encoding, plan.encoding));
+    if Some(loaded.encoding) != Encoding::for_label(plan.encoding) {
+        return mismatch("encoding", format!("{:?} for {:?}", loaded.encoding, plan.encoding));
     }
     let fetch = match plan.fetch {
         None => LARGE_FETCH,

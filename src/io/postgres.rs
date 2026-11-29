@@ -39,9 +39,9 @@ use super::sql_source::{
 use super::values::Value;
 use crate::core::column::DataType;
 use crate::core::variant::{self, Encoded};
+use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{SecretRef, Tls};
 use crate::ops::civil::MICROS_PER_DAY;
-use crate::topology::secrets::HeldSecrets;
 
 type BoxError = Box<dyn StdError + Sync + Send>;
 
@@ -59,8 +59,6 @@ pub struct PostgresConnection {
     pub user: String,
     pub password: Option<SecretRef>,
     pub encrypted: Encrypted,
-    /// The TLS it speaks, under `Encrypted::Require`.
-    pub tls: Option<Tls>,
 }
 
 pub struct PostgresDriver {
@@ -88,8 +86,12 @@ fn failed(e: tokio_postgres::Error) -> Failure {
 
 impl PostgresDriver {
     /// Resolves the password from `secrets` now (an absent secret is an IoError, never an unauthenticated try);
-    /// connects lazily on first use and again after a broken connection.
-    pub fn new(connection: PostgresConnection, secrets: &HeldSecrets) -> Result<PostgresDriver, IoError> {
+    /// connects lazily on first use and again after a broken connection, over `tls` when the connection is encrypted.
+    pub fn new(
+        connection: PostgresConnection,
+        tls: Option<&Tls>,
+        secrets: &HeldSecrets,
+    ) -> Result<PostgresDriver, IoError> {
         let mut config = Config::new();
         config
             .host(&connection.host)
@@ -108,7 +110,7 @@ impl PostgresDriver {
             }
             Encrypted::Require => {
                 config.ssl_mode(SslMode::Require);
-                Some(super::objects::client_config(connection.tls.as_ref(), secrets)?)
+                Some(super::objects::client_config(tls, secrets)?)
             }
         };
         Ok(PostgresDriver {

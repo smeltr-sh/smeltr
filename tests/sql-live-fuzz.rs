@@ -24,13 +24,13 @@ use mysql_async::prelude::Queryable as _;
 use smeltr::core::column::DataType;
 use smeltr::io::mysql::{MySqlConnection, MySqlDriver};
 use smeltr::io::postgres::{PostgresConnection, PostgresDriver};
+use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::SecretRef;
 use smeltr::io::sql::{Dialect, Query};
 use smeltr::io::sql_source::{Encrypted, Mode, Position, SqlSource, SqlSourceConfig, Start};
 use smeltr::io::values::Value;
 use smeltr::io::{CommitMap, Progress, Source, SourceRecord, TopicPartition};
 use smeltr::plan::fields::SourceMeta;
-use smeltr::topology::secrets::HeldSecrets;
 
 const OWNER: &str = "smeltr";
 const READER: &str = "smeltr_reader";
@@ -142,9 +142,8 @@ impl Server for Postgres {
             user: READER.to_string(),
             password: password(),
             encrypted: Encrypted::Disable,
-            tls: None,
         };
-        let driver = PostgresDriver::new(connection, &secrets()).expect("a driver");
+        let driver = PostgresDriver::new(connection, None, &secrets()).expect("a driver");
         Box::new(SqlSource::new(driver, config))
     }
 }
@@ -207,9 +206,8 @@ impl Server for MySql {
             user: READER.to_string(),
             password: password(),
             encrypted: Encrypted::Disable,
-            tls: None,
         };
-        let driver = MySqlDriver::new(connection, &secrets()).expect("a driver");
+        let driver = MySqlDriver::new(connection, None, &secrets()).expect("a driver");
         Box::new(SqlSource::new(driver, config))
     }
 }

@@ -19,10 +19,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use smeltr::io::line_breaker::LineBreaker;
+use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{Receiver, ReceiverConfig, S2sReceiverConfig, SecretRef, SourceKind};
 use smeltr::io::{CommitMap, Source, SourceFields, SourceRecord, TopicPartition, build_source};
 use smeltr::plan::fields::SourceMeta;
-use smeltr::topology::secrets::HeldSecrets;
 
 /// The token every group in the fixture's outputs.conf presents.
 const TOKEN: &str = "5b6f0c2e-8a41-4d7e-9c3b-1f2a4e6d8c90";
@@ -64,14 +64,20 @@ fn receiver(port: u16) -> Box<dyn Source> {
                 version: 1,
             },
         )],
-        tls: None,
         max_request_bytes: 1 << 20,
         answer_after_delivery: false,
         connections: Default::default(),
     };
     let registry = Arc::new(smeltr::metrics::Metrics::new());
     let subjects = Arc::new(smeltr::metrics::Subjects::default());
-    build_source(&SourceKind::Receiver(config), &registry, &subjects, &secrets, None).expect("opens")
+    build_source(
+        &crate::harness::source(SourceKind::Receiver(config)),
+        &registry,
+        &subjects,
+        &secrets,
+        None,
+    )
+    .expect("opens")
 }
 
 /// Prints what the receivers warn of, such as why a forwarder's connection was closed and the byte it could not read.

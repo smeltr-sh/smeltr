@@ -19,6 +19,9 @@
 
 use super::line_breaker::{BREAK_SLACK, LineBreaker, Searched};
 use super::lines::unescape_line;
+use std::sync::Arc;
+
+use super::RecordChunkBuilder;
 use super::receiver::INBOX_BYTES;
 
 /// Where one frame of a stream ends and the next starts.
@@ -95,54 +98,161 @@ impl LengthPrefix {
     }
 }
 
-/// Frames cut from a stream, each a record. Held in one buffer, each frame its bytes and where it ends, so many short
-/// frames cost about what was sent.
-#[derive(Default)]
-pub(super) struct Messages {
-    bytes: Vec<u8>,
-    /// Where each frame ends in `bytes`. What one push completes is at most what the framer held, a frame short of the
-    /// largest and a push, so an offset fits.
-    ends: Vec<u32>,
-    taken: usize,
+/// The payloads framed from a stream, held in the chunk the reader takes them in.
+pub(super) struct Framed {
+    records: RecordChunkBuilder,
+    /// The topic each payload is read from: none.
+    nowhere: Arc<str>,
 }
 
-impl Messages {
-    pub(super) fn push(&mut self, message: &[u8]) {
-        self.bytes.extend_from_slice(message);
-        self.ends.push(self.bytes.len() as u32);
-    }
-
-    pub(super) fn is_empty(&self) -> bool {
-        self.taken == self.ends.len()
-    }
-
-    /// What its frames hold once taken, as the inbox counts a record, and what holding them costs until then.
-    pub(super) fn size(&self) -> usize {
-        self.bytes.len() + self.ends.len() * size_of::<u32>()
-    }
-}
-
-impl Messages {
-    /// Each frame not yet taken, handed to `each` in order.
-    pub(super) fn each(self, mut each: impl FnMut(&[u8])) {
-        for i in self.taken..self.ends.len() {
-            let start = i.checked_sub(1).map_or(0, |before| self.ends[before] as usize);
-            each(&self.bytes[start..self.ends[i] as usize]);
+impl Default for Framed {
+    fn default() -> Self {
+        /// One empty topic shared by every `Framed`, where a socket receiver makes one for each read.
+        static NOWHERE: std::sync::LazyLock<Arc<str>> = std::sync::LazyLock::new(|| Arc::from(""));
+        Framed {
+            records: RecordChunkBuilder::new(),
+            nowhere: NOWHERE.clone(),
         }
     }
 }
 
-impl Iterator for Messages {
-    type Item = Vec<u8>;
+impl Framed {
+    /// The payloads `push` frames.
+    pub(super) fn of(push: impl FnOnce(&mut Framed)) -> Framed {
+        let mut framed = Framed::default();
+        push(&mut framed);
+        framed
+    }
 
-    fn next(&mut self) -> Option<Vec<u8>> {
-        let end = *self.ends.get(self.taken)? as usize;
-        let start = match self.taken {
-            0 => 0,
-            i => self.ends[i - 1] as usize,
+    pub(super) fn push(&mut self, frame: &[u8]) {
+        self.records.push(frame, 0, 0, self.nowhere.clone(), None);
+    }
+
+    /// A payload of `parts` written one after another.
+    pub(super) fn push_parts(&mut self, parts: &[&[u8]]) {
+        self.records.push_parts(parts, self.nowhere.clone());
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+
+    /// How many payloads it holds.
+    pub(super) fn len(&self) -> usize {
+        self.records.len()
+    }
+
+    /// What its payloads hold, as the inbox counts them.
+    pub(super) fn size(&self) -> usize {
+        self.records.size()
+    }
+
+    pub(super) fn into_records(self) -> RecordChunkBuilder {
+        self.records
+    }
+}
+
+#[cfg(test)]
+impl Framed {
+    /// The payloads it holds, in order.
+    pub(super) fn payloads(self) -> Vec<Vec<u8>> {
+        let mut records = self.records;
+        let mut payloads = Vec::new();
+        while let Some((raw, _)) = records.pop() {
+            payloads.push(raw);
+        }
+        payloads.reverse();
+        payloads
+    }
+    /// The payloads it holds, in order, as text.
+    pub(super) fn strings(self) -> Vec<String> {
+        self.payloads()
+            .into_iter()
+            .map(|p| String::from_utf8(p).unwrap())
+            .collect()
+    }
+}
+
+/// The payloads framed from `body`, the whole of a stream. Err says why it is unreadable, before any payload is
+/// handed on.
+pub(super) fn frame_whole(framing: Framing, max: usize, body: Vec<u8>) -> Result<Framed, String> {
+    let mut framer = Framer::holding(framing, max, body);
+    let mut framed = Framed::default();
+    let cut = framer.cut_whole(&mut framed).and_then(|()| framer.finish(&mut framed));
+    unreadable(cut)?;
+    Ok(framed)
+}
+
+/// Why a stream framed to its end is unreadable: a frame refused, or a frame it ends partway through, whose bytes
+/// `cut` counts.
+pub(super) fn unreadable(cut: Result<usize, Malformed>) -> Result<(), String> {
+    match cut {
+        Err(malformed) => Err(format!("{}, at byte {}", malformed.what, malformed.at)),
+        Ok(0) => Ok(()),
+        Ok(partial) => Err(format!("it ends partway through a record, {partial} bytes of it")),
+    }
+}
+
+/// A body held whole, its payloads framed one at a time as each is taken: the body is held once, never beside a copy
+/// of every payload.
+pub(crate) struct Body {
+    framer: Framer,
+    ended: bool,
+    /// What the body's end framed and is not yet handed out, last first.
+    last: Vec<Vec<u8>>,
+}
+
+impl std::fmt::Debug for Body {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Body")
+            .field("held", &self.held())
+            .field("ended", &self.ended)
+            .finish()
+    }
+}
+
+impl Body {
+    /// The payloads of `body`, framed by `framing`, none over `max` bytes. Err says why the body is unreadable: it is
+    /// framed to its end once first, so a body that is not what `framing` reads hands out no payload at all.
+    pub(crate) fn new(framing: Framing, max: usize, body: Vec<u8>) -> Result<Body, String> {
+        let mut check = Framer::holding(framing.clone(), max, body);
+        let mut one = Framed::default();
+        let cut = loop {
+            match check.cut_one(&mut one) {
+                Ok(true) => drop(one.records.pop()),
+                Ok(false) => break check.finish(&mut one),
+                Err(malformed) => break Err(malformed),
+            }
         };
-        self.taken += 1;
-        Some(self.bytes[start..end].to_vec())
+        unreadable(cut)?;
+        Ok(Body {
+            framer: Framer::holding(framing, max, check.held),
+            ended: false,
+            last: Vec::new(),
+        })
+    }
+
+    /// The next payload, or `None` once there are none left.
+    pub(crate) fn next_payload(&mut self) -> Option<Vec<u8>> {
+        if !self.ended {
+            let mut one = Framed::default();
+            // The same bytes framed the same way to their end already, so this framing cannot fail.
+            if self.framer.cut_one(&mut one).expect("a body framed whole once") {
+                return one.records.pop().map(|(payload, _)| payload);
+            }
+            self.ended = true;
+            // The end can frame several: a line breaker's match held back until more arrives, then what follows it.
+            self.framer.finish(&mut one).expect("a body framed whole once");
+            while let Some((payload, _)) = one.records.pop() {
+                self.last.push(payload);
+            }
+        }
+        self.last.pop()
+    }
+
+    /// The bytes it holds: all of the body, until it is dropped.
+    pub(crate) fn held(&self) -> usize {
+        self.framer.held.len()
     }
 }
 
@@ -246,6 +356,14 @@ impl Framer {
         Framer::truncating(framing, max, false)
     }
 
+    /// A framer that holds `body`, the whole of a stream, and refuses a frame over `max` bytes. It holds the body
+    /// as given, never a copy.
+    fn holding(framing: Framing, max: usize, body: Vec<u8>) -> Framer {
+        let mut framer = Framer::refusing(framing, max);
+        framer.held = body;
+        framer
+    }
+
     fn truncating(framing: Framing, max: usize, truncates: bool) -> Framer {
         let (cuts, line_breaker) = match framing {
             Framing::Lines => (Cuts::Lines { escaped: false }, None),
@@ -280,7 +398,26 @@ impl Framer {
             self.held.drain(..self.cut);
             self.cut = 0;
         }
+        let grows = self.growth(bytes.len());
+        self.held.reserve_exact(self.held.capacity() + grows - self.held.len());
         self.held.extend_from_slice(bytes);
+    }
+
+    /// How many bytes its buffer grows by when `bytes` more are pushed: to twice what it was, but not past the longest
+    /// frame the framer accepts, so a long frame is held once; or to what it must hold, where that is more.
+    pub(super) fn growth(&self, bytes: usize) -> usize {
+        let needed = self.held.len() - self.cut + bytes;
+        let capacity = self.held.capacity();
+        if needed <= capacity {
+            0
+        } else {
+            needed.max((2 * capacity).min(self.max)) - capacity
+        }
+    }
+
+    /// How many bytes it holds that frames come from: the most the frames its next push completes can hold.
+    pub(super) fn held(&self) -> usize {
+        self.held.len() - self.cut
     }
 
     /// How many bytes its buffer holds room for, which a reader charges against what it may hold.
@@ -290,31 +427,45 @@ impl Framer {
 
     /// Like `cut`, but the line breaker searches everything held, however little arrived since it last searched,
     /// because nothing more is coming.
-    pub(super) fn cut_whole(&mut self, messages: &mut Messages) -> Result<(), Malformed> {
+    pub(super) fn cut_whole(&mut self, framed: &mut Framed) -> Result<(), Malformed> {
         self.searched.found();
-        self.cut(messages)
+        self.cut(framed)
     }
 
-    /// Adds every frame held whole to `messages`, in order. What follows the last stays held for the next push. A
-    /// refused frame leaves the frames before it in `messages`.
-    pub(super) fn cut(&mut self, messages: &mut Messages) -> Result<(), Malformed> {
+    /// Adds every frame held whole to `framed`, in order. What follows the last stays held for the next push. A
+    /// refused frame leaves the frames before it in `framed`.
+    pub(super) fn cut(&mut self, framed: &mut Framed) -> Result<(), Malformed> {
         loop {
             if !self.discard() {
                 return Ok(());
             }
             let frame = self.frame()?;
-            if !self.take(frame, messages)? {
+            if !self.take(frame, framed)? {
                 return Ok(());
             }
         }
     }
 
-    /// Adds a whole frame to `messages` and moves past it. `false` for a partial frame, which stays held. A frame over
+    /// Frames until one frame is added to `framed`, which holds none. `false` when all it holds is a frame not yet whole.
+    fn cut_one(&mut self, framed: &mut Framed) -> Result<bool, Malformed> {
+        while framed.is_empty() {
+            if !self.discard() {
+                return Ok(false);
+            }
+            let frame = self.frame()?;
+            if !self.take(frame, framed)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Adds a whole frame to `framed` and moves past it. `false` for a partial frame, which stays held. A frame over
     /// the largest is refused where the framer does not truncate.
-    fn take(&mut self, frame: Frame, messages: &mut Messages) -> Result<bool, Malformed> {
+    fn take(&mut self, frame: Frame, framed: &mut Framed) -> Result<bool, Malformed> {
         let next = match frame {
             Frame::Message(start, end, next) => {
-                self.put(start, end, messages);
+                self.put(start, end, framed);
                 next
             }
             Frame::Truncated(start, end, rest) => {
@@ -324,7 +475,7 @@ impl Framer {
                     if !self.truncates {
                         return Err(self.malformed(start, format!("a record is longer than {} bytes", self.max)));
                     }
-                    self.put(start, end, messages);
+                    self.put(start, end, framed);
                     self.truncations.count += 1;
                 }
                 self.discarding = rest;
@@ -338,17 +489,17 @@ impl Framer {
         Ok(true)
     }
 
-    fn put(&self, start: usize, end: usize, messages: &mut Messages) {
+    fn put(&self, start: usize, end: usize, framed: &mut Framed) {
         match self.cuts {
-            Cuts::Lines { escaped: true } => messages.push(&unescape_line(&self.held[start..end])),
-            _ => messages.push(&self.held[start..end]),
+            Cuts::Lines { escaped: true } => framed.push(&unescape_line(&self.held[start..end])),
+            _ => framed.push(&self.held[start..end]),
         }
     }
 
-    /// Whether a frame of nothing but whitespace is no frame: a syslog message and a line breaker's event, as Splunk
-    /// skips one. A line, a counted frame and an object are what was sent, blank or not.
+    /// Whether this framing drops a frame of nothing but whitespace: syslog messages, a line breaker's events (as
+    /// Splunk's are) and an `object` do. A line or a counted frame is what was sent, blank or not.
     fn skips_blanks(&self) -> bool {
-        matches!(self.cuts, Cuts::Syslog | Cuts::Breaks)
+        matches!(self.cuts, Cuts::Syslog | Cuts::Breaks | Cuts::Object)
     }
 
     /// Moves past what it holds of a truncated frame's rest. `false` while all it holds is that rest.
@@ -388,9 +539,9 @@ impl Framer {
     }
 
     /// The stream's end: adds a last frame that needs no end of its own, a line, an event or an object, to
-    /// `messages`. A frame whose length says more was to come is dropped, and `Ok` says how many bytes of it there
+    /// `framed`. A frame whose length says more was to come is dropped, and `Ok` says how many bytes of it there
     /// were.
-    pub(super) fn finish(&mut self, messages: &mut Messages) -> Result<usize, Malformed> {
+    pub(super) fn finish(&mut self, framed: &mut Framed) -> Result<usize, Malformed> {
         self.end_discarding();
         if !self.discard() {
             return Ok(0);
@@ -398,14 +549,14 @@ impl Framer {
         match self.cuts {
             Cuts::Syslog | Cuts::Breaks if self.line_breaker.is_some() => {
                 let line_breaker = self.line_breaker.take().expect("a line breaker");
-                self.end_broken(&line_breaker, messages)
+                self.end_broken(&line_breaker, framed)
             }
             Cuts::Syslog if matches!(self.held.get(self.cut), Some(b'1'..=b'9')) => Ok(self.held.len() - self.cut),
             Cuts::Syslog | Cuts::Lines { .. } | Cuts::Breaks => {
                 if self.cut < self.held.len() {
-                    self.held.push(b'\n');
-                    let frame = self.line(self.cut);
-                    self.take(frame, messages)?;
+                    // The last line, which no line end ends, framed where it is: a line end pushed on could copy all held.
+                    let frame = self.line_ending(self.cut, self.held.len(), self.held.len());
+                    self.take(frame, framed)?;
                 }
                 Ok(0)
             }
@@ -413,7 +564,7 @@ impl Framer {
                 let (start, end) = (self.cut, self.held.len());
                 if start < end {
                     let frame = self.message(start, end, end);
-                    self.take(frame, messages)?;
+                    self.take(frame, framed)?;
                 }
                 Ok(0)
             }
@@ -441,14 +592,14 @@ impl Framer {
         }
     }
 
-    /// Adds what a line breaker holds to `messages` as though the stream had ended, its sender having gone quiet, and
+    /// Adds what a line breaker holds to `framed` as though the stream had ended, its sender having gone quiet, and
     /// reads on. A counted frame not yet whole stays held.
-    pub(super) fn flush(&mut self, messages: &mut Messages) -> Result<(), Malformed> {
+    pub(super) fn flush(&mut self, framed: &mut Framed) -> Result<(), Malformed> {
         if self.discarding == Discarding::Break {
             self.end_discarding();
         }
         if let Some(line_breaker) = self.line_breaker.take() {
-            let flushed = self.end_broken(&line_breaker, messages);
+            let flushed = self.end_broken(&line_breaker, framed);
             self.line_breaker = Some(line_breaker);
             self.searched.found();
             flushed?;
@@ -458,7 +609,7 @@ impl Framer {
 
     /// Cuts every frame held, nothing more to come, up to an octet-counted frame not yet whole, whose length held it
     /// returns.
-    fn end_broken(&mut self, line_breaker: &LineBreaker, messages: &mut Messages) -> Result<usize, Malformed> {
+    fn end_broken(&mut self, line_breaker: &LineBreaker, framed: &mut Framed) -> Result<usize, Malformed> {
         loop {
             if !self.discard() {
                 return Ok(0);
@@ -479,7 +630,7 @@ impl Framer {
                     }
                 },
             };
-            assert!(self.take(frame, messages)?, "an ended stream's frame is whole");
+            assert!(self.take(frame, framed)?, "an ended stream's frame is whole");
         }
     }
 
@@ -589,8 +740,11 @@ impl Framer {
         let Some(lf) = self.held[start..].iter().position(|&b| b == b'\n') else {
             return Frame::Partial;
         };
-        let next = start + lf + 1;
-        let mut end = start + lf;
+        self.line_ending(start, start + lf, start + lf + 1)
+    }
+
+    /// The line `start..end`, the next starting at `next`, a `\r` that ends it dropped.
+    fn line_ending(&self, start: usize, mut end: usize, next: usize) -> Frame {
         if end > start && self.held[end - 1] == b'\r' {
             end -= 1;
         }
@@ -645,9 +799,31 @@ impl Framer {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_last_line_grows_its_framer_by_nothing() {
+        let mut framer = Framer::refusing(Framing::Lines, 1000);
+        for _ in 0..10 {
+            framer.push(&[b'x'; 100]);
+        }
+        framer.finish(&mut Framed::default()).unwrap();
+        assert_eq!(
+            framer.capacity(),
+            1000,
+            "a newline pushed on would double the framer's 1000 bytes to 2000"
+        );
+    }
     use super::*;
 
     const MAX: usize = 64;
+
+    #[test]
+    fn a_long_frame_is_held_in_no_more_than_the_longest() {
+        let mut framer = Framer::refusing(Framing::Lines, 1000);
+        for _ in 0..10 {
+            framer.push(&[b'x'; 100]);
+        }
+        assert_eq!(framer.capacity(), 1000, "doubling would have held 1600");
+    }
 
     /// What the framer cuts after each of `pushes`, as strings, and the first refusal.
     fn cut_each(pushes: &[&[u8]]) -> Result<Vec<Vec<String>>, Malformed> {
@@ -655,15 +831,11 @@ mod tests {
         let mut cuts = Vec::new();
         for push in pushes {
             framer.push(push);
-            let mut messages = Messages::default();
-            framer.cut(&mut messages)?;
-            cuts.push(strings(messages));
+            let mut framed = Framed::default();
+            framer.cut(&mut framed)?;
+            cuts.push(framed.strings());
         }
         Ok(cuts)
-    }
-
-    fn strings(messages: Messages) -> Vec<String> {
-        messages.map(|m| String::from_utf8(m).unwrap()).collect()
     }
 
     #[test]
@@ -772,13 +944,13 @@ mod tests {
         let mut cuts = Vec::new();
         for push in pushes {
             framer.push(push);
-            let mut messages = Messages::default();
-            framer.cut(&mut messages)?;
-            cuts.push(strings(messages));
+            let mut framed = Framed::default();
+            framer.cut(&mut framed)?;
+            cuts.push(framed.strings());
         }
-        let mut last = Messages::default();
+        let mut last = Framed::default();
         framer.finish(&mut last)?;
-        Ok((cuts, strings(last)))
+        Ok((cuts, last.strings()))
     }
 
     #[test]
@@ -892,10 +1064,10 @@ mod tests {
     fn cut_and_finish(sent: &[u8]) -> (Vec<String>, Vec<String>, usize) {
         let mut framer = Framer::new(Framing::Syslog(None), MAX);
         framer.push(sent);
-        let (mut cut, mut finished) = (Messages::default(), Messages::default());
+        let (mut cut, mut finished) = (Framed::default(), Framed::default());
         framer.cut(&mut cut).unwrap();
         let partial = framer.finish(&mut finished).unwrap();
-        (strings(cut), strings(finished), partial)
+        (cut.strings(), finished.strings(), partial)
     }
 
     #[test]
@@ -923,13 +1095,13 @@ mod tests {
         let mut cut = Vec::new();
         for w in bounds.windows(2) {
             framer.push(&sent[w[0]..w[1]]);
-            let mut messages = Messages::default();
-            framer.cut(&mut messages)?;
-            cut.extend(messages);
+            let mut framed = Framed::default();
+            framer.cut(&mut framed)?;
+            cut.extend(framed.payloads());
         }
-        let mut last = Messages::default();
+        let mut last = Framed::default();
         let partial = framer.finish(&mut last)?;
-        cut.extend(last);
+        cut.extend(last.payloads());
         Ok((cut, partial))
     }
 
@@ -1029,15 +1201,30 @@ mod tests {
     }
 
     #[test]
+    fn the_last_line_is_framed_where_it_is_held() {
+        let body = b"a\nb\r".to_vec();
+        let mut framer = Framer::holding(Framing::Lines, MAX, body);
+        let mut framed = Framed::default();
+        framer.cut_whole(&mut framed).unwrap();
+        assert_eq!(framer.finish(&mut framed).unwrap(), 0);
+        assert_eq!(framer.held.len(), 4, "nothing pushed onto what it holds");
+        assert_eq!(framed.payloads(), [b"a".to_vec(), b"b".to_vec()]);
+    }
+
+    #[test]
     fn an_object_is_one_frame_and_one_over_the_largest_is_truncated() {
         let (cut, _) = frames_however_split(&Framing::Object, b"a\nb\n").unwrap();
         assert_eq!(cut, [b"a\nb\n".to_vec()]);
         assert_eq!(frames(&Framing::Object, b"", &[]).unwrap(), (vec![], 0));
+        assert_eq!(
+            frames_however_split(&Framing::Object, b" \r\n\t ").unwrap(),
+            (vec![], 0)
+        );
         let mut framer = Framer::new(Framing::Object, MAX);
         framer.push(&[b'x'; MAX + 1]);
-        let mut messages = Messages::default();
-        framer.cut(&mut messages).unwrap();
-        assert_eq!(messages.collect::<Vec<_>>(), [vec![b'x'; MAX]]);
+        let mut framed = Framed::default();
+        framer.cut(&mut framed).unwrap();
+        assert_eq!(framed.payloads(), [vec![b'x'; MAX]]);
         assert_eq!(framer.truncations.count, 1);
     }
 
@@ -1046,5 +1233,12 @@ mod tests {
         let framing = Framing::LineBreaker(line_breaker(r"(\x00)"));
         let (cut, partial) = frames_however_split(&framing, b"5 abcdef\x00 \x00g").unwrap();
         assert_eq!((cut, partial), (vec![b"5 abcdef".to_vec(), b"g".to_vec()], 0));
+    }
+    #[test]
+    fn a_body_hands_out_every_payload_its_end_frames() {
+        // The break before the last event is found only once the end shows nothing more follows it.
+        let mut body = Body::new(Framing::LineBreaker(line_breaker(r"(\n)\d")), MAX, b"a\n1".to_vec()).unwrap();
+        let payloads: Vec<_> = std::iter::from_fn(|| body.next_payload()).collect();
+        assert_eq!(payloads, [b"a".to_vec(), b"1".to_vec()]);
     }
 }

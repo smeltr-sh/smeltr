@@ -9,7 +9,7 @@
 //! acknowledge, and an entry is forgotten the instant its fact is.
 
 use crate::core::time::millis;
-use crate::handoff::BlockCause;
+use crate::runtime::handoff::BlockCause;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
@@ -322,19 +322,46 @@ pub(crate) fn as_metrics(warnings: &[Warning]) -> String {
     crate::metrics::exposition::render(samples)
 }
 
-const SOURCE_BLOCKED: &str = "source_blocked";
-const SOURCE_REFUSED: &str = "source_refused";
-const SOURCE_WAITING: &str = "source_waiting";
-const SOURCE_UNREACHABLE: &str = "source_unreachable";
-const DESTINATION_REFUSING: &str = "destination_refusing";
-const DESTINATION_UNREACHABLE: &str = "destination_unreachable";
-const SOURCE_ROWS_BELOW: &str = "source_rows_below";
-const SOURCE_ROWS_ABOVE: &str = "source_rows_above";
-const SENDER_ROWS_BELOW: &str = "sender_rows_below";
-const GROUP_NOT_DEPLOYED: &str = "group_not_deployed";
-const DEPLOY_DOES_NOT_LOAD: &str = "deploy_does_not_load";
-const DEPLOY_FAILS_TESTS: &str = "deploy_fails_tests";
-const DEPLOY_BREAKS_SCHEMAS: &str = "deploy_breaks_schemas";
+/// What a fact on the clock is: an issue, by its condition, or a part of one that is no issue of its own and dates
+/// its issue's warning: one sender's reading below normal, or one failing test.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Fact {
+    Issue(Condition),
+    SenderRowsBelow,
+    TestFailing,
+}
+
+impl From<Condition> for Fact {
+    fn from(condition: Condition) -> Fact {
+        Fact::Issue(condition)
+    }
+}
+
+impl Fact {
+    /// What the store keeps it under: an issue by its condition's name.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Fact::Issue(condition) => condition.name(),
+            Fact::SenderRowsBelow => "sender_rows_below",
+            Fact::TestFailing => "deploy_fails_tests",
+        }
+    }
+
+    /// The fact the store keeps under `name`, if this build has one.
+    pub(crate) fn from_name(name: &str) -> Option<Fact> {
+        if let Some(part) = [Fact::SenderRowsBelow, Fact::TestFailing]
+            .into_iter()
+            .find(|f| f.name() == name)
+        {
+            return Some(part);
+        }
+        Condition::ALL
+            .iter()
+            .copied()
+            .find(|c| c.name() == name)
+            .map(Fact::Issue)
+    }
+}
 
 /// An issue as its log line names it (`Registry::observe_facts`): the condition by the name `GET /api/warnings`
 /// gives it, and the fact's subject taken apart the way this module packed it.
@@ -351,30 +378,34 @@ pub(crate) struct LoggedIssue<'a> {
 pub(crate) fn issue_facts(issues: &[Warning], clocked: &HashSet<FactKey>) -> HashSet<FactKey> {
     let timed: HashSet<(&str, Option<&str>, &str)> = clocked
         .iter()
-        .map(|k| {
-            let it = k.logged();
-            (it.issue, it.group, it.subject)
-        })
+        .filter_map(FactKey::logged)
+        .map(|it| (it.issue, it.group, it.subject))
         .collect();
+    // A subject that spans groups, such as a worker or a group itself, is keyed without one, so its fact times the
+    // issue whatever group the warning names.
+    let is_timed = |w: &Warning| {
+        let (issue, subject) = (w.condition.name(), w.subject_id.as_str());
+        timed.contains(&(issue, w.group.as_deref(), subject)) || timed.contains(&(issue, None, subject))
+    };
     issues
         .iter()
-        .filter(|w| !timed.contains(&(w.condition.name(), w.group.as_deref(), w.subject_id.as_str())))
+        .filter(|w| !is_timed(w))
         .map(|w| {
             let subject = match &w.group {
                 Some(group) => scoped_subject(group, &w.subject_id),
                 None => w.subject_id.clone(),
             };
-            FactKey::new(w.condition.name(), subject)
+            FactKey::new(w.condition, subject)
         })
         .collect()
 }
 
-/// What an issue's log line says of the fact `entry` about `subject`.
-pub(crate) fn logged_issue<'a>(entry: &'a str, subject: &'a str) -> LoggedIssue<'a> {
-    let issue = issue_of_fact(entry);
+/// What an issue's log line says of the fact of `condition` about `subject`.
+pub(crate) fn logged_issue(condition: Condition, subject: &str) -> LoggedIssue<'_> {
+    let issue = condition.name();
     let pair = serde_json::from_str::<(&str, &str)>(subject).ok();
-    match (entry, pair) {
-        (NOT_DEPLOYING, Some((worker, commit))) => LoggedIssue {
+    match (condition, pair) {
+        (Condition::WorkerNotDeployingItsTarget, Some((worker, commit))) => LoggedIssue {
             issue,
             group: None,
             subject: worker,
@@ -395,35 +426,14 @@ pub(crate) fn logged_issue<'a>(entry: &'a str, subject: &'a str) -> LoggedIssue<
     }
 }
 
-/// The issue a fact clock entry is, by the name `GET /api/warnings` gives its condition. An entry keyed by a
-/// condition's name already is one.
-fn issue_of_fact(entry: &str) -> &str {
-    match entry {
-        SOURCE_BLOCKED => Condition::SourceBlocked.name(),
-        SOURCE_REFUSED => Condition::SourceRefused.name(),
-        SOURCE_WAITING => Condition::SourceWaiting.name(),
-        SOURCE_UNREACHABLE => Condition::SourceUnreachable.name(),
-        DESTINATION_REFUSING => Condition::DestinationRefusing.name(),
-        DESTINATION_UNREACHABLE => Condition::DestinationUnreachable.name(),
-        SOURCE_ROWS_BELOW => Condition::SourceRowsBelow.name(),
-        SOURCE_ROWS_ABOVE => Condition::SourceRowsAbove.name(),
-        SENDER_ROWS_BELOW => Condition::SendersBelow.name(),
-        GROUP_NOT_DEPLOYED => Condition::GroupNotDeployed.name(),
-        DEPLOY_DOES_NOT_LOAD => Condition::DeployDoesNotLoad.name(),
-        DEPLOY_FAILS_TESTS => Condition::DeployFailsTests.name(),
-        DEPLOY_BREAKS_SCHEMAS => Condition::DeployBreaksSchemas.name(),
-        other => other,
-    }
-}
-
-/// A source blocked on `cause`: its condition, its severity, and its fact-clock entry -- each cause its own, so a
-/// source whose block changes cause is dated from the change.
-fn block_condition(cause: BlockCause) -> (Condition, Severity, &'static str) {
+/// A source blocked on `cause`: its condition and its severity. Each cause is its own condition, so a source whose
+/// block changes cause is dated from the change.
+fn block_condition(cause: BlockCause) -> (Condition, Severity) {
     match cause {
-        BlockCause::Held => (Condition::SourceBlocked, Severity::Failed, SOURCE_BLOCKED),
-        BlockCause::Refused => (Condition::SourceRefused, Severity::Failed, SOURCE_REFUSED),
+        BlockCause::Held => (Condition::SourceBlocked, Severity::Failed),
+        BlockCause::Refused => (Condition::SourceRefused, Severity::Failed),
         // It clears on its own, and the destination it waits on has a warning of its own.
-        BlockCause::Waiting => (Condition::SourceWaiting, Severity::Warning, SOURCE_WAITING),
+        BlockCause::Waiting => (Condition::SourceWaiting, Severity::Warning),
     }
 }
 
@@ -433,13 +443,13 @@ const SOURCE_BLOCKED_REASON: &str = "smeltr_source_blocked_reason";
 const SOURCE_CONNECTION_ERROR: &str = "smeltr_source_connection_error";
 /// The wire name `RefusalRing::heartbeat_facts` gives one refusal, worded as the destination gave it.
 const DESTINATION_LAST_REFUSAL: &str = "smeltr_destination_last_refusal";
-/// The wire name `egress::note_stall`/`clear_stall` give a destination's own connectivity: a gauge, 1.0 while it is
-/// accepting writes and 0.0 from the moment a send fails until one next succeeds -- the destination-side mirror of
-/// `SOURCE_CONNECTION_ERROR` (E4), though this one carries no reason text, only whether.
+/// The wire name `runtime::egress::note_stall`/`clear_stall` give a destination's own connectivity: a gauge, 1.0 while
+/// it is accepting writes and 0.0 from the moment a send fails until one next succeeds -- the destination-side mirror
+/// of `SOURCE_CONNECTION_ERROR` (E4), though this one carries no reason text, only whether.
 const DESTINATION_HEALTHY: &str = "smeltr_destination_healthy";
 /// Messages a queue-backed source has finished, which is what drains its lag.
 const MESSAGES_FINISHED: &str = "smeltr_source_messages_finished_total";
-/// The wire name `egress::note_kept` gauges a destination's refused rows with, kept to send again.
+/// The wire name `runtime::egress::note_kept` gauges a destination's refused rows with, kept to send again.
 const DESTINATION_HELD_ROWS: &str = "smeltr_destination_held_rows";
 /// A fact last evidenced longer ago than this no longer counts as current: long enough that one delayed heartbeat --
 /// `HeartbeatClient::send` already retries a failed one once -- does not flap a warning, short enough that a real
@@ -500,31 +510,18 @@ fn authority_expiring(snapshot: &[ThreadHealth], credentials: &[WorkerCredential
         .collect();
 
     let notice = millis(AUTHORITY_NOTICE);
-    // What this worker said most recently, not the least of what it ever said. The registry never evicts, so a
-    // thread a deployment removed keeps its last report forever -- and with it the authority that worker held
-    // before it was given a new one. Taking the minimum lets that retired entry outvote every live one, and the
-    // warning it raises can never be cleared by the worker it names.
-    let mut latest: HashMap<&str, (u64, Option<i64>, Option<String>)> = HashMap::new();
-    for t in snapshot {
-        if revoked.contains(t.worker_id.as_str()) {
-            continue;
-        }
-        // Reports carrying no expiry are held with the rest. Skipping them here would leave the most recent thing
-        // this worker said out of the comparison, so a retired thread's older `Some` would go on raising a warning
-        // the worker's own live reports say nothing about and cannot clear.
-        let held = latest.entry(&t.worker_id).or_insert((u64::MAX, None, None));
-        if t.last_seen_millis_ago <= held.0 {
-            *held = (
-                t.last_seen_millis_ago,
-                t.authority_expires_millis,
-                Some(t.report.group_id.clone()).filter(|g| !g.is_empty()),
-            );
-        }
-    }
-    // A worker whose most recent report names no expiry is one saying nothing about the authority it holds.
-    let soonest: HashMap<&str, (i64, Option<String>)> = latest
+    // The freshest row of each worker, not the soonest expiry it ever reported. The registry never evicts, so a
+    // thread a deployment removed keeps its last row forever, with the authority the worker held before it was
+    // given a new one. Taking the soonest expiry lets that retired row outvote every live one, and the warning it
+    // raises can never be cleared by the worker it names. A worker whose freshest row names no expiry says nothing
+    // about the authority it holds.
+    let soonest: HashMap<&str, (i64, Option<String>)> = freshest_per_worker(snapshot)
         .into_iter()
-        .filter_map(|(id, (_, expires, group))| expires.map(|expires| (id, (expires, group))))
+        .filter(|(worker_id, _)| !revoked.contains(worker_id))
+        .filter_map(|(worker_id, t)| {
+            let group = Some(t.report.group_id.clone()).filter(|g| !g.is_empty());
+            t.authority_expires_millis.map(|expires| (worker_id, (expires, group)))
+        })
         .collect();
 
     let mut out: Vec<Warning> = soonest
@@ -1088,7 +1085,7 @@ fn unreachable_sources(snapshot: &[ThreadHealth]) -> HashMap<(String, String), S
 /// heartbeat that could possibly still mean it.
 ///
 /// `report.kind` must still say `Egress`: unlike the text facts above, this gauge lives in the metrics registry,
-/// and `worker::thread_reports` carries a registry's owed samples forward under their last thread id even once
+/// and `worker::report::thread_reports` carries a registry's owed samples forward under their last thread id even once
 /// that id is no longer running (`RuntimeReport::followed_by`) -- with no kind, since nothing running claims it.
 /// Such a leftover arrives timestamped by a perfectly current heartbeat, so staleness alone would not catch it.
 fn unreachable_destinations(snapshot: &[ThreadHealth], heartbeat_interval: Duration) -> HashSet<(String, String)> {
@@ -1218,23 +1215,13 @@ fn spread_clause(reporting: usize, running: usize) -> String {
     }
 }
 
-/// Every worker currently heartbeating, with the group it reports. A worker belongs to one group for the life of
-/// its process, so its threads agree; the last one seen wins over the first, which matters only if that ever stops
-/// being true.
-fn worker_groups(snapshot: &[ThreadHealth]) -> HashMap<String, String> {
-    let mut out = HashMap::new();
-    for t in snapshot {
-        out.insert(t.worker_id.clone(), t.report.group_id.clone());
-    }
-    out
-}
-
-/// Every worker heartbeating for a group the deployed commit holds no subtree for, keyed by worker id, with the group it
-/// reports.
+/// Every worker heartbeating for a group the deployed commit holds no subtree for, keyed by worker id, with the group
+/// that worker's freshest row reports.
 fn groups_not_deployed(snapshot: &[ThreadHealth], deployed_groups: &HashSet<String>) -> HashMap<String, String> {
-    worker_groups(snapshot)
+    freshest_per_worker(snapshot)
         .into_iter()
-        .filter(|(_, group_id)| !deployed_groups.contains(group_id))
+        .filter(|(_, t)| !deployed_groups.contains(&t.report.group_id))
+        .map(|(worker_id, t)| (worker_id.to_string(), t.report.group_id.clone()))
         .collect()
 }
 
@@ -1280,27 +1267,27 @@ pub(crate) fn currently_active_facts(
     active.extend(
         blocked_sources(snapshot)
             .into_keys()
-            .map(|(group, id, cause)| FactKey::new(block_condition(cause).2, scoped_subject(&group, &id))),
+            .map(|(group, id, cause)| FactKey::new(block_condition(cause).0, scoped_subject(&group, &id))),
     );
     active.extend(
         unreachable_sources(snapshot)
             .into_keys()
-            .map(|(group, id)| FactKey::new(SOURCE_UNREACHABLE, scoped_subject(&group, &id))),
+            .map(|(group, id)| FactKey::new(Condition::SourceUnreachable, scoped_subject(&group, &id))),
     );
     active.extend(
         refusing_destinations(snapshot, now_ms, heartbeat_interval)
             .into_keys()
-            .map(|(group, id)| FactKey::new(DESTINATION_REFUSING, scoped_subject(&group, &id))),
+            .map(|(group, id)| FactKey::new(Condition::DestinationRefusing, scoped_subject(&group, &id))),
     );
     active.extend(
         unreachable_destinations(snapshot, heartbeat_interval)
             .into_iter()
-            .map(|(group, id)| FactKey::new(DESTINATION_UNREACHABLE, scoped_subject(&group, &id))),
+            .map(|(group, id)| FactKey::new(Condition::DestinationUnreachable, scoped_subject(&group, &id))),
     );
     active.extend(
         groups_not_deployed(snapshot, deployed_groups)
             .into_keys()
-            .map(|worker_id| FactKey::new(GROUP_NOT_DEPLOYED, worker_id)),
+            .map(|worker_id| FactKey::new(Condition::GroupNotDeployed, worker_id)),
     );
     // Active from the first beat that names a commit the worker is not running, which is what makes "since when"
     // mean the deployment started rather than the warning did.
@@ -1321,24 +1308,25 @@ pub(crate) fn deploy_facts(checks: &Findings, registry: &crate::leader::registry
             .map(|(group, f)| breaks_schemas_key(group, &f.pipeline)),
     );
     if checks.tests_pending() {
-        out.extend(registry.facts_of(DEPLOY_FAILS_TESTS));
+        out.extend(registry.facts_of(Fact::TestFailing));
     }
     out
 }
 
 /// Keyed by group alone, so a fix that does not fix it carries on the same clock.
 fn does_not_load_key(group: &str) -> FactKey {
-    FactKey::new(DEPLOY_DOES_NOT_LOAD, group)
+    FactKey::new(Condition::DeployDoesNotLoad, group)
 }
 
 /// Keyed by pipeline alone, so a deploy that leaves it breaking a schema carries on the same clock.
 fn breaks_schemas_key(group: &str, pipeline: &str) -> FactKey {
-    FactKey::new(DEPLOY_BREAKS_SCHEMAS, scoped_subject(group, pipeline))
+    FactKey::new(Condition::DeployBreaksSchemas, scoped_subject(group, pipeline))
 }
 
-/// Keyed by test alone, so a deploy that leaves it failing carries on the same clock.
+/// Keyed by test alone, so a deploy that leaves it failing carries on the same clock. A pipeline's warning is dated
+/// from its first failing test.
 fn fails_tests_key(scope: &str, test: &str) -> FactKey {
-    FactKey::new(DEPLOY_FAILS_TESTS, scoped_subject(scope, test))
+    FactKey::new(Fact::TestFailing, scoped_subject(scope, test))
 }
 
 /// Every worker whose supervisor has named a commit it is not running, read from that worker's freshest row.
@@ -1372,7 +1360,10 @@ fn not_running_as_found(running: Option<&str>, desired: &str, failure: Option<&s
 /// time to the next one, and a replacement commit would be a failure the instant it was found -- with none of the
 /// startup it is entitled to.
 pub(crate) fn not_deploying_key(worker_id: &str, desired: &str) -> FactKey {
-    FactKey::new(NOT_DEPLOYING, scoped_subject(worker_id, desired))
+    FactKey::new(
+        Condition::WorkerNotDeployingItsTarget,
+        scoped_subject(worker_id, desired),
+    )
 }
 
 /// Every worker whose last word was that it is stopping. Its silence since is a stop it announced, and what that
@@ -1526,30 +1517,20 @@ fn worker_silent(
         .map(|c| c.worker_id.as_str())
         .collect();
     let stale_after = stale_after_ms(heartbeat_interval);
-    let groups = worker_groups(snapshot);
     let stopped = stopped_on_notice(snapshot);
 
-    // A worker's threads all land in one heartbeat request, so their ages agree; the minimum is the freshest
-    // evidence this worker is still there, from any of them.
-    let mut freshest_ago: HashMap<&str, u64> = HashMap::new();
-    for t in snapshot {
-        freshest_ago
-            .entry(t.worker_id.as_str())
-            .and_modify(|ago| *ago = (*ago).min(t.last_seen_millis_ago))
-            .or_insert(t.last_seen_millis_ago);
-    }
-
-    let mut out: Vec<Warning> = freshest_ago
+    let mut out: Vec<Warning> = freshest_per_worker(snapshot)
         .into_iter()
-        .filter(|(worker_id, ago)| {
-            !revoked.contains(worker_id) && !stopped.contains(worker_id) && *ago as i64 > stale_after
+        .filter(|(worker_id, t)| {
+            !revoked.contains(worker_id) && !stopped.contains(worker_id) && t.last_seen_millis_ago as i64 > stale_after
         })
-        .map(|(worker_id, ago)| {
+        .map(|(worker_id, t)| {
+            let ago = t.last_seen_millis_ago;
             Warning::new(
                 Condition::WorkerSilent,
                 SubjectKind::Worker,
                 worker_id.to_string(),
-                groups.get(worker_id).cloned(),
+                Some(t.report.group_id.clone()),
                 Severity::Failed,
                 Some(now_ms - ago as i64),
                 format!(
@@ -1591,9 +1572,9 @@ fn source_blocked(snapshot: &[ThreadHealth], starts: &HashMap<FactKey, i64>) -> 
     let mut out: Vec<Warning> = blocked_sources(snapshot)
         .into_iter()
         .map(|((group, source_id, cause), reason)| {
-            let (condition, severity, entry) = block_condition(cause);
+            let (condition, severity) = block_condition(cause);
             let since_millis = starts
-                .get(&FactKey::new(entry, scoped_subject(&group, &source_id)))
+                .get(&FactKey::new(condition, scoped_subject(&group, &source_id)))
                 .copied();
             Warning::new(
                 condition,
@@ -1631,7 +1612,10 @@ fn source_unreachable(snapshot: &[ThreadHealth], starts: &HashMap<FactKey, i64>)
         .into_iter()
         .map(|((group, source_id), reason)| {
             let since_millis = starts
-                .get(&FactKey::new(SOURCE_UNREACHABLE, scoped_subject(&group, &source_id)))
+                .get(&FactKey::new(
+                    Condition::SourceUnreachable,
+                    scoped_subject(&group, &source_id),
+                ))
                 .copied();
             let reporting = workers_reporting(snapshot, &group, SOURCE_CONNECTION_ERROR, "source", &source_id).len();
             let running = workers_running(snapshot, &group, "source", &source_id).len();
@@ -1698,7 +1682,10 @@ fn destination_refusing(
         .into_iter()
         .map(|((group, dest_id), cluster_message)| {
             let since_millis = starts
-                .get(&FactKey::new(DESTINATION_REFUSING, scoped_subject(&group, &dest_id)))
+                .get(&FactKey::new(
+                    Condition::DestinationRefusing,
+                    scoped_subject(&group, &dest_id),
+                ))
                 .copied();
             let reporting = workers_refusing(snapshot, &group, &dest_id, now_ms, stale_after).len();
             let running = workers_running(snapshot, &group, "destination", &dest_id).len();
@@ -1787,7 +1774,7 @@ fn workers_running_destination(
 /// destination nothing can reach is not receiving anything.
 ///
 /// Quotes no reason of its own: `DESTINATION_HEALTHY` is a bare gauge, not a text fact like
-/// `SOURCE_CONNECTION_ERROR` -- `egress::note_stall` sees the specific error but only logs it, and
+/// `SOURCE_CONNECTION_ERROR` -- `runtime::egress::note_stall` sees the specific error but only logs it, and
 /// [`fold_logged_details`] tells the latest of those on this warning.
 fn destination_unreachable(
     snapshot: &[ThreadHealth],
@@ -1799,7 +1786,10 @@ fn destination_unreachable(
         .into_iter()
         .map(|(group, dest_id)| {
             let since_millis = starts
-                .get(&FactKey::new(DESTINATION_UNREACHABLE, scoped_subject(&group, &dest_id)))
+                .get(&FactKey::new(
+                    Condition::DestinationUnreachable,
+                    scoped_subject(&group, &dest_id),
+                ))
                 .copied();
             let reporting = workers_destination_unhealthy(snapshot, &group, &dest_id, stale_after).len();
             let running = workers_running_destination(snapshot, &group, &dest_id, stale_after).len();
@@ -1837,7 +1827,7 @@ fn group_not_deployed(
         .into_iter()
         .map(|(worker_id, group_id)| {
             let since_millis = starts
-                .get(&FactKey::new(GROUP_NOT_DEPLOYED, worker_id.clone()))
+                .get(&FactKey::new(Condition::GroupNotDeployed, worker_id.clone()))
                 .copied();
             Warning::new(Condition::GroupNotDeployed, SubjectKind::Worker, worker_id, Some(group_id.clone()), Severity::Warning, since_millis, format!(
                     "worker is heartbeating for group {group_id:?}, but what is deployed holds no configuration for it; \
@@ -1877,11 +1867,11 @@ const MEMORY_BOUND_HEADROOM: f64 = 0.1;
 const MEMORY_BOUND_IDLE_BUCKETS: usize = 3;
 
 /// Every (group, destination) whose link measured near enough its share of the pool, on the mean of the last
-/// [`MEMORY_BOUND_FOR`], to leave less than [`MEMORY_BOUND_HEADROOM`] of it (`egress::pacing::Pacing::headroom`):
-/// its workers' memory, more likely than its link, is what bounds it. A model cannot measure past the memory it has,
-/// so it cannot be sure, and the sentence says so. An Info: nothing is wrong. Only buckets the destination delivered
-/// in are read, and it must have delivered in nearly all of them, so a destination that stalled or stopped reporting
-/// is not called bound.
+/// [`MEMORY_BOUND_FOR`], to leave less than [`MEMORY_BOUND_HEADROOM`] of it
+/// (`runtime::egress::pacing::Pacing::headroom`): its workers' memory, more likely than its link, is what bounds it. A
+/// model cannot measure past the memory it has, so it cannot be sure, and the sentence says so. An Info: nothing is
+/// wrong. Only buckets the destination delivered in are read, and it must have delivered in nearly all of them, so a
+/// destination that stalled or stopped reporting is not called bound.
 fn destinations_memory_bound(store: Option<&RegistryStore>, now_ms: i64) -> Vec<Warning> {
     let Some(store) = store else { return Vec::new() };
     let bucket = Tier::TenSeconds.bucket_ms();
@@ -1994,13 +1984,13 @@ fn outside_normal<'a>(
 fn outside_key(reading: &throughput::Reading, side: throughput::Outside) -> FactKey {
     if let Some(sender) = &reading.sender {
         return FactKey::new(
-            SENDER_ROWS_BELOW,
+            Fact::SenderRowsBelow,
             sender_subject(&reading.group, &reading.source, sender),
         );
     }
     let fact = match side {
-        throughput::Outside::Below => SOURCE_ROWS_BELOW,
-        throughput::Outside::Above => SOURCE_ROWS_ABOVE,
+        throughput::Outside::Below => Condition::SourceRowsBelow,
+        throughput::Outside::Above => Condition::SourceRowsAbove,
     };
     FactKey::new(fact, scoped_subject(&reading.group, &reading.source))
 }
@@ -2060,8 +2050,8 @@ pub(crate) fn outside_normal_warnings(
                 Some(_) => Severity::Info,
                 None => SOURCE_SPANS
                     .iter()
-                    .find(|(_, c, _)| *c == condition)
-                    .map_or(Severity::Warning, |(_, _, severity)| *severity),
+                    .find(|(c, _)| *c == condition)
+                    .map_or(Severity::Warning, |(_, severity)| *severity),
             };
             Warning::new(
                 condition,
@@ -2200,7 +2190,7 @@ fn named(senders: &[&Sender]) -> String {
 /// clock's history.
 pub(crate) fn senders_back(store: &RegistryStore, group: &str, source: &str, since_ms: i64) -> Vec<Sender> {
     store
-        .facts_started(SENDER_ROWS_BELOW, since_ms)
+        .facts_started(Fact::SenderRowsBelow.name(), since_ms)
         .unwrap_or_else(|e| {
             tracing::warn!(name: "warned_unreadable", target: "status", error = %e, group, source, "could not read which senders came back, so a warning about them names none");
             Vec::new()
@@ -2262,24 +2252,20 @@ pub(crate) struct WarningSpan {
     pub(crate) reason: Option<throughput::Reason>,
 }
 
-/// The warnings a source's chart marks, by the fact each is kept under.
-pub(crate) const SOURCE_SPANS: &[(&str, Condition, Severity)] = &[
-    (SOURCE_BLOCKED, Condition::SourceBlocked, Severity::Failed),
-    (SOURCE_REFUSED, Condition::SourceRefused, Severity::Failed),
-    (SOURCE_WAITING, Condition::SourceWaiting, Severity::Warning),
-    (SOURCE_UNREACHABLE, Condition::SourceUnreachable, Severity::Failed),
-    (SOURCE_ROWS_BELOW, Condition::SourceRowsBelow, Severity::Warning),
-    (SOURCE_ROWS_ABOVE, Condition::SourceRowsAbove, Severity::Info),
+/// The warnings a source's chart marks.
+pub(crate) const SOURCE_SPANS: &[(Condition, Severity)] = &[
+    (Condition::SourceBlocked, Severity::Failed),
+    (Condition::SourceRefused, Severity::Failed),
+    (Condition::SourceWaiting, Severity::Warning),
+    (Condition::SourceUnreachable, Severity::Failed),
+    (Condition::SourceRowsBelow, Severity::Warning),
+    (Condition::SourceRowsAbove, Severity::Info),
 ];
 
-/// The warnings a destination's chart marks, by the fact each is kept under.
-const DESTINATION_SPANS: &[(&str, Condition, Severity)] = &[
-    (DESTINATION_REFUSING, Condition::DestinationRefusing, Severity::Failed),
-    (
-        DESTINATION_UNREACHABLE,
-        Condition::DestinationUnreachable,
-        Severity::Failed,
-    ),
+/// The warnings a destination's chart marks.
+const DESTINATION_SPANS: &[(Condition, Severity)] = &[
+    (Condition::DestinationRefusing, Severity::Failed),
+    (Condition::DestinationUnreachable, Severity::Failed),
 ];
 
 /// Every below-normal warning about `group`'s `source`'s `sender` that held at any time since `since_ms`, oldest
@@ -2292,7 +2278,11 @@ pub(crate) fn sender_spans(
     since_ms: i64,
 ) -> Result<Vec<WarningSpan>, crate::leader::store::StoreError> {
     Ok(store
-        .fact_spans(&[SENDER_ROWS_BELOW], &sender_subject(group, source, sender), since_ms)?
+        .fact_spans(
+            &[Fact::SenderRowsBelow.name()],
+            &sender_subject(group, source, sender),
+            since_ms,
+        )?
         .into_iter()
         .map(|span| WarningSpan {
             condition: Condition::SendersBelow,
@@ -2322,12 +2312,12 @@ pub(crate) fn spans(
         SubjectKind::Destination => DESTINATION_SPANS,
         _ => return Ok(Vec::new()),
     };
-    let entries: Vec<&str> = table.iter().map(|(entry, _, _)| *entry).collect();
+    let entries: Vec<&str> = table.iter().map(|(condition, _)| condition.name()).collect();
     Ok(store
         .fact_spans(&entries, &scoped_subject(group, id), since_ms)?
         .into_iter()
         .filter_map(|span| {
-            let (_, condition, severity) = table.iter().find(|(e, _, _)| *e == span.entry)?;
+            let (condition, severity) = table.iter().find(|(c, _)| c.name() == span.entry)?;
             Some(WarningSpan {
                 condition: *condition,
                 severity: *severity,
@@ -2746,9 +2736,6 @@ match (failure, running) {
     out
 }
 
-/// The catalog entry name [`worker_not_deploying_its_target`] keeps its start time under.
-const NOT_DEPLOYING: &str = "workerNotDeployingItsTarget";
-
 /// How long a worker may be behind the commit it found before that is a warning. Longer than the startup budget a
 /// worker gives a runtime, so a deployment that is merely slow is never reported as one that failed.
 const NOT_DEPLOYING_AFTER_MS: i64 = 5 * 60 * 1000;
@@ -2942,12 +2929,12 @@ const KEY_SUBJECT: &str = "secrets encryption key";
 /// The facts the secrets encryption key's warnings start from, so each says how long it has held.
 pub(crate) fn encryption_key_facts(standing: &KeyStanding, channels: &[Channel]) -> HashSet<FactKey> {
     if standing.broken() {
-        return HashSet::from([FactKey::new("secretsKeyUnusable", KEY_SUBJECT)]);
+        return HashSet::from([FactKey::new(Condition::SecretsKeyUnusable, KEY_SUBJECT)]);
     }
     standing
         .unopenable
         .iter()
-        .map(|u| FactKey::new("secretNeedsValue", unopenable_id(u, channels)))
+        .map(|u| FactKey::new(Condition::SecretNeedsValue, unopenable_id(u, channels)))
         .collect()
 }
 
@@ -2962,7 +2949,7 @@ pub(crate) fn encryption_key_warnings(
     starts: &HashMap<FactKey, i64>,
 ) -> Vec<Warning> {
     let leader = |condition: Condition, subject_id: String, severity, message| {
-        let since = starts.get(&FactKey::new(condition.name(), subject_id.clone())).copied();
+        let since = starts.get(&FactKey::new(condition, subject_id.clone())).copied();
         Warning::new(
             condition,
             SubjectKind::Leader,
@@ -3321,8 +3308,7 @@ mod tests {
         assert_eq!(wire(Condition::GroupNotDeployed), "\"groupNotDeployed\"");
         assert_eq!(
             wire(Condition::WorkerNotDeployingItsTarget),
-            format!("\"{NOT_DEPLOYING}\""),
-            "the fact clock's key and the condition's wire name are one name"
+            "\"workerNotDeployingItsTarget\""
         );
         assert_eq!(wire(Condition::WorkerLoggedWarnings), "\"workerLoggedWarnings\"");
     }
@@ -4542,16 +4528,16 @@ mod tests {
         let store = RegistryStore::open(Path::new(":memory:")).unwrap();
         let fact = |entry: &str, id: &str| vec![(entry.to_string(), scoped_subject("g", id))];
         store
-            .sync_fact_clock(&[], &fact(SOURCE_BLOCKED, "s"), NOW - 30 * 60_000)
+            .sync_fact_clock(&[], &fact(Condition::SourceBlocked.name(), "s"), NOW - 30 * 60_000)
             .unwrap();
         store
-            .sync_fact_clock(&fact(SOURCE_BLOCKED, "s"), &[], NOW - 20 * 60_000)
+            .sync_fact_clock(&fact(Condition::SourceBlocked.name(), "s"), &[], NOW - 20 * 60_000)
             .unwrap();
         store
-            .sync_fact_clock(&[], &fact(SOURCE_ROWS_BELOW, "s"), NOW - 10 * 60_000)
+            .sync_fact_clock(&[], &fact(Condition::SourceRowsBelow.name(), "s"), NOW - 10 * 60_000)
             .unwrap();
         store
-            .sync_fact_clock(&[], &fact(SOURCE_BLOCKED, "other"), NOW - 10 * 60_000)
+            .sync_fact_clock(&[], &fact(Condition::SourceBlocked.name(), "other"), NOW - 10 * 60_000)
             .unwrap();
 
         let got = spans(&store, SubjectKind::Source, "g", "s", NOW - 60 * 60_000).unwrap();
@@ -5311,7 +5297,7 @@ mod tests {
             vec![destination_healthy_metric("search", 0.0)],
         )];
         let starts: HashMap<FactKey, i64> = [(
-            FactKey::new(DESTINATION_UNREACHABLE, scoped_subject("g", "search")),
+            FactKey::new(Condition::DestinationUnreachable, scoped_subject("g", "search")),
             NOW - 90_000,
         )]
         .into();
@@ -5995,7 +5981,10 @@ mod tests {
     fn source_helds_since_time_comes_from_the_fact_clock() {
         let held = vec![thread_health("w1", "reader-3", 0, vec![blocked_metric("7", "blocked")])];
         let mut starts = HashMap::new();
-        starts.insert(FactKey::new(SOURCE_BLOCKED, scoped_subject("g", "7")), NOW - 240_000);
+        starts.insert(
+            FactKey::new(Condition::SourceBlocked, scoped_subject("g", "7")),
+            NOW - 240_000,
+        );
         let warnings = derive(&held, &[], &starts, NOW, INTERVAL, None, &deployed());
         assert_eq!(warnings[0].since_millis, Some(NOW - 240_000));
 
@@ -6120,7 +6109,10 @@ mod tests {
             vec![unreachable_metric("7", "down")],
         )];
         let mut starts = HashMap::new();
-        starts.insert(FactKey::new(SOURCE_UNREACHABLE, scoped_subject("g", "7")), NOW - 60_000);
+        starts.insert(
+            FactKey::new(Condition::SourceUnreachable, scoped_subject("g", "7")),
+            NOW - 60_000,
+        );
         let warnings = derive(&unreachable, &[], &starts, NOW, INTERVAL, None, &deployed());
         assert_eq!(warnings[0].since_millis, Some(NOW - 60_000));
 
@@ -6201,7 +6193,7 @@ mod tests {
     }
 
     /// A redeploy that drops a destination leaves the registry's last gauge for its old thread id owed;
-    /// `worker::thread_reports` carries it forward under a perfectly current heartbeat, but with no kind, since
+    /// `worker::report::thread_reports` carries it forward under a perfectly current heartbeat, but with no kind, since
     /// nothing running claims that thread id any more (`RuntimeReport::followed_by`). Staleness alone would not
     /// catch this -- the row's age is zero -- so this must not raise either.
     #[test]
@@ -6226,7 +6218,7 @@ mod tests {
         )];
         let mut starts = HashMap::new();
         starts.insert(
-            FactKey::new(DESTINATION_UNREACHABLE, scoped_subject("g", "2")),
+            FactKey::new(Condition::DestinationUnreachable, scoped_subject("g", "2")),
             NOW - 90_000,
         );
         let warnings = derive(&down, &[], &starts, NOW, INTERVAL, None, &deployed());
@@ -6660,6 +6652,73 @@ mod tests {
         assert!(w.message.contains("\"g\""), "{}", w.message);
     }
 
+    /// One worker restarted from group `a` into group `b`: its old thread's row, older, still names `a`. Returns
+    /// two snapshots, with its rows in each order, since a snapshot promises no order.
+    fn moved_from_a_to_b() -> [Vec<ThreadHealth>; 2] {
+        let old = || thread_health_in("a", "w1", "t-old", 20_000, vec![]);
+        let new = || thread_health_in("b", "w1", "t-new", 10_000, vec![]);
+        [vec![old(), new()], vec![new(), old()]]
+    }
+
+    fn deployed_at(groups: &[&str]) -> HashMap<String, String> {
+        groups.iter().map(|g| (g.to_string(), "config".to_string())).collect()
+    }
+
+    fn of(warnings: &[Warning], condition: Condition) -> Vec<&Warning> {
+        warnings.iter().filter(|w| w.condition == condition).collect()
+    }
+
+    #[test]
+    fn worker_silent_names_the_group_of_the_workers_freshest_row() {
+        for snapshot in moved_from_a_to_b() {
+            let warnings = derive(
+                &snapshot,
+                &[],
+                &HashMap::new(),
+                NOW,
+                INTERVAL,
+                None,
+                &deployed_at(&["a", "b"]),
+            );
+            let silent = of(&warnings, Condition::WorkerSilent);
+            assert_eq!(silent.len(), 1);
+            assert_eq!(silent[0].group.as_deref(), Some("b"));
+        }
+    }
+
+    #[test]
+    fn group_not_deployed_judges_a_worker_by_the_group_of_its_freshest_row() {
+        for snapshot in moved_from_a_to_b() {
+            let only_b = derive(
+                &snapshot,
+                &[],
+                &HashMap::new(),
+                NOW,
+                INTERVAL,
+                None,
+                &deployed_at(&["b"]),
+            );
+            assert!(of(&only_b, Condition::GroupNotDeployed).is_empty());
+            assert!(
+                !currently_active_facts(&snapshot, NOW, INTERVAL, &HashSet::from(["b".to_string()]))
+                    .contains(&FactKey::new(Condition::GroupNotDeployed, "w1"))
+            );
+
+            let only_a = derive(
+                &snapshot,
+                &[],
+                &HashMap::new(),
+                NOW,
+                INTERVAL,
+                None,
+                &deployed_at(&["a"]),
+            );
+            let not_deployed = of(&only_a, Condition::GroupNotDeployed);
+            assert_eq!(not_deployed.len(), 1);
+            assert_eq!(not_deployed[0].group.as_deref(), Some("b"));
+        }
+    }
+
     #[test]
     fn group_not_deployed_is_absent_once_main_holds_the_groups_subtree() {
         let heartbeating = vec![thread_health("w1", "t0", 0, vec![])];
@@ -6673,7 +6732,7 @@ mod tests {
     fn group_not_deployed_since_time_comes_from_the_fact_clock() {
         let heartbeating = vec![thread_health("w1", "t0", 0, vec![])];
         let mut starts = HashMap::new();
-        starts.insert(FactKey::new(GROUP_NOT_DEPLOYED, "w1"), NOW - 60_000);
+        starts.insert(FactKey::new(Condition::GroupNotDeployed, "w1"), NOW - 60_000);
         let warnings = derive(&heartbeating, &[], &starts, NOW, INTERVAL, None, &HashMap::new());
         assert_eq!(warnings[0].since_millis, Some(NOW - 60_000));
     }
@@ -6682,11 +6741,11 @@ mod tests {
     fn currently_active_facts_includes_group_not_deployed() {
         let heartbeating = vec![thread_health("w1", "t0", 0, vec![])];
         let active = currently_active_facts(&heartbeating, NOW, INTERVAL, &HashSet::new());
-        assert!(active.contains(&FactKey::new(GROUP_NOT_DEPLOYED, "w1")));
+        assert!(active.contains(&FactKey::new(Condition::GroupNotDeployed, "w1")));
 
         let active = currently_active_facts(&heartbeating, NOW, INTERVAL, &deployed_groups());
         assert!(
-            !active.contains(&FactKey::new(GROUP_NOT_DEPLOYED, "w1")),
+            !active.contains(&FactKey::new(Condition::GroupNotDeployed, "w1")),
             "a deployed group's fact clears the moment main holds it, same as source_blocked and destination_refusing"
         );
     }
@@ -7105,8 +7164,8 @@ mod tests {
             area: None,
         };
         let clocked = HashSet::from([
-            FactKey::new(SOURCE_BLOCKED, scoped_subject("edge", "orders")),
-            FactKey::new("secretsKeyUnusable", KEY_SUBJECT),
+            FactKey::new(Condition::SourceBlocked, scoped_subject("edge", "orders")),
+            FactKey::new(Condition::SecretsKeyUnusable, KEY_SUBJECT),
         ]);
         let issues = [
             issue(Condition::SourceBlocked, "orders", Some("edge")),
@@ -7117,9 +7176,69 @@ mod tests {
         assert_eq!(
             issue_facts(&issues, &clocked),
             HashSet::from([
-                FactKey::new(Condition::LagClimbing.name(), scoped_subject("edge", "orders")),
-                FactKey::new(Condition::WorkerSilent.name(), "w1"),
+                FactKey::new(Condition::LagClimbing, scoped_subject("edge", "orders")),
+                FactKey::new(Condition::WorkerSilent, "w1"),
             ])
         );
+    }
+
+    /// Every fact is stored under one name and read back from it, and a name no fact has is none.
+    #[test]
+    fn a_facts_stored_name_reads_back_as_that_fact() {
+        let facts = Condition::ALL
+            .iter()
+            .copied()
+            .map(Fact::Issue)
+            .chain([Fact::SenderRowsBelow, Fact::TestFailing]);
+        for fact in facts {
+            assert_eq!(Fact::from_name(fact.name()), Some(fact));
+        }
+        assert_eq!(Fact::from_name("source_blocked"), None);
+    }
+
+    /// A failing test's clock is its own, apart from the issue of the pipeline it tests, even where the test and a
+    /// pipeline share an id; and the log says only the pipeline's issue.
+    #[test]
+    fn a_failing_tests_clock_is_apart_from_its_pipelines_issue() {
+        let test = fails_tests_key("edge", "orders");
+        let pipeline = FactKey::new(Condition::DeployFailsTests, scoped_subject("edge", "orders"));
+        assert_ne!(test, pipeline);
+        assert!(test.logged().is_none());
+        assert!(pipeline.logged().is_some());
+    }
+
+    /// One sender's reading below normal is no issue, so the log says nothing of it; its source's issue is said.
+    #[test]
+    fn a_senders_fact_is_not_logged_as_an_issue() {
+        assert!(FactKey::new(Fact::SenderRowsBelow, "x").logged().is_none());
+        let source = FactKey::new(Condition::SendersBelow, scoped_subject("edge", "syslog"));
+        assert_eq!(source.logged().map(|it| it.issue), Some("sendersBelow"));
+    }
+
+    /// A fact keyed without a group times its issue even where the warning names one, so the issue gets no second fact.
+    #[test]
+    fn issue_facts_add_none_for_an_issue_timed_by_a_fact_without_its_group() {
+        let issue = |condition, kind, subject: &str| {
+            Warning::new(
+                condition,
+                kind,
+                subject.to_string(),
+                Some("edge".to_string()),
+                Severity::Failed,
+                None,
+                String::new(),
+            )
+        };
+        let clocked = HashSet::from([
+            FactKey::new(Condition::GroupNotDeployed, "w1"),
+            does_not_load_key("edge"),
+            not_deploying_key("w2", "abc123"),
+        ]);
+        let issues = [
+            issue(Condition::GroupNotDeployed, SubjectKind::Worker, "w1"),
+            issue(Condition::DeployDoesNotLoad, SubjectKind::Group, "edge"),
+            issue(Condition::WorkerNotDeployingItsTarget, SubjectKind::Worker, "w2"),
+        ];
+        assert_eq!(issue_facts(&issues, &clocked), HashSet::new());
     }
 }

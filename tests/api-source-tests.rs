@@ -3,12 +3,12 @@
 use std::io::{BufRead, BufReader, Write};
 use std::time::Duration;
 
+use smeltr::io::framing::Framing;
+use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
-    Api, ApiRecords, ApiSourceConfig, HttpApiConfig, ListStart, OktaLogsConfig, OktaSignIn, SecretRef, Since,
-    SourceKind,
+    Api, ApiSourceConfig, HttpApiConfig, ListStart, OktaLogsConfig, OktaSignIn, SecretRef, Since, SourceKind,
 };
 use smeltr::io::{CommitMap, Source, TopicPartition, build_source};
-use smeltr::topology::secrets::HeldSecrets;
 
 /// A service on a socket that answers each request with the next of `answers`, a status line ending in CRLF with any
 /// headers after it, and a body. Gives back each request's head, lowercased.
@@ -45,7 +45,7 @@ fn service(answers: Vec<(&'static str, String)>) -> (String, std::thread::JoinHa
 
 fn source(url: String, follow_links: bool) -> Box<dyn Source> {
     let kind = SourceKind::Api(ApiSourceConfig {
-        api: Api::HttpApi(HttpApiConfig {
+        api: Api::HttpApi(Box::new(HttpApiConfig {
             url: format!("{url}/v1/events"),
             method: smeltr::io::settings::ApiMethod::Get,
             body: None,
@@ -57,7 +57,7 @@ fn source(url: String, follow_links: bool) -> Box<dyn Source> {
                     version: 1,
                 },
             )],
-            records: ApiRecords::Array("/data".into()),
+            framing: Framing::Object,
             follow_links,
             since: Some(Since {
                 param: "since".into(),
@@ -65,15 +65,14 @@ fn source(url: String, follow_links: bool) -> Box<dyn Source> {
                 start: ListStart::Everything,
             }),
             sign_in: None,
-        }),
-        tls: None,
+        })),
         poll_interval: Duration::from_secs(3600),
     });
     let mut secrets = HeldSecrets::default();
     secrets.set_stored([("api".to_string(), 1, "k3y".to_string())]);
     let registry = std::sync::Arc::new(smeltr::metrics::Metrics::new());
     let subjects = std::sync::Arc::new(smeltr::metrics::Subjects::default());
-    build_source(&kind, &registry, &subjects, &secrets, None).expect("opens")
+    build_source(&crate::harness::source(kind), &registry, &subjects, &secrets, None).expect("opens")
 }
 
 /// The headers and the credential go on every request; a poll follows the next link, and its records carry the page
@@ -89,13 +88,17 @@ fn a_poll_asks_with_the_credential_follows_the_next_link_and_moves_on_delivery()
     ]);
     let mut s = source(url.clone(), true);
     let mut records = Vec::new();
-    while records.len() < 3 {
+    while records.len() < 2 {
         records.extend(s.poll_batch(100, 1 << 20, Duration::from_millis(200)).unwrap());
     }
+    // Each answer is one payload, which a pipeline unrolls.
     let raw: Vec<&[u8]> = records.iter().map(|r| r.bytes().unwrap()).collect();
-    assert_eq!(raw, [br#"{"n":1}"#.as_slice(), br#"{"n":2}"#, br#"{"n":3}"#]);
+    assert_eq!(
+        raw,
+        [br#"{"data":[{"n":1},{"n":2}]}"#.as_slice(), br#"{"data":[{"n":3}]}"#]
+    );
     assert_eq!(&*records[0].topic, format!("{url}/v1/events"));
-    assert_eq!(&*records[2].topic, format!("{url}/v1/events?page=2"));
+    assert_eq!(&*records[1].topic, format!("{url}/v1/events?page=2"));
 
     let heads = served.join().unwrap();
     assert!(heads[0].starts_with("get /v1/events http/1.1"), "{}", heads[0]);
@@ -164,14 +167,13 @@ fn okta(org: String) -> Box<dyn Source> {
             }),
             start: ListStart::Everything,
         }),
-        tls: None,
         poll_interval: Duration::from_secs(3600),
     });
     let mut secrets = HeldSecrets::default();
     secrets.set_stored([("okta".to_string(), 1, "00tok".to_string())]);
     let registry = std::sync::Arc::new(smeltr::metrics::Metrics::new());
     let subjects = std::sync::Arc::new(smeltr::metrics::Subjects::default());
-    build_source(&kind, &registry, &subjects, &secrets, None).expect("opens")
+    build_source(&crate::harness::source(kind), &registry, &subjects, &secrets, None).expect("opens")
 }
 
 /// Okta is asked in its own order with the token, its next links are followed until a page holds nothing new, and
@@ -189,15 +191,14 @@ fn okta_is_read_in_order_to_a_page_of_nothing_new_and_resumes_at_its_next_link()
         ),
     ]);
     let mut s = okta(url.clone());
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
     let mut records = Vec::new();
-    while records.len() < 2 {
+    while !served.is_finished() && std::time::Instant::now() < deadline {
         records.extend(s.poll_batch(100, 1 << 20, Duration::from_millis(200)).unwrap());
     }
-    assert!(
-        s.poll_batch(100, 1 << 20, Duration::from_millis(200))
-            .unwrap()
-            .is_empty()
-    );
+    records.extend(s.poll_batch(100, 1 << 20, Duration::from_millis(200)).unwrap());
+    // The first page is one payload; the page of nothing new gives none.
+    assert_eq!(records.len(), 1);
     let heads = served.join().unwrap();
     assert!(
         heads[0].starts_with("get /api/v1/logs?sortorder=ascending&limit=1000 "),
@@ -504,14 +505,13 @@ fn an_okta_service_app_signs_in_with_dpop_and_replaces_a_refused_token() {
             },
             start: ListStart::Everything,
         }),
-        tls: None,
         poll_interval: Duration::from_secs(3600),
     });
     let mut secrets = HeldSecrets::default();
     secrets.set_stored([("okta-key".to_string(), 1, pem)]);
     let registry = std::sync::Arc::new(smeltr::metrics::Metrics::new());
     let subjects = std::sync::Arc::new(smeltr::metrics::Subjects::default());
-    let mut s = build_source(&kind, &registry, &subjects, &secrets, None).expect("opens");
+    let mut s = build_source(&crate::harness::source(kind), &registry, &subjects, &secrets, None).expect("opens");
 
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     let mut records = Vec::new();
@@ -564,14 +564,13 @@ fn a_refused_service_app_says_what_to_check_of_its_keys() {
             },
             start: ListStart::Everything,
         }),
-        tls: None,
         poll_interval: Duration::from_secs(3600),
     });
     let mut secrets = HeldSecrets::default();
     secrets.set_stored([("okta-key".to_string(), 1, pem)]);
     let registry = std::sync::Arc::new(smeltr::metrics::Metrics::new());
     let subjects = std::sync::Arc::new(smeltr::metrics::Subjects::default());
-    let mut s = build_source(&kind, &registry, &subjects, &secrets, None).expect("opens");
+    let mut s = build_source(&crate::harness::source(kind), &registry, &subjects, &secrets, None).expect("opens");
     s.poll_batch(100, 1 << 20, Duration::from_millis(200)).unwrap();
     served.join().unwrap();
     let error = s.connection_error().unwrap();
@@ -590,18 +589,17 @@ fn signed_in(
     poll_interval: Duration,
 ) -> Box<dyn Source> {
     let kind = SourceKind::Api(ApiSourceConfig {
-        api: Api::HttpApi(HttpApiConfig {
+        api: Api::HttpApi(Box::new(HttpApiConfig {
             url: format!("{url}/v1/events"),
             method: smeltr::io::settings::ApiMethod::Get,
             body: None,
             headers: Vec::new(),
             credentials: Vec::new(),
-            records: ApiRecords::Array(String::new()),
+            framing: Framing::Object,
             follow_links: false,
             since: None,
             sign_in: Some(sign_in),
-        }),
-        tls: None,
+        })),
         poll_interval,
     });
     let mut secrets = HeldSecrets::default();
@@ -609,7 +607,7 @@ fn signed_in(
     secrets.set_stored(std::iter::once(secret).chain(pem.map(|pem| ("app-key".to_string(), 1, pem))));
     let registry = std::sync::Arc::new(smeltr::metrics::Metrics::new());
     let subjects = std::sync::Arc::new(smeltr::metrics::Subjects::default());
-    build_source(&kind, &registry, &subjects, &secrets, None).expect("opens")
+    build_source(&crate::harness::source(kind), &registry, &subjects, &secrets, None).expect("opens")
 }
 
 fn app_secret() -> smeltr::io::settings::AppProof {

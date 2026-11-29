@@ -17,16 +17,16 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use super::line_breaker::{self, LineBreaker};
+use super::framing::Body;
 use super::pacer::Pacer;
 use super::reads::Reads;
 use super::{CommitMap, IoError, Progress, ReadAt, Source, SourceRecord};
-use crate::format::json_scan::Reader;
+use crate::io::secrets::HeldSecrets;
 use crate::io::settings::ApiSourceConfig;
-use crate::topology::secrets::HeldSecrets;
 
-/// The most one answer may hold. An answer is held whole until its records are handed out.
-pub const MAX_ANSWER_BYTES: u64 = 256 * 1024 * 1024;
+/// The most one answer may hold, and so the longest payload it frames. An answer is held whole until its records are
+/// handed out.
+pub const MAX_ANSWER_BYTES: usize = 256 * 1024 * 1024;
 
 /// How long one request may take, connecting and reading the answer included. Long enough to read an answer of
 /// [`MAX_ANSWER_BYTES`] at about 2 MiB/s.
@@ -107,195 +107,13 @@ impl Answer {
 }
 
 /// What one page holds.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug)]
 pub(crate) struct Page {
-    pub(crate) records: Records,
+    pub(crate) records: Body,
     /// Where a source resumes once this page and every page before it are delivered. `None` moves nothing.
     pub(crate) cursor: Option<String>,
     /// The next page of this poll. `None` ends the poll.
     pub(crate) next: Option<String>,
-}
-
-/// An answer's records, cut from it one at a time as they are handed out: an answer of many small records costs
-/// its own bytes and one record at a time, never a copy of each up front.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Records {
-    body: Vec<u8>,
-    /// Where the next record starts.
-    at: usize,
-    cut: Cut,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-enum Cut {
-    Whole,
-    Lines,
-    /// Each event the line breaker cuts, or each line without one.
-    Broken(Option<LineBreaker>),
-    /// The elements of the array whose `[` is at `at` when it starts, in the body it holds, which is valid JSON.
-    Array(String),
-    Done,
-}
-
-impl Records {
-    /// The bytes of the answer it cuts from.
-    fn held(&self) -> usize {
-        match &self.cut {
-            Cut::Array(text) => text.len(),
-            _ => self.body.len(),
-        }
-    }
-
-    pub(crate) fn none() -> Records {
-        Records {
-            body: Vec::new(),
-            at: 0,
-            cut: Cut::Done,
-        }
-    }
-
-    /// The whole of `body` as one record, or none when it holds nothing but whitespace.
-    pub(crate) fn whole(body: Vec<u8>) -> Records {
-        match body.trim_ascii().is_empty() {
-            true => Records::none(),
-            false => Records {
-                body,
-                at: 0,
-                cut: Cut::Whole,
-            },
-        }
-    }
-
-    /// Each line of `body` that holds anything, without its line ending.
-    pub(crate) fn lines(body: Vec<u8>) -> Records {
-        Records {
-            body,
-            at: 0,
-            cut: Cut::Lines,
-        }
-    }
-
-    /// Each event of `body` that holds more than whitespace, broken as an S2S receiver breaks a stream that ends
-    /// with it: where `line_breaker` breaks it, or without one at each line end `line_breaker::next_line` finds.
-    pub(crate) fn broken(body: Vec<u8>, line_breaker: Option<LineBreaker>) -> Records {
-        Records {
-            body,
-            at: 0,
-            cut: Cut::Broken(line_breaker),
-        }
-    }
-
-    /// Each element of the array whose `[` is at `open` in `body`, as written. `body` must be valid JSON, which
-    /// is what lets an element be cut without parsing the rest.
-    pub(crate) fn array(body: Vec<u8>, open: usize) -> Records {
-        match String::from_utf8(body) {
-            Ok(text) => Records {
-                body: Vec::new(),
-                at: open + 1,
-                cut: Cut::Array(text),
-            },
-            Err(_) => Records::none(),
-        }
-    }
-
-    /// The next record, or `None` once there are no more.
-    pub(crate) fn next_record(&mut self) -> Option<Vec<u8>> {
-        if self.cut == Cut::Whole {
-            // The body is the record, so it is handed over rather than copied.
-            self.cut = Cut::Done;
-            return Some(std::mem::take(&mut self.body));
-        }
-        let range = self.next_range()?;
-        Some(self.held_bytes()[range].to_vec())
-    }
-
-    /// Each record in order, handed to `each`.
-    pub(crate) fn each(mut self, mut each: impl FnMut(&[u8])) {
-        while let Some(range) = self.next_range() {
-            each(&self.held_bytes()[range]);
-        }
-    }
-
-    /// What its records are cut from.
-    fn held_bytes(&self) -> &[u8] {
-        match &self.cut {
-            Cut::Array(text) => text.as_bytes(),
-            _ => &self.body,
-        }
-    }
-
-    /// Where the next record is in `held_bytes`.
-    fn next_range(&mut self) -> Option<std::ops::Range<usize>> {
-        loop {
-            let at = self.at;
-            match self.cut {
-                Cut::Done => return None,
-                Cut::Whole => {
-                    self.cut = Cut::Done;
-                    return Some(0..self.body.len());
-                }
-                Cut::Lines => {
-                    let rest = &self.body[at..];
-                    if rest.is_empty() {
-                        self.cut = Cut::Done;
-                        continue;
-                    }
-                    let end = memchr::memchr(b'\n', rest).unwrap_or(rest.len());
-                    let line = &rest[..end];
-                    let line = line.strip_suffix(b"\r").unwrap_or(line);
-                    self.at += (end + 1).min(rest.len());
-                    if !line.trim_ascii().is_empty() {
-                        return Some(at..at + line.len());
-                    }
-                }
-                Cut::Broken(Some(ref line_breaker)) => {
-                    let rest = &self.body[at..];
-                    let mut events = line_breaker.events(rest, true);
-                    let record = events.next().map(|event| at + event.start..at + event.end);
-                    self.at += events.rest();
-                    if record.is_none() {
-                        self.cut = Cut::Done;
-                    }
-                    return record;
-                }
-                Cut::Broken(None) => {
-                    let rest = &self.body[at..];
-                    let found = line_breaker::next_line(rest);
-                    let (event, next) = match found {
-                        Some((end, next)) => (&rest[..end], next),
-                        None => (LineBreaker::last_event(rest), rest.len()),
-                    };
-                    // An event starts where its line does; only its end is trimmed.
-                    let record = (!event.trim_ascii().is_empty()).then(|| at..at + event.len());
-                    self.at += next;
-                    if found.is_none() {
-                        self.cut = Cut::Done;
-                    }
-                    if record.is_some() {
-                        return record;
-                    }
-                }
-                Cut::Array(ref text) => {
-                    let rest = text.get(at..).unwrap_or_default();
-                    let skip = rest
-                        .bytes()
-                        .position(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b','))
-                        .unwrap_or(rest.len());
-                    // The body was checked as JSON whole, so an element always reads.
-                    let element = match rest.as_bytes().get(skip) {
-                        None | Some(b']') => None,
-                        Some(_) => Reader::of_str(&rest[skip..]).raw().ok().map(<[u8]>::len),
-                    };
-                    let Some(len) = element else {
-                        self.cut = Cut::Done;
-                        continue;
-                    };
-                    self.at += skip + len;
-                    return Some(at + skip..at + skip + len);
-                }
-            }
-        }
-    }
 }
 
 /// Sends one request: a GET of an address, or a POST of the source's body to it.
@@ -379,7 +197,7 @@ impl UreqFetch {
         let body = response
             .body_mut()
             .with_config()
-            .limit(MAX_ANSWER_BYTES)
+            .limit(MAX_ANSWER_BYTES as u64)
             .read_to_vec()
             .map_err(|e| IoError::transient(format!("could not read the answer: {e}")))?;
         Ok(Answer { status, headers, body })
@@ -432,10 +250,14 @@ impl UreqFetch {
     }
 }
 
-/// Opens `config` as a live source.
-pub(crate) fn open(config: &ApiSourceConfig, secrets: &HeldSecrets) -> Result<Box<dyn Source>, IoError> {
+/// Opens `config` as a live source, its client speaking `tls`.
+pub(crate) fn open(
+    config: &ApiSourceConfig,
+    tls: Option<&crate::io::settings::Tls>,
+    secrets: &HeldSecrets,
+) -> Result<Box<dyn Source>, IoError> {
     use crate::io::settings::Api as Kind;
-    let agent = super::http::agent_config(config.tls.as_ref(), secrets)?;
+    let agent = super::http::agent_config(tls, secrets)?;
     match &config.api {
         Kind::HttpApi(c) => {
             let mut headers = c.headers.clone();
@@ -517,7 +339,7 @@ const OKTA_SCOPE: &str = "okta.logs.read";
 
 /// The page whose records are being handed out.
 struct Current {
-    records: Records,
+    records: Body,
     /// A record a batch had no room for, handed out first next time.
     held_back: Option<Vec<u8>>,
     next: Option<String>,
@@ -661,7 +483,7 @@ impl<A: Api, F: Fetch> Poller<A, F> {
     /// the page.
     fn next_record(&mut self) -> Option<(Vec<u8>, ReadAt)> {
         let current = self.current.as_mut()?;
-        match current.held_back.take().or_else(|| current.records.next_record()) {
+        match current.held_back.take().or_else(|| current.records.next_payload()) {
             Some(raw) => {
                 let (offset, partition, topic) = self.reads.hand_out();
                 Some((raw, (offset, partition, topic, None)))
@@ -930,7 +752,7 @@ mod tests {
                 }
             }
             Ok(Page {
-                records: Records::lines(records.into_bytes()),
+                records: lines(records.into_bytes()),
                 cursor: Some(url.to_string()),
                 next,
             })
@@ -1083,7 +905,7 @@ mod tests {
                 None => format!("{url}x"),
             };
             Ok(Page {
-                records: Records::lines(answer.body),
+                records: lines(answer.body),
                 cursor: None,
                 next: Some(next),
             })
@@ -1156,10 +978,9 @@ mod tests {
         assert_eq!(retry_after("soon", now), None);
     }
 
-    fn all(mut records: Records) -> Vec<String> {
-        std::iter::from_fn(|| records.next_record())
-            .map(|r| String::from_utf8(r).unwrap())
-            .collect()
+    /// A page of `body`'s lines.
+    fn lines(body: Vec<u8>) -> Body {
+        Body::new(crate::io::framing::Framing::Lines, MAX_ANSWER_BYTES, body).unwrap()
     }
 
     #[test]
@@ -1179,30 +1000,6 @@ mod tests {
         );
         assert_eq!(asked(&[date, ("retry-after", "5")]), Some(Duration::from_secs(5)));
         assert_eq!(asked(&[date]), None);
-    }
-
-    #[test]
-    fn records_are_cut_one_at_a_time_as_written() {
-        assert_eq!(all(Records::whole(b" {} ".to_vec())), [" {} "]);
-        assert!(all(Records::whole(b" \n".to_vec())).is_empty());
-        assert_eq!(all(Records::lines(b"a\r\n\n \nb".to_vec())), ["a", "b"]);
-        let body = br#"{"x": [ {"b":2, "a":[1,"]"]} ,"x", 3 ], "y": []}"#.to_vec();
-        let open = body.iter().position(|&b| b == b'[').unwrap();
-        assert_eq!(
-            all(Records::array(body.clone(), open)),
-            [r#"{"b":2, "a":[1,"]"]}"#, r#""x""#, "3"]
-        );
-        let empty = body.iter().rposition(|&b| b == b'[').unwrap();
-        assert!(all(Records::array(body, empty)).is_empty());
-        assert!(all(Records::none()).is_empty());
-    }
-
-    #[test]
-    fn records_hold_their_answer_whatever_they_are_cut_by() {
-        let body = br#"{"x": [1, 2]}"#.to_vec();
-        let open = body.iter().position(|&b| b == b'[').unwrap();
-        assert_eq!(Records::lines(body.clone()).held(), body.len());
-        assert_eq!(Records::array(body.clone(), open).held(), body.len());
     }
 
     #[test]

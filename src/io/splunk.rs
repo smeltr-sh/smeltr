@@ -1,6 +1,7 @@
 //! The Splunk HTTP Event Collector destination, as a [`Protocol`] over the HTTP core (`io::http`). On the event
-//! endpoint each row is the `event` of one HEC envelope, filed under the `_time`, `host`, `source` and `sourcetype` the
-//! document carries; on the raw endpoint each row is one line of text, which Splunk parses by its sourcetype.
+//! endpoint each row is one HEC envelope: the document's `_raw` is the event, its `_time`, `host`, `source` and
+//! `sourcetype` file it, and every other member is an indexed field. On the raw endpoint each row is one line of text,
+//! which Splunk parses by its sourcetype.
 //!
 //! A HEC 200 means the events are queued, not indexed. Under indexer acknowledgement the request carries a channel,
 //! the answer carries an `ackId`, and the batch is delivered once `/services/collector/ack` says that id is indexed:
@@ -18,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use super::http::{HttpTransport, Outcome, Protocol, Response, Transport, percent_encode, push_json_string};
 use super::{IoError, OwnedRecord, Payload};
-use crate::format::json_scan::{Next, Reader};
+use crate::format::json_scan::{Malformed, Next, Reader};
 use crate::io::settings::{Acknowledgement, Endpoint, SplunkHecDestinationConfig};
 
 const ACK_PATH: &str = "/services/collector/ack";
@@ -81,32 +82,36 @@ pub fn transport(config: &SplunkHecDestinationConfig, token: &str, agent: &ureq:
         headers.push(("X-Splunk-Request-Channel".to_string(), channel()));
     }
     Collector::new(
-        HttpTransport::new(&config.url, "application/json", headers, agent),
+        HttpTransport::new(&config.address.url, "application/json", headers, agent).compressing(config.gzip),
         config.acknowledgement,
         config.endpoint,
     )
 }
 
-/// Opens `c` as a live destination, named `name` in its log lines and counting into `metrics` as destination `id`.
+/// Opens destination `d` with its kind's settings `c`; it names itself `d` in its log lines and counts into `metrics`
+/// as `d`.
 pub(crate) fn open(
     c: &SplunkHecDestinationConfig,
-    id: crate::core::id::DestId,
-    name: &str,
+    d: &crate::io::settings::DestinationConfig,
     metrics: crate::metrics::MetricsHandle,
-    secrets: &crate::topology::secrets::HeldSecrets,
+    secrets: &crate::io::secrets::HeldSecrets,
 ) -> Result<Box<dyn super::Destination>, IoError> {
     let token = super::http::credential("splunk destination", "token", &c.token, secrets)?;
-    let config = super::http::agent_config(c.tls.as_ref(), secrets)?;
+    let config = super::http::agent_config(d.tls.as_ref(), secrets)?;
     // One transport per sender, as Elasticsearch's, and each with its own channel: Splunk tracks
     // acknowledgements per channel.
     let make = || transport(c, &token, &config);
     Ok(Box::new(
         super::http::HttpDestinationBuilder::new(Hec::new(c))
-            .with_subject(name)
-            .with_metrics(metrics, id)
+            .with_subject(&d.name)
+            .with_metrics(metrics, d.id)
             .with_max_request_bytes(c.max_request_bytes)
-            .with_stall_after(c.stall_after)
-            .with_senders_from(make, c.max_in_flight(), c.in_flight),
+            .with_stall_after(d.stall_after)
+            .with_senders_from(
+                make,
+                crate::io::settings::max_in_flight(d.buffer_bytes, c.max_request_bytes),
+                c.in_flight,
+            ),
     ))
 }
 
@@ -192,34 +197,43 @@ pub fn write_epoch_seconds(micros: i64, out: &mut Vec<u8>) {
     out.extend_from_slice(format!("{}.{:06}", abs / 1_000_000, abs % 1_000_000).as_bytes());
 }
 
-/// What Splunk files an event under, where the document carries it at its top level: each member as the document
-/// writes it.
+/// A document's top level as HEC takes it: the members that file the event (`_time`, `host`, `source`, `sourcetype`)
+/// and `_raw`, each as the document writes it, and every other member as indexed fields.
 #[derive(Default)]
-struct Filed<'d> {
+struct Envelope<'d> {
     time: Option<&'d str>,
     host: Option<&'d str>,
     source: Option<&'d str>,
     sourcetype: Option<&'d str>,
+    raw: Option<&'d str>,
+    /// The members of HEC's `fields`, each followed by a comma.
+    fields: Vec<u8>,
 }
 
-impl<'d> Filed<'d> {
-    /// `None` for a document that is no JSON object, or that names one of these twice.
-    fn read(value: &'d [u8]) -> Option<Filed<'d>> {
+impl<'d> Envelope<'d> {
+    /// `None` for a document that is no JSON object, or that names `_time`, `host`, `source`, `sourcetype` or `_raw`
+    /// twice.
+    fn read(value: &'d [u8]) -> Option<Envelope<'d>> {
         let braced = value.trim_ascii();
         if !(braced.starts_with(b"{") && braced.ends_with(b"}")) {
             return None;
         }
-        let mut r = Reader::new(braced).ok()?;
+        let text = simdutf8::basic::from_utf8(braced).ok()?;
+        let mut r = Reader::of_str(text);
         r.value().ok()?;
-        let mut filed = Filed::default();
+        let mut filed = Envelope::default();
+        let mut name = String::new();
         while let Some(key) = r.key().ok()? {
             let member = match &*key {
                 "_time" => &mut filed.time,
                 "host" => &mut filed.host,
                 "source" => &mut filed.source,
                 "sourcetype" => &mut filed.sourcetype,
+                "_raw" => &mut filed.raw,
                 _ => {
-                    r.skip().ok()?;
+                    name.clear();
+                    name.push_str(&key);
+                    push_indexed(&mut r, text, &mut name, &mut filed.fields).ok()?;
                     continue;
                 }
             };
@@ -229,6 +243,48 @@ impl<'d> Filed<'d> {
             *member = Some(std::str::from_utf8(r.raw().ok()?).ok()?);
         }
         r.end().then_some(filed)
+    }
+}
+
+/// The value `r` is at in `text`, as indexed fields under `name`. `fields` takes no object and no array inside an
+/// array, so an object's members go under `name.key`; an array's elements each go under `name{}`, as Splunk names the
+/// JSON it indexes itself. Splunk keeps each repeat of a name as one more value of it. A `null` is no field.
+fn push_indexed(r: &mut Reader, text: &str, name: &mut String, fields: &mut Vec<u8>) -> Result<(), Malformed> {
+    let start = r.at();
+    let at = name.len();
+    match r.value()? {
+        Next::Object => {
+            while let Some(key) = r.key()? {
+                name.push('.');
+                name.push_str(&key);
+                push_indexed(r, text, name, fields)?;
+                name.truncate(at);
+            }
+        }
+        Next::Array => {
+            name.push_str("{}");
+            while r.item()? {
+                push_indexed(r, text, name, fields)?;
+            }
+            name.truncate(at);
+        }
+        Next::Null => {}
+        _ => {
+            push_json_string(fields, name);
+            fields.push(b':');
+            fields.extend_from_slice(text[start..r.at()].trim_start().as_bytes());
+            fields.push(b',');
+        }
+    }
+    Ok(())
+}
+
+/// Whether `_raw`, as the document writes it, is `null` or whitespace alone.
+fn blank(raw: &str) -> bool {
+    match read(raw) {
+        Some(Next::Null) => true,
+        Some(Next::Str(s)) => s.trim().is_empty(),
+        _ => false,
     }
 }
 
@@ -403,7 +459,11 @@ impl Protocol for Hec {
         }
         // Load gives the event endpoint no source bytes: an event's text is UTF-8.
         let record = row.payload == Payload::Record;
-        let filed = record.then(|| Filed::read(&row.value)).flatten().unwrap_or_default();
+        // A document that is no object, or names `_time`, `host`, `source`, `sourcetype` or `_raw` twice, goes whole
+        // as the event, filed by the defaults.
+        let document = record.then(|| Envelope::read(&row.value)).flatten();
+        let defaults = Envelope::default();
+        let filed = document.as_ref().unwrap_or(&defaults);
         let mut out = Vec::with_capacity(row.value.len() + 96);
         out.push(b'{');
         write_time(filed.time, &mut out);
@@ -420,12 +480,21 @@ impl Protocol for Hec {
                 push_field(&mut out, key, value);
             }
         }
+        if let Some(members) = filed.fields.strip_suffix(b",") {
+            out.extend_from_slice(br#""fields":{"#);
+            out.extend_from_slice(members);
+            out.extend_from_slice(b"},");
+        }
         out.extend_from_slice(br#""event":"#);
-        match record {
+        match document.as_ref().map(|d| d.raw.filter(|raw| !blank(raw))) {
+            Some(Some(raw)) => out.extend_from_slice(raw.as_bytes()),
+            // Splunk answers success to a blank event that carries fields but indexes nothing, so a missing or blank
+            // `_raw` sends `{}`, an event Splunk does keep.
+            Some(None) => out.extend_from_slice(b"{}"),
+            None if !record => push_json_string(&mut out, &String::from_utf8_lossy(&row.value)),
             // An empty record is a blank event, which Splunk refuses alone; nothing after the colon would spoil the request.
-            true if row.value.trim_ascii().is_empty() => out.extend_from_slice(b"\"\""),
-            true => out.extend_from_slice(row.value.trim_ascii()),
-            false => push_json_string(&mut out, &String::from_utf8_lossy(&row.value)),
+            None if row.value.trim_ascii().is_empty() => out.extend_from_slice(b"\"\""),
+            None => out.extend_from_slice(row.value.trim_ascii()),
         }
         out.push(b'}');
         Ok(out)
@@ -582,9 +651,11 @@ mod tests {
 
     #[test]
     fn a_document_files_its_event_once_per_member() {
-        let filed = Filed::read(br#" {"_time":1.5,"host":7,"x":{"host":"no"}} "#).unwrap();
+        let filed = Envelope::read(br#" {"_time":1.5,"host":7,"x":{"host":"no"}} "#).unwrap();
         assert_eq!((filed.time, filed.host), (Some("1.5"), Some("7")));
-        assert!(Filed::read(br#"{"host":"a","host":"b"}"#).is_none());
-        assert!(Filed::read(br#"{"host":"a"} {}"#).is_none());
+        assert_eq!(filed.fields, br#""x.host":"no","#);
+        assert!(Envelope::read(br#"{"host":"a","host":"b"}"#).is_none());
+        assert!(Envelope::read(br#"{"_raw":"a","_raw":"b"}"#).is_none());
+        assert!(Envelope::read(br#"{"host":"a"} {}"#).is_none());
     }
 }

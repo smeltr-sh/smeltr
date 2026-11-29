@@ -19,14 +19,13 @@ use rdkafka::producer::{BaseProducer, BaseRecord, DeliveryResult, Producer, Prod
 use rdkafka::statistics::Statistics;
 use rdkafka::topic_partition_list::{Offset, TopicPartitionList};
 
-use crate::core::id::DestId;
-use crate::io::settings::{KafkaDestinationConfig, KafkaProps, KafkaSourceConfig, StopPosition, Tls};
+use crate::io::secrets::HeldSecrets;
+use crate::io::settings::{DestinationConfig, DestinationKind, KafkaProps, KafkaSourceConfig, StopPosition, Tls};
 use crate::io::{
     BatchCompletion, BatchId, CommitMap, Destination, Dispatched, IoError, OutgoingRecord, OwnedRecord, PartitionLag,
     Rejection, Source, SourceRecord, TopicPartition, Undelivered,
 };
 use crate::metrics::MetricsHandle;
-use crate::topology::secrets::HeldSecrets;
 
 mod client;
 mod entra;
@@ -79,14 +78,103 @@ const MESSAGE_CEILING_TIMEOUT: Duration = Duration::from_secs(5);
 /// librdkafka's own `batch.size` and `message.max.bytes`. A producer keeps this batch unless its broker takes less.
 const DEFAULT_BATCH_BYTES: usize = 1_000_000;
 
-/// What librdkafka holds for each queued record beyond its payload and key. librdkafka's own
-/// bounds count payloads alone, or records whatever their size, so the producer counts each record at this much more
-/// against its share of `bufferBytes` (`Held`). `per_message_overhead` keeps it true across librdkafka upgrades.
+/// What librdkafka holds for each queued record beyond its payload and key, part of what the record costs
+/// (`RecordCost::queued`). librdkafka's own bounds count payloads alone, or records whatever their size.
+/// `per_message_overhead` keeps it true across librdkafka upgrades.
 const MESSAGE_OVERHEAD_BYTES: usize = 225;
 
-/// What a record costs the producer's share of `bufferBytes` while librdkafka holds it.
-fn held_bytes(value: usize, key: usize) -> usize {
-    value + key + MESSAGE_OVERHEAD_BYTES
+/// librdkafka's defaults for `message.copy.max.bytes` and `batch.num.messages`.
+const DEFAULT_COPY_MAX_BYTES: usize = 0xffff;
+const DEFAULT_BATCH_RECORDS: usize = 10_000;
+
+/// The most bytes librdkafka writes for one record's own fields in a request, apart from its key, headers and payload
+/// (`RD_KAFKAP_MESSAGE_V2_MAX_OVERHEAD`).
+const REQUEST_RECORD_BYTES: usize = 36;
+
+/// What librdkafka sets aside in a request for each piece it may be written in (`rd_segment_t`). A request has room
+/// for one piece per two records it may carry, and ten more pieces.
+const REQUEST_PIECE_BYTES: usize = 72;
+
+/// How many batches' worth of a request's buffer is resident at most, where `message.max.bytes` allows a larger one.
+/// librdkafka sizes the buffer up to `message.max.bytes` but fills only one batch of it. Measured, not read from
+/// librdkafka: at an 8 MB limit and a 1 MB batch, a request held about twice its batch.
+const REQUEST_BATCHES: usize = 2;
+
+/// The most memory an allocation of `bytes` takes: jemalloc rounds a size up to one of four sizes between each power
+/// of two and the next, so by less than a quarter.
+fn allocated(bytes: usize) -> usize {
+    bytes + bytes / 4
+}
+
+/// What a record costs the producer's share of `bufferBytes` while librdkafka holds it, measured as the memory it
+/// takes. librdkafka holds the record in its queue until its delivery report, and in the request that carries it until
+/// the broker answers. Each request holds a buffer as large as `message.max.bytes`, up to `REQUEST_BATCHES` batches,
+/// whenever it may copy payloads into it (`message.copy.max.bytes` above 0), and a record pays its share of it:
+/// its fraction of a batch's bytes (`batch.size`) or of a batch's records (`batch.num.messages`), whichever is larger.
+/// A compressed request also holds the compressed batch, which is never larger than what it compresses, since
+/// librdkafka sends a batch uncompressed when compressing would grow it. `per_message_overhead` and
+/// `requests_in_flight_hold_what_records_are_counted_at` keep this true across librdkafka upgrades.
+#[derive(Clone, Copy, Debug)]
+struct RecordCost {
+    /// What one request allocates.
+    request_bytes: usize,
+    /// The most bytes of records one request carries: `batch.size`, within `message.max.bytes`.
+    batch_bytes: usize,
+    /// The most records one request carries: `batch.num.messages`.
+    batch_records: usize,
+    /// Whether the producer compresses its requests.
+    compressed: bool,
+}
+
+impl RecordCost {
+    /// Read from the producer's configuration, so call it after that sets `message.max.bytes`, `batch.size` and
+    /// `batch.num.messages`.
+    fn of(producer_config: &ClientConfig, compression: crate::io::settings::Compression) -> RecordCost {
+        let size = |key, default: usize| {
+            (producer_config.get(key))
+                .and_then(|bytes| bytes.parse::<usize>().ok())
+                .unwrap_or(default)
+                .max(1)
+        };
+        let message_bytes = size("message.max.bytes", DEFAULT_BATCH_BYTES);
+        let batch_records = size("batch.num.messages", DEFAULT_BATCH_RECORDS);
+        let copies = producer_config
+            .get("message.copy.max.bytes")
+            .and_then(|bytes| bytes.parse::<usize>().ok())
+            .unwrap_or(DEFAULT_COPY_MAX_BYTES)
+            > 0;
+        let batch_bytes = size("batch.size", DEFAULT_BATCH_BYTES).min(message_bytes);
+        let buffer = if copies {
+            message_bytes.min(REQUEST_BATCHES * batch_bytes)
+        } else {
+            (REQUEST_RECORD_BYTES * batch_records).min(message_bytes)
+        };
+        RecordCost {
+            request_bytes: allocated(buffer + (batch_records / 2 + 10) * REQUEST_PIECE_BYTES),
+            batch_bytes,
+            batch_records,
+            compressed: compression != crate::io::settings::Compression::None,
+        }
+    }
+
+    /// What a record of this payload and key holds, queued and in its request.
+    fn held(self, value: usize, key: usize) -> usize {
+        Self::queued(value, key) + self.in_request(value, key)
+    }
+
+    /// What a record holds in librdkafka's queue.
+    fn queued(value: usize, key: usize) -> usize {
+        allocated(value + key + MESSAGE_OVERHEAD_BYTES)
+    }
+
+    /// What a record holds in the request that carries it.
+    fn in_request(self, value: usize, key: usize) -> usize {
+        let written = value + key + REQUEST_RECORD_BYTES;
+        let by_bytes = written.saturating_mul(self.request_bytes).div_ceil(self.batch_bytes);
+        let by_records = self.request_bytes.div_ceil(self.batch_records);
+        let compressed = if self.compressed { allocated(written) } else { 0 };
+        by_bytes.max(by_records).min(self.request_bytes) + compressed
+    }
 }
 
 /// What one queued record carries back to its delivery report, packed into the integer librdkafka keeps with it, so
@@ -166,15 +254,15 @@ pub(crate) fn topic_pattern(topic: &str) -> Option<Result<regex::Regex, regex::E
     Some(regex::Regex::new(&format!("^(?:{pattern})$")))
 }
 
-/// How many partitions `config`'s topics have in total, or `None` if the broker could not be asked.
-pub fn total_partitions(config: &KafkaSourceConfig, secrets: &HeldSecrets) -> Option<usize> {
+/// How many partitions `config`'s topics have in total, asked over `tls`, or `None` if the broker could not be asked.
+pub fn total_partitions(config: &KafkaSourceConfig, tls: Option<&Tls>, secrets: &HeldSecrets) -> Option<usize> {
     let mut client_config = ClientConfig::new();
     client_config
         .set("bootstrap.servers", &config.brokers)
         .set("group.id", &config.group_id);
     // The same configuration the source itself gets: a secured broker answers a metadata request no sooner than any
     // other, so without it this asks anonymously, fails, and the source is sized as `Unknown`.
-    apply_client_config(&mut client_config, &config.props, config.tls.as_ref(), secrets).ok()?;
+    apply_client_config(&mut client_config, &config.props, tls, secrets).ok()?;
     // A throwaway consumer for one metadata call, not a `KafkaSource`: nothing here reads its connectivity health
     // back.
     let _ticket = kerberos::hold(&client_config).ok()?;
@@ -423,14 +511,15 @@ fn owned_only(offsets: &CommitMap, owned: &HashSet<(String, i32)>) -> (Vec<(Topi
 }
 
 impl KafkaSource {
-    /// A source on a client of its own.
-    pub fn new(config: &KafkaSourceConfig, secrets: &HeldSecrets) -> Result<KafkaSource, IoError> {
-        KafkaSource::open(config, secrets, &Arc::new(Clients::default()))
+    /// A source on a client of its own, speaking `tls`.
+    pub fn new(config: &KafkaSourceConfig, tls: Option<&Tls>, secrets: &HeldSecrets) -> Result<KafkaSource, IoError> {
+        KafkaSource::open(config, tls, secrets, &Arc::new(Clients::default()))
     }
 
-    /// A source on the client of `clients` its configuration names.
+    /// A source on the client in `clients` that its configuration and `tls` call for.
     pub fn open(
         config: &KafkaSourceConfig,
+        tls: Option<&Tls>,
         secrets: &HeldSecrets,
         clients: &Arc<Clients>,
     ) -> Result<KafkaSource, IoError> {
@@ -438,9 +527,9 @@ impl KafkaSource {
             return Err(IoError::transient("a source must name at least one topic".to_string()));
         }
         let avro = (config.avro.as_ref())
-            .map(|a| crate::io::avro::AvroReader::new(a, config.tls.as_ref(), secrets))
+            .map(|a| crate::io::avro::AvroReader::new(a, tls, secrets))
             .transpose()?;
-        let (client, slot) = clients.attach(config, secrets)?;
+        let (client, slot) = clients.attach(config, tls, secrets)?;
         Ok(KafkaSource {
             avro,
             client,
@@ -1143,9 +1232,13 @@ struct DeliveryTracker {
     reach: Arc<Mutex<Reach>>,
     /// Whether this producer sends gzip to Event Hubs, whose Basic and Standard tiers refuse it.
     gzip_to_event_hubs: bool,
-    /// Bytes the queued records cost, by `held_bytes`. Written by `produce` and the delivery reports, both on egress's
-    /// thread, since only its polls run them.
+    /// Bytes the records cost while librdkafka holds them, by `cost`. Written by `produce` and the delivery reports,
+    /// both on egress's thread, since only its polls run them.
     held: Arc<std::sync::atomic::AtomicUsize>,
+    /// What each record adds to `held`.
+    cost: RecordCost,
+    /// What the delivery reports took off `held` since the destination last gave it back to its lender.
+    freed: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// Whether the producer reaches a broker, as its callbacks tell it.
@@ -1248,8 +1341,9 @@ impl ProducerContext for DeliveryTracker {
         let message = match result {
             Ok(m) | Err((_, m)) => m,
         };
-        let held = held_bytes(message.payload_len(), message.key_len());
+        let held = self.cost.held(message.payload_len(), message.key_len());
         self.held.fetch_sub(held, std::sync::atomic::Ordering::Relaxed);
+        self.freed.fetch_add(held, std::sync::atomic::Ordering::Relaxed);
         let (seq, row) = unpack(sent);
         let failure = result.as_ref().err().map(|(e, _)| {
             let why = match e {
@@ -1290,6 +1384,14 @@ pub struct KafkaDestination {
     avro: Option<crate::io::avro::AvroWriter>,
     /// Shared with the producer's own `DeliveryTracker`.
     held: Arc<std::sync::atomic::AtomicUsize>,
+    /// What each record adds to `held`; its `DeliveryTracker` takes the same amount off.
+    cost: RecordCost,
+    /// Shared with the producer's own `DeliveryTracker`.
+    freed: Arc<std::sync::atomic::AtomicUsize>,
+    /// Where it borrows what its records hold, when its egress queue borrows from a pool: each batch borrows what its
+    /// records cost before they are produced, and what delivery reports free is given back. `budget` is then not checked
+    /// per record.
+    lender: Option<Arc<dyn crate::io::Lender>>,
     /// What `held` stays under: the producer's share of `bufferBytes`, or of the most its queue may hold when the
     /// worker sizes this destination. The egress queue in front of it is what paces it; this is the backstop.
     budget: usize,
@@ -1443,24 +1545,16 @@ fn request_sizes(ceiling: usize) -> (usize, usize) {
 }
 
 impl KafkaDestination {
+    /// Destination `d`, counting into `metrics` as `d`. Panics when `d` is not a Kafka destination.
     pub fn new(
-        config: &KafkaDestinationConfig,
-        id: DestId,
+        d: &DestinationConfig,
         metrics: MetricsHandle,
         secrets: &HeldSecrets,
     ) -> Result<KafkaDestination, IoError> {
-        let tracker = DeliveryTracker {
-            state: Arc::new(Mutex::new(Completion::default())),
-            metrics,
-            destination: id.to_string(),
-            reach: Arc::default(),
-            gzip_to_event_hubs: config.service == crate::io::settings::KafkaService::EventHubs
-                && matches!(config.compression, crate::io::settings::Compression::Gzip(_)),
-            held: Arc::default(),
+        let DestinationKind::Kafka(config) = &d.kind else {
+            panic!("destination {} is not a Kafka destination", d.id)
         };
-        let held = tracker.held.clone();
-        let state = tracker.state.clone();
-        let reach = tracker.reach.clone();
+        let id = d.id;
         let mut producer_config = ClientConfig::new();
         producer_config
             .set("bootstrap.servers", &config.brokers)
@@ -1470,15 +1564,12 @@ impl KafkaDestination {
             // smeltr sends again already may (at-least-once), or reorder it against its neighbors.
             .set("acks", config.acks.as_property())
             // `produce` bounds the queue at the producer's share of `bufferBytes`, or at the pacing window, which
-            // never passes the share it is built with; it counts what librdkafka holds for each record besides its
-            // payload. This only stops librdkafka's own 1 GB default from being the bound
+            // never passes the share it is built with; it counts what librdkafka holds for each record, queued and
+            // in its request. This only stops librdkafka's own 1 GB default from being the bound
             // should that count ever fall short. The egress queue in front of this one holds the other half of
             // `bufferBytes` and counts rows a little differently, so a full producer queue is reachable from egress:
             // `send` polls it down, and a queue that stays full is the stall it already reports.
-            .set(
-                "queue.buffering.max.kbytes",
-                (config.producer_bytes() / 1024).to_string(),
-            )
+            .set("queue.buffering.max.kbytes", (d.producer_bytes() / 1024).to_string())
             // `produce` bounds the queue by what its records hold, so librdkafka's count, 100,000 by default, cannot
             // hold a far link to fewer records a round trip than the buffer has room for.
             .set("queue.buffering.max.messages", i32::MAX.to_string())
@@ -1490,7 +1581,7 @@ impl KafkaDestination {
         }
         // Broker-enforced throttling and the producer queue's depth are reported nowhere else; see `publish_stats`.
         producer_config.set("statistics.interval.ms", STATS_INTERVAL.as_millis().to_string());
-        apply_client_config(&mut producer_config, &config.props, config.tls.as_ref(), secrets)?;
+        apply_client_config(&mut producer_config, &config.props, d.tls.as_ref(), secrets)?;
         // Before `message_ceiling`, whose client signs in too.
         let ticket = kerberos::hold(&producer_config)?;
         // `batch.size`, `linger.ms` and `max.in.flight.requests.per.connection` stay at librdkafka's own unless the
@@ -1519,21 +1610,40 @@ impl KafkaDestination {
             }
         }
         let avro = (config.avro.as_ref())
-            .map(|r| crate::io::avro::AvroWriter::new(r, config.tls.as_ref(), secrets))
+            .map(|r| crate::io::avro::AvroWriter::new(r, d.tls.as_ref(), secrets))
             .transpose()?;
+        let cost = RecordCost::of(&producer_config, config.compression);
+        let tracker = DeliveryTracker {
+            state: Arc::new(Mutex::new(Completion::default())),
+            metrics,
+            destination: id.to_string(),
+            reach: Arc::default(),
+            gzip_to_event_hubs: config.service == crate::io::settings::KafkaService::EventHubs
+                && matches!(config.compression, crate::io::settings::Compression::Gzip(_)),
+            held: Arc::default(),
+            cost,
+            freed: Arc::default(),
+        };
+        let held = tracker.held.clone();
+        let freed = tracker.freed.clone();
+        let state = tracker.state.clone();
+        let reach = tracker.reach.clone();
         let producer: BaseProducer<DeliveryTracker> = producer_config.create_with_context(tracker)?;
         // The first token now, so the first delivery does not wait on a sign-in. Later ones come through its polls.
         entra::sign_in_unpolled(producer.client(), producer_config.get("sasl.oauthbearer.config"));
         Ok(KafkaDestination {
             producer,
             default_topic: Arc::from(config.default_topic.as_str()),
-            stall_after: config.stall_after,
+            stall_after: d.stall_after,
             state,
             reach,
             seq: 0,
             avro,
             held,
-            budget: config.producer_bytes(),
+            cost,
+            freed,
+            lender: None,
+            budget: d.producer_bytes(),
             _ticket: ticket,
         })
     }
@@ -1553,10 +1663,11 @@ impl KafkaDestination {
     /// Queue one record with librdkafka under the batch being handed over. `record.doc_id` is ignored. `key` is the
     /// partition key, and routing a document id into it would change partitioning and ordering on every Kafka
     /// destination in a deployment that only meant to turn on Elasticsearch dedupe.
-    fn produce(&mut self, row: usize, out: OutgoingRecord<'_>) -> Result<(), IoError> {
+    /// Returns what the record adds to `held`.
+    fn produce(&mut self, row: usize, out: OutgoingRecord<'_>) -> Result<usize, IoError> {
         use std::sync::atomic::Ordering::Relaxed;
         let topic = out.placement.unwrap_or(&self.default_topic);
-        let held = held_bytes(out.value.len(), out.key.map_or(0, <[u8]>::len));
+        let held = self.cost.held(out.value.len(), out.key.map_or(0, <[u8]>::len));
         let mut record = BaseRecord::with_opaque_to(topic, sent(self.seq, row)).payload(out.value);
         if let Some(k) = out.key {
             record = record.key(k);
@@ -1564,14 +1675,14 @@ impl KafkaDestination {
         // Read only once the queue is full: a clock read per record is a measurable share of the egress thread.
         let mut deadline = None;
         loop {
-            // A record larger than the whole budget goes alone, rather than never.
+            // A record larger than the whole budget goes alone, rather than never. A lent destination has already borrowed its cost.
             let queued = self.held.load(Relaxed);
-            if queued == 0 || queued + held <= self.budget {
+            if self.lender.is_some() || queued == 0 || queued + held <= self.budget {
                 match self.producer.send(record) {
                     // Added here, not before: only this thread's polls run delivery reports.
                     Ok(()) => {
                         self.held.fetch_add(held, Relaxed);
-                        return Ok(());
+                        return Ok(held);
                     }
                     Err((KafkaError::MessageProduction(RDKafkaErrorCode::QueueFull), rejected)) => record = rejected,
                     // Refused synchronously, before queuing: a rejection of this record (`is_rejection`), distinct
@@ -1584,15 +1695,49 @@ impl KafkaDestination {
             // its own. Bounded, because a queue full for the whole budget means the destination is not draining, and
             // blocking would stop the consumer polling (`MAX_POLL_INTERVAL`).
             if Instant::now() >= *deadline.get_or_insert_with(|| Instant::now() + self.stall_after) {
-                return Err(IoError::transient(format!(
-                    "destination {} is not draining: its local queue stayed full for {:?}",
-                    self.default_topic, self.stall_after
-                )));
+                return Err(self.not_draining());
             }
             // `poll` waits out its whole timeout, so a short one: the send is tried again soon after the queue has
             // room.
-            self.producer.poll(Duration::from_millis(10));
+            self.poll(Duration::from_millis(10));
         }
+    }
+
+    /// Borrow what the records of one batch cost from its lender, waiting as `produce` waits on a full queue. Forced
+    /// when it holds nothing, so a batch larger than what the pool lends still goes, alone.
+    fn borrow(&mut self, bytes: usize) -> Result<(), IoError> {
+        let Some(lender) = self.lender.clone() else {
+            return Ok(());
+        };
+        let mut deadline = None;
+        while !lender.take(bytes, self.held.load(std::sync::atomic::Ordering::Relaxed) == 0) {
+            if Instant::now() >= *deadline.get_or_insert_with(|| Instant::now() + self.stall_after) {
+                return Err(self.not_draining());
+            }
+            self.poll(Duration::from_millis(10));
+        }
+        Ok(())
+    }
+
+    /// Give `bytes` borrowed back to its lender.
+    fn give_back(&self, bytes: usize) {
+        if let Some(lender) = self.lender.as_ref().filter(|_| bytes > 0) {
+            lender.give(bytes);
+        }
+    }
+
+    /// Run delivery reports for up to `timeout`, and give back what they freed.
+    fn poll(&self, timeout: Duration) {
+        self.producer.poll(timeout);
+        self.give_back(self.freed.swap(0, std::sync::atomic::Ordering::Relaxed));
+    }
+
+    /// Why a batch fails when the producer cannot take its records for all of `stallAfterSecs`.
+    fn not_draining(&self) -> IoError {
+        IoError::transient(format!(
+            "destination {} is not draining: its local queue stayed full for {:?}",
+            self.default_topic, self.stall_after
+        ))
     }
 }
 
@@ -1633,9 +1778,21 @@ impl Destination for KafkaDestination {
         };
         // Counted up front, once: a delivery report can fire under a queue-full poll in `produce`, and decrementing a
         // record not yet counted would complete the batch early.
-        let to_send = (0..rows.len())
-            .filter(|&i| rows[i].unfit.is_none() && encoded.as_ref().is_none_or(|e| e[i].is_ok()))
-            .count() as u64;
+        let sendable = |i: &usize| rows[*i].unfit.is_none() && encoded.as_ref().is_none_or(|e| e[*i].is_ok());
+        let to_send = (0..rows.len()).filter(sendable).count() as u64;
+        // A lent destination borrows the whole batch before queuing any of it, and gives back what it did not queue.
+        let borrowed = (0..rows.len())
+            .filter(sendable)
+            .map(|i| {
+                let out = rows[i].as_outgoing();
+                let value = encoded
+                    .as_ref()
+                    .map_or(out.value.len(), |e| e[i].as_ref().map_or(0, Vec::len));
+                self.cost.held(value, out.key.map_or(0, <[u8]>::len))
+            })
+            .sum::<usize>();
+        self.borrow(borrowed)?;
+        let mut queued = 0;
         if to_send > 0 {
             self.state.lock().outstanding.insert(self.seq, to_send);
         }
@@ -1658,7 +1815,7 @@ impl Destination for KafkaDestination {
             let result = self.produce(i, out);
             unsent -= 1;
             match result {
-                Ok(()) => {}
+                Ok(held) => queued += held,
                 // Refused before queuing: this record is refused, and the batch goes on without it.
                 Err(e) if e.is_rejection() => {
                     self.uncount(1);
@@ -1669,10 +1826,12 @@ impl Destination for KafkaDestination {
                     self.uncount(unsent + 1);
                     self.state.lock().abandon(self.seq);
                     self.seq = self.seq.wrapping_add(1);
+                    self.give_back(borrowed - queued);
                     return Err(e);
                 }
             }
         }
+        self.give_back(borrowed - queued);
         {
             let mut state = self.state.lock();
             state.sealed.insert(self.seq, batch);
@@ -1680,7 +1839,7 @@ impl Destination for KafkaDestination {
             state.settle(self.seq);
         }
         self.seq = self.seq.wrapping_add(1);
-        self.producer.poll(Duration::ZERO);
+        self.poll(Duration::ZERO);
         Ok((Dispatched::InFlight, rejections))
     }
 
@@ -1695,7 +1854,7 @@ impl Destination for KafkaDestination {
             if Instant::now() >= deadline {
                 return Err(KafkaError::Flush(RDKafkaErrorCode::OperationTimedOut).into());
             }
-            self.producer.poll(Duration::from_millis(1));
+            self.poll(Duration::from_millis(1));
         }
         // The barrier form: everything sent so far is reported, so settle whatever is still waiting. A record that
         // failed comes back with its batch's completion.
@@ -1710,7 +1869,7 @@ impl Destination for KafkaDestination {
     }
 
     fn poll_completions(&mut self) -> Result<Vec<BatchCompletion>, IoError> {
-        self.producer.poll(Duration::ZERO);
+        self.poll(Duration::ZERO);
         Ok(std::mem::take(&mut self.state.lock().done))
     }
 
@@ -1718,13 +1877,32 @@ impl Destination for KafkaDestination {
     fn connection_error(&self) -> Option<String> {
         self.reach.lock().unreachable()
     }
+
+    /// What the producer holds is then borrowed from `lender` rather than held to the destination's own budget.
+    fn lend(&mut self, lender: Arc<dyn crate::io::Lender>) {
+        self.lender = Some(lender);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::io::settings::StartPosition;
+    use crate::core::id::DestId;
+    use crate::io::settings::{KafkaDestinationConfig, StartPosition};
     use rdkafka::consumer::ConsumerContext;
+
+    /// `config` as destination 7, with no TLS, a 30-second stall and a 64 MiB buffer.
+    fn destination(config: KafkaDestinationConfig) -> DestinationConfig {
+        DestinationConfig {
+            id: DestId::new(7),
+            name: "d".into(),
+            kind: DestinationKind::Kafka(config),
+            on_reject: crate::plan::config::Answer::Block,
+            tls: None,
+            stall_after: Duration::from_secs(30),
+            buffer_bytes: 64 * 1024 * 1024,
+        }
+    }
 
     /// The reason a save gives for refusing `max.poll.interval.ms` names this interval in minutes; it is text, so
     /// nothing else ties the two.
@@ -1768,20 +1946,23 @@ mod tests {
         assert_eq!(request_sizes(usize::MAX), (MAX_MESSAGE_BYTES, DEFAULT_BATCH_BYTES));
     }
 
-    /// What a queued record costs is no more than `held_bytes` counts it at: librdkafka's own share of a record, and
-    /// its delivery tag, measured as the resident memory a queue of one-byte records takes. Queued for a broker that is
-    /// never reached, so every record stays queued. A librdkafka that holds more per record fails it. Linux only, and
-    /// read from `/proc/self/status`, which is this test's alone because nextest runs each test in a process of its
-    /// own, as `tests/adversarial-memory-tests.rs` does.
+    /// This process's resident memory, read from `/proc/self/status`.
+    #[cfg(target_os = "linux")]
+    fn resident() -> usize {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let line = status.lines().find(|l| l.starts_with("VmRSS:")).unwrap();
+        line.split_whitespace().nth(1).unwrap().parse::<usize>().unwrap() * 1024
+    }
+
+    /// What a queued record costs is no more than `RecordCost::queued` counts it at: librdkafka's own share of a
+    /// record, and its delivery tag, measured as the resident memory a queue of one-byte records takes. Queued for a
+    /// broker that is never reached, so every record stays queued. A librdkafka that holds more per record fails it.
+    /// Linux only, and read from `/proc/self/status`, which is this test's alone because nextest runs each test in a
+    /// process of its own, as `tests/adversarial-memory-tests.rs` does.
     #[cfg(target_os = "linux")]
     #[test]
     fn per_message_overhead() {
         const RECORDS: usize = 500_000;
-        fn resident() -> usize {
-            let status = std::fs::read_to_string("/proc/self/status").unwrap();
-            let line = status.lines().find(|l| l.starts_with("VmRSS:")).unwrap();
-            line.split_whitespace().nth(1).unwrap().parse::<usize>().unwrap() * 1024
-        }
         let tracker = DeliveryTracker {
             state: Arc::default(),
             metrics: MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "test"),
@@ -1789,6 +1970,8 @@ mod tests {
             reach: Arc::default(),
             gzip_to_event_hubs: false,
             held: Arc::default(),
+            cost: uncompressed(),
+            freed: Arc::default(),
         };
         let producer: BaseProducer<DeliveryTracker> = ClientConfig::new()
             .set("bootstrap.servers", "127.0.0.1:1")
@@ -1804,11 +1987,292 @@ mod tests {
         }
         let per_record = (resident() - before) / RECORDS;
         assert!(
-            per_record <= held_bytes(1, 0),
+            per_record <= RecordCost::queued(1, 0),
             "a queued one-byte record holds {per_record} bytes, where it is counted at {}",
-            held_bytes(1, 0)
+            RecordCost::queued(1, 0)
         );
         eprintln!("a queued one-byte record holds {per_record} bytes");
+    }
+
+    /// The cost of a record to a producer that does not compress, at librdkafka's default request sizes.
+    fn uncompressed() -> RecordCost {
+        RecordCost::of(&ClientConfig::new(), crate::io::settings::Compression::None)
+    }
+
+    /// At librdkafka's defaults a request allocates 1,000,000 bytes and room for 5,010 pieces, rounded up by a
+    /// quarter: 1,700,900 bytes. A record pays its queued copy, rounded up by a quarter, and its share of that request:
+    /// its fraction of a 1,000,000-byte batch, or of 10,000 records where that is larger.
+    #[test]
+    fn a_record_costs_its_queued_copy_and_its_share_of_its_request() {
+        let cost = uncompressed();
+        assert_eq!(cost.request_bytes, 1_700_900);
+        assert_eq!(
+            RecordCost::queued(1000, 10),
+            1543,
+            "1,235 bytes rounded up by a quarter"
+        );
+        assert_eq!(
+            cost.in_request(1000, 10),
+            1780,
+            "1,046 of every 1,000,000 bytes of a batch"
+        );
+        assert_eq!(cost.held(1000, 10), 1543 + 1780);
+        assert_eq!(
+            cost.in_request(1, 0),
+            171,
+            "a small record pays one 10,000th of the request"
+        );
+        assert_eq!(
+            cost.in_request(70_000, 0),
+            119_125,
+            "a record too large to copy still pays its share of the buffer"
+        );
+        assert_eq!(
+            cost.in_request(4_000_000, 0),
+            cost.request_bytes,
+            "a record larger than a batch pays for its one request"
+        );
+        let compressed = RecordCost {
+            compressed: true,
+            ..cost
+        };
+        assert_eq!(
+            compressed.in_request(1000, 10),
+            1780 + 1307,
+            "a compressed request holds the compressed batch beside it"
+        );
+    }
+
+    /// The cost follows the producer's own configuration: its request sizes, whether it copies payloads, and its
+    /// codec.
+    #[test]
+    fn a_record_cost_follows_the_producer_configuration() {
+        use crate::io::settings::Compression;
+        let cost = |props: &[(&str, &str)], compression| {
+            let mut config = ClientConfig::new();
+            for (key, value) in props {
+                config.set(*key, *value);
+            }
+            RecordCost::of(&config, compression)
+        };
+        let larger = cost(&[("message.max.bytes", "10000000")], Compression::None);
+        assert_eq!(
+            larger.request_bytes,
+            allocated(REQUEST_BATCHES * 1_000_000 + 5010 * REQUEST_PIECE_BYTES),
+            "a larger limit than the batch holds `REQUEST_BATCHES` batches of buffer"
+        );
+        assert_eq!(
+            larger.batch_bytes, DEFAULT_BATCH_BYTES,
+            "the batch stays at `batch.size`"
+        );
+        let smaller = cost(&[("message.max.bytes", "100000")], Compression::None);
+        assert_eq!(
+            smaller.batch_bytes, 100_000,
+            "a batch is no larger than a message may be"
+        );
+        let uncopied = cost(&[("message.copy.max.bytes", "0")], Compression::None);
+        assert_eq!(
+            uncopied.request_bytes,
+            allocated(REQUEST_RECORD_BYTES * 10_000 + 5010 * REQUEST_PIECE_BYTES),
+            "a request that copies nothing has room for each record's fields alone"
+        );
+        let fewer = cost(&[("batch.num.messages", "100")], Compression::None);
+        assert_eq!(fewer.batch_records, 100);
+        assert_eq!(fewer.in_request(1, 0), fewer.request_bytes.div_ceil(100));
+        for codec in Compression::ALL {
+            assert_eq!(cost(&[], codec).compressed, codec != Compression::None, "{codec:?}");
+        }
+    }
+
+    /// The resident-memory measurements, which read `/proc/self/status`.
+    #[cfg(target_os = "linux")]
+    mod in_flight {
+        use super::*;
+
+        /// The environment variables that make a second run of `requests_in_flight_hold_what_records_are_counted_at`
+        /// measure one record size, codec and `message.max.bytes`, and a third run host the broker the second produces to.
+        const MEASURE_IN_FLIGHT: &str = "SMELTR_TEST_MEASURE_IN_FLIGHT";
+        const HOST_SLOW_BROKER: &str = "SMELTR_TEST_HOST_SLOW_BROKER";
+
+        /// The test whose further runs measure and host.
+        const IN_FLIGHT_TEST: &str = "io::kafka::tests::in_flight::requests_in_flight_hold_what_records_are_counted_at";
+
+        /// The round trip the hosted broker takes once slowed: longer than any test waits, so every request stays in
+        /// flight.
+        const SLOW_ROUND_TRIP: Duration = Duration::from_secs(300);
+
+        /// How long a measurement waits for its requests to be in flight.
+        const IN_FLIGHT_DEADLINE: Duration = Duration::from_secs(60);
+
+        /// The run of the test that hosts the broker: a mock broker that prints its address, then answers slowly once
+        /// told to on stdin, until stdin closes. A process of its own, so what it holds of the requests it reads is not
+        /// the producer's.
+        fn host_slow_broker() {
+            use std::io::{BufRead, Write};
+            let mock = mock_cluster_with_topic("slow");
+            println!("bootstrap={}", mock.bootstrap_servers());
+            std::io::stdout().flush().unwrap();
+            let mut lines = std::io::stdin().lock().lines();
+            let _ = lines.next();
+            mock.broker_round_trip_time(1, SLOW_ROUND_TRIP).unwrap();
+            println!("slowed");
+            std::io::stdout().flush().unwrap();
+            for _ in lines {}
+        }
+
+        /// What a producer reports: the records its delivery reports have delivered, and the records in requests
+        /// awaiting an answer, as its last statistics said.
+        #[derive(Clone, Default)]
+        struct InFlight {
+            delivered: Arc<std::sync::atomic::AtomicUsize>,
+            waiting: Arc<std::sync::atomic::AtomicI64>,
+        }
+
+        impl ClientContext for InFlight {
+            fn stats(&self, stats: Statistics) {
+                let waiting = stats.brokers.values().map(|b| b.waitresp_msg_cnt).sum();
+                self.waiting.store(waiting, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+
+        impl ProducerContext for InFlight {
+            type DeliveryOpaque = ();
+
+            fn delivery(&self, _: &DeliveryResult<'_>, _: ()) {
+                self.delivered.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+
+        /// Starts this test again in a process of its own, with `env` set to `value` and its stdout piped.
+        fn run_again(env: &str, value: &str, stdin: std::process::Stdio) -> std::process::Child {
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", IN_FLIGHT_TEST, "--nocapture"])
+                .env(env, value)
+                .stdin(stdin)
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap()
+        }
+
+        /// The run of the test that measures: prints the resident memory each record of `value_bytes` takes once 64 MiB
+        /// of them, produced with `codec`, are all in requests a broker has not answered, and what `RecordCost` counts.
+        fn measure_in_flight(value_bytes: usize, codec: &str, message_bytes: usize) {
+            use std::io::{BufRead, Write};
+            use std::sync::atomic::Ordering::Relaxed;
+            let records = (64 << 20) / value_bytes;
+            let value = vec![b'x'; value_bytes];
+            let mut broker = run_again(HOST_SLOW_BROKER, "1", std::process::Stdio::piped());
+            let mut said = std::io::BufReader::new(broker.stdout.take().unwrap()).lines();
+            let mut next_said = |prefix: &str| {
+                said.by_ref()
+                    .map(Result::unwrap)
+                    .find_map(|l| l.strip_prefix(prefix).map(str::to_string))
+                    .unwrap_or_else(|| panic!("the broker never said {prefix:?}"))
+            };
+            let bootstrap = next_said("bootstrap=");
+            let context = InFlight::default();
+            let mut config = ClientConfig::new();
+            config
+                .set("bootstrap.servers", &bootstrap)
+                .set("compression.type", codec)
+                .set("queue.buffering.max.messages", i32::MAX.to_string())
+                .set("queue.buffering.max.kbytes", i32::MAX.to_string())
+                .set("message.timeout.ms", "900000")
+                .set("request.timeout.ms", "900000")
+                .set("statistics.interval.ms", "50")
+                .set("message.max.bytes", message_bytes.to_string());
+            let compression = crate::io::settings::Compression::ALL
+                .into_iter()
+                .find(|c| c.as_property() == codec)
+                .unwrap();
+            let cost = RecordCost::of(&config, compression);
+            let producer: BaseProducer<InFlight> = config.create_with_context(context.clone()).unwrap();
+            let send = |producer: &BaseProducer<InFlight>| {
+                producer
+                    .send(BaseRecord::<(), [u8], ()>::to("slow").payload(&value[..]))
+                    .map_err(|(e, _)| e)
+                    .unwrap()
+            };
+            // One record delivered first, so the producer has the broker's metadata before its answers slow.
+            send(&producer);
+            let deadline = Instant::now() + IN_FLIGHT_DEADLINE;
+            while context.delivered.load(Relaxed) == 0 {
+                assert!(Instant::now() < deadline, "the first record was never delivered");
+                producer.poll(Duration::from_millis(10));
+            }
+            let mut stdin = broker.stdin.take().unwrap();
+            writeln!(stdin, "slow").unwrap();
+            next_said("slowed");
+            let before = resident();
+            for _ in 0..records {
+                send(&producer);
+            }
+            let records_waiting = i64::try_from(records).unwrap();
+            while context.waiting.load(Relaxed) < records_waiting {
+                assert!(
+                    Instant::now() < deadline,
+                    "only {} of {records} records reached a request",
+                    context.waiting.load(Relaxed)
+                );
+                producer.poll(Duration::from_millis(10));
+            }
+            let held = (resident() - before) / records;
+            drop(stdin);
+            broker.kill().unwrap();
+            broker.wait().unwrap();
+            println!("measured={held} counted={}", cost.held(value_bytes, 0));
+        }
+
+        /// A record whose request the broker has not answered holds no more than `RecordCost` counts it at, which is no
+        /// more than twice what it holds, for records small and large, copied into their request or not, compressed or not.
+        /// Each is measured as resident memory, as `per_message_overhead` is, in a run of this test of its own, with the
+        /// broker in another. A librdkafka that holds more per record fails it.
+        #[test]
+        fn requests_in_flight_hold_what_records_are_counted_at() {
+            use std::io::Read;
+            if std::env::var_os(HOST_SLOW_BROKER).is_some() {
+                return host_slow_broker();
+            }
+            if let Ok(case) = std::env::var(MEASURE_IN_FLIGHT) {
+                let [bytes, codec, message_bytes] = case.split(' ').collect::<Vec<_>>()[..] else {
+                    panic!("{case}");
+                };
+                return measure_in_flight(bytes.parse().unwrap(), codec, message_bytes.parse().unwrap());
+            }
+            const MB: usize = 1_000_000;
+            for (bytes, codec, message_bytes) in [
+                (100, "none", MB),
+                (1000, "none", MB),
+                (20_000, "none", MB),
+                (70_000, "none", MB),
+                (1000, "lz4", MB),
+                (20_000, "lz4", MB),
+                (1000, "zstd", MB),
+                (1000, "none", 8 * MB),
+                (70_000, "none", 8 * MB),
+                (1000, "lz4", 8 * MB),
+            ] {
+                let case = format!("{bytes} {codec} {message_bytes}");
+                let mut run = run_again(MEASURE_IN_FLIGHT, &case, std::process::Stdio::null());
+                let mut said = String::new();
+                run.stdout.take().unwrap().read_to_string(&mut said).unwrap();
+                assert!(run.wait().unwrap().success(), "measuring {case} failed: {said}");
+                let line = said.lines().find_map(|l| l.strip_prefix("measured=")).unwrap();
+                let (measured, counted) = line.split_once(" counted=").unwrap();
+                let (measured, counted): (usize, usize) = (measured.parse().unwrap(), counted.parse().unwrap());
+                eprintln!(
+                    "a {bytes}-byte record, {codec}, {message_bytes}-byte limit, in flight holds {measured} bytes, counted at {counted}"
+                );
+                assert!(
+                    measured <= counted,
+                    "a {bytes}-byte record, {codec}, {message_bytes}-byte limit, in flight holds {measured} bytes, where it is counted at {counted}"
+                );
+                assert!(
+                    counted <= 2 * measured,
+                    "a {bytes}-byte record, {codec}, {message_bytes}-byte limit, is counted at {counted} bytes, more than twice the {measured} it holds"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1992,12 +2456,10 @@ mod tests {
 
         let config = KafkaSourceConfig {
             service: crate::io::settings::KafkaService::Kafka,
-            encoding: crate::format::encoding::Encoding::Auto,
             fetch_bytes: 64 * 1024 * 1024,
             brokers: mock.bootstrap_servers(),
             topics: vec!["recovery-topic".to_string()],
             group_id: "recovery-group".to_string(),
-            tls: None,
             start: StartPosition::Earliest,
             stop: None,
             deployed_at: 0,
@@ -2006,7 +2468,7 @@ mod tests {
             props: Default::default(),
             avro: None,
         };
-        let mut source = KafkaSource::new(&config, &Default::default()).unwrap();
+        let mut source = KafkaSource::new(&config, None, &Default::default()).unwrap();
 
         let reason = poll_until_connection_error(&mut source, true, Duration::from_secs(10));
         assert!(
@@ -2027,8 +2489,12 @@ mod tests {
         let mock = mock_cluster_with_topic(topic);
         mock.broker_down(1).unwrap();
 
-        let mut source =
-            KafkaSource::new(&range_config(&mock, &[topic], "range-down-group"), &Default::default()).unwrap();
+        let mut source = KafkaSource::new(
+            &range_config(&mock, &[topic], "range-down-group"),
+            None,
+            &Default::default(),
+        )
+        .unwrap();
         poll_until_connection_error(&mut source, true, Duration::from_secs(10))
             .expect("a source whose broker is down must say so");
         assert!(!source.is_exhausted(), "a range not yet read is not finished");
@@ -2055,6 +2521,7 @@ mod tests {
 
         let mut source = KafkaSource::new(
             &range_config(&mock, &["range-a", "range-b"], "range-two-topics"),
+            None,
             &Default::default(),
         )
         .unwrap();
@@ -2080,8 +2547,8 @@ mod tests {
             .props
             .literal
             .push(("session.timeout.ms".to_string(), "6000".to_string()));
-        let mut first = KafkaSource::new(&config, &Default::default()).unwrap();
-        let mut second = KafkaSource::new(&config, &Default::default()).unwrap();
+        let mut first = KafkaSource::new(&config, None, &Default::default()).unwrap();
+        let mut second = KafkaSource::new(&config, None, &Default::default()).unwrap();
         // Held until each owns a partition, so neither reads what the group is about to hand the other.
         first.block().unwrap();
         second.block().unwrap();
@@ -2125,6 +2592,7 @@ mod tests {
 
         let mut source = KafkaSource::new(
             &range_config(&mock, &[topic], "range-unplaced-group"),
+            None,
             &Default::default(),
         )
         .unwrap();
@@ -2233,7 +2701,7 @@ mod tests {
 
         // Untagged: read on, and tagged from now on.
         produce_to(&mock, topic, 0, 1);
-        let mut source = KafkaSource::new(&config(StartPosition::Latest, 100), &Default::default()).unwrap();
+        let mut source = KafkaSource::new(&config(StartPosition::Latest, 100), None, &Default::default()).unwrap();
         let read = read_and_commit(&mut source, topic, 1);
         assert_eq!(offsets_of(&read, topic, 0), [5], "an untagged commit is read on from");
         drop(source);
@@ -2244,7 +2712,7 @@ mod tests {
 
         // A newer commit with another start: both partitions move there once.
         let moved = "smeltr-start=earliest;at=200";
-        let mut source = KafkaSource::new(&config(StartPosition::Earliest, 200), &Default::default()).unwrap();
+        let mut source = KafkaSource::new(&config(StartPosition::Earliest, 200), None, &Default::default()).unwrap();
         let read = read_and_commit(&mut source, topic, 11);
         assert_eq!(offsets_of(&read, topic, 0), [0, 1, 2, 3, 4, 5]);
         assert_eq!(offsets_of(&read, topic, 1), [0, 1, 2, 3, 4]);
@@ -2260,7 +2728,7 @@ mod tests {
         .enumerate()
         {
             produce_to(&mock, topic, 0, 1);
-            let mut source = KafkaSource::new(&config(start, at), &Default::default()).unwrap();
+            let mut source = KafkaSource::new(&config(start, at), None, &Default::default()).unwrap();
             let read = read_and_commit(&mut source, topic, 1);
             assert_eq!(
                 offsets_of(&read, topic, 0),
@@ -2276,7 +2744,7 @@ mod tests {
         }
 
         // A newer commit, to the end: committed there at once, before any record is read.
-        let mut source = KafkaSource::new(&config(StartPosition::Latest, 400), &Default::default()).unwrap();
+        let mut source = KafkaSource::new(&config(StartPosition::Latest, 400), None, &Default::default()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(30);
         let latest = "smeltr-start=latest;at=400";
         while committed_of(&mock, group, topic, 2) != both(latest, [8, 5]) {
@@ -2324,8 +2792,8 @@ mod tests {
             stop: None,
             ..range_config(&mock, &[topic], "shared-group")
         };
-        let mut a = KafkaSource::open(&config("shared-a"), &Default::default(), &clients).unwrap();
-        let mut b = KafkaSource::open(&config("shared-b"), &Default::default(), &clients).unwrap();
+        let mut a = KafkaSource::open(&config("shared-a"), None, &Default::default(), &clients).unwrap();
+        let mut b = KafkaSource::open(&config("shared-b"), None, &Default::default(), &clients).unwrap();
         assert!(Arc::ptr_eq(&a.client, &b.client), "one configuration, one client");
 
         a.block().unwrap();
@@ -2360,12 +2828,10 @@ mod tests {
     ) -> KafkaSourceConfig {
         KafkaSourceConfig {
             service: crate::io::settings::KafkaService::Kafka,
-            encoding: crate::format::encoding::Encoding::Auto,
             fetch_bytes: 64 * 1024 * 1024,
             brokers: mock.bootstrap_servers(),
             topics: topics.iter().map(|t| t.to_string()).collect(),
             group_id: group.to_string(),
-            tls: None,
             start: StartPosition::Earliest,
             stop: Some(StopPosition::Timestamp(RANGE_STOP)),
             deployed_at: 0,
@@ -2441,6 +2907,121 @@ mod tests {
         producer.flush(Duration::from_secs(10)).unwrap();
     }
 
+    /// How long a source is watched to see that it takes nothing more.
+    const QUIET: Duration = Duration::from_millis(500);
+
+    /// The size of each record `fill_to_cap` produces.
+    const FILL_RECORD_BYTES: usize = 10_000;
+
+    /// Produces `n` records to each of `partitions` partitions of `topic`, then starts a source on them whose reader
+    /// takes nothing, and waits until its inbox is full. Batches fill an inbox to the record that crosses its cap and
+    /// no further: the inbox holds less than the cap plus two records. Returns the mock cluster and the source, which
+    /// reads from it.
+    fn fill_to_cap(
+        topic: &str,
+        partitions: i32,
+        n: usize,
+    ) -> (
+        rdkafka::mocking::MockCluster<'static, rdkafka::producer::DefaultProducerContext>,
+        KafkaSource,
+    ) {
+        let mock = rdkafka::mocking::MockCluster::new(1).unwrap();
+        mock.create_topic(topic, partitions, 1).unwrap();
+        let value = vec![b'x'; FILL_RECORD_BYTES];
+        let producer: BaseProducer = ClientConfig::new()
+            .set("bootstrap.servers", mock.bootstrap_servers())
+            .create()
+            .unwrap();
+        for _ in 0..n {
+            for p in 0..partitions {
+                producer
+                    .send(BaseRecord::<(), [u8]>::to(topic).partition(p).payload(&value))
+                    .unwrap();
+            }
+        }
+        producer.flush(Duration::from_secs(10)).unwrap();
+
+        let mut config = range_config(&mock, &[topic], topic);
+        config.stop = None;
+        // An inbox of about a hundred records, fewer than a batch takes (`FETCH_BATCH`), so the inbox is what ends a
+        // batch.
+        config.fetch_bytes = 2 * 1024 * 1024;
+        let source = KafkaSource::new(&config, None, &Default::default()).unwrap();
+        let cap = source.slot.cap;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while source.slot.held() + FILL_RECORD_BYTES <= cap {
+            assert!(Instant::now() < deadline, "the inbox never filled");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(QUIET);
+        let held = source.slot.held();
+        assert!(
+            held < cap + 2 * FILL_RECORD_BYTES,
+            "the inbox holds {held} bytes, past its cap of {cap} by more than the record that crossed it"
+        );
+        (mock, source)
+    }
+
+    /// Reads everything `fill_to_cap` produced, and checks that the reader read every record of every partition once,
+    /// in its partition's order; that holds because the rest of each batch past the cap was fetched again.
+    fn read_each_record_once(source: &mut KafkaSource, topic: &str, partitions: i32, n: usize) {
+        let total = n * partitions as usize;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut read = Vec::new();
+        while read.len() < total {
+            assert!(Instant::now() < deadline, "read {} of {total}", read.len());
+            read.extend(source.poll_batch(100, 1 << 20, Duration::from_millis(100)).unwrap());
+        }
+        read.extend(source.poll_batch(100, 1 << 20, QUIET).unwrap());
+        let want: Vec<i64> = (0..n as i64).collect();
+        for p in 0..partitions {
+            assert_eq!(
+                offsets_of(&read, topic, p),
+                want,
+                "partition {p}: every record once, in order"
+            );
+        }
+    }
+
+    /// A batch stops filling an inbox at the record that fills it, and the paused partition's lag is still measured.
+    /// The rest of the batch is fetched again.
+    #[test]
+    fn a_batch_fills_an_inbox_to_its_cap_and_its_rest_is_fetched_again() {
+        let topic = "batch-cap";
+        // 4 MB, under the 5 MB of a partition's newest records that the mock broker keeps.
+        let n = 400;
+        let (_mock, mut source) = fill_to_cap(topic, 1, n);
+
+        // Paused and sought back, the partition has no position in librdkafka, and its lag counts from the record after
+        // the one that filled the inbox.
+        let next = source.slot.lock().inbox.back().expect("a full inbox").offset + 1;
+        let deadline = Instant::now() + 2 * LAG_SAMPLE_INTERVAL + Duration::from_secs(5);
+        let lag = loop {
+            assert!(
+                Instant::now() < deadline,
+                "the paused partition's lag was never measured"
+            );
+            if let Some(l) = source.lag().into_iter().find(|l| l.partition.partition == 0) {
+                break l.lag;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        assert_eq!(lag, n as i64 - next, "lag from the record after the inbox's last");
+
+        read_each_record_once(&mut source, topic, 1, n);
+    }
+
+    /// Across partitions, a batch stops filling an inbox at the record that fills it, and the rest of each partition is
+    /// fetched again.
+    #[test]
+    fn a_batch_across_partitions_stops_at_the_cap_and_each_partition_is_fetched_again() {
+        let topic = "batch-cap-partitions";
+        // 1.3 MB a partition, under the 5 MB of a partition's newest records that the mock broker keeps.
+        let n = 130;
+        let (_mock, mut source) = fill_to_cap(topic, 3, n);
+        read_each_record_once(&mut source, topic, 3, n);
+    }
+
     /// The producer's half: a destination whose only broker goes down says so within seconds, not once a record's
     /// `message.timeout.ms` runs out, and says it is reachable again once the broker is back. Nothing is sent, so
     /// the recovery is the statistics callback's, the only one an idle destination has.
@@ -2448,20 +3029,16 @@ mod tests {
     fn a_destination_reports_its_broker_down_and_back_without_sending() {
         let mock = mock_cluster_with_topic("down-topic");
         let mut dest = KafkaDestination::new(
-            &KafkaDestinationConfig {
+            &destination(KafkaDestinationConfig {
                 payload: crate::plan::config::Payload::Record,
                 compression: crate::io::settings::Compression::None,
                 acks: crate::io::settings::Acks::All,
-                stall_after: Duration::from_secs(30),
                 brokers: mock.bootstrap_servers(),
                 default_topic: "down-topic".to_string(),
                 service: crate::io::settings::KafkaService::Kafka,
-                tls: None,
-                buffer_bytes: 64 * 1024 * 1024,
                 props: Default::default(),
                 avro: None,
-            },
-            DestId::new(7),
+            }),
             MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "egress-7"),
             &Default::default(),
         )
@@ -2534,25 +3111,24 @@ mod tests {
         use rdkafka::types::{RDKafkaApiKey, RDKafkaRespErr};
         let mock = mock_cluster_with_topic("failing-topic");
         let mut dest = KafkaDestination::new(
-            &KafkaDestinationConfig {
-                payload: crate::plan::config::Payload::Record,
-                compression: crate::io::settings::Compression::None,
-                acks: crate::io::settings::Acks::All,
+            &DestinationConfig {
                 stall_after: Duration::from_secs(10),
-                brokers: mock.bootstrap_servers(),
-                default_topic: "failing-topic".to_string(),
-                service: crate::io::settings::KafkaService::Kafka,
-                tls: None,
-                buffer_bytes: 64 * 1024 * 1024,
-                // The two records of a batch go in one request, which the injected error answers, however late the
-                // second is queued: `flush` sends them.
-                props: crate::io::settings::KafkaProps {
-                    literal: vec![("linger.ms".to_string(), "1000".to_string())],
-                    ..Default::default()
-                },
-                avro: None,
+                ..destination(KafkaDestinationConfig {
+                    payload: crate::plan::config::Payload::Record,
+                    compression: crate::io::settings::Compression::None,
+                    acks: crate::io::settings::Acks::All,
+                    brokers: mock.bootstrap_servers(),
+                    default_topic: "failing-topic".to_string(),
+                    service: crate::io::settings::KafkaService::Kafka,
+                    // The two records of a batch go in one request, which the injected error answers, however late the
+                    // second is queued: `flush` sends them.
+                    props: crate::io::settings::KafkaProps {
+                        literal: vec![("linger.ms".to_string(), "1000".to_string())],
+                        ..Default::default()
+                    },
+                    avro: None,
+                })
             },
-            DestId::new(7),
             MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "egress-7"),
             &Default::default(),
         )
@@ -2592,26 +3168,28 @@ mod tests {
     fn the_queue_holds_no_more_than_the_buffer_counting_each_record() {
         let mock = mock_cluster_with_topic("full-topic");
         let value = [b'x'; 1000];
-        let fits = 100;
         let mut dest = KafkaDestination::new(
-            &KafkaDestinationConfig {
-                payload: crate::plan::config::Payload::Record,
-                compression: crate::io::settings::Compression::None,
-                acks: crate::io::settings::Acks::All,
+            &DestinationConfig {
                 stall_after: Duration::from_secs(1),
-                brokers: mock.bootstrap_servers(),
-                default_topic: "full-topic".to_string(),
-                service: crate::io::settings::KafkaService::Kafka,
-                tls: None,
-                buffer_bytes: 2 * fits * held_bytes(value.len(), 0),
-                props: Default::default(),
-                avro: None,
+                buffer_bytes: 2 * 100 * uncompressed().held(value.len(), 0),
+                ..destination(KafkaDestinationConfig {
+                    payload: crate::plan::config::Payload::Record,
+                    compression: crate::io::settings::Compression::None,
+                    acks: crate::io::settings::Acks::All,
+                    brokers: mock.bootstrap_servers(),
+                    default_topic: "full-topic".to_string(),
+                    service: crate::io::settings::KafkaService::Kafka,
+                    props: Default::default(),
+                    avro: None,
+                })
             },
-            DestId::new(7),
             MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "egress-7"),
             &Default::default(),
         )
         .unwrap();
+        // The destination sizes its requests from what its broker allows, which `uncompressed` does not know.
+        let fits = dest.budget / dest.cost.held(value.len(), 0);
+        assert!(fits >= 50, "{fits}");
         mock.broker_down(1).unwrap();
         let queued = (0..10 * fits)
             .take_while(|_| dest.produce(0, OutgoingRecord::new(&value)).is_ok())
@@ -2619,10 +3197,111 @@ mod tests {
         assert_eq!(queued, fits);
         assert_eq!(
             dest.held.load(std::sync::atomic::Ordering::Relaxed),
-            fits * held_bytes(value.len(), 0)
+            fits * dest.cost.held(value.len(), 0)
         );
         let refused = dest.produce(0, OutgoingRecord::new(&value)).unwrap_err();
         assert!(refused.message.contains("not draining"), "{}", refused.message);
+    }
+
+    /// Lends up to `limit` bytes, and counts what it has lent.
+    struct Limit {
+        limit: usize,
+        lent: std::sync::atomic::AtomicUsize,
+    }
+
+    impl crate::io::Lender for Limit {
+        fn take_sender(&self) -> bool {
+            true
+        }
+
+        fn take(&self, bytes: usize, forced: bool) -> bool {
+            use std::sync::atomic::Ordering::Relaxed;
+            self.lent
+                .try_update(Relaxed, Relaxed, |n| {
+                    (forced || n + bytes <= self.limit).then_some(n + bytes)
+                })
+                .is_ok()
+        }
+
+        fn give(&self, bytes: usize) {
+            self.lent.fetch_sub(bytes, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// How long a lent destination's records may take to be delivered and given back.
+    const GIVEN_BACK_WITHIN: Duration = Duration::from_secs(10);
+
+    /// A lent destination borrows what a batch's records cost before queuing any, and gives each back once it is
+    /// delivered, or at once when it is refused. A batch the lender will not lend for waits, and fails as a full queue
+    /// does, though the destination's own budget has room.
+    #[test]
+    fn a_lent_destination_borrows_a_batch_and_gives_it_back_as_it_is_delivered() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mock = mock_cluster_with_topic("lent-topic");
+        let mut dest = KafkaDestination::new(
+            &DestinationConfig {
+                stall_after: Duration::from_secs(1),
+                buffer_bytes: 1 << 20,
+                ..destination(KafkaDestinationConfig {
+                    payload: crate::plan::config::Payload::Record,
+                    compression: crate::io::settings::Compression::None,
+                    acks: crate::io::settings::Acks::All,
+                    brokers: mock.bootstrap_servers(),
+                    default_topic: "lent-topic".to_string(),
+                    service: crate::io::settings::KafkaService::Kafka,
+                    props: Default::default(),
+                    avro: None,
+                })
+            },
+            MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "egress-7"),
+            &Default::default(),
+        )
+        .unwrap();
+        let cost = dest.cost.held(1, 0);
+        let lender = Arc::new(Limit {
+            limit: 3 * cost,
+            lent: Default::default(),
+        });
+        dest.lend(lender.clone());
+        let rows =
+            |n: usize| -> Vec<OwnedRecord> { (0..n).map(|_| OwnedRecord::from(&OutgoingRecord::new(b"x"))).collect() };
+        let given_back = |dest: &mut KafkaDestination| {
+            let deadline = Instant::now() + GIVEN_BACK_WITHIN;
+            while lender.lent.load(Relaxed) > 0 {
+                assert!(Instant::now() < deadline, "{} still lent", lender.lent.load(Relaxed));
+                dest.poll_completions().unwrap();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+
+        dest.send(1, Cow::Owned(rows(3))).unwrap();
+        given_back(&mut dest);
+
+        let too_large = vec![1u8; 2_000_000];
+        let (_, rejections) = dest
+            .send(2, Cow::Owned(vec![OwnedRecord::from(&OutgoingRecord::new(&too_large))]))
+            .unwrap();
+        assert_eq!(rejections.len(), 1, "larger than the broker takes");
+        assert_eq!(
+            lender.lent.load(Relaxed),
+            0,
+            "what was not queued is given back at once"
+        );
+
+        mock.broker_down(1).unwrap();
+        dest.send(3, Cow::Owned(rows(3))).unwrap();
+        assert_eq!(
+            lender.lent.load(Relaxed),
+            3 * cost,
+            "a batch borrows what its records cost"
+        );
+        let refused = dest.send(4, Cow::Owned(rows(1))).unwrap_err();
+        assert!(refused.message.contains("not draining"), "{}", refused.message);
+        assert_eq!(
+            lender.lent.load(Relaxed),
+            3 * cost,
+            "a batch that could not borrow holds nothing"
+        );
     }
 
     /// Produces `n` one-byte records to `topic` on `mock` and waits for every delivery.
@@ -2653,12 +3332,10 @@ mod tests {
 
         let config = KafkaSourceConfig {
             service: crate::io::settings::KafkaService::Kafka,
-            encoding: crate::format::encoding::Encoding::Auto,
             fetch_bytes: 64 * 1024 * 1024,
             brokers: mock.bootstrap_servers(),
             topics: vec![topic.to_string()],
             group_id: "lag-group".to_string(),
-            tls: None,
             start: StartPosition::Earliest,
             stop: None,
             deployed_at: 0,
@@ -2667,7 +3344,7 @@ mod tests {
             props: Default::default(),
             avro: None,
         };
-        let mut source = KafkaSource::new(&config, &Default::default()).unwrap();
+        let mut source = KafkaSource::new(&config, None, &Default::default()).unwrap();
 
         // Read the first three, commit only the first, then block: everything produced from here on is unread, and the
         // two read but not committed are not lag.
@@ -2712,12 +3389,10 @@ mod tests {
         let mock = mock_cluster_with_topic("drop-topic");
         let config = KafkaSourceConfig {
             service: crate::io::settings::KafkaService::Kafka,
-            encoding: crate::format::encoding::Encoding::Auto,
             fetch_bytes: 64 * 1024 * 1024,
             brokers: mock.bootstrap_servers(),
             topics: vec!["drop-topic".to_string()],
             group_id: "drop-group".to_string(),
-            tls: None,
             start: StartPosition::Earliest,
             stop: None,
             deployed_at: 0,
@@ -2726,7 +3401,7 @@ mod tests {
             props: Default::default(),
             avro: None,
         };
-        let mut source = KafkaSource::new(&config, &Default::default()).unwrap();
+        let mut source = KafkaSource::new(&config, None, &Default::default()).unwrap();
         let _ = source.poll_batch(10, 1_000_000, Duration::from_millis(300));
         let consumer = Arc::downgrade(&source.client.consumer());
 
@@ -2752,12 +3427,10 @@ mod tests {
 
         let config = KafkaSourceConfig {
             service: crate::io::settings::KafkaService::Kafka,
-            encoding: crate::format::encoding::Encoding::Auto,
             fetch_bytes: 64 * 1024 * 1024,
             brokers: mock.bootstrap_servers(),
             topics: vec!["idle-topic".to_string()],
             group_id: "idle-group".to_string(),
-            tls: None,
             start: StartPosition::Earliest,
             stop: None,
             deployed_at: 0,
@@ -2766,7 +3439,7 @@ mod tests {
             props: Default::default(),
             avro: None,
         };
-        let mut source = KafkaSource::new(&config, &Default::default()).unwrap();
+        let mut source = KafkaSource::new(&config, None, &Default::default()).unwrap();
 
         for _ in 0..10 {
             let batch = source.poll_batch(10, 1_000_000, Duration::from_millis(300)).unwrap();
@@ -2789,20 +3462,16 @@ mod tests {
         let mock = mock_cluster_with_topic("stats-topic");
         let registry = Arc::new(Metrics::new());
         let mut dest = KafkaDestination::new(
-            &KafkaDestinationConfig {
+            &destination(KafkaDestinationConfig {
                 payload: crate::plan::config::Payload::Record,
                 compression: crate::io::settings::Compression::None,
                 acks: crate::io::settings::Acks::All,
-                stall_after: Duration::from_secs(30),
                 brokers: mock.bootstrap_servers(),
                 default_topic: "stats-topic".to_string(),
                 service: crate::io::settings::KafkaService::Kafka,
-                tls: None,
-                buffer_bytes: 64 * 1024 * 1024,
                 props: Default::default(),
                 avro: None,
-            },
-            DestId::new(7),
+            }),
             MetricsHandle::new(registry.clone(), "egress-7"),
             &Default::default(),
         )
@@ -2846,12 +3515,10 @@ mod tests {
         let mock = mock_cluster_with_topic("commit-topic");
         let config = KafkaSourceConfig {
             service: crate::io::settings::KafkaService::Kafka,
-            encoding: crate::format::encoding::Encoding::Auto,
             fetch_bytes: 64 * 1024 * 1024,
             brokers: mock.bootstrap_servers(),
             topics: vec!["commit-topic".to_string()],
             group_id: "commit-group".to_string(),
-            tls: None,
             start: StartPosition::Earliest,
             stop: None,
             deployed_at: 0,
@@ -2860,7 +3527,7 @@ mod tests {
             props: Default::default(),
             avro: None,
         };
-        let mut source = KafkaSource::new(&config, &Default::default()).unwrap();
+        let mut source = KafkaSource::new(&config, None, &Default::default()).unwrap();
 
         // Joining the group is what makes the partition this consumer's to commit.
         let deadline = Instant::now() + Duration::from_secs(20);
@@ -2956,12 +3623,10 @@ mod tests {
     fn poll_batch_against_a_broker_that_does_not_resolve_reports_the_reason() {
         let config = KafkaSourceConfig {
             service: crate::io::settings::KafkaService::Kafka,
-            encoding: crate::format::encoding::Encoding::Auto,
             fetch_bytes: 64 * 1024 * 1024,
             brokers: "kafka-nowhere.invalid:9092".to_string(),
             topics: vec!["a-topic".to_string()],
             group_id: "a-group".to_string(),
-            tls: None,
             start: StartPosition::Earliest,
             stop: None,
             deployed_at: 0,
@@ -2970,7 +3635,7 @@ mod tests {
             props: Default::default(),
             avro: None,
         };
-        let mut source = KafkaSource::new(&config, &Default::default()).unwrap();
+        let mut source = KafkaSource::new(&config, None, &Default::default()).unwrap();
         assert_eq!(
             source.connection_error(),
             None,

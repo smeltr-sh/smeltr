@@ -43,7 +43,8 @@ use tokio_util::bytes::Bytes;
 use super::avro::container::AvroFormat;
 use super::csv::CsvFormat;
 use super::files::{
-    CommitError, Committer, DataFile, FileConfig, FileDestination, FileFormat, ParquetFormat, Partition, Partitioner,
+    CodecBytes, CommitError, Committer, DataFile, FileConfig, FileDestination, FileFormat, ParquetFormat, Partition,
+    Partitioner,
 };
 use super::http::percent_encode;
 use super::lines::LineFormat;
@@ -51,11 +52,11 @@ use super::parquet::Schema;
 use super::{IoError, OwnedRecord};
 use crate::core::column::DataType;
 use crate::format::json_scan::{Next, Reader};
+use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{
-    AssumedRole, AzureAccess, AzureCredential, AzureStore, Cloud, Compression, GcsAccess, GcsStore, ObjectFormat,
-    ObjectsDestinationConfig, Records, S3Access, S3Store, Tls,
+    AssumedRole, AzureAccess, AzureCredential, AzureStore, Cloud, Compression, DestinationConfig, GcsAccess, GcsStore,
+    ObjectFormat, ObjectsDestinationConfig, Records, S3Access, S3Store, Tls,
 };
-use crate::topology::secrets::HeldSecrets;
 
 /// The placeholders a configured prefix may hold, each filled from the write time.
 const PLACEHOLDERS: [char; 5] = ['Y', 'm', 'd', 'H', 'M'];
@@ -208,33 +209,78 @@ fn key_of(prefix: &str, id: &str, extension: &str) -> String {
     format!("{prefix}{id}.{extension}")
 }
 
-/// Opens `c` as a live destination, named `name` in its log lines, on an object store client and a runtime that it
-/// owns. `secrets` holds the credentials the client signs with. `records` is what each route writes, which the
-/// formats that write columns need.
+/// Opens destination `d` with its kind's settings `c`, on an object store client and a runtime that it owns; it names
+/// itself `d` in its log lines. `secrets` holds the credentials the client signs with. `records` is what
+/// each route writes, which the formats that write columns need.
 pub(crate) fn open(
     c: &ObjectsDestinationConfig,
-    name: &str,
+    d: &DestinationConfig,
     records: Option<&Records>,
     secrets: &HeldSecrets,
 ) -> Result<Box<dyn super::Destination>, IoError> {
     let runtime = runtime()?;
-    let store = store(c, secrets, &runtime)?;
+    let store = store(c, d, secrets, &runtime)?;
     Ok(Box::new(
-        destination(c, name, records, store, runtime).map_err(IoError::transient)?,
+        destination(c, d, records, store, runtime).map_err(IoError::transient)?,
     ))
 }
 
-/// An object store destination: the file destination writing `config`'s files into `store`, whose requests run on
-/// `runtime`. `records` is what a Parquet, Avro or CSV destination writes, route by route (`CompiledTopology::records`); a row from
-/// a route not in it is refused. The line formats write every route's rows alike and do not read it.
+/// Destination `d` with its kind's settings `config`: the file destination writing its files into `store`, whose
+/// requests run on `runtime`. `records` is what a Parquet, Avro or CSV destination writes, route by route
+/// (`CompiledTopology::records`); a row from a route not in it is refused. The line formats write every route's rows
+/// alike and do not read it.
 pub fn destination(
     config: &ObjectsDestinationConfig,
-    subject: &str,
+    d: &DestinationConfig,
     records: Option<&Records>,
     store: Arc<dyn ObjectStore>,
     runtime: Arc<tokio::runtime::Runtime>,
 ) -> Result<FileDestination, String> {
-    let (format, part_of): (Arc<dyn FileFormat>, _) = match &config.format {
+    let (format, part_of) = format(config, records)?;
+    let files = FileConfig {
+        format,
+        partitioner: Arc::new(ObjectsPartitioner {
+            prefix: config.prefix.clone(),
+            part_of,
+        }),
+        commit_interval: config.file_interval,
+        max_file_bytes: config.max_object_bytes,
+        take_bytes: crate::io::files::TAKE_BYTES,
+        buffer_bytes: d.buffer_bytes,
+        stall_after: d.stall_after,
+        attributes: attributes(
+            content_type(&config.format, config.compression),
+            config.storage_class.as_deref(),
+        ),
+        parts_in_flight: config.in_flight,
+        encoders: crate::startup_config::worker_thread_limit(),
+    };
+    FileDestination::new(
+        cloud_name(&config.cloud),
+        &d.name,
+        files,
+        store,
+        runtime,
+        Box::new(ObjectsCommitter {
+            extension: extension(&config.format, config.compression),
+        }),
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// The bytes the codecs of `config`'s files hold. The leader checks the destination's buffer against them before it
+/// deploys.
+pub fn codec_bytes(config: &ObjectsDestinationConfig, records: Option<&Records>) -> Result<CodecBytes, String> {
+    Ok(format(config, records)?.0.codec_bytes())
+}
+
+/// The format `config`'s files are written in, and for Parquet, Avro and CSV each route's record as its index in the
+/// format's schemas (`ObjectsPartitioner::part_of`).
+fn format(
+    config: &ObjectsDestinationConfig,
+    records: Option<&Records>,
+) -> Result<(Arc<dyn FileFormat>, Option<PartOf>), String> {
+    Ok(match &config.format {
         format if format.writes_columns() => {
             let mut types: Vec<&DataType> = Vec::new();
             let mut part_of = HashMap::new();
@@ -258,45 +304,19 @@ pub fn destination(
             (format, Some(part_of))
         }
         lines => (Arc::new(LineFormat::new(lines.clone(), config.compression)), None),
-    };
-    let files = FileConfig {
-        format,
-        partitioner: Arc::new(ObjectsPartitioner {
-            prefix: config.prefix.clone(),
-            part_of,
-        }),
-        commit_interval: config.file_interval,
-        max_file_bytes: config.max_object_bytes,
-        take_bytes: crate::io::files::TAKE_BYTES,
-        buffer_bytes: config.buffer_bytes,
-        stall_after: config.stall_after,
-        attributes: attributes(
-            content_type(&config.format, config.compression),
-            config.storage_class.as_deref(),
-        ),
-        parts_in_flight: config.in_flight,
-        encoders: crate::startup_config::worker_thread_limit(),
-    };
-    Ok(FileDestination::new(
-        cloud_name(&config.cloud),
-        subject,
-        files,
-        store,
-        runtime,
-        Box::new(ObjectsCommitter {
-            extension: extension(&config.format, config.compression),
-        }),
-    ))
+    })
 }
 
 /// A row's partition: the prefix its file goes under, and for Parquet, Avro and CSV its record's part.
 struct ObjectsPartitioner {
     /// The configured prefix, before its placeholders are filled.
     prefix: String,
-    /// Each route's record, as its index in the destination's schemas: routes writing one record share files. `None`
-    /// for the line formats, whose files take every route's rows.
-    part_of: Option<HashMap<Option<u32>, usize>>,
+    /// `None` for the line formats, whose files take every route's rows.
+    part_of: Option<PartOf>,
 }
+
+/// Each route's record, as its index in the destination's schemas: routes whose record types are equal share files.
+type PartOf = HashMap<Option<u32>, usize>;
 
 impl Partitioner for ObjectsPartitioner {
     fn partition(&self, row: &OwnedRecord) -> Result<Partition, String> {
@@ -349,21 +369,22 @@ pub fn runtime() -> Result<Arc<tokio::runtime::Runtime>, IoError> {
         .map_err(|e| IoError::transient(format!("object store: could not start its runtime: {e}")))
 }
 
-/// The bucket `config` names, signed with what it says to sign with. A credential this worker cannot obtain is an
-/// error here, never a client that silently signs with something else.
+/// The bucket `config` names, signed with what it says to sign with, over `d`'s TLS. A credential this worker cannot
+/// obtain is an error here, never a client that silently signs with something else.
 ///
 /// Every cloud goes through the one [`Connector`], so the same TLS, and plain HTTP only to an address the bundle
 /// names as http://.
 pub fn store(
     config: &ObjectsDestinationConfig,
+    d: &DestinationConfig,
     secrets: &HeldSecrets,
     runtime: &tokio::runtime::Runtime,
 ) -> Result<Arc<dyn ObjectStore>, IoError> {
     let connector = Connector {
-        tls: client_config(config.tls.as_ref(), secrets)?,
+        tls: client_config(d.tls.as_ref(), secrets)?,
     };
     let retry = object_store::RetryConfig {
-        retry_timeout: config.stall_after,
+        retry_timeout: d.stall_after,
         ..object_store::RetryConfig::default()
     };
     // Building does no I/O, but `object_store` expects to be inside a runtime when its client is made.

@@ -32,35 +32,41 @@ impl FileFormat for LineFormat {
                 unreachable!("`LineFormat::new` refuses {:?}", self.format)
             }
             ObjectFormat::Ndjson | ObjectFormat::Json => row.value.trim_ascii().to_vec(),
-            ObjectFormat::Text { .. } => row.value.clone(),
-            ObjectFormat::Bytes { newlines, .. } => match newlines {
-                Newlines::Escape => escape_line(&row.value),
-                Newlines::Refuse if row.value.iter().any(|b| matches!(b, b'\n' | b'\r')) => {
-                    return Err("it holds a line break, which this bytes object refuses".into());
-                }
-                Newlines::Refuse => row.value.clone(),
-            },
+            ObjectFormat::Text { newlines, .. } | ObjectFormat::Bytes { newlines, .. } => {
+                one_line(&row.value, *newlines)?
+            }
         };
         Ok(FileRow::Line(line))
     }
 
     fn open(&self, _partition: &Partition) -> Box<dyn FileEncoder> {
-        Box::new(LineEncoder::open(self.format == ObjectFormat::Json, self.compression))
+        let joiner = if self.format == ObjectFormat::Json {
+            Joiner::JsonArray
+        } else {
+            Joiner::Lines
+        };
+        Box::new(LineEncoder::open(joiner, self.compression))
+    }
+
+    fn codec_bytes(&self) -> super::files::CodecBytes {
+        super::files::CodecBytes {
+            file: super::files::stream_codec_bytes(self.compression),
+            encoder: 0,
+        }
     }
 }
 
 /// A new file of lines, compressed as one stream, opening with `header`. A format that renders its own lines
 /// (`io::csv`) admits them as `FileRow::Line`.
 pub(crate) fn encoder(compression: Compression, header: &[u8]) -> Box<dyn FileEncoder> {
-    let mut encoder = LineEncoder::open(false, compression);
+    let mut encoder = LineEncoder::open(Joiner::Lines, compression);
     encoder.put(header);
     Box::new(encoder)
 }
 
 /// One file of lines being written.
 struct LineEncoder {
-    /// The lines are one JSON array's elements.
-    json: bool,
+    joiner: Joiner,
     stream: Stream,
     rows: u64,
     /// Bytes already handed out by `take`.
@@ -74,9 +80,9 @@ struct LineEncoder {
 }
 
 impl LineEncoder {
-    fn open(json: bool, compression: Compression) -> LineEncoder {
+    fn open(joiner: Joiner, compression: Compression) -> LineEncoder {
         LineEncoder {
-            json,
+            joiner,
             stream: Stream::open(compression),
             rows: 0,
             taken: 0,
@@ -98,13 +104,8 @@ impl FileEncoder for LineEncoder {
             let FileRow::Line(line) = row else {
                 unreachable!("a line format admits only lines")
             };
-            if self.json {
-                self.put(if self.rows == 0 { b"[" } else { b"," });
-                self.put(line);
-            } else {
-                self.put(line);
-                self.put(b"\n");
-            }
+            let joiner = self.joiner;
+            joiner.row(self.rows, line, |bytes| self.put(bytes));
             self.rows += 1;
             self.row_bytes_since_take += row.bytes();
         }
@@ -141,12 +142,11 @@ impl FileEncoder for LineEncoder {
     }
 
     fn finish(mut self: Box<Self>) -> (Vec<u8>, Option<ParquetMetaData>) {
-        if self.json {
-            // An empty array still opens.
-            if self.rows == 0 {
-                self.put(b"[");
-            }
-            self.put(b"]\n");
+        let joiner = self.joiner;
+        joiner.end(self.rows, |bytes| self.put(bytes));
+        // A file of one JSON array ends its line, as a file of lines does.
+        if joiner == Joiner::JsonArray {
+            self.put(b"\n");
         }
         (self.stream.finish(), None)
     }
@@ -241,8 +241,55 @@ impl Stream {
     }
 }
 
+/// How rows are joined: one per line, or as the elements of one JSON array. A file takes its rows as they stream, an
+/// HTTP request all at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Joiner {
+    Lines,
+    JsonArray,
+}
+
+impl Joiner {
+    /// Hands `put` the row at `index`, counting from 0, with what goes around it.
+    pub(crate) fn row(self, index: u64, row: &[u8], mut put: impl FnMut(&[u8])) {
+        match self {
+            Joiner::Lines => {
+                put(row);
+                put(b"\n");
+            }
+            Joiner::JsonArray => {
+                put(if index == 0 { b"[" } else { b"," });
+                put(row);
+            }
+        }
+    }
+
+    /// Hands `put` what ends a body of `rows` rows. An empty array still opens.
+    pub(crate) fn end(self, rows: u64, mut put: impl FnMut(&[u8])) {
+        match self {
+            Joiner::Lines => {}
+            Joiner::JsonArray => put(if rows == 0 { b"[]" } else { b"]" }),
+        }
+    }
+}
+
+/// `value` as one line, as `newlines` says: escaped by `escape_line`, or refused when it holds a line break.
+pub(crate) fn one_line(value: &[u8], newlines: Newlines) -> Result<Vec<u8>, String> {
+    match newlines {
+        Newlines::Escape => Ok(escape_line(value)),
+        Newlines::Refuse if memchr::memchr2(b'\n', b'\r', value).is_some() => {
+            Err("it holds a line break, which this destination refuses".into())
+        }
+        Newlines::Refuse => Ok(value.to_vec()),
+    }
+}
+
 /// `bytes` kept to one line: `\` becomes `\\`, a newline `\n` and a carriage return `\r`.
 fn escape_line(bytes: &[u8]) -> Vec<u8> {
+    // Most rows hold none of `\`, newline and carriage return, and are copied whole.
+    if memchr::memchr3(b'\\', b'\n', b'\r', bytes).is_none() {
+        return bytes.to_vec();
+    }
     let mut line = Vec::with_capacity(bytes.len());
     for &b in bytes {
         match b {
@@ -304,7 +351,7 @@ mod tests {
             Compression::Lz4(0),
         ] {
             let before = crate::core::buffer::allocated_bytes();
-            let mut encoder = LineEncoder::open(false, codec);
+            let mut encoder = LineEncoder::open(Joiner::Lines, codec);
             // A first line longer than any lz4 block: lz4_flex, left to size its block by the first write, would take
             // 4 MiB.
             encoder.put(&line.repeat(1024));
@@ -328,8 +375,8 @@ mod tests {
                 "{codec:?} holds {held} bytes, said {said}"
             );
         }
-        assert_eq!(LineEncoder::open(false, Compression::None).codec_bytes(), 0);
-        let zstd = |level| LineEncoder::open(false, Compression::Zstd(level)).codec_bytes();
+        assert_eq!(LineEncoder::open(Joiner::Lines, Compression::None).codec_bytes(), 0);
+        let zstd = |level| LineEncoder::open(Joiner::Lines, Compression::Zstd(level)).codec_bytes();
         assert_eq!(zstd(3), crate::io::files::zstd_bytes(3, None));
         assert!(
             zstd(3) > 1 << 20 && zstd(19) > 16 * zstd(3),
@@ -415,7 +462,7 @@ mod tests {
     #[test]
     fn every_format_frames_its_lines_through_every_codec() {
         let values: [&[u8]; 4] = [b" {\"a\":1}\n", b"{\"b\":2}", b"{\"c\":\"x y\"}\t", b"{}"];
-        let text: [&[u8]; 4] = [b" one", b"two ", b"", b"four"];
+        let text: [&[u8]; 4] = [b" one", b"two\nlines ", b"", b"c:\\four"];
         let bytes: [&[u8]; 4] = [b"a\nb", b"c\\d", b"\r", b"\xff\x00"];
         let field: std::sync::Arc<str> = "f".into();
         let cases: Vec<Case> = vec![
@@ -430,9 +477,20 @@ mod tests {
                 b"[{\"a\":1},{\"b\":2},{\"c\":\"x y\"},{}]\n",
             ),
             (
-                ObjectFormat::Text { field: field.clone() },
+                ObjectFormat::Text {
+                    field: field.clone(),
+                    newlines: Newlines::Escape,
+                },
                 &text,
-                b" one\ntwo \n\nfour\n",
+                b" one\ntwo\\nlines \n\nc:\\\\four\n",
+            ),
+            (
+                ObjectFormat::Text {
+                    field: field.clone(),
+                    newlines: Newlines::Refuse,
+                },
+                &[b"plain", b"c:\\d", b"\t", b""],
+                b"plain\nc:\\d\n\t\n\n",
             ),
             (
                 ObjectFormat::Bytes {
@@ -472,17 +530,24 @@ mod tests {
     }
 
     #[test]
-    fn a_bytes_row_with_a_line_break_is_refused_when_newlines_refuse() {
-        let lines = LineFormat::new(
-            ObjectFormat::Bytes {
-                field: "f".into(),
+    fn a_row_with_a_line_break_is_refused_when_newlines_refuse() {
+        let field: std::sync::Arc<str> = "f".into();
+        let formats = [
+            ObjectFormat::Text {
+                field: field.clone(),
                 newlines: Newlines::Refuse,
             },
-            Compression::None,
-        );
-        for value in [&b"a\nb"[..], b"a\rb"] {
-            let refused = lines.admit(&record(value), &partition()).unwrap_err();
-            assert_eq!(refused, "it holds a line break, which this bytes object refuses");
+            ObjectFormat::Bytes {
+                field,
+                newlines: Newlines::Refuse,
+            },
+        ];
+        for format in formats {
+            let lines = LineFormat::new(format, Compression::None);
+            for value in [&b"a\nb"[..], b"a\rb"] {
+                let refused = lines.admit(&record(value), &partition()).unwrap_err();
+                assert_eq!(refused, "it holds a line break, which this destination refuses");
+            }
         }
     }
 

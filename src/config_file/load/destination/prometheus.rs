@@ -6,8 +6,9 @@ use std::collections::BTreeMap;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PrometheusDestinationDto {
-    /// The whole address each request is POSTed to.
-    url: String,
+    /// The whole address each request is POSTed to, and each zone's.
+    #[serde(flatten)]
+    address: AddressDto,
     /// `"1.0"` (default) or `"2.0"`.
     #[serde(default, skip_serializing_if = "RemoteWriteVersionDto::is_default")]
     version: RemoteWriteVersionDto,
@@ -36,7 +37,7 @@ pub struct PrometheusDestinationDto {
 impl DestinationSpec for PrometheusDestinationDto {
     fn check(&self, d: &DestinationDto, errors: &mut ItemErrors<'_>) {
         let Self {
-            url,
+            address,
             version: _,
             headers,
             credentials,
@@ -50,9 +51,7 @@ impl DestinationSpec for PrometheusDestinationDto {
         check_http_delivery(
             &HttpDelivery {
                 id: &d.id,
-                url,
-                url_field: "url",
-                zone_urls: None,
+                address: Addressed::Zoned(address),
                 request_field: "maxRequestBytes",
                 tls,
                 in_flight: Some(*in_flight),
@@ -75,37 +74,34 @@ impl DestinationSpec for PrometheusDestinationDto {
         );
     }
 
-    fn to_kind(&self, of: &str) -> DestinationKind {
+    fn to_kind(&self) -> DestinationKind {
         let Self {
             unknown: _,
-            url,
+            address,
             version,
             headers,
             credentials,
-            tls,
+            tls: _,
             in_flight,
             max_request_bytes,
             buffer_bytes,
-            stall_after_secs,
+            stall_after_secs: _,
         } = self;
         DestinationKind::Prometheus(PrometheusDestinationConfig {
-            url: url.trim().to_string(),
+            address: address.to_address(),
             version: match version {
                 RemoteWriteVersionDto::V1 => RemoteWriteVersion::V1,
                 RemoteWriteVersionDto::V2 => RemoteWriteVersion::V2,
             },
             headers: headers.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
             credentials: credentials.iter().map(|(k, r)| (k.clone(), to_secret_ref(r))).collect(),
-            tls: to_tls(tls, of, Side::Client),
             in_flight: in_flight.start(affords(*buffer_bytes, max_request_bytes.0)),
             max_request_bytes: max_request_bytes.0,
-            buffer_bytes: effective_buffer_bytes(*buffer_bytes, max_request_bytes.0),
-            stall_after: std::time::Duration::from_secs(stall_after_secs.0),
         })
     }
 
     fn urls(&self) -> Vec<(&'static str, &str)> {
-        vec![("url", &self.url)]
+        self.address.urls().collect()
     }
 
     fn secrets(&self) -> Vec<(&'static str, &SecretRefDto)> {
@@ -122,5 +118,13 @@ impl DestinationSpec for PrometheusDestinationDto {
 
     fn states_buffer(&self) -> bool {
         self.buffer_bytes.is_some()
+    }
+
+    fn stall_after(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.stall_after_secs.0)
+    }
+
+    fn buffer_bytes(&self) -> usize {
+        effective_buffer_bytes(self.buffer_bytes, self.max_request_bytes.0)
     }
 }

@@ -11,9 +11,9 @@ use crate::live;
 
 use std::time::{Duration, Instant};
 
+use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{Api, ApiSourceConfig, ListStart, OktaLogsConfig, OktaSignIn, SecretRef, SourceKind};
 use smeltr::io::{Progress, Source, build_source};
-use smeltr::topology::secrets::HeldSecrets;
 
 /// A PEM key, or one in base64 on a line, as an environment variable can hold it.
 fn pem(value: &str) -> String {
@@ -47,12 +47,11 @@ fn okta(org: &str, sign_in: OktaSignIn, secrets: &HeldSecrets) -> Box<dyn Source
             sign_in,
             start: ListStart::Everything,
         }),
-        tls: None,
         poll_interval: Duration::from_secs(3600),
     });
     let registry = std::sync::Arc::new(smeltr::metrics::Metrics::new());
     let subjects = std::sync::Arc::new(smeltr::metrics::Subjects::default());
-    build_source(&kind, &registry, &subjects, secrets, None).expect("opens")
+    build_source(&crate::harness::source(kind), &registry, &subjects, secrets, None).expect("opens")
 }
 
 /// Okta's pages read in order. The source resumes at a first page of two events, so the pages it then follows are

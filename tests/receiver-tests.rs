@@ -11,13 +11,14 @@ use crate::live;
 use crate::harness::receiver::{free_loopback, poll_until};
 use crate::harness::{wait_for, wait_until};
 use smeltr::heartbeat::pasted_from;
+use smeltr::io::framing::Framing;
 use smeltr::io::line_breaker::LineBreaker;
+use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
-    ApiRecords, HecReceiverConfig, HttpReceiverConfig, Receiver, ReceiverConfig, SecretRef, SourceKind, Tls,
+    HecReceiverConfig, HttpReceiverConfig, Receiver, ReceiverConfig, SecretRef, SourceConfig, SourceKind, Tls,
 };
 use smeltr::io::{CommitMap, Source, SourceRecord, TopicPartition, build_source};
 use smeltr::plan::fields::Signal;
-use smeltr::topology::secrets::HeldSecrets;
 
 /// How long a test waits for what it expects.
 const WITHIN: Duration = Duration::from_secs(5);
@@ -40,28 +41,36 @@ fn token() -> SecretRef {
 }
 
 fn open(config: ReceiverConfig, secrets: &HeldSecrets) -> Box<dyn Source> {
-    let registry = Arc::new(smeltr::metrics::Metrics::new());
-    let subjects = Arc::new(smeltr::metrics::Subjects::default());
-    build_source(&SourceKind::Receiver(config), &registry, &subjects, secrets, None).expect("opens")
+    open_under(config, None, secrets)
 }
 
-fn receiver(listen: SocketAddr, records: ApiRecords) -> Box<dyn Source> {
-    receiver_answering(listen, records, true)
+/// `config` serving `tls`.
+fn open_under(config: ReceiverConfig, tls: Option<Tls>, secrets: &HeldSecrets) -> Box<dyn Source> {
+    let registry = Arc::new(smeltr::metrics::Metrics::new());
+    let subjects = Arc::new(smeltr::metrics::Subjects::default());
+    let source = SourceConfig {
+        tls,
+        ..crate::harness::source(SourceKind::Receiver(config))
+    };
+    build_source(&source, &registry, &subjects, secrets, None).expect("opens")
+}
+
+fn receiver(listen: SocketAddr, framing: Framing) -> Box<dyn Source> {
+    receiver_answering(listen, framing, true)
 }
 
 /// A receiver that answers after delivery, or as soon as a request is received.
-fn receiver_answering(listen: SocketAddr, records: ApiRecords, answer_after_delivery: bool) -> Box<dyn Source> {
+fn receiver_answering(listen: SocketAddr, framing: Framing, answer_after_delivery: bool) -> Box<dyn Source> {
     let mut secrets = HeldSecrets::default();
     secrets.set_stored([("hook".to_string(), 1, "s3cret".to_string())]);
     open(
         ReceiverConfig {
             receiver: Receiver::Http(HttpReceiverConfig {
                 path: "/ingest".into(),
-                records,
+                framing,
             }),
             listen,
             tokens: vec![("ci".into(), token())],
-            tls: None,
             max_request_bytes: 1024,
             answer_after_delivery,
             connections: Default::default(),
@@ -120,7 +129,7 @@ fn commit(source: &mut Box<dyn Source>, records: &[SourceRecord]) {
 #[test]
 fn a_request_is_answered_once_its_records_are_committed() {
     let at = free_loopback();
-    let mut source = receiver(at, ApiRecords::Lines);
+    let mut source = receiver(at, Framing::Lines);
     let sent = std::thread::spawn(move || send(at, "/ingest", Some("s3cret"), b"{\"n\":1}\n{\"n\":2}\n"));
 
     let records = poll_until(&mut source, 2);
@@ -139,7 +148,7 @@ fn a_request_is_answered_once_its_records_are_committed() {
 #[test]
 fn a_request_is_answered_once_received_by_default() {
     let at = free_loopback();
-    let mut source = receiver_answering(at, ApiRecords::Lines, false);
+    let mut source = receiver_answering(at, Framing::Lines, false);
     assert_eq!(send(at, "/ingest", Some("s3cret"), b"{\"n\":1}\n").0, 200);
     let records = poll_until(&mut source, 1);
     assert_eq!(records[0].bytes().unwrap(), br#"{"n":1}"#);
@@ -152,7 +161,7 @@ fn a_receiver_on_every_address_takes_ipv4_and_ipv6_senders() {
     let port = free_loopback().port();
     let mut source = receiver(
         SocketAddr::new(std::net::Ipv6Addr::UNSPECIFIED.into(), port),
-        ApiRecords::Lines,
+        Framing::Lines,
     );
     let has_ipv6 = std::net::TcpListener::bind("[::1]:0").is_ok();
     let mut senders = vec![SocketAddr::from(([127, 0, 0, 1], port))];
@@ -176,7 +185,7 @@ fn a_receiver_on_every_address_takes_ipv4_and_ipv6_senders() {
 #[test]
 fn a_request_without_a_listed_token_is_refused_and_nothing_is_taken() {
     let at = free_loopback();
-    let mut source = receiver(at, ApiRecords::Body);
+    let mut source = receiver(at, Framing::Object);
     assert_eq!(send(at, "/ingest", None, b"{}").0, 401);
     assert_eq!(send(at, "/ingest", Some("wrong"), b"{}").0, 401);
     assert!(
@@ -193,7 +202,7 @@ fn a_request_without_a_listed_token_is_refused_and_nothing_is_taken() {
 #[test]
 fn a_request_without_a_token_is_refused_before_its_body_is_read() {
     let at = free_loopback();
-    let _source = receiver(at, ApiRecords::Body);
+    let _source = receiver(at, Framing::Object);
     let mut stream = TcpStream::connect(at).unwrap();
     stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     write!(
@@ -207,11 +216,9 @@ fn a_request_without_a_token_is_refused_before_its_body_is_read() {
 }
 
 #[test]
-fn a_body_it_cannot_read_is_refused_whole() {
+fn a_body_past_its_limit_is_refused_whole() {
     let at = free_loopback();
-    let mut source = receiver(at, ApiRecords::Array("/events".into()));
-    let (status, why) = send(at, "/ingest", Some("s3cret"), b"{\"events\":[1,");
-    assert_eq!(status, 400, "{why}");
+    let mut source = receiver(at, Framing::Object);
     assert_eq!(
         send(at, "/ingest", Some("s3cret"), &[b'x'; 2000]).0,
         413,
@@ -228,7 +235,7 @@ fn a_body_it_cannot_read_is_refused_whole() {
 #[test]
 fn health_answers_while_it_takes_requests_and_not_while_blocked() {
     let at = free_loopback();
-    let mut source = receiver(at, ApiRecords::Body);
+    let mut source = receiver(at, Framing::Object);
     let health = || exchange(TcpStream::connect(at).unwrap(), "GET", "/health", None, b"").0;
     assert_eq!(health(), 200);
     source.block().unwrap();
@@ -246,7 +253,7 @@ fn health_answers_while_it_takes_requests_and_not_while_blocked() {
 #[test]
 fn a_request_held_when_the_receiver_stops_is_answered_busy() {
     let at = free_loopback();
-    let mut source = receiver(at, ApiRecords::Body);
+    let mut source = receiver(at, Framing::Object);
     let sent = std::thread::spawn(move || send(at, "/ingest", Some("s3cret"), b"{}"));
     poll_until(&mut source, 1);
     drop(source);
@@ -324,26 +331,26 @@ fn a_receiver_with_authorities_admits_only_a_sender_they_vouch_for() {
         chain: Some(pki.server.0.clone()),
     }]);
     let at = free_loopback();
-    let mut source = open(
+    let mut source = open_under(
         ReceiverConfig {
             receiver: Receiver::Http(HttpReceiverConfig {
                 path: "/ingest".into(),
-                records: ApiRecords::Body,
+                framing: Framing::Object,
             }),
             listen: at,
             tokens: Vec::new(),
-            tls: Some(Tls {
-                of: "source \"receiver\"".into(),
-                certificate: Some("receiver".into()),
-                authorities: Some(pki.ca.clone()),
-                trust_public: false,
-                side: smeltr::io::trust::Side::Server,
-                senders: Default::default(),
-            }),
             max_request_bytes: 1024,
             answer_after_delivery: true,
             connections: Default::default(),
         },
+        Some(Tls {
+            of: "source \"receiver\"".into(),
+            certificate: Some("receiver".into()),
+            authorities: Some(pki.ca.clone()),
+            trust_public: false,
+            side: smeltr::io::trust::Side::Server,
+            senders: Default::default(),
+        }),
         &secrets,
     );
 
@@ -380,7 +387,6 @@ fn hec_receiver(listen: SocketAddr) -> Box<dyn Source> {
             }),
             listen,
             tokens: vec![("forwarder".into(), token()), ("vector".into(), acker)],
-            tls: None,
             max_request_bytes: 4096,
             answer_after_delivery: true,
             connections: Default::default(),
@@ -618,7 +624,6 @@ fn otlp_receiver_of(listen: SocketAddr, signal: Signal, max_request_bytes: usize
             receiver: Receiver::Otlp(signal),
             listen,
             tokens: vec![("collector".into(), token())],
-            tls: None,
             max_request_bytes,
             answer_after_delivery: true,
             connections: Default::default(),
@@ -1292,7 +1297,6 @@ fn prometheus_receiver_reading(listen: SocketAddr, max_request_bytes: usize) -> 
             receiver: Receiver::Prometheus,
             listen,
             tokens: vec![("prometheus".into(), token())],
-            tls: None,
             max_request_bytes,
             answer_after_delivery: true,
             connections: Default::default(),
@@ -2316,7 +2320,6 @@ fn elastic_receiver_reading(listen: SocketAddr, max_request_bytes: usize) -> Box
             receiver: Receiver::Elastic,
             listen,
             tokens: vec![("shippers".into(), token()), ("beats".into(), keyed)],
-            tls: None,
             max_request_bytes,
             answer_after_delivery: true,
             connections: Default::default(),

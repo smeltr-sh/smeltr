@@ -4,13 +4,13 @@
 //! A pool, not one background thread: a single thread makes the call non-blocking but still serializes the round trips,
 //! so throughput stays at `1/round-trip`. Overlapping round trips is what moves it.
 //!
-//! The pool sets no limit of its own. What is in flight is bounded by the egress queue in front of it, which holds
-//! the pacing window (`egress::pacing`) until each batch is acknowledged; the pool sends every request it is handed,
-//! a batch's side by side, and reports the batch once its last request is answered. It spawns a sender when every one
-//! it has is busy, up to the sender count; the configured figure is how many it starts with. A request the destination
-//! asks to be sent less (429) is answered at once with its rows undelivered and the wait the destination asked for,
-//! so egress sends them again after it and the model counts them lost within the round trip that drew it. Not for Kafka: librdkafka
-//! pipelines on its own threads.
+//! The pool sets no limit of its own. What is in flight is bounded by the egress queue in front of it, which holds the
+//! pacing window (`runtime::egress::pacing`) until each batch is acknowledged; the pool sends every request it is
+//! handed, a batch's side by side, and reports the batch once its last request is answered. It spawns a sender when
+//! every one it has is busy, up to the sender count; the configured figure is how many it starts with. A request the
+//! destination asks to be sent less (429) is answered at once with its rows undelivered and the wait the destination
+//! asked for, so egress sends them again after it and the model counts them lost within the round trip that drew it.
+//! Not for Kafka: librdkafka pipelines on its own threads.
 
 use crate::sync::{Condvar, Mutex};
 use std::collections::{HashMap, VecDeque};
@@ -104,7 +104,7 @@ pub struct Pool<S: Sender> {
     parked: Vec<S>,
     /// Asked before a sender past those spawned at the start gets its thread; a refusal leaves it parked, and a batch
     /// waits for a spawned sender to come free. `None` spawns freely.
-    lend: Option<crate::io::Lend>,
+    lend: Option<std::sync::Arc<dyn crate::io::Lender>>,
     /// Senders spawned at the start, which nothing is asked for.
     started: usize,
     /// Requests handed to a sender and not yet answered: never more than the senders spawned.
@@ -150,14 +150,14 @@ impl<S: Sender> Pool<S> {
     }
 
     /// Ask `lend` before each sender spawned past those spawned at the start.
-    pub fn lend_senders(&mut self, lend: crate::io::Lend) {
+    pub fn lend_senders(&mut self, lend: std::sync::Arc<dyn crate::io::Lender>) {
         self.lend = Some(lend);
     }
 
     /// Give one more sender its thread, if one is parked and, past those spawned at the start, `lend` allows it.
     fn spawn_one(&mut self) {
         if self.parked.is_empty()
-            || (self.handles.len() >= self.started && self.lend.as_mut().is_some_and(|lend| !lend()))
+            || (self.handles.len() >= self.started && self.lend.as_ref().is_some_and(|lend| !lend.take_sender()))
         {
             return;
         }

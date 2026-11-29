@@ -480,19 +480,19 @@ fn container_values(file: &[u8]) -> Result<Vec<Vec<i64>>, String> {
     let container = container::Container::open(&mut input)?;
     let reader = GenericDatumReader::builder(container.schema.schema()).build().unwrap();
     let mut blocks = Vec::new();
-    while let Some(values) = container.block(&mut input, 1 << 20)? {
-        blocks.push(
-            values
-                .iter()
-                .map(|v| match reader.read_value(&mut v.as_slice()).unwrap() {
-                    Avro::Record(f) => match f[0].1 {
-                        Avro::Long(n) => n,
-                        _ => unreachable!(),
-                    },
+    while let Some(block) = container.block(&mut input, 1 << 20, &|_| Ok(()))? {
+        let mut values = Vec::new();
+        container.values(&block, |mut v| {
+            match reader.read_value(&mut v).unwrap() {
+                Avro::Record(f) => match f[0].1 {
+                    Avro::Long(n) => values.push(n),
                     _ => unreachable!(),
-                })
-                .collect(),
-        );
+                },
+                _ => unreachable!(),
+            }
+            Ok(())
+        })?;
+        blocks.push(values);
     }
     Ok(blocks)
 }
@@ -511,6 +511,123 @@ fn a_container_file_avro_writes_reads_value_by_value() {
 }
 
 #[test]
+fn a_container_block_takes_of_hold_what_it_holds_before_it_holds_it() {
+    let values: Vec<i64> = (0..10_000).collect();
+    for codec in [
+        apache_avro::Codec::Null,
+        apache_avro::Codec::Deflate(Default::default()),
+        apache_avro::Codec::Snappy,
+        apache_avro::Codec::Zstandard(Default::default()),
+    ] {
+        let file = container_file(codec, &values);
+        let mut input = &file[..];
+        let container = container::Container::open(&mut input).unwrap();
+        let took = std::cell::Cell::new(0);
+        let block = (container.block(&mut input, 1 << 20, &|bytes| {
+            took.set(took.get() + bytes);
+            Ok(())
+        }))
+        .unwrap()
+        .unwrap();
+        assert_eq!(took.get(), block.held + block.gone, "{codec:?}");
+        assert!(block.held >= block.bytes() as u64, "{codec:?}");
+        let mut input = &file[..];
+        let container = container::Container::open(&mut input).unwrap();
+        let refused = container.block(&mut input, 1 << 20, &|_| Err("full".to_string()));
+        assert_eq!(refused.err(), Some("full".to_string()), "{codec:?}");
+    }
+}
+
+#[test]
+fn a_zstandard_block_holds_the_window_of_each_frame_before_it_decodes_it() {
+    use std::io::Write;
+    /// An Avro long, positive: zig-zag, then base-128 varint.
+    fn long(out: &mut Vec<u8>, n: u64) {
+        let mut z = n << 1;
+        while z >= 0x80 {
+            out.push(z as u8 | 0x80);
+            z >>= 7;
+        }
+        out.push(z as u8);
+    }
+    // Each value a long of 0, one byte. The first frame states a small window, the second a larger one.
+    let values = vec![0; 1 << 16];
+    let mut data = zstd::bulk::compress(&values[..16], 3).unwrap();
+    let mut later = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
+    later.window_log(20).unwrap();
+    later.write_all(&values[16..]).unwrap();
+    data.extend(later.finish().unwrap());
+    let sync = [3; 16];
+    let mut file = container::header(r#""long""#, "zstandard", &[], &sync);
+    long(&mut file, values.len() as u64);
+    long(&mut file, data.len() as u64);
+    file.extend_from_slice(&data);
+    file.extend_from_slice(&sync);
+    let mut input = &file[..];
+    let container = container::Container::open(&mut input).unwrap();
+    let took = std::cell::RefCell::new(Vec::new());
+    let block = container
+        .block(&mut input, 1 << 20, &|bytes| {
+            took.borrow_mut().push(bytes);
+            Ok(())
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(block.count(), values.len());
+    assert!(took.borrow().iter().sum::<u64>() >= 1 << 20, "{:?}", took.borrow());
+    // A refused window is the hold's own error, not a block that does not decompress.
+    let mut input = &file[..];
+    let container = container::Container::open(&mut input).unwrap();
+    let refused = container.block(&mut input, 1 << 20, &|bytes| match bytes > 1 << 19 {
+        true => Err("its reader is gone".to_string()),
+        false => Ok(()),
+    });
+    assert_eq!(refused.err(), Some("its reader is gone".to_string()));
+}
+
+#[test]
+fn a_deflate_decoder_holds_about_what_its_state_takes() {
+    use std::io::{Read, Write};
+    let data: Vec<u8> = (0..8u32 << 20).map(|i| (i % 251) as u8 ^ (i >> 13) as u8).collect();
+    let mut deflate = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::new(6));
+    deflate.write_all(&data).unwrap();
+    let deflate = deflate.finish().unwrap();
+    // Read as `Container::block` reads a block, into a buffer already allocated, so only the decoder's bytes are counted.
+    let mut out = vec![0; 64 * 1024];
+    let before = crate::core::buffer::allocated_bytes();
+    let mut decoder = crate::io::gzip::Inflating::new(deflate.as_slice(), crate::io::gzip::Wrap::Raw);
+    let mut most = 0;
+    while decoder.read(&mut out).unwrap() > 0 {
+        most = most.max(crate::core::buffer::allocated_bytes().saturating_sub(before));
+    }
+    let said = crate::io::gzip::INFLATE_STATE_BYTES;
+    assert!(
+        (said / 2..=said).contains(&most),
+        "a deflate decoder held {most} bytes, INFLATE_STATE_BYTES says {said}"
+    );
+}
+
+#[test]
+fn a_compressed_block_longer_than_the_most_once_decompressed_is_refused() {
+    for codec in [
+        apache_avro::Codec::Deflate(Default::default()),
+        apache_avro::Codec::Zstandard(Default::default()),
+    ] {
+        let file = container_file(codec, &[0; 10_000]);
+        let read = |max: u64| {
+            let mut input = &file[..];
+            let container = container::Container::open(&mut input).unwrap();
+            container
+                .block(&mut input, max, &|_| Ok(()))
+                .map(|block| block.unwrap().bytes())
+        };
+        // Each value a long of 0, one byte, so the block decompresses to 10,000 bytes.
+        assert_eq!(read(10_000), Ok(10_000), "{codec:?}");
+        assert!(read(9_999).err().unwrap().contains("more than 9999 bytes"), "{codec:?}");
+    }
+}
+
+#[test]
 fn a_container_file_that_does_not_hold_is_refused() {
     let file = container_file(apache_avro::Codec::Null, &[1, 2]);
     assert!(container_values(b"Obj").unwrap_err().contains("too short"));
@@ -524,7 +641,13 @@ fn a_container_file_that_does_not_hold_is_refused() {
     assert!(container_values(cut).unwrap_err().contains("ends early"));
     let mut input = &file[..];
     let header = container::Container::open(&mut input).unwrap();
-    assert!(header.block(&mut input, 1).unwrap_err().contains("more than 1 bytes"));
+    assert!(
+        header
+            .block(&mut input, 1, &|_| Ok(()))
+            .err()
+            .unwrap()
+            .contains("more than 1 bytes")
+    );
 }
 
 #[test]
@@ -670,4 +793,25 @@ fn a_read_carries_the_schemas_it_read_with_newest_last() {
         .map(|w| fields_of(w).into_iter().map(|f| f.name).collect::<Vec<_>>().join(","))
         .collect();
     assert_eq!(names, ["id,n", "id"], "a row that does not read names no schema");
+}
+
+/// An Avro block is compressed on its encoder's thread when it is taken, so its codec counts once for each encoder and
+/// never for a file, however many are open.
+#[test]
+fn an_avro_codec_counts_once_for_each_encoder() {
+    use crate::io::files::FileFormat;
+    let record = crate::io::parquet::Schema::new(&DataType::Struct(vec![("a".into(), DataType::Str)], false)).unwrap();
+    let format = super::container::AvroFormat::new(vec![record], crate::io::settings::Compression::Zstd(3)).unwrap();
+    let codecs = format.codec_bytes();
+    assert_eq!(codecs.file, 0);
+    assert_eq!(
+        codecs.encoder,
+        crate::io::files::stream_codec_bytes(crate::io::settings::Compression::Zstd(3))
+    );
+    let partition = crate::io::files::Partition {
+        part: 0,
+        path: Vec::new(),
+        values: Vec::new(),
+    };
+    assert_eq!(format.open(&partition).codec_bytes(), 0);
 }

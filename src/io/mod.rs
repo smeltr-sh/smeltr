@@ -33,6 +33,7 @@ pub mod files;
 pub mod framing;
 mod gzip;
 pub(crate) mod hec;
+mod holdings;
 pub mod http;
 mod http_api;
 pub mod http_post;
@@ -61,6 +62,7 @@ pub mod receiver;
 pub mod remote_write;
 pub mod s2s;
 mod s2s_receiver;
+pub mod secrets;
 pub mod senders;
 pub mod settings;
 pub mod sftp;
@@ -78,68 +80,79 @@ mod vended;
 
 pub use stored::{Cells, RecordObject, SourceFields, raw_object, unclaimed_of, value_at};
 
-/// Opens `kind` as a live source. `secrets` is what this worker can obtain a credential from; one it cannot is an
+/// Opens `source` as a live source. `secrets` is what this worker can obtain a credential from; one it cannot is an
 /// error here, never a connection that silently fails to authenticate. A metrics source labels its subjects by the
 /// names in `subjects`. A receiver borrows above its reserve from `receivers`, when given.
 pub fn build_source(
-    kind: &crate::io::settings::SourceKind,
+    source: &crate::io::settings::SourceConfig,
     registry: &std::sync::Arc<crate::metrics::Metrics>,
     subjects: &std::sync::Arc<crate::metrics::Subjects>,
-    secrets: &crate::topology::secrets::HeldSecrets,
-    receivers: Option<&std::sync::Arc<crate::egress::QueuePool>>,
+    secrets: &crate::io::secrets::HeldSecrets,
+    receivers: Option<&std::sync::Arc<crate::runtime::egress::QueuePool>>,
 ) -> Result<Box<dyn Source>, IoError> {
     use crate::io::settings::SourceKind;
-    match kind {
-        SourceKind::Kafka(cfg) => Ok(Box::new(kafka::KafkaSource::new(cfg, secrets)?)),
+    let tls = source.tls.as_ref();
+    match &source.kind {
+        SourceKind::Kafka(cfg) => Ok(Box::new(kafka::KafkaSource::new(cfg, tls, secrets)?)),
         SourceKind::Metrics(cfg) => Ok(Box::new(
             crate::metrics::MetricsSource::new(registry.clone(), *cfg).with_subjects(subjects.clone()),
         )),
         SourceKind::Logs(cfg) => Ok(Box::new(logs::LogsSource::new(*cfg))),
-        SourceKind::Objects(cfg) => object_source::open(cfg, secrets),
-        SourceKind::Api(cfg) => api::open(cfg, secrets),
-        SourceKind::Receiver(cfg) => receiver::open(cfg, secrets, receivers),
+        SourceKind::Objects(cfg) => object_source::open(cfg, tls, secrets),
+        SourceKind::Api(cfg) => api::open(cfg, tls, secrets),
+        SourceKind::Receiver(cfg) => receiver::open(cfg, tls, secrets, receivers),
         SourceKind::Sql(cfg) => match &cfg.database {
             crate::io::settings::SqlDatabase::Postgres(connection) => Ok(Box::new(sql_source::SqlSource::new(
-                postgres::PostgresDriver::new(connection.clone(), secrets)?,
+                postgres::PostgresDriver::new(connection.clone(), tls, secrets)?,
                 cfg.source.clone(),
             ))),
             crate::io::settings::SqlDatabase::MySql(connection) => Ok(Box::new(sql_source::SqlSource::new(
-                mysql::MySqlDriver::new(connection.clone(), secrets)?,
+                mysql::MySqlDriver::new(connection.clone(), tls, secrets)?,
                 cfg.source.clone(),
             ))),
         },
     }
 }
 
-/// Leave to spawn one more sender: see [`Destination::lend_senders`].
-type Lend = Box<dyn FnMut() -> bool + Send>;
+/// Where a destination borrows the memory it holds beyond the rows its egress queue counts, from the pool that queue
+/// borrows from: see [`Destination::lend`].
+pub trait Lender: Send + Sync {
+    /// Borrow what one more sender holds, past those the destination started with. Held for as long as the destination
+    /// lives.
+    fn take_sender(&self) -> bool;
+    /// Borrow `bytes` if the pool lends them, or anyway when `forced`: a destination holding nothing it borrowed can
+    /// always send a batch. Returns whether they were lent.
+    fn take(&self, bytes: usize, forced: bool) -> bool;
+    /// Give back `bytes` that `take` lent.
+    fn give(&self, bytes: usize);
+}
 
-/// Opens `kind` as a live destination. `records` is what it writes, route by route, which only a Parquet destination
-/// needs (`CompiledTopology::records`). Every kind is compiled into every build, so any binary can run any bundle.
+/// Opens `destination` as a live destination. `records` is what it writes, route by route, which only a Parquet
+/// destination needs (`CompiledTopology::records`). Every kind is compiled into every build, so any binary can run any
+/// bundle.
 ///
 /// `metrics` reaches a transport that reports on itself: librdkafka's statistics arrive on its own thread, and an HTTP
 /// destination's senders each run on one, not on the egress thread that owns this client. What an Elasticsearch or
 /// Prometheus store says it did not write is in its answer, which only the protocol reads.
 pub fn build_destination(
-    kind: &crate::io::settings::DestinationKind,
-    id: crate::core::id::DestId,
-    name: &str,
+    destination: &crate::io::settings::DestinationConfig,
     metrics: crate::metrics::MetricsHandle,
-    secrets: &crate::topology::secrets::HeldSecrets,
+    secrets: &crate::io::secrets::HeldSecrets,
     records: Option<&crate::io::settings::Records>,
 ) -> Result<Box<dyn Destination>, IoError> {
     use crate::io::settings::DestinationKind;
-    match kind {
-        DestinationKind::Kafka(c) => Ok(Box::new(kafka::KafkaDestination::new(c, id, metrics, secrets)?)),
-        DestinationKind::Elasticsearch(c) => elastic::open(c, id, name, metrics, secrets),
-        DestinationKind::SplunkHec(c) => splunk::open(c, id, name, metrics, secrets),
-        DestinationKind::Http(c) => http_post::open(c, id, name, metrics, secrets),
-        DestinationKind::LogAnalytics(c) => http_post::open_log_analytics(c, id, name, metrics, secrets),
-        DestinationKind::Otlp(c) => otlp::export::open(c, id, name, metrics, secrets),
-        DestinationKind::Prometheus(c) => remote_write::open(c, id, name, metrics, secrets),
-        DestinationKind::Objects(c) => objects::open(c, name, records, secrets),
-        DestinationKind::Iceberg(c) => Ok(Box::new(iceberg::table::destination(c, name, records, secrets)?)),
-        DestinationKind::Delta(c) => Ok(Box::new(delta::table::destination(c, name, records, secrets)?)),
+    let d = destination;
+    match &d.kind {
+        DestinationKind::Kafka(_) => Ok(Box::new(kafka::KafkaDestination::new(d, metrics, secrets)?)),
+        DestinationKind::Elasticsearch(c) => elastic::open(c, d, metrics, secrets),
+        DestinationKind::SplunkHec(c) => splunk::open(c, d, metrics, secrets),
+        DestinationKind::Http(c) => http_post::open(c, d, metrics, secrets),
+        DestinationKind::LogAnalytics(c) => http_post::open_log_analytics(c, d, metrics, secrets),
+        DestinationKind::Otlp(c) => otlp::export::open(c, d, metrics, secrets),
+        DestinationKind::Prometheus(c) => remote_write::open(c, d, metrics, secrets),
+        DestinationKind::Objects(c) => objects::open(c, d, records, secrets),
+        DestinationKind::Iceberg(c) => Ok(Box::new(iceberg::table::destination(c, d, records, secrets)?)),
+        DestinationKind::Delta(c) => Ok(Box::new(delta::table::destination(c, d, records, secrets)?)),
     }
 }
 
@@ -297,15 +310,26 @@ impl RecordChunkBuilder {
         headers: Option<Vec<(String, Vec<u8>)>>,
         time: Option<i64>,
     ) {
+        self.put(&[raw], time, (offset, partition, topic, headers));
+    }
+
+    /// A record of `parts` written one after another, read from `topic` at no offset or partition and with no headers,
+    /// so a caller that frames a record need not join the parts in a copy of its own.
+    pub(crate) fn push_parts(&mut self, parts: &[&[u8]], topic: Arc<str>) {
+        self.put(parts, None, (0, 0, topic, None));
+    }
+
+    fn put(&mut self, parts: &[&[u8]], time: Option<i64>, at: ReadAt) {
+        let len: usize = parts.iter().map(|p| p.len()).sum();
         self.time.push(time);
-        if self.raw.fits(raw.len()) {
-            self.raw.push(raw);
+        if self.raw.fits(len) {
+            self.raw.push_parts(parts);
         } else {
             let mut home = self.home.lock();
-            self.raw.push_grow(&mut home.pool, raw);
+            self.raw.push_parts_grow(&mut home.pool, parts);
         }
-        self.size += raw.len() + headers_size(&headers);
-        self.at.push((offset, partition, topic, headers));
+        self.size += len + headers_size(&at.3);
+        self.at.push(at);
     }
 
     pub fn len(&self) -> usize {
@@ -322,7 +346,6 @@ impl RecordChunkBuilder {
     }
 
     /// Take back the record last pushed: its bytes, and its offset, partition, topic and headers.
-    #[cfg(test)]
     pub(crate) fn pop(&mut self) -> Option<(Vec<u8>, ReadAt)> {
         let at = self.at.pop()?;
         self.time.pop();
@@ -778,7 +801,7 @@ pub(crate) fn entra_authority(address: &str) -> &'static str {
 /// The value of the credential `what` takes its `name` from. One this worker cannot obtain is an error, in the one
 /// sentence every connector gives for it, never a connection that silently goes without.
 fn held(
-    secrets: &crate::topology::secrets::HeldSecrets,
+    secrets: &crate::io::secrets::HeldSecrets,
     reference: &crate::io::settings::SecretRef,
     what: &str,
     name: &str,
@@ -1234,17 +1257,18 @@ pub struct Undelivered {
 }
 
 /// What [`Destination::send`] did with a batch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub enum Dispatched {
     /// Acknowledged before `send` returned; no completion follows.
     Complete,
     /// Handed to the transport. The batch's id comes back from [`Destination::poll_completions`] once it is
     /// acknowledged.
     InFlight,
-    /// Not taken: the destination's queue has no room for a batch of `bytes`. Nothing was sent and the rows are
-    /// dropped, so the caller keeps the batch and runs it again once [`Destination::has_room`] says so. A batch
-    /// kept waiting longer than [`Destination::stall_after`] is a stall, reported as a block.
-    NoRoom { bytes: usize },
+    /// Not taken: the destination's queue has no room for a batch of `bytes`. Nothing was sent and `rows` come
+    /// back, so the caller keeps them and hands them over again once [`Destination::has_room`] says so, without
+    /// running the pipelines again. A batch kept waiting longer than [`Destination::stall_after`] is a stall,
+    /// reported as a block.
+    NoRoom { bytes: usize, rows: Vec<OwnedRecord> },
 }
 
 /// A destination for payloads, driven by one egress thread. `Send` so it may be built on one thread and run
@@ -1293,10 +1317,10 @@ pub trait Destination: Send {
         Vec::new()
     }
 
-    /// Where a destination that spawns a sender when every one it has is busy gets leave to spawn one past those it
-    /// started with: `lend` answers whether the memory it holds is lent. Given once, before the first delivery. One
-    /// that spawns none ignores it.
-    fn lend_senders(&mut self, _lend: Lend) {}
+    /// Where a destination borrows what it holds beyond the rows its queue counts: a sender it spawns past those it
+    /// started with, and the copies of rows it keeps until they are acknowledged. Given once, before the first
+    /// delivery, and only when its queue borrows from a pool. One that holds nothing more ignores it.
+    fn lend(&mut self, _lender: std::sync::Arc<dyn Lender>) {}
 
     /// Its deployment is stopping: from now on, finish what it holds as soon as it can, rather than when its own
     /// interval says. Returns at once; what is delivered is reported by `poll_completions`. The default does nothing: a
@@ -1322,9 +1346,9 @@ pub trait Destination: Send {
         None
     }
 
-    /// Whether a batch of `bytes` would be taken now. Asked before handing rows over, so rows a full queue would drop
-    /// wait for room instead, and before re-running a batch `send` answered [`Dispatched::NoRoom`] to. A
-    /// transport that never answers `NoRoom` always has room.
+    /// Whether a batch of `bytes` would be taken now. Asked before handing rows over, so rows a full queue would
+    /// refuse wait for room instead, and again before handing over the rows an earlier `send` answered with
+    /// [`Dispatched::NoRoom`]. A transport that never answers `NoRoom` always has room.
     fn has_room(&self, _bytes: usize) -> bool {
         true
     }

@@ -21,7 +21,7 @@ use crate::heartbeat::{MetricValueDto, ThreadHeartbeat, ThreadKind};
 
 use super::series::{HeartbeatRows, LatestRow, RegistryStore, SeriesPoint};
 use super::store::StoreError;
-use super::warnings;
+use super::warnings::{self, Fact};
 
 /// What a worker process says about itself on each heartbeat, apart from its threads' reports.
 #[derive(Debug, Clone, Default)]
@@ -125,29 +125,29 @@ pub struct ThreadHealth {
 /// since when".
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct FactKey {
-    // Owned rather than `&'static str`: `RegistryStore::load_fact_clock` hands back an entry name it read from
-    // disk, which cannot borrow as `'static`. The public constructor still takes one, since every catalog entry
-    // name is a literal -- only reconstruction from a durable row needs the owned form.
-    entry: String,
+    fact: Fact,
     subject: String,
 }
 
 impl FactKey {
-    pub(crate) fn new(entry: &'static str, subject: impl Into<String>) -> FactKey {
+    pub(crate) fn new(fact: impl Into<Fact>, subject: impl Into<String>) -> FactKey {
         FactKey {
-            entry: entry.to_string(),
+            fact: fact.into(),
             subject: subject.into(),
         }
     }
 
-    /// The issue this fact is, as its log line names it.
-    pub(crate) fn logged(&self) -> super::warnings::LoggedIssue<'_> {
-        super::warnings::logged_issue(&self.entry, &self.subject)
+    /// The issue this fact is, as its log line names it; `None` for a fact that is no issue.
+    pub(crate) fn logged(&self) -> Option<super::warnings::LoggedIssue<'_>> {
+        match self.fact {
+            Fact::Issue(condition) => Some(super::warnings::logged_issue(condition, &self.subject)),
+            Fact::SenderRowsBelow | Fact::TestFailing => None,
+        }
     }
 
-    /// Its entry and subject, as the store keeps a fact.
+    /// Its stored name and subject, as the store keeps a fact.
     pub(crate) fn into_parts(self) -> (String, String) {
-        (self.entry, self.subject)
+        (self.fact.name().to_string(), self.subject)
     }
 }
 
@@ -278,8 +278,11 @@ impl Registry {
         }
 
         let mut fact_clock = HashMap::new();
+        // A name this build does not know is a fact it does not raise, and nothing it reads asks for its start.
         for (entry, subject, started_ms) in store.load_fact_clock()? {
-            fact_clock.insert(FactKey { entry, subject }, started_ms);
+            if let Some(fact) = Fact::from_name(&entry) {
+                fact_clock.insert(FactKey { fact, subject }, started_ms);
+            }
         }
 
         Ok(Registry {
@@ -568,9 +571,10 @@ impl Registry {
 
     /// Every fact the clock holds for one catalog entry: what a caller that cannot yet say whether those facts still
     /// hold passes back to [`Registry::observe_facts`], so their start times are kept rather than forgotten.
-    pub(crate) fn facts_of(&self, entry: &str) -> Vec<FactKey> {
+    pub(crate) fn facts_of(&self, fact: impl Into<Fact>) -> Vec<FactKey> {
+        let fact = fact.into();
         let clock = self.fact_clock.lock();
-        clock.keys().filter(|k| k.entry == entry).cloned().collect()
+        clock.keys().filter(|k| k.fact == fact).cloned().collect()
     }
 
     /// When each of `keys` began, as [`Registry::observe_facts`] would answer at `now_ms` without changing the
@@ -618,8 +622,7 @@ impl Registry {
         // The one place every issue with a start time begins and ends, so the log has each one's history once
         // the Issues page no longer shows it. `issue` marks the line as an issue's own, which the catalog's
         // "worker logged warnings" entry leaves out (`warnings::recent_logs`): it would be the same issue twice.
-        for k in &inserted {
-            let it = k.logged();
+        for it in inserted.iter().filter_map(FactKey::logged) {
             tracing::warn!(
                 name: "began", target: "status",
                 issue = it.issue,
@@ -629,8 +632,7 @@ impl Registry {
                 "an issue began"
             );
         }
-        for (k, start) in &removed {
-            let it = k.logged();
+        for (it, start) in removed.iter().filter_map(|(k, start)| Some((k.logged()?, start))) {
             tracing::info!(
                 name: "cleared", target: "status",
                 issue = it.issue,
@@ -643,8 +645,8 @@ impl Registry {
             );
         }
         if let Some(store) = &self.store {
-            let removed: Vec<(String, String)> = removed.into_iter().map(|(k, _)| (k.entry, k.subject)).collect();
-            let inserted: Vec<(String, String)> = inserted.into_iter().map(|k| (k.entry, k.subject)).collect();
+            let removed: Vec<(String, String)> = removed.into_iter().map(|(k, _)| k.into_parts()).collect();
+            let inserted: Vec<(String, String)> = inserted.into_iter().map(FactKey::into_parts).collect();
             if let Err(e) = store.sync_fact_clock(&removed, &inserted, now_ms) {
                 tracing::warn!(
                     name: "fact_clock_not_persisted", target: "heartbeats",
@@ -1075,7 +1077,7 @@ mod tests {
     #[test]
     fn a_fact_seen_for_the_first_time_is_stamped_with_now() {
         let r = Registry::default();
-        let key = FactKey::new("source_blocked", "7");
+        let key = FactKey::new(warnings::Condition::SourceBlocked, "7");
         let active = HashSet::from([key.clone()]);
         let starts = r.observe_facts(&active, 1_000);
         assert_eq!(starts[&key], 1_000);
@@ -1084,7 +1086,7 @@ mod tests {
     #[test]
     fn a_fact_still_active_keeps_its_original_start() {
         let r = Registry::default();
-        let key = FactKey::new("source_blocked", "7");
+        let key = FactKey::new(warnings::Condition::SourceBlocked, "7");
         let active = HashSet::from([key.clone()]);
         r.observe_facts(&active, 1_000);
         let starts = r.observe_facts(&active, 5_000);
@@ -1097,7 +1099,7 @@ mod tests {
     #[test]
     fn a_fact_no_longer_active_is_forgotten_and_restarts_if_it_returns() {
         let r = Registry::default();
-        let key = FactKey::new("source_blocked", "7");
+        let key = FactKey::new(warnings::Condition::SourceBlocked, "7");
         r.observe_facts(&HashSet::from([key.clone()]), 1_000);
         r.observe_facts(&HashSet::new(), 2_000);
         let starts = r.observe_facts(&HashSet::from([key.clone()]), 9_000);
@@ -1110,7 +1112,7 @@ mod tests {
     #[test]
     fn an_observation_older_than_the_clock_changes_nothing() {
         let r = Registry::default();
-        let key = FactKey::new("source_blocked", "7");
+        let key = FactKey::new(warnings::Condition::SourceBlocked, "7");
         r.observe_facts(&HashSet::from([key.clone()]), 2_000);
         // A catalog that read the fleet before the one above, and reached the clock after it.
         r.observe_facts(&HashSet::new(), 1_000);
@@ -1124,7 +1126,7 @@ mod tests {
     #[test]
     fn an_issue_is_logged_when_it_begins_and_when_it_clears() {
         let r = Registry::default();
-        let key = FactKey::new("source_blocked", r#"["prod","syslog"]"#);
+        let key = FactKey::new(warnings::Condition::SourceBlocked, r#"["prod","syslog"]"#);
         let began = crate::logs::said(|| {
             r.observe_facts(&HashSet::from([key.clone()]), 1_000);
             // Still active: nothing new to say.
@@ -1159,8 +1161,8 @@ mod tests {
     #[test]
     fn distinct_subjects_of_the_same_entry_are_tracked_independently() {
         let r = Registry::default();
-        let a = FactKey::new("source_blocked", "1");
-        let b = FactKey::new("source_blocked", "2");
+        let a = FactKey::new(warnings::Condition::SourceBlocked, "1");
+        let b = FactKey::new(warnings::Condition::SourceBlocked, "2");
         r.observe_facts(&HashSet::from([a.clone()]), 1_000);
         let starts = r.observe_facts(&HashSet::from([a.clone(), b.clone()]), 2_000);
         assert_eq!(starts[&a], 1_000, "already active");
@@ -1307,7 +1309,7 @@ mod tests {
     #[test]
     fn latest_state_and_the_fact_clock_survive_a_reopen() {
         let path = temp_registry_path("reopen");
-        let key = FactKey::new("source_blocked", "7");
+        let key = FactKey::new(warnings::Condition::SourceBlocked, "7");
         // Real epoch milliseconds, not small test literals: `recovered_instant` backdates against
         // `warnings::now_millis()` at the reopen, so the start time here has to be a real "a moment ago".
         let started_at = warnings::now_millis();
@@ -1342,10 +1344,11 @@ mod tests {
         cleanup_registry_db(&path);
     }
 
-    /// A worker behind its desired commit stays behind across a leader restart. The `NOT_DEPLOYING` fact ages
-    /// from when the worker fell behind, and the fact clock keeps a start time only while the fact reads as true;
-    /// a restored row that forgot its supervisor would read as caught up, drop the fact, and restart the clock on
-    /// the next beat -- so repeated restarts would hold the warning off indefinitely.
+    /// A worker behind its desired commit stays behind across a leader restart. The
+    /// `Condition::WorkerNotDeployingItsTarget` fact ages from when the worker fell behind, and the fact clock keeps a
+    /// start time only while the fact reads as true; a restored row that forgot its supervisor would read as caught
+    /// up, drop the fact, and restart the clock on the next beat -- so repeated restarts would hold the warning off
+    /// indefinitely.
     #[test]
     fn a_worker_behind_its_target_is_still_behind_after_a_restart() {
         let path = temp_registry_path("supervising-reopen");

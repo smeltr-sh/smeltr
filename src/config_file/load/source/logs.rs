@@ -23,7 +23,7 @@ impl SourceSpec for LogsSourceDto {
         }
     }
 
-    fn to_kind(&self, _of: &str) -> SourceKind {
+    fn to_kind(&self) -> SourceKind {
         // Validation refused an unknown label before any of this ran, so the fallback is unreachable.
         let Self { min_level } = self;
         SourceKind::Logs(LogsSourceConfig {

@@ -11,12 +11,12 @@ use std::time::Duration;
 
 use crate::harness::receiver::{free_loopback, poll_until};
 use smeltr::io::line_breaker::LineBreaker;
+use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
-    HecReceiverConfig, Receiver, ReceiverConfig, S2sReceiverConfig, SecretRef, SourceKind, Tls,
+    HecReceiverConfig, Receiver, ReceiverConfig, S2sReceiverConfig, SecretRef, SourceConfig, SourceKind, Tls,
 };
 use smeltr::io::{CommitMap, Source, SourceRecord, TopicPartition, build_source};
 use smeltr::plan::fields::SourceMeta;
-use smeltr::topology::secrets::HeldSecrets;
 
 const TOKEN: &str = "0d2a5f6c-4b1e-4c3a-9f7d-2e8b6a1c5d40";
 
@@ -40,14 +40,23 @@ fn receiver(listen: SocketAddr, token: Option<&str>, tls: Option<Tls>, secrets: 
         }),
         listen,
         tokens,
-        tls,
         max_request_bytes: 1 << 20,
         answer_after_delivery: false,
         connections: Default::default(),
     };
     let registry = Arc::new(smeltr::metrics::Metrics::new());
     let subjects = Arc::new(smeltr::metrics::Subjects::default());
-    build_source(&SourceKind::Receiver(config), &registry, &subjects, secrets, None).expect("opens")
+    build_source(
+        &SourceConfig {
+            tls,
+            ..crate::harness::source(SourceKind::Receiver(config))
+        },
+        &registry,
+        &subjects,
+        secrets,
+        None,
+    )
+    .expect("opens")
 }
 
 fn nothing_arrives(source: &mut Box<dyn Source>) {
@@ -689,14 +698,20 @@ fn hec_receiver(listen: SocketAddr, max: usize) -> Box<dyn Source> {
             ("forwarders".to_string(), stored("forwarders")),
             ("acker".to_string(), stored("acker")),
         ],
-        tls: None,
         max_request_bytes: max,
         answer_after_delivery: false,
         connections: Default::default(),
     };
     let registry = Arc::new(smeltr::metrics::Metrics::new());
     let subjects = Arc::new(smeltr::metrics::Subjects::default());
-    build_source(&SourceKind::Receiver(config), &registry, &subjects, &secrets, None).expect("opens")
+    build_source(
+        &crate::harness::source(SourceKind::Receiver(config)),
+        &registry,
+        &subjects,
+        &secrets,
+        None,
+    )
+    .expect("opens")
 }
 
 const ACKER: &str = "7c1e9b04-2d6f-4a8e-b3c5-9f0a1d2e3b4c";

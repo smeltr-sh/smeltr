@@ -30,6 +30,11 @@ const NOT_DEFINED_HERE: &[(&str, &str)] = &[
     ("anyOf", "a JSON Schema keyword"),
     // librdkafka and the rdkafka crate.
     ("RD_KAFKA_EVENT_ERROR", "librdkafka's event type"),
+    (
+        "RD_KAFKAP_MESSAGE_V2_MAX_OVERHEAD",
+        "librdkafka's most bytes of a record's own fields",
+    ),
+    ("rd_segment_t", "librdkafka's piece of a request buffer"),
     ("WITH_SASL_CYRUS", "librdkafka build flag"),
     ("_WIN32", "the C preprocessor's, which librdkafka tests for SSPI"),
     (

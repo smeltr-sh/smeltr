@@ -10,11 +10,11 @@ use std::time::Duration;
 
 use crate::harness::destination::send_and_wait;
 use smeltr::io::http::{HttpDestination, HttpDestinationBuilder, Response, Transport, agent_config};
-use smeltr::io::settings::{Acknowledgement, Endpoint, SecretRef, SplunkHecDestinationConfig};
+use smeltr::io::secrets::HeldSecrets;
+use smeltr::io::settings::{Acknowledgement, Address, Endpoint, SecretRef, SplunkHecDestinationConfig};
 use smeltr::io::splunk::{Collector, Hec, transport, write_epoch_seconds};
 use smeltr::io::{IoError, OwnedRecord, Rejection};
 use smeltr::plan::config::Payload;
-use smeltr::topology::secrets::HeldSecrets;
 
 const EVENT: &str = "/services/collector/event";
 const ACK: &str = "/services/collector/ack";
@@ -23,8 +23,7 @@ const SUCCESS: &str = r#"{"text":"Success","code":0}"#;
 fn config(url: &str, acknowledgement: Acknowledgement) -> SplunkHecDestinationConfig {
     SplunkHecDestinationConfig {
         payload: smeltr::plan::config::Payload::Record,
-        zone_urls: Default::default(),
-        url: url.to_string(),
+        address: Address::new(url),
         token: SecretRef::LeaderStored {
             name: "hec-token".to_string(),
             version: 1,
@@ -35,11 +34,9 @@ fn config(url: &str, acknowledgement: Acknowledgement) -> SplunkHecDestinationCo
         host: None,
         endpoint: Endpoint::Event,
         acknowledgement,
-        tls: None,
+        gzip: None,
         in_flight: 1,
         max_request_bytes: 1024 * 1024,
-        buffer_bytes: 1024 * 1024,
-        stall_after: Duration::from_secs(5),
     }
 }
 
@@ -138,10 +135,11 @@ fn a_time_is_unix_seconds_with_six_decimals() {
     assert_eq!(text(-1_500_000), "-1.500000", "before the epoch, not -2.5");
 }
 
-/// The row is the `event`, as it is. Its `_time`, `host`, `source` and `sourcetype` sit beside it in the envelope,
-/// where HEC files it under them, the destination's own standing in for any it lacks; `__destination.index` picks the index.
+/// Each row is one envelope. Its `_time`, `host`, `source` and `sourcetype` sit at the envelope's top, where HEC files
+/// the event under them, the destination's own standing in for any it lacks; `__destination.index` picks the index.
+/// Text is the event as it is.
 #[test]
-fn each_row_is_the_event_of_one_envelope() {
+fn each_row_is_one_envelope() {
     let (t, sent) = scripted(vec![answer(200, SUCCESS)], vec![]);
     let mut d = destination(t, Acknowledgement::Receipt);
     let timed = row(br#"{"_time":"2026-08-25T12:00:00.250000Z","host":"fw01","a":1}"#);
@@ -169,7 +167,7 @@ fn each_row_is_the_event_of_one_envelope() {
     assert_eq!(
         events[0],
         serde_json::json!({"time":1787659200.25,"index":"main","sourcetype":"smeltr:json","host":"fw01",
-            "event":{"_time":"2026-08-25T12:00:00.250000Z","host":"fw01","a":1}})
+            "fields":{"a":1},"event":{}})
     );
     assert_eq!(events[1]["time"], 1787659200.5, "a number is seconds as it stands");
     assert_eq!(events[1]["index"], "audit");
@@ -184,6 +182,39 @@ fn each_row_is_the_event_of_one_envelope() {
     ] {
         assert_eq!(events[i]["event"], line, "text goes as a string event");
     }
+}
+
+/// A document's `_raw` is the event, and every other member an indexed field: an object's members under dotted names
+/// and an array's elements each under `name{}`, since HEC takes neither in `fields`. With no `_raw`, or a blank one,
+/// the event is `{}`, since Splunk drops a blank event that carries fields.
+#[test]
+fn raw_is_the_event_and_every_other_member_an_indexed_field() {
+    let (t, sent) = scripted(vec![answer(200, SUCCESS)], vec![]);
+    let mut d = destination(t, Acknowledgement::Receipt);
+    let rows = [
+        &br#"{"_raw":"user bob logged in","host":"web1","event":{"kind":"auth","tags":["a",2]},"gone":null}"#[..],
+        br#"{"items":[{"k":1},{"k":"two","deep":[[true]]}],"empty":{},"none":[]}"#,
+        br#"{"_raw":" 
+","a.b":"dotted"}"#,
+        br#"{"_raw":null}"#,
+    ];
+    let refused = deliver(&mut d, rows.iter().map(|r| row(r)).collect()).unwrap();
+    assert!(refused.is_empty());
+    let sent = sent.lock();
+    let lines: Vec<&str> = sent[0].body.lines().collect();
+    assert_eq!(
+        lines[0],
+        r#"{"index":"main","sourcetype":"smeltr:json","host":"web1","fields":{"event.kind":"auth","event.tags{}":"a","event.tags{}":2},"event":"user bob logged in"}"#
+    );
+    assert_eq!(
+        lines[1],
+        r#"{"index":"main","sourcetype":"smeltr:json","fields":{"items{}.k":1,"items{}.k":"two","items{}.deep{}{}":true},"event":{}}"#
+    );
+    assert_eq!(
+        lines[2],
+        r#"{"index":"main","sourcetype":"smeltr:json","fields":{"a.b":"dotted"},"event":{}}"#
+    );
+    assert_eq!(lines[3], r#"{"index":"main","sourcetype":"smeltr:json","event":{}}"#);
 }
 
 /// The raw endpoint takes each document as a line, filed under the destination's own index, host, source and
@@ -218,7 +249,10 @@ fn the_raw_endpoint_sends_lines_under_the_destination_s_fields() {
     // answer it wants.
     let (url, served) = collector(1, "");
     let agent = agent_config(None, &HeldSecrets::default()).unwrap();
-    let c = SplunkHecDestinationConfig { url, ..c };
+    let c = SplunkHecDestinationConfig {
+        address: Address::new(url),
+        ..c
+    };
     let mut t = transport(&c, "t", &agent);
     let e = t.post(path, b"x", Duration::from_secs(5)).unwrap_err();
     assert!(e.to_string().contains("indexer acknowledgement on"), "{e}");

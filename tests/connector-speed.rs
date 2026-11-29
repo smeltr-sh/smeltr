@@ -2394,7 +2394,7 @@ mod receivers {
     }
 
     pub fn http(port: u16) -> Value {
-        json!({"id": "in", "type": "httpReceiver", "port": port, "records": "lines", "tokens": tokens()})
+        json!({"id": "in", "type": "httpReceiver", "port": port, "framing": "lines", "tokens": tokens()})
     }
 
     pub const HTTP: Push = Push {

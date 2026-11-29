@@ -417,9 +417,16 @@ fn known(rng: &mut Rng) -> Case {
         }
     }
 
+    let routed = rng.chance(2);
+    // Once the fields load, a save refuses a buffer under twice what the route's column codecs hold. At the
+    // smallest buffer, the default zstd codecs hold more than fits.
+    let zstd = dest.get("compression").is_none_or(|c| c == "zstd");
+    if routed && zstd && dest.get("bufferBytes") == Some(&json!(4194304)) && refused.is_empty() {
+        refused.insert("bufferBytes");
+    }
     Case {
         dest,
-        routed: rng.chance(2),
+        routed,
         refused: Some(refused),
     }
 }
@@ -587,21 +594,18 @@ fn built(case: &Case, system: &super::LoadedSystem) -> Result<(), String> {
     }
     let in_range = (1..=MAX_SENDERS).contains(&c.in_flight)
         && (ObjectBytes::MIN..=ObjectBytes::MAX).contains(&c.max_object_bytes)
-        && (BufferBytes::MIN..=BufferBytes::OBJECT_MAX).contains(&c.buffer_bytes)
-        && (1..=120).contains(&c.stall_after.as_secs())
+        && (BufferBytes::MIN..=BufferBytes::OBJECT_MAX).contains(&dest.buffer_bytes)
+        && (1..=120).contains(&dest.stall_after.as_secs())
         && (5..=3600).contains(&c.file_interval.as_secs());
     if !in_range {
-        return Err(format!("built limits out of range: {c:?}"));
+        return Err(format!("built limits out of range: {dest:?}"));
     }
     let named = case.dest.get("certificate").is_some();
-    if c.tls.as_ref().is_some_and(|t| t.certificate.is_some()) != named {
-        return Err(format!("named a certificate {named}, built {:?}", c.tls));
+    if dest.tls.as_ref().is_some_and(|t| t.certificate.is_some()) != named {
+        return Err(format!("named a certificate {named}, built {:?}", dest.tls));
     }
     // What egress and the worker's memory budget read from the kind.
     let _ = (dest.kind.payload(), dest.kind.id_field());
-    if dest.kind.stall_after() != c.stall_after || dest.kind.buffer_bytes() != c.buffer_bytes {
-        return Err("the kind reports other limits than its config".to_string());
-    }
     let compiled = system
         .compile_topology()
         .map_err(|e| format!("the accepted bundle does not compile: {e:?}"))?;

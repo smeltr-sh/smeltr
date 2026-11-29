@@ -14,7 +14,6 @@
 //! Live, draws without TLS, SASL, a fault or a break are pointed at the broker at `KAFKA_TEST_BROKERS`, and
 //! deliver to topics each seed makes and reads back.
 
-use smeltr::core::id::DestId;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -32,10 +31,10 @@ use rdkafka::types::{RDKafkaApiKey, RDKafkaRespErr};
 use rdkafka::{Offset, TopicPartitionList};
 use serde_json::{Map, Value, json};
 use smeltr::config_file::load_str;
-use smeltr::io::settings::{Acks, DestinationKind, KafkaDestinationConfig, KafkaService, SecretRef};
+use smeltr::io::secrets::HeldSecrets;
+use smeltr::io::settings::{Acks, DestinationConfig, DestinationKind, KafkaDestinationConfig, KafkaService, SecretRef};
 use smeltr::io::{Destination, Dispatched, IoError, OutgoingRecord, OwnedRecord, Rejection};
 use smeltr::plan::config::Payload;
-use smeltr::topology::secrets::HeldSecrets;
 
 use crate::harness::destination::{self, Broken, ClientTls, Pki, Reached, set_tls, unknown_key_taken};
 use crate::harness::fuzz::{self, Coverage, Rng};
@@ -548,17 +547,28 @@ fn secrets_held(draw: &Draw, pki: &Pki) -> HeldSecrets {
 // -- what the save says -------------------------------------------------------------------------------------------
 
 /// The destination `json` loads as.
-fn loaded(json: &str) -> Result<KafkaDestinationConfig, String> {
+fn loaded(json: &str) -> Result<DestinationConfig, String> {
     let system = load_str(json).map_err(|e| format!("{e:?}"))?;
-    match &system.topology.destinations[0].kind {
-        DestinationKind::Kafka(c) => Ok(c.clone()),
-        other => Err(format!("loaded as {other:?}")),
+    match &system.topology.destinations[0] {
+        d @ DestinationConfig {
+            kind: DestinationKind::Kafka(_),
+            ..
+        } => Ok(d.clone()),
+        other => Err(format!("loaded as {:?}", other.kind)),
     }
+}
+
+/// The settings `d` has as a Kafka destination, as [`loaded`] has checked.
+fn kafka(d: &DestinationConfig) -> &KafkaDestinationConfig {
+    let DestinationKind::Kafka(c) = &d.kind else {
+        unreachable!("loaded only answers a Kafka destination")
+    };
+    c
 }
 
 /// Checks the save: a broken draw is refused on its field, and an unbroken one is accepted, loads as drawn, and
 /// loads the same once saved.
-fn check_save(draw: &Draw, json: &str) -> Result<Option<KafkaDestinationConfig>, String> {
+fn check_save(draw: &Draw, json: &str) -> Result<Option<DestinationConfig>, String> {
     let config = destination::check_save(
         json,
         draw.broken.map(|f| Broken::Field(Some(f))),
@@ -583,7 +593,8 @@ fn secret_ref(v: &Value) -> SecretRef {
 }
 
 /// What `draw` says, against what it loaded as.
-fn check_loaded(draw: &Draw, c: &KafkaDestinationConfig) -> Result<(), String> {
+fn check_loaded(draw: &Draw, loaded: &DestinationConfig) -> Result<(), String> {
+    let c = kafka(loaded);
     let d = &draw.destination;
     let mut wrong = Vec::new();
     let mut expect = |what: &str, want: String, got: String| {
@@ -619,13 +630,17 @@ fn check_loaded(draw: &Draw, c: &KafkaDestinationConfig) -> Result<(), String> {
     let acks = s("acks").unwrap_or_else(|| "all".into());
     expect("acks", acks, format!("{:?}", c.acks).to_lowercase());
     let stall = d.get("stallAfterSecs").map_or(30, |v| v.as_u64().unwrap());
-    expect("stallAfterSecs", stall.to_string(), c.stall_after.as_secs().to_string());
+    expect(
+        "stallAfterSecs",
+        stall.to_string(),
+        loaded.stall_after.as_secs().to_string(),
+    );
     let buffer = d.get("bufferBytes").map_or(64 * MIB, |v| match v {
         Value::String(s) => smeltr::config_file::bytes::parse(s).unwrap(),
         v => v.as_u64().unwrap() as usize,
     });
-    expect("bufferBytes", buffer.to_string(), c.buffer_bytes.to_string());
-    let tls = c.tls.as_ref().map(|t| match t.certificate {
+    expect("bufferBytes", buffer.to_string(), loaded.buffer_bytes.to_string());
+    let tls = loaded.tls.as_ref().map(|t| match t.certificate {
         Some(_) => ClientTls::Presents,
         None => ClientTls::Trusts,
     });
@@ -998,21 +1013,15 @@ fn offline_seed(seed: u64, reached: &mut Reached, pki: &Pki) -> Result<(), Strin
         }
         return Ok(());
     }
-    let Some(c) = check_save(&draw, &json).map_err(|e| format!("{e}\n{json}"))? else {
+    let Some(config) = check_save(&draw, &json).map_err(|e| format!("{e}\n{json}"))? else {
         return Ok(());
     };
+    let c = kafka(&config);
 
     let secrets = secrets_held(&draw, pki);
     let build = || {
         let metrics = smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "fuzz");
-        smeltr::io::build_destination(
-            &DestinationKind::Kafka(c.clone()),
-            DestId::new(0),
-            "d",
-            metrics,
-            &secrets,
-            None,
-        )
+        smeltr::io::build_destination(&config, metrics, &secrets, None)
     };
     if draw.unheld {
         // Refused before it reaches for a broker, naming where the credential was to come from.
@@ -1049,9 +1058,9 @@ fn offline_seed(seed: u64, reached: &mut Reached, pki: &Pki) -> Result<(), Strin
 
     let mut d = build().map_err(|e| format!("does not build: {e:?}\n{json}"))?;
     let marker = format!("{seed}:");
-    let sent = batches(&mut rng, reached, &c, &marker, OTHER_TOPIC);
+    let sent = batches(&mut rng, reached, c, &marker, OTHER_TOPIC);
     let taken = sent.iter().flatten().filter(|s| s.topic.is_some()).count();
-    if c.stall_after <= Duration::from_secs(5) && taken > 0 && rng.chance(4) {
+    if config.stall_after <= Duration::from_secs(5) && taken > 0 && rng.chance(4) {
         // Every broker gone: the batches cannot land. A queue too small for them stops taking rows once the stall runs
         // out; otherwise the flush says so once it does.
         for id in 1..=brokers {
@@ -1069,7 +1078,7 @@ fn offline_seed(seed: u64, reached: &mut Reached, pki: &Pki) -> Result<(), Strin
         };
         let took = started.elapsed();
         failed.map_err(|e| format!("{e}\n{json}"))?;
-        if took < c.stall_after || took > c.stall_after + Duration::from_secs(5) {
+        if took < config.stall_after || took > config.stall_after + Duration::from_secs(5) {
             return Err(format!("with every broker down, gave up after {took:?}\n{json}"));
         }
         // Nothing but the fault was checked: no row was read back.
@@ -1228,9 +1237,10 @@ fn live_seed(seed: u64, brokers: &str, reached: &mut Reached, pki: &Pki) -> Resu
     let mut draw = draw(&mut rng, reached, Target::Live(brokers));
     draw.destination.insert("defaultTopic".into(), json!(default_topic));
     let json = bundle(&draw, pki).to_string();
-    let c = check_save(&draw, &json)
+    let config = check_save(&draw, &json)
         .map_err(|e| format!("{e}\n{json}"))?
         .expect("a live draw is never broken");
+    let c = kafka(&config);
     let _made = Topics {
         admin: make_topics(brokers, &topics)?,
         topics: &topics,
@@ -1238,17 +1248,10 @@ fn live_seed(seed: u64, brokers: &str, reached: &mut Reached, pki: &Pki) -> Resu
     let checked = (|| {
         let secrets = secrets_held(&draw, pki);
         let metrics = smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "fuzz");
-        let mut d = smeltr::io::build_destination(
-            &DestinationKind::Kafka(c.clone()),
-            DestId::new(0),
-            "d",
-            metrics,
-            &secrets,
-            None,
-        )
-        .map_err(|e| format!("does not build: {e:?}"))?;
+        let mut d = smeltr::io::build_destination(&config, metrics, &secrets, None)
+            .map_err(|e| format!("does not build: {e:?}"))?;
         let marker = format!("{run}:");
-        let sent = batches(&mut rng, reached, &c, &marker, &other_topic);
+        let sent = batches(&mut rng, reached, c, &marker, &other_topic);
         let (refused, _) = write(d.as_mut(), &sent, Duration::from_secs(60))?;
         drop(d);
         destination::check_refused(&sent, &refused, |s| s.topic.is_none())?;

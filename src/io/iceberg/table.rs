@@ -45,10 +45,10 @@ use crate::io::files::{
 };
 use crate::io::objects::{self, RENEW_BEFORE, Signing};
 use crate::io::parquet;
-use crate::io::settings::{CatalogSignIn, Compression, IcebergDestinationConfig, Records, S3Access};
+use crate::io::secrets::HeldSecrets;
+use crate::io::settings::{CatalogSignIn, Compression, DestinationConfig, IcebergDestinationConfig, Records, S3Access};
 use crate::io::table::{ROW_GROUP_BYTES, one_record};
 use crate::io::vended::Vended;
-use crate::topology::secrets::HeldSecrets;
 
 /// The schemes of an S3 location.
 const S3_SCHEMES: [&str; 3] = ["s3", "s3a", "s3n"];
@@ -68,15 +68,15 @@ const UNDATED_LIFE: Duration = Duration::from_secs(15 * 60);
 /// table cannot take the record, which a restart asks again.
 pub(crate) fn destination(
     config: &IcebergDestinationConfig,
-    subject: &str,
+    d: &DestinationConfig,
     records: Option<&Records>,
     secrets: &HeldSecrets,
 ) -> Result<FileDestination, IoError> {
     let refused = |why: String| IoError::transient(format!("iceberg table {}: {why}", config.table));
     let record = one_record(records).map_err(refused)?;
     let runtime = objects::runtime()?;
-    let mut catalog = catalog(config, secrets, &runtime)?;
-    let (loaded, schema) = open(&mut catalog, subject, config, record)?;
+    let mut catalog = catalog(config, d, secrets, &runtime)?;
+    let (loaded, schema) = open(&mut catalog, &d.name, config, record)?;
     let location = Location::parse(&loaded.metadata.location).map_err(refused)?;
     let (data, meta) = location.places(&loaded.metadata).map_err(refused)?;
     let (access, credentials) = storage(
@@ -85,8 +85,7 @@ pub(crate) fn destination(
         &loaded.storage_credentials,
         &data,
         &meta,
-        secrets,
-        &runtime,
+        || self::catalog(config, d, secrets, &runtime),
     )?;
     let store = objects::s3_bucket(
         &access,
@@ -95,14 +94,14 @@ pub(crate) fn destination(
             credentials,
             access_point: None,
         }),
-        config.tls.as_ref(),
-        config.stall_after,
+        d.tls.as_ref(),
+        d.stall_after,
         secrets,
         &runtime,
     )?;
     let committer = IcebergCommitter::new(
         catalog,
-        subject,
+        d,
         config,
         loaded.metadata,
         schema,
@@ -110,13 +109,13 @@ pub(crate) fn destination(
         runtime.clone(),
     )
     .map_err(refused)?;
-    assemble(config, subject, record, committer, store, runtime)
+    assemble(config, d, record, committer, store, runtime)
 }
 
 /// The destination writing `record` into the table `committer` commits to, its files into `store`.
 fn assemble(
     config: &IcebergDestinationConfig,
-    subject: &str,
+    d: &DestinationConfig,
     record: &DataType,
     committer: IcebergCommitter,
     store: Arc<dyn ObjectStore>,
@@ -136,25 +135,20 @@ fn assemble(
         commit_interval: config.file_interval,
         max_file_bytes: settings.file_bytes,
         take_bytes: settings.row_group_bytes,
-        buffer_bytes: config.buffer_bytes,
-        stall_after: config.stall_after,
+        buffer_bytes: d.buffer_bytes,
+        stall_after: d.stall_after,
         attributes: Attributes::new(),
         parts_in_flight: config.in_flight,
         encoders: crate::startup_config::worker_thread_limit(),
     };
-    Ok(FileDestination::new(
-        "iceberg",
-        subject,
-        files,
-        store,
-        runtime,
-        Box::new(committer),
-    ))
+    FileDestination::new("iceberg", &d.name, files, store, runtime, Box::new(committer))
+        .map_err(|e| IoError::transient(e.to_string()))
 }
 
 /// A client of the catalog `config` names, signed in as it says. An AWS signature is made on `runtime`.
 fn catalog(
     config: &IcebergDestinationConfig,
+    d: &DestinationConfig,
     secrets: &HeldSecrets,
     runtime: &Arc<tokio::runtime::Runtime>,
 ) -> Result<Catalog, IoError> {
@@ -181,20 +175,20 @@ fn catalog(
                 access.region = Some(region);
             }
             Auth::Signed(Arc::new(AwsSigner {
-                service: objects::Aws::new(&access, config.tls.as_ref(), secrets, runtime)?.service(signing_name),
+                service: objects::Aws::new(&access, d.tls.as_ref(), secrets, runtime)?.service(signing_name),
                 runtime: runtime.clone(),
-                within: config.stall_after / 2,
+                within: d.stall_after / 2,
             }))
         }
     };
-    let agent = crate::io::http::agent(crate::io::http::agent_config(config.tls.as_ref(), secrets)?);
+    let agent = crate::io::http::agent(crate::io::http::agent_config(d.tls.as_ref(), secrets)?);
     Ok(Catalog::new(
         config.catalog.clone(),
         config.warehouse.clone(),
         auth,
         agent,
         // A call that times out leaves room in the commit's budget to try again, and to look for a lost one.
-        config.stall_after / 2,
+        d.stall_after / 2,
     ))
 }
 
@@ -492,15 +486,15 @@ fn partition_types(
 
 /// Where the table's storage is and what signs for it: what the destination names wins, then what the catalog says
 /// for the table, then the host's. Err when the catalog vends credentials but none holds both `data`, where data
-/// files go, and `meta`, where manifests go.
+/// files go, and `meta`, where manifests go. `renewing` makes the catalog client that renews vended credentials,
+/// asked only when the catalog vends them.
 fn storage(
     config: &IcebergDestinationConfig,
     table_config: &BTreeMap<String, String>,
     vended: &[StorageCredential],
     data: &Location,
     meta: &Location,
-    secrets: &HeldSecrets,
-    runtime: &Arc<tokio::runtime::Runtime>,
+    renewing: impl FnOnce() -> Result<Catalog, IoError>,
 ) -> Result<(S3Access, Option<AwsCredentialProvider>), IoError> {
     let mut access = config.storage.clone().unwrap_or(S3Access {
         region: None,
@@ -538,7 +532,7 @@ fn storage(
     };
     // The renewing catalog client is its own: a put may need fresh credentials while the committer waits on the
     // catalog.
-    let catalog = Mutex::new(catalog(config, secrets, runtime)?);
+    let catalog = Mutex::new(renewing()?);
     let (namespace, table) = (config.namespace.clone(), config.table.clone());
     let renew = move || {
         let mut catalog = catalog.lock();
@@ -811,7 +805,7 @@ impl IcebergCommitter {
     /// spec cannot be followed or its files are not in one S3 bucket.
     fn new(
         catalog: Catalog,
-        subject: &str,
+        d: &DestinationConfig,
         config: &IcebergDestinationConfig,
         metadata: TableMetadata,
         schema: Schema,
@@ -841,13 +835,13 @@ impl IcebergCommitter {
         }
         Ok(IcebergCommitter {
             catalog,
-            subject: subject.to_string(),
+            subject: d.name.clone(),
             namespace: config.namespace.clone(),
             table: config.table.clone(),
             uuid: metadata.table_uuid.clone(),
             store,
             runtime,
-            stall_after: config.stall_after,
+            stall_after: d.stall_after,
             location,
             data,
             meta,
@@ -1414,12 +1408,22 @@ mod tests {
             partition_by: partition_by.iter().map(|t| t.to_string()).collect(),
             storage: None,
             compression: Compression::Zstd(3),
-            tls: None,
             in_flight: 2,
             max_object_bytes: 1 << 20,
+            file_interval: Duration::from_secs(60),
+        }
+    }
+
+    /// `config` as destination `d`, with a 16 MiB buffer and a 10-second stall.
+    fn destination(config: &IcebergDestinationConfig) -> DestinationConfig {
+        DestinationConfig {
+            id: crate::core::id::DestId::new(0),
+            name: "d".into(),
+            kind: crate::io::settings::DestinationKind::Iceberg(config.clone()),
+            on_reject: crate::plan::config::Answer::Block,
+            tls: None,
             buffer_bytes: 1 << 24,
             stall_after: Duration::from_secs(10),
-            file_interval: Duration::from_secs(60),
         }
     }
 
@@ -1440,7 +1444,7 @@ mod tests {
         let (loaded, schema) = open(&mut catalog, "d", config, record).unwrap();
         IcebergCommitter::new(
             catalog,
-            "d",
+            &destination(config),
             config,
             loaded.metadata,
             schema,
@@ -1498,7 +1502,7 @@ mod tests {
             let store = Arc::new(InMemory::new());
             IcebergCommitter::new(
                 client(&url),
-                "d",
+                &destination(&config),
                 &config,
                 metadata,
                 schema.clone(),
@@ -1966,7 +1970,7 @@ mod tests {
             ..config("http://127.0.0.1:1", &[])
         };
         let runtime = objects::runtime().unwrap();
-        let catalog = catalog(&config, &secrets, &runtime).unwrap();
+        let catalog = catalog(&config, &destination(&config), &secrets, &runtime).unwrap();
         let Auth::Signed(signer) = catalog.auth() else {
             panic!("a SigV4 sign-in signs each call");
         };
@@ -2025,11 +2029,14 @@ mod tests {
                 }),
                 ..S3Access::default()
             }),
-            stall_after: Duration::from_secs(2),
             ..config("http://127.0.0.1:1", &[])
         };
+        let d = DestinationConfig {
+            stall_after: Duration::from_secs(2),
+            ..destination(&config)
+        };
         let runtime = objects::runtime().unwrap();
-        let catalog = catalog(&config, &secrets, &runtime).unwrap();
+        let catalog = catalog(&config, &d, &secrets, &runtime).unwrap();
         let Auth::Signed(signer) = catalog.auth() else {
             panic!("a SigV4 sign-in signs each call");
         };
@@ -2101,16 +2108,15 @@ mod tests {
             ..config("http://127.0.0.1:1", &[])
         };
         let (data, meta) = (Location::parse(data).unwrap(), Location::parse(meta).unwrap());
-        let (_, provider) = storage(
-            &config,
-            &BTreeMap::new(),
-            &vended[1..],
-            &data,
-            &meta,
-            &HeldSecrets::default(),
-            &objects::runtime().unwrap(),
-        )
-        .unwrap();
+        let renewing = || {
+            catalog(
+                &config,
+                &destination(&config),
+                &HeldSecrets::default(),
+                &objects::runtime().unwrap(),
+            )
+        };
+        let (_, provider) = storage(&config, &BTreeMap::new(), &vended[1..], &data, &meta, renewing).unwrap();
         assert!(provider.is_none());
 
         // Storage is in the region the catalog's AWS address names, unless the catalog says otherwise for the table.
@@ -2119,18 +2125,18 @@ mod tests {
             ..config
         };
         let region = |table_config: &BTreeMap<String, String>| {
-            storage(
-                &config,
-                table_config,
-                &[],
-                &data,
-                &meta,
-                &HeldSecrets::default(),
-                &objects::runtime().unwrap(),
-            )
-            .unwrap()
-            .0
-            .region
+            let renewing = || {
+                catalog(
+                    &config,
+                    &destination(&config),
+                    &HeldSecrets::default(),
+                    &objects::runtime().unwrap(),
+                )
+            };
+            storage(&config, table_config, &[], &data, &meta, renewing)
+                .unwrap()
+                .0
+                .region
         };
         assert_eq!(region(&BTreeMap::new()).as_deref(), Some("eu-west-1"));
         let said = BTreeMap::from([("client.region".to_string(), "eu-central-1".to_string())]);

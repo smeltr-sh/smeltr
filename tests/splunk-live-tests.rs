@@ -10,16 +10,17 @@
 
 use crate::harness::wait_for;
 use crate::live;
-use smeltr::core::id::DestId;
 
 use std::time::Duration;
 
 use std::borrow::Cow;
 
 use smeltr::format::bytes_text::BytesForm;
-use smeltr::io::settings::{Acknowledgement, DestinationKind, Endpoint, SecretRef, SplunkHecDestinationConfig};
+use smeltr::io::secrets::HeldSecrets;
+use smeltr::io::settings::{
+    Acknowledgement, Address, DestinationKind, Endpoint, SecretRef, SplunkHecDestinationConfig,
+};
 use smeltr::io::{Destination, Dispatched, IoError, OwnedRecord, Rejection};
-use smeltr::topology::secrets::HeldSecrets;
 
 /// A marker no earlier run wrote, so a search sees this test's events alone.
 fn unique(prefix: &str) -> String {
@@ -39,8 +40,7 @@ fn build(s: &live::Splunk, acknowledgement: Acknowledgement, token: &str) -> Box
 fn config(s: &live::Splunk, acknowledgement: Acknowledgement) -> SplunkHecDestinationConfig {
     SplunkHecDestinationConfig {
         payload: smeltr::plan::config::Payload::Record,
-        zone_urls: Default::default(),
-        url: s.hec.clone(),
+        address: Address::new(s.hec.clone()),
         token: SecretRef::LeaderStored {
             name: "hec".to_string(),
             version: 1,
@@ -51,11 +51,9 @@ fn config(s: &live::Splunk, acknowledgement: Acknowledgement) -> SplunkHecDestin
         host: None,
         endpoint: Endpoint::Event,
         acknowledgement,
-        tls: None,
+        gzip: None,
         in_flight: 2,
         max_request_bytes: 1024 * 1024,
-        buffer_bytes: 4 * 1024 * 1024,
-        stall_after: Duration::from_secs(60),
     }
 }
 
@@ -64,9 +62,11 @@ fn open(config: SplunkHecDestinationConfig, token: &str) -> Box<dyn Destination>
     secrets.set_stored([("hec".to_string(), 1, token.to_string())]);
     let metrics = smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "live");
     smeltr::io::build_destination(
-        &DestinationKind::SplunkHec(config),
-        DestId::new(0),
-        "d",
+        &smeltr::io::settings::DestinationConfig {
+            stall_after: Duration::from_secs(60),
+            buffer_bytes: 4 * 1024 * 1024,
+            ..crate::harness::destination(DestinationKind::SplunkHec(config))
+        },
         metrics,
         &secrets,
         None,

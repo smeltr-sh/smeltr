@@ -17,7 +17,6 @@
 use crate::harness;
 use crate::harness::fuzz::{self, Coverage, Rng};
 use crate::live;
-use smeltr::core::id::DestId;
 use smeltr::io::settings::GzipLevel;
 
 use std::borrow::Cow;
@@ -33,12 +32,12 @@ use smeltr::io::iceberg::manifest::{Status, read_manifest, read_manifest_list};
 use smeltr::io::iceberg::metadata::{Literal, NestedField, TableMetadata, Type};
 use smeltr::io::iceberg::transform::{apply, partition_name, partition_term};
 use smeltr::io::parquet::Columns;
+use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
     AccessKey, CatalogSignIn, Compression, DestinationKind, IcebergDestinationConfig, S3Access, SecretRef,
 };
 use smeltr::io::{Destination, Dispatched, OwnedRecord};
 use smeltr::ops::civil::{MICROS_PER_DAY, civil_from_days, days_from_civil};
-use smeltr::topology::secrets::HeldSecrets;
 use tokio_util::bytes::Bytes;
 
 /// The bucket the fixture's warehouse is in (`tests/live/compose.live.yaml`).
@@ -530,11 +529,8 @@ fn run(catalog: &str, s3: &str, seed: u64, case: &Case) -> Seen {
             role: None,
         }),
         compression: case.compression,
-        tls: None,
         in_flight: case.in_flight,
         max_object_bytes: case.max_object_bytes,
-        buffer_bytes: case.buffer_bytes,
-        stall_after: Duration::from_secs(30),
         file_interval: Duration::from_secs(60),
     };
     let mut secrets = HeldSecrets::default();
@@ -547,9 +543,10 @@ fn run(catalog: &str, s3: &str, seed: u64, case: &Case) -> Seen {
         let plan = plan(columns);
         let records = smeltr::io::settings::Records::from([(None, harness::record(&plan))]);
         let d = smeltr::io::build_destination(
-            &DestinationKind::Iceberg(config.clone()),
-            DestId::new(0),
-            "d",
+            &smeltr::io::settings::DestinationConfig {
+                buffer_bytes: case.buffer_bytes,
+                ..crate::harness::destination(DestinationKind::Iceberg(config.clone()))
+            },
             metrics.clone(),
             &secrets,
             Some(&records),

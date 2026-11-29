@@ -200,7 +200,7 @@ pub struct RemoteWrite {
 
 impl RemoteWrite {
     pub fn new(config: &PrometheusDestinationConfig) -> RemoteWrite {
-        let url = config.url.as_str();
+        let url = config.address.url.as_str();
         RemoteWrite {
             path: url[url.trim_end_matches('/').len()..].to_string(),
             version: config.version,
@@ -230,28 +230,32 @@ pub fn transport(
     headers.push(("Content-Encoding".to_string(), "snappy".to_string()));
     headers.push(("X-Prometheus-Remote-Write-Version".to_string(), version.to_string()));
     // A redirect would land nothing and carry the credential headers to wherever it points.
-    HttpTransport::new(&config.url, content_type, headers, agent).without_redirects()
+    HttpTransport::new(&config.address.url, content_type, headers, agent).without_redirects()
 }
 
-/// Opens `c` as a live destination, named `name` in its log lines and counting into `metrics` as destination `id`.
+/// Opens destination `d` with its kind's settings `c`; it names itself `d` in its log lines and counts into `metrics`
+/// as `d`.
 pub(crate) fn open(
     c: &PrometheusDestinationConfig,
-    id: crate::core::id::DestId,
-    name: &str,
+    d: &crate::io::settings::DestinationConfig,
     metrics: crate::metrics::MetricsHandle,
-    secrets: &crate::topology::secrets::HeldSecrets,
+    secrets: &crate::io::secrets::HeldSecrets,
 ) -> Result<Box<dyn super::Destination>, IoError> {
     let credentials = super::http::credential_headers("prometheus destination", &c.credentials, secrets)?;
-    let config = super::http::agent_config(c.tls.as_ref(), secrets)?;
-    let protocol = RemoteWrite::new(c).with_unwritten(Unwritten::new(metrics.clone(), id, name));
+    let config = super::http::agent_config(d.tls.as_ref(), secrets)?;
+    let protocol = RemoteWrite::new(c).with_unwritten(Unwritten::new(metrics.clone(), d.id, &d.name));
     let make = || transport(c, &credentials, &config);
     Ok(Box::new(
         super::http::HttpDestinationBuilder::new(protocol)
-            .with_subject(name)
-            .with_metrics(metrics, id)
+            .with_subject(&d.name)
+            .with_metrics(metrics, d.id)
             .with_max_request_bytes(c.max_request_bytes)
-            .with_stall_after(c.stall_after)
-            .with_senders_from(make, c.max_in_flight(), c.in_flight),
+            .with_stall_after(d.stall_after)
+            .with_senders_from(
+                make,
+                crate::io::settings::max_in_flight(d.buffer_bytes, c.max_request_bytes),
+                c.in_flight,
+            ),
     ))
 }
 

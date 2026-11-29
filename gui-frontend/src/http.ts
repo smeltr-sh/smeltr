@@ -143,10 +143,14 @@ export function setBatched(h: HttpDestination, v: HttpBatched): void {
   if (format !== h.format) delete h.field;
   if (format) h.format = format;
   else delete h.format;
+  // Only text in lines reads newlines; the load refuses it anywhere else.
+  if (v !== 'text') delete h.newlines;
 }
 
 /** Sets `h` to batched or to one record per request. */
 export function setSingle(h: HttpDestination, single: boolean): void {
   if (single) h.body = 'single';
   else delete h.body;
+  // Only text in lines reads newlines, and a single request is not lines.
+  delete h.newlines;
 }

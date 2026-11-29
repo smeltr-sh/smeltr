@@ -431,7 +431,7 @@ test('a receiver names a certificate from the list, and replacing the certificat
 
   await goto(admin, leader, '#/build/sources');
   await admin.getByRole('button', { name: /^firewalls\b/ }).click();
-  await admin.getByRole('button', { name: /^Advanced/ }).click();
+  await admin.getByRole('button', { name: /^TLS\b/ }).click();
   const certificate = admin.getByRole('combobox', { name: /^server certificate/ });
   await expect(
     admin.getByText('With none, traffic is received unencrypted.', { exact: false }),
@@ -538,7 +538,7 @@ test('the leader issues a certificate for the names given, and a receiver presen
   ]);
   await goto(admin, leader, '#/build/sources');
   await admin.getByRole('button', { name: /^hook\b/ }).click();
-  await admin.getByRole('button', { name: /^Advanced/ }).click();
+  await admin.getByRole('button', { name: /^TLS\b/ }).click();
   await admin.getByRole('combobox', { name: /^server certificate/ }).selectOption('receiver-tls');
   await expect(admin.getByText(/receiver\.example\.com, 10\.0\.0\.7/)).toBeVisible();
 });

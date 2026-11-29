@@ -22,8 +22,8 @@ use super::IoError;
 use super::api::{Answer, Authorize};
 use super::client_credentials::{ClientCredentials, LastSent, Token, granted, read_answer, why_refused};
 use super::http::percent_encode;
+use crate::io::secrets::HeldSecrets;
 use crate::io::settings::EntraSignIn;
-use crate::topology::secrets::HeldSecrets;
 
 /// The Azure Instance Metadata Service version a managed identity's token is asked of.
 pub(crate) const IMDS_API_VERSION: &str = "2018-02-01";

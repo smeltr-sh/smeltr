@@ -9,11 +9,11 @@ use crate::harness::fake::{AsyncDestination, FakeSource};
 use smeltr::config_file::KafkaSourceDto;
 use smeltr::core::buffer::MemoryBudget;
 use smeltr::core::id::{ById, DestId, FunctionId, SourceId};
-use smeltr::egress::Egress;
-use smeltr::handoff::{Handed, Handoff, Ready, Report, reports};
 use smeltr::io::{SourceRecord, TopicPartition};
 use smeltr::metrics::{Metrics, MetricsHandle};
 use smeltr::plan::config::{Answer, FunctionConfig, FunctionKind, PipelineConfig, Step};
+use smeltr::runtime::egress::Egress;
+use smeltr::runtime::handoff::{Handed, Handoff, Ready, Report, reports};
 use smeltr::runtime::{DestinationTarget, Lane, Polled, Transform, Worker};
 use smeltr::topology::{DeliverRule, RouteConfig, compile_topology};
 
@@ -80,7 +80,7 @@ fn worker(source: &FakeSource, dest: &AsyncDestination) -> Worker {
 
 /// Two sources, each delivering to every destination in `dests`, drained by one transform thread. Returns the
 /// thread, the lanes, and each lane's reader-side `Acks`.
-fn two_lanes(dests: Vec<DestinationTarget>) -> (Transform, Vec<Arc<Lane>>, Vec<smeltr::handoff::Acks>) {
+fn two_lanes(dests: Vec<DestinationTarget>) -> (Transform, Vec<Arc<Lane>>, Vec<smeltr::runtime::handoff::Acks>) {
     let dest_ids: Vec<DestId> = dests.iter().map(|d| d.id).collect();
     two_lanes_to(dests, [dest_ids.clone(), dest_ids])
 }
@@ -89,7 +89,7 @@ fn two_lanes(dests: Vec<DestinationTarget>) -> (Transform, Vec<Arc<Lane>>, Vec<s
 fn two_lanes_to(
     dests: Vec<DestinationTarget>,
     to: [Vec<DestId>; 2],
-) -> (Transform, Vec<Arc<Lane>>, Vec<smeltr::handoff::Acks>) {
+) -> (Transform, Vec<Arc<Lane>>, Vec<smeltr::runtime::handoff::Acks>) {
     let to: ById<SourceId, Vec<DestId>> = Vec::from(to).into();
     let routes: Vec<RouteConfig> = [SourceId::new(0), SourceId::new(1)]
         .into_iter()
@@ -410,7 +410,7 @@ fn spawn(w: Worker) -> Running {
             while !stop.load(Ordering::Relaxed) {
                 let _ = transform.step(Duration::from_millis(5));
             }
-            // As `worker::run_transform_loop`: finish the queue, then
+            // As `worker::deploy::run_transform_loop`: finish the queue, then
             // report what the destinations said.
             let deadline = Instant::now() + Duration::from_secs(5);
             while Instant::now() < deadline && !lane.batches.is_empty() {
@@ -499,7 +499,10 @@ fn a_batch_in_flight_at_shutdown_is_still_committed() {
 /// A record big enough that two do not fit in the handoff together.
 fn big_record(offset: i64) -> SourceRecord {
     let mut raw = br#"{"a":""#.to_vec();
-    raw.extend(std::iter::repeat_n(b'x', smeltr::handoff::HANDOFF_BYTES * 3 / 4));
+    raw.extend(std::iter::repeat_n(
+        b'x',
+        smeltr::runtime::handoff::HANDOFF_BYTES * 3 / 4,
+    ));
     raw.extend_from_slice(br#""}"#);
     SourceRecord {
         chunk: smeltr::io::RecordChunk::of_bytes(raw),
@@ -664,7 +667,10 @@ fn a_full_reader_waits_for_an_acknowledgment() {
 }
 
 /// One source whose pipeline declares `n` and delivers to destination 0, drained by `transform` with `captures`.
-fn capturing(dest: &AsyncDestination, captures: &Arc<smeltr::worker::capture::Captures>) -> (Transform, Arc<Lane>) {
+fn capturing(
+    dest: &AsyncDestination,
+    captures: &Arc<smeltr::worker::capture::session::Captures>,
+) -> (Transform, Arc<Lane>) {
     capturing_route(
         dest,
         captures,
@@ -683,7 +689,7 @@ fn capturing(dest: &AsyncDestination, captures: &Arc<smeltr::worker::capture::Ca
 /// `capturing`, over `route`.
 fn capturing_route(
     dest: &AsyncDestination,
-    captures: &Arc<smeltr::worker::capture::Captures>,
+    captures: &Arc<smeltr::worker::capture::session::Captures>,
     route: RouteConfig,
 ) -> (Transform, Arc<Lane>) {
     capturing_routes(
@@ -710,7 +716,7 @@ fn pipeline(id: usize, body: &str) -> PipelineConfig {
 /// `capturing`, over `routes` from source 0 and their `pipelines`.
 fn capturing_routes(
     dest: &AsyncDestination,
-    captures: &Arc<smeltr::worker::capture::Captures>,
+    captures: &Arc<smeltr::worker::capture::session::Captures>,
     routes: Vec<RouteConfig>,
     pipelines: Vec<PipelineConfig>,
 ) -> (Transform, Arc<Lane>) {
@@ -759,7 +765,7 @@ fn at_destination(filter: Option<&str>) -> smeltr::heartbeat::CaptureInvitation 
 #[test]
 fn a_destination_capture_keeps_the_finished_rows_its_filter_matches() {
     let dest = AsyncDestination::new();
-    let captures = Arc::new(smeltr::worker::capture::Captures::default());
+    let captures = Arc::new(smeltr::worker::capture::session::Captures::default());
     captures.admit(&[at_destination(Some("doubled > 2"))]);
     let (mut transform, lane) = capturing(&dest, &captures);
 
@@ -792,7 +798,7 @@ fn a_destination_capture_keeps_the_finished_rows_its_filter_matches() {
 #[test]
 fn a_destination_filter_a_route_cannot_read_ends_the_capture() {
     let dest = AsyncDestination::new();
-    let captures = Arc::new(smeltr::worker::capture::Captures::default());
+    let captures = Arc::new(smeltr::worker::capture::session::Captures::default());
     captures.admit(&[at_destination(Some("nothing_here > 1"))]);
     let (mut transform, lane) = capturing(&dest, &captures);
 
@@ -811,7 +817,7 @@ fn a_destination_filter_a_route_cannot_read_ends_the_capture() {
 #[test]
 fn a_destination_filter_reads_the_routes_it_compiles_on() {
     let dest = AsyncDestination::new();
-    let captures = Arc::new(smeltr::worker::capture::Captures::default());
+    let captures = Arc::new(smeltr::worker::capture::session::Captures::default());
     captures.admit(&[at_destination(Some("doubled > 2"))]);
     let route = |id: &str, pipeline| RouteConfig {
         id: id.to_string(),
@@ -851,7 +857,7 @@ fn a_destination_filter_reads_the_routes_it_compiles_on() {
 #[test]
 fn a_destination_filter_reads_the_source_s_fields() {
     let dest = AsyncDestination::new();
-    let captures = Arc::new(smeltr::worker::capture::Captures::default());
+    let captures = Arc::new(smeltr::worker::capture::session::Captures::default());
     captures.admit(&[at_destination(Some(r#"__source.topic == "t""#))]);
     let (mut transform, lane) = capturing(&dest, &captures);
 
@@ -866,7 +872,7 @@ fn a_destination_filter_reads_the_source_s_fields() {
 #[test]
 fn a_destination_capture_carries_the_row_s_internal_fields() {
     let dest = AsyncDestination::new();
-    let captures = Arc::new(smeltr::worker::capture::Captures::default());
+    let captures = Arc::new(smeltr::worker::capture::session::Captures::default());
     captures.admit(&[at_destination(None)]);
     let (mut transform, lane) = capturing(&dest, &captures);
 
@@ -884,7 +890,7 @@ fn a_destination_capture_carries_the_row_s_internal_fields() {
 #[test]
 fn a_destination_capture_copies_no_more_than_its_bytes_allow() {
     let dest = AsyncDestination::new();
-    let captures = Arc::new(smeltr::worker::capture::Captures::default());
+    let captures = Arc::new(smeltr::worker::capture::session::Captures::default());
     captures.admit(&[smeltr::heartbeat::CaptureInvitation {
         max_bytes: 1,
         ..at_destination(None)
@@ -960,7 +966,7 @@ fn held_column(report: &smeltr::heartbeat::CaptureReport, name: &str) -> Vec<ser
 #[test]
 fn a_capture_of_a_blocked_source_is_shown_the_records_that_blocked() {
     let dest = AsyncDestination::new();
-    let captures = Arc::new(smeltr::worker::capture::Captures::default());
+    let captures = Arc::new(smeltr::worker::capture::session::Captures::default());
     let route = RouteConfig {
         id: "orders".to_string(),
         name: "orders".to_string(),
@@ -981,7 +987,7 @@ fn a_capture_of_a_blocked_source_is_shown_the_records_that_blocked() {
     }
 
     let report = captures.progress("w1").remove(0);
-    let why = held_column(&report, smeltr::worker::capture::EXCEPTION_MESSAGE);
+    let why = held_column(&report, smeltr::worker::capture::rows::EXCEPTION_MESSAGE);
     assert_eq!(why.len(), 1, "the one record that blocked, once: {report:?}");
     assert!(why[0].as_str().unwrap().contains("json"), "{why:?}");
     assert_eq!(held_column(&report, "_raw"), [serde_json::json!("oops")]);
@@ -992,7 +998,7 @@ fn a_capture_of_a_blocked_source_is_shown_the_records_that_blocked() {
 #[test]
 fn a_capture_of_a_source_blocked_on_unmatched_records_is_shown_them() {
     let dest = AsyncDestination::new();
-    let captures = Arc::new(smeltr::worker::capture::Captures::default());
+    let captures = Arc::new(smeltr::worker::capture::session::Captures::default());
     let route = RouteConfig {
         id: "orders".to_string(),
         name: "orders".to_string(),
@@ -1011,7 +1017,7 @@ fn a_capture_of_a_source_blocked_on_unmatched_records_is_shown_them() {
 
     let report = captures.progress("w1").remove(0);
     assert_eq!(
-        held_column(&report, smeltr::worker::capture::EXCEPTION_MESSAGE),
+        held_column(&report, smeltr::worker::capture::rows::EXCEPTION_MESSAGE),
         [serde_json::json!("matched no route")]
     );
     assert_eq!(held_column(&report, "__source.offset"), [serde_json::json!(1)]);

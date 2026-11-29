@@ -19,8 +19,8 @@ use serde::Deserialize;
 
 use crate::io::IoError;
 use crate::io::http::percent_encode;
+use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{SchemaRegistry, Tls};
-use crate::topology::secrets::HeldSecrets;
 
 /// The most one answer may hold. A schema is a few kilobytes; this bounds what a broken server can make a worker hold.
 const MAX_ANSWER: u64 = 16 * 1024 * 1024;

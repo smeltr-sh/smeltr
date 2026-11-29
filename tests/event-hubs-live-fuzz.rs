@@ -11,7 +11,6 @@
 
 use crate::harness::fuzz::{self, Coverage, Rng};
 use crate::live;
-use smeltr::core::id::DestId;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -19,10 +18,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::json;
-use smeltr::io::kafka::{KafkaDestination, KafkaSource};
+use smeltr::io::kafka::KafkaSource;
+use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{Compression, DestinationKind, KafkaService, SourceKind};
 use smeltr::io::{CommitMap, Destination, Dispatched, OutgoingRecord, OwnedRecord, Source, TopicPartition};
-use smeltr::topology::secrets::HeldSecrets;
 
 /// The emulator's published connection string, the same on every install.
 const CONNECTION_STRING: &str = "Endpoint=sb://localhost;SharedAccessKeyName=RootManageSharedAccessKey;\
@@ -112,7 +111,7 @@ fn reader(namespace: &str, secrets: &HeldSecrets) -> KafkaSource {
     let SourceKind::Kafka(config) = &system.topology.sources[0].kind else {
         panic!("an eventHubs source loads as a Kafka source");
     };
-    KafkaSource::new(config, secrets).unwrap()
+    KafkaSource::new(config, system.topology.sources[0].tls.as_ref(), secrets).unwrap()
 }
 
 /// Reads until every value in `expected` was seen or the deadline passes, and commits what it read. Answers each
@@ -183,8 +182,8 @@ fn write(
         return Err(format!("loaded as {:?}", config.service));
     }
     let metrics = smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "fuzz");
-    let mut dest =
-        KafkaDestination::new(config, DestId::new(0), metrics, secrets).map_err(|e| format!("building: {e}"))?;
+    let mut dest = smeltr::io::kafka::KafkaDestination::new(&system.topology.destinations[0], metrics, secrets)
+        .map_err(|e| format!("building: {e}"))?;
 
     let marker = format!("{}-{seed}:", std::process::id());
     // Every row taken, by value, with the hub it must be on.
