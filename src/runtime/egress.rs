@@ -22,7 +22,7 @@ use crate::sync::{Condvar, Mutex};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -31,7 +31,6 @@ use crate::core::id::DestId;
 use crate::io::{BatchCompletion, BatchId, Destination, Dispatched, HeldRefusal, IoError, OwnedRecord, Rejection};
 use crate::memory_bank::{MemoryAccount, MemoryBank, MemoryGrant, TooLarge};
 use crate::metrics::MetricsHandle;
-use crate::runtime::DeliveryQueue;
 use crate::runtime::handoff::Ready;
 use crate::worker::capture::session::{Captures, HeldAt};
 use pacing::{Completion, Gate, Pacer};
@@ -516,7 +515,6 @@ impl Egress {
             reports: rx,
             ready: Vec::new(),
             held: Vec::new(),
-            outstanding: 0,
             stall_after: self.stall_after,
         }
     }
@@ -695,6 +693,7 @@ fn run(
                 }
                 // Nothing will report it later, so report it now.
                 Ok((Dispatched::Complete, rejections)) => {
+                    metrics.incr("smeltr_flushes_total", &[("destination", id.to_string().as_str())], 1);
                     // The destination is up, if not yet for every delivery unit.
                     if failing(&owner, &again) {
                         backoff = RETRY_MIN;
@@ -892,6 +891,18 @@ fn finish(
         delivery_unit.rows.len().saturating_sub(rejections.len()) as u64,
         bytes as u64,
     );
+    // Counted as the DLQ answers, not as it is handed them: a row it refuses is lost, not salvaged.
+    let salvaged: u64 = (delivery_unit.rows.iter().zip(&refused))
+        .filter(|(row, refused)| row.salvaged && !**refused)
+        .map(|(row, _)| row.rows())
+        .sum();
+    if salvaged > 0 {
+        metrics.incr(
+            "smeltr_rows_salvaged_total",
+            &[("destination", id.to_string().as_str())],
+            salvaged,
+        );
+    }
     for r in &mut rejections {
         if r.record.is_none() {
             r.record = delivery_unit.rows.get_mut(r.doc).map(std::mem::take);
@@ -1274,7 +1285,6 @@ pub struct EgressHandle {
     ready: Vec<BatchCompletion>,
     /// Held refusals taken off the channel, for `take_held`.
     held: Vec<HeldRefusal>,
-    outstanding: usize,
     stall_after: Duration,
 }
 
@@ -1292,30 +1302,27 @@ impl EgressHandle {
             }
         }
         if let Some(msg) = failure {
-            self.outstanding = 0;
             self.ready = out;
             return Err(IoError::transient(msg));
         }
-        self.outstanding = self.outstanding.saturating_sub(out.len());
         Ok(out)
     }
 }
 
-impl DeliveryQueue for EgressHandle {
-    fn try_take(&self, bytes: usize) -> Result<Option<MemoryGrant>, TooLarge> {
+impl EgressHandle {
+    /// Room for a delivery unit of `bytes`, taken now, or `None` while there is none: the rows wait for room, which is
+    /// asked for again once it is given back. `TooLarge` is a delivery unit that could never fit: the caller hands
+    /// it over in parts that do.
+    pub fn try_take(&self, bytes: usize) -> Result<Option<MemoryGrant>, TooLarge> {
         self.queue.try_take(bytes)
     }
 
-    /// Queues the rows as one delivery unit. Refuses nothing itself: the destination answers on the acknowledgment.
-    fn send(
-        &mut self,
-        batch: BatchId,
-        rows: Vec<OwnedRecord>,
-        room: MemoryGrant,
-    ) -> Result<(Dispatched, Vec<Rejection>), IoError> {
-        // A batch with nothing for this destination stays off the queue.
+    /// Queue `batch`'s rows, with the room taken for them, as one delivery unit. `Complete` is a batch with no rows,
+    /// which stays off the queue; everything else is in flight until its completion comes back, which carries any
+    /// refusals.
+    pub fn send(&mut self, batch: BatchId, rows: Vec<OwnedRecord>, room: MemoryGrant) -> Result<Dispatched, IoError> {
         if rows.is_empty() {
-            return Ok((Dispatched::Complete, Vec::new()));
+            return Ok(Dispatched::Complete);
         }
         let delivery_unit = DeliveryUnit {
             reader: self.reader,
@@ -1328,55 +1335,24 @@ impl DeliveryQueue for EgressHandle {
             retry: None,
         };
         match self.queue.offer(delivery_unit) {
-            Ok(()) => {
-                self.outstanding += 1;
-                Ok((Dispatched::InFlight, Vec::new()))
-            }
+            Ok(()) => Ok(Dispatched::InFlight),
             Err(Refused::Closed) => Err(IoError::transient("destination is shutting down")),
         }
     }
 
-    fn stall_after(&self) -> Duration {
+    /// How long a batch may wait for room before the wait is a stall, reported as a block.
+    pub fn stall_after(&self) -> Duration {
         self.stall_after
     }
 
-    fn poll_completions(&mut self) -> Result<Vec<BatchCompletion>, IoError> {
+    /// The completions that have come back since the last call.
+    pub fn poll_completions(&mut self) -> Result<Vec<BatchCompletion>, IoError> {
         self.collect()
     }
 
-    fn take_held(&mut self) -> Vec<HeldRefusal> {
+    /// The refusals the egress thread holds and sends again, reported since the last call.
+    pub fn take_held(&mut self) -> Vec<HeldRefusal> {
         std::mem::take(&mut self.held)
-    }
-
-    /// Wait until every batch this reader handed over has been reported.
-    fn flush(&mut self) -> Result<(), IoError> {
-        let deadline = Instant::now() + self.stall_after;
-        while self.outstanding > 0 {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Err(IoError::transient(format!(
-                    "destination did not acknowledge {} batch(es) within {:?}",
-                    self.outstanding, self.stall_after
-                )));
-            }
-            match self.reports.recv_timeout(left) {
-                Ok(Report::Done(c)) => {
-                    self.ready.push(c);
-                    self.outstanding -= 1;
-                }
-                Ok(Report::Held(h)) => self.held.push(h),
-                Ok(Report::Failed(msg)) => {
-                    self.outstanding = 0;
-                    return Err(IoError::transient(msg));
-                }
-                Err(RecvTimeoutError::Timeout) => continue,
-                Err(RecvTimeoutError::Disconnected) => {
-                    self.outstanding = 0;
-                    return Err(IoError::transient("destination thread has stopped"));
-                }
-            }
-        }
-        Ok(())
     }
 }
 

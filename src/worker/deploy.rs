@@ -819,7 +819,7 @@ fn pool_targets(
         targets.push(DestinationTarget {
             id: d.id,
             name: d.name.clone(),
-            destination: Box::new(e.handle()),
+            destination: e.handle(),
             on_reject: d.on_reject.clone(),
             placement: d.kind.placement(),
         });
