@@ -920,7 +920,7 @@ fn spawn_embedded_worker(
 
     // Only when there is nothing to enroll with. Minting on every start would leave a live enrollment code behind at
     // each one, outstanding on the Workers page and never spendable by anybody.
-    let code = smeltr::worker::needs_an_enrollment_code(&state_dir)
+    let code = smeltr::worker::enroll::needs_an_enrollment_code(&state_dir)
         .then(|| mint_embedded_enrollment_code(&store, &group_id, &smeltr::leader::tls::dir_of(data_dir)));
 
     smeltr::sync::spawn("smeltr-worker", move || {
@@ -1007,7 +1007,7 @@ fn start_worker(
     // behind in a unit file -- redacted, rotated, or minted by a leader of a newer age -- is not a reason to refuse
     // to start something already enrolled. It is kept, unread, for the worker to enroll again with if its leader
     // ever forgets it.
-    let needs_an_enrollment_code = smeltr::worker::needs_an_enrollment_code(&state_dir);
+    let needs_an_enrollment_code = smeltr::worker::enroll::needs_an_enrollment_code(&state_dir);
     if enrollment_code.is_none() && needs_an_enrollment_code {
         eprintln!(
             "smeltr: refusing to start -- this worker has never enrolled ({} holds no \
@@ -1031,7 +1031,7 @@ fn start_worker(
     // Every setting here can refuse, so all are read before anything says a worker is starting.
     cfg::worker_listen_address();
     let thread_limit = cfg::worker_thread_limit();
-    let memory = smeltr::worker::memory_to_fit();
+    let memory = smeltr::worker::deploy::memory_to_fit();
     let stop_after_unreachable_secs = cfg::worker_stop_after_unreachable_secs();
     let exit_after_blocked_secs = cfg::worker_exit_after_blocked_secs();
     let leader_trust_public = cfg::leader_trust_public();
@@ -2538,8 +2538,8 @@ async fn run_leader() {
 /// function's own callers never trigger in that test.
 fn bind_listener(addr: std::net::SocketAddr) -> std::net::TcpListener {
     let bound = (|| -> std::io::Result<std::net::TcpListener> {
-        let listen = smeltr::plan::topology::Listen {
-            transport: smeltr::plan::topology::Transport::Tcp,
+        let listen = smeltr::io::settings::Listen {
+            transport: smeltr::io::settings::Transport::Tcp,
             address: addr,
         };
         let socket = smeltr::io::receiver::bind(listen)?;
@@ -2639,7 +2639,7 @@ mod tests {
     #[test]
     fn a_captured_sample_reads_by_its_own_columns() {
         let held = captured();
-        let meta = smeltr::plan::topology::SourceMeta::of_columns(&held.columns).unwrap();
+        let meta = smeltr::plan::fields::SourceMeta::of_columns(&held.columns).unwrap();
         let read = smeltr::leader::preview::read_sample(&meta, &held).unwrap().records;
         let chunk = &read[1].chunk;
         assert_eq!(chunk.failed(), &[(1, 0, "1".to_string()), (1, 1, "bo".to_string())]);
@@ -2658,12 +2658,12 @@ mod tests {
     fn a_sample_s_internal_fields_are_read_as_any_field() {
         let mut held = captured();
         held.columns
-            .push(column(smeltr::worker::capture::EXCEPTION_MESSAGE, "str"));
+            .push(column(smeltr::worker::capture::rows::EXCEPTION_MESSAGE, "str"));
         held.columns.push(column("__capture.group", "str"));
         for row in &mut held.rows {
             row.values.extend(["matched no route".into(), "west".into()]);
         }
-        let own = smeltr::plan::topology::SourceMeta::of_columns(&held.columns).unwrap();
+        let own = smeltr::plan::fields::SourceMeta::of_columns(&held.columns).unwrap();
         let read = smeltr::leader::preview::read_sample(&own, &held).unwrap();
         let object = own.record_object(&read.records[0]);
         assert_eq!(
@@ -2672,7 +2672,7 @@ mod tests {
         );
         assert_eq!(object["__capture"], serde_json::json!({"group": "west"}));
 
-        let live = smeltr::plan::topology::SourceMeta::KAFKA
+        let live = smeltr::plan::fields::SourceMeta::KAFKA
             .declaring(vec![
                 ("id".into(), smeltr::core::column::DataType::I64),
                 ("user.name".into(), smeltr::core::column::DataType::Str),
@@ -2694,7 +2694,7 @@ mod tests {
     fn a_sample_reads_as_its_source_declares_now() {
         let held = captured();
         let read_as = |declared: Vec<(String, smeltr::core::column::DataType)>| {
-            let now = smeltr::plan::topology::SourceMeta::KAFKA.declaring(declared).unwrap();
+            let now = smeltr::plan::fields::SourceMeta::KAFKA.declaring(declared).unwrap();
             let read = smeltr::leader::preview::read_sample(&now, &held).unwrap().records;
             let failed = read[0].chunk.failed().to_vec();
             let rows: Vec<_> = (read.iter())
@@ -2742,7 +2742,7 @@ mod tests {
             serde_json::from_value(serde_json::json!([{"_raw": "caf\u{e9}", "__source": {"bytes": "Y2Fm6Q=="}}]))
                 .unwrap(),
         );
-        let meta = smeltr::plan::topology::SourceMeta::of_columns(&held.columns).unwrap();
+        let meta = smeltr::plan::fields::SourceMeta::of_columns(&held.columns).unwrap();
         let read = smeltr::leader::preview::read_sample(&meta, &held).unwrap();
         assert_eq!(read.texts, ["caf\u{e9}"]);
         assert_eq!(bytes_of(&read.records[0]), b"caf\xe9");
@@ -2756,7 +2756,7 @@ mod tests {
             &[column("__source.offset", "i64"), column("__source.bytes", "bytes")],
             serde_json::from_value(serde_json::json!([{"__source": {"offset": 7, "bytes": "Y2Fm6Q=="}}])).unwrap(),
         );
-        let meta = smeltr::plan::topology::SourceMeta::of_columns(&held.columns).unwrap();
+        let meta = smeltr::plan::fields::SourceMeta::of_columns(&held.columns).unwrap();
         assert_eq!(meta.field_type("_raw"), None);
         let read = smeltr::leader::preview::read_sample(&meta, &held).unwrap();
         assert_eq!(bytes_of(&read.records[0]), b"caf\xe9");
@@ -2915,7 +2915,7 @@ mod tests {
     #[test]
     fn a_pasted_sample_reads_as_raw_text() {
         let held = table(&[], vec![smeltr::io::raw_object("a line")]);
-        let meta = smeltr::plan::topology::SourceMeta::of_columns(&held.columns).unwrap();
+        let meta = smeltr::plan::fields::SourceMeta::of_columns(&held.columns).unwrap();
         let read = smeltr::leader::preview::read_sample(&meta, &held).unwrap().records;
         assert_eq!(read[0].bytes(), Some(&b"a line"[..]));
     }

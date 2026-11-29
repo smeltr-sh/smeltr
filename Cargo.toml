@@ -161,9 +161,8 @@ tower-http = { version = "0.6", default-features = false, features = [
     "decompression-gzip",
     "decompression-zstd",
 ] }
-flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 # What smeltr gzips itself, ISA-L compresses, with several times less CPU than zlib-rs at level 6, and somewhat
-# larger output.
+# larger output; and what smeltr inflates, ISA-L inflates, with less CPU than zlib-rs.
 isal-sys = "0.5"
 zstd = { version = "0.14", default-features = false }
 # A pipeline's export is a bundle in a zip, read back through the same loader as any bundle.
@@ -230,6 +229,9 @@ lettre = { version = "0.11.24", default-features = false, features = ["smtp-tran
 apache-avro = { version = "0.22", default-features = false, features = ["snappy", "zstandard"] }
 # The tests' own reader of Parquet's variant encoding, by other hands than `io::parquet_variant`'s writer.
 parquet-variant = "60"
+# The tests compress and inflate with zlib-rs, an implementation independent of `io::gzip`. Already in the graph
+# under zip.
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 
 # build.rs reads `tools/frontends.json`. Both crates are already in the graph, so this adds no dependency.
 [build-dependencies]

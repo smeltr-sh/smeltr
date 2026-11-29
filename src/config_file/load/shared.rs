@@ -8,23 +8,24 @@ pub(super) use std::time::Duration;
 pub(super) use crate::core::column::DataType;
 pub(super) use crate::format::encoding::Encoding;
 pub(super) use crate::io::entra::IMDS_API_VERSION;
+pub(super) use crate::io::framing::Framing;
 pub(super) use crate::io::framing::{ByteOrder, Counts, LengthPrefix};
 pub(super) use crate::io::line_breaker::{LineBreaker, PER_LINE};
 pub(super) use crate::io::logs::LogsSourceConfig;
 pub(super) use crate::io::object_source::MAX_RECORD_BYTES;
-pub(super) use crate::io::trust::Side;
-pub(super) use crate::metrics::MetricsSourceConfig;
-pub(super) use crate::plan::config::Payload;
-pub(super) use crate::plan::topology::{
-    AccessKey, Acknowledgement, AfterCommit, ApiRecords, AssumedRole, AzureAccess, AzureCredential, BulkAction,
-    CatalogSignIn, Cloud, ConnectionLimits, DeltaDestinationConfig, DestinationKind, Endpoint, EntraSignIn, Framing,
-    GcsAccess, HttpDestinationConfig, IcebergDestinationConfig, KafkaDestinationConfig, KafkaProps, KafkaService,
+pub(super) use crate::io::settings::{
+    AccessKey, Acknowledgement, AfterCommit, AssumedRole, AzureAccess, AzureCredential, BulkAction, CatalogSignIn,
+    Cloud, ConnectionLimits, DeltaDestinationConfig, DestinationKind, Endpoint, EntraSignIn, GcsAccess,
+    HttpDestinationConfig, IcebergDestinationConfig, KafkaDestinationConfig, KafkaProps, KafkaService,
     KafkaSourceConfig, ListPlace, ListStart, LogAnalyticsDestinationConfig, Newlines, ObjectFormat, ObjectQueue,
     ObjectSourceConfig, ObjectsDestinationConfig, OktaSignIn, OtlpDestinationConfig, PrometheusDestinationConfig,
     RemoteWriteVersion, RequestBody, S3Access, SftpAccess, SftpCredential, SftpStore, SourceKind,
     SplunkHecDestinationConfig, StartPosition, StopPosition, Tls, Transport, UnityCatalogTable,
 };
-pub(super) use crate::plan::topology::{Signal, SourceMeta};
+pub(super) use crate::io::trust::Side;
+pub(super) use crate::metrics::MetricsSourceConfig;
+pub(super) use crate::plan::config::Payload;
+pub(super) use crate::plan::fields::{Signal, SourceMeta};
 
 pub(super) use super::super::bytes;
 pub(super) use super::super::dto::*;
@@ -48,6 +49,8 @@ pub struct ValidationError {
     pub field: Option<&'static str>,
     /// The route's delivery rule this is about, by its position in the route's `deliver`. See `CompileError::rule`.
     pub rule: Option<u32>,
+    /// The part of `field`'s text at fault. See `CompileError::span`.
+    pub span: Option<crate::expr::ast::Span>,
     pub message: String,
 }
 
@@ -61,6 +64,7 @@ impl From<String> for ValidationError {
             item: None,
             field: None,
             rule: None,
+            span: None,
             message,
         }
     }
@@ -174,7 +178,7 @@ pub(super) fn to_stop(stop: StopPositionDto) -> StopPosition {
 pub(super) const DEFAULT_GROUP_ID: &str = "smeltr";
 
 /// The database an SQL source connects to, from its connection settings alone.
-pub(super) fn sql_database(sql: &SqlSourceDto, of: &str) -> crate::plan::topology::SqlDatabase {
+pub(super) fn sql_database(sql: &SqlSourceDto, of: &str) -> crate::io::settings::SqlDatabase {
     let kind = sql.kind;
     let (host, port, database, user) = (
         sql.host.trim().to_string(),
@@ -189,7 +193,7 @@ pub(super) fn sql_database(sql: &SqlSourceDto, of: &str) -> crate::plan::topolog
     };
     let tls = to_tls(&sql.tls, of, Side::Client);
     match kind {
-        SqlKind::Postgres => crate::plan::topology::SqlDatabase::Postgres(crate::io::postgres::PostgresConnection {
+        SqlKind::Postgres => crate::io::settings::SqlDatabase::Postgres(crate::io::postgres::PostgresConnection {
             host,
             port,
             database,
@@ -198,7 +202,7 @@ pub(super) fn sql_database(sql: &SqlSourceDto, of: &str) -> crate::plan::topolog
             encrypted,
             tls,
         }),
-        SqlKind::MySql => crate::plan::topology::SqlDatabase::MySql(crate::io::mysql::MySqlConnection {
+        SqlKind::MySql => crate::io::settings::SqlDatabase::MySql(crate::io::mysql::MySqlConnection {
             host,
             port,
             database,
@@ -348,8 +352,8 @@ pub(super) fn looks_like_key_material(value: &str) -> bool {
 }
 
 /// Infallible; [`validate_kafka_props`] has already run.
-pub(super) fn to_kafka_props(dto: &crate::config_file::dto::KafkaPropsDto) -> crate::plan::topology::KafkaProps {
-    crate::plan::topology::KafkaProps {
+pub(super) fn to_kafka_props(dto: &crate::config_file::dto::KafkaPropsDto) -> crate::io::settings::KafkaProps {
+    crate::io::settings::KafkaProps {
         literal: dto.properties.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
         credentials: dto
             .credentials
@@ -359,8 +363,9 @@ pub(super) fn to_kafka_props(dto: &crate::config_file::dto::KafkaPropsDto) -> cr
     }
 }
 
-pub(super) fn to_framing(dto: &FramingSettingsDto) -> Framing {
-    match dto.framing {
+/// The framing `dto` names, or `default`, the kind's own.
+pub(super) fn to_framing(dto: &FramingSettingsDto, default: FramingDto) -> Framing {
+    match dto.framing_or(default) {
         // Validation refused a pattern that does not compile before any of this ran, so the fallback is unreachable.
         FramingDto::Lines => dto
             .line_breaker
@@ -417,7 +422,7 @@ pub(super) fn listed(
     SourceKind::Objects(ObjectSourceConfig {
         queue,
         tls,
-        framing: to_framing(framing),
+        framing: to_framing(framing, FramingDto::Lines),
         // Validation refused an unknown label before any of this ran, so the fallback is unreachable.
         encoding: Encoding::for_label(&encoding.0).unwrap_or_default(),
         avro: None,
@@ -726,23 +731,23 @@ pub(super) fn check_sftp_access(a: &SftpAccessDto, what: &str, errors: &mut Item
 pub(super) fn avro_write(
     format: FormatDto,
     registry: &Option<crate::config_file::dto::SchemaRegistryDto>,
-) -> Option<crate::plan::topology::SchemaRegistry> {
+) -> Option<crate::io::settings::SchemaRegistry> {
     registry.as_ref().filter(|_| format == FormatDto::Avro).map(to_registry)
 }
 
-pub(super) fn to_registry(dto: &crate::config_file::dto::SchemaRegistryDto) -> crate::plan::topology::SchemaRegistry {
-    crate::plan::topology::SchemaRegistry {
+pub(super) fn to_registry(dto: &crate::config_file::dto::SchemaRegistryDto) -> crate::io::settings::SchemaRegistry {
+    crate::io::settings::SchemaRegistry {
         url: dto.url.clone(),
         // Validation refused a username without a password, and a password without a username.
         basic: dto.username.clone().zip(dto.password.as_ref().map(to_secret_ref)),
     }
 }
 
-pub(super) fn to_secret_ref(dto: &crate::config_file::dto::SecretRefDto) -> crate::plan::topology::SecretRef {
+pub(super) fn to_secret_ref(dto: &crate::config_file::dto::SecretRefDto) -> crate::io::settings::SecretRef {
     use crate::config_file::dto::SecretRefDto;
     match dto {
-        SecretRefDto::WorkerLocal(var) => crate::plan::topology::SecretRef::WorkerLocal(var.clone()),
-        SecretRefDto::LeaderStored(l) => crate::plan::topology::SecretRef::LeaderStored {
+        SecretRefDto::WorkerLocal(var) => crate::io::settings::SecretRef::WorkerLocal(var.clone()),
+        SecretRefDto::LeaderStored(l) => crate::io::settings::SecretRef::LeaderStored {
             name: l.secret.clone(),
             version: l.version,
         },
@@ -804,7 +809,7 @@ pub(super) fn validate_kafka_props(dto: &KafkaPropsDto, what: &str, errors: &mut
 
     // librdkafka checks the rest: a misspelled name or an out-of-range value is refused at save, not at deploy. Keys
     // already refused above are left out so one mistake gets one error.
-    let remaining = crate::plan::topology::KafkaProps {
+    let remaining = crate::io::settings::KafkaProps {
         literal: dto
             .properties
             .iter()
@@ -945,15 +950,15 @@ pub(super) fn refuse_unless_certificates(pem: &str) -> Result<(), String> {
 /// IPv4 and IPv6: `[::]`, which the receiver opens dual-stack. The worker that runs it narrows that to the address its
 /// own startup settings name (`startup_config::worker_listen_address`), since an address is a fact about one host.
 pub(super) fn receiver_config<'a>(
-    receiver: crate::plan::topology::Receiver,
+    receiver: crate::io::settings::Receiver,
     answer_after_delivery: bool,
     listener: &ReceiverSettingsDto,
     tls: &ServedTlsDto,
     tokens: impl Iterator<Item = (&'a String, &'a SecretRefDto)>,
-    connections: crate::plan::topology::ConnectionLimits,
+    connections: crate::io::settings::ConnectionLimits,
     of: &str,
 ) -> SourceKind {
-    SourceKind::Receiver(crate::plan::topology::ReceiverConfig {
+    SourceKind::Receiver(crate::io::settings::ReceiverConfig {
         receiver,
         listen: std::net::SocketAddr::new(std::net::Ipv6Addr::UNSPECIFIED.into(), listener.port),
         tokens: tokens.map(|(k, r)| (k.clone(), to_secret_ref(r))).collect(),
@@ -968,8 +973,8 @@ pub(super) fn receiver_config<'a>(
 }
 
 /// Whom a receiver admits by a sender's certificate besides its authorities. What does not read was refused at save.
-pub(super) fn to_senders(tls: &ServedTlsDto) -> crate::plan::topology::Senders {
-    crate::plan::topology::Senders {
+pub(super) fn to_senders(tls: &ServedTlsDto) -> crate::io::settings::Senders {
+    crate::io::settings::Senders {
         fingerprints: tls
             .sender_fingerprints
             .iter()
@@ -980,9 +985,9 @@ pub(super) fn to_senders(tls: &ServedTlsDto) -> crate::plan::topology::Senders {
 }
 
 /// What `dto` says of a receiver's connections.
-pub(super) fn to_connection_limits(dto: &ConnectionLimitsDto) -> crate::plan::topology::ConnectionLimits {
+pub(super) fn to_connection_limits(dto: &ConnectionLimitsDto) -> crate::io::settings::ConnectionLimits {
     let size = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
-    crate::plan::topology::ConnectionLimits {
+    crate::io::settings::ConnectionLimits {
         max: dto.max_connections.map(size),
         per_sender: dto.max_connections_per_sender.map(size),
         idle: dto.idle_timeout_secs.map(std::time::Duration::from_secs),
@@ -1221,12 +1226,12 @@ pub(super) fn check_read(kind: &SourceKindDto, id: &str, errors: &mut ItemErrors
             EncodingLabel::DEFAULT
         ));
     }
-    if framing.is_some_and(|f| !f.framing.is_default() || f.line_breaker.is_some()) {
+    if framing.is_some_and(|f| f.framing_or(FramingDto::Lines) != FramingDto::Lines || f.line_breaker.is_some()) {
         errors.at("framing").push(format!(
             "{what} reads Avro container files, each its own records; remove framing and lineBreaker"
         ));
     }
-    if let Err(why) = SqlFieldDto::open_meta(crate::plan::topology::SourceMeta::NONE, &read.fields) {
+    if let Err(why) = SqlFieldDto::open_meta(crate::plan::fields::SourceMeta::NONE, &read.fields) {
         errors.at("fields").push(format!("{what}: {why}"));
     }
 }
@@ -1244,13 +1249,34 @@ pub(super) fn check_encoding(encoding: &EncodingLabel, id: &str, errors: &mut It
     }
 }
 
-/// Refuses a line breaker on any framing but lines, and one `check_line_breaker` refuses; a length prefix and a fixed
-/// size on any framing but their own, absent from their own, or that no message or record of `max` bytes could hold.
-/// `unit` is the reader's word for it: a receiver's "message", an object's "record".
-pub(super) fn check_framing(dto: &FramingSettingsDto, id: &str, max: u64, unit: &str, errors: &mut ItemErrors<'_>) {
+/// What `check_framing` checks a source's framing settings against: the source's id, its kind's own framing, and
+/// the longest frame.
+pub(super) struct FramingCheck<'a> {
+    pub(super) dto: &'a FramingSettingsDto,
+    pub(super) default: FramingDto,
+    pub(super) id: &'a str,
+    /// The longest message or record: no setting may need longer.
+    pub(super) max: u64,
+    /// The reader's word for a frame: a receiver's "message", an object's "record".
+    pub(super) unit: &'a str,
+}
+
+/// Refuses a setting on a framing that does not read it: a line breaker off lines and syslog, a length prefix, a fixed
+/// size or an array's pointer off its own framing. Also refuses a line breaker `check_line_breaker` refuses, a length
+/// prefix or fixed size that is absent or that no frame of the longest could hold, and a pointer that is not a JSON
+/// pointer.
+pub(super) fn check_framing(check: FramingCheck<'_>, errors: &mut ItemErrors<'_>) {
+    let FramingCheck {
+        dto,
+        default,
+        id,
+        max,
+        unit,
+    } = check;
+    let framing = dto.framing_or(default);
     let what = format!("source {id:?}");
     if let Some(line_breaker) = &dto.line_breaker {
-        if let FramingDto::Lines | FramingDto::Syslog = dto.framing {
+        if let FramingDto::Lines | FramingDto::Syslog = framing {
             check_line_breaker(&what, line_breaker, errors.at("lineBreaker"));
         } else {
             errors.at("lineBreaker").push(format!(
@@ -1258,7 +1284,7 @@ pub(super) fn check_framing(dto: &FramingSettingsDto, id: &str, max: u64, unit: 
             ));
         }
     }
-    match (dto.framing, dto.length_prefix) {
+    match (framing, dto.length_prefix) {
         (FramingDto::LengthPrefix, None) => errors.at("lengthPrefix").push(format!(
             "{what} cuts {unit}s by a length prefix; give the length's size in bytes, and its offset if any, in lengthPrefix"
         )),
@@ -1281,7 +1307,7 @@ pub(super) fn check_framing(dto: &FramingSettingsDto, id: &str, max: u64, unit: 
         )),
         (_, None) => {}
     }
-    match (dto.framing, dto.fixed_bytes) {
+    match (framing, dto.fixed_bytes) {
         (FramingDto::Fixed, None) => errors.at("fixedBytes").push(format!(
             "{what} cuts {unit}s by a fixed size; give how many bytes in fixedBytes"
         )),
@@ -1826,9 +1852,9 @@ pub(super) fn check_objects(id: &str, o: &ObjectSettingsDto, url: &str, tls: &Tl
         &o.field,
         errors,
     );
-    if o.newlines.is_some() && o.format != ObjectFormatDto::Bytes {
+    if o.newlines.is_some() && !matches!(o.format, ObjectFormatDto::Text | ObjectFormatDto::Bytes) {
         errors.at("newlines").push(format!(
-            "destination {id:?} names newlines, which only the \"bytes\" format reads"
+            "destination {id:?} names newlines, which only the \"text\" and \"bytes\" formats read"
         ));
     }
     if o.variant.is_some() && o.format != ObjectFormatDto::Parquet {
@@ -1864,11 +1890,11 @@ pub(super) fn check_file_limits(
             bytes::exact(BufferBytes::OBJECT_MAX)
         ));
     }
-    if in_flight.0 == 0 || in_flight.0 > crate::plan::topology::MAX_SENDERS {
+    if in_flight.0 == 0 || in_flight.0 > crate::io::settings::MAX_SENDERS {
         errors.at("inFlight").push(format!(
             "destination {id:?} uploads {} parts of a file at once; it must be between 1 and {}",
             in_flight.0,
-            crate::plan::topology::MAX_SENDERS
+            crate::io::settings::MAX_SENDERS
         ));
     }
 }
@@ -2022,7 +2048,7 @@ pub(super) fn text_field(field: &Option<String>) -> String {
 pub(super) fn bytes_field(field: &Option<String>) -> String {
     field
         .clone()
-        .unwrap_or_else(|| crate::plan::topology::SOURCE_BYTES.to_string())
+        .unwrap_or_else(|| crate::plan::fields::SOURCE_BYTES.to_string())
 }
 
 /// `url` as parsed, so what goes on the wire is percent-encoded as the save checked it.
@@ -2111,13 +2137,13 @@ pub(super) fn check_http_delivery(d: &HttpDelivery<'_>, errors: &mut ItemErrors<
         return;
     };
     let affords = affords(d.buffer_bytes, d.request_bytes);
-    if in_flight.0 == 0 || in_flight.0 > crate::plan::topology::MAX_SENDERS {
+    if in_flight.0 == 0 || in_flight.0 > crate::io::settings::MAX_SENDERS {
         errors.at("inFlight").push(format!(
             "destination {id:?} starts at {} concurrent requests; it must be between 1 and \
              {}. Each one is a sender thread holding its own connection, and egress runs \
              one thread per destination, so this is what one worker shows the service",
             in_flight.0,
-            crate::plan::topology::MAX_SENDERS
+            crate::io::settings::MAX_SENDERS
         ));
     } else if in_flight.start(affords) > affords {
         errors.at("inFlight").push(format!(
@@ -2126,26 +2152,6 @@ pub(super) fn check_http_delivery(d: &HttpDelivery<'_>, errors: &mut ItemErrors<
              so a start above what it affords can never be reached",
             in_flight.0, affords
         ));
-    }
-}
-
-/// Refuses a `recordsAt` that is not a JSON pointer, or that names an array a source set to `body` or `lines` never
-/// reads.
-pub(super) fn check_records_at(
-    what: &str,
-    records: ApiRecordsDto,
-    records_at: &Option<String>,
-    errors: &mut ItemErrors<'_>,
-) {
-    match (records, records_at) {
-        (ApiRecordsDto::Array, Some(at)) if !at.is_empty() && !at.starts_with('/') => errors.at("recordsAt").push(
-            format!("{what} reads its records at {at:?}, which is not a JSON pointer; one starts with /, as /data"),
-        ),
-        (ApiRecordsDto::Body | ApiRecordsDto::Lines, Some(_)) => errors.at("recordsAt").push(format!(
-            "{what} says where an array of records is, and does not read an array; set records to \"array\" or \
-             leave recordsAt out"
-        )),
-        _ => {}
     }
 }
 
@@ -2434,7 +2440,7 @@ impl SqlRead<'_> {
         &self,
         id: &str,
         dialect: crate::io::sql::Dialect,
-        kind: crate::plan::topology::SourceMeta,
+        kind: crate::plan::fields::SourceMeta,
         errors: &mut ItemErrors<'_>,
     ) {
         let what = format!("source {id:?}");
@@ -2586,11 +2592,11 @@ impl SqlRead<'_> {
     pub(super) fn config(
         &self,
         dialect: crate::io::sql::Dialect,
-        kind: crate::plan::topology::SourceMeta,
+        kind: crate::plan::fields::SourceMeta,
         database: &str,
         topic: String,
-        connection: crate::plan::topology::SqlDatabase,
-    ) -> crate::plan::topology::SqlConfig {
+        connection: crate::io::settings::SqlDatabase,
+    ) -> crate::io::settings::SqlConfig {
         use crate::io::sql_source::{Mode, Position, Start};
         let query = crate::io::sql::Query::parse(self.query, dialect)
             .unwrap_or_else(|why| unreachable!("validation refuses a query that does not parse: {why}"));
@@ -2661,7 +2667,7 @@ impl SqlRead<'_> {
         let digest: String = digest.as_ref()[..8].iter().map(|b| format!("{b:02x}")).collect();
         let meta = SqlFieldDto::meta(kind, self.fields)
             .unwrap_or_else(|why| unreachable!("validation refuses fields that declare no record: {why}"));
-        crate::plan::topology::SqlConfig {
+        crate::io::settings::SqlConfig {
             database: connection,
             source: crate::io::sql_source::SqlSourceConfig {
                 query,
@@ -2702,8 +2708,8 @@ pub(super) fn check_api_source(
 }
 
 /// An app's sign-in, once [`check_app_sign_in`] passed it. `None` from one naming nothing.
-pub(super) fn to_app_sign_in(dto: &AppSignInDto) -> Option<crate::plan::topology::AppSignIn> {
-    use crate::plan::topology::{AppProof, AppSignIn, TokenAt};
+pub(super) fn to_app_sign_in(dto: &AppSignInDto) -> Option<crate::io::settings::AppSignIn> {
+    use crate::io::settings::{AppProof, AppSignIn, TokenAt};
     let given = |v: &Option<String>| v.as_deref().map(str::trim).filter(|v| !v.is_empty()).map(String::from);
     let token_at = match (given(&dto.token_url), given(&dto.issuer)) {
         (Some(url), _) => TokenAt::Url(url),
@@ -2884,7 +2890,8 @@ pub(super) fn to_http_core(
         zone_urls: BTreeMap::new(),
         body: RequestBody::default(),
         payload: Payload::Record,
-        compression: crate::plan::topology::Compression::None,
+        newlines: Newlines::Escape,
+        compression: crate::io::settings::Compression::None,
         headers: Vec::new(),
         credentials: Vec::new(),
         tls,
@@ -2942,6 +2949,14 @@ pub(super) fn effective_buffer_bytes(stated: Option<BufferBytes>, request_bytes:
     }
 }
 
+/// What `newlines` names, where absent is `escape`.
+pub(super) fn to_newlines(newlines: Option<NewlinesDto>) -> Newlines {
+    match newlines {
+        None | Some(NewlinesDto::Escape) => Newlines::Escape,
+        Some(NewlinesDto::Refuse) => Newlines::Refuse,
+    }
+}
+
 pub(super) fn to_objects(
     cloud: Cloud,
     o: &ObjectSettingsDto,
@@ -2962,13 +2977,11 @@ pub(super) fn to_objects(
             ObjectFormatDto::Csv => ObjectFormat::Csv,
             ObjectFormatDto::Bytes => ObjectFormat::Bytes {
                 field: bytes_field(&o.field).into(),
-                newlines: match o.newlines {
-                    None | Some(NewlinesDto::Escape) => Newlines::Escape,
-                    Some(NewlinesDto::Refuse) => Newlines::Refuse,
-                },
+                newlines: to_newlines(o.newlines),
             },
             ObjectFormatDto::Text => ObjectFormat::Text {
                 field: text_field(&o.field).into(),
+                newlines: to_newlines(o.newlines),
             },
         },
         compression: o.compression.to_plan(o.compression_level, o.format.compressor()),

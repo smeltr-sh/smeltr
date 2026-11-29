@@ -1,6 +1,6 @@
 use super::super::shared::*;
 use super::receiver::{NoFramingDto, ReceiverKindDto, ReceiverSourceDto};
-use crate::plan::topology::{HecReceiverConfig, Receiver};
+use crate::io::settings::{HecReceiverConfig, Receiver};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 

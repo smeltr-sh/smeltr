@@ -1,6 +1,6 @@
 use super::super::shared::*;
 use super::receiver::{ReceiverKindDto, ReceiverSourceDto};
-use crate::plan::topology::{Receiver, SocketReceiverConfig};
+use crate::io::settings::{Receiver, SocketReceiverConfig};
 use serde::{Deserialize, Serialize};
 
 /// Its framing sits beside its own settings rather than among them, as no flattened block may flatten another.
@@ -45,7 +45,16 @@ impl ReceiverKindDto for SocketReceiverDto {
             )),
             Transport::Udp => {}
             // A receiver keeps a message to its largest request.
-            Transport::Tcp => check_framing(framing, &s.id, listener.max_request_bytes.0, "message", errors),
+            Transport::Tcp => check_framing(
+                FramingCheck {
+                    dto: framing,
+                    default: FramingDto::Lines,
+                    id: &s.id,
+                    max: listener.max_request_bytes.0,
+                    unit: "message",
+                },
+                errors,
+            ),
         }
     }
 
@@ -56,7 +65,7 @@ impl ReceiverKindDto for SocketReceiverDto {
             allow_from: self.allow_from.iter().filter_map(|b| b.trim().parse().ok()).collect(),
             encoding: self.encoding(),
             transport: self.transport,
-            framing: to_framing(framing),
+            framing: to_framing(framing, FramingDto::Lines),
         })
     }
 

@@ -20,8 +20,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 use smeltr::io::kafka::{KafkaDestination, KafkaSource};
+use smeltr::io::secrets::HeldSecrets;
+use smeltr::io::settings::{Compression, DestinationKind, KafkaService, SourceKind};
 use smeltr::io::{CommitMap, Destination, Dispatched, OutgoingRecord, OwnedRecord, Source, TopicPartition};
-use smeltr::plan::topology::{Compression, DestinationKind, HeldSecrets, KafkaService, SourceKind};
 
 /// The emulator's published connection string, the same on every install.
 const CONNECTION_STRING: &str = "Endpoint=sb://localhost;SharedAccessKeyName=RootManageSharedAccessKey;\

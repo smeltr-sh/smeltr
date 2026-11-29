@@ -1,8 +1,8 @@
 //! Who sends a source its rows, and whether each still sends what it normally does.
 //!
 //! A sender is one value of one field of a source's records: a firewall's name, a host, a sourcetype. Workers count
-//! each value of every string field the pipeline delivers, and of the source's stream key, by the records that held
-//! it (`streams::SenderTally`). A field that holds more than `heartbeat::SENDER_VALUES` values on a worker is no
+//! each value of every string field the pipeline delivers, and of the source's stream key, by the records that held it
+//! (`runtime::streams::SenderTally`). A field that holds more than `heartbeat::SENDER_VALUES` values on a worker is no
 //! sender field, and is counted no more. The leader sums each [`TIER`] bucket's counts as heartbeats bring them
 //! ([`Pending`]) and writes the bucket once it ends into each field's and each value's day row: the buckets the field
 //! was counted in, the buckets the value held a row in, and for a watched value the rows it held in each ([`Rows`]).

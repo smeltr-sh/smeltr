@@ -382,7 +382,7 @@ pub struct Supervising {
 pub(crate) struct Listening {
     /// The source the receiver is.
     pub(crate) source: String,
-    pub(crate) transport: crate::plan::topology::Transport,
+    pub(crate) transport: crate::io::settings::Transport,
     /// Every address of the host when its IP is unspecified.
     pub(crate) address: std::net::SocketAddr,
 }
@@ -1060,7 +1060,7 @@ pub struct SecretDelivery {
     pub chain: Option<String>,
 }
 
-/// Names the version, never the value (`plan::topology::HeldSecrets` does the same for the same reason). Written
+/// Names the version, never the value (`io::secrets::HeldSecrets` does the same for the same reason). Written
 /// here rather than on each type that carries one, so a container's derived `Debug` is safe without knowing it
 /// holds a secret -- every `{:?}` reaching a value has to pass through this.
 impl std::fmt::Debug for SecretDelivery {
@@ -1092,7 +1092,7 @@ pub struct CaptureInvitation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub destination: Option<String>,
     /// A `Bool` expression over the record and the source's declared fields, compiled the way a route condition is
-    /// (`plan::topology`). `None` keeps everything.
+    /// (`topology`). `None` keeps everything.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter: Option<String>,
     /// Where a stream source's capture starts reading, when its author chose a start other than the latest. A
@@ -1275,7 +1275,7 @@ pub enum CaptureEnd {
 /// What a capture saw, as columns: each named and typed once, then rows of values in column order. The same at a
 /// source and at a destination: at a source the columns are the record's fields and then its `__source` fields, at a
 /// destination the fields the route's pipeline writes, then every `__` field its pipeline holds
-/// (`worker::capture::internal_columns`), then the `__destination` fields that place the row there
+/// (`worker::capture::rows::internal_columns`), then the `__destination` fields that place the row there
 /// (`DESTINATION_COLUMNS`).
 ///
 /// Text, not bytes: a byte source's `_raw` is decoded with the source's own encoding (design doc, Columnar data model)
@@ -2376,7 +2376,7 @@ mod tests {
             failure: Some("a reason".to_string()),
             listens: vec![Listening {
                 source: "web".to_string(),
-                transport: crate::plan::topology::Transport::Tcp,
+                transport: crate::io::settings::Transport::Tcp,
                 address: "0.0.0.0:8088".parse().unwrap(),
             }],
             host_name: Some("host-a".to_string()),

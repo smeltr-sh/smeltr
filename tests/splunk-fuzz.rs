@@ -23,11 +23,12 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use serde_json::{Map, Value, json};
 use smeltr::config_file::load_str;
+use smeltr::io::secrets::HeldSecrets;
+use smeltr::io::settings::{
+    Acknowledgement, DestinationKind, Endpoint, SecretRef, SplunkHecDestinationConfig, take_zone,
+};
 use smeltr::io::{Destination, OwnedRecord, Rejection};
 use smeltr::plan::config::Payload;
-use smeltr::plan::topology::{
-    Acknowledgement, DestinationKind, Endpoint, HeldSecrets, SecretRef, SplunkHecDestinationConfig, take_zone,
-};
 
 use crate::harness::destination::{
     self, AUTHORITIES, Broken, ClientTls, Pki, Reached, connector_secrets, set_tls, unknown_key_taken,
@@ -101,6 +102,11 @@ const OPTIONS: &[&str] = &[
     "row.filed",
     "row.filedNumber",
     "row.filedOther",
+    "row.raw",
+    "row.rawBlank",
+    "row.nested",
+    "row.array",
+    "row.null",
     "row.placement",
     "row.placementRefused",
     "row.text",
@@ -840,6 +846,27 @@ fn draw_filed(rng: &mut Rng, cov: &mut Reached, live: bool) -> (Value, Option<St
     }
 }
 
+/// The indexed fields HEC takes for one member of a document: an object's members under `name.key`, an array's
+/// elements each under `name{}`, and nothing for a `null`.
+fn indexed(name: &str, value: &Value, out: &mut Vec<(String, Value)>) {
+    match value {
+        Value::Object(m) => m.iter().for_each(|(k, v)| indexed(&format!("{name}.{k}"), v, out)),
+        Value::Array(a) => a.iter().for_each(|v| indexed(&format!("{name}{{}}"), v, out)),
+        Value::Null => {}
+        v => out.push((name.to_string(), v.clone())),
+    }
+}
+
+/// Indexed fields as Splunk keeps them: each name with all its values, in the order they came.
+fn multivalued(fields: Vec<(String, Value)>) -> Value {
+    let mut named: Map<String, Value> = Map::new();
+    for (name, value) in fields {
+        let values = named.entry(name).or_insert_with(|| json!([]));
+        values.as_array_mut().expect("an array").push(value);
+    }
+    Value::Object(named)
+}
+
 /// One row for `c`, numbered `n`, and what it must become. Live, every row carries `marker`, so a search finds it.
 /// `blanks` lets it be a row HEC refuses.
 fn row_for(
@@ -985,13 +1012,55 @@ fn row_for(
                         *at = text;
                     }
                 }
+                if rng.chance(4) {
+                    cov.reach("row.nested");
+                    doc.insert(
+                        "ctx".into(),
+                        json!({"kind": text(rng, live, false), "id": n, "tag": {"on": true}}),
+                    );
+                }
+                if rng.chance(4) {
+                    cov.reach("row.array");
+                    doc.insert("tags".into(), json!(["a", n, false]));
+                    doc.insert("items".into(), json!([{"k": 1}, {"k": "two", "deep": [[3]]}]));
+                }
+                if rng.chance(4) {
+                    cov.reach("row.null");
+                    doc.insert("gone".into(), Value::Null);
+                    doc.insert("empty".into(), json!({}));
+                }
+                let mut fields = Vec::new();
+                for (key, value) in &doc {
+                    if !matches!(key.as_str(), "_time" | "sourcetype" | "source" | "host") {
+                        indexed(key, value, &mut fields);
+                    }
+                }
+                if !fields.is_empty() {
+                    envelope.insert("fields".into(), multivalued(fields));
+                }
+                let mut event = json!({});
+                if rng.chance(2) {
+                    let raw = match rng.below(4) {
+                        0 => {
+                            cov.reach("row.rawBlank");
+                            rng.pick(&[json!(""), json!(" \t\n"), Value::Null]).clone()
+                        }
+                        _ => {
+                            cov.reach("row.raw");
+                            let raw = json!(format!("{marker} n={n} {}", text(rng, live, true)));
+                            event = raw.clone();
+                            raw
+                        }
+                    };
+                    doc.insert("_raw".into(), raw);
+                }
                 let doc = Value::Object(doc);
                 let mut value = serde_json::to_vec(&doc).unwrap();
                 if !live && rng.chance(4) {
                     cov.reach("row.padded");
                     value = [&b" \t"[..], &value, b"\r\n"].concat();
                 }
-                (value, doc)
+                (value, event)
             }
         },
     };
@@ -1417,7 +1486,7 @@ fn data(
     let mut lines: Vec<Option<Landed>> = Vec::new();
     for (i, line) in body.split(|b| *b == b'\n').enumerate() {
         let Some(query) = &raw else {
-            let Ok(envelope) = serde_json::from_slice::<Value>(line) else {
+            let Ok(mut envelope) = serde_json::from_slice::<Value>(line) else {
                 seen.wrong.push(format!(
                     "an envelope that is no JSON: {:?}",
                     String::from_utf8_lossy(line)
@@ -1425,6 +1494,19 @@ fn data(
                 return (400, invalid_event("Invalid data format", 6, i));
             };
             check_envelope(&envelope, &mut seen.wrong);
+            if let Some(fields) = indexed_fields(line) {
+                if let Some((name, value)) = fields.iter().find(|(_, v)| v.is_object() || v.is_array()) {
+                    seen.wrong
+                        .push(format!("an indexed field {name} of {value}, which HEC refuses"));
+                    return (400, invalid_event("Error in handling indexed fields", 15, i));
+                }
+                // Splunk answers success to a blank event with fields, and keeps nothing.
+                if envelope["event"].as_str().is_some_and(|e| e.trim().is_empty()) {
+                    seen.wrong
+                        .push(format!("a blank event with fields, which Splunk drops: {envelope}"));
+                }
+                envelope["fields"] = multivalued(fields);
+            }
             match envelope.get("event") {
                 None => {
                     seen.wrong.push(format!("an envelope with no event: {envelope}"));
@@ -1476,6 +1558,36 @@ fn data(
     (200, json!({"text": "Success", "code": 0, "ackId": id}).to_string())
 }
 
+/// An envelope's `fields`, each name and value in the order sent, the repeats of a name included, which a JSON object
+/// would lose. `None` where it has none.
+fn indexed_fields(line: &[u8]) -> Option<Vec<(String, Value)>> {
+    struct Pairs(Vec<(String, Value)>);
+    impl<'de> serde::Deserialize<'de> for Pairs {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct Visit;
+            impl<'de> serde::de::Visitor<'de> for Visit {
+                type Value = Pairs;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("an object")
+                }
+                fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Pairs, A::Error> {
+                    let mut pairs = Vec::new();
+                    while let Some(pair) = map.next_entry()? {
+                        pairs.push(pair);
+                    }
+                    Ok(Pairs(pairs))
+                }
+            }
+            d.deserialize_map(Visit)
+        }
+    }
+    #[derive(serde::Deserialize)]
+    struct Envelope {
+        fields: Option<Pairs>,
+    }
+    serde_json::from_slice::<Envelope>(line).ok()?.fields.map(|p| p.0)
+}
+
 /// Notes in `wrong` what an envelope holds that HEC does not file an event under.
 fn check_envelope(envelope: &Value, wrong: &mut Vec<String>) {
     let Some(fields) = envelope.as_object() else {
@@ -1487,6 +1599,7 @@ fn check_envelope(envelope: &Value, wrong: &mut Vec<String>) {
             "time" => value.is_number(),
             "index" | "sourcetype" | "source" | "host" => value.is_string(),
             "event" => true,
+            "fields" => value.is_object(),
             _ => false,
         };
         if !fits {
@@ -1764,7 +1877,9 @@ fn search(
             .send_form([
                 (
                     "search",
-                    format!("search index=main {marker} | table _raw _time host source sourcetype index").as_str(),
+                    // An object's marker is an indexed field, which a bare term does not find.
+                    format!("search index=main ({marker} OR run={marker}) | table _raw _time host source sourcetype index run n")
+                        .as_str(),
                 ),
                 ("output_mode", "json"),
                 ("earliest_time", "0"),
@@ -1780,7 +1895,7 @@ fn search(
             .filter_map(|l| serde_json::from_str::<Value>(l).ok())
             .filter_map(|v| {
                 let r = v.get("result")?;
-                let fields = ["host", "source", "sourcetype", "index"]
+                let fields = ["host", "source", "sourcetype", "index", "run", "n"]
                     .into_iter()
                     .filter_map(|k| Some((k.to_string(), r.get(k)?.as_str()?.to_string())))
                     .collect();
@@ -1819,6 +1934,12 @@ fn is(found: &Found, landed: &Landed) -> bool {
                 .collect();
             if let Some(time) = envelope.get("time") {
                 want.insert("_time".into(), six_decimals(time));
+            }
+            // Two of the indexed fields, as a search shows a field with one value.
+            for key in ["run", "n"] {
+                if let Some([value]) = envelope["fields"][key].as_array().map(Vec::as_slice) {
+                    want.insert(key.into(), value.as_str().map_or(value.to_string(), str::to_string));
+                }
             }
             (raw, want)
         }

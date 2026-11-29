@@ -18,8 +18,9 @@ use std::time::{Duration, Instant};
 use super::pipelined::{self, Pool};
 use super::{BatchCompletion, BatchId, Destination, Dispatched, IoError, OwnedRecord, Rejection};
 use crate::core::id::DestId;
+use crate::io::secrets::HeldSecrets;
+use crate::io::settings::Tls;
 use crate::metrics::MetricsHandle;
-use crate::plan::topology::{HeldSecrets, Tls};
 
 /// Total time one `flush` may spend, retries included.
 const DEFAULT_STALL_AFTER: Duration = Duration::from_secs(30);
@@ -869,7 +870,7 @@ fn keep_cookie(jar: &mut Vec<(String, String)>, set: &str) {
 /// request sent without it.
 pub fn credential_headers(
     what: &str,
-    credentials: &[(String, crate::plan::topology::SecretRef)],
+    credentials: &[(String, crate::io::settings::SecretRef)],
     secrets: &HeldSecrets,
 ) -> Result<Vec<(String, String)>, IoError> {
     credentials
@@ -887,7 +888,7 @@ pub fn credential_headers(
 pub(crate) fn credential(
     what: &str,
     name: &str,
-    reference: &crate::plan::topology::SecretRef,
+    reference: &crate::io::settings::SecretRef,
     secrets: &HeldSecrets,
 ) -> Result<String, IoError> {
     let value = super::held(secrets, reference, what, name)?;
@@ -907,7 +908,7 @@ pub(crate) fn basic(
     what: &str,
     name: &str,
     user: &str,
-    password: &crate::plan::topology::SecretRef,
+    password: &crate::io::settings::SecretRef,
     secrets: &HeldSecrets,
 ) -> Result<String, IoError> {
     Ok(basic_authorization(user, &credential(what, name, password, secrets)?))
