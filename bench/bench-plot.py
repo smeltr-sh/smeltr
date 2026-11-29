@@ -89,11 +89,12 @@ def panel(name, pts, lo, hi, x0, y0):
     path = " ".join(f"{'M' if i == 0 else 'L'}{px(i):.1f},{py(v):.1f}" for i, v in enumerate(ys))
     out.append(f'<path class="line" d="{path}"/>')
     for i, (date, head, b, v) in enumerate(pts):
-        # A move past the noise floor from the log before, against the same basis, shows in its color.
+        # A move past the noise floor from the log before, against the same basis, shows in its color, and its size grows
+        # with the move.
         step = round(v - pts[i - 1][3], 2) if i and pts[i - 1][2] == b else 0
         cls = "dot up" if step > NOISE else "dot down" if step < -NOISE else "dot"
         out.append(
-            f'<circle class="{cls}" cx="{px(i):.1f}" cy="{py(v):.1f}" r="{4 if cls == "dot" else 5.5}">'
+            f'<circle class="{cls}" cx="{px(i):.1f}" cy="{py(v):.1f}" r="{4 if cls == "dot" else min(9, 4 + 8 * abs(step)):.1f}">'
             f"<title>{escape(name)} {date} {head}: {v:.2f}</title></circle>"
         )
     return out
