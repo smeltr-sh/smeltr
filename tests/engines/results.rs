@@ -174,10 +174,9 @@ fn pipelines(cases: &[Case]) -> Vec<Pipeline> {
     let mut out: Vec<Pipeline> = Vec::new();
     for &(w, _) in cases {
         if out.iter().all(|p| p.name != w.name) {
-            let bytes: usize = (0..CHECK_ROWS).map(|i| (w.records.line)(i).len()).sum();
             out.push(Pipeline {
                 name: w.name,
-                record_bytes: bytes as f64 / CHECK_ROWS as f64,
+                record_bytes: w.records.record_bytes(),
             });
         }
     }
