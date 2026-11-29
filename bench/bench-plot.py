@@ -18,6 +18,8 @@ import sys
 from html import escape
 
 TREND = 7
+# A ratio's move between logs under this is noise.
+NOISE = 0.1
 COLS, PANEL_W, PANEL_H, GAP = 4, 220, 150, 16
 PAD_L, PAD_R, PAD_T, PAD_B = 34, 10, 46, 22
 
@@ -86,9 +88,12 @@ def panel(name, pts, lo, hi, x0, y0):
         out.append(f'<text class="tick" x="{px(i):.1f}" y="{y0 + PANEL_H - 6}" text-anchor="{anchor}">{pts[i][0][5:]}</text>')
     path = " ".join(f"{'M' if i == 0 else 'L'}{px(i):.1f},{py(v):.1f}" for i, v in enumerate(ys))
     out.append(f'<path class="line" d="{path}"/>')
-    for i, (date, head, _, v) in enumerate(pts):
+    for i, (date, head, b, v) in enumerate(pts):
+        # A move past the noise floor from the log before, against the same basis, shows in its color.
+        step = round(v - pts[i - 1][3], 2) if i and pts[i - 1][2] == b else 0
+        cls = "dot up" if step > NOISE else "dot down" if step < -NOISE else "dot"
         out.append(
-            f'<circle class="dot" cx="{px(i):.1f}" cy="{py(v):.1f}" r="4">'
+            f'<circle class="{cls}" cx="{px(i):.1f}" cy="{py(v):.1f}" r="4">'
             f"<title>{escape(name)} {date} {head}: {v:.2f}</title></circle>"
         )
     return out
@@ -110,9 +115,11 @@ def main(md, svg):
         ".bg{fill:#fcfcfb}.title{fill:#0b0b0b;font-size:13px;font-weight:600}.note,.tick{fill:#52514e;font-size:10px}"
         ".grid{stroke:#e4e3df;stroke-width:1}.base{stroke:#8d8c86;stroke-width:1;stroke-dasharray:3 3}"
         ".divide{stroke:#8d8c86;stroke-width:1}"
-        ".line{fill:none;stroke:#2a78d6;stroke-width:2}.dot{fill:#2a78d6;stroke:#fcfcfb;stroke-width:2}",
+        ".line{fill:none;stroke:#2a78d6;stroke-width:2}.dot{fill:#2a78d6;stroke:#fcfcfb;stroke-width:2}"
+        ".up{fill:#1a7f37}.down{fill:#cf222e}",
         "@media (prefers-color-scheme: dark){.bg{fill:#1a1a19}.title{fill:#ffffff}.note,.tick{fill:#c3c2b7}"
-        ".grid{stroke:#33332f}.base{stroke:#8d8c86}.line{stroke:#3987e5}.dot{fill:#3987e5;stroke:#1a1a19}}",
+        ".grid{stroke:#33332f}.base{stroke:#8d8c86}.line{stroke:#3987e5}.dot{fill:#3987e5;stroke:#1a1a19}"
+        ".up{fill:#3fb950}.down{fill:#f85149}}",
         "</style>",
         f'<rect class="bg" width="{width}" height="{height}" rx="6"/>',
     ]
