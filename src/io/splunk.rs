@@ -436,7 +436,7 @@ impl Protocol for Hec {
     }
 
     /// On the event endpoint, the envelope; the placement is the index. On the raw endpoint, the document.
-    fn admit(&self, row: &OwnedRecord) -> Result<Vec<u8>, String> {
+    fn item(&self, row: &OwnedRecord) -> Result<Vec<u8>, String> {
         if self.endpoint == Endpoint::Raw {
             // The raw endpoint's index is the request's, so a row naming another would land where it did not ask.
             if let Some(own) = &row.placement

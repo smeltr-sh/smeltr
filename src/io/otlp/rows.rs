@@ -9,7 +9,7 @@ use super::{Any, AnyValue, ArrayValue, InstrumentationScope, KeyValue, KeyValueL
 
 /// The members of the object `v` is, each handed to `field` by its name. A member `field` does not read, which it
 /// answers `false`, is skipped: OTLP has nowhere to send it. No value is an object of no members, as the record's
-/// document writes one. `what` names the object where `v` is something else.
+/// JSON shows one. `what` names the object where `v` is something else.
 pub(super) fn fields<'r>(
     v: RowValue<'r>,
     what: &str,
@@ -38,7 +38,7 @@ pub(super) fn each<'r, T>(
     }
 }
 
-/// A value of any type. A datetime is its ISO 8601 text and a duration its microseconds, as a row's document writes
+/// A value of any type. A datetime is its ISO 8601 text and a duration its microseconds, as the record's JSON shows
 /// them.
 pub(super) fn any(v: RowValue, name: &str) -> Result<AnyValue, String> {
     value(v, name, 0)
@@ -223,7 +223,7 @@ fn whole(n: f64, name: &str) -> Result<u64, String> {
     Ok(n as u64)
 }
 
-/// A list of numbers. A null is NaN: a row's document writes a number no JSON holds as null.
+/// A list of numbers. A null is NaN: the record's JSON shows a number JSON cannot hold as null.
 pub(super) fn doubles(v: RowValue, name: &str) -> Result<Vec<f64>, String> {
     each(v, name, |v| match v.is_null() {
         true => Ok(f64::NAN),
@@ -290,7 +290,7 @@ mod tests {
         );
     }
 
-    /// A datetime is its ISO 8601 text and a duration its microseconds, as the row's document writes them; bytes
+    /// A datetime is its ISO 8601 text and a duration its microseconds, as the record's JSON shows them; bytes
     /// stay bytes.
     #[test]
     fn a_value_of_the_batch_keeps_its_type() {

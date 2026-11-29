@@ -172,7 +172,8 @@ struct Senders {
 
 fn senders(kind: &DestinationKind) -> Option<Senders> {
     // A request's copies while it is in flight: the items it carries, which a retry is built from, the body made of
-    // them, and what the body becomes on the way: compressed, or for OTLP and Prometheus, encoded from messages.
+    // them, and what the body becomes on the way: compressed, or for OTLP and Prometheus, framed from the payloads transform
+    // encoded, grouped by what they came under.
     let (most, start, request, copies) = match kind {
         DestinationKind::Elasticsearch(e) => (e.max_in_flight(), e.in_flight, e.max_bulk_bytes, 4),
         DestinationKind::SplunkHec(s) => (s.max_in_flight(), s.in_flight, s.max_request_bytes, 3),

@@ -1,8 +1,7 @@
 //! One value of a row, read where the batch holds it: for a destination that encodes a record into its own format
-//! straight from the batch, rather than from the JSON document `format::json` writes of it. A value reads as the
-//! document would show it: a null field is no member, an object of nulls is none, and a float JSON cannot hold is
-//! none. Each value keeps its type, where the document has only JSON's: an int, a double, a datetime and bytes stay
-//! themselves.
+//! straight from the batch, rather than from the JSON `format::json` writes of it. A value reads as the record's JSON
+//! shows it: a null field is no member, an object of nulls is none, and a float JSON cannot hold is none. Each value
+//! keeps its type, where JSON has only its own: an int, a double, a datetime and bytes stay themselves.
 
 use std::borrow::Cow;
 
@@ -42,12 +41,12 @@ pub(crate) enum Read<'r> {
     /// Microseconds.
     Duration(i64),
     Array(Vec<RowValue<'r>>),
-    /// Each member with a value, in the document's order.
+    /// Each member with a value, in the JSON's order.
     Object(Vec<(Cow<'r, str>, RowValue<'r>)>),
 }
 
 impl<'r> Read<'r> {
-    /// The text the document writes for a string, a datetime or bytes: a datetime as ISO 8601, bytes as base64.
+    /// The text the record's JSON shows for a string, a datetime or bytes: a datetime as ISO 8601, bytes as base64.
     pub(crate) fn text(self) -> Option<Cow<'r, str>> {
         match self {
             Read::Str(text) => Some(text),
@@ -178,7 +177,8 @@ fn read_object<'r>(object: &'r Object<'r>, inherited: Option<Encoded<'r>>, leave
     if !members.is_empty() {
         return Read::Object(members);
     }
-    // As the document writes an object with nothing in it: the value its unclaimed fields hold, where that is no object.
+    // An object with no members reads as none, as in the record's JSON; where it holds unclaimed fields instead, those
+    // are its value.
     match own {
         Some(v) if !variant::is_object(v) => read_variant(v),
         _ => Read::Null,
@@ -271,7 +271,7 @@ fn read_scalar(value: &Scalar) -> Read<'_> {
     }
 }
 
-/// A float as the document writes it: none where JSON cannot hold it.
+/// A float as the record's JSON shows it: none where JSON cannot hold it.
 fn float(f: f64) -> Read<'static> {
     if f.is_finite() { Read::F64(f) } else { Read::Null }
 }

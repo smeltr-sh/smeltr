@@ -283,8 +283,8 @@ pub(crate) fn open(
     ))
 }
 
-/// A number, as the record's document writes one: an int, a double, or a duration's microseconds. A NaN or an
-/// infinity reads as none, as the document has none.
+/// A number, as the record's JSON shows one: an int, a double, or a duration's microseconds. A NaN or an
+/// infinity reads as none, as JSON has none.
 fn number(v: RowValue) -> Option<f64> {
     match v.read() {
         Read::F64(f) => Some(f),
@@ -293,7 +293,7 @@ fn number(v: RowValue) -> Option<f64> {
     }
 }
 
-/// A whole number, as the record's document writes one: an int, or a duration's microseconds.
+/// A whole number, as the record's JSON shows one: an int, or a duration's microseconds.
 fn whole(v: RowValue) -> Option<i64> {
     match v.read() {
         Read::I64(i) | Read::Duration(i) => Some(i),
@@ -301,7 +301,7 @@ fn whole(v: RowValue) -> Option<i64> {
     }
 }
 
-/// Text, as the record's document writes it: a string, a datetime or bytes.
+/// Text, as the record's JSON shows it: a string, a datetime or bytes.
 fn string(v: RowValue<'_>) -> Option<Cow<'_, str>> {
     v.read().text()
 }
@@ -443,7 +443,7 @@ fn sample(fields: &Fields) -> Result<f64, String> {
 }
 
 /// The label value of an attribute, none when it is null or the empty string, as Prometheus reads a label with no
-/// value. A scalar is its text as the record's document writes it. `what` names the attribute in a refusal.
+/// value. A scalar is its text as the record's JSON shows it. `what` names the attribute in a refusal.
 fn label_value(value: RowValue<'_>, what: impl FnOnce() -> String) -> Result<Option<String>, String> {
     let value = match value.read() {
         Read::Null => return Ok(None),
@@ -793,7 +793,7 @@ fn integral(mut h: Histogram) -> Histogram {
 ///
 /// `name` a non-empty string, `time` a datetime, and `attributes` absent, null, or an object whose values are
 /// scalars. An attribute that is null or the empty string is no label, as Prometheus reads a label with no value. A
-/// NaN or an infinity reads as none, as the record's document has none.
+/// NaN or an infinity reads as none, as the record's JSON has none.
 ///
 /// A sample has `value` a number. A histogram has `count` and `sum` numbers, and `aggregationTemporality` 2 for a
 /// cumulative histogram or none for a gauge histogram.
@@ -968,9 +968,15 @@ fn row(record: RowValue) -> Result<Row, String> {
     })
 }
 
+/// What a point holds on its sender beside its bytes, while a request is built of it: its place among its series'
+/// points, and its series' in the request. Without it, a sender of one-label samples would hold about 9
+/// times its bytes, which the count would miss.
+const POINT_HELD: usize = 128;
+
 /// What `row` adds to a request: each point's labels with their framing, the point's, a sample's or a histogram's
 /// fixed fields and each of its buckets and spans at most, and each exemplar's fixed fields and labels. Its
-/// metadata's strings with their framing and its type's, though a request sends its family's once.
+/// metadata's strings with their framing and its type's, though a request sends its family's once. Each point counts
+/// [`POINT_HELD`] too, so a request of small points holds no more than its bytes say.
 fn size(row: &Row) -> usize {
     let label = |name: &str, value: &str| name.len() + value.len() + 6;
     let metadata =
@@ -993,7 +999,7 @@ fn size(row: &Row) -> usize {
                 .map(|e| 24 + e.labels.iter().map(|l| label(&l.name, &l.value)).sum::<usize>())
                 .sum();
             // Each label's framing, at most 6 bytes of it, is in the labels' bytes.
-            p.labels.len() + point + exemplars
+            p.labels.len() + point + exemplars + POINT_HELD
         })
         .sum();
     metadata + points
@@ -1294,7 +1300,7 @@ impl Protocol for RemoteWrite {
         &self.path
     }
 
-    fn admit(&self, row: &OwnedRecord) -> Result<Item, String> {
+    fn item(&self, row: &OwnedRecord) -> Result<Item, String> {
         let decoded =
             Row::decode(row.value.as_slice()).map_err(|_| "a Prometheus destination's payload is no record it encoded")?;
         Ok(Item {
@@ -1412,7 +1418,7 @@ mod tests {
         super::row(RowValue::Variant(variant_of(json).get()))
     }
 
-    fn admit(json: &str) -> Result<Item, String> {
+    fn item(json: &str) -> Result<Item, String> {
         read(json).map(|row| taken(&row))
     }
 
@@ -1423,7 +1429,7 @@ mod tests {
             payload: Payload::RemoteWrite,
             ..OwnedRecord::default()
         };
-        protocol().admit(&record).expect("a payload this destination encoded")
+        protocol().item(&record).expect("a payload this destination encoded")
     }
 
     /// A point's labels, each its name and value.
@@ -1436,7 +1442,7 @@ mod tests {
     /// `n` rows of one sample each.
     fn samples(n: usize) -> Vec<Item> {
         (0..n)
-            .map(|i| admit(&format!(r#"{{{T},"name":"s{i}","value":1}}"#)).unwrap())
+            .map(|i| item(&format!(r#"{{{T},"name":"s{i}","value":1}}"#)).unwrap())
             .collect()
     }
 
@@ -1474,12 +1480,12 @@ mod tests {
     #[test]
     fn rows_of_one_series_are_one_series_oldest_first() {
         let a = |t: &str, v: f64| {
-            admit(&format!(
+            item(&format!(
                 r#"{{"time":"{t}","name":"x","value":{v:?},"attributes":{{"a":"1"}}}}"#
             ))
             .unwrap()
         };
-        let b = admit(r#"{"time":"2026-10-11T18:00:00.000000Z","name":"y","value":2.5}"#).unwrap();
+        let b = item(r#"{"time":"2026-10-11T18:00:00.000000Z","name":"y","value":2.5}"#).unwrap();
         let request = sent(&[
             a("2026-10-11T18:00:02.000000Z", 3.0),
             b,
@@ -1505,7 +1511,7 @@ mod tests {
     #[test]
     fn samples_of_one_series_at_one_time_go_in_the_order_they_came() {
         let at = |v: f64| {
-            admit(&format!(
+            item(&format!(
                 r#"{{"time":"2026-10-11T18:00:00Z","name":"x","value":{v:?}}}"#
             ))
             .unwrap()
@@ -1533,7 +1539,7 @@ mod tests {
             payload: Payload::RemoteWrite,
             ..OwnedRecord::default()
         };
-        let refused = protocol().admit(&record).err().unwrap_or_default();
+        let refused = protocol().item(&record).err().unwrap_or_default();
         assert!(refused.contains("no record it encoded"), "{refused}");
     }
 
@@ -1557,7 +1563,7 @@ mod tests {
             (format!(r#"{{{t},"name":"x","value":1,"attributes":"a"}}"#), "object"),
             (format!(r#"{{{t},"name":"x","value":1,"attributes":{{"":"a"}}}}"#), "empty"),
         ] {
-            let refused = admit(&json).unwrap_err();
+            let refused = item(&json).unwrap_err();
             assert!(refused.contains(why), "{json}: {refused}");
         }
     }
@@ -1662,7 +1668,7 @@ mod tests {
 
     #[test]
     fn a_histogram_of_explicit_buckets_is_sent_as_classic_series() {
-        let request = sent(&[admit(&format!(
+        let request = sent(&[item(&format!(
             r#"{{{T},"name":"x","type":"histogram","aggregationTemporality":2,"count":3,"sum":4.5,
             "attributes":{{"job":"a"}},"explicitBounds":[0.1,1,2.5],"bucketCounts":[0,2,0,1]}}"#
         ))
@@ -1696,7 +1702,7 @@ mod tests {
 
     #[test]
     fn an_otlp_explicit_histogram_point_is_sent_as_classic_series() {
-        let item = admit(&format!(
+        let item = item(&format!(
             r#"{{{T},"name":"x","description":"d","unit":"s","type":"histogram","metadata":null,
             "aggregationTemporality":null,"isMonotonic":null,"startTime":"2026-10-11T17:00:00Z","attributes":{{}},
             "flags":0,"value":null,"count":2.5,"sum":2,"min":0.5,"max":2,"bucketCounts":[1.5,1],
@@ -1719,7 +1725,7 @@ mod tests {
     #[test]
     fn rows_of_one_classic_histogram_are_its_series_oldest_first() {
         let at = |t: &str, n: u32| {
-            admit(&format!(
+            item(&format!(
                 r#"{{"time":"{t}","name":"x","type":"histogram","aggregationTemporality":2,"count":{n},"sum":1,
                 "explicitBounds":[],"bucketCounts":[{n}]}}"#
             ))
@@ -1794,14 +1800,14 @@ mod tests {
     }
 
     fn exponential_at(t: &str) -> Item {
-        admit(&format!(
+        item(&format!(
             r#"{{"time":"{t}","name":"x","type":"exponentialHistogram","aggregationTemporality":2,"count":1,"sum":1,"scale":0,"zeroCount":1}}"#
         ))
         .unwrap()
     }
 
     fn gauge_at(t: &str) -> Item {
-        admit(&format!(r#"{{"time":"{t}","name":"x","type":"gauge","value":1}}"#)).unwrap()
+        item(&format!(r#"{{"time":"{t}","name":"x","type":"gauge","value":1}}"#)).unwrap()
     }
 
     #[test]
@@ -1835,11 +1841,11 @@ mod tests {
 
     #[test]
     fn a_histogram_is_sized_by_its_buckets() {
-        let small = admit(&format!(
+        let small = item(&format!(
             r#"{{{T},"name":"x","type":"exponentialHistogram","count":0,"sum":0,"scale":0}}"#
         ))
         .unwrap();
-        let large = admit(&format!(
+        let large = item(&format!(
             r#"{{{T},"name":"x","type":"exponentialHistogram","count":3,"sum":0,"scale":0,
             "positive":{{"offset":0,"bucketCounts":[1,0,0,0,1,0,0,0,1]}}}}"#
         ))
@@ -1915,7 +1921,7 @@ mod tests {
             (c(r#","explicitBounds":[1,1],"bucketCounts":[0,1,0]"#), "increase"),
             (c(r#","explicitBounds":[1,2],"bucketCounts":[0,1]"#), "one more"),
         ] {
-            let refused = admit(&json).unwrap_err();
+            let refused = item(&json).unwrap_err();
             assert!(refused.contains(why), "{json}: {refused}");
         }
     }
@@ -1977,7 +1983,7 @@ mod tests {
 
     #[test]
     fn a_native_histogram_row_carries_its_exemplars() {
-        let item = admit(&format!(
+        let item = item(&format!(
             r#"{{{T},"name":"x","type":"exponentialHistogram","aggregationTemporality":2,"count":1,"sum":3,"scale":0,
             "positive":{{"offset":1,"bucketCounts":[1]}},"exemplars":[{{"value":3,"traceId":"t"}}]}}"#
         ))
@@ -2046,7 +2052,7 @@ mod tests {
     /// Exemplars alone split no run: they ride in the entry beside them.
     #[test]
     fn exemplars_alone_join_the_entry_beside_them() {
-        let at = |t: &str, body: &str| admit(&format!(r#"{{"time":"{t}","name":"x",{body}}}"#)).unwrap();
+        let at = |t: &str, body: &str| item(&format!(r#"{{"time":"{t}","name":"x",{body}}}"#)).unwrap();
         let exemplars = r#""exemplars":[{"value":1}]"#;
         let histogram = r#""type":"exponentialHistogram","aggregationTemporality":2,"count":0,"sum":0,"scale":0"#;
         let request = sent(&[
@@ -2066,7 +2072,7 @@ mod tests {
     #[test]
     fn a_series_holds_the_exemplars_of_its_rows_oldest_first() {
         let at = |t: &str, e: &str| {
-            admit(&format!(
+            item(&format!(
                 r#"{{"time":"{t}","name":"x","value":1,"exemplars":[{{"time":"{e}","value":1}}]}}"#
             ))
             .unwrap()
@@ -2083,7 +2089,7 @@ mod tests {
     /// Prometheus drops an exemplar at its series' newest time whose value is lower than the newest one's.
     #[test]
     fn exemplars_at_one_time_go_lowest_value_first() {
-        let item = admit(&format!(
+        let item = item(&format!(
             r#"{{{T},"name":"x","value":1,"exemplars":[{{"value":7}},{{"value":3}}]}}"#
         ))
         .unwrap();
@@ -2104,7 +2110,7 @@ mod tests {
 
     #[test]
     fn exemplars_at_one_time_and_value_go_in_their_labels_hash_order() {
-        let item = admit(&format!(
+        let item = item(&format!(
             r#"{{{T},"name":"x","value":1,"exemplars":[{{"value":1,"traceId":"a"}},{{"value":1,"traceId":"b"}},
             {{"value":1,"traceId":"c"}}]}}"#
         ))
@@ -2117,8 +2123,8 @@ mod tests {
 
     #[test]
     fn an_exemplar_is_sized_by_its_labels() {
-        let bare = admit(&format!(r#"{{{T},"name":"x","value":1}}"#)).unwrap();
-        let with = admit(&format!(
+        let bare = item(&format!(r#"{{{T},"name":"x","value":1}}"#)).unwrap();
+        let with = item(&format!(
             r#"{{{T},"name":"x","value":1,"exemplars":[{{"value":1,"traceId":"abcd"}}]}}"#
         ))
         .unwrap();
@@ -2191,7 +2197,7 @@ mod tests {
     fn a_row_of_no_value_and_no_exemplar_is_refused() {
         for exemplars in ["[]", "null", r#"[{"value":null}]"#] {
             let json = format!(r#"{{{T},"name":"x","exemplars":{exemplars}}}"#);
-            assert!(admit(&json).unwrap_err().contains("NaN"), "{json}");
+            assert!(item(&json).unwrap_err().contains("NaN"), "{json}");
         }
     }
 
@@ -2233,11 +2239,11 @@ mod tests {
 
     #[test]
     fn a_family_of_a_type_prometheus_has_none_of_is_refused_naming_why() {
-        let refused = admit(r#"{"name":"x","type":"set"}"#).unwrap_err();
+        let refused = item(r#"{"name":"x","type":"set"}"#).unwrap_err();
         assert!(refused.contains("\"set\""), "{refused}");
-        let refused = admit(r#"{"name":"x","type":1}"#).unwrap_err();
+        let refused = item(r#"{"name":"x","type":1}"#).unwrap_err();
         assert!(refused.contains("type"), "{refused}");
-        let refused = admit(r#"{"type":"gauge"}"#).unwrap_err();
+        let refused = item(r#"{"type":"gauge"}"#).unwrap_err();
         assert!(refused.contains("name"), "{refused}");
     }
 
@@ -2269,7 +2275,7 @@ mod tests {
 
     #[test]
     fn a_point_with_a_description_or_unit_carries_its_family_s_metadata() {
-        let item = admit(&format!(
+        let item = item(&format!(
             r#"{{{T},"name":"x","description":"d","type":"histogram","aggregationTemporality":2,"count":1,"sum":1,
             "explicitBounds":[],"bucketCounts":[1]}}"#
         ))
@@ -2296,15 +2302,15 @@ mod tests {
     /// A row of a time and nothing at it is a point missing its value, not metadata.
     #[test]
     fn a_row_of_a_time_and_no_value_is_no_metadata() {
-        let refused = admit(&format!(r#"{{{T},"name":"x","description":"d"}}"#)).unwrap_err();
+        let refused = item(&format!(r#"{{{T},"name":"x","description":"d"}}"#)).unwrap_err();
         assert!(refused.contains("NaN"), "{refused}");
     }
 
     #[test]
     fn a_request_sends_each_family_s_metadata_once_the_first_in_its_order() {
-        let first = admit(r#"{"name":"x","description":"first","type":"gauge"}"#).unwrap();
-        let second = admit(&format!(r#"{{{T},"name":"x","description":"second","value":1}}"#)).unwrap();
-        let other = admit(r#"{"name":"y","unit":"s"}"#).unwrap();
+        let first = item(r#"{"name":"x","description":"first","type":"gauge"}"#).unwrap();
+        let second = item(&format!(r#"{{{T},"name":"x","description":"second","value":1}}"#)).unwrap();
+        let other = item(r#"{"name":"y","unit":"s"}"#).unwrap();
         let request = sent(&[first, second, other]);
         let families: Vec<(&str, &str)> = (request.metadata.iter())
             .map(|m| (m.metric_family_name.as_str(), m.help.as_str()))
@@ -2315,8 +2321,8 @@ mod tests {
 
     #[test]
     fn metadata_is_sized_by_its_strings() {
-        let bare = admit(&format!(r#"{{{T},"name":"x","value":1}}"#)).unwrap();
-        let with = admit(&format!(
+        let bare = item(&format!(r#"{{{T},"name":"x","value":1}}"#)).unwrap();
+        let with = item(&format!(
             r#"{{{T},"name":"x","value":1,"description":"help","unit":"s"}}"#
         ))
         .unwrap();
@@ -2324,7 +2330,7 @@ mod tests {
             protocol().size(&with, None) - protocol().size(&bare, None),
             "x".len() + 4 + 1 + 10
         );
-        let alone = admit(r#"{"name":"abc","description":"de"}"#).unwrap();
+        let alone = item(r#"{"name":"abc","description":"de"}"#).unwrap();
         assert_eq!(protocol().size(&alone, None), 3 + 2 + 10);
     }
 
@@ -2410,7 +2416,7 @@ mod tests {
             r#"{"time":"1970-01-01T00:00:02Z","name":"temp","value":2,"attributes":{"job":"api"}}"#,
         ]
         .iter()
-        .map(|json| admit(json).unwrap())
+        .map(|json| item(json).unwrap())
         .collect();
         let (request, series) = sent_v2(&protocol, &items);
         assert_eq!(request.symbols, ["", "__name__", "up", "job", "api", "temp"]);
@@ -2441,11 +2447,11 @@ mod tests {
     #[test]
     fn a_2_0_series_carries_its_familys_latest_metadata_from_an_earlier_request() {
         let protocol = protocol_of(RemoteWriteVersion::V2);
-        let admit = |json: &str| self::admit(json).unwrap();
+        let item = |json: &str| self::item(json).unwrap();
         let metadata = [
-            admit(r#"{"name":"requests_total","type":"sum","isMonotonic":true,"description":"Old."}"#),
-            admit(r#"{"name":"requests_total","type":"sum","isMonotonic":true,"description":"Served."}"#),
-            admit(r#"{"name":"latency","type":"histogram","aggregationTemporality":2,"unit":"seconds"}"#),
+            item(r#"{"name":"requests_total","type":"sum","isMonotonic":true,"description":"Old."}"#),
+            item(r#"{"name":"requests_total","type":"sum","isMonotonic":true,"description":"Served."}"#),
+            item(r#"{"name":"latency","type":"histogram","aggregationTemporality":2,"unit":"seconds"}"#),
         ];
         let (alone, series) = sent_v2(&protocol, &metadata);
         assert!(
@@ -2459,7 +2465,7 @@ mod tests {
             "count":1,"sum":0.5,"explicitBounds":[1],"bucketCounts":[1,0]}"#,
         ]
         .iter()
-        .map(|json| admit(json))
+        .map(|json| item(json))
         .collect();
         let (_, series) = sent_v2(&protocol, &points);
         let metadata: Vec<_> = (series.iter())
@@ -2486,7 +2492,7 @@ mod tests {
         let protocol = protocol_of(RemoteWriteVersion::V2);
         let items: Vec<Item> = (0..=FAMILIES)
             .map(|i| {
-                admit(&format!(r#"{{"name":"f{i}","type":"gauge"}}"#)).unwrap()
+                item(&format!(r#"{{"name":"f{i}","type":"gauge"}}"#)).unwrap()
             })
             .collect();
         protocol.body(&items);
@@ -2505,7 +2511,7 @@ mod tests {
         let items: Vec<Item> = (0..20)
             .map(|i| {
                 let json = format!(r#"{{"name":"f{i}","type":"gauge","description":"{help}"}}"#);
-                admit(&json).unwrap()
+                item(&json).unwrap()
             })
             .collect();
         protocol.body(&items);
@@ -2525,7 +2531,7 @@ mod tests {
         let help = "h".repeat(FAMILY_BYTES + 1);
         let json =
             format!(r#"{{"time":"1970-01-01T00:00:02Z","name":"up","value":1,"type":"gauge","description":"{help}"}}"#);
-        let (_, series) = sent_v2(&protocol, &[admit(&json).unwrap()]);
+        let (_, series) = sent_v2(&protocol, &[item(&json).unwrap()]);
         assert_eq!(series[0].2.as_ref().map(|m| m.1.len()), Some(FAMILY_BYTES + 1));
         assert!(protocol.families.lock().by_name.is_empty(), "too large to remember");
     }
@@ -2571,7 +2577,7 @@ mod tests {
         let v2 = protocol_of(RemoteWriteVersion::V2).with_unwritten(unwritten);
         let mut items = samples(3);
         items.push(
-            admit(&format!(
+            item(&format!(
                 r#"{{{T},"name":"x","value":1,"exemplars":[{{"value":1,"time":"2026-10-11T17:59:59.5Z"}}]}}"#
             ))
             .unwrap(),

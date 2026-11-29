@@ -102,8 +102,8 @@ pub(crate) struct EncodedRecord {
     pub(crate) origin: u32,
     /// The row as columns, where a destination it is bound for, or a DLQ down a chain from one, writes them.
     pub(crate) columns: Option<Columns>,
-    /// The row encoded in each format with its own fields that a destination it is bound for, or a DLQ down a chain
-    /// from one, writes, or why that format cannot hold it.
+    /// The row encoded in each format with its own fields that a destination it is bound for writes, or a DLQ down a
+    /// chain from one, or why that format cannot hold it.
     pub(crate) fields: Vec<(Payload, Result<Vec<u8>, String>)>,
 }
 

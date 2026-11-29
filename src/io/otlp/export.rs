@@ -112,7 +112,7 @@ pub struct Otlp {
     signal: Signal,
     gzip: Option<crate::io::settings::IgzipLevel>,
     /// What the last payload came under, which the next most often shares. Shared by every clone, though only the
-    /// egress thread reads payloads.
+    /// destination's own thread makes items of payloads.
     last: Arc<Mutex<Last>>,
     /// Counts what the service says it refused, where the destination reports on itself.
     unwritten: Option<Unwritten>,
@@ -185,7 +185,7 @@ impl Protocol for Otlp {
         http_path(self.signal)
     }
 
-    fn admit(&self, row: &OwnedRecord) -> Result<Item, String> {
+    fn item(&self, row: &OwnedRecord) -> Result<Item, String> {
         let part = Part::decode(row.value.as_slice()).map_err(|_| "an OTLP destination's payload is no record it encoded")?;
         let mut last = self.last.lock();
         let scoped = Self::shared(
@@ -255,8 +255,8 @@ impl Protocol for Otlp {
                     Signal::Metrics => ("dataPoint", "data points"),
                     Signal::Traces => ("span", "spans"),
                 };
-                // A request holds one item per record, and a service that names more refused than it was sent is
-                // held to what it was.
+                // A request holds one item per record, and a service that reports more refused than it was sent is
+                // counted as refusing no more than it was sent.
                 let rejected = (partial.rejected as u64).min(items.len() as u64);
                 unwritten.note(kind, rejected, || {
                     format!(
@@ -317,7 +317,7 @@ fn grouped<'i, K: ?Sized + Eq + std::hash::Hash>(
 /// metrics, each a metric's fields and its data, which holds its points (1).
 fn request(items: &[Item]) -> Vec<u8> {
     let resources = grouped(items, 0..items.len(), |i| i.scoped.resource.as_slice());
-    let tree: Vec<(&[u8], Vec<(&[u8], Vec<Record>)>)> = (resources.into_iter())
+    let tree: Vec<(&[u8], Scopes)> = (resources.into_iter())
         .map(|r| {
             let scopes = (grouped(items, r.items, |i| i.scoped.scope.as_slice()).into_iter())
                 .map(|s| (s.key, records(items, s.items)))
@@ -327,7 +327,7 @@ fn request(items: &[Item]) -> Vec<u8> {
         .collect();
     let len = |bytes: usize| 1 + encoded_len_varint(bytes as u64) + bytes;
     let scope_len = |scope: &[u8], records: &[Record]| len(scope.len()) + records.iter().map(|r| len(r.len(items))).sum::<usize>();
-    let resource_len = |resource: &[u8], scopes: &[(&[u8], Vec<Record>)]| {
+    let resource_len = |resource: &[u8], scopes: &Scopes| {
         len(resource.len()) + scopes.iter().map(|(s, r)| len(scope_len(s, r))).sum::<usize>()
     };
     let total: usize = tree.iter().map(|(r, s)| len(resource_len(r, s))).sum();
@@ -348,6 +348,9 @@ fn request(items: &[Item]) -> Vec<u8> {
     }
     out
 }
+
+/// A resource's scopes, each its encoded scope and its records.
+type Scopes<'i> = Vec<(&'i [u8], Vec<Record>)>;
 
 /// What a scope holds: a log record or a span, by its place in the request's items, or a metric with its points.
 enum Record {
@@ -471,7 +474,7 @@ mod tests {
                 )
             })
             .collect();
-        let items = admitted(&otlp, &rows.iter().map(String::as_str).collect::<Vec<_>>());
+        let items = items_of(&otlp, &rows.iter().map(String::as_str).collect::<Vec<_>>());
         let sized: usize = (items.iter().enumerate())
             .map(|(i, item)| otlp.size(item, i.checked_sub(1).map(|p| &items[p])))
             .sum();
@@ -480,7 +483,7 @@ mod tests {
         assert!(sized < body + body / 4, "{sized} counted of a {body}-byte body");
     }
 
-    fn admitted(otlp: &Otlp, rows: &[&str]) -> Vec<Item> {
+    fn items_of(otlp: &Otlp, rows: &[&str]) -> Vec<Item> {
         (rows.iter())
             .map(|json| {
                 let value = payload(otlp.signal, RowValue::Variant(variant_of(json).get()))
@@ -490,7 +493,7 @@ mod tests {
                     payload: Payload::Otlp { signal: otlp.signal },
                     ..OwnedRecord::default()
                 };
-                otlp.admit(&row).unwrap()
+                otlp.item(&row).unwrap()
             })
             .collect()
     }
@@ -542,7 +545,7 @@ mod tests {
     #[test]
     fn a_request_carries_each_resource_and_scope_once() {
         let otlp = protocol(Signal::Logs);
-        let items = admitted(
+        let items = items_of(
             &otlp,
             &[
                 r#"{"body":"a","resource":{"service.name":"x"},"scope":{"name":"s"}}"#,
@@ -576,7 +579,7 @@ mod tests {
     #[test]
     fn points_of_one_metric_go_under_it_once() {
         let otlp = protocol(Signal::Metrics);
-        let items = admitted(
+        let items = items_of(
             &otlp,
             &[
                 r#"{"name":"up","type":"gauge","value":1,"time":"2026-11-03T00:00:00Z"}"#,
@@ -626,7 +629,7 @@ mod tests {
     #[test]
     fn bytes_arrive_as_their_base64_text() {
         let otlp = protocol(Signal::Logs);
-        let items = admitted(&otlp, &[r#"{"attributes":{"raw":"AQI="}}"#]);
+        let items = items_of(&otlp, &[r#"{"attributes":{"raw":"AQI="}}"#]);
         let (row, _) = read_back(Signal::Logs, &otlp.body(&items)).remove(0);
         let text = super::super::variant_of(|out| {
             let open = crate::core::variant::begin_object(out);
@@ -660,7 +663,7 @@ mod tests {
             DestId::new(7),
             "otlp",
         ));
-        let items = admitted(
+        let items = items_of(
             &otlp,
             &[r#"{"traceId":"5b8efff798038103d269b633813fc60c","spanId":"eee19b7ec3c1b174"}"#],
         );

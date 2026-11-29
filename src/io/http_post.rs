@@ -40,7 +40,7 @@ pub struct Post {
     /// The URL's trailing slashes, which the transport trims off its base address and this puts back.
     path: String,
     /// Where the next row's part is taken from under [`RequestBody::Single`]. Shared by every clone, though only the
-    /// egress thread admits.
+    /// egress thread makes items.
     next_part: Arc<AtomicUsize>,
     /// Names the service in errors and refusals.
     name: &'static str,
@@ -203,7 +203,7 @@ impl Protocol for Post {
     /// in text is written as the two characters `\n` (or `\r`). In a JSON array text is a JSON string. Bytes that
     /// share a request with other rows are base64, as JSON holds bytes: a JSON string in an array, a line of their
     /// own in `lines`.
-    fn admit(&self, row: &OwnedRecord) -> Result<Item, String> {
+    fn item(&self, row: &OwnedRecord) -> Result<Item, String> {
         let bytes = match (&row.payload, self.shape) {
             (Payload::Record, _) => row.value.trim_ascii().to_vec(),
             (Payload::Bytes { .. } | Payload::Otlp { .. } | Payload::RemoteWrite, RequestBody::JsonArray) => {

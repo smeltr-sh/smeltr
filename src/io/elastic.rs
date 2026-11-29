@@ -25,7 +25,7 @@ pub struct PendingDoc {
 
 /// Builds the NDJSON body for `docs`: an action line and a document line each, newline-terminated.
 ///
-/// Every `body` here holds no newline of its own -- `Elastic::admit` refuses one that does, since a line ending early
+/// Every `body` here holds no newline of its own: `Elastic::item` refuses one that does, since a line ending early
 /// would pair every action after it with the wrong document.
 ///
 /// Under `Create` a re-send of an id already present comes back as a `version_conflict_engine_exception`, which
@@ -280,7 +280,7 @@ impl Protocol for Elastic {
     }
 
     /// The placement is the index name.
-    fn admit(&self, row: &OwnedRecord) -> Result<PendingDoc, String> {
+    fn item(&self, row: &OwnedRecord) -> Result<PendingDoc, String> {
         // A bulk request is newline-delimited, so a document holding one would end the line early and every
         // action/document pair after it in the request would be read against the wrong partner. Refused rather than
         // escaped: the body is the document Elasticsearch indexes, and nothing may rewrite it. A document that is
