@@ -395,10 +395,10 @@ pub(crate) fn header(schema: &str, codec: &str, metadata: &[(&str, &[u8])], sync
     out
 }
 
-/// Container files, one record per part: each row is its Avro value as transform wrote it with its route's record
-/// (`avro::row`), and the file's schema is that record's.
+/// Container files, one record type per part: each row is its Avro value as transform wrote it with its route's record
+/// type (`avro::row`), and the file's schema is that record type's.
 pub(crate) struct AvroFormat {
-    /// Each part's schema's text.
+    /// Each part's schema, as text.
     schemas: Vec<Arc<str>>,
     codec: Codec,
     /// The destination's compression, which `codec` writes.

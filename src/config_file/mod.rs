@@ -458,9 +458,9 @@ impl LoadedSystem {
         out
     }
 
-    /// What each destination that writes columns writes, route by route, and an error for each record it cannot hold.
-    /// An Iceberg or Delta destination writes Parquet, and a destination writing Avro or CSV writes each row against
-    /// the record (`io::avro`, `io::csv`).
+    /// What each destination that writes the route's record type writes, route by route, and an error for each record
+    /// type it cannot hold. A destination writing Parquet, Iceberg or Delta holds it as columns; one writing Avro or CSV
+    /// writes each row against it (`io::avro`, `io::csv`).
     fn parquet_records(&self, compiled: &CompiledTopology) -> (HashMap<DestId, Records>, Vec<CompileError>) {
         let parquet: Vec<_> = self
             .topology

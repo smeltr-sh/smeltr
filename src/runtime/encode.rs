@@ -255,7 +255,7 @@ pub(crate) struct RouteTap {
 }
 
 /// What each destination writes of a row, and each route's record (`CompiledTopology::records`): as columns for those
-/// that write Parquet, and as the row formats need it for those that write Avro or CSV.
+/// that write Parquet, and as row schemas (`RowSchemas`) for those that write Avro or CSV, which are row formats.
 #[derive(Default)]
 pub(crate) struct Columnar {
     /// The destinations that write columns.
@@ -272,7 +272,7 @@ pub(crate) struct RouteColumns<'a> {
     dests: &'a HashSet<DestId>,
     /// `None` where no record was made for the route: no destination it reaches writes columns.
     pub(crate) schema: Option<&'a parquet::Schema>,
-    /// The route's record as the row formats need it, where a destination it reaches writes Avro or CSV.
+    /// The route's row schemas, where a destination it reaches writes Avro or CSV.
     pub(crate) rows: Option<&'a Arc<RowSchemas>>,
     /// What each destination writes.
     topology: &'a CompiledTopology,
@@ -367,7 +367,7 @@ pub(crate) struct Reads {
     text: bool,
     /// Each payload of a format with its own fields, once.
     fields: Vec<Payload>,
-    /// The route's record as the row formats need it, which `Payload::Avro` and `Payload::Csv` are written with.
+    /// The route's row schemas, which `Payload::Avro` and `Payload::Csv` are written with.
     pub(crate) rows: Option<Arc<RowSchemas>>,
 }
 

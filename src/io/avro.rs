@@ -5,11 +5,11 @@
 //! by name, as the declared type (`io::values::column`): what a payload holds is the writer's to say, and what a
 //! pipeline reads is the bundle's. A schema is asked for once per id and kept for as long as the source.
 //!
-//! Writing, a route's record is an Avro record, its schema made of the record as Parquet's columns
-//! (`io::parquet::Schema`). Transform writes each row with it from the batch (`row`). A Kafka destination registers it
-//! under `<topic>-value` the first time a row of it goes to that topic and frames each row with its id; a file
-//! destination writes the rows into container files headed by it (`container`). The types are written as Parquet
-//! writes them:
+//! Writing, a route's record type is made into an Avro schema through Parquet's columns (`io::parquet::Schema`).
+//! Transform writes each row in that schema from the batch (`row`). A Kafka destination registers the schema under
+//! `<topic>-value` the first time a row of the route goes to that topic, and frames each row with the schema's id. A
+//! file destination writes the rows into container files whose header holds the schema (`container`). The types are
+//! written as Parquet writes them:
 //!
 //! | record | Avro |
 //! |---|---|
@@ -784,8 +784,8 @@ fn type_of(arrow: &Arrow, name: &str, taken: &mut Vec<String>) -> Result<serde_j
     })
 }
 
-/// How a Kafka destination frames the Avro transform wrote its rows in (`row`): the registry it registers each
-/// route's record's schema with, and the id each schema took under each topic.
+/// How a Kafka destination frames the rows transform wrote as Avro (`row`): the registry it registers each route's
+/// schema with, and the id each schema took under each topic.
 pub(crate) struct AvroWriter {
     registry: Registry,
     /// Each distinct schema's text, as it is registered.
@@ -797,7 +797,7 @@ pub(crate) struct AvroWriter {
 }
 
 impl AvroWriter {
-    /// A writer of the routes' `records` (`CompiledTopology::records`) to `config`'s registry.
+    /// A writer for the routes' record types (`CompiledTopology::records`), registering with `config`'s registry.
     pub(crate) fn new(
         config: &SchemaRegistry,
         tls: Option<&Tls>,
@@ -808,7 +808,7 @@ impl AvroWriter {
         let routes = (records.into_iter().flatten())
             .map(|(&route, record)| {
                 let place = row::RowSchema::of(record).map(|schema| {
-                    // Routes of one record share its registration.
+                    // Routes whose record types make one schema share its registration.
                     (texts.iter().position(|t| t == schema.text())).unwrap_or_else(|| {
                         texts.push(schema.text().to_string());
                         texts.len() - 1
@@ -829,6 +829,7 @@ impl AvroWriter {
     /// kept, and every row of that schema to that topic is refused for it.
     pub(crate) fn register(&mut self, topic: &str, route: Option<u32>) -> Result<(), IoError> {
         let Some(Ok(at)) = self.routes.get(&route) else {
+            // A record type Avro cannot write is refused row by row, in `framed`.
             return Ok(());
         };
         let key = (*at, topic.to_string());
@@ -845,13 +846,13 @@ impl AvroWriter {
         Ok(())
     }
 
-    /// `value`, a row of `route` in Avro's binary encoding, framed for `topic`, whose schema `register` registered.
-    /// Err is why the row is refused.
+    /// `value`, a row of `route` in Avro's binary encoding, framed for `topic` once `register` has registered the
+    /// route's schema there. Err is why the row is refused.
     pub(crate) fn framed(&self, topic: &str, route: Option<u32>, value: &[u8]) -> Result<Vec<u8>, String> {
         let at = match self.routes.get(&route) {
             Some(Ok(at)) => *at,
             Some(Err(why)) => return Err(why.clone()),
-            None => return Err("its route's record cannot be written as Avro".to_string()),
+            None => return Err("the route's record type cannot be written as Avro".to_string()),
         };
         match self.ids.get(&(at, topic.to_string())) {
             Some(Ok(id)) => Ok(frame(*id, value)),

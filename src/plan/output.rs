@@ -41,7 +41,7 @@ pub fn run_to_payloads<'a>(
     payload: &crate::plan::config::Payload,
 ) -> Vec<Result<Vec<u8>, String>> {
     run(plan, batch, ctx);
-    // A record Avro or CSV cannot write refuses every row.
+    // A record type Avro or CSV cannot write refuses every row.
     let record = crate::plan::dictionary::record_type(plan, crate::plan::config::DEFAULT_TAG_FIELD);
     let schemas = crate::io::RowSchemas::of(&record, std::slice::from_ref(payload));
     let view = RecordView::new(&plan.tree, |slot| batch.peek(slot));

@@ -334,8 +334,8 @@ impl SourceMeta {
 
     /// `record` encoded as `payload`, a format with its own fields, as a pipeline with no steps would leave it: its
     /// decoded `text` as `_raw`, nothing for a source that decodes none, or a row's fields. `None` for a payload of
-    /// another kind. `schemas` is the record's, which Avro and CSV write with; a `{_raw: str}` reads no time, so none
-    /// is given.
+    /// another kind. `schemas` is the route's `RowSchemas`, which Avro and CSV write with (`Columnar`); a
+    /// `{_raw: str}` reads no time, so none is given.
     pub(crate) fn record_fields(
         &self,
         record: &crate::io::SourceRecord,

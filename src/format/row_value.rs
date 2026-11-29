@@ -61,7 +61,7 @@ impl<'r> Read<'r> {
     }
 }
 
-/// A value converted to the record's type, from a value of another.
+/// A value of another type, converted to the record's type.
 pub(crate) enum Converted {
     Bool(bool),
     I64(i64),
@@ -71,8 +71,8 @@ pub(crate) enum Converted {
 }
 
 impl Read<'_> {
-    /// It, a value of another type, as `ty` by the declared-type table (`format::typed::encode_as`), as a declared field
-    /// takes it. `None` where it does not fit. A time read with no year takes it from `now`.
+    /// This value as `ty` by the declared-type table (`format::typed::encode_as`), as a declared field converts it.
+    /// `None` where it does not convert. A time in text with no year takes its year from `now`.
     pub(crate) fn converted(&self, ty: &DataType, now: i64) -> Option<Converted> {
         use crate::format::tag::Tag;
         let tag = match self {
@@ -166,12 +166,15 @@ impl<'r> RowValue<'r> {
         }
     }
 
-    /// Why it is refused at `path`, the record itself where empty: it is no `ty`.
+    /// Why this value, at `path` (empty for the record itself), is refused: it does not convert to `ty`.
     pub(crate) fn refused(self, path: &str, ty: &str) -> String {
         let mut text = Vec::new();
         self.write_json(&mut text);
         let what = if path.is_empty() { "the record" } else { path };
-        format!("{what} is {}, which is no {ty}", String::from_utf8_lossy(&text))
+        format!(
+            "{what} is {}, which does not convert to {ty}",
+            String::from_utf8_lossy(&text)
+        )
     }
 
     /// Whether it reads as no value, found without reading the members of an object.

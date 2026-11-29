@@ -1,6 +1,6 @@
 //! CSV on the file destination: a route's record as a row of cells, a cell per leaf, each file opened by a header row.
-//! A row is written on transform, from the batch (`format::row_value`), and its file joins the lines, framed and
-//! compressed, as lines are (`io::lines`).
+//! A row is written on transform, from the batch (`format::row_value`); the file destination only joins the lines under
+//! the header, framed and compressed as other lines are (`io::lines`).
 //!
 //! A leaf is a field that holds no struct, at any depth. Its column is named by its path joined at dots, and an open
 //! struct's unclaimed keys are one more leaf, `rest`, a JSON object. A cell is written:
@@ -9,8 +9,8 @@
 //! - A variant, an array and `rest` as their JSON text.
 //! - A null as nothing; an empty string as `""`, so the two differ.
 //!
-//! A value the record types otherwise is converted by the declared-type table, as a Parquet column takes it, and a row
-//! whose value does not convert is refused. A cell is quoted, its quotes doubled, when it holds a comma, a quote or a
+//! A value of another type than the record's is converted by the declared-type table, as a Parquet column converts it,
+//! and a row with a value that does not convert is refused. A cell is quoted, its quotes doubled, when it holds a comma, a quote or a
 //! line break (RFC 4180). Lines end in `\n`.
 
 use std::borrow::Cow;
@@ -35,7 +35,7 @@ pub(crate) struct CsvSchema {
 }
 
 impl CsvSchema {
-    /// Err where the record cannot be written: one Parquet's columns cannot hold, whose leaves CSV writes.
+    /// Err where Parquet's columns cannot hold the record, since CSV writes their leaves.
     pub(crate) fn of(record: &DataType) -> Result<CsvSchema, String> {
         crate::io::parquet::Schema::new(record)?;
         let DataType::Struct(fields, open) = record else {
@@ -59,7 +59,7 @@ impl CsvSchema {
     }
 
     /// `row` as a line of cells, without its line break. Err says which value the record's type cannot hold. A time
-    /// read with no year takes it from `now`.
+    /// in text with no year takes its year from `now`.
     pub(crate) fn write(&self, row: RowValue, now: i64) -> Result<Vec<u8>, String> {
         let mut out = Vec::new();
         let mut first = true;
@@ -108,7 +108,8 @@ impl FileFormat for CsvFormat {
     }
 }
 
-/// `row` as a file of a row format takes it: the row as transform wrote it, as `payload`, of one of `parts` records.
+/// `row` as a file of a row format takes it: the line or value transform wrote, when it was written as `payload` and
+/// its partition is of one of the `parts` record types.
 pub(crate) fn admit_line(
     row: &OwnedRecord,
     partition: &Partition,
@@ -120,7 +121,7 @@ pub(crate) fn admit_line(
     }
     if partition.part >= parts {
         return Err(format!(
-            "the row's partition is of part {}, and the destination has {parts} records",
+            "the row's partition is of part {}, and the destination has {parts} record types",
             partition.part
         ));
     }
@@ -150,7 +151,8 @@ struct Cells<'a> {
 }
 
 impl Cells<'_> {
-    /// The cells of a struct's leaves. Under a struct that holds no value, `value` `None`, every cell is empty.
+    /// The cells of a struct's leaves. `value` is `None` under a struct that holds no value, and every cell is then
+    /// empty.
     fn of_struct(
         mut self,
         fields: &[(String, DataType)],
@@ -225,7 +227,7 @@ fn leaf_cell(ty: &DataType, value: RowValue, path: &str, now: i64, out: &mut Vec
     Ok(())
 }
 
-/// `value` as a `str`.
+/// `value` as a `str`, converted if it is of another type.
 fn text<'r>(value: RowValue<'r>, path: &str, now: i64) -> Result<Cow<'r, str>, String> {
     match value.read() {
         Read::Str(s) => Ok(s),
@@ -236,7 +238,7 @@ fn text<'r>(value: RowValue<'r>, path: &str, now: i64) -> Result<Cow<'r, str>, S
     }
 }
 
-/// `value` as a scalar of `ty`, a leaf that is neither a string nor a variant.
+/// `value` as a scalar of `ty`, a type that is neither a string, a variant, an array nor a struct.
 fn scalar(ty: &DataType, value: RowValue, path: &str, now: i64) -> Result<Scalar, String> {
     let read = value.read();
     Ok(match (ty, read) {
@@ -258,7 +260,7 @@ fn scalar(ty: &DataType, value: RowValue, path: &str, now: i64) -> Result<Scalar
     })
 }
 
-/// `value` as JSON of type `ty`: each value converted as a leaf's is, a null field of a struct left out as the JSON
+/// `value` as JSON of type `ty`, each value converted as a leaf's is. A null field of a struct is left out, as the JSON
 /// writer leaves it.
 fn write_json(ty: &DataType, value: RowValue, path: &str, now: i64, out: &mut Vec<u8>) -> Result<(), String> {
     if value.is_null() {
@@ -420,15 +422,15 @@ mod tests {
         assert_eq!(line(&record, r#"{"i":"5","list":["6"]}"#).unwrap(), "5,,[6]");
         assert_eq!(
             line(&record, r#"{"i":{"a":1}}"#).unwrap_err(),
-            r#"i is {"a":1}, which is no i64"#
+            r#"i is {"a":1}, which does not convert to i64"#
         );
         assert_eq!(
             line(&record, r#"{"who":5}"#).unwrap_err(),
-            "who is 5, which is no struct"
+            "who is 5, which does not convert to struct"
         );
         assert_eq!(
             line(&record, r#"{"list":[true]}"#).unwrap_err(),
-            "list[0] is true, which is no i64"
+            "list[0] is true, which does not convert to i64"
         );
     }
 

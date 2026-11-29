@@ -1,7 +1,7 @@
 //! A row as an Avro record of its route's record type, written on transform from the batch (`format::row_value`),
 //! for a Kafka destination that writes Avro. The schema is the one `schema_of` makes of the record, so a row is
-//! written as the table in `io::avro` says, and a value the record types otherwise is converted by the declared-type
-//! table (`format::typed::encode_as`), as a Parquet column takes it.
+//! written as the table in `io::avro` says. A value of another type than the record's is converted by the declared-type
+//! table (`format::typed::encode_as`), as a Parquet column converts it.
 
 use super::container::{put_bytes, put_long};
 use crate::core::column::DataType;
@@ -49,8 +49,8 @@ impl RowSchema {
         &self.text
     }
 
-    /// `row` in Avro's binary encoding. Err says which value the record's type cannot hold. A time read with no year
-    /// takes it from `now`.
+    /// `row` in Avro's binary encoding. Err says which value the record's type cannot hold. A time in text with no
+    /// year takes its year from `now`.
     pub(crate) fn write(&self, row: RowValue, now: i64) -> Result<Vec<u8>, String> {
         let mut out = Vec::new();
         let Node::Record(fields, open) = &self.root else {
@@ -78,7 +78,7 @@ fn node(ty: &DataType) -> Node {
     }
 }
 
-/// `value` as a field of `node`'s type: a union with `null`, but for a field that is always null.
+/// `value` as a field of `node`'s type: a union with `null`, except a field that is always null, which is written as nothing.
 fn field(node: &Node, value: Option<RowValue>, path: &str, now: i64, out: &mut Vec<u8>) -> Result<(), String> {
     if matches!(node, Node::Null) {
         return Ok(());
@@ -267,11 +267,11 @@ mod tests {
         );
         assert_eq!(
             written(&ty, r#"{"i":{"a":1}}"#).unwrap_err(),
-            r#"i is {"a":1}, which is no i64"#
+            r#"i is {"a":1}, which does not convert to i64"#
         );
         assert_eq!(
             written(&ty, r#"{"who":5}"#).unwrap_err(),
-            "who is 5, which is no struct"
+            "who is 5, which does not convert to struct"
         );
     }
 

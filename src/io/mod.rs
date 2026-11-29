@@ -1212,7 +1212,7 @@ pub(crate) fn no_form(payload: &Payload) -> String {
     }
 }
 
-/// A route's record as each row format that writes a row against it needs it: Avro's schema, CSV's cells.
+/// A route's record type as each row format that writes it needs it: Avro's schema, CSV's cells.
 #[derive(Debug, Default)]
 pub(crate) struct RowSchemas {
     /// `None` where no destination on the route writes Avro; Err says why Avro cannot write the record.
@@ -1234,8 +1234,8 @@ impl RowSchemas {
 }
 
 /// `record` encoded as `payload`, a format with its own fields, or why its destination could never send it. `None`
-/// for a payload of another kind. `schemas` is the record's route's, which Avro and CSV write with (`Columnar`). A time
-/// read with no year takes it from `now`.
+/// for a payload of another kind. `schemas` is the route's `RowSchemas`, which Avro and CSV write with (`Columnar`). A
+/// time in text with no year takes its year from `now`.
 pub(crate) fn encode_fields(
     payload: &Payload,
     record: crate::format::row_value::RowValue,
@@ -1248,12 +1248,12 @@ pub(crate) fn encode_fields(
         Payload::Avro => Some(match schemas.and_then(|s| s.avro.as_ref()) {
             Some(Ok(schema)) => schema.write(record, now),
             Some(Err(why)) => Err(why.clone()),
-            None => Err("its route's record cannot be written as Avro".to_string()),
+            None => Err("the route's record type cannot be written as Avro".to_string()),
         }),
         Payload::Csv => Some(match schemas.and_then(|s| s.csv.as_ref()) {
             Some(Ok(schema)) => schema.write(record, now),
             Some(Err(why)) => Err(why.clone()),
-            None => Err("its route's record cannot be written as CSV".to_string()),
+            None => Err("the route's record type cannot be written as CSV".to_string()),
         }),
         Payload::Record | Payload::Text { .. } | Payload::Bytes { .. } => None,
     }
