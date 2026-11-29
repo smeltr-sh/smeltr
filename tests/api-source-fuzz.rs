@@ -360,7 +360,6 @@ const FAILURES: &[&str] = &[
     "a server error",
     "a redirect",
     "credentials refused",
-    "a page it cannot read",
 ];
 
 /// How long the source must wait after the failure of `kind`: what it asks, or the first backoff.
@@ -381,8 +380,7 @@ fn failure(kind: usize, base: &str) -> Answer {
         ),
         2 => (500, Vec::new(), b"it broke".to_vec()),
         3 => (301, vec![("Location".into(), format!("{base}/v1/moved"))], Vec::new()),
-        4 => (401, Vec::new(), b"{\"error\":\"no\"}".to_vec()),
-        _ => (200, Vec::new(), b"{\"data\": [1, 2".to_vec()),
+        _ => (401, Vec::new(), b"{\"error\":\"no\"}".to_vec()),
     }
 }
 
@@ -518,14 +516,6 @@ impl GetService {
             let resent = answer.0 == 401 && self.sign_in.as_ref().is_some_and(|s| s.answered);
             if !resent {
                 self.failed = Some((self.holder, millis(SystemTime::now()), asked_wait(kind)));
-            }
-            if kind == FAILURES.len() - 1 {
-                self.pages.push(Page {
-                    holder: self.holder,
-                    url,
-                    records: Vec::new(),
-                    readable: false,
-                });
             }
             return answer;
         }
@@ -779,35 +769,6 @@ impl GetService {
                 }
                 (body, records)
             }
-            Framing::JsonArray(pointer) => {
-                let elements: Vec<String> = (events.iter())
-                    .map(|e| {
-                        format!(
-                            "{{\"id\": {}, \"text\": {}}}",
-                            e.id,
-                            serde_json::to_string(text(e)).unwrap()
-                        )
-                    })
-                    .collect();
-                let array = match elements.is_empty() && self.firsts.len().is_multiple_of(2) && !pointer.is_empty() {
-                    true => {
-                        self.labels.push("null where the records are");
-                        "null".to_string()
-                    }
-                    false => format!("[{}]", elements.join(",\n ")),
-                };
-                let body = match pointer.as_str() {
-                    "" => array,
-                    "/data" => format!("{{\"total\": {}, \"data\": {array}}}", events.len()),
-                    _ => format!("{{\"a/b\": {array}, \"after\": [9]}}"),
-                };
-                let records = elements
-                    .into_iter()
-                    .zip(events)
-                    .map(|(e, ev)| (e.into_bytes(), vec![ev.id]))
-                    .collect();
-                (body.into_bytes(), records)
-            }
             // The other framings cut as they cut for every source, which the object and socket fuzzers exercise.
             other => unreachable!("the fuzzer draws no {other:?}"),
         }
@@ -820,71 +781,57 @@ impl GetService {
 #[test]
 fn every_http_api_setting_delivers_each_page_once_and_every_event_in_the_end() {
     let mut cov = Coverage::new(
-        [
-            "framing Object",
-            "framing Lines",
-            "framing jsonArray at \"\"",
-            "framing jsonArray at \"/data\"",
-            "framing jsonArray at \"/a~1b\"",
-        ]
-        .into_iter()
-        .chain(["encoding Auto", "encoding None", "encoding Fixed"])
-        .chain(["no since", "since from everything", "since from new", "an overlap"])
-        .chain(["links followed", "links not followed", "an address with a query"])
-        .chain([
-            "an absolute link",
-            "a link beside another",
-            "a link of several relations",
-        ])
-        .chain(["a GET", "a POST of nothing", "a POST of a body"])
-        .chain([
-            "no header or credential",
-            "a header or credential",
-            "several headers or credentials",
-        ])
-        .chain([
-            "no sign-in",
-            "a secret at a token URL",
-            "a secret through an issuer",
-            "a key at a token URL",
-            "a key through an issuer",
-            "a token with no lifetime",
-            "a token about to expire",
-            "a token of an hour",
-            "the token endpoint discovered",
-            "a secret in the header",
-            "a secret in the form",
-            "a token asked for again",
-            "a used token refused and replaced",
-        ])
-        .chain(FAILURES.iter().copied())
-        .chain([
-            "a link back to a page already asked",
-            "null where the records are",
-            "a batch not yet committed",
-            "a batch committed in part",
-            "a failover",
-            "a failover with pages not committed",
-            "a page of several events",
-            "a failure shown and then cleared",
-        ])
-        .map(String::from),
+        ["framing Object", "framing Lines"]
+            .into_iter()
+            .chain(["encoding Auto", "encoding None", "encoding Fixed"])
+            .chain(["no since", "since from everything", "since from new", "an overlap"])
+            .chain(["links followed", "links not followed", "an address with a query"])
+            .chain([
+                "an absolute link",
+                "a link beside another",
+                "a link of several relations",
+            ])
+            .chain(["a GET", "a POST of nothing", "a POST of a body"])
+            .chain([
+                "no header or credential",
+                "a header or credential",
+                "several headers or credentials",
+            ])
+            .chain([
+                "no sign-in",
+                "a secret at a token URL",
+                "a secret through an issuer",
+                "a key at a token URL",
+                "a key through an issuer",
+                "a token with no lifetime",
+                "a token about to expire",
+                "a token of an hour",
+                "the token endpoint discovered",
+                "a secret in the header",
+                "a secret in the form",
+                "a token asked for again",
+                "a used token refused and replaced",
+            ])
+            .chain(FAILURES.iter().copied())
+            .chain([
+                "a link back to a page already asked",
+                "a batch not yet committed",
+                "a batch committed in part",
+                "a failover",
+                "a failover with pages not committed",
+                "a page of several events",
+                "a failure shown and then cleared",
+            ])
+            .map(String::from),
     );
     fuzz::run(1..101, |seed| {
         let mut rng = Rng::seeded(seed);
         let mut failures = failures_in_turn(seed, 4, 1, FAILURES.len());
-        // Only records in an array can be unreadable.
-        let unreadable = failures.contains(&(FAILURES.len() - 1));
-        let framing = match rng.below(5) {
-            n @ (0 | 1) if unreadable => Framing::JsonArray(["", "/data"][n].to_string()),
-            0 => Framing::Object,
-            1 => Framing::Lines,
-            n => Framing::JsonArray(["", "/data", "/a~1b"][n - 2].to_string()),
+        let framing = match rng.chance(2) {
+            true => Framing::Object,
+            false => Framing::Lines,
         };
-        cov.reach(match &framing {
-            Framing::JsonArray(p) => format!("framing jsonArray at {p:?}"),
-            f => format!("framing {f:?}"),
-        });
+        cov.reach(format!("framing {framing:?}"));
         let encoding = *rng.pick(&[Encoding::Auto, Encoding::None, Encoding::Fixed(encoding_rs::UTF_8)]);
         cov.reach(match encoding {
             Encoding::Auto => "encoding Auto",
@@ -1246,7 +1193,6 @@ const OKTA_FAILURES: &[&str] = &[
     "rate limited until its reset",
     "refused for want of a role",
     "an Okta server error",
-    "an answer that is not an array",
     "a token refused",
 ];
 
@@ -1341,17 +1287,8 @@ impl OktaService {
                 ),
                 1 => (403, Vec::new(), br#"{"errorCode":"E0000006"}"#.to_vec()),
                 2 => (500, Vec::new(), b"{}".to_vec()),
-                3 => (200, Vec::new(), br#"{"errorCode":"E0000011"}"#.to_vec()),
                 _ => (401, Vec::new(), br#"{"errorCode":"E0000011"}"#.to_vec()),
             };
-            if kind == 3 {
-                self.pages.push(Page {
-                    holder: self.holder,
-                    url: request.target.clone(),
-                    records: Vec::new(),
-                    readable: false,
-                });
-            }
             head.extend(failed.1);
             return (failed.0, head, failed.2);
         }
@@ -1443,6 +1380,13 @@ impl OktaService {
                     .collect::<Vec<_>>()
                     .join(",\n  ")
             ),
+        };
+        // The page is one payload, which a pipeline unrolls; a page of nothing new gives none.
+        let ids: Vec<_> = records.into_iter().flat_map(|(_, ids)| ids).collect();
+        let records = if ids.is_empty() {
+            Vec::new()
+        } else {
+            vec![(body.clone().into_bytes(), ids)]
         };
         self.pages.push(Page {
             holder: self.holder,

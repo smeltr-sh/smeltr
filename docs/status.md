@@ -78,8 +78,8 @@ document's systems.
 | Only transform touches a record (Runtime stages) | not built. The OTLP and Prometheus receivers decode in their reader, and a Kafka source reading Avro decodes before transform. A reader reads each record's offset and size. Egress sends record by record on its own thread, and a Kafka destination encodes Avro there |
 | Reader/transform split, `Lane`s (Runtime stages) | built |
 | Egress: one thread per destination behind a `bufferBytes` queue (Runtime stages) | built |
-| A destination paced to its link, `egress::pacing`, and the pool's equal shares while queues contend (Runtime stages) | built |
-| Commit tracker, `commit.rs` (Runtime stages) | built |
+| A destination paced to its link, `runtime::egress::pacing`, and the pool's equal shares while queues contend (Runtime stages) | built |
+| Commit tracker, `runtime/commit.rs` (Runtime stages) | built |
 | A worker sized to its memory, `worker::memory::fit` (Runtime stages) | built. Lookup tables are not counted: they are mapped files |
 | `MemoryBudget`, split on refusal (Runtime stages) | built; chunked materialization not built |
 | A batch run in slices sized to the CPU's L2, `cpu_cache` (Runtime stages) | built on Linux and Windows |
@@ -87,7 +87,7 @@ document's systems.
 | Shared grok patterns (Config plane) | built (`grok-patterns.json`) |
 | Kafka client settings, derived sizes, the property passthrough (Control plane) | built |
 | Kafka sources share a client (Runtime stages) | built (`io::kafka::Clients`) |
-| A worker's zone, handed to connectors that can prefer their own zone (Config plane) | built for Kafka consumers, as their rack, and for Elasticsearch, Splunk HEC and HTTP POST destinations, as an address per zone, and for an Elasticsearch destination that sniffs, as the nodes it sends to first |
+| A worker's zone, handed to connectors that can prefer their own zone (Config plane) | built for Kafka consumers, as their rack, and for Elasticsearch, Splunk HEC, HTTP POST, OTLP and Prometheus destinations, as an address per zone, and for an Elasticsearch destination that sniffs, as the nodes it sends to first |
 | A receiver's listen address, from its worker (Config plane) | built |
 | A Kafka consumer's static membership, from its worker (Config plane) | built for Kafka; Event Hubs sources join as dynamic members |
 | Kafka topic patterns: a topic that starts with `^` (Runtime stages) | built |
@@ -128,7 +128,7 @@ document's systems.
 | A newer release (Control plane, Upgrades) | built (`leader::updates`, through smeltr.sh's `website/worker`), an info entry and Admin -> System -> General |
 | Metrics history (Control plane, E2) | built: any stored metric over a window, narrowed, split by a label, per second or in totals (`leader::query`, `GET /api/series`), on the Status chart and Status › Metrics, which draws several metrics on one chart (a second unit on a right-hand axis) and which the agent links to; a link on its own line in an answer draws that chart in the reply |
 | Streams: what each Parser produces and what arrives unmatched, summed on the leader (Observability) | built, `GET /api/streams`, which the map, the pipeline editor's declared fields and the drift warnings (`leader::warnings`) read. Retention in `leader::series` |
-| Streams: senders, each value of each string field delivered and of the stream key, counted on every batch (Observability) | built (`streams::SenderTally`), summed by the leader for each five-minute bucket and kept as a day row per field and value, which for a watched value holds its records in each bucket (`leader::senders`) |
+| Streams: senders, each value of each string field delivered and of the stream key, counted on every batch (Observability) | built (`runtime::streams::SenderTally`), summed by the leader for each five-minute bucket and kept as a day row per field and value, which for a watched value holds its records in each bucket (`leader::senders`) |
 | Lag (Control plane, E6) | built |
 | The map (Control plane) | built (`leader::map`), stacks included |
 | The GUI from a phone to a 4K display; four text registers (Control plane) | built |
@@ -209,6 +209,6 @@ catalog's volume entry both wait on it.
 - **Two routes from one source to one pipeline are told apart only by their order** (`LoadedSystem::route_name`):
   Route preview and every message call them `(1)` and `(2)`, so deleting the first renames the second.
 - **History clips its last column at a 1440 px window.**
-- **A worker's id is `hostname-pid-nanos`** (`worker::generate_worker_id`). No setting names a worker.
+- **A worker's id is `hostname-pid-nanos`** (`worker::enroll::generate_worker_id`). No setting names a worker.
 - **A leader started without a worker still seeds a worker group,** which a fleet that names its own groups carries empty until someone deletes it.
 - **Motion ignores `prefers-reduced-motion`.** The fold chevron (`ChevronIcon.svelte`) and other transitions play for a reader who asks the system for less motion.

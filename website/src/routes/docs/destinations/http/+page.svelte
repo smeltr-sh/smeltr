@@ -90,9 +90,10 @@
         >
         <tr
           ><th scope="row">lines</th><td>text</td><td
-            >One field's text per line, as <code>text/plain</code>. The destination writes a line
-            break inside the text as <code>\n</code> and a carriage return as <code>\r</code>, so
-            each record stays one line.</td
+            >One field's text per line, as <code>text/plain</code>. Each record stays one line: with
+            newlines escaped, a newline is written as <code>\n</code>, a carriage return as
+            <code>\r</code> and a backslash as <code>\\</code>; with newlines refused, a record
+            holding a line break is refused.</td
           ></tr
         >
         <tr

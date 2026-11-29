@@ -474,9 +474,16 @@ fn known(rng: &mut Rng) -> Case {
         }
     }
 
+    let routed = rng.chance(2);
+    // Once the fields load, a save refuses a buffer under twice what the route's column codecs hold. At the
+    // smallest buffer, the default zstd codecs hold more than fits.
+    let zstd = dest.get("compression").is_none_or(|c| c == "zstd");
+    if routed && zstd && dest.get("bufferBytes") == Some(&json!(4194304)) && refused.is_empty() && !duplicate {
+        refused.insert("bufferBytes");
+    }
     Case {
         dest,
-        routed: rng.chance(2),
+        routed,
         refused: Some(refused),
         duplicate: duplicate && !unreadable,
     }

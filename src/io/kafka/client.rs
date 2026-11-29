@@ -3,10 +3,15 @@
 //! topic.
 //!
 //! ```text
-//!   client thread ──poll──► route by topic ──► inbox of source 1 ──► reader 1 (KafkaSource::poll_batch)
-//!                                         └──► inbox of source N ──► reader N
+//!   partitions ──► the client's own queue ──batch──┐
+//!   consumer's queue (rebalances, errors) ──poll──►├─► client thread ──route by topic──► inbox of source 1 ──► reader 1
+//!                                                                                  └──► inbox of source N ──► reader N
 //!   readers ──commit, place, pause──► the shared consumer
 //! ```
+//!
+//! Every assigned partition delivers its records to a queue of the client's own, which the client thread takes a batch
+//! at a time (`rd_kafka_consume_batch_queue`): librdkafka takes its per-poll locks once a batch rather than once a
+//! record. Rebalances stay on the consumer's queue, which the batch call would answer for itself.
 //!
 //! One client has one `group.id`, so sources share a client only when they share a group, brokers, TLS,
 //! properties, `fetchBytes` and whether a fresh partition starts at the earliest or the latest record. Topics, the
@@ -17,8 +22,10 @@
 //! while a partition waits to be placed or is at its stop. [`Slot::sync`] is the one place that decides.
 
 use crate::sync::{Condvar, Mutex, MutexGuard};
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::{CStr, CString, c_void};
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::thread::JoinHandle;
@@ -28,10 +35,9 @@ use rdkafka::ClientContext;
 use rdkafka::bindings;
 use rdkafka::config::ClientConfig;
 use rdkafka::consumer::{BaseConsumer, CommitMode, Consumer, ConsumerContext, Rebalance, RebalanceProtocol};
-use rdkafka::error::KafkaError;
-use rdkafka::message::Message;
+use rdkafka::error::{KafkaError, RDKafkaErrorCode};
+use rdkafka::message::{Header, Headers, Message};
 use rdkafka::topic_partition_list::{Offset, TopicPartitionList};
-use rdkafka::util::Timeout;
 use regex::Regex;
 
 use crate::io::batch_wait::BatchWait;
@@ -48,6 +54,9 @@ use super::{
 /// How long the client thread waits in one poll: how soon it sees a stop, a subscription to send, or a reader that
 /// stopped reading.
 const CLIENT_POLL: Duration = Duration::from_millis(100);
+
+/// The most records one batch call takes off the client's own queue.
+const FETCH_BATCH: usize = 256;
 
 /// How long a changed subscription waits for the next change before it is sent. A deployment attaches its sources
 /// one after another, and every subscription sent is a rebalance.
@@ -349,13 +358,23 @@ impl Client {
             ..RoutesInner::default()
         }));
         let ticket = super::kerberos::hold(client_config)?;
-        let consumer: Arc<BaseConsumer<Routes>> = Arc::new(client_config.create_with_context(routes.clone())?);
+        let mut consumer: BaseConsumer<Routes> = client_config.create_with_context(routes.clone())?;
+        routes.open_queues(&mut consumer);
+        let consumer = Arc::new(consumer);
         let stop = Arc::new(AtomicBool::new(false));
         let sampler = Sampler::start(Arc::clone(&consumer), routes.clone(), clients.clone());
-        let thread = {
+        let spawned = {
             let (consumer, routes, stop) = (Arc::clone(&consumer), routes.clone(), Arc::clone(&stop));
             crate::sync::spawn("kafka-client", move || run(&consumer, &routes, &stop, &clients))
-                .map_err(|e| IoError::transient(format!("could not start the Kafka client's thread: {e}")))?
+        };
+        let thread = match spawned {
+            Ok(thread) => thread,
+            Err(e) => {
+                routes.close_queues();
+                return Err(IoError::transient(format!(
+                    "could not start the Kafka client's thread: {e}"
+                )));
+            }
         };
         Ok(Arc::new(Client {
             consumer,
@@ -379,6 +398,8 @@ impl Drop for Client {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+        // librdkafka waits for every queue handle to go before the client it belongs to.
+        self.routes.close_queues();
         // The sampler shares the consumer, so it goes before the consumer closes.
         self.sampler.take();
     }
@@ -406,22 +427,23 @@ fn run(consumer: &BaseConsumer<Routes>, routes: &Routes, stop: &AtomicBool, clie
                 clients.note_cluster(routes, cluster);
             }
         }
-        // The first poll waits for a record; the rest take only what librdkafka already holds, until a source's inbox
-        // would be full, so a reader is handed a fetch's records together rather than its first few; a batch's rows
-        // also end the pass, so records arriving as fast as they are drained still reach the reader.
+        // A pass takes only what librdkafka already holds, until a source's inbox would be full, so a reader is handed
+        // a fetch's records together rather than its first few; a batch's rows also end the pass, so records arriving
+        // as fast as they are drained still reach the reader. The consumer's queue goes first: its events, and the
+        // records a partition fetched before it delivered to the client's own queue.
         let mut drain = Drain::new(routes);
-        let mut wait = CLIENT_POLL;
-        let fatal = loop {
-            match consumer.poll(Timeout::from(wait)) {
-                // The timeout, or an event the client handled on the way: a rebalance, a commit's answer, an error.
-                None => break None,
+        let (mut more, full, fatal) = loop {
+            match consumer.poll(Duration::ZERO) {
+                // Nothing held, or an event the client handled on the way: a rebalance, a commit's answer, an error.
+                None => break (routes.events_held(), false, None),
                 Some(Ok(msg)) => {
-                    if drain.push(&msg) || drain.rows >= crate::worker::TICK_MAX_ROWS {
-                        break None;
+                    let full = drain.push(&msg);
+                    if full || drain.rows >= crate::worker::deploy::TICK_MAX_ROWS {
+                        break (true, full, None);
                     }
                 }
                 // The client instance is unusable: every source on it says so on its next poll.
-                Some(Err(KafkaError::MessageConsumptionFatal(code))) => break Some(code),
+                Some(Err(KafkaError::MessageConsumptionFatal(code))) => break (false, false, Some(code)),
                 // Any other consumption error is transient (the client reconnects underneath), or says a partition
                 // is caught up.
                 Some(Err(KafkaError::MessageConsumption(_) | KafkaError::PartitionEOF(_))) => {}
@@ -431,15 +453,193 @@ fn run(consumer: &BaseConsumer<Routes>, routes: &Routes, stop: &AtomicBool, clie
                     }
                 }
             }
-            wait = Duration::ZERO;
         };
+        if fatal.is_none() && !full && drain.rows < crate::worker::deploy::TICK_MAX_ROWS {
+            more |= routes.take_fetched(consumer, &mut drain);
+        }
         for slot in drain.hand_off(consumer) {
             slot.arrived.notify_all();
         }
         if let Some(code) = fatal {
             routes.fail(KafkaError::MessageConsumptionFatal(code));
             std::thread::sleep(CLIENT_POLL);
+        } else if !more {
+            routes.0.wake.wait(CLIENT_POLL);
         }
+    }
+}
+
+/// The client's two queue handles of its own (`Routes::open_queues`).
+struct Queues {
+    /// Where every assigned partition delivers its records.
+    fetched: QueueHandle,
+    /// The consumer's queue, asked only how much it holds.
+    events: QueueHandle,
+}
+
+/// A librdkafka queue handle, released when dropped.
+struct QueueHandle(NonNull<bindings::rd_kafka_queue_t>);
+
+// SAFETY: librdkafka's queue calls lock the queue themselves, so a handle may be used and released from any thread.
+unsafe impl Send for QueueHandle {}
+
+impl Drop for QueueHandle {
+    fn drop(&mut self) {
+        // SAFETY: each handle is released once, here, before its client is destroyed (`Client::drop`).
+        unsafe { bindings::rd_kafka_queue_destroy(self.0.as_ptr()) }
+    }
+}
+
+/// Wakes the client thread when one of its queues goes from empty to holding something.
+#[derive(Default)]
+struct Wake {
+    ready: Mutex<bool>,
+    arrived: Condvar,
+}
+
+impl Wake {
+    fn wake(&self) {
+        *self.ready.lock() = true;
+        self.arrived.notify_one();
+    }
+
+    /// Waits for a queue to hold something, up to `timeout`.
+    fn wait(&self, timeout: Duration) {
+        let mut ready = self.ready.lock();
+        if !*ready {
+            ready = self.arrived.wait_timeout(ready, timeout).0;
+        }
+        *ready = false;
+    }
+}
+
+/// librdkafka's callback for the client's own queue going from empty to holding records.
+unsafe extern "C" fn wake_client(_: *mut bindings::rd_kafka_t, wake: *mut c_void) {
+    // SAFETY: `wake` is `RoutesInner::wake`, which the consumer's context holds, so it outlives the queue that calls
+    // this (`Routes::open_queues`).
+    unsafe { &*(wake as *const Wake) }.wake();
+}
+
+/// A record a batch call took off the client's own queue, destroyed when dropped.
+struct Fetched {
+    msg: NonNull<bindings::rd_kafka_message_t>,
+    headers: OnceCell<Option<FetchedHeaders>>,
+}
+
+impl Fetched {
+    /// The error librdkafka put in this message's place, if any.
+    fn error(&self) -> Option<bindings::rd_kafka_resp_err_t> {
+        // SAFETY: `msg` is live until `drop`.
+        let err = unsafe { self.msg.as_ref() }.err;
+        (err != bindings::rd_kafka_resp_err_t::RD_KAFKA_RESP_ERR_NO_ERROR).then_some(err)
+    }
+
+    fn raw(&self) -> &bindings::rd_kafka_message_t {
+        // SAFETY: `msg` is live until `drop`.
+        unsafe { self.msg.as_ref() }
+    }
+}
+
+impl Drop for Fetched {
+    fn drop(&mut self) {
+        // SAFETY: the batch call handed this message over, and it is destroyed once, here.
+        unsafe { bindings::rd_kafka_message_destroy(self.msg.as_ptr()) }
+    }
+}
+
+/// A slice librdkafka owns, or none for a null pointer.
+///
+/// # Safety
+/// `ptr` is null or points at `len` bytes that live as long as `'a`.
+unsafe fn borrowed<'a>(ptr: *const c_void, len: usize) -> Option<&'a [u8]> {
+    // SAFETY: as the caller promises.
+    (!ptr.is_null()).then(|| unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) })
+}
+
+impl Message for Fetched {
+    type Headers = FetchedHeaders;
+
+    fn key(&self) -> Option<&[u8]> {
+        let m = self.raw();
+        // SAFETY: the key lives as long as the message.
+        unsafe { borrowed(m.key, m.key_len) }
+    }
+
+    fn payload(&self) -> Option<&[u8]> {
+        let m = self.raw();
+        // SAFETY: the payload lives as long as the message.
+        unsafe { borrowed(m.payload, m.len) }
+    }
+
+    unsafe fn payload_mut(&mut self) -> Option<&mut [u8]> {
+        let m = self.raw();
+        // SAFETY: the payload lives as long as the message, and the caller takes librdkafka's risk (`Message`).
+        (!m.payload.is_null()).then(|| unsafe { std::slice::from_raw_parts_mut(m.payload.cast::<u8>(), m.len) })
+    }
+
+    fn topic(&self) -> &str {
+        // SAFETY: a fetched message names its topic, whose name lives as long as the message.
+        let name = unsafe { CStr::from_ptr(bindings::rd_kafka_topic_name(self.raw().rkt)) };
+        name.to_str().unwrap_or_default()
+    }
+
+    fn partition(&self) -> i32 {
+        self.raw().partition
+    }
+
+    fn offset(&self) -> i64 {
+        self.raw().offset
+    }
+
+    fn timestamp(&self) -> rdkafka::Timestamp {
+        use bindings::rd_kafka_timestamp_type_t as Kind;
+        let mut kind = Kind::RD_KAFKA_TIMESTAMP_NOT_AVAILABLE;
+        // SAFETY: `msg` is live until `drop`.
+        let millis = unsafe { bindings::rd_kafka_message_timestamp(self.msg.as_ptr(), &mut kind) };
+        match kind {
+            Kind::RD_KAFKA_TIMESTAMP_CREATE_TIME => rdkafka::Timestamp::CreateTime(millis),
+            Kind::RD_KAFKA_TIMESTAMP_LOG_APPEND_TIME => rdkafka::Timestamp::LogAppendTime(millis),
+            Kind::RD_KAFKA_TIMESTAMP_NOT_AVAILABLE => rdkafka::Timestamp::NotAvailable,
+        }
+    }
+
+    fn headers(&self) -> Option<&FetchedHeaders> {
+        self.headers
+            .get_or_init(|| {
+                let mut headers = std::ptr::null_mut();
+                // SAFETY: `msg` is live until `drop`; the headers it answers live as long as it does.
+                let err = unsafe { bindings::rd_kafka_message_headers(self.msg.as_ptr(), &mut headers) };
+                (err == bindings::rd_kafka_resp_err_t::RD_KAFKA_RESP_ERR_NO_ERROR)
+                    .then(|| NonNull::new(headers).map(FetchedHeaders))
+                    .flatten()
+            })
+            .as_ref()
+    }
+}
+
+/// A fetched message's headers, owned by the message.
+struct FetchedHeaders(NonNull<bindings::rd_kafka_headers_t>);
+
+impl Headers for FetchedHeaders {
+    fn count(&self) -> usize {
+        // SAFETY: the headers live as long as their message.
+        unsafe { bindings::rd_kafka_header_cnt(self.0.as_ptr()) }
+    }
+
+    fn try_get(&self, idx: usize) -> Option<Header<'_, &[u8]>> {
+        let (mut name, mut value, mut len) = (std::ptr::null(), std::ptr::null(), 0);
+        // SAFETY: the headers live as long as their message; the call fills the three pointers on success.
+        let err = unsafe { bindings::rd_kafka_header_get_all(self.0.as_ptr(), idx, &mut name, &mut value, &mut len) };
+        if err != bindings::rd_kafka_resp_err_t::RD_KAFKA_RESP_ERR_NO_ERROR {
+            return None;
+        }
+        // SAFETY: on success `name` is a NUL-terminated string and `value` null or `len` bytes, both owned by the
+        // headers.
+        let (key, value) = unsafe { (CStr::from_ptr(name), borrowed(value, len)) };
+        Some(Header {
+            key: key.to_str().unwrap_or_default(),
+            value,
+        })
     }
 }
 
@@ -580,6 +780,14 @@ impl<'r> Drain<'r> {
                 state.refetch = true;
                 routes.request_refetch();
             }
+            if !state.sought.is_empty() {
+                for r in &records {
+                    let key = (r.topic.to_string(), r.partition);
+                    if state.sought.get(&key).is_some_and(|&at| r.offset >= at) {
+                        state.sought.remove(&key);
+                    }
+                }
+            }
             let (first, before) = (state.inbox.is_empty(), state.bytes);
             let after = before + records.iter().map(SourceRecord::size).sum::<usize>();
             state.bytes = after;
@@ -615,7 +823,7 @@ pub(super) struct Slot {
     /// The deployed commit's committer time, in unix seconds: what orders one `start` after another.
     pub(super) at: i64,
     /// What the inbox holds before the source's partitions pause: half of `fetchBytes`.
-    cap: usize,
+    pub(super) cap: usize,
     /// The order it attached in (`Clients::attached`).
     seq: u64,
     pub(super) state: Mutex<SlotState>,
@@ -651,6 +859,9 @@ pub(super) struct SlotState {
     pub(super) unplaced: HashSet<(String, i32)>,
     /// Partitions the group took, oldest first, until the source takes them.
     pub(super) revoked: Vec<(String, i32)>,
+    /// Where each partition sought back (`seek_back`) reads next. Until a record from there arrives librdkafka knows
+    /// no position for the partition, so its lag is measured from this.
+    sought: HashMap<(String, i32), i64>,
     /// The tag each placed partition's commits carry (`resolve_starts`).
     pub(super) tags: HashMap<(String, i32), String>,
     /// Each commit's answer, oldest first, until `KafkaSource::commit` takes them.
@@ -705,6 +916,7 @@ impl Slot {
                 owned: HashSet::new(),
                 exhausted: HashSet::new(),
                 unplaced: HashSet::new(),
+                sought: HashMap::new(),
                 revoked: Vec::new(),
                 tags: HashMap::new(),
                 commit_results: Vec::new(),
@@ -815,25 +1027,13 @@ impl Slot {
         if oldest.is_empty() {
             return;
         }
-        let mut seeks = TopicPartitionList::new();
-        for ((topic, partition), offset) in &oldest {
-            if let Err(e) = seeks.add_partition_offset(topic, *partition, Offset::Offset(*offset)) {
-                tracing::warn!(name: "refetch_failed", target: "sources", error = %e, "could not ask to fetch records again");
-                return;
+        let sought = seek_back(consumer, oldest.iter().map(|((t, p), o)| (t.as_ref(), *p, *o)));
+        for (key, offset) in oldest {
+            let key = (key.0.to_string(), key.1);
+            if sought.contains(&key) {
+                state.sought.insert(key, offset);
             }
         }
-        let sought: HashSet<(String, i32)> = match consumer.seek_partitions(seeks, PLACE_TIMEOUT) {
-            Ok(sought) => sought
-                .elements()
-                .iter()
-                .filter(|e| e.error().is_ok())
-                .map(|e| (e.topic().to_string(), e.partition()))
-                .collect(),
-            Err(e) => {
-                tracing::warn!(name: "refetch_failed", target: "sources", error = %e, "could not fetch records again with their headers");
-                return;
-            }
-        };
         state
             .inbox
             .retain(|r| !sought.contains(&(r.topic.to_string(), r.partition)));
@@ -874,6 +1074,9 @@ struct RoutesInner {
     refetch: AtomicBool,
     /// How many revokes the client has been told of: a pass that saw one filters what it drained (`Drain::hand_off`).
     revokes: AtomicU64,
+    /// The client's own queue handles, from its start until its thread has stopped.
+    queues: Mutex<Option<Queues>>,
+    wake: Arc<Wake>,
     /// Every record the client thread took off librdkafka, counted at its payload and key, the slack of the buffer they
     /// were decompressed into ([`DECOMPRESS_SLACK_QUARTERS`]) and librdkafka's record for it, [`FETCHED_RECORD_BYTES`].
     taken: AtomicU64,
@@ -897,6 +1100,129 @@ struct Expansion {
 const EXPANSION_SAMPLE_BYTES: u64 = 16 << 20;
 
 impl Routes {
+    /// Gives the client a queue of its own for its partitions' records, and has it and the consumer's queue wake the
+    /// client thread. Without one, records stay on the consumer's queue, which the client thread polls too.
+    fn open_queues(&self, consumer: &mut BaseConsumer<Routes>) {
+        let wake = Arc::clone(&self.0.wake);
+        consumer.set_nonempty_callback(move || wake.wake());
+        let rk = consumer.client().native_ptr();
+        // SAFETY: `rk` is the live client. Each handle is released before it (`close_queues`). The callback's `wake`
+        // is `RoutesInner::wake`, which the consumer's context holds, so it outlives the queue.
+        let queues = unsafe {
+            let fetched = NonNull::new(bindings::rd_kafka_queue_new(rk)).map(QueueHandle);
+            let events = NonNull::new(bindings::rd_kafka_queue_get_consumer(rk)).map(QueueHandle);
+            if let Some(fetched) = &fetched {
+                let wake = Arc::as_ptr(&self.0.wake).cast_mut().cast::<c_void>();
+                bindings::rd_kafka_queue_cb_event_enable(fetched.0.as_ptr(), Some(wake_client), wake);
+            }
+            fetched.zip(events)
+        };
+        *self.0.queues.lock() = queues.map(|(fetched, events)| Queues { fetched, events });
+    }
+
+    fn close_queues(&self) {
+        drop(self.0.queues.lock().take());
+    }
+
+    /// Has each of `tpl`'s partitions deliver its records to the client's own queue.
+    fn deliver_to_own_queue(&self, rk: *mut bindings::rd_kafka_t, tpl: &TopicPartitionList) {
+        let queues = self.0.queues.lock();
+        let Some(queues) = queues.as_ref() else {
+            return;
+        };
+        for e in tpl.elements() {
+            let Ok(topic) = CString::new(e.topic()) else {
+                continue;
+            };
+            // SAFETY: `rk` is the live client. The partition's handle is released once forwarded: the forward holds a
+            // reference of its own.
+            unsafe {
+                if let Some(partition) = NonNull::new(bindings::rd_kafka_queue_get_partition(
+                    rk,
+                    topic.as_ptr(),
+                    e.partition(),
+                )) {
+                    bindings::rd_kafka_queue_forward(partition.as_ptr(), queues.fetched.0.as_ptr());
+                    bindings::rd_kafka_queue_destroy(partition.as_ptr());
+                }
+            }
+        }
+    }
+
+    /// Whether the consumer's queue still holds events: a poll answers one at a time.
+    fn events_held(&self) -> bool {
+        let queues = self.0.queues.lock();
+        // SAFETY: the handle is live while its lock is held.
+        queues
+            .as_ref()
+            .is_some_and(|q| unsafe { bindings::rd_kafka_queue_length(q.events.0.as_ptr()) } > 0)
+    }
+
+    /// Takes records off the client's own queue into `drain` a batch at a time, until it is empty, a source's inbox
+    /// is full, or the pass holds a batch's rows. Answers whether records may remain.
+    fn take_fetched(&self, consumer: &BaseConsumer<Routes>, drain: &mut Drain<'_>) -> bool {
+        let queues = self.0.queues.lock();
+        let Some(queues) = queues.as_ref() else {
+            return false;
+        };
+        let mut taken = [std::ptr::null_mut(); FETCH_BATCH];
+        loop {
+            let want = FETCH_BATCH.min(crate::worker::deploy::TICK_MAX_ROWS.saturating_sub(drain.rows));
+            // SAFETY: the queue is live while its lock is held, and `taken` holds `want` pointers.
+            let n = unsafe {
+                bindings::rd_kafka_consume_batch_queue(queues.fetched.0.as_ptr(), 0, taken.as_mut_ptr(), want)
+            };
+            // A negative count is an error, which leaves nothing taken.
+            let n = usize::try_from(n).unwrap_or(0);
+            let mut fetched = taken[..n]
+                .iter()
+                .filter_map(|&msg| NonNull::new(msg))
+                .map(|msg| Fetched {
+                    msg,
+                    headers: OnceCell::new(),
+                });
+            // An error the client returns in place of a record is either transient (the client reconnects
+            // underneath) or says a partition is caught up, as on the poll path.
+            let full = fetched.by_ref().any(|msg| msg.error().is_none() && drain.push(&msg));
+            if full {
+                self.fetch_again(consumer, drain, fetched.collect());
+                return true;
+            }
+            if drain.rows >= crate::worker::deploy::TICK_MAX_ROWS {
+                return true;
+            }
+            if n < want {
+                return false;
+            }
+        }
+    }
+
+    /// Seeks each partition back to the first of its records in `left`, the records of a batch after the one that
+    /// filled an inbox, so the client fetches them again once their source resumes and the inbox stops at the record
+    /// that filled it. The batch moved each partition past them, so a partition whose seek fails has its records
+    /// pushed instead.
+    fn fetch_again(&self, consumer: &BaseConsumer<Routes>, drain: &mut Drain<'_>, left: Vec<Fetched>) {
+        let left: Vec<Fetched> = left.into_iter().filter(|msg| msg.error().is_none()).collect();
+        let mut first: HashMap<(&str, i32), i64> = HashMap::new();
+        for msg in &left {
+            first.entry((msg.topic(), msg.partition())).or_insert(msg.offset());
+        }
+        let sought = seek_back(consumer, first.iter().map(|((t, p), o)| (*t, *p, *o)));
+        for ((topic, partition), offset) in first {
+            let key = (topic.to_string(), partition);
+            if sought.contains(&key)
+                && let Some(slot) = self.slot_for(topic)
+            {
+                slot.lock().sought.insert(key, offset);
+            }
+        }
+        for msg in &left {
+            if !sought.contains(&(msg.topic().to_string(), msg.partition())) {
+                drain.push(msg);
+            }
+        }
+    }
+
     fn slots(&self) -> Vec<Arc<Slot>> {
         self.0.slots.lock().clone()
     }
@@ -974,6 +1300,7 @@ impl Routes {
             let owned = std::mem::take(&mut state.owned);
             state.exhausted.clear();
             state.unplaced.clear();
+            state.sought.clear();
             state.tags.clear();
             state.revoked.extend(owned);
         }
@@ -1335,6 +1662,9 @@ impl ConsumerContext for Routes {
         self.pre_rebalance(base_consumer, &rebalance);
         let rk = base_consumer.client().native_ptr();
         let cooperative = matches!(base_consumer.rebalance_protocol(), RebalanceProtocol::Cooperative);
+        if assign {
+            self.deliver_to_own_queue(rk, tpl);
+        }
         // SAFETY: `rk` is the live client calling this handler, and `tpl` is the list it handed over, alive for the
         // call. The same calls rdkafka's default handler makes.
         unsafe {
@@ -1360,6 +1690,7 @@ impl ConsumerContext for Routes {
                 let mut state = slot.lock();
                 state.exhausted.remove(&key);
                 state.unplaced.remove(&key);
+                state.sought.remove(&key);
                 if held {
                     state.unplaced.insert(key.clone());
                 } else {
@@ -1415,6 +1746,7 @@ impl ConsumerContext for Routes {
             state.owned.remove(&key);
             state.exhausted.remove(&key);
             state.unplaced.remove(&key);
+            state.sought.remove(&key);
             state.tags.remove(&key);
             let before = state.inbox.len();
             state
@@ -1720,6 +2052,41 @@ impl Drop for Sampler {
 /// A partition and the offset this consumer reads next on it.
 type Position = (String, i32, i64);
 
+/// Seeks each partition to its offset in `to`, so the client fetches from there again. Sent without waiting:
+/// librdkafka drops what each partition already fetched as the call is made, and moves its fetch position on its
+/// broker thread afterwards. Returns the partitions sought; one the client does not know is left out.
+fn seek_back<'t>(
+    consumer: &BaseConsumer<Routes>,
+    to: impl IntoIterator<Item = (&'t str, i32, i64)>,
+) -> HashSet<(String, i32)> {
+    let mut seeks = TopicPartitionList::new();
+    for (topic, partition, offset) in to {
+        if let Err(e) = seeks.add_partition_offset(topic, partition, Offset::Offset(offset)) {
+            tracing::warn!(name: "seek_failed", target: "sources", error = %e, %topic, partition, "could not ask to fetch records again");
+        }
+    }
+    if seeks.count() == 0 {
+        return HashSet::new();
+    }
+    match consumer.seek_partitions(seeks, Duration::ZERO) {
+        Ok(seeks) => seeks
+            .elements()
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e.error(),
+                    Ok(()) | Err(KafkaError::OffsetFetch(RDKafkaErrorCode::InProgress))
+                )
+            })
+            .map(|e| (e.topic().to_string(), e.partition()))
+            .collect(),
+        Err(e) => {
+            tracing::warn!(name: "seek_failed", target: "sources", error = %e, "could not ask to fetch records again");
+            HashSet::new()
+        }
+    }
+}
+
 /// Every assigned partition's lag against the offset this consumer reads next: how far reading is behind, whatever
 /// the destinations still hold. A blocked or rebalancing source still has a position and a broker to ask, so this
 /// reports through both -- exactly when lag is worth seeing grow. Each source's lag is handed to it as soon as its own
@@ -1750,12 +2117,17 @@ fn measure_lag(
     // Each source's partitions, with the offset read next on each.
     let mut by_slot: Vec<(Arc<Slot>, Vec<Position>)> = Vec::new();
     for elem in positions.elements() {
-        // Nothing read yet on this partition: nothing to measure it against.
-        let Offset::Offset(position) = elem.offset() else {
-            continue;
-        };
         let Some(slot) = routes.slot_for(elem.topic()) else {
             continue;
+        };
+        let position = match elem.offset() {
+            Offset::Offset(position) => position,
+            // librdkafka has no position for this partition. If it was sought back, its lag is measured from where it
+            // was sought; if not, there is nothing to measure it against and it is skipped.
+            _ => match slot.lock().sought.get(&(elem.topic().to_string(), elem.partition())) {
+                Some(&position) => position,
+                None => continue,
+            },
         };
         let partition = (elem.topic().to_string(), elem.partition(), position);
         match by_slot.iter_mut().find(|(s, _)| Arc::ptr_eq(s, &slot)) {
@@ -2034,11 +2406,16 @@ mod tests {
             }
             state.exhausted.insert(("a".to_string(), 0));
             state.unplaced.insert(("a".to_string(), 1));
+            state.sought.insert(("a".to_string(), 1), 5);
         }
         routes.refuse(&slot, "refused".to_string());
 
         let mut state = slot.lock();
         assert!(state.owned.is_empty() && state.exhausted.is_empty() && state.unplaced.is_empty());
+        assert!(
+            state.sought.is_empty(),
+            "a seek was measured for a partition this client no longer owns"
+        );
         state.revoked.sort();
         assert_eq!(state.revoked, [("a".to_string(), 0), ("a".to_string(), 1)]);
     }
@@ -2361,6 +2738,166 @@ mod tests {
             why.contains("127.0.0.1:1"),
             "it names the other source's brokers: {why}"
         );
+    }
+
+    /// How long a test waits to show that a call is still waiting.
+    const QUIET: Duration = Duration::from_millis(200);
+
+    /// A wake before the client thread waits ends its next wait at once, and that wait consumes the wake.
+    #[test]
+    fn a_wake_ends_the_next_wait_once() {
+        let wake = Wake::default();
+        wake.wake();
+        let started = Instant::now();
+        wake.wait(Duration::from_secs(30));
+        assert!(started.elapsed() < Duration::from_secs(5), "the wake ended the wait");
+        let started = Instant::now();
+        wake.wait(QUIET);
+        assert!(started.elapsed() >= QUIET, "the wake was used up");
+    }
+
+    /// Only a partition the client knows is sought: one it was never assigned is left out, so its records are pushed
+    /// to the inbox rather than lost.
+    #[test]
+    fn seek_back_leaves_out_a_partition_the_client_does_not_know() {
+        let routes = Routes::default();
+        let consumer: BaseConsumer<Routes> = ClientConfig::new()
+            .set("group.id", "seek")
+            .create_with_context(routes.clone())
+            .unwrap();
+        let mut assigned = TopicPartitionList::new();
+        assigned.add_partition_offset("a", 0, Offset::Offset(0)).unwrap();
+        consumer.assign(&assigned).unwrap();
+
+        let sought = seek_back(&consumer, [("a", 0, 5), ("b", 0, 5)]);
+        assert_eq!(sought, HashSet::from([("a".to_string(), 0)]));
+    }
+
+    /// A partition sought back keeps where it was sought until a record from that position reaches the inbox. Records from
+    /// before it, taken in the same pass as the seek, do not clear it.
+    #[test]
+    fn a_record_from_where_a_partition_was_sought_ends_its_sought_offset() {
+        let routes = Routes::default();
+        let slot = Arc::new(Slot::new(&config(&["a"]), 0));
+        routes.attach(&slot);
+        let consumer: BaseConsumer<Routes> = ClientConfig::new().create_with_context(routes.clone()).unwrap();
+        slot.lock().sought.insert(("a".to_string(), 0), 5);
+        let pass = |records: &[rdkafka::message::OwnedMessage]| {
+            let mut drain = Drain::new(&routes);
+            for r in records {
+                drain.push(r);
+            }
+            drain.hand_off(&consumer);
+        };
+
+        pass(&[message(0, 3, 1), message(0, 4, 1), message(1, 9, 1)]);
+        assert_eq!(
+            slot.lock().sought.get(&("a".to_string(), 0)),
+            Some(&5),
+            "records from before the seek"
+        );
+        pass(&[message(0, 5, 1)]);
+        assert!(slot.lock().sought.is_empty(), "the record it was sought to");
+    }
+
+    /// A revoked partition has no seek to measure from: it is no longer this client's to read.
+    #[test]
+    fn a_revoke_ends_a_partitions_sought_offset() {
+        let routes = Routes::default();
+        let slot = Arc::new(Slot::new(&config(&["a"]), 0));
+        routes.attach(&slot);
+        let consumer: BaseConsumer<Routes> = ClientConfig::new().create_with_context(routes.clone()).unwrap();
+        {
+            let mut state = slot.lock();
+            state.owned.insert(("a".to_string(), 0));
+            state.owned.insert(("a".to_string(), 1));
+            state.sought.insert(("a".to_string(), 0), 5);
+            state.sought.insert(("a".to_string(), 1), 7);
+        }
+        let mut revoked = TopicPartitionList::new();
+        revoked.add_partition("a", 0);
+        routes.pre_rebalance(&consumer, &Rebalance::Revoke(&revoked));
+
+        let state = slot.lock();
+        assert_eq!(state.sought, HashMap::from([(("a".to_string(), 1), 7)]));
+    }
+
+    /// The group handing a partition over again clears its seek: the partition is placed afresh.
+    #[test]
+    fn an_assignment_ends_a_partitions_sought_offset() {
+        let routes = Routes::default();
+        let slot = Arc::new(Slot::new(&config(&["a"]), 0));
+        routes.attach(&slot);
+        let consumer: BaseConsumer<Routes> = ClientConfig::new()
+            .set("group.id", "seek")
+            .create_with_context(routes.clone())
+            .unwrap();
+        slot.lock().sought.insert(("a".to_string(), 0), 5);
+        let mut assigned = TopicPartitionList::new();
+        assigned.add_partition("a", 0);
+        routes.rebalance(
+            &consumer,
+            bindings::rd_kafka_resp_err_t::RD_KAFKA_RESP_ERR__ASSIGN_PARTITIONS,
+            &mut assigned,
+        );
+
+        let state = slot.lock();
+        assert!(state.owned.contains(&("a".to_string(), 0)));
+        assert!(state.sought.is_empty());
+    }
+
+    /// An assigned partition delivers its records to the client's own queue; that wakes the client, and a batch takes
+    /// records from it. Records left on the consumer's queue would never reach a batch.
+    #[test]
+    fn an_assigned_partition_delivers_to_the_clients_own_queue() {
+        let mock = rdkafka::mocking::MockCluster::new(1).unwrap();
+        mock.create_topic("a", 1, 1).unwrap();
+        use rdkafka::producer::Producer;
+        let producer: rdkafka::producer::BaseProducer = ClientConfig::new()
+            .set("bootstrap.servers", mock.bootstrap_servers())
+            .create()
+            .unwrap();
+        for _ in 0..3 {
+            producer
+                .send(
+                    rdkafka::producer::BaseRecord::<(), [u8]>::to("a")
+                        .partition(0)
+                        .payload(b"x"),
+                )
+                .unwrap();
+        }
+        producer.flush(Duration::from_secs(10)).unwrap();
+
+        let routes = Routes::default();
+        let slot = Arc::new(Slot::new(&config(&["a"]), 0));
+        routes.attach(&slot);
+        let mut consumer: BaseConsumer<Routes> = ClientConfig::new()
+            .set("bootstrap.servers", mock.bootstrap_servers())
+            .set("group.id", "own-queue")
+            .create_with_context(routes.clone())
+            .unwrap();
+        routes.open_queues(&mut consumer);
+        let mut assigned = TopicPartitionList::new();
+        assigned.add_partition_offset("a", 0, Offset::Beginning).unwrap();
+        routes.deliver_to_own_queue(consumer.client().native_ptr(), &assigned);
+        consumer.assign(&assigned).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut taken = Vec::new();
+        while taken.len() < 3 {
+            assert!(
+                Instant::now() < deadline,
+                "took {} of 3 off the client's own queue",
+                taken.len()
+            );
+            routes.0.wake.wait(Duration::from_secs(1));
+            let mut drain = Drain::new(&routes);
+            routes.take_fetched(&consumer, &mut drain);
+            drain.hand_off(&consumer);
+            taken.extend(slot.lock().inbox.drain(..).map(|r| r.offset));
+        }
+        assert_eq!(taken, [0, 1, 2]);
+        routes.close_queues();
     }
 
     /// What librdkafka's statistics say of each broker: its node id (-1 for a broker known only from the bootstrap list)

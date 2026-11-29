@@ -19,6 +19,9 @@ pub struct HttpDestinationDto {
     /// The field `"text"` or `"bytes"` writes. Absent is `_raw` for `"text"`, `__source.bytes` for `"bytes"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     field: Option<String>,
+    /// What `"text"` under `"lines"` does with a row that holds a line break. Absent is `"escape"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    newlines: Option<NewlinesDto>,
     /// `"none"` (default) or `"gzip"`.
     #[serde(default, skip_serializing_if = "CompressionDto::is_default")]
     pub(crate) compression: CompressionDto,
@@ -52,9 +55,10 @@ impl DestinationSpec for HttpDestinationDto {
         let Self {
             url,
             zone_urls,
-            body: _,
+            body,
             format,
             field,
+            newlines,
             compression,
             compression_level,
             headers,
@@ -90,6 +94,12 @@ impl DestinationSpec for HttpDestinationDto {
             field,
             errors,
         );
+        if newlines.is_some() && (*format != FormatDto::Text || *body != RequestBodyDto::Lines) {
+            errors.at("newlines").push(format!(
+                "destination {:?} names newlines, which only the \"text\" format under the body \"lines\" reads",
+                d.id
+            ));
+        }
         refuse_avro(*format, &d.id, errors);
         check_http_compression(&d.id, compression, errors);
         check_compression_level(&d.id, *compression, *compression_level, Compressor::Smeltr, errors);
@@ -111,6 +121,7 @@ impl DestinationSpec for HttpDestinationDto {
             body,
             format,
             field,
+            newlines,
             compression,
             compression_level,
             headers,
@@ -132,6 +143,7 @@ impl DestinationSpec for HttpDestinationDto {
                 RequestBodyDto::Single => RequestBody::Single,
             },
             payload: to_payload(*format, field),
+            newlines: to_newlines(*newlines),
             compression: compression.to_plan(*compression_level, Compressor::Smeltr),
             headers: headers.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
             credentials: credentials.iter().map(|(k, r)| (k.clone(), to_secret_ref(r))).collect(),

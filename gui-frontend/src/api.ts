@@ -4,6 +4,8 @@
 // is a framework rejection (a request body the handler could not deserialize).
 // Both surface as a thrown error.
 
+import type { ByteSpan } from './errorMarks';
+
 export interface ApiError {
   /** The pipeline this came from, by its id, where one is known. */
   pipeline: string | null;
@@ -25,6 +27,8 @@ export interface ApiError {
   /** The route's delivery rule `field` is a setting of, by its position in
    * the route's `deliver`. */
   rule: number | null;
+  /** The part of `field`'s text at fault, where the compiler places it. */
+  span: ByteSpan | null;
   message: string;
 }
 
@@ -573,6 +577,8 @@ export const LIMITS = {
 type HttpRequestsDto = TlsDto & {
   id: string;
   exceptions?: ExceptionsDto;
+  /** Zone to the address a worker in that zone sends to instead of `url`. */
+  zoneUrls?: Record<string, string>;
   /** Header name to its value, committed to the config repository. */
   headers?: Record<string, string>;
   /** Header name to where its value lives. */
@@ -684,8 +690,6 @@ export type DestinationDto = {
       type: 'http';
       /** The whole address each request is POSTed to. */
       url: string;
-      /** Zone to the address a worker in that zone sends to instead of `url`. */
-      zoneUrls?: Record<string, string>;
       /** How a batch goes into requests. Absent is `lines`. */
       body?: HttpBody;
       /** How each record is written. Absent is `json`. A JSON array holds only `json`; `bytes` goes only
@@ -694,6 +698,8 @@ export type DestinationDto = {
       /** The field `text` or `bytes` writes, and only those. Absent is `_raw` for `text`, `__source.bytes` for
        * `bytes`. */
       field?: string;
+      /** What `text` in `lines` does with a row that holds a line break, and only that. Absent is `escape`. */
+      newlines?: Newlines;
       /** Absent is `none`. */
       compression?: HttpCompression;
       compressionLevel?: number;
@@ -997,14 +1003,16 @@ export interface ListingSettings extends ReadFormat, FramingSettings {
   movePrefix?: string;
 }
 
+/** What a row written as one line does when it holds a line break. */
+export type Newlines = 'escape' | 'refuse';
+
 /** How a stream's bytes become records, an object source's objects, what a socket receiver's senders send over
  * TCP, an HTTP receiver's request bodies or an HTTP API's answers: one per line, the whole stream as one, one per
- * line unescaped as a `bytes` object destination wrote it, one per message or record that says its own length, one
- * per so many bytes, one per syslog message (RFC 6587), or one per element of the JSON array at `arrayAt`.
+ * line, its escapes read back as a smeltr destination wrote them, one per message or record that says its own
+ * length, one per so many bytes, or one per syslog message (RFC 6587).
  * `lines` and `syslog` take the source's `lineBreaker`, a regex whose first capture group is where a record ends,
  * the group dropped, as Splunk's `LINE_BREAKER`; absent, a record ends at a line end. */
-export type Framing =
-  'lines' | 'object' | 'escapedLines' | 'lengthPrefix' | 'fixed' | 'syslog' | 'jsonArray';
+export type Framing = 'lines' | 'object' | 'escapedLines' | 'lengthPrefix' | 'fixed' | 'syslog';
 
 /** Mirrors `config_file::dto::FramingSettingsDto`. */
 export interface FramingSettings {
@@ -1015,8 +1023,6 @@ export interface FramingSettings {
   lengthPrefix?: LengthPrefix;
   /** `fixed` only, and required there: how many bytes every record is. */
   fixedBytes?: number;
-  /** `jsonArray` only: the JSON pointer to the array, such as `/data`. Absent when the stream is the array. */
-  arrayAt?: string;
 }
 
 /** Where a message's or record's length is and what it counts, mirroring `config_file::dto::LengthPrefixDto`. */
@@ -1049,8 +1055,8 @@ export interface ObjectSettings {
   /** The field `text` or `bytes` writes, and only those. Absent is `_raw` for `text`, `__source.bytes` for
    * `bytes`. */
   field?: string;
-  /** What `bytes` does with a row that holds a line break. Absent is `escape`. */
-  newlines?: 'escape' | 'refuse';
+  /** What `text` or `bytes` does with a row that holds a line break. Absent is `escape`. */
+  newlines?: Newlines;
   /** How `parquet` holds a variant: its JSON text, or Parquet's own variant. Absent is `json`. */
   variant?: 'json' | 'native';
   /** Absent is `gzip`. */

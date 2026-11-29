@@ -146,14 +146,8 @@ pub(crate) fn destination(
         parts_in_flight: config.in_flight,
         encoders: crate::startup_config::worker_thread_limit(),
     };
-    Ok(FileDestination::new(
-        "delta",
-        &d.name,
-        files,
-        store,
-        runtime,
-        Box::new(committer),
-    ))
+    FileDestination::new("delta", &d.name, files, store, runtime, Box::new(committer))
+        .map_err(|e| IoError::transient(e.to_string()))
 }
 
 /// The root of the Unity Catalog table `table`, and what Unity Catalog vends for its storage, the credentials renewed

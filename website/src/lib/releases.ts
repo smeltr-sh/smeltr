@@ -14,7 +14,15 @@ export type Release = {
 };
 
 /** Notes about one area of smeltr, under one category. */
-type NoteGroup = { title: string; items: string[] };
+type NoteGroup = { title: string; items: Note[] };
+
+/** One change, and the pull requests that made it. Releases before 1.4.0 name none. */
+export type Note = { text: string; prs?: number[] };
+
+/** The address of pull request `pr` on GitHub. */
+export function prHref(pr: number): string {
+  return `${source}/pull/${pr}`;
+}
 
 /** Each category `release` has notes in, in the order they are shown. */
 export function categorized(release: Release): { title: string; groups: NoteGroup[] }[] {
