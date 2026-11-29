@@ -93,7 +93,7 @@ def panel(name, pts, lo, hi, x0, y0):
         step = round(v - pts[i - 1][3], 2) if i and pts[i - 1][2] == b else 0
         cls = "dot up" if step > NOISE else "dot down" if step < -NOISE else "dot"
         out.append(
-            f'<circle class="{cls}" cx="{px(i):.1f}" cy="{py(v):.1f}" r="4">'
+            f'<circle class="{cls}" cx="{px(i):.1f}" cy="{py(v):.1f}" r="{4 if cls == "dot" else 5.5}">'
             f"<title>{escape(name)} {date} {head}: {v:.2f}</title></circle>"
         )
     return out
@@ -116,7 +116,7 @@ def main(md, svg):
         ".grid{stroke:#e4e3df;stroke-width:1}.base{stroke:#8d8c86;stroke-width:1;stroke-dasharray:3 3}"
         ".divide{stroke:#8d8c86;stroke-width:1}"
         ".line{fill:none;stroke:#2a78d6;stroke-width:2}.dot{fill:#2a78d6;stroke:#fcfcfb;stroke-width:2}"
-        ".up{fill:#1a7f37}.down{fill:#cf222e}",
+        ".up{fill:#20b04b}.down{fill:#e0342b}",
         "@media (prefers-color-scheme: dark){.bg{fill:#1a1a19}.title{fill:#ffffff}.note,.tick{fill:#c3c2b7}"
         ".grid{stroke:#33332f}.base{stroke:#8d8c86}.line{stroke:#3987e5}.dot{fill:#3987e5;stroke:#1a1a19}"
         ".up{fill:#3fb950}.down{fill:#f85149}}",
