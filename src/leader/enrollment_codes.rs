@@ -494,13 +494,13 @@ fn dto(code: EnrollmentCodeRecord, minted_by: String, presenting: &Presenting) -
 /// An enrollment code carries its root's fingerprint inside the value an operator pastes, so it cannot be re-pointed.
 /// Once a cutover retires the root an enrollment code names, a worker spending it fetches the authority, finds nothing
 /// matching, and retries forever against a leader that is answering correctly. Withdrawing it is what turns that into a
-/// refusal the operator can read, and a row saying who withdrew it.
+/// refusal the operator can read, and a security event saying who withdrew it.
 ///
 /// Tidying, not the guarantee. What keeps a stranded enrollment code from bringing a worker in is [`Presenting`], read
 /// afresh wherever it matters: the enrollment holds the enrollment code to the root this leader signs under, and the
 /// Enrollment codes page reads its standing live. This runs after the files have already moved, so a certificate
 /// replaced between the two, or an enrollment code minted across the gap, leaves one outstanding that this never sees
-/// -- shown as replaced, refused at enrollment, and missing only its audit row. Closing that gap means holding one lock
+/// -- shown as replaced, refused at enrollment, and missing only its security event. Closing that gap means holding one lock
 /// across the files and the store, which is a change to how this leader locks rather than a change here.
 ///
 /// Called from both places a cutover happens -- the deadline a heartbeat carries past, and the button an operator

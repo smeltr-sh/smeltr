@@ -474,7 +474,7 @@ fn expect(what: &str, got: u16, want: u16, body: &Value) -> Result<(), String> {
     }
 }
 
-/// The audit's newest row is `action` on `target`, by `actor`.
+/// The newest security event is `action` on `target`, by `actor`.
 fn audited(leader: &Leader, actor: &str, action: &str, target: &str) -> Result<(), String> {
     let want = (actor.to_string(), action.to_string(), target.to_string());
     let said = |e: &Recorded| (e["actor"].clone(), e["action"].clone(), e["subject"].clone());

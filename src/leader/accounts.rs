@@ -167,7 +167,7 @@ pub fn canonical_username(raw: &str) -> Option<String> {
 }
 
 /// An opaque account id. Never a username: a display name changes and a name is only unique among the names, so
-/// what a preference, an audit row and a git author address are keyed by has to be neither.
+/// what a preference, a security event and a git author address are keyed by has to be neither.
 pub fn generate_user_id() -> String {
     format!("u_{}", auth::generate_secret().split_at(24).0)
 }

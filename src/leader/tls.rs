@@ -1533,7 +1533,7 @@ fn incoming_serves(dir: &Path, state: &Rotation) -> Result<Entry, String> {
 /// nothing: a trust store is a list, and one entry of it going unused is the ordinary state of every machine.
 ///
 /// `expected_incoming` is the rotation the caller means, and it is checked here rather than trusted. A caller
-/// looks, decides and writes an audit row, and a cutover due on the deadline can run in any of those gaps: this
+/// looks, decides and logs a security event, and a cutover due on the deadline can run in any of those gaps: this
 /// is where "the rotation you asked about is not the one on disk" stops being reported as an abandonment that
 /// happened.
 pub fn abandon_rotation(dir: &Path, expected_incoming: &str) -> Result<(), Refused> {
@@ -3594,7 +3594,7 @@ pub(crate) mod tests {
     }
 
     /// The preflight a caller uses before writing down that a cutover happened has to refuse on exactly what the
-    /// cutover refuses on, or the audit log and the reply describe different events.
+    /// cutover refuses on, or the security event and the reply describe different events.
     #[test]
     fn what_may_be_cut_over_and_what_cuts_over_agree() {
         let dir = rotating("possible");

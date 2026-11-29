@@ -333,11 +333,11 @@ pub async fn require_principal(
 
 /// Let in a caller the gate has named, if what they hold meets what the route needs.
 ///
-/// An `Actor` is what an audit row and a git author both take: who is asking is one fact, and a second type for it
+/// An `Actor` is what a security event and a git author both take: who is asking is one fact, and a second type for it
 /// would be a second fact to keep in step. The gate constructs it and nothing else does, so no field of a request
 /// body reaches it.
 ///
-/// A change that recorded nothing -- no audit row, no signed commit -- is recorded here instead, under the
+/// A change that recorded nothing -- no security event, no signed commit -- is recorded here instead, under the
 /// method and path it came in by, and said at warn so the handler that forgot is found.
 async fn admit(
     auth: &Auth,

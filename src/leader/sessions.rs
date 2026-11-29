@@ -120,7 +120,7 @@ impl Lifetimes {
         )
     }
 
-    /// Both deadlines and the row saying who set them, as one transaction.
+    /// Both deadlines, as one transaction, and the security event saying who set them once it commits.
     pub fn write(
         &self,
         store: &super::store::Store,

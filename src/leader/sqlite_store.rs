@@ -938,9 +938,8 @@ impl Store {
         insert_enrollment_code(&conn, code)
     }
 
-    /// An enrollment code and the row saying who minted it, in one transaction. Like an account mutation and its audit
-    /// row: an enrollment code that exists with nobody recorded as having asked for it is the worse of the two
-    /// failures.
+    /// An enrollment code, and the security event saying who minted it, logged once it commits. An enrollment code
+    /// that exists with nobody recorded as having asked for it is the failure this rules out.
     pub(crate) fn create_enrollment_code_recorded(
         &self,
         code: &NewEnrollmentCode,
@@ -997,14 +996,14 @@ impl Store {
             .collect()
     }
 
-    /// The withdrawal [`Store::withdraw_enrollment_code_recorded`] makes, without the row saying who made it.
+    /// The withdrawal [`Store::withdraw_enrollment_code_recorded`] makes, without the security event saying who made it.
     #[cfg(test)]
     pub(crate) fn withdraw_enrollment_code(&self, id: &str, now_ms: i64) -> Result<bool, StoreError> {
         let conn = self.conn();
         Ok(conn.execute(WITHDRAW_CODE, (id, now_ms))? > 0)
     }
 
-    /// Withdraw the enrollment code `id` and write the row saying who withdrew it, in one transaction; `false` if no
+    /// Withdraw the enrollment code `id` and log the security event saying who withdrew it once that commits; `false` if no
     /// enrollment code has that id. A spent enrollment code is withdrawn like any other: what it already brought in
     /// stays enrolled, and what it would have brought in no longer can. The row stays, marked withdrawn: which workers
     /// it brought in is what an operator acts on next, and deleting it leaves `enrollment_code_uses` rows belonging to
@@ -1904,8 +1903,8 @@ impl Store {
 
     /// Create an enabled local account alongside the accounts already there, holding the roles `roles` names.
     ///
-    /// `event` lands in the same transaction: an account that exists with no record of who created it is the one
-    /// case an audit is for, so the two are one write or neither is.
+    /// `event` is logged once the account commits, and not if it does not: an account that exists with no record of
+    /// who created it is the one case an audit is for.
     pub fn create_local_user(
         &self,
         user: NewLocalUser<'_>,
@@ -2713,8 +2712,8 @@ impl Store {
                 rusqlite::params![key, value],
             )?;
         }
-        // In the same transaction, so a change to how long a session lives cannot land without the row saying who
-        // made it. A separate best-effort insert afterward is exactly the gap an audit exists to close.
+        // Logged once this transaction commits, so a change to how long a session lives cannot land without a line
+        // saying who made it.
         if let Some(event) = event {
             tx.note(event);
         }
@@ -2908,7 +2907,7 @@ fn insert_local_user(tx: &rusqlite::Transaction<'_>, user: &NewLocalUser<'_>) ->
 }
 
 /// Including a disabled account's: a name is never released, so a new person cannot inherit what an old one's
-/// audit rows point at.
+/// security events name.
 fn username_taken(tx: &rusqlite::Transaction<'_>, username: &str) -> Result<bool, StoreError> {
     let n: i64 = tx.query_row(
         "SELECT EXISTS (SELECT 1 FROM local_credentials WHERE username = ?1)",

@@ -649,9 +649,9 @@ pub async fn put_session_settings(
     // enforce one pair while the store, and the next restart, held the other.
     let _ordered = auth.settings_writes.lock().await;
 
-    // Durable first, carrying the audit row in the same transaction: a leader that enforced a deadline it would
-    // forget on restart is the outcome worth avoiding, and a change to how long a session lives must not land
-    // without the row saying who made it.
+    // Durable first, with its security event logged once the write commits: a leader that enforced a deadline it
+    // would forget on restart is the outcome worth avoiding, and a change to how long a session lives must not land
+    // without a line saying who made it.
     let event = accounts::event_for(
         &actor,
         "session-timeouts",

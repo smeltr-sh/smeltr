@@ -2149,7 +2149,7 @@ async fn shutdown_worker(
 }
 
 /// Asks `worker_id` to act, on its next heartbeat. The ask is in memory and the worker's to carry out, so the
-/// audit row says who asked, written once the ask is taken.
+/// security event says who asked, logged once the ask is taken.
 async fn ask_worker(
     state: &AppState,
     actor: &store::Actor,
@@ -2518,7 +2518,7 @@ async fn encryption_key(State(state): State<AppState>) -> Envelope<EncryptionKey
 
 async fn regenerate_encryption_key(
     State(state): State<AppState>,
-    // Inserted by the operator gate: who regenerated it is what the audit row says.
+    // Inserted by the operator gate: who regenerated it is what its security event says.
     axum::Extension(actor): axum::Extension<store::Actor>,
 ) -> Envelope<EncryptionKeyOut> {
     let event = accounts::event_for(&actor, "key-regenerate", "", "ok");
@@ -2571,7 +2571,7 @@ async fn is_certificate(state: &AppState, name: &str) -> Result<bool, StoreError
 }
 
 /// [`store_secret_value`] for a value already checked, with its certificate chain where it is a certificate's key.
-/// `actor` is who stored it, for the audit row; the retention that follows is the leader's own.
+/// `actor` is who stored it, for its security event; the retention that follows is the leader's own.
 async fn store_value(
     state: AppState,
     actor: &store::Actor,

@@ -359,8 +359,7 @@ async fn serve_newest(
         version,
         ca,
     };
-    // Recorded before anything is served, against what the certificate itself says it is: an audit row that cannot
-    // be written stops the change rather than trailing it.
+    // Logged before anything is served, against what the certificate itself says it is.
     //
     // A switch is recorded as the rotation it begins, against the root it rotates to: the certificate is served
     // only once the fleet holds that root, and the row for serving it would otherwise be written weeks early, or
@@ -692,7 +691,7 @@ async fn abandon_rotation(State(state): State<Certificates>, actor: axum::Extens
     record(&state.auth, &actor, "authority-rotation-abandoned", &rotation.incoming).await;
     // Named, because `settings_writes` orders these handlers against each other and not against the cutover a
     // heartbeat's deadline runs. Between the check above and here, that cutover can finish this very rotation --
-    // and an abandonment reported for it would be the audit log describing the opposite of what happened.
+    // and an abandonment reported for it would be its security event describing the opposite of what happened.
     if let Err(e) = tls::abandon_rotation(&serving.dir, &rotation.incoming) {
         return refused(e);
     }
@@ -702,7 +701,7 @@ async fn abandon_rotation(State(state): State<Certificates>, actor: axum::Extens
     answer(&state).await
 }
 
-/// The root this leader signs under now, which is what a rotation's audit row names: the authority being left.
+/// The root this leader signs under now, which is what a rotation's security event names: the authority being left.
 /// Of however many the bundle holds, because after a rotation or two it leads with one kept for the workers still
 /// verifying by it, and a row naming that one names the wrong authority.
 pub(crate) fn root_in_force(dir: &std::path::Path) -> Result<String, String> {

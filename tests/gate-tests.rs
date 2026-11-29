@@ -1968,7 +1968,7 @@ fn a_sign_in_with_an_awkward_username_is_answered_rather_than_dropped() {
     }
 }
 
-/// An unauthenticated caller must not be able to write a body-sized audit row per attempt.
+/// An unauthenticated caller must not be able to make each attempt's security event as large as the body it sent.
 #[test]
 fn a_refused_sign_in_records_a_bounded_subject() {
     let leader = start("bounded-subject");
