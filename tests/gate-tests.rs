@@ -2354,6 +2354,20 @@ fn a_keys_last_use_that_cannot_be_written_logs_under_accounts() {
     leader.said_eventually("accounts identity_unavailable", "a key's last use could not be written");
 }
 
+/// Deleting a role that is not there changes nothing, and its security event says it was refused.
+#[test]
+fn deleting_a_missing_role_is_recorded_as_refused() {
+    let leader = start("missing-role");
+    let op = operator(&leader);
+    assert_eq!(leader.delete_as(&op, "/api/roles/nobody"), 404);
+    let events = leader.recorded(&op.session, |events| has(events, "role-delete"));
+    let delete = events.iter().find(|e| e["action"] == "role-delete").unwrap();
+    assert_eq!(
+        (delete["subject"].as_str(), delete["outcome"].as_str()),
+        ("nobody", "refused")
+    );
+}
+
 /// A key holds what its account's roles give, and nothing it does not.
 #[test]
 fn a_key_calls_the_api_with_what_its_accounts_roles_give() {

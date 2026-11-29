@@ -846,7 +846,6 @@ mod tests {
         use std::collections::BTreeMap;
         use std::path::Path;
 
-        use crate::heard::{Heard, Recorded};
         use axum::Router;
         use axum::routing::{get, put};
         use smeltr::leader::access::{ADMINISTRATOR, AgentPermissions, Role};
@@ -1056,7 +1055,8 @@ mod tests {
         /// recorded itself, or that changes nothing, is not recorded twice.
         #[tokio::test]
         async fn a_change_that_records_nothing_is_recorded_by_the_gate() {
-            let heard = Heard::open();
+            smeltr::logs::start();
+            let tap = smeltr::logs::tap();
             let store = store();
             let admins = Role {
                 name: ADMINISTRATOR.into(),
@@ -1088,14 +1088,26 @@ mod tests {
             ] {
                 assert_eq!(ask(at, &auth, &person, method, target).await.0, 200, "{target}");
             }
-            let theirs = |events: &[Recorded]| -> Vec<(String, String)> {
-                events
-                    .iter()
-                    .filter(|e| e["actor"] == person.id)
-                    .map(|e| (e["action"].clone(), e["subject"].clone()))
-                    .collect()
-            };
-            let rows = theirs(&heard.until(|events| theirs(events).len() >= 2));
+            // The security events, as a logs source reads them; they reach the tap on a thread of their own.
+            let mut rows = Vec::new();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while rows.len() < 2 && std::time::Instant::now() < deadline {
+                for event in tap.drain(1024) {
+                    let log = serde_json::to_value(smeltr::heartbeat::LogDto::from(&event)).unwrap();
+                    let field = |name: &str| {
+                        let fields = log["fields"].as_array().into_iter().flatten();
+                        let value = fields
+                            .filter(|pair| pair[0] == name)
+                            .map(|pair| &pair[1]["value"])
+                            .next();
+                        value.and_then(|v| v.as_str()).unwrap_or_default().to_string()
+                    };
+                    if log["type"] == "recorded" && field("actor") == person.id {
+                        rows.push((field("action"), field("subject")));
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
             assert_eq!(
                 rows,
                 vec![

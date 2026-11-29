@@ -166,7 +166,7 @@ struct PutSettings {
 const MOST_TEXT: usize = 1024;
 const MOST_AUTHORITY: usize = 64 * 1024;
 
-/// `PUT /api/settings/tls/acme`. Recorded with who set it and what changed, in the transaction that sets it.
+/// `PUT /api/settings/tls/acme`. Recorded with who set it and what changed, once the transaction that sets it commits.
 async fn put_settings(
     State(state): State<Acme>,
     actor: axum::Extension<Actor>,

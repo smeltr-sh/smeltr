@@ -148,7 +148,7 @@ pub async fn get_settings(State(auth): State<Auth>) -> Envelope<AgentSettings> {
     answer(&auth, None).await
 }
 
-/// `PUT /api/settings/agent`. Recorded with who set it and what changed, in the transaction that sets it; the API
+/// `PUT /api/settings/agent`. Recorded with who set it and what changed, once the transaction that sets it commits; the API
 /// key is sealed before it is stored.
 ///
 /// Turning AI agents on asks the endpoint for a short answer first, so a key, model or URL that cannot work is

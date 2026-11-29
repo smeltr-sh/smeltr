@@ -33,8 +33,6 @@ mod move_api;
 #[path = "../../fuzz.rs"]
 mod fuzz;
 mod gate;
-#[cfg(test)]
-mod heard;
 mod key_accounts_api;
 mod oidc_api;
 mod policy;

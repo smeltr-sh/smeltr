@@ -26,7 +26,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::fuzz::{self, Coverage, Rng};
 use crate::gate::{self, Auth, CSRF_HEADER, Origin};
-use crate::heard::{Heard, Recorded};
 use crate::{accounts_api, key_accounts_api, roles_api};
 
 const ORIGIN: &str = "http://127.0.0.1:4000";
@@ -296,7 +295,9 @@ struct Leader {
     store: Arc<Store>,
     at: std::net::SocketAddr,
     by_agent: std::net::SocketAddr,
-    heard: Heard,
+    /// This process's logs, as a logs source reads them, and the newest security event among them.
+    tap: smeltr::logs::Tap,
+    newest: std::cell::RefCell<Option<(String, String, String)>>,
 }
 
 async fn reached() -> &'static str {
@@ -360,7 +361,11 @@ impl Leader {
             store,
             at,
             by_agent,
-            heard: Heard::open(),
+            tap: {
+                smeltr::logs::start();
+                smeltr::logs::tap()
+            },
+            newest: Default::default(),
         }
     }
 
@@ -474,19 +479,37 @@ fn expect(what: &str, got: u16, want: u16, body: &Value) -> Result<(), String> {
     }
 }
 
-/// The newest security event is `action` on `target`, by `actor`.
+/// The newest security event is `action` on `target`, by `actor`. It reaches the tap on a thread of its own, so
+/// this waits for it.
 fn audited(leader: &Leader, actor: &str, action: &str, target: &str) -> Result<(), String> {
     let want = (actor.to_string(), action.to_string(), target.to_string());
-    let said = |e: &Recorded| (e["actor"].clone(), e["action"].clone(), e["subject"].clone());
-    let got = leader
-        .heard
-        .until(|events| events.last().map(said).as_ref() == Some(&want))
-        .last()
-        .map(said);
-    if got.as_ref() == Some(&want) {
-        Ok(())
-    } else {
-        Err(format!("the newest security event is {got:?}, the model says {want:?}"))
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let mut newest = leader.newest.borrow_mut();
+        for event in leader.tap.drain(1024) {
+            let log = serde_json::to_value(smeltr::heartbeat::LogDto::from(&event)).unwrap();
+            let field = |name: &str| {
+                let fields = log["fields"].as_array().into_iter().flatten();
+                let value = fields
+                    .filter(|pair| pair[0] == name)
+                    .map(|pair| &pair[1]["value"])
+                    .next();
+                value.and_then(|v| v.as_str()).unwrap_or_default().to_string()
+            };
+            if log["type"] == "recorded" {
+                *newest = Some((field("actor"), field("action"), field("subject")));
+            }
+        }
+        if newest.as_ref() == Some(&want) {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "the newest security event is {newest:?}, the model says {want:?}"
+            ));
+        }
+        drop(newest);
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
 }
 
