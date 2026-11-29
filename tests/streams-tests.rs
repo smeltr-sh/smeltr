@@ -11,7 +11,7 @@ use smeltr::heartbeat::SenderFields;
 use smeltr::io::SourceRecord;
 use smeltr::metrics::{Metrics, MetricsHandle};
 use smeltr::plan::config::{Answer, FunctionConfig, FunctionKind, OnException, PipelineConfig, Step};
-use smeltr::runtime::handoff::{Handed, Handoff, Ready, reports};
+use smeltr::runtime::handoff::{Handed, Ready};
 use smeltr::runtime::streams::{SenderEdits, Streams};
 use smeltr::runtime::{DestinationTarget, Lane, Transform};
 use smeltr::topology::{DeliverRule, RouteConfig, compile_topology};
@@ -69,16 +69,7 @@ fn transform_with(
     topology.on_exception = OnException::every(answer);
     let topology = Arc::new(topology);
     let ready = Arc::new(Ready::new());
-    let (tx, _rx) = reports();
-    let lane = Arc::new(Lane::new(
-        SourceId::new(0),
-        Some("orders".to_string()),
-        topology.meta_for(SourceId::new(0)),
-        None,
-        Handoff::watched(ready.clone(), 8_000_000),
-        vec![DestId::new(0)],
-        tx,
-    ));
+    let (lane, _acks) = crate::harness::tick::lane(&topology, SourceId::new(0), Some("orders"), ready.clone());
     let dest = AsyncDestination::new();
     let target = DestinationTarget {
         id: DestId::new(0),

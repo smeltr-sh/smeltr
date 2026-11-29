@@ -6,13 +6,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::harness::fake::{FakeDestination, FakeSource};
+use crate::harness::tick::TickDriver;
 use smeltr::core::buffer::MemoryBudget;
 use smeltr::core::error::ExceptionKind;
 use smeltr::core::id::{DestId, SourceId};
 use smeltr::io::SourceRecord;
 use smeltr::metrics::{MetricValue, Metrics, MetricsHandle};
 use smeltr::plan::config::{Answer, Payload, PipelineConfig, Step};
-use smeltr::runtime::{DestinationTarget, Worker};
+use smeltr::runtime::DestinationTarget;
 use smeltr::topology::{DeliverRule, RouteConfig, compile_topology};
 
 use crate::harness;
@@ -76,7 +77,7 @@ fn worker(
     pipelines: Vec<PipelineConfig>,
     source: &FakeSource,
     memory: MemoryBudget,
-) -> (Worker, Arc<Metrics>) {
+) -> (TickDriver, Arc<Metrics>) {
     let topology = compile_topology(&routes, &pipelines).unwrap_or_else(|e| {
         panic!(
             "topology compile failed: {}",
@@ -84,7 +85,7 @@ fn worker(
         )
     });
     let registry = Arc::new(Metrics::new());
-    let w = Worker::new(
+    let w = TickDriver::new(
         SourceId::new(0),
         Box::new(source.clone()),
         topology,
@@ -121,7 +122,7 @@ fn catch_all(pipeline_id: usize) -> RouteConfig {
 }
 
 /// A poll big enough to hand the whole fixture over in one batch.
-fn tick(w: &mut Worker) -> usize {
+fn tick(w: &mut TickDriver) -> usize {
     w.tick(4000, 256 * 1024 * 1024, Duration::from_millis(50))
         .expect("the pipeline delivers")
 }
@@ -191,7 +192,7 @@ fn a_batch_that_does_not_fit_is_split_until_it_does() {
     let src = FakeSource::new((0..8).map(|i| fanning_record(5_000, i)).collect::<Vec<_>>());
     let (mut w, registry) = worker(vec![catch_all(0)], vec![unrolling_pipeline(0)], &src, budget.clone());
     // One slice, so the whole batch asks for more than the budget holds.
-    w.transform.slice_bytes = usize::MAX;
+    w.set_slice_bytes(usize::MAX);
     let dest = FakeDestination::new();
     w.add_destination(target(DestId::new(0), &dest));
 
@@ -219,7 +220,7 @@ fn worker_with_a_record_that_will_not_fit(
     dest: &FakeDestination,
     dlq: &FakeDestination,
     payload: Payload,
-) -> (Worker, Arc<Metrics>) {
+) -> (TickDriver, Arc<Metrics>) {
     let budget = MemoryBudget::new(2 * 1024 * 1024);
     let mut records: Vec<SourceRecord> = (0..4).map(|i| record(r#"{"items":["a"]}"#, i)).collect();
     records.insert(2, fanning_record(50_000, 99));
@@ -227,7 +228,7 @@ fn worker_with_a_record_that_will_not_fit(
     let (mut w, registry) = worker(vec![catch_all(0)], vec![unrolling_pipeline(0)], &src, budget);
     w.add_destination(target(DestId::new(0), dest));
     w.add_destination(target(DestId::new(1), dlq));
-    let topology = Arc::get_mut(&mut w.transform.topology).expect("a test worker's topology is its own");
+    let topology = w.topology();
     topology.on_exception.answers[ExceptionKind::Unprocessable.index()] = Answer::Deliver(vec![DestId::new(1)]);
     topology.payloads.insert(DestId::new(1), payload);
     (w, registry)
@@ -287,8 +288,8 @@ fn unprocessable_records_that_do_not_decode_together_are_halved_until_they_do() 
     let (dest, dlq) = (FakeDestination::new(), FakeDestination::new());
     w.add_destination(target(DestId::new(0), &dest));
     w.add_destination(target(DestId::new(1), &dlq));
-    w.transform.fault = Some(|| panic!("an injected fault: the batch is unprocessable"));
-    let topology = Arc::get_mut(&mut w.transform.topology).expect("a test worker's topology is its own");
+    w.set_fault(|| panic!("an injected fault: the batch is unprocessable"));
+    let topology = w.topology();
     topology.on_exception.answers[ExceptionKind::Unprocessable.index()] = Answer::Deliver(vec![DestId::new(1)]);
     topology.payloads.insert(DestId::new(1), Payload::Record);
 
@@ -370,7 +371,7 @@ fn a_later_routes_refusal_does_not_re_send_an_earlier_routes_rows() {
     let src = FakeSource::new((0..8).map(|i| fanning_record(5_000, i)).collect::<Vec<_>>());
     let (mut w, registry) = worker(routes, pipelines, &src, budget);
     // One slice, so the whole batch asks for more than the budget holds.
-    w.transform.slice_bytes = usize::MAX;
+    w.set_slice_bytes(usize::MAX);
     let first = FakeDestination::new();
     let second = FakeDestination::new();
     w.add_destination(target(DestId::new(0), &first));
@@ -466,7 +467,7 @@ fn a_record_refused_beside_idle_buffers_runs_again_without_them() {
     let src = FakeSource::new(wide);
     let (mut w, registry) = worker(vec![catch_all(0)], vec![parse()], &src, budget.clone());
     // One slice: what the pool keeps idle follows the slice, which otherwise follows this machine's L2.
-    w.transform.slice_bytes = usize::MAX;
+    w.set_slice_bytes(usize::MAX);
     let dest = FakeDestination::new();
     w.add_destination(target(DestId::new(0), &dest));
     tick(&mut w);

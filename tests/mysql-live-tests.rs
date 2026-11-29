@@ -76,9 +76,8 @@ fn driver_with(server: &Server, user: &str, encrypted: Encrypted) -> Result<MySq
             version: 1,
         }),
         encrypted,
-        tls: None,
     };
-    MySqlDriver::new(connection, &secrets)
+    MySqlDriver::new(connection, None, &secrets)
 }
 
 fn driver(server: &Server, user: &str) -> MySqlDriver {
@@ -828,13 +827,14 @@ fn a_mysql_source_from_a_bundle_reads_its_record_and_resumes() {
         })
         .to_string();
         let system = smeltr::config_file::load_str(&json).expect("loads");
-        let kind = system.topology.sources[0].kind.clone();
+        let source = system.topology.sources[0].clone();
+        let kind = &source.kind;
         assert!(kind.single_worker().is_some(), "{}: one worker reads it", server.name);
         let mut secrets = HeldSecrets::default();
         secrets.set_stored([("mysql-password".to_string(), 1, PASSWORD.to_string())]);
         let open = || {
             smeltr::io::build_source(
-                &kind,
+                &source,
                 &Arc::new(smeltr::metrics::Metrics::new()),
                 &Arc::new(smeltr::metrics::Subjects::default()),
                 &secrets,
@@ -857,7 +857,7 @@ fn a_mysql_source_from_a_bundle_reads_its_record_and_resumes() {
                 assert!(Instant::now() < deadline, "{}: no records within 30s", server.name);
             }
         };
-        let meta = kind.meta();
+        let meta = source.meta();
         let mut first = open();
         let got = read(&mut first);
         let rows: Vec<RecordObject> = got.iter().map(|r| meta.record_object(r)).collect();

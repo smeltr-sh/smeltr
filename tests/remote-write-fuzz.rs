@@ -24,12 +24,12 @@ use smeltr::io::otlp::Cell;
 use smeltr::io::prometheus::{self, Samples, Version};
 use smeltr::io::remote_write::{RemoteWrite, transport};
 use smeltr::io::secrets::HeldSecrets;
-use smeltr::io::settings::{DestinationKind, PrometheusDestinationConfig, RemoteWriteVersion};
+use smeltr::io::settings::{Address, DestinationKind, PrometheusDestinationConfig, RemoteWriteVersion, max_in_flight};
 use smeltr::io::{IoError, OwnedRecord, Rejection};
 use smeltr::plan::config::Payload;
 
 use crate::certs;
-use crate::harness::destination::{self, send_and_wait};
+use crate::harness::destination::{self, Taken, send_and_wait};
 use crate::harness::fuzz::{self, Coverage, Rng};
 use crate::harness::receiver::free_loopback;
 use crate::harness::wait_until;
@@ -266,7 +266,7 @@ fn size(rng: &mut Rng) -> Value {
 
 /// A system with one Prometheus destination of random settings, and the settings it sets. Half the systems take every setting from values the check passes, so valid ones are reached as often as
 /// refused ones.
-fn random_system(rng: &mut Rng, authority: &str) -> (String, Vec<String>, Taken) {
+fn random_system(rng: &mut Rng, authority: &str) -> (String, Vec<String>, Option<Taken>) {
     let wild = rng.chance(2);
     // Whether this setting may be anything at all.
     let loose = |rng: &mut Rng| wild && rng.chance(2);
@@ -281,7 +281,7 @@ fn random_system(rng: &mut Rng, authority: &str) -> (String, Vec<String>, Taken)
         d.insert("url".into(), json!(rng.pick(&URLS[..2])));
     }
     // Each zone's address is checked as `url` is, and a worker takes its own: the drawn `url` is where rows go.
-    let mut taken = Taken::default();
+    let mut taken = None;
     if rng.chance(3) {
         if loose(rng) {
             if rng.chance(2) {
@@ -297,16 +297,8 @@ fn random_system(rng: &mut Rng, authority: &str) -> (String, Vec<String>, Taken)
                 );
                 d.insert("zoneUrls".into(), zones);
             }
-        } else if let Some(url) = d.get("url").and_then(Value::as_str).map(str::to_string) {
-            let mut drawn = destination::Reached::default();
-            let zone = destination::draw_zones(rng, &mut drawn, &mut d);
-            taken = Taken {
-                zone,
-                url: Some(url),
-                drawn: ["own", "other", "noZone"]
-                    .into_iter()
-                    .find(|outcome| drawn.reached(&format!("zoneUrls.{outcome}"))),
-            };
+        } else {
+            taken = destination::draw_taken(rng, &mut d);
         }
     }
     if rng.chance(2) {
@@ -418,21 +410,10 @@ fn random_system(rng: &mut Rng, authority: &str) -> (String, Vec<String>, Taken)
         "pipelines": [{"id": "p", "name": "p", "steps": []}],
         "routes": [{"id": "r", "source": "s", "pipeline": "p", "deliver": [{"to": ["store"]}]}],
     });
-    if let Some(outcome) = taken.drawn {
-        set.push(format!("zoneUrls {outcome}"));
+    if let Some(taken) = &taken {
+        set.push(format!("zoneUrls {}", taken.outcome));
     }
     (system.to_string(), set, taken)
-}
-
-/// The zone of the worker that runs a drawn destination, and the address it must send to there.
-#[derive(Default)]
-struct Taken {
-    zone: Option<&'static str>,
-    /// The address the worker must send to: the drawn `url`, which `draw_zones` may move to the worker's own zone
-    /// in `zoneUrls`. `None` where no `zoneUrls` were drawn.
-    url: Option<String>,
-    /// Which way the worker's zone was drawn: `own`, `other` or `noZone` (`destination::draw_zones`).
-    drawn: Option<&'static str>,
 }
 
 /// How far a bundle's settings got.
@@ -450,7 +431,7 @@ enum Reached {
 
 /// Checks `json` as a save does and, where it passes, loads it, builds its destination and its transport, and
 /// delivers one sample through the destination to a store that takes it.
-fn settle(json: &str, secrets: &HeldSecrets, taken: &Taken) -> Result<Reached, String> {
+fn settle(json: &str, secrets: &HeldSecrets, taken: Option<&Taken>) -> Result<Reached, String> {
     let Ok(file) = serde_json::from_str::<smeltr::config_file::FileConfig>(json) else {
         return Ok(Reached::Unparsed);
     };
@@ -460,24 +441,25 @@ fn settle(json: &str, secrets: &HeldSecrets, taken: &Taken) -> Result<Reached, S
         return Ok(Reached::Refused);
     }
     let system = loaded.map_err(|e| format!("passes the check and does not load: {e}"))?;
+    let destination = &system.topology.destinations[0];
     // What the worker runs: its own zone's address, taken at deploy.
-    let mut kind = system.topology.destinations[0].kind.clone();
-    kind.take_zone(taken.zone);
+    let mut kind = destination.kind.clone();
+    kind.take_zone(taken.and_then(|t| t.zone));
     let DestinationKind::Prometheus(c) = &kind else {
         return Err(format!("loads as {kind:?}"));
     };
-    if let Some(url) = &taken.url {
-        let expect = url.trim().to_string();
-        if c.url != expect {
+    if let Some(taken) = taken {
+        let expect = taken.expected_url();
+        if c.address.url != expect {
             return Err(format!(
                 "a worker in zone {:?} sends to {}, not {expect}",
-                taken.zone, c.url
+                taken.zone, c.address.url
             ));
         }
     }
     let (Ok(credentials), Ok(agent)) = (
         credential_headers("prometheus destination", &c.credentials, secrets),
-        agent_config(c.tls.as_ref(), secrets),
+        agent_config(destination.tls.as_ref(), secrets),
     ) else {
         return Ok(Reached::Unresolved);
     };
@@ -489,8 +471,12 @@ fn settle(json: &str, secrets: &HeldSecrets, taken: &Taken) -> Result<Reached, S
     };
     let mut d = HttpDestinationBuilder::new(RemoteWrite::new(c))
         .with_max_request_bytes(c.max_request_bytes)
-        .with_stall_after(c.stall_after)
-        .with_senders_from(store, c.max_in_flight(), c.in_flight);
+        .with_stall_after(destination.stall_after)
+        .with_senders_from(
+            store,
+            max_in_flight(destination.buffer_bytes, c.max_request_bytes),
+            c.in_flight,
+        );
     let sample = br#"{"time":"2026-10-11T18:00:00Z","name":"up","value":1,"attributes":{"job":"api"}}"#;
     let refused = deliver(&mut d, vec![row(sample.to_vec())]).map_err(|e| format!("delivering a sample: {e}"))?;
     if !refused.is_empty() {
@@ -570,7 +556,7 @@ fn random_settings_are_refused_or_build_a_destination_that_delivers() {
     fuzz::run(1..10_000, |seed| {
         let mut rng = Rng::seeded(seed);
         let (json, set, taken) = random_system(&mut rng, &authority.pem);
-        let reached = match catch_unwind(AssertUnwindSafe(|| settle(&json, &secrets, &taken))) {
+        let reached = match catch_unwind(AssertUnwindSafe(|| settle(&json, &secrets, taken.as_ref()))) {
             Ok(Ok(reached)) => reached,
             Ok(Err(e)) => return Err(format!("{e}\n{json}")),
             Err(_) => return Err(format!("panicked on {json}")),
@@ -1165,22 +1151,16 @@ fn fuzz_one(seed: u64, coverage: &mut Coverage) -> Result<(), String> {
         answered: Arc::clone(&answered),
     };
     let config = PrometheusDestinationConfig {
-        url: rng
-            .pick(&[
-                "http://store/api/v1/write",
-                "http://store/api/v1/write//",
-                "http://store",
-            ])
-            .to_string(),
-        zone_urls: Default::default(),
+        address: Address::new(*rng.pick(&[
+            "http://store/api/v1/write",
+            "http://store/api/v1/write//",
+            "http://store",
+        ])),
         version,
         headers: Vec::new(),
         credentials: Vec::new(),
-        tls: None,
         in_flight: 4,
         max_request_bytes,
-        buffer_bytes: max_request_bytes,
-        stall_after: Duration::from_millis(stall_after),
     };
     let unwritten = Unwritten::new(
         smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "remote-write-fuzz"),
@@ -1189,7 +1169,7 @@ fn fuzz_one(seed: u64, coverage: &mut Coverage) -> Result<(), String> {
     );
     let mut d = HttpDestinationBuilder::new(RemoteWrite::new(&config).with_unwritten(unwritten))
         .with_max_request_bytes(max_request_bytes)
-        .with_stall_after(config.stall_after)
+        .with_stall_after(Duration::from_millis(stall_after))
         .with_senders(vec![store], 1);
     // Miscounted histograms come only in seeds of their own, which the receiver may refuse, so every other seed
     // holds the round trip to every body.
@@ -1400,17 +1380,14 @@ fn live_run(seed: u64, base: &str, out_of_order: bool, coverage: &mut Coverage) 
         headers.push(("X-Scope-OrgID".to_string(), format!("tenant-{}", rng.below(3))));
     }
     let c = PrometheusDestinationConfig {
-        url: format!("{base}/api/v1/write"),
-        zone_urls: Default::default(),
+        address: Address::new(format!("{base}/api/v1/write")),
         version,
         headers,
         credentials: Vec::new(),
-        tls: None,
         in_flight: 4,
         max_request_bytes,
-        buffer_bytes: *rng.pick(&[4 << 20, 64 << 20]).max(&max_request_bytes),
-        stall_after: Duration::from_secs(*rng.pick(&[5, 10, 30])),
     };
+    let stall_after = Duration::from_secs(*rng.pick(&[5, 10, 30]));
     let agent = agent_config(None, &HeldSecrets::default()).unwrap();
     let registry = Arc::new(smeltr::metrics::Metrics::new());
     let unwritten = Unwritten::new(
@@ -1420,7 +1397,7 @@ fn live_run(seed: u64, base: &str, out_of_order: bool, coverage: &mut Coverage) 
     );
     let mut d = HttpDestinationBuilder::new(RemoteWrite::new(&c).with_unwritten(unwritten))
         .with_max_request_bytes(c.max_request_bytes)
-        .with_stall_after(c.stall_after)
+        .with_stall_after(stall_after)
         .with_senders(vec![transport(&c, &[], &agent)], 1);
     let run = format!(
         "fuzz_{seed}_{}",

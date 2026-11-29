@@ -8,7 +8,7 @@ use crate::heartbeat::{self, PartitionRef};
 use crate::metrics::{Metrics, MetricsHandle};
 use crate::runtime::egress::Egress;
 use crate::runtime::handoff::{Acks, BlockCause, Ready};
-use crate::runtime::{DestinationTarget, Lane, Reader, Transform};
+use crate::runtime::{Depth, DestinationTarget, Lane, Reader, Transform};
 use crate::sync::Mutex;
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -308,14 +308,6 @@ pub(crate) fn lane_depth(threads: usize, lanes: usize) -> usize {
     1 + threads / lanes.max(1)
 }
 
-/// How far ahead of the pool one reader may run: `lane` batches of at most `batch_bytes` each for the transform
-/// threads that could be working on it, and `ack` bytes more for the acknowledgment round trip.
-struct Depth {
-    lane: usize,
-    batch_bytes: usize,
-    ack: usize,
-}
-
 /// Bytes a reader may have outstanding for the acknowledgment round trip: the largest queue among its destinations,
 /// as `queue_budget` gives it, so every queue binds before the reader does. The queues are the designed backpressure,
 /// each on its own. A destination that acknowledges only when its buffer fills or its interval ends needs its whole
@@ -356,25 +348,24 @@ struct Shared {
     kafka: Arc<crate::io::kafka::Clients>,
 }
 
-/// A reader thread for `source_id`, and the lane the pool takes its batches from. A single-worker source is read
+/// A reader thread for `config`, and the lane the pool takes its batches from. A single-worker source is read
 /// through a [`held::HeldSource`] on the same thread and lane, so it is opened only while the leader holds it here.
 fn spawn_reader(
     topology: &crate::topology::CompiledTopology,
-    source_id: SourceId,
-    source_name: &str,
-    kind: &crate::io::settings::SourceKind,
+    config: &crate::io::settings::SourceConfig,
     shared: &Shared,
     depth: Depth,
     secrets: &crate::io::secrets::HeldSecrets,
 ) -> Result<(ReaderHandle, Arc<Lane>), String> {
+    let (source_id, source_name, kind) = (config.id, config.name.as_str(), &config.kind);
     let mut source: Box<dyn crate::io::Source> = match kind.single_worker() {
         Some(place) => {
             let key = heartbeat::SourceKey {
                 source: source_name.to_string(),
                 place,
             };
-            let (kind, registry, subjects, secrets, receivers) = (
-                kind.clone(),
+            let (config, registry, subjects, secrets, receivers) = (
+                config.clone(),
                 shared.registry.clone(),
                 shared.subjects.clone(),
                 secrets.clone(),
@@ -382,15 +373,16 @@ fn spawn_reader(
             );
             Box::new(shared.held.source(
                 key,
-                Box::new(move || crate::io::build_source(&kind, &registry, &subjects, &secrets, receivers.as_ref())),
+                Box::new(move || crate::io::build_source(&config, &registry, &subjects, &secrets, receivers.as_ref())),
             ))
         }
         None => match kind {
-            crate::io::settings::SourceKind::Kafka(config) => Box::new(
-                crate::io::kafka::KafkaSource::open(config, secrets, &shared.kafka).map_err(|e| e.to_string())?,
+            crate::io::settings::SourceKind::Kafka(kafka) => Box::new(
+                crate::io::kafka::KafkaSource::open(kafka, config.tls.as_ref(), secrets, &shared.kafka)
+                    .map_err(|e| e.to_string())?,
             ),
             _ => crate::io::build_source(
-                kind,
+                config,
                 &shared.registry,
                 &shared.subjects,
                 secrets,
@@ -400,9 +392,6 @@ fn spawn_reader(
         },
     };
     source.tap_raw(shared.captures.raw_tap(source_name));
-    let destinations: Vec<crate::core::id::DestId> =
-        topology.destinations_reachable_from(source_id).into_iter().collect();
-
     let stops_last = matches!(kind, crate::io::settings::SourceKind::Metrics(_));
     let stop = Arc::new(Stop::default());
     let thread_id = format!("reader-{source_id}");
@@ -411,34 +400,19 @@ fn spawn_reader(
         ..Default::default()
     }));
 
-    let (reports, acks) = crate::runtime::handoff::reports();
-    let lane = Arc::new(Lane::new(
-        source_id,
-        Some(source_name.to_string()),
-        topology.meta_for(source_id),
-        kind.avro_writers(),
-        crate::runtime::handoff::Handoff::watched(shared.ready.clone(), depth.lane * depth.batch_bytes),
-        destinations.clone(),
-        reports,
-    ));
-    let reader = Reader::new(
-        source_id,
+    let batch_bytes = depth.batch_bytes;
+    let of = crate::runtime::LaneSource {
+        id: source_id,
+        name: Some(source_name),
         source,
-        destinations,
-        depth.lane + crate::runtime::MAX_IN_FLIGHT,
-        MetricsHandle::new(shared.registry.clone(), &thread_id),
-    )
-    .named(source_name)
-    .with_byte_budget(depth.lane * depth.batch_bytes + depth.ack)
-    .with_refusals(shared.refusals.clone())
-    .with_headers({
-        let read = topology.reads(source_id, "__source.headers");
-        let (captures, name) = (shared.captures.clone(), source_name.to_string());
-        move || read || captures.watching(&name)
-    });
+        captures: Some(&shared.captures),
+        writers: kind.avro_writers(),
+    };
+    let metrics = MetricsHandle::new(shared.registry.clone(), &thread_id);
+    let (reader, lane, acks) = crate::runtime::lane(topology, of, shared.ready.clone(), depth, metrics);
+    let reader = reader.with_refusals(shared.refusals.clone());
     let handle = crate::sync::spawn(format!("smeltr-{thread_id}"), {
         let (lane, stop, report) = (lane.clone(), stop.clone(), report.clone());
-        let batch_bytes = depth.batch_bytes;
         move || run_reader_loop(reader, lane, acks, stop, report, batch_bytes)
     })
     .map_err(|e| e.to_string())?;
@@ -507,7 +481,7 @@ pub(crate) fn deploy(
     let fitted_destinations = fitted.map(|_| &system.topology.fitted.destinations);
     let queue_budget = |d: &crate::io::settings::DestinationConfig| match (fitted, fitted_destinations) {
         (Some(f), Some(fitted)) if fitted.contains(&d.id) => f.pool.max(f.batch_bytes),
-        _ => d.kind.queue_bytes(),
+        _ => d.queue_bytes(),
     };
     let batch_bytes = fitted.map_or(TICK_MAX_BYTES, |f| f.batch_bytes);
     let borrows = |d: &crate::io::settings::DestinationConfig| {
@@ -522,29 +496,24 @@ pub(crate) fn deploy(
         //
         // A paced HTTP destination is built with as many senders as its target could use, each spawned when every
         // one it has is busy and lent from the pool.
-        let kind = match &d.kind {
+        let built = match &d.kind {
             crate::io::settings::DestinationKind::Kafka(_) if borrows(d).is_some() => {
-                let mut kind = d.kind.clone();
-                kind.set_buffer_bytes(queue_budget(d).saturating_mul(2));
-                std::borrow::Cow::Owned(kind)
+                std::borrow::Cow::Owned(crate::io::settings::DestinationConfig {
+                    buffer_bytes: queue_budget(d).saturating_mul(2),
+                    ..d.clone()
+                })
             }
-            kind if borrows(d).is_some() && memory::senders_bytes(kind) > 0 => {
-                let mut kind = kind.clone();
-                kind.set_buffer_bytes(queue_budget(d).max(kind.buffer_bytes()));
-                std::borrow::Cow::Owned(kind)
+            _ if borrows(d).is_some() && memory::senders_bytes(d) > 0 => {
+                std::borrow::Cow::Owned(crate::io::settings::DestinationConfig {
+                    buffer_bytes: queue_budget(d).max(d.buffer_bytes),
+                    ..d.clone()
+                })
             }
-            kind => std::borrow::Cow::Borrowed(kind),
+            _ => std::borrow::Cow::Borrowed(d),
         };
-        let client = crate::io::build_destination(
-            &kind,
-            d.id,
-            &d.name,
-            handle.clone(),
-            secrets,
-            topology.records.get(&d.id),
-        )
-        .map_err(|e| format!("destination {:?} could not be built: {e}", d.name))?;
-        let stage = Egress::start(d.id, &d.name, client, d.kind.stall_after(), queue_budget(d), handle)
+        let client = crate::io::build_destination(&built, handle.clone(), secrets, topology.records.get(&d.id))
+            .map_err(|e| format!("destination {:?} could not be built: {e}", d.name))?;
+        let stage = Egress::start(d.id, &d.name, client, d.stall_after, queue_budget(d), handle)
             .with_pool(ready.clone())
             .with_captures(captures.clone());
         let stage = match borrows(d) {
@@ -619,9 +588,7 @@ pub(crate) fn deploy(
     for source_cfg in &system.topology.sources {
         match spawn_reader(
             &topology,
-            source_cfg.id,
-            &source_cfg.name,
-            &source_cfg.kind,
+            source_cfg,
             &shared,
             Depth {
                 lane: depth,
@@ -748,7 +715,7 @@ pub(crate) fn deploy(
                     "reserve",
                     batch_bytes * memory::queue_charge(&d.kind),
                 ));
-                let senders = memory::starting_senders_bytes(&d.kind);
+                let senders = memory::starting_senders_bytes(d);
                 if senders > 0 {
                     ceilings.push(memory::Part::destination(d, "senders", senders));
                 }

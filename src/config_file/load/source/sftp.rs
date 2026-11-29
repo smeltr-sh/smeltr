@@ -41,13 +41,13 @@ impl SourceSpec for SftpSourceDto {
         check_listing(&self.listing, &what, errors);
     }
 
-    fn to_kind(&self, _of: &str) -> SourceKind {
+    fn to_kind(&self) -> SourceKind {
         let Self {
             unknown: _,
             directory,
             access,
             framing,
-            encoding,
+            encoding: _,
             read: _,
             listing,
         } = self;
@@ -59,9 +59,7 @@ impl SourceSpec for SftpSourceDto {
                 }),
                 listing,
             ),
-            None,
             framing,
-            encoding,
         )
     }
 
@@ -98,7 +96,7 @@ impl SourceSpec for SftpSourceDto {
     }
 
     fn encoding(&self) -> Encoding {
-        Encoding::for_label(&self.encoding.0).unwrap_or_default()
+        self.encoding.encoding()
     }
 
     fn framing(&self) -> Option<&FramingSettingsDto> {

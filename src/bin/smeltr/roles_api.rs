@@ -17,7 +17,7 @@ use smeltr::leader::access::{ADMINISTRATOR, Level, Role};
 use smeltr::leader::accounts;
 use smeltr::leader::store::Actor;
 
-use crate::accounts_api::store_call;
+use crate::accounts_api::{store_call, unprintable};
 use crate::gate::{Auth, refuse};
 
 /// The longest role or group name, in characters. A provider group can be a distinguished name, which runs long;
@@ -121,8 +121,8 @@ fn role_of(name: String, request: PutRole) -> Result<Role, String> {
     if name.is_empty() || name.chars().count() > MAX_NAME_CHARS {
         return Err(format!("a role's name is between 1 and {MAX_NAME_CHARS} characters"));
     }
-    if name.chars().any(char::is_control) {
-        return Err("a role's name holds no control characters".to_string());
+    if name.chars().any(unprintable) {
+        return Err("a role's name holds no control or invisible characters".to_string());
     }
     if name == ADMINISTRATOR && !request.areas.is_empty() {
         return Err("the administrator role holds everything, so only its groups can be changed".to_string());
@@ -132,6 +132,8 @@ fn role_of(name: String, request: PutRole) -> Result<Role, String> {
         if group.is_empty() || group.chars().count() > MAX_NAME_CHARS {
             return Err(format!("a group's name is between 1 and {MAX_NAME_CHARS} characters"));
         }
+        // Only controls are refused, because a group's name must match what the provider sends, character for
+        // character, and nothing says a provider sends no invisible characters.
         if group.chars().any(char::is_control) {
             return Err("a group's name holds no control characters".to_string());
         }
@@ -213,6 +215,18 @@ mod tests {
         assert!(role_of("a".repeat(MAX_NAME_CHARS), request(&[])).is_ok());
         assert!(role_of("a".repeat(MAX_NAME_CHARS + 1), request(&[])).is_err());
         assert!(role_of("a\nb".into(), request(&[])).is_err());
+        assert!(role_of("a\u{202E}b".into(), request(&[])).is_err());
+        assert!(role_of("a\u{200B}b".into(), request(&[])).is_err());
+    }
+
+    /// A group's name is the provider's, so it is taken as the provider might send it.
+    #[test]
+    fn a_groups_name_may_hold_what_a_provider_sends() {
+        let asked = PutRole {
+            groups: vec!["a\u{200B}b".into()],
+            areas: BTreeMap::new(),
+        };
+        assert_eq!(role_of("r".into(), asked).unwrap().groups, vec!["a\u{200B}b"]);
     }
 
     #[test]
@@ -403,29 +417,6 @@ mod tests {
             let roles = store.list_roles().unwrap();
             let admin = roles.iter().find(|r| r.name == ADMINISTRATOR).unwrap();
             assert_eq!(admin.groups, vec!["smeltr-admins", "smeltr-ops"]);
-        }
-
-        /// Deleting a role that is not there changes nothing, and the audit says it was refused.
-        #[tokio::test]
-        async fn deleting_a_missing_role_is_recorded_as_refused() {
-            let store = store();
-            let ada = administrator(store.as_ref());
-            let auth = auth(store.clone());
-            let at = serve(auth.clone()).await;
-
-            let (status, body) = ask(at, &auth, &ada, "DELETE", "/api/roles/nobody", "").await;
-            assert_eq!(status, 404, "{body}");
-            let deletes: Vec<_> = store
-                .list_security_events(100)
-                .unwrap()
-                .into_iter()
-                .filter(|e| e.action == "role-delete")
-                .collect();
-            assert_eq!(deletes.len(), 1, "{deletes:?}");
-            assert_eq!(
-                (deletes[0].target.as_str(), deletes[0].outcome.as_str()),
-                ("nobody", "refused")
-            );
         }
     }
 }

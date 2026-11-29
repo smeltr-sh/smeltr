@@ -1685,11 +1685,14 @@ impl Compiler<'_> {
             return None;
         }
         let DataType::Array(element_ty) = iterable_ir.ty.clone() else {
-            self.err(
-                Some(id),
-                "`for...of` needs a literal array (e.g. `[1, 2, 3]`) or a field \
-                 of a declared `Array` type — this is neither (a dynamically-typed \
-                 field included: declare its type on the parser that produces it)",
+            self.errors.push(
+                CompileError::new(
+                    Some(id),
+                    "`for...of` needs a literal array (e.g. `[1, 2, 3]`) or a field \
+                     of a declared `Array` type — this is neither (a dynamically-typed \
+                     field included: declare its type on the parser that produces it)",
+                )
+                .at(Some(iterable.span)),
             );
             return None;
         };
@@ -3924,10 +3927,12 @@ impl Compiler<'_> {
         // By the name the user wrote: two `let`s of one name are two locals once the inliner renames them.
         let mut names: Vec<std::borrow::Cow<str>> = Vec::new();
         for stmt in stmts {
-            if let Stmt::Let { name, .. } = stmt {
+            if let Stmt::Let { name, name_span, .. } = stmt {
                 let name = crate::expr::inline::user_names(name);
                 if names.contains(&name) {
-                    self.err(Some(id), format!("`{name}` is already declared in this code block"));
+                    let message = format!("`{name}` is already declared in this code block");
+                    self.errors
+                        .push(CompileError::new(Some(id), message).at(Some(*name_span)));
                     return;
                 }
                 names.push(name);
@@ -3950,8 +3955,18 @@ impl Compiler<'_> {
         self.scope_marks.pop();
     }
 
-    /// Compile one statement under `here`'s guard.
+    /// Compile one statement under `here`'s guard. An error with no place of its own takes the statement's.
     fn statement(&mut self, stmt: &Stmt, here: Here) {
+        let before = self.errors.len();
+        self.statement_parts(stmt, here);
+        if let Some(head) = stmt.head_span() {
+            for e in self.errors[before..].iter_mut().filter(|e| e.span.is_none()) {
+                e.span = Some(head);
+            }
+        }
+    }
+
+    fn statement_parts(&mut self, stmt: &Stmt, here: Here) {
         let Here { guard, id } = here;
         // A caught exception is read, never written: `throw` gives back what its `catch` took.
         let written: Vec<&String> = match stmt {
@@ -4631,7 +4646,19 @@ impl Compiler<'_> {
                     let before = self.errors.len();
                     match parse(src, Some(id)) {
                         Ok(value) => {
-                            self.code(&[Stmt::write(target.clone(), value)], here);
+                            // The target is a setting of its own, with no place in `expr`, so it is given an empty
+                            // span that no part of `expr` has; an error at that span is the target's.
+                            let at_target = Span::default();
+                            let assign = Stmt::Assign {
+                                target: target.clone(),
+                                target_span: at_target,
+                                value,
+                                typed: false,
+                            };
+                            self.code(&[assign], here);
+                            for e in self.errors[before..].iter_mut().filter(|e| e.span == Some(at_target)) {
+                                (e.field, e.span) = (Some("target"), None);
+                            }
                         }
                         Err(e) => self.errors.push(e),
                     }
@@ -5404,6 +5431,65 @@ mod tests {
         };
         f.filter = Some("x ==".into());
         assert_eq!(only(&filtered).0, Some("filter"));
+    }
+
+    /// A type error underlines the innermost expression that raised it, not the whole text.
+    #[test]
+    fn a_type_error_underlines_the_expression_at_fault() {
+        let at_fault = |p: &PipelineConfig, text: &str| {
+            let errs = compile(p, &SourceMeta::NONE).unwrap_err();
+            assert_eq!(errs.len(), 1, "{errs:?}");
+            let span = errs[0].span.unwrap_or_else(|| panic!("no span: {}", errs[0].message));
+            text[span.start as usize..span.end as usize].to_string()
+        };
+        for (body, fault) in [
+            ("x = 1;\ny = \"a\" - 2;", "\"a\" - 2"),
+            ("y = 1 + nope(2);", "nope(2)"),
+            ("y = [1, 2][\"k\"];", "[1, 2][\"k\"]"),
+            ("for (let v of [1]) { y = v - \"x\"; }", "v - \"x\""),
+            ("function f(a) { return a - \"x\"; }\ny = f(1);", "a - \"x\""),
+        ] {
+            assert_eq!(at_fault(&code_pipeline(body), body), fault, "{body}");
+        }
+        assert_eq!(
+            at_fault(&eval_pipeline(&[("y", "1 + nope(2)")]), "1 + nope(2)"),
+            "nope(2)"
+        );
+    }
+
+    /// An error about a statement, rather than one of its expressions, underlines the name it writes or the
+    /// condition it tests.
+    #[test]
+    fn a_statement_error_underlines_its_name_or_condition() {
+        let at_fault = |body: &str| {
+            let errs = compile(&code_pipeline(body), &SourceMeta::NONE).unwrap_err();
+            assert_eq!(errs.len(), 1, "{errs:?}");
+            let span = errs[0].span.unwrap_or_else(|| panic!("no span: {}", errs[0].message));
+            body[span.start as usize..span.end as usize].to_string()
+        };
+        for (body, fault) in [
+            ("x = null;", "x"),
+            ("y = 1;\ny = \"s\";", "y"),
+            ("let a = 1;\nlet a = 2;", "a"),
+            ("if (1) { y = 1; }", "1"),
+            ("for (let v of 3) { y = v; }", "3"),
+            ("unroll(nope, false);", "unroll(nope, false)"),
+        ] {
+            assert_eq!(at_fault(body), fault, "{body}");
+        }
+    }
+
+    /// An error about an assignment's target is the target setting's, not the expression's.
+    #[test]
+    fn an_error_about_an_eval_target_is_the_targets() {
+        let errs = compile(&eval_pipeline(&[("__inlx", "1 + 2")]), &SourceMeta::NONE).unwrap_err();
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert_eq!(
+            (errs[0].field, errs[0].span),
+            (Some("target"), None),
+            "{}",
+            errs[0].message
+        );
     }
 
     /// Two assignments can share a target -- `Eval` clobbers-always, so a reassignment is ordinary -- and only one

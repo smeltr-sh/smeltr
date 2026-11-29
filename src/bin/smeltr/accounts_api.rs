@@ -5,12 +5,13 @@
 //! never from the body: a caller naming themselves in JSON is naming nothing.
 //!
 //! An account signs in with a password, through an OpenID provider, or with a key (`key_accounts_api`). A local
-//! account is an administrator. An OIDC account holds what its roles give (`roles_api`), which the roster reports
-//! beside it. A key account holds the roles it is given here, or everything when it is made an administrator.
+//! account holds the roles it is given here. An OIDC account holds the roles its provider's groups give it
+//! (`roles_api`), which the roster reports beside it. A key account holds the roles it is given here, or
+//! everything when it is made an administrator.
 
 use axum::Json;
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 
 use std::time::Duration;
@@ -330,14 +331,14 @@ pub async fn patch_account(
             Ok(name) => name,
             Err(why) => return refuse(StatusCode::UNPROCESSABLE_ENTITY, why),
         };
+        let event = accounts::event_for(&actor, "account-rename", &id, "ok");
         let store = auth.store.clone();
         let target = id.clone();
-        match store_call(move || store.set_display_name(&target, &name)).await {
+        match store_call(move || store.set_display_name(&target, &name, &event)).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => return account_error(e),
             Err(response) => return *response,
         }
-        accounts::record(auth.store.as_ref(), &actor, "account-rename", &id, "ok");
     }
 
     if let Some(enabled) = request.enabled {
@@ -462,32 +463,6 @@ pub async fn delete_account(
     Envelope::ok(serde_json::json!({})).into_response()
 }
 
-/// `GET /api/security-events`: what has happened to accounts, newest first.
-pub async fn list_security_events(State(auth): State<Auth>, headers: HeaderMap) -> Response {
-    let _ = headers;
-    const LIMIT: usize = 500;
-    let store = auth.store.clone();
-    match store_call(move || store.list_security_events(LIMIT)).await {
-        Ok(events) => {
-            let events: Vec<_> = events
-                .into_iter()
-                .map(|e| {
-                    serde_json::json!({
-                        "id": e.id,
-                        "at": e.at,
-                        "actor": e.actor,
-                        "action": e.action,
-                        "target": e.target,
-                        "outcome": e.outcome,
-                    })
-                })
-                .collect();
-            Envelope::ok(serde_json::json!({ "events": events })).into_response()
-        }
-        Err(response) => *response,
-    }
-}
-
 /// A display name, checked. `Err` carries the sentence to answer with.
 ///
 /// Unicode is fine -- it is what a person is called. What delimits a git author line is not: a name reaches
@@ -497,13 +472,20 @@ pub fn display_name(raw: &str) -> Result<String, &'static str> {
     if trimmed.is_empty() || trimmed.chars().count() > 128 {
         return Err("a display name is between 1 and 128 characters");
     }
-    if trimmed.chars().any(|c| c.is_control()) {
-        return Err("a display name holds no control characters");
+    if trimmed.chars().any(unprintable) {
+        return Err("a display name holds no control or invisible characters");
     }
     if trimmed.contains(['<', '>']) {
         return Err("a display name holds no angle brackets");
     }
     Ok(trimmed.to_string())
+}
+
+/// A character that shows nothing of its own: a control, or one that only steers how the text around it is laid
+/// out. A right-to-left override in a name would make the roster show something other than it holds.
+pub(crate) fn unprintable(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}')
 }
 
 #[cfg(test)]
@@ -518,8 +500,8 @@ mod tests {
 
     /// A newline in a display name would end the author line of a commit and start whatever came next.
     #[test]
-    fn a_display_name_holds_no_control_characters() {
-        for bad in ["a\nb", "a\rb", "a\tb", "a\u{0}b"] {
+    fn a_display_name_holds_no_control_or_invisible_characters() {
+        for bad in ["a\nb", "a\rb", "a\tb", "a\u{0}b", "a\u{202E}b", "a\u{200B}b"] {
             assert!(display_name(bad).is_err(), "{bad:?}");
         }
     }
@@ -667,9 +649,9 @@ pub async fn put_session_settings(
     // enforce one pair while the store, and the next restart, held the other.
     let _ordered = auth.settings_writes.lock().await;
 
-    // Durable first, carrying the audit row in the same transaction: a leader that enforced a deadline it would
-    // forget on restart is the outcome worth avoiding, and a change to how long a session lives must not land
-    // without the row saying who made it.
+    // Durable first, with its security event logged once the write commits: a leader that enforced a deadline it
+    // would forget on restart is the outcome worth avoiding, and a change to how long a session lives must not land
+    // without a line saying who made it.
     let event = accounts::event_for(
         &actor,
         "session-timeouts",

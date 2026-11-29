@@ -15,7 +15,7 @@ use smeltr::io::framing::Framing;
 use smeltr::io::line_breaker::LineBreaker;
 use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
-    HecReceiverConfig, HttpReceiverConfig, Receiver, ReceiverConfig, SecretRef, SourceKind, Tls,
+    HecReceiverConfig, HttpReceiverConfig, Receiver, ReceiverConfig, SecretRef, SourceConfig, SourceKind, Tls,
 };
 use smeltr::io::{CommitMap, Source, SourceRecord, TopicPartition, build_source};
 use smeltr::plan::fields::Signal;
@@ -41,9 +41,18 @@ fn token() -> SecretRef {
 }
 
 fn open(config: ReceiverConfig, secrets: &HeldSecrets) -> Box<dyn Source> {
+    open_under(config, None, secrets)
+}
+
+/// `config` serving `tls`.
+fn open_under(config: ReceiverConfig, tls: Option<Tls>, secrets: &HeldSecrets) -> Box<dyn Source> {
     let registry = Arc::new(smeltr::metrics::Metrics::new());
     let subjects = Arc::new(smeltr::metrics::Subjects::default());
-    build_source(&SourceKind::Receiver(config), &registry, &subjects, secrets, None).expect("opens")
+    let source = SourceConfig {
+        tls,
+        ..crate::harness::source(SourceKind::Receiver(config))
+    };
+    build_source(&source, &registry, &subjects, secrets, None).expect("opens")
 }
 
 fn receiver(listen: SocketAddr, framing: Framing) -> Box<dyn Source> {
@@ -62,7 +71,6 @@ fn receiver_answering(listen: SocketAddr, framing: Framing, answer_after_deliver
             }),
             listen,
             tokens: vec![("ci".into(), token())],
-            tls: None,
             max_request_bytes: 1024,
             answer_after_delivery,
             connections: Default::default(),
@@ -323,7 +331,7 @@ fn a_receiver_with_authorities_admits_only_a_sender_they_vouch_for() {
         chain: Some(pki.server.0.clone()),
     }]);
     let at = free_loopback();
-    let mut source = open(
+    let mut source = open_under(
         ReceiverConfig {
             receiver: Receiver::Http(HttpReceiverConfig {
                 path: "/ingest".into(),
@@ -331,18 +339,18 @@ fn a_receiver_with_authorities_admits_only_a_sender_they_vouch_for() {
             }),
             listen: at,
             tokens: Vec::new(),
-            tls: Some(Tls {
-                of: "source \"receiver\"".into(),
-                certificate: Some("receiver".into()),
-                authorities: Some(pki.ca.clone()),
-                trust_public: false,
-                side: smeltr::io::trust::Side::Server,
-                senders: Default::default(),
-            }),
             max_request_bytes: 1024,
             answer_after_delivery: true,
             connections: Default::default(),
         },
+        Some(Tls {
+            of: "source \"receiver\"".into(),
+            certificate: Some("receiver".into()),
+            authorities: Some(pki.ca.clone()),
+            trust_public: false,
+            side: smeltr::io::trust::Side::Server,
+            senders: Default::default(),
+        }),
         &secrets,
     );
 
@@ -379,7 +387,6 @@ fn hec_receiver(listen: SocketAddr) -> Box<dyn Source> {
             }),
             listen,
             tokens: vec![("forwarder".into(), token()), ("vector".into(), acker)],
-            tls: None,
             max_request_bytes: 4096,
             answer_after_delivery: true,
             connections: Default::default(),
@@ -617,7 +624,6 @@ fn otlp_receiver_of(listen: SocketAddr, signal: Signal, max_request_bytes: usize
             receiver: Receiver::Otlp(signal),
             listen,
             tokens: vec![("collector".into(), token())],
-            tls: None,
             max_request_bytes,
             answer_after_delivery: true,
             connections: Default::default(),
@@ -864,8 +870,7 @@ fn otlp_protobuf(at: SocketAddr, body: &[u8]) -> (u16, Vec<u8>) {
 }
 
 /// An export is held to what it holds once decoded, not to its body: two bytes on the wire are an empty log record of
-/// a hundred and more once decoded. Past what a request decodes within, it is not decoded, and is one record that says
-/// why.
+/// a hundred and more once decoded. Past what a request decodes within, it is refused with 413 before it is taken.
 #[test]
 fn an_otlp_export_is_held_to_what_it_holds_decoded() {
     use otlp_messages::*;
@@ -875,11 +880,10 @@ fn an_otlp_export_is_held_to_what_it_holds_decoded() {
     let mut source = otlp_receiver_reading(at, 64 << 20);
     let empty = export(0, vec![LogRecord::default(); 1_000_000]).encode_to_vec();
     assert!(empty.len() < 3 << 20, "{} bytes on the wire", empty.len());
-    let sent = std::thread::spawn(move || otlp_protobuf(at, &empty).0);
+    let (status, answer) = otlp_protobuf(at, &empty);
+    assert_eq!(status, 413);
+    assert!(String::from_utf8_lossy(&answer).contains("while it is decoded"));
     let meta = smeltr::plan::fields::SourceMeta::OTLP_LOGS;
-    let why = undecoded(&mut source, &meta);
-    assert!(why.contains("while it is decoded"), "{why}");
-    assert_eq!(sent.join().unwrap(), 200);
 
     // Its records share a large resource rather than each holding a copy of it.
     let fits = export(1 << 20, vec![LogRecord::default(); 1000]).encode_to_vec();
@@ -1282,7 +1286,6 @@ fn prometheus_receiver_reading(listen: SocketAddr, max_request_bytes: usize) -> 
             receiver: Receiver::Prometheus,
             listen,
             tokens: vec![("prometheus".into(), token())],
-            tls: None,
             max_request_bytes,
             answer_after_delivery: true,
             connections: Default::default(),
@@ -2039,8 +2042,8 @@ fn remote_write_metadata_is_a_record_of_each_metric_family() {
 }
 
 /// A histogram whose buckets do not add up, or is not one, keeps its request from decoding, which is one record that
-/// says why; and one whose spans lie far apart is held at what its buckets hold dense, so a few bytes sent do not
-/// decode as too large rather than made.
+/// says why; and one whose spans lie far apart is held at what its buckets hold dense, so a few bytes sent are refused
+/// 413 as too large rather than made.
 #[test]
 fn a_histogram_that_does_not_add_up_or_does_not_fit_does_not_decode() {
     use remote_write::{Histogram, series, span};
@@ -2178,7 +2181,10 @@ fn a_histogram_that_does_not_add_up_or_does_not_fit_does_not_decode() {
         positive_deltas: vec![1, 0],
         ..Default::default()
     };
-    let answer = send(far_apart);
+    let mut s = series(&[("__name__", "latency")], &[(1.0, 1)]);
+    s.histograms.push(far_apart);
+    let (status, answer) = remote_write_request(at, REMOTE_WRITE, &remote_write::body(vec![s]));
+    assert_eq!(status, 413, "{answer}");
     assert!(answer.contains("decodes within"), "{answer}");
     assert!(
         source
@@ -2319,7 +2325,6 @@ fn elastic_receiver_reading(listen: SocketAddr, max_request_bytes: usize) -> Box
             receiver: Receiver::Elastic,
             listen,
             tokens: vec![("shippers".into(), token()), ("beats".into(), keyed)],
-            tls: None,
             max_request_bytes,
             answer_after_delivery: true,
             connections: Default::default(),
@@ -2667,4 +2672,55 @@ fn a_bulk_request_too_large_to_answer_is_refused() {
             .unwrap()
             .is_empty()
     );
+}
+
+/// A request is counted polled as the records it decodes into, as unmatched counts them, so what no route took over what
+/// was polled is a share of the same records.
+#[test]
+fn a_requests_records_are_counted_polled_as_unmatched_counts_them() {
+    use remote_write::series;
+    use smeltr::core::buffer::MemoryBudget;
+    use smeltr::core::id::SourceId;
+    use smeltr::io::settings::SourceMetas;
+    use smeltr::metrics::{MetricValue, Metrics, MetricsHandle};
+    use smeltr::plan::config::OnException;
+
+    let at = free_loopback();
+    let metas = SourceMetas::from([(
+        SourceId::new(0),
+        smeltr::plan::fields::SourceMeta::prometheus_receiver(),
+    )]);
+    let mut on_exception = OnException::default();
+    on_exception.answers[smeltr::core::error::ExceptionKind::Unmatched.index()] = smeltr::plan::config::Answer::Drop;
+    let topology = smeltr::topology::compile_topology_with(&[], &[], on_exception, &metas).expect("topology compiles");
+    let metrics = Arc::new(Metrics::new());
+    let mut worker = crate::harness::tick::TickDriver::new(
+        SourceId::new(0),
+        prometheus_receiver_reading(at, 1 << 20),
+        topology,
+        Vec::new(),
+        MemoryBudget::unlimited(),
+        MetricsHandle::new(metrics.clone(), "t0"),
+    );
+    let body = remote_write::body(vec![series(&[("__name__", "up")], &[(1.0, 1), (2.0, 2), (3.0, 3)])]);
+    let sent = std::thread::spawn(move || remote_write_request(at, REMOTE_WRITE, &body).0);
+    let counted = |name: &str| -> u64 {
+        (metrics.snapshot().iter())
+            .filter(|s| s.key.name == name)
+            .map(|s| match s.value {
+                MetricValue::Counter(n) => n,
+                _ => 0,
+            })
+            .sum()
+    };
+    wait_until(
+        "the request's records are counted unmatched",
+        Duration::from_secs(10),
+        || {
+            worker.tick(100, 1 << 20, Duration::from_millis(10)).unwrap();
+            counted("smeltr_rows_unmatched_total") == 3
+        },
+    );
+    assert_eq!(counted("smeltr_rows_polled_total"), 3, "one request, three records");
+    assert_eq!(sent.join().unwrap(), 202);
 }

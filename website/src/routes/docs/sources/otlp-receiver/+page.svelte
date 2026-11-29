@@ -61,8 +61,9 @@ export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer%20$OTEL_TOKEN"`;
   <h1>OTLP receiver</h1>
   <p class="lede">
     Takes one signal OpenTelemetry exporters send over OTLP to its port, logs, metrics or traces:
-    over HTTP, as protobuf or JSON, and over gRPC. It answers each export once every destination has
-    its records.
+    over HTTP, as protobuf or JSON, and over gRPC. By default it answers each export as soon as it
+    is received. With <code>answerAfterDelivery</code> on, it answers only once every destination has
+    the export's records.
   </p>
   <p>
     Receivers of different signals may share one port. Each signal is records of its own fields,
@@ -84,7 +85,7 @@ export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer%20$OTEL_TOKEN"`;
   <ProductScreenshot
     source="otlp-receiver-source-form"
     height={2000}
-    crop={{ x: 608, y: 552, width: 1664, height: 896 }}
+    crop={{ x: 608, y: 424, width: 1664, height: 1152 }}
     alt="The OTLP receiver form on the Sources page: id otel-logs, port 4318, signal logs, no tokens yet."
     caption="The same source in the Sources page's add dialog, before you add its token and certificate."
   />
@@ -257,18 +258,23 @@ export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer%20$OTEL_TOKEN"`;
 
   <h2 id="answers">What it answers</h2>
   <p>
-    The receiver answers success only once every destination has the export's records, so an
-    exporter that retries an unanswered export loses nothing. Each refusal below carries an OTLP <code
-      >Status</code
-    >
-    whose message says why. The receiver takes an export whole or refuses it whole. Over gRPC, the same
-    answers are
+    The receiver answers success as soon as an export is received, so the exporter never waits on a
+    destination. If the worker crashes before its records are delivered, they are lost. With
+    <code>answerAfterDelivery</code> on, it answers success only once every destination has the
+    export's records, so an exporter that retries an unanswered export loses nothing. Each refusal
+    below carries an OTLP <code>Status</code>
+    whose message says why. The receiver takes an export whole or refuses it whole. An export whose body
+    does not read as an OTLP export of the receiver's signal is answered as success and becomes one record
+    that is <code>Unparsable</code>, with the reason. Routes →
+    <a href="/docs/routing/exceptions">Exceptions</a> → <code>Unparsable</code> decides what happens
+    to it. Over gRPC, the same answers are
     <a href="#grpc">gRPC status codes</a>.
   </p>
   <dl>
     <dt><strong>200</strong></dt>
     <dd>
-      Every destination has the export's records. The body is an empty
+      The export is received. With <code>answerAfterDelivery</code> on, every destination has its
+      records. The body is an empty
       <code>Export*ServiceResponse</code>, <code>{'{}'}</code> in JSON.
     </dd>
     <dt><strong>503</strong>, with <code>Retry-After</code></dt>
@@ -283,7 +289,10 @@ export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer%20$OTEL_TOKEN"`;
       one the receiver does not hold.
     </dd>
     <dt><strong>400</strong></dt>
-    <dd>The body is not an OTLP export of the receiver's signal. An exporter may drop it.</dd>
+    <dd>
+      The body broke off, or does not decompress as its <code>Content-Encoding</code> says. An exporter
+      may drop it.
+    </dd>
     <dt><strong>413</strong></dt>
     <dd>
       The body, or what it inflates to, is larger than <code>maxRequestBytes</code>, or its records
@@ -300,7 +309,7 @@ export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer%20$OTEL_TOKEN"`;
   </dl>
 
   <p id="grpc">
-    Over gRPC, an export is answered <code>OK</code> once every destination has it, with an empty
+    Over gRPC, an export is answered <code>OK</code> when HTTP would answer 200, with an empty
     <code>Export*ServiceResponse</code>. A refusal is <code>UNAVAILABLE</code> where HTTP says 503,
     which an exporter may send again; <code>UNAUTHENTICATED</code> where it says 401;
     <code>INVALID_ARGUMENT</code> where it says 400, 413 or 415, which an exporter may drop; and
@@ -362,7 +371,7 @@ export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer%20$OTEL_TOKEN"`;
   <h2 id="verify">Verify</h2>
   <p>
     POST an export you can recognize, as in the <a href="#example">example</a>. The receiver answers
-    200 with <code>{'{}'}</code> once every destination has it. Then find it at the destination.
+    200 with <code>{'{}'}</code> once it is received. Then find it at the destination.
   </p>
 
   <h2 id="troubleshooting">Troubleshooting</h2>

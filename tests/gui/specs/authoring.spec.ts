@@ -299,10 +299,15 @@ test('A1: a viewer captures a deployed source from the map and downloads it', as
   await expect(captured.getByRole('button', { name: 'Save sample' })).toHaveCount(0);
   await expect(captured.getByLabel('Save as')).toHaveCount(0);
 
-  const { events } = await api.get('/api/security-events');
-  expect(
-    events.map((e: { action: string; target: string }) => `${e.action} ${e.target}`),
-  ).toContain('capture-start default: source own-metrics as deployed');
+  // The leader writes its own logs into its store about once a second.
+  const recorded = async () => {
+    const { rows } = await api.get('/api/logs?class=api&type=recorded&typeExact=true&limit=1000');
+    return rows.map((row: { fields: [string, { value: unknown }][] }) => {
+      const field = Object.fromEntries(row.fields.map(([name, { value }]) => [name, value]));
+      return `${field.action} ${field.subject}`;
+    });
+  };
+  await expect.poll(recorded).toContain('capture-start default: source own-metrics as deployed');
   await captured.getByRole('button', { name: 'Use these records' }).click();
   await expect(captured).toBeHidden();
 
@@ -3150,8 +3155,8 @@ test('A10: a MySQL source takes its own port, and a Run that cannot connect says
   await expect(dialog.getByRole('button', { name: 'Add', exact: true })).toBeDisabled();
 });
 
-// A10, sources and destinations from a form. Receivers share one form: a port and tokens, and under Advanced where
-// they listen and how large a request they read. HTTP adds its path and records; a HEC token its acknowledgement.
+// A10, sources and destinations from a form. Receivers share one form: a port and tokens. HTTP adds its path and
+// framing; a HEC token its acknowledgement.
 test('A10: HTTP, HEC, OTLP, Prometheus and Elasticsearch receivers are added from their forms and saved as the leader accepts them', async ({
   admin,
   leader,
@@ -3325,7 +3330,7 @@ test('A10: S2S and syslog receivers show as receivers, and a syslog receiver edi
   const draft = admin.locator('.chip-draft');
   await draft.fill('192.168.0.0/16');
   await draft.press('Enter');
-  await admin.getByRole('button', { name: /^Advanced(?! TLS)/ }).click();
+  await admin.getByRole('button', { name: /^TLS\b/ }).click();
   const certificate = admin.getByRole('combobox', { name: /^server certificate/ });
   await expect(certificate).toBeVisible();
   const lineBreaker = admin.getByRole('textbox', { name: 'line breaker' });
@@ -3341,6 +3346,7 @@ test('A10: S2S and syslog receivers show as receivers, and a syslog receiver edi
   await admin.getByRole('combobox', { name: /^transport/ }).selectOption('udp');
   await expect(certificate).toBeHidden();
   await expect(lineBreaker).toBeHidden();
+  await admin.getByRole('button', { name: /^Limits\b/ }).click();
   await expect(admin.getByRole('textbox', { name: /^message size/ })).toBeVisible();
   await admin.getByRole('button', { name: 'Save', exact: true }).click();
   await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
@@ -3400,9 +3406,9 @@ test('A10: a socket receiver is cut by the framing its form chooses, and over UD
   await expect(admin.getByText(/each datagram is one record, without TLS/)).toBeVisible();
   await admin.screenshot({ path: test.info().outputPath('socket-transport-help.png') });
   await admin.keyboard.press('Escape');
-  // Under Advanced, the connections it holds: as many as the worker allows unless tightened, with no cap per sender
+  // Under Limits, the connections it holds: as many as the worker allows unless tightened, with no cap per sender
   // and no idle timeout.
-  await admin.getByRole('button', { name: /^Advanced(?! TLS)/ }).click();
+  await admin.getByRole('button', { name: /^Limits\b/ }).click();
   const maxConnections = admin.getByRole('spinbutton', { name: /^max connections(?! per)/ });
   await expect(maxConnections).toHaveValue('');
   await expect(maxConnections).toHaveAttribute('placeholder', 'as the worker allows');
@@ -3751,6 +3757,74 @@ test('A10: an Elasticsearch ID field starts empty, with __destination.id as its 
   expect(saved.config.destinations).toEqual([
     { id: 'computed', ...common },
     { id: 'keyed', ...common, idField: 'event.id', action: 'index' },
+  ]);
+});
+
+// A10, sources and destinations from a form. Elasticsearch and Splunk HEC compress each request as an HTTP destination
+// does: gzip under Advanced, at a level.
+test('A10: Elasticsearch and Splunk HEC send each request gzipped', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  await api.post('/api/secrets', {
+    name: 'hec-token',
+    custody: 'leader-stored',
+    description: 'the main index',
+    value: '00000000-0000-0000-0000-000000000001',
+  });
+
+  await goto(admin, leader, '#/build/destinations');
+  await admin.getByRole('button', { name: '+ Add destination' }).click();
+  let dialog = admin.getByRole('dialog');
+  await dialog.getByRole('button', { name: 'Elasticsearch', exact: true }).click();
+  await dialog.getByRole('textbox', { name: /^id$/ }).fill('search');
+  await dialog.getByRole('textbox', { name: 'url' }).fill('https://es.example.com:9200');
+  await dialog.getByRole('textbox', { name: 'default index' }).fill('logs');
+  await dialog.getByRole('button', { name: /^Advanced(?! TLS)/ }).click();
+  const esCompression = dialog.getByRole('combobox', { name: /^compression/ });
+  await expect(esCompression.locator('option')).toHaveText(['none', 'gzip']);
+  await expect(dialog.getByRole('slider', { name: /^compression level/ })).toHaveCount(0);
+  await esCompression.selectOption('gzip');
+  await expect(dialog.getByRole('slider', { name: 'compression level: 1' })).toBeVisible();
+  await dialog.getByRole('slider', { name: /^compression level/ }).fill('3');
+  await expect(dialog.getByRole('slider', { name: 'compression level: 3' })).toBeVisible();
+  await dialog.screenshot({ path: test.info().outputPath('elasticsearch-compression.png') });
+  await dialog.getByRole('button', { name: 'Add', exact: true }).click();
+  await expect(dialog).toBeHidden();
+
+  await admin.getByRole('button', { name: '+ Add destination' }).click();
+  dialog = admin.getByRole('dialog');
+  await dialog.getByRole('button', { name: 'Splunk HEC', exact: true }).click();
+  await dialog.getByRole('textbox', { name: /^id$/ }).fill('splunk');
+  await dialog.getByRole('textbox', { name: 'url' }).fill('https://splunk.example.com:8088');
+  await dialog.getByRole('combobox', { name: 'token source' }).selectOption('hec-token');
+  await dialog.getByRole('button', { name: /^Advanced(?! TLS)/ }).click();
+  await dialog.getByRole('combobox', { name: /^compression/ }).selectOption('gzip');
+  await expect(dialog.getByRole('slider', { name: 'compression level: 1' })).toBeVisible();
+  await dialog.screenshot({ path: test.info().outputPath('splunk-hec-compression.png') });
+  await dialog.getByRole('button', { name: 'Add', exact: true }).click();
+  await expect(dialog).toBeHidden();
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+
+  const saved = await api.get(`/api/areas/shared${ON}`);
+  expect(saved.config.destinations).toEqual([
+    {
+      id: 'search',
+      type: 'elasticsearch',
+      url: 'https://es.example.com:9200',
+      defaultIndex: 'logs',
+      compression: 'gzip',
+      compressionLevel: 3,
+    },
+    {
+      id: 'splunk',
+      type: 'splunkHec',
+      url: 'https://splunk.example.com:8088',
+      token: { secret: 'hec-token', version: 1 },
+      compression: 'gzip',
+    },
   ]);
 });
 

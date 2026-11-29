@@ -29,8 +29,8 @@ use rcgen::{
 };
 use time::OffsetDateTime;
 
-use super::private_file;
 use super::store::{Issued, Kept, Store};
+use crate::disk::{self, Readers, write_whole};
 
 /// The authority's certificate. The file an operator copies to every worker.
 pub const CA_CERT: &str = "ca.pem";
@@ -107,7 +107,7 @@ pub struct Entry {
 /// Where the list cannot hold the leader's own entry because the secrets encryption key is lost, a start serves a
 /// certificate it issues and holds in memory only, so an admin can reach the page that regenerates the key.
 pub fn ensure(dir: &Path, sans: Vec<String>, validity: Duration, required: &[String]) -> Result<Materials, String> {
-    private_file::create_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    disk::create_private_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     recover_rotation(dir)?;
     let _replacing = changing();
     let (own, authority_created) = match own_entry(dir, &sans, validity) {
@@ -421,7 +421,7 @@ pub(crate) fn signing_root_fingerprint(dir: &Path) -> Result<String, String> {
 fn authority_held(dir: &Path) -> Result<(Vec<u8>, String, Described), String> {
     let ca_cert_path = dir.join(CA_CERT);
     let ca_key_path = dir.join(CA_KEY);
-    private_file::check(&ca_key_path, "the certificate authority's private key")?;
+    disk::check_private(&ca_key_path, "the certificate authority's private key")?;
     let ca_pem = std::fs::read(&ca_cert_path).map_err(|e| format!("{}: {e}", ca_cert_path.display()))?;
     let ca_key_pem = std::fs::read_to_string(&ca_key_path).map_err(|e| format!("{}: {e}", ca_key_path.display()))?;
     // The root this leader signs with, not the file's first. A rotation leaves two in there, and reading the
@@ -859,7 +859,7 @@ fn write_served(dir: &Path, entry: &Entry) -> Result<(), String> {
     replaced_what_is_served(dir);
     let path = dir.join(SERVED);
     let json = serde_json::to_vec_pretty(entry).map_err(|e| e.to_string())?;
-    write_durably(&path, &json).map_err(|e| format!("{}: {e}", path.display()))
+    write_whole(&path, &json, Readers::Anyone).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Everything a list entry has to satisfy to be served. Run when it is chosen, and again at every start and at a
@@ -1147,7 +1147,7 @@ fn mint_rotation(dir: &Path, validity: Duration, deadline_millis: i64, now_ms: i
     // recoverable, and [`recover`] is where each is put right: a key nothing claims is removed, and an intent
     // whose root never reached `ca.pem` puts it there from the copy it carries.
     let next_key_path = dir.join(NEXT_CA_KEY);
-    private_file::replace(&next_key_path, key.serialize_pem().as_bytes())
+    write_whole(&next_key_path, key.serialize_pem().as_bytes(), Readers::Owner)
         .map_err(|e| format!("{}: {e}", next_key_path.display()))?;
     if let Err(e) = open(dir, &state, now_ms) {
         // A rotation whose root reached no file is one nothing can finish: promoting its key would leave
@@ -1461,7 +1461,7 @@ pub fn cut_over(dir: &Path, sans: Vec<String>, validity: Duration) -> Result<(),
                 // worker.
                 socket_agrees(dir)?;
                 let next_key_path = dir.join(NEXT_CA_KEY);
-                private_file::check(&next_key_path, "the incoming authority's private key")?;
+                disk::check_private(&next_key_path, "the incoming authority's private key")?;
                 rename_durably(&next_key_path, &dir.join(CA_KEY))?;
             }
             // The certificate before the intent. A cutover that promoted the key and then could not write a
@@ -1533,7 +1533,7 @@ fn incoming_serves(dir: &Path, state: &Rotation) -> Result<Entry, String> {
 /// nothing: a trust store is a list, and one entry of it going unused is the ordinary state of every machine.
 ///
 /// `expected_incoming` is the rotation the caller means, and it is checked here rather than trusted. A caller
-/// looks, decides and writes an audit row, and a cutover due on the deadline can run in any of those gaps: this
+/// looks, decides and logs a security event, and a cutover due on the deadline can run in any of those gaps: this
 /// is where "the rotation you asked about is not the one on disk" stops being reported as an abandonment that
 /// happened.
 pub fn abandon_rotation(dir: &Path, expected_incoming: &str) -> Result<(), Refused> {
@@ -1600,7 +1600,7 @@ pub fn cut_over_is_possible(dir: &Path) -> Result<(), Refused> {
             // A cutover fails for good on a key it cannot read, and a rotation that cannot cut over is stuck
             // rather than under way -- which is what decides whether the authority's own expiry is worth warning
             // about.
-            private_file::check(&dir.join(NEXT_CA_KEY), "the incoming authority's private key")
+            disk::check_private(&dir.join(NEXT_CA_KEY), "the incoming authority's private key")
                 .map_err(Refused::Unavailable)?;
             still_signs(&state, super::warnings::now_millis()).map_err(Refused::Conflict)
         }
@@ -1677,7 +1677,7 @@ fn retire(bundle_path: &Path, fingerprint: &str) -> Result<(), String> {
         return Ok(());
     }
     let kept = without(&bundle, fingerprint)?;
-    write_durably(bundle_path, &kept).map_err(|e| format!("{}: {e}", bundle_path.display()))?;
+    write_whole(bundle_path, &kept, Readers::Anyone).map_err(|e| format!("{}: {e}", bundle_path.display()))?;
     tracing::info!(
         name: "authority_retired", target: "enrollment",
         fingerprint = %fingerprint,
@@ -1701,7 +1701,7 @@ fn retire_overlap(dir: &Path, state: &Rotation) -> Result<(), String> {
 /// The bundle at `bundle_path` as `serving` plus the rotation's incoming root, written whole.
 fn publish_bundle(bundle_path: &Path, serving: &[u8], state: &Rotation) -> Result<(), String> {
     let bundle = with_incoming(serving, state)?;
-    write_durably(bundle_path, &bundle).map_err(|e| format!("{}: {e}", bundle_path.display()))
+    write_whole(bundle_path, &bundle, Readers::Anyone).map_err(|e| format!("{}: {e}", bundle_path.display()))
 }
 
 /// `serving` with the incoming root of `state` after it, unless it carries that root already.
@@ -1758,7 +1758,7 @@ fn without(pem: &[u8], dropping: &str) -> Result<Vec<u8>, String> {
 fn write_rotation(dir: &Path, state: &Rotation) -> Result<(), String> {
     let path = dir.join(ROTATION);
     let json = serde_json::to_vec_pretty(state).map_err(|e| format!("write {ROTATION}: {e}"))?;
-    write_durably(&path, &json).map_err(|e| format!("{}: {e}", path.display()))
+    write_whole(&path, &json, Readers::Anyone).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 fn remove_rotation(dir: &Path) -> Result<(), String> {
@@ -1772,7 +1772,7 @@ fn remove_file_durably(path: &Path) -> Result<(), String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(format!("{}: {e}", path.display())),
     }
-    warn_unsynced(path, private_file::sync_parent(path));
+    warn_unsynced(path, disk::sync_parent(path));
     Ok(())
 }
 
@@ -2043,31 +2043,10 @@ fn create_authority(cert_path: &Path, key_path: &Path, validity: Duration) -> Re
     // re-reads `ca.pem` to check, so this ordering carries it, and both writes persist their directory entry as
     // well as their contents: half a name is half an authority, and a start that finds one mints another.
     let _ = std::fs::remove_file(key_path);
-    write_durably(cert_path, cert.pem().as_bytes()).map_err(|e| format!("{}: {e}", cert_path.display()))?;
-    private_file::replace(key_path, key.serialize_pem().as_bytes()).map_err(|e| format!("{}: {e}", key_path.display()))
-}
-
-/// Writes `path` and waits for the disk to have it. A plain write returns once the kernel has the bytes, which is
-/// too early for anything another file's presence is meant to promise.
-pub(crate) fn write_durably(path: &Path, contents: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-
-    // Written beside and renamed over, like `private_file::replace` and for the same two reasons: a reader never
-    // sees half a certificate, and an interrupted write leaves the previous one rather than part of this one. The
-    // mode is the default, because everything this writes is public.
-    let mut beside = path.as_os_str().to_owned();
-    beside.push(".new");
-    let beside = PathBuf::from(beside);
-    let _ = std::fs::remove_file(&beside);
-
-    let mut file = std::fs::File::create(&beside)?;
-    file.write_all(contents)?;
-    file.sync_all()?;
-    drop(file);
-    std::fs::rename(&beside, path)?;
-    // The name as well as the contents. A file whose directory entry is not durable is one the next start may not
-    // find, which is the whole of what another file's presence is meant to promise.
-    private_file::sync_parent(path)
+    write_whole(cert_path, cert.pem().as_bytes(), Readers::Anyone)
+        .map_err(|e| format!("{}: {e}", cert_path.display()))?;
+    write_whole(key_path, key.serialize_pem().as_bytes(), Readers::Owner)
+        .map_err(|e| format!("{}: {e}", key_path.display()))
 }
 
 /// Renames `from` to `to` and persists the new name.
@@ -2079,7 +2058,7 @@ fn rename_durably(from: &Path, to: &Path) -> Result<(), String> {
     // The move is the result. A sync that fails after it leaves the new name in place and only its survival of a
     // crash in doubt, and a caller told the rename failed would go back over a move that already took. What a crash
     // here costs is this change, which the next start reads off the disk as it finds it.
-    warn_unsynced(to, private_file::sync_parent(to));
+    warn_unsynced(to, disk::sync_parent(to));
     Ok(())
 }
 
@@ -2520,7 +2499,7 @@ pub(crate) mod tests {
         let dir = rotating("torn-bundle");
         let state = begin_rotation(&dir, A_YEAR, A_WEEK_OUT, NOW).expect("a rotation");
         let outgoing_only = without(&std::fs::read(dir.join(CA_CERT)).unwrap(), &state.incoming).unwrap();
-        write_durably(&dir.join(CA_CERT), &outgoing_only).unwrap();
+        write_whole(&dir.join(CA_CERT), &outgoing_only, Readers::Anyone).unwrap();
         ensure(&dir, names(), A_YEAR, &[]).expect("a start");
         assert!(
             roots(&dir).contains(&state.incoming),
@@ -2579,7 +2558,7 @@ pub(crate) mod tests {
         ensure(&dir, names(), A_YEAR, &[]).expect("an authority");
 
         assert!(
-            private_file::check(&dir.join(CA_KEY), "a private key").is_ok(),
+            disk::check_private(&dir.join(CA_KEY), "a private key").is_ok(),
             "{CA_KEY} is readable by more than its owner"
         );
     }
@@ -3201,7 +3180,7 @@ pub(crate) mod tests {
         let stale = describe(&stale_pem, CA_CERT).unwrap();
         let mut bundle = std::fs::read(dir.join(CA_CERT)).unwrap();
         bundle.extend_from_slice(&stale_pem);
-        write_durably(&dir.join(CA_CERT), &bundle).unwrap();
+        write_whole(&dir.join(CA_CERT), &bundle, Readers::Anyone).unwrap();
 
         // Long enough after that it has run out.
         let later = NOW + 400 * 24 * 60 * 60 * 1000;
@@ -3246,7 +3225,7 @@ pub(crate) mod tests {
     #[test]
     fn a_mint_that_cannot_publish_its_root_leaves_nothing_behind() {
         let dir = rotating("mint-fails");
-        // The name `write_durably` writes beside, taken by a directory: reading `ca.pem` still works, so the key
+        // The name `disk::write_whole` writes beside, taken by a directory: reading `ca.pem` still works, so the key
         // and the intent land, and only the publish cannot.
         let beside = dir.join(format!("{CA_CERT}.new"));
         std::fs::create_dir(&beside).unwrap();
@@ -3615,7 +3594,7 @@ pub(crate) mod tests {
     }
 
     /// The preflight a caller uses before writing down that a cutover happened has to refuse on exactly what the
-    /// cutover refuses on, or the audit log and the reply describe different events.
+    /// cutover refuses on, or the security event and the reply describe different outcomes.
     #[test]
     fn what_may_be_cut_over_and_what_cuts_over_agree() {
         let dir = rotating("possible");
@@ -3704,7 +3683,7 @@ pub(crate) mod tests {
         );
 
         // A rotation nothing can parse: the request is fine and the leader is not.
-        write_durably(&dir.join(ROTATION), b"not a rotation").expect("written");
+        write_whole(&dir.join(ROTATION), b"not a rotation", Readers::Anyone).expect("written");
         assert!(
             matches!(
                 rotation_may_begin(&dir, Installs::NextKey),
@@ -4189,7 +4168,7 @@ pub(crate) mod tests {
         assert!(json.contains("\"installs\": \"nextKey\""), "{json}");
         let mut old: serde_json::Value = serde_json::from_str(&json).unwrap();
         old.as_object_mut().unwrap().remove("installs");
-        write_durably(&dir.join(ROTATION), old.to_string().as_bytes()).unwrap();
+        write_whole(&dir.join(ROTATION), old.to_string().as_bytes(), Readers::Anyone).unwrap();
 
         let read = rotation(&dir).unwrap().expect("still a rotation");
         assert_eq!(read.installs, Installs::NextKey);
@@ -4549,7 +4528,8 @@ mod certificate_fuzz {
                 if open.is_some() {
                     return Ok("nothing stray while a rotation is open".to_string());
                 }
-                write_durably(&dir.join(NEXT_CA_KEY), b"a key nothing claims").map_err(|e| e.to_string())?;
+                write_whole(&dir.join(NEXT_CA_KEY), b"a key nothing claims", Readers::Anyone)
+                    .map_err(|e| e.to_string())?;
                 coverage.reach(step);
                 restart(dir)?;
                 Ok("a beginning that died before its intent, then a start".to_string())

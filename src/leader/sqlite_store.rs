@@ -466,6 +466,10 @@ pub(crate) const STEPS: &[&str] = &[
      UPDATE agent_turns SET turn = json_remove(turn, '$.Answered.summary')
       WHERE json_type(turn, '$.Answered.summary') IS NOT NULL;
      DROP TABLE summaries;",
+    // 20 -- a security event is a log line, logged once its write commits (`Store::record_security_event`), so the
+    // table that kept them goes, and nothing a caller who is not signed in does makes the store grow. Breaking: an
+    // older build writes every security event into the table.
+    "DROP TABLE security_events;",
 ];
 
 fn conversation_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConversationRecord> {
@@ -542,7 +546,7 @@ fn keep_previous(conn: &Connection, path: &Path) -> Result<(), String> {
     let partial = PathBuf::from(partial);
     let _ = std::fs::remove_file(&partial);
     // `VACUUM INTO` writes into an empty file, so the mode is set before any byte lands.
-    drop(super::private_file::create(&partial).map_err(|e| format!("{}: {e}", partial.display()))?);
+    drop(crate::disk::create(&partial).map_err(|e| format!("{}: {e}", partial.display()))?);
     let into = partial
         .to_str()
         .ok_or_else(|| format!("{} is not UTF-8", partial.display()))?;
@@ -769,7 +773,7 @@ impl Store {
         let mut conn = self.conn();
         // One transaction: a secret that exists with no version would be a leader-stored credential the fleet can
         // never obtain, and nothing would say why.
-        let tx = conn.transaction()?;
+        let mut tx = Audited(conn.transaction()?, Vec::new());
         let inserted = tx.execute(
             "INSERT OR IGNORE INTO secrets (name, custody, description, next_version) VALUES (?1, ?2, ?3, 1)",
             (name, custody.as_str(), description),
@@ -795,7 +799,7 @@ impl Store {
             None => {}
         }
         if let Some(event) = event {
-            insert_event(&tx, event)?;
+            tx.note(event);
         }
         tx.commit()?;
         Ok(())
@@ -811,20 +815,17 @@ impl Store {
     ) -> Result<i64, StoreError> {
         let sealed = self.key_for_sealing()?.seal(name, value.as_bytes());
         let mut conn = self.conn();
-        let tx = conn.transaction()?;
+        let mut tx = Audited(conn.transaction()?, Vec::new());
         let version = Self::take_version(&tx, name)?
             .ok_or_else(|| StoreError::not_found(format!("no leader-stored secret named {name:?}")))?;
         Self::insert_version(&tx, name, version, &sealed, chain)?;
         if let Some(event) = event {
-            // The version is the store's to take, so the row names it here.
+            // The version is the store's to take, so the line names it here.
             let target = format!("{} version {version}", event.target);
-            insert_event(
-                &tx,
-                &SecurityEvent {
-                    target,
-                    ..event.clone()
-                },
-            )?;
+            tx.note(&SecurityEvent {
+                target,
+                ..event.clone()
+            });
         }
         tx.commit()?;
         Ok(version)
@@ -937,18 +938,17 @@ impl Store {
         insert_enrollment_code(&conn, code)
     }
 
-    /// An enrollment code and the row saying who minted it, in one transaction. Like an account mutation and its audit
-    /// row: an enrollment code that exists with nobody recorded as having asked for it is the worse of the two
-    /// failures.
+    /// An enrollment code, and the security event saying who minted it, logged once it commits. An enrollment code
+    /// that exists with nobody recorded as having asked for it is the failure this rules out.
     pub(crate) fn create_enrollment_code_recorded(
         &self,
         code: &NewEnrollmentCode,
         event: &SecurityEvent,
     ) -> Result<(), StoreError> {
         let mut conn = self.conn();
-        let tx = conn.transaction()?;
+        let mut tx = Audited(conn.transaction()?, Vec::new());
         insert_enrollment_code(&tx, code)?;
-        insert_event(&tx, event)?;
+        tx.note(event);
         tx.commit()?;
         Ok(())
     }
@@ -996,28 +996,29 @@ impl Store {
             .collect()
     }
 
-    /// The withdrawal [`Store::withdraw_enrollment_code_recorded`] makes, without the row saying who made it.
+    /// The withdrawal [`Store::withdraw_enrollment_code_recorded`] makes, without the security event saying who made
+    /// it.
     #[cfg(test)]
     pub(crate) fn withdraw_enrollment_code(&self, id: &str, now_ms: i64) -> Result<bool, StoreError> {
         let conn = self.conn();
         Ok(conn.execute(WITHDRAW_CODE, (id, now_ms))? > 0)
     }
 
-    /// Withdraw the enrollment code `id` and write the row saying who withdrew it, in one transaction; `false` if no
-    /// enrollment code has that id. A spent enrollment code is withdrawn like any other: what it already brought in
-    /// stays enrolled, and what it would have brought in no longer can. The row stays, marked withdrawn: which workers
-    /// it brought in is what an operator acts on next, and deleting it leaves `enrollment_code_uses` rows belonging to
-    /// nothing.
+    /// Withdraw the enrollment code `id` and log the security event saying who withdrew it once that commits; `false`
+    /// if no enrollment code has that id. A spent enrollment code is withdrawn like any other: what it already brought
+    /// in stays enrolled, and what it would have brought in no longer can. The row stays, marked withdrawn: which
+    /// workers it brought in is what an operator acts on next, and deleting it leaves `enrollment_code_uses` rows
+    /// belonging to nothing.
     pub(crate) fn withdraw_enrollment_code_recorded(
         &self,
         id: &str,
         event: &SecurityEvent,
     ) -> Result<bool, StoreError> {
         let mut conn = self.conn();
-        let tx = conn.transaction()?;
+        let mut tx = Audited(conn.transaction()?, Vec::new());
         let withdrawn = tx.execute(WITHDRAW_CODE, (id, event.at))? > 0;
         if withdrawn {
-            insert_event(&tx, event)?;
+            tx.note(event);
         }
         tx.commit()?;
         Ok(withdrawn)
@@ -1101,7 +1102,7 @@ impl Store {
         event: &dyn Fn(&str) -> SecurityEvent,
     ) -> Result<Vec<String>, StoreError> {
         let mut conn = self.conn();
-        let tx = conn.transaction()?;
+        let mut tx = Audited(conn.transaction()?, Vec::new());
         // Read inside the transaction the withdrawal happens in, so an enrollment code spent between the two is not
         // withdrawn out from under the worker it just let in.
         let ids: Vec<String> = {
@@ -1124,7 +1125,7 @@ impl Store {
         };
         for id in &ids {
             tx.execute(WITHDRAW_CODE, (id, now_ms))?;
-            insert_event(&tx, &event(id))?;
+            tx.note(&event(id));
         }
         tx.commit()?;
         Ok(ids)
@@ -1323,13 +1324,13 @@ impl Store {
         event: Option<&SecurityEvent>,
     ) -> Result<bool, StoreError> {
         let mut conn = self.conn();
-        let tx = conn.transaction()?;
+        let mut tx = Audited(conn.transaction()?, Vec::new());
         let updated = tx.execute(
             "UPDATE worker_credentials SET revoked = 1, removed_at = ?2 WHERE worker_id = ?1 AND removed_at IS NULL",
             (worker_id, now_ms),
         )? > 0;
         if let (true, Some(event)) = (updated, event) {
-            insert_event(&tx, event)?;
+            tx.note(event);
         }
         tx.commit()?;
         Ok(updated)
@@ -1342,13 +1343,13 @@ impl Store {
         event: Option<&SecurityEvent>,
     ) -> Result<bool, StoreError> {
         let mut conn = self.conn();
-        let tx = conn.transaction()?;
+        let mut tx = Audited(conn.transaction()?, Vec::new());
         let updated = tx.execute(
             "UPDATE worker_credentials SET revoked = 1 WHERE worker_id = ?1",
             (worker_id,),
         )? > 0;
         if let (true, Some(event)) = (updated, event) {
-            insert_event(&tx, event)?;
+            tx.note(event);
         }
         tx.commit()?;
         Ok(updated)
@@ -1544,14 +1545,14 @@ impl Store {
     /// `false` if `name` was not there. Takes every version with it.
     pub(crate) fn delete_secret(&self, name: &str, event: Option<&SecurityEvent>) -> Result<bool, StoreError> {
         let mut conn = self.conn();
-        let tx = conn.transaction()?;
+        let mut tx = Audited(conn.transaction()?, Vec::new());
         tx.execute("DELETE FROM certificate_chains WHERE name = ?1", (name,))?;
         tx.execute("DELETE FROM issued_certificates WHERE name = ?1", (name,))?;
         tx.execute("DELETE FROM acme_certificates WHERE name = ?1", (name,))?;
         tx.execute("DELETE FROM secret_versions WHERE name = ?1", (name,))?;
         let gone = tx.execute("DELETE FROM secrets WHERE name = ?1", (name,))? > 0;
         if let (true, Some(event)) = (gone, event) {
-            insert_event(&tx, event)?;
+            tx.note(event);
         }
         tx.commit()?;
         Ok(gone)
@@ -1565,7 +1566,7 @@ impl Store {
         event: Option<&SecurityEvent>,
     ) -> Result<bool, StoreError> {
         let mut conn = self.conn();
-        let tx = conn.transaction()?;
+        let mut tx = Audited(conn.transaction()?, Vec::new());
         tx.execute(
             "DELETE FROM certificate_chains WHERE name = ?1 AND version = ?2",
             (name, version),
@@ -1575,7 +1576,7 @@ impl Store {
             (name, version),
         )? > 0;
         if let (true, Some(event)) = (gone, event) {
-            insert_event(&tx, event)?;
+            tx.note(event);
         }
         tx.commit()?;
         Ok(gone)
@@ -1728,14 +1729,14 @@ impl Store {
     /// equally fine.
     pub fn set_group_hue(&self, group_id: &str, hue: u16, event: Option<&SecurityEvent>) -> Result<(), StoreError> {
         let mut conn = self.conn();
-        let tx = conn.transaction()?;
+        let mut tx = Audited(conn.transaction()?, Vec::new());
         tx.execute(
             "INSERT INTO group_colors (group_id, hue) VALUES (?1, ?2)
              ON CONFLICT(group_id) DO UPDATE SET hue = excluded.hue",
             (group_id, hue),
         )?;
         if let Some(event) = event {
-            insert_event(&tx, event)?;
+            tx.note(event);
         }
         tx.commit()?;
         Ok(())
@@ -1903,8 +1904,8 @@ impl Store {
 
     /// Create an enabled local account alongside the accounts already there, holding the roles `roles` names.
     ///
-    /// `event` lands in the same transaction: an account that exists with no record of who created it is the one
-    /// case an audit is for, so the two are one write or neither is.
+    /// `event` is logged once the account commits, and not if it does not: an account that exists with no record of
+    /// who created it is the one case a security event is for.
     pub fn create_local_user(
         &self,
         user: NewLocalUser<'_>,
@@ -1912,13 +1913,13 @@ impl Store {
         event: &SecurityEvent,
     ) -> Result<Result<(), AccountError>, StoreError> {
         let mut conn = self.conn();
-        let tx = conn.transaction()?;
+        let mut tx = Audited(conn.transaction()?, Vec::new());
         if username_taken(&tx, user.username)? {
             return Ok(Err(AccountError::UsernameTaken));
         }
         insert_local_user(&tx, &user)?;
         insert_given_roles(&tx, user.id, AuthSource::Local, roles)?;
-        insert_event(&tx, event)?;
+        tx.note(event);
         tx.commit()?;
         Ok(Ok(()))
     }
@@ -1940,7 +1941,7 @@ impl Store {
         event: &SecurityEvent,
     ) -> Result<Result<(), AccountError>, StoreError> {
         let mut conn = self.conn();
-        let tx = conn.transaction()?;
+        let mut tx = Audited(conn.transaction()?, Vec::new());
         let source: Option<String> = tx
             .query_row("SELECT auth_source FROM users WHERE id = ?1", (user_id,), |row| {
                 row.get(0)
@@ -1960,7 +1961,7 @@ impl Store {
             "UPDATE users SET updated_at = ?2 WHERE id = ?1",
             rusqlite::params![user_id, event.at],
         )?;
-        insert_event(&tx, event)?;
+        tx.note(event);
         tx.commit()?;
         Ok(Ok(()))
     }
@@ -2046,7 +2047,7 @@ impl Store {
         event: Option<&SecurityEvent>,
     ) -> Result<Result<i64, AccountError>, StoreError> {
         let mut conn = self.conn();
-        let tx = conn.transaction()?;
+        let mut tx = Audited(conn.transaction()?, Vec::new());
         match local_user_exists(&tx, user_id)? {
             Presence::Absent => return Ok(Err(AccountError::NoSuchUser)),
             Presence::NotLocal => return Ok(Err(AccountError::WrongAuthSource)),
@@ -2070,7 +2071,7 @@ impl Store {
         )?;
         bump_generation(&tx, user_id)?;
         if let Some(event) = event {
-            insert_event(&tx, event)?;
+            tx.note(event);
         }
         let now: i64 = tx.query_row("SELECT generation FROM users WHERE id = ?1", (user_id,), |row| {
             row.get(0)
@@ -2086,12 +2087,12 @@ impl Store {
         event: &SecurityEvent,
     ) -> Result<Result<(), AccountError>, StoreError> {
         let mut conn = self.conn();
-        let tx = conn.transaction()?;
+        let mut tx = Audited(conn.transaction()?, Vec::new());
         if !user_exists(&tx, user_id)? {
             return Ok(Err(AccountError::NoSuchUser));
         }
         bump_generation(&tx, user_id)?;
-        insert_event(&tx, event)?;
+        tx.note(event);
         tx.commit()?;
         Ok(Ok(()))
     }
@@ -2107,7 +2108,7 @@ impl Store {
         event: &SecurityEvent,
     ) -> Result<Result<(), AccountError>, StoreError> {
         let mut conn = self.conn();
-        let tx = conn.transaction()?;
+        let mut tx = Audited(conn.transaction()?, Vec::new());
         if !user_exists(&tx, user_id)? {
             return Ok(Err(AccountError::NoSuchUser));
         }
@@ -2131,7 +2132,7 @@ impl Store {
                 rusqlite::params![user_id, event.at],
             )?;
         }
-        insert_event(&tx, event)?;
+        tx.note(event);
         tx.commit()?;
         Ok(Ok(()))
     }
@@ -2143,7 +2144,7 @@ impl Store {
     /// recovery restores.
     pub fn delete_user(&self, user_id: &str, event: &SecurityEvent) -> Result<Result<(), AccountError>, StoreError> {
         let mut conn = self.conn();
-        let tx = conn.transaction()?;
+        let mut tx = Audited(conn.transaction()?, Vec::new());
         let found: Option<(String, String, bool)> = tx
             .query_row(
                 "SELECT auth_source, display_name, enabled != 0 FROM users WHERE id = ?1",
@@ -2187,22 +2188,30 @@ impl Store {
             tx.execute(&format!("DELETE FROM {table} WHERE user_id = ?1"), (user_id,))?;
         }
         tx.execute("DELETE FROM users WHERE id = ?1", (user_id,))?;
-        insert_event(&tx, event)?;
+        tx.note(event);
         tx.commit()?;
         Ok(Ok(()))
     }
 
-    /// Rename an account. Display names may repeat: the id tells accounts apart.
-    pub fn set_display_name(&self, user_id: &str, display_name: &str) -> Result<Result<(), AccountError>, StoreError> {
-        let conn = self.conn();
-        let n = conn.execute(
+    /// Rename an account, saying `event` once it lands. Display names may repeat: the id tells accounts apart.
+    pub fn set_display_name(
+        &self,
+        user_id: &str,
+        display_name: &str,
+        event: &SecurityEvent,
+    ) -> Result<Result<(), AccountError>, StoreError> {
+        let mut conn = self.conn();
+        let mut tx = Audited(conn.transaction()?, Vec::new());
+        let renamed = tx.execute(
             "UPDATE users SET display_name = ?2, updated_at = ?3 WHERE id = ?1",
             rusqlite::params![user_id, display_name, super::warnings::now_millis()],
-        )?;
-        match n {
-            0 => Ok(Err(AccountError::NoSuchUser)),
-            _ => Ok(Ok(())),
+        )? > 0;
+        if !renamed {
+            return Ok(Err(AccountError::NoSuchUser));
         }
+        tx.note(event);
+        tx.commit()?;
+        Ok(Ok(()))
     }
 
     /// The account the identity `(issuer, subject)` signs in as, creating it on its first sign-in, with `created`
@@ -2214,7 +2223,7 @@ impl Store {
         let groups =
             serde_json::to_string(who.groups).map_err(|e| StoreError::failed(format!("encoding groups: {e}")))?;
         let mut conn = self.conn();
-        let tx = conn.transaction()?;
+        let mut tx = Audited(conn.transaction()?, Vec::new());
         // The lookup and the insert are one transaction, so two first sign-ins racing for one identity make one
         // account between them.
         let known: Option<String> = tx
@@ -2243,7 +2252,7 @@ impl Store {
                      VALUES (?1, 'oidc', ?2, ?3, ?4, ?5, ?6)",
                     rusqlite::params![who.new_id, who.issuer, who.subject, groups, who.login, who.at],
                 )?;
-                insert_event(&tx, created)?;
+                tx.note(created);
                 who.new_id.to_string()
             }
         };
@@ -2332,30 +2341,10 @@ impl Store {
         Ok(Ok(user_id))
     }
 
-    pub fn record_security_event(&self, event: &SecurityEvent) -> Result<(), StoreError> {
-        let conn = self.conn();
-        insert_event(&conn, event)
-    }
-
-    /// Newest first, capped at `limit`.
-    pub fn list_security_events(&self, limit: usize) -> Result<Vec<SecurityEvent>, StoreError> {
-        let conn = self.conn();
-        let mut stmt = conn.prepare(
-            "SELECT id, at, actor, action, target, outcome FROM security_events
-              ORDER BY at DESC, rowid DESC LIMIT ?1",
-        )?;
-        let rows = stmt.query_map((limit as i64,), |row| {
-            Ok(SecurityEvent {
-                recorded: Default::default(),
-                id: row.get(0)?,
-                at: row.get(1)?,
-                actor: row.get(2)?,
-                action: row.get(3)?,
-                target: row.get(4)?,
-                outcome: row.get(5)?,
-            })
-        })?;
-        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    /// Says `event` now, for something with no write of its own to ride along with.
+    pub fn record_security_event(&self, event: &SecurityEvent) {
+        let said = Said::of(&self.conn(), event);
+        said.say();
     }
 
     // -- key accounts --------------------------------------------------------
@@ -2368,14 +2357,14 @@ impl Store {
         event: &SecurityEvent,
     ) -> Result<(), StoreError> {
         let mut conn = self.conn();
-        let tx = conn.transaction()?;
+        let mut tx = Audited(conn.transaction()?, Vec::new());
         tx.execute(
             "INSERT INTO users (id, auth_source, display_name, enabled, generation, created_at, updated_at)
              VALUES (?1, 'key', ?2, 1, 1, ?3, ?3)",
             rusqlite::params![account.id, account.display_name, event.at],
         )?;
         insert_given_roles(&tx, account.id, AuthSource::Key, roles)?;
-        insert_event(&tx, event)?;
+        tx.note(event);
         tx.commit()?;
         Ok(())
     }
@@ -2409,7 +2398,7 @@ impl Store {
         event: &SecurityEvent,
     ) -> Result<Result<(), AccountError>, StoreError> {
         let mut conn = self.conn();
-        let tx = conn.transaction()?;
+        let mut tx = Audited(conn.transaction()?, Vec::new());
         // Read in the transaction, so a disable landing beside it revokes this key too or refuses it.
         let enabled: Option<bool> = tx
             .query_row(
@@ -2428,7 +2417,7 @@ impl Store {
              VALUES (?1, ?2, 'key', ?3, ?4, ?5, ?6)",
             rusqlite::params![key.id, id, key.label, key.token_hash, key.created_at, key.expires_at],
         )?;
-        insert_event(&tx, event)?;
+        tx.note(event);
         tx.commit()?;
         Ok(Ok(()))
     }
@@ -2437,7 +2426,7 @@ impl Store {
     /// the key stays out. False when the account holds no such key unrevoked.
     pub fn revoke_api_key(&self, id: &str, key_id: &str, at: i64, event: &SecurityEvent) -> Result<bool, StoreError> {
         let mut conn = self.conn();
-        let tx = conn.transaction()?;
+        let mut tx = Audited(conn.transaction()?, Vec::new());
         let n = tx.execute(
             "UPDATE api_keys SET revoked_at = ?3 WHERE id = ?2 AND user_id = ?1 AND revoked_at IS NULL",
             rusqlite::params![id, key_id, at],
@@ -2445,7 +2434,7 @@ impl Store {
         if n == 0 {
             return Ok(false);
         }
-        insert_event(&tx, event)?;
+        tx.note(event);
         tx.commit()?;
         Ok(true)
     }
@@ -2507,7 +2496,7 @@ impl Store {
         let encoded = serde_json::to_string(permissions)
             .map_err(|e| StoreError::failed(format!("encoding agent permissions: {e}")))?;
         let mut conn = self.conn();
-        let tx = conn.transaction()?;
+        let mut tx = Audited(conn.transaction()?, Vec::new());
         if !user_exists(&tx, user_id)? {
             return Ok(Err(AccountError::NoSuchUser));
         }
@@ -2516,7 +2505,7 @@ impl Store {
              ON CONFLICT(user_id) DO UPDATE SET permissions = excluded.permissions",
             (user_id, &encoded),
         )?;
-        insert_event(&tx, event)?;
+        tx.note(event);
         tx.commit()?;
         Ok(Ok(()))
     }
@@ -2656,7 +2645,7 @@ impl Store {
     /// Create `role`, or replace the one of that name whole, with `event` written in the same transaction.
     pub fn put_role(&self, role: &Role, event: &SecurityEvent) -> Result<(), StoreError> {
         let mut conn = self.conn();
-        let tx = conn.transaction()?;
+        let mut tx = Audited(conn.transaction()?, Vec::new());
         tx.execute(
             "INSERT INTO roles (name) VALUES (?1) ON CONFLICT(name) DO NOTHING",
             (&role.name,),
@@ -2676,7 +2665,7 @@ impl Store {
                 (&role.name, area, level.as_str()),
             )?;
         }
-        insert_event(&tx, event)?;
+        tx.note(event);
         tx.commit()?;
         Ok(())
     }
@@ -2685,7 +2674,7 @@ impl Store {
     /// transaction. False when there was none.
     pub fn delete_role(&self, name: &str, event: &SecurityEvent) -> Result<bool, StoreError> {
         let mut conn = self.conn();
-        let tx = conn.transaction()?;
+        let mut tx = Audited(conn.transaction()?, Vec::new());
         if tx.execute("DELETE FROM roles WHERE name = ?1", (name,))? == 0 {
             return Ok(false);
         }
@@ -2698,7 +2687,7 @@ impl Store {
              WHERE EXISTS (SELECT 1 FROM json_each(account_roles.roles) WHERE value = ?1)",
             (name,),
         )?;
-        insert_event(&tx, event)?;
+        tx.note(event);
         tx.commit()?;
         Ok(true)
     }
@@ -2716,7 +2705,7 @@ impl Store {
     /// constrains itself is worse than neither half.
     pub fn put_settings(&self, entries: &[(&str, String)], event: Option<&SecurityEvent>) -> Result<(), StoreError> {
         let mut conn = self.conn();
-        let tx = conn.transaction()?;
+        let mut tx = Audited(conn.transaction()?, Vec::new());
         for (key, value) in entries {
             tx.execute(
                 "INSERT INTO settings (key, value) VALUES (?1, ?2)
@@ -2724,10 +2713,10 @@ impl Store {
                 rusqlite::params![key, value],
             )?;
         }
-        // In the same transaction, so a change to how long a session lives cannot land without the row saying who
-        // made it. A separate best-effort insert afterward is exactly the gap an audit exists to close.
+        // Logged once this transaction commits, so a change to how long a session lives cannot land without a line
+        // saying who made it.
         if let Some(event) = event {
-            insert_event(&tx, event)?;
+            tx.note(event);
         }
         tx.commit()?;
         Ok(())
@@ -2803,33 +2792,67 @@ impl Store {
     }
 }
 
-/// One audit row. Takes any connection, so a caller inside a transaction writes it with the mutation it
-/// describes rather than after it.
-fn insert_event(conn: &Connection, event: &SecurityEvent) -> Result<(), StoreError> {
-    conn.execute(
-        "INSERT INTO security_events (id, at, actor, action, target, outcome)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        rusqlite::params![
-            event.id,
-            event.at,
-            event.actor,
-            event.action,
-            event.target,
-            event.outcome
-        ],
-    )?;
-    event.recorded.mark();
-    // Logged where it is written, so every audited action reaches the log without its handler saying so. The row
-    // holds ids; the line names whom they belong to. An outcome other than "refused" is a success, some of which
-    // keep their detail there.
-    let (actor_name, subject_name) = (account_name(conn, &event.actor), account_name(conn, &event.target));
-    let (actor_name, subject_name) = (actor_name.as_deref(), subject_name.as_deref());
-    if event.outcome == "refused" {
-        tracing::warn!(name: "recorded", target: "api", actor = %event.actor, actor_name, action = %event.action, subject = %event.target, subject_name, outcome = %event.outcome, "an audited action was recorded");
-    } else {
-        tracing::info!(name: "recorded", target: "api", actor = %event.actor, actor_name, action = %event.action, subject = %event.target, subject_name, outcome = %event.outcome, "an audited action was recorded");
+/// A transaction whose security events are said once it commits, so a line is never said for a write that rolled
+/// back.
+struct Audited<'c>(rusqlite::Transaction<'c>, Vec<Said>);
+
+impl Audited<'_> {
+    /// Says `event` once this transaction commits. Its names are read now, inside the transaction, so a line
+    /// names an account the same transaction created or deleted.
+    fn note(&mut self, event: &SecurityEvent) {
+        let said = Said::of(&self.0, event);
+        self.1.push(said);
     }
-    Ok(())
+
+    fn commit(self) -> rusqlite::Result<()> {
+        self.0.commit()?;
+        for said in self.1 {
+            said.say();
+        }
+        Ok(())
+    }
+}
+
+impl<'c> std::ops::Deref for Audited<'c> {
+    type Target = rusqlite::Transaction<'c>;
+
+    fn deref(&self) -> &rusqlite::Transaction<'c> {
+        &self.0
+    }
+}
+
+/// A security event as its log line says it: the ids it holds, and whom they belong to.
+struct Said {
+    event: SecurityEvent,
+    actor_name: Option<String>,
+    subject_name: Option<String>,
+}
+
+impl Said {
+    fn of(conn: &Connection, event: &SecurityEvent) -> Said {
+        Said {
+            event: event.clone(),
+            actor_name: account_name(conn, &event.actor),
+            subject_name: account_name(conn, &event.target),
+        }
+    }
+
+    /// The `recorded` line, which marks the request it answers for as recorded. An outcome other than "refused" is
+    /// a success, and logged at info.
+    fn say(self) {
+        let Said {
+            event,
+            actor_name,
+            subject_name,
+        } = self;
+        let (actor_name, subject_name) = (actor_name.as_deref(), subject_name.as_deref());
+        if event.outcome == "refused" {
+            tracing::warn!(name: "recorded", target: "api", actor = %event.actor, actor_name, action = %event.action, subject = %event.target, subject_name, outcome = %event.outcome, "an audited action was recorded");
+        } else {
+            tracing::info!(name: "recorded", target: "api", actor = %event.actor, actor_name, action = %event.action, subject = %event.target, subject_name, outcome = %event.outcome, "an audited action was recorded");
+        }
+        event.recorded.mark();
+    }
 }
 
 /// What the account `id` is called, a deleted one included. None for an id that names no account: a reserved
@@ -2885,7 +2908,7 @@ fn insert_local_user(tx: &rusqlite::Transaction<'_>, user: &NewLocalUser<'_>) ->
 }
 
 /// Including a disabled account's: a name is never released, so a new person cannot inherit what an old one's
-/// audit rows point at.
+/// security events name.
 fn username_taken(tx: &rusqlite::Transaction<'_>, username: &str) -> Result<bool, StoreError> {
     let n: i64 = tx.query_row(
         "SELECT EXISTS (SELECT 1 FROM local_credentials WHERE username = ?1)",
@@ -3013,6 +3036,32 @@ mod tests {
 
     fn store() -> Store {
         store_with_key(&temp_key())
+    }
+
+    /// What `f` gives, and each security event it said, in order, as its action, subject and outcome.
+    fn recording<T>(f: impl FnOnce() -> T) -> (T, Vec<(String, String, String)>) {
+        let mut gave = None;
+        let said = crate::logs::said(|| gave = Some(f()));
+        let events = said
+            .into_iter()
+            .filter(|(_, class, kind, _)| (class.as_str(), kind.as_str()) == ("api", "recorded"))
+            .map(|(_, _, _, fields)| {
+                let field = |key: &str| {
+                    fields
+                        .iter()
+                        .find(|(k, _)| k == key)
+                        .map(|(_, v)| v.clone())
+                        .unwrap_or_default()
+                };
+                (field("action"), field("subject"), field("outcome"))
+            })
+            .collect();
+        (gave.expect("f ran"), events)
+    }
+
+    /// The actions in `events`, in order.
+    fn actions(events: &[(String, String, String)]) -> Vec<&str> {
+        events.iter().map(|(action, _, _)| action.as_str()).collect()
     }
 
     const NOW: i64 = 1_700_000_000_000;
@@ -3515,8 +3564,8 @@ mod tests {
         })
         .unwrap();
 
-        let withdrawn = s
-            .withdraw_enrollment_codes_not_naming(&[promoted, ""], NOW, &|id| SecurityEvent {
+        let (withdrawn, events) = recording(|| {
+            s.withdraw_enrollment_codes_not_naming(&[promoted, ""], NOW, &|id| SecurityEvent {
                 recorded: Default::default(),
                 id: format!("e-{id}"),
                 at: NOW,
@@ -3525,7 +3574,8 @@ mod tests {
                 target: id.to_string(),
                 outcome: "ok".to_string(),
             })
-            .unwrap();
+            .unwrap()
+        });
         assert_eq!(
             withdrawn,
             ["outgoing-live"],
@@ -3542,9 +3592,11 @@ mod tests {
             .collect();
         left.sort();
         assert_eq!(left, ["incoming-live", "rootless"]);
-        let events = s.list_security_events(10).unwrap();
         assert_eq!(
-            events.iter().filter(|e| e.target == "outgoing-live").count(),
+            events
+                .iter()
+                .filter(|(_, subject, _)| subject == "outgoing-live")
+                .count(),
             1,
             "an enrollment code was withdrawn with nobody recorded as having withdrawn it"
         );
@@ -3592,13 +3644,15 @@ mod tests {
             outcome: "ok".to_string(),
         };
 
-        assert!(s.withdraw_enrollment_code_recorded("j1", &event).unwrap());
-        assert_eq!(s.list_security_events(10).unwrap().len(), 1);
+        let (withdrawn, events) = recording(|| s.withdraw_enrollment_code_recorded("j1", &event).unwrap());
+        assert!(withdrawn);
+        assert_eq!(events.len(), 1);
 
-        // Nothing to withdraw writes nothing: an event for an enrollment code that was already gone would be a record
+        // Nothing to withdraw says nothing: an event for an enrollment code that was already gone would be a record
         // of an act that did not happen.
-        assert!(!s.withdraw_enrollment_code_recorded("j1", &event).unwrap());
-        assert_eq!(s.list_security_events(10).unwrap().len(), 1);
+        let (withdrawn, events) = recording(|| s.withdraw_enrollment_code_recorded("j1", &event).unwrap());
+        assert!(!withdrawn);
+        assert_eq!(events.len(), 0);
     }
 
     /// What it already brought in stays enrolled: withdrawing an enrollment code is not un-enrolling a worker. And
@@ -4104,7 +4158,8 @@ mod tests {
         s.create_certificate("ingest-tls", "", "chain", "key", None).unwrap();
         std::fs::remove_file(&key).unwrap();
 
-        let standing = s.regenerate_key(&regenerated()).unwrap();
+        let (standing, events) = recording(|| s.regenerate_key(&regenerated()).unwrap());
+        assert_eq!(actions(&events), ["key-regenerate"], "the regeneration is audited");
         assert!(matches!(standing.key, KeyState::Held { .. }), "{:?}", standing.key);
         assert_eq!(
             standing.unopenable,
@@ -4124,15 +4179,6 @@ mod tests {
             .expect("sealing works again");
         s.add_certificate_version("ingest-tls", "chain2", "key2", None).unwrap();
         assert_eq!(s.key_standing().unwrap().unopenable, vec![secret("kafka-west-sasl")]);
-        assert_eq!(
-            s.list_security_events(10)
-                .unwrap()
-                .iter()
-                .filter(|e| e.action == "key-regenerate")
-                .count(),
-            1,
-            "the regeneration is audited"
-        );
     }
 
     #[test]
@@ -4450,11 +4496,9 @@ mod tests {
         assert_eq!(Lifetimes::read(&store).unwrap(), again);
     }
 
-    /// A row an older build wrote, or a hand edit, must not start a leader enforcing deadlines nobody configured.
-    /// A change to how long a session lives must not land without the row saying who made it. Before this the
-    /// audit was a separate best-effort insert afterward, which is exactly the gap an audit exists to close.
+    /// A change to how long a session lives says who made it.
     #[test]
-    fn a_settings_write_carries_its_audit_row() {
+    fn a_settings_write_says_who_made_it() {
         let store = store();
         let event = crate::leader::accounts::event_for(
             &crate::leader::store::Actor::system(),
@@ -4463,15 +4507,14 @@ mod tests {
             "idle=900s absolute=28800s",
         );
         let chosen = Lifetimes::new(Duration::from_secs(900), Duration::from_secs(28800)).unwrap();
-        chosen.write(&store, Some(&event)).unwrap();
+        let ((), recorded) = recording(|| chosen.write(&store, Some(&event)).unwrap());
 
         assert_eq!(Lifetimes::read(&store).unwrap(), chosen);
-        let recorded = store.list_security_events(10).unwrap();
         assert!(
             recorded
                 .iter()
-                .any(|e| e.action == "session-timeouts" && e.outcome.contains("900")),
-            "the settings landed without an audit row: {recorded:?}"
+                .any(|(action, _, outcome)| action == "session-timeouts" && outcome.contains("900")),
+            "the settings changed, and no security event names who made them: {recorded:?}"
         );
     }
 
@@ -4636,7 +4679,7 @@ mod tests {
             Err(AccountError::NoSuchUser)
         );
         assert_eq!(
-            s.set_display_name("nobody", "x").unwrap(),
+            s.set_display_name("nobody", "x", &ev("account-rename")).unwrap(),
             Err(AccountError::NoSuchUser)
         );
         assert_eq!(
@@ -4763,15 +4806,16 @@ mod tests {
     #[test]
     fn an_oidc_identity_is_one_account_across_sign_ins() {
         let s = store();
-        let first = s
-            .oidc_sign_in(
+        let (first, events) = recording(|| {
+            s.oidc_sign_in(
                 OidcSignIn {
                     login: Some("ada@example.com"),
                     ..sign_in("https://idp", "sub-1", &["ops".into()], "u_a", NOW)
                 },
                 &created("u_a"),
             )
-            .unwrap();
+            .unwrap()
+        });
         assert_eq!(
             s.oidc_identity_of("u_a").unwrap().unwrap().login.as_deref(),
             Some("ada@example.com")
@@ -4783,25 +4827,22 @@ mod tests {
             s.given_roles("u_a").unwrap().is_empty(),
             "an OIDC account's roles come from its groups"
         );
-        assert_eq!(s.list_security_events(10).unwrap().len(), 1);
+        assert_eq!(events.len(), 1);
 
         let groups = vec!["ops".to_string(), "dev".to_string()];
-        let again = s
-            .oidc_sign_in(
+        let (again, events) = recording(|| {
+            s.oidc_sign_in(
                 OidcSignIn {
                     login: Some("ada"),
                     ..sign_in("https://idp", "sub-1", &groups, "u_b", NOW + 1)
                 },
                 &created("u_b"),
             )
-            .unwrap();
+            .unwrap()
+        });
         assert_eq!(again.id, "u_a", "a second sign-in made a second account");
         assert!(s.get_user("u_b").unwrap().is_none());
-        assert_eq!(
-            s.list_security_events(10).unwrap().len(),
-            1,
-            "a returning sign-in recorded a creation"
-        );
+        assert_eq!(events.len(), 0, "a returning sign-in said a creation");
         let identity = s.oidc_identity_of("u_a").unwrap().unwrap();
         assert_eq!(identity.groups, groups);
         assert_eq!(identity.login.as_deref(), Some("ada"));
@@ -4932,26 +4973,26 @@ mod tests {
         assert!(refused.is_err(), "an oidc identity was written for a local account");
     }
 
+    /// A write the store refuses says no line.
     #[test]
-    fn security_events_come_back_newest_first() {
+    fn a_refused_write_says_nothing() {
         let s = store();
-        for (i, action) in ["bootstrap", "login", "logout"].iter().enumerate() {
-            s.record_security_event(&SecurityEvent {
-                recorded: Default::default(),
-                id: format!("e{i}"),
-                at: i as i64,
-                actor: "host".into(),
-                action: (*action).into(),
-                target: "u_1".into(),
-                outcome: "ok".into(),
-            })
-            .unwrap();
-        }
-        let listed = s.list_security_events(2).unwrap();
-        assert_eq!(
-            listed.iter().map(|e| e.action.as_str()).collect::<Vec<_>>(),
-            vec!["logout", "login"]
-        );
+        s.bootstrap_administrator(new_user("u_1", "admin")).unwrap();
+        let (refused, events) = recording(|| {
+            s.set_user_enabled(
+                "u_1",
+                false,
+                &crate::leader::accounts::event_for(
+                    &crate::leader::store::Actor::system(),
+                    "account-disable",
+                    "u_1",
+                    "ok",
+                ),
+            )
+            .unwrap()
+        });
+        assert_eq!(refused, Err(AccountError::LastAdministrator));
+        assert_eq!(events, [], "a refused disable was said");
     }
 
     #[test]
@@ -4975,8 +5016,7 @@ mod tests {
                     action: "login".into(),
                     target: target.into(),
                     outcome: "ok".into(),
-                })
-                .unwrap();
+                });
             }
         });
         let fields: Vec<_> = said
@@ -5000,26 +5040,25 @@ mod tests {
             ..crate::leader::store::Actor::account("u_dana", "Dana")
         };
         let event = |action: &str, target: &str| crate::leader::accounts::event_for(&actor, action, target, "ok");
-        s.create_secret(
-            "api",
-            Custody::LeaderStored,
-            "",
-            Some("v1"),
-            Some(&event("secret-create", "api")),
-        )
-        .unwrap();
-        assert!(actor.recorded.is_marked());
-        s.add_secret_version("api", "v2", Some(&event("secret-store", "api")))
+        let ((), events) = recording(|| {
+            s.create_secret(
+                "api",
+                Custody::LeaderStored,
+                "",
+                Some("v1"),
+                Some(&event("secret-create", "api")),
+            )
             .unwrap();
-        s.delete_secret_version("api", 1, Some(&event("secret-version-forget", "api version 1")))
-            .unwrap();
-        s.delete_secret("api", Some(&event("secret-delete", "api"))).unwrap();
-        let rows: Vec<(String, String)> = s
-            .list_security_events(10)
-            .unwrap()
+            assert!(actor.recorded.is_marked());
+            s.add_secret_version("api", "v2", Some(&event("secret-store", "api")))
+                .unwrap();
+            s.delete_secret_version("api", 1, Some(&event("secret-version-forget", "api version 1")))
+                .unwrap();
+            s.delete_secret("api", Some(&event("secret-delete", "api"))).unwrap();
+        });
+        let rows: Vec<(String, String)> = events
             .into_iter()
-            .rev()
-            .map(|e| (e.action, e.target))
+            .map(|(action, subject, _)| (action, subject))
             .collect();
         let expected = [
             ("secret-create", "api"),
@@ -5044,8 +5083,7 @@ mod tests {
                     action: "authority-rotation".into(),
                     target: "leader".into(),
                     outcome: outcome.into(),
-                })
-                .unwrap();
+                });
             }
         });
         let levels: Vec<_> = said
@@ -5278,12 +5316,9 @@ mod tests {
             .unwrap();
         assert_eq!(left, 0, "the role's areas or groups outlived it");
 
-        assert!(!s.delete_role("r", &role_event("role-delete", "r")).unwrap());
-        assert_eq!(
-            s.list_security_events(10).unwrap().len(),
-            2,
-            "deleting nothing recorded an event"
-        );
+        let (deleted, events) = recording(|| s.delete_role("r", &role_event("role-delete", "r")).unwrap());
+        assert!(!deleted);
+        assert_eq!(events, [], "deleting nothing said an event");
     }
 
     /// A role made again under a deleted one's name gives nothing to the accounts the old one was given to.
@@ -5336,6 +5371,32 @@ mod tests {
             })
             .unwrap();
         assert_eq!(roles, r#"["kept","administrator"]"#);
+    }
+
+    /// Step 20 drops the table of security events that an earlier store kept, and an older build can no longer use the
+    /// store.
+    #[test]
+    fn the_security_events_step_drops_the_table_and_is_breaking() {
+        assert!(!super::super::steps::is_additive(STEPS[19]));
+        let mut conn = Connection::open_in_memory().unwrap();
+        super::super::steps::upgrade_sqlite(&mut conn, "leader.db", &STEPS[..19]).unwrap();
+        conn.execute_batch(
+            "INSERT INTO security_events (at, actor, action, target, outcome) VALUES (0, 'u_1', 'login', 'ada', 'ok');",
+        )
+        .unwrap();
+        super::super::steps::upgrade_sqlite(&mut conn, "leader.db", STEPS).unwrap();
+        let tables: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE name IN ('security_events', 'security_events_at')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(tables, 0);
+        let min_reader: i64 = conn
+            .query_row("SELECT steps FROM min_reader", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(min_reader, 20);
     }
 
     /// Step 18 drops an override that names the service syslogReceiver, and keeps every other.
@@ -5431,17 +5492,18 @@ mod tests {
     }
 
     #[test]
-    fn a_role_change_carries_its_audit_row() {
+    fn a_role_change_says_who_made_it() {
         let s = store();
-        s.put_role(&role("r", &[], &[]), &role_event("role-put", "r")).unwrap();
-        s.delete_role("r", &role_event("role-delete", "r")).unwrap();
-        let events = s.list_security_events(10).unwrap();
+        let ((), events) = recording(|| {
+            s.put_role(&role("r", &[], &[]), &role_event("role-put", "r")).unwrap();
+            s.delete_role("r", &role_event("role-delete", "r")).unwrap();
+        });
         assert_eq!(
             events
                 .iter()
-                .map(|e| (e.action.as_str(), e.target.as_str()))
+                .map(|(action, subject, _)| (action.as_str(), subject.as_str()))
                 .collect::<Vec<_>>(),
-            vec![("role-delete", "r"), ("role-put", "r")]
+            vec![("role-put", "r"), ("role-delete", "r")]
         );
     }
 
@@ -5645,37 +5707,33 @@ mod tests {
         let writers = vec!["writers".to_string()];
         let mut both = writers.clone();
         both.push(ADMINISTRATOR.to_string());
-        for (id, roles) in [("u_1", &both), ("k_1", &writers), ("k_1", &both)] {
-            s.change_access(id, roles, &key_account_event("account-access"))
-                .unwrap()
+        let ((), events) = recording(|| {
+            for (id, roles) in [("u_1", &both), ("k_1", &writers), ("k_1", &both)] {
+                s.change_access(id, roles, &key_account_event("account-access"))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(&s.given_roles(id).unwrap(), roles, "{id}");
+            }
+            let oidc = s
+                .oidc_sign_in(
+                    sign_in("https://idp", "s_1", &[], "o_1", 1),
+                    &key_account_event("account-create"),
+                )
                 .unwrap();
-            assert_eq!(&s.given_roles(id).unwrap(), roles, "{id}");
-        }
-        let oidc = s
-            .oidc_sign_in(
-                sign_in("https://idp", "s_1", &[], "o_1", 1),
-                &key_account_event("account-create"),
-            )
-            .unwrap();
-        for roles in [writers.clone(), administrator()] {
+            for roles in [writers.clone(), administrator()] {
+                assert_eq!(
+                    s.change_access(&oidc.id, &roles, &key_account_event("account-access"))
+                        .unwrap(),
+                    Err(AccountError::HeldByProvider)
+                );
+            }
             assert_eq!(
-                s.change_access(&oidc.id, &roles, &key_account_event("account-access"))
+                s.change_access("nobody", &administrator(), &key_account_event("account-access"))
                     .unwrap(),
-                Err(AccountError::HeldByProvider)
+                Err(AccountError::NoSuchUser)
             );
-        }
-        assert_eq!(
-            s.change_access("nobody", &administrator(), &key_account_event("account-access"))
-                .unwrap(),
-            Err(AccountError::NoSuchUser)
-        );
-        let actions: Vec<_> = s
-            .list_security_events(10)
-            .unwrap()
-            .into_iter()
-            .map(|e| e.action)
-            .collect();
-        assert_eq!(actions.iter().filter(|a| *a == "account-access").count(), 3);
+        });
+        assert_eq!(actions(&events).iter().filter(|a| **a == "account-access").count(), 3);
     }
 
     /// Model, point 3: one enabled local administrator always remains, so taking the administrator role is
@@ -5715,7 +5773,9 @@ mod tests {
         let listed: Vec<_> = s.list_users().unwrap().into_iter().map(|u| u.id).collect();
         assert_eq!(listed, ["u_1", "k_1", "k_2"]);
         for id in ["u_1", "k_1", "k_2"] {
-            s.set_display_name(id, "same").unwrap().unwrap();
+            s.set_display_name(id, "same", &key_account_event("account-rename"))
+                .unwrap()
+                .unwrap();
             s.put_agent_permissions(
                 id,
                 &AgentPermissions {
@@ -5828,6 +5888,21 @@ mod tests {
 
     fn ev(action: &str) -> SecurityEvent {
         crate::leader::accounts::event_for(&crate::leader::store::Actor::system(), action, "", "ok")
+    }
+
+    /// A rename says who made it once it lands; a rename of nobody says nothing.
+    #[test]
+    fn a_rename_is_said_and_a_refused_one_is_not() {
+        let s = store();
+        s.bootstrap_administrator(new_user("u_1", "admin")).unwrap();
+        let (renamed, events) = recording(|| s.set_display_name("u_1", "Ada", &ev("account-rename")).unwrap());
+        assert_eq!(renamed, Ok(()));
+        assert_eq!(s.get_user("u_1").unwrap().unwrap().display_name, "Ada");
+        assert_eq!(actions(&events), ["account-rename"]);
+
+        let (renamed, events) = recording(|| s.set_display_name("nobody", "x", &ev("account-rename")).unwrap());
+        assert_eq!(renamed, Err(AccountError::NoSuchUser));
+        assert_eq!(events, [], "a rename of nobody was said");
     }
 
     /// A deleted account frees its username and its provider identity, and whoever takes either is a new account

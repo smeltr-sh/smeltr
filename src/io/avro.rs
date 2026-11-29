@@ -47,7 +47,7 @@ use crate::io::values::{self, Value};
 const MAGIC: u8 = 0;
 
 /// What a framed payload carries before its value: the magic byte and the schema's id.
-const HEADER: usize = 5;
+pub(crate) const HEADER: usize = 5;
 
 /// A writer's schema, by the id a framed payload names it with: its registry's, or the one its source gave the container
 /// file it came from.
@@ -84,11 +84,13 @@ fn unframe(payload: &[u8]) -> Result<(SchemaId, &[u8]), String> {
 
 /// `value` written with schema `id`, framed.
 pub(crate) fn frame(id: SchemaId, value: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(HEADER + value.len());
-    out.push(MAGIC);
-    out.extend_from_slice(&id.0.to_be_bytes());
-    out.extend_from_slice(value);
-    out
+    [&prefix(id)[..], value].concat()
+}
+
+/// What a payload carries before a value written with schema `id`: the magic byte and the id.
+pub(crate) fn prefix(id: SchemaId) -> [u8; HEADER] {
+    let [a, b, c, d] = id.0.to_be_bytes();
+    [MAGIC, a, b, c, d]
 }
 
 /// A writer's schema: the schema itself and every named schema it references.
@@ -286,6 +288,9 @@ pub(crate) fn decode<'p>(
     let mut schemas = writers.of(ids.into_iter());
     schemas.extend(carried.map(|(id, schema)| (id, Ok(schema))));
     let rows = payloads.len();
+    // A payload's values may hold far more than its bytes, as a long array of small items: they are held to the
+    // budget as they are read, so a batch past it unwinds rather than overruns.
+    let _scratch = crate::core::buffer::Scratch::begin(pool.budget());
     let mut columns: Vec<Vec<Value>> = vec![Vec::with_capacity(rows); fields.len()];
     let (mut failed, mut unread, mut newest) = (Vec::new(), Vec::new(), None);
     // One datum reader per schema per batch: building one resolves the schema's names.
@@ -306,6 +311,7 @@ pub(crate) fn decode<'p>(
                 columns.iter_mut().for_each(|c| c.push(Value::Null));
             }
         }
+        crate::core::buffer::check();
     }
     let mut built = Vec::with_capacity(columns.len());
     for (f, (field, values)) in fields.iter().zip(&columns).enumerate() {

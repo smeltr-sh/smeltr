@@ -112,7 +112,8 @@ fn pem_of(roots: &[CertificateDer<'static>]) -> String {
 /// `roots` as a PEM file at `path`, for a client that names its roots only by a file: curl, under gix. Written
 /// beside and renamed over, so a fetch reading it on another thread never sees half of it.
 pub fn write_pem_file(roots: &[CertificateDer<'static>], path: &std::path::Path) -> Result<(), String> {
-    crate::leader::tls::write_durably(path, pem_of(roots).as_bytes()).map_err(|e| format!("{}: {e}", path.display()))
+    crate::disk::write_whole(path, pem_of(roots).as_bytes(), crate::disk::Readers::Anyone)
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// The certificate a connector presents, and the key it signs with.

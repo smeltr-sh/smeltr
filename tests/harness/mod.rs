@@ -18,6 +18,7 @@ pub mod leader_tls;
 pub mod receiver;
 pub mod registry;
 pub mod sender;
+pub mod tick;
 
 use std::time::{Duration, Instant};
 
@@ -26,8 +27,11 @@ use smeltr::core::buffer::BufferPool;
 use smeltr::core::column::{StrBuilder, VarType};
 use smeltr::core::ctx::Ctx;
 use smeltr::core::error::ErrorSink;
-use smeltr::core::id::{FunctionId, SlotId};
+use smeltr::core::id::{DestId, FunctionId, SlotId, SourceId};
+use smeltr::format::encoding::Encoding;
+use smeltr::io::settings::{DestinationConfig, DestinationKind, SourceConfig, SourceKind};
 use smeltr::plan::compile::{Plan, compile};
+use smeltr::plan::config::Answer;
 use smeltr::plan::config::{CompileError, FunctionConfig, FunctionKind, PipelineConfig, Step};
 use smeltr::plan::fields::SourceMeta;
 use smeltr::plan::output::run_to_json;
@@ -57,6 +61,32 @@ pub fn wait_for<T>(what: &str, within: Duration, mut look: impl FnMut() -> Optio
 pub fn wait_until(what: &str, within: Duration, mut holds: impl FnMut() -> bool) {
     if let Err(late) = wait_for(what, within, || holds().then_some(())) {
         panic!("{late}");
+    }
+}
+
+/// `kind` as source 0, `s`, with no TLS, reading UTF-8. A test that needs other shared settings sets them over this
+/// one.
+pub fn source(kind: SourceKind) -> SourceConfig {
+    SourceConfig {
+        id: SourceId::new(0),
+        name: "s".into(),
+        kind,
+        tls: None,
+        encoding: Encoding::Fixed(encoding_rs::UTF_8),
+    }
+}
+
+/// `kind` as destination 0, `d`, with no TLS, a 30-second stall and a 64 MiB buffer. A test that needs other shared
+/// settings sets them over this one.
+pub fn destination(kind: DestinationKind) -> DestinationConfig {
+    DestinationConfig {
+        id: DestId::new(0),
+        name: "d".into(),
+        kind,
+        on_reject: Answer::Block,
+        tls: None,
+        stall_after: Duration::from_secs(30),
+        buffer_bytes: 64 * 1024 * 1024,
     }
 }
 
@@ -208,4 +238,61 @@ pub fn cut(plan: &Plan, texts: &[&str]) -> std::sync::Arc<smeltr::io::parquet::C
 /// The record `plan` writes, its tag field the default's.
 pub fn record(plan: &Plan) -> smeltr::core::column::DataType {
     smeltr::plan::dictionary::record_type(plan, smeltr::plan::config::DEFAULT_TAG_FIELD)
+}
+
+/// `Ok` when `records`, decoded as a source with `meta` decodes them, are what `encoding` reads; otherwise why not.
+/// With `none` there is no text. With `utf-8` the text is the bytes without their byte-order mark, any bytes that do
+/// not decode are replaced, and the record is marked. With `auto`, bytes with no NUL and no byte-order mark are read
+/// as UTF-8 when they are UTF-8, and otherwise as Windows-1252, marked as a guess; other bytes `auto` reads are
+/// `format::encoding`'s to test.
+pub fn check_decoded(
+    records: &[smeltr::io::SourceRecord],
+    meta: &SourceMeta,
+    encoding: Encoding,
+) -> Result<(), String> {
+    use smeltr::core::error::ExceptionKind;
+    let mut pool = smeltr::core::buffer::BufferPool::new();
+    let decoded = meta.decode(records, None::<&[&str]>, None, None, &mut pool);
+    for (row, record) in records.iter().enumerate() {
+        let bytes = record.bytes().unwrap();
+        let object = decoded.record_object(meta, row);
+        let text = object.get("_raw").and_then(|raw| raw.as_str()).unwrap_or_default();
+        let marks: Vec<&ExceptionKind> = (decoded.repairs.iter())
+            .filter(|(r, _)| *r as usize == row)
+            .map(|(_, k)| k)
+            .collect();
+        let wanted = match encoding {
+            Encoding::None => Some((String::new(), None)),
+            Encoding::Fixed(cs) if cs == encoding_rs::UTF_8 => {
+                let unmarked = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+                let replaced = std::str::from_utf8(unmarked)
+                    .is_err()
+                    .then_some(ExceptionKind::InvalidUtf8);
+                Some((String::from_utf8_lossy(unmarked).to_string(), replaced))
+            }
+            Encoding::Auto if !bytes.contains(&0) && encoding_rs::Encoding::for_bom(bytes).is_none() => {
+                Some(match std::str::from_utf8(bytes) {
+                    Ok(read) => (read.to_string(), None),
+                    Err(_) => (
+                        encoding_rs::WINDOWS_1252
+                            .decode_without_bom_handling(bytes)
+                            .0
+                            .to_string(),
+                        Some(ExceptionKind::GuessedEncoding {
+                            encoding: encoding_rs::WINDOWS_1252.name(),
+                        }),
+                    ),
+                })
+            }
+            _ => None,
+        };
+        let Some((read, mark)) = wanted else { continue };
+        if text != read || marks != mark.iter().collect::<Vec<_>>() {
+            let why = format!("{encoding:?} read {bytes:?} as {text:?} marked {marks:?}, not {read:?} marked {mark:?}");
+            decoded.batch.reclaim(&mut pool);
+            return Err(why);
+        }
+    }
+    decoded.batch.reclaim(&mut pool);
+    Ok(())
 }

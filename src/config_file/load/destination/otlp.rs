@@ -6,21 +6,15 @@ use std::collections::BTreeMap;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OtlpDestinationDto {
-    /// The endpoint, which each request goes to with its signal's path, `/v1/logs`, `/v1/metrics` or
-    /// `/v1/traces`, after it.
-    url: String,
-    /// Zone -> the address a worker in that zone sends to instead of `url`.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    zone_urls: BTreeMap<String, String>,
+    /// The endpoint. Each request goes to it with its signal's path after it, `/v1/logs`, `/v1/metrics` or
+    /// `/v1/traces`. Each zone may have its own.
+    #[serde(flatten)]
+    address: AddressDto,
     /// The signal it sends. Absent is logs.
     #[serde(default, skip_serializing_if = "is_logs")]
     signal: Signal,
-    /// `"none"` (default) or `"gzip"`.
-    #[serde(default, skip_serializing_if = "CompressionDto::is_default")]
-    pub(crate) compression: CompressionDto,
-    /// When absent, the codec's default level is used (`CompressionDto::levels`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    compression_level: Option<u8>,
+    #[serde(flatten)]
+    compression: RequestCompressionDto,
     /// Header name -> its value, committed to the config repository.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     headers: BTreeMap<String, String>,
@@ -46,11 +40,9 @@ pub struct OtlpDestinationDto {
 impl DestinationSpec for OtlpDestinationDto {
     fn check(&self, d: &DestinationDto, errors: &mut ItemErrors<'_>) {
         let Self {
-            url,
-            zone_urls,
+            address,
             signal: _,
             compression,
-            compression_level,
             headers,
             credentials,
             tls,
@@ -63,9 +55,7 @@ impl DestinationSpec for OtlpDestinationDto {
         check_http_delivery(
             &HttpDelivery {
                 id: &d.id,
-                url,
-                url_field: "url",
-                zone_urls: Some(zone_urls),
+                address: Addressed::Zoned(address),
                 request_field: "maxRequestBytes",
                 tls,
                 in_flight: Some(*in_flight),
@@ -78,17 +68,18 @@ impl DestinationSpec for OtlpDestinationDto {
             },
             errors,
         );
-        check_http_compression(&d.id, compression, errors);
-        check_compression_level(&d.id, *compression, *compression_level, Compressor::Smeltr, errors);
+        compression.check(&d.id, errors);
         // An exporter's per-signal endpoint, as `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` holds one, names its path.
         let signals = [Signal::Logs, Signal::Metrics, Signal::Traces].map(crate::io::otlp::http_path);
-        let addresses = std::iter::once(("url", url, "a url".to_string()))
-            .chain(zone_urls.values().map(|u| ("zoneUrls", u, format!("zoneUrls {u:?}"))));
-        for (field, address, named) in addresses {
+        for (field, url) in address.urls() {
             if let Some(path) = signals
                 .iter()
-                .find(|path| address.trim().trim_end_matches('/').ends_with(*path))
+                .find(|path| url.trim().trim_end_matches('/').ends_with(*path))
             {
+                let named = match field {
+                    "url" => "a url".to_string(),
+                    _ => format!("{field} {url:?}"),
+                };
                 errors.at(field).push(format!(
                     "destination {:?} has {named} ending in {path}; remove {path}, which the destination adds \
                      itself for its signal",
@@ -106,48 +97,33 @@ impl DestinationSpec for OtlpDestinationDto {
         );
     }
 
-    fn to_kind(&self, of: &str) -> DestinationKind {
+    fn to_kind(&self) -> DestinationKind {
         let Self {
             unknown: _,
-            url,
-            zone_urls,
+            address,
             signal,
             compression,
-            compression_level,
             headers,
             credentials,
-            tls,
+            tls: _,
             in_flight,
             max_request_bytes,
             buffer_bytes,
-            stall_after_secs,
+            stall_after_secs: _,
         } = self;
         DestinationKind::Otlp(OtlpDestinationConfig {
             http: HttpDestinationConfig {
-                compression: compression.to_plan(*compression_level, Compressor::Smeltr),
+                gzip: compression.gzip(),
                 headers: headers.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
                 credentials: credentials.iter().map(|(k, r)| (k.clone(), to_secret_ref(r))).collect(),
-                zone_urls: zone_urls
-                    .iter()
-                    .map(|(zone, url)| (zone.clone(), as_parsed(url)))
-                    .collect(),
-                ..to_http_core(
-                    as_parsed(url),
-                    to_tls(tls, of, Side::Client),
-                    in_flight,
-                    max_request_bytes.0,
-                    *buffer_bytes,
-                    stall_after_secs,
-                )
+                ..to_http_core(address.to_address(), in_flight, max_request_bytes.0, *buffer_bytes)
             },
             signal: *signal,
         })
     }
 
     fn urls(&self) -> Vec<(&'static str, &str)> {
-        std::iter::once(("url", self.url.as_str()))
-            .chain(self.zone_urls.values().map(|u| ("zoneUrls", u.as_str())))
-            .collect()
+        self.address.urls().collect()
     }
 
     fn secrets(&self) -> Vec<(&'static str, &SecretRefDto)> {
@@ -164,5 +140,13 @@ impl DestinationSpec for OtlpDestinationDto {
 
     fn states_buffer(&self) -> bool {
         self.buffer_bytes.is_some()
+    }
+
+    fn stall_after(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.stall_after_secs.0)
+    }
+
+    fn buffer_bytes(&self) -> usize {
+        effective_buffer_bytes(self.buffer_bytes, self.max_request_bytes.0)
     }
 }
