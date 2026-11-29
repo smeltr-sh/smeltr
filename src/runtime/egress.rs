@@ -188,29 +188,42 @@ impl Queue {
         if bytes > largest {
             return Err(TooLarge { bytes, most: largest });
         }
+        // Held while it looks and takes, so threads taking at once each see what the others took. What the rows hold
+        // is measured off the account: room taken and not yet queued counts, and gives itself back when dropped.
         let st = self.state.lock();
         if st.closed {
             return Ok(Some(memory.account.grant()));
         }
-        if st.bytes > 0 && st.bytes + bytes > self.budget() {
+        let rows = self.rows_held();
+        if rows > 0 && rows + bytes > self.budget() {
             return Ok(None);
         }
-        drop(st);
         memory.account.try_take(memory.charged(bytes)).map_err(|e| TooLarge {
             bytes,
             most: e.most / memory.charge,
         })
     }
 
+    /// What the rows hold of the queue's account, in the queue's own bytes: all its grants hold, less what the
+    /// destination holds of it.
+    fn rows_held(&self) -> usize {
+        let memory = self.memory();
+        memory.account.held().saturating_sub(self.destination_held()) / memory.charge
+    }
+
     /// The most a paced budget may be: what its account may hold now, less what its destination holds, in the
     /// queue's own bytes. A hint: only a take decides.
     fn share(&self) -> usize {
         let memory = self.memory();
-        let destination = match self.lending.get() {
+        memory.account.most().saturating_sub(self.destination_held()) / memory.charge
+    }
+
+    /// What the destination holds of the queue's account: nothing when it lends from an account of its own.
+    fn destination_held(&self) -> usize {
+        match self.lending.get() {
             Some(_) => 0,
             None => self.destination.lock().as_ref().map_or(0, MemoryGrant::bytes),
-        };
-        memory.account.most().saturating_sub(destination) / memory.charge
+        }
     }
 
     /// Bytes this queue may hold now.
@@ -1465,6 +1478,22 @@ mod tests {
         assert!(!room(&queue, 1), "8 held is still above it");
         acknowledge(&queue);
         assert!(room(&queue, 4));
+    }
+
+    /// Room taken counts against the budget before it is queued, so threads taking at once cannot each pass it; room
+    /// dropped unqueued gives itself back.
+    #[test]
+    fn room_taken_and_not_yet_queued_counts_against_the_budget() {
+        let queue = Queue::new(100);
+        let _ = queue.paced.set(4);
+        queue.set_budget(4);
+        let first = queue.try_take(4).unwrap().expect("an empty queue has room");
+        assert!(
+            queue.try_take(4).unwrap().is_none(),
+            "the first is not queued yet, but holds the budget"
+        );
+        drop(first);
+        assert!(queue.try_take(4).unwrap().is_some(), "dropped, it gave the budget back");
     }
 
     #[test]
