@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::core::id::{DestId, SourceId};
+use crate::core::id::SourceId;
 use crate::heartbeat::MAX_TEXT_LEN;
 use crate::io::{CommitMap, IoError, Source, SourceRecord, TopicPartition};
 use crate::metrics::MetricsHandle;
@@ -12,14 +12,8 @@ use super::refusals::{RefusalRing, truncate};
 use super::{MEMBERSHIP_AFTER, Polled, Reader, TRACKED_BYTES};
 
 impl Reader {
-    /// Ingest for one source. `destinations` is everything reachable from it: a batch waits on all of them.
-    pub fn new(
-        source_id: SourceId,
-        source: Box<dyn Source>,
-        destinations: Vec<DestId>,
-        max_in_flight: usize,
-        metrics: MetricsHandle,
-    ) -> Reader {
+    /// Ingest for one source.
+    pub fn new(source_id: SourceId, source: Box<dyn Source>, max_in_flight: usize, metrics: MetricsHandle) -> Reader {
         // Started at 0, so a source that has read nothing yet reads idle rather than unreported.
         let source_label = source_id.to_string();
         metrics.start("smeltr_rows_polled_total", &[("source", source_label.as_str())]);
@@ -35,7 +29,6 @@ impl Reader {
             source_id,
             max_in_flight,
             byte_budget: 0,
-            destinations,
             metrics,
             source,
             commits: CommitTracker::new(),
@@ -302,7 +295,6 @@ impl Reader {
                 .and_modify(|o| *o = (*o).max(offset))
                 .or_insert(offset);
         }
-        let waiting = self.destinations.iter().copied().collect();
         let bytes = records.iter().map(|r| r.read_size()).sum();
         tracing::trace!(
             name: "polled", target: "pipelines",
@@ -312,7 +304,7 @@ impl Reader {
             partitions = tokens.len(),
             "a source polled a batch"
         );
-        self.commits.track(id, tokens, waiting, bytes);
+        self.commits.track(id, tokens, bytes);
         self.metrics.incr(
             "smeltr_rows_polled_total",
             &[("source", source_label.as_str())],
@@ -444,13 +436,13 @@ impl Reader {
         Ok(Polled::Full)
     }
 
-    /// Act on what transform reported.
+    /// Act on what transform and egress reported.
     pub fn apply(&mut self, reports: Vec<Report>) {
         for r in reports {
             match r {
-                Report::Acked { batch, by } => self.commits.acknowledge(batch, by),
-                Report::Owes { batch, dest } => self.commits.owe(batch, dest),
-                Report::Abandoned { batch, waits_on } => self.commits.abandon(batch, &waits_on),
+                Report::Unit { batch } => self.commits.unit(batch),
+                Report::Acked { batch } => self.commits.acknowledge(batch),
+                Report::Finished { batch } => self.commits.finish(batch),
                 Report::Block(cause, why) => self.enter_block(cause, &why),
                 // Transform having nothing left is necessary, not sufficient: only the tracker knows what is
                 // outstanding.
@@ -544,7 +536,7 @@ mod tests {
     }
 
     fn bare_reader(metrics: MetricsHandle) -> Reader {
-        Reader::new(SourceId::new(7), Box::new(NullSource), vec![], MAX_IN_FLIGHT, metrics)
+        Reader::new(SourceId::new(7), Box::new(NullSource), MAX_IN_FLIGHT, metrics)
     }
 
     /// A source whose `connection_error` is fixed at construction (E4), to exercise `Reader::connection_error_fact`
@@ -676,7 +668,6 @@ mod tests {
         let mut healthy = Reader::new(
             SourceId::new(7),
             Box::new(FlakySource { error: None }),
-            vec![],
             MAX_IN_FLIGHT,
             MetricsHandle::new(registry.clone(), "reader-7"),
         );
@@ -691,7 +682,6 @@ mod tests {
             Box::new(FlakySource {
                 error: Some(reason.clone()),
             }),
-            vec![],
             MAX_IN_FLIGHT,
             MetricsHandle::new(registry, "reader-7"),
         );
@@ -710,7 +700,6 @@ mod tests {
             Box::new(FlakySource {
                 error: Some("x".repeat(10 * MAX_TEXT_LEN)),
             }),
-            vec![],
             MAX_IN_FLIGHT,
             MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "reader-7"),
         );
@@ -746,11 +735,10 @@ mod tests {
         let mut reader = Reader::new(
             SourceId::new(7),
             Box::new(DownSource { down: true }),
-            vec![],
             MAX_IN_FLIGHT,
             MetricsHandle::new(registry.clone(), "reader-7"),
         );
-        let (_reports, acks) = crate::runtime::handoff::reports();
+        let (_reports, acks) = crate::runtime::handoff::reports(Arc::new(crate::runtime::handoff::Ready::new()));
         let batches = Handoff::new();
         let step = |reader: &mut Reader| reader.step(&batches, &acks, 10, 1 << 20, Duration::ZERO);
         assert!(step(&mut reader).is_err());
@@ -793,7 +781,6 @@ mod tests {
         let mut reader = Reader::new(
             SourceId::new(7),
             Box::new(crate::fake::FakeSource::new((0..3).map(record))),
-            vec![],
             MAX_IN_FLIGHT,
             MetricsHandle::new(registry.clone(), "reader-7"),
         );
@@ -807,7 +794,7 @@ mod tests {
                     other => panic!("a gauge, not {other:?}"),
                 })
         };
-        let (_reports, acks) = crate::runtime::handoff::reports();
+        let (_reports, acks) = crate::runtime::handoff::reports(Arc::new(crate::runtime::handoff::Ready::new()));
         // Room for one batch: the second is refused and kept.
         let batches = Handoff::watched(Arc::new(crate::runtime::handoff::Ready::new()), size);
         let step = |reader: &mut Reader| reader.step(&batches, &acks, 1, 1 << 20, Duration::ZERO).unwrap();
@@ -850,7 +837,6 @@ mod tests {
         let mut reader = Reader::new(
             SourceId::new(7),
             Box::new(FinishingSource),
-            vec![],
             MAX_IN_FLIGHT,
             MetricsHandle::new(registry.clone(), "reader-7"),
         );
@@ -865,7 +851,7 @@ mod tests {
             matches!(finished(&registry).value, crate::metrics::MetricValue::Counter(0)),
             "reported before the first message is finished"
         );
-        let (_reports, acks) = crate::runtime::handoff::reports();
+        let (_reports, acks) = crate::runtime::handoff::reports(Arc::new(crate::runtime::handoff::Ready::new()));
         let batches = Handoff::new();
         for _ in 0..2 {
             reader.step(&batches, &acks, 10, 1 << 20, Duration::ZERO).unwrap();

@@ -1,6 +1,5 @@
 //! The egress stage: one thread per destination, owning that destination's client and draining a bounded queue every
-//! reader pushes to. Readers reach it through [`EgressHandle`], itself a [`Destination`], so transform's send/poll
-//! cycle does not know where the work runs.
+//! transform thread pushes to through an [`EgressHandle`].
 //!
 //! Retry belongs here. A delivery unit is kept until its batch is acknowledged and re-sent from here on a delivery
 //! failure; a reader carries offsets and nothing else, and feels an outage only through the queue filling.
@@ -9,8 +8,9 @@
 //! lane, and the transform pool goes on serving every other lane; the queue wakes the pool when room returns. A
 //! destination that stops draining therefore stops the sources feeding it and nothing else.
 //!
-//! This thread keeps its own id space for the client it owns and maps each completion back to the `(reader, batch)` it
-//! came from: the reader half is which return channel answers, the batch half is what that reader tracked.
+//! This thread keeps its own id space for the client it owns and maps each completion back to the delivery unit it
+//! came from. Each delivery unit carries its lane's return address: a unit delivered whole is reported acknowledged
+//! straight to its reader, and one with rows refused goes back to transform to answer for.
 //!
 //! A destination set to block keeps what it refuses here too, and sends it again on a clock of its own: the fix for a
 //! refusal is usually on the destination's side, which tells nobody when it is done. Each refusal goes back with its
@@ -22,21 +22,17 @@ use crate::sync::{Condvar, Mutex};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::core::id::DestId;
-use crate::io::{BatchCompletion, BatchId, Destination, Dispatched, HeldRefusal, IoError, OwnedRecord, Rejection};
+use crate::io::{BatchId, Destination, Dispatched, IoError, OwnedRecord, Rejection};
 use crate::memory_bank::{MemoryAccount, MemoryBank, MemoryGrant, TooLarge};
 use crate::metrics::MetricsHandle;
-use crate::runtime::handoff::Ready;
+use crate::runtime::handoff::{BlockCause, Ready, Report, Reports, Returned};
 use crate::worker::capture::session::{Captures, HeldAt};
 use pacing::{Completion, Gate, Pacer};
-
-/// Which reader a delivery unit came from, and where its completion goes.
-type ReaderId = u64;
 
 /// A batch sent and not yet acknowledged: refusals seen so far, and the rows, kept for a re-send.
 struct Owed {
@@ -48,7 +44,8 @@ struct Owed {
 
 /// One reader's batch, as far as one destination is concerned. Owned rows: they cross a thread boundary.
 struct DeliveryUnit {
-    reader: ReaderId,
+    /// Where it is answered for: its lane's reader, and the transform threads serving that lane.
+    to: Reports,
     batch: BatchId,
     rows: Vec<OwnedRecord>,
     bytes: usize,
@@ -79,15 +76,6 @@ struct Held {
 /// for one: a minute between attempts once it has been refused a while.
 const HELD_RETRY_MIN: Duration = Duration::from_secs(1);
 const HELD_RETRY_MAX: Duration = Duration::from_secs(60);
-
-/// What the egress thread tells a reader.
-enum Report {
-    Done(BatchCompletion),
-    /// The destination refused some of the batch and keeps those rows to send again; the batch is not done.
-    Held(HeldRefusal),
-    /// Nothing outstanding will be delivered: the stage is stopping.
-    Failed(String),
-}
 
 #[derive(Default)]
 struct QueueState {
@@ -390,15 +378,10 @@ enum Popped {
 /// still has to be polled or its last batches never commit.
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
 
-/// Return channels, one per reader.
-type Returns = Mutex<HashMap<ReaderId, Sender<Report>>>;
-
 /// One destination's egress thread and the queue feeding it.
 pub struct Egress {
     id: DestId,
     queue: Arc<Queue>,
-    returns: Arc<Returns>,
-    next_reader: ReaderId,
     stall_after: Duration,
     /// The author's name for the destination.
     name: String,
@@ -417,7 +400,6 @@ impl Egress {
         metrics: MetricsHandle,
     ) -> Egress {
         let queue = Arc::new(Queue::new(queue_bytes));
-        let returns: Arc<Returns> = Arc::new(Mutex::new(HashMap::new()));
         // Here rather than on the thread: the bound is known before anything is spawned, so a destination whose
         // thread has not been scheduled yet still states what it may hold.
         note_queue_budget(&metrics, id, &queue);
@@ -427,18 +409,15 @@ impl Egress {
         metrics.start("smeltr_bytes_delivered_total", &[("destination", label.as_str())]);
         let thread = {
             let queue = queue.clone();
-            let returns = returns.clone();
             let name = name.to_string();
             crate::sync::spawn(format!("egress-{id}"), move || {
-                run(destination, &queue, &returns, &metrics, id, &name)
+                run(destination, &queue, &metrics, id, &name)
             })
             .expect("spawning an egress thread")
         };
         Egress {
             id,
             queue,
-            returns,
-            next_reader: 0,
             stall_after,
             name: name.to_string(),
             thread: Some(thread),
@@ -503,18 +482,10 @@ impl Egress {
         self
     }
 
-    /// A handle for one reader, with its own return channel.
-    pub fn handle(&mut self) -> EgressHandle {
-        let reader = self.next_reader;
-        self.next_reader += 1;
-        let (tx, rx) = channel();
-        self.returns.lock().insert(reader, tx);
+    /// A handle for one transform thread.
+    pub fn handle(&self) -> EgressHandle {
         EgressHandle {
-            reader,
             queue: self.queue.clone(),
-            reports: rx,
-            ready: Vec::new(),
-            held: Vec::new(),
             stall_after: self.stall_after,
         }
     }
@@ -555,14 +526,7 @@ fn stall_log_due(stalled: Option<Instant>) -> bool {
 }
 
 /// The egress thread. Owns the client for its whole life.
-fn run(
-    mut destination: Box<dyn Destination>,
-    queue: &Arc<Queue>,
-    returns: &Returns,
-    metrics: &MetricsHandle,
-    id: DestId,
-    name: &str,
-) {
+fn run(mut destination: Box<dyn Destination>, queue: &Arc<Queue>, metrics: &MetricsHandle, id: DestId, name: &str) {
     // Lends the destination to every line this thread says while it is kept at trace. It opens once, so a line at
     // trace names its destination itself too, for when trace is turned on after the thread started.
     let _span = tracing::trace_span!(target: "destinations", "an egress thread", subject = name).entered();
@@ -700,15 +664,7 @@ fn run(
                     } else {
                         clear_stall(metrics, id, name, &mut stalled, &mut backoff);
                     }
-                    finish(
-                        queue,
-                        returns,
-                        metrics,
-                        (id, name),
-                        delivery_unit,
-                        rejections,
-                        &mut again,
-                    );
+                    finish(queue, metrics, (id, name), delivery_unit, rejections, &mut again);
                 }
                 // Refusals seen at hand-over wait for the acknowledgment, so one completion carries every refusal
                 // against a batch. Handed to the transport is not delivered: `Dispatched::InFlight` means only that, so
@@ -788,7 +744,6 @@ fn run(
                     }
                     finish(
                         queue,
-                        returns,
                         metrics,
                         (id, name),
                         owed.delivery_unit,
@@ -856,15 +811,15 @@ fn run(
 
     // Rows nobody will deliver. None of it was committed, so it is redelivered when the deployment comes back.
     again.extend(gated.map(|delivery_unit| (Instant::now(), delivery_unit)));
-    abandon(returns, &owner, &again);
+    abandon(&owner, &again);
 }
 
-/// A delivery unit the destination has answered for. Each refusal gets its record back. A destination set to block
-/// keeps the rows it refused and sends them again after a wait, reporting the batch only once they are delivered; any
-/// other refusal goes back with the batch's completion.
+/// A delivery unit the destination has answered for. Delivered whole, it is reported acknowledged to its reader.
+/// Each refusal gets its record back. A destination set to block keeps the rows it refused and sends them again after a
+/// wait, reporting the delivery unit only once they are delivered; any other refusal goes back to transform with the
+/// delivery unit, for transform to answer.
 fn finish(
     queue: &Queue,
-    returns: &Returns,
     metrics: &MetricsHandle,
     (id, name): (DestId, &str),
     mut delivery_unit: DeliveryUnit,
@@ -903,17 +858,19 @@ fn finish(
         .partition(|r| holds && r.kind == crate::io::RejectionKind::Refused && r.record.is_some());
     carried.extend(passed);
     if kept.is_empty() {
-        report(
-            returns,
-            delivery_unit.reader,
-            Report::Done(BatchCompletion {
-                batch: delivery_unit.batch,
-                rejections: carried,
-                throttled: false,
-                undelivered: None,
-            }),
-        );
+        // Released first: the reader may commit on the acknowledgment, and what it held is free by then.
         queue.release(&mut delivery_unit, 0);
+        if carried.is_empty() {
+            delivery_unit.to.send(Report::Acked {
+                batch: delivery_unit.batch,
+            });
+        } else {
+            delivery_unit.to.give_back(Returned::Refused {
+                batch: delivery_unit.batch,
+                dest: id,
+                rejections: carried,
+            });
+        }
         return;
     }
     let mut rows = Vec::with_capacity(kept.len());
@@ -927,18 +884,15 @@ fn finish(
     let bytes = crate::io::held_bytes(&rows);
     // The rest of the batch was delivered; what is kept still counts against the queue until it does too.
     queue.release(&mut delivery_unit, bytes);
-    report(
-        returns,
-        delivery_unit.reader,
-        Report::Held(HeldRefusal {
-            batch: delivery_unit.batch,
-            rejections: refusals,
-        }),
-    );
+    delivery_unit.to.give_back(Returned::Held {
+        batch: delivery_unit.batch,
+        dest: id,
+        rejections: refusals,
+    });
     again.push((
         Instant::now() + backoff,
         DeliveryUnit {
-            reader: delivery_unit.reader,
+            to: delivery_unit.to,
             batch: delivery_unit.batch,
             rows,
             bytes,
@@ -1026,22 +980,18 @@ fn take_back_all(
     }
 }
 
-/// Tell each reader with work outstanding that it will not be delivered.
-fn abandon(returns: &Returns, owner: &HashMap<BatchId, Owed>, again: &[(Instant, DeliveryUnit)]) {
-    let mut readers: Vec<ReaderId> = owner
+/// Block the source of each delivery unit still outstanding: none of them will be delivered. Told once per delivery
+/// unit; a reader blocked already stays blocked.
+fn abandon(owner: &HashMap<BatchId, Owed>, again: &[(Instant, DeliveryUnit)]) {
+    let units = owner
         .values()
-        .map(|o| o.delivery_unit.reader)
-        .chain(again.iter().map(|(_, u)| u.reader))
-        .collect();
-    readers.sort_unstable();
-    readers.dedup();
-    let map = returns.lock();
-    for reader in readers {
-        if let Some(tx) = map.get(&reader) {
-            let _ = tx.send(Report::Failed(
-                "destination stopped with this batch undelivered".to_string(),
-            ));
-        }
+        .map(|o| &o.delivery_unit)
+        .chain(again.iter().map(|(_, u)| u));
+    for unit in units {
+        unit.to.send(Report::Block(
+            BlockCause::Waiting,
+            super::undeliverable(&"destination stopped with this batch undelivered"),
+        ));
     }
 }
 
@@ -1242,47 +1192,14 @@ fn clear_stall(metrics: &MetricsHandle, id: DestId, name: &str, stalled: &mut Op
     }
 }
 
-fn report(returns: &Returns, reader: ReaderId, r: Report) {
-    if let Some(tx) = returns.lock().get(&reader) {
-        // A reader that has gone away is not an error.
-        let _ = tx.send(r);
-    }
-}
-
-/// One reader's view of one destination: `send` hands a batch to the egress thread as one delivery unit,
-/// `poll_completions` reads what came back. It holds no rows between calls.
+/// One transform thread's view of one destination: `send` hands rows to the egress thread as one delivery unit. It
+/// holds no rows between calls, and hears nothing back: what a delivery unit comes to goes to its lane.
 pub struct EgressHandle {
-    reader: ReaderId,
     queue: Arc<Queue>,
-    reports: Receiver<Report>,
-    /// Completions taken off the channel but not yet handed to the caller. A completion is a fact about a batch egress
-    /// has released; dropping one leaves that batch uncommitted forever.
-    ready: Vec<BatchCompletion>,
-    /// Held refusals taken off the channel, for `take_held`.
-    held: Vec<HeldRefusal>,
     stall_after: Duration,
 }
 
 impl EgressHandle {
-    /// Drain whatever has arrived without waiting. Completions collected alongside a failure are kept for the next
-    /// call.
-    fn collect(&mut self) -> Result<Vec<BatchCompletion>, IoError> {
-        let mut out = std::mem::take(&mut self.ready);
-        let mut failure = None;
-        while let Ok(r) = self.reports.try_recv() {
-            match r {
-                Report::Done(c) => out.push(c),
-                Report::Held(h) => self.held.push(h),
-                Report::Failed(msg) => failure = Some(msg),
-            }
-        }
-        if let Some(msg) = failure {
-            self.ready = out;
-            return Err(IoError::transient(msg));
-        }
-        Ok(out)
-    }
-
     /// Room for a delivery unit of `bytes`, taken now, or `None` while there is none: the rows wait for room, which is
     /// asked for again once it is given back. `TooLarge` is a delivery unit that could never fit: the caller hands
     /// it over in parts that do.
@@ -1290,11 +1207,17 @@ impl EgressHandle {
         self.queue.try_take(bytes)
     }
 
-    /// Queue `batch`'s rows, with the room taken for them, as one delivery unit. The delivery unit is in flight until
-    /// its completion comes back, which carries any refusals.
-    pub fn send(&mut self, batch: BatchId, rows: Vec<OwnedRecord>, room: MemoryGrant) -> Result<(), IoError> {
+    /// Queue `batch`'s rows, with the room taken for them, as one delivery unit answered for to `to`. The caller has
+    /// reported the delivery unit to `to`'s reader first.
+    pub fn send(
+        &mut self,
+        batch: BatchId,
+        rows: Vec<OwnedRecord>,
+        room: MemoryGrant,
+        to: &Reports,
+    ) -> Result<(), IoError> {
         let delivery_unit = DeliveryUnit {
-            reader: self.reader,
+            to: to.clone(),
             batch,
             bytes: crate::io::held_bytes(&rows),
             grant: room,
@@ -1309,16 +1232,6 @@ impl EgressHandle {
     /// How long a batch may wait for room before the wait is a stall, reported as a block.
     pub fn stall_after(&self) -> Duration {
         self.stall_after
-    }
-
-    /// The completions that have come back since the last call.
-    pub fn poll_completions(&mut self) -> Result<Vec<BatchCompletion>, IoError> {
-        self.collect()
-    }
-
-    /// The refusals the egress thread holds and sends again, reported since the last call.
-    pub fn take_held(&mut self) -> Vec<HeldRefusal> {
-        std::mem::take(&mut self.held)
     }
 }
 
@@ -1346,7 +1259,7 @@ mod tests {
             .expect("it fits the account")
             .expect("there is room");
         DeliveryUnit {
-            reader: 0,
+            to: crate::runtime::handoff::reports(Arc::new(Ready::new())).0,
             batch: 0,
             rows: Vec::new(),
             bytes,

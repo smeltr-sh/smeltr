@@ -360,14 +360,15 @@ fn spawn(w: TickDriver) -> Running {
                 let _ = transform.step(Duration::from_millis(5));
             }
             // As `worker::deploy::run_transform_loop`: finish the queue, then
-            // report what the destinations said.
+            // answer what the destinations gave back.
             let deadline = Instant::now() + Duration::from_secs(5);
             while Instant::now() < deadline && !lane.batches.is_empty() {
                 if transform.step(Duration::from_millis(5)).is_err() {
                     break;
                 }
             }
-            while !reader_done.load(Ordering::Relaxed) && transform.collect().is_ok() {
+            while !reader_done.load(Ordering::Relaxed) {
+                transform.answer_returned();
                 std::thread::sleep(Duration::from_millis(2));
             }
             drop(egress);

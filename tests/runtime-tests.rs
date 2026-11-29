@@ -2635,16 +2635,10 @@ fn a_reader_that_can_take_no_work_keeps_its_sources_membership() {
     for (after, keeps) in [(Duration::from_secs(3600), false), (Duration::ZERO, true)] {
         let src = FakeSource::new((0..5).map(|i| record("{}", i, 0)));
         let metrics = MetricsHandle::new(Arc::new(Metrics::new()), "test");
-        let mut reader = Reader::new(
-            SourceId::new(0),
-            Box::new(src.clone()),
-            vec![DestId::new(0)],
-            1,
-            metrics,
-        );
+        let mut reader = Reader::new(SourceId::new(0), Box::new(src.clone()), 1, metrics);
         reader.membership_after = after;
         let handoff = Handoff::new();
-        let (_reports, acks) = reports();
+        let (_reports, acks) = reports(Arc::new(smeltr::runtime::handoff::Ready::new()));
 
         let mut full = 0;
         for _ in 0..6 {

@@ -3,6 +3,10 @@
 //! The queue is the only backpressure this pair has: when it fills, ingest waits. Reports are small, bounded by the
 //! batches in flight, and never block the thread that produced them -- a transform stalled on reporting an
 //! acknowledgment would hold up the commit it reports.
+//!
+//! Transform and egress both report on the one channel, so the reader reads a report sent before another before it.
+//! A delivery unit egress acknowledges with rows refused goes back to transform beside the channel (`Returned`), and
+//! transform reports it acknowledged once it has answered for them.
 
 use crate::sync::{Condvar, Mutex};
 use std::collections::VecDeque;
@@ -11,8 +15,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel}
 use std::time::{Duration, Instant};
 
 use crate::core::id::DestId;
-use crate::io::{BatchId, SourceRecord};
-use crate::runtime::commit::WaitsOn;
+use crate::io::{BatchId, Rejection, SourceRecord};
 
 /// Bytes of raw records one queue may hold before ingest waits, per batch of depth. A lane's depth is how many
 /// transform threads could be working on it at once, plus one of slack so the reader can poll while they do
@@ -26,22 +29,37 @@ pub struct Handed {
     pub records: Vec<SourceRecord>,
 }
 
-/// What transform tells the reader about a batch it was given.
+/// What transform and egress tell the reader about a batch it polled.
 pub enum Report {
-    /// `by` has finished with `batch`. What a destination refused was answered for before this was sent.
-    Acked { batch: BatchId, by: WaitsOn },
-    /// `batch` waits on `dest` again: rows another destination refused were sealed there under the same batch.
-    /// Sent before the refusing destination's `Acked`, on the same channel, so the batch is never left waiting on
-    /// nothing while the DLQ still has them.
-    Owes { batch: BatchId, dest: DestId },
+    /// Transform is about to hand a delivery unit of `batch` to egress, which owes its acknowledgment. Sent before the
+    /// hand-over, so the acknowledgment can never be read first.
+    Unit { batch: BatchId },
+    /// A delivery unit of `batch` is acknowledged, and any rows of it a destination refused are answered for.
+    Acked { batch: BatchId },
+    /// Transform has finished with `batch`: it will hand over no more delivery units of it.
+    Finished { batch: BatchId },
     /// Stop fetching, for `cause`, saying why. Only the reader can act on it: it owns the source.
     Block(BlockCause, String),
     /// Transform has delivered and holds nothing. The reader resumes only if its tracker is empty too.
     Release,
-    /// No pipeline will finish this batch (a pipeline panicked on it). Stop waiting on every destination but
-    /// `waits_on`, the ones the deployment's `unprocessable` disposition sends it to: those still owe their
-    /// acknowledgment, and the watermark moves once they give it.
-    Abandoned { batch: BatchId, waits_on: Vec<DestId> },
+}
+
+/// A delivery unit a destination answered with rows refused, given back to transform to answer for.
+pub enum Returned {
+    /// `dest` acknowledged a delivery unit of `batch` and refused `rejections` of it. Transform answers them, then
+    /// reports the unit acknowledged.
+    Refused {
+        batch: BatchId,
+        dest: DestId,
+        rejections: Vec<Rejection>,
+    },
+    /// `dest` refused `rejections` of a delivery unit of `batch` and keeps them to send again, since it is set to
+    /// block. Egress reports the unit acknowledged once they are delivered.
+    Held {
+        batch: BatchId,
+        dest: DestId,
+        rejections: Vec<Rejection>,
+    },
 }
 
 /// What a source is blocked on, which says what clears it (design doc, Exception taxonomy). Ordered by what outlasts
@@ -250,22 +268,51 @@ impl Handoff {
     }
 }
 
-/// Transform's end of the report channel. Cloneable: every thread in the pool may report to the same reader.
+/// One lane's return address: its reader's report channel, and where egress gives back what transform must answer
+/// for. Cloneable: every transform thread serving the lane, and every delivery unit of it egress holds, reports to the
+/// same reader.
 #[derive(Clone)]
-pub struct Reports(Sender<Report>);
+pub struct Reports {
+    tx: Sender<Report>,
+    returned: Arc<ReturnedUnits>,
+}
+
+/// Delivery units given back to the transform threads serving one lane, oldest first.
+struct ReturnedUnits {
+    /// A poisoned lock keeps its units: each is a delivery unit whose batch waits on transform's answer.
+    units: Mutex<VecDeque<Returned>>,
+    /// The pool's wake-up: a returned unit is a lane's work like a batch is.
+    ready: Arc<Ready>,
+}
 
 /// The reader's end.
 pub struct Acks(Receiver<Report>);
 
-pub fn reports() -> (Reports, Acks) {
+/// A lane's return address and its reader's end of it. A delivery unit given back wakes `ready`.
+pub fn reports(ready: Arc<Ready>) -> (Reports, Acks) {
     let (tx, rx) = channel();
-    (Reports(tx), Acks(rx))
+    let returned = Arc::new(ReturnedUnits {
+        units: Mutex::new(VecDeque::new()),
+        ready,
+    });
+    (Reports { tx, returned }, Acks(rx))
 }
 
 impl Reports {
     /// Never blocks. A reader that has gone away is not an error: its uncommitted batches are redelivered.
     pub(crate) fn send(&self, r: Report) {
-        let _ = self.0.send(r);
+        let _ = self.tx.send(r);
+    }
+
+    /// Give `unit` back to the transform threads serving this lane, and wake one.
+    pub(crate) fn give_back(&self, unit: Returned) {
+        self.returned.units.lock().push_back(unit);
+        self.returned.ready.signal();
+    }
+
+    /// The oldest delivery unit given back, if any.
+    pub fn take_returned(&self) -> Option<Returned> {
+        self.returned.units.lock().pop_front()
     }
 }
 
@@ -408,19 +455,42 @@ mod tests {
         closer.join().unwrap();
     }
 
+    fn reports() -> (Reports, Acks) {
+        super::reports(Arc::new(Ready::new()))
+    }
+
     #[test]
     fn reports_arrive_in_order_and_draining_is_not_blocking() {
         let (tx, rx) = reports();
         assert!(rx.drain().is_empty());
         tx.send(Report::Block(BlockCause::Held, "stop".into()));
-        tx.send(Report::Acked {
-            batch: 4,
-            by: WaitsOn::Destination(DestId::new(1)),
-        });
+        tx.send(Report::Acked { batch: 4 });
         let got = rx.drain();
         assert_eq!(got.len(), 2);
         assert!(matches!(&got[0], Report::Block(_, w) if w == "stop"));
-        assert!(matches!(got[1], Report::Acked { batch: 4, by } if by == WaitsOn::Destination(DestId::new(1))));
+        assert!(matches!(got[1], Report::Acked { batch: 4 }));
+    }
+
+    /// A unit given back is the pool's work, so it wakes a waiting transform thread, and comes back oldest first.
+    #[test]
+    fn a_unit_given_back_wakes_the_pool_and_comes_back_in_order() {
+        let ready = Arc::new(Ready::new());
+        let (tx, _rx) = super::reports(ready.clone());
+        let seen = ready.seen();
+        for batch in [1, 2] {
+            tx.give_back(Returned::Refused {
+                batch,
+                dest: DestId::new(0),
+                rejections: Vec::new(),
+            });
+        }
+        assert_ne!(ready.seen(), seen, "the pool was not woken");
+        let order: Vec<BatchId> = std::iter::from_fn(|| tx.take_returned())
+            .map(|r| match r {
+                Returned::Refused { batch, .. } | Returned::Held { batch, .. } => batch,
+            })
+            .collect();
+        assert_eq!(order, [1, 2]);
     }
 
     #[test]

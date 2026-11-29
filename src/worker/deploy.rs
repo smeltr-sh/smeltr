@@ -315,7 +315,7 @@ pub(crate) fn lane_depth(threads: usize, lanes: usize) -> usize {
 /// queue outstanding to fill it. Bytes, not batches: a source's batches are as small as what arrives within one poll, and such a
 /// destination holds many of them.
 ///
-/// Only the destinations the routes deliver to count. The reader also waits on the DLQs, but they carry what the flow
+/// Only the destinations the routes deliver to count. A batch also waits on the DLQs its refused rows go to, but they carry what the flow
 /// refuses, a trickle, so their queues are never the ones that bind, and a DLQ sized small for that trickle would
 /// hold every reader to its size. A destination that is both a delivery target and a DLQ counts. No destination is
 /// 0, and the reader's batch floor (`runtime::MAX_IN_FLIGHT`) alone binds.
@@ -649,7 +649,7 @@ pub(crate) fn deploy(
     if !lanes.is_empty() {
         for i in 0..thread_limit {
             let thread_id = format!("transform-{i}");
-            let destinations = match pool_targets(system, &wanted, &mut egress) {
+            let destinations = match pool_targets(system, &wanted, &egress) {
                 Ok(t) => t,
                 Err(e) => {
                     stop_deployment(Deployment {
@@ -805,15 +805,15 @@ pub(crate) fn delivered(
 }
 
 /// Every destination this worker delivers to, as handles onto the shared egress threads. One transform thread gets one
-/// set: a handle's completions come back to the thread that handed the batch over.
+/// set: what a delivery unit comes to goes to its lane, whichever thread handed it over.
 fn pool_targets(
     system: &LoadedSystem,
     wanted: &[crate::core::id::DestId],
-    egress: &mut [Egress],
+    egress: &[Egress],
 ) -> Result<Vec<DestinationTarget>, String> {
     let mut targets = Vec::new();
     for d in system.topology.destinations.iter().filter(|d| wanted.contains(&d.id)) {
-        let Some(e) = egress.iter_mut().find(|e| e.id() == d.id) else {
+        let Some(e) = egress.iter().find(|e| e.id() == d.id) else {
             return Err(format!("destination {:?} has no egress thread", d.name));
         };
         targets.push(DestinationTarget {
