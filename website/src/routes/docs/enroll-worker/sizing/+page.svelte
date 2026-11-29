@@ -74,7 +74,7 @@
         {#each data.parts as p (p.id)}
           <tr>
             <td>{p.part}</td>
-            <td><Prose text={p.least} /></td>
+            <td>{p.least}</td>
             <td>{p.most ?? ''}</td>
             <td><Prose text={p.each} /></td>
             <td><Prose text={p.what} /></td>
