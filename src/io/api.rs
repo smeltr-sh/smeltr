@@ -267,16 +267,17 @@ impl UreqFetch {
     }
 }
 
-/// Opens `config` as a live source, its answers held of an account in `sources`.
+/// Opens `config` as a live source, its client speaking `tls` and its answers held of an account in `sources`.
 pub(crate) fn open(
     config: &ApiSourceConfig,
+    tls: Option<&crate::io::settings::Tls>,
     secrets: &HeldSecrets,
     sources: &Arc<MemoryBank>,
 ) -> Result<Box<dyn Source>, IoError> {
     // A reserve fits in `usize` wherever an answer of it could be held.
     let account = sources.open(usize::try_from(RESERVE).unwrap_or(usize::MAX));
     use crate::io::settings::Api as Kind;
-    let agent = super::http::agent_config(config.tls.as_ref(), secrets)?;
+    let agent = super::http::agent_config(tls, secrets)?;
     match &config.api {
         Kind::HttpApi(c) => {
             let mut headers = c.headers.clone();

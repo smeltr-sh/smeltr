@@ -13,8 +13,7 @@
 //! Live, the same draws, pointed at Splunk's HEC raw endpoint and signed with its token, land there and are searched
 //! back.
 
-use smeltr::core::id::DestId;
-use smeltr::io::settings::{GzipLevel, IgzipLevel};
+use smeltr::io::settings::DestinationConfig;
 use smeltr::sync::Mutex;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::TcpListener;
@@ -25,9 +24,7 @@ use base64::Engine;
 use serde_json::{Map, Value, json};
 use smeltr::config_file::load_str;
 use smeltr::io::secrets::HeldSecrets;
-use smeltr::io::settings::{
-    Compression, DestinationKind, HttpDestinationConfig, Newlines, RequestBody, SecretRef, take_zone,
-};
+use smeltr::io::settings::{DestinationKind, HttpDestinationConfig, Newlines, RequestBody, SecretRef};
 use smeltr::io::{Destination, IoError, OwnedRecord, Rejection};
 use smeltr::plan::config::Payload;
 
@@ -280,16 +277,7 @@ fn draw(rng: &mut Rng, cov: &mut Reached, target: Target, stored: &mut Stored) -
         cov.reach(format!("newlines.{newlines}"));
         d.insert("newlines".into(), json!(newlines));
     }
-    let compression = *rng.pick(&["none", "gzip"]);
-    cov.reach(format!("compression.{compression}"));
-    if compression != "none" || rng.chance(2) {
-        d.insert("compression".into(), json!(compression));
-    }
-    if compression == "gzip" && rng.chance(2) {
-        cov.reach("compressionLevel");
-        // igzip's levels, 0 to 3.
-        d.insert("compressionLevel".into(), json!(rng.below(4)));
-    }
+    destination::draw_request_compression(rng, cov, &mut d);
 
     let mut taken: BTreeSet<String> = BTreeSet::new();
     let mut headers = Map::new();
@@ -539,17 +527,7 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> &'static str 
             d.insert("newlines".into(), json!(rng.pick(&["escape", "refuse"])));
             "newlines"
         }
-        "compression" => {
-            d.remove("compressionLevel");
-            d.insert("compression".into(), json!(rng.pick(&["snappy", "lz4", "zstd"])));
-            "compression"
-        }
-        // Past the top of gzip's levels, or any level for none.
-        "compressionLevel" => {
-            let gzip = d.get("compression").and_then(Value::as_str) == Some("gzip");
-            d.insert("compressionLevel".into(), json!(if gzip { 4 } else { 1 }));
-            "compressionLevel"
-        }
+        "compression" | "compressionLevel" => destination::break_request_compression(rng, d, what),
         "headers.name" | "headers.owned" | "headers.value" => {
             let in_credentials = what != "headers.value" && rng.chance(2);
             let key = if in_credentials { "credentials" } else { "headers" };
@@ -711,17 +689,28 @@ fn held(draw: &Draw, stored: &Stored) -> (HeldSecrets, bool) {
 // -- what the save says ------------------------------------------------------------------------------------------
 
 /// The destination `json` loads as.
-fn loaded(json: &str) -> Result<(HttpDestinationConfig, Vec<SecretRef>), String> {
+fn loaded(json: &str) -> Result<(DestinationConfig, Vec<SecretRef>), String> {
     let system = load_str(json).map_err(|e| format!("{e:?}"))?;
-    match &system.topology.destinations[0].kind {
-        DestinationKind::Http(c) => Ok((c.clone(), connector_secrets(&system.topology))),
-        other => Err(format!("loaded as {other:?}")),
+    match &system.topology.destinations[0] {
+        d @ DestinationConfig {
+            kind: DestinationKind::Http(_),
+            ..
+        } => Ok((d.clone(), connector_secrets(&system.topology))),
+        other => Err(format!("loaded as {:?}", other.kind)),
     }
+}
+
+/// The settings `d` has as its own kind, as [`loaded`] has checked.
+fn http(d: &DestinationConfig) -> &HttpDestinationConfig {
+    let DestinationKind::Http(c) = &d.kind else {
+        unreachable!("loaded only answers this kind")
+    };
+    c
 }
 
 /// Checks the save: a broken draw is refused on its field, and an unbroken one is accepted, loads as drawn, and
 /// loads the same once saved.
-fn check_save(draw: &Draw, json: &str) -> Result<Option<HttpDestinationConfig>, String> {
+fn check_save(draw: &Draw, json: &str) -> Result<Option<DestinationConfig>, String> {
     let config = destination::check_save(
         json,
         draw.broken.map(|f| Broken::Field(Some(f))),
@@ -732,14 +721,15 @@ fn check_save(draw: &Draw, json: &str) -> Result<Option<HttpDestinationConfig>, 
         check_loaded(draw, c, named)?;
     }
     // What the worker runs: its own zone's address, taken at deploy.
-    Ok(config.map(|(mut c, _)| {
-        take_zone(&mut c.url, &mut c.zone_urls, draw.zone);
-        c
+    Ok(config.map(|(mut d, _)| {
+        d.kind.take_zone(draw.zone);
+        d
     }))
 }
 
 /// What `draw` says, against what it loaded as.
-fn check_loaded(draw: &Draw, c: &HttpDestinationConfig, named: &[SecretRef]) -> Result<(), String> {
+fn check_loaded(draw: &Draw, loaded: &DestinationConfig, named: &[SecretRef]) -> Result<(), String> {
+    let c = http(loaded);
     let d = &draw.destination;
     let mut wrong = Vec::new();
     let mut expect = |what: &str, want: String, got: String| {
@@ -777,18 +767,10 @@ fn check_loaded(draw: &Draw, c: &HttpDestinationConfig, named: &[SecretRef]) -> 
         _ => Newlines::Escape,
     };
     expect("newlines", format!("{newlines:?}"), format!("{:?}", c.newlines));
-    let compression = match s("compression").unwrap_or("none") {
-        "gzip" => {
-            let level = d.get("compressionLevel").and_then(Value::as_u64).map(|l| l as u8);
-            let level = level.map_or(IgzipLevel::DEFAULT, |l| IgzipLevel::new(l).unwrap());
-            Compression::Gzip(GzipLevel::Igzip(level))
-        }
-        _ => Compression::None,
-    };
     expect(
         "compression",
-        format!("{compression:?}"),
-        format!("{:?}", c.compression),
+        format!("{:?}", destination::drawn_request_compression(d)),
+        format!("{:?}", c.gzip),
     );
     let headers: Vec<(String, String)> = match d.get("headers") {
         Some(Value::Object(h)) => h
@@ -827,20 +809,24 @@ fn check_loaded(draw: &Draw, c: &HttpDestinationConfig, named: &[SecretRef]) -> 
     expect(
         "tls",
         format!("{:?}", draw.tls),
-        format!("{:?}", c.tls.as_ref().map(|t| t.certificate.is_some())),
+        format!("{:?}", loaded.tls.as_ref().map(|t| t.certificate.is_some())),
     );
     let request = d.get("maxRequestBytes").map_or(DEFAULT_REQUEST, size_of);
     expect("maxRequestBytes", request.to_string(), c.max_request_bytes.to_string());
     let buffer = d.get("bufferBytes").map_or((64 * MIB).max(request), size_of);
-    expect("bufferBytes", buffer.to_string(), c.buffer_bytes.to_string());
+    expect("bufferBytes", buffer.to_string(), loaded.buffer_bytes.to_string());
     // Unstated, the start is the default or what the buffer affords, whichever is fewer.
-    let affords = (c.buffer_bytes / c.max_request_bytes.max(1)).max(1) as u64;
+    let affords = (loaded.buffer_bytes / c.max_request_bytes.max(1)).max(1) as u64;
     let in_flight = d
         .get("inFlight")
         .map_or(4.min(affords) as usize, |v| v.as_u64().unwrap() as usize);
     expect("inFlight", in_flight.to_string(), c.in_flight.to_string());
     let stall = d.get("stallAfterSecs").map_or(30, |v| v.as_u64().unwrap());
-    expect("stallAfterSecs", stall.to_string(), c.stall_after.as_secs().to_string());
+    expect(
+        "stallAfterSecs",
+        stall.to_string(),
+        loaded.stall_after.as_secs().to_string(),
+    );
     if wrong.is_empty() {
         Ok(())
     } else {
@@ -1155,16 +1141,9 @@ impl Script {
 
 // -- delivering -------------------------------------------------------------------------------------------------
 
-fn build(c: &HttpDestinationConfig, secrets: &HeldSecrets) -> Result<Box<dyn Destination>, IoError> {
+fn build(d: &DestinationConfig, secrets: &HeldSecrets) -> Result<Box<dyn Destination>, IoError> {
     let metrics = smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "fuzz");
-    smeltr::io::build_destination(
-        &DestinationKind::Http(c.clone()),
-        DestId::new(0),
-        "d",
-        metrics,
-        secrets,
-        None,
-    )
+    smeltr::io::build_destination(d, metrics, secrets, None)
 }
 
 /// The content type a request under `c` says its body is.
@@ -1218,11 +1197,7 @@ fn check_requests(
         if seen.header("content-type") != [content_type(c)] {
             wrong.push(format!("content-type {:?}", seen.header("content-type")));
         }
-        let encoding: &[&str] = if matches!(c.compression, Compression::Gzip(_)) {
-            &["gzip"]
-        } else {
-            &[]
-        };
+        let encoding: &[&str] = if c.gzip.is_some() { &["gzip"] } else { &[] };
         if seen.header("content-encoding") != encoding {
             wrong.push(format!("content-encoding {:?}", seen.header("content-encoding")));
         }
@@ -1335,14 +1310,15 @@ fn offline_seed(seed: u64, reached: &mut Reached) -> Result<(), String> {
         }
         return Ok(());
     }
-    let Some(c) = check_save(&draw, &json).map_err(context)? else {
+    let Some(config) = check_save(&draw, &json).map_err(context)? else {
         return Ok(());
     };
+    let c = http(&config);
 
     // Each credential's value as this worker holds it, or why it cannot build.
     let (secrets, unheld) = held(&draw, &stored);
     let line_break = (c.credentials.iter()).find(|(_, r)| secrets.value(r).is_some_and(|v| v.contains('\n')));
-    let built = build(&c, &secrets);
+    let built = build(&config, &secrets);
     // A destination that never builds delivers nothing, so it reaches only the refusal it was checked for.
     let mut d = match (built, unheld, line_break) {
         (Ok(d), false, None) => d,
@@ -1367,7 +1343,7 @@ fn offline_seed(seed: u64, reached: &mut Reached) -> Result<(), String> {
 
     let poison = rng.chance(5);
     let unfit = rng.chance(5);
-    let sent = batches_for(&mut rng, reached, &c, &format!("s{seed}"), poison, unfit, false);
+    let sent = batches_for(&mut rng, reached, c, &format!("s{seed}"), poison, unfit, false);
     let stall = rng.chance(12).then(|| *rng.pick(&[301, 401, 403, 404, 501]));
     let script = Script {
         c: c.clone(),
@@ -1406,7 +1382,7 @@ fn offline_seed(seed: u64, reached: &mut Reached) -> Result<(), String> {
     drop(service);
     let script = script.lock();
     if let Some(status) = stall {
-        check_requests(&c, &credentials, &sent, &script).map_err(context)?;
+        check_requests(c, &credentials, &sent, &script).map_err(context)?;
         reached.reach("answer.stall");
         let e = match delivered {
             Ok(_) => return Err(context(format!("answered {status}, and did not stall"))),
@@ -1423,11 +1399,11 @@ fn offline_seed(seed: u64, reached: &mut Reached) -> Result<(), String> {
         return Ok(());
     }
     let refused = delivered.map_err(|e| context(format!("stalled: {e}")))?;
-    check_delivered(&c, &credentials, &sent, &refused, &script).map_err(context)?;
+    check_delivered(c, &credentials, &sent, &refused, &script).map_err(context)?;
     for name in &script.answered {
         reached.reach(*name);
     }
-    if c.body != RequestBody::Single && sent.iter().any(|rows| requests_for(&c, rows) > 1) {
+    if c.body != RequestBody::Single && sent.iter().any(|rows| requests_for(c, rows) > 1) {
         reached.reach("requests.several");
     }
     Ok(())
@@ -1548,13 +1524,14 @@ fn live_http_fuzz() {
         let draw = draw(&mut rng, reached, target, &mut stored);
         let json = bundle(&draw).to_string();
         let context = |e: String| format!("{e}\n{json}");
-        let c = check_save(&draw, &json)
+        let config = check_save(&draw, &json)
             .map_err(context)?
             .expect("a live draw is never broken");
+        let c = http(&config);
         let (secrets, _) = held(&draw, &stored);
-        let mut d = build(&c, &secrets).map_err(|e| context(format!("does not build: {}", e.message)))?;
+        let mut d = build(&config, &secrets).map_err(|e| context(format!("does not build: {}", e.message)))?;
         let unfit = rng.chance(4);
-        let sent = batches_for(&mut rng, reached, &c, &run, false, unfit, true);
+        let sent = batches_for(&mut rng, reached, c, &run, false, unfit, true);
         let batches: Vec<Vec<OwnedRecord>> = sent.iter().map(|b| b.iter().map(|s| s.row.clone()).collect()).collect();
         let refused = destination::write(d.as_mut(), &batches, Duration::from_secs(120))
             .map_err(|e| context(format!("stalled: {e}")))?;

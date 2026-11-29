@@ -1540,25 +1540,24 @@ fn an_id_field_names_where_the_id_is_read() {
 /// unauthenticated connection.
 #[test]
 fn a_missing_credential_environment_variable_is_refused_at_construction() {
-    let cfg = smeltr::io::settings::DestinationKind::Elasticsearch(smeltr::io::settings::ElasticDestinationConfig {
+    let kind = smeltr::io::settings::DestinationKind::Elasticsearch(smeltr::io::settings::ElasticDestinationConfig {
         url: "http://localhost:9200".into(),
         zone_urls: Default::default(),
         sniff: None,
         default_index: "logs".into(),
-        tls: None,
         auth: Some(smeltr::io::settings::SecretRef::WorkerLocal(
             "SMELTR_ES_AUTH_DEFINITELY_NOT_SET".into(),
         )),
         basic: None,
         action: Default::default(),
+        gzip: None,
         id_field: None,
         in_flight: 4,
         max_bulk_bytes: 5 * 1024 * 1024,
-        buffer_bytes: 64 * 1024 * 1024,
-        stall_after: std::time::Duration::from_secs(30),
     });
+    let destination = crate::harness::destination(kind);
     let metrics = smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "test");
-    let Err(e) = smeltr::io::build_destination(&cfg, DestId::new(0), "d", metrics, &Default::default(), None) else {
+    let Err(e) = smeltr::io::build_destination(&destination, metrics, &Default::default(), None) else {
         panic!("an unset credential variable must not construct one");
     };
     assert!(e.to_string().contains("SMELTR_ES_AUTH_DEFINITELY_NOT_SET"), "{e}");
@@ -1814,7 +1813,7 @@ fn bounded_values_round_trip_and_defaults_stay_out_of_the_file() {
         let json = bounded_cfg("", &kafka_out(&format!(r#","bufferBytes":{value}"#)));
         let system = load_str(&json).expect("loads");
         match &system.topology.destinations[0].kind {
-            DestinationKind::Kafka(k) => assert_eq!(k.buffer_bytes, value),
+            DestinationKind::Kafka(_) => assert_eq!(system.topology.destinations[0].buffer_bytes, value),
             other => panic!("expected a Kafka destination, got {other:?}"),
         }
 
@@ -1835,7 +1834,7 @@ fn byte_figures_read_in_units_and_are_written_in_exact_binary_units() {
     let json = bounded_cfg("", &kafka_out(r#","bufferBytes":"16 MiB""#));
     let system = load_str(&json).expect("loads");
     match &system.topology.destinations[0].kind {
-        DestinationKind::Kafka(k) => assert_eq!(k.buffer_bytes, 16 * 1024 * 1024),
+        DestinationKind::Kafka(_) => assert_eq!(system.topology.destinations[0].buffer_bytes, 16 * 1024 * 1024),
         other => panic!("expected a Kafka destination, got {other:?}"),
     }
 
@@ -1871,12 +1870,8 @@ fn byte_figures_read_in_units_and_are_written_in_exact_binary_units() {
 #[test]
 fn source_encoding_resolves_and_round_trips() {
     use smeltr::format::encoding::Encoding;
-    use smeltr::io::settings::SourceKind;
 
-    let encoding_of = |json: &str| match &load_str(json).expect("loads").topology.sources[0].kind {
-        SourceKind::Kafka(k) => k.encoding,
-        other => panic!("expected a Kafka source, got {other:?}"),
-    };
+    let encoding_of = |json: &str| load_str(json).expect("loads").topology.sources[0].encoding;
 
     assert_eq!(encoding_of(&bounded_cfg("", &kafka_out(""))), Encoding::Auto);
     assert_eq!(
@@ -1949,12 +1944,7 @@ fn every_destination_states_its_buffer_ceiling_in_bytes() {
         32 * mib
     );
     let loaded = load_str(&json).expect("loads");
-    let ceilings: Vec<usize> = loaded
-        .topology
-        .destinations
-        .iter()
-        .map(|d| d.kind.queue_bytes())
-        .collect();
+    let ceilings: Vec<usize> = loaded.topology.destinations.iter().map(|d| d.queue_bytes()).collect();
     // Kafka's `bufferBytes` is the whole a worker holds, half of it in egress; Elasticsearch's is egress's alone.
     assert_eq!(ceilings, vec![4 * mib, 32 * mib]);
 }
@@ -2031,8 +2021,11 @@ fn the_buffer_decides_how_many_requests_divide_it() {
                 "routes":[{{"id":"r","source":"in","pipeline":"p","deliver":[{{"to":["e"]}}]}}]}}"#
         );
         let loaded = load_str(&json).expect("loads");
-        match &loaded.topology.destinations[0].kind {
-            smeltr::io::settings::DestinationKind::Elasticsearch(e) => e.max_in_flight(),
+        let d = &loaded.topology.destinations[0];
+        match &d.kind {
+            smeltr::io::settings::DestinationKind::Elasticsearch(e) => {
+                smeltr::io::settings::max_in_flight(d.buffer_bytes, e.max_bulk_bytes)
+            }
             _ => panic!("elasticsearch"),
         }
     };
@@ -2063,7 +2056,7 @@ fn a_destination_that_states_no_buffer_takes_the_default() {
             "routes":[{"id":"r","source":"in","pipeline":"p","deliver":[{"to":["e"]}]}]}"#;
     let loaded = load_str(json).expect("loads");
     assert_eq!(
-        loaded.topology.destinations[0].kind.queue_bytes(),
+        loaded.topology.destinations[0].queue_bytes(),
         64 * 1024 * 1024,
         "one request in flight does not shrink the buffer"
     );
@@ -2459,9 +2452,51 @@ fn a_minimal_splunk_hec_destination_loads_with_the_defaults() {
     assert_eq!(h.endpoint, smeltr::io::settings::Endpoint::Event);
     assert_eq!(h.index.as_deref(), None);
     assert_eq!(h.max_request_bytes, 1024 * 1024);
-    assert_eq!(h.buffer_bytes, 64 * 1024 * 1024);
+    assert_eq!(system.topology.destinations[0].buffer_bytes, 64 * 1024 * 1024);
     assert_eq!(h.in_flight, 4);
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
+}
+
+/// Elasticsearch and Splunk HEC take the HTTP destination's compression: none unless set, gzip at a level, no other
+/// codec.
+#[test]
+fn elasticsearch_and_splunk_hec_compress_with_gzip_alone() {
+    use smeltr::io::settings::{DestinationKind, IgzipLevel};
+
+    let es = |extra: &str| {
+        cfg(
+            &elastic_out(extra),
+            EMPTY_PIPELINE,
+            r#"{"id":"r","source":"s","pipeline":"p","deliver":[{"to":["out"]}]}"#,
+        )
+    };
+    let gzip = |json: &str| match &load_str(json).expect("must load").topology.destinations[0].kind {
+        DestinationKind::Elasticsearch(e) => e.gzip,
+        DestinationKind::SplunkHec(h) => h.gzip,
+        other => panic!("expected Elasticsearch or Splunk HEC, got {other:?}"),
+    };
+    let configs: [&dyn Fn(&str) -> String; 2] = [&es, &hec_config];
+    for config in configs {
+        // At the current version, which no upgrade step brings a level into range for.
+        let config = |extra: &str| {
+            let current = format!(r#""version":{}"#, smeltr::config_file::CURRENT_VERSION);
+            config(extra).replacen(r#""version":1"#, &current, 1)
+        };
+        assert_eq!(gzip(&config("")), None);
+        assert_eq!(gzip(&config(r#","compression":"gzip""#)), IgzipLevel::new(1));
+        assert_eq!(
+            gzip(&config(r#","compression":"gzip","compressionLevel":3"#)),
+            IgzipLevel::new(3)
+        );
+        for (extra, says) in [
+            (r#","compression":"zstd""#, "none or gzip"),
+            (r#","compression":"gzip","compressionLevel":4"#, "gzip takes levels"),
+            (r#","compressionLevel":3"#, "does not take"),
+        ] {
+            let e = refusal(&config(extra));
+            assert!(e.contains(says), "{extra}: {e}");
+        }
+    }
 }
 
 /// The token is named, never valued, and it is one of the secrets the bundle needs.
@@ -2538,7 +2573,7 @@ fn http_config(url: &str, extra: &str) -> String {
 /// An HTTP destination needs only its URL: the rows go as NDJSON records, uncompressed, with no headers of its own.
 #[test]
 fn a_minimal_http_destination_loads_with_the_defaults() {
-    use smeltr::io::settings::{Compression, RequestBody};
+    use smeltr::io::settings::RequestBody;
 
     let json = http_config("https://intake.example/v1/logs", "");
     let system = load_str(&json).expect("must load");
@@ -2547,7 +2582,7 @@ fn a_minimal_http_destination_loads_with_the_defaults() {
     assert_eq!(h.url, "https://intake.example/v1/logs");
     assert_eq!(h.body, RequestBody::Lines);
     assert_eq!(h.payload, smeltr::plan::config::Payload::Record);
-    assert_eq!(h.compression, Compression::None);
+    assert_eq!(h.gzip, None);
     assert!(h.headers.is_empty() && h.credentials.is_empty());
     assert_eq!(h.max_request_bytes, 4 * 1024 * 1024);
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
@@ -2743,12 +2778,13 @@ fn a_minimal_iceberg_destination_loads_with_the_defaults() {
     assert!(matches!(c.sign_in, CatalogSignIn::None));
     assert_eq!(c.namespace, vec!["logs".to_string(), "web".to_string()]);
     assert_eq!(c.table, "access");
-    assert!(c.partition_by.is_empty() && c.storage.is_none() && c.tls.is_none());
+    assert!(c.partition_by.is_empty() && c.storage.is_none());
+    assert!(system.topology.destinations[0].tls.is_none());
     assert_eq!(c.compression, Compression::Zstd(3));
     assert_eq!(c.in_flight, 4);
     assert_eq!(c.max_object_bytes, 64 * 1024 * 1024);
-    assert_eq!(c.buffer_bytes, 256 * 1024 * 1024);
-    assert_eq!(c.stall_after, Duration::from_secs(30));
+    assert_eq!(system.topology.destinations[0].buffer_bytes, 256 * 1024 * 1024);
+    assert_eq!(system.topology.destinations[0].stall_after, Duration::from_secs(30));
     assert_eq!(c.file_interval, Duration::from_secs(300));
     let dest = &system.topology.destinations[0];
     assert_eq!(dest.kind.payload(), Payload::Record);
@@ -2806,8 +2842,8 @@ fn an_iceberg_destination_loads_with_every_field() {
     assert_eq!(c.compression, Compression::Snappy);
     assert_eq!(c.in_flight, 2);
     assert_eq!(c.max_object_bytes, 128 * 1024 * 1024);
-    assert_eq!(c.buffer_bytes, 512 * 1024 * 1024);
-    assert_eq!(c.stall_after, Duration::from_secs(60));
+    assert_eq!(system.topology.destinations[0].buffer_bytes, 512 * 1024 * 1024);
+    assert_eq!(system.topology.destinations[0].stall_after, Duration::from_secs(60));
     assert_eq!(c.file_interval, Duration::from_secs(15));
     let named = &system.topology.named_secrets;
     assert!(
@@ -3134,11 +3170,11 @@ fn an_object_destinations_file_interval_defaults_and_is_bounded() {
 fn an_object_destinations_buffer_and_file_size_defaults() {
     let (mib, tib) = (1024 * 1024, 1024usize.pow(4));
     let system = load_str(&s3_config("")).expect("must load");
-    assert_eq!(objects(&system).buffer_bytes, 256 * mib);
+    assert_eq!(system.topology.destinations[0].buffer_bytes, 256 * mib);
     assert_eq!(objects(&system).max_object_bytes, 64 * mib);
     let json = s3_config(r#","bufferBytes":"32 TiB","maxObjectBytes":"64 GiB""#);
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
-    assert_eq!(objects(&load_str(&json).unwrap()).buffer_bytes, 32 * tib);
+    assert_eq!(load_str(&json).unwrap().topology.destinations[0].buffer_bytes, 32 * tib);
     let json = s3_config(r#","bufferBytes":"64 MiB","maxObjectBytes":"1 GiB""#);
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
     let json = s3_config(r#","bufferBytes":"33 TiB""#);
@@ -3317,7 +3353,7 @@ fn a_minimal_s3_sqs_source_loads_with_the_defaults() {
     assert_eq!(queue_url, "https://sqs.us-east-1.amazonaws.com/123456789012/logs");
     assert_eq!(o.framing, Framing::Lines);
     assert_eq!(o.visibility, std::time::Duration::from_secs(60));
-    assert!(access.access_key.is_none() && access.role.is_none() && o.tls.is_none());
+    assert!(access.access_key.is_none() && access.role.is_none() && system.topology.sources[0].tls.is_none());
     assert!(system.topology.named_secrets.is_empty());
 }
 
@@ -3339,7 +3375,10 @@ fn an_s3_sqs_source_loads_with_every_field() {
     assert_eq!(access.endpoint.as_deref(), Some("https://s3.internal"));
     assert_eq!(access.auth_endpoint.as_deref(), Some("https://sts.internal"));
     assert_eq!(access.role.as_ref().unwrap().external_id.as_deref(), Some("x-1"));
-    assert_eq!(o.tls.as_ref().unwrap().certificate.as_deref(), Some("acme"));
+    assert_eq!(
+        system.topology.sources[0].tls.as_ref().unwrap().certificate.as_deref(),
+        Some("acme")
+    );
     assert_eq!(o.framing, Framing::Object);
     assert_eq!(o.visibility, std::time::Duration::from_secs(300));
     let named: Vec<String> = system.topology.named_secrets.iter().map(|n| n.what.clone()).collect();
@@ -3520,10 +3559,10 @@ fn a_minimal_s3_list_source_loads_with_the_defaults() {
     assert_eq!(*start, ListStart::Everything);
     assert_eq!(*after_commit, AfterCommit::Keep);
     assert_eq!(o.framing, Framing::Lines);
-    assert!(access.access_key.is_none() && access.role.is_none() && o.tls.is_none());
+    assert!(access.access_key.is_none() && access.role.is_none() && system.topology.sources[0].tls.is_none());
     assert!(system.topology.named_secrets.is_empty());
     assert_eq!(
-        system.topology.sources[0].kind.meta(),
+        system.topology.sources[0].meta(),
         smeltr::plan::fields::SourceMeta::S3_LIST
     );
     assert_eq!(
@@ -3570,7 +3609,10 @@ fn an_s3_list_source_loads_with_every_field() {
             prefix: "done/".to_string()
         }
     );
-    assert_eq!(o.tls.as_ref().unwrap().certificate.as_deref(), Some("acme"));
+    assert_eq!(
+        system.topology.sources[0].tls.as_ref().unwrap().certificate.as_deref(),
+        Some("acme")
+    );
     assert_eq!(o.framing, Framing::Object);
     let named: Vec<String> = system.topology.named_secrets.iter().map(|n| n.what.clone()).collect();
     assert_eq!(named.len(), 2, "{named:?}");
@@ -3800,9 +3842,11 @@ fn a_minimal_gcs_list_source_loads_with_the_defaults() {
     assert_eq!(*start, ListStart::Everything);
     assert_eq!(*after_commit, AfterCommit::Keep);
     assert_eq!(o.framing, Framing::Lines);
-    assert!(access.endpoint.is_none() && access.service_account_key.is_none() && o.tls.is_none());
+    assert!(
+        access.endpoint.is_none() && access.service_account_key.is_none() && system.topology.sources[0].tls.is_none()
+    );
     assert!(system.topology.named_secrets.is_empty());
-    assert_eq!(system.topology.sources[0].kind.meta(), SourceMeta::GCS_LIST);
+    assert_eq!(system.topology.sources[0].meta(), SourceMeta::GCS_LIST);
     assert_eq!(
         system.topology.sources[0].kind.single_worker().as_deref(),
         Some("gs://acme-logs/")
@@ -3844,7 +3888,10 @@ fn a_gcs_list_source_loads_with_every_field() {
             prefix: "done/".to_string()
         }
     );
-    assert_eq!(o.tls.as_ref().unwrap().certificate.as_deref(), Some("acme"));
+    assert_eq!(
+        system.topology.sources[0].tls.as_ref().unwrap().certificate.as_deref(),
+        Some("acme")
+    );
     assert_eq!(o.framing, Framing::Object);
     assert_eq!(
         system.topology.sources[0].kind.single_worker().as_deref(),
@@ -3963,9 +4010,9 @@ fn a_minimal_azure_blob_list_source_loads_with_the_defaults() {
     assert_eq!(*start, ListStart::Everything);
     assert_eq!(*after_commit, AfterCommit::Keep);
     assert_eq!(o.framing, Framing::Lines);
-    assert!(access.credential.is_none() && access.endpoint.is_none() && o.tls.is_none());
+    assert!(access.credential.is_none() && access.endpoint.is_none() && system.topology.sources[0].tls.is_none());
     assert!(system.topology.named_secrets.is_empty());
-    assert_eq!(system.topology.sources[0].kind.meta(), SourceMeta::AZURE_BLOB_LIST);
+    assert_eq!(system.topology.sources[0].meta(), SourceMeta::AZURE_BLOB_LIST);
     assert_eq!(
         system.topology.sources[0].kind.single_worker().as_deref(),
         Some("azure://acme/logs/")
@@ -4010,7 +4057,10 @@ fn an_azure_blob_list_source_loads_with_every_field() {
     assert_eq!(*poll_interval, std::time::Duration::from_secs(300));
     assert_eq!(*start, ListStart::New);
     assert_eq!(*after_commit, AfterCommit::Keep);
-    assert_eq!(o.tls.as_ref().unwrap().certificate.as_deref(), Some("acme"));
+    assert_eq!(
+        system.topology.sources[0].tls.as_ref().unwrap().certificate.as_deref(),
+        Some("acme")
+    );
     assert_eq!(o.framing, Framing::EscapedLines);
     assert_eq!(
         system.topology.sources[0].kind.single_worker().as_deref(),
@@ -4094,10 +4144,10 @@ fn a_minimal_sftp_source_loads_with_the_defaults() {
     assert_eq!(*start, ListStart::Everything);
     assert_eq!(*after_commit, AfterCommit::Keep);
     assert_eq!(o.framing, Framing::Lines);
-    assert!(o.tls.is_none());
+    assert!(system.topology.sources[0].tls.is_none());
     let named: Vec<String> = system.topology.named_secrets.iter().map(|n| n.what.clone()).collect();
     assert_eq!(named, [r#"source "l": password"#]);
-    assert_eq!(system.topology.sources[0].kind.meta(), SourceMeta::SFTP);
+    assert_eq!(system.topology.sources[0].meta(), SourceMeta::SFTP);
     assert_eq!(
         system.topology.sources[0].kind.single_worker().as_deref(),
         Some("sftp://smeltr@sftp.example.com:22/~/")
@@ -4327,11 +4377,11 @@ fn a_minimal_azure_blob_queue_source_loads_with_the_defaults() {
     let (queue_url, access, max_deliveries) = storage_queue_of(o);
     assert_eq!(queue_url, "https://acme.queue.core.windows.net/blob-events");
     assert_eq!(access.account, "acme");
-    assert!(access.credential.is_none() && access.endpoint.is_none() && o.tls.is_none());
+    assert!(access.credential.is_none() && access.endpoint.is_none() && system.topology.sources[0].tls.is_none());
     assert_eq!(max_deliveries, 5);
     assert_eq!(o.framing, Framing::Lines);
     assert_eq!(o.visibility, std::time::Duration::from_secs(60));
-    assert_eq!(system.topology.sources[0].kind.meta(), SourceMeta::AZURE_BLOB_QUEUE);
+    assert_eq!(system.topology.sources[0].meta(), SourceMeta::AZURE_BLOB_QUEUE);
     assert!(system.topology.named_secrets.is_empty());
 }
 
@@ -4359,7 +4409,10 @@ fn an_azure_blob_queue_source_loads_with_every_field() {
     );
     assert!(matches!(&access.credential, Some(AzureCredential::ClientSecret { client_id, .. }) if client_id == "c"));
     assert_eq!(max_deliveries, 2);
-    assert_eq!(o.tls.as_ref().unwrap().certificate.as_deref(), Some("acme"));
+    assert_eq!(
+        system.topology.sources[0].tls.as_ref().unwrap().certificate.as_deref(),
+        Some("acme")
+    );
     assert_eq!(o.framing, Framing::EscapedLines);
     assert_eq!(o.visibility, std::time::Duration::from_secs(300));
     let named: Vec<String> = system.topology.named_secrets.iter().map(|n| n.what.clone()).collect();
@@ -4453,10 +4506,10 @@ fn a_minimal_gcs_pubsub_source_loads_with_the_defaults() {
     let (subscription, endpoint, access) = pubsub_of(o);
     assert_eq!(subscription, "projects/acme/subscriptions/gcs-events");
     assert!(endpoint.is_none() && access.endpoint.is_none() && access.service_account_key.is_none());
-    assert!(o.tls.is_none());
+    assert!(system.topology.sources[0].tls.is_none());
     assert_eq!(o.framing, Framing::Lines);
     assert_eq!(o.visibility, std::time::Duration::from_secs(60));
-    assert_eq!(system.topology.sources[0].kind.meta(), SourceMeta::GCS_PUB_SUB);
+    assert_eq!(system.topology.sources[0].meta(), SourceMeta::GCS_PUB_SUB);
     assert!(system.topology.named_secrets.is_empty());
 }
 
@@ -4476,7 +4529,10 @@ fn a_gcs_pubsub_source_loads_with_every_field() {
     assert_eq!(endpoint, Some("https://pubsub.example.com"));
     assert_eq!(access.endpoint.as_deref(), Some("https://storage.example.com"));
     assert!(access.service_account_key.is_some());
-    assert_eq!(o.tls.as_ref().unwrap().certificate.as_deref(), Some("acme"));
+    assert_eq!(
+        system.topology.sources[0].tls.as_ref().unwrap().certificate.as_deref(),
+        Some("acme")
+    );
     assert_eq!(o.framing, Framing::Object);
     assert_eq!(o.visibility, std::time::Duration::from_secs(600));
     let named: Vec<String> = system.topology.named_secrets.iter().map(|n| n.what.clone()).collect();
@@ -4673,7 +4729,8 @@ fn an_event_hubs_source_loads_as_a_kafka_source_signed_in_with_its_connection_st
     assert_eq!(k.topics, ["insights-logs"]);
     assert_eq!(k.group_id, "smeltr");
     assert_eq!(k.start, StartPosition::Earliest);
-    assert!(k.stop.is_none() && k.tls.is_none());
+    assert!(k.stop.is_none());
+    assert!(load_str(&json).expect("must load").topology.sources[0].tls.is_none());
     assert_eq!(k.service, KafkaService::EventHubs);
     let mut literal = k.props.literal.clone();
     literal.sort();
@@ -4693,7 +4750,7 @@ fn an_event_hubs_source_loads_as_a_kafka_source_signed_in_with_its_connection_st
         )]
     );
     let system = load_str(&json).unwrap();
-    assert_eq!(system.topology.sources[0].kind.meta(), SourceMeta::EVENT_HUBS);
+    assert_eq!(system.topology.sources[0].meta(), SourceMeta::EVENT_HUBS);
     system.compile_topology().expect("must compile");
 }
 
@@ -4761,7 +4818,7 @@ fn an_event_hubs_destination_loads_as_a_kafka_destination_signed_in_with_its_con
         assert_eq!(k.default_topic, "alerts");
         assert_eq!(k.compression, Compression::Gzip(GzipLevel::Zlib(6)));
         assert_eq!(k.service, KafkaService::EventHubs);
-        assert!(k.tls.is_none());
+        assert!(system.topology.destinations[0].tls.is_none());
         let source = event_hubs_kafka(&event_hubs_config(namespace, ""));
         assert_eq!(k.props.literal, source.props.literal, "{namespace}");
         let used = k.props.literal.iter().find(|(key, _)| key == "security.protocol");
@@ -4994,11 +5051,12 @@ fn a_minimal_http_api_source_loads_with_the_defaults() {
     assert_eq!(h.framing, Framing::Object);
     assert!(!h.follow_links && h.since.is_none());
     assert!(h.headers.is_empty() && h.credentials.is_empty());
-    let kind = &system.topology.sources[0].kind;
+    let source = &system.topology.sources[0];
+    let kind = &source.kind;
     let SourceKind::Api(a) = kind else { unreachable!() };
     assert_eq!(a.poll_interval, std::time::Duration::from_secs(60));
-    assert!(a.tls.is_none());
-    assert_eq!(kind.meta(), SourceMeta::HTTP_API.with_encoding(kind.encoding()));
+    assert!(source.tls.is_none());
+    assert_eq!(source.meta(), SourceMeta::HTTP_API.with_encoding(source.encoding));
     assert_eq!(
         kind.single_worker().as_deref(),
         Some("https://api.example/v1/status"),
@@ -5166,7 +5224,8 @@ fn an_okta_source_loads_with_the_defaults() {
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
     let system = load_str(&json).expect("must load");
     system.compile_topology().expect("must compile");
-    let kind = &system.topology.sources[0].kind;
+    let source = &system.topology.sources[0];
+    let kind = &source.kind;
     let SourceKind::Api(ApiSourceConfig {
         api: Api::OktaLogs(o),
         poll_interval,
@@ -5178,7 +5237,7 @@ fn an_okta_source_loads_with_the_defaults() {
     assert_eq!(o.org, "https://acme.okta.com");
     assert_eq!(o.start, ListStart::Everything);
     assert_eq!(*poll_interval, std::time::Duration::from_secs(60));
-    assert_eq!(kind.meta(), SourceMeta::OKTA_LOGS.with_encoding(kind.encoding()));
+    assert_eq!(source.meta(), SourceMeta::OKTA_LOGS.with_encoding(source.encoding));
     assert_eq!(
         kind.single_worker().as_deref(),
         Some("okta:https://acme.okta.com/api/v1/logs")
@@ -5322,7 +5381,8 @@ fn a_minimal_http_receiver_loads_with_the_defaults() {
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
     let system = load_str(&json).expect("must load");
     system.compile_topology().expect("must compile");
-    let kind = &system.topology.sources[0].kind;
+    let source = &system.topology.sources[0];
+    let kind = &source.kind;
     let SourceKind::Receiver(r) = kind else {
         panic!("expected a receiver, got {kind:?}")
     };
@@ -5335,7 +5395,7 @@ fn a_minimal_http_receiver_loads_with_the_defaults() {
     assert_eq!(r.tokens.len(), 1);
     assert_eq!(r.max_request_bytes, 10 * 1024 * 1024);
     assert!(!r.answer_after_delivery, "a request is answered once received");
-    assert_eq!(kind.meta(), SourceMeta::HTTP_RECEIVER.with_encoding(kind.encoding()));
+    assert_eq!(source.meta(), SourceMeta::HTTP_RECEIVER.with_encoding(source.encoding));
     assert_eq!(kind.single_worker(), None, "every worker of the group listens");
     assert_eq!(
         kind.listens().map(|l| (l.transport, l.address)),
@@ -5417,7 +5477,7 @@ fn an_http_receiver_presents_its_certificate_as_a_server() {
     );
     assert_eq!(refusal(&json), "");
     let system = load_str(&json).expect("must load");
-    let tls = system.topology.sources[0].kind.tls().expect("a certificate");
+    let tls = system.topology.sources[0].tls.as_ref().expect("a certificate");
     assert_eq!(tls.side, smeltr::io::trust::Side::Server, "{tls:?}");
     assert!(
         !tls.trust_public,
@@ -5461,10 +5521,7 @@ fn otlp_receivers_of_different_signals_share_a_port() {
     let signals: Vec<_> = (system.topology.sources.iter())
         .map(|s| match &s.kind {
             SourceKind::Receiver(r) => match r.receiver {
-                Receiver::Otlp(signal) => (
-                    signal,
-                    s.kind.meta() == SourceMeta::otlp(signal).with_encoding(s.kind.encoding()),
-                ),
+                Receiver::Otlp(signal) => (signal, s.meta() == SourceMeta::otlp(signal).with_encoding(s.encoding)),
                 _ => panic!("{:?}", r.receiver),
             },
             other => panic!("{other:?}"),
@@ -5526,7 +5583,8 @@ fn a_minimal_hec_receiver_loads() {
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
     let system = load_str(&json).expect("must load");
     system.compile_topology().expect("must compile");
-    let kind = &system.topology.sources[0].kind;
+    let source = &system.topology.sources[0];
+    let kind = &source.kind;
     let SourceKind::Receiver(r) = kind else {
         panic!("expected a receiver, got {kind:?}")
     };
@@ -5538,7 +5596,7 @@ fn a_minimal_hec_receiver_loads() {
         "a token holds its senders unless it says otherwise"
     );
     assert_eq!(r.listen, "[::]:8088".parse().unwrap());
-    assert_eq!(kind.meta(), SourceMeta::HEC_RECEIVER.with_encoding(kind.encoding()));
+    assert_eq!(source.meta(), SourceMeta::HEC_RECEIVER.with_encoding(source.encoding));
     assert_eq!(
         kind.listens().map(|l| (l.transport, l.address)),
         Some((smeltr::io::settings::Transport::Tcp, r.listen))
@@ -5595,13 +5653,14 @@ fn a_minimal_otlp_receiver_loads() {
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
     let system = load_str(&json).expect("must load");
     system.compile_topology().expect("must compile");
-    let kind = &system.topology.sources[0].kind;
+    let source = &system.topology.sources[0];
+    let kind = &source.kind;
     let SourceKind::Receiver(r) = kind else {
         panic!("expected a receiver, got {kind:?}")
     };
     assert!(matches!(r.receiver, Receiver::Otlp(Signal::Logs)), "{:?}", r.receiver);
     assert_eq!(r.listen, "[::]:4318".parse().unwrap());
-    assert_eq!(kind.meta(), SourceMeta::OTLP_LOGS.with_encoding(kind.encoding()));
+    assert_eq!(source.meta(), SourceMeta::OTLP_LOGS.with_encoding(source.encoding));
     let e = refusal(r#"{"version":1,"sources":[{"id":"otel","type":"otlpReceiver","port":0}]}"#);
     assert!(e.contains("admits anyone who can reach its port"), "{e}");
     assert!(e.contains("listens on port 0"), "{e}");
@@ -5619,15 +5678,16 @@ fn a_minimal_prometheus_receiver_loads() {
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
     let system = load_str(&json).expect("must load");
     system.compile_topology().expect("must compile");
-    let kind = &system.topology.sources[0].kind;
+    let source = &system.topology.sources[0];
+    let kind = &source.kind;
     let SourceKind::Receiver(r) = kind else {
         panic!("expected a receiver, got {kind:?}")
     };
     assert!(matches!(r.receiver, Receiver::Prometheus), "{:?}", r.receiver);
     assert_eq!(r.listen, "[::]:9090".parse().unwrap());
     assert_eq!(
-        kind.meta(),
-        SourceMeta::prometheus_receiver().with_encoding(kind.encoding())
+        source.meta(),
+        SourceMeta::prometheus_receiver().with_encoding(source.encoding)
     );
     let e = refusal(r#"{"version":1,"sources":[{"id":"prom","type":"prometheusReceiver","port":0}]}"#);
     assert!(e.contains("admits anyone who can reach its port"), "{e}");
@@ -5645,13 +5705,17 @@ fn a_minimal_elastic_receiver_loads() {
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
     let system = load_str(&json).expect("must load");
     system.compile_topology().expect("must compile");
-    let kind = &system.topology.sources[0].kind;
+    let source = &system.topology.sources[0];
+    let kind = &source.kind;
     let SourceKind::Receiver(r) = kind else {
         panic!("expected a receiver, got {kind:?}")
     };
     assert!(matches!(r.receiver, Receiver::Elastic), "{:?}", r.receiver);
     assert_eq!(r.listen, "[::]:9200".parse().unwrap());
-    assert_eq!(kind.meta(), SourceMeta::ELASTIC_RECEIVER.with_encoding(kind.encoding()));
+    assert_eq!(
+        source.meta(),
+        SourceMeta::ELASTIC_RECEIVER.with_encoding(source.encoding)
+    );
     let e = refusal(r#"{"version":1,"sources":[{"id":"bulk","type":"elasticReceiver","port":0}]}"#);
     assert!(e.contains("admits anyone who can reach its port"), "{e}");
     assert!(e.contains("listens on port 0"), "{e}");
@@ -5707,7 +5771,8 @@ fn a_minimal_s2s_receiver_loads() {
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
     let system = load_str(&json).expect("must load");
     system.compile_topology().expect("must compile");
-    let kind = &system.topology.sources[0].kind;
+    let source = &system.topology.sources[0];
+    let kind = &source.kind;
     let SourceKind::Receiver(r) = kind else {
         panic!("expected a receiver, got {kind:?}")
     };
@@ -5720,8 +5785,8 @@ fn a_minimal_s2s_receiver_loads() {
         r.tokens,
         [("uf-fleet".to_string(), SecretRef::WorkerLocal("S2S_TOKEN".into()))]
     );
-    assert!(r.tls.is_none());
-    assert_eq!(kind.meta(), SourceMeta::S2S_RECEIVER.with_encoding(kind.encoding()));
+    assert!(source.tls.is_none());
+    assert_eq!(source.meta(), SourceMeta::S2S_RECEIVER.with_encoding(source.encoding));
     assert_eq!(
         kind.listens().map(|l| (l.transport, l.address)),
         Some((smeltr::io::settings::Transport::Tcp, r.listen))
@@ -5764,7 +5829,10 @@ fn a_full_s2s_receiver_loads_and_writes_back_as_it_was_given() {
     assert_eq!(r.listen, "[::]:9997".parse().unwrap());
     assert_eq!(r.max_request_bytes, 2048);
     assert_eq!(r.tokens.len(), 2);
-    assert_eq!(r.tls.as_ref().unwrap().certificate.as_deref(), Some("s2s-tls"));
+    assert_eq!(
+        system.topology.sources[0].tls.as_ref().unwrap().certificate.as_deref(),
+        Some("s2s-tls")
+    );
 
     let file: smeltr::config_file::FileConfig = serde_json::from_str(&json).unwrap();
     let written = &serde_json::to_value(&file).unwrap()["sources"][0];
@@ -5908,7 +5976,8 @@ fn a_minimal_syslog_receiver_loads() {
     assert!(refusal(json).is_empty(), "{}", refusal(json));
     let system = load_str(json).expect("must load");
     system.compile_topology().expect("must compile");
-    let kind = &system.topology.sources[0].kind;
+    let source = &system.topology.sources[0];
+    let kind = &source.kind;
     let SourceKind::Receiver(r) = kind else {
         panic!("expected a receiver, got {kind:?}")
     };
@@ -5918,8 +5987,11 @@ fn a_minimal_syslog_receiver_loads() {
     let networks: Vec<String> = syslog.allow_from.iter().map(|n| n.to_string()).collect();
     assert_eq!(networks, ["10.0.0.0/8", "192.0.2.7/32"]);
     assert_eq!(r.listen, "[::]:1514".parse().unwrap());
-    assert!(r.tokens.is_empty() && r.tls.is_none());
-    assert_eq!(kind.meta(), SourceMeta::SOCKET_RECEIVER.with_encoding(kind.encoding()));
+    assert!(r.tokens.is_empty() && source.tls.is_none());
+    assert_eq!(
+        source.meta(),
+        SourceMeta::SOCKET_RECEIVER.with_encoding(source.encoding)
+    );
     assert_eq!(
         kind.listens().map(|l| (l.transport, l.address)),
         Some((smeltr::io::settings::Transport::Tcp, r.listen))
@@ -6116,7 +6188,7 @@ fn a_syslog_receiver_declares_its_encoding() {
             "allowFrom":["10.0.0.0/8"]{extra}}}]}}"#
         )
     };
-    let encoding = |json: &str| load_str(json).expect("must load").topology.sources[0].kind.encoding();
+    let encoding = |json: &str| load_str(json).expect("must load").topology.sources[0].encoding;
     assert_eq!(encoding(&syslog("")), Encoding::Auto);
     assert_eq!(
         encoding(&syslog(r#","encoding":"windows-1252""#)),
@@ -6127,6 +6199,29 @@ fn a_syslog_receiver_declares_its_encoding() {
         "encoding",
         "not a name smeltr knows"
     ));
+}
+
+/// An HTTP receiver and an HTTP API source detect each record's text encoding unless they declare one, as every source
+/// whose bytes may be any text does.
+#[test]
+fn the_http_sources_declare_their_encoding() {
+    use smeltr::format::encoding::Encoding;
+    let encoding = |json: &str| load_str(json).expect("must load").topology.sources[0].encoding;
+    let receiver = |extra: &str| http_receiver_config(8088, &format!("{RECEIVER_TOKEN}{extra}"));
+    let api = |extra: &str| http_api_config("https://api.example.com/events", extra);
+    for config in [&receiver as &dyn Fn(&str) -> String, &api] {
+        assert_eq!(encoding(&config("")), Encoding::Auto);
+        assert_eq!(
+            encoding(&config(r#","encoding":"windows-1252""#)),
+            Encoding::for_label("windows-1252").unwrap()
+        );
+        assert_eq!(encoding(&config(r#","encoding":"none""#)), Encoding::None);
+        assert!(refused_at(
+            &config(r#","encoding":"klingon""#),
+            "encoding",
+            "not a name smeltr knows"
+        ));
+    }
 }
 
 /// A syslog receiver may take UDP, and writes it back as given; it writes no transport for TCP, as absent is TCP.
@@ -6259,7 +6354,8 @@ fn a_postgres_source_loads_with_the_defaults() {
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
     let system = load_str(&json).expect("must load");
     system.compile_topology().expect("must compile");
-    let kind = &system.topology.sources[0].kind;
+    let source = &system.topology.sources[0];
+    let kind = &source.kind;
     let SourceKind::Sql(sql) = kind else {
         panic!("expected an SQL source, got {kind:?}")
     };
@@ -6284,7 +6380,7 @@ fn a_postgres_source_loads_with_the_defaults() {
     assert_eq!(sql.source.poll_interval, std::time::Duration::from_secs(60));
     assert_eq!(&*sql.source.place, "db.internal:5432/auth");
     assert_eq!(
-        kind.meta().fields().map(|(n, t)| (n, t.clone())).collect::<Vec<_>>(),
+        source.meta().fields().map(|(n, t)| (n, t.clone())).collect::<Vec<_>>(),
         [
             ("event_id", DataType::I64),
             ("occurred_at", DataType::DateTime),
@@ -6698,10 +6794,8 @@ fn a_receiver_admits_senders_by_fingerprint_and_by_name() {
     let json = syslog_tls_config(&format!(r#","senderFingerprints":[" {} "]"#, sha256.to_lowercase()));
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
     let system = load_str(&json).expect("must load");
-    let SourceKind::Receiver(r) = &system.topology.sources[0].kind else {
-        unreachable!()
-    };
-    let senders = &r.tls.as_ref().expect("serves TLS").senders;
+    assert!(matches!(system.topology.sources[0].kind, SourceKind::Receiver(_)));
+    let senders = &system.topology.sources[0].tls.as_ref().expect("serves TLS").senders;
     assert_eq!(senders.fingerprints, [Fingerprint::parse(&sha256).unwrap()]);
     assert_eq!(senders.fingerprints[0].to_string(), sha256);
 
@@ -6711,10 +6805,16 @@ fn a_receiver_admits_senders_by_fingerprint_and_by_name() {
     ));
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
     let system = load_str(&json).expect("must load");
-    let SourceKind::Receiver(r) = &system.topology.sources[0].kind else {
-        unreachable!()
-    };
-    assert_eq!(r.tls.as_ref().expect("serves TLS").senders.names, ["*.example.com"]);
+    assert!(matches!(system.topology.sources[0].kind, SourceKind::Receiver(_)));
+    assert_eq!(
+        system.topology.sources[0]
+            .tls
+            .as_ref()
+            .expect("serves TLS")
+            .senders
+            .names,
+        ["*.example.com"]
+    );
 
     let e = refusal(&syslog_tls_config(r#","senderFingerprints":["sha-256:AB:CD"]"#));
     assert!(

@@ -38,7 +38,8 @@ mod seed;
 pub mod streams;
 mod transform;
 
-use encode::{Blocked, Cause, Columnar, RouteFilter, decode_records};
+use encode::{Blocked, Cause, Columnar, RouteFilter};
+pub use encode::{RawText, decode_records};
 use refusals::RefusalRing;
 
 /// The block reason for a destination that stopped taking records. The cause is quoted: a missing topic, an unreachable

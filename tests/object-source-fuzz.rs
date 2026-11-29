@@ -30,7 +30,9 @@ use smeltr::io::framing::Framing;
 use smeltr::io::framing::{ByteOrder, Counts, LengthPrefix};
 use smeltr::io::line_breaker::LineBreaker;
 use smeltr::io::object_source::{Message, ObjectRef, ObjectSource, Queue};
-use smeltr::io::settings::{AfterCommit, ListPlace, ListStart, ObjectQueue, ObjectSourceConfig, SecretRef, SourceKind};
+use smeltr::io::settings::{
+    AfterCommit, ListPlace, ListStart, ObjectQueue, ObjectSourceConfig, SecretRef, SourceConfig, SourceKind,
+};
 use smeltr::io::{CommitMap, IoError, Source, SourceRecord, TopicPartition};
 use smeltr::memory_bank::MemoryBank;
 
@@ -703,22 +705,33 @@ fn bundle(draw: &Draw) -> Value {
 // -- what the save says ------------------------------------------------------------------------------------------
 
 /// The source `json` loads as.
-fn loaded(json: &str) -> Result<(ObjectSourceConfig, Vec<SecretRef>), String> {
+fn loaded(json: &str) -> Result<(SourceConfig, Vec<SecretRef>), String> {
     let system = load_str(json).map_err(|e| format!("{e:?}"))?;
-    match &system.topology.sources[0].kind {
-        SourceKind::Objects(c) => Ok((c.clone(), connector_secrets(&system.topology))),
-        other => Err(format!("loaded as {other:?}")),
+    match &system.topology.sources[0] {
+        s @ SourceConfig {
+            kind: SourceKind::Objects(_),
+            ..
+        } => Ok((s.clone(), connector_secrets(&system.topology))),
+        other => Err(format!("loaded as {:?}", other.kind)),
     }
+}
+
+/// The settings `s` has as an object store source, as [`loaded`] has checked.
+fn object_source(s: &SourceConfig) -> &ObjectSourceConfig {
+    let SourceKind::Objects(c) = &s.kind else {
+        unreachable!("loaded only answers an object store source")
+    };
+    c
 }
 
 /// Checks the save: a broken draw is refused on its field, and an unbroken one is accepted, loads as drawn, and
 /// loads the same once saved.
-fn check_save(draw: &Draw, json: &str) -> Result<Option<ObjectSourceConfig>, String> {
+fn check_save(draw: &Draw, json: &str) -> Result<Option<SourceConfig>, String> {
     let config = store_access::check_save(json, draw.broken.map(Broken::Field), loads, loaded)?;
     if let Some((c, named)) = &config {
         check_loaded(draw, c, named)?;
     }
-    Ok(config.map(|(c, _)| c))
+    Ok(config.map(|(s, _)| s))
 }
 
 /// `d`'s string `key`, trimmed as load trims it.
@@ -727,14 +740,15 @@ fn trimmed(d: &Map<String, Value>, key: &str) -> Option<String> {
 }
 
 /// What `draw` says, against what it loaded as.
-fn check_loaded(draw: &Draw, c: &ObjectSourceConfig, named: &[SecretRef]) -> Result<(), String> {
+fn check_loaded(draw: &Draw, loaded: &SourceConfig, named: &[SecretRef]) -> Result<(), String> {
+    let c = object_source(loaded);
     let d = &draw.source;
     let mut cmp = Compare::default();
-    cmp.expect("tls", draw.tls, c.tls.is_some());
+    cmp.expect("tls", draw.tls, loaded.tls.is_some());
     cmp.expect("framing", expected_framing(d), &c.framing);
     cmp.expect("format", text(d, "format"), c.avro.as_ref().map(|_| "avro".to_string()));
     let label = text(d, "encoding").unwrap_or("auto".into());
-    cmp.expect("encoding", Encoding::for_label(&label), Some(c.encoding));
+    cmp.expect("encoding", Encoding::for_label(&label), Some(loaded.encoding));
     let visibility = if draw.kind.listed() {
         60
     } else {
@@ -1945,13 +1959,19 @@ fn offline_seed(seed: u64, reached: &mut Reached, runtime: &Arc<tokio::runtime::
         }
         return Ok(());
     }
-    let Some(c) = check_save(&draw, &json).map_err(|e| format!("{e}\n{json}"))? else {
+    let Some(config) = check_save(&draw, &json).map_err(|e| format!("{e}\n{json}"))? else {
         return Ok(());
     };
+    let c = object_source(&config);
 
     let (secrets, unheld) = held(&draw.source);
     match (
-        smeltr::io::object_source::open(&c, &secrets, &smeltr::memory_bank::MemoryBank::new(0)),
+        smeltr::io::object_source::open(
+            c,
+            config.tls.as_ref(),
+            &secrets,
+            &smeltr::memory_bank::MemoryBank::new(0),
+        ),
         unheld,
     ) {
         (Ok(_), false) => {}
@@ -1988,14 +2008,14 @@ fn offline_seed(seed: u64, reached: &mut Reached, runtime: &Arc<tokio::runtime::
             if matches!(place, ListPlace::Azure(_) | ListPlace::Sftp(_)) {
                 listing = listing.when_steady();
             }
-            in_memory(Arc::new(listing), store.clone(), &c, runtime)
+            in_memory(Arc::new(listing), store.clone(), c, runtime)
         };
         let backend = Backend {
             stores: BTreeMap::from([(list_root(place), store.clone() as Arc<dyn ObjectStore>)]),
             runtime,
             pace: OFFLINE,
         };
-        read_listing(&mut rng, reached, &c, backend, open)
+        read_listing(&mut rng, reached, c, backend, open)
     } else {
         let stores: BTreeMap<String, Arc<dyn ObjectStore>> = ["logs", "other"]
             .iter()
@@ -2024,7 +2044,7 @@ fn offline_seed(seed: u64, reached: &mut Reached, runtime: &Arc<tokio::runtime::
             runtime,
             pace: OFFLINE,
         };
-        read_queue(&mut rng, reached, &c, backend, &mut announcer, open)
+        read_queue(&mut rng, reached, c, backend, &mut announcer, open)
     };
     read.map_err(|e| format!("{e}\n{json}"))
 }
@@ -2097,14 +2117,20 @@ fn live_fuzz(
         let mut draw = draw(&mut rng, &mut reached, Target::Live(address), Some(kind));
         let mut made = make(&mut rng, &mut draw.source)?;
         let json = bundle(&draw).to_string();
-        let c = check_save(&draw, &json)
+        let config = check_save(&draw, &json)
             .map_err(|e| format!("{e}\n{json}"))?
             .expect("a live draw is never broken");
+        let c = object_source(&config);
         let (secrets, _) = held(&draw.source);
-        let stores = live_stores(&c, &secrets, &runtime, &made.buckets).map_err(|e| format!("{e:?}\n{json}"))?;
+        let stores = live_stores(c, &secrets, &runtime, &made.buckets).map_err(|e| format!("{e:?}\n{json}"))?;
         let open = || {
-            smeltr::io::object_source::open(&c, &secrets, &smeltr::memory_bank::MemoryBank::new(0))
-                .map_err(|e| format!("does not build: {e:?}"))
+            smeltr::io::object_source::open(
+                c,
+                config.tls.as_ref(),
+                &secrets,
+                &smeltr::memory_bank::MemoryBank::new(0),
+            )
+            .map_err(|e| format!("does not build: {e:?}"))
         };
         let backend = Backend {
             stores,
@@ -2112,8 +2138,8 @@ fn live_fuzz(
             pace: LIVE,
         };
         match made.announcer.as_mut() {
-            Some(announcer) => read_queue(&mut rng, &mut reached, &c, backend, &mut **announcer, open),
-            None => read_listing(&mut rng, &mut reached, &c, backend, open),
+            Some(announcer) => read_queue(&mut rng, &mut reached, c, backend, &mut **announcer, open),
+            None => read_listing(&mut rng, &mut reached, c, backend, open),
         }
         .map_err(|e| format!("{e}\n{json}"))?;
         reached.credit(&mut cov);

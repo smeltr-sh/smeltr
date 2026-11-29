@@ -66,7 +66,6 @@ fn source(url: String, follow_links: bool) -> Box<dyn Source> {
             }),
             sign_in: None,
         })),
-        tls: None,
         poll_interval: Duration::from_secs(3600),
     });
     let mut secrets = HeldSecrets::default();
@@ -74,7 +73,7 @@ fn source(url: String, follow_links: bool) -> Box<dyn Source> {
     let registry = std::sync::Arc::new(smeltr::metrics::Metrics::new());
     let subjects = std::sync::Arc::new(smeltr::metrics::Subjects::default());
     build_source(
-        &kind,
+        &crate::harness::source(kind),
         &registry,
         &subjects,
         &secrets,
@@ -175,7 +174,6 @@ fn okta(org: String) -> Box<dyn Source> {
             }),
             start: ListStart::Everything,
         }),
-        tls: None,
         poll_interval: Duration::from_secs(3600),
     });
     let mut secrets = HeldSecrets::default();
@@ -183,7 +181,7 @@ fn okta(org: String) -> Box<dyn Source> {
     let registry = std::sync::Arc::new(smeltr::metrics::Metrics::new());
     let subjects = std::sync::Arc::new(smeltr::metrics::Subjects::default());
     build_source(
-        &kind,
+        &crate::harness::source(kind),
         &registry,
         &subjects,
         &secrets,
@@ -521,7 +519,6 @@ fn an_okta_service_app_signs_in_with_dpop_and_replaces_a_refused_token() {
             },
             start: ListStart::Everything,
         }),
-        tls: None,
         poll_interval: Duration::from_secs(3600),
     });
     let mut secrets = HeldSecrets::default();
@@ -529,7 +526,7 @@ fn an_okta_service_app_signs_in_with_dpop_and_replaces_a_refused_token() {
     let registry = std::sync::Arc::new(smeltr::metrics::Metrics::new());
     let subjects = std::sync::Arc::new(smeltr::metrics::Subjects::default());
     let mut s = build_source(
-        &kind,
+        &crate::harness::source(kind),
         &registry,
         &subjects,
         &secrets,
@@ -588,7 +585,6 @@ fn a_refused_service_app_says_what_to_check_of_its_keys() {
             },
             start: ListStart::Everything,
         }),
-        tls: None,
         poll_interval: Duration::from_secs(3600),
     });
     let mut secrets = HeldSecrets::default();
@@ -596,7 +592,7 @@ fn a_refused_service_app_says_what_to_check_of_its_keys() {
     let registry = std::sync::Arc::new(smeltr::metrics::Metrics::new());
     let subjects = std::sync::Arc::new(smeltr::metrics::Subjects::default());
     let mut s = build_source(
-        &kind,
+        &crate::harness::source(kind),
         &registry,
         &subjects,
         &secrets,
@@ -632,7 +628,6 @@ fn signed_in(
             since: None,
             sign_in: Some(sign_in),
         })),
-        tls: None,
         poll_interval,
     });
     let mut secrets = HeldSecrets::default();
@@ -641,7 +636,7 @@ fn signed_in(
     let registry = std::sync::Arc::new(smeltr::metrics::Metrics::new());
     let subjects = std::sync::Arc::new(smeltr::metrics::Subjects::default());
     build_source(
-        &kind,
+        &crate::harness::source(kind),
         &registry,
         &subjects,
         &secrets,

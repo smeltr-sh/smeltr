@@ -10,7 +10,9 @@ use std::time::Duration;
 use smeltr::io::framing::Framing;
 use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::senders::{Fingerprint, Hash};
-use smeltr::io::settings::{Receiver, ReceiverConfig, Senders, SocketReceiverConfig, SourceKind, Tls, Transport};
+use smeltr::io::settings::{
+    Receiver, ReceiverConfig, Senders, SocketReceiverConfig, SourceConfig, SourceKind, Tls, Transport,
+};
 use smeltr::io::{Source, SourceRecord, build_source};
 
 use crate::certs::{Authority, Issued};
@@ -46,11 +48,9 @@ fn open(
             allow_from: allow_from.iter().map(|n| n.parse().unwrap()).collect(),
             transport,
             framing: Framing::Syslog(None),
-            ..Default::default()
         }),
         listen,
         tokens: Vec::new(),
-        tls,
         max_request_bytes: max,
         answer_after_delivery: false,
         connections: Default::default(),
@@ -58,7 +58,10 @@ fn open(
     let registry = Arc::new(smeltr::metrics::Metrics::new());
     let subjects = Arc::new(smeltr::metrics::Subjects::default());
     build_source(
-        &SourceKind::Receiver(config),
+        &SourceConfig {
+            tls,
+            ..crate::harness::source(SourceKind::Receiver(config))
+        },
         &registry,
         &subjects,
         secrets,

@@ -145,6 +145,8 @@ struct Gen {
     topics: Vec<String>,
     /// What it loads as.
     expect: KafkaSourceConfig,
+    /// The text encoding it loads with.
+    encoding: Encoding,
     /// The `fetchBytes` it names, however far out of range, when it is a number of bytes.
     raw_fetch: Option<usize>,
 }
@@ -333,12 +335,10 @@ fn gen_kafka(rng: &mut Rng, cov: &mut Coverage, id: String) -> Gen {
         group: group.clone(),
         expect: KafkaSourceConfig {
             service: KafkaService::Kafka,
-            encoding,
             fetch_bytes: raw_fetch.unwrap_or_default(),
             brokers: brokers.to_string(),
             topics: topics.clone(),
             group_id: if group.is_empty() { "smeltr".to_string() } else { group },
-            tls: None,
             start,
             stop,
             deployed_at: 0,
@@ -352,6 +352,7 @@ fn gen_kafka(rng: &mut Rng, cov: &mut Coverage, id: String) -> Gen {
         },
         topics,
         raw_fetch,
+        encoding,
         id,
         json,
     }
@@ -411,12 +412,10 @@ fn gen_event_hubs(rng: &mut Rng, cov: &mut Coverage, id: String) -> Gen {
         group: group.to_string(),
         expect: KafkaSourceConfig {
             service: KafkaService::EventHubs,
-            encoding,
             fetch_bytes: raw_fetch.unwrap_or_default(),
             brokers: brokers.to_string(),
             topics: hubs.clone(),
             group_id: group.to_string(),
-            tls: None,
             start,
             stop,
             deployed_at: 0,
@@ -427,6 +426,7 @@ fn gen_event_hubs(rng: &mut Rng, cov: &mut Coverage, id: String) -> Gen {
         },
         topics: hubs,
         raw_fetch,
+        encoding,
         id,
         json,
     }
@@ -488,7 +488,7 @@ fn check_config(seed: u64, cov: &mut Coverage) -> Result<(), String> {
                 fetch_bytes,
                 ..g.expect.clone()
             };
-            let _ = client_config(&config, &Default::default());
+            let _ = client_config(&config, None, &Default::default());
             let _ = Slot::new(&config, 0);
         }
     }
@@ -559,13 +559,13 @@ fn check_config(seed: u64, cov: &mut Coverage) -> Result<(), String> {
             && k.start == e.start
             && k.stop == e.stop
             && k.fetch_bytes == e.fetch_bytes
-            && k.encoding == e.encoding
+            && loaded.encoding == g.encoding
             && (e.service == KafkaService::EventHubs || k.props.literal == e.props.literal);
         if !same {
             return Err(format!("{:?} loads as\n{k:?}\nnot\n{e:?}\n{}", g.id, shown()));
         }
         if k.service == KafkaService::Kafka
-            && let Err(e) = client_config(k, &Default::default())
+            && let Err(e) = client_config(k, loaded.tls.as_ref(), &Default::default())
         {
             return Err(format!("{:?} loads and its client cannot be configured: {e}", g.id));
         }
@@ -671,12 +671,10 @@ struct World {
 fn source_config(brokers: &str, group: &str, topics: &[String]) -> KafkaSourceConfig {
     KafkaSourceConfig {
         service: KafkaService::Kafka,
-        encoding: Encoding::Auto,
         fetch_bytes: FetchBytes::DEFAULT,
         brokers: brokers.to_string(),
         topics: topics.to_vec(),
         group_id: group.to_string(),
-        tls: None,
         start: StartPosition::Earliest,
         stop: None,
         deployed_at: 0,
@@ -735,7 +733,7 @@ impl World {
         for (i, &(brokers, group)) in keys.iter().enumerate() {
             let config = source_config(brokers, group, &[format!("own-{i}")]);
             let (client, slot) = clients
-                .attach(&config, &Default::default())
+                .attach(&config, None, &Default::default())
                 .map_err(|e| format!("a client did not start: {e}"))?;
             world.nodes.push(Node {
                 routes: client.routes.clone(),
@@ -813,7 +811,7 @@ impl World {
         let routes = self.nodes[n].routes.clone();
         let config = source_config(&self.nodes[n].brokers, &self.nodes[n].group, &topics);
         let slot = match self.clients.clone() {
-            Some(clients) => match clients.attach(&config, &Default::default()) {
+            Some(clients) => match clients.attach(&config, None, &Default::default()) {
                 Err(_) if uncompiled => {
                     self.reach("attach uncompiled pattern");
                     return Ok(());

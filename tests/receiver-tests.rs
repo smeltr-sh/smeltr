@@ -15,7 +15,7 @@ use smeltr::io::framing::Framing;
 use smeltr::io::line_breaker::LineBreaker;
 use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
-    HecReceiverConfig, HttpReceiverConfig, Receiver, ReceiverConfig, SecretRef, SourceKind, Tls,
+    HecReceiverConfig, HttpReceiverConfig, Receiver, ReceiverConfig, SecretRef, SourceConfig, SourceKind, Tls,
 };
 use smeltr::io::{CommitMap, Source, SourceRecord, TopicPartition, build_source};
 use smeltr::plan::fields::Signal;
@@ -41,10 +41,19 @@ fn token() -> SecretRef {
 }
 
 fn open(config: ReceiverConfig, secrets: &HeldSecrets) -> Box<dyn Source> {
+    open_under(config, None, secrets)
+}
+
+/// `config` serving `tls`.
+fn open_under(config: ReceiverConfig, tls: Option<Tls>, secrets: &HeldSecrets) -> Box<dyn Source> {
     let registry = Arc::new(smeltr::metrics::Metrics::new());
     let subjects = Arc::new(smeltr::metrics::Subjects::default());
+    let source = SourceConfig {
+        tls,
+        ..crate::harness::source(SourceKind::Receiver(config))
+    };
     build_source(
-        &SourceKind::Receiver(config),
+        &source,
         &registry,
         &subjects,
         secrets,
@@ -69,7 +78,6 @@ fn receiver_answering(listen: SocketAddr, framing: Framing, answer_after_deliver
             }),
             listen,
             tokens: vec![("ci".into(), token())],
-            tls: None,
             max_request_bytes: 1024,
             answer_after_delivery,
             connections: Default::default(),
@@ -330,7 +338,7 @@ fn a_receiver_with_authorities_admits_only_a_sender_they_vouch_for() {
         chain: Some(pki.server.0.clone()),
     }]);
     let at = free_loopback();
-    let mut source = open(
+    let mut source = open_under(
         ReceiverConfig {
             receiver: Receiver::Http(HttpReceiverConfig {
                 path: "/ingest".into(),
@@ -338,18 +346,18 @@ fn a_receiver_with_authorities_admits_only_a_sender_they_vouch_for() {
             }),
             listen: at,
             tokens: Vec::new(),
-            tls: Some(Tls {
-                of: "source \"receiver\"".into(),
-                certificate: Some("receiver".into()),
-                authorities: Some(pki.ca.clone()),
-                trust_public: false,
-                side: smeltr::io::trust::Side::Server,
-                senders: Default::default(),
-            }),
             max_request_bytes: 1024,
             answer_after_delivery: true,
             connections: Default::default(),
         },
+        Some(Tls {
+            of: "source \"receiver\"".into(),
+            certificate: Some("receiver".into()),
+            authorities: Some(pki.ca.clone()),
+            trust_public: false,
+            side: smeltr::io::trust::Side::Server,
+            senders: Default::default(),
+        }),
         &secrets,
     );
 
@@ -386,7 +394,6 @@ fn hec_receiver(listen: SocketAddr) -> Box<dyn Source> {
             }),
             listen,
             tokens: vec![("forwarder".into(), token()), ("vector".into(), acker)],
-            tls: None,
             max_request_bytes: 4096,
             answer_after_delivery: true,
             connections: Default::default(),
@@ -624,7 +631,6 @@ fn otlp_receiver_of(listen: SocketAddr, signal: Signal, max_request_bytes: usize
             receiver: Receiver::Otlp(signal),
             listen,
             tokens: vec![("collector".into(), token())],
-            tls: None,
             max_request_bytes,
             answer_after_delivery: true,
             connections: Default::default(),
@@ -1298,7 +1304,6 @@ fn prometheus_receiver_reading(listen: SocketAddr, max_request_bytes: usize) -> 
             receiver: Receiver::Prometheus,
             listen,
             tokens: vec![("prometheus".into(), token())],
-            tls: None,
             max_request_bytes,
             answer_after_delivery: true,
             connections: Default::default(),
@@ -2322,7 +2327,6 @@ fn elastic_receiver_reading(listen: SocketAddr, max_request_bytes: usize) -> Box
             receiver: Receiver::Elastic,
             listen,
             tokens: vec![("shippers".into(), token()), ("beats".into(), keyed)],
-            tls: None,
             max_request_bytes,
             answer_after_delivery: true,
             connections: Default::default(),

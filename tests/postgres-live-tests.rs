@@ -61,16 +61,16 @@ fn driver_with(host: &str, port: u16, user: &str, encrypted: Encrypted, authorit
             version: 1,
         }),
         encrypted,
-        tls: authorities.map(|authorities| Tls {
-            of: "source \"pg\"".to_string(),
-            certificate: None,
-            authorities: Some(authorities),
-            trust_public: false,
-            side: Side::Client,
-            senders: Default::default(),
-        }),
     };
-    PostgresDriver::new(connection, &secrets).expect("a driver")
+    let tls = authorities.map(|authorities| Tls {
+        of: "source \"pg\"".to_string(),
+        certificate: None,
+        authorities: Some(authorities),
+        trust_public: false,
+        side: Side::Client,
+        senders: Default::default(),
+    });
+    PostgresDriver::new(connection, tls.as_ref(), &secrets).expect("a driver")
 }
 
 /// The database's owner, for writing the rows a source reads.
@@ -757,13 +757,14 @@ fn a_postgres_source_from_a_bundle_reads_its_record_and_resumes() {
     })
     .to_string();
     let system = smeltr::config_file::load_str(&json).expect("loads");
-    let kind = system.topology.sources[0].kind.clone();
+    let source = system.topology.sources[0].clone();
+    let kind = &source.kind;
     assert!(kind.single_worker().is_some(), "one worker reads it");
     let mut secrets = HeldSecrets::default();
     secrets.set_stored([("postgres-password".to_string(), 1, PASSWORD.to_string())]);
     let open = || {
         smeltr::io::build_source(
-            &kind,
+            &source,
             &Arc::new(smeltr::metrics::Metrics::new()),
             &Arc::new(smeltr::metrics::Subjects::default()),
             &secrets,
@@ -786,7 +787,7 @@ fn a_postgres_source_from_a_bundle_reads_its_record_and_resumes() {
             assert!(Instant::now() < deadline, "no records within 30s");
         }
     };
-    let meta = kind.meta();
+    let meta = source.meta();
     let mut first = open();
     let got = read(&mut first);
     let rows: Vec<RecordObject> = got.iter().map(|r| meta.record_object(r, "")).collect();

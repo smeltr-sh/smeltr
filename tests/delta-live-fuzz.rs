@@ -17,7 +17,6 @@
 use crate::harness;
 use crate::harness::fuzz::{self, Coverage, Rng};
 use crate::live;
-use smeltr::core::id::DestId;
 use smeltr::io::settings::GzipLevel;
 
 use std::borrow::Cow;
@@ -639,11 +638,8 @@ fn run(s3: &str, seed: u64, case: &Case) -> Seen {
             role: None,
         },
         compression: case.compression,
-        tls: None,
         in_flight: 2,
         max_object_bytes: case.max_object_bytes,
-        buffer_bytes: case.buffer_bytes,
-        stall_after: Duration::from_secs(30),
         file_interval: case.file_interval,
     };
     let mut secrets = HeldSecrets::default();
@@ -656,9 +652,10 @@ fn run(s3: &str, seed: u64, case: &Case) -> Seen {
     let records = smeltr::io::settings::Records::from([(None, record)]);
     let build = || {
         smeltr::io::build_destination(
-            &DestinationKind::Delta(config.clone()),
-            DestId::new(0),
-            "d",
+            &smeltr::io::settings::DestinationConfig {
+                buffer_bytes: case.buffer_bytes,
+                ..crate::harness::destination(DestinationKind::Delta(config.clone()))
+            },
             metrics.clone(),
             &secrets,
             Some(&records),

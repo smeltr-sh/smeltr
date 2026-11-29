@@ -65,30 +65,28 @@ impl DestinationSpec for LogAnalyticsDestinationDto {
         check_entra_sign_in(sign_in, &[], &[], &format!("destination {:?}", d.id), errors);
     }
 
-    fn to_kind(&self, of: &str) -> DestinationKind {
+    fn to_kind(&self) -> DestinationKind {
         let Self {
             unknown: _,
             endpoint,
             rule_id,
             stream,
             sign_in,
-            tls,
+            tls: _,
             in_flight,
             max_request_bytes,
             buffer_bytes,
-            stall_after_secs,
+            stall_after_secs: _,
         } = self;
         DestinationKind::LogAnalytics(LogAnalyticsDestinationConfig {
             http: HttpDestinationConfig {
                 body: RequestBody::JsonArray,
-                compression: CompressionDto::Gzip.to_plan(None, Compressor::Smeltr),
+                gzip: Some(crate::io::settings::IgzipLevel::DEFAULT),
                 ..to_http_core(
                     log_analytics_stream_url(endpoint, rule_id, stream),
-                    to_tls(tls, of, Side::Client),
                     in_flight,
                     max_request_bytes.0,
                     *buffer_bytes,
-                    stall_after_secs,
                 )
             },
             sign_in: to_entra_sign_in(sign_in),
@@ -115,5 +113,13 @@ impl DestinationSpec for LogAnalyticsDestinationDto {
 
     fn states_buffer(&self) -> bool {
         self.buffer_bytes.is_some()
+    }
+
+    fn stall_after(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.stall_after_secs.0)
+    }
+
+    fn buffer_bytes(&self) -> usize {
+        effective_buffer_bytes(self.buffer_bytes, self.max_request_bytes.0)
     }
 }

@@ -142,9 +142,8 @@ impl Server for Postgres {
             user: READER.to_string(),
             password: password(),
             encrypted: Encrypted::Disable,
-            tls: None,
         };
-        let driver = PostgresDriver::new(connection, &secrets()).expect("a driver");
+        let driver = PostgresDriver::new(connection, None, &secrets()).expect("a driver");
         Box::new(SqlSource::new(driver, config, &smeltr::memory_bank::MemoryBank::new(0)))
     }
 }
@@ -207,9 +206,8 @@ impl Server for MySql {
             user: READER.to_string(),
             password: password(),
             encrypted: Encrypted::Disable,
-            tls: None,
         };
-        let driver = MySqlDriver::new(connection, &secrets()).expect("a driver");
+        let driver = MySqlDriver::new(connection, None, &secrets()).expect("a driver");
         Box::new(SqlSource::new(driver, config, &smeltr::memory_bank::MemoryBank::new(0)))
     }
 }

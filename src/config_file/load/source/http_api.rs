@@ -25,6 +25,9 @@ pub struct HttpApiSourceDto {
     /// Where one payload of an answer ends and the next starts. Absent is the whole answer.
     #[serde(flatten)]
     pub(crate) framing: FramingSettingsDto,
+    /// How a record's bytes become text. See [`EncodingLabel`].
+    #[serde(default, skip_serializing_if = "EncodingLabel::is_default")]
+    encoding: EncodingLabel,
     /// Whether a poll follows each answer's `Link: rel="next"` to the next page.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     follow_links: bool,
@@ -60,6 +63,7 @@ impl SourceSpec for HttpApiSourceDto {
             errors,
         );
         check_app_sign_in(&what, &self.sign_in, &self.headers, &self.credentials, errors);
+        check_encoding(&self.encoding, &s.id, errors);
         check_framing(
             FramingCheck {
                 dto: &self.framing,
@@ -106,7 +110,7 @@ impl SourceSpec for HttpApiSourceDto {
         }
     }
 
-    fn to_kind(&self, of: &str) -> SourceKind {
+    fn to_kind(&self) -> SourceKind {
         let Self {
             unknown: _,
             url,
@@ -114,8 +118,9 @@ impl SourceSpec for HttpApiSourceDto {
             body,
             headers,
             credentials,
-            tls,
+            tls: _,
             framing,
+            encoding: _,
             follow_links,
             since_param,
             since_overlap_secs,
@@ -145,7 +150,6 @@ impl SourceSpec for HttpApiSourceDto {
                 }),
                 sign_in: to_app_sign_in(sign_in),
             })),
-            tls: to_tls(tls, of, Side::Client),
             poll_interval: Duration::from_secs(poll_interval_secs.0),
         })
     }
@@ -178,6 +182,10 @@ impl SourceSpec for HttpApiSourceDto {
 
     fn declared_meta(&self) -> SourceMeta {
         SourceMeta::HTTP_API
+    }
+
+    fn encoding(&self) -> Encoding {
+        self.encoding.encoding()
     }
 
     fn single_worker(&self) -> bool {

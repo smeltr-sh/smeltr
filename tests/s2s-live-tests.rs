@@ -64,7 +64,6 @@ fn receiver(port: u16) -> Box<dyn Source> {
                 version: 1,
             },
         )],
-        tls: None,
         max_request_bytes: 1 << 20,
         answer_after_delivery: false,
         connections: Default::default(),
@@ -72,7 +71,7 @@ fn receiver(port: u16) -> Box<dyn Source> {
     let registry = Arc::new(smeltr::metrics::Metrics::new());
     let subjects = Arc::new(smeltr::metrics::Subjects::default());
     build_source(
-        &SourceKind::Receiver(config),
+        &crate::harness::source(SourceKind::Receiver(config)),
         &registry,
         &subjects,
         &secrets,

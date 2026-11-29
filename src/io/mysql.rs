@@ -48,8 +48,6 @@ pub struct MySqlConnection {
     pub user: String,
     pub password: Option<SecretRef>,
     pub encrypted: Encrypted,
-    /// The TLS it speaks, under `Encrypted::Require`.
-    pub tls: Option<Tls>,
 }
 
 pub struct MySqlDriver {
@@ -77,15 +75,16 @@ fn failed(e: mysql_async::Error) -> Failure {
 
 impl MySqlDriver {
     /// Resolves the password and the certificate from `secrets` now (an absent secret is an IoError, never an
-    /// unauthenticated try); connects lazily on first use and again after a broken connection.
-    pub fn new(connection: MySqlConnection, secrets: &HeldSecrets) -> Result<MySqlDriver, IoError> {
+    /// unauthenticated try); connects lazily on first use and again after a broken connection, over `tls` when the
+    /// connection is encrypted.
+    pub fn new(connection: MySqlConnection, tls: Option<&Tls>, secrets: &HeldSecrets) -> Result<MySqlDriver, IoError> {
         let password = match &connection.password {
             Some(reference) => Some(super::held(secrets, reference, "the MySQL source", "password")?),
             None => None,
         };
         let ssl = match connection.encrypted {
             Encrypted::Disable => None,
-            Encrypted::Require => Some(ssl_opts(connection.tls.as_ref(), secrets)?),
+            Encrypted::Require => Some(ssl_opts(tls, secrets)?),
         };
         let opts = OptsBuilder::default()
             .ip_or_hostname(connection.host)
