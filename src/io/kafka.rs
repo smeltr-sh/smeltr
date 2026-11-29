@@ -1690,13 +1690,13 @@ fn avro_values(
 ) -> Result<Vec<Result<Vec<u8>, String>>, IoError> {
     let topic = |row: &OwnedRecord| row.placement.as_deref().unwrap_or(default_topic).to_string();
     for row in rows.iter().filter(|r| r.unfit.is_none()) {
-        avro.register(&topic(row), row.route)?;
+        avro.register(&topic(row), row.record_of)?;
     }
     Ok(rows
         .iter()
         .map(|row| match &row.unfit {
             Some(why) => Err(why.clone()),
-            None => avro.framed(&topic(row), row.route, &row.value),
+            None => avro.framed(&topic(row), row.record_of, &row.value),
         })
         .collect())
 }

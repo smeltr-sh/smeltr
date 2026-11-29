@@ -533,7 +533,7 @@ fn run(catalog: &str, s3: &str, seed: u64, case: &Case) -> Seen {
     let metrics = smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "live");
     let build = |config: &IcebergDestinationConfig, columns: &[(&str, &str)]| {
         let plan = plan(columns);
-        let records = smeltr::io::settings::Records::from([(None, harness::record(&plan))]);
+        let records = smeltr::io::settings::Records::from([(smeltr::io::RecordOf::Route(0), harness::record(&plan))]);
         let d = smeltr::io::build_destination(
             &smeltr::io::settings::DestinationConfig {
                 buffer_bytes: case.buffer_bytes,

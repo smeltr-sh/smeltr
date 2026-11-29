@@ -301,6 +301,10 @@
           {
             "text": "`smeltr_rows_salvaged_total` counts only the records a dead-letter destination took. Before, a record it refused was counted as both salvaged and lost.",
             "prs": [1137]
+          },
+          {
+            "text": "Records that Routes → Exceptions → `Unmatched` or `Unprocessable` sends to a destination are now written with their source's record type. Before, a SQL source's records, or a Kafka source's records read as Avro, went to a Kafka destination writing Avro without their fields, and a Parquet, Avro or CSV file refused them.",
+            "prs": [1145]
           }
         ]
       },
