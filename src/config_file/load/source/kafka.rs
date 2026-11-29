@@ -60,26 +60,23 @@ impl SourceSpec for KafkaSourceDto {
         }
     }
 
-    fn to_kind(&self, of: &str) -> SourceKind {
+    fn to_kind(&self) -> SourceKind {
         let Self {
             unknown: _,
             brokers,
             topics,
             group_id,
-            tls,
+            tls: _,
             start,
             stop,
             fetch_bytes,
-            encoding,
+            encoding: _,
             schema_registry: _,
             read: _,
             props,
         } = self;
         SourceKind::Kafka(KafkaSourceConfig {
-            tls: to_tls(tls, of, Side::Client),
             fetch_bytes: fetch_bytes.map_or(FetchBytes::DEFAULT, |f| f.0),
-            // Validation refused an unknown label before any of this ran, so the fallback is unreachable.
-            encoding: Encoding::for_label(&encoding.0).unwrap_or_default(),
             props: to_kafka_props(props),
             brokers: brokers.clone(),
             topics: topics.clone(),
@@ -144,6 +141,6 @@ impl SourceSpec for KafkaSourceDto {
     }
 
     fn encoding(&self) -> Encoding {
-        Encoding::for_label(&self.encoding.0).unwrap_or_default()
+        self.encoding.encoding()
     }
 }

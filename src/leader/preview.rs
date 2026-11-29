@@ -615,7 +615,7 @@ fn route_plan(
 ) -> Result<(plan::compile::Plan, SourceMeta), String> {
     let meta = (system.topology.sources.iter())
         .find(|s| s.id == r.source)
-        .map(|s| s.kind.meta())
+        .map(|s| s.meta())
         .unwrap_or(SourceMeta::NONE);
     let p = (system.pipelines.iter())
         .find(|p| p.id == r.pipeline)
@@ -686,7 +686,7 @@ fn after_dot(
             let source = (system.topology.sources.iter())
                 .find(|s| s.name == *id)
                 .ok_or_else(|| format!("this config has no source {id:?}"))?;
-            let syms = SymbolTable::new(&plan::compile::ingest_fields(&source.kind.meta()));
+            let syms = SymbolTable::new(&plan::compile::ingest_fields(&source.meta()));
             expr.and_then(|e| type_in(&e, &syms))
         }
         DotAt::When(route) => {

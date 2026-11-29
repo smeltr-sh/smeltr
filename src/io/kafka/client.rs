@@ -26,7 +26,7 @@ use std::cell::{Cell, OnceCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{CStr, CString, c_void};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -42,18 +42,20 @@ use regex::Regex;
 
 use crate::io::batch_wait::BatchWait;
 use crate::io::secrets::HeldSecrets;
-use crate::io::settings::{KafkaSourceConfig, StartPosition};
+use crate::io::settings::{KafkaSourceConfig, StartPosition, Tls};
 use crate::io::{IoError, PartitionLag, SourceRecord, TopicPartition};
 
 use super::{
-    CLIENT_ID, ClientSizing, DECOMPRESS_SLACK_QUARTERS, FETCH_EXPANSION, FETCHED_RECORD_BYTES, LAG_QUERY_TIMEOUT,
-    LAG_SAMPLE_INTERVAL, MAX_POLL_INTERVAL, PLACE_TIMEOUT, STATS_INTERVAL, apply_client_config, headers_of,
-    topic_pattern,
+    CLIENT_ID, ClientSizing, DECOMPRESS_SLACK_QUARTERS, FETCHED_RECORD_BYTES, LAG_QUERY_TIMEOUT, LAG_SAMPLE_INTERVAL,
+    MAX_POLL_INTERVAL, PLACE_TIMEOUT, STATS_INTERVAL, apply_client_config, headers_of, topic_pattern,
 };
 
 /// How long the client thread waits in one poll: how soon it sees a stop, a subscription to send, or a reader that
 /// stopped reading.
 const CLIENT_POLL: Duration = Duration::from_millis(100);
+
+/// How often a resize looks again for the sources still holding the consumer it closes.
+const CONSUMER_RELEASE_WAIT: Duration = Duration::from_millis(10);
 
 /// The most records one batch call takes off the client's own queue.
 const FETCH_BATCH: usize = 256;
@@ -102,6 +104,7 @@ impl Clients {
     pub(super) fn attach(
         self: &Arc<Clients>,
         config: &KafkaSourceConfig,
+        tls: Option<&Tls>,
         secrets: &HeldSecrets,
     ) -> Result<(Arc<Client>, Arc<Slot>), IoError> {
         for topic in &config.topics {
@@ -111,7 +114,7 @@ impl Clients {
                 )));
             }
         }
-        let client_config = client_config(config, secrets)?;
+        let client_config = client_config(config, tls, secrets)?;
         let key: Vec<(String, String)> = client_config
             .config_map()
             .into_keys()
@@ -143,7 +146,7 @@ impl Clients {
                     client_config.set("group.instance.id", &id);
                     id
                 });
-                let client = Client::start(&client_config, config, Arc::downgrade(self))?;
+                let client = Client::start(client_config, config, Arc::downgrade(self))?;
                 entries.push(Entry {
                     instance,
                     key,
@@ -282,9 +285,14 @@ pub(super) fn set_sizing(client_config: &mut ClientConfig, sizing: ClientSizing)
         .set("fetch.message.max.bytes", sizing.request().to_string());
 }
 
-/// The configuration every source reading `config` through one client shares: what makes two sources' clients the
-/// same client.
-fn client_config(config: &KafkaSourceConfig, secrets: &HeldSecrets) -> Result<ClientConfig, IoError> {
+/// The configuration every source reading `config` over `tls` through one client shares: what makes two sources'
+/// clients the same client. Sized as it was built, not as resized: a source attaches to the client its configuration
+/// names, whatever that client was last resized to.
+fn client_config(
+    config: &KafkaSourceConfig,
+    tls: Option<&Tls>,
+    secrets: &HeldSecrets,
+) -> Result<ClientConfig, IoError> {
     let mut client_config = ClientConfig::new();
     set_sizing(&mut client_config, ClientSizing::of(config));
     client_config
@@ -314,7 +322,7 @@ fn client_config(config: &KafkaSourceConfig, secrets: &HeldSecrets) -> Result<Cl
 
     // After smeltr's own keys. Load-time validation already refuses the reserved ones
     // (`config_file::load::RESERVED_KAFKA_PROPS`).
-    apply_client_config(&mut client_config, &config.props, config.tls.as_ref(), secrets)?;
+    apply_client_config(&mut client_config, &config.props, tls, secrets)?;
 
     // `auto.offset.reset` places a partition with no committed offset at earliest or latest. For a time,
     // `Routes::place` sets it, and this is the fallback when that cannot.
@@ -331,63 +339,64 @@ fn client_config(config: &KafkaSourceConfig, secrets: &HeldSecrets) -> Result<Cl
 /// One shared consumer, its thread, and its lag sampler. Dropped with its last source: the thread is joined, then
 /// the consumer leaves its group.
 pub(super) struct Client {
-    pub(super) consumer: Arc<BaseConsumer<Routes>>,
     pub(super) routes: Routes,
-    stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
-    sampler: Option<Sampler>,
+    /// What its consumer is built from, including the static member id it joins the group with, to build it again
+    /// when resized.
+    client_config: ClientConfig,
+    clients: Weak<Clients>,
+    /// The threads serving the consumer. Declared before `consumer`, so they stop before it closes.
+    engine: Mutex<Engine>,
+    consumer: Mutex<Arc<BaseConsumer<Routes>>>,
     /// The Kerberos ticket the consumer signs in with, renewed while this lives. Last, so it outlives the consumer.
     _ticket: Option<super::kerberos::Held>,
 }
 
-impl Client {
+/// The client thread and the sampler, both sharing the consumer, and the client's own queues they read.
+struct Engine {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+    sampler: Option<Sampler>,
+    routes: Routes,
+}
+
+impl Engine {
     fn start(
-        client_config: &ClientConfig,
-        config: &KafkaSourceConfig,
-        clients: Weak<Clients>,
-    ) -> Result<Arc<Client>, IoError> {
-        let routes = Routes(Arc::new(RoutesInner {
-            group: config.group_id.clone(),
-            brokers: config.brokers.clone(),
-            named: ClientSizing::of(config).brokers,
-            ..RoutesInner::default()
-        }));
-        let ticket = super::kerberos::hold(client_config)?;
-        let mut consumer: BaseConsumer<Routes> = client_config.create_with_context(routes.clone())?;
-        routes.open_queues(&mut consumer);
-        let consumer = Arc::new(consumer);
-        let stop = Arc::new(AtomicBool::new(false));
-        let sampler = Sampler::start(Arc::clone(&consumer), routes.clone(), clients.clone());
-        let spawned = {
-            let (consumer, routes, stop) = (Arc::clone(&consumer), routes.clone(), Arc::clone(&stop));
-            crate::sync::spawn("kafka-client", move || run(&consumer, &routes, &stop, &clients))
+        consumer: &Arc<BaseConsumer<Routes>>,
+        queues: Option<Queues>,
+        routes: &Routes,
+        clients: &Weak<Clients>,
+    ) -> Result<Engine, IoError> {
+        *routes.0.queues.lock() = queues;
+        let mut engine = Engine {
+            stop: Arc::new(AtomicBool::new(false)),
+            thread: None,
+            sampler: Some(Sampler::start(Arc::clone(consumer), routes.clone(), clients.clone())),
+            routes: routes.clone(),
         };
-        let thread = match spawned {
-            Ok(thread) => thread,
-            Err(e) => {
-                routes.close_queues();
-                return Err(IoError::transient(format!(
-                    "could not start the Kafka client's thread: {e}"
-                )));
-            }
-        };
-        Ok(Arc::new(Client {
-            consumer,
-            routes,
-            stop,
-            thread: Some(thread),
-            sampler: Some(sampler),
-            _ticket: ticket,
-        }))
+        let (consumer, routes, stop, clients) = (
+            Arc::clone(consumer),
+            routes.clone(),
+            Arc::clone(&engine.stop),
+            clients.clone(),
+        );
+        let thread = crate::sync::spawn("kafka-client", move || run(&consumer, &routes, &stop, &clients))
+            .map_err(|e| IoError::transient(format!("could not start the Kafka client's thread: {e}")))?;
+        engine.thread = Some(thread);
+        Ok(engine)
     }
 
-    /// Takes `slot` off this client: its topics leave the subscription, and nothing more is routed to it.
-    pub(super) fn detach(&self, slot: &Arc<Slot>) {
-        self.routes.detach(slot);
+    /// Serves nothing: what stands in while the consumer is built again.
+    fn stopped(routes: &Routes) -> Engine {
+        Engine {
+            stop: Arc::new(AtomicBool::new(true)),
+            thread: None,
+            sampler: None,
+            routes: routes.clone(),
+        }
     }
 }
 
-impl Drop for Client {
+impl Drop for Engine {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(t) = self.thread.take() {
@@ -400,6 +409,81 @@ impl Drop for Client {
     }
 }
 
+impl Client {
+    fn start(
+        client_config: ClientConfig,
+        config: &KafkaSourceConfig,
+        clients: Weak<Clients>,
+    ) -> Result<Arc<Client>, IoError> {
+        let routes = Routes(Arc::new(RoutesInner {
+            group: config.group_id.clone(),
+            brokers: config.brokers.clone(),
+            sizing: Mutex::new(ClientSizing::of(config)),
+            ..RoutesInner::default()
+        }));
+        let ticket = super::kerberos::hold(&client_config)?;
+        let mut consumer: BaseConsumer<Routes> = client_config.create_with_context(routes.clone())?;
+        let queues = routes.open_queues(&mut consumer);
+        let consumer = Arc::new(consumer);
+        let engine = Engine::start(&consumer, queues, &routes, &clients)?;
+        Ok(Arc::new(Client {
+            routes,
+            client_config,
+            clients,
+            engine: Mutex::new(engine),
+            consumer: Mutex::new(consumer),
+            _ticket: ticket,
+        }))
+    }
+
+    pub(super) fn consumer(&self) -> Arc<BaseConsumer<Routes>> {
+        Arc::clone(&self.consumer.lock())
+    }
+
+    /// Builds the consumer again, sized for the expansion its records were measured to take, once every source on it
+    /// has settled: a commit covers everything each handed over. The old consumer closes before the new one runs, so
+    /// the new one joins the group as the same static member, when its configuration names one, and reads on from
+    /// what committed.
+    pub(super) fn resize_if_settled(&self) -> Result<(), IoError> {
+        let mut engine = self.engine.lock();
+        let Some(expansion) = self.routes.resize_due() else {
+            return Ok(());
+        };
+        if !self.routes.settled() {
+            return Ok(());
+        }
+        let sizing = self.routes.sizing().expanding(expansion);
+        let mut client_config = self.client_config.clone();
+        set_sizing(&mut client_config, sizing);
+        // Built before the old one closes, so a failure leaves the old one in place; it joins nothing until it runs.
+        let mut consumer: BaseConsumer<Routes> = client_config.create_with_context(self.routes.clone())?;
+        // Taken up once the old consumer's queues are released, so the old consumer's rebalances never forward to them.
+        let queues = self.routes.open_queues(&mut consumer);
+        let consumer = Arc::new(consumer);
+        drop(std::mem::replace(&mut *engine, Engine::stopped(&self.routes)));
+        let mut old = std::mem::replace(&mut *self.consumer.lock(), Arc::clone(&consumer));
+        // Closing waits for the commits in flight, and the group's revoke takes back every partition the old one
+        // owned. A source holds the consumer only for one call to it.
+        loop {
+            match Arc::try_unwrap(old) {
+                Ok(closing) => break drop(closing),
+                Err(shared) => old = shared,
+            }
+            std::thread::sleep(CONSUMER_RELEASE_WAIT);
+        }
+        self.routes.resized(sizing);
+        // With no thread to serve the consumer, every source on it says why on each poll.
+        *engine = Engine::start(&consumer, queues, &self.routes, &self.clients)
+            .inspect_err(|e| self.routes.fail(KafkaError::ClientCreation(e.to_string())))?;
+        Ok(())
+    }
+
+    /// Takes `slot` off this client: its topics leave the subscription, and nothing more is routed to it.
+    pub(super) fn detach(&self, slot: &Arc<Slot>) {
+        self.routes.detach(slot);
+    }
+}
+
 /// The client thread: polls the consumer, routes each record, and keeps the subscription to what its sources read.
 fn run(consumer: &BaseConsumer<Routes>, routes: &Routes, stop: &AtomicBool, clients: &Weak<Clients>) {
     let mut cluster_known = false;
@@ -409,6 +493,7 @@ fn run(consumer: &BaseConsumer<Routes>, routes: &Routes, stop: &AtomicBool, clie
     while !stop.load(Ordering::Relaxed) {
         routes.resubscribe_if_due(consumer);
         routes.refetch_if_due(consumer);
+        routes.settle_if_due(consumer);
         if stalls_checked.elapsed() >= STALL_CHECK_EVERY {
             stalls_checked = Instant::now();
             routes.note_stalls();
@@ -480,7 +565,7 @@ unsafe impl Send for QueueHandle {}
 
 impl Drop for QueueHandle {
     fn drop(&mut self) {
-        // SAFETY: each handle is released once, here, before its client is destroyed (`Client::drop`).
+        // SAFETY: each handle is released once, here, before its client is destroyed (`Engine`'s drop).
         unsafe { bindings::rd_kafka_queue_destroy(self.0.as_ptr()) }
     }
 }
@@ -852,6 +937,10 @@ pub(super) struct SlotState {
     /// Partitions assigned but not yet placed at `start`. A record from one is dropped: it is not where the
     /// partition starts.
     pub(super) unplaced: HashSet<(String, i32)>,
+    /// Its client's resize is due: it fetches nothing and hands nothing over until the consumer is built again.
+    pub(super) settling: bool,
+    /// Settling, and a commit covers everything its source handed over.
+    pub(super) settled: bool,
     /// Partitions the group took, oldest first, until the source takes them.
     pub(super) revoked: Vec<(String, i32)>,
     /// Where each partition sought back (`seek_back`) reads next. Until a record from there arrives librdkafka knows
@@ -911,6 +1000,8 @@ impl Slot {
                 owned: HashSet::new(),
                 exhausted: HashSet::new(),
                 unplaced: HashSet::new(),
+                settling: false,
+                settled: false,
                 sought: HashMap::new(),
                 revoked: Vec::new(),
                 tags: HashMap::new(),
@@ -969,7 +1060,7 @@ impl Slot {
     /// while it is blocked, keeping its membership, full or refused; otherwise those at their stop or waiting to be
     /// placed.
     pub(super) fn sync(&self, consumer: &BaseConsumer<Routes>, state: &SlotState) -> Result<(), IoError> {
-        let hold_all = state.blocked || state.keeping || state.full || state.refused.is_some();
+        let hold_all = state.blocked || state.keeping || state.full || state.settling || state.refused.is_some();
         let (mut paused, mut running) = (TopicPartitionList::new(), TopicPartitionList::new());
         for key in &state.owned {
             if hold_all || state.exhausted.contains(key) || state.unplaced.contains(key) {
@@ -1075,8 +1166,14 @@ struct RoutesInner {
     /// Every record the client thread took off librdkafka, counted at its payload and key, the slack of the buffer they
     /// were decompressed into ([`DECOMPRESS_SLACK_QUARTERS`]) and librdkafka's record for it, [`FETCHED_RECORD_BYTES`].
     taken: AtomicU64,
-    /// The brokers the bootstrap list names: what the client's memory is sized for (`io::kafka::ClientSizing::ceiling`).
-    named: usize,
+    /// What the consumer was built with: the brokers it names and the expansion its memory is sized for.
+    sizing: Mutex<ClientSizing>,
+    /// The expansion its records were measured to take, when that is more than `sizing`'s, for the consumer to be
+    /// built again at; 0 until then.
+    resize: AtomicUsize,
+    /// Its sources are settling for a resize (`SlotState::settling`). A source attaches under this field's lock, so
+    /// a source attaching as a resize begins or ends settles with the others.
+    settling: Mutex<bool>,
     /// What `stats` last weighed.
     expansion: Mutex<Expansion>,
 }
@@ -1095,9 +1192,10 @@ struct Expansion {
 const EXPANSION_SAMPLE_BYTES: u64 = 16 << 20;
 
 impl Routes {
-    /// Gives the client a queue of its own for its partitions' records, and has it and the consumer's queue wake the
-    /// client thread. Without one, records stay on the consumer's queue, which the client thread polls too.
-    fn open_queues(&self, consumer: &mut BaseConsumer<Routes>) {
+    /// Gives the client a queue of its own for its partitions' records, and has that queue and the consumer's queue
+    /// wake the client thread. The client reads them once `Engine::start` takes them up. Without one, records stay on
+    /// the consumer's queue, which the client thread polls too.
+    fn open_queues(&self, consumer: &mut BaseConsumer<Routes>) -> Option<Queues> {
         let wake = Arc::clone(&self.0.wake);
         consumer.set_nonempty_callback(move || wake.wake());
         let rk = consumer.client().native_ptr();
@@ -1112,7 +1210,7 @@ impl Routes {
             }
             fetched.zip(events)
         };
-        *self.0.queues.lock() = queues.map(|(fetched, events)| Queues { fetched, events });
+        queues.map(|(fetched, events)| Queues { fetched, events })
     }
 
     fn close_queues(&self) {
@@ -1231,6 +1329,59 @@ impl Routes {
         *self.0.changed.lock() = Some(Instant::now());
     }
 
+    /// The expansion the consumer is to be built again at, once its records were measured to take more than it is
+    /// sized for.
+    pub(super) fn resize_due(&self) -> Option<usize> {
+        match self.0.resize.load(Ordering::Relaxed) {
+            0 => None,
+            expansion => Some(expansion),
+        }
+    }
+
+    fn sizing(&self) -> ClientSizing {
+        *self.0.sizing.lock()
+    }
+
+    /// Once a resize is due, every source stops fetching and hands nothing more over, so what it handed over can
+    /// commit before the consumer closes.
+    fn settle_if_due(&self, consumer: &BaseConsumer<Routes>) {
+        let mut settling = self.0.settling.lock();
+        if self.resize_due().is_none() || std::mem::replace(&mut *settling, true) {
+            return;
+        }
+        for slot in self.slots() {
+            let mut state = slot.lock();
+            state.settling = true;
+            if let Err(e) = slot.sync(consumer, &state) {
+                tracing::warn!(name: "pause", target: "sources", error = %e, "a source could not pause for its client's resize");
+            }
+            drop(state);
+            slot.arrived.notify_all();
+        }
+    }
+
+    /// Whether every source on the client has settled for its resize. A refused source holds nothing to commit; a
+    /// stalled source's partitions were revoked when its topics left the subscription.
+    fn settled(&self) -> bool {
+        self.slots().iter().all(|slot| {
+            let state = slot.lock();
+            state.settled || state.refused.is_some() || state.stalled
+        })
+    }
+
+    /// The consumer closed and is built again at `sizing`: its sources read again.
+    fn resized(&self, sizing: ClientSizing) {
+        *self.0.sizing.lock() = sizing;
+        self.0.resize.store(0, Ordering::Relaxed);
+        let mut settling = self.0.settling.lock();
+        *settling = false;
+        for slot in self.slots() {
+            let mut state = slot.lock();
+            (state.settling, state.settled) = (false, false);
+        }
+        self.changed();
+    }
+
     /// The consumer group this client is in, for its lines.
     pub(super) fn group(&self) -> &str {
         &self.0.group
@@ -1247,7 +1398,11 @@ impl Routes {
     }
 
     fn attach(&self, slot: &Arc<Slot>) {
-        self.0.slots.lock().push(Arc::clone(slot));
+        {
+            let settling = self.0.settling.lock();
+            slot.lock().settling = *settling;
+            self.0.slots.lock().push(Arc::clone(slot));
+        }
         let taken = {
             let mut by_topic = self.0.by_topic.lock();
             match slot.topics.iter().find(|t| by_topic.contains_key(t.as_ref())) {
@@ -1528,9 +1683,6 @@ impl Routes {
                 Ok(resolved) => {
                     for ((t, p), off, tag) in resolved {
                         tags.insert((t.clone(), p), tag);
-                        if matches!(off, Offset::Invalid) {
-                            continue;
-                        }
                         if tpl.set_partition_offset(&t, p, off).is_err() {
                             unplaced.insert((t, p));
                         }
@@ -1573,11 +1725,12 @@ impl ClientContext for Routes {
         let mut last = self.0.expansion.lock();
         // The brokers learned from the cluster's metadata have node ids; those the bootstrap list names have none.
         let learned = stats.brokers.values().filter(|b| b.nodeid >= 0).count();
-        if learned <= self.0.named {
+        let sizing = self.sizing();
+        if learned <= sizing.brokers {
             last.unnamed.clear();
         } else if let Some(error) = last.unnamed.fail_due(format!(
             "the client fetches from {learned} brokers, where memory is sized for the {} its bootstrap list names",
-            self.0.named
+            sizing.brokers
         )) {
             tracing::warn!(name: "unnamed_brokers", target: "sources", group = %self.group(), error, "a Kafka source reads from more brokers than its `brokers` field names, so its worker may run out of memory; name every broker of the cluster there");
         }
@@ -1592,12 +1745,21 @@ impl ClientContext for Routes {
         }
         let took = taken - last.taken;
         (last.received, last.taken) = (received, taken);
-        if took <= fetched * FETCH_EXPANSION as u64 {
+        if took <= fetched * sizing.expansion as u64 {
             last.over.clear();
+            return;
+        }
+        // A quarter more than measured, so records a little larger than these do not resize it again.
+        let measured = usize::try_from((took * 5).div_ceil(fetched * 4)).unwrap_or(usize::MAX);
+        if sizing.expanding(measured).request() < sizing.request() {
+            if self.0.resize.fetch_max(measured, Ordering::Relaxed) == 0 {
+                tracing::info!(name: "fetch_resized", target: "sources", group = %self.group(), from = sizing.expansion, to = measured, "a Kafka source's records take more memory for each byte fetched than its client is sized for, so the client stops fetching and, once what its sources handed over has committed, is built again to fetch less at once");
+            }
         } else if let Some(error) = last.over.fail_due(format!(
-            "records took {:.1} times the memory of the bytes fetched for them, where memory is sized for {FETCH_EXPANSION}",
+            "records took {:.1} times the memory of the bytes fetched for them, where memory is sized for {}",
             // A ratio for a person to read: a tenth is all it shows.
-            took as f64 / fetched as f64
+            took as f64 / fetched as f64,
+            sizing.expansion
         )) {
             tracing::warn!(name: "fetch_expansion", target: "sources", group = %self.group(), error, "a Kafka source's records decompress to more than its memory is sized for, so its worker may run out of memory; lower its `fetchBytes` or give the worker more memory");
         }
@@ -1830,12 +1992,11 @@ impl Tag {
 /// new tag, so a rebalance before its first record is read finds it moved and does not resolve latest or a time
 /// again. A worker still on an older commit keeps the newer tag, so a rolling deploy never moves a partition back.
 /// An untagged commit, from an older build or another tool, is honoured and committed again at once under its
-/// source's tag. A partition with no committed offset starts at its source's `start`: a time at each partition's
-/// first record at or after it, or the end when there is none yet; `Offset::Invalid` leaves earliest and latest to the client
-/// and `auto.offset.reset`.
+/// source's tag. A partition with no committed offset moves to its source's `start` the same way, so a client built
+/// again, or a rebalance before its first commit, finds the partition at that `start`.
 ///
-/// One round trip for the committed offsets, and one for every time asked. A move adds a watermark query for each
-/// partition it moves to earliest or latest, and one synchronous commit.
+/// One round trip for the committed offsets, and one for every time asked. A move, including a fresh partition's,
+/// adds a watermark query for each partition it moves to earliest or latest, and one synchronous commit.
 pub(super) fn resolve_starts(
     consumer: &BaseConsumer<Routes>,
     partitions: &[((String, i32), Placing)],
@@ -1848,7 +2009,6 @@ pub(super) fn resolve_starts(
         partitions.iter().map(|((t, p), at)| ((t.as_str(), *p), *at)).collect();
     let committed = consumer.committed_offsets(query, PLACE_TIMEOUT)?;
     let mut starts = Vec::new();
-    let mut times = TopicPartitionList::new();
     let mut moves = TopicPartitionList::new();
     let mut move_times = TopicPartitionList::new();
     let mut tags: HashMap<(String, i32), String> = HashMap::new();
@@ -1880,39 +2040,19 @@ pub(super) fn resolve_starts(
                     continue;
                 }
             }
-            tags.insert(key.clone(), own.metadata());
-            match at.start {
-                StartPosition::Timestamp(ms) => move_times.add_partition_offset(&key.0, key.1, Offset::Offset(ms))?,
-                StartPosition::Earliest | StartPosition::Latest => {
-                    let (low, high) = consumer.fetch_watermarks(&key.0, key.1, PLACE_TIMEOUT)?;
-                    let v = if at.start == StartPosition::Earliest { low } else { high };
-                    moves.add_partition_offset(&key.0, key.1, Offset::Offset(v))?;
-                }
-            }
-            continue;
         }
+        tags.insert(key.clone(), own.metadata());
         match at.start {
-            StartPosition::Earliest | StartPosition::Latest => starts.push((key, Offset::Invalid, own.metadata())),
-            StartPosition::Timestamp(ms) => {
-                times.add_partition_offset(&key.0, key.1, Offset::Offset(ms))?;
-                tags.insert(key, own.metadata());
+            StartPosition::Timestamp(ms) => move_times.add_partition_offset(&key.0, key.1, Offset::Offset(ms))?,
+            StartPosition::Earliest | StartPosition::Latest => {
+                let (low, high) = consumer.fetch_watermarks(&key.0, key.1, PLACE_TIMEOUT)?;
+                let v = if at.start == StartPosition::Earliest { low } else { high };
+                moves.add_partition_offset(&key.0, key.1, Offset::Offset(v))?;
             }
         }
     }
     let tag_of =
         |tags: &HashMap<(String, i32), String>, key: &(String, i32)| tags.get(key).cloned().unwrap_or_default();
-    if times.count() > 0 {
-        for e in consumer.offsets_for_times(times, PLACE_TIMEOUT)?.elements() {
-            let off = match e.offset() {
-                Offset::Offset(v) => Offset::Offset(v),
-                // Nothing at or after the time yet: wait for new data rather than replay from the beginning.
-                _ => Offset::End,
-            };
-            let key = (e.topic().to_string(), e.partition());
-            let tag = tag_of(&tags, &key);
-            starts.push((key, off, tag));
-        }
-    }
     if move_times.count() > 0 {
         for e in consumer.offsets_for_times(move_times, PLACE_TIMEOUT)?.elements() {
             let v = match e.offset() {
@@ -2177,6 +2317,8 @@ mod fuzz;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::io::CommitMap;
+    use crate::io::kafka::FETCH_EXPANSION;
     use rdkafka::error::RDKafkaErrorCode;
 
     #[test]
@@ -2240,12 +2382,10 @@ mod tests {
     fn config(topics: &[&str]) -> KafkaSourceConfig {
         KafkaSourceConfig {
             service: crate::io::settings::KafkaService::Kafka,
-            encoding: crate::format::encoding::Encoding::Auto,
             fetch_bytes: 64 * 1024 * 1024,
             brokers: "127.0.0.1:1".to_string(),
             topics: topics.iter().map(|t| t.to_string()).collect(),
             group_id: "g".to_string(),
-            tls: None,
             start: StartPosition::Earliest,
             stop: None,
             deployed_at: 0,
@@ -2541,10 +2681,12 @@ mod tests {
     fn a_pattern_skips_a_topic_read_through_another_client_on_one_cluster() {
         let listed = ["orders-eu", "orders-us"].map(String::from);
         let clients = Arc::new(Clients::default());
-        let (first_client, first) = clients.attach(&config(&["orders-eu"]), &Default::default()).unwrap();
+        let (first_client, first) = clients
+            .attach(&config(&["orders-eu"]), None, &Default::default())
+            .unwrap();
         let mut elsewhere = config(&["^orders-.*"]);
         elsewhere.brokers = "127.0.0.1:2".to_string();
-        let (second_client, second) = clients.attach(&elsewhere, &Default::default()).unwrap();
+        let (second_client, second) = clients.attach(&elsewhere, None, &Default::default()).unwrap();
 
         // Matched before the client knew its cluster: settled once it does.
         second_client
@@ -2569,7 +2711,7 @@ mod tests {
         // A source on another client that names a topic a pattern holds takes it: the pattern lets it go.
         let mut late = config(&["orders-us"]);
         late.brokers = "127.0.0.1:3".to_string();
-        let (late_client, late) = clients.attach(&late, &Default::default()).unwrap();
+        let (late_client, late) = clients.attach(&late, None, &Default::default()).unwrap();
         clients.note_cluster(&late_client.routes, "cluster-1".to_string());
         assert!(late.lock().refused.is_none());
         assert!(second.lock().refused.is_none());
@@ -2581,8 +2723,8 @@ mod tests {
         let clients = Arc::new(Clients::default());
         let mut early = config(&["^a-.*"]);
         early.brokers = "127.0.0.1:2".to_string();
-        let (pattern_client, pattern) = clients.attach(&early, &Default::default()).unwrap();
-        let (literal_client, literal) = clients.attach(&config(&["a-1"]), &Default::default()).unwrap();
+        let (pattern_client, pattern) = clients.attach(&early, None, &Default::default()).unwrap();
+        let (literal_client, literal) = clients.attach(&config(&["a-1"]), None, &Default::default()).unwrap();
         pattern_client
             .routes
             .match_topics(&["a-1".to_string()], &clients.read_elsewhere(&pattern_client.routes));
@@ -2600,7 +2742,7 @@ mod tests {
     #[test]
     fn a_pattern_that_does_not_compile_is_refused_on_attach() {
         let clients = Arc::new(Clients::default());
-        let Err(e) = clients.attach(&config(&["^orders-("]), &Default::default()) else {
+        let Err(e) = clients.attach(&config(&["^orders-("]), None, &Default::default()) else {
             panic!("attached")
         };
         assert!(e.to_string().contains("orders-("), "{e}");
@@ -2611,10 +2753,10 @@ mod tests {
     fn a_zone_is_the_rack() {
         let mut zoned = config(&["a"]);
         zoned.rack = Some("eu-west-1a".to_string());
-        let built = client_config(&zoned, &Default::default()).unwrap();
+        let built = client_config(&zoned, None, &Default::default()).unwrap();
         assert_eq!(built.get("client.rack"), Some("eu-west-1a"));
         assert_eq!(
-            client_config(&config(&["a"]), &Default::default())
+            client_config(&config(&["a"]), None, &Default::default())
                 .unwrap()
                 .get("client.rack"),
             None
@@ -2653,13 +2795,13 @@ mod tests {
         };
         let joined = |group: &str, id: &str| (group.to_string(), Some(id.to_string()));
         let (first, _) = clients
-            .attach(&member("127.0.0.1:1", "g"), &Default::default())
+            .attach(&member("127.0.0.1:1", "g"), None, &Default::default())
             .unwrap();
         let (second, _) = clients
-            .attach(&member("127.0.0.1:2", "g"), &Default::default())
+            .attach(&member("127.0.0.1:2", "g"), None, &Default::default())
             .unwrap();
         let (_other, _) = clients
-            .attach(&member("127.0.0.1:1", "h"), &Default::default())
+            .attach(&member("127.0.0.1:1", "h"), None, &Default::default())
             .unwrap();
         assert_eq!(
             ids(&clients),
@@ -2669,7 +2811,7 @@ mod tests {
         // The place a closed client let go is taken again, rather than a second w-1.
         drop(first);
         let (_third, _) = clients
-            .attach(&member("127.0.0.1:3", "g"), &Default::default())
+            .attach(&member("127.0.0.1:3", "g"), None, &Default::default())
             .unwrap();
         assert_eq!(
             ids(&clients),
@@ -2682,11 +2824,11 @@ mod tests {
     #[test]
     fn sources_with_one_configuration_share_one_client() {
         let clients = Arc::new(Clients::default());
-        let (one, _) = clients.attach(&config(&["a"]), &Default::default()).unwrap();
-        let (two, _) = clients.attach(&config(&["b"]), &Default::default()).unwrap();
+        let (one, _) = clients.attach(&config(&["a"]), None, &Default::default()).unwrap();
+        let (two, _) = clients.attach(&config(&["b"]), None, &Default::default()).unwrap();
         let mut other = config(&["c"]);
         other.group_id = "h".to_string();
-        let (three, _) = clients.attach(&other, &Default::default()).unwrap();
+        let (three, _) = clients.attach(&other, None, &Default::default()).unwrap();
 
         assert!(Arc::ptr_eq(&one, &two));
         assert!(!Arc::ptr_eq(&one, &three));
@@ -2704,8 +2846,8 @@ mod tests {
             ];
             c
         };
-        let (one, _) = clients.attach(&with_password("p1"), &Default::default()).unwrap();
-        let (two, _) = clients.attach(&with_password("p2"), &Default::default()).unwrap();
+        let (one, _) = clients.attach(&with_password("p1"), None, &Default::default()).unwrap();
+        let (two, _) = clients.attach(&with_password("p2"), None, &Default::default()).unwrap();
 
         assert!(!Arc::ptr_eq(&one, &two));
     }
@@ -2715,10 +2857,10 @@ mod tests {
     #[test]
     fn a_second_source_on_a_topic_through_another_client_on_one_cluster_is_refused() {
         let clients = Arc::new(Clients::default());
-        let (first_client, first) = clients.attach(&config(&["a"]), &Default::default()).unwrap();
+        let (first_client, first) = clients.attach(&config(&["a"]), None, &Default::default()).unwrap();
         let mut elsewhere = config(&["a"]);
         elsewhere.brokers = "127.0.0.1:2".to_string();
-        let (second_client, second) = clients.attach(&elsewhere, &Default::default()).unwrap();
+        let (second_client, second) = clients.attach(&elsewhere, None, &Default::default()).unwrap();
         assert!(!Arc::ptr_eq(&first_client, &second_client));
 
         clients.note_cluster(&first_client.routes, "cluster-1".to_string());
@@ -2871,7 +3013,7 @@ mod tests {
             .set("group.id", "own-queue")
             .create_with_context(routes.clone())
             .unwrap();
-        routes.open_queues(&mut consumer);
+        *routes.0.queues.lock() = routes.open_queues(&mut consumer);
         let mut assigned = TopicPartitionList::new();
         assigned.add_partition_offset("a", 0, Offset::Beginning).unwrap();
         routes.deliver_to_own_queue(consumer.client().native_ptr(), &assigned);
@@ -2917,7 +3059,10 @@ mod tests {
 
     fn routes_naming(named: usize) -> Routes {
         Routes(Arc::new(RoutesInner {
-            named,
+            sizing: Mutex::new(ClientSizing {
+                brokers: named,
+                ..ClientSizing::default()
+            }),
             ..RoutesInner::default()
         }))
     }
@@ -2983,5 +3128,163 @@ mod tests {
         assert_eq!(routes.0.expansion.lock().unnamed.why(), None);
         routes.stats(statistics(&[(-1, 0), (-1, 0), (1, 0), (2, 0), (3, 0)]));
         assert!(routes.0.expansion.lock().unnamed.why().is_some());
+    }
+
+    #[test]
+    fn records_taking_more_than_the_client_is_sized_for_resize_it() {
+        let routes = Routes(Arc::new(RoutesInner {
+            sizing: Mutex::new(ClientSizing {
+                fetch_bytes: 240 << 20,
+                ..ClientSizing::default()
+            }),
+            ..RoutesInner::default()
+        }));
+        let fetched = EXPANSION_SAMPLE_BYTES;
+        routes.0.taken.store(fetched * 20, Ordering::Relaxed);
+        routes.stats(statistics(&[(1, fetched)]));
+        assert_eq!(routes.resize_due(), Some(25), "a quarter more than the 20 measured");
+        assert_eq!(
+            routes.0.expansion.lock().over.why(),
+            None,
+            "no warning, since a resize holds them"
+        );
+    }
+
+    fn resizing_config() -> KafkaSourceConfig {
+        KafkaSourceConfig {
+            fetch_bytes: 240 << 20,
+            member: Some("a-member".to_string()),
+            ..config(&["a-topic"])
+        }
+    }
+
+    /// The case a resize must not lose records in: `start: latest` and nothing committed yet, where a consumer
+    /// built again with no commit to read on from would start at the end. Partition 1 hands nothing over before the
+    /// resize.
+    #[test]
+    fn a_resized_client_reads_on_from_what_its_source_committed() {
+        use super::super::tests::produce_to;
+        let topic = "resize-topic";
+        let mock = rdkafka::mocking::MockCluster::new(1).unwrap();
+        mock.create_topic(topic, 2, 1).unwrap();
+        let config = KafkaSourceConfig {
+            brokers: mock.bootstrap_servers(),
+            group_id: "resize-group".to_string(),
+            topics: vec![topic.to_string()],
+            start: StartPosition::Latest,
+            ..resizing_config()
+        };
+        let clients = Arc::new(Clients::default());
+        let mut source = super::super::KafkaSource::open(&config, None, &Default::default(), &clients).unwrap();
+        let client = Arc::clone(&source.client);
+        let poll = |source: &mut super::super::KafkaSource| {
+            crate::io::Source::poll_batch(source, 100, 1 << 20, Duration::from_millis(100)).unwrap()
+        };
+        // A consumer built again joins the group anew, which takes the mock broker a while.
+        let deadline = Instant::now() + Duration::from_secs(90);
+        // Placed at the end once the client first fetches: records produced before then are not read.
+        let mut handed = Vec::new();
+        while handed.is_empty() {
+            assert!(Instant::now() < deadline, "never read");
+            produce_to(&mock, topic, 0, 1);
+            handed.extend(poll(&mut source).into_iter().map(|r| r.offset));
+        }
+        let first = handed[0];
+        produce_to(&mock, topic, 0, 4);
+        while handed.len() < 5 {
+            assert!(Instant::now() < deadline, "handed over {} of 5", handed.len());
+            handed.extend(poll(&mut source).into_iter().map(|r| r.offset));
+        }
+
+        let old = Arc::downgrade(&client.consumer());
+        client.routes.0.resize.store(25, Ordering::Relaxed);
+        client.routes.settle_if_due(&old.upgrade().unwrap());
+        produce_to(&mock, topic, 0, 5);
+        produce_to(&mock, topic, 1, 3);
+        assert!(poll(&mut source).is_empty(), "a settling source hands nothing over");
+        assert!(
+            old.upgrade().is_some(),
+            "the consumer stays while what was handed over is uncommitted"
+        );
+
+        let tp = TopicPartition::new(Arc::from(topic), 0);
+        crate::io::Source::commit(&mut source, &CommitMap::from([(tp, *handed.last().unwrap())])).unwrap();
+        assert!(
+            old.upgrade().is_none(),
+            "the consumer closed once a commit covered what was handed over"
+        );
+        assert_eq!(client.routes.sizing().expansion, 25);
+        let (_, high) = client
+            .consumer()
+            .fetch_watermarks(topic, 0, Duration::from_secs(10))
+            .unwrap();
+        let mut other = Vec::new();
+        while handed.last() < Some(&(high - 1)) || other.len() < 3 {
+            assert!(
+                Instant::now() < deadline,
+                "handed over {handed:?} to {high}, and {other:?}"
+            );
+            for r in poll(&mut source) {
+                match r.partition {
+                    0 => handed.push(r.offset),
+                    _ => other.push(r.offset),
+                }
+            }
+        }
+        assert_eq!(
+            handed,
+            (first..high).collect::<Vec<i64>>(),
+            "every record once, in order"
+        );
+        assert_eq!(
+            other,
+            vec![0, 1, 2],
+            "a partition that handed nothing over reads on from where it was placed"
+        );
+        let second = super::super::KafkaSource::open(&config, None, &Default::default(), &clients).unwrap();
+        assert!(
+            Arc::ptr_eq(&second.client, &client),
+            "a source opened later attaches to the resized client"
+        );
+    }
+
+    /// A revoke the batch under way already noted, with the batch's records handed over after it, leaves nothing
+    /// uncommitted once the reader takes the revokes.
+    #[test]
+    fn a_revoke_during_a_batch_leaves_nothing_for_a_resize_to_wait_on() {
+        let mut source = super::super::KafkaSource::open(
+            &resizing_config(),
+            None,
+            &Default::default(),
+            &Arc::new(Clients::default()),
+        )
+        .unwrap();
+        let tp = TopicPartition::new(Arc::from("a-topic"), 0);
+        source.revoked.push(tp.clone());
+        source.uncommitted.insert(tp, 4);
+        assert_eq!(crate::io::Source::take_revoked(&mut source).len(), 1);
+        assert!(source.uncommitted.is_empty());
+    }
+
+    #[test]
+    fn a_refused_source_stays_refused_across_a_resize() {
+        let clients = Arc::new(Clients::default());
+        let mut first =
+            super::super::KafkaSource::open(&resizing_config(), None, &Default::default(), &clients).unwrap();
+        let mut second =
+            super::super::KafkaSource::open(&resizing_config(), None, &Default::default(), &clients).unwrap();
+        assert!(second.slot.lock().refused.is_some());
+        let client = Arc::clone(&first.client);
+        client.routes.0.resize.store(25, Ordering::Relaxed);
+        client.routes.settle_if_due(&client.consumer());
+
+        let _ = crate::io::Source::poll_batch(&mut second, 10, 1_000_000, Duration::ZERO);
+        crate::io::Source::poll_batch(&mut first, 10, 1_000_000, Duration::ZERO).unwrap();
+        assert_eq!(client.routes.resize_due(), None, "resized once both settled");
+        assert!(first.slot.lock().refused.is_none());
+        assert!(
+            second.slot.lock().refused.is_some(),
+            "the source refused before is the one refused after"
+        );
     }
 }

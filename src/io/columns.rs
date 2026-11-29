@@ -347,7 +347,7 @@ pub struct DecodedBatch {
     /// What `SourceMeta::decode` noted while building them.
     pub noted: Vec<Noted>,
     /// What decoding a payload's text repaired or guessed, by row.
-    pub(crate) repairs: Vec<(u32, ExceptionKind)>,
+    pub repairs: Vec<(u32, ExceptionKind)>,
     /// The writers' schemas an Avro source's payloads were decoded with.
     pub(crate) writers: Option<std::sync::Arc<crate::io::avro::Writers>>,
     /// Of them, the one its last payload that read was read with.

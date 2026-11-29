@@ -63,7 +63,6 @@ impl ReceiverKindDto for SocketReceiverDto {
             // Validation refused a block that does not parse, or a label that names no encoding, before any of this
             // ran.
             allow_from: self.allow_from.iter().filter_map(|b| b.trim().parse().ok()).collect(),
-            encoding: self.encoding(),
             transport: self.transport,
             framing: to_framing(framing, FramingDto::Lines),
         })
@@ -78,6 +77,6 @@ impl ReceiverKindDto for SocketReceiverDto {
     }
 
     fn encoding(&self) -> Encoding {
-        Encoding::for_label(&self.encoding.0).unwrap_or_default()
+        self.encoding.encoding()
     }
 }
