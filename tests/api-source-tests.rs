@@ -57,7 +57,7 @@ fn source(url: String, follow_links: bool) -> Box<dyn Source> {
                     version: 1,
                 },
             )],
-            framing: Framing::JsonArray("/data".into()),
+            framing: Framing::Object,
             follow_links,
             since: Some(Since {
                 param: "since".into(),
@@ -88,13 +88,17 @@ fn a_poll_asks_with_the_credential_follows_the_next_link_and_moves_on_delivery()
     ]);
     let mut s = source(url.clone(), true);
     let mut records = Vec::new();
-    while records.len() < 3 {
+    while records.len() < 2 {
         records.extend(s.poll_batch(100, 1 << 20, Duration::from_millis(200)).unwrap());
     }
+    // Each answer is one payload, which a pipeline unrolls.
     let raw: Vec<&[u8]> = records.iter().map(|r| r.bytes().unwrap()).collect();
-    assert_eq!(raw, [br#"{"n":1}"#.as_slice(), br#"{"n":2}"#, br#"{"n":3}"#]);
+    assert_eq!(
+        raw,
+        [br#"{"data":[{"n":1},{"n":2}]}"#.as_slice(), br#"{"data":[{"n":3}]}"#]
+    );
     assert_eq!(&*records[0].topic, format!("{url}/v1/events"));
-    assert_eq!(&*records[2].topic, format!("{url}/v1/events?page=2"));
+    assert_eq!(&*records[1].topic, format!("{url}/v1/events?page=2"));
 
     let heads = served.join().unwrap();
     assert!(heads[0].starts_with("get /v1/events http/1.1"), "{}", heads[0]);
@@ -187,15 +191,14 @@ fn okta_is_read_in_order_to_a_page_of_nothing_new_and_resumes_at_its_next_link()
         ),
     ]);
     let mut s = okta(url.clone());
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
     let mut records = Vec::new();
-    while records.len() < 2 {
+    while !served.is_finished() && std::time::Instant::now() < deadline {
         records.extend(s.poll_batch(100, 1 << 20, Duration::from_millis(200)).unwrap());
     }
-    assert!(
-        s.poll_batch(100, 1 << 20, Duration::from_millis(200))
-            .unwrap()
-            .is_empty()
-    );
+    records.extend(s.poll_batch(100, 1 << 20, Duration::from_millis(200)).unwrap());
+    // The first page is one payload; the page of nothing new gives none.
+    assert_eq!(records.len(), 1);
     let heads = served.join().unwrap();
     assert!(
         heads[0].starts_with("get /api/v1/logs?sortorder=ascending&limit=1000 "),
@@ -592,7 +595,7 @@ fn signed_in(
             body: None,
             headers: Vec::new(),
             credentials: Vec::new(),
-            framing: Framing::JsonArray(String::new()),
+            framing: Framing::Object,
             follow_links: false,
             since: None,
             sign_in: Some(sign_in),

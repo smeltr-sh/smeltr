@@ -135,6 +135,7 @@ fn destination(to: SocketAddr, signal: Signal, compression: Compression) -> Otlp
             zone_urls: Default::default(),
             body: Default::default(),
             payload: Payload::Record,
+            newlines: Default::default(),
             compression,
             headers: vec![("Authorization".into(), "Bearer s3cret".into())],
             credentials: Vec::new(),

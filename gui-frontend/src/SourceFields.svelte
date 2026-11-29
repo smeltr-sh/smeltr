@@ -336,8 +336,7 @@
       <code>lengthPrefix</code>: one record per message, each carrying its own length.<br />
       <code>fixed</code>: one record per so many bytes.<br />
       <code>syslog</code>: one record per syslog message, counted by the length before it or ended
-      by a line end, as syslog senders send it.<br />
-      <code>jsonArray</code>: one record per element of a JSON array.
+      by a line end, as syslog senders send it.
     {/snippet}
     <select
       value={framing}
@@ -349,7 +348,6 @@
       <option value="lengthPrefix">lengthPrefix</option>
       <option value="fixed">fixed</option>
       <option value="syslog">syslog</option>
-      <option value="jsonArray">jsonArray</option>
     </select>
   </Field>
   {#if framing === 'lines' || framing === 'syslog'}
@@ -435,21 +433,6 @@
             const n = numberOrUnset(e.currentTarget);
             source.fixedBytes = n !== undefined && n >= 1 ? Math.round(n) : undefined;
           }}
-        />
-      </Field>
-    </Nested>
-  {:else if framing === 'jsonArray'}
-    <Nested>
-      <Field optional field="arrayAt" label="array at">
-        {#snippet help()}
-          The JSON pointer to the array, such as <code>/data</code>. Absent when the stream is the
-          array.
-        {/snippet}
-        <input
-          type="text"
-          value={source.arrayAt ?? ''}
-          oninput={(e) => (source.arrayAt = e.currentTarget.value.trim() || undefined)}
-          placeholder="/data"
         />
       </Field>
     </Nested>

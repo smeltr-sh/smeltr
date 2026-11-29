@@ -60,18 +60,14 @@ const PATHS: &[(&str, &str)] = &[
     ("/logs-été", "/logs-%c3%a9t%c3%a9"),
 ];
 
-/// Where an array's records are, as a JSON pointer.
-const POINTERS: &[&str] = &["", "/data", "/a~1b", "/d~0x", "/items/1"];
-
 fn random_settings(rng: &mut Rng, ipv6: bool) -> Settings {
     let (listen, connect) = receiver::random_addresses(rng, ipv6);
     let port = receiver::free_port(connect);
     let tls = receiver::random_tls(rng);
     let tokens = receiver::random_tokens(rng, tls, |rng, i| format!("tok{i}-{:x}", rng.next_u64()));
-    let framing = match rng.below(3) {
-        0 => Framing::Object,
-        1 => Framing::Lines,
-        _ => Framing::JsonArray(rng.pick(POINTERS).to_string()),
+    let framing = match rng.chance(2) {
+        true => Framing::Object,
+        false => Framing::Lines,
     };
     Settings {
         listen: SocketAddr::new(listen, port),
@@ -180,35 +176,6 @@ const LINE_BODIES: &[&str] = &[
     "a body at the limit",
     "a body past the limit",
 ];
-
-/// Bodies of a receiver that takes each element of an array.
-const ARRAY_BODIES: &[&str] = &[
-    "an array",
-    "an empty array",
-    "an array of nested values",
-    "an array spaced and broken over lines",
-    "a body that is not JSON",
-    "JSON cut short",
-    "JSON with bytes not UTF-8",
-    "no value at the pointer",
-    "null at the pointer",
-    "a value at the pointer that is not an array",
-    "a pointer naming a member of an array",
-    "a pointer stepping through a scalar",
-    "an empty body",
-    "a body at the limit",
-    "a body past the limit",
-];
-
-/// Whether the body of `ARRAY_BODIES` at `kind` can be made for a receiver taking the array at `pointer`: the top of a
-/// document is always a value, and only a pointer of two steps has a step partway.
-fn makes(kind: usize, pointer: &str) -> bool {
-    match ARRAY_BODIES[kind] {
-        "no value at the pointer" | "a pointer naming a member of an array" => !pointer.is_empty(),
-        "a pointer stepping through a scalar" => pointer.matches('/').count() > 1,
-        _ => true,
-    }
-}
 
 /// Ways of sending a gzip body: whole, or spoiled.
 const GZIPS: &[&str] = &[
@@ -320,36 +287,6 @@ fn bytes(rng: &mut Rng, lines: bool) -> Vec<u8> {
     bytes
 }
 
-/// Marks where `holding` places an array, so a body can end early there. No value the fuzzer makes contains it.
-const CUT: &str = "\u{1}cut\u{1}";
-
-/// A JSON document holding `array` where `pointer` points, as written, with members beside it.
-fn holding(rng: &mut Rng, pointer: &str, array: &str) -> String {
-    if pointer.is_empty() {
-        return array.to_string();
-    }
-    let mut inner = array.to_string();
-    let steps: Vec<&str> = pointer[1..].split('/').collect();
-    for step in steps.iter().rev() {
-        inner = match step.parse::<usize>() {
-            Ok(i) => {
-                let before: Vec<String> = (0..i).map(|_| value(rng, 2, false)).collect();
-                let mut items = before;
-                items.push(inner);
-                format!("[{}]", items.join(","))
-            }
-            Err(_) => {
-                let key = serde_json::to_string(&step.replace("~1", "/").replace("~0", "~")).unwrap();
-                match rng.chance(2) {
-                    true => format!("{{\"other\":[1,2],{key}:{inner}}}"),
-                    false => format!("{{{key} : {inner}, \"after\":{{\"x\":[]}}}}"),
-                }
-            }
-        };
-    }
-    inner
-}
-
 /// `body` led by whitespace to `max` bytes.
 fn filled(body: &[u8], max: usize) -> Vec<u8> {
     [vec![b' '; max - body.len()], body.to_vec()].concat()
@@ -454,82 +391,6 @@ fn random_body(
                 body.truncate(body.len() - end);
             }
             (body, Ok(taken))
-        }
-        Framing::JsonArray(pointer) => {
-            // Only a pointer of two steps can step through a scalar, and few receivers hold one, so one that does draws
-            // it often.
-            let kind = loop {
-                let kind = if makes(11, pointer) && rng.chance(4) {
-                    11
-                } else if well_sent && !rng.chance(3) {
-                    rng.below(4)
-                } else {
-                    rng.below(ARRAY_BODIES.len())
-                };
-                if makes(kind, pointer) {
-                    break kind;
-                }
-            };
-            let past_limit = kind == ARRAY_BODIES.len() - 1;
-            labels.at(if past_limit { Stage::Read } else { Stage::Body }, ARRAY_BODIES[kind]);
-            let elements: Vec<String> = match kind {
-                1 => Vec::new(),
-                2 => (0..1 + rng.below(5))
-                    .map(|_| match rng.chance(2) {
-                        true => format!("[{}]", value(rng, 1, false)),
-                        false => format!("{{\"k\":{}}}", value(rng, 1, false)),
-                    })
-                    .collect(),
-                _ => (0..1 + rng.below(5)).map(|_| value(rng, 1, kind == 3)).collect(),
-            };
-            let sep = match kind {
-                3 => *rng.pick(&[" , ", ",\n", "\r\n,\t"]),
-                _ => *rng.pick(&[",", ", "]),
-            };
-            let around = if kind == 3 { "\n  " } else { "" };
-            let array = format!("[{around}{}{around}]", elements.join(sep));
-            let taken: Vec<Vec<u8>> = elements.iter().map(|e| e.trim_ascii().as_bytes().to_vec()).collect();
-            match kind {
-                0..=3 => (holding(rng, pointer, &array).into_bytes(), Ok(taken)),
-                4 => (b"not json".to_vec(), Err(400)),
-                // The document ends inside the array, before its `]`. It cannot end just after the array: what follows
-                // the array is read past, so such an ending is never seen, and the `]` of an enclosing array would
-                // close the array that ended early.
-                5 => {
-                    let held = holding(rng, pointer, CUT);
-                    let cut = format!(
-                        "{}{}",
-                        &held[..held.find(CUT).expect("the array's place")],
-                        &array[..array.len() - 1]
-                    );
-                    (cut.into_bytes(), Err(400))
-                }
-                6 => {
-                    let whole = holding(rng, pointer, "[\"\u{e9}\"]").into_bytes();
-                    // What follows the element holds no `é`, though what comes before it may.
-                    let at = whole.iter().rposition(|b| *b == 0xc3).unwrap();
-                    let mut spoiled = whole.clone();
-                    spoiled[at] = 0xff;
-                    // An element is handed on as written: decoding it is what finds it is not UTF-8.
-                    (spoiled, Ok(vec![b"\"\xff\xa9\"".to_vec()]))
-                }
-                7 => (b"{\"elsewhere\":[1],\"items\":[]}".to_vec(), Ok(Vec::new())),
-                8 => (holding(rng, pointer, "null").into_bytes(), Ok(Vec::new())),
-                9 => {
-                    let other = *rng.pick(&["{}", "\"[1]\"", "7"]);
-                    (holding(rng, pointer, other).into_bytes(), Err(400))
-                }
-                // Every pointer here starts with a name.
-                10 => (holding(rng, "", &array).into_bytes(), Ok(Vec::new())),
-                11 => {
-                    let first = &pointer[..pointer[1..].find('/').unwrap() + 1];
-                    let scalar = *rng.pick(&["7", "null", "\"[1]\"", "true"]);
-                    (holding(rng, first, scalar).into_bytes(), Ok(Vec::new()))
-                }
-                12 => (Vec::new(), Ok(Vec::new())),
-                13 => (filled(holding(rng, pointer, &array).as_bytes(), max), Ok(taken)),
-                _ => (past, Ok(Vec::new())),
-            }
         }
         // The other framings cut as they cut for every source, which the object and socket fuzzers exercise.
         other => unreachable!("the fuzzer draws no {other:?}"),
@@ -781,7 +642,6 @@ fn every_setting_answers_random_requests_and_cuts_their_records() {
             .chain(PATHS.iter().map(|(_, sent)| format!("path {sent}")))
             .chain(["framing Object", "framing Lines"].map(String::from))
             .chain(["encoding Auto", "encoding None", "encoding Fixed"].map(String::from))
-            .chain(POINTERS.iter().map(|p| format!("framing jsonArray at {p:?}")))
             .chain(ROUTES.iter().map(|(method, route)| format!("{method} {route}")))
             .chain(
                 (Tls::ALL.into_iter().filter(|tls| tls.checks_sender())).flat_map(|tls| {
@@ -790,13 +650,7 @@ fn every_setting_answers_random_requests_and_cuts_their_records() {
             )
             .chain(AUTHORIZATIONS.iter().map(|s| s.to_string()))
             .chain(ENCODINGS.iter().map(|(e, _)| format!("Content-Encoding {e:?}")))
-            .chain(
-                WHOLE_BODIES
-                    .iter()
-                    .chain(LINE_BODIES)
-                    .chain(ARRAY_BODIES)
-                    .map(|s| s.to_string()),
-            )
+            .chain(WHOLE_BODIES.iter().chain(LINE_BODIES).map(|s| s.to_string()))
             .chain(
                 [
                     "a body sent in chunks",
@@ -823,10 +677,7 @@ fn every_setting_answers_random_requests_and_cuts_their_records() {
             Encoding::None => "encoding None",
             Encoding::Fixed(_) => "encoding Fixed",
         });
-        cov.reach(match &settings.framing {
-            Framing::JsonArray(pointer) => format!("framing jsonArray at {pointer:?}"),
-            framing => format!("framing {framing:?}"),
-        });
+        cov.reach(format!("framing {:?}", settings.framing));
         let limit = RECEIVER_LIMITS
             .iter()
             .find(|(below, _)| settings.max_request_bytes < *below)
@@ -990,7 +841,6 @@ fn live_fluent_bit_delivers_every_line_once_under_random_configurations() {
     let ipv6 = receiver::ipv6();
     // Each format, and each way of cutting records that reads it.
     let pairs = [
-        ("json", "Array"),
         ("json", "Body"),
         ("json", "Lines"),
         ("json_lines", "Body"),
@@ -1021,7 +871,6 @@ fn live_fluent_bit_delivers_every_line_once_under_random_configurations() {
         let (format, records) = pairs[seed as usize % pairs.len()];
         settings.tls = [Tls::None, Tls::Served, Tls::Vouched][(seed as usize / pairs.len()) % 3];
         settings.framing = match records {
-            "Array" => Framing::JsonArray(String::new()),
             "Body" => Framing::Object,
             _ => Framing::Lines,
         };

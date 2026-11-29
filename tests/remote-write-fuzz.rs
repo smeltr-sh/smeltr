@@ -28,7 +28,7 @@ use smeltr::io::{IoError, OwnedRecord, Rejection};
 use smeltr::plan::config::Payload;
 
 use crate::certs;
-use crate::harness::destination::send_and_wait;
+use crate::harness::destination::{self, send_and_wait};
 use crate::harness::fuzz::{self, Coverage, Rng};
 use crate::harness::receiver::free_loopback;
 use crate::harness::wait_until;
@@ -253,7 +253,7 @@ fn size(rng: &mut Rng) -> Value {
 
 /// A system with one Prometheus destination of random settings, and the settings it sets. Half the systems take every setting from values the check passes, so valid ones are reached as often as
 /// refused ones.
-fn random_system(rng: &mut Rng, authority: &str) -> (String, Vec<String>) {
+fn random_system(rng: &mut Rng, authority: &str) -> (String, Vec<String>, Taken) {
     let wild = rng.chance(2);
     // Whether this setting may be anything at all.
     let loose = |rng: &mut Rng| wild && rng.chance(2);
@@ -266,6 +266,35 @@ fn random_system(rng: &mut Rng, authority: &str) -> (String, Vec<String>) {
         }
     } else {
         d.insert("url".into(), json!(rng.pick(&URLS[..2])));
+    }
+    // Each zone's address is checked as `url` is, and a worker takes its own: the drawn `url` is where rows go.
+    let mut taken = Taken::default();
+    if rng.chance(3) {
+        if loose(rng) {
+            if rng.chance(2) {
+                destination::break_zones(rng, &mut d);
+            } else {
+                let zones = any(
+                    rng,
+                    vec![
+                        json!({"us-east-1a": "ftp://collector.example"}),
+                        json!({"us-east-1a": 3}),
+                        json!(["us-east-1a"]),
+                    ],
+                );
+                d.insert("zoneUrls".into(), zones);
+            }
+        } else if let Some(url) = d.get("url").and_then(Value::as_str).map(str::to_string) {
+            let mut drawn = destination::Reached::default();
+            let zone = destination::draw_zones(rng, &mut drawn, &mut d);
+            taken = Taken {
+                zone,
+                url: Some(url),
+                drawn: ["own", "other", "noZone"]
+                    .into_iter()
+                    .find(|outcome| drawn.reached(&format!("zoneUrls.{outcome}"))),
+            };
+        }
     }
     if rng.chance(2) {
         let version = if loose(rng) {
@@ -376,7 +405,21 @@ fn random_system(rng: &mut Rng, authority: &str) -> (String, Vec<String>) {
         "pipelines": [{"id": "p", "name": "p", "steps": []}],
         "routes": [{"id": "r", "source": "s", "pipeline": "p", "deliver": [{"to": ["store"]}]}],
     });
-    (system.to_string(), set)
+    if let Some(outcome) = taken.drawn {
+        set.push(format!("zoneUrls {outcome}"));
+    }
+    (system.to_string(), set, taken)
+}
+
+/// The zone of the worker that runs a drawn destination, and the address it must send to there.
+#[derive(Default)]
+struct Taken {
+    zone: Option<&'static str>,
+    /// The address the worker must send to: the drawn `url`, which `draw_zones` may move to the worker's own zone
+    /// in `zoneUrls`. `None` where no `zoneUrls` were drawn.
+    url: Option<String>,
+    /// Which way the worker's zone was drawn: `own`, `other` or `noZone` (`destination::draw_zones`).
+    drawn: Option<&'static str>,
 }
 
 /// How far a bundle's settings got.
@@ -394,7 +437,7 @@ enum Reached {
 
 /// Checks `json` as a save does and, where it passes, loads it, builds its destination and its transport, and
 /// delivers one sample through the destination to a store that takes it.
-fn settle(json: &str, secrets: &HeldSecrets) -> Result<Reached, String> {
+fn settle(json: &str, secrets: &HeldSecrets, taken: &Taken) -> Result<Reached, String> {
     let Ok(file) = serde_json::from_str::<smeltr::config_file::FileConfig>(json) else {
         return Ok(Reached::Unparsed);
     };
@@ -405,9 +448,21 @@ fn settle(json: &str, secrets: &HeldSecrets) -> Result<Reached, String> {
     }
     let system = loaded.map_err(|e| format!("passes the check and does not load: {e}"))?;
     let destination = &system.topology.destinations[0];
-    let DestinationKind::Prometheus(c) = &destination.kind else {
-        return Err(format!("loads as {:?}", destination.kind));
+    // What the worker runs: its own zone's address, taken at deploy.
+    let mut kind = destination.kind.clone();
+    kind.take_zone(taken.zone);
+    let DestinationKind::Prometheus(c) = &kind else {
+        return Err(format!("loads as {kind:?}"));
     };
+    if let Some(url) = &taken.url {
+        let expect = url.trim().to_string();
+        if c.url != expect {
+            return Err(format!(
+                "a worker in zone {:?} sends to {}, not {expect}",
+                taken.zone, c.url
+            ));
+        }
+    }
     let (Ok(credentials), Ok(agent)) = (
         credential_headers("prometheus destination", &c.credentials, secrets),
         agent_config(destination.tls.as_ref(), secrets),
@@ -464,8 +519,9 @@ fn deliver<T: Transport>(
 }
 
 /// Every setting of a Prometheus destination, as a bundle names it.
-const SETTINGS: [&str; 11] = [
+const SETTINGS: [&str; 12] = [
     "url",
+    "zoneUrls",
     "version",
     "headers",
     "credentials",
@@ -500,12 +556,13 @@ fn random_settings_are_refused_or_build_a_destination_that_delivers() {
         (SETTINGS.iter().map(|s| s.to_string()))
             .chain(SETTINGS.iter().map(|s| delivering(s)))
             .chain(["version 2.0 in a destination that delivers".to_string()])
+            .chain(["zoneUrls own", "zoneUrls other", "zoneUrls noZone"].map(delivering))
             .chain(["Unparsed", "Refused", "Delivered", "Unresolved"].map(String::from)),
     );
     fuzz::run(1..10_000, |seed| {
         let mut rng = Rng::seeded(seed);
-        let (json, set) = random_system(&mut rng, &authority.pem);
-        let reached = match catch_unwind(AssertUnwindSafe(|| settle(&json, &secrets))) {
+        let (json, set, taken) = random_system(&mut rng, &authority.pem);
+        let reached = match catch_unwind(AssertUnwindSafe(|| settle(&json, &secrets, &taken))) {
             Ok(Ok(reached)) => reached,
             Ok(Err(e)) => return Err(format!("{e}\n{json}")),
             Err(_) => return Err(format!("panicked on {json}")),
@@ -1107,6 +1164,7 @@ fn fuzz_one(seed: u64, coverage: &mut Coverage) -> Result<(), String> {
                 "http://store",
             ])
             .to_string(),
+        zone_urls: Default::default(),
         version,
         headers: Vec::new(),
         credentials: Vec::new(),
@@ -1332,6 +1390,7 @@ fn live_run(seed: u64, base: &str, out_of_order: bool, coverage: &mut Coverage) 
     }
     let c = PrometheusDestinationConfig {
         url: format!("{base}/api/v1/write"),
+        zone_urls: Default::default(),
         version,
         headers,
         credentials: Vec::new(),

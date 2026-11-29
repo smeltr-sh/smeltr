@@ -835,7 +835,7 @@ fn run_describes_the_query_and_reads_before_any_field_is_declared() {
             "query": query, "mode": mode, "fields": fields, "batch": batch
         }))
         .unwrap();
-        let captures = std::sync::Arc::new(smeltr::worker::capture::Captures::default());
+        let captures = std::sync::Arc::new(smeltr::worker::capture::session::Captures::default());
         let admitted = captures.admit(&[smeltr::heartbeat::CaptureInvitation {
             raw: false,
             session: "s1".to_string(),
@@ -849,7 +849,7 @@ fn run_describes_the_query_and_reads_before_any_field_is_declared() {
             max_bytes: 1 << 20,
             deadline_secs: 30,
         }]);
-        smeltr::worker::capture::run_cold_capture(
+        smeltr::worker::capture::cold::run_cold_capture(
             &captures,
             &admitted[0],
             &Arc::new(smeltr::metrics::Metrics::new()),

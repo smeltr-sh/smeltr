@@ -199,43 +199,4 @@ mod tests {
         let later = api.first(first.cursor.as_deref(), at(9000)).unwrap();
         assert_eq!(later.cursor, None);
     }
-
-    fn elements(body: &[u8], pointer: &str) -> Result<Vec<String>, String> {
-        let mut api = HttpApi::new(&config(Framing::JsonArray(pointer.into()), None)).unwrap();
-        api.read("https://api.x/e", answer(std::str::from_utf8(body).unwrap(), None))
-            .map(records)
-    }
-
-    #[test]
-    fn an_array_is_found_by_its_pointer_and_its_elements_kept_as_written() {
-        let body = br#"{"data": {"events": [ {"b":2, "a":1}, "x", 3 ]}, "a/b": [1]}"#;
-        assert_eq!(
-            elements(body, "/data/events").unwrap(),
-            [r#"{"b":2, "a":1}"#, "\"x\"", "3"]
-        );
-        assert_eq!(elements(body, "/a~1b").unwrap(), ["1"]);
-        assert_eq!(elements(b"[[1,2],[3]]", "/1").unwrap(), ["3"]);
-        assert_eq!(elements(b" [1, 2] ", "").unwrap().len(), 2);
-        assert!(elements(body, "/missing").unwrap().is_empty());
-        assert!(elements(br#"{"data": null}"#, "/data").unwrap().is_empty());
-        assert!(
-            elements(body, "/data")
-                .unwrap_err()
-                .contains("the value at /data is not a JSON array")
-        );
-        assert!(elements(b"{\"a\":1}", "").unwrap_err().contains("the top value"));
-        assert!(elements(b"<html>", "").unwrap_err().contains("not a JSON array"));
-        assert_eq!(
-            elements(b"[1, 2] [3]", "").unwrap(),
-            ["1", "2"],
-            "what follows the array is read past"
-        );
-        assert_eq!(
-            elements(br#"{"a": [1], "a": [2, 3]}"#, "/a").unwrap(),
-            ["1"],
-            "the first key stands"
-        );
-        assert_eq!(elements(br#"{"a": [1, [2]]}"#, "/a/1").unwrap(), ["2"]);
-        assert!(elements(b"[1, 2]", "/x").unwrap().is_empty(), "an array has no key");
-    }
 }

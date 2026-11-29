@@ -8,6 +8,9 @@ use std::collections::BTreeMap;
 pub struct PrometheusDestinationDto {
     /// The whole address each request is POSTed to.
     url: String,
+    /// Zone -> the address a worker in that zone sends to instead of `url`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    zone_urls: BTreeMap<String, String>,
     /// `"1.0"` (default) or `"2.0"`.
     #[serde(default, skip_serializing_if = "RemoteWriteVersionDto::is_default")]
     version: RemoteWriteVersionDto,
@@ -37,6 +40,7 @@ impl DestinationSpec for PrometheusDestinationDto {
     fn check(&self, d: &DestinationDto, errors: &mut ItemErrors<'_>) {
         let Self {
             url,
+            zone_urls,
             version: _,
             headers,
             credentials,
@@ -52,7 +56,7 @@ impl DestinationSpec for PrometheusDestinationDto {
                 id: &d.id,
                 url,
                 url_field: "url",
-                zone_urls: None,
+                zone_urls: Some(zone_urls),
                 request_field: "maxRequestBytes",
                 tls,
                 in_flight: Some(*in_flight),
@@ -79,6 +83,7 @@ impl DestinationSpec for PrometheusDestinationDto {
         let Self {
             unknown: _,
             url,
+            zone_urls,
             version,
             headers,
             credentials,
@@ -90,6 +95,10 @@ impl DestinationSpec for PrometheusDestinationDto {
         } = self;
         DestinationKind::Prometheus(PrometheusDestinationConfig {
             url: url.trim().to_string(),
+            zone_urls: zone_urls
+                .iter()
+                .map(|(zone, url)| (zone.clone(), url.trim().to_string()))
+                .collect(),
             version: match version {
                 RemoteWriteVersionDto::V1 => RemoteWriteVersion::V1,
                 RemoteWriteVersionDto::V2 => RemoteWriteVersion::V2,
@@ -102,7 +111,9 @@ impl DestinationSpec for PrometheusDestinationDto {
     }
 
     fn urls(&self) -> Vec<(&'static str, &str)> {
-        vec![("url", &self.url)]
+        std::iter::once(("url", self.url.as_str()))
+            .chain(self.zone_urls.values().map(|u| ("zoneUrls", u.as_str())))
+            .collect()
     }
 
     fn secrets(&self) -> Vec<(&'static str, &SecretRefDto)> {

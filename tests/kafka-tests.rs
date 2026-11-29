@@ -15,12 +15,12 @@ use std::time::{Duration, Instant};
 
 use std::sync::Arc;
 
-use smeltr::handoff::{Handoff, reports};
 use smeltr::io::kafka::{KafkaDestination, KafkaSource};
 use smeltr::io::settings::{
     DestinationConfig, DestinationKind, KafkaDestinationConfig, KafkaSourceConfig, StartPosition, StopPosition,
 };
 use smeltr::io::{CommitMap, Destination, OutgoingRecord, OwnedRecord, Source, TopicPartition};
+use smeltr::runtime::handoff::{Handoff, reports};
 use smeltr::runtime::{Polled, Reader};
 use std::borrow::Cow;
 
@@ -1196,7 +1196,7 @@ fn live_a_reader_at_its_in_flight_limit_still_lets_its_group_rebalance() {
                 .step(&handoff, &acks, 10, 1 << 20, Duration::from_millis(100))
                 .unwrap();
             // Below its limit the reader goes on polling, so what it hands over is taken off the queue.
-            while let smeltr::handoff::Taken::Batch(_) = handoff.pop(Duration::ZERO) {}
+            while let smeltr::runtime::handoff::Taken::Batch(_) = handoff.pop(Duration::ZERO) {}
             polled
         };
 

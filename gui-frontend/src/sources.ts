@@ -15,7 +15,6 @@ export function setFraming(d: FramingSettings, framing: Framing, kindDefault: Fr
   else delete d.lengthPrefix;
   if (framing === 'fixed') d.fixedBytes ??= 64;
   else delete d.fixedBytes;
-  if (framing !== 'jsonArray') delete d.arrayAt;
 }
 
 /** The levels a logs source carries, most severe first: `logs::LEVEL_LABELS` without trace, which a logs source

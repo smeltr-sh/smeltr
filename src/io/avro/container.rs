@@ -101,7 +101,7 @@ impl Codec {
         let mut out = Vec::new();
         let read = match self {
             Codec::Null => return Ok(data.to_vec()),
-            Codec::Deflate => flate2::read::DeflateDecoder::new(data)
+            Codec::Deflate => crate::io::gzip::Inflating::new(data, crate::io::gzip::Wrap::Raw)
                 .take(max.saturating_add(1))
                 .read_to_end(&mut out),
             Codec::Snappy => {
@@ -304,7 +304,7 @@ pub(crate) struct AvroFormat {
     codec: Codec,
     /// The destination's compression, which `codec` writes.
     compression: Compression,
-    /// What `codec` holds while it compresses a block (`files::stream_codec_bytes`).
+    /// What `codec` holds while it compresses a block, once for each encoder thread (`files::stream_codec_bytes`).
     codec_bytes: usize,
 }
 
@@ -344,7 +344,6 @@ impl FileFormat for AvroFormat {
             schema,
             codec: self.codec,
             compression: self.compression,
-            codec_bytes: self.codec_bytes,
             sync,
             header: Some(header),
             values: Vec::new(),
@@ -353,6 +352,13 @@ impl FileFormat for AvroFormat {
             rows: 0,
         })
     }
+
+    fn codec_bytes(&self) -> crate::io::files::CodecBytes {
+        crate::io::files::CodecBytes {
+            file: 0,
+            encoder: self.codec_bytes,
+        }
+    }
 }
 
 /// One container file being written: the header until the first `take`, and the values of the block under way.
@@ -360,8 +366,6 @@ struct AvroEncoder {
     schema: Arc<(String, Schema)>,
     codec: Codec,
     compression: Compression,
-    /// See `AvroFormat::codec_bytes`.
-    codec_bytes: usize,
     sync: [u8; 16],
     header: Option<Vec<u8>>,
     values: Vec<u8>,
@@ -392,8 +396,9 @@ impl FileEncoder for AvroEncoder {
         self.values.len()
     }
 
+    /// A block is compressed when it is taken, on the encoder's thread (`AvroFormat::codec_bytes`).
     fn codec_bytes(&self) -> usize {
-        if self.values.is_empty() { 0 } else { self.codec_bytes }
+        0
     }
 
     fn take(&mut self) -> Vec<u8> {

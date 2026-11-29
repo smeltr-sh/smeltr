@@ -137,6 +137,7 @@ const COVERED: &[&str] = &[
     "compression lz4",
     "compression zstd",
     "compression level",
+    "buffer refused",
     "inFlight 1",
     "inFlight several",
     "maxObjectBytes small",
@@ -1157,7 +1158,11 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
         kind: crate::io::settings::DestinationKind::Iceberg(config.clone()),
         on_reject: crate::plan::config::Answer::Block,
         tls: None,
-        buffer_bytes: (4 << 20) + rng.below(4 << 20),
+        // Each zstd column keeps a context of up to about 11 MiB, so a zstd table is mostly drawn with a buffer that holds them.
+        buffer_bytes: match codec == "zstd" && rng.below(4) > 0 {
+            true => (512 << 20) + rng.below(4 << 20),
+            false => (4 << 20) + rng.below(4 << 20),
+        },
         stall_after: Duration::from_secs(5 + rng.below(6) as u64),
     };
 
@@ -1420,6 +1425,19 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
                 if fake.table.as_ref().is_some_and(|t| t.current_snapshot().is_some()) {
                     return Err(format!("a refused writer committed: {e:?}"));
                 }
+                return Ok(());
+            }
+            // A buffer under twice what a file's codecs hold is refused; in this draw, only a zstd table with a small
+            // buffer falls under it.
+            Err(e) if e.message.contains("bufferBytes must be at least") => {
+                // An earlier table's properties may set zstd, whatever compression was drawn for this table.
+                let table_codec = (fake.lock().table.as_ref())
+                    .and_then(|t| t.properties.get("write.parquet.compression-codec").cloned());
+                let zstd = codec == "zstd" || table_codec.as_deref() == Some("zstd");
+                if !zstd || d.buffer_bytes >= 512 << 20 {
+                    return Err(format!("a buffer of {} bytes was refused: {e:?}", d.buffer_bytes));
+                }
+                reached.push("buffer refused".into());
                 return Ok(());
             }
             Err(e) => return Err(format!("does not build: {e:?}")),

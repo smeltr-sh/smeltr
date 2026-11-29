@@ -85,8 +85,9 @@ fn smeltr_gzips_at_most_3(destination: &mut Value) {
     }
 }
 
-/// Version 4: the two HTTP kinds frame their bodies by `framing`, as every source that reads bytes does. `records`
-/// becomes the framing it named, and `recordsAt` the array's pointer.
+/// Version 4: the two HTTP kinds frame their bodies by `framing`, as every source that reads bytes does. `records:
+/// lines` becomes `framing: lines`. `records: body` and `records: array` become the default framing, one payload per
+/// body, which a pipeline unrolls. So `records` and `recordsAt` are removed.
 fn http_frames_as_every_source_does(source: &mut Value) {
     let Some(source) = source.as_object_mut() else {
         return;
@@ -97,18 +98,10 @@ fn http_frames_as_every_source_does(source: &mut Value) {
     ) {
         return;
     }
-    // `records: body` names no framing, since the whole body is each kind's own.
-    let framing = match source.remove("records").as_ref().and_then(Value::as_str) {
-        Some("lines") => Some("lines"),
-        Some("array") => Some("jsonArray"),
-        _ => None,
-    };
-    if let Some(framing) = framing {
-        source.insert("framing".into(), framing.into());
+    if source.remove("records").as_ref().and_then(Value::as_str) == Some("lines") {
+        source.insert("framing".into(), "lines".into());
     }
-    if let Some(at) = source.remove("recordsAt") {
-        source.insert("arrayAt".into(), at);
-    }
+    source.remove("recordsAt");
 }
 
 #[cfg(test)]
@@ -169,10 +162,10 @@ mod tests {
         assert_eq!(
             v3,
             json!({"version": CURRENT_VERSION, "sources": [
-                {"id": "a", "type": "httpApi", "url": "https://a/", "framing": "jsonArray", "arrayAt": "/data"},
+                {"id": "a", "type": "httpApi", "url": "https://a/"},
                 {"id": "b", "type": "httpReceiver", "port": 8080, "framing": "lines"},
                 {"id": "c", "type": "httpReceiver", "port": 8081},
-                {"id": "d", "type": "httpApi", "url": "https://d/", "framing": "jsonArray"},
+                {"id": "d", "type": "httpApi", "url": "https://d/"},
                 {"id": "e", "type": "socketReceiver", "port": 514, "records": "lines"}]})
         );
     }

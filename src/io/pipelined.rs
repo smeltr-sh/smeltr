@@ -4,13 +4,13 @@
 //! A pool, not one background thread: a single thread makes the call non-blocking but still serializes the round trips,
 //! so throughput stays at `1/round-trip`. Overlapping round trips is what moves it.
 //!
-//! The pool sets no limit of its own. What is in flight is bounded by the egress queue in front of it, which holds
-//! the pacing window (`egress::pacing`) until each batch is acknowledged; the pool sends every request it is handed,
-//! a batch's side by side, and reports the batch once its last request is answered. It spawns a sender when every one
-//! it has is busy, up to the sender count; the configured figure is how many it starts with. A request the destination
-//! asks to be sent less (429) is answered at once with its rows undelivered and the wait the destination asked for,
-//! so egress sends them again after it and the model counts them lost within the round trip that drew it. Not for Kafka: librdkafka
-//! pipelines on its own threads.
+//! The pool sets no limit of its own. What is in flight is bounded by the egress queue in front of it, which holds the
+//! pacing window (`runtime::egress::pacing`) until each batch is acknowledged; the pool sends every request it is
+//! handed, a batch's side by side, and reports the batch once its last request is answered. It spawns a sender when
+//! every one it has is busy, up to the sender count; the configured figure is how many it starts with. A request the
+//! destination asks to be sent less (429) is answered at once with its rows undelivered and the wait the destination
+//! asked for, so egress sends them again after it and the model counts them lost within the round trip that drew it.
+//! Not for Kafka: librdkafka pipelines on its own threads.
 
 use crate::sync::{Condvar, Mutex};
 use std::collections::{HashMap, VecDeque};

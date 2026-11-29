@@ -124,9 +124,6 @@ const OPTIONS: &[&str] = &[
     "framing.lengthPrefix",
     "framing.fixed",
     "framing.syslog",
-    "framing.jsonArray",
-    "jsonArray.at",
-    "jsonArray.nested",
     "syslog.octetCounted",
     "lengthPrefix.offset",
     "lengthPrefix.little",
@@ -195,7 +192,6 @@ const OPTIONS: &[&str] = &[
     "broken.lineBreaker",
     "broken.lengthPrefix",
     "broken.fixedBytes",
-    "broken.arrayAt",
     "broken.encoding",
     "broken.avroFields",
     "broken.avroFraming",
@@ -408,7 +404,6 @@ fn draw_framing(rng: &mut Rng, cov: &mut Reached, d: &mut Map<String, Value>) {
         "lengthPrefix",
         "fixed",
         "syslog",
-        "jsonArray",
     ]);
     cov.reach(format!("framing.{framing}"));
     match framing {
@@ -442,13 +437,6 @@ fn draw_framing(rng: &mut Rng, cov: &mut Reached, d: &mut Map<String, Value>) {
                 d.insert("framing".into(), json!("lines"));
             }
         }
-        "jsonArray" => {
-            d.insert("framing".into(), json!(framing));
-            if rng.chance(3) {
-                cov.reach("jsonArray.at");
-                d.insert("arrayAt".into(), json!(rng.pick(JSON_POINTERS)));
-            }
-        }
         "lines" if rng.chance(2) => {}
         _ => {
             d.insert("framing".into(), json!(framing));
@@ -462,7 +450,7 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> Option<&'stat
     let avro = draw.source.get("format").is_some_and(|f| f == "avro");
     let mut breaks: Vec<&'static str> = match avro {
         true => vec!["avroFields", "avroFraming", "avroEncoding"],
-        false => vec!["lineBreaker", "lengthPrefix", "fixedBytes", "arrayAt", "encoding"],
+        false => vec!["lineBreaker", "lengthPrefix", "fixedBytes", "encoding"],
     };
     if kind != Kind::Sftp {
         breaks.extend(["certificate", "tlsPlain"]);
@@ -549,18 +537,6 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> Option<&'stat
             d.remove("lineBreaker");
             d.remove("lengthPrefix");
             Some("fixedBytes")
-        }
-        "arrayAt" => {
-            match rng.chance(2) {
-                true => set("framing", json!("jsonArray")),
-                false => set("framing", json!(rng.pick(&["lines", "object"]))),
-            }
-            // Not a pointer, or one beside a framing that reads no array.
-            set("arrayAt", json!("Records"));
-            d.remove("lineBreaker");
-            d.remove("lengthPrefix");
-            d.remove("fixedBytes");
-            Some("arrayAt")
         }
         "encoding" => {
             set("encoding", json!(rng.pick(&["klingon", "", "utf-9"])));
@@ -862,9 +838,6 @@ fn check_loaded(draw: &Draw, loaded: &SourceConfig, named: &[SecretRef]) -> Resu
     cmp.done()
 }
 
-/// Where an object's array of records is.
-const JSON_POINTERS: &[&str] = &["", "/Records", "/a~1b/1"];
-
 fn expected_framing(d: &Map<String, Value>) -> Framing {
     match (text(d, "framing").as_deref(), text(d, "lineBreaker")) {
         (Some("object"), _) => Framing::Object,
@@ -886,7 +859,6 @@ fn expected_framing(d: &Map<String, Value>) -> Framing {
         }
         (Some("fixed"), _) => Framing::Fixed(d["fixedBytes"].as_u64().expect("a drawn size") as usize),
         (Some("syslog"), _) => Framing::Syslog(None),
-        (Some("jsonArray"), _) => Framing::JsonArray(text(d, "arrayAt").unwrap_or_default()),
         (_, Some(pattern)) => Framing::LineBreaker(LineBreaker(regex::bytes::Regex::new(&pattern).unwrap())),
         _ => Framing::Lines,
     }
@@ -1179,32 +1151,6 @@ fn body(rng: &mut Rng, cov: &mut Reached, framing: &Framing) -> (Vec<u8>, Vec<Ve
                 .map(|_| (0..*size).map(|_| rng.below(256) as u8).collect())
                 .collect();
             (frames.concat(), frames)
-        }
-        Framing::JsonArray(pointer) => {
-            let elements: Vec<String> = (0..n)
-                .map(|i| match rng.below(4) {
-                    0 => serde_json::to_string(&line(rng)).unwrap(),
-                    1 => format!("{i}"),
-                    2 => format!(
-                        r#"{{"n": {i}, "msg": {}, "a": [1, "]"]}}"#,
-                        serde_json::to_string(&line(rng)).unwrap()
-                    ),
-                    _ => "null".to_string(),
-                })
-                .collect();
-            let sep = *rng.pick(&[",", ", ", ",\n  ", " ,\r\n"]);
-            let array = format!("[{}]", elements.join(sep));
-            let bytes = match pointer.as_str() {
-                "" => array,
-                "/Records" => {
-                    cov.reach("jsonArray.nested");
-                    // A key of the same name deeper is off the pointer's path.
-                    format!(r#"{{"skip": {{"Records": [0]}}, "Records": {array}, "after": [1]}}"#)
-                }
-                _ => format!(r#"{{"a/b": [[9], {array}]}}"#),
-            };
-            let records = elements.into_iter().map(String::into_bytes).collect();
-            (bytes.into_bytes(), records)
         }
         Framing::Syslog(_) => {
             let mut bytes = Vec::new();

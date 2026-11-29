@@ -43,7 +43,8 @@ use tokio_util::bytes::Bytes;
 use super::avro::container::AvroFormat;
 use super::csv::CsvFormat;
 use super::files::{
-    CommitError, Committer, DataFile, FileConfig, FileDestination, FileFormat, ParquetFormat, Partition, Partitioner,
+    CodecBytes, CommitError, Committer, DataFile, FileConfig, FileDestination, FileFormat, ParquetFormat, Partition,
+    Partitioner,
 };
 use super::http::percent_encode;
 use super::lines::LineFormat;
@@ -235,7 +236,51 @@ pub fn destination(
     store: Arc<dyn ObjectStore>,
     runtime: Arc<tokio::runtime::Runtime>,
 ) -> Result<FileDestination, String> {
-    let (format, part_of): (Arc<dyn FileFormat>, _) = match &config.format {
+    let (format, part_of) = format(config, records)?;
+    let files = FileConfig {
+        format,
+        partitioner: Arc::new(ObjectsPartitioner {
+            prefix: config.prefix.clone(),
+            part_of,
+        }),
+        commit_interval: config.file_interval,
+        max_file_bytes: config.max_object_bytes,
+        take_bytes: crate::io::files::TAKE_BYTES,
+        buffer_bytes: d.buffer_bytes,
+        stall_after: d.stall_after,
+        attributes: attributes(
+            content_type(&config.format, config.compression),
+            config.storage_class.as_deref(),
+        ),
+        parts_in_flight: config.in_flight,
+        encoders: crate::startup_config::worker_thread_limit(),
+    };
+    FileDestination::new(
+        cloud_name(&config.cloud),
+        &d.name,
+        files,
+        store,
+        runtime,
+        Box::new(ObjectsCommitter {
+            extension: extension(&config.format, config.compression),
+        }),
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// The bytes the codecs of `config`'s files hold. The leader checks the destination's buffer against them before it
+/// deploys.
+pub fn codec_bytes(config: &ObjectsDestinationConfig, records: Option<&Records>) -> Result<CodecBytes, String> {
+    Ok(format(config, records)?.0.codec_bytes())
+}
+
+/// The format `config`'s files are written in, and for Parquet, Avro and CSV each route's record as its index in the
+/// format's schemas (`ObjectsPartitioner::part_of`).
+fn format(
+    config: &ObjectsDestinationConfig,
+    records: Option<&Records>,
+) -> Result<(Arc<dyn FileFormat>, Option<PartOf>), String> {
+    Ok(match &config.format {
         format if format.writes_columns() => {
             let mut types: Vec<&DataType> = Vec::new();
             let mut part_of = HashMap::new();
@@ -259,45 +304,19 @@ pub fn destination(
             (format, Some(part_of))
         }
         lines => (Arc::new(LineFormat::new(lines.clone(), config.compression)), None),
-    };
-    let files = FileConfig {
-        format,
-        partitioner: Arc::new(ObjectsPartitioner {
-            prefix: config.prefix.clone(),
-            part_of,
-        }),
-        commit_interval: config.file_interval,
-        max_file_bytes: config.max_object_bytes,
-        take_bytes: crate::io::files::TAKE_BYTES,
-        buffer_bytes: d.buffer_bytes,
-        stall_after: d.stall_after,
-        attributes: attributes(
-            content_type(&config.format, config.compression),
-            config.storage_class.as_deref(),
-        ),
-        parts_in_flight: config.in_flight,
-        encoders: crate::startup_config::worker_thread_limit(),
-    };
-    Ok(FileDestination::new(
-        cloud_name(&config.cloud),
-        &d.name,
-        files,
-        store,
-        runtime,
-        Box::new(ObjectsCommitter {
-            extension: extension(&config.format, config.compression),
-        }),
-    ))
+    })
 }
 
 /// A row's partition: the prefix its file goes under, and for Parquet, Avro and CSV its record's part.
 struct ObjectsPartitioner {
     /// The configured prefix, before its placeholders are filled.
     prefix: String,
-    /// Each route's record, as its index in the destination's schemas: routes writing one record share files. `None`
-    /// for the line formats, whose files take every route's rows.
-    part_of: Option<HashMap<Option<u32>, usize>>,
+    /// `None` for the line formats, whose files take every route's rows.
+    part_of: Option<PartOf>,
 }
+
+/// Each route's record, as its index in the destination's schemas: routes whose record types are equal share files.
+type PartOf = HashMap<Option<u32>, usize>;
 
 impl Partitioner for ObjectsPartitioner {
     fn partition(&self, row: &OwnedRecord) -> Result<Partition, String> {

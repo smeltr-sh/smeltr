@@ -102,6 +102,7 @@ const OPTIONS: &[&str] = &[
     "inFlight",
     "maxObjectBytes",
     "bufferBytes",
+    "bufferBytes.refused",
     "stallAfterSecs",
     "fileIntervalSecs",
     "storageClass",
@@ -231,16 +232,17 @@ fn draw_objects(rng: &mut Rng, cov: &mut Reached, store: Store, d: &mut Map<Stri
             cov.reach("field.text");
             d.insert("field".into(), json!(rng.pick(&["_raw", "message"])));
         }
-        "bytes" => {
-            if rng.chance(2) {
-                cov.reach("field.bytes");
-                d.insert("field".into(), json!("__source.bytes"));
-            }
-            if rng.chance(2) {
-                let newlines = *rng.pick(&["escape", "refuse"]);
-                cov.reach(format!("newlines.{newlines}"));
-                d.insert("newlines".into(), json!(newlines));
-            }
+        "bytes" if rng.chance(2) => {
+            cov.reach("field.bytes");
+            d.insert("field".into(), json!("__source.bytes"));
+        }
+        _ => {}
+    }
+    match format {
+        "text" | "bytes" if rng.chance(2) => {
+            let newlines = *rng.pick(&["escape", "refuse"]);
+            cov.reach(format!("newlines.{newlines}"));
+            d.insert("newlines".into(), json!(newlines));
         }
         "parquet" if rng.chance(2) => {
             let variant = *rng.pick(&["json", "native"]);
@@ -312,10 +314,7 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> Option<&'stat
         "fileIntervalSecs",
     ];
     if !matches!(format.as_str(), "text" | "bytes") {
-        breaks.push("field");
-    }
-    if format != "bytes" {
-        breaks.push("newlines");
+        breaks.extend(["field", "newlines"]);
     }
     if format != "parquet" {
         breaks.push("variant");
@@ -471,7 +470,30 @@ fn objects(d: &DestinationConfig) -> &ObjectsDestinationConfig {
 
 /// Checks the save: a broken draw is refused on its field, and an unbroken one is accepted, loads as drawn, and
 /// loads the same once saved.
-fn check_save(draw: &Draw, json: &str) -> Result<Option<DestinationConfig>, String> {
+/// A whole draw whose buffer is under twice what one file's codecs hold is refused on `bufferBytes` when it is saved,
+/// so the draw yields `None`.
+fn check_save(draw: &Draw, json: &str, reached: &mut Reached) -> Result<Option<DestinationConfig>, String> {
+    if draw.broken.is_none()
+        && let Ok(system) = load_str(json)
+        && let DestinationKind::Objects(c) = &system.topology.destinations[0].kind
+    {
+        let compiled = system.compile_topology().ok();
+        let records = compiled
+            .as_ref()
+            .and_then(|t| t.records.get(&system.topology.destinations[0].id));
+        let buffer_bytes = system.topology.destinations[0].buffer_bytes;
+        if let Err(under) = smeltr::io::objects::codec_bytes(c, records)?.check(buffer_bytes) {
+            let expected = vec![(Some("bufferBytes"), format!("destination `lake`: {under}"))];
+            if c.compression == Compression::None || destination::refusals(json)? != expected {
+                return Err(format!(
+                    "expected {expected:?}, refused {:?}",
+                    destination::refusals(json)
+                ));
+            }
+            reached.reach("bufferBytes.refused");
+            return Ok(None);
+        }
+    }
     let config = store_access::check_save(json, draw.broken.map(Broken::Field), destination::loads, loaded)?;
     if let Some((c, named)) = &config {
         check_loaded(draw, c, named)?;
@@ -503,6 +525,10 @@ fn check_loaded(draw: &Draw, loaded: &DestinationConfig, named: &[SecretRef]) ->
     };
     cmp.expect("compression", compression, c.compression);
     let field = text(d, "field");
+    let newlines = match text(d, "newlines").as_deref() {
+        Some("refuse") => Newlines::Refuse,
+        _ => Newlines::Escape,
+    };
     let format = match text(d, "format").as_deref().unwrap_or("ndjson") {
         "ndjson" => ObjectFormat::Ndjson,
         "json" => ObjectFormat::Json,
@@ -513,13 +539,11 @@ fn check_loaded(draw: &Draw, loaded: &DestinationConfig, named: &[SecretRef]) ->
         "csv" => ObjectFormat::Csv,
         "text" => ObjectFormat::Text {
             field: field.unwrap_or("_raw".to_string()).into(),
+            newlines,
         },
         _ => ObjectFormat::Bytes {
             field: field.unwrap_or("__source.bytes".to_string()).into(),
-            newlines: match text(d, "newlines").as_deref() {
-                Some("refuse") => Newlines::Refuse,
-                _ => Newlines::Escape,
-            },
+            newlines,
         },
     };
     cmp.expect("format", format, &c.format);
@@ -591,6 +615,19 @@ fn raw_bytes(rng: &mut Rng) -> Vec<u8> {
     (0..1 + rng.below(16))
         .map(|_| *rng.pick(&[b'a', b'0', b' ', b'\\', b'\n', b'\r', 0xe9, 0xff, 0x00, b'%']))
         .collect()
+}
+
+/// The line `value` is written as, `None` where `newlines` refuses it.
+fn one_line(value: &[u8], newlines: Newlines, cov: &mut Reached) -> Option<Vec<u8>> {
+    let broken = value.iter().any(|b| matches!(b, b'\n' | b'\r'));
+    match newlines {
+        Newlines::Refuse if broken => {
+            cov.reach("row.lineBreakRefused");
+            None
+        }
+        Newlines::Refuse => Some(value.to_vec()),
+        Newlines::Escape => Some(escaped(value)),
+    }
 }
 
 fn escaped(bytes: &[u8]) -> Vec<u8> {
@@ -680,25 +717,14 @@ fn rows_for(
                         let (padded, body, _) = record_text(rng, first + i);
                         (padded.into_bytes(), Payload::Record, Some(body.into_bytes()))
                     }
-                    ObjectFormat::Text { field } => {
-                        let text = record_text(rng, first + i).1;
-                        (
-                            text.clone().into_bytes(),
-                            Payload::Text { field: field.clone() },
-                            Some(text.into_bytes()),
-                        )
+                    ObjectFormat::Text { field, newlines } => {
+                        let text = record_text(rng, first + i).2.into_bytes();
+                        let line = one_line(&text, *newlines, cov);
+                        (text, Payload::Text { field: field.clone() }, line)
                     }
                     ObjectFormat::Bytes { field, newlines } => {
                         let bytes = raw_bytes(rng);
-                        let broken = bytes.iter().any(|b| matches!(b, b'\n' | b'\r'));
-                        let line = match newlines {
-                            Newlines::Refuse if broken => {
-                                cov.reach("row.lineBreakRefused");
-                                None
-                            }
-                            Newlines::Refuse => Some(bytes.clone()),
-                            Newlines::Escape => Some(escaped(&bytes)),
-                        };
+                        let line = one_line(&bytes, *newlines, cov);
                         (bytes, Payload::Bytes { field: field.clone() }, line)
                     }
                     ObjectFormat::Parquet { .. } | ObjectFormat::Avro | ObjectFormat::Csv => unreachable!(),
@@ -1075,7 +1101,7 @@ fn offline_seed(
         }
         return Ok(());
     }
-    let Some(config) = check_save(&draw, &json).map_err(|e| format!("{e}\n{json}"))? else {
+    let Some(config) = check_save(&draw, &json, reached).map_err(|e| format!("{e}\n{json}"))? else {
         return Ok(());
     };
     let c = objects(&config);
@@ -1088,8 +1114,32 @@ fn offline_seed(
         (Err(e), _) => return Err(format!("does not build: {e:?}\n{json}")),
     }
 
-    let store = Arc::new(InMemory::new());
     let parquet = c.format.writes_columns();
+    // A buffer under twice what a file's codecs hold is refused, and only a compressed one is that large.
+    let codecs = smeltr::io::objects::codec_bytes(c, parquet.then_some(records)).map_err(|e| format!("{e}\n{json}"))?;
+    if let Err(under) = codecs.check(config.buffer_bytes) {
+        if c.compression == Compression::None {
+            return Err(format!("{under}, uncompressed\n{json}"));
+        }
+        match smeltr::io::objects::destination(
+            c,
+            &config,
+            parquet.then_some(records),
+            Arc::new(InMemory::new()),
+            runtime.clone(),
+        ) {
+            Err(e) if e == under.to_string() => {}
+            other => {
+                return Err(format!(
+                    "expected `{under}`, and the destination answered {:?}\n{json}",
+                    other.err()
+                ));
+            }
+        }
+        reached.reach("bufferBytes.refused");
+        return Ok(());
+    }
+    let store = Arc::new(InMemory::new());
     let mut d =
         smeltr::io::objects::destination(c, &config, parquet.then_some(records), store.clone(), runtime.clone())
             .map_err(|e| format!("no destination: {e}\n{json}"))?;
@@ -1141,9 +1191,11 @@ fn live_fuzz(
         let mut draw = draw(&mut rng, reached, Target::Live(address), Some(store));
         make(&mut draw.destination);
         let json = bundle(&draw, "").to_string();
-        let config = check_save(&draw, &json)
-            .map_err(|e| format!("{e}\n{json}"))?
-            .expect("a live draw is never broken");
+        let config = check_save(&draw, &json, reached).map_err(|e| format!("{e}\n{json}"))?;
+        // A live draw is never broken, so a `None` can only mean its buffer was refused for its codecs.
+        let Some(config) = config else {
+            return Ok(());
+        };
         let c = objects(&config);
         let (secrets, _) = held(&draw.destination);
         let metrics = smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "fuzz");

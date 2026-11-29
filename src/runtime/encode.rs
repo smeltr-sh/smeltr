@@ -128,7 +128,7 @@ pub(crate) struct Ingest<'a> {
     /// What `now()` reads for every row and every route of these records. See [`Ctx::now`].
     pub(crate) now: DateTime,
     /// Where each Parser tallies the fields it produces, for the one batch an interval describes to the leader
-    /// (`streams::Streams::due`). `None` for every other batch.
+    /// (`runtime::streams::Streams::due`). `None` for every other batch.
     pub(crate) tally: Option<&'a mut crate::core::tally::FieldTally>,
     /// Where the rows the route delivers count their senders, and in which fields. `None` where nobody counts.
     pub(crate) senders: Option<Senders<'a>>,
@@ -137,8 +137,8 @@ pub(crate) struct Ingest<'a> {
 /// One route's sender count: the batch's tally, the fields to count, and where the attempt's records begin in the
 /// batch, since a record is counted once by its place there.
 pub(crate) struct Senders<'a> {
-    pub(crate) tally: &'a mut crate::streams::SenderTally,
-    pub(crate) fields: &'a [crate::streams::Counted],
+    pub(crate) tally: &'a mut crate::runtime::streams::SenderTally,
+    pub(crate) fields: &'a [crate::runtime::streams::Counted],
     pub(crate) first: usize,
 }
 
@@ -148,6 +148,30 @@ pub struct RawText<'a> {
     /// What a decode had to do, per row. Replayed into every route's exception window, so a repaired or guessed-at
     /// row is marked wherever it is delivered.
     pub notes: Vec<(u32, ExceptionKind)>,
+}
+
+/// Decode every record's `__source.bytes` with the source's encoding into its `_raw`; a row, which has none, has no
+/// text. One pass per batch:
+/// `_raw` is rebuilt per route, but from this text, so nothing decodes twice and a note is recorded once.
+pub fn decode_records<'a>(records: &'a [SourceRecord], meta: &SourceMeta) -> RawText<'a> {
+    let encoding = meta.encoding();
+    let mut text = Vec::with_capacity(records.len());
+    let mut notes = Vec::new();
+    for (row, read) in meta.read_bytes_each(records).enumerate() {
+        let Some(bytes) = read else {
+            text.push(Cow::Borrowed(""));
+            continue;
+        };
+        let decoded = encoding.decode(bytes);
+        if decoded.replaced {
+            notes.push((row as u32, ExceptionKind::InvalidUtf8));
+        }
+        if let Some(guess) = decoded.guessed {
+            notes.push((row as u32, ExceptionKind::GuessedEncoding { encoding: guess.name() }));
+        }
+        text.push(decoded.text);
+    }
+    RawText { text, notes }
 }
 
 /// A record in the form `payload` names, for a row no pipeline made: what it read as it arrived, the document a

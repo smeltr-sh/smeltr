@@ -394,7 +394,10 @@ impl DestinationKind {
                 (&mut c.url, &mut c.zone_urls)
             }
             DestinationKind::SplunkHec(c) => (&mut c.url, &mut c.zone_urls),
-            DestinationKind::Http(c) => (&mut c.url, &mut c.zone_urls),
+            DestinationKind::Http(c) | DestinationKind::Otlp(OtlpDestinationConfig { http: c, .. }) => {
+                (&mut c.url, &mut c.zone_urls)
+            }
+            DestinationKind::Prometheus(c) => (&mut c.url, &mut c.zone_urls),
             _ => return,
         };
         take_zone(url, zone_urls, zone);
@@ -413,7 +416,7 @@ impl DestinationKind {
                 | ObjectFormat::Parquet { .. }
                 | ObjectFormat::Avro
                 | ObjectFormat::Csv => Payload::Record,
-                ObjectFormat::Text { field } => Payload::Text { field: field.clone() },
+                ObjectFormat::Text { field, .. } => Payload::Text { field: field.clone() },
                 ObjectFormat::Bytes { field, .. } => Payload::Bytes { field: field.clone() },
             },
             DestinationKind::Prometheus(_)
@@ -439,6 +442,7 @@ impl DestinationKind {
         }
     }
 
+    /// unacknowledged, and the reader depth in front of it (`worker::deploy::reader_depth`).
     /// Whether the destination writes files, and so acknowledges a batch only once the file holding it is
     /// committed: when it holds most of its buffer, or its interval passes.
     pub(crate) fn writes_files(&self) -> bool {
@@ -498,8 +502,8 @@ pub struct ElasticDestinationConfig {
     pub action: BulkAction,
     /// How many bulk requests this destination starts with outstanding, each on its own connection.
     ///
-    /// Where it begins, not where it stays: see `max_in_flight` for where it stops, and `egress::pacing` for what
-    /// moves it.
+    /// Where it begins, not where it stays: see `max_in_flight` for where it stops, and `runtime::egress::pacing` for
+    /// what moves it.
     ///
     /// Concurrency is what buys throughput here, because a bulk round trip costs about the same whatever the batch
     /// carries -- so a worker with one request outstanding cannot go faster than `1/round-trip` no matter what else is
@@ -655,6 +659,8 @@ pub struct HttpDestinationConfig {
     pub body: RequestBody,
     /// What each row is: the record, one field's text, or the source's bytes.
     pub payload: Payload,
+    /// What is done with a text row holding a line break under [`RequestBody::Lines`]: it is escaped or refused.
+    pub newlines: Newlines,
     /// `None` or `Gzip`; load refuses the others.
     pub compression: Compression,
     /// Headers sent on every request, by name, with their committed values.
@@ -708,6 +714,9 @@ pub enum EntraSignIn {
 pub struct PrometheusDestinationConfig {
     /// The whole address each request is POSTed to: a store's remote_write endpoint.
     pub url: String,
+    /// Zone -> the address a worker in that zone sends to instead of `url`. Emptied at deploy, once the worker has
+    /// taken its own zone's (`DestinationKind::take_zone`).
+    pub zone_urls: std::collections::BTreeMap<String, String>,
     /// The version of remote_write each request is sent in.
     pub version: RemoteWriteVersion,
     /// Headers sent on every request, by name, with their committed values.
@@ -1308,7 +1317,10 @@ pub enum ObjectFormat {
     /// One JSON array of the rows.
     Json,
     /// One field's text per line.
-    Text { field: std::sync::Arc<str> },
+    Text {
+        field: std::sync::Arc<str>,
+        newlines: Newlines,
+    },
     /// One Parquet file, its columns the record of the route whose rows it holds (`CompiledTopology::records`). With
     /// `native_variants`, a variant is Parquet's variant rather than JSON text (`parquet::Schema::with_native_variants`).
     Parquet { native_variants: bool },
@@ -1341,7 +1353,7 @@ impl ObjectFormat {
     }
 }
 
-/// What a `Bytes` object does with a row whose bytes hold a line break.
+/// What a row written as one line does when its text or bytes hold a line break.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Newlines {
     /// `\` becomes `\\`, a newline `\n` and a carriage return `\r`. `Framing::EscapedLines` reverses it.

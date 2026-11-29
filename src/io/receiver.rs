@@ -42,12 +42,12 @@ use futures_util::StreamExt;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{Notify, oneshot};
 
-use super::api::Records;
 use super::batch_wait::BatchWait;
 use super::connections::{self, Connections, Marked};
 use super::elastic_receiver;
 use super::framing::{Framed, Framing, frame_whole};
 use super::hec;
+use super::holdings::{Counted, Holdings};
 use super::line_breaker::LineBreaker;
 use super::otlp;
 use super::prometheus;
@@ -55,12 +55,12 @@ use super::raw::{RawRead, RawTap, Tapped, Tapping, offer_closed};
 use super::s2s_receiver;
 use super::socket_receiver;
 use super::{ChunkRows, CommitMap, IoError, RecordChunk, Source, SourceRecord};
-use crate::egress::QueuePool;
 use crate::format::json::write_json_string;
 use crate::format::json_scan::{Next, Reader};
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{ConnectionLimits, Listen, Receiver, ReceiverConfig, Tls, Transport};
 use crate::plan::fields::{Signal, SourceMeta};
+use crate::runtime::egress::QueuePool;
 
 /// Where a receiver answers whether it takes requests: 200 while it does, 503 while it is busy, blocked or stopping.
 /// What a balancer's health check or a Kubernetes readiness probe asks.
@@ -1082,8 +1082,8 @@ enum Answer {
 
 /// What cuts a request's records from its body.
 pub(super) enum Cutter {
-    /// Lines, each filed under what the request names.
-    Filed(Records, Arc<hec::Filed>),
+    /// Payloads framed already, each filed under what the request names.
+    Filed(Framed, Arc<hec::Filed>),
     Events(hec::Events),
     /// Records cut already, each filed under its own.
     Each(s2s_receiver::Cuts),
@@ -1136,12 +1136,10 @@ impl Rest {
         let mut filed = Vec::new();
         let out = match records {
             Cutter::Framed(framed) => framed,
-            Cutter::Filed(records, under) => Framed::of(|out| {
-                records.each(|record| {
-                    out.push(record);
-                    filed.push(under.clone());
-                })
-            }),
+            Cutter::Filed(framed, under) => {
+                filed = vec![under; framed.len()];
+                framed
+            }
             Cutter::Events(events) => {
                 let (framed, under) = events.into_parts();
                 filed.extend(under.into_iter().map(Arc::new));
@@ -1487,175 +1485,6 @@ impl Shared {
         inbox.open() && (inbox.queued.is_empty() || self.holdings.has_room())
     }
 }
-
-/// Everything one receiver holds in memory: the requests its inbox queues, the bodies it is reading, and what its
-/// connections hold between requests. What it takes it shares with the other receivers: up to its `ceiling`, borrowed
-/// from the pool the deployment's receivers share when there is one. Its `reserve`, held above that, is its turn's
-/// alone: one taker at a time that found no shared room takes from it, so a receiver whose shared room is spent still
-/// finishes a request and moves. Nothing takes past the two, which is what `fit` counts for a receiver.
-pub(super) struct Holdings {
-    account: Mutex<Account>,
-    reserve: usize,
-    ceiling: usize,
-    /// This receiver's name in `pool`.
-    lender: u64,
-    pool: Option<Arc<QueuePool>>,
-    /// Woken when it gives bytes back or its turn is let go.
-    freed: Notify,
-    /// Times a taker found no room, once for each wait, since the reader last asked.
-    full: std::sync::atomic::AtomicU64,
-}
-
-#[derive(Default)]
-struct Account {
-    counted: Counted,
-    /// Whether a taker holds the turn.
-    turn: bool,
-}
-
-/// Bytes taken of a receiver's holdings: those it shares, and those of its reserve.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct Counted {
-    shared: usize,
-    reserved: usize,
-}
-
-impl Counted {
-    pub(super) fn total(self) -> usize {
-        self.shared + self.reserved
-    }
-
-    fn add(&mut self, other: Counted) {
-        self.shared += other.shared;
-        self.reserved += other.reserved;
-    }
-
-    /// `bytes` of it, its reserve first so the turn has room again soonest.
-    fn split_off(&mut self, bytes: usize) -> Counted {
-        assert!(bytes <= self.total(), "gives back no more than it took");
-        let reserved = bytes.min(self.reserved);
-        let part = Counted {
-            shared: bytes - reserved,
-            reserved,
-        };
-        self.shared -= part.shared;
-        self.reserved -= part.reserved;
-        part
-    }
-}
-
-impl Default for Holdings {
-    /// A receiver alone: no pool and no reserve, held to its ceiling.
-    fn default() -> Holdings {
-        Holdings::reserving(0, None)
-    }
-}
-
-impl Holdings {
-    /// Holdings with `reserve` bytes for its turn and shared bytes from `pool`, as far as the pool lends. Without a
-    /// pool, `INBOX_BYTES` shared.
-    fn reserving(reserve: usize, pool: Option<Arc<QueuePool>>) -> Holdings {
-        Holdings {
-            account: Mutex::new(Account::default()),
-            reserve,
-            // A receiver buffers into the memory its worker gives it: the pool is sized to that.
-            ceiling: pool.as_ref().map_or(INBOX_BYTES, |p| p.limit()),
-            lender: pool.as_ref().map_or(0, |p| p.lender()),
-            pool,
-            freed: Notify::new(),
-            full: std::sync::atomic::AtomicU64::new(0),
-        }
-    }
-
-    /// Takes `bytes` more for a taker that holds `counted` and, when `turn`, the turn: shared where they fit, else of
-    /// the reserve, taking the turn when it is free. Whether it took them.
-    fn take(&self, bytes: usize, counted: &mut Counted, turn: &mut bool) -> bool {
-        let mut account = self.account.lock();
-        let shared = account.counted.shared + bytes <= self.ceiling
-            && self
-                .pool
-                .as_ref()
-                .is_none_or(|p| p.take(self.lender, account.counted.shared, bytes, false));
-        if shared {
-            account.counted.shared += bytes;
-            counted.shared += bytes;
-            return true;
-        }
-        if !*turn && !account.turn {
-            account.turn = true;
-            *turn = true;
-        }
-        if *turn && account.counted.reserved + bytes <= self.reserve {
-            account.counted.reserved += bytes;
-            counted.reserved += bytes;
-            return true;
-        }
-        false
-    }
-
-    fn give(&self, counted: Counted) {
-        if counted.total() == 0 {
-            return;
-        }
-        let mut account = self.account.lock();
-        account.counted.shared -= counted.shared;
-        account.counted.reserved -= counted.reserved;
-        if let Some(pool) = &self.pool {
-            pool.give(self.lender, account.counted.shared, counted.shared);
-        }
-        drop(account);
-        self.freed.notify_waiters();
-    }
-
-    /// Lets the turn go, so the next taker short of room may take it.
-    fn release(&self) {
-        self.account.lock().turn = false;
-        self.freed.notify_waiters();
-    }
-
-    /// Whether it could ever hold `bytes` for one taker: of its reserve, or shared when the rest is let go.
-    fn could_hold(&self, bytes: usize) -> bool {
-        bytes <= self.reserve || (bytes <= self.ceiling && self.pool.as_ref().is_none_or(|p| bytes <= p.limit()))
-    }
-
-    /// What its takers hold now, shared and of its reserve.
-    fn held(&self) -> usize {
-        self.account.lock().counted.total()
-    }
-
-    /// Whether a taker without the turn, or one that would take it, takes another byte.
-    fn has_room(&self) -> bool {
-        let account = self.account.lock();
-        (account.counted.shared < self.ceiling
-            && self
-                .pool
-                .as_ref()
-                .is_none_or(|p| p.fits(self.lender, account.counted.shared, 1)))
-            || (!account.turn && account.counted.reserved < self.reserve)
-    }
-
-    /// Counts a taker that found no room.
-    fn note_full(&self) {
-        self.full.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// Waits for `room` or `freed`, enabled before the caller looked. Another receiver giving back to the pool wakes
-    /// neither, so a receiver borrowing looks again after a while.
-    async fn wait(
-        &self,
-        room: std::pin::Pin<&mut tokio::sync::futures::Notified<'_>>,
-        freed: std::pin::Pin<&mut tokio::sync::futures::Notified<'_>>,
-    ) {
-        tokio::select! {
-            () = room => {}
-            () = freed => {}
-            () = tokio::time::sleep(POOL_LOOK), if self.pool.is_some() => {}
-        }
-    }
-}
-
-/// How often a receiver waiting on the pool looks again.
-const POOL_LOOK: Duration = Duration::from_millis(100);
 
 /// Bytes taken from a receiver's holdings for one request, given back when dropped.
 struct Charge<'a> {
@@ -2146,8 +1975,13 @@ async fn hec_raw(
             (Speaks::Hec(sourcetypes), Some(sourcetype)) => sourcetypes.get(sourcetype),
             _ => None,
         };
-        let records = Records::broken(body, line_breaker.cloned());
-        Ok(Cutter::Filed(records, Arc::new(hec::raw_filed(&query))))
+        // An event per line where the sourcetype names no line breaker, as an indexer breaks one.
+        let line_breaker = line_breaker.unwrap_or(LineBreaker::per_line()).clone();
+        // A body is at most `MaxRequestBytes::MAX`, which is `INBOX_BYTES`, so no event is longer than a frame may be
+        // and framing cannot fail.
+        let framed =
+            frame_whole(Framing::LineBreaker(line_breaker), INBOX_BYTES, body).expect("a body within INBOX_BYTES");
+        Ok(Cutter::Filed(framed, Arc::new(hec::raw_filed(&query))))
     };
     let named = hec_channel(&headers, &query);
     take_in(&server, peer, &headers, named, Incoming::Http(body), cut, |o| {
@@ -2894,16 +2728,16 @@ async fn read_into<'a>(
     deadline: tokio::time::Instant,
     server: &'a Server,
 ) -> Result<(Vec<u8>, Charge<'a>), Outcome> {
-    let taken = Taken {
+    let mut taken = Taken {
         body: Vec::new(),
         server,
         reading: Charge::new(&server.shared.holdings),
-        refused: None,
     };
-    let mut into = match gzip {
-        true => Into::Gzip(Box::new(flate2::write::MultiGzDecoder::new(taken))),
-        false => Into::Plain(taken),
-    };
+    // The inflater's state is charged while it inflates, and given back once the body is whole.
+    if gzip {
+        budget(&mut taken.reading, crate::io::gzip::INFLATE_STATE_BYTES)?;
+    }
+    let mut inflater = gzip.then(|| crate::io::gzip::Inflater::new(crate::io::gzip::Wrap::Gzip));
     let mut sent = 0usize;
     let mut chunk = Some(first);
     while let Some(read) = chunk {
@@ -2914,13 +2748,27 @@ async fn read_into<'a>(
         if exactly.is_some_and(|length| sent > length) {
             return Err(Outcome::Unreadable("a gRPC request carries one message".to_string()));
         }
-        into.write(&read)?;
+        match &mut inflater {
+            None => taken.take(&read)?,
+            // A small input can inflate to a whole request, which takes long enough to stall every other connection
+            // this runtime serves.
+            Some(inflater) => tokio::task::block_in_place(|| taken.inflate(inflater, &read))?,
+        }
         chunk = next_chunk(&mut chunks, deadline).await?;
     }
     if exactly.is_some_and(|length| sent < length) {
         return Err(Outcome::Unreadable("the gRPC message broke off".to_string()));
     }
-    let taken = into.finish()?;
+    if let Some(mut inflater) = inflater {
+        taken.inflate(&mut inflater, &[])?;
+        if !inflater.ended() {
+            return Err(Outcome::Unreadable(
+                "the compressed stream stops short of its end".to_string(),
+            ));
+        }
+        drop(inflater);
+        taken.reading.resize(taken.body.len());
+    }
     Ok((taken.body, taken.reading))
 }
 
@@ -2931,66 +2779,29 @@ struct Taken<'a> {
     body: Vec<u8>,
     server: &'a Server,
     reading: Charge<'a>,
-    /// Why a write was refused, which the writer's error cannot carry.
-    refused: Option<Outcome>,
 }
 
-impl std::io::Write for Taken<'_> {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        let refused = match self.body.len() + bytes.len() > self.server.max_request_bytes {
-            true => Some(Outcome::TooLarge),
-            false => budget(&mut self.reading, bytes.len()).err(),
-        };
-        if let Some(refused) = refused {
-            self.refused = Some(refused);
-            return Err(std::io::Error::other("refused"));
+impl Taken<'_> {
+    fn take(&mut self, bytes: &[u8]) -> Result<(), Outcome> {
+        if self.body.len() + bytes.len() > self.server.max_request_bytes {
+            return Err(Outcome::TooLarge);
         }
+        budget(&mut self.reading, bytes.len())?;
         self.body.extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
+
+    /// Takes what `compressed` inflates to, and with no input, what `inflater` inflated before and had no room for.
+    fn inflate(&mut self, inflater: &mut crate::io::gzip::Inflater, compressed: &[u8]) -> Result<(), Outcome> {
+        // Inflated a piece at a time, so each is budgeted before the body grows by it.
+        let mut piece = [0u8; 16 * 1024];
+        inflater.inflate_all(compressed, &mut piece, |bytes| self.take(bytes))
+    }
 }
 
-/// A body as it is sent, or inflated as it arrives.
-enum Into<'a> {
-    Plain(Taken<'a>),
-    Gzip(Box<flate2::write::MultiGzDecoder<Taken<'a>>>),
-}
-
-impl<'a> Into<'a> {
-    fn write(&mut self, chunk: &[u8]) -> Result<(), Outcome> {
-        use std::io::Write;
-        let wrote = match self {
-            Into::Plain(taken) => taken.write_all(chunk),
-            // A small chunk can inflate to a whole request, which takes long enough to stall every other connection
-            // this runtime serves.
-            Into::Gzip(gzip) => tokio::task::block_in_place(|| gzip.write_all(chunk)),
-        };
-        wrote.map_err(|e| self.refused(e))
-    }
-
-    fn finish(mut self) -> Result<Taken<'a>, Outcome> {
-        if let Into::Gzip(gzip) = &mut self {
-            gzip.try_finish().map_err(|e| self.refused(e))?;
-        }
-        match self {
-            Into::Plain(taken) => Ok(taken),
-            Into::Gzip(gzip) => (*gzip)
-                .finish()
-                .map_err(|e| Outcome::Unreadable(format!("the body is not gzip: {e}"))),
-        }
-    }
-
-    /// Why a write failed: what `Taken` refused, or else a body that is not gzip.
-    fn refused(&mut self, e: std::io::Error) -> Outcome {
-        let taken = match self {
-            Into::Plain(taken) => taken,
-            Into::Gzip(gzip) => gzip.get_mut(),
-        };
-        (taken.refused.take()).unwrap_or_else(|| Outcome::Unreadable(format!("the body is not gzip: {e}")))
+impl From<crate::io::gzip::Corrupt> for Outcome {
+    fn from(e: crate::io::gzip::Corrupt) -> Outcome {
+        Outcome::Unreadable(format!("the compressed stream does not decompress: {e}"))
     }
 }
 
@@ -3940,7 +3751,7 @@ mod tests {
     fn a_poll_counts_what_each_record_is_filed_under() {
         let shared = Shared::default();
         let filed = vec![("host".to_string(), vec![b'h'; 1000])];
-        let lines = Records::broken(b"a\nb\nc\n".to_vec(), None);
+        let lines = frame_whole(Framing::Lines, INBOX_BYTES, b"a\nb\nc\n".to_vec()).unwrap();
         assert!(matches!(
             shared.admit(
                 Cutter::Filed(lines, Arc::new(filed)),
@@ -3959,7 +3770,7 @@ mod tests {
     fn an_inbox_holds_what_a_requests_lines_share_once() {
         let shared = Shared::default();
         let filed = vec![("host".to_string(), vec![b'h'; 1000])];
-        let lines = Records::broken(b"a\nb\nc\n".to_vec(), None);
+        let lines = frame_whole(Framing::Lines, INBOX_BYTES, b"a\nb\nc\n".to_vec()).unwrap();
         let charge = Charge::new(&shared.holdings);
         assert!(matches!(
             shared.admit(Cutter::Filed(lines, Arc::new(filed)), 6, remote(), None, charge),
@@ -4081,10 +3892,7 @@ mod tests {
     #[tokio::test]
     async fn a_connection_reads_on_into_shared_room_or_with_the_turn() {
         let shared = Arc::new(Shared {
-            holdings: Holdings {
-                ceiling: 100,
-                ..Holdings::reserving(50, None)
-            },
+            holdings: Holdings::within(100, 50),
             ..Shared::default()
         });
         let inlet = Inlet {
@@ -4214,14 +4022,6 @@ mod tests {
         assert_eq!(lines, [b"a".to_vec(), b"b".to_vec(), b"".to_vec(), b"c".to_vec()]);
         let whole = split(Framing::Object, b"{\"a\":1}").unwrap();
         assert_eq!(whole, [b"{\"a\":1}".to_vec()]);
-        let array = split(Framing::JsonArray("/events".into()), br#"{"events":[{"a":1}, 2]}"#).unwrap();
-        assert_eq!(array, [br#"{"a":1}"#.to_vec(), b"2".to_vec()]);
-        assert!(split(Framing::JsonArray(String::new()), b"not json").is_err());
-        assert!(split(Framing::JsonArray("/events".into()), br#"{"events": [1"#).is_err());
-        assert_eq!(
-            split(Framing::JsonArray("/events".into()), b"{}").unwrap(),
-            Vec::<Vec<u8>>::new()
-        );
     }
 
     /// A body takes from the receiver's holdings what it sent, not what it may send, and keeps it until it is let go.
@@ -4292,20 +4092,25 @@ mod tests {
             Outcome::Unreadable(_)
         ));
 
-        let tight = super::tests::server(Speaks::Http(Framing::Object), &[], 1000);
+        // What it inflates to, and the inflater's state while it inflates, is all the budget it needs.
+        let state = crate::io::gzip::INFLATE_STATE_BYTES;
+        let short = super::tests::server(Speaks::Http(Framing::Object), &[], 999 + state);
+        assert!(read_body(gzip(&[0; 1000]), Some("gzip"), &short).await.is_err());
+        let tight = super::tests::server(Speaks::Http(Framing::Object), &[], 1000 + state);
         let (inflated, held) = read_body(gzip(&[0; 1000]), Some("gzip"), &tight).await.ok().unwrap();
-        assert_eq!(inflated.len(), 1000, "what it inflates to is all the budget it needs");
-        assert_eq!(tight.shared.holdings.held(), 1000);
+        assert_eq!(inflated.len(), 1000);
+        assert_eq!(
+            tight.shared.holdings.held(),
+            1000,
+            "the state is given back once the body is whole"
+        );
         drop(held);
     }
 
     /// A server whose receiver holds at most `ceiling`.
     fn server(speaks: Speaks, tokens: &[&str], ceiling: usize) -> Server {
         let shared = Shared {
-            holdings: Holdings {
-                ceiling,
-                ..Holdings::default()
-            },
+            holdings: Holdings::within(ceiling, 0),
             ..Shared::default()
         };
         Server {

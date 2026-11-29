@@ -216,11 +216,9 @@ fn a_request_without_a_token_is_refused_before_its_body_is_read() {
 }
 
 #[test]
-fn a_body_it_cannot_read_is_refused_whole() {
+fn a_body_past_its_limit_is_refused_whole() {
     let at = free_loopback();
-    let mut source = receiver(at, Framing::JsonArray("/events".into()));
-    let (status, why) = send(at, "/ingest", Some("s3cret"), b"{\"events\":[1,");
-    assert_eq!(status, 400, "{why}");
+    let mut source = receiver(at, Framing::Object);
     assert_eq!(
         send(at, "/ingest", Some("s3cret"), &[b'x'; 2000]).0,
         413,
