@@ -68,12 +68,9 @@ fn read_back(body: &[u8], version: RemoteWriteVersion) -> Result<(bool, bool), S
     Ok((histograms, exemplared))
 }
 
-fn row(value: Vec<u8>) -> OwnedRecord {
-    OwnedRecord {
-        value,
-        payload: Payload::Record,
-        ..OwnedRecord::default()
-    }
+fn row(document: Vec<u8>) -> OwnedRecord {
+    // A source decodes its payloads to text before a pipeline reads them as JSON.
+    crate::harness::encoded(&Payload::RemoteWrite, &String::from_utf8_lossy(&document))
 }
 
 type Sent = Arc<Mutex<Vec<Vec<u8>>>>;

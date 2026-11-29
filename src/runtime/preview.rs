@@ -336,7 +336,7 @@ mod tests {
 
     use crate::plan::config::{Answer, Payload};
 
-    use crate::plan::fields::SourceMeta;
+    use crate::plan::fields::{Signal, SourceMeta};
 
     use crate::config_file;
     use crate::runtime::encode::Arrived;
@@ -598,7 +598,8 @@ mod tests {
                 records: &records,
                 decoded: Some(&typed),
             }
-            .form(&payload, 0)
+            .form(&payload, 0, None)
+            .ok()
             .map(|v| String::from_utf8(v).unwrap())
         };
 
@@ -620,12 +621,25 @@ mod tests {
                 records: &bytes,
                 decoded: Some(&line),
             }
-            .form(&payload, 0)
+            .form(&payload, 0, None)
+            .ok()
             .map(|v| String::from_utf8(v).unwrap())
         };
         assert_eq!(raw(Payload::Record).as_deref(), Some(r#"{"_raw":"line"}"#));
         assert_eq!(raw(Payload::source_bytes()).as_deref(), Some("line"));
         assert_eq!(raw(Payload::Text { field: "_raw".into() }).as_deref(), Some("line"));
+        // Encoded from its fields, it is what the format makes of `{_raw}`, or why it cannot.
+        let encoded = |payload: Payload| {
+            Arrived {
+                meta: &SourceMeta::KAFKA,
+                records: &bytes,
+                decoded: Some(&line),
+            }
+            .form(&payload, 0, None)
+        };
+        assert!(encoded(Payload::Otlp { signal: Signal::Logs }).is_ok());
+        let refused = encoded(Payload::RemoteWrite).unwrap_err();
+        assert!(refused.contains("name"), "{refused}");
         typed.batch.reclaim(&mut pool);
         line.batch.reclaim(&mut pool);
     }

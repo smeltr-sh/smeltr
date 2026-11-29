@@ -43,7 +43,7 @@ pub struct Post {
     /// The URL's trailing slashes, which the transport trims off its base address and this puts back.
     path: String,
     /// Where the next row's part is taken from under [`RequestBody::Single`]. Shared by every clone, though only the
-    /// egress thread admits.
+    /// egress thread makes items.
     next_part: Arc<AtomicUsize>,
     /// Names the service in errors and refusals.
     name: &'static str,
@@ -161,9 +161,13 @@ fn content_type(config: &HttpDestinationConfig) -> &'static str {
         (RequestBody::JsonArray, _) | (RequestBody::Single, Payload::Record) => "application/json",
         (RequestBody::Lines, Payload::Record) => "application/x-ndjson",
         (_, Payload::Text { .. }) => "text/plain; charset=utf-8",
-        (RequestBody::Single, Payload::Bytes { .. }) => "application/octet-stream",
+        (RequestBody::Single, Payload::Bytes { .. } | Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro) => {
+            "application/octet-stream"
+        }
         // Base64 lines.
-        (RequestBody::Lines, Payload::Bytes { .. }) => "text/plain",
+        (RequestBody::Lines, Payload::Bytes { .. } | Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro) => {
+            "text/plain"
+        }
     }
 }
 
@@ -185,24 +189,30 @@ impl Protocol for Post {
     /// The record as JSON, or the text or bytes as they are. Under `lines` each line is one row, so text is kept to
     /// one line as `newlines` says. In a JSON array text is a JSON string. Bytes that share a request with other rows
     /// are base64, as JSON holds bytes: a JSON string in an array, a line of their own in `lines`.
-    fn admit(&self, row: &OwnedRecord) -> Result<Item, String> {
+    fn item(&self, row: &OwnedRecord) -> Result<Item, String> {
         let bytes = match (&row.payload, self.shape) {
             (Payload::Record, _) => row.value.trim_ascii().to_vec(),
-            (Payload::Bytes { .. }, RequestBody::JsonArray) => {
+            (
+                Payload::Bytes { .. } | Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro,
+                RequestBody::JsonArray,
+            ) => {
                 let mut out = Vec::with_capacity(row.value.len() * 4 / 3 + 6);
                 out.push(b'"');
                 BytesForm::Base64.write(&row.value, &mut out);
                 out.push(b'"');
                 out
             }
-            (Payload::Bytes { .. }, RequestBody::Lines) => BytesForm::Base64.text(&row.value).into_bytes(),
+            (
+                Payload::Bytes { .. } | Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro,
+                RequestBody::Lines,
+            ) => BytesForm::Base64.text(&row.value).into_bytes(),
             (Payload::Text { .. }, RequestBody::JsonArray) => {
                 let mut out = Vec::with_capacity(row.value.len() + 2);
                 push_json_string(&mut out, &String::from_utf8_lossy(&row.value));
                 out
             }
             (Payload::Text { .. }, RequestBody::Lines) => one_line(&row.value, self.newlines)?,
-            (Payload::Text { .. } | Payload::Bytes { .. }, RequestBody::Single) => row.value.clone(),
+            (_, RequestBody::Single) => row.value.clone(),
         };
         let part = match self.shape {
             RequestBody::Single => self.next_part.fetch_add(1, Ordering::Relaxed),

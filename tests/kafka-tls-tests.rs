@@ -149,7 +149,7 @@ fn a_destination_under_a_certificate_delivers_to_a_broker_that_demands_one() {
         ..crate::harness::destination(DestinationKind::Kafka(config))
     };
     let mut dest =
-        smeltr::io::kafka::KafkaDestination::new(&destination, metrics(), &secrets).expect("open a destination");
+        smeltr::io::kafka::KafkaDestination::new(&destination, metrics(), &secrets, None).expect("open a destination");
     hand(&mut dest, &[OutgoingRecord::new(b"under-a-certificate")]);
     dest.flush()
         .expect("delivering a record needs a completed mutual-TLS handshake");

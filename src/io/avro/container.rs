@@ -357,7 +357,7 @@ fn read_bytes(input: &mut dyn BufRead, max: u64) -> Result<Vec<u8>, String> {
 }
 
 /// An Avro long: zig-zag, then base-128 varint.
-fn put_long(out: &mut Vec<u8>, n: i64) {
+pub(super) fn put_long(out: &mut Vec<u8>, n: i64) {
     let mut z = ((n << 1) ^ (n >> 63)) as u64;
     while z >= 0x80 {
         out.push(z as u8 | 0x80);
@@ -366,7 +366,7 @@ fn put_long(out: &mut Vec<u8>, n: i64) {
     out.push(z as u8);
 }
 
-fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+pub(super) fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
     put_long(out, bytes.len() as i64);
     out.extend_from_slice(bytes);
 }

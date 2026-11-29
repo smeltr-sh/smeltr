@@ -12,6 +12,7 @@ pub mod json_scan;
 pub(crate) mod kv_parse;
 pub mod kv_scan;
 pub mod record;
+pub(crate) mod row_value;
 pub mod spread;
 pub mod tag;
 pub(crate) mod typed;

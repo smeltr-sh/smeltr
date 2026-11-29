@@ -81,6 +81,21 @@ pub(crate) fn readable(content_type: Option<&str>) -> Result<Version, String> {
     Ok(version)
 }
 
+/// `requests`, each a body and the content type it was sent as, decoded into records of `fields`.
+pub(crate) fn decode<'r>(
+    fields: &[(crate::plan::fields::Entry, crate::core::column::DataType)],
+    requests: impl Iterator<Item = (&'r [u8], Option<&'r str>)>,
+    pool: &mut crate::core::buffer::BufferPool,
+) -> super::otlp::Decoded {
+    super::otlp::decode_each(fields, requests, false, pool, |body, content_type, push| {
+        let mut samples = Samples::read(body, readable(content_type)?, crate::io::receiver::INBOX_BYTES)?;
+        while let Some(row) = samples.next_record() {
+            push(&row, None);
+        }
+        Ok(())
+    })
+}
+
 /// Whether `content_encoding` is snappy, the one compression remote_write sends.
 pub(crate) fn is_snappy(content_encoding: Option<&str>) -> bool {
     content_encoding.is_some_and(|e| e.trim().eq_ignore_ascii_case("snappy"))

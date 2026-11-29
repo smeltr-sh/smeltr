@@ -533,7 +533,7 @@ pub(crate) fn deploy(
                 let charge = memory::queue_charge(&d.kind);
                 let stage = stage
                     .borrowing(bank.open(batch_bytes * charge), charge)
-                    .charging_senders(memory::SENDER_BYTES);
+                    .charging_senders(memory::sender_bytes(d));
                 match memory::producer_batches(&d.kind) {
                     0 => stage,
                     batches => stage.lending(bank.open(batch_bytes * batches)),

@@ -11,6 +11,7 @@ use crate::core::id::DestId;
 use crate::core::time::DateTime;
 use crate::format::record::RecordView;
 use crate::io::SourceRecord;
+use crate::io::avro::row::RowSchema;
 use crate::io::parquet::{self, Chunk, Columns};
 use crate::metrics::MetricsHandle;
 use crate::plan::compile::Plan;
@@ -102,9 +103,20 @@ pub(crate) struct EncodedRecord {
     pub(crate) origin: u32,
     /// The row as columns, where a destination it is bound for, or a DLQ down a chain from one, writes them.
     pub(crate) columns: Option<Columns>,
+    /// The row encoded in each format with its own fields that a destination it is bound for writes, or a DLQ down a
+    /// chain from one, or why that format cannot hold it.
+    pub(crate) fields: Vec<(Payload, Result<Vec<u8>, String>)>,
 }
 
 impl EncodedRecord {
+    /// The row encoded as `payload`, a format with its own fields, or why that format cannot hold it.
+    pub(crate) fn fields_as(&self, payload: &Payload) -> Option<&Result<Vec<u8>, String>> {
+        self.fields
+            .iter()
+            .find(|(p, _)| p == payload)
+            .map(|(_, encoded)| encoded)
+    }
+
     /// The identity `dest` files this row under: the value of its own `id_field` where it names one, the pipeline's
     /// `__destination.id` where it does not.
     pub(crate) fn doc_id_for(&self, dest: DestId) -> Option<&str> {
@@ -157,14 +169,20 @@ impl Arrived<'_> {
     }
 
     /// Row `row` in the form `payload` names: the record as it arrived, the document a pipeline with no steps would
-    /// write for it, or one of that document's fields. `None` for a field the record does not have.
-    pub(crate) fn form(&self, payload: &Payload, row: usize) -> Option<Vec<u8>> {
-        match (payload, self.decoded) {
+    /// write for it, one of that document's fields, or the record in a format with its own fields. `avro` is the
+    /// schema of the row's record, where `payload` is Avro. `Err` says why there is none: a field the record does not
+    /// have, or a record its format cannot hold.
+    pub(crate) fn form(&self, payload: &Payload, row: usize, avro: Option<&RowSchema>) -> Result<Vec<u8>, String> {
+        let form = match (payload, self.decoded) {
             (Payload::Bytes { field }, _) => self.bytes(row, field),
             (_, None) => None,
             (Payload::Record, Some(decoded)) => Some(decoded.record_json(self.meta, row)),
             (Payload::Text { field }, Some(decoded)) => decoded.record_text(self.meta, row, field),
-        }
+            (Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro, Some(decoded)) => {
+                return decoded.record_fields(self.meta, row, payload, avro);
+            }
+        };
+        form.ok_or_else(|| crate::io::no_form(payload))
     }
 
     /// What a destination writing `field`'s bytes takes of row `row`: its `__source.bytes`, read off its record as
@@ -223,13 +241,16 @@ pub(crate) struct RouteTap {
     pub(crate) room: usize,
 }
 
-/// What each destination writes of a row, and, for those that write Parquet, each route's record as their columns
-/// (`CompiledTopology::records`).
+/// What each destination writes of a row, and each route's record (`CompiledTopology::records`): as columns for those
+/// that write Parquet, and as an Avro schema for those that write Avro, which is a row format.
 #[derive(Default)]
 pub(crate) struct Columnar {
+    /// The destinations that write columns.
     dests: HashSet<DestId>,
     /// By route, `None` for the rows no pipeline ran on.
     schemas: HashMap<Option<u32>, parquet::Schema>,
+    /// By route, for the routes that reach a destination writing Avro.
+    avro: HashMap<Option<u32>, Arc<RowSchema>>,
 }
 
 /// `Columnar` for one route.
@@ -238,6 +259,8 @@ pub(crate) struct RouteColumns<'a> {
     dests: &'a HashSet<DestId>,
     /// `None` where no record was made for the route: no destination it reaches writes columns.
     pub(crate) schema: Option<&'a parquet::Schema>,
+    /// The route's record as Avro, where a destination it reaches writes Avro and Avro can write the record.
+    pub(crate) avro: Option<&'a Arc<RowSchema>>,
     /// What each destination writes.
     topology: &'a CompiledTopology,
     /// `CompiledTopology::text_fields`: what a row's `texts` hold, in this order.
@@ -247,8 +270,21 @@ pub(crate) struct RouteColumns<'a> {
 impl Columnar {
     pub(crate) fn of(topology: &CompiledTopology) -> Columnar {
         let mut schemas = HashMap::new();
+        let mut avro = HashMap::new();
         let mut records = HashMap::new();
-        for (&route, record) in topology.records.values().flatten() {
+        let writes_avro = |dest: &DestId| topology.payload(*dest) == Payload::Avro;
+        for (_, routes) in topology.records.iter().filter(|(dest, _)| writes_avro(dest)) {
+            for (&route, record) in routes {
+                // A record Avro cannot write fails the bundle's compile. One built by hand is refused row by row.
+                if let Ok(schema) = RowSchema::of(record) {
+                    avro.entry(route).or_insert_with(|| Arc::new(schema));
+                }
+            }
+        }
+        for (&route, record) in (topology.records.iter())
+            .filter(|(dest, _)| !writes_avro(dest))
+            .flat_map(|(_, routes)| routes)
+        {
             // A route has one record, the pipeline's, and every destination on it takes the chunk cut to that record.
             // A table destination checks each row against a schema built from its own record (`io::files`), which
             // only holds if the two are one.
@@ -280,8 +316,9 @@ impl Columnar {
             })
             .collect();
         Columnar {
-            dests: topology.records.keys().copied().collect(),
+            dests: topology.records.keys().filter(|d| !writes_avro(d)).copied().collect(),
             schemas,
+            avro,
         }
     }
 
@@ -295,6 +332,7 @@ impl Columnar {
         RouteColumns {
             dests: &self.dests,
             schema: self.schemas.get(&route),
+            avro: self.avro.get(&route),
             topology,
             fields,
         }
@@ -302,27 +340,42 @@ impl Columnar {
 }
 
 /// What a row bound for a set of destinations is read as there, or at a DLQ down a chain from there.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct Reads {
     json: bool,
     pub(crate) columns: bool,
     /// One of `Columnar::fields`.
     text: bool,
+    /// Each payload of a format with its own fields, once.
+    fields: Vec<Payload>,
+    /// The route's record as Avro, which `Payload::Avro` is written with.
+    pub(crate) avro: Option<Arc<RowSchema>>,
 }
 
 impl RouteColumns<'_> {
     pub(crate) fn reads(&self, set: &[DestId], dlq_of: &HashMap<DestId, Vec<DestId>>) -> Reads {
         let chains = set.iter().flat_map(|d| dlq_of.get(d).into_iter().flatten());
-        let (mut json, mut columns, mut text) = (false, false, false);
+        let (mut json, mut columns, mut text, mut fields) = (false, false, false, Vec::new());
         for d in set.iter().chain(chains) {
             match self.topology.payload(*d) {
                 _ if self.dests.contains(d) => columns = self.schema.is_some(),
                 Payload::Record => json = true,
                 Payload::Text { .. } => text = true,
                 Payload::Bytes { .. } => {}
+                p @ (Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro) => {
+                    if !fields.contains(&p) {
+                        fields.push(p);
+                    }
+                }
             }
         }
-        Reads { json, columns, text }
+        Reads {
+            json,
+            columns,
+            text,
+            avro: fields.contains(&Payload::Avro).then(|| self.avro.cloned()).flatten(),
+            fields,
+        }
     }
 }
 
@@ -497,6 +550,7 @@ pub(crate) fn run_and_encode(
             doc_id_by_dest: Vec::new(),
             origin: origin[row] as u32,
             columns: None,
+            fields: Vec::new(),
         };
         if by_rules {
             out.placements = plan
@@ -514,6 +568,13 @@ pub(crate) fn run_and_encode(
         if reads.text {
             out.texts = fields.iter().map(|f| encoder.text(f, row)).collect();
         }
+        out.fields = (reads.fields.iter())
+            .map(|p| {
+                let encoded =
+                    crate::io::encode_fields(p, encoder.row_value(row), reads.avro.as_deref(), now.as_micros());
+                (p.clone(), encoded.expect("a format with its own fields"))
+            })
+            .collect();
         placed.push(out, row, reads.columns, watched, counted);
     }
     if let Some(Senders { tally, fields, first }) = ingest.senders {
@@ -709,6 +770,8 @@ impl Placed {
                         json: true,
                         columns: false,
                         text: false,
+                        fields: Vec::new(),
+                        avro: None,
                     },
                 },
                 // A destination whose `id_field` names nothing this pipeline produces is not an error: the same

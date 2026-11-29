@@ -1899,6 +1899,9 @@ fn a_delivered_row_reaches_its_target_and_not_the_deliver_rules() {
             Payload::Bytes { .. } | Payload::Text { .. } => {
                 assert_eq!(failed[0].value, br#"{"status": 0}"#, "verbatim")
             }
+            Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro => {
+                unreachable!("the test delivers no such form")
+            }
         }
         assert_eq!(failed[0].payload, payload, "{payload:?}");
         assert_eq!(src.committed().len(), 1, "{payload:?}");
@@ -4361,4 +4364,43 @@ fn a_row_too_large_for_its_destination_meets_the_unprocessable_answer() {
     );
     complete_all(&mut w, &unprocessable, batch, unprocessable.outstanding().len());
     assert_eq!(src.committed(), vec![[(tp(0), 11i64)].into_iter().collect()]);
+}
+
+/// A row bound for a destination of a format with its own fields arrives there encoded from its fields. One that
+/// format cannot hold is refused naming why, and its DLQ, which writes the record, gets the record.
+#[test]
+fn a_row_reaches_a_prometheus_destination_encoded_and_one_it_cannot_hold_its_dlq() {
+    let src = FakeSource::new([
+        record(r#"{"time":"2026-10-11T18:00:00Z","name":"up","value":1}"#, 0, 0),
+        record(r#"{"time":"2026-10-11T18:00:00Z","value":2}"#, 1, 0),
+    ]);
+    let (main, dlq) = (FakeDestination::new(), FakeDestination::new());
+    let p = pipeline(0, vec![code(0, "Object.assign($, json(_raw));")]);
+    let mut w = worker_with_dlqs(plain_route(), vec![p], &src, &[(DestId::new(0), vec![DestId::new(1)])]);
+    writes(&mut w, DestId::new(0), Payload::RemoteWrite);
+    w.add_destination(target_with(DestId::new(0), main.clone(), salvage_to(&[DestId::new(1)])));
+    w.add_destination(target(DestId::new(1), dlq.clone()));
+
+    tick(&mut w).expect("a refused record does not fail the tick");
+
+    let sent = main.sent();
+    assert_eq!(sent.len(), 1, "the sample alone");
+    assert_eq!(sent[0].payload, Payload::RemoteWrite);
+    assert!(
+        !sent[0].value.is_empty() && sent[0].value[0] != b'{',
+        "encoded, not the record's JSON"
+    );
+    assert!(
+        sent[0].kept.iter().any(|(p, _)| *p == Payload::Record),
+        "it keeps its record for the DLQ"
+    );
+    let saved = dlq.sent();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].payload, Payload::Record);
+    let row = body(&saved[0].value);
+    assert_eq!(
+        (row["value"].as_i64(), row.get("name")),
+        (Some(2), None),
+        "the record: {row}"
+    );
 }

@@ -1322,6 +1322,9 @@ impl Transform {
                             Payload::Record => row.bytes.as_slice().into(),
                             Payload::Text { field } => text_of(fields, &row.texts, field)?.as_bytes().into(),
                             Payload::Bytes { field } => field_bytes(&**field)?,
+                            Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro => {
+                                row.fields_as(p)?.as_ref().ok()?.as_slice().into()
+                            }
                         };
                         Some((p.clone(), form))
                     })
@@ -1336,6 +1339,11 @@ impl Transform {
                     },
                     Payload::Bytes { field } => match field_bytes(&**field) {
                         Some(bytes) => (bytes.to_vec(), None),
+                        None => (Vec::new(), Some(crate::io::no_form(payload))),
+                    },
+                    Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro => match row.fields_as(payload) {
+                        Some(Ok(bytes)) => (bytes.clone(), None),
+                        Some(Err(why)) => (Vec::new(), Some(why.clone())),
                         None => (Vec::new(), Some(crate::io::no_form(payload))),
                     },
                 };
@@ -1585,9 +1593,9 @@ impl Transform {
                 _ => None,
             };
             for (i, &row) in rows.iter().enumerate() {
-                let (value, unfit) = match arrived.form(&payload, row) {
-                    Some(value) => (value, None),
-                    None => (Vec::new(), Some(crate::io::no_form(&payload))),
+                let (value, unfit) = match arrived.form(&payload, row, columns.avro.map(|a| &**a)) {
+                    Ok(value) => (value, None),
+                    Err(why) => (Vec::new(), Some(why)),
                 };
                 out.push(
                     to,
@@ -1597,7 +1605,9 @@ impl Transform {
                         unfit,
                         kept: kept
                             .iter()
-                            .filter_map(|p| Some((p.clone(), arrived.form(p, row)?.into())))
+                            .filter_map(|p| {
+                                Some((p.clone(), arrived.form(p, row, columns.avro.map(|a| &**a)).ok()?.into()))
+                            })
                             .collect(),
                         columns: chunk.clone().map(|chunk| Columns { chunk, row: i as u32 }),
                         ..OwnedRecord::default()

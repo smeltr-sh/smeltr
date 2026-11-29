@@ -181,6 +181,8 @@ mod s2s_live_tests;
 mod s2s_receiver_fuzz;
 #[path = "s2s-receiver-tests.rs"]
 mod s2s_receiver_tests;
+#[path = "sender-memory-tests.rs"]
+mod sender_memory_tests;
 #[path = "socket-receiver-fuzz.rs"]
 mod socket_receiver_fuzz;
 #[path = "split-threads-tests.rs"]
