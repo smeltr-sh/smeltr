@@ -55,6 +55,7 @@ const OPTIONS: &[&str] = &[
     "IndexOutOfRange",
     "Overflow",
     "NaN",
+    "InvalidUtf8",
     "packed back",
 ];
 
@@ -357,7 +358,10 @@ fn decode(layout: &Layout, b: &[u8]) -> (Value, Vec<&'static str>, bool) {
                     None => json!(base64::engine::general_purpose::STANDARD.encode(bytes)),
                     Some(c) => {
                         let encoding = encoding_rs::Encoding::for_label(c.as_bytes()).expect("a charset");
-                        let text = encoding.decode_without_bom_handling(bytes).0;
+                        let (text, replaced) = encoding.decode_without_bom_handling(bytes);
+                        if replaced {
+                            raised.push("InvalidUtf8");
+                        }
                         let back: Vec<u8> = if encoding == encoding_rs::UTF_16LE {
                             text.encode_utf16().flat_map(u16::to_le_bytes).collect()
                         } else {
