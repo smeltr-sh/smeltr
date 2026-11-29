@@ -1632,8 +1632,8 @@ mod tests {
         assert!(table.commit(1).is_none());
     }
 
-    /// A record that declares the default other keys column's name creates its table when its other keys are
-    /// written under another name, or dropped.
+    /// A record with a field named like the default other keys column (`rest`) can still create its table when its
+    /// other keys are written under another name, or dropped.
     #[test]
     fn a_record_declaring_rest_creates_its_table_when_its_other_keys_go_elsewhere() {
         let record = DataType::Struct(vec![("rest".into(), DataType::Str)], true);

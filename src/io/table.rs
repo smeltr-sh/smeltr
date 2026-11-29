@@ -107,8 +107,8 @@ pub(crate) fn one_record(records: Option<&Records>) -> Result<&DataType, String>
     found.ok_or_else(|| "no route writes here, so there is no record to write".into())
 }
 
-/// `names`, a path of the table's columns, as a chunk of `record` names it: the column a destination writes an open
-/// struct's other keys in is the chunk's `OTHER_KEYS` (`OtherKeys::Column`).
+/// `names`, a path of the table's columns, as the chunk of `record` names it: where the table's column holds an open
+/// struct's other keys, the chunk's is `OTHER_KEYS` (`OtherKeys::Column`).
 pub(crate) fn in_chunk(record: &DataType, other_keys: &OtherKeys, names: &[String]) -> Vec<String> {
     let mut ty = Some(record);
     (names.iter())
@@ -425,8 +425,8 @@ mod tests {
 
     use super::*;
 
-    /// A partition read from the other keys' column reads the chunk's `OTHER_KEYS` at an open struct, and every other
-    /// name as it is.
+    /// A partition on the name of the other keys' column is read from the chunk's `OTHER_KEYS` at that open struct;
+    /// every other name is read as it is.
     #[test]
     fn the_other_keys_column_is_read_from_the_chunk_s_own() {
         let names = |path: &[&str]| path.iter().map(|n| n.to_string()).collect::<Vec<_>>();

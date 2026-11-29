@@ -356,8 +356,8 @@ struct SpecField {
 }
 
 impl TablePartitioner {
-    /// This partitioner, reading each source from rows of `record`, its other keys as `other_keys` says
-    /// (`table::in_chunk`).
+    /// This partitioner, reading the column each partition value comes from in rows of `record`, its other keys
+    /// written as `other_keys` says (`table::in_chunk`).
     pub(crate) fn reading(mut self, record: &DataType, other_keys: &OtherKeys) -> TablePartitioner {
         for field in &mut self.fields {
             if let Some((names, _, _)) = &mut field.source {

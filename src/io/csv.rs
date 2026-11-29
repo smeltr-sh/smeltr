@@ -198,7 +198,7 @@ impl Cells<'_> {
 }
 
 /// The cell of a leaf of type `ty` that holds `value`. An open struct inside it writes its other keys when
-/// `other_keys` says so.
+/// `other_keys` is true.
 fn leaf_cell(
     ty: &DataType,
     value: RowValue,
@@ -266,7 +266,7 @@ fn scalar(ty: &DataType, value: RowValue, path: &str, now: i64) -> Result<Scalar
 }
 
 /// `value` as JSON of type `ty`, each value converted as a leaf's is. A null field of a struct is left out, as the JSON
-/// writer leaves it. An open struct's other keys join its members when `other_keys` says so.
+/// writer leaves it. An open struct's other keys join its members when `other_keys` is true.
 fn write_json(
     ty: &DataType,
     value: RowValue,
@@ -389,7 +389,7 @@ mod tests {
         assert_eq!(header(&record, &OtherKeys::Drop), "n,o.a\n");
     }
 
-    /// Inside an array's cell, an open struct's other keys join its members, unless they are dropped.
+    /// Inside an array's cell, an open struct's other keys join its members unless the destination drops them.
     #[test]
     fn other_keys_inside_an_array_are_dropped_with_the_rest() {
         let element = of(vec![("k", DataType::I64)], true);
