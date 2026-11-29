@@ -69,8 +69,13 @@ build() {
     (cd "$root" && cp -r $workload "$wt/tests/")
     cp "$work/driver.rs" "$wt/tests/reference/driver.rs"
     # Built as an example: cargo builds every binary of the package for an integration test, and linking `smeltr`
-    # and `smeltr-demo` took longer than the workload itself.
-    (cd "$wt" && mkdir -p examples && cp -r tests/panos tests/reference tests/harness tests/certs examples/ &&
+    # and `smeltr-demo` took longer than the workload itself. The example holds the test and each module it
+    # declares, a directory or a file under tests/. The modules the workload brings (tests/reference, tests/panos)
+    # are HEAD's; the rest are the commit's own.
+    (cd "$wt" && mkdir -p examples &&
+        for m in $(sed -n 's/^mod \([a-z_]*\);$/\1/p' tests/reference-pipelines.rs); do
+            if [ -d "tests/$m" ]; then cp -r "tests/$m" examples/; else cp "tests/$m.rs" examples/; fi
+        done &&
         cp tests/reference-pipelines.rs examples/bench_pipelines.rs)
     (cd "$wt" && SMELTR_ALLOW_STALE_FRONTENDS=1 SMELTR_ALLOW_STALE_GUI=1 CARGO_TARGET_DIR=$root/target/bench-$side CARGO_PROFILE_RELEASE_LTO=thin \
         cargo test --release --example bench_pipelines --no-run --message-format=json) |
