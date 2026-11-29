@@ -317,70 +317,32 @@ pub(crate) fn validate_literal_props(props: &KafkaProps, what: &str, errors: &mu
     }
 }
 
-/// A producer property librdkafka holds to idempotence: it refuses to build a producer whose value breaks the rule
-/// (`rd_kafka_conf_finalize`), so a save refuses it first.
-struct IdempotenceRule {
-    /// The property's name, then its alias.
-    names: &'static [&'static str],
-    /// Whether `value`, as librdkafka reads it back, may stand on a producer that is idempotent or one that is not.
-    allowed: fn(idempotent: bool, value: &str) -> bool,
-    /// What the value must be, for a refusal to say.
-    needs: &'static str,
+/// The properties a producer is given so that it delivers as `delivery`.
+fn delivery_props(delivery: KafkaDelivery) -> [(&'static str, &'static str); 2] {
+    let idempotent = match delivery {
+        KafkaDelivery::Idempotent => "true",
+        KafkaDelivery::Acks(_) => "false",
+    };
+    [
+        ("enable.idempotence", idempotent),
+        ("acks", delivery.acks().as_property()),
+    ]
 }
 
-/// librdkafka's own limit on requests in flight to one broker for an idempotent producer (`RD_KAFKA_IDEMP_MAX_INFLIGHT`).
-const IDEMPOTENT_MAX_IN_FLIGHT: u32 = 5;
-
-const IDEMPOTENCE_RULES: &[IdempotenceRule] = &[
-    IdempotenceRule {
-        names: &["max.in.flight.requests.per.connection", "max.in.flight"],
-        allowed: |on, v| !on || v.parse::<u32>().is_ok_and(|n| n <= IDEMPOTENT_MAX_IN_FLIGHT),
-        needs: "at most 5 on an idempotent destination",
-    },
-    IdempotenceRule {
-        names: &["message.send.max.retries", "retries"],
-        allowed: |on, v| !on || v != "0",
-        needs: "at least 1 on an idempotent destination",
-    },
-    IdempotenceRule {
-        names: &["queue.buffering.backpressure.threshold"],
-        allowed: |on, v| !on || v == "1",
-        needs: "1 on an idempotent destination",
-    },
-    IdempotenceRule {
-        names: &["queuing.strategy"],
-        allowed: |on, v| !on || v == "fifo",
-        needs: "fifo on an idempotent destination",
-    },
-    IdempotenceRule {
-        names: &["enable.gapless.guarantee"],
-        allowed: |on, v| on || v == "false",
-        needs: "false unless the destination is idempotent",
-    },
-];
-
-/// For each property in `props` that librdkafka refuses on a producer with this `idempotent` setting, a sentence naming
-/// the property and the value it needs. A value librdkafka cannot read at all is left to [`validate_literal_props`].
-pub(crate) fn idempotence_refusals(props: &KafkaProps, idempotent: bool, what: &str) -> Vec<String> {
-    let mut refused = Vec::new();
-    for (key, value) in &props.literal {
-        let Some(rule) = IDEMPOTENCE_RULES.iter().find(|r| r.names.contains(&key.as_str())) else {
-            continue;
-        };
-        // Read back under the property's own name, so an alias and every spelling librdkafka takes are judged alike.
-        let mut probe = ClientConfig::new();
-        probe.set(key, value);
-        let Ok(read) = probe.create_native_config().and_then(|c| c.get(rule.names[0])) else {
-            continue;
-        };
-        if !(rule.allowed)(idempotent, &read) {
-            refused.push(format!(
-                "{what} sets {key:?} to {value:?}, which must be {}",
-                rule.needs
-            ));
-        }
+/// The reason librdkafka refuses a producer with `props` that delivers as `delivery`, or `None` if it builds. librdkafka
+/// checks some properties only against each other, and only when it builds a client. No broker is named, so none is
+/// contacted.
+pub(crate) fn producer_refusal(props: &KafkaProps, delivery: KafkaDelivery) -> Option<String> {
+    let mut config = ClientConfig::new();
+    for (key, value) in delivery_props(delivery) {
+        config.set(key, value);
     }
-    refused
+    // The client is built without TLS or SASL, which need files, tickets and credentials that only a worker running
+    // the destination is sure to have.
+    for (key, value) in props.literal.iter().filter(|(key, _)| key != "security.protocol") {
+        config.set(key, value);
+    }
+    config.create::<BaseProducer>().err().map(|e| e.to_string())
 }
 
 /// The SASL mechanisms this build can select, in the order a form offers them. Every librdkafka build carries the
@@ -1600,15 +1562,6 @@ impl KafkaDestination {
         let mut producer_config = ClientConfig::new();
         producer_config
             .set("bootstrap.servers", &config.brokers)
-            // Idempotent only when asked: an idempotent producer keeps at most five requests in flight and, at
-            // librdkafka 2.12 to 2.16, sends about one batch a round trip while its broker thread spins a core, so a
-            // link 200ms away carries a fifth of what it can. Without it a retried produce may duplicate a record, as
-            // a batch smeltr sends again already may (at-least-once), or reorder it against its neighbors.
-            .set(
-                "enable.idempotence",
-                (config.delivery == KafkaDelivery::Idempotent).to_string(),
-            )
-            .set("acks", config.delivery.acks().as_property())
             // The egress queue in front of this one takes what librdkafka holds of each record with its row
             // (`sending_cost`), so it keeps this queue within `bufferBytes`, or within the most the egress queue may
             // hold when the worker sizes this destination. `queue.buffering.max.kbytes` only stops librdkafka's own 1 GB
@@ -1620,6 +1573,13 @@ impl KafkaDestination {
             // buffer has room for.
             .set("queue.buffering.max.messages", i32::MAX.to_string())
             .set("client.id", CLIENT_ID);
+        // Idempotent only when asked: an idempotent producer keeps at most five requests in flight and, at
+        // librdkafka 2.12 to 2.16, sends about one batch a round trip while its broker thread spins a core, so a
+        // link 200ms away carries a fifth of what it can. Without it a retried produce may duplicate a record, as
+        // a batch smeltr sends again already may (at-least-once), or reorder it against its neighbors.
+        for (key, value) in delivery_props(config.delivery) {
+            producer_config.set(key, value);
+        }
         // From the destination's own field; the passthrough reserves `compression.type`.
         producer_config.set("compression.type", config.compression.as_property());
         if let Some(level) = config.compression.level() {
@@ -2971,59 +2931,31 @@ mod tests {
         read_each_record_once(&mut source, topic, 3, n);
     }
 
-    /// Each idempotence rule refuses exactly what librdkafka refuses: a value it allows builds a producer, and one it
-    /// breaks does not, under both of a property's names. Every rule is tried.
+    /// librdkafka refuses a producer whose properties conflict with its delivery (idempotence with `max.in.flight` over
+    /// 5, or a property that needs idempotence without it), and builds one whose do not.
     #[test]
-    fn the_idempotence_rules_refuse_what_librdkafka_refuses() {
-        // (property, a value the rule allows, one it refuses, whether the producer is idempotent)
-        const CASES: &[(&str, &str, &str, bool)] = &[
-            ("max.in.flight.requests.per.connection", "5", "6", true),
-            ("max.in.flight", "1", "1000000", true),
-            ("message.send.max.retries", "3", "0", true),
-            ("retries", "1", "0", true),
-            ("queue.buffering.backpressure.threshold", "1", "2", true),
-            ("queuing.strategy", "fifo", "lifo", true),
-            ("enable.gapless.guarantee", "false", "true", false),
-        ];
-        for rule in IDEMPOTENCE_RULES {
-            for name in rule.names {
-                assert!(CASES.iter().any(|(key, ..)| key == name), "{name} is never tried");
-            }
-        }
-        for &(key, allowed, refused, idempotent) in CASES {
-            for (value, ok) in [(allowed, true), (refused, false)] {
-                let props = KafkaProps {
-                    literal: vec![(key.into(), value.into())],
-                    credentials: Vec::new(),
-                };
-                let refusals = idempotence_refusals(&props, idempotent, "destination \"d\"");
-                let built = ClientConfig::new()
-                    .set("bootstrap.servers", "localhost:9")
-                    .set("enable.idempotence", idempotent.to_string())
-                    .set("acks", "all")
-                    .set(key, value)
-                    .create::<BaseProducer>();
-                assert_eq!(
-                    built.is_ok(),
-                    ok,
-                    "librdkafka on {key}={value}, idempotent {idempotent}"
-                );
-                assert_eq!(
-                    refusals.is_empty(),
-                    ok,
-                    "{key}={value}, idempotent {idempotent}: {refusals:?}"
-                );
-                if !ok {
-                    assert!(refusals[0].contains(&format!("{key:?}")), "{refusals:?}");
-                }
-            }
-        }
-        // librdkafka's gap-less delivery needs an idempotent producer, and takes one.
-        let gapless = KafkaProps {
-            literal: vec![("enable.gapless.guarantee".into(), "true".into())],
+    fn a_producer_refusal_is_librdkafkas_own() {
+        let props = |key: &str, value: &str| KafkaProps {
+            literal: vec![(key.into(), value.into())],
             credentials: Vec::new(),
         };
-        assert!(idempotence_refusals(&gapless, true, "d").is_empty());
+        let idempotent = KafkaDelivery::Idempotent;
+        let not = KafkaDelivery::Acks(Acks::All);
+        let refused = producer_refusal(&props("max.in.flight", "6"), idempotent).expect("six in flight, idempotent");
+        assert!(refused.contains("enable.idempotence"), "{refused}");
+        assert_eq!(producer_refusal(&props("max.in.flight", "6"), not), None);
+        assert_eq!(producer_refusal(&props("max.in.flight", "5"), idempotent), None);
+        let refused =
+            producer_refusal(&props("enable.gapless.guarantee", "true"), not).expect("gap-less, not idempotent");
+        assert!(refused.contains("enable.idempotence"), "{refused}");
+        assert_eq!(
+            producer_refusal(&props("enable.gapless.guarantee", "true"), idempotent),
+            None
+        );
+        assert_eq!(
+            producer_refusal(&props("retries", "0"), KafkaDelivery::Acks(Acks::One)),
+            None
+        );
     }
 
     /// An idempotent destination's producer is idempotent: librdkafka refuses six requests in flight for it, though it

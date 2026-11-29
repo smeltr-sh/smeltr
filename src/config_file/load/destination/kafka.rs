@@ -40,6 +40,16 @@ pub struct KafkaDestinationDto {
     pub(crate) unknown: NoUnknownKeys,
 }
 
+impl KafkaDestinationDto {
+    /// How the producer delivers. An idempotent producer requires `acks` of `all`, which `check` enforces.
+    fn delivery(&self) -> KafkaDelivery {
+        match self.idempotent {
+            true => KafkaDelivery::Idempotent,
+            false => KafkaDelivery::Acks(self.acks.to_plan()),
+        }
+    }
+}
+
 impl DestinationSpec for KafkaDestinationDto {
     fn check(&self, d: &DestinationDto, errors: &mut ItemErrors<'_>) {
         check_field(
@@ -57,20 +67,18 @@ impl DestinationSpec for KafkaDestinationDto {
             Compressor::Librdkafka,
             errors,
         );
-        validate_kafka_props(&self.props, &format!("destination {:?}", d.id), errors);
+        validate_kafka_props(
+            &self.props,
+            &format!("destination {:?}", d.id),
+            Some(self.delivery()),
+            errors,
+        );
         check_kafka_tls(&self.tls, &self.props, &format!("destination {:?}", d.id), errors);
         check_kafka_buffer(self.buffer_bytes, &d.id, errors);
         if self.idempotent && self.acks != AcksDto::All {
             errors
                 .at("acks")
                 .push(format!("destination {:?} is idempotent, which needs `acks` all", d.id));
-        }
-        for refusal in crate::io::kafka::idempotence_refusals(
-            &to_kafka_props(&self.props),
-            self.idempotent,
-            &format!("destination {:?}", d.id),
-        ) {
-            errors.at("properties").push(refusal);
         }
         if blank(&self.brokers) {
             errors
@@ -93,8 +101,8 @@ impl DestinationSpec for KafkaDestinationDto {
             props,
             compression,
             compression_level,
-            acks,
-            idempotent,
+            acks: _,
+            idempotent: _,
             stall_after_secs: _,
             buffer_bytes: _,
             format,
@@ -107,10 +115,7 @@ impl DestinationSpec for KafkaDestinationDto {
             props: to_kafka_props(props),
             default_topic: default_topic.clone(),
             compression: compression.to_plan(*compression_level, Compressor::Librdkafka),
-            delivery: match idempotent {
-                true => KafkaDelivery::Idempotent,
-                false => KafkaDelivery::Acks(acks.to_plan()),
-            },
+            delivery: self.delivery(),
             service: KafkaService::Kafka,
             avro: avro_write(*format, schema_registry),
         })

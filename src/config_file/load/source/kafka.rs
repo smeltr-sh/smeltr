@@ -40,7 +40,7 @@ impl SourceSpec for KafkaSourceDto {
     fn check(&self, s: &SourceDto, errors: &mut ItemErrors<'_>) {
         check_kafka_tls(&self.tls, &self.props, &format!("source {:?}", s.id), errors);
         check_encoding(&self.encoding, &s.id, errors);
-        validate_kafka_props(&self.props, &format!("source {:?}", s.id), errors);
+        validate_kafka_props(&self.props, &format!("source {:?}", s.id), None, errors);
         check_fetch_bytes(self.fetch_bytes, &s.id, errors);
         if blank(&self.brokers) {
             errors.at("brokers").push(format!("source {:?} has no brokers", s.id));
