@@ -309,8 +309,6 @@
           "https://api.example.com/v1/events?limit=500"
         ]
       },
-      { "select": ["dialog label:has(> .name:text-is('records')) select", "array"] },
-      { "fill": ["dialog label:has(> .name:text-is('records at')) input", "/data"] },
       { "select": ["dialog label:has(> .name:text-is('pages')) select", "follow"] },
       { "fill": ["dialog label:has(> .name:text-is('since parameter')) input", "since"] },
       { "blur": true }
@@ -435,7 +433,7 @@
       { "fill": ["dialog label:has(> .name:text-is('id')) input", "ci-hooks"] },
       { "fill": ["dialog label:has(> .name:text-is('port')) input", "8088"] },
       { "fill": ["dialog label:has(> .name:text-is('path')) input", "/hooks/ci"] },
-      { "select": ["dialog label:has(> .name:text-is('records')) select", "lines"] },
+      { "select": ["dialog label:has(> .name:text-is('framing')) select", "lines"] },
       { "blur": true }
     ]
   },

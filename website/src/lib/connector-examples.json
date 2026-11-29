@@ -91,7 +91,6 @@
     "type": "httpApi",
     "url": "https://api.example.com/v1/events?limit=500",
     "credentials": { "Authorization": "API_TOKEN" },
-    "framing": "lines",
     "followLinks": true,
     "sinceParam": "since"
   },
