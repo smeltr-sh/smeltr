@@ -239,18 +239,20 @@ job = attributes["job"] as str;`;
   <p>
     The receiver answers success as soon as a request is received, so the sender never waits on a
     destination. If the worker crashes before its samples are delivered, they are lost. With
-    <code>answerAfterDelivery</code> on, it answers success only once every destination has the request's
-    samples, so a sender that retries an unanswered request loses nothing. The receiver takes a request
-    whole or refuses it whole, and each refusal's body says why. A request whose body does not read as
-    remote_write, or holds a series or histogram remote_write does not allow, is answered 202 and
-    becomes one record that is <code>Unparsable</code>, with the reason. Routes →
-    <a href="/docs/routing/exceptions">Exceptions</a> → <code>Unparsable</code> decides what happens to it.
+    <code>answerAfterDelivery</code> on, it answers success only once every destination has the
+    request's samples, so a sender that retries an unanswered request loses nothing. The receiver
+    takes a request whole or refuses it whole, and each refusal's body says why. A request whose
+    body does not read as remote_write, or holds a series or histogram remote_write does not allow,
+    is answered 202 and becomes one record that is <code>Unparsable</code>, with the reason. Routes
+    →
+    <a href="/docs/routing/exceptions">Exceptions</a> → <code>Unparsable</code> decides what happens to
+    it.
   </p>
   <dl>
     <dt><strong>202</strong></dt>
     <dd>
-      The request is received. With <code>answerAfterDelivery</code> on, every destination has its samples.
-      The answer carries no <code>X-Prometheus-Remote-Write-*-Written</code> counts.
+      The request is received. With <code>answerAfterDelivery</code> on, every destination has its
+      samples. The answer carries no <code>X-Prometheus-Remote-Write-*-Written</code> counts.
     </dd>
     <dt><strong>503</strong>, with <code>Retry-After</code></dt>
     <dd>

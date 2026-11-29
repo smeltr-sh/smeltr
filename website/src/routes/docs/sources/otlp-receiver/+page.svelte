@@ -266,9 +266,8 @@ export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer%20$OTEL_TOKEN"`;
     whose message says why. The receiver takes an export whole or refuses it whole. An export whose body
     does not read as an OTLP export of the receiver's signal is answered as success and becomes one record
     that is <code>Unparsable</code>, with the reason. Routes →
-    <a href="/docs/routing/exceptions">Exceptions</a> → <code>Unparsable</code> decides what happens to it.
-    Over gRPC, the same
-    answers are
+    <a href="/docs/routing/exceptions">Exceptions</a> → <code>Unparsable</code> decides what happens
+    to it. Over gRPC, the same answers are
     <a href="#grpc">gRPC status codes</a>.
   </p>
   <dl>
