@@ -516,6 +516,19 @@ impl Normal {
             high: (1.0 + margin) * ((usual + 1.0) * self.high - 1.0),
         })
     }
+
+    /// [`Self::band`] as rows per second of the width's window, for a point from `from_ms` to `ended_ms`. `None` where
+    /// `band` is.
+    fn point(&self, from_ms: i64, ended_ms: i64) -> Option<ExpectedPoint> {
+        let band = self.band(ended_ms)?;
+        let seconds = self.width.window.as_secs_f64();
+        Some(ExpectedPoint {
+            from_millis: from_ms,
+            to_millis: ended_ms,
+            low: band.low / seconds,
+            high: band.high / seconds,
+        })
+    }
 }
 
 /// `width`'s normal at `preset` as of `as_of`, from the windows learned that ended before it, or None while it has no
@@ -613,18 +626,7 @@ impl Learned {
         let Some(normal) = self.senders.get(key).and_then(|n| n.iter().find(|n| n.width == width)) else {
             return Vec::new();
         };
-        let seconds = width.window.as_secs_f64();
-        rows.filter_map(|at| {
-            let ended_ms = at + step;
-            let band = normal.band(ended_ms)?;
-            Some(ExpectedPoint {
-                from_millis: at,
-                to_millis: ended_ms,
-                low: band.low / seconds,
-                high: band.high / seconds,
-            })
-        })
-        .collect()
+        rows.filter_map(|at| normal.point(at, at + step)).collect()
     }
 }
 
@@ -1597,15 +1599,7 @@ fn expected_at(
                 .or_insert_with(|| Week::learn(&rows, &warned, as_of));
             normal(&rows, &warned, as_of, width, preset, week)
         });
-        if let Some(band) = normal.as_ref().and_then(|n| n.band(ended_ms)) {
-            let seconds = width.window.as_secs_f64();
-            out.push(ExpectedPoint {
-                from_millis: ended_ms - step,
-                to_millis: ended_ms,
-                low: band.low / seconds,
-                high: band.high / seconds,
-            });
-        }
+        out.extend(normal.as_ref().and_then(|n| n.point(ended_ms - step, ended_ms)));
         ended_ms += step;
     }
     Ok(out)
