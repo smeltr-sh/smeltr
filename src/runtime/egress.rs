@@ -872,37 +872,13 @@ fn finish(
     again: &mut Vec<(Instant, DeliveryUnit)>,
 ) {
     // Refused, not delivered: a rejection is the destination answering, not the row arriving.
-    let mut refused = vec![false; delivery_unit.rows.len()];
+    let mut delivered = vec![true; delivery_unit.rows.len()];
     for r in &rejections {
-        if let Some(at) = refused.get_mut(r.doc) {
-            *at = true;
+        if let Some(at) = delivered.get_mut(r.doc) {
+            *at = false;
         }
     }
-    let bytes: usize = delivery_unit
-        .rows
-        .iter()
-        .zip(&refused)
-        .filter(|(_, r)| !**r)
-        .map(|(row, _)| row.sent_bytes())
-        .sum();
-    note_delivered(
-        metrics,
-        id,
-        delivery_unit.rows.len().saturating_sub(rejections.len()) as u64,
-        bytes as u64,
-    );
-    // Counted as the DLQ answers, not as it is handed them: a row it refuses is lost, not salvaged.
-    let salvaged: u64 = (delivery_unit.rows.iter().zip(&refused))
-        .filter(|(row, refused)| row.salvaged && !**refused)
-        .map(|(row, _)| row.rows())
-        .sum();
-    if salvaged > 0 {
-        metrics.incr(
-            "smeltr_rows_salvaged_total",
-            &[("destination", id.to_string().as_str())],
-            salvaged,
-        );
-    }
+    note_delivered(metrics, id, &delivery_unit.rows, &delivered);
     for r in &mut rejections {
         if r.record.is_none() {
             r.record = delivery_unit.rows.get_mut(r.doc).map(std::mem::take);
@@ -1004,13 +980,7 @@ fn remainder(
             *at = false;
         }
     }
-    let (count, bytes) = delivery_unit
-        .rows
-        .iter()
-        .zip(&delivered)
-        .filter(|(_, delivered)| **delivered)
-        .fold((0u64, 0u64), |(n, b), (row, _)| (n + 1, b + row.sent_bytes() as u64));
-    note_delivered(metrics, id, count, bytes);
+    note_delivered(metrics, id, &delivery_unit.rows, &delivered);
     for mut r in rejections {
         if r.record.is_none() {
             r.record = delivery_unit.rows.get_mut(r.doc).map(std::mem::take);
@@ -1232,23 +1202,27 @@ fn note_queue_budget(metrics: &MetricsHandle, id: DestId, queue: &Queue) {
     );
 }
 
-/// Count a batch as delivered: the destination has acknowledged it, not merely accepted it for later delivery.
-/// `Dispatched::Complete` and a completion out of `poll_completions` are the only two places that is true --
-/// `Dispatched::InFlight` is a hand-off to the transport, not a delivery, and is not counted here (see the comment on
-/// that match arm). A row rejected within an otherwise-delivered batch still counts: the destination took the batch
-/// and then refused the row, which `smeltr_rows_rejected_total` tracks on its own. `bytes` is the whole batch as the
-/// queue measured it, refused rows included: they crossed the wire.
-fn note_delivered(metrics: &MetricsHandle, id: DestId, rows: u64, bytes: u64) {
+/// Count the rows `delivered` marks, and their bytes, as delivered: the destination acknowledged them. A row it refused
+/// or has yet to deliver is not counted. A salvaged row is counted salvaged here, once the dead-letter destination
+/// takes it.
+fn note_delivered(metrics: &MetricsHandle, id: DestId, rows: &[OwnedRecord], delivered: &[bool]) {
     let label = id.to_string();
-    if rows > 0 {
-        metrics.incr("smeltr_rows_delivered_total", &[("destination", label.as_str())], rows);
+    let (mut count, mut bytes, mut salvaged) = (0u64, 0u64, 0u64);
+    for row in rows.iter().zip(delivered).filter(|(_, d)| **d).map(|(row, _)| row) {
+        count += 1;
+        bytes += row.sent_bytes() as u64;
+        if row.salvaged {
+            salvaged += row.rows();
+        }
     }
-    if bytes > 0 {
-        metrics.incr(
-            "smeltr_bytes_delivered_total",
-            &[("destination", label.as_str())],
-            bytes,
-        );
+    for (name, n) in [
+        ("smeltr_rows_delivered_total", count),
+        ("smeltr_bytes_delivered_total", bytes),
+        ("smeltr_rows_salvaged_total", salvaged),
+    ] {
+        if n > 0 {
+            metrics.incr(name, &[("destination", label.as_str())], n);
+        }
     }
 }
 

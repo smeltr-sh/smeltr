@@ -3035,6 +3035,39 @@ fn a_refusal_of_an_unmatched_record_is_salvaged_to_the_destinations_dlq() {
     }
 }
 
+/// A DLQ that takes some of a delivery unit and must be sent the rest again counts as salvaged every row it took,
+/// on either answer.
+#[test]
+fn rows_a_dlq_takes_before_a_partial_failure_are_counted_salvaged() {
+    let src = FakeSource::new([record("a", 0, 0), record("b", 1, 0)]);
+    let (main, dlq) = (FakeDestination::new(), AsyncDestination::new());
+    main.reject_next_sends(2);
+    let pipelines = vec![pipeline(0, vec![])];
+    let mut w = worker_with_dlqs(
+        plain_route(),
+        pipelines,
+        &src,
+        &[(DestId::new(0), vec![DestId::new(1)])],
+    );
+    w.add_destination(target_with(DestId::new(0), main.clone(), deliver(&[DestId::new(1)])));
+    w.add_destination(target(DestId::new(1), dlq.clone()));
+
+    turn(&mut w).expect("a refused record does not fail the turn");
+    settle_until(&mut w, "the refusals to reach the DLQ", || dlq.outstanding().len() == 1);
+    let [first] = arrived(&dlq, 1)[..] else { unreachable!() };
+    dlq.fail_rows(first, vec![1], Vec::new(), "timed out");
+    let [again] = arrived(&dlq, 1)[..] else { unreachable!() };
+    dlq.complete(again);
+    w.settle().unwrap();
+
+    assert_eq!(
+        counter(&w, "smeltr_rows_salvaged_total", &[("destination", "1")]),
+        Some(2),
+        "the row taken first, then the one sent again"
+    );
+    assert_eq!(src.committed().len(), 1, "the batch commits once the DLQ has every row");
+}
+
 /// A rejection a batched destination reports only at flush is answered by its policy like any other: dropped, it is
 /// counted and committed past.
 #[test]
@@ -3971,6 +4004,38 @@ fn unit_bytes(raws: &[&str]) -> usize {
     let held = harness::tick::queue_bytes(&registry);
     assert_eq!(dest.units().len(), 1, "one delivery unit");
     held
+}
+
+/// `drain` sends a batch parked for room once its destination has room again, and commits it.
+#[test]
+fn drain_sends_a_batch_parked_for_room() {
+    let room = unit_bytes(&["a"]);
+    let src = FakeSource::new([record("a", 0, 0), record("b", 1, 0)]);
+    let mut w = worker(plain_route(), vec![pipeline(0, vec![])], &src);
+    let dest = FakeDestination::new();
+    // The first batch's sends fail for a while, holding the queue's one unit of room while the second waits for it.
+    dest.fail_next_sends(3);
+    let stage = Egress::start(
+        DestId::new(0),
+        "d",
+        Box::new(dest.clone()),
+        Duration::from_secs(5),
+        room,
+        MetricsHandle::new(Arc::new(Metrics::new()), "egress-0"),
+    );
+    w.add_destination(Target::of(DestId::new(0), stage));
+
+    let ran = w
+        .drain(1, usize::MAX, Duration::from_millis(1))
+        .expect("the source drains");
+
+    assert_eq!(ran, 2);
+    assert_eq!(dest.sent().len(), 2, "both records delivered");
+    assert_eq!(
+        src.committed().last(),
+        Some(&[(tp(0), 1i64)].into_iter().collect()),
+        "committed through the second"
+    );
 }
 
 /// A delivery unit larger than its destination could ever hold goes in parts that fit, each waiting for room like any
