@@ -167,6 +167,10 @@
             "prs": [1035]
           },
           {
+            "text": "Unprocessable records are decoded within the worker's memory budget, so they can no longer outgrow the container's memory. One too large to decode alone is kept only by a format `bytes` destination that writes `__source.bytes`.",
+            "prs": [1052]
+          },
+          {
             "text": "A file or object destination writing many files at once with heavy compression, such as zstd at a high level, no longer takes its worker past the worker's memory limit. It counts each open file's compression in `bufferBytes`, the file it is writing included, and when its buffer fills, it uploads the open file using the most memory, so some files come out smaller.",
             "prs": [1036, 1073]
           },
