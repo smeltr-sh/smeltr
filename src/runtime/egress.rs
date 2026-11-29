@@ -310,7 +310,7 @@ impl Queue {
 
 /// What the destination holds beyond its rows is taken of the account it lends from ([`Egress::lending`]), or else of
 /// this queue's, beside the rows. A refusal contends the bank, as for a delivery unit. A destination that must always
-/// move takes room of a reserve of its own, so the rows its queue holds never take that room.
+/// be able to send takes room from a reserve of its own, so the rows its queue holds never take that room.
 impl crate::io::Lender for Queue {
     /// Take what one more sender holds: the destination asks before it spawns one past those it started with.
     fn take_sender(&self) -> bool {

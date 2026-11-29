@@ -1592,7 +1592,6 @@ impl KafkaDestination {
 }
 
 impl KafkaDestination {
-    /// Takes `records` that will never be reported off the count `send` makes up front.
     /// Give up on the batch being handed over, with `unsent` of its records not queued: it goes again whole, so what
     /// is already queued of it answers for nothing. Returns `e`.
     fn abandon(&mut self, unsent: u64, e: IoError) -> IoError {
@@ -1602,6 +1601,7 @@ impl KafkaDestination {
         e
     }
 
+    /// Takes `records` that will never be reported off the count `send` makes up front.
     fn uncount(&mut self, records: u64) {
         let mut state = self.state.lock();
         if let Some(n) = state.outstanding.get_mut(&self.seq) {
@@ -1655,7 +1655,7 @@ impl KafkaDestination {
     }
 
     /// Borrow `bytes` from its lender, waiting as `produce` waits on a full queue, while the records queued before
-    /// are delivered and give theirs back. The bytes borrowed: none without a lender.
+    /// are delivered and give theirs back. Returns the bytes borrowed: none without a lender.
     fn borrow(&mut self, bytes: usize) -> Result<usize, Unlent> {
         let Some(lender) = self.lender.clone() else {
             return Ok(0);
@@ -1780,7 +1780,7 @@ impl Destination for KafkaDestination {
                         rejections.push(Rejection::too_large(
                             &rows,
                             i,
-                            format!("its copies in Kafka's client: {why}"),
+                            format!("the record's copies in Kafka's client are too large: {why}"),
                         ));
                         continue;
                     }
@@ -3211,9 +3211,9 @@ mod tests {
     /// A lent destination borrows what a batch's records cost at once, and gives each record's back once it is
     /// delivered, or at once when it is refused. A batch larger than the lender could ever lend goes a record at a
     /// time; a batch the lender will not lend for yet waits, and fails as a full queue does, though the destination's
-    /// own budget has room; a record it could never lend for is too large.
+    /// own budget has room; a record the lender could never lend for is too large.
     #[test]
-    fn a_lent_destination_borrows_for_a_batch_and_gives_each_record_s_back_as_it_is_delivered() {
+    fn a_lent_destination_borrows_a_batch_at_once_and_gives_records_back_as_they_are_delivered() {
         use std::sync::atomic::Ordering::Relaxed;
         let mock = mock_cluster_with_topic("lent-topic");
         let mut dest = KafkaDestination::new(

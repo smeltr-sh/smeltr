@@ -125,8 +125,8 @@ pub trait Lender: Send + Sync {
     /// Borrow what one more sender holds, past those the destination started with. Held for as long as the destination
     /// lives.
     fn take_sender(&self) -> bool;
-    /// Borrow `bytes` if there is room for them now. `TooLarge` when there could never be: the destination answers
-    /// what costs that much as too large for it.
+    /// Borrow `bytes` if there is room for them now. `TooLarge` when there never could be room, so what costs that
+    /// much is too large for the destination.
     fn take(&self, bytes: usize) -> Result<bool, crate::memory_bank::TooLarge>;
     /// Give back `bytes` that `take` lent.
     fn give(&self, bytes: usize);
@@ -1374,7 +1374,7 @@ impl Rejection {
         }
     }
 
-    /// `rows[doc]`, which costs more alone than the destination could ever hold, carrying the row.
+    /// As [`Rejection::of`], for `rows[doc]`, which costs more alone than the destination could ever hold.
     pub fn too_large(rows: &[OwnedRecord], doc: usize, reason: impl Into<String>) -> Rejection {
         Rejection {
             kind: RejectionKind::TooLarge,
