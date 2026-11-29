@@ -280,7 +280,7 @@ pub(crate) fn open(
             .with_stall_after(d.stall_after)
             .with_senders_from(
                 make,
-                crate::io::settings::max_in_flight(d.buffer_bytes, c.max_request_bytes),
+                crate::io::settings::max_in_flight(d.buffer_bytes, c.max_request_bytes, RemoteWrite::COPIES),
                 c.in_flight,
             ),
     ))
@@ -1299,6 +1299,13 @@ impl Symbols {
 
 impl Protocol for RemoteWrite {
     type Item = Item;
+
+    const COPIES: usize = 4;
+
+    /// A point's place among its series' points, and its series' place in the request, are counted beside its bytes.
+    fn held(row: &OwnedRecord) -> usize {
+        Row::decode(row.value.as_slice()).map_or(row.value.len(), |decoded| size(&decoded))
+    }
 
     fn name(&self) -> &'static str {
         "prometheus"
@@ -2334,6 +2341,34 @@ mod tests {
             .collect();
         assert_eq!(families, [("x", "first"), ("y", "")]);
         assert_eq!(request.timeseries.len(), 1);
+    }
+
+    /// A delivery unit takes its requests' copies with its rows: each point's place beside its bytes, once per copy.
+    #[test]
+    fn a_delivery_unit_takes_its_requests_copies_of_each_point() {
+        let row = OwnedRecord {
+            value: read(&format!(r#"{{{T},"name":"m","value":1,"attributes":{{"l":"v"}}}}"#))
+                .unwrap()
+                .encode_to_vec(),
+            payload: Payload::RemoteWrite,
+            ..OwnedRecord::default()
+        };
+        let held = RemoteWrite::held(&row);
+        assert_eq!(
+            held,
+            protocol().size(&protocol().item(&row).unwrap(), None),
+            "what it adds to a request"
+        );
+        assert!(
+            held > 4 * row.value.len(),
+            "a small sample holds more than its {} bytes",
+            row.value.len()
+        );
+        let config = ureq::Agent::config_builder().proxy(None).build();
+        let make = || HttpTransport::new("http://unused.invalid", "application/x-protobuf", Vec::new(), &config);
+        let d = crate::io::http::HttpDestinationBuilder::new(protocol()).with_senders_from(make, 1, 1);
+        let cost = crate::io::Destination::sending_cost(&d).expect("a destination that sends requests");
+        assert_eq!(cost(&[row.clone(), row]), 2 * RemoteWrite::COPIES * held);
     }
 
     #[test]

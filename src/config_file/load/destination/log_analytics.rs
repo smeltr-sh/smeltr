@@ -1,5 +1,7 @@
 use super::super::shared::*;
 use super::DestinationSpec;
+use crate::io::http::Protocol as _;
+use crate::io::http_post::Post;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -54,6 +56,7 @@ impl DestinationSpec for LogAnalyticsDestinationDto {
                 tls,
                 in_flight: Some(*in_flight),
                 request_bytes: max_request_bytes.0,
+                copies: Post::COPIES,
                 request_limits: (RequestBytes::MIN, LOG_ANALYTICS_MAX_REQUEST_BYTES),
                 request_what: "a request size",
                 limit_why: "the Logs Ingestion API takes at most 1 MiB in one call",
@@ -88,6 +91,7 @@ impl DestinationSpec for LogAnalyticsDestinationDto {
                     in_flight,
                     max_request_bytes.0,
                     *buffer_bytes,
+                    Post::COPIES,
                 )
             },
             sign_in: to_entra_sign_in(sign_in),
@@ -121,6 +125,6 @@ impl DestinationSpec for LogAnalyticsDestinationDto {
     }
 
     fn buffer_bytes(&self) -> usize {
-        effective_buffer_bytes(self.buffer_bytes, self.max_request_bytes.0)
+        effective_buffer_bytes(self.buffer_bytes, self.max_request_bytes.0, Post::COPIES)
     }
 }

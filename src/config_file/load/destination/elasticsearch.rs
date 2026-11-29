@@ -1,5 +1,7 @@
 use super::super::shared::*;
 use super::DestinationSpec;
+use crate::io::elastic::Elastic;
+use crate::io::http::Protocol as _;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -93,6 +95,7 @@ impl DestinationSpec for ElasticsearchDestinationDto {
                 tls,
                 in_flight: Some(*in_flight),
                 request_bytes: max_bulk_bytes.0,
+                copies: Elastic::COPIES,
                 request_limits: (BulkBytes::MIN, BulkBytes::MAX),
                 request_what: "a bulk size",
                 limit_why: "Elasticsearch refuses a body over its own http.max_content_length, which \
@@ -149,7 +152,7 @@ impl DestinationSpec for ElasticsearchDestinationDto {
                 BulkActionDto::Index => BulkAction::Index,
             },
             id_field: id_field.clone(),
-            in_flight: in_flight.start(affords(*buffer_bytes, max_bulk_bytes.0)),
+            in_flight: in_flight.start(affords(*buffer_bytes, max_bulk_bytes.0, Elastic::COPIES)),
             max_bulk_bytes: max_bulk_bytes.0,
         })
     }
@@ -182,6 +185,6 @@ impl DestinationSpec for ElasticsearchDestinationDto {
     }
 
     fn buffer_bytes(&self) -> usize {
-        effective_buffer_bytes(self.buffer_bytes, self.max_bulk_bytes.0)
+        effective_buffer_bytes(self.buffer_bytes, self.max_bulk_bytes.0, Elastic::COPIES)
     }
 }

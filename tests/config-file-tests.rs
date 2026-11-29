@@ -2022,14 +2022,16 @@ fn the_buffer_decides_how_many_requests_divide_it() {
         let d = &loaded.topology.destinations[0];
         match &d.kind {
             smeltr::io::settings::DestinationKind::Elasticsearch(e) => {
-                smeltr::io::settings::max_in_flight(d.buffer_bytes, e.max_bulk_bytes)
+                let copies = <smeltr::io::elastic::Elastic as smeltr::io::http::Protocol>::COPIES;
+                smeltr::io::settings::max_in_flight(d.buffer_bytes, e.max_bulk_bytes, copies)
             }
             _ => panic!("elasticsearch"),
         }
     };
 
-    assert_eq!(ceiling(64 * mib, 5 * mib), 12, "whole requests only");
-    assert_eq!(ceiling(32 * mib, 5 * mib), 6, "a smaller buffer affords fewer");
+    // A bulk request holds its rows and 4 copies of them, 25 MiB in all.
+    assert_eq!(ceiling(256 * mib, 5 * mib), 10, "whole requests with their copies only");
+    assert_eq!(ceiling(128 * mib, 5 * mib), 5, "a smaller buffer affords fewer");
     assert_eq!(
         ceiling(64 * mib, 64 * mib),
         1,
@@ -2055,7 +2057,7 @@ fn a_destination_that_states_no_buffer_takes_the_default() {
     let loaded = load_str(json).expect("loads");
     assert_eq!(
         loaded.topology.destinations[0].buffer_bytes,
-        64 * 1024 * 1024,
+        256 * 1024 * 1024,
         "one request in flight does not shrink the buffer"
     );
 }
@@ -2450,7 +2452,7 @@ fn a_minimal_splunk_hec_destination_loads_with_the_defaults() {
     assert_eq!(h.endpoint, smeltr::io::settings::Endpoint::Event);
     assert_eq!(h.index.as_deref(), None);
     assert_eq!(h.max_request_bytes, 1024 * 1024);
-    assert_eq!(system.topology.destinations[0].buffer_bytes, 64 * 1024 * 1024);
+    assert_eq!(system.topology.destinations[0].buffer_bytes, 256 * 1024 * 1024);
     assert_eq!(h.in_flight, 4);
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
 }

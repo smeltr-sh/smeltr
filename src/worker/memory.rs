@@ -143,55 +143,59 @@ pub(super) fn source_reserve(kind: &SourceKind) -> Option<usize> {
 /// besides.
 pub const SENDER_BYTES: usize = 6 * 1024 * 1024;
 
-/// What one sender of `destination` holds with its request in flight: [`SENDER_BYTES`], and its request's copies,
-/// each up to the destination's request size. 0 for a destination with no senders. `tests/sender-memory-tests.rs`
-/// measures it.
+/// What one sender of `destination` holds: [`SENDER_BYTES`]. Its request's copies of its rows are counted with the rows,
+/// in their delivery unit's grant (`io::Destination::sending_cost`). 0 for a destination with no senders.
 pub fn sender_bytes(destination: &DestinationConfig) -> usize {
-    senders(destination).map_or(0, |s| s.each)
+    senders(destination).map_or(0, |_| SENDER_BYTES)
 }
 
 /// What the senders of a destination hold: one per request it may have outstanding. 0 for a destination with none.
 pub(super) fn senders_bytes(destination: &DestinationConfig) -> usize {
-    senders(destination).map_or(0, |s| s.most * s.each)
+    senders(destination).map_or(0, |s| s.most * SENDER_BYTES)
 }
 
 /// What the senders a destination starts with hold. A destination sized to the worker's memory holds these whatever
 /// the traffic; each it spawns past them takes its own from its queue's account (`runtime::egress::Egress::charging_senders`).
 pub(super) fn starting_senders_bytes(destination: &DestinationConfig) -> usize {
-    senders(destination).map_or(0, |s| s.start * s.each)
+    senders(destination).map_or(0, |s| s.start * SENDER_BYTES)
 }
 
-/// The senders of a destination that sends requests: the most it may have outstanding, the count it starts with, and
-/// what each holds. `None` for a destination with none.
+/// The senders of a destination that sends requests: the most it may have outstanding and the count it starts with.
+/// `None` for a destination with none.
 struct Senders {
     most: usize,
     start: usize,
-    each: usize,
 }
 
 fn senders(destination: &DestinationConfig) -> Option<Senders> {
-    // A request's copies while it is in flight: the items it carries, which a retry is built from, the body made of
-    // them, and what the body becomes on the way: compressed, or for OTLP and Prometheus, framed from the payloads transform
-    // encoded, grouped by what they came under.
-    let (request_bytes, start, copies) = match &destination.kind {
-        DestinationKind::Elasticsearch(e) => (e.max_bulk_bytes, e.in_flight, 4),
-        DestinationKind::SplunkHec(s) => (s.max_request_bytes, s.in_flight, 3),
-        DestinationKind::Http(h) => (h.max_request_bytes, h.in_flight, 3),
+    let (request_bytes, copies, start) = requests(&destination.kind)?;
+    let most = max_in_flight(destination.buffer_bytes, request_bytes, copies);
+    Some(Senders {
+        most,
+        start: start.clamp(1, most),
+    })
+}
+
+/// A destination of `kind`'s request size, the copies a request makes of its rows, and the senders it starts with.
+/// `None` for a destination that sends no requests.
+fn requests(kind: &DestinationKind) -> Option<(usize, usize, usize)> {
+    use crate::io::http::Protocol;
+    use crate::io::{elastic::Elastic, http_post::Post, otlp::export::Otlp, remote_write::RemoteWrite, splunk::Hec};
+    Some(match kind {
+        DestinationKind::Elasticsearch(e) => (e.max_bulk_bytes, Elastic::COPIES, e.in_flight),
+        DestinationKind::SplunkHec(s) => (s.max_request_bytes, Hec::COPIES, s.in_flight),
+        DestinationKind::Http(h) => (h.max_request_bytes, Post::COPIES, h.in_flight),
         DestinationKind::LogAnalytics(LogAnalyticsDestinationConfig { http, .. }) => {
-            (http.max_request_bytes, http.in_flight, 3)
+            (http.max_request_bytes, Post::COPIES, http.in_flight)
         }
-        DestinationKind::Prometheus(p) => (p.max_request_bytes, p.in_flight, 4),
-        DestinationKind::Otlp(OtlpDestinationConfig { http, .. }) => (http.max_request_bytes, http.in_flight, 4),
+        DestinationKind::Prometheus(p) => (p.max_request_bytes, RemoteWrite::COPIES, p.in_flight),
+        DestinationKind::Otlp(OtlpDestinationConfig { http, .. }) => {
+            (http.max_request_bytes, Otlp::COPIES, http.in_flight)
+        }
         DestinationKind::Kafka(_)
         | DestinationKind::Objects(_)
         | DestinationKind::Iceberg(_)
         | DestinationKind::Delta(_) => return None,
-    };
-    let most = max_in_flight(destination.buffer_bytes, request_bytes);
-    Some(Senders {
-        most,
-        start: start.clamp(1, most),
-        each: SENDER_BYTES + copies * request_bytes,
     })
 }
 
@@ -659,7 +663,7 @@ mod tests {
         let senders = parts.iter().find(|p| p.part == "senders").expect("senders").bytes;
         assert_eq!(
             senders,
-            (max_in_flight(d.buffer_bytes, p.max_request_bytes) * (SENDER_BYTES + 4 * p.max_request_bytes)) as u64
+            (max_in_flight(d.buffer_bytes, p.max_request_bytes, 4) * SENDER_BYTES) as u64
         );
     }
 
@@ -678,9 +682,9 @@ mod tests {
     /// The reserves of the buffers the bundle leaves out: one 4 MiB batch each for Elasticsearch and the object store.
     const RESERVES: usize = 4 * MIB + 4 * MIB + SENDERS;
 
-    /// Elasticsearch's senders: the four it starts with, each with four copies of its 5 MiB bulk request. Those it
-    /// spawns past them borrow from the egress bank.
-    const SENDERS: usize = 4 * (SENDER_BYTES + 4 * 5 * MIB);
+    /// Elasticsearch's senders: the four it starts with. Those it spawns past them borrow from the egress bank, and
+    /// its requests' copies are counted with their rows.
+    const SENDERS: usize = 4 * SENDER_BYTES;
 
     #[test]
     fn the_columnar_budget_and_the_egress_bank_share_what_the_bundle_leaves_half_each() {
@@ -692,7 +696,7 @@ mod tests {
         assert_eq!(fitted.egress, left / 2);
         assert_eq!(
             buffer(&topology, "es"),
-            BufferBytes::DEFAULT,
+            BufferBytes::REQUESTS_DEFAULT,
             "a buffer left out keeps its default, and so its senders"
         );
         assert_eq!(buffer(&topology, "out"), 8 * MIB, "a stated buffer is kept");
@@ -825,7 +829,7 @@ mod tests {
         );
         assert_eq!(
             buffer(&topology, "es"),
-            BufferBytes::DEFAULT,
+            BufferBytes::REQUESTS_DEFAULT,
             "an undelivered destination is not sized"
         );
     }

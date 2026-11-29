@@ -269,6 +269,8 @@ impl Elastic {
 impl Protocol for Elastic {
     type Item = PendingDoc;
 
+    const COPIES: usize = 4;
+
     fn name(&self) -> &'static str {
         "elasticsearch"
     }
@@ -420,7 +422,11 @@ fn sending<T: Transport + 'static>(
             .with_metrics(metrics, d.id)
             .with_max_request_bytes(c.max_bulk_bytes)
             .with_stall_after(d.stall_after)
-            .with_senders_from(make, max_in_flight(d.buffer_bytes, c.max_bulk_bytes), c.in_flight),
+            .with_senders_from(
+                make,
+                max_in_flight(d.buffer_bytes, c.max_bulk_bytes, Elastic::COPIES),
+                c.in_flight,
+            ),
     )
 }
 

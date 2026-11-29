@@ -126,7 +126,7 @@ pub(crate) fn destination_of<P: Protocol>(
         .with_stall_after(d.stall_after)
         .with_senders_from(
             make,
-            crate::io::settings::max_in_flight(d.buffer_bytes, config.max_request_bytes),
+            crate::io::settings::max_in_flight(d.buffer_bytes, config.max_request_bytes, P::COPIES),
             config.in_flight,
         )
 }
@@ -173,6 +173,8 @@ fn content_type(config: &HttpDestinationConfig) -> &'static str {
 
 impl Protocol for Post {
     type Item = Item;
+
+    const COPIES: usize = 3;
 
     fn name(&self) -> &'static str {
         self.name

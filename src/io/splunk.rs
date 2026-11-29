@@ -109,7 +109,7 @@ pub(crate) fn open(
             .with_stall_after(d.stall_after)
             .with_senders_from(
                 make,
-                crate::io::settings::max_in_flight(d.buffer_bytes, c.max_request_bytes),
+                crate::io::settings::max_in_flight(d.buffer_bytes, c.max_request_bytes, Hec::COPIES),
                 c.in_flight,
             ),
     ))
@@ -430,6 +430,8 @@ impl HecAnswer {
 impl Protocol for Hec {
     /// An envelope, or on the raw endpoint a line, without its newline.
     type Item = Vec<u8>;
+
+    const COPIES: usize = 3;
 
     fn name(&self) -> &'static str {
         "splunk"

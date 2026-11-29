@@ -168,6 +168,17 @@ pub trait Protocol: Clone + Send + 'static {
     /// What one row becomes, kept until the service confirms it: a retry is rebuilt from the items that failed.
     type Item: Clone + Send + 'static;
 
+    /// How many copies of its rows a request holds while it is in flight, each up to what the rows add to it: the
+    /// items a retry is built from, the body made of them, and what the body becomes on the way, compressed or framed.
+    /// `tests/sender-memory-tests.rs` measures it.
+    const COPIES: usize;
+
+    /// What `row` adds to a request at most, read without making its item: the rows are counted before a sender takes
+    /// them.
+    fn held(row: &OwnedRecord) -> usize {
+        row.value.len()
+    }
+
     /// Names the service in errors and refusals.
     fn name(&self) -> &'static str;
 
@@ -654,6 +665,13 @@ impl<P: Protocol, T: Transport> Destination for HttpDestination<P, T> {
 
     fn lend(&mut self, lender: std::sync::Arc<dyn crate::io::Lender>) {
         self.pool.lend_senders(lender);
+    }
+
+    /// The copies a request makes of its rows.
+    fn sending_cost(&self) -> Option<crate::io::SendingCost> {
+        Some(Arc::new(|rows: &[OwnedRecord]| {
+            P::COPIES * rows.iter().map(P::held).sum::<usize>()
+        }))
     }
 
     fn poll_completions(&mut self) -> Result<Vec<BatchCompletion>, IoError> {

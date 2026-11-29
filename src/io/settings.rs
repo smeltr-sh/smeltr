@@ -322,10 +322,16 @@ pub struct DestinationConfig {
 }
 
 /// The most requests a destination that sends them may have outstanding at once: as many whole requests of
-/// `request_bytes` as its `buffer_bytes` holds, and never more senders than one destination may own. Its `in_flight`
-/// is where pacing starts; this is where it stops.
-pub fn max_in_flight(buffer_bytes: usize, request_bytes: usize) -> usize {
-    (buffer_bytes / request_bytes.max(1)).clamp(1, MAX_SENDERS)
+/// `request_bytes`, each with the `copies` it makes of its rows, as its `buffer_bytes` holds, and never more senders
+/// than one destination may own. Its `in_flight` is where pacing starts; this is where it stops.
+pub fn max_in_flight(buffer_bytes: usize, request_bytes: usize, copies: usize) -> usize {
+    (buffer_bytes / request_held(request_bytes, copies).max(1)).clamp(1, MAX_SENDERS)
+}
+
+/// What a request of `request_bytes` holds in its destination's buffer while it is in flight: its rows, and the
+/// `copies` it makes of them.
+pub fn request_held(request_bytes: usize, copies: usize) -> usize {
+    request_bytes.saturating_mul(1 + copies)
 }
 
 /// Every DLQ a refusal at `dest` can reach, given each destination's own list: its DLQs, theirs, and so on, each once,

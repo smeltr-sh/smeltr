@@ -471,7 +471,11 @@ fn settle(json: &str, secrets: &HeldSecrets, taken: Option<&Taken>) -> Result<Re
         .with_stall_after(destination.stall_after)
         .with_senders_from(
             store,
-            max_in_flight(destination.buffer_bytes, c.max_request_bytes),
+            max_in_flight(
+                destination.buffer_bytes,
+                c.max_request_bytes,
+                <RemoteWrite as smeltr::io::http::Protocol>::COPIES,
+            ),
             c.in_flight,
         );
     let sample = br#"{"time":"2026-10-11T18:00:00Z","name":"up","value":1,"attributes":{"job":"api"}}"#;
