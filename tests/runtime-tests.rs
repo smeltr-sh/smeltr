@@ -3035,8 +3035,8 @@ fn a_refusal_of_an_unmatched_record_is_salvaged_to_the_destinations_dlq() {
     }
 }
 
-/// A DLQ that takes some of a delivery unit and must be sent the rest again counts as salvaged every row it took,
-/// on either answer.
+/// When a DLQ takes some of a delivery unit and must be sent the rest again, every row it took is counted salvaged:
+/// those it took first, and those it takes when sent again.
 #[test]
 fn rows_a_dlq_takes_before_a_partial_failure_are_counted_salvaged() {
     let src = FakeSource::new([record("a", 0, 0), record("b", 1, 0)]);
@@ -4013,7 +4013,8 @@ fn drain_sends_a_batch_parked_for_room() {
     let src = FakeSource::new([record("a", 0, 0), record("b", 1, 0)]);
     let mut w = worker(plain_route(), vec![pipeline(0, vec![])], &src);
     let dest = FakeDestination::new();
-    // The first batch's sends fail for a while, holding the queue's one unit of room while the second waits for it.
+    // The first batch's sends fail for a while, holding the queue's room for one delivery unit while the second waits
+    // for it.
     dest.fail_next_sends(3);
     let stage = Egress::start(
         DestId::new(0),

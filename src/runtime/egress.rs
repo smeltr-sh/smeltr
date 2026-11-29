@@ -1202,8 +1202,8 @@ fn note_queue_budget(metrics: &MetricsHandle, id: DestId, queue: &Queue) {
     );
 }
 
-/// Count the rows `delivered` marks, and their bytes, as delivered: the destination acknowledged them. A row it refused
-/// or has yet to deliver is not counted. A salvaged row is counted salvaged here, once the dead-letter destination
+/// Counts the rows `delivered` marks, and their bytes, as delivered: the destination acknowledged them. A row it
+/// refused or has not yet acknowledged is not counted. A row salvaged to the DLQ is counted salvaged here, once the DLQ
 /// takes it.
 fn note_delivered(metrics: &MetricsHandle, id: DestId, rows: &[OwnedRecord], delivered: &[bool]) {
     let label = id.to_string();
