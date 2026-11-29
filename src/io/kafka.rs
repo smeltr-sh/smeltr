@@ -3266,7 +3266,7 @@ mod tests {
             &destination(KafkaDestinationConfig {
                 payload: crate::plan::config::Payload::Record,
                 compression: crate::io::settings::Compression::None,
-                acks: crate::io::settings::Acks::All,
+                delivery: KafkaDelivery::Acks(crate::io::settings::Acks::All),
                 brokers: mock.bootstrap_servers(),
                 default_topic: topics[0].clone(),
                 service: crate::io::settings::KafkaService::Kafka,
