@@ -640,6 +640,9 @@ const RUN_LIMIT: Duration = Duration::from_secs(20 * 60);
 /// Records the check sends each engine.
 const CHECK_ROWS: u64 = 20_000;
 
+/// The broker every Kafka row runs against.
+const KAFKA_IMAGE: &str = "apache/kafka:4.4.0";
+
 /// The password the sender presents to engines that take a user and password, as `BASIC` carries it.
 const PASSWORD: &str = RECEIVER_TOKEN;
 
@@ -880,7 +883,7 @@ impl Broker {
                         "-e",
                         "KAFKA_SOCKET_SEND_BUFFER_BYTES=-1",
                     ])
-                    .arg("apache/kafka:4.4.0");
+                    .arg(KAFKA_IMAGE);
                 Container::run(docker, &name, None)
             })
             .collect();
@@ -1334,6 +1337,7 @@ fn start(engine: Engine, w: &Workload, run: &str, cpus: &[usize], ends: &Ends) -
     Running { container, push }
 }
 
+mod results;
 mod suricata;
 
 /// Logstash's pipeline and settings, as its performance tuning guide sets them for throughput.
@@ -1778,10 +1782,7 @@ const SAMPLE: usize = 20;
 /// made, under `target/engine-speed/published/{pipeline}/{transport}/{engine}`.
 fn publish(engine: Engine, w: &Workload, run: &str, transport: Transport, made: &[Value]) {
     let from = repo().join("target/engine-speed").join(run);
-    let to = (repo().join("target/engine-speed/published"))
-        .join(w.name)
-        .join(transport.label())
-        .join(engine.label());
+    let to = published_dir(w, transport, engine);
     let _ = std::fs::remove_dir_all(&to);
     std::fs::create_dir_all(&to).unwrap();
     let files = [
@@ -1801,20 +1802,39 @@ fn publish(engine: Engine, w: &Workload, run: &str, transport: Transport, made: 
     std::fs::write(to.join("made.ndjson"), lines(&mut made.iter().take(SAMPLE).cloned())).unwrap();
 }
 
+/// Where `publish` keeps what an engine ran with for the row of `w` over `transport`.
+fn published_dir(w: &Workload, transport: Transport, engine: Engine) -> PathBuf {
+    (repo().join("target/engine-speed/published"))
+        .join(w.name)
+        .join(transport.label())
+        .join(engine.label())
+}
+
 /// What a row cost, between the end of its warm-up and its last record.
-#[derive(Clone)]
+#[derive(Clone, Debug, serde::Serialize)]
 struct Timed {
     /// Input records a second.
+    #[serde(rename = "records_per_sec")]
     rows_per_sec: f64,
     /// Cores the container used, on average.
+    #[serde(rename = "threads_used")]
     cpu: f64,
     /// The most memory the container held, from its start.
+    #[serde(rename = "peak_bytes")]
     peak: u64,
     /// Cores the service at the other end used, on average: the broker under Kafka, or a store.
+    #[serde(rename = "service_cores")]
     broker: f64,
     /// How busy the harness's cores were, the broker's included: near 100%, the harness, not the engine, set the
     /// row's speed.
+    #[serde(rename = "harness_busy")]
     harness: f64,
+    /// Documents delivered while the clock ran.
+    documents: u64,
+    /// How long the clock ran.
+    seconds: f64,
+    /// Documents delivered in the whole run, each once: every one the pipeline makes of the records the engine took.
+    delivered: u64,
 }
 
 /// A row faster than this share of the harness's ceiling ([`ceiling`]) may be the harness's speed rather than the
@@ -1991,12 +2011,15 @@ fn time(
     wait_for(run, (docs + window).min(most), count, &mut each);
     let wall = at.elapsed().as_secs_f64();
     let (docs, (cpu_after, peak)) = (count() - docs, running.container.usage());
-    let timed = Timed {
+    let mut timed = Timed {
         rows_per_sec: docs as f64 / kept / wall,
         cpu: (cpu_after - cpu) / wall,
         peak,
         broker: (peer(broker) - b_cpu) / wall,
         harness: 1.0 - (idle(rest) - idle_before) / wall / rest.len() as f64,
+        documents: docs,
+        seconds: wall,
+        delivered: 0,
     };
     // Every record the engine took is delivered once: the count holds no loss and no duplicate.
     let want = match &sender {
@@ -2019,6 +2042,7 @@ fn time(
     wait_for(&format!("{run} delivering the rest"), want, count, &mut each);
     std::thread::sleep(Duration::from_secs(2));
     assert_eq!(count(), want, "{run}: records delivered, against records taken");
+    timed.delivered = want;
     timed
 }
 
@@ -2219,6 +2243,9 @@ fn speed() {
         }
     }
     println!("\n{}", table(&cases, &engines, &counts, &timed, &refused, &ceilings));
+    let results = results::collect(&engines, &cases, &timed, &refused, &ceilings);
+    std::fs::write(results::path(), serde_json::to_string_pretty(&results).unwrap()).unwrap();
+    println!("results: {}", results::path().display());
     let failed = timed.iter().filter(|t| t.3.is_err()).count() + refused.len();
     assert_eq!(
         failed, 0,
