@@ -100,7 +100,7 @@
       "least": "its `bufferBytes`, or one batch without it",
       "most": "the shared memory for destinations",
       "each": "destination",
-      "what": "Rows not yet delivered. A Kafka destination also counts its client's copies of them. Its `bufferBytes` is reserved for it, or one batch without it. More borrows from the shared memory for destinations."
+      "what": "Rows not yet delivered, and the copies of them on their way. A Kafka destination counts its client's copies. Every other destination here counts the copies each request makes of its rows, each at the rows' own size: four for Elasticsearch, OTLP and Prometheus remote_write, and three for the others. Its `bufferBytes` is reserved for it, or one batch without it. More borrows from the shared memory for destinations."
     },
     {
       "id": "senders",
@@ -108,7 +108,7 @@
       "kinds": ["elasticsearch", "splunkHec", "http", "logAnalytics", "otlp", "prometheus"],
       "least": "6 MiB",
       "each": "request it starts sending at once, `inFlight`",
-      "what": "Each request on its way: its connection, and three or four copies of the request, each up to `maxRequestBytes` (`maxBulkBytes` for Elasticsearch)."
+      "what": "Each request on its way: its sender's thread and connection. The request's copies of its rows are counted in the queue."
     },
     {
       "id": "objectBuffer",
