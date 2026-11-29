@@ -2694,7 +2694,7 @@ fn a_requests_records_are_counted_polled_as_unmatched_counts_them() {
     on_exception.answers[smeltr::core::error::ExceptionKind::Unmatched.index()] = smeltr::plan::config::Answer::Drop;
     let topology = smeltr::topology::compile_topology_with(&[], &[], on_exception, &metas).expect("topology compiles");
     let metrics = Arc::new(Metrics::new());
-    let mut worker = smeltr::runtime::Worker::new(
+    let mut worker = crate::harness::tick::TickDriver::new(
         SourceId::new(0),
         prometheus_receiver_reading(at, 1 << 20),
         topology,
