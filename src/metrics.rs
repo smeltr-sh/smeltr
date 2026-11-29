@@ -185,25 +185,44 @@ impl Metrics {
         if delta == 0 {
             return;
         }
-        self.counter(name, labels).add(delta);
+        self.with_counter(name, labels, |c| c.add(delta));
     }
 
     /// The handle to counter `name{labels}`, starting the series at 0 if nothing has written it. On a name already
     /// used as another kind, a handle to no series, whose writes no reader sees, as [`Metrics::incr`] degrades.
     pub(crate) fn counter(&self, name: &'static str, labels: &[(&'static str, &str)]) -> Counter {
-        let key = MetricKey::new(name, labels);
-        match self.values.lock().entry(key).or_insert_with(Series::counter) {
-            Series::Counter(c) => c.clone(),
-            Series::FloatCounter(_) | Series::Gauge(_) => Counter::default(),
-        }
+        let mut handle = Counter::default();
+        self.with_counter(name, labels, |c| handle = c.clone());
+        handle
     }
 
     /// [`Metrics::counter`] for a total that is not a whole number.
     pub(crate) fn float_counter(&self, name: &'static str, labels: &[(&'static str, &str)]) -> FloatCounter {
+        let mut handle = FloatCounter::default();
+        self.with_float_counter(name, labels, |c| handle = c.clone());
+        handle
+    }
+
+    /// Run `write` on counter `name{labels}` under the lock, starting the series at 0 if nothing has written it. A
+    /// write that keeps no handle needs no clone of the counter, so none is made. `write` is not run for a name
+    /// already used as another kind.
+    fn with_counter(&self, name: &'static str, labels: &[(&'static str, &str)], write: impl FnOnce(&Counter)) {
         let key = MetricKey::new(name, labels);
-        match self.values.lock().entry(key).or_insert_with(Series::float_counter) {
-            Series::FloatCounter(c) => c.clone(),
-            Series::Counter(_) | Series::Gauge(_) => FloatCounter::default(),
+        if let Series::Counter(c) = self.values.lock().entry(key).or_insert_with(Series::counter) {
+            write(c);
+        }
+    }
+
+    /// [`Metrics::with_counter`] for a total that is not a whole number.
+    fn with_float_counter(
+        &self,
+        name: &'static str,
+        labels: &[(&'static str, &str)],
+        write: impl FnOnce(&FloatCounter),
+    ) {
+        let key = MetricKey::new(name, labels);
+        if let Series::FloatCounter(c) = self.values.lock().entry(key).or_insert_with(Series::float_counter) {
+            write(c);
         }
     }
 
@@ -211,7 +230,7 @@ impl Metrics {
     /// below what it holds changes nothing, so the counter never falls. A no-op on a name already used as another
     /// kind.
     pub(crate) fn count_to(&self, name: &'static str, labels: &[(&'static str, &str)], total: u64) {
-        self.counter(name, labels).raise_to(total);
+        self.with_counter(name, labels, |c| c.raise_to(total));
     }
 
     /// Add `seconds` to `name{labels}`, as [`Metrics::incr`] adds a whole number. A no-op on a name already used as
@@ -220,13 +239,13 @@ impl Metrics {
         if seconds == 0.0 {
             return;
         }
-        self.float_counter(name, labels).add(seconds);
+        self.with_float_counter(name, labels, |c| c.add(seconds));
     }
 
     /// Start counter `name{labels}` at 0 if nothing has written it, so it reports 0 rather than nothing until it first
     /// moves. Once, where the series is known to exist: a thread's start, not its hot path.
     fn start(&self, name: &'static str, labels: &[(&'static str, &str)]) {
-        self.counter(name, labels);
+        self.with_counter(name, labels, |_| {});
     }
 
     /// Set `name{labels}` to `value`, overwriting whatever was there.
