@@ -3,6 +3,8 @@
 //! text a parse step reads those fields out of. The same eval runs after either, and both make the same documents.
 //! `cargo test --profile optimized --test record-cost -- --ignored --nocapture`.
 
+mod certs;
+mod harness;
 mod panos;
 mod reference;
 
@@ -10,13 +12,14 @@ use smeltr::sync::Mutex;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::harness::tick::TickDriver;
 use smeltr::core::buffer::MemoryBudget;
 use smeltr::core::column::DataType;
 use smeltr::io::settings::SourceMetas;
 use smeltr::io::{CommitMap, IoError, RecordChunk, RecordObject, Source, SourceRecord};
 use smeltr::metrics::{Metrics, MetricsHandle};
 use smeltr::plan::fields::SourceMeta;
-use smeltr::runtime::{DestinationTarget, Worker};
+use smeltr::runtime::DestinationTarget;
 use smeltr::topology::compile_topology_with;
 
 const ROWS: u64 = 400_000;
@@ -118,7 +121,7 @@ fn time(bundle: &str, source: Box<dyn Source>, meta: SourceMeta) -> (f64, refere
         on_reject: system.topology.destinations[0].on_reject.clone(),
         placement: Some(smeltr::plan::fields::Placement::Topic),
     }];
-    let mut worker = Worker::new(
+    let mut worker = TickDriver::new(
         system.topology.sources[0].id,
         source,
         topology,

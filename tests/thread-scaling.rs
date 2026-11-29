@@ -3,6 +3,8 @@
 //! side by side. A host whose hyperthreads help moves more rows at every hardware thread than at every core; one
 //! whose siblings fight moves fewer.
 
+mod certs;
+mod harness;
 mod panos;
 mod reference;
 

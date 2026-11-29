@@ -14,6 +14,10 @@
 //! `topic/n` sends through n relays, one of them down, so it loses every nth record.
 //! `tools/screenshots` runs it.
 
+#[path = "../tests/certs/mod.rs"]
+mod certs;
+#[path = "../tests/harness/mod.rs"]
+mod harness;
 #[path = "../tests/panos/mod.rs"]
 mod panos;
 #[path = "../tests/reference/mod.rs"]

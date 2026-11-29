@@ -40,8 +40,8 @@
   <pre><code>{@html highlight(json(examples.s3SqsSource))}</code></pre>
   <ProductScreenshot
     source="s3-sqs-source-form"
-    height={2100}
-    crop={{ x: 608, y: 512, width: 1664, height: 1076 }}
+    height={2600}
+    crop={{ x: 608, y: 446, width: 1664, height: 1708 }}
     alt="The S3 via SQS form on the Sources page: id bucket-logs, its queue URL, framing lines."
     caption="The same source on the Sources page."
   />

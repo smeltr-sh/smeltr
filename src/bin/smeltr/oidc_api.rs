@@ -38,6 +38,7 @@ use smeltr::leader::store::{Actor, OidcSignIn, SecretSave, Store, StoreError};
 use smeltr::leader::{accounts, blocking};
 
 use crate::accounts_api::unprintable;
+use crate::auth_api::bounded;
 use crate::gate::{Auth, store_unavailable_because};
 
 pub const ENABLED_KEY: &str = "oidc.enabled";
@@ -478,7 +479,8 @@ pub async fn callback(State(auth): State<Auth>, headers: HeaderMap, Query(query)
     if presented.map(|b| smeltr::leader::auth::hash_secret(&b)).as_deref() != Some(flow.binding.as_str()) {
         return back_to_gui(&auth, Ended::Expired, Some(state));
     }
-    // Recorded only now, for a flow this browser started, so an unauthenticated caller cannot fill the audit log.
+    // Said only for a flow this browser started. Anyone can start one, so a refusal here costs what any refused
+    // request costs: a log line.
     let refused = |target: &str| {
         accounts::record(
             auth.store.as_ref(),
@@ -818,16 +820,6 @@ fn fit_login(claims: &oidc::Claims) -> Option<String> {
         .find(|s| !s.is_empty())
 }
 
-/// Text a caller chose, short enough for a log line or an audit row.
-fn bounded(text: &str) -> String {
-    const MOST: usize = 64;
-    if text.len() <= MOST {
-        return text.to_string();
-    }
-    let cut = (0..=MOST).rev().find(|i| text.is_char_boundary(*i)).unwrap_or(0);
-    format!("{}...", &text[..cut])
-}
-
 // -- settings -----------------------------------------------------------------
 
 #[derive(serde::Serialize)]
@@ -891,8 +883,8 @@ pub async fn get_settings(State(auth): State<Auth>) -> Envelope<OidcSettings> {
 /// The most a client id or claim name may be. Far beyond any provider's, and short enough to show.
 const MOST_TEXT: usize = 256;
 
-/// `PUT /api/settings/oidc`. Recorded with who set it and what changed, in the transaction that sets it; the client
-/// secret is sealed before it is stored.
+/// `PUT /api/settings/oidc`. Recorded with who set it and what changed, once the transaction that sets it commits; the
+/// client secret is sealed before it is stored.
 ///
 /// Turning sign-in on reads the provider and its keys first, so a setting that cannot work is refused here rather
 /// than at the next person's sign-in.
@@ -967,21 +959,14 @@ async fn write_settings(auth: &Auth, actor: Actor, request: PutSettings) -> Enve
         claim => claim,
     };
     let secret_moved = secret.held(was.client_secret.as_deref()) != was.client_secret.as_deref();
-    let changed: Vec<&str> = [
+    let what = accounts::changed(&[
         (request.enabled && !was.enabled, "turned on"),
         (!request.enabled && was.enabled, "turned off"),
         (issuer != was.issuer, "issuer"),
         (client_id != was.client_id, "client id"),
         (secret_moved, "client secret"),
         (claim_now != was.groups_claim, "groups claim"),
-    ]
-    .into_iter()
-    .filter_map(|(moved, name)| moved.then_some(name))
-    .collect();
-    let what = match changed.is_empty() {
-        true => "nothing".to_string(),
-        false => changed.join(", "),
-    };
+    ]);
     let event = accounts::event_for(&actor, "oidc-change", &what, "ok");
     let store = auth.store.clone();
     let written = blocking(move || {
