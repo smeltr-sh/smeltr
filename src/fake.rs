@@ -150,6 +150,8 @@ struct DestinationState {
     flushes: usize,
     fail_sends: usize,
     reject: bool,
+    /// Whether what it rejects it calls too large, not refused.
+    too_large: bool,
     flush_rejections: Vec<Rejection>,
     fail_flushes: usize,
 }
@@ -353,6 +355,12 @@ impl FakeDestination {
         st.reject = true;
     }
 
+    /// Reject the next `n` records sent as costing more alone than the destination could ever hold.
+    pub fn reject_next_sends_as_too_large(&self, n: usize) {
+        self.reject_next_sends(n);
+        self.0.lock().too_large = true;
+    }
+
     /// Refuse these positions of the next batch once it is flushed, as a batched acknowledgment does.
     pub fn reject_on_flush(&self, docs: &[usize]) {
         self.0.lock().flush_rejections = docs
@@ -392,7 +400,9 @@ impl Destination for FakeDestination {
                 }
                 if st.fail_sends > 0 {
                     st.fail_sends -= 1;
-                    if st.reject {
+                    if st.reject && st.too_large {
+                        rejections.push(Rejection::too_large(&rows, i, "fake destination: record too large"));
+                    } else if st.reject {
                         rejections.push(Rejection::of(&rows, i, "fake destination: record refused"));
                     } else {
                         failed = Some(IoError::transient("fake destination: send failed"));

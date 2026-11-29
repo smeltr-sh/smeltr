@@ -306,11 +306,13 @@ impl MemoryGrant {
             .accounts
             .get(&self.account.id)
             .expect("an account is open while it has grants");
-        let lends = state.lendable(bank.capacity).saturating_sub(state.lent).min(
-            state
-                .share(self.account.id, bank.capacity)
-                .saturating_sub(account.borrowed),
-        );
+        // The grant with the bank's turn borrows past its share: the accounts waiting for that turn cannot free it.
+        let share = match state.growing_past == Some(self.id) {
+            true => state.lendable(bank.capacity),
+            false => state.share(self.account.id, bank.capacity),
+        };
+        let lends =
+            (state.lendable(bank.capacity).saturating_sub(state.lent)).min(share.saturating_sub(account.borrowed));
         let borrowed = bytes.min(lends);
         let of_reserve = bytes - borrowed;
         let reserves = of_reserve == 0
@@ -494,6 +496,25 @@ mod tests {
         drop(first);
         assert!(second.try_grow(4).unwrap(), "the turn was let go");
         drop(lent);
+    }
+
+    /// The grant growing past its reserve borrows past its share, though another account waits for the bank: that
+    /// account waits for this grant's turn, so neither would move.
+    #[test]
+    fn the_grant_with_the_bank_s_turn_grows_past_its_share() {
+        let bank = MemoryBank::new(100);
+        let (a, b) = (bank.open(10), bank.open(10));
+        let mut first = a.grant();
+        assert!(first.try_grow(50).unwrap());
+        let mut second = b.grant();
+        assert!(second.try_grow(10).unwrap(), "of its own reserve");
+        assert!(!second.try_grow(1).unwrap(), "the bank's turn is the first grant's");
+        assert!(
+            first.try_grow(20).unwrap(),
+            "past its share of the 80 the bank lends, with 20 still free"
+        );
+        drop(first);
+        assert!(second.try_grow(1).unwrap(), "the turn was let go");
     }
 
     #[test]

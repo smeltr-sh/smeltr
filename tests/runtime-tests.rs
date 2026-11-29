@@ -3917,6 +3917,34 @@ fn a_batch_waiting_for_room_is_handed_over_without_running_again() {
     );
 }
 
+/// A batch handed over in parts waits for room for the part that found none, not for the rest of the batch too: that
+/// could be more than the destination ever holds, and the batch would be taken again at once rather than wait.
+#[test]
+fn a_batch_handed_over_in_parts_waits_for_room_for_its_next_part() {
+    let dest = AsyncDestination::new();
+    let src = FakeSource::new((0..5).map(|i| record("a", i, 0)));
+    let mut stage = Egress::start(
+        DestId::new(0),
+        "d",
+        Box::new(dest.clone()),
+        Duration::from_secs(5),
+        2 * unit_bytes(&["a"]),
+        MetricsHandle::new(Arc::new(Metrics::new()), "test"),
+    );
+    let mut w = worker(plain_route(), vec![pipeline(0, vec![])], &src);
+    w.add_destination(target(DestId::new(0), stage.handle()));
+
+    for _ in 0..5 {
+        let _ = w.tick(5, 1 << 20, Duration::from_millis(1));
+    }
+    assert_eq!(dest.sent(), 2, "the first part fills the queue");
+    assert_eq!(
+        counter(&w, "smeltr_batches_waiting_for_room_total", &[("source", "0")]),
+        Some(1),
+        "the batch waits once, not once a tick"
+    );
+}
+
 /// The bytes the one delivery unit a batch of `raws` makes through a plain route holds: what a queue that holds exactly
 /// one is sized to.
 fn unit_bytes(raws: &[&str]) -> usize {

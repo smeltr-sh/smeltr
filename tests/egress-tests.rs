@@ -934,6 +934,35 @@ fn a_blocking_destination_holds_its_refusals_and_sends_them_again() {
     );
 }
 
+/// A destination set to block holds what it refuses, but not a row too large for it: that would be refused every time
+/// it went again, so it goes back with the batch's completion, for its `Unprocessable` answer.
+#[test]
+fn a_blocking_destination_passes_a_row_too_large_back() {
+    let dest = FakeDestination::new();
+    dest.reject_next_sends_as_too_large(1);
+    let mut egress = Egress::start(
+        DestId::new(0),
+        "d",
+        Box::new(dest.clone()),
+        timeout(),
+        BUDGET,
+        metrics(),
+    )
+    .holding_refusals();
+    let mut h = egress.handle();
+    hand(
+        &mut h,
+        3,
+        &[OutgoingRecord::new(b"large"), OutgoingRecord::new(b"taken")],
+    );
+
+    let done = completions_within(&mut h, timeout());
+    assert_eq!(done.len(), 1, "done, not held");
+    let kinds: Vec<_> = done[0].rejections.iter().map(|r| r.kind).collect();
+    assert_eq!(kinds, [smeltr::io::RejectionKind::TooLarge]);
+    assert!(h.take_held().is_empty(), "nothing is held");
+}
+
 /// A DLQ answers for what it refuses with its own policy, what it was sent in salvage included: set to block, it
 /// holds a salvaged row like any other.
 #[test]

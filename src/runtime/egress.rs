@@ -874,8 +874,9 @@ fn finish(
         refused = rejections.len(),
         "a destination is done with a batch"
     );
-    let (kept, passed): (Vec<Rejection>, Vec<Rejection>) =
-        rejections.into_iter().partition(|r| holds && r.record.is_some());
+    // A row too large for the destination would be refused every time it is sent again: its answer is `Unprocessable`.
+    let (kept, passed): (Vec<Rejection>, Vec<Rejection>) = (rejections.into_iter())
+        .partition(|r| holds && r.kind == crate::io::RejectionKind::Refused && r.record.is_some());
     carried.extend(passed);
     if kept.is_empty() {
         report(

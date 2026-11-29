@@ -351,18 +351,16 @@ impl Transform {
             };
             let mut these = rows.remove(&dest_id).unwrap_or_default();
             let stall_after = self.destinations[i].destination.stall_after();
-            // The room the batch waited on was taken on its first destination, for these rows.
-            let mut taken = room
-                .take()
-                .filter(|r| at == 0 && r.bytes == crate::io::held_bytes(&these))
-                .map(|r| r.grant);
+            // The room the batch waited on was taken on its first destination, for these rows or, when they go in
+            // parts, for the first part.
+            let mut taken = room.take().filter(|_| at == 0);
             // The rows past the part handed over now, where they go in parts.
             let mut rest: Vec<OwnedRecord> = Vec::new();
             loop {
                 let bytes = crate::io::held_bytes(&these);
                 // A batch with nothing for a destination is still handed over, so that it completes there.
-                let room = match taken.take() {
-                    Some(grant) => Ok(Some(grant)),
+                let room = match taken.take_if(|r| r.bytes == bytes) {
+                    Some(r) => Ok(Some(r.grant)),
                     None if these.is_empty() => Ok(Some(MemoryGrant::nothing())),
                     None => self.destinations[i].destination.try_take(bytes),
                 };
@@ -374,9 +372,11 @@ impl Transform {
                     // made again cheaply.
                     Ok(None) => {
                         these.append(&mut rest);
+                        // The room this part needs, not the rest's too: that could be more than the destination ever
+                        // holds, and the wait would end at once.
                         let waiting = Waiting {
                             dest: dest_id,
-                            bytes: crate::io::held_bytes(&these),
+                            bytes,
                             since: waiting_since.unwrap_or_else(std::time::Instant::now),
                             stall_after,
                             hold_reported: false,
