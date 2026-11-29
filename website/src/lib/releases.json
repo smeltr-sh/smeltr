@@ -155,7 +155,7 @@
           },
           {
             "text": "The leader logs \"an issue began\" and \"an issue cleared\" once for each \"Worker group not deployed\", \"Deployed config does not load\" and \"Not deploying its target\" warning, where it logged each twice. For \"Senders below normal\", it logs those lines once for the warning, and no longer again for each sender the warning names.",
-            "prs": []
+            "prs": [1107]
           }
         ]
       },
