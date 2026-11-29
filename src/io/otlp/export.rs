@@ -372,6 +372,7 @@ mod tests {
                 address: crate::io::settings::Address::new("http://collector:4318"),
                 body: Default::default(),
                 payload: Payload::Record,
+                newlines: crate::io::settings::Newlines::Escape,
                 compression: crate::io::settings::Compression::None,
                 headers: Vec::new(),
                 credentials: Vec::new(),

@@ -1835,9 +1835,9 @@ pub(super) fn check_objects(id: &str, o: &ObjectSettingsDto, url: &str, tls: &Tl
         &o.field,
         errors,
     );
-    if o.newlines.is_some() && o.format != ObjectFormatDto::Bytes {
+    if o.newlines.is_some() && !matches!(o.format, ObjectFormatDto::Text | ObjectFormatDto::Bytes) {
         errors.at("newlines").push(format!(
-            "destination {id:?} names newlines, which only the \"bytes\" format reads"
+            "destination {id:?} names newlines, which only the \"text\" and \"bytes\" formats read"
         ));
     }
     if o.variant.is_some() && o.format != ObjectFormatDto::Parquet {
@@ -2888,6 +2888,7 @@ pub(super) fn to_http_core(
         address,
         body: RequestBody::default(),
         payload: Payload::Record,
+        newlines: Newlines::Escape,
         compression: crate::io::settings::Compression::None,
         headers: Vec::new(),
         credentials: Vec::new(),
@@ -2943,6 +2944,14 @@ pub(super) fn effective_buffer_bytes(stated: Option<BufferBytes>, request_bytes:
     }
 }
 
+/// What `newlines` names, where absent is `escape`.
+pub(super) fn to_newlines(newlines: Option<NewlinesDto>) -> Newlines {
+    match newlines {
+        None | Some(NewlinesDto::Escape) => Newlines::Escape,
+        Some(NewlinesDto::Refuse) => Newlines::Refuse,
+    }
+}
+
 pub(super) fn to_objects(cloud: Cloud, o: &ObjectSettingsDto, settings: &CloudSettingsDto) -> DestinationKind {
     DestinationKind::Objects(ObjectsDestinationConfig {
         cloud,
@@ -2957,13 +2966,11 @@ pub(super) fn to_objects(cloud: Cloud, o: &ObjectSettingsDto, settings: &CloudSe
             ObjectFormatDto::Csv => ObjectFormat::Csv,
             ObjectFormatDto::Bytes => ObjectFormat::Bytes {
                 field: bytes_field(&o.field).into(),
-                newlines: match o.newlines {
-                    None | Some(NewlinesDto::Escape) => Newlines::Escape,
-                    Some(NewlinesDto::Refuse) => Newlines::Refuse,
-                },
+                newlines: to_newlines(o.newlines),
             },
             ObjectFormatDto::Text => ObjectFormat::Text {
                 field: text_field(&o.field).into(),
+                newlines: to_newlines(o.newlines),
             },
         },
         compression: o.compression.to_plan(o.compression_level, o.format.compressor()),

@@ -134,6 +134,7 @@ fn destination(to: SocketAddr, signal: Signal, compression: Compression) -> Otlp
             address: Address::new(format!("http://{to}")),
             body: Default::default(),
             payload: Payload::Record,
+            newlines: Default::default(),
             compression,
             headers: vec![("Authorization".into(), "Bearer s3cret".into())],
             credentials: Vec::new(),

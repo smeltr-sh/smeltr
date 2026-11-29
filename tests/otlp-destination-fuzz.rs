@@ -807,6 +807,7 @@ fn fuzz_one(seed: u64, receivers: &mut [Ends], coverage: &mut Coverage) -> Resul
             address: Address::new("http://collector:4318"),
             body: Default::default(),
             payload: Payload::Record,
+            newlines: Default::default(),
             compression: if gzip {
                 Compression::Gzip(GzipLevel::Igzip(IgzipLevel::DEFAULT))
             } else {

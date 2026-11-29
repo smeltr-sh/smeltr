@@ -1,5 +1,6 @@
 //! The HTTP destination, as a [`Protocol`] over the HTTP core (`io::http`): each batch POSTed to one URL, its rows as
-//! lines, as a JSON array, or one row per request. Bytes go as they are one per request, and as base64 in a batch. Any 2xx lands every row the request carried.
+//! lines, as a JSON array, or one row per request, framed as the file destination frames them (`io::lines`). Bytes go
+//! as they are one per request, and as base64 in a batch. Any 2xx delivers every row the request carried.
 //!
 //! What an answer means is fixed rather than configured, since nearly every intake means the same by it:
 //!
@@ -16,12 +17,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use super::http::{
     HttpDestination, HttpDestinationBuilder, HttpTransport, Outcome, Protocol, Response, push_json_string,
 };
+use super::lines::{Joiner, one_line};
 use super::{IoError, OwnedRecord, Payload};
 use crate::format::bytes_text::BytesForm;
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{
     Compression, DestinationConfig, GzipLevel, HttpDestinationConfig, IgzipLevel, LogAnalyticsDestinationConfig,
-    RequestBody,
+    Newlines, RequestBody,
 };
 
 /// One row as its request carries it.
@@ -37,6 +39,8 @@ pub struct Item {
 pub struct Post {
     /// How rows make a request's body.
     shape: RequestBody,
+    /// What is done with a text row holding a line break under [`RequestBody::Lines`]: it is escaped or refused.
+    newlines: Newlines,
     gzip: Option<IgzipLevel>,
     /// The URL's trailing slashes, which the transport trims off its base address and this puts back.
     path: String,
@@ -53,6 +57,7 @@ impl Post {
         Post {
             name: "http",
             shape: config.body,
+            newlines: config.newlines,
             gzip: igzip_level(config.compression),
             path: url[url.trim_end_matches('/').len()..].to_string(),
             next_part: Arc::new(AtomicUsize::new(0)),
@@ -166,23 +171,6 @@ fn content_type(config: &HttpDestinationConfig) -> &'static str {
     }
 }
 
-/// `text` with each line break written as the two characters `\n` or `\r`.
-fn on_one_line(text: &[u8]) -> Vec<u8> {
-    // Most text holds no line break, and is copied whole.
-    if memchr::memchr2(b'\n', b'\r', text).is_none() {
-        return text.to_vec();
-    }
-    let mut out = Vec::with_capacity(text.len());
-    for &b in text {
-        match b {
-            b'\n' => out.extend_from_slice(b"\\n"),
-            b'\r' => out.extend_from_slice(b"\\r"),
-            _ => out.push(b),
-        }
-    }
-    out
-}
-
 impl Protocol for Post {
     type Item = Item;
 
@@ -198,10 +186,9 @@ impl Protocol for Post {
         item.part
     }
 
-    /// The record as JSON, or the text or bytes as they are. Under `lines` each line is one row, so a line break
-    /// in text is written as the two characters `\n` (or `\r`). In a JSON array text is a JSON string. Bytes that
-    /// share a request with other rows are base64, as JSON holds bytes: a JSON string in an array, a line of their
-    /// own in `lines`.
+    /// The record as JSON, or the text or bytes as they are. Under `lines` each line is one row, so text is kept to
+    /// one line as `newlines` says. In a JSON array text is a JSON string. Bytes that share a request with other rows
+    /// are base64, as JSON holds bytes: a JSON string in an array, a line of their own in `lines`.
     fn admit(&self, row: &OwnedRecord) -> Result<Item, String> {
         let bytes = match (&row.payload, self.shape) {
             (Payload::Record, _) => row.value.trim_ascii().to_vec(),
@@ -218,7 +205,7 @@ impl Protocol for Post {
                 push_json_string(&mut out, &String::from_utf8_lossy(&row.value));
                 out
             }
-            (Payload::Text { .. }, RequestBody::Lines) => on_one_line(&row.value),
+            (Payload::Text { .. }, RequestBody::Lines) => one_line(&row.value, self.newlines)?,
             (Payload::Text { .. } | Payload::Bytes { .. }, RequestBody::Single) => row.value.clone(),
         };
         let part = match self.shape {
@@ -235,30 +222,21 @@ impl Protocol for Post {
 
     fn body(&self, items: &[Item]) -> Vec<u8> {
         let mut body = Vec::with_capacity(items.iter().map(|i| i.bytes.len() + 1).sum::<usize>() + 2);
-        match self.shape {
-            RequestBody::Lines => {
-                for item in items {
-                    body.extend_from_slice(&item.bytes);
-                    body.push(b'\n');
-                }
-            }
-            RequestBody::JsonArray => {
-                body.push(b'[');
-                for (i, item) in items.iter().enumerate() {
-                    if i > 0 {
-                        body.push(b',');
-                    }
-                    body.extend_from_slice(&item.bytes);
-                }
-                body.push(b']');
-            }
+        let joiner = match self.shape {
+            RequestBody::Lines => Joiner::Lines,
+            RequestBody::JsonArray => Joiner::JsonArray,
             // One item: a part of its own never shares a request.
             RequestBody::Single => {
                 for item in items {
                     body.extend_from_slice(&item.bytes);
                 }
+                return compressed(body, self.gzip);
             }
+        };
+        for (index, item) in (0..).zip(items) {
+            joiner.row(index, &item.bytes, |bytes| body.extend_from_slice(bytes));
         }
+        joiner.end(items.len() as u64, |bytes| body.extend_from_slice(bytes));
         compressed(body, self.gzip)
     }
 
