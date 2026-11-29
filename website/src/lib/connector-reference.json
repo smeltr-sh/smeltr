@@ -4687,11 +4687,11 @@
         "type": "string",
         "absent": "`column`",
         "examples": ["drop"],
-        "what": "Where the keys an object holds that no field declares are written. Only with format `parquet`, `avro` or `csv`.",
+        "what": "What is written of the keys an object holds that no field declares. Only with format `parquet`, `avro` or `csv`.",
         "values": [
           {
             "value": "column",
-            "what": "Writes all of them as one JSON object, in the column `otherKeysColumn` names."
+            "what": "Writes them as JSON text, in the column `otherKeysColumn` names."
           },
           {
             "value": "drop",
@@ -4704,7 +4704,7 @@
         "type": "string",
         "absent": "`rest`",
         "examples": ["extra"],
-        "what": "The column the other keys are written in, for `otherKeys` `column`. A field the record type declares cannot take its name, and a name that starts with `__` is refused. Only with format `parquet`, `avro` or `csv`."
+        "what": "The column the other keys are written in, when `otherKeys` is `column`. It cannot be a field the record type declares, or start with `__`. Only with format `parquet`, `avro` or `csv`."
       },
       {
         "name": "compression",
@@ -4847,11 +4847,11 @@
             "type": "string",
             "absent": "`column`",
             "examples": ["drop"],
-            "what": "Where the keys an object holds that no field declares are written. Only with format `avro`.",
+            "what": "What is written of the keys an object holds that no field declares. Only with format `avro`.",
             "values": [
               {
                 "value": "column",
-                "what": "Writes all of them as one JSON object, in the column `otherKeysColumn` names."
+                "what": "Writes them as JSON text, in the column `otherKeysColumn` names."
               },
               {
                 "value": "drop",
@@ -4864,7 +4864,7 @@
             "type": "string",
             "absent": "`rest`",
             "examples": ["extra"],
-            "what": "The column the other keys are written in, for `otherKeys` `column`. A field the record type declares cannot take its name, and a name that starts with `__` is refused. Only with format `avro`."
+            "what": "The column the other keys are written in, when `otherKeys` is `column`. It cannot be a field the record type declares, or start with `__`. Only with format `avro`."
           },
           {
             "name": "field",
@@ -5150,11 +5150,11 @@
             "type": "string",
             "absent": "`column`",
             "examples": ["drop"],
-            "what": "Where the keys an object holds that no field declares are written. Only with format `avro`.",
+            "what": "What is written of the keys an object holds that no field declares. Only with format `avro`.",
             "values": [
               {
                 "value": "column",
-                "what": "Writes all of them as one JSON object, in the column `otherKeysColumn` names."
+                "what": "Writes them as JSON text, in the column `otherKeysColumn` names."
               },
               {
                 "value": "drop",
@@ -5167,7 +5167,7 @@
             "type": "string",
             "absent": "`rest`",
             "examples": ["extra"],
-            "what": "The column the other keys are written in, for `otherKeys` `column`. A field the record type declares cannot take its name, and a name that starts with `__` is refused. Only with format `avro`."
+            "what": "The column the other keys are written in, when `otherKeys` is `column`. It cannot be a field the record type declares, or start with `__`. Only with format `avro`."
           },
           {
             "name": "field",
@@ -6970,11 +6970,11 @@
             "type": "string",
             "absent": "`column`",
             "examples": ["drop"],
-            "what": "Where the keys an object holds that no field declares are written.",
+            "what": "What is written of the keys an object holds that no field declares.",
             "values": [
               {
                 "value": "column",
-                "what": "Writes all of them as one JSON object, in the column `otherKeysColumn` names."
+                "what": "Writes them as JSON text, in the column `otherKeysColumn` names."
               },
               {
                 "value": "drop",
@@ -6987,7 +6987,7 @@
             "type": "string",
             "absent": "`rest`",
             "examples": ["extra"],
-            "what": "The column the other keys are written in, for `otherKeys` `column`. A field the record type declares cannot take its name, and a name that starts with `__` is refused."
+            "what": "The column the other keys are written in, when `otherKeys` is `column`. It cannot be a field the record type declares, or start with `__`."
           },
           {
             "name": "token",
@@ -7300,11 +7300,11 @@
             "type": "string",
             "absent": "`column`",
             "examples": ["drop"],
-            "what": "Where the keys an object holds that no field declares are written.",
+            "what": "What is written of the keys an object holds that no field declares.",
             "values": [
               {
                 "value": "column",
-                "what": "Writes all of them as one JSON object, in the column `otherKeysColumn` names."
+                "what": "Writes them as JSON text, in the column `otherKeysColumn` names."
               },
               {
                 "value": "drop",
@@ -7317,7 +7317,7 @@
             "type": "string",
             "absent": "`rest`",
             "examples": ["extra"],
-            "what": "The column the other keys are written in, for `otherKeys` `column`. A field the record type declares cannot take its name, and a name that starts with `__` is refused."
+            "what": "The column the other keys are written in, when `otherKeys` is `column`. It cannot be a field the record type declares, or start with `__`."
           },
           {
             "name": "accessKeyId",

@@ -119,6 +119,10 @@
           {
             "text": "The HTTP receiver and HTTP API source take `framing`, like the other sources that read bytes, such as `lines` for one record per line. Without it, a request's body or an answer is one record, which a pipeline reads with `json` and splits with `unroll`.",
             "prs": [1062]
+          },
+          {
+            "text": "Object and SFTP destinations writing Parquet, Avro or CSV, Kafka and Event Hubs destinations writing Avro, and Iceberg and Delta destinations take `otherKeys`, for the keys an object holds that no field declares. With `otherKeys` set to `column`, the default, they are written as JSON text in a column named `rest`, or the name `otherKeysColumn` gives. With it set to `drop`, they are left out.",
+            "prs": [1132]
           }
         ]
       },
