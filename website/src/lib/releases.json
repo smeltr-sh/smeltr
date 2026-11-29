@@ -41,6 +41,14 @@
           {
             "text": "Rolling a leader back to 1.3: once 1.4.0 has opened the leader's `registry.db`, a 1.3 leader refuses to start with it. Before you upgrade, stop the leader and copy `registry.db` from its data directory. To roll back, put that copy back; what the registry recorded since the upgrade is lost.",
             "prs": [1100]
+          },
+          {
+            "text": "HTTP receivers and HTTP API sources with `records` set to `array`, and Okta sources: a request's body, an answer or an Okta page is now one record, where each element of its array was one. Add a step that reads it with `json` and splits it with `unroll`. `records` and `recordsAt` are removed.",
+            "prs": [1062]
+          },
+          {
+            "text": "HTTP receivers and HTTP API sources with `records` set to `lines`: when the config loads, `framing` set to `lines` takes its place, and a blank line is now a record, as in every other source that reads lines. To drop blank lines, add a step `if (_raw == \"\") drop();`.",
+            "prs": [1062]
           }
         ]
       },
@@ -91,6 +99,10 @@
           {
             "text": "OTLP and Prometheus remote_write destinations take `zoneUrls`, an address per zone, as Elasticsearch, Splunk HEC and HTTP destinations do. A worker in a listed zone sends there instead of `url`.",
             "prs": [1096]
+          },
+          {
+            "text": "The HTTP receiver and HTTP API source take `framing`, like the other sources that read bytes, such as `lines` for one record per line. Without it, a request's body or an answer is one record, which a pipeline reads with `json` and splits with `unroll`.",
+            "prs": [1062]
           }
         ]
       },

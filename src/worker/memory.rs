@@ -120,11 +120,7 @@ fn source_part(source: &SourceConfig) -> Option<Part> {
         )),
         // The whole answer is held while it is cut into records, and a record as large as the answer is copied once
         // more as it is handed out.
-        SourceKind::Api(_) => Some(Part::source(
-            source,
-            "answer",
-            2 * crate::io::api::MAX_ANSWER_BYTES as usize,
-        )),
+        SourceKind::Api(_) => Some(Part::source(source, "answer", 2 * crate::io::api::MAX_ANSWER_BYTES)),
         SourceKind::Sql(_) => Some(Part::source(source, "result", crate::io::sql_source::MAX_RESULT_BYTES)),
         SourceKind::Metrics(_) | SourceKind::Logs(_) => None,
     }
@@ -877,7 +873,7 @@ mod tests {
                 false => format!(
                     r#"{{ "id": "in{i}", "type": "kafka", "brokers": "b1:9092,b2:9092,b3:9092", "topics": ["t{i}"], "groupId": "g" }}"#
                 ),
-                true => format!(r#"{{ "id": "in{i}", "type": "httpReceiver", "port": {}, "records": "lines", "tokens": {{ "t": "T" }} }}"#, 20000 + i),
+                true => format!(r#"{{ "id": "in{i}", "type": "httpReceiver", "port": {}, "framing": "lines", "tokens": {{ "t": "T" }} }}"#, 20000 + i),
             })
             .collect();
         let destinations: Vec<String> = (0..destinations)
