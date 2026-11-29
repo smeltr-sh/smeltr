@@ -97,6 +97,10 @@
             "prs": [1018]
           },
           {
+            "text": "Elasticsearch and Splunk HEC destinations can send each request gzipped: set `compression` to `gzip`, and optionally `compressionLevel` (0 to 3, default 1).",
+            "prs": [1041]
+          },
+          {
             "text": "OTLP and Prometheus remote_write destinations take `zoneUrls`, an address per zone, as Elasticsearch, Splunk HEC and HTTP destinations do. A worker in a listed zone sends there instead of `url`.",
             "prs": [1096]
           },
@@ -161,6 +165,10 @@
           {
             "text": "A Kafka source keeps to its worker's memory limit with many brokers and lz4 or other compressed records. Its client asks each broker for a share of `fetchBytes` and bounds its queue by records as well as bytes, so 10 brokers no longer run a 4 GB worker out of memory.",
             "prs": [1040]
+          },
+          {
+            "text": "An object source reading Avro container files stays within its worker's memory. Before, a 64 MiB block of one-byte values could take about 1.4 GiB. A block of nulls or other values that take no bytes is now unreadable when it claims more than about 13 million of them.",
+            "prs": [1056]
           },
           {
             "text": "On Linux, a worker now returns the memory that the Kafka, TLS and compression libraries free to the system; before, it kept that memory.",

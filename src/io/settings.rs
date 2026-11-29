@@ -500,6 +500,8 @@ pub struct ElasticDestinationConfig {
     pub basic: Option<(String, SecretRef)>,
     /// What happens to a document whose `_id` is already in the index. See `BulkAction`.
     pub action: BulkAction,
+    /// The gzip level every request is sent at, or `None` to send each plain.
+    pub gzip: Option<IgzipLevel>,
     /// How many bulk requests this destination starts with outstanding, each on its own connection.
     ///
     /// Where it begins, not where it stays: see `max_in_flight` for where it stops, and `runtime::egress::pacing` for
@@ -563,6 +565,8 @@ pub struct SplunkHecDestinationConfig {
     /// What each event is: the record, one field's text, or, on the raw endpoint, the source's bytes.
     pub payload: Payload,
     pub acknowledgement: Acknowledgement,
+    /// The gzip level every request is sent at, acknowledgement polls included, or `None` to send each plain.
+    pub gzip: Option<IgzipLevel>,
     /// How many requests this destination starts with outstanding. See `ElasticDestinationConfig::in_flight`.
     pub in_flight: usize,
     /// Bytes of events one request may carry before the destination sends early.
@@ -661,8 +665,8 @@ pub struct HttpDestinationConfig {
     pub payload: Payload,
     /// What is done with a text row holding a line break under [`RequestBody::Lines`]: it is escaped or refused.
     pub newlines: Newlines,
-    /// `None` or `Gzip`; load refuses the others.
-    pub compression: Compression,
+    /// The gzip level every request is sent at, or `None` to send each plain.
+    pub gzip: Option<IgzipLevel>,
     /// Headers sent on every request, by name, with their committed values.
     pub headers: Vec<(String, String)>,
     /// Headers whose values are credentials: the header's name, and where its value lives.
