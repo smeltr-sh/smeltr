@@ -2669,3 +2669,54 @@ fn a_bulk_request_too_large_to_answer_is_refused() {
             .is_empty()
     );
 }
+
+/// A request is counted polled as the records it decodes into, as unmatched counts them, so what no route took over what
+/// was polled is a share of the same records.
+#[test]
+fn a_requests_records_are_counted_polled_as_unmatched_counts_them() {
+    use remote_write::series;
+    use smeltr::core::buffer::MemoryBudget;
+    use smeltr::core::id::SourceId;
+    use smeltr::io::settings::SourceMetas;
+    use smeltr::metrics::{MetricValue, Metrics, MetricsHandle};
+    use smeltr::plan::config::OnException;
+
+    let at = free_loopback();
+    let metas = SourceMetas::from([(
+        SourceId::new(0),
+        smeltr::plan::fields::SourceMeta::prometheus_receiver(),
+    )]);
+    let mut on_exception = OnException::default();
+    on_exception.answers[smeltr::core::error::ExceptionKind::Unmatched.index()] = smeltr::plan::config::Answer::Drop;
+    let topology = smeltr::topology::compile_topology_with(&[], &[], on_exception, &metas).expect("topology compiles");
+    let metrics = Arc::new(Metrics::new());
+    let mut worker = smeltr::runtime::Worker::new(
+        SourceId::new(0),
+        prometheus_receiver_reading(at, 1 << 20),
+        topology,
+        Vec::new(),
+        MemoryBudget::unlimited(),
+        MetricsHandle::new(metrics.clone(), "t0"),
+    );
+    let body = remote_write::body(vec![series(&[("__name__", "up")], &[(1.0, 1), (2.0, 2), (3.0, 3)])]);
+    let sent = std::thread::spawn(move || remote_write_request(at, REMOTE_WRITE, &body).0);
+    let counted = |name: &str| -> u64 {
+        (metrics.snapshot().iter())
+            .filter(|s| s.key.name == name)
+            .map(|s| match s.value {
+                MetricValue::Counter(n) => n,
+                _ => 0,
+            })
+            .sum()
+    };
+    wait_until(
+        "the request's records are counted unmatched",
+        Duration::from_secs(10),
+        || {
+            worker.tick(100, 1 << 20, Duration::from_millis(10)).unwrap();
+            counted("smeltr_rows_unmatched_total") == 3
+        },
+    );
+    assert_eq!(counted("smeltr_rows_polled_total"), 3, "one request, three records");
+    assert_eq!(sent.join().unwrap(), 202);
+}
