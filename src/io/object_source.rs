@@ -1662,6 +1662,7 @@ mod tests {
         let holdings = Arc::new(Holdings::within(ROOM as usize, READING as usize));
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
+            .enable_time()
             .build()
             .unwrap();
         (
@@ -1934,6 +1935,12 @@ mod tests {
 
     /// An Avro container file of `schema`, uncompressed, of one block of `count` values in `data`.
     fn avro_file(schema: &str, count: u64, data: &[u8]) -> Vec<u8> {
+        avro_file_of("null", schema, count, data)
+    }
+
+    /// An Avro container file with `schema` and one block of `count` values, whose `data` is already compressed with
+    /// `codec`.
+    fn avro_file_of(codec: &str, schema: &str, count: u64, data: &[u8]) -> Vec<u8> {
         /// An Avro long, positive: zig-zag, then base-128 varint.
         fn long(out: &mut Vec<u8>, n: u64) {
             let mut z = n << 1;
@@ -1944,7 +1951,7 @@ mod tests {
             out.push(z as u8);
         }
         let sync = [9; 16];
-        let mut file = crate::io::avro::container::header(schema, "null", &[], &sync);
+        let mut file = crate::io::avro::container::header(schema, codec, &[], &sync);
         long(&mut file, count);
         long(&mut file, data.len() as u64);
         file.extend_from_slice(data);
@@ -1987,5 +1994,57 @@ mod tests {
         // A null takes no bytes, so a block of no bytes may count any number of them.
         let file = avro_file(r#""null""#, 1 << 60, &[]);
         assert!(avro_values(&file).unwrap_err().contains("values in 0 bytes"));
+    }
+
+    /// How long a fetch is given to reach a hold it must wait on.
+    const REACH: Duration = Duration::from_secs(10);
+
+    #[test]
+    fn an_avro_fetch_whose_reader_goes_while_it_waits_for_a_zstd_window_ends_without_an_error() {
+        let (holdings, first, second, runtime) = fetches();
+        // Room for the chunk, the block and its decoder, not for the block's 32 MiB window.
+        first.hold(ROOM - 2 * CHUNK, &runtime).unwrap();
+        let mut block = zstd::stream::write::Encoder::new(Vec::new(), 3).unwrap();
+        block.window_log(25).unwrap();
+        block.write_all(&[0; 1000]).unwrap();
+        let file = avro_file_of("zstandard", r#""long""#, 1000, &block.finish().unwrap());
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let path = Path::from("values.avro");
+        runtime
+            .block_on(object_store::ObjectStoreExt::put(&*store, &path, file.into()))
+            .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let fetching = {
+            let (second, runtime) = (second.clone(), runtime.clone());
+            std::thread::spawn(move || {
+                fetch(
+                    store,
+                    runtime,
+                    path,
+                    None,
+                    Cutting::Avro(1, MAX_RECORD_BYTES),
+                    &tx,
+                    second,
+                );
+            })
+        };
+        let deadline = Instant::now() + REACH;
+        while second.waiting().counted.total() as u64 <= CHUNK + ZSTD_DECODER {
+            assert!(Instant::now() < deadline, "the fetch never reached the window");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(SETTLE);
+        assert!(!fetching.is_finished(), "the fetch took a window there is no room for");
+        second.forget();
+        fetching.join().unwrap();
+        // The fetch sends the schema before its first block, then nothing: no error, and no end.
+        let sent: Vec<_> = rx.try_iter().collect();
+        assert!(
+            matches!(sent[..], [Ok(Fetch::Schema(_))]),
+            "a fetch whose reader had gone sent {:?}",
+            sent.iter().map(|f| f.as_ref().map(|_| ())).collect::<Vec<_>>()
+        );
+        first.release();
+        assert_eq!(holdings.held(), 0);
     }
 }
