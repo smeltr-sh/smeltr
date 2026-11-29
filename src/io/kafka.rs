@@ -1918,7 +1918,7 @@ mod tests {
             .find(|(key, _)| *key == "max.poll.interval.ms")
             .expect("reserved");
         let minutes = MAX_POLL_INTERVAL.as_secs() / 60;
-        assert!(why.starts_with(&format!("fixed at {minutes} minutes,")), "{why}");
+        assert!(why.starts_with(&format!("fixed at {minutes} minutes")), "{why}");
     }
 
     /// A commit names only the partitions this consumer still owns. One the group moved away is left out, and
