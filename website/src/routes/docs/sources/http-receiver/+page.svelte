@@ -29,8 +29,9 @@
 >
   <h1>HTTP receiver</h1>
   <p class="lede">
-    Takes what senders POST to a path on its port, and answers each request as soon as it is
-    received, or, with <code>answerAfterDelivery</code> on, once every destination has its records.
+    Takes what senders POST to a path on its port. By default it answers each request as soon as it
+    is received. With <code>answerAfterDelivery</code> on, it answers only once every destination has
+    the request's records.
   </p>
   <p>
     A webhook, a log shipper or a script sends to it. Every worker of the group listens on the

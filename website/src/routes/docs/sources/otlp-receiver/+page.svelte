@@ -61,8 +61,9 @@ export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer%20$OTEL_TOKEN"`;
   <h1>OTLP receiver</h1>
   <p class="lede">
     Takes one signal OpenTelemetry exporters send over OTLP to its port, logs, metrics or traces:
-    over HTTP, as protobuf or JSON, and over gRPC. It answers each export as soon as it is received,
-    or, with <code>answerAfterDelivery</code> on, once every destination has its records.
+    over HTTP, as protobuf or JSON, and over gRPC. By default it answers each export as soon as it
+    is received. With <code>answerAfterDelivery</code> on, it answers only once every destination has
+    the export's records.
   </p>
   <p>
     Receivers of different signals may share one port. Each signal is records of its own fields,

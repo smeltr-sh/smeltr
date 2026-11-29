@@ -87,9 +87,9 @@ setup.ilm.enabled: false`;
 >
   <h1>Elasticsearch receiver</h1>
   <p class="lede">
-    Takes what Elasticsearch clients send to Elasticsearch's Bulk API at its port. It answers each
-    request as soon as it is received, or, with <code>answerAfterDelivery</code> on, once every destination
-    has its records.
+    Takes what Elasticsearch clients send to Elasticsearch's Bulk API at its port. By default it
+    answers each request as soon as it is received. With <code>answerAfterDelivery</code> on, it answers
+    only once every destination has the request's records.
   </p>
   <p>
     Filebeat and the other Beats, Fluent Bit and other clients of the Bulk API send to it. Every
