@@ -33,7 +33,7 @@
     <option value="drop">drop</option>
   </select>
 </Field>
-{#if value.otherKeys === undefined}
+{#if value.otherKeys === undefined || value.otherKeys === 'column'}
   <Nested>
     <Field optional field="otherKeysColumn" label="column name">
       <input
