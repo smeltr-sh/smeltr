@@ -263,7 +263,11 @@ export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer%20$OTEL_TOKEN"`;
     <code>answerAfterDelivery</code> on, it answers success only once every destination has the
     export's records, so an exporter that retries an unanswered export loses nothing. Each refusal
     below carries an OTLP <code>Status</code>
-    whose message says why. The receiver takes an export whole or refuses it whole. Over gRPC, the same
+    whose message says why. The receiver takes an export whole or refuses it whole. An export whose body
+    does not read as an OTLP export of the receiver's signal is answered as success and becomes one record
+    that is <code>Unparsable</code>, with the reason. Routes →
+    <a href="/docs/routing/exceptions">Exceptions</a> → <code>Unparsable</code> decides what happens to it.
+    Over gRPC, the same
     answers are
     <a href="#grpc">gRPC status codes</a>.
   </p>
@@ -286,7 +290,10 @@ export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer%20$OTEL_TOKEN"`;
       one the receiver does not hold.
     </dd>
     <dt><strong>400</strong></dt>
-    <dd>The body is not an OTLP export of the receiver's signal. An exporter may drop it.</dd>
+    <dd>
+      The body broke off, or does not decompress as its <code>Content-Encoding</code> says. An exporter
+      may drop it.
+    </dd>
     <dt><strong>413</strong></dt>
     <dd>
       The body, or what it inflates to, is larger than <code>maxRequestBytes</code>, or its records

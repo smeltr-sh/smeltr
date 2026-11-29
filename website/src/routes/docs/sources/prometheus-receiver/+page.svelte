@@ -241,12 +241,16 @@ job = attributes["job"] as str;`;
     destination. If the worker crashes before its samples are delivered, they are lost. With
     <code>answerAfterDelivery</code> on, it answers success only once every destination has the request's
     samples, so a sender that retries an unanswered request loses nothing. The receiver takes a request
-    whole or refuses it whole, and each refusal's body says why.
+    whole or refuses it whole, and each refusal's body says why. A request whose body does not read as
+    remote_write, or holds a series or histogram remote_write does not allow, is answered 202 and
+    becomes one record that is <code>Unparsable</code>, with the reason. Routes →
+    <a href="/docs/routing/exceptions">Exceptions</a> → <code>Unparsable</code> decides what happens to it.
   </p>
   <dl>
-    <dt><strong>204</strong></dt>
+    <dt><strong>202</strong></dt>
     <dd>
       The request is received. With <code>answerAfterDelivery</code> on, every destination has its samples.
+      The answer carries no <code>X-Prometheus-Remote-Write-*-Written</code> counts.
     </dd>
     <dt><strong>503</strong>, with <code>Retry-After</code></dt>
     <dd>
@@ -259,11 +263,7 @@ job = attributes["job"] as str;`;
       one the receiver does not hold.
     </dd>
     <dt><strong>400</strong></dt>
-    <dd>
-      The body does not read as remote_write, or it holds a series or histogram remote_write does
-      not allow, such as a label with an empty name or a histogram whose count is not what its
-      buckets hold. The answer's body names what is wrong. A sender may drop it.
-    </dd>
+    <dd>The body does not decompress as snappy. A sender may drop it.</dd>
     <dt><strong>413</strong></dt>
     <dd>
       The body is larger than <code>maxRequestBytes</code>, or what it holds decompressed and
