@@ -2,7 +2,7 @@
 //! right` is left-associative, `left > right` right-associative.
 
 use crate::core::column::DataType;
-use crate::expr::ast::{Catch, Expr, ExprKind, Function, PatternSrc, Region, Site, Span, Stmt, Value};
+use crate::expr::ast::{Catch, Expr, ExprKind, Function, Parameter, PatternSrc, Region, Site, Span, Stmt, Value};
 use crate::expr::lex::{Keyword, Lexer, Punct, Spanned, TemplatePart, Token};
 use crate::ops::{BinOp, UnOp};
 use crate::plan::tree;
@@ -1202,7 +1202,6 @@ impl<'s> Parser<'s> {
     fn params(&mut self) -> Result<Function, ParseError> {
         let mut f = Function {
             params: Vec::new(),
-            param_types: Vec::new(),
             ret: None,
             body: Vec::new(),
         };
@@ -1231,12 +1230,12 @@ impl<'s> Parser<'s> {
                     message: format!("duplicate parameter `{param}`"),
                 });
             }
-            f.param_types.push(if p.eat_punct(Punct::Colon) {
+            let ty = if p.eat_punct(Punct::Colon) {
                 Some(p.type_expr()?)
             } else {
                 None
-            });
-            f.params.push((param, span));
+            };
+            f.params.push(Parameter { name: param, span, ty });
             Ok(())
         })?;
         Ok(f)
@@ -1848,8 +1847,11 @@ impl<'s> Parser<'s> {
                     }
                     return self.arrow(
                         Function {
-                            params: vec![(name, sp)],
-                            param_types: vec![None],
+                            params: vec![Parameter {
+                                name,
+                                span: sp,
+                                ty: None,
+                            }],
                             ret: None,
                             body: Vec::new(),
                         },
@@ -2984,7 +2986,10 @@ mod tests {
         match &s[0] {
             Stmt::Function { function, .. } => {
                 assert_eq!(function.param_names().collect::<Vec<_>>(), ["u", "n"]);
-                assert_eq!(function.param_types, [Some(DataType::Str), Some(DataType::I64)]);
+                assert_eq!(
+                    function.params.iter().map(|p| p.ty.clone()).collect::<Vec<_>>(),
+                    [Some(DataType::Str), Some(DataType::I64)]
+                );
                 assert_eq!(function.ret, Some(DataType::Str));
             }
             other => panic!("{other:?}"),

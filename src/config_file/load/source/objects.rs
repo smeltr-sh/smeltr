@@ -56,12 +56,10 @@ impl<Store, Access: AccessDto, Queue: QueueDto<Store, Access>> SourceSpec for Ob
         self.queue.check(&self.store, &what, errors);
     }
 
-    fn to_kind(&self, of: &str) -> SourceKind {
+    fn to_kind(&self) -> SourceKind {
         SourceKind::Objects(ObjectSourceConfig {
             queue: self.queue.queue(&self.store, &self.access),
-            tls: to_tls(&self.tls, of, Side::Client),
             framing: to_framing(&self.framing, FramingDto::Lines),
-            encoding: self.encoding(),
             avro: None,
             visibility: Duration::from_secs(self.queue.visibility().0),
         })

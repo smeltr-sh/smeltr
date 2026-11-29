@@ -20,7 +20,7 @@ impl SourceSpec for MetricsSourceDto {
         }
     }
 
-    fn to_kind(&self, _of: &str) -> SourceKind {
+    fn to_kind(&self) -> SourceKind {
         let Self { bucket_seconds } = self;
         SourceKind::Metrics(MetricsSourceConfig {
             bucket: Duration::from_secs(*bucket_seconds),

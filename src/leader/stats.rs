@@ -219,7 +219,7 @@ pub(crate) struct QueueFill {
     pub(crate) worker: String,
     /// Bytes held: queued, plus sent and not yet acknowledged (`runtime::egress::Queue::held`).
     bytes: f64,
-    /// What that worker may hold before it refuses an offer (`io::settings::DestinationKind::queue_bytes`).
+    /// What that worker may hold before it refuses an offer (`io::settings::DestinationConfig::queue_bytes`).
     budget: f64,
     /// The worker's last heartbeat is older than [`stale_after_ms`]: this is the last fill it reported, not what it
     /// holds now.

@@ -41,13 +41,11 @@ impl<Access: AccessDto> DestinationSpec for ObjectDestinationDto<Access::Store, 
         self.encryption.check(&what, errors);
     }
 
-    fn to_kind(&self, of: &str) -> DestinationKind {
+    fn to_kind(&self) -> DestinationKind {
         to_objects(
             self.access.cloud(self.store.name(), &self.encryption),
             &self.objects,
             &self.cloud,
-            &self.tls,
-            of,
         )
     }
 
@@ -69,5 +67,13 @@ impl<Access: AccessDto> DestinationSpec for ObjectDestinationDto<Access::Store, 
 
     fn states_buffer(&self) -> bool {
         self.objects.buffer_bytes.is_some()
+    }
+
+    fn stall_after(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.objects.stall_after_secs.0)
+    }
+
+    fn buffer_bytes(&self) -> usize {
+        self.objects.buffer_bytes.map_or(BufferBytes::OBJECT_DEFAULT, |b| b.0)
     }
 }
