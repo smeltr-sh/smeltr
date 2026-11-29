@@ -53,6 +53,10 @@
           {
             "text": "HTTP receivers and HTTP API sources: a new `encoding` setting, `auto` by default, reads some bodies and answers differently than before. One with a UTF-16 byte-order mark or NUL bytes in a UTF-16 pattern is read as UTF-16, and one that is otherwise not UTF-8 is read as Windows-1252 and marked `GuessedEncoding`. Before, each was read as UTF-8: bytes that did not decode became U+FFFD and the record was marked `InvalidUtf8`. To keep that, set `encoding` to `utf-8`.",
             "prs": [1082]
+          },
+          {
+            "text": "Alerts and dashboards that use the receiver or destination pool metrics: they are renamed. `smeltr_receiver_pool_bytes` is now `smeltr_source_shared_memory_bytes`, `smeltr_receiver_pool_budget_bytes` is now `smeltr_source_shared_memory_budget_bytes`, `smeltr_destination_pool_bytes` is now `smeltr_destination_shared_memory_bytes`, and `smeltr_destination_pool_budget_bytes` is now `smeltr_destination_shared_memory_budget_bytes`. In `smeltr_memory_part_bytes`, the part `destination pool` is now `destination shared memory`, and `receiver pool` is now `source shared memory`. The two source metrics now count what every source borrows, not only receivers. Rename them in each alert and dashboard.",
+            "prs": [1120]
           }
         ]
       },
@@ -115,6 +119,10 @@
           {
             "text": "The HTTP receiver and HTTP API source take `framing`, like the other sources that read bytes, such as `lines` for one record per line. Without it, a request's body or an answer is one record, which a pipeline reads with `json` and splits with `unroll`.",
             "prs": [1062]
+          },
+          {
+            "text": "Object, SFTP, HTTP API and SQL sources can read a larger record, answer or result when their worker has the memory for it. Each keeps room for a 64 MiB record and borrows above that from the shared memory for sources. Before, a record over 64 MiB, or an answer or result over 256 MiB, was refused.",
+            "prs": [1120]
           }
         ]
       },
@@ -205,6 +213,10 @@
           {
             "text": "A Splunk HEC destination with `endpoint` set to `event` sends a record's `_raw` as the event and its other fields as indexed fields, nested ones under dotted names. `_time`, `host`, `source` and `sourcetype` set those as before. It sent the whole record as the event, as JSON, with no indexed fields. A record with no `_raw`, or a blank one, is sent as the event `{}` with its fields.",
             "prs": [1089]
+          },
+          {
+            "text": "A destination's queue and its senders now hold what they deliver within the shared memory for destinations. A batch of large records no longer takes a worker past its memory limit. A batch too large for what its destination can hold is handed over in parts. A single record too large for it is unprocessable, and Routes → Exceptions → `Unprocessable` decides what happens to it. By default it blocks.",
+            "prs": [1120]
           }
         ]
       },

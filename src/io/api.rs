@@ -360,7 +360,7 @@ const OKTA_SCOPE: &str = "okta.logs.read";
 /// The page whose records are being handed out.
 struct Current {
     records: Body,
-    /// What its answer holds until its last record is handed out.
+    /// What its answer holds until its last record is handed over to the reader.
     _held: MemoryGrant,
     /// A record a batch had no room for, handed out first next time.
     held_back: Option<Vec<u8>>,

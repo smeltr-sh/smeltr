@@ -45,9 +45,9 @@
         "elasticReceiver"
       ],
       "least": "one request",
-      "most": "what is left",
+      "most": "the shared memory for sources",
       "each": "source",
-      "what": "Bodies being read and bodies admitted. One request as large as its `maxRequestBytes` is reserved for it. More borrows from what is left, and a request larger than the worker can hold is refused."
+      "what": "Bodies being read and bodies admitted. One request as large as its `maxRequestBytes` is reserved for it. More borrows from the shared memory for sources, and a request larger than the worker can hold is refused."
     },
     {
       "id": "objectRecord",
@@ -62,27 +62,27 @@
         "gcsPubSub"
       ],
       "least": "64 MiB",
-      "most": "what is left",
+      "most": "the shared memory for sources",
       "each": "source",
-      "what": "A record of 64 MiB is reserved for it, with its decoder and a copy of the record. A larger record borrows from what is left, and one larger than the worker can hold makes its object unreadable."
+      "what": "A record of 64 MiB is reserved for it, with its decoder and a copy of the record. A larger record borrows from the shared memory for sources, and one larger than the worker can hold makes its object unreadable."
     },
     {
       "id": "apiAnswer",
       "part": "Answer",
       "kinds": ["httpApi", "oktaLogs"],
       "least": "128 MiB",
-      "most": "what is left",
+      "most": "the shared memory for sources",
       "each": "source",
-      "what": "Twice 64 MiB is reserved for it, since a whole answer is held while it is framed into payloads. A larger answer borrows from what is left, and one larger than the worker can hold fails the poll."
+      "what": "Twice 64 MiB is reserved for it, since a whole answer is held while it is framed into payloads. A larger answer borrows from the shared memory for sources, and one larger than the worker can hold fails the poll."
     },
     {
       "id": "sqlResult",
       "part": "Result",
       "kinds": ["postgres", "mysql"],
       "least": "64 MiB",
-      "most": "what is left",
+      "most": "the shared memory for sources",
       "each": "source",
-      "what": "A result of 64 MiB is reserved for it, since a whole result is held while it is handed out. A larger one borrows from what is left, and one larger than the worker can hold fails the poll."
+      "what": "A result of 64 MiB is reserved for it, since a whole result is held while it is handed out. A larger one borrows from the shared memory for sources, and one larger than the worker can hold fails the poll."
     },
     {
       "id": "buffer",
@@ -98,7 +98,7 @@
         "prometheus"
       ],
       "least": "one batch",
-      "most": "what is left",
+      "most": "the shared memory for sources",
       "each": "destination",
       "what": "Rows sent and not yet acknowledged. Kafka holds twice its queue, for its client's own copy. `bufferBytes` fixes it."
     },
@@ -115,7 +115,7 @@
       "part": "Queue and open files",
       "kinds": ["s3", "gcs", "azureBlob", "sftp", "iceberg", "delta"],
       "least": "two batches",
-      "most": "what is left",
+      "most": "the shared memory for sources",
       "each": "destination",
       "what": "Rows not yet in the bucket, and as much again for the open files encoding and uploading them. `bufferBytes` fixes the queue."
     }

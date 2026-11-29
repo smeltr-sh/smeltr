@@ -141,7 +141,7 @@ impl Deployment {
     }
 
     /// Reports what each bank has lent and what the process's allocations hold, for the runtime's report loop to call
-    /// each pass. A bank lent to its capacity is memory, not a destination or a sender, setting the pace.
+    /// each pass. A bank lent to its capacity is what limits the pace, not a destination or a sender.
     pub(crate) fn note_banks(&self) {
         let ((destinations, sources), registry) = (&self.banks, &self.registry);
         if let Some(bank) = destinations {

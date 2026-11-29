@@ -164,8 +164,8 @@ export function workerMemory(threads: ThreadHealth[]): WorkerMemory | null {
   };
 }
 
-/** A part holding more than its max. A reserve does this by design: its queue borrows the shared
- * memory above it. */
+/** A part holding more than its max. A part whose max is a reserve does this by design: its queue
+ * borrows shared memory above the reserve. */
 export function isOver(p: MemoryPart): boolean {
   return p.currentBytes !== null && p.currentBytes > p.maxBytes;
 }

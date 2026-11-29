@@ -995,7 +995,7 @@ enum Cutting {
 }
 
 /// Why a fetch stops before its object's end. Carried through [`Read`] as itself, inside an [`std::io::Error`], so a
-/// hold refused while a decoder reads is told from a stream that does not decompress.
+/// hold refused while a decoder reads can be told from a stream that does not decompress.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Stop {
     /// Its reader is gone, so nothing it reads is wanted: it ends without an error.
@@ -2081,7 +2081,7 @@ mod tests {
     /// How long a fetch is given to reach a hold it must wait on.
     const REACH: Duration = Duration::from_secs(10);
 
-    /// What a fetch of `file`, cut as `cutting` says, sent before its reader went while it waited for a zstd window
+    /// What a fetch of `file`, framed as `cutting` says, sent before its reader went while it waited for a zstd window
     /// there is no room for, once it held more than `before`. Asserts that it waited, and that everything it held is
     /// given back.
     fn sent_once_the_reader_goes(file: Vec<u8>, cutting: Cutting, before: u64) -> Vec<Result<Fetch, String>> {

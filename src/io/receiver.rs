@@ -86,7 +86,7 @@ pub(crate) fn reserve(config: &ReceiverConfig) -> usize {
     let request = match config.receiver {
         // A HEC receiver also takes a forwarder's `httpout` requests, which it inflates and decodes whole.
         Receiver::Otlp(_) | Receiver::Prometheus | Receiver::Elastic | Receiver::Hec(_) => INBOX_BYTES,
-        // A stream holds its unframed rest twice while it frames it, and the read that follows.
+        // A stream holds its unframed rest twice while it frames it, and again for the read that follows.
         Receiver::S2s(_) | Receiver::Socket(_) => 2 * config.max_request_bytes + STREAM_STEP,
         Receiver::Http(_) => config.max_request_bytes,
     };
@@ -3842,8 +3842,9 @@ mod tests {
         assert!(matches!(admit(&shared, records(1)), Admitted::Later(_)));
     }
 
-    /// A connection takes room before it reads on, and waits while the receiver has none. One short of what the bank
-    /// lends takes the receiver's reserve, so one connection reads on whatever the others hold.
+    /// A connection takes room before it reads on, and waits while the receiver has none. A connection whose next step
+    /// needs more than the bank lends takes the receiver's reserve instead, so one connection reads on whatever the
+    /// others hold.
     #[tokio::test]
     async fn a_connection_reads_on_into_borrowed_room_or_its_reserve() {
         let shared = Arc::new(Shared::new(MemoryBank::new(150).open(50)));

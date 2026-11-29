@@ -131,7 +131,7 @@ pub(super) fn source_reserve(kind: &SourceKind) -> Option<usize> {
         // A reserve fits in `usize` wherever a record of it could be held.
         SourceKind::Objects(_) => usize::try_from(crate::io::object_source::reading(crate::io::PAYLOAD_RESERVE)).ok(),
         // The whole answer is held while it is framed into records, and a record as large as the answer is copied once
-        // more as it is handed out.
+        // more as it is handed over to the reader.
         SourceKind::Api(_) => usize::try_from(crate::io::api::RESERVE).ok(),
         SourceKind::Sql(_) => usize::try_from(crate::io::PAYLOAD_RESERVE).ok(),
         SourceKind::Kafka(_) | SourceKind::Metrics(_) | SourceKind::Logs(_) => None,

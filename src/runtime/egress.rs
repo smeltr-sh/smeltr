@@ -101,7 +101,7 @@ struct QueueState {
 
 struct Queue {
     state: Mutex<QueueState>,
-    /// Bytes this destination may hold -- queued, and sent but unacknowledged -- before room for more is refused.
+    /// Bytes this destination may hold (queued, and sent but unacknowledged) before room for more is refused.
     /// Shared across readers. The pacing model's target and one batch ready behind it once the queue is paced
     /// ([`Egress::paced`], `Pacing::queue_bytes`). The memory itself is its account's to give.
     budget: AtomicUsize,
@@ -420,7 +420,7 @@ impl Egress {
 
     /// Have each sender the destination spawns past those it started with take `bytes` from this queue's account,
     /// held for as long as the destination lives. The pacing window is then held to what the account may hold
-    /// besides, so the senders and the bytes they carry share one share.
+    /// besides, so the senders and the rows they carry together stay within the account's share.
     pub(crate) fn charging_senders(self, bytes: usize) -> Egress {
         let _ = self.queue.sender_bytes.set(bytes);
         self

@@ -534,7 +534,11 @@ mod tests {
         let payload = object.split(12);
         assert_eq!((payload.bytes(), object.bytes()), (12, 18));
         drop(payload);
-        assert_eq!(bank.lent(), 18, "the part took the reserve's 10 first, and 2 lent");
+        assert_eq!(
+            bank.lent(),
+            18,
+            "the split-off grant took the reserve's 10 first, and 2 lent"
+        );
         assert_eq!(account.held(), 18);
     }
 

@@ -407,7 +407,7 @@ pub struct Lane {
     parts: Mutex<HashMap<(BatchId, DestId), Parts>>,
 }
 
-/// Who holds a destination's acknowledgment of a batch whose rows go to it in parts.
+/// Whose acknowledgment a batch waits for, of a destination its rows go to in parts.
 struct Parts {
     /// Rows not handed over yet.
     rest: bool,
@@ -438,8 +438,8 @@ impl Lane {
         }
     }
 
-    /// `dest`'s rows of `batch` go in parts from here: the rest not yet handed over holds its acknowledgment, and so
-    /// does the caller when `holding` a delivery unit of them.
+    /// `dest`'s rows of `batch` go in parts from here: the batch waits for the acknowledgment of the rest not yet
+    /// handed over, and of the caller's delivery unit when `holding` one.
     fn in_parts(&self, batch: BatchId, dest: DestId, holding: bool) {
         self.parts
             .lock()
