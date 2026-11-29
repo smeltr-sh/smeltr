@@ -784,9 +784,15 @@ fn docker(host: Option<&str>) -> Command {
     docker
 }
 
-/// The label on every container the harness starts. Its value is the harness's process id, so a later run can find
-/// the containers of a harness that is no longer alive.
+/// The label on every container the harness starts. Its value is the harness's host and process id, so a later run on
+/// that host can find the containers of a harness that is no longer alive.
 const HARNESS_LABEL: &str = "smeltr.engine-speed.harness";
+
+/// The start of every `HARNESS_LABEL` value a harness on this host writes: the host's name and a `/`.
+fn this_host() -> String {
+    let name = std::fs::read_to_string("/proc/sys/kernel/hostname").expect("the host has a name");
+    format!("{}/", name.trim())
+}
 
 /// A container on `host`'s Docker, on `cpus` with `gb` of memory and the host's network.
 fn container(host: Option<&str>, run: &str, cpus: &[usize], gb: u64) -> Command {
@@ -798,7 +804,7 @@ fn container(host: Option<&str>, run: &str, cpus: &[usize], gb: u64) -> Command 
         "--name",
         run,
         "--label",
-        &format!("{HARNESS_LABEL}={}", std::process::id()),
+        &format!("{HARNESS_LABEL}={}{}", this_host(), std::process::id()),
         "--network",
         "host",
         "--cpuset-cpus",
@@ -811,10 +817,11 @@ fn container(host: Option<&str>, run: &str, cpus: &[usize], gb: u64) -> Command 
     docker
 }
 
-/// Removes, with their volumes, the containers on this host's Docker and the engine host's whose harness is no longer
-/// alive. A harness stopped by a signal never drops its containers, and a broker left running takes memory and cores
-/// from the next run's measurements.
+/// Removes, with their volumes, the containers on this host's Docker and the engine host's whose harness ran on this
+/// host and is no longer alive. A harness stopped by a signal never drops its containers, and a broker left running
+/// takes memory and cores from the next run's measurements.
 fn remove_dead_harnesses() {
+    let here = this_host();
     let mut hosts = vec![None, engine_host()];
     hosts.dedup();
     for host in hosts {
@@ -832,6 +839,7 @@ fn remove_dead_harnesses() {
         let dead: Vec<&str> = listing
             .lines()
             .filter_map(|line| line.split_once(' '))
+            .filter_map(|(id, harness)| Some((id, harness.strip_prefix(&here)?)))
             .filter(|(_, pid)| !std::path::Path::new("/proc").join(pid).exists())
             .map(|(id, _)| id)
             .collect();
@@ -3228,11 +3236,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_run_removes_the_containers_of_dead_harnesses_and_keeps_live_ones() {
+    fn a_run_removes_the_containers_of_dead_harnesses_on_its_host_only() {
         let mut gone = Command::new("true").spawn().unwrap();
         let dead = gone.id();
         gone.wait().unwrap();
-        let start = |name: &str, pid: u32| {
+        let start = |name: &str, harness: &str| {
             let mut docker = docker(None);
             docker
                 .args([
@@ -3241,15 +3249,17 @@ mod tests {
                     "--name",
                     name,
                     "--label",
-                    &format!("{HARNESS_LABEL}={pid}"),
+                    &format!("{HARNESS_LABEL}={harness}"),
                 ])
                 .args(["--entrypoint", "sleep", KAFKA_IMAGE, "600"]);
             Container::run(docker, name, None)
         };
         let id = std::process::id();
-        let (dead_name, live_name) = (format!("es-test-dead-{id}"), format!("es-test-live-{id}"));
-        let _dead = start(&dead_name, dead);
-        let _live = start(&live_name, id);
+        let name = |what: &str| format!("es-test-{what}-{id}");
+        let (dead_name, live_name, elsewhere_name) = (name("dead"), name("live"), name("elsewhere"));
+        let _dead = start(&dead_name, &format!("{}{dead}", this_host()));
+        let _live = start(&live_name, &format!("{}{id}", this_host()));
+        let _elsewhere = start(&elsewhere_name, &format!("another-host/{dead}"));
         remove_dead_harnesses();
         let exists = |name: &str| {
             docker(None)
@@ -3262,6 +3272,10 @@ mod tests {
         };
         assert!(!exists(&dead_name), "a dead harness's container was not removed");
         assert!(exists(&live_name), "a live harness's container was removed");
+        assert!(
+            exists(&elsewhere_name),
+            "a container of a harness on another host was removed"
+        );
     }
 
     #[test]
