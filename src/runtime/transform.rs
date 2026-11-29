@@ -26,7 +26,7 @@ use super::encode::{
 use super::refusals::{RefusalRing, report_rejections};
 use super::{
     Attempt, DROPPED_EXCEPTION, DROPPED_REJECTED, DROPPED_UNMATCHED, DROPPED_UNPROCESSABLE, DestinationTarget, HandOff,
-    Lane, Outcomes, Output, Owed, PANICKED, ParkedTake, Processed, Refused, RouteRows, Salvage, Transform, Turn,
+    Lane, Outcomes, Output, PANICKED, ParkedTake, Processed, Refused, RouteRows, Salvage, Transform, Turn,
     UNMATCHED_MESSAGE, Waiting, block_reason, dest_name, failed_block_reason, idle_capped_pool, slices, undeliverable,
     unmatched_block_reason, unprocessable_block_reason,
 };
@@ -49,7 +49,6 @@ impl Transform {
             next_lane: if lanes.is_empty() { 0 } else { start_at % lanes.len() },
             lanes,
             ready,
-            owed: HashMap::new(),
             salvage: Vec::new(),
             metrics,
             columnar: Columnar::of(&topology),
@@ -392,8 +391,7 @@ impl Transform {
                     // waiting for room like any delivery unit. A row too large on its own meets the `Unprocessable`
                     // answer, alone.
                     Err(too_large) => {
-                        let holding = self.owes(id, dest_id);
-                        self.lanes[lane].in_parts(id, dest_id, holding);
+                        self.lanes[lane].owed.in_parts(id, dest_id);
                         let fits = fitting(&these, too_large.most);
                         let mut tail = these.split_off(fits.max(1));
                         tail.append(&mut rest);
@@ -432,7 +430,7 @@ impl Transform {
                 these = std::mem::take(&mut rest);
             }
             // Every part is handed over: the destination is done with the batch once they are.
-            if self.lanes[lane].handed_parts(id, dest_id) {
+            if self.lanes[lane].owed.handed_parts(id, dest_id) {
                 self.acked(lane, id, dest_id);
             }
         }
@@ -477,9 +475,8 @@ impl Transform {
                     "batch {} reached the runtime with rows undelivered",
                     c.batch
                 );
-                // A completion names only its batch, so the lane comes from what this thread dispatched.
-                let owed = self.owed.get(&c.batch).filter(|o| o.outstanding.contains_key(&dest));
-                let Some(lane) = owed.map(|o| o.lane) else {
+                // A completion names only its batch, so the lane is the one where `dest` owes something of it.
+                let Some(lane) = self.owing(c.batch, dest) else {
                     // Unreachable: nothing else takes an entry out. Dropping the report would leave the batch
                     // outstanding forever, so say so rather than lose it silently.
                     tracing::error!(
@@ -496,44 +493,21 @@ impl Transform {
         Ok(())
     }
 
-    /// `dest` owes one more delivery unit of `batch`. Recorded before anything can report it: a completion carries only
+    /// `dest` took one more delivery unit of `batch`. Recorded before anything can report it: a completion carries only
     /// the batch id.
-    fn owe(&mut self, lane: usize, batch: BatchId, dest: DestId) {
-        let owed = self.owed.entry(batch).or_insert_with(|| Owed {
-            lane,
-            outstanding: HashMap::new(),
-        });
-        let n = owed.outstanding.entry(dest).or_insert(0);
-        *n += 1;
-        if *n == 1 {
-            self.lanes[lane].hold_part(batch, dest);
-        }
+    fn owe(&self, lane: usize, batch: BatchId, dest: DestId) {
+        self.lanes[lane].owed.owe(batch, dest);
     }
 
-    /// Whether this thread has a delivery unit of `batch` outstanding at `dest`.
-    fn owes(&self, batch: BatchId, dest: DestId) -> bool {
-        self.owed.get(&batch).is_some_and(|o| o.outstanding.contains_key(&dest))
+    /// The lane `dest` still owes something of `batch` on.
+    fn owing(&self, batch: BatchId, dest: DestId) -> Option<usize> {
+        self.lanes.iter().position(|l| l.owed.owes(batch, dest))
     }
 
     /// One of `dest`'s delivery units of `batch` is answered for. The last tells the reader `dest` is done with the
     /// batch.
-    fn settle(&mut self, batch: BatchId, dest: DestId) {
-        let Some(owed) = self.owed.get_mut(&batch) else {
-            return;
-        };
-        let lane = owed.lane;
-        let Some(left) = owed.outstanding.get_mut(&dest) else {
-            return;
-        };
-        *left -= 1;
-        if *left > 0 {
-            return;
-        }
-        owed.outstanding.remove(&dest);
-        if owed.outstanding.is_empty() {
-            self.owed.remove(&batch);
-        }
-        if self.lanes[lane].let_go_part(batch, dest) {
+    fn settle(&self, lane: usize, batch: BatchId, dest: DestId) {
+        if self.lanes[lane].owed.settle(batch, dest) {
             self.acked(lane, batch, dest);
         }
     }
@@ -549,7 +523,7 @@ impl Transform {
     /// `dest` refused rows of `batch` and keeps them to send again, since it is set to block: the source blocks until
     /// they are delivered. Counted each time, as each is a refusal.
     fn note_held(&mut self, dest: DestId, held: HeldRefusal) {
-        let Some(lane) = self.owed.get(&held.batch).map(|o| o.lane) else {
+        let Some(lane) = self.owing(held.batch, dest) else {
             return;
         };
         let Some(first) = held.rejections.first() else {
@@ -583,7 +557,7 @@ impl Transform {
             self.answer_undelivered(lane, batch, dest, too_large, answer, Answering::TooLarge);
         }
         if rejections.is_empty() {
-            self.settle(batch, dest);
+            self.settle(lane, batch, dest);
             return;
         }
         let rows: Vec<(usize, String)> = rejections.iter().map(|r| (r.doc, r.reason.clone())).collect();
@@ -657,7 +631,7 @@ impl Transform {
                     .map(Rejection::rows)
                     .sum();
                 self.note_lost(dest, lost);
-                self.settle(batch, dest);
+                self.settle(lane, batch, dest);
             }
             Answer::Deliver(dlqs) => {
                 let mut rows = Vec::with_capacity(own.len());
@@ -794,7 +768,7 @@ impl Transform {
             }
         }
         if still.is_empty() {
-            self.settle(s.batch, s.dest);
+            self.settle(s.lane, s.batch, s.dest);
             return None;
         }
         s.left = still;

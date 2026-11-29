@@ -362,14 +362,6 @@ enum HandOff {
     Parked,
 }
 
-/// A dispatched batch, until every destination that took it has reported: the delivery units each still owes. A
-/// destination can owe more than one -- its own rows, and rows another destination refused and salvaged to it -- and
-/// the reader hears it done with the batch only once the last has come back.
-struct Owed {
-    lane: usize,
-    outstanding: HashMap<DestId, usize>,
-}
-
 /// Rows a destination refused, on their way to its DLQs.
 struct Salvage {
     lane: usize,
@@ -400,17 +392,69 @@ pub struct Lane {
     /// Where a batch's outcome goes: this source's reader, and no other.
     reports: Reports,
     parked: Mutex<Parked>,
-    /// The rows handed to a destination in parts, being too large for it to hold at once, by batch and destination.
-    /// Here, not on a thread: the parts may go from any thread that serves the lane.
-    parts: Mutex<HashMap<(BatchId, DestId), Parts>>,
+    /// What each destination still owes of each batch handed to it. It is kept on the lane because any thread that
+    /// serves the lane may hand over a batch's rows, and any may hear them acknowledged.
+    owed: Owing,
 }
 
-/// Whose acknowledgments a batch waits on, for a destination its rows go to in parts.
-struct Parts {
-    /// Rows not handed over yet.
+/// What each destination owes of each batch handed to it. The rules:
+///
+/// 1. A destination owes an answer for each delivery unit of the batch that it took and has not answered for. It can
+///    owe more than one: its rows in parts, and rows another destination refused and salvaged to it.
+/// 2. While its rows of the batch go in parts, it also owes an answer for the rows not handed over yet.
+/// 3. It is done with the batch once it owes nothing, and is reported done once.
+#[derive(Default)]
+struct Owing(Mutex<HashMap<(BatchId, DestId), Owed>>);
+
+/// What one destination owes of one batch.
+#[derive(Default)]
+struct Owed {
+    units: usize,
+    /// Whether its rows go in parts and some are not handed over yet.
     rest: bool,
-    /// The transform threads with a delivery unit of them outstanding.
-    holders: usize,
+}
+
+impl Owing {
+    /// `dest` took one more delivery unit of `batch`. Recorded before that unit can be answered for.
+    fn owe(&self, batch: BatchId, dest: DestId) {
+        self.0.lock().entry((batch, dest)).or_default().units += 1;
+    }
+
+    /// `dest`'s rows of `batch` go in parts from here, so it owes the rows not handed over yet.
+    fn in_parts(&self, batch: BatchId, dest: DestId) {
+        self.0.lock().entry((batch, dest)).or_default().rest = true;
+    }
+
+    /// Whether `dest` owes anything of `batch`.
+    fn owes(&self, batch: BatchId, dest: DestId) -> bool {
+        self.0.lock().contains_key(&(batch, dest))
+    }
+
+    /// Records that one of `dest`'s delivery units of `batch` is answered for, and returns whether that makes `dest`
+    /// done with the batch.
+    fn settle(&self, batch: BatchId, dest: DestId) -> bool {
+        self.paid(batch, dest, |o| o.units = o.units.saturating_sub(1))
+    }
+
+    /// Records that every part of `dest`'s rows of `batch` has been handed over, and returns whether that makes
+    /// `dest` done with the batch.
+    fn handed_parts(&self, batch: BatchId, dest: DestId) -> bool {
+        self.paid(batch, dest, |o| o.rest = false)
+    }
+
+    /// Applies `pay` to what `dest` owes of `batch`, and returns whether it owes nothing now.
+    fn paid(&self, batch: BatchId, dest: DestId, pay: impl FnOnce(&mut Owed)) -> bool {
+        let mut owed = self.0.lock();
+        let Some(o) = owed.get_mut(&(batch, dest)) else {
+            return false;
+        };
+        pay(o);
+        if o.units > 0 || o.rest {
+            return false;
+        }
+        owed.remove(&(batch, dest));
+        true
+    }
 }
 
 impl Lane {
@@ -434,60 +478,8 @@ impl Lane {
             destinations,
             reports,
             parked: Mutex::new(Parked::default()),
-            parts: Mutex::new(HashMap::new()),
+            owed: Owing::default(),
         }
-    }
-
-    /// `dest`'s rows of `batch` go in parts from here: the batch waits for the acknowledgment of the rest not yet
-    /// handed over, and of the caller's delivery unit when `holding` one.
-    fn in_parts(&self, batch: BatchId, dest: DestId, holding: bool) {
-        self.parts
-            .lock()
-            .entry((batch, dest))
-            .or_insert(Parts {
-                rest: true,
-                holders: usize::from(holding),
-            })
-            .rest = true;
-    }
-
-    /// A thread has a delivery unit of `dest`'s rows of `batch` outstanding, where they go in parts.
-    fn hold_part(&self, batch: BatchId, dest: DestId) {
-        if let Some(p) = self.parts.lock().get_mut(&(batch, dest)) {
-            p.holders += 1;
-        }
-    }
-
-    /// A thread has no delivery unit of `dest`'s rows of `batch` outstanding any more. Whether `dest` is done with the
-    /// batch: they went whole, or no part of them is left anywhere.
-    fn let_go_part(&self, batch: BatchId, dest: DestId) -> bool {
-        let mut parts = self.parts.lock();
-        let Some(p) = parts.get_mut(&(batch, dest)) else {
-            return true;
-        };
-        // Saturating: a thread that held a delivery unit of the batch before a re-run split it was not counted, and
-        // the re-run hands over every row it had again.
-        p.holders = p.holders.saturating_sub(1);
-        if p.rest || p.holders > 0 {
-            return false;
-        }
-        parts.remove(&(batch, dest));
-        true
-    }
-
-    /// Every part of `dest`'s rows of `batch` is handed over. Whether that makes `dest` done with the batch: they went in
-    /// parts, and every one is acknowledged.
-    fn handed_parts(&self, batch: BatchId, dest: DestId) -> bool {
-        let mut parts = self.parts.lock();
-        let Some(p) = parts.get_mut(&(batch, dest)) else {
-            return false;
-        };
-        p.rest = false;
-        if p.holders > 0 {
-            return false;
-        }
-        parts.remove(&(batch, dest));
-        true
     }
 
     /// The next parked batch. Taken under the lock, so two threads serving this source cannot run the same batch
@@ -689,9 +681,6 @@ pub struct Transform {
     next_lane: usize,
     /// Signaled by every lane above. What this thread waits on when none of them had work.
     ready: Arc<Ready>,
-    /// Which lane a dispatched batch belongs to, and how many destinations still owe a completion for it. A completion
-    /// names only its batch, and this thread dispatches batches from every lane it serves.
-    owed: HashMap<BatchId, Owed>,
     /// Refused rows a DLQ's queue had no room for yet. The refusing destination's acknowledgment waits with them.
     salvage: Vec<Salvage>,
     pub metrics: MetricsHandle,
@@ -865,6 +854,50 @@ mod tests {
     use crate::heartbeat::MAX_TEXT_LEN;
     use crate::plan::output::{RowException, row_exceptions};
     use crate::runtime::refusals::truncate;
+
+    const B: BatchId = 7;
+    const D: DestId = DestId::new(0);
+
+    /// Rule 1: a destination owes an answer for each delivery unit of the batch that it took and has not answered for.
+    #[test]
+    fn a_destination_owes_an_answer_for_each_delivery_unit_it_took() {
+        let owing = Owing::default();
+        owing.owe(B, D);
+        owing.owe(B, D);
+        assert!(!owing.settle(B, D), "one is still out");
+        assert!(owing.owes(B, D));
+        assert!(owing.settle(B, D), "the last");
+        assert!(!owing.owes(B, DestId::new(1)), "another destination owes nothing of it");
+    }
+
+    /// Rule 2: while its rows go in parts, a destination also owes an answer for the rows not handed over yet.
+    #[test]
+    fn while_its_rows_go_in_parts_a_destination_owes_an_answer_for_the_rest() {
+        let owing = Owing::default();
+        owing.in_parts(B, D);
+        owing.owe(B, D);
+        assert!(
+            !owing.settle(B, D),
+            "every part handed over is acknowledged, but rows are left"
+        );
+        owing.in_parts(B, D);
+        owing.owe(B, D);
+        assert!(!owing.handed_parts(B, D), "every part is handed over, one still out");
+        assert!(owing.settle(B, D));
+    }
+
+    /// Rule 3: a destination is done with the batch once it owes nothing, and is reported done once.
+    #[test]
+    fn a_destination_is_done_once_it_owes_nothing_and_reported_done_once() {
+        let owing = Owing::default();
+        owing.in_parts(B, D);
+        owing.owe(B, D);
+        assert!(!owing.settle(B, D));
+        assert!(owing.handed_parts(B, D), "nothing owed now");
+        assert!(!owing.owes(B, D));
+        assert!(!owing.settle(B, D), "told once");
+        assert!(!owing.handed_parts(B, D), "told once");
+    }
 
     #[test]
     fn a_batch_is_sliced_in_order_and_an_oversized_record_runs_alone() {

@@ -805,7 +805,7 @@ pub(crate) fn delivered(
 }
 
 /// Every destination this worker delivers to, as handles onto the shared egress threads. One transform thread gets one
-/// set: a handle's completions come back to it, and only the thread that handed a batch over knows what it owes.
+/// set: a handle's completions come back to the thread that handed the batch over.
 fn pool_targets(
     system: &LoadedSystem,
     wanted: &[crate::core::id::DestId],
