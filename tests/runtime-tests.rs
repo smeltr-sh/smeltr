@@ -1887,7 +1887,9 @@ fn a_delivered_row_reaches_its_target_and_not_the_deliver_rules() {
             Payload::Bytes { .. } | Payload::Text { .. } => {
                 assert_eq!(failed[0].value, br#"{"status": 0}"#, "verbatim")
             }
-            Payload::Otlp { .. } | Payload::RemoteWrite => unreachable!("the test delivers no such form"),
+            Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro => {
+                unreachable!("the test delivers no such form")
+            }
         }
         assert_eq!(failed[0].payload, payload, "{payload:?}");
         assert_eq!(src.committed().len(), 1, "{payload:?}");

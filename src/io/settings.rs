@@ -432,6 +432,7 @@ impl DestinationKind {
     /// What this destination writes of each row.
     pub fn payload(&self) -> Payload {
         match self {
+            DestinationKind::Kafka(c) if c.avro.is_some() => Payload::Avro,
             DestinationKind::Kafka(c) => c.payload.clone(),
             DestinationKind::Elasticsearch(_) => Payload::Record,
             DestinationKind::SplunkHec(c) => c.payload.clone(),

@@ -473,6 +473,7 @@ fn standalone_leader_runs_its_own_embedded_worker() {
         },
         kafka_metrics(),
         &Default::default(),
+        None,
     )
     .unwrap();
     hand(&mut dest, &[OutgoingRecord::new(b"hello-from-standalone-mode")]);
@@ -603,6 +604,7 @@ fn a_restarted_worker_runs_nothing_until_the_leader_answers() {
         },
         kafka_metrics(),
         &Default::default(),
+        None,
     )
     .unwrap();
     hand(&mut dest, &[OutgoingRecord::new(b"hello-before-leader-goes-away")]);
@@ -788,6 +790,7 @@ fn a_revoked_worker_keeps_processing_records_after_revocation() {
         },
         kafka_metrics(),
         &Default::default(),
+        None,
     )
     .unwrap();
     hand(&mut dest, &[OutgoingRecord::new(b"hello-after-revocation")]);

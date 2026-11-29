@@ -158,6 +158,8 @@ pub enum Payload {
     Otlp { signal: crate::plan::fields::Signal },
     /// The record as remote_write's series, encoded from its fields.
     RemoteWrite,
+    /// The record in Avro's binary encoding, written with its route's record as the schema (`io::avro::row`).
+    Avro,
 }
 
 impl Payload {

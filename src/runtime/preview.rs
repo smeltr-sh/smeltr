@@ -598,7 +598,7 @@ mod tests {
         let fields = crate::io::SourceFields::new();
         let records = meta.read_table(&pasted_from(&[(&object, &fields)])).unwrap();
         let form = |payload: Payload| {
-            source_form(&payload, &meta, &records[0], "")
+            source_form(&payload, &meta, &records[0], "", None)
                 .ok()
                 .map(|v| String::from_utf8(v).unwrap())
         };
@@ -614,7 +614,7 @@ mod tests {
 
         let bytes = crate::io::SourceRecord::read(crate::io::RecordChunk::of_bytes(b"line"), 0, &fields);
         let raw = |payload: Payload| {
-            source_form(&payload, &SourceMeta::KAFKA, &bytes, "line")
+            source_form(&payload, &SourceMeta::KAFKA, &bytes, "line", None)
                 .ok()
                 .map(|v| String::from_utf8(v).unwrap())
         };
@@ -622,7 +622,7 @@ mod tests {
         assert_eq!(raw(Payload::source_bytes()).as_deref(), Some("line"));
         assert_eq!(raw(Payload::Text { field: "_raw".into() }).as_deref(), Some("line"));
         // Encoded from its fields, it is what the format makes of `{_raw}`, or why it cannot.
-        let encoded = |payload: Payload| source_form(&payload, &SourceMeta::KAFKA, &bytes, "line");
+        let encoded = |payload: Payload| source_form(&payload, &SourceMeta::KAFKA, &bytes, "line", None);
         assert!(encoded(Payload::Otlp { signal: Signal::Logs }).is_ok());
         let refused = encoded(Payload::RemoteWrite).unwrap_err();
         assert!(refused.contains("name"), "{refused}");

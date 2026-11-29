@@ -143,7 +143,7 @@ pub fn build_destination(
     use crate::io::settings::DestinationKind;
     let d = destination;
     match &d.kind {
-        DestinationKind::Kafka(_) => Ok(Box::new(kafka::KafkaDestination::new(d, metrics, secrets)?)),
+        DestinationKind::Kafka(_) => Ok(Box::new(kafka::KafkaDestination::new(d, metrics, secrets, records)?)),
         DestinationKind::Elasticsearch(c) => elastic::open(c, d, metrics, secrets),
         DestinationKind::SplunkHec(c) => splunk::open(c, d, metrics, secrets),
         DestinationKind::Http(c) => http_post::open(c, d, metrics, secrets),
@@ -1205,20 +1205,29 @@ impl OwnedRecord {
 pub(crate) fn no_form(payload: &Payload) -> String {
     match payload {
         Payload::Text { field } => format!("it has no {field} to write as text"),
-        Payload::Record | Payload::Otlp { .. } | Payload::RemoteWrite => "it carries no record".to_string(),
+        Payload::Record | Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro => {
+            "it carries no record".to_string()
+        }
         Payload::Bytes { field } => format!("it has no {field} to write as bytes"),
     }
 }
 
 /// `record` encoded as `payload`, a format with its own fields, or why its destination could never send it. `None`
-/// for a payload of another kind.
+/// for a payload of another kind. `avro` is the record's route's schema, which Avro writes with (`Columnar`); `None`
+/// where Avro cannot write that record. A time read with no year takes it from `now`.
 pub(crate) fn encode_fields(
     payload: &Payload,
     record: crate::format::row_value::RowValue,
+    avro: Option<&avro::row::RowSchema>,
+    now: i64,
 ) -> Option<Result<Vec<u8>, String>> {
     match payload {
         Payload::Otlp { signal } => Some(otlp::export::payload(*signal, record)),
         Payload::RemoteWrite => Some(remote_write::payload(record)),
+        Payload::Avro => Some(match avro {
+            Some(schema) => schema.write(record, now),
+            None => Err("its route's record cannot be written as Avro".to_string()),
+        }),
         Payload::Record | Payload::Text { .. } | Payload::Bytes { .. } => None,
     }
 }

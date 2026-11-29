@@ -88,6 +88,22 @@ impl<'r> RowValue<'r> {
         }
     }
 
+    /// Writes it as the record's JSON shows it. `false`, writing nothing, where it reads as no value.
+    pub(crate) fn write_json(self, out: &mut Vec<u8>) -> bool {
+        use crate::format::json;
+        match self {
+            RowValue::Object {
+                object,
+                inherited,
+                leaves,
+                row,
+            } => json::write_object(object, inherited, leaves, row, 1, out),
+            RowValue::Cell { col, row } => json::write_value(col, &col.data_type(), row, out),
+            RowValue::Variant(v) => json::write_variant(v, out),
+            RowValue::Scalar(s) => json::write_scalar(s, out),
+        }
+    }
+
     /// Whether it reads as no value, found without reading the members of an object.
     pub(crate) fn is_null(self) -> bool {
         match self {

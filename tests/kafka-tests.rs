@@ -69,6 +69,7 @@ fn dest_for(brokers: &str, topic: &str) -> KafkaDestination {
         },
         kafka_metrics(),
         &Default::default(),
+        None,
     )
     .unwrap()
 }
@@ -178,6 +179,7 @@ fn operator_properties_reach_the_producer() {
         },
         kafka_metrics(),
         &Default::default(),
+        None,
     );
     let err = match err {
         Err(e) => e,
@@ -216,6 +218,7 @@ fn a_credential_this_worker_cannot_obtain_is_a_clear_error() {
         },
         kafka_metrics(),
         &Default::default(),
+        None,
     );
     let msg = match err {
         Err(e) => e.to_string(),
@@ -258,6 +261,7 @@ fn a_stored_credential_the_leader_has_not_sent_yet_is_a_clear_error() {
             },
             kafka_metrics(),
             &held,
+            None,
         );
         let msg = match err {
             Err(e) => e.to_string(),
@@ -286,6 +290,7 @@ fn kafka_destination_construction_does_not_require_a_reachable_broker() {
         &crate::harness::destination(DestinationKind::Kafka(config)),
         kafka_metrics(),
         &Default::default(),
+        None,
     )
     .expect("construction goes ahead without the broker");
 }
@@ -1063,6 +1068,7 @@ fn the_producer_buffer_bound_reaches_librdkafka() {
         },
         kafka_metrics(),
         &Default::default(),
+        None,
     );
     assert!(ok.is_ok(), "{:?}", ok.err().map(|e| e.to_string()));
 
@@ -1084,6 +1090,7 @@ fn the_producer_buffer_bound_reaches_librdkafka() {
         },
         kafka_metrics(),
         &Default::default(),
+        None,
     );
     let err = match err {
         Err(e) => e,
@@ -1920,6 +1927,7 @@ fn live_an_event_hubs_source_reads_and_commits_through_the_kafka_endpoint() {
         },
         kafka_metrics(),
         &Default::default(),
+        None,
     )
     .unwrap();
     let run = unique("event");
@@ -2194,6 +2202,7 @@ fn live_an_event_hubs_start_moved_to_a_time_skips_what_came_before() {
         },
         kafka_metrics(),
         &Default::default(),
+        None,
     )
     .unwrap();
     let run = unique("moved");

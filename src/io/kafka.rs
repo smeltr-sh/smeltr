@@ -1550,6 +1550,7 @@ impl KafkaDestination {
         d: &DestinationConfig,
         metrics: MetricsHandle,
         secrets: &HeldSecrets,
+        records: Option<&crate::io::settings::Records>,
     ) -> Result<KafkaDestination, IoError> {
         let DestinationKind::Kafka(config) = &d.kind else {
             panic!("destination {} is not a Kafka destination", d.id)
@@ -1610,7 +1611,7 @@ impl KafkaDestination {
             }
         }
         let avro = (config.avro.as_ref())
-            .map(|r| crate::io::avro::AvroWriter::new(r, d.tls.as_ref(), secrets))
+            .map(|r| crate::io::avro::AvroWriter::new(r, d.tls.as_ref(), secrets, records))
             .transpose()?;
         let cost = RecordCost::of(&producer_config, config.compression);
         let tracker = DeliveryTracker {
@@ -1741,8 +1742,9 @@ impl KafkaDestination {
     }
 }
 
-/// Each of `rows` written as Avro, or why it is refused. Every schema is registered for its topic before any row is
-/// written, so a registry that does not answer fails the delivery before anything is produced.
+/// Each of `rows`, the Avro transform wrote, framed with its schema's id, or why it is refused. Every schema is
+/// registered for its topic before any row is framed, so a registry that does not answer fails the delivery before
+/// anything is produced.
 fn avro_values(
     avro: &mut crate::io::avro::AvroWriter,
     default_topic: &str,
@@ -1750,21 +1752,13 @@ fn avro_values(
 ) -> Result<Vec<Result<Vec<u8>, String>>, IoError> {
     let topic = |row: &OwnedRecord| row.placement.as_deref().unwrap_or(default_topic).to_string();
     for row in rows.iter().filter(|r| r.unfit.is_none()) {
-        if let Some(columns) = &row.columns {
-            avro.register(&topic(row), columns.chunk.batch().schema_ref())?;
-        }
+        avro.register(&topic(row), row.route)?;
     }
-    let mut encoder = avro.encoder();
     Ok(rows
         .iter()
-        .map(|row| {
-            let Some(columns) = (row.unfit.is_none()).then_some(row.columns.as_ref()).flatten() else {
-                return Err("the row has no columns to write as Avro".to_string());
-            };
-            if let Some(why) = columns.chunk.unfit(columns.row) {
-                return Err(why.to_string());
-            }
-            encoder.encode(&topic(row), columns.chunk.batch(), columns.row as usize)
+        .map(|row| match &row.unfit {
+            Some(why) => Err(why.clone()),
+            None => avro.framed(&topic(row), row.route, &row.value),
         })
         .collect())
 }
@@ -3041,6 +3035,7 @@ mod tests {
             }),
             MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "egress-7"),
             &Default::default(),
+            None,
         )
         .unwrap();
         let mut poll_until = |want_present: bool| {
@@ -3131,6 +3126,7 @@ mod tests {
             },
             MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "egress-7"),
             &Default::default(),
+            None,
         )
         .unwrap();
         let rows =
@@ -3185,6 +3181,7 @@ mod tests {
             },
             MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "egress-7"),
             &Default::default(),
+            None,
         )
         .unwrap();
         // The destination sizes its requests from what its broker allows, which `uncompressed` does not know.
@@ -3255,6 +3252,7 @@ mod tests {
             },
             MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "egress-7"),
             &Default::default(),
+            None,
         )
         .unwrap();
         let cost = dest.cost.held(1, 0);
@@ -3474,6 +3472,7 @@ mod tests {
             }),
             MetricsHandle::new(registry.clone(), "egress-7"),
             &Default::default(),
+            None,
         )
         .unwrap();
 

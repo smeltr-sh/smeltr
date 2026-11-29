@@ -334,12 +334,14 @@ impl SourceMeta {
 
     /// `record` encoded as `payload`, a format with its own fields, as a pipeline with no steps would leave it: its
     /// decoded `text` as `_raw`, nothing for a source that decodes none, or a row's fields. `None` for a payload of
-    /// another kind.
+    /// another kind. `avro` is the record's schema, where `payload` is Avro; a `{_raw: str}` reads no time, so none is
+    /// given.
     pub(crate) fn record_fields(
         &self,
         record: &crate::io::SourceRecord,
         text: &str,
         payload: &crate::plan::config::Payload,
+        avro: Option<&crate::io::avro::row::RowSchema>,
     ) -> Option<Result<Vec<u8>, String>> {
         use crate::core::variant;
         use crate::format::row_value::RowValue;
@@ -354,10 +356,10 @@ impl SourceMeta {
                 0
             };
             variant::end(&mut object, open, count);
-            crate::io::encode_fields(payload, RowValue::Variant(variant::Encoded::check(&object)))
+            crate::io::encode_fields(payload, RowValue::Variant(variant::Encoded::check(&object)), avro, 0)
         } else {
             let view = self.row_view(&record.chunk);
-            crate::io::encode_fields(payload, view.row_value(record.row as usize))
+            crate::io::encode_fields(payload, view.row_value(record.row as usize), avro, 0)
         }
     }
 

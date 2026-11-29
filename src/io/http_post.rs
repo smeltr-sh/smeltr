@@ -161,11 +161,13 @@ fn content_type(config: &HttpDestinationConfig) -> &'static str {
         (RequestBody::JsonArray, _) | (RequestBody::Single, Payload::Record) => "application/json",
         (RequestBody::Lines, Payload::Record) => "application/x-ndjson",
         (_, Payload::Text { .. }) => "text/plain; charset=utf-8",
-        (RequestBody::Single, Payload::Bytes { .. } | Payload::Otlp { .. } | Payload::RemoteWrite) => {
+        (RequestBody::Single, Payload::Bytes { .. } | Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro) => {
             "application/octet-stream"
         }
         // Base64 lines.
-        (RequestBody::Lines, Payload::Bytes { .. } | Payload::Otlp { .. } | Payload::RemoteWrite) => "text/plain",
+        (RequestBody::Lines, Payload::Bytes { .. } | Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro) => {
+            "text/plain"
+        }
     }
 }
 
@@ -190,16 +192,20 @@ impl Protocol for Post {
     fn item(&self, row: &OwnedRecord) -> Result<Item, String> {
         let bytes = match (&row.payload, self.shape) {
             (Payload::Record, _) => row.value.trim_ascii().to_vec(),
-            (Payload::Bytes { .. } | Payload::Otlp { .. } | Payload::RemoteWrite, RequestBody::JsonArray) => {
+            (
+                Payload::Bytes { .. } | Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro,
+                RequestBody::JsonArray,
+            ) => {
                 let mut out = Vec::with_capacity(row.value.len() * 4 / 3 + 6);
                 out.push(b'"');
                 BytesForm::Base64.write(&row.value, &mut out);
                 out.push(b'"');
                 out
             }
-            (Payload::Bytes { .. } | Payload::Otlp { .. } | Payload::RemoteWrite, RequestBody::Lines) => {
-                BytesForm::Base64.text(&row.value).into_bytes()
-            }
+            (
+                Payload::Bytes { .. } | Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro,
+                RequestBody::Lines,
+            ) => BytesForm::Base64.text(&row.value).into_bytes(),
             (Payload::Text { .. }, RequestBody::JsonArray) => {
                 let mut out = Vec::with_capacity(row.value.len() + 2);
                 push_json_string(&mut out, &String::from_utf8_lossy(&row.value));
