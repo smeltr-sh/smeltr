@@ -1506,7 +1506,7 @@ struct Run {
 fn run(seed: u64) -> Result<(), String> {
     let mut rng = Rng::seeded(seed);
     let record = record(&mut rng);
-    // Drawn apart, so the seeds reach what they reached before the setting was.
+    // Drawn apart, so the seeds reach what they reached before the setting existed.
     let other_keys = other_keys(&mut Rng::seeded(!seed));
     let partition_by = partition_by(&mut rng, &record, &other_keys);
     let table = Table::new();

@@ -1213,7 +1213,7 @@ pub(crate) fn no_form(payload: &Payload) -> String {
 }
 
 /// A route's record type as each row format that writes it needs it, for each other keys setting a destination on the
-/// route writes it with: Avro's schema, CSV's cells. Err says why the format cannot write the record so.
+/// route writes it with: Avro's schema, CSV's cells. Err says why the format cannot write the record that way.
 #[derive(Debug, Default)]
 pub(crate) struct RowSchemas {
     avro: HashMap<OtherKeys, Result<avro::row::RowSchema, String>>,

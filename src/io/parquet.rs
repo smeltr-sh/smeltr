@@ -12,7 +12,7 @@
 //!   variant's own bytes beside it too, for a table that holds a variant as Parquet's variant (`parquet_variant`).
 //! - An open struct has one more `Utf8` child, `__other_keys`: a JSON object of the keys its fields do not name,
 //!   null when there are none. A destination writes it as its other keys setting says (`OtherKeys`, `written_type`):
-//!   under a name of its own, or not at all.
+//!   under the name the setting gives, or not at all.
 //! - A float JSON cannot hold is null, as the JSON writer leaves it out.
 //!
 //! Where the record types a place wider than the column holding it (the tag field, met with what the pipeline writes
@@ -61,7 +61,7 @@ pub(crate) const OTHER_KEYS: &str = "__other_keys";
 pub struct Schema {
     root: Arc<Node>,
     arrow: Arc<ArrowSchema>,
-    /// The record as the destination writes it (`written_type`), whose columns `named` holds.
+    /// The record as the destination writes it (`written_type`); `named` holds its columns.
     own: Arc<Node>,
     /// The record's columns under the destination's names, for a table matched to them by name.
     named: Arc<ArrowSchema>,
@@ -175,9 +175,9 @@ pub struct Columns {
 }
 
 impl Schema {
-    /// Its files writing each open struct's other keys in a column named `rest` (`with_other_keys`). Err when the
-    /// record cannot be written as Parquet: its root is no struct, a struct has no columns, or an open struct has a
-    /// field named `rest`.
+    /// This schema, its files writing each open struct's other keys in a column named `rest` (`with_other_keys`). Err
+    /// when the record cannot be written as Parquet: its root is no struct, a struct has no columns, or an open struct
+    /// has a field named `rest`.
     pub fn new(record: &DataType) -> Result<Schema, String> {
         Schema::route(record)?.with_other_keys(&OtherKeys::default())
     }
@@ -1234,8 +1234,8 @@ fn node(ty: &DataType, path: &str) -> Result<Node, String> {
 }
 
 /// `record` as a destination that writes `other_keys` writes it: every struct closed, an open one's other keys a
-/// `str` field of their JSON text after its fields when they are written. Err where a field of an open struct takes
-/// that field's name, or a struct holds no field once its other keys are dropped.
+/// `str` field of their JSON text after its fields when they are written. Err where a field of an open struct has
+/// the name of the other keys' field, or a struct holds no field once its other keys are dropped.
 pub(crate) fn written_type(record: &DataType, other_keys: &OtherKeys) -> Result<DataType, String> {
     fn written(ty: &DataType, other_keys: &OtherKeys, path: &str) -> Result<DataType, String> {
         Ok(match ty {
@@ -2112,7 +2112,8 @@ mod tests {
                 .unwrap_err(),
             "extra is a field of an open struct, whose other keys the column extra holds"
         );
-        // Under the default name it is one more field.
+        // With the column named `rest`, no field has that name and `o` writes its other keys there, so the record
+        // is written.
         route.clone().with_other_keys(&OtherKeys::default()).unwrap();
         assert_eq!(
             route.with_other_keys(&OtherKeys::Drop).unwrap_err(),

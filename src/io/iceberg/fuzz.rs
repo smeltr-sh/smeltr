@@ -1075,7 +1075,7 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
     for (_, kind) in &columns {
         reached.push(format!("type {kind}"));
     }
-    // Drawn apart, so the seeds reach what they reached before the setting was.
+    // Drawn apart, so the seeds reach what they reached before the setting existed.
     let (open_record, other_keys) = other_keys(&mut Rng::seeded(!seed), reached);
     let record = record_of(&columns, open_record);
     let leaves = leaves(&columns);

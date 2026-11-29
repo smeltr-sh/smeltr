@@ -1988,8 +1988,9 @@ pub(super) fn check_field(id: &str, reads_field: bool, field: &Option<String>, e
     }
 }
 
-/// Refuses `otherKeys` and `otherKeysColumn` where the destination does not write the route's record type, a column
-/// named where the other keys are dropped, and a column name that is blank or starts with `__`, which is never written.
+/// Refuses `otherKeys` and `otherKeysColumn` on a destination that does not write the route's record type, a column
+/// named when the other keys are dropped, and a column name that is blank or starts with `__`: no name that starts
+/// with `__` is ever written.
 pub(super) fn check_other_keys(
     id: &str,
     writes_record: bool,
@@ -2026,7 +2027,7 @@ pub(super) fn check_other_keys(
     }
 }
 
-/// What `otherKeys` and `otherKeysColumn` name, where absent is one column named `rest`.
+/// What `otherKeys` and `otherKeysColumn` name; with neither set, one column named `rest`.
 pub(super) fn to_other_keys(other_keys: Option<OtherKeysDto>, column: &Option<String>) -> OtherKeys {
     match other_keys {
         Some(OtherKeysDto::Drop) => OtherKeys::Drop,

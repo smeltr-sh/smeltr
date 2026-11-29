@@ -63,7 +63,7 @@ impl RowSchema {
     }
 }
 
-/// `ty` as Avro writes it, each open struct writing its other keys when `other_keys`.
+/// `ty` as Avro writes it, each open struct writing its other keys when `other_keys` is true.
 fn node(ty: &DataType, other_keys: bool) -> Node {
     match ty {
         DataType::Null => Node::Null,
@@ -313,7 +313,7 @@ mod tests {
             RowSchema::of(&named, &OtherKeys::Column("extra".into())).unwrap_err(),
             "extra is a field of an open struct, whose other keys the column extra holds"
         );
-        // Under the default name, a field of that name is the record's own.
+        // With the column named `rest`, the declared field `extra` does not share its name, so the record is written.
         RowSchema::of(&named, &OtherKeys::Column("rest".into())).unwrap();
 
         let ty = of(

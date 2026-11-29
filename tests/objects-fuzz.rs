@@ -376,7 +376,8 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> Option<&'stat
             set("otherKeys", json!(rng.pick(&["column", "drop"])));
             Some("otherKeys")
         }
-        // Blank, never written, or named where the keys are dropped.
+        // A name that is blank or starts with `__`, which is never written, or a column named when the keys are
+        // dropped.
         "otherKeysColumn" => {
             match rng.below(3) {
                 0 => set("otherKeysColumn", json!(" ")),

@@ -1399,7 +1399,7 @@ impl ObjectFormat {
         self.column_format().is_some()
     }
 
-    /// What this format writes of an object's other keys, where it writes the route's record as columns.
+    /// What this format writes of an object's other keys, where it writes the route's record.
     pub(crate) fn other_keys(&self) -> Option<&OtherKeys> {
         match self {
             ObjectFormat::Parquet { other_keys, .. }
@@ -1597,7 +1597,7 @@ pub struct KafkaDestinationConfig {
 pub struct AvroWrite {
     /// Where each route's record is registered.
     pub registry: SchemaRegistry,
-    /// What a row holds of an object's other keys.
+    /// What each row writes of an object's other keys.
     pub other_keys: OtherKeys,
 }
 

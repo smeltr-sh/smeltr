@@ -3,8 +3,8 @@
 //! the header, framed and compressed as other lines are (`io::lines`).
 //!
 //! A leaf is a field that holds no struct, at any depth. Its column is named by its path joined at dots. An open
-//! struct's other keys are one more leaf, a JSON object, named as the destination's other keys setting says, or none
-//! where it drops them. A cell is written:
+//! struct's other keys are one more leaf, a JSON object, named as the destination's other keys setting says, or no
+//! leaf when it drops them. A cell is written:
 //! - `datetime` as ISO 8601 (`1970-01-01T00:00:00.000000Z`); `duration` as microseconds.
 //! - `bytes` as base64, as the JSON writer spells them.
 //! - A variant, an array and the other keys as their JSON text.

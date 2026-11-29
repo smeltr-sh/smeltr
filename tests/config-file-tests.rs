@@ -6966,7 +6966,7 @@ fn a_destinations_other_keys_load_as_set_and_only_where_the_record_type_is_writt
     assert_eq!(iceberg(&system).other_keys, OtherKeys::Drop);
 }
 
-/// A column for the other keys that a field the pipeline declares already takes cannot be written: the bundle does not
+/// A column for the other keys cannot be written under the name of a field the pipeline declares: the bundle does not
 /// compile.
 #[test]
 fn an_other_keys_column_a_declared_field_takes_does_not_compile() {
