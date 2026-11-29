@@ -11,8 +11,7 @@ use smeltr::core::id::{DestId, FunctionId, SourceId};
 use smeltr::format::encoding::Encoding;
 use smeltr::io::settings::SourceMetas;
 use smeltr::io::{
-    BatchId, CommitMap, Destination, IoError, OwnedRecord, PartitionLag, Rejection, Source, SourceRecord,
-    TopicPartition,
+    BatchId, CommitMap, Destination, IoError, PartitionLag, Rejection, Source, SourceRecord, TopicPartition,
 };
 use smeltr::metrics::{MetricValue, Metrics, MetricsHandle};
 use smeltr::plan::compile::compile;
@@ -20,14 +19,11 @@ use smeltr::plan::config::{Answer, OnException, Payload, PipelineConfig, Step};
 use smeltr::plan::fields::SourceMeta;
 use smeltr::runtime::egress::Egress;
 use smeltr::runtime::handoff::{BlockCause, Handoff, reports};
-use smeltr::runtime::{
-    DROPPED_REJECTED, DROPPED_UNPROCESSABLE, DeliveryQueue, DestinationTarget, MAX_IN_FLIGHT, Polled, Reader,
-    TRACKED_BYTES,
-};
+use smeltr::runtime::{DROPPED_REJECTED, DROPPED_UNPROCESSABLE, MAX_IN_FLIGHT, Polled, Reader, TRACKED_BYTES};
 use smeltr::topology::{CompiledTopology, DeliverRule, RouteConfig, compile_topology, compile_topology_with};
 
 use crate::harness;
-use crate::harness::tick::TickDriver;
+use crate::harness::tick::{Target, TickDriver};
 use harness::*;
 
 // -- fixtures ---------------------------------------------------------------
@@ -249,33 +245,76 @@ fn async_worker(dest: &AsyncDestination, source: &FakeSource) -> TickDriver {
     w
 }
 
+/// One turn, then every batch acknowledged and committed, or the reader blocked: what a test over destinations that
+/// acknowledge at once checks against.
 fn tick(w: &mut TickDriver) -> Result<usize, IoError> {
+    let rows = turn(w)?;
+    w.settle()?;
+    Ok(rows)
+}
+
+/// One turn, leaving what is in flight in flight.
+fn turn(w: &mut TickDriver) -> Result<usize, IoError> {
     w.tick(100, 1 << 20, Duration::from_millis(1))
 }
 
-fn target(id: DestId, dest: impl DeliveryQueue + 'static) -> DestinationTarget {
-    target_with(id, dest, Answer::Block)
+/// Long enough for an egress thread to have reported what its destination told it.
+const SETTLED: Duration = Duration::from_millis(50);
+
+/// The delivery units `dest` holds unacknowledged, once there are `units` of them, oldest first.
+fn arrived(dest: &AsyncDestination, units: usize) -> Vec<BatchId> {
+    wait_for(
+        &format!("{units} delivery units to reach the destination"),
+        Duration::from_secs(5),
+        || Some(dest.outstanding()).filter(|out| out.len() == units),
+    )
+    .unwrap_or_else(|late| panic!("{late}"))
 }
 
-fn target_with(id: DestId, dest: impl DeliveryQueue + 'static, on_reject: Answer) -> DestinationTarget {
-    DestinationTarget {
-        id,
-        name: format!("dest-{id}"),
-        destination: Box::new(dest),
-        on_reject,
-        placement: Some(smeltr::plan::fields::Placement::Topic),
+/// Every delivery unit `dest` has been handed, once there are `units` of them, oldest first.
+fn units_of(dest: &AsyncDestination, units: usize) -> Vec<(BatchId, Vec<Vec<u8>>)> {
+    wait_for(
+        &format!("{units} delivery units to reach the destination"),
+        Duration::from_secs(5),
+        || Some(dest.units()).filter(|all| all.len() == units),
+    )
+    .unwrap_or_else(|late| panic!("{late}"))
+}
+
+/// Collect and commit what egress acknowledges until `holds`.
+fn settle_until(w: &mut TickDriver, what: &str, mut holds: impl FnMut() -> bool) {
+    w.settle_until(what, |_| holds()).unwrap();
+}
+
+/// Acknowledge every delivery unit `dest` holds now.
+fn complete_held(dest: &AsyncDestination) {
+    for b in dest.outstanding() {
+        dest.complete(b);
     }
+}
+
+/// Acknowledge every delivery unit as it reaches `dest`, until `w` has nothing outstanding and has committed it.
+fn acknowledge_all(w: &mut TickDriver, dest: &AsyncDestination) {
+    w.settle_until("every batch to be acknowledged", |r| {
+        for b in dest.outstanding() {
+            dest.complete(b);
+        }
+        r.commits.is_empty()
+    })
+    .unwrap();
+}
+
+fn target(id: DestId, dest: impl Destination + 'static) -> Target {
+    Target::new(id, dest)
+}
+
+fn target_with(id: DestId, dest: impl Destination + 'static, on_reject: Answer) -> Target {
+    Target::new(id, dest).answering(on_reject)
 }
 
 /// A destination that places rows by `__destination.index`, as Elasticsearch does.
-fn keyed(id: DestId, dest: impl Destination + 'static) -> DestinationTarget {
-    DestinationTarget {
-        id,
-        name: format!("dest-{id}"),
-        destination: Box::new(dest),
-        on_reject: Answer::Block,
-        placement: Some(smeltr::plan::fields::Placement::Index),
-    }
+fn keyed(id: DestId, dest: impl Destination + 'static) -> Target {
+    Target::new(id, dest).placing(smeltr::plan::fields::Placement::Index)
 }
 
 fn text(bytes: &[u8]) -> &str {
@@ -431,6 +470,24 @@ fn a_lag_sample_becomes_a_gauge_labeled_by_source_topic_and_partition() {
 }
 
 // -- routing ----------------------------------------------------------------
+
+/// A batch with nothing for one of the destinations its route reaches is done there at once: that destination is
+/// never asked, and the batch commits once the other acknowledges it.
+#[test]
+fn a_batch_with_nothing_for_a_destination_commits_without_asking_it() {
+    let src = FakeSource::new([record("a", 0, 0)]);
+    let mut w = worker(diverting_route(), vec![pipeline(0, vec![])], &src);
+    let (main, other) = (FakeDestination::new(), FakeDestination::new());
+    w.add_destination(target(DestId::new(0), main.clone()));
+    w.add_destination(target(DestId::new(1), other.clone()));
+
+    tick(&mut w).unwrap();
+
+    assert_eq!(main.sent().len(), 1);
+    assert!(other.sent().is_empty());
+    assert_eq!(other.flushes(), 0, "never asked");
+    assert_eq!(src.committed().len(), 1);
+}
 
 /// A batch runs through its pipelines a slice at a time, and is still delivered whole, in source order, and committed
 /// once.
@@ -729,10 +786,14 @@ fn a_destination_with_no_handle_fails_the_hand_over_and_commits_nothing() {
     w.add_destination(target(DestId::new(0), a.clone()));
 
     for _ in 0..2 {
-        let err = tick(&mut w).expect_err("destination 2 has no handle");
+        let err = turn(&mut w).expect_err("destination 2 has no handle");
         assert!(err.to_string().contains("destination 2"), "{err}");
     }
-    assert_eq!(a.sent().len(), 2, "each run hands destination 0 its row again");
+    wait_until(
+        "each run to hand destination 0 its row again",
+        Duration::from_secs(5),
+        || a.sent().len() == 2,
+    );
     assert!(src.committed().is_empty());
 }
 
@@ -1669,8 +1730,8 @@ fn a_row_takes_the_strongest_answer_of_its_kinds() {
     );
 }
 
-/// A dropped row is counted once the batch is handed off, not on each attempt: a batch a destination would not take
-/// is run again, and counting at the pipeline would count the same row twice.
+/// A dropped row is counted once, however many sends its batch took: egress sends the rows again, and no pipeline runs
+/// them twice.
 #[test]
 fn a_dropped_failed_row_is_counted_once_across_a_retry() {
     let p = pipeline(0, vec![code(0, "status: i64; Object.assign($, json(_raw));")]);
@@ -1679,22 +1740,17 @@ fn a_dropped_failed_row_is_counted_once_across_a_retry() {
     let dest = FakeDestination::new();
     dest.fail_next_sends(1);
     w.add_destination(target(DestId::new(0), dest.clone()));
-    let dropped = |w: &TickDriver| {
+
+    tick(&mut w).expect("egress sends it again until the destination takes it");
+    assert_eq!(
         counter(
-            w,
+            &w,
             "smeltr_rows_dropped_total",
             &[("source", "0"), ("reason", "exception")],
-        )
-    };
-
-    tick(&mut w).expect_err("the destination fails the first hand-over");
-    assert_eq!(
-        dropped(&w),
-        None,
-        "an attempt that did not go through drops nothing yet"
+        ),
+        Some(1),
+        "counted once"
     );
-    tick(&mut w).unwrap();
-    assert_eq!(dropped(&w), Some(1), "counted once, on the attempt that went through");
     assert_eq!(dest.sent().len(), 1);
 }
 
@@ -1710,7 +1766,7 @@ fn a_pipeline_set_to_block_blocks_the_source() {
     let dest = FakeDestination::new();
     w.add_destination(target(DestId::new(0), dest.clone()));
 
-    let e = tick(&mut w).expect_err("block fails the tick so nothing commits");
+    let e = turn(&mut w).expect_err("block fails the tick so nothing commits");
     let e = e.to_string();
     assert!(
         e.contains("pipeline pipeline-0 marked 1 record(s)"),
@@ -1721,7 +1777,7 @@ fn a_pipeline_set_to_block_blocks_the_source() {
         "names the step and what went wrong: {e}"
     );
     for attempt in 0..3 {
-        tick(&mut w).expect("a held batch is not run again");
+        turn(&mut w).expect("a held batch is not run again");
         assert!(src.is_blocked(), "{attempt}");
         assert_eq!(blocked(&w), Some(1.0), "{attempt}");
         let why = w.reader().block_reason.as_deref().expect("a blocked source says why");
@@ -1759,8 +1815,8 @@ fn a_block_on_a_later_route_sends_and_counts_nothing_from_an_earlier_one() {
     w.add_destination(target(DestId::new(0), first.clone()));
     w.add_destination(target(DestId::new(1), second.clone()));
 
-    tick(&mut w).expect_err("the second route blocks");
-    tick(&mut w).expect("a held batch is not run again");
+    turn(&mut w).expect_err("the second route blocks");
+    turn(&mut w).expect("a held batch is not run again");
 
     assert!(first.units().is_empty(), "the first route's rows never left");
     assert_eq!(counter(&w, "smeltr_rows_sent_total", &[("destination", "0")]), None);
@@ -2175,13 +2231,13 @@ fn an_unmatched_row_under_block_blocks_the_source_before_any_route_runs() {
     let dest = FakeDestination::new();
     w.add_destination(target(DestId::new(0), dest.clone()));
 
-    let e = tick(&mut w).expect_err("block fails the tick so nothing commits");
+    let e = turn(&mut w).expect_err("block fails the tick so nothing commits");
     assert!(e.to_string().contains("matched no route"), "{e}");
     // A batch is counted as run whether or not it is handed off.
     let ran = counter(&w, "smeltr_tick_batches_total", &[("source", "0")]);
     assert!(ran.is_some(), "the first turn ran the batch");
     for attempt in 0..3 {
-        tick(&mut w).expect("a held batch is not run again");
+        turn(&mut w).expect("a held batch is not run again");
         assert!(src.is_blocked(), "{attempt}");
         assert_eq!(blocked(&w), Some(1.0), "{attempt}");
         let why = w.reader().block_reason.as_deref().expect("a blocked source says why");
@@ -2213,10 +2269,10 @@ fn a_source_with_no_routes_under_block_stays_blocked_and_commits_nothing() {
     let src = FakeSource::new([record("x", 0, 0), record("y", 1, 0)]);
     let mut w = worker_with_unmatched(vec![], vec![], &src, Answer::Block);
 
-    let e = tick(&mut w).expect_err("block fails the tick");
+    let e = turn(&mut w).expect_err("block fails the tick");
     assert!(e.to_string().contains("matched no route"), "{e}");
     for attempt in 0..3 {
-        tick(&mut w).expect("a held batch is not run again");
+        turn(&mut w).expect("a held batch is not run again");
         assert!(src.is_blocked(), "{attempt}");
         assert_eq!(blocked(&w), Some(1.0), "{attempt}");
     }
@@ -2372,10 +2428,9 @@ fn a_diverted_poison_batch_reaches_the_dlq_exactly_once_under_its_own_id() {
     set_unprocessable(&mut w, deliver(&[DestId::new(1)]));
     writes(&mut w, DestId::new(1), Payload::source_bytes());
 
-    assert_eq!(tick(&mut w).unwrap(), 1);
+    assert_eq!(turn(&mut w).unwrap(), 1);
 
-    let units = dlq.units();
-    assert_eq!(units.len(), 1, "one seal, for the diverted batch: {units:?}");
+    let units = units_of(&dlq, 1);
     let (_, rows) = &units[0];
     assert_eq!(rows.len(), 1, "the record once, not once per attempt: {rows:?}");
     assert_eq!(rows[0], br#"{"a":1}"#, "source bytes, verbatim");
@@ -2481,11 +2536,11 @@ fn a_poison_batch_under_block_is_held_and_blocks_the_source() {
     w.add_destination(target(DestId::new(0), FakeDestination::new()));
     poison(&mut w);
 
-    assert_eq!(tick(&mut w).unwrap(), 0);
+    assert_eq!(turn(&mut w).unwrap(), 0);
     let panics = counter(&w, "smeltr_batches_poisoned_total", &[("source", "0")]);
     assert_eq!(panics, Some(1));
     for attempt in 0..3 {
-        let _ = tick(&mut w);
+        let _ = turn(&mut w);
         assert!(src.is_blocked(), "{attempt}");
         let why = w.reader().block_reason.as_deref().expect("a blocked source says why");
         assert!(why.contains("could not be processed"), "{attempt}: {why}");
@@ -2499,8 +2554,9 @@ fn a_poison_batch_under_block_is_held_and_blocks_the_source() {
     );
 }
 
-/// An unprocessable destination that cannot take the batch holds the source, like any destination the flow needs: the
-/// batch is sent again, with no pipeline run, until it lands. A row it took twice is at-least-once.
+/// A destination that cannot take the batch, answering `Unprocessable`, holds the commit, like any destination the flow
+/// needs: egress sends it again, with no pipeline run, until the destination takes it. A row it took twice is
+/// at-least-once.
 #[test]
 fn an_unprocessable_destination_that_fails_holds_the_commit_until_it_takes_the_batch() {
     let src = FakeSource::new([record(r#"{"a":1}"#, 0, 0)]);
@@ -2509,34 +2565,21 @@ fn an_unprocessable_destination_that_fails_holds_the_commit_until_it_takes_the_b
         vec![pipeline(0, vec![code(0, "Object.assign($, json(_raw));")])],
         &src,
     );
-    // `FakeDestination::dispatch` flushes, so a flush that fails is a seal the destination would not take.
+    // `FakeDestination::send` flushes, so a flush that fails is a send the destination would not take.
     let dlq = FakeDestination::new();
-    dlq.fail_next_flushes(1);
+    dlq.fail_next_acknowledgments(1);
     w.add_destination(target(DestId::new(0), FakeDestination::new()));
     poison(&mut w);
     w.add_destination(target(DestId::new(1), dlq.clone()));
     set_unprocessable(&mut w, deliver(&[DestId::new(1)]));
 
-    tick(&mut w).expect_err("the seal failed");
-    assert!(
-        src.committed().is_empty(),
-        "nothing commits past what the DLQ has not taken"
-    );
-    assert!(src.is_blocked());
-    assert_eq!(
-        counter_total(&w, "smeltr_rows_sent_total"),
-        0,
-        "nothing reported sent yet"
-    );
-
-    assert_eq!(tick(&mut w).unwrap(), 1, "sent again, and taken");
+    tick(&mut w).unwrap();
     assert_eq!(
         src.committed(),
         vec![[(tp(0), 0i64)].into_iter().collect()],
         "committed once the DLQ has it"
     );
-    assert!(!src.is_blocked(), "resumed on its own");
-    assert_eq!(dlq.sent().len(), 2, "the refused seal's row, then the one that landed");
+    assert_eq!(dlq.sent().len(), 2, "the refused send's row, then the one it took");
     assert_eq!(counter(&w, "smeltr_rows_sent_total", &[("destination", "1")]), Some(1));
     assert_eq!(
         counter(&w, "smeltr_batches_poisoned_total", &[("source", "0")]),
@@ -2547,7 +2590,7 @@ fn an_unprocessable_destination_that_fails_holds_the_commit_until_it_takes_the_b
 }
 
 /// An unprocessable destination answers for what it refuses with its own reject policy, as any destination does. The
-/// DLQ that takes the row is sealed under the batch, and the commit waits for it.
+/// DLQ takes the row, and the commit waits for it.
 #[test]
 fn an_unprocessable_row_refused_goes_to_that_destinations_dlq() {
     let src = FakeSource::new([record(r#"{"a":1}"#, 0, 0)]);
@@ -2572,72 +2615,16 @@ fn an_unprocessable_row_refused_goes_to_that_destinations_dlq() {
     topology.dlq_of = std::collections::HashMap::from([(DestId::new(1), vec![DestId::new(2)])]);
     topology.payloads.insert(DestId::new(2), Payload::source_bytes());
 
-    tick(&mut w).unwrap();
+    turn(&mut w).unwrap();
 
+    settle_until(&mut w, "the refusal to reach the DLQ", || !dlq.units().is_empty());
     let units = dlq.units();
-    assert_eq!(units.len(), 1, "sealed under the batch: {units:?}");
+    assert_eq!(units.len(), 1, "one unit: {units:?}");
     assert_eq!(units[0].1, vec![br#"{"a":1}"#.to_vec()], "salvaged, not lost");
     assert!(src.committed().is_empty(), "the commit waits for the DLQ");
 
     complete_all(&mut w, &dlq, units[0].0, 1);
     assert_eq!(src.committed().len(), 1);
-}
-
-/// A DLQ a refusal reaches is added to the batch's waiting list as it is handed the row. An unprocessable batch run
-/// again after a failed hand-over must not narrow the list a second time and forget it: the commit waits for the DLQ.
-#[test]
-fn an_unprocessable_batch_run_again_still_waits_for_the_dlq_a_refusal_reached() {
-    let src = FakeSource::new([record(r#"{"a":1}"#, 0, 0)]);
-    let mut w = worker(plain_route(), vec![pipeline(0, vec![])], &src);
-    let (named, other, dlq) = (
-        AsyncDestination::new(),
-        AsyncDestination::new(),
-        AsyncDestination::new(),
-    );
-    other.fail_next_deliver("no answer");
-    w.add_destination(target(DestId::new(0), FakeDestination::new()));
-    poison(&mut w);
-    w.add_destination(target_with(
-        DestId::new(1),
-        named.clone(),
-        salvage_to(&[DestId::new(3)]),
-    ));
-    w.add_destination(target(DestId::new(2), other.clone()));
-    w.add_destination(target(DestId::new(3), dlq.clone()));
-    let topology = w.topology();
-    topology.on_exception.answers[ExceptionKind::Unprocessable.index()] = deliver(&[DestId::new(1), DestId::new(2)]);
-    topology.dlq_of = std::collections::HashMap::from([(DestId::new(1), vec![DestId::new(3)])]);
-
-    tick(&mut w).expect_err("the second destination fails the hand-over");
-    let (batch, _) = named.units()[0].clone();
-    named.complete_with(
-        batch,
-        vec![Rejection {
-            doc: 0,
-            reason: "refused".into(),
-            kind: smeltr::io::RejectionKind::Refused,
-            record: None,
-        }],
-    );
-    // The refusal is answered before the batch is run again: the DLQ is handed the row, and the batch waits on it.
-    w.transform().collect().unwrap();
-    w.apply_reports();
-    assert_eq!(dlq.units().len(), 1, "the DLQ has the refused row");
-
-    tick(&mut w).unwrap();
-    for d in [&named, &other] {
-        for b in d.outstanding() {
-            d.complete(b);
-        }
-    }
-    tick(&mut w).unwrap();
-    assert!(
-        src.committed().is_empty(),
-        "the named destinations acknowledged, but the DLQ has not"
-    );
-
-    complete_all(&mut w, &dlq, batch, 1);
-    assert_eq!(src.committed().len(), 1, "the DLQ's acknowledgment is what commits it");
 }
 
 /// A reader that can take no more work -- nothing acknowledges what it handed over -- keeps its source's membership
@@ -2648,16 +2635,13 @@ fn a_reader_that_can_take_no_work_keeps_its_sources_membership() {
     for (after, keeps) in [(Duration::from_secs(3600), false), (Duration::ZERO, true)] {
         let src = FakeSource::new((0..5).map(|i| record("{}", i, 0)));
         let metrics = MetricsHandle::new(Arc::new(Metrics::new()), "test");
-        let mut reader = Reader::new(
-            SourceId::new(0),
-            Box::new(src.clone()),
-            vec![DestId::new(0)],
-            1,
-            metrics,
-        );
+        let mut reader = Reader::new(SourceId::new(0), Box::new(src.clone()), 1, metrics);
         reader.membership_after = after;
         let handoff = Handoff::new();
-        let (_reports, acks) = reports();
+        let (_reports, acks) = reports(
+            smeltr::core::id::SourceId::new(0),
+            Arc::new(smeltr::runtime::handoff::Ready::new()),
+        );
 
         let mut full = 0;
         for _ in 0..6 {
@@ -2681,8 +2665,8 @@ fn a_revoked_partition_commits_nothing_from_a_batch_read_before_the_revoke() {
     let dest = AsyncDestination::new();
     let mut w = async_worker(&dest, &src);
 
-    tick(&mut w).unwrap();
-    let (batch, _) = dest.units()[0].clone();
+    turn(&mut w).unwrap();
+    let [batch] = arrived(&dest, 1)[..] else { unreachable!() };
     src.revoke(tp(0));
     complete_all(&mut w, &dest, batch, 1);
 
@@ -2701,14 +2685,12 @@ fn a_revoke_is_applied_by_a_commit_that_follows_no_step() {
     let dest = AsyncDestination::new();
     let mut w = async_worker(&dest, &src);
 
-    tick(&mut w).unwrap();
-    let (batch, _) = dest.units()[0].clone();
+    turn(&mut w).unwrap();
+    let [batch] = arrived(&dest, 1)[..] else { unreachable!() };
     src.revoke(tp(0));
     dest.complete(batch);
     // What `worker::deploy::run_reader_loop` does once it is told to stop.
-    w.transform().collect().unwrap();
-    w.apply_reports();
-    w.reader().retire_and_commit().unwrap();
+    w.settle().unwrap();
 
     assert_eq!(
         src.committed(),
@@ -2719,10 +2701,10 @@ fn a_revoke_is_applied_by_a_commit_that_follows_no_step() {
 
 // -- transient failures -----------------------------------------------------
 
-/// A failed hand-over blocks the commit, holds the source, and the kept batch is handed over whole before any poll.
-/// A row is counted sent once, by the attempt that goes through.
+/// A send a destination fails is sent again by egress, and the batch commits once it is acknowledged. A row is
+/// counted sent once, however many attempts it took.
 #[test]
-fn an_undeliverable_batch_blocks_the_commit_holds_the_source_and_is_retried() {
+fn an_undeliverable_batch_is_sent_again_and_commits_once_it_is_acknowledged() {
     let routes = vec![route_with_deliver(deliver_to(&[DestId::new(0), DestId::new(1)]))];
     let src = FakeSource::new([record("a", 10, 0), record("b", 11, 0)]);
     let mut w = worker(routes, vec![pipeline(0, vec![])], &src);
@@ -2731,33 +2713,13 @@ fn an_undeliverable_batch_blocks_the_commit_holds_the_source_and_is_retried() {
     w.add_destination(target(DestId::new(0), flaky.clone()));
     w.add_destination(target(DestId::new(1), healthy.clone()));
 
-    tick(&mut w).expect_err("an undeliverable batch fails the tick");
-    assert_eq!(flaky.sent().len(), 1, "the fake took the row it did not fail on");
-    assert!(
-        healthy.sent().is_empty(),
-        "a failed hand-over stops the batch: the re-run hands it over whole"
-    );
-    assert!(src.committed().is_empty());
-    assert!(src.is_blocked());
+    tick(&mut w).expect("egress sends it again until the destination takes it");
     assert_eq!(
-        counter(&w, "smeltr_rows_send_failed_total", &[("destination", "0")]),
-        Some(2),
-        "every row of the hand-over that failed"
+        flaky.sent().len(),
+        3,
+        "the row the fake took on the failed send, then both"
     );
-    assert_eq!(
-        counter(&w, "smeltr_rows_sent_total", &[("destination", "1")]),
-        None,
-        "nothing is counted sent before the batch is handed off"
-    );
-
-    // Not requeued: the batch the worker kept is what goes out.
-    tick(&mut w).expect("the kept batch goes out once delivery works");
-    assert_eq!(flaky.sent().len(), 3, "both rows, from the kept batch");
-    assert_eq!(
-        healthy.sent().len(),
-        2,
-        "handed over once, by the attempt that went through"
-    );
+    assert_eq!(healthy.sent().len(), 2, "handed over once");
     assert_eq!(src.committed().len(), 1);
     for dest in ["0", "1"] {
         assert_eq!(
@@ -2766,12 +2728,12 @@ fn an_undeliverable_batch_blocks_the_commit_holds_the_source_and_is_retried() {
             "{dest}: counted once, not once per attempt"
         );
     }
-    assert!(!src.is_blocked(), "resumed on its own");
+    assert!(!src.is_blocked());
 }
 
-/// A destination that will not flush fails the tick, holds the source, commits nothing, and is never mistaken for a poison batch.
+/// A destination that never takes the batch commits nothing, and is never mistaken for a poison batch.
 #[test]
-fn a_stalled_destination_holds_the_source_and_is_never_poisoned() {
+fn a_stalled_destination_commits_nothing_and_is_never_poisoned() {
     let src = FakeSource::new([record("a", 10, 0), record("b", 11, 0)]);
     let mut w = worker(plain_route(), vec![pipeline(0, vec![code(0, "x = 1;")])], &src);
     w.add_destination(target(DestId::new(0), FakeDestination::stalled()));
@@ -2779,13 +2741,11 @@ fn a_stalled_destination_holds_the_source_and_is_never_poisoned() {
     w.add_destination(target(DestId::new(1), poison.clone()));
     set_unprocessable(&mut w, deliver(&[DestId::new(1)]));
 
-    tick(&mut w).expect_err("a destination that will not flush fails the tick");
-    assert!(src.is_blocked());
-    assert_eq!(blocked(&w), Some(1.0));
-    assert_eq!(w.reader().block_cause, Some(BlockCause::Waiting));
     for _ in 0..10 {
-        let _ = tick(&mut w);
+        turn(&mut w).unwrap();
     }
+    std::thread::sleep(SETTLED);
+    turn(&mut w).unwrap();
     assert!(
         src.committed().is_empty(),
         "nothing commits past a batch the destination never acked"
@@ -3090,13 +3050,46 @@ fn a_refusal_of_an_unmatched_record_is_salvaged_to_the_destinations_dlq() {
     }
 }
 
+/// When a DLQ takes some of a delivery unit and must be sent the rest again, every row it took is counted salvaged:
+/// those it took first, and those it takes when sent again.
+#[test]
+fn rows_a_dlq_takes_before_a_partial_failure_are_counted_salvaged() {
+    let src = FakeSource::new([record("a", 0, 0), record("b", 1, 0)]);
+    let (main, dlq) = (FakeDestination::new(), AsyncDestination::new());
+    main.reject_next_sends(2);
+    let pipelines = vec![pipeline(0, vec![])];
+    let mut w = worker_with_dlqs(
+        plain_route(),
+        pipelines,
+        &src,
+        &[(DestId::new(0), vec![DestId::new(1)])],
+    );
+    w.add_destination(target_with(DestId::new(0), main.clone(), deliver(&[DestId::new(1)])));
+    w.add_destination(target(DestId::new(1), dlq.clone()));
+
+    turn(&mut w).expect("a refused record does not fail the turn");
+    settle_until(&mut w, "the refusals to reach the DLQ", || dlq.outstanding().len() == 1);
+    let [first] = arrived(&dlq, 1)[..] else { unreachable!() };
+    dlq.fail_rows(first, vec![1], Vec::new(), "timed out");
+    let [again] = arrived(&dlq, 1)[..] else { unreachable!() };
+    dlq.complete(again);
+    w.settle().unwrap();
+
+    assert_eq!(
+        counter(&w, "smeltr_rows_salvaged_total", &[("destination", "1")]),
+        Some(2),
+        "the row taken first, then the one sent again"
+    );
+    assert_eq!(src.committed().len(), 1, "the batch commits once the DLQ has every row");
+}
+
 /// A rejection a batched destination reports only at flush is answered by its policy like any other: dropped, it is
 /// counted and committed past.
 #[test]
 fn a_rejection_reported_after_the_flush_is_counted_and_committed_past() {
     let src = FakeSource::new([record("a", 10, 0), record("b", 11, 0), record("c", 12, 0)]);
     let dest = FakeDestination::new();
-    dest.reject_on_flush(&[1]);
+    dest.reject_when_acknowledged(&[1]);
     let mut w = worker(plain_route(), vec![pipeline(0, vec![])], &src);
     w.add_destination(target_with(DestId::new(0), dest.clone(), Answer::Drop));
 
@@ -3118,15 +3111,15 @@ fn a_late_rejection_for_an_older_batch_is_counted_and_both_commit() {
     let mut w = worker(routes, vec![pipeline(0, vec![]), pipeline(1, vec![])], &src);
     w.add_destination(target_with(DestId::new(0), dest.clone(), Answer::Drop));
 
-    tick(&mut w).unwrap();
+    turn(&mut w).unwrap();
     src.requeue([record("{}", 11, 0), record("{}", 12, 0)]);
-    tick(&mut w).unwrap();
+    turn(&mut w).unwrap();
 
-    assert_eq!(dest.sent(), 6, "every row through both routes");
-    let outstanding: Vec<_> = w.reader().commits.outstanding().collect();
+    let outstanding = arrived(&dest, 2);
     let [first, second] = outstanding[..] else {
-        panic!("two batches in flight, got {outstanding:?}")
+        unreachable!()
     };
+    assert_eq!(dest.sent(), 6, "every row through both routes");
     // Refuse a document of the first batch after the second is in flight.
     dest.complete_with(
         first,
@@ -3138,7 +3131,7 @@ fn a_late_rejection_for_an_older_batch_is_counted_and_both_commit() {
         }],
     );
     dest.complete(second);
-    tick(&mut w).unwrap();
+    w.settle().unwrap();
 
     assert_eq!(counter_total(&w, "smeltr_rows_rejected_total"), 1);
     assert_eq!(
@@ -3157,12 +3150,15 @@ fn offsets_are_not_committed_until_the_destination_acknowledges() {
     let src = FakeSource::new([record("{}", 0, 0), record("{}", 1, 0)]);
     let mut w = async_worker(&dest, &src);
 
-    assert_eq!(tick(&mut w).unwrap(), 2);
+    assert_eq!(turn(&mut w).unwrap(), 2);
+    let [batch] = arrived(&dest, 1)[..] else { unreachable!() };
     assert_eq!(dest.sent(), 2);
+    std::thread::sleep(SETTLED);
+    turn(&mut w).unwrap();
     assert!(src.committed().is_empty(), "in flight, so uncommitted");
 
-    dest.complete(dest.outstanding()[0]);
-    tick(&mut w).unwrap();
+    dest.complete(batch);
+    w.settle().unwrap();
     assert_eq!(src.committed(), vec![[(tp(0), 1i64)].into_iter().collect()]);
 }
 
@@ -3173,18 +3169,18 @@ fn a_batch_completing_early_does_not_commit_past_an_older_one() {
     let src = FakeSource::new([record("{}", 0, 0)]);
     let mut w = async_worker(&dest, &src);
 
-    tick(&mut w).unwrap();
+    turn(&mut w).unwrap();
     src.requeue([record("{}", 1, 0)]);
-    tick(&mut w).unwrap();
-    let outstanding = dest.outstanding();
-    assert_eq!(outstanding.len(), 2);
+    turn(&mut w).unwrap();
+    let outstanding = arrived(&dest, 2);
 
     dest.complete(outstanding[1]);
-    tick(&mut w).unwrap();
+    std::thread::sleep(SETTLED);
+    turn(&mut w).unwrap();
     assert!(src.committed().is_empty());
 
     dest.complete(outstanding[0]);
-    tick(&mut w).unwrap();
+    w.settle().unwrap();
     assert_eq!(
         src.committed(),
         vec![[(tp(0), 1i64)].into_iter().collect()],
@@ -3192,7 +3188,8 @@ fn a_batch_completing_early_does_not_commit_past_an_older_one() {
     );
 }
 
-/// A reader never has more than `MAX_IN_FLIGHT` batches outstanding, and still makes progress at the bound.
+/// A reader stops reading once it is past `MAX_IN_FLIGHT` batches outstanding, and reads on once they are
+/// acknowledged.
 #[test]
 fn the_in_flight_queue_is_bounded() {
     let dest = AsyncDestination::new();
@@ -3201,14 +3198,23 @@ fn the_in_flight_queue_is_bounded() {
 
     for i in 0..(MAX_IN_FLIGHT as i64 + 4) {
         src.requeue([record("{}", i, 0)]);
-        tick(&mut w).unwrap();
+        turn(&mut w).unwrap();
         assert!(
-            w.reader().commits.depth() <= MAX_IN_FLIGHT,
-            "depth {} exceeded the bound at tick {i}",
+            w.reader().commits.depth() <= MAX_IN_FLIGHT + 1,
+            "depth {} went on past the bound at tick {i}",
             w.reader().commits.depth()
         );
     }
-    assert!(!src.committed().is_empty(), "backpressure flushes");
+    assert_eq!(
+        w.reader().commits.depth(),
+        MAX_IN_FLIGHT + 1,
+        "it stopped once past the bound"
+    );
+    assert!(src.committed().is_empty(), "nothing is acknowledged yet");
+
+    acknowledge_all(&mut w, &dest);
+    turn(&mut w).unwrap();
+    assert!(w.reader().commits.depth() > 0, "it reads on once there is room");
 }
 
 /// A reader with a byte budget reads on past `MAX_IN_FLIGHT` small batches while they hold under it, and stops at it:
@@ -3220,7 +3226,7 @@ fn a_byte_budget_lets_small_batches_run_past_the_batch_floor() {
     let raw = format!("{{\"a\":\"{}\"}}", "x".repeat(TRACKED_BYTES));
     let src = FakeSource::new([record(&raw, 0, 0)]);
     let mut w = async_worker(&dest, &src);
-    tick(&mut w).unwrap();
+    turn(&mut w).unwrap();
     let batch = w.reader().commits.bytes();
     assert!(batch > 0, "a batch counts what it read");
     let batches = MAX_IN_FLIGHT + 4;
@@ -3229,14 +3235,20 @@ fn a_byte_budget_lets_small_batches_run_past_the_batch_floor() {
 
     for i in 1..batches as i64 {
         src.requeue([record(&raw, i, 0)]);
-        tick(&mut w).unwrap();
+        turn(&mut w).unwrap();
     }
     assert_eq!(w.reader().commits.depth(), batches, "every batch outstanding");
     assert!(src.committed().is_empty(), "nothing forced out under the budget");
 
     src.requeue([record(&raw, batches as i64, 0)]);
-    tick(&mut w).unwrap();
-    assert!(!src.committed().is_empty(), "at the budget, backpressure flushes");
+    turn(&mut w).unwrap();
+    src.requeue([record(&raw, batches as i64 + 1, 0)]);
+    turn(&mut w).unwrap();
+    assert_eq!(
+        w.reader().commits.depth(),
+        batches + 1,
+        "past the budget, it reads no more"
+    );
 }
 
 /// Batches that read nothing still stop the reader, once what tracking them costs fills its byte budget.
@@ -3245,21 +3257,27 @@ fn batches_of_empty_records_stop_at_what_tracking_them_costs() {
     let dest = AsyncDestination::new();
     let src = FakeSource::new([record("", 0, 0)]);
     let mut w = async_worker(&dest, &src);
-    tick(&mut w).unwrap();
+    turn(&mut w).unwrap();
     assert_eq!(w.reader().commits.bytes(), 0, "an empty record reads nothing");
     let batches = MAX_IN_FLIGHT + 4;
     w.reader().byte_budget = batches * TRACKED_BYTES + 1;
 
     for i in 1..batches as i64 {
         src.requeue([record("", i, 0)]);
-        tick(&mut w).unwrap();
+        turn(&mut w).unwrap();
     }
     assert_eq!(w.reader().commits.depth(), batches, "every batch outstanding");
     assert!(src.committed().is_empty(), "nothing forced out under the budget");
 
     src.requeue([record("", batches as i64, 0)]);
-    tick(&mut w).unwrap();
-    assert!(!src.committed().is_empty(), "at the budget, backpressure flushes");
+    turn(&mut w).unwrap();
+    src.requeue([record("", batches as i64 + 1, 0)]);
+    turn(&mut w).unwrap();
+    assert_eq!(
+        w.reader().commits.depth(),
+        batches + 1,
+        "past the budget, it reads no more"
+    );
 }
 
 /// A busy source's many small batches read on while a destination holds them all, as one finishing a file does: the
@@ -3269,71 +3287,15 @@ fn many_small_batches_read_on_under_the_byte_budget() {
     let dest = AsyncDestination::new();
     let src = FakeSource::new([record("{}", 0, 0)]);
     let mut w = async_worker(&dest, &src);
-    tick(&mut w).unwrap();
+    turn(&mut w).unwrap();
     w.reader().byte_budget = 64 * 1024 * 1024;
 
     for i in 1..=2048 {
         src.requeue([record("{}", i, 0)]);
-        tick(&mut w).unwrap();
+        turn(&mut w).unwrap();
     }
     assert_eq!(w.reader().commits.depth(), 2049, "every batch outstanding");
     assert!(src.committed().is_empty(), "nothing forced out under the budget");
-}
-
-/// A refused dispatch keeps the batch, blocks the source, and re-runs it ahead of any poll; the block clears once it is acknowledged.
-#[test]
-fn a_destination_that_refuses_a_batch_holds_the_source_and_the_batch_is_retried() {
-    let dest = AsyncDestination::new();
-    let src = FakeSource::new([record("{}", 0, 0)]);
-    let mut w = async_worker(&dest, &src);
-    dest.fail_next_deliver("producer queue full");
-
-    tick(&mut w).expect_err("a refused dispatch fails the tick");
-    assert!(src.is_blocked());
-    assert!(src.committed().is_empty());
-    assert!(dest.outstanding().is_empty(), "nothing was handed over");
-
-    assert_eq!(tick(&mut w).unwrap(), 1, "the same batch, re-run");
-    assert_eq!(dest.sent(), 2, "sent once per attempt");
-    assert_eq!(dest.outstanding().len(), 1);
-    assert!(src.is_blocked(), "in flight, not yet acknowledged");
-
-    dest.complete(dest.outstanding()[0]);
-    tick(&mut w).unwrap();
-    assert_eq!(src.committed(), vec![[(tp(0), 0i64)].into_iter().collect()]);
-    assert!(!src.is_blocked(), "released, since nothing is outstanding");
-}
-
-/// A lost acknowledgment blocks the source with nothing in hand; the block clears only once every outstanding batch is acked, and the source reads again.
-#[test]
-fn a_hold_with_nothing_in_hand_clears_once_every_batch_is_acknowledged() {
-    let dest = AsyncDestination::new();
-    let src = FakeSource::new([record("{}", 0, 0)]);
-    let mut w = async_worker(&dest, &src);
-
-    tick(&mut w).unwrap();
-    let batch = dest.outstanding()[0];
-
-    dest.fail_next_poll("acknowledgment channel broke");
-    tick(&mut w).expect_err("a delivery failure fails the tick");
-    assert!(src.is_blocked());
-    assert!(src.committed().is_empty());
-
-    // Answering again is not acknowledging: an empty poll alone does not release.
-    tick(&mut w).unwrap();
-    assert!(src.is_blocked(), "a batch is still outstanding");
-
-    dest.complete(batch);
-    tick(&mut w).unwrap();
-    assert!(
-        !src.is_blocked(),
-        "the empty-poll path must release: a blocked source cannot deliver its way out"
-    );
-    assert_eq!(blocked(&w), Some(0.0));
-    assert_eq!(src.committed(), vec![[(tp(0), 0i64)].into_iter().collect()]);
-
-    src.requeue([record("{}", 1, 0)]);
-    assert_eq!(tick(&mut w).unwrap(), 1, "reading again without a redeploy");
 }
 
 /// An egress reports its delivered rows from the start, so a destination that has delivered nothing yet reads idle.
@@ -3362,7 +3324,7 @@ fn a_new_egress_reports_its_rows_delivered_at_zero() {
 fn a_failed_delivery_is_re_sent_and_only_then_committed() {
     let dest = AsyncDestination::new();
     let src = FakeSource::new([record("{}", 7, 0)]);
-    let mut stage = Egress::start(
+    let stage = Egress::start(
         DestId::new(0),
         "d",
         Box::new(dest.clone()),
@@ -3371,9 +3333,9 @@ fn a_failed_delivery_is_re_sent_and_only_then_committed() {
         MetricsHandle::new(Arc::new(Metrics::new()), "test"),
     );
     let mut w = worker(plain_route(), vec![pipeline(0, vec![])], &src);
-    w.add_destination(target_with(DestId::new(0), stage.handle(), Answer::Drop));
+    w.add_destination(Target::of(DestId::new(0), stage).answering(Answer::Drop));
 
-    tick(&mut w).unwrap();
+    turn(&mut w).unwrap();
     wait_until("the batch to reach the destination", Duration::from_secs(5), || {
         !dest.outstanding().is_empty()
     });
@@ -3383,7 +3345,7 @@ fn a_failed_delivery_is_re_sent_and_only_then_committed() {
     let sent_before = dest.sent();
     dest.fail_next_poll("connection reset");
     wait_until("the batch to be sent again", Duration::from_secs(5), || {
-        let _ = tick(&mut w);
+        let _ = turn(&mut w);
         dest.sent() > sent_before && !dest.outstanding().is_empty()
     });
     assert!(src.committed().is_empty(), "still undelivered");
@@ -3392,7 +3354,7 @@ fn a_failed_delivery_is_re_sent_and_only_then_committed() {
         dest.complete(b);
     }
     wait_until("the source to commit", Duration::from_secs(5), || {
-        let _ = tick(&mut w);
+        let _ = turn(&mut w);
         !src.committed().is_empty()
     });
     assert_eq!(
@@ -3409,23 +3371,24 @@ fn a_refused_source_commit_is_dropped_and_counted_not_held() {
     let src = FakeSource::new([record("{}", 0, 0)]);
     let mut w = async_worker(&dest, &src);
 
-    tick(&mut w).unwrap();
-    dest.complete(dest.outstanding()[0]);
+    turn(&mut w).unwrap();
     src.fail_commits(1);
-    tick(&mut w).expect("a refused commit is the source's problem, not a destination block");
-    assert!(!src.is_blocked());
+    acknowledge_all(&mut w, &dest);
+    assert!(
+        !src.is_blocked(),
+        "a refused commit is the source's problem, not a destination block"
+    );
     assert!(src.committed().is_empty());
     assert_eq!(counter(&w, "smeltr_commits_dropped_total", &[("source", "0")]), Some(1));
 
     for _ in 0..3 {
-        let _ = tick(&mut w);
+        let _ = turn(&mut w);
     }
     assert!(src.committed().is_empty(), "dropped, not retried");
 
     src.requeue([record("{}", 1, 0)]);
-    tick(&mut w).unwrap();
-    dest.complete(dest.outstanding()[0]);
-    tick(&mut w).unwrap();
+    turn(&mut w).unwrap();
+    acknowledge_all(&mut w, &dest);
     assert_eq!(
         src.committed(),
         vec![[(tp(0), 1i64)].into_iter().collect()],
@@ -3656,12 +3619,6 @@ fn salvaging_worker(src: &FakeSource) -> (TickDriver, AsyncDestination, AsyncDes
     (w, main, dlq1, dlq2)
 }
 
-/// What `dlq` was sealed with, leaving out the empty unit `AsyncDestination` seals for a batch that sent it nothing
-/// (egress answers that one at once).
-fn salvaged_units(dlq: &AsyncDestination) -> Vec<(BatchId, Vec<OwnedRecord>)> {
-    dlq.records().into_iter().filter(|(_, rows)| !rows.is_empty()).collect()
-}
-
 fn refusal(doc: usize) -> Rejection {
     Rejection {
         doc,
@@ -3677,19 +3634,18 @@ fn refusal(doc: usize) -> Rejection {
 fn a_late_refusal_goes_to_every_dlq_and_the_commit_waits_for_them() {
     let src = FakeSource::new([record("a", 10, 0), record("b", 11, 0)]);
     let (mut w, main, dlq1, dlq2) = salvaging_worker(&src);
-    tick(&mut w).unwrap();
-    let [batch] = main.outstanding()[..] else {
-        panic!("one batch in flight")
-    };
+    turn(&mut w).unwrap();
+    let [batch] = arrived(&main, 1)[..] else { unreachable!() };
 
     main.complete_with(batch, vec![refusal(1)]);
-    tick(&mut w).unwrap();
+    settle_until(&mut w, "the refused row to reach both DLQs", || {
+        !dlq1.units().is_empty() && !dlq2.units().is_empty()
+    });
     for dlq in [&dlq1, &dlq2] {
-        let records = salvaged_units(dlq);
-        let [(sealed, rows)] = &records[..] else {
+        let records = dlq.records();
+        let [(_, rows)] = &records[..] else {
             panic!("one unit on each DLQ, got {records:?}")
         };
-        assert_eq!(*sealed, batch, "under the refused batch's own id");
         assert_eq!(rows.len(), 1);
         assert_eq!(
             text(&rows[0].value),
@@ -3700,10 +3656,12 @@ fn a_late_refusal_goes_to_every_dlq_and_the_commit_waits_for_them() {
     }
     assert!(src.committed().is_empty(), "the DLQs have it and have not answered");
 
-    // Every unit each DLQ has for the batch: `AsyncDestination` seals an empty one at hand-off too.
-    complete_all(&mut w, &dlq1, batch, dlq1.records().len());
+    complete_held(&dlq1);
+    std::thread::sleep(SETTLED);
+    turn(&mut w).unwrap();
     assert!(src.committed().is_empty(), "one DLQ still owes it");
-    complete_all(&mut w, &dlq2, batch, dlq2.records().len());
+    complete_held(&dlq2);
+    w.settle().unwrap();
     assert_eq!(src.committed().len(), 1, "committed once every DLQ acknowledged");
 
     assert_eq!(
@@ -3741,16 +3699,19 @@ fn a_dlq_set_to_drop_loses_a_salvaged_row_it_refuses() {
     ));
     w.add_destination(target_with(DestId::new(1), dlq1.clone(), Answer::Drop));
     w.add_destination(target(DestId::new(2), dlq2.clone()));
-    tick(&mut w).unwrap();
-    let batch = main.outstanding()[0];
+    turn(&mut w).unwrap();
+    let [batch] = arrived(&main, 1)[..] else { unreachable!() };
     main.complete_with(batch, vec![refusal(0)]);
-    tick(&mut w).unwrap();
+    settle_until(&mut w, "the refused row to reach both DLQs", || {
+        !dlq1.units().is_empty() && !dlq2.units().is_empty()
+    });
 
-    // The salvaged unit is the latest under the batch, so the refusal names its row; the empty one from hand-off
-    // completes as well.
-    dlq1.complete_with(batch, vec![refusal(0)]);
-    complete_all(&mut w, &dlq1, batch, dlq1.records().len() - 1);
-    complete_all(&mut w, &dlq2, batch, dlq2.records().len());
+    let [salvaged] = dlq1.outstanding()[..] else {
+        unreachable!()
+    };
+    dlq1.complete_with(salvaged, vec![refusal(0)]);
+    complete_held(&dlq2);
+    w.settle().unwrap();
 
     assert_eq!(counter(&w, "smeltr_rows_lost_total", &[("destination", "1")]), Some(1));
     assert!(!src.is_blocked(), "dropped, not blocked on");
@@ -3784,43 +3745,116 @@ fn a_dlq_that_refuses_sends_the_row_on_to_its_own_dlq() {
         salvage_to(&[DestId::new(2)]),
     ));
     w.add_destination(keyed(DestId::new(2), last.clone()));
-    tick(&mut w).unwrap();
-    let batch = main.outstanding()[0];
+    turn(&mut w).unwrap();
+    let [batch] = arrived(&main, 1)[..] else { unreachable!() };
     main.complete_with(batch, vec![refusal(0)]);
-    tick(&mut w).unwrap();
-    first.complete_with(batch, vec![refusal(0)]);
-    complete_all(&mut w, &first, batch, first.records().len() - 1);
+    settle_until(&mut w, "the refused row to reach the first DLQ", || {
+        !first.units().is_empty()
+    });
+    let [salvaged] = first.outstanding()[..] else {
+        unreachable!()
+    };
+    first.complete_with(salvaged, vec![refusal(0)]);
+    settle_until(&mut w, "the row to reach the last DLQ", || !last.units().is_empty());
 
-    let [(_, rows)] = &salvaged_units(&last)[..] else {
+    let [(_, rows)] = &last.records()[..] else {
         panic!("the last DLQ in the chain has the row")
     };
     assert_eq!(rows[0].doc_id.as_deref(), Some("key-1"), "keyed on its own identity");
+    std::thread::sleep(SETTLED);
+    turn(&mut w).unwrap();
     assert!(src.committed().is_empty(), "the last DLQ has not acknowledged");
-    complete_all(&mut w, &last, batch, last.records().len());
+    complete_held(&last);
+    w.settle().unwrap();
     assert_eq!(src.committed().len(), 1);
 }
 
+/// The bytes the delivery unit a DLQ is handed for a refused row `raw` holds: what a DLQ queue that holds exactly one is
+/// sized to.
+fn salvaged_unit_bytes(raw: &str) -> usize {
+    let src = FakeSource::new([record(raw, 0, 0)]);
+    let mut w = worker(plain_route(), vec![pipeline(0, vec![])], &src);
+    let (main, dlq) = (AsyncDestination::new(), AsyncDestination::new());
+    w.add_destination(target_with(DestId::new(0), main.clone(), salvage_to(&[DestId::new(1)])));
+    let registry = Arc::new(Metrics::new());
+    let probe = Egress::start(
+        DestId::new(1),
+        "d",
+        Box::new(dlq.clone()),
+        Duration::from_secs(5),
+        16_000_000,
+        MetricsHandle::new(registry.clone(), "egress-1"),
+    );
+    w.add_destination(Target::of(DestId::new(1), probe));
+    turn(&mut w).unwrap();
+    let [batch] = arrived(&main, 1)[..] else { unreachable!() };
+    main.complete_with(batch, vec![refusal(0)]);
+    settle_until(&mut w, "the refused row to reach the DLQ", || !dlq.units().is_empty());
+    harness::tick::queue_bytes(&registry)
+}
+
 /// A DLQ whose queue will not take the rows yet keeps the refusing destination's acknowledgment back, so the batch
-/// cannot commit past rows no DLQ has. The next collect offers them again, and a DLQ that took them is not sent them
+/// cannot commit past rows no DLQ has. Each later collect offers them again, and a DLQ that took them is not sent them
 /// twice.
 #[test]
 fn a_dlq_without_room_holds_the_refusing_destinations_acknowledgment() {
     let src = FakeSource::new([record("a", 10, 0)]);
-    let (mut w, main, dlq1, dlq2) = salvaging_worker(&src);
-    tick(&mut w).unwrap();
-    let batch = main.outstanding()[0];
-    dlq2.fail_next_deliver("no room");
-    main.complete_with(batch, vec![refusal(0)]);
-    tick(&mut w).unwrap();
-    complete_all(&mut w, &dlq1, batch, dlq1.records().len());
-    assert!(src.committed().is_empty(), "dlq 2 has not taken the rows");
+    let mut w = worker(plain_route(), vec![pipeline(0, vec![])], &src);
+    let (main, dlq1, dlq2) = (
+        AsyncDestination::new(),
+        AsyncDestination::new(),
+        AsyncDestination::new(),
+    );
+    w.add_destination(target_with(
+        DestId::new(0),
+        main.clone(),
+        salvage_to(&[DestId::new(1), DestId::new(2)]),
+    ));
+    w.add_destination(target(DestId::new(1), dlq1.clone()));
+    // Room for one refused row.
+    let one_row = Egress::start(
+        DestId::new(2),
+        "d",
+        Box::new(dlq2.clone()),
+        Duration::from_secs(5),
+        salvaged_unit_bytes("a"),
+        MetricsHandle::new(Arc::new(Metrics::new()), "test"),
+    );
+    w.add_destination(Target::of(DestId::new(2), one_row));
 
-    // The retry happens on this tick; its unit completes on the next.
-    tick(&mut w).unwrap();
-    complete_all(&mut w, &dlq2, batch, dlq2.records().len());
-    assert_eq!(salvaged_units(&dlq1).len(), 1, "dlq 1 took them once, and only once");
-    assert_eq!(salvaged_units(&dlq2).len(), 1, "dlq 2 took them on the second offer");
-    assert_eq!(src.committed().len(), 1);
+    // The first batch's refused row fills DLQ 2's queue.
+    turn(&mut w).unwrap();
+    let [first] = arrived(&main, 1)[..] else { unreachable!() };
+    main.complete_with(first, vec![refusal(0)]);
+    settle_until(&mut w, "the first refused row to reach both DLQs", || {
+        dlq1.units().len() == 1 && dlq2.units().len() == 1
+    });
+    complete_held(&dlq1);
+
+    // The second's finds no room there.
+    src.requeue([record("a", 11, 0)]);
+    turn(&mut w).unwrap();
+    let [second] = arrived(&main, 1)[..] else {
+        unreachable!()
+    };
+    main.complete_with(second, vec![refusal(0)]);
+    settle_until(&mut w, "the second refused row to reach DLQ 1", || {
+        dlq1.units().len() == 2
+    });
+    std::thread::sleep(SETTLED);
+    turn(&mut w).unwrap();
+    assert_eq!(dlq2.units().len(), 1, "no room on DLQ 2 yet");
+    assert!(src.committed().is_empty(), "DLQ 2 has not taken the rows");
+
+    complete_held(&dlq1);
+    complete_held(&dlq2);
+    settle_until(&mut w, "the second refused row to reach DLQ 2", || {
+        dlq2.units().len() == 2
+    });
+    complete_held(&dlq2);
+    w.settle().unwrap();
+    assert_eq!(dlq1.units().len(), 2, "DLQ 1 took each row once");
+    assert_eq!(src.committed().last(), Some(&[(tp(0), 11i64)].into_iter().collect()));
 }
 
 /// A destination set to block that keeps none of its own refusals cannot send them again: the batch stays owed and the
@@ -3831,10 +3865,11 @@ fn a_late_refusal_under_block_holds_the_batch() {
     let mut w = worker(plain_route(), vec![pipeline(0, vec![])], &src);
     let main = AsyncDestination::new();
     w.add_destination(target(DestId::new(0), main.clone()));
-    tick(&mut w).unwrap();
-    main.complete_with(main.outstanding()[0], vec![refusal(0)]);
-    let _ = tick(&mut w);
-    let _ = tick(&mut w);
+    turn(&mut w).unwrap();
+    let [batch] = arrived(&main, 1)[..] else { unreachable!() };
+    main.complete_with(batch, vec![refusal(0)]);
+    w.settle_until("the source to be blocked", |r| r.block_reason.is_some())
+        .unwrap();
 
     assert!(src.is_blocked());
     assert!(src.committed().is_empty());
@@ -3851,22 +3886,23 @@ fn a_blocking_destination_blocks_the_source_until_its_refused_row_lands() {
     let dest = FakeDestination::new();
     dest.reject_next_sends(1);
     let src = FakeSource::new([record("a", 7, 0)]);
-    let mut stage = Egress::start(
+    let mut w = worker(plain_route(), vec![pipeline(0, vec![])], &src);
+    // The worker's own registry: egress counts the refusals it keeps.
+    let stage = Egress::start(
         DestId::new(0),
         "d",
         Box::new(dest.clone()),
         Duration::from_secs(5),
         16_000_000,
-        MetricsHandle::new(Arc::new(Metrics::new()), "test"),
+        w.metrics().clone(),
     )
     .holding_refusals();
-    let mut w = worker(plain_route(), vec![pipeline(0, vec![])], &src);
-    w.add_destination(target(DestId::new(0), stage.handle()));
+    w.add_destination(Target::of(DestId::new(0), stage));
 
-    let _ = tick(&mut w);
+    let _ = turn(&mut w);
     let mut saw_blocked = false;
     wait_until("the source to commit", Duration::from_secs(10), || {
-        let _ = tick(&mut w);
+        let _ = turn(&mut w);
         saw_blocked |= src.is_blocked();
         !src.committed().is_empty()
     });
@@ -3892,7 +3928,7 @@ fn a_batch_waiting_for_room_is_handed_over_without_running_again() {
     let dest = AsyncDestination::new();
     let src = FakeSource::new([record("a", 10, 0), record("b", 11, 0)]);
     // One delivery unit: the first batch fills it, and the second finds no room until it is acknowledged.
-    let mut stage = Egress::start(
+    let stage = Egress::start(
         DestId::new(0),
         "d",
         Box::new(dest.clone()),
@@ -3901,7 +3937,7 @@ fn a_batch_waiting_for_room_is_handed_over_without_running_again() {
         MetricsHandle::new(Arc::new(Metrics::new()), "test"),
     );
     let mut w = worker(plain_route(), vec![pipeline(0, vec![])], &src);
-    w.add_destination(target(DestId::new(0), stage.handle()));
+    w.add_destination(Target::of(DestId::new(0), stage));
     let one = |w: &mut TickDriver| w.tick(1, 1 << 20, Duration::from_millis(1));
 
     one(&mut w).unwrap();
@@ -3937,7 +3973,7 @@ fn a_batch_waiting_for_room_is_handed_over_without_running_again() {
 fn a_batch_handed_over_in_parts_waits_for_room_for_its_next_part() {
     let dest = AsyncDestination::new();
     let src = FakeSource::new((0..5).map(|i| record("a", i, 0)));
-    let mut stage = Egress::start(
+    let stage = Egress::start(
         DestId::new(0),
         "d",
         Box::new(dest.clone()),
@@ -3946,7 +3982,7 @@ fn a_batch_handed_over_in_parts_waits_for_room_for_its_next_part() {
         MetricsHandle::new(Arc::new(Metrics::new()), "test"),
     );
     let mut w = worker(plain_route(), vec![pipeline(0, vec![])], &src);
-    w.add_destination(target(DestId::new(0), stage.handle()));
+    w.add_destination(Target::of(DestId::new(0), stage));
 
     wait_until("the first part to fill the queue", Duration::from_secs(5), || {
         let _ = w.tick(5, 1 << 20, Duration::from_millis(1));
@@ -3966,19 +4002,57 @@ fn a_batch_handed_over_in_parts_waits_for_room_for_its_next_part() {
 /// The bytes the one delivery unit a batch of `raws` makes through a plain route holds: what a queue that holds exactly
 /// one is sized to.
 fn unit_bytes(raws: &[&str]) -> usize {
-    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
     let records: Vec<SourceRecord> = raws.iter().enumerate().map(|(i, r)| record(r, i as i64, 0)).collect();
     let src = FakeSource::new(records);
     let mut w = worker(plain_route(), vec![pipeline(0, vec![])], &src);
-    let dest = FakeDestination::new();
-    w.add_destination(target(
+    let registry = Arc::new(Metrics::new());
+    let dest = AsyncDestination::new();
+    let stage = Egress::start(
         DestId::new(0),
-        harness::sizing::Sizing::new(dest, asked.clone()),
-    ));
-    tick(&mut w).unwrap();
-    let asked = asked.lock().unwrap();
-    assert_eq!(asked.len(), 1, "one delivery unit: {asked:?}");
-    asked[0]
+        "d",
+        Box::new(dest.clone()),
+        Duration::from_secs(5),
+        16_000_000,
+        MetricsHandle::new(registry.clone(), "egress-0"),
+    );
+    w.add_destination(Target::of(DestId::new(0), stage));
+    turn(&mut w).unwrap();
+    let held = harness::tick::queue_bytes(&registry);
+    assert_eq!(dest.units().len(), 1, "one delivery unit");
+    held
+}
+
+/// `drain` sends a batch parked for room once its destination has room again, and commits it.
+#[test]
+fn drain_sends_a_batch_parked_for_room() {
+    let room = unit_bytes(&["a"]);
+    let src = FakeSource::new([record("a", 0, 0), record("b", 1, 0)]);
+    let mut w = worker(plain_route(), vec![pipeline(0, vec![])], &src);
+    let dest = FakeDestination::new();
+    // The first batch's sends fail for a while, holding the queue's room for one delivery unit while the second waits
+    // for it.
+    dest.fail_next_sends(3);
+    let stage = Egress::start(
+        DestId::new(0),
+        "d",
+        Box::new(dest.clone()),
+        Duration::from_secs(5),
+        room,
+        MetricsHandle::new(Arc::new(Metrics::new()), "egress-0"),
+    );
+    w.add_destination(Target::of(DestId::new(0), stage));
+
+    let ran = w
+        .drain(1, usize::MAX, Duration::from_millis(1))
+        .expect("the source drains");
+
+    assert_eq!(ran, 2);
+    assert_eq!(dest.sent().len(), 2, "both records delivered");
+    assert_eq!(
+        src.committed().last(),
+        Some(&[(tp(0), 1i64)].into_iter().collect()),
+        "committed through the second"
+    );
 }
 
 /// A delivery unit larger than its destination could ever hold goes in parts that fit, each waiting for room like any
@@ -3988,7 +4062,7 @@ fn a_delivery_unit_too_large_to_hold_whole_goes_in_parts_and_commits_once_all_la
     let dest = AsyncDestination::new();
     let src = FakeSource::new([record("a", 10, 0), record("b", 11, 0), record("c", 12, 0)]);
     // Room for one of the batch's rows at a time.
-    let mut stage = Egress::start(
+    let stage = Egress::start(
         DestId::new(0),
         "d",
         Box::new(dest.clone()),
@@ -3997,15 +4071,15 @@ fn a_delivery_unit_too_large_to_hold_whole_goes_in_parts_and_commits_once_all_la
         MetricsHandle::new(Arc::new(Metrics::new()), "test"),
     );
     let mut w = worker(plain_route(), vec![pipeline(0, vec![])], &src);
-    w.add_destination(target(DestId::new(0), stage.handle()));
+    w.add_destination(Target::of(DestId::new(0), stage));
 
-    tick(&mut w).unwrap();
+    turn(&mut w).unwrap();
     for part in 0..3 {
         let sent = wait_for(
             &format!("part {part} to reach the destination"),
             Duration::from_secs(5),
             || {
-                let _ = tick(&mut w);
+                let _ = turn(&mut w);
                 dest.outstanding().first().copied()
             },
         )
@@ -4017,7 +4091,7 @@ fn a_delivery_unit_too_large_to_hold_whole_goes_in_parts_and_commits_once_all_la
         dest.complete(sent);
     }
     wait_until("the batch to be committed", Duration::from_secs(5), || {
-        let _ = tick(&mut w);
+        let _ = turn(&mut w);
         src.committed().len() == 1
     });
     assert_eq!(dest.sent(), 3, "one part a row, each sent once");
@@ -4037,7 +4111,7 @@ fn a_row_too_large_for_its_destination_alone_meets_the_unprocessable_answer() {
         let dest = FakeDestination::new();
         let dlq = FakeDestination::new();
         let src = FakeSource::new([record("a", 10, 0), record(&big, 11, 0), record("c", 12, 0)]);
-        let mut stage = Egress::start(
+        let stage = Egress::start(
             DestId::new(0),
             "d",
             Box::new(dest.clone()),
@@ -4046,7 +4120,7 @@ fn a_row_too_large_for_its_destination_alone_meets_the_unprocessable_answer() {
             MetricsHandle::new(Arc::new(Metrics::new()), "test"),
         );
         let mut w = worker(plain_route(), vec![pipeline(0, vec![])], &src);
-        w.add_destination(target(DestId::new(0), stage.handle()));
+        w.add_destination(Target::of(DestId::new(0), stage));
         w.add_destination(target(DestId::new(1), dlq.clone()));
         set_unprocessable(&mut w, answer);
 
@@ -4054,7 +4128,7 @@ fn a_row_too_large_for_its_destination_alone_meets_the_unprocessable_answer() {
             &format!("{label}: the batch to be committed"),
             Duration::from_secs(5),
             || {
-                let _ = tick(&mut w);
+                let _ = turn(&mut w);
                 src.committed().len() == 1
             },
         );
@@ -4115,7 +4189,7 @@ fn complete_all(w: &mut TickDriver, dest: &AsyncDestination, batch: BatchId, uni
     for _ in 0..units {
         dest.complete(batch);
     }
-    tick(w).unwrap();
+    w.settle().unwrap();
 }
 
 /// Two destinations that refuse into one DLQ send it two units of one batch. The batch waits for both: the first
@@ -4140,17 +4214,20 @@ fn a_dlq_owed_two_units_of_a_batch_acknowledges_it_after_both() {
     w.add_destination(target_with(DestId::new(0), a.clone(), salvage_to(&[DestId::new(2)])));
     w.add_destination(target_with(DestId::new(1), b.clone(), salvage_to(&[DestId::new(2)])));
     w.add_destination(target(DestId::new(2), dlq.clone()));
-    tick(&mut w).unwrap();
-    let batch = a.outstanding()[0];
-    a.complete_with(batch, vec![refusal(0)]);
-    b.complete_with(batch, vec![refusal(0)]);
-    tick(&mut w).unwrap();
-    assert_eq!(salvaged_units(&dlq).len(), 2, "one unit from each");
+    turn(&mut w).unwrap();
+    for d in [&a, &b] {
+        let [batch] = arrived(d, 1)[..] else { unreachable!() };
+        d.complete_with(batch, vec![refusal(0)]);
+    }
+    settle_until(&mut w, "a unit from each to reach the DLQ", || dlq.units().len() == 2);
 
-    let units = dlq.records().len();
-    complete_all(&mut w, &dlq, batch, units - 1);
+    let held = dlq.outstanding();
+    dlq.complete(held[0]);
+    std::thread::sleep(SETTLED);
+    turn(&mut w).unwrap();
     assert!(src.committed().is_empty(), "one unit on the DLQ is still out");
-    complete_all(&mut w, &dlq, batch, 1);
+    dlq.complete(held[1]);
+    w.settle().unwrap();
     assert_eq!(src.committed().len(), 1);
 }
 
@@ -4177,13 +4254,16 @@ fn each_dlq_keys_a_salvaged_row_on_its_own_identity() {
     ));
     w.add_destination(keyed(DestId::new(1), keyed_dlq.clone()));
     w.add_destination(target(DestId::new(2), plain_dlq.clone()));
-    tick(&mut w).unwrap();
-    main.complete_with(main.outstanding()[0], vec![refusal(0)]);
-    tick(&mut w).unwrap();
+    turn(&mut w).unwrap();
+    let [batch] = arrived(&main, 1)[..] else { unreachable!() };
+    main.complete_with(batch, vec![refusal(0)]);
+    settle_until(&mut w, "the refused row to reach both DLQs", || {
+        !keyed_dlq.units().is_empty() && !plain_dlq.units().is_empty()
+    });
 
-    let keyed_rows = &salvaged_units(&keyed_dlq)[0].1;
+    let keyed_rows = &keyed_dlq.records()[0].1;
     assert_eq!(keyed_rows[0].doc_id.as_deref(), Some("key-1"), "keyed on its own field");
-    let plain_rows = &salvaged_units(&plain_dlq)[0].1;
+    let plain_rows = &plain_dlq.records()[0].1;
     assert_eq!(plain_rows[0].doc_id, None, "a DLQ with no identity gets none");
 }
 
@@ -4200,11 +4280,12 @@ fn a_refused_row_is_not_salvaged_to_a_dlq_that_already_has_it() {
     let (main, dlq) = (AsyncDestination::new(), AsyncDestination::new());
     w.add_destination(target_with(DestId::new(0), main.clone(), salvage_to(&[DestId::new(1)])));
     w.add_destination(target(DestId::new(1), dlq.clone()));
-    tick(&mut w).unwrap();
-    let batch = main.outstanding()[0];
+    turn(&mut w).unwrap();
+    let [batch] = arrived(&main, 1)[..] else { unreachable!() };
+    let [own] = arrived(&dlq, 1)[..] else { unreachable!() };
     main.complete_with(batch, vec![refusal(0)]);
-    dlq.complete(batch);
-    tick(&mut w).unwrap();
+    dlq.complete(own);
+    w.settle().unwrap();
 
     assert_eq!(dlq.records().len(), 1, "only the rule's own unit");
     assert_eq!(src.committed().len(), 1);
@@ -4230,7 +4311,9 @@ fn a_parquet_destination_is_handed_columns_and_no_json() {
     let mut topology = compile_topology(&routes, &pipelines).expect("topology compiles");
     let written =
         smeltr::plan::dictionary::record_type(topology.plan_for(SourceId::new(0), 0).unwrap(), DEFAULT_TAG_FIELD);
-    topology.records.insert(DestId::new(0), [(Some(0), written)].into());
+    topology
+        .records
+        .insert(DestId::new(0), [(smeltr::io::RecordOf::Route(0), written)].into());
     let src = FakeSource::new([record("1", 10, 0), record("x", 11, 0)]);
     let mut w = TickDriver::new(
         SourceId::new(0),
@@ -4290,7 +4373,10 @@ fn an_unmatched_row_reaches_a_parquet_destination_as_its_raw_text() {
     on_exception.answers[ExceptionKind::Unmatched.index()] = deliver(&[DestId::new(0)]);
     let mut topology = compile_topology_with(&routes, &pipelines, on_exception, &metas).expect("topology compiles");
     let raw = DataType::Struct(vec![("_raw".into(), DataType::Str)], false);
-    topology.records.insert(DestId::new(0), [(None, raw)].into());
+    topology.records.insert(
+        DestId::new(0),
+        [(smeltr::io::RecordOf::Source(SourceId::new(0)), raw)].into(),
+    );
     let src = FakeSource::new([record("a", 10, 0), record("b", 11, 0)]);
     let mut w = TickDriver::new(
         SourceId::new(0),
@@ -4312,6 +4398,88 @@ fn an_unmatched_row_reaches_a_parquet_destination_as_its_raw_text() {
     assert!(Arc::ptr_eq(&rows[0].chunk, &rows[1].chunk), "one chunk for the batch");
 }
 
+/// A record no route takes from a source that declares its fields reaches a Parquet destination and one writing Avro
+/// through the group's answer with its source's record type: each of its fields is written.
+#[test]
+fn an_unmatched_record_of_declared_fields_is_written_with_its_source_s_record_type() {
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::Int64Type;
+    use smeltr::core::column::DataType;
+    use smeltr::io::parquet::write;
+    use smeltr::io::settings::Compression;
+    use smeltr::plan::fields::Entry;
+
+    let declared = vec![("id".to_string(), DataType::I64), ("name".to_string(), DataType::Str)];
+    let meta = SourceMeta::KAFKA.declaring(declared.clone()).unwrap();
+    let routes = vec![route_cfg(Some("false"), 0, deliver_to(&[DestId::new(0)]))];
+    let pipelines = vec![pipeline(0, vec![])];
+    let metas = SourceMetas::from([(SourceId::new(0), meta.clone())]);
+    let mut on_exception = OnException::default();
+    on_exception.answers[ExceptionKind::Unmatched.index()] = deliver(&[DestId::new(0), DestId::new(1)]);
+    let mut topology = compile_topology_with(&routes, &pipelines, on_exception, &metas).expect("topology compiles");
+    let record = smeltr::plan::dictionary::source_record_type(&meta);
+    let of = smeltr::io::RecordOf::Source(SourceId::new(0));
+    for dest in [DestId::new(0), DestId::new(1)] {
+        topology.records.insert(dest, [(of, record.clone())].into());
+    }
+    topology.payloads.insert(DestId::new(1), Payload::Avro);
+
+    let fields: Vec<(Entry, DataType)> = (declared.iter())
+        .map(|(name, ty)| (Entry::Field(name.clone().into()), ty.clone()))
+        .collect();
+    let objects = [
+        serde_json::json!({"id": 7, "name": "a"}),
+        serde_json::json!({"id": 8, "name": "b"}),
+    ]
+    .map(|v| v.as_object().unwrap().clone());
+    let table = smeltr::heartbeat::CaptureBatch::pasted(objects.to_vec());
+    let chunk = Arc::new(smeltr::io::RecordChunk::from_cells(&fields, &table.columns, &table.rows).unwrap());
+    let records = (0..2).map(|row| SourceRecord {
+        chunk: chunk.clone(),
+        row,
+        offset: 10 + i64::from(row),
+        partition: 0,
+        topic: Arc::from(TEST_TOPIC),
+        headers: None,
+    });
+    let mut w = TickDriver::new(
+        SourceId::new(0),
+        Box::new(FakeSource::new(records)),
+        topology,
+        Vec::new(),
+        MemoryBudget::unlimited(),
+        MetricsHandle::new(Arc::new(Metrics::new()), "t0"),
+    );
+    let (lake, avro) = (FakeDestination::new(), FakeDestination::new());
+    w.add_destination(target(DestId::new(0), lake.clone()));
+    w.add_destination(target(DestId::new(1), avro.clone()));
+    tick(&mut w).unwrap();
+
+    let rows: Vec<_> = (lake.sent().iter())
+        .map(|r| r.columns.clone().expect("cut into columns"))
+        .collect();
+    let path = std::env::temp_dir().join(format!("smeltr-runtime-declared-{}.parquet", std::process::id()));
+    std::fs::write(&path, write(&rows, Compression::None)).unwrap();
+    let file = std::fs::File::open(&path).unwrap();
+    let batch = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)
+        .unwrap()
+        .build()
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let id = batch.column_by_name("id").unwrap().as_primitive::<Int64Type>();
+    assert_eq!(id.iter().collect::<Vec<_>>(), [Some(7), Some(8)]);
+    let name = batch.column_by_name("name").unwrap().as_string::<i32>();
+    assert_eq!(name.iter().collect::<Vec<_>>(), [Some("a"), Some("b")]);
+
+    // Avro writes each field in its union's second branch: the union's index, then the value, zigzag-encoded.
+    let sent = avro.sent();
+    assert_eq!(sent[0].value, [2, 14, 2, 2, b'a'], "{:?}", sent[0].value);
+    assert_eq!(sent[1].value, [2, 16, 2, 2, b'b'], "{:?}", sent[1].value);
+}
+
 /// A row a destination calls too large is Unprocessable: it meets that answer, not the destination's refusal answer,
 /// and the batch commits once both answers are acknowledged.
 #[test]
@@ -4322,8 +4490,8 @@ fn a_row_too_large_for_its_destination_meets_the_unprocessable_answer() {
     w.add_destination(target(DestId::new(3), unprocessable.clone()));
     set_unprocessable(&mut w, deliver(&[DestId::new(3)]));
 
-    tick(&mut w).unwrap();
-    let (batch, _) = main.units()[0].clone();
+    turn(&mut w).unwrap();
+    let [batch] = arrived(&main, 1)[..] else { unreachable!() };
     main.complete_with(
         batch,
         vec![
@@ -4341,9 +4509,11 @@ fn a_row_too_large_for_its_destination_meets_the_unprocessable_answer() {
             },
         ],
     );
-    tick(&mut w).unwrap();
+    settle_until(&mut w, "each row to meet its answer", || {
+        [&dlq1, &dlq2, &unprocessable].iter().all(|d| !d.units().is_empty())
+    });
 
-    let rows = |d: &AsyncDestination| salvaged_units(d).into_iter().map(|(_, rows)| rows.len()).sum::<usize>();
+    let rows = |d: &AsyncDestination| d.records().into_iter().map(|(_, rows)| rows.len()).sum::<usize>();
     assert_eq!(
         (rows(&dlq1), rows(&dlq2)),
         (1, 1),
@@ -4355,14 +4525,16 @@ fn a_row_too_large_for_its_destination_meets_the_unprocessable_answer() {
         "the row too large meets the Unprocessable answer"
     );
 
-    for d in [&dlq1, &dlq2] {
-        complete_all(&mut w, d, batch, d.outstanding().len());
-    }
+    complete_held(&dlq1);
+    complete_held(&dlq2);
+    std::thread::sleep(SETTLED);
+    turn(&mut w).unwrap();
     assert!(
         src.committed().is_empty(),
         "the Unprocessable answer has not acknowledged"
     );
-    complete_all(&mut w, &unprocessable, batch, unprocessable.outstanding().len());
+    complete_held(&unprocessable);
+    w.settle().unwrap();
     assert_eq!(src.committed(), vec![[(tp(0), 11i64)].into_iter().collect()]);
 }
 

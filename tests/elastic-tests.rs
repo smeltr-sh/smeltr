@@ -351,7 +351,6 @@ fn a_clean_hand_over_posts_once() {
     assert_eq!(sent.lock().len(), 1);
     // A batch with nothing in it must not post an empty body.
     deliver(&mut d, &[]).unwrap();
-    d.flush().unwrap();
     assert_eq!(sent.lock().len(), 1);
 }
 
@@ -598,16 +597,14 @@ fn a_document_id_is_not_a_partition_key() {
 }
 
 #[test]
-fn a_failed_batch_comes_back_beside_the_batch_a_flush_collected() {
+fn a_failed_batch_comes_back_beside_a_delivered_one() {
     let (sender, _) = scripted(&[Ok(r#"{"errors":false}"#), Err("cluster said no")]);
     let mut d = HttpDestinationBuilder::new(Elastic::new("logs")).with_senders(vec![sender], 1);
     let row = [OwnedRecord::from(&OutgoingRecord::new(br#"{"a":1}"#))];
     assert_eq!(d.send(1, Cow::Borrowed(&row)).unwrap().0, Dispatched::InFlight);
-    d.flush().unwrap();
     d.send(2, Cow::Borrowed(&row)).unwrap();
-    std::thread::sleep(Duration::from_millis(200));
-    let mut done = d.poll_completions().expect("the landed batch comes first");
-    done.extend(d.poll_completions().expect("and the failed one beside it"));
+    let mut done = crate::harness::fake::answered(&mut d, 2).expect("a failed request is its batch's answer");
+    done.sort_by_key(|c| c.batch);
     let got: Vec<_> = done
         .iter()
         .map(|c| (c.batch, c.undelivered.as_ref().map(|u| u.rows.clone())))
@@ -630,8 +627,7 @@ fn a_busy_document_comes_back_at_once_to_be_sent_again() {
         .map(|n| OwnedRecord::from(&OutgoingRecord::new(format!(r#"{{"n":{n}}}"#).as_bytes())))
         .collect();
     assert_eq!(d.send(1, Cow::Owned(rows)).unwrap().0, Dispatched::InFlight);
-    d.flush().unwrap();
-    let done = d.poll_completions().unwrap();
+    let done = crate::harness::fake::answered(&mut d, 1).unwrap();
     let busy = done[0]
         .undelivered
         .as_ref()

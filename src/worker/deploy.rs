@@ -315,10 +315,10 @@ pub(crate) fn lane_depth(threads: usize, lanes: usize) -> usize {
 /// queue outstanding to fill it. Bytes, not batches: a source's batches are as small as what arrives within one poll, and such a
 /// destination holds many of them.
 ///
-/// Only the destinations the routes deliver to count. The reader also waits on the DLQs, but they carry what the flow
-/// refuses, a trickle, so their queues are never the ones that bind, and a DLQ sized small for that trickle would
-/// hold every reader to its size. A destination that is both a delivery target and a DLQ counts. No destination is
-/// 0, and the reader's batch floor (`runtime::MAX_IN_FLIGHT`) alone binds.
+/// Only the destinations the routes deliver to count. A batch also waits on the DLQs its refused rows go to, but they
+/// carry only the rows destinations refuse, a trickle, so their queues are never the ones that bind, and a DLQ sized
+/// small for that trickle would hold every reader to its size. A destination that is both a delivery target and a DLQ
+/// counts. With no destination, the depth is 0, and the reader's batch floor (`runtime::MAX_IN_FLIGHT`) alone binds.
 pub(crate) fn reader_depth(
     topology: &crate::topology::CompiledTopology,
     destinations: &[crate::io::settings::DestinationConfig],
@@ -467,16 +467,15 @@ pub(crate) fn deploy(
     // is never connected.
     let mut egress = Vec::new();
     let wanted = delivered(system, &topology);
-    // The destinations sized to the worker's memory share a bank, which holds their reserves, one batch each, and lends
-    // the rest (`memory::fit`).
+    // The destinations share a bank, which holds their reserves and lends the rest (`memory::fit`).
     let fitted_ids = &system.topology.fitted.destinations;
+    let reserve_of = |d: &crate::io::settings::DestinationConfig, f: &memory::Fit| {
+        memory::reserve(d, fitted_ids.contains(&d.id), f.batch_bytes)
+    };
     let egress_reserves: usize = fitted.map_or(0, |f| {
-        system
-            .topology
-            .destinations
-            .iter()
-            .filter(|d| wanted.contains(&d.id) && fitted_ids.contains(&d.id))
-            .map(|d| f.batch_bytes * memory::reserve_batches(&d.kind))
+        (system.topology.destinations.iter())
+            .filter(|d| wanted.contains(&d.id))
+            .map(|d| reserve_of(d, &f))
             .sum()
     });
     let egress_bank = fitted.map(|f| MemoryBank::new(egress_reserves.saturating_add(f.egress)));
@@ -488,19 +487,13 @@ pub(crate) fn deploy(
         .filter_map(|s| memory::source_reserve(&s.kind))
         .sum();
     let source_bank = fitted.map(|f| MemoryBank::new(reserves.saturating_add(f.sources)));
-    // A destination sized to the worker's memory may borrow up to the whole egress bank, so the bank is the most it may hold
+    // A destination may borrow up to the whole egress bank above its reserve, so the bank is the most its queue may hold
     // and what a reader may have outstanding toward it; its pacing holds it to what its throughput asks.
-    let fitted_destinations = fitted.map(|_| &system.topology.fitted.destinations);
-    let queue_budget = |d: &crate::io::settings::DestinationConfig| match (fitted, fitted_destinations) {
-        (Some(f), Some(fitted)) if fitted.contains(&d.id) => f.egress.max(f.batch_bytes),
-        _ => d.queue_bytes(),
+    let queue_budget = |d: &crate::io::settings::DestinationConfig| match fitted {
+        Some(f) => reserve_of(d, &f).max(f.egress),
+        None => d.buffer_bytes,
     };
     let batch_bytes = fitted.map_or(TICK_MAX_BYTES, |f| f.batch_bytes);
-    let borrows = |d: &crate::io::settings::DestinationConfig| {
-        egress_bank
-            .as_ref()
-            .filter(|_| system.topology.fitted.destinations.contains(&d.id))
-    };
     for d in system.topology.destinations.iter().filter(|d| wanted.contains(&d.id)) {
         let handle = MetricsHandle::new(registry.clone(), format!("egress-{}", d.id));
         // A paced Kafka producer is sized at build for the most its queue may hold, since librdkafka fixes its
@@ -509,13 +502,13 @@ pub(crate) fn deploy(
         // A paced HTTP destination is built with as many senders as its target could use, each spawned when every
         // one it has is busy and taken from its queue's account.
         let built = match &d.kind {
-            crate::io::settings::DestinationKind::Kafka(_) if borrows(d).is_some() => {
+            crate::io::settings::DestinationKind::Kafka(_) if egress_bank.is_some() => {
                 std::borrow::Cow::Owned(crate::io::settings::DestinationConfig {
-                    buffer_bytes: queue_budget(d).saturating_mul(2),
+                    buffer_bytes: queue_budget(d),
                     ..d.clone()
                 })
             }
-            _ if borrows(d).is_some() && memory::senders_bytes(d) > 0 => {
+            _ if egress_bank.is_some() && memory::senders_bytes(d) > 0 => {
                 std::borrow::Cow::Owned(crate::io::settings::DestinationConfig {
                     buffer_bytes: queue_budget(d).max(d.buffer_bytes),
                     ..d.clone()
@@ -527,22 +520,16 @@ pub(crate) fn deploy(
             .map_err(|e| format!("destination {:?} could not be built: {e}", d.name))?;
         let stage = Egress::start(d.id, &d.name, client, d.stall_after, queue_budget(d), handle)
             .with_pool(ready.clone())
-            .with_captures(captures.clone());
-        let stage = match borrows(d) {
-            Some(bank) => {
-                let charge = memory::queue_charge(&d.kind);
-                let stage = stage
-                    .borrowing(bank.open(batch_bytes * charge), charge)
-                    .charging_senders(memory::sender_bytes(d));
-                match memory::producer_batches(&d.kind) {
-                    0 => stage,
-                    batches => stage.lending(bank.open(batch_bytes * batches)),
-                }
-            }
-            None => stage,
+            .with_captures(captures.clone())
+            .with_refusals(refusals.clone());
+        let stage = match (&egress_bank, fitted) {
+            (Some(bank), Some(f)) => stage
+                .borrowing(bank.open(reserve_of(d, &f)))
+                .charging_senders(memory::sender_bytes(d)),
+            _ => stage,
         };
-        // Every destination but one that writes files is paced: up to its share of the egress bank when sized to the
-        // worker's memory, else up to the buffer it states or its kind's default. A file destination acknowledges a
+        // Every destination but one that writes files is paced: up to its share of the egress bank on a worker that
+        // knows its memory, else up to the buffer it states or its kind's default. A file destination acknowledges a
         // batch only once its file commits, at most of its buffer, so what it holds is the file it is building, not
         // what is on the wire.
         let stage = if d.kind.writes_files() {
@@ -649,7 +636,7 @@ pub(crate) fn deploy(
     if !lanes.is_empty() {
         for i in 0..thread_limit {
             let thread_id = format!("transform-{i}");
-            let destinations = match pool_targets(system, &wanted, &mut egress) {
+            let destinations = match pool_targets(system, &wanted, &egress) {
                 Ok(t) => t,
                 Err(e) => {
                     stop_deployment(Deployment {
@@ -729,18 +716,8 @@ pub(crate) fn deploy(
         lanes.len() * depth * batch_bytes,
     ));
     for d in system.topology.destinations.iter().filter(|d| wanted.contains(&d.id)) {
-        match borrows(d) {
-            Some(_) => {
-                ceilings.push(memory::Part::destination(
-                    d,
-                    "reserve",
-                    batch_bytes * memory::reserve_batches(&d.kind),
-                ));
-                let senders = memory::starting_senders_bytes(d);
-                if senders > 0 {
-                    ceilings.push(memory::Part::destination(d, "senders", senders));
-                }
-            }
+        match fitted {
+            Some(f) => ceilings.extend(memory::reserve_parts(d, fitted_ids.contains(&d.id), f.batch_bytes)),
             None => ceilings.extend(memory::destination_parts(d)),
         }
     }
@@ -805,21 +782,21 @@ pub(crate) fn delivered(
 }
 
 /// Every destination this worker delivers to, as handles onto the shared egress threads. One transform thread gets one
-/// set: a handle's completions come back to the thread that handed the batch over.
+/// set: what a delivery unit comes to goes to its lane, whichever thread handed it over.
 fn pool_targets(
     system: &LoadedSystem,
     wanted: &[crate::core::id::DestId],
-    egress: &mut [Egress],
+    egress: &[Egress],
 ) -> Result<Vec<DestinationTarget>, String> {
     let mut targets = Vec::new();
     for d in system.topology.destinations.iter().filter(|d| wanted.contains(&d.id)) {
-        let Some(e) = egress.iter_mut().find(|e| e.id() == d.id) else {
+        let Some(e) = egress.iter().find(|e| e.id() == d.id) else {
             return Err(format!("destination {:?} has no egress thread", d.name));
         };
         targets.push(DestinationTarget {
             id: d.id,
             name: d.name.clone(),
-            destination: Box::new(e.handle()),
+            destination: e.handle(),
             on_reject: d.on_reject.clone(),
             placement: d.kind.placement(),
         });

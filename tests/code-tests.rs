@@ -5095,6 +5095,25 @@ fn a_dotted_key_in_brackets_on_a_dynamic_value_is_one_key() {
     assert_eq!(cols(&rows, &["out", "a", "one"]), rows![["7", "x", "1"]]);
 }
 
+/// A key read from unclaimed fields that a step took other keys out of reads the column as it is, with no merge. A key
+/// a step took out reads as null.
+#[test]
+fn a_key_read_after_others_are_taken_out_reads_the_column_as_it_is() {
+    let doc = r#"{"a": 1, "b": {"c": [2, 3]}, "d": "x"}"#;
+    let plan = ok(vec![
+        code(0, JSON),
+        code(1, "move(a, eve.a); move(b, eve.b); delete(d); out = b; gone = d;"),
+    ]);
+    let merges = plan
+        .instrs
+        .iter()
+        .filter(|i| matches!(&i.op, Op::Eval { ir } if format!("{ir:?}").contains("Merge(")))
+        .count();
+    assert_eq!(merges, 0, "no read builds the unclaimed fields again");
+    let row = &run(&plan, &[doc])[0];
+    assert_eq!(row, &json!({"_raw": doc, "eve": {"a": 1, "b": {"c": [2, 3]}}}));
+}
+
 /// A string key in brackets on a name is that name's key, as `$["k"]` is: it is declared, written, read, deleted and
 /// moved as the one name.
 #[test]

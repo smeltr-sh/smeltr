@@ -395,7 +395,7 @@ test_threads := if os_family() == "windows" { `set /a %NUMBER_OF_PROCESSORS% * 2
 
 # The profiling suites `Cargo.toml` marks `test = false`: `measure` runs
 # them, so the check builds none of them, but clippy still reads them.
-profiling := "--test flush-cost --test record-cost --test logs-cost --test memory-budget-cost --test guard-cost --test tick-profile"
+profiling := "--test record-cost --test logs-cost --test memory-budget-cost --test guard-cost --test tick-profile"
 
 # Clippy builds into a `target/` of its own, inside the one every checkout shares, so it runs
 # beside the test build rather than queue on that build's lock: a minute off `check-all`, for
@@ -717,7 +717,7 @@ check-tls: tls-up
 
 # Every profiling suite, with its numbers. One at a time, since they time a
 # thread against a whole machine. The suites that need no services run first,
-# so their numbers print before Kafka is started. tick-profile and flush-cost measure the
+# so their numbers print before Kafka is started. tick-profile measures the
 # Kafka hop. panos-ecs-profile is the reference workload, PAN-OS syslog
 # normalized to ECS, stage by stage and against thread count. logs-cost is what
 # a call site pays to raise a log, and memory-budget-cost what the memory
@@ -733,7 +733,7 @@ check-tls: tls-up
 measure:
     cargo test --profile optimized --test panos-ecs-profile --test logs-cost --test memory-budget-cost --test record-cost --test guard-cost -- --ignored --nocapture --test-threads=1
     just live-up
-    cargo test --profile optimized --test tick-profile --test flush-cost -- --test-threads=1 --nocapture
+    cargo test --profile optimized --test tick-profile -- --test-threads=1 --nocapture
 
 # The transform's work alone at each count of threads in `BENCH_THREADS` (1,2,4 when unset), each a copy of a
 # reference pipeline: whether this host's hyperthreads add throughput. Needs no services.

@@ -3,13 +3,34 @@
 
 use crate::harness::{wait_for, wait_until};
 use smeltr::io::pipelined::{Delivered, Pool, Sender};
-use smeltr::io::{Lender, Rejection, Undelivered};
+use smeltr::io::{BatchCompletion, IoError, Lender, Rejection, Undelivered};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 /// How long a test waits for what it expects.
 const WITHIN: Duration = Duration::from_secs(5);
+
+/// What `pool` reports once `n` batches are answered, or the first failure it reports.
+fn answered<S: Sender>(pool: &mut Pool<S>, n: usize) -> Result<Vec<BatchCompletion>, IoError> {
+    let mut done = Vec::new();
+    let mut failed = None;
+    wait_for(&format!("{n} batches to be answered"), WITHIN, || match pool.poll() {
+        Ok(more) => {
+            done.extend(more);
+            (done.len() >= n).then_some(())
+        }
+        Err(e) => {
+            failed = Some(e);
+            Some(())
+        }
+    })
+    .map_err(IoError::transient)?;
+    match failed {
+        Some(e) => Err(e),
+        None => Ok(done),
+    }
+}
 
 /// Long enough for a submit that is not blocked to have returned.
 const SUBMIT_RETURNS: Duration = Duration::from_millis(150);
@@ -111,8 +132,7 @@ fn round_trips_actually_overlap() {
     for b in 0..4u64 {
         pool.submit(b, vec![b as u32]).unwrap();
     }
-    pool.drain().unwrap();
-    let done = pool.poll().unwrap();
+    let done = answered(&mut pool, 4).unwrap();
 
     assert_eq!(done.len(), 4);
     assert_eq!(peak.load(Ordering::SeqCst), 4, "all four ran at once");
@@ -127,7 +147,7 @@ fn one_sender_serializes() {
     for b in 0..3u64 {
         pool.submit(b, vec![b as u32]).unwrap();
     }
-    pool.drain().unwrap();
+    answered(&mut pool, 3).unwrap();
     assert_eq!(peak.load(Ordering::SeqCst), 1);
     assert!(t.elapsed() >= Duration::from_millis(150), "one sender cannot overlap");
 }
@@ -179,7 +199,7 @@ fn submit_blocks_once_every_sender_is_busy() {
     );
     gate.store(true, Ordering::SeqCst);
     let mut pool = handle.join().unwrap();
-    pool.drain().unwrap();
+    answered(&mut pool, 3).unwrap();
 }
 
 struct Failing(bool);
@@ -207,8 +227,7 @@ impl Sender for Failing {
 fn a_failure_and_rejections_come_back_with_their_batch() {
     let mut pool = Pool::new(vec![Failing(true)], 1);
     pool.submit(7, vec![()]).unwrap();
-    pool.drain().expect("a failed request is its batch's answer");
-    let done = pool.poll().unwrap();
+    let done = answered(&mut pool, 1).expect("a failed request is its batch's answer");
     assert_eq!(done.len(), 1);
     let undelivered = done[0].undelivered.as_ref().expect("the failure must surface");
     assert!(undelivered.error.to_string().contains("cluster said no"));
@@ -216,8 +235,7 @@ fn a_failure_and_rejections_come_back_with_their_batch() {
 
     let mut pool = Pool::new(vec![Failing(false)], 1);
     pool.submit(9, vec![()]).unwrap();
-    pool.drain().unwrap();
-    let done = pool.poll().unwrap();
+    let done = answered(&mut pool, 1).unwrap();
     assert_eq!(done.len(), 1);
     assert_eq!(done[0].batch, 9, "attributed to the batch that produced it");
     assert_eq!(done[0].rejections.len(), 1);
@@ -256,7 +274,7 @@ fn a_sender_is_spawned_when_every_one_is_busy_and_kept() {
     }
     assert_eq!(pool.spawned(), 5, "one more each time every sender was busy");
     gate.store(true, Ordering::SeqCst);
-    pool.drain().unwrap();
+    answered(&mut pool, 5).unwrap();
     pool.submit(5, vec![()]).unwrap();
     assert_eq!(pool.spawned(), 5, "an idle sender takes the next batch");
 }
@@ -298,12 +316,6 @@ impl Lender for Senders {
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
             .is_ok()
     }
-
-    fn take(&self, _bytes: usize) -> Result<bool, smeltr::memory_bank::TooLarge> {
-        Ok(false)
-    }
-
-    fn give(&self, _bytes: usize) {}
 }
 
 /// A sender past the start is spawned only when it is lent its memory; refused, a batch waits for a spawned sender
@@ -331,7 +343,7 @@ fn a_sender_past_the_start_waits_to_be_lent_its_memory() {
     );
     gate.store(true, Ordering::SeqCst);
     let mut pool = handle.join().unwrap();
-    pool.drain().unwrap();
+    answered(&mut pool, 4).unwrap();
     assert_eq!(pool.spawned(), 3);
 }
 
@@ -376,8 +388,7 @@ fn a_failed_batch_is_reported_beside_the_batches_that_landed() {
     let mut pool = Pool::new(vec![FailsLate, FailsLate], 2);
     pool.submit(1, vec![0]).unwrap();
     pool.submit(2, vec![51]).unwrap();
-    pool.drain().expect("nor the barrier");
-    let mut done = pool.poll().unwrap();
+    let mut done = answered(&mut pool, 2).expect("nor the poll");
     done.sort_by_key(|c| c.batch);
     let failed: Vec<(u64, bool)> = done.iter().map(|c| (c.batch, c.undelivered.is_some())).collect();
     assert_eq!(failed, vec![(1, false), (2, true)]);
@@ -420,8 +431,7 @@ fn a_batch_of_several_requests_completes_once_with_all_their_refusals() {
         pool.poll().unwrap().is_empty(),
         "not before its last request is answered"
     );
-    pool.drain().unwrap();
-    let done = pool.poll().unwrap();
+    let done = answered(&mut pool, 1).unwrap();
     assert_eq!(done.len(), 1);
     assert_eq!(done[0].batch, 7);
     let mut docs: Vec<usize> = done[0].rejections.iter().map(|r| r.doc).collect();
@@ -443,8 +453,7 @@ fn a_failed_request_fails_its_batch_and_no_other() {
     .unwrap_or_default();
     assert_eq!(done.iter().map(|c| c.batch).collect::<Vec<_>>(), vec![2]);
     assert!(pool.poll().unwrap().is_empty(), "not while a request of it is open");
-    pool.drain().unwrap();
-    let done = pool.poll().unwrap();
+    let done = answered(&mut pool, 1).unwrap();
     assert_eq!(done.len(), 1);
     assert_eq!(done[0].batch, 1);
     assert!(done[0].undelivered.is_some(), "then the failure");
@@ -458,8 +467,7 @@ fn a_failed_request_fails_its_batch_and_no_other() {
 fn a_batch_waiting_on_one_sender_completes_once_after_its_last_request() {
     let mut pool = Pool::new(vec![Part], 1);
     pool.submit(7, vec![(10, Some(0)), (10, None), (10, Some(2))]).unwrap();
-    pool.drain().unwrap();
-    let done = pool.poll().unwrap();
+    let done = answered(&mut pool, 1).unwrap();
     assert_eq!(done.len(), 1, "once");
     assert!(done[0].undelivered.is_some(), "its second request failed");
     assert_eq!(done[0].rejections.iter().map(|r| r.doc).collect::<Vec<_>>(), vec![0, 2]);
