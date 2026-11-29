@@ -704,6 +704,7 @@ fn to_avro_read(kind: &SourceKindDto) -> Option<crate::io::settings::AvroRead> {
     Some(crate::io::settings::AvroRead {
         registry: kind.schema_registry().map(to_registry),
         meta: kind.meta(),
+        writers: Default::default(),
     })
 }
 

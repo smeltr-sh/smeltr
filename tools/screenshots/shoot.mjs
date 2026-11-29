@@ -30,9 +30,10 @@ const eq = cookie.indexOf('=');
 const browser = await chromium.launch({ args: ['--no-sandbox', '--font-render-hinting=none'] });
 let failed = 0;
 
-// The k-th pipeline step's card, an If step's branches counted after it, in page order.
+// The k-th pipeline step's card, an If step's branches counted after it, in page order. A step's card has a
+// card head; the editor's other cards, such as Connections, have none.
 function cardOf(page, k) {
-  return page.locator('.card').nth(k);
+  return page.locator('.card:has(> .card-head)').nth(k);
 }
 
 async function step(page, st) {
@@ -44,14 +45,15 @@ async function step(page, st) {
   if (st.press) await page.keyboard.press(st.press);
   // Off the control just filled, so no focus ring lands in the shot.
   if (st.blur) await page.evaluate(() => document.activeElement?.blur());
-  // The k-th pipeline step's card: open its editor, or show what that step alone changed.
+  // The k-th pipeline step's card: open its editor, or pause the records after that step.
   if (st.card !== undefined) {
     const card = cardOf(page, st.card);
     // An If step has no editor to open; its branches' cards are its own.
     const head = card.locator(':scope > .card-head');
     if (st.expand && (await head.locator('button.expander').count()))
       await head.locator('button.expander').click();
-    if (st.diff) await head.locator('button[aria-label^="Show this step"]').click();
+    if (st.diff)
+      await head.locator('button[aria-label="Pause the records after this step"]').click();
   }
   // Drag the element's center across to x.
   if (st.drag) {
@@ -70,16 +72,19 @@ async function step(page, st) {
       await page.waitForTimeout(200);
     }
   }
-  // The editor's output table, cut to these columns.
+  // The editor's output table, cut to these fields: none, then each found by its path.
   if (st.keepColumns) {
-    await page.click('button[aria-label="Choose columns"]');
-    await page.waitForTimeout(300);
-    const picks = page.locator('.column-list button.pick');
-    for (let i = 0, n = await picks.count(); i < n; i++) {
-      const pick = picks.nth(i);
-      const name = (await pick.locator('.mono').innerText()).trim();
-      const shown = (await pick.getAttribute('aria-pressed')) === 'true';
-      if (shown !== st.keepColumns.includes(name)) await pick.click();
+    await page.click('button[aria-label="Choose fields"]');
+    await page.getByRole('button', { name: 'Select none', exact: true }).click();
+    const find = page.locator('input[aria-label="Find a field"]');
+    for (const name of st.keepColumns) {
+      await find.fill(name);
+      const exact = new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`);
+      await page
+        .locator('[role=group][aria-label=Fields] label.row')
+        .filter({ has: page.locator('.path', { hasText: exact }) })
+        .locator('input[type=checkbox]')
+        .check();
     }
     await page.keyboard.press('Escape');
     await page.waitForTimeout(300);
@@ -131,7 +136,8 @@ for (const s of spec) {
       await page.mouse.move(1, 1);
       await page.waitForTimeout(300);
       // A shot with `card` is that step's card alone.
-      if (s.card === undefined) await page.screenshot({ path: file, fullPage: !!s.full, clip: s.clip });
+      if (s.card === undefined)
+        await page.screenshot({ path: file, fullPage: !!s.full, clip: s.clip });
       else await cardOf(page, s.card).screenshot({ path: file });
       if (s.site) {
         const to = path.join(SITE, `${s.site}-${theme}.png`);

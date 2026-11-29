@@ -40,7 +40,7 @@ pub struct StartedCapture {
 /// by every worker separately -- the author is here to read the error, and the workers are not.
 ///
 /// The gate let in anyone who views somewhere; what is captured is the group's records, so it needs viewer there.
-/// Its audit row says what the workers were asked to read ([`captured`]), so a capture of a source the group does
+/// Its security event says what the workers were asked to read ([`captured`]), so a capture of a source the group does
 /// not run is on the record.
 pub async fn start_capture(
     State(state): State<AppState>,
@@ -81,7 +81,7 @@ pub async fn start_capture(
 }
 
 /// `what` with the leader-stored credentials a capture lent its workers, and where its source sends them. This is
-/// the one way a credential reaches a worker without a commit naming it, so the audit row names it.
+/// the one way a credential reaches a worker without a commit naming it, so its security event names it.
 fn with_lent(what: String, lent: &[String], dials: &[String]) -> String {
     match (lent, dials) {
         ([], _) => what,
@@ -90,8 +90,8 @@ fn with_lent(what: String, lent: &[String], dials: &[String]) -> String {
     }
 }
 
-/// What a capture-start's audit row names: its group, then what its workers were asked to read. A destination, and a
-/// source the group's deployment runs unchanged, are named by id. Any other source is written out whole, its
+/// What a capture-start's security event names: its group, then what its workers were asked to read. A destination, and
+/// a source the group's deployment runs unchanged, are named by id. Any other source is written out whole, its
 /// credentials by name as a bundle names them, so whoever reads the audit sees where it pointed.
 fn captured(data_dir: &std::path::Path, request: &CaptureRequest, deployed: Option<&str>) -> String {
     let group = &request.group;
@@ -126,7 +126,7 @@ fn runs(data_dir: &std::path::Path, commit: &str, group: &str, source: &config_f
 }
 
 /// `owner` holds the capture in place of any other they held (`Captures::open`). Returns the capture and, beside
-/// it, the leader-stored credentials it lent its workers, as `name vN`, for the audit row to name.
+/// it, the leader-stored credentials it lent its workers, as `name vN`, for its security event to name.
 async fn open_capture(
     state: AppState,
     request: CaptureRequest,
@@ -1091,7 +1091,7 @@ mod tests {
         std::fs::remove_dir_all(&data).ok();
     }
 
-    /// The audit row names each credential a capture lent and every address its source connects out to, whatever
+    /// The security event names each credential a capture lent and every address its source connects out to, whatever
     /// the source speaks, so a credential sent somewhere new is on the record beside who sent it.
     #[test]
     fn the_audit_says_what_a_capture_lent_and_where() {

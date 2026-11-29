@@ -166,7 +166,7 @@ struct PutSettings {
 const MOST_TEXT: usize = 1024;
 const MOST_AUTHORITY: usize = 64 * 1024;
 
-/// `PUT /api/settings/tls/acme`. Recorded with who set it and what changed, in the transaction that sets it.
+/// `PUT /api/settings/tls/acme`. Recorded with who set it and what changed, once the transaction that sets it commits.
 async fn put_settings(
     State(state): State<Acme>,
     actor: axum::Extension<Actor>,
@@ -433,7 +433,7 @@ async fn order_once(
     } else {
         ("certificate-ordered", issued.certificate.fingerprint.clone())
     };
-    certificates_api::record(auth, actor, what, &subject).await?;
+    certificates_api::record(auth, actor, what, &subject).await;
     let store = auth.store.clone();
     let listed = issued.clone();
     let entry = tokio::task::spawn_blocking(move || acme::list(store.as_ref(), &listed))

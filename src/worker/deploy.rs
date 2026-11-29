@@ -8,7 +8,7 @@ use crate::heartbeat::{self, PartitionRef};
 use crate::metrics::{Metrics, MetricsHandle};
 use crate::runtime::egress::Egress;
 use crate::runtime::handoff::{Acks, BlockCause, Ready};
-use crate::runtime::{DestinationTarget, Lane, Reader, Transform};
+use crate::runtime::{Depth, DestinationTarget, Lane, Reader, Transform};
 use crate::sync::Mutex;
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -308,14 +308,6 @@ pub(crate) fn lane_depth(threads: usize, lanes: usize) -> usize {
     1 + threads / lanes.max(1)
 }
 
-/// How far ahead of the pool one reader may run: `lane` batches of at most `batch_bytes` each for the transform
-/// threads that could be working on it, and `ack` bytes more for the acknowledgment round trip.
-struct Depth {
-    lane: usize,
-    batch_bytes: usize,
-    ack: usize,
-}
-
 /// Bytes a reader may have outstanding for the acknowledgment round trip: the largest queue among its destinations,
 /// as `queue_budget` gives it, so every queue binds before the reader does. The queues are the designed backpressure,
 /// each on its own. A destination that acknowledges only when its buffer fills or its interval ends needs its whole
@@ -400,9 +392,6 @@ fn spawn_reader(
         },
     };
     source.tap_raw(shared.captures.raw_tap(source_name));
-    let destinations: Vec<crate::core::id::DestId> =
-        topology.destinations_reachable_from(source_id).into_iter().collect();
-
     let stops_last = matches!(kind, crate::io::settings::SourceKind::Metrics(_));
     let stop = Arc::new(Stop::default());
     let thread_id = format!("reader-{source_id}");
@@ -411,33 +400,19 @@ fn spawn_reader(
         ..Default::default()
     }));
 
-    let (reports, acks) = crate::runtime::handoff::reports();
-    let lane = Arc::new(Lane::new(
-        source_id,
-        Some(source_name.to_string()),
-        topology.meta_for(source_id),
-        crate::runtime::handoff::Handoff::watched(shared.ready.clone(), depth.lane * depth.batch_bytes),
-        destinations.clone(),
-        reports,
-    ));
-    let reader = Reader::new(
-        source_id,
+    let batch_bytes = depth.batch_bytes;
+    let of = crate::runtime::LaneSource {
+        id: source_id,
+        name: Some(source_name),
         source,
-        destinations,
-        depth.lane + crate::runtime::MAX_IN_FLIGHT,
-        MetricsHandle::new(shared.registry.clone(), &thread_id),
-    )
-    .named(source_name)
-    .with_byte_budget(depth.lane * depth.batch_bytes + depth.ack)
-    .with_refusals(shared.refusals.clone())
-    .with_headers({
-        let read = topology.reads(source_id, "__source.headers");
-        let (captures, name) = (shared.captures.clone(), source_name.to_string());
-        move || read || captures.watching(&name)
-    });
+        captures: Some(&shared.captures),
+        writers: kind.avro_writers(),
+    };
+    let metrics = MetricsHandle::new(shared.registry.clone(), &thread_id);
+    let (reader, lane, acks) = crate::runtime::lane(topology, of, shared.ready.clone(), depth, metrics);
+    let reader = reader.with_refusals(shared.refusals.clone());
     let handle = crate::sync::spawn(format!("smeltr-{thread_id}"), {
         let (lane, stop, report) = (lane.clone(), stop.clone(), report.clone());
-        let batch_bytes = depth.batch_bytes;
         move || run_reader_loop(reader, lane, acks, stop, report, batch_bytes)
     })
     .map_err(|e| e.to_string())?;

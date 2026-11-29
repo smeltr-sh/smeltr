@@ -480,7 +480,7 @@ impl BranchMutation {
 /// and picks
 /// up another.
 ///
-/// A branch is a ref, not a commit, so nothing signs it: the audit row says who started it.
+/// A branch is a ref, not a commit, so nothing signs it: its security event says who started it.
 pub async fn create_branch(
     axum::extract::State(state): axum::extract::State<smeltr::leader::AppState>,
     Extension(actor): Extension<Actor>,
@@ -498,7 +498,7 @@ pub async fn create_branch(
 /// Delete a branch. Work it carries goes with it: a branch is how nothing is lost
 /// while it exists, and deleting one is the deliberate end of that (W10). `main` is refused.
 ///
-/// The commits it carried go with it, so the audit row is what still says who ended it.
+/// The commits it carried go with it, so its security event is what still says who ended it.
 pub async fn delete_branch(
     axum::extract::State(state): axum::extract::State<smeltr::leader::AppState>,
     Extension(access): Extension<Access>,

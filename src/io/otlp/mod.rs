@@ -16,8 +16,10 @@ use std::sync::Arc;
 use prost::Message as _;
 
 use super::hec::Filed;
+use crate::core::buffer::BufferPool;
+use crate::core::column::{Column, DataType};
 use crate::core::variant;
-use crate::plan::fields::Signal;
+use crate::plan::fields::{Entry, Signal};
 
 pub mod export;
 mod json;
@@ -160,18 +162,97 @@ pub enum Cell {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Row(pub Vec<Option<Cell>>);
 
-impl Row {
-    /// Bytes it holds, for the inbox's accounting.
-    pub(crate) fn size(&self) -> usize {
-        (self.0.iter().flatten())
-            .map(|cell| match cell {
-                Cell::Int(_) | Cell::Float(_) => size_of::<i64>(),
-                Cell::Bool(_) => 1,
-                Cell::Text(text) => text.len(),
-                Cell::Variant(bytes) => bytes.len(),
-            })
-            .sum()
-    }
+/// `rows`, typed rows of a record of `fields`, as its columns.
+pub(crate) fn columns(rows: &[Row], fields: &[(Entry, DataType)], pool: &mut BufferPool) -> Vec<Column> {
+    use crate::core::column::{StrBuilder, VarType};
+
+    let mismatch = |name: &Entry, ty: &DataType| -> ! { unreachable!("{name} is a {ty}, and a row gave it otherwise") };
+    (fields.iter().enumerate())
+        .map(|(at, (name, ty))| {
+            let cells = rows.iter().map(|r| r.0[at].as_ref());
+            match ty {
+                DataType::I64 | DataType::DateTime | DataType::F64 | DataType::Bool => {
+                    let mut column = Column::alloc(pool, ty, rows.len());
+                    match ty {
+                        DataType::Bool => {
+                            let out = column.bool_mut().expect("a column of its own type");
+                            for (row, cell) in cells.enumerate() {
+                                match cell {
+                                    Some(Cell::Bool(b)) => _ = crate::core::bits::set_row(out.values, row, *b),
+                                    None => out.validity.set_valid(row, false),
+                                    Some(_) => mismatch(name, ty),
+                                }
+                            }
+                        }
+                        DataType::F64 => {
+                            let out = column.f64_mut().expect("a column of its own type");
+                            for (row, cell) in cells.enumerate() {
+                                match cell {
+                                    Some(Cell::Float(f)) => out.values[row] = *f,
+                                    None => out.validity.set_valid(row, false),
+                                    Some(_) => mismatch(name, ty),
+                                }
+                            }
+                        }
+                        _ => {
+                            let out = match ty {
+                                DataType::DateTime => column.datetime_mut(),
+                                _ => column.i64_mut(),
+                            }
+                            .expect("a column of its own type");
+                            for (row, cell) in cells.enumerate() {
+                                match cell {
+                                    Some(Cell::Int(i)) => out.values[row] = *i,
+                                    None => out.validity.set_valid(row, false),
+                                    Some(_) => mismatch(name, ty),
+                                }
+                            }
+                        }
+                    }
+                    column
+                }
+                DataType::Str | DataType::Variant => {
+                    let var = if *ty == DataType::Str {
+                        VarType::Str
+                    } else {
+                        VarType::Variant
+                    };
+                    fn bytes(cell: Option<&Cell>, var: VarType) -> Result<Option<&[u8]>, ()> {
+                        match cell {
+                            Some(Cell::Text(t)) if var == VarType::Str => Ok(Some(t.as_bytes())),
+                            Some(Cell::Variant(v)) if var == VarType::Variant => Ok(Some(v)),
+                            None => Ok(None),
+                            Some(_) => Err(()),
+                        }
+                    }
+                    let bytes = |cell| bytes(cell, var).unwrap_or_else(|()| mismatch(name, ty));
+                    let mut b = StrBuilder::new(pool, var, rows.len());
+                    b.reserve(pool, cells.clone().filter_map(bytes).map(<[u8]>::len).sum());
+                    for cell in cells {
+                        match bytes(cell) {
+                            Some(v) => b.push(v),
+                            None => b.push_null(),
+                        }
+                    }
+                    b.finish()
+                }
+                // An array or struct cell is a variant the decoder wrote in its type's shape.
+                DataType::Array(_) | DataType::Struct(..) => {
+                    let values = cells.map(|cell| match cell {
+                        Some(Cell::Variant(v)) => Some(crate::format::typed::Cell::Variant(
+                            crate::core::variant::Encoded::check(v),
+                        )),
+                        None => None,
+                        Some(_) => mismatch(name, ty),
+                    });
+                    let (column, failed) = crate::format::typed::build(values, rows.len(), ty, 0, pool);
+                    assert!(failed.is_empty(), "{name}: a row's variant is not a {ty}");
+                    column
+                }
+                _ => unreachable!("a typed record has no {ty} field"),
+            }
+        })
+        .collect()
 }
 
 /// What a protobuf export of `signal` will hold once decoded, in bytes, read from its wire form without decoding it,
@@ -187,6 +268,29 @@ pub(crate) fn decoded_size(signal: Signal, body: &[u8]) -> Result<usize, String>
     };
     walked.map_err(|e| format!("not an OTLP {} request: {e}", signal.name()))?;
     Ok(size)
+}
+
+/// What a request of `signal` in `encoding` holds at most while it is decoded, read from its wire form, or why it
+/// does not read.
+fn peak(signal: Signal, encoding: Encoding, body: &[u8]) -> Result<usize, String> {
+    match encoding {
+        Encoding::Protobuf => decoded_size(signal, body),
+        Encoding::Json => Ok(json_peak(signal, body)),
+    }
+}
+
+fn past(peak: usize, limit: usize) -> String {
+    format!("an export holds up to {peak} bytes while it is decoded, and a request decodes within {limit}")
+}
+
+/// Why a request of `signal` in `encoding` holds more while it is decoded than `limit`, read from its wire form
+/// without decoding it, so a receiver refuses it before it takes it. `None` when it decodes within `limit`, and when it
+/// does not read, which decoding notes.
+pub(crate) fn too_large(signal: Signal, encoding: Encoding, body: &[u8], limit: usize) -> Option<String> {
+    peak(signal, encoding, body)
+        .ok()
+        .filter(|&peak| peak > limit)
+        .map(|peak| past(peak, limit))
 }
 
 /// What reading an OTLP JSON body of `signal` holds at once, at most: the body, the text it holds copied out of it,
@@ -269,7 +373,21 @@ impl Export {
         })
     }
 
+    /// A request of `signal` in `encoding`, decoded, or why it does not decode within `limit` bytes: what decoding
+    /// holds at once is read from its wire form first, and a request that would hold more is not decoded.
+    pub fn read(signal: Signal, encoding: Encoding, body: &[u8], limit: usize) -> Result<Export, String> {
+        let peak = peak(signal, encoding, body)?;
+        if peak > limit {
+            return Err(past(peak, limit));
+        }
+        match encoding {
+            Encoding::Protobuf => Export::protobuf(signal, body),
+            Encoding::Json => Export::json(signal, body),
+        }
+    }
+
     /// What this request holds decoded, as [`decoded_size`] reads it from its wire form.
+    #[cfg(test)]
     pub(crate) fn decoded_size(&self) -> usize {
         let (signal, body) = match self {
             Export::Logs(logs) => (Signal::Logs, logs.encoded()),
@@ -838,17 +956,27 @@ mod tests {
         );
     }
 
+    /// A receiver refuses an export that holds more while it is decoded than its limit before it takes it, in either
+    /// encoding, and takes one that does not read, which decoding notes.
     #[test]
-    fn a_row_holds_what_its_cells_do() {
-        let row = Row(vec![
-            Some(Cell::Int(1)),
+    fn too_large_reads_what_an_export_holds_decoded_from_its_wire_form() {
+        let body = br#"{"resourceLogs":[{"scopeLogs":[{"logRecords":[{},{},{}]}]}]}"#;
+        let peak = json_peak(Signal::Logs, body);
+        assert_eq!(too_large(Signal::Logs, Encoding::Json, body, peak), None);
+        let why = too_large(Signal::Logs, Encoding::Json, body, peak - 1).expect("one byte short");
+        assert!(why.contains("while it is decoded"), "{why}");
+        let export = Export::json(Signal::Logs, body).unwrap();
+        let wire = match &export {
+            Export::Logs(logs) => logs.encoded(),
+            _ => unreachable!("a logs export"),
+        };
+        let size = decoded_size(Signal::Logs, &wire).unwrap();
+        assert_eq!(too_large(Signal::Logs, Encoding::Protobuf, &wire, size), None);
+        assert!(too_large(Signal::Logs, Encoding::Protobuf, &wire, size - 1).is_some());
+        assert_eq!(
+            too_large(Signal::Logs, Encoding::Protobuf, &wire[..wire.len() - 1], 0),
             None,
-            Some(Cell::Float(1.5)),
-            Some(Cell::Bool(true)),
-            Some(Cell::Text("abc".into())),
-            Some(Cell::Variant(vec![0; 7])),
-        ]);
-        assert_eq!(row.size(), 8 + 8 + 1 + 3 + 7);
-        assert_eq!(Row::default().size(), 0);
+            "does not read"
+        );
     }
 }
