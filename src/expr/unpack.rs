@@ -393,6 +393,9 @@ pub(crate) fn at_span(stmt: &mut Stmt, span: Span) {
     for e in stmt.exprs_mut() {
         expr(e, span);
     }
+    for s in stmt.spans_mut() {
+        *s = span;
+    }
     for b in stmt.blocks_mut() {
         for s in b {
             at_span(s, span);

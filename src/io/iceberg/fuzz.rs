@@ -50,7 +50,7 @@ use crate::io::iceberg::metadata::{
 use crate::io::iceberg::transform::apply;
 use crate::io::parquet::{Chunk, Columns};
 use crate::io::parquet_variant::tests::read as read_variant;
-use crate::io::settings::{Compression, SecretRef};
+use crate::io::settings::{Compression, DestinationConfig, SecretRef};
 use crate::io::{BatchCompletion, Destination, Dispatched, OwnedRecord};
 
 /// The seeds a run takes.
@@ -697,7 +697,7 @@ fn drive(
 }
 
 /// A catalog client signed in as `config` says, with no proxy: the environment's would carry a loopback call away.
-fn client(config: &IcebergDestinationConfig, secrets: &HeldSecrets) -> Catalog {
+fn client(config: &IcebergDestinationConfig, d: &DestinationConfig, secrets: &HeldSecrets) -> Catalog {
     let auth = match &config.sign_in {
         CatalogSignIn::None => Auth::None,
         CatalogSignIn::Bearer(token) => Auth::Bearer(secrets.value(token).unwrap()),
@@ -720,24 +720,25 @@ fn client(config: &IcebergDestinationConfig, secrets: &HeldSecrets) -> Catalog {
         config.warehouse.clone(),
         auth,
         agent,
-        config.stall_after / 2,
+        d.stall_after / 2,
     )
 }
 
 /// A writer of `record` to the table, as `destination` builds one, its files in `store`.
 fn writer(
     config: &IcebergDestinationConfig,
+    d: &DestinationConfig,
     secrets: &HeldSecrets,
     record: &DataType,
     store: &Arc<InMemory>,
     runtime: &Arc<tokio::runtime::Runtime>,
 ) -> Result<FileDestination, IoError> {
-    let mut catalog = client(config, secrets);
+    let mut catalog = client(config, d, secrets);
     let (loaded, schema) = open(&mut catalog, "d", config, record)?;
     let refused = |why: String| IoError::transient(format!("iceberg table {}: {why}", config.table));
     let committer = IcebergCommitter::new(
         catalog,
-        "d",
+        d,
         config,
         loaded.metadata,
         schema,
@@ -745,7 +746,7 @@ fn writer(
         runtime.clone(),
     )
     .map_err(refused)?;
-    assemble(config, "d", record, committer, store.clone(), runtime.clone())
+    assemble(config, d, record, committer, store.clone(), runtime.clone())
 }
 
 fn stored(name: &str) -> SecretRef {
@@ -1147,16 +1148,22 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
         partition_by: partition_by.clone(),
         storage: None,
         compression,
-        tls: None,
         in_flight,
         max_object_bytes,
+        file_interval: Duration::from_secs(60),
+    };
+    let d = DestinationConfig {
+        id: crate::core::id::DestId::new(0),
+        name: "d".into(),
+        kind: crate::io::settings::DestinationKind::Iceberg(config.clone()),
+        on_reject: crate::plan::config::Answer::Block,
+        tls: None,
         // Each zstd column keeps a context of up to about 11 MiB, so a zstd table is mostly drawn with a buffer that holds them.
         buffer_bytes: match codec == "zstd" && rng.below(4) > 0 {
             true => (512 << 20) + rng.below(4 << 20),
             false => (4 << 20) + rng.below(4 << 20),
         },
         stall_after: Duration::from_secs(5 + rng.below(6) as u64),
-        file_interval: Duration::from_secs(60),
     };
 
     // An earlier writer's table: its record a part of this one's, maybe with a column of another type, and no
@@ -1185,7 +1192,7 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
             partition_by: Vec::new(),
             ..config.clone()
         };
-        let mut catalog = client(&earlier_config, &secrets);
+        let mut catalog = client(&earlier_config, &d, &secrets);
         open(&mut catalog, "d", &earlier_config, &record_of(&earlier))
             .map_err(|e| format!("the earlier table: {e:?}"))?;
         // As an engine of format version 3 made it, or upgraded it, its row ids already counted up to somewhere.
@@ -1402,7 +1409,7 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
     let writers = if rng.chance(3) { 2 } else { 1 };
     let mut built = Vec::new();
     for _ in 0..writers {
-        match writer(&config, &secrets, &record, &store, &runtime) {
+        match writer(&config, &d, &secrets, &record, &store, &runtime) {
             Ok(d) => built.push(d),
             Err(e) if refused_by_terms || evolution_refused.is_some() => {
                 // Refused for what was drawn, and not for anything else that went wrong.
@@ -1427,8 +1434,8 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
                 let table_codec = (fake.lock().table.as_ref())
                     .and_then(|t| t.properties.get("write.parquet.compression-codec").cloned());
                 let zstd = codec == "zstd" || table_codec.as_deref() == Some("zstd");
-                if !zstd || config.buffer_bytes >= 512 << 20 {
-                    return Err(format!("a buffer of {} bytes was refused: {e:?}", config.buffer_bytes));
+                if !zstd || d.buffer_bytes >= 512 << 20 {
+                    return Err(format!("a buffer of {} bytes was refused: {e:?}", d.buffer_bytes));
                 }
                 reached.push("buffer refused".into());
                 return Ok(());

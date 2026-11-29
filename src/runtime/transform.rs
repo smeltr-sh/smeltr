@@ -4,31 +4,32 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::commit::WaitsOn;
 use crate::core::bits;
 use crate::core::buffer::{self, BufferPool, MemoryBudget};
 use crate::core::ctx::Ctx;
 use crate::core::error::{ErrorSink, ExceptionKind};
 use crate::core::id::{ById, DestId, Id};
 use crate::core::time::DateTime;
-use crate::handoff::{BlockCause, Ready, Report, Taken};
 use crate::io::parquet::{Chunk, Columns};
 use crate::io::{BatchId, Dispatched, HeldRefusal, IoError, OwnedRecord, Rejection, SalvageTarget, SourceRecord};
 use crate::metrics::MetricsHandle;
 use crate::plan::config::{Answer, Payload};
 use crate::plan::fields::SourceMeta;
+use crate::runtime::commit::WaitsOn;
+use crate::runtime::handoff::{BlockCause, Ready, Report, Taken};
 use crate::topology::{CompiledTopology, route_masks};
 
 use super::encode::{
-    Columnar, Egress, Encoded, Ingest, OutputFilter, RouteFilter, RouteTap, Senders, run_and_encode, source_form,
+    Columnar, Egress, Encoded, Ingest, OutputFilter, RouteFilter, RouteTap, Senders, decode_records, run_and_encode,
+    source_form,
 };
 use super::refusals::{RefusalRing, report_rejections};
 use super::seed::seed_ingest_batch;
 use super::{
     Attempt, DROPPED_EXCEPTION, DROPPED_REJECTED, DROPPED_UNMATCHED, DROPPED_UNPROCESSABLE, DestinationTarget, HandOff,
     Lane, Outcomes, Output, Owed, PANICKED, ParkedTake, Processed, Refused, RouteRows, Salvage, Transform, Turn,
-    UNMATCHED_MESSAGE, Waiting, block_reason, decode_records, dest_name, failed_block_reason, idle_capped_pool, slices,
-    undeliverable, unmatched_block_reason, unprocessable_block_reason,
+    UNMATCHED_MESSAGE, Waiting, block_reason, dest_name, failed_block_reason, idle_capped_pool, slices, undeliverable,
+    unmatched_block_reason, unprocessable_block_reason,
 };
 
 impl Transform {
@@ -66,14 +67,14 @@ impl Transform {
 
     /// Account what this thread's Parsers produce and what its sources receive unmatched to `streams`, which the
     /// deployment's report drains. Attached like `captures`, since only a deployment has a leader to report to.
-    pub fn with_streams(mut self, streams: Arc<crate::streams::Streams>) -> Transform {
+    pub fn with_streams(mut self, streams: Arc<crate::runtime::streams::Streams>) -> Transform {
         self.streams = Some(streams);
         self
     }
 
     /// Watch `captures` for sessions naming any of this thread's lanes. Attached rather than taken by `new`, since
     /// only a deployment ever has one -- the tick driver has no leader to be invited by.
-    pub fn with_captures(mut self, captures: Arc<crate::worker::capture::Captures>) -> Transform {
+    pub fn with_captures(mut self, captures: Arc<crate::worker::capture::session::Captures>) -> Transform {
         self.captures = Some(captures);
         self
     }
@@ -903,8 +904,8 @@ impl Transform {
                     &self.topology,
                     route_idx,
                 );
-                // The one batch this interval describes for the leader (`streams::Streams::due`): its Parsers tally
-                // what they produce, which every other batch skips. A batch the route took no row of is not it.
+                // The one batch this interval describes for the leader (`runtime::streams::Streams::due`): its Parsers
+                // tally what they produce, which every other batch skips. A batch the route took no row of is not it.
                 let taken_by_route = mask.bool().expect("a route mask is Bool").values;
                 let matched = bits::popcount(taken_by_route) as u64;
                 let mut matched_bytes = 0u64;
@@ -1022,9 +1023,9 @@ impl Transform {
     /// compiles on none of them ends its capture, saying why for each. `filters` keeps what each route makes of it.
     fn route_taps(
         filters: &mut HashMap<(String, u64, usize), RouteFilter>,
-        captures: Option<&crate::worker::capture::Captures>,
+        captures: Option<&crate::worker::capture::session::Captures>,
         destinations: &[DestinationTarget],
-        at: &[crate::worker::capture::AtDestination],
+        at: &[crate::worker::capture::rows::AtDestination],
         topology: &CompiledTopology,
         route_idx: usize,
     ) -> Vec<RouteTap> {

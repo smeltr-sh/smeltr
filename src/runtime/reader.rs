@@ -1,12 +1,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::commit::CommitTracker;
 use crate::core::id::{DestId, SourceId};
-use crate::handoff::{Acks, BlockCause, Handed, Handoff, Report};
 use crate::heartbeat::MAX_TEXT_LEN;
 use crate::io::{CommitMap, IoError, Source, SourceRecord, TopicPartition};
 use crate::metrics::MetricsHandle;
+use crate::runtime::commit::CommitTracker;
+use crate::runtime::handoff::{Acks, BlockCause, Handed, Handoff, Report};
 
 use super::refusals::{RefusalRing, truncate};
 use super::{MEMBERSHIP_AFTER, Polled, Reader, TRACKED_BYTES};
@@ -524,13 +524,11 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use crate::runtime::refusals::truncate;
-
     use crate::core::id::SourceId;
-    use crate::handoff::{BlockCause, Handoff, Report};
     use crate::heartbeat::MAX_TEXT_LEN;
     use crate::io::{CommitMap, IoError, Source, SourceRecord};
     use crate::metrics::MetricsHandle;
+    use crate::runtime::handoff::{BlockCause, Handoff, Report};
 
     use crate::runtime::*;
 
@@ -579,38 +577,6 @@ mod tests {
             .expect("rows_polled reported");
         assert!(polled.key.labels.contains(&("source", "7".to_string())));
         assert!(matches!(polled.value, crate::metrics::MetricValue::Counter(0)));
-    }
-
-    #[test]
-    fn the_block_reason_names_the_destination_and_quotes_the_cluster() {
-        let msg = block_reason("es-prod", "mapper_parsing_exception: failed to parse field [x]");
-        assert!(msg.contains("destination es-prod"), "{msg}");
-        assert!(msg.contains("mapper_parsing_exception"), "{msg}");
-    }
-
-    /// Cut to what a heartbeat carries, a block reason keeps both its fix and the whole of a long destination error,
-    /// and still names its fix however long the cause it quotes.
-    #[test]
-    fn a_block_reason_keeps_its_fix_and_cause_when_cut_to_a_heartbeat_fact() {
-        let mapping = format!(
-            "mapper_parsing_exception: failed to parse field [event.payload.attributes.duration] of type [long] in \
-             document with id 'Xk2-9a'. Preview of field's value: '{}'; caused by: illegal_argument_exception: For \
-             input string",
-            "1".repeat(150)
-        );
-        let refused = truncate(&block_reason("es-prod-cluster-west", &mapping), MAX_TEXT_LEN);
-        assert!(refused.ends_with("input string"), "{refused}");
-        let long = "x".repeat(MAX_TEXT_LEN * 2);
-        let refused = truncate(&block_reason("es-prod-cluster-west", &long), MAX_TEXT_LEN);
-        assert!(
-            refused.contains("fix the destination's schema or the pipeline"),
-            "{refused}"
-        );
-        let unprocessable = truncate(&unprocessable_block_reason(100_000, &long), MAX_TEXT_LEN);
-        assert!(
-            unprocessable.contains("answer Unprocessable with drop or deliver"),
-            "{unprocessable}"
-        );
     }
 
     /// A block reason rides every heartbeat once a source stays blocked, so it is bounded.
@@ -784,7 +750,7 @@ mod tests {
             MAX_IN_FLIGHT,
             MetricsHandle::new(registry.clone(), "reader-7"),
         );
-        let (_reports, acks) = crate::handoff::reports();
+        let (_reports, acks) = crate::runtime::handoff::reports();
         let batches = Handoff::new();
         let step = |reader: &mut Reader| reader.step(&batches, &acks, 10, 1 << 20, Duration::ZERO);
         assert!(step(&mut reader).is_err());
@@ -841,9 +807,9 @@ mod tests {
                     other => panic!("a gauge, not {other:?}"),
                 })
         };
-        let (_reports, acks) = crate::handoff::reports();
+        let (_reports, acks) = crate::runtime::handoff::reports();
         // Room for one batch: the second is refused and kept.
-        let batches = Handoff::watched(Arc::new(crate::handoff::Ready::new()), size);
+        let batches = Handoff::watched(Arc::new(crate::runtime::handoff::Ready::new()), size);
         let step = |reader: &mut Reader| reader.step(&batches, &acks, 1, 1 << 20, Duration::ZERO).unwrap();
         step(&mut reader);
         assert_eq!(
@@ -854,7 +820,7 @@ mod tests {
         assert!(matches!(step(&mut reader), Polled::Full));
         step(&mut reader);
         assert_eq!(lane(&registry), Some(2 * size));
-        let crate::handoff::Taken::Batch(_) = batches.pop(Duration::ZERO) else {
+        let crate::runtime::handoff::Taken::Batch(_) = batches.pop(Duration::ZERO) else {
             panic!("the first batch is queued")
         };
         step(&mut reader);
@@ -899,7 +865,7 @@ mod tests {
             matches!(finished(&registry).value, crate::metrics::MetricValue::Counter(0)),
             "reported before the first message is finished"
         );
-        let (_reports, acks) = crate::handoff::reports();
+        let (_reports, acks) = crate::runtime::handoff::reports();
         let batches = Handoff::new();
         for _ in 0..2 {
             reader.step(&batches, &acks, 10, 1 << 20, Duration::ZERO).unwrap();

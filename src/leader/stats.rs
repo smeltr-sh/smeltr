@@ -43,11 +43,11 @@ const ROWS_ERRORED_METRIC: &str = "smeltr_rows_errored_total";
 /// `Transform::hand_off`'s per-destination counts of rows in a hand-over that failed (`runtime/transform.rs`).
 const ROWS_SEND_FAILED_METRIC: &str = "smeltr_rows_send_failed_total";
 const ROWS_REJECTED_METRIC: &str = "smeltr_rows_rejected_total";
-/// `egress::note_stall`'s count of times a destination stopped taking writes.
+/// `runtime::egress::note_stall`'s count of times a destination stopped taking writes.
 const DESTINATION_STALLS_METRIC: &str = "smeltr_destination_stalls_total";
-/// `egress::note_queue`'s level: what one worker's queue for a destination is holding.
+/// `runtime::egress::note_queue`'s level: what one worker's queue for a destination is holding.
 pub(super) const DESTINATION_QUEUE_BYTES_METRIC: &str = "smeltr_destination_queue_bytes";
-/// `egress::note_queue_budget`'s bound on it.
+/// `runtime::egress::note_queue_budget`'s bound on it.
 pub(super) const DESTINATION_QUEUE_BUDGET_METRIC: &str = "smeltr_destination_queue_budget_bytes";
 /// A Kafka producer's mean round trip to its brokers, off its freshest statistics (`io::kafka::publish_stats`).
 const DESTINATION_RTT_METRIC: &str = "smeltr_destination_rtt_seconds";
@@ -210,16 +210,16 @@ struct SourceRefusals {
 /// reader must not take it as a queue somebody is holding now, nor lose sight of a worker that stopped reporting.
 ///
 /// Carried by the freshest heartbeat, but read before it: the egress thread samples its own queue
-/// (`egress::note_queue`), and it stops sampling while it sits out a retry backoff. A queue nobody is draining only
-/// grows, so a figure from a stalling destination is the least it was holding, not the most.
+/// (`runtime::egress::note_queue`), and it stops sampling while it sits out a retry backoff. A queue nobody is draining
+/// only grows, so a figure from a stalling destination is the least it was holding, not the most.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct QueueFill {
     /// The worker holding it. A destination has one queue per worker running it, each with its own budget.
     pub(crate) worker: String,
-    /// Bytes held: queued, plus sent and not yet acknowledged (`egress::Queue::held`).
+    /// Bytes held: queued, plus sent and not yet acknowledged (`runtime::egress::Queue::held`).
     bytes: f64,
-    /// What that worker may hold before it refuses an offer (`io::settings::DestinationKind::queue_bytes`).
+    /// What that worker may hold before it refuses an offer (`io::settings::DestinationConfig::queue_bytes`).
     budget: f64,
     /// The worker's last heartbeat is older than [`stale_after_ms`]: this is the last fill it reported, not what it
     /// holds now.

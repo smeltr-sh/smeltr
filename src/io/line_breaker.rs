@@ -52,6 +52,13 @@ impl PartialEq for LineBreaker {
 impl Eq for LineBreaker {}
 
 impl LineBreaker {
+    /// Splunk's default, [`PER_LINE`], compiled once.
+    pub(crate) fn per_line() -> &'static LineBreaker {
+        static PER_LINE_BREAKER: std::sync::LazyLock<LineBreaker> =
+            std::sync::LazyLock::new(|| LineBreaker(Regex::new(PER_LINE).expect("PER_LINE is a pattern")));
+        &PER_LINE_BREAKER
+    }
+
     /// The first break in `bytes`, which start an event: where that event ends and where the next starts. A break
     /// whose match reaches the end of `bytes` is not taken until `ended`, the stream having no more bytes to come,
     /// since more could change where it ends. A match of no bytes, and an empty break at the start of `bytes`, are

@@ -5,10 +5,10 @@ import { SOURCE_KIND, type SourceKind } from './sourceKinds';
 import { SYSTEM_GLYPHS, SYSTEM_LABELS } from './systemGlyphs';
 import { suggestId } from './ids';
 
-/** Absent is `lines`, so choosing it writes nothing. Each framing takes only its own settings, so choosing one drops
- * the others' and starts its own: a length of 4 bytes, or records of 64 bytes. */
-export function setFraming(d: FramingSettings, framing: Framing) {
-  if (framing === 'lines') delete d.framing;
+/** Absent is the kind's own framing, `kindDefault`, so choosing it writes nothing. Each framing takes only its own
+ * settings, so choosing one drops the others' and starts its own: a length of 4 bytes, or records of 64 bytes. */
+export function setFraming(d: FramingSettings, framing: Framing, kindDefault: Framing = 'lines') {
+  if (framing === kindDefault) delete d.framing;
   else d.framing = framing;
   if (framing !== 'lines' && framing !== 'syslog') delete d.lineBreaker;
   if (framing === 'lengthPrefix') d.lengthPrefix ??= { bytes: 4 };

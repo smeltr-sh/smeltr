@@ -43,16 +43,23 @@ impl<Store, Access: AccessDto, Queue: QueueDto<Store, Access>> SourceSpec for Ob
         check_tls_reaches(&self.tls, &s.urls(), &what, errors);
         self.access.check(&what, errors);
         check_encoding(&self.encoding, &s.id, errors);
-        check_framing(&self.framing, &s.id, MAX_RECORD_BYTES, "record", errors);
+        check_framing(
+            FramingCheck {
+                dto: &self.framing,
+                default: FramingDto::Lines,
+                id: &s.id,
+                max: MAX_RECORD_BYTES,
+                unit: "record",
+            },
+            errors,
+        );
         self.queue.check(&self.store, &what, errors);
     }
 
-    fn to_kind(&self, of: &str) -> SourceKind {
+    fn to_kind(&self) -> SourceKind {
         SourceKind::Objects(ObjectSourceConfig {
             queue: self.queue.queue(&self.store, &self.access),
-            tls: to_tls(&self.tls, of, Side::Client),
-            framing: to_framing(&self.framing),
-            encoding: self.encoding(),
+            framing: to_framing(&self.framing, FramingDto::Lines),
             avro: None,
             visibility: Duration::from_secs(self.queue.visibility().0),
         })
@@ -94,9 +101,7 @@ impl<Store, Access: AccessDto, Queue: QueueDto<Store, Access>> SourceSpec for Ob
     }
 
     fn encoding(&self) -> Encoding {
-        // Validation refuses an unknown label before a source loads, so the fallback is reached only on the way to a
-        // capture.
-        Encoding::for_label(&self.encoding.0).unwrap_or_default()
+        self.encoding.encoding()
     }
 
     fn framing(&self) -> Option<&FramingSettingsDto> {

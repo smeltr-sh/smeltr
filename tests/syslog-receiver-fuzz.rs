@@ -121,7 +121,6 @@ fn open(settings: &Settings, pki: &Pki) -> Box<dyn Source> {
                 .line_breaker
                 .map(|b| smeltr::io::line_breaker::LineBreaker(regex::bytes::Regex::new(b.pattern()).unwrap())),
         ),
-        ..Default::default()
     });
     receiver::build(
         syslog,

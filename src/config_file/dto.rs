@@ -473,25 +473,6 @@ impl ApiMethodDto {
     }
 }
 
-/// Where an API's answer holds its records.
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub(crate) enum ApiRecordsDto {
-    /// The whole answer is one record.
-    #[default]
-    Body,
-    /// One record per line.
-    Lines,
-    /// One record per element of a JSON array.
-    Array,
-}
-
-impl ApiRecordsDto {
-    pub(crate) fn is_default(&self) -> bool {
-        *self == ApiRecordsDto::Body
-    }
-}
-
 impl SourceKindDto {
     /// Whether this is an SQL source that declares no fields yet. Run reads it all the same: the worker declares
     /// every column the query returns, so its record is known only once the worker has described the query.
@@ -894,13 +875,14 @@ pub struct ListingDto {
     pub(crate) move_prefix: Option<String>,
 }
 
-/// How a stream's bytes become records: an object source's objects, or what a socket receiver's senders send over
-/// TCP. Flattened into each.
+/// How a stream's bytes are framed into payloads: an object source's objects, what a socket receiver's senders send
+/// over TCP, an HTTP receiver's request bodies and an HTTP API's answers. Flattened into each.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct FramingSettingsDto {
-    #[serde(default, skip_serializing_if = "FramingDto::is_default")]
-    pub(crate) framing: FramingDto,
+    /// Absent is the kind's own: the whole body for the two HTTP kinds, lines for the rest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) framing: Option<FramingDto>,
     /// `"lines"` and `"syslog"` only: a pattern whose first capture group is where an event ends, the group dropped, as
     /// Splunk's `LINE_BREAKER`. Without one, an event ends at a line end.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -963,9 +945,14 @@ impl CountsDto {
 }
 
 impl FramingSettingsDto {
-    /// Whether it says anything but the default, a line per record.
+    /// The framing it names, or `default`, the kind's own, when it names none.
+    pub(crate) fn framing_or(&self, default: FramingDto) -> FramingDto {
+        self.framing.unwrap_or(default)
+    }
+
+    /// Whether it says anything but a socket receiver's default, a line per record.
     fn is_set(&self) -> bool {
-        !self.framing.is_default()
+        self.framing_or(FramingDto::Lines) != FramingDto::Lines
             || self.line_breaker.is_some()
             || self.length_prefix.is_some()
             || self.fixed_bytes.is_some()
@@ -975,7 +962,7 @@ impl FramingSettingsDto {
     /// whose message over UDP is a datagram (RFC 5426).
     pub(crate) fn reads_datagrams(&self) -> bool {
         match self.framing {
-            FramingDto::Syslog => {
+            Some(FramingDto::Syslog) => {
                 self.line_breaker.is_none() && self.length_prefix.is_none() && self.fixed_bytes.is_none()
             }
             _ => !self.is_set(),
@@ -1001,12 +988,6 @@ pub(crate) enum FramingDto {
     /// One record per syslog message (RFC 6587): one that starts with a digit 1 to 9 is counted by the length before
     /// it, and any other ends at a line end, or where `lineBreaker` breaks it. A sender may mix them.
     Syslog,
-}
-
-impl FramingDto {
-    pub(crate) fn is_default(&self) -> bool {
-        *self == FramingDto::Lines
-    }
 }
 
 /// Seconds a received SQS message stays hidden from every other worker.
@@ -1410,7 +1391,7 @@ pub(crate) struct ObjectSettingsDto {
     /// The field `"text"` or `"bytes"` writes. Absent is `_raw` for `"text"`, `__source.bytes` for `"bytes"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) field: Option<String>,
-    /// What `"bytes"` does with a row that holds a line break. Absent is `"escape"`.
+    /// What `"text"` or `"bytes"` does with a row that holds a line break. Absent is `"escape"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) newlines: Option<NewlinesDto>,
     /// How `"parquet"` writes a variant. Absent is `"json"`.
@@ -1692,7 +1673,7 @@ pub(crate) struct RequestBytes<const DEFAULT: usize = { 1024 * 1024 }>(
 /// to the batch size does not change what a stored destination means.
 pub(crate) type HttpRequestBytes = RequestBytes<{ 4 * 1024 * 1024 }>;
 const _: () = assert!(
-    HttpRequestBytes::DEFAULT >= crate::worker::TICK_MAX_BYTES,
+    HttpRequestBytes::DEFAULT >= crate::worker::deploy::TICK_MAX_BYTES,
     "a batch is one request"
 );
 
@@ -1817,6 +1798,18 @@ impl CompressionDto {
     }
 }
 
+/// How a destination that POSTs requests compresses each body: `compression`, none (the default) or gzip, and gzip's
+/// `compressionLevel`. Checked and read by the loader (`load::shared`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RequestCompressionDto {
+    #[serde(default, skip_serializing_if = "CompressionDto::is_default")]
+    pub(crate) compression: CompressionDto,
+    /// When absent, gzip's default level (`CompressionDto::levels`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) compression_level: Option<u8>,
+}
+
 /// Whose code compresses a destination's output, which decides the levels its codec takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Compressor {
@@ -1864,7 +1857,7 @@ pub struct BufferBytes(#[serde(with = "super::bytes")] pub usize);
 
 impl BufferBytes {
     pub(crate) const DEFAULT: usize = 64 * 1024 * 1024;
-    /// One tick's worth of source bytes (`worker::TICK_MAX_BYTES`); below it an ordinary batch reports a stall.
+    /// One tick's worth of source bytes (`worker::deploy::TICK_MAX_BYTES`); below it an ordinary batch reports a stall.
     pub(crate) const MIN: usize = 4 * 1024 * 1024;
     /// librdkafka's own default.
     pub(crate) const MAX: usize = 1024 * 1024 * 1024;
@@ -1918,6 +1911,12 @@ impl EncodingLabel {
 
     pub(crate) fn is_default(&self) -> bool {
         self.0 == Self::DEFAULT
+    }
+
+    /// The encoding this label names. Validation refuses an unknown label before a source loads, so the fallback,
+    /// detecting per record, is reached only on the way to a capture.
+    pub(crate) fn encoding(&self) -> crate::format::encoding::Encoding {
+        crate::format::encoding::Encoding::for_label(&self.0).unwrap_or_default()
     }
 }
 
@@ -1977,8 +1976,8 @@ impl Default for StallAfter {
 pub(crate) struct InFlight(pub(crate) usize);
 
 impl InFlight {
-    /// Where the loop starts, not where it stops: a destination climbs from here to what its buffer affords
-    /// (`io::settings::ElasticDestinationConfig::max_in_flight`).
+    /// Where pacing starts, not where it stops: a destination climbs from here to what its buffer affords
+    /// (`io::settings::max_in_flight`).
     pub(crate) const DEFAULT: usize = 4;
 
     pub(crate) fn is_default(&self) -> bool {

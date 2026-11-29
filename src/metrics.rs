@@ -409,7 +409,7 @@ impl Subjects {
     pub(crate) fn resolve<K: AsRef<str> + From<&'static str>>(&self, labels: &mut Vec<(K, String)>) {
         if labels
             .iter()
-            .any(|(k, v)| k.as_ref() == THREAD_LABEL && v == crate::worker::capture::CAPTURE_LABEL)
+            .any(|(k, v)| k.as_ref() == THREAD_LABEL && v == crate::worker::capture::cold::CAPTURE_LABEL)
         {
             return;
         }
@@ -900,7 +900,7 @@ mod tests {
             2,
         );
         m.incr("smeltr_rows_sent_total", &[("destination", "0")], 3);
-        MetricsHandle::new(m.clone(), crate::worker::capture::CAPTURE_LABEL).incr(
+        MetricsHandle::new(m.clone(), crate::worker::capture::cold::CAPTURE_LABEL).incr(
             "smeltr_capture_records_total",
             &[("source", "0")],
             1,

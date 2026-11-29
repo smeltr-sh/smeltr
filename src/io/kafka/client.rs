@@ -42,7 +42,7 @@ use regex::Regex;
 
 use crate::io::batch_wait::BatchWait;
 use crate::io::secrets::HeldSecrets;
-use crate::io::settings::{KafkaSourceConfig, StartPosition};
+use crate::io::settings::{KafkaSourceConfig, StartPosition, Tls};
 use crate::io::{IoError, PartitionLag, SourceRecord, TopicPartition};
 
 use super::{
@@ -102,6 +102,7 @@ impl Clients {
     pub(super) fn attach(
         self: &Arc<Clients>,
         config: &KafkaSourceConfig,
+        tls: Option<&Tls>,
         secrets: &HeldSecrets,
     ) -> Result<(Arc<Client>, Arc<Slot>), IoError> {
         for topic in &config.topics {
@@ -111,7 +112,7 @@ impl Clients {
                 )));
             }
         }
-        let client_config = client_config(config, secrets)?;
+        let client_config = client_config(config, tls, secrets)?;
         let key: Vec<(String, String)> = client_config
             .config_map()
             .into_keys()
@@ -282,9 +283,13 @@ pub(super) fn set_sizing(client_config: &mut ClientConfig, sizing: ClientSizing)
         .set("fetch.message.max.bytes", sizing.request().to_string());
 }
 
-/// The configuration every source reading `config` through one client shares: what makes two sources' clients the
-/// same client.
-fn client_config(config: &KafkaSourceConfig, secrets: &HeldSecrets) -> Result<ClientConfig, IoError> {
+/// The configuration every source reading `config` over `tls` through one client shares: what makes two sources'
+/// clients the same client.
+fn client_config(
+    config: &KafkaSourceConfig,
+    tls: Option<&Tls>,
+    secrets: &HeldSecrets,
+) -> Result<ClientConfig, IoError> {
     let mut client_config = ClientConfig::new();
     set_sizing(&mut client_config, ClientSizing::of(config));
     client_config
@@ -314,7 +319,7 @@ fn client_config(config: &KafkaSourceConfig, secrets: &HeldSecrets) -> Result<Cl
 
     // After smeltr's own keys. Load-time validation already refuses the reserved ones
     // (`config_file::load::RESERVED_KAFKA_PROPS`).
-    apply_client_config(&mut client_config, &config.props, config.tls.as_ref(), secrets)?;
+    apply_client_config(&mut client_config, &config.props, tls, secrets)?;
 
     // `auto.offset.reset` places a partition with no committed offset at earliest or latest. For a time,
     // `Routes::place` sets it, and this is the fallback when that cannot.
@@ -433,7 +438,7 @@ fn run(consumer: &BaseConsumer<Routes>, routes: &Routes, stop: &AtomicBool, clie
                 None => break (routes.events_held(), false, None),
                 Some(Ok(msg)) => {
                     let full = drain.push(&msg);
-                    if full || drain.rows >= crate::worker::TICK_MAX_ROWS {
+                    if full || drain.rows >= crate::worker::deploy::TICK_MAX_ROWS {
                         break (true, full, None);
                     }
                 }
@@ -449,7 +454,7 @@ fn run(consumer: &BaseConsumer<Routes>, routes: &Routes, stop: &AtomicBool, clie
                 }
             }
         };
-        if fatal.is_none() && !full && drain.rows < crate::worker::TICK_MAX_ROWS {
+        if fatal.is_none() && !full && drain.rows < crate::worker::deploy::TICK_MAX_ROWS {
             more |= routes.take_fetched(consumer, &mut drain);
         }
         for slot in drain.hand_off(consumer) {
@@ -1162,7 +1167,7 @@ impl Routes {
         };
         let mut taken = [std::ptr::null_mut(); FETCH_BATCH];
         loop {
-            let want = FETCH_BATCH.min(crate::worker::TICK_MAX_ROWS.saturating_sub(drain.rows));
+            let want = FETCH_BATCH.min(crate::worker::deploy::TICK_MAX_ROWS.saturating_sub(drain.rows));
             // SAFETY: the queue is live while its lock is held, and `taken` holds `want` pointers.
             let n = unsafe {
                 bindings::rd_kafka_consume_batch_queue(queues.fetched.0.as_ptr(), 0, taken.as_mut_ptr(), want)
@@ -1183,7 +1188,7 @@ impl Routes {
                 self.fetch_again(consumer, drain, fetched.collect());
                 return true;
             }
-            if drain.rows >= crate::worker::TICK_MAX_ROWS {
+            if drain.rows >= crate::worker::deploy::TICK_MAX_ROWS {
                 return true;
             }
             if n < want {
@@ -2240,12 +2245,10 @@ mod tests {
     fn config(topics: &[&str]) -> KafkaSourceConfig {
         KafkaSourceConfig {
             service: crate::io::settings::KafkaService::Kafka,
-            encoding: crate::format::encoding::Encoding::Auto,
             fetch_bytes: 64 * 1024 * 1024,
             brokers: "127.0.0.1:1".to_string(),
             topics: topics.iter().map(|t| t.to_string()).collect(),
             group_id: "g".to_string(),
-            tls: None,
             start: StartPosition::Earliest,
             stop: None,
             deployed_at: 0,
@@ -2541,10 +2544,12 @@ mod tests {
     fn a_pattern_skips_a_topic_read_through_another_client_on_one_cluster() {
         let listed = ["orders-eu", "orders-us"].map(String::from);
         let clients = Arc::new(Clients::default());
-        let (first_client, first) = clients.attach(&config(&["orders-eu"]), &Default::default()).unwrap();
+        let (first_client, first) = clients
+            .attach(&config(&["orders-eu"]), None, &Default::default())
+            .unwrap();
         let mut elsewhere = config(&["^orders-.*"]);
         elsewhere.brokers = "127.0.0.1:2".to_string();
-        let (second_client, second) = clients.attach(&elsewhere, &Default::default()).unwrap();
+        let (second_client, second) = clients.attach(&elsewhere, None, &Default::default()).unwrap();
 
         // Matched before the client knew its cluster: settled once it does.
         second_client
@@ -2569,7 +2574,7 @@ mod tests {
         // A source on another client that names a topic a pattern holds takes it: the pattern lets it go.
         let mut late = config(&["orders-us"]);
         late.brokers = "127.0.0.1:3".to_string();
-        let (late_client, late) = clients.attach(&late, &Default::default()).unwrap();
+        let (late_client, late) = clients.attach(&late, None, &Default::default()).unwrap();
         clients.note_cluster(&late_client.routes, "cluster-1".to_string());
         assert!(late.lock().refused.is_none());
         assert!(second.lock().refused.is_none());
@@ -2581,8 +2586,8 @@ mod tests {
         let clients = Arc::new(Clients::default());
         let mut early = config(&["^a-.*"]);
         early.brokers = "127.0.0.1:2".to_string();
-        let (pattern_client, pattern) = clients.attach(&early, &Default::default()).unwrap();
-        let (literal_client, literal) = clients.attach(&config(&["a-1"]), &Default::default()).unwrap();
+        let (pattern_client, pattern) = clients.attach(&early, None, &Default::default()).unwrap();
+        let (literal_client, literal) = clients.attach(&config(&["a-1"]), None, &Default::default()).unwrap();
         pattern_client
             .routes
             .match_topics(&["a-1".to_string()], &clients.read_elsewhere(&pattern_client.routes));
@@ -2600,7 +2605,7 @@ mod tests {
     #[test]
     fn a_pattern_that_does_not_compile_is_refused_on_attach() {
         let clients = Arc::new(Clients::default());
-        let Err(e) = clients.attach(&config(&["^orders-("]), &Default::default()) else {
+        let Err(e) = clients.attach(&config(&["^orders-("]), None, &Default::default()) else {
             panic!("attached")
         };
         assert!(e.to_string().contains("orders-("), "{e}");
@@ -2611,10 +2616,10 @@ mod tests {
     fn a_zone_is_the_rack() {
         let mut zoned = config(&["a"]);
         zoned.rack = Some("eu-west-1a".to_string());
-        let built = client_config(&zoned, &Default::default()).unwrap();
+        let built = client_config(&zoned, None, &Default::default()).unwrap();
         assert_eq!(built.get("client.rack"), Some("eu-west-1a"));
         assert_eq!(
-            client_config(&config(&["a"]), &Default::default())
+            client_config(&config(&["a"]), None, &Default::default())
                 .unwrap()
                 .get("client.rack"),
             None
@@ -2653,13 +2658,13 @@ mod tests {
         };
         let joined = |group: &str, id: &str| (group.to_string(), Some(id.to_string()));
         let (first, _) = clients
-            .attach(&member("127.0.0.1:1", "g"), &Default::default())
+            .attach(&member("127.0.0.1:1", "g"), None, &Default::default())
             .unwrap();
         let (second, _) = clients
-            .attach(&member("127.0.0.1:2", "g"), &Default::default())
+            .attach(&member("127.0.0.1:2", "g"), None, &Default::default())
             .unwrap();
         let (_other, _) = clients
-            .attach(&member("127.0.0.1:1", "h"), &Default::default())
+            .attach(&member("127.0.0.1:1", "h"), None, &Default::default())
             .unwrap();
         assert_eq!(
             ids(&clients),
@@ -2669,7 +2674,7 @@ mod tests {
         // The place a closed client let go is taken again, rather than a second w-1.
         drop(first);
         let (_third, _) = clients
-            .attach(&member("127.0.0.1:3", "g"), &Default::default())
+            .attach(&member("127.0.0.1:3", "g"), None, &Default::default())
             .unwrap();
         assert_eq!(
             ids(&clients),
@@ -2682,11 +2687,11 @@ mod tests {
     #[test]
     fn sources_with_one_configuration_share_one_client() {
         let clients = Arc::new(Clients::default());
-        let (one, _) = clients.attach(&config(&["a"]), &Default::default()).unwrap();
-        let (two, _) = clients.attach(&config(&["b"]), &Default::default()).unwrap();
+        let (one, _) = clients.attach(&config(&["a"]), None, &Default::default()).unwrap();
+        let (two, _) = clients.attach(&config(&["b"]), None, &Default::default()).unwrap();
         let mut other = config(&["c"]);
         other.group_id = "h".to_string();
-        let (three, _) = clients.attach(&other, &Default::default()).unwrap();
+        let (three, _) = clients.attach(&other, None, &Default::default()).unwrap();
 
         assert!(Arc::ptr_eq(&one, &two));
         assert!(!Arc::ptr_eq(&one, &three));
@@ -2704,8 +2709,8 @@ mod tests {
             ];
             c
         };
-        let (one, _) = clients.attach(&with_password("p1"), &Default::default()).unwrap();
-        let (two, _) = clients.attach(&with_password("p2"), &Default::default()).unwrap();
+        let (one, _) = clients.attach(&with_password("p1"), None, &Default::default()).unwrap();
+        let (two, _) = clients.attach(&with_password("p2"), None, &Default::default()).unwrap();
 
         assert!(!Arc::ptr_eq(&one, &two));
     }
@@ -2715,10 +2720,10 @@ mod tests {
     #[test]
     fn a_second_source_on_a_topic_through_another_client_on_one_cluster_is_refused() {
         let clients = Arc::new(Clients::default());
-        let (first_client, first) = clients.attach(&config(&["a"]), &Default::default()).unwrap();
+        let (first_client, first) = clients.attach(&config(&["a"]), None, &Default::default()).unwrap();
         let mut elsewhere = config(&["a"]);
         elsewhere.brokers = "127.0.0.1:2".to_string();
-        let (second_client, second) = clients.attach(&elsewhere, &Default::default()).unwrap();
+        let (second_client, second) = clients.attach(&elsewhere, None, &Default::default()).unwrap();
         assert!(!Arc::ptr_eq(&first_client, &second_client));
 
         clients.note_cluster(&first_client.routes, "cluster-1".to_string());

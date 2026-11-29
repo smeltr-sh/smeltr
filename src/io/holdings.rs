@@ -6,7 +6,7 @@ use std::time::Duration;
 use tokio::sync::Notify;
 
 use super::receiver::INBOX_BYTES;
-use crate::egress::QueuePool;
+use crate::runtime::egress::QueuePool;
 use crate::sync::Mutex;
 
 /// Memory its takers share: up to its `ceiling`, borrowed from a pool where there is one. Its `reserve`, held above

@@ -15,8 +15,7 @@
 //! Live, the same draws, pointed at a real data collection rule and signed in as a real service principal
 //! (`just check-log-analytics`), land in its Log Analytics table and are queried back.
 
-use smeltr::core::id::DestId;
-use smeltr::io::settings::{GzipLevel, IgzipLevel};
+use smeltr::io::settings::{DestinationConfig, IgzipLevel};
 use smeltr::sync::Mutex;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::TcpListener;
@@ -26,9 +25,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Map, Value, json};
 use smeltr::config_file::load_str;
 use smeltr::io::secrets::HeldSecrets;
-use smeltr::io::settings::{
-    Compression, DestinationKind, EntraSignIn, LogAnalyticsDestinationConfig, RequestBody, SecretRef,
-};
+use smeltr::io::settings::{DestinationKind, EntraSignIn, LogAnalyticsDestinationConfig, RequestBody, SecretRef};
 use smeltr::io::{Destination, IoError, OwnedRecord, Rejection};
 use smeltr::plan::config::Payload;
 
@@ -445,17 +442,28 @@ fn secret_value(draw: &Draw, stored: &str) -> Option<String> {
 // -- what the save says ------------------------------------------------------------------------------------------
 
 /// The destination `json` loads as.
-fn loaded(json: &str) -> Result<(LogAnalyticsDestinationConfig, Vec<SecretRef>), String> {
+fn loaded(json: &str) -> Result<(DestinationConfig, Vec<SecretRef>), String> {
     let system = load_str(json).map_err(|e| format!("{e:?}"))?;
-    match &system.topology.destinations[0].kind {
-        DestinationKind::LogAnalytics(c) => Ok((c.clone(), connector_secrets(&system.topology))),
-        other => Err(format!("loaded as {other:?}")),
+    match &system.topology.destinations[0] {
+        d @ DestinationConfig {
+            kind: DestinationKind::LogAnalytics(_),
+            ..
+        } => Ok((d.clone(), connector_secrets(&system.topology))),
+        other => Err(format!("loaded as {:?}", other.kind)),
     }
+}
+
+/// The settings `d` has as its own kind, as [`loaded`] has checked.
+fn log_analytics(d: &DestinationConfig) -> &LogAnalyticsDestinationConfig {
+    let DestinationKind::LogAnalytics(c) = &d.kind else {
+        unreachable!("loaded only answers this kind")
+    };
+    c
 }
 
 /// Checks the save: a broken draw is refused on its field, and an unbroken one is accepted, loads as drawn, and
 /// loads the same once saved.
-fn check_save(draw: &Draw, json: &str) -> Result<Option<LogAnalyticsDestinationConfig>, String> {
+fn check_save(draw: &Draw, json: &str) -> Result<Option<DestinationConfig>, String> {
     let config = destination::check_save(
         json,
         draw.broken.map(|f| Broken::Field(Some(f))),
@@ -465,7 +473,7 @@ fn check_save(draw: &Draw, json: &str) -> Result<Option<LogAnalyticsDestinationC
     if let Some((c, named)) = &config {
         check_loaded(draw, c, named)?;
     }
-    Ok(config.map(|(c, _)| c))
+    Ok(config.map(|(d, _)| d))
 }
 
 /// Where a percent-encoded path segment of `text` is, as the save writes it: every byte but RFC 3986's unreserved
@@ -490,7 +498,8 @@ fn target_of(d: &Map<String, Value>) -> String {
 }
 
 /// What `draw` says, against what it loaded as.
-fn check_loaded(draw: &Draw, c: &LogAnalyticsDestinationConfig, named: &[SecretRef]) -> Result<(), String> {
+fn check_loaded(draw: &Draw, loaded: &DestinationConfig, named: &[SecretRef]) -> Result<(), String> {
+    let c = log_analytics(loaded);
     let d = &draw.destination;
     let mut wrong = Vec::new();
     let mut expect = |what: &str, want: String, got: String| {
@@ -506,8 +515,8 @@ fn check_loaded(draw: &Draw, c: &LogAnalyticsDestinationConfig, named: &[SecretR
     expect("payload", format!("{:?}", Payload::Record), format!("{:?}", h.payload));
     expect(
         "compression",
-        format!("{:?}", Compression::Gzip(GzipLevel::Igzip(IgzipLevel::DEFAULT))),
-        format!("{:?}", h.compression),
+        format!("{:?}", Some(IgzipLevel::DEFAULT)),
+        format!("{:?}", h.gzip),
     );
     expect("headers", "[]".to_string(), format!("{:?}", h.headers));
     let reference = d.get("clientSecret").map(|v| match v {
@@ -534,12 +543,12 @@ fn check_loaded(draw: &Draw, c: &LogAnalyticsDestinationConfig, named: &[SecretR
         format!("{:?}", reference.iter().collect::<Vec<_>>()),
         format!("{:?}", named.iter().collect::<Vec<_>>()),
     );
-    expect("tls", format!("{:?}", draw.tls), format!("{:?}", h.tls.is_some()));
+    expect("tls", format!("{:?}", draw.tls), format!("{:?}", loaded.tls.is_some()));
     let size = |key: &str, default: usize| d.get(key).map_or(default, |v| v.as_u64().unwrap() as usize);
     let request = size("maxRequestBytes", MIB);
     expect("maxRequestBytes", request.to_string(), h.max_request_bytes.to_string());
     let buffer = size("bufferBytes", 64 * MIB);
-    expect("bufferBytes", buffer.to_string(), h.buffer_bytes.to_string());
+    expect("bufferBytes", buffer.to_string(), loaded.buffer_bytes.to_string());
     let affords = (buffer / request).max(1);
     expect(
         "inFlight",
@@ -549,7 +558,7 @@ fn check_loaded(draw: &Draw, c: &LogAnalyticsDestinationConfig, named: &[SecretR
     expect(
         "stallAfterSecs",
         size("stallAfterSecs", 30).to_string(),
-        h.stall_after.as_secs().to_string(),
+        loaded.stall_after.as_secs().to_string(),
     );
     if wrong.is_empty() {
         Ok(())
@@ -631,6 +640,7 @@ fn batches_for(
                     let poison = poison && row.unfit.is_none() && rng.chance(5);
                     Sent {
                         item: row.value.trim_ascii().to_vec(),
+                        refused: row.unfit.clone(),
                         row,
                         poison,
                     }
@@ -724,16 +734,9 @@ impl Script {
 
 // -- delivering -------------------------------------------------------------------------------------------------
 
-fn build(c: &LogAnalyticsDestinationConfig, secrets: &HeldSecrets) -> Result<Box<dyn Destination>, IoError> {
+fn build(d: &DestinationConfig, secrets: &HeldSecrets) -> Result<Box<dyn Destination>, IoError> {
     let metrics = smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "fuzz");
-    smeltr::io::build_destination(
-        &DestinationKind::LogAnalytics(c.clone()),
-        DestId::new(0),
-        "d",
-        metrics,
-        secrets,
-        None,
-    )
+    smeltr::io::build_destination(d, metrics, secrets, None)
 }
 
 /// The rows each request carried, by how many requests landed each, and how many requests carried each batch.
@@ -898,12 +901,13 @@ fn offline_seed(seed: u64, reached: &mut Reached) -> Result<(), String> {
         }
         return Ok(());
     }
-    let Some(c) = check_save(&draw, &json).map_err(context)? else {
+    let Some(config) = check_save(&draw, &json).map_err(context)? else {
         return Ok(());
     };
+    let c = log_analytics(&config);
 
     let (secrets, unheld) = held(&draw, &stored);
-    let mut d = match (build(&c, &secrets), unheld) {
+    let mut d = match (build(&config, &secrets), unheld) {
         (Ok(d), false) => d,
         (Err(e), true) if e.message.contains(UNSET_VARIABLE) => {
             reached.keep_only(&["secret.workerLocalUnset"]);
@@ -920,7 +924,7 @@ fn offline_seed(seed: u64, reached: &mut Reached) -> Result<(), String> {
 
     let poison = rng.chance(5);
     let unfit = rng.chance(5);
-    let sent = batches_for(&mut rng, reached, &c, &format!("s{seed}"), poison, unfit, false);
+    let sent = batches_for(&mut rng, reached, c, &format!("s{seed}"), poison, unfit, false);
     let stall = rng.chance(12).then(|| *rng.pick(&[401, 403, 404]));
     let renew = rng.chance(6);
     if renew {
@@ -960,9 +964,9 @@ fn offline_seed(seed: u64, reached: &mut Reached) -> Result<(), String> {
     drop((service, token_service));
     let script = script.lock();
     // A batch whose every row is unfit sends nothing to be stalled by.
-    let sends = sent.iter().flatten().any(|s| s.row.unfit.is_none());
+    let sends = sent.iter().flatten().any(|s| s.refused.is_none());
     if let Some(status) = stall.filter(|_| sends) {
-        check_requests(&c, &draw.destination, &secret, &sent, &script).map_err(context)?;
+        check_requests(c, &draw.destination, &secret, &sent, &script).map_err(context)?;
         reached.reach("answer.stall");
         let e = match delivered {
             Ok(_) => return Err(context(format!("answered {status}, and did not stall"))),
@@ -977,7 +981,7 @@ fn offline_seed(seed: u64, reached: &mut Reached) -> Result<(), String> {
         return Ok(());
     }
     let refused = delivered.map_err(|e| context(format!("stalled: {e}")))?;
-    check_delivered(&c, &draw.destination, &secret, &sent, &refused, &script).map_err(context)?;
+    check_delivered(c, &draw.destination, &secret, &sent, &refused, &script).map_err(context)?;
     for name in &script.answered {
         reached.reach(*name);
     }
@@ -1092,17 +1096,18 @@ fn live_log_analytics_fuzz() {
         let draw = draw(&mut rng, reached, Target::Live(&s), &mut stored);
         let json = bundle(&draw).to_string();
         let context = |e: String| format!("{e}\n{json}");
-        let c = check_save(&draw, &json)
+        let config = check_save(&draw, &json)
             .map_err(context)?
             .expect("a live draw is never broken");
+        let c = log_analytics(&config);
         let (secrets, _) = held(&draw, &stored);
-        let mut d = build(&c, &secrets).map_err(|e| context(format!("does not build: {}", e.message)))?;
+        let mut d = build(&config, &secrets).map_err(|e| context(format!("does not build: {}", e.message)))?;
         let unfit = rng.chance(4);
-        let sent = batches_for(&mut rng, reached, &c, &run, false, unfit, true);
+        let sent = batches_for(&mut rng, reached, c, &run, false, unfit, true);
         let batches: Vec<Vec<OwnedRecord>> = sent.iter().map(|b| b.iter().map(|s| s.row.clone()).collect()).collect();
         let refused = destination::write(d.as_mut(), &batches, Duration::from_secs(120))
             .map_err(|e| context(format!("stalled: {e}")))?;
-        destination::check_refused(&sent, &refused, |s| s.row.unfit.is_some()).map_err(context)?;
+        destination::check_refused(&sent, &refused, |s| s.refused.is_some()).map_err(context)?;
         let message = |s: &Sent| -> (String, String) {
             let v: Value = serde_json::from_slice(&s.row.value).unwrap();
             (
@@ -1111,7 +1116,7 @@ fn live_log_analytics_fuzz() {
             )
         };
         let landing: BTreeMap<String, String> = (sent.iter().flatten())
-            .filter(|s| s.row.unfit.is_none())
+            .filter(|s| s.refused.is_none())
             .map(message)
             .collect();
         let found = filed(&s, &run, &landing.keys().cloned().collect()).map_err(context)?;
@@ -1123,7 +1128,7 @@ fn live_log_analytics_fuzz() {
                 )));
             }
         }
-        for s in sent.iter().flatten().filter(|s| s.row.unfit.is_some()) {
+        for s in sent.iter().flatten().filter(|s| s.refused.is_some()) {
             let (tag, _) = message(s);
             if found.contains_key(&tag) {
                 return Err(context(format!("a refused row was filed: {tag}")));

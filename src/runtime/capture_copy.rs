@@ -14,8 +14,8 @@ use super::encode::{Placed, RouteTap};
 
 /// What each of `taps` keeps of a route run: the rows bound for its destination that its filter matches, up to what it
 /// still takes, each read from `batch` as the pipeline finished it. `write` writes a row's payload, as it is sent.
-/// Each row also carries every `__` field the pipeline holds for it (`worker::capture::internal_columns`), which the
-/// payload leaves out: a capture is how a person sees what steered the row.
+/// Each row also carries every `__` field the pipeline holds for it (`worker::capture::rows::internal_columns`), which
+/// the payload leaves out: a capture is how a person sees what steered the row.
 ///
 /// A filter's own exceptions are not the pipeline's, so they go to a sink of their own and mark no row: a row the
 /// filter cannot decide on is not kept. Its memory is its own too, from a pool outside the memory budget: watching a
@@ -32,7 +32,7 @@ pub(crate) fn copy_for_captures(
     if taps.is_empty() {
         return Vec::new();
     }
-    let finished = crate::worker::capture::Finished::of(plan, &route.on_exception.tag_field);
+    let finished = crate::worker::capture::rows::Finished::of(plan, &route.on_exception.tag_field);
     let mut doc = Vec::new();
     let mut errors = ErrorSink::new();
     let mut pool = BufferPool::new();
@@ -61,11 +61,11 @@ pub(crate) fn copy_for_captures(
                 }
                 doc.clear();
                 write(row, &mut doc);
-                let object = crate::worker::capture::tapped_object(&doc);
+                let object = crate::worker::capture::rows::tapped_object(&doc);
                 let doc_id = r.doc_id_for(tap.dest).map(str::to_string);
                 let placement = tap.placement.and_then(|p| r.placements[p as usize].clone());
                 let mut sent = finished.row(batch, row, object);
-                crate::worker::capture::place(
+                crate::worker::capture::rows::place(
                     &mut sent,
                     [placement, doc_id, Some(route.id.clone()), Some(route.name.clone())],
                 );

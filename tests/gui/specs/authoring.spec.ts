@@ -3216,7 +3216,7 @@ test('A10: HTTP, HEC, OTLP, Prometheus and Elasticsearch receivers are added fro
   await adding('HTTP receiver', 'ci-hooks');
   await dialog.getByRole('spinbutton', { name: /^port/ }).fill('8090');
   await dialog.getByRole('textbox', { name: /^path/ }).fill('/hooks/ci');
-  await dialog.getByRole('combobox', { name: /^records/ }).selectOption('lines');
+  await dialog.getByRole('combobox', { name: /^framing/ }).selectOption('lines');
   await token('ci', 'hook-token');
   await shot('http-receiver-form');
   await add();
@@ -3257,7 +3257,7 @@ test('A10: HTTP, HEC, OTLP, Prometheus and Elasticsearch receivers are added fro
       port: 8090,
       path: '/hooks/ci',
       tokens: { ci: { secret: 'hook-token', version: 1 } },
-      records: 'lines',
+      framing: 'lines',
     },
   ]);
 
@@ -3484,8 +3484,7 @@ test('A10: an HTTP API source is added from its form, reading an array and askin
   await dialog.getByRole('button', { name: '+ credential' }).click();
   await dialog.getByRole('textbox', { name: 'header name' }).fill('Authorization');
   await dialog.getByRole('combobox', { name: /source$/ }).selectOption('events-token');
-  await dialog.getByRole('combobox', { name: /^records(?! at)/ }).selectOption('array');
-  await dialog.getByRole('textbox', { name: /^records at/ }).fill('/data');
+  await dialog.getByRole('combobox', { name: /^framing/ }).selectOption('lines');
   await dialog.getByRole('combobox', { name: /^pages/ }).selectOption('follow');
   await dialog.getByRole('textbox', { name: /^since parameter/ }).fill('since');
   await dialog.screenshot({ path: test.info().outputPath('http-api-source-form.png') });
@@ -3501,8 +3500,7 @@ test('A10: an HTTP API source is added from its form, reading an array and askin
       type: 'httpApi',
       url: 'https://api.example.com/v1/events',
       credentials: { Authorization: { secret: 'events-token', version: 1 } },
-      records: 'array',
-      recordsAt: '/data',
+      framing: 'lines',
       followLinks: true,
       sinceParam: 'since',
     },
@@ -3753,6 +3751,74 @@ test('A10: an Elasticsearch ID field starts empty, with __destination.id as its 
   expect(saved.config.destinations).toEqual([
     { id: 'computed', ...common },
     { id: 'keyed', ...common, idField: 'event.id', action: 'index' },
+  ]);
+});
+
+// A10, sources and destinations from a form. Elasticsearch and Splunk HEC compress each request as an HTTP destination
+// does: gzip under Advanced, at a level.
+test('A10: Elasticsearch and Splunk HEC send each request gzipped', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  await api.post('/api/secrets', {
+    name: 'hec-token',
+    custody: 'leader-stored',
+    description: 'the main index',
+    value: '00000000-0000-0000-0000-000000000001',
+  });
+
+  await goto(admin, leader, '#/build/destinations');
+  await admin.getByRole('button', { name: '+ Add destination' }).click();
+  let dialog = admin.getByRole('dialog');
+  await dialog.getByRole('button', { name: 'Elasticsearch', exact: true }).click();
+  await dialog.getByRole('textbox', { name: /^id$/ }).fill('search');
+  await dialog.getByRole('textbox', { name: 'url' }).fill('https://es.example.com:9200');
+  await dialog.getByRole('textbox', { name: 'default index' }).fill('logs');
+  await dialog.getByRole('button', { name: /^Advanced(?! TLS)/ }).click();
+  const esCompression = dialog.getByRole('combobox', { name: /^compression/ });
+  await expect(esCompression.locator('option')).toHaveText(['none', 'gzip']);
+  await expect(dialog.getByRole('slider', { name: /^compression level/ })).toHaveCount(0);
+  await esCompression.selectOption('gzip');
+  await expect(dialog.getByRole('slider', { name: 'compression level: 1' })).toBeVisible();
+  await dialog.getByRole('slider', { name: /^compression level/ }).fill('3');
+  await expect(dialog.getByRole('slider', { name: 'compression level: 3' })).toBeVisible();
+  await dialog.screenshot({ path: test.info().outputPath('elasticsearch-compression.png') });
+  await dialog.getByRole('button', { name: 'Add', exact: true }).click();
+  await expect(dialog).toBeHidden();
+
+  await admin.getByRole('button', { name: '+ Add destination' }).click();
+  dialog = admin.getByRole('dialog');
+  await dialog.getByRole('button', { name: 'Splunk HEC', exact: true }).click();
+  await dialog.getByRole('textbox', { name: /^id$/ }).fill('splunk');
+  await dialog.getByRole('textbox', { name: 'url' }).fill('https://splunk.example.com:8088');
+  await dialog.getByRole('combobox', { name: 'token source' }).selectOption('hec-token');
+  await dialog.getByRole('button', { name: /^Advanced(?! TLS)/ }).click();
+  await dialog.getByRole('combobox', { name: /^compression/ }).selectOption('gzip');
+  await expect(dialog.getByRole('slider', { name: 'compression level: 1' })).toBeVisible();
+  await dialog.screenshot({ path: test.info().outputPath('splunk-hec-compression.png') });
+  await dialog.getByRole('button', { name: 'Add', exact: true }).click();
+  await expect(dialog).toBeHidden();
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+
+  const saved = await api.get(`/api/areas/shared${ON}`);
+  expect(saved.config.destinations).toEqual([
+    {
+      id: 'search',
+      type: 'elasticsearch',
+      url: 'https://es.example.com:9200',
+      defaultIndex: 'logs',
+      compression: 'gzip',
+      compressionLevel: 3,
+    },
+    {
+      id: 'splunk',
+      type: 'splunkHec',
+      url: 'https://splunk.example.com:8088',
+      token: { secret: 'hec-token', version: 1 },
+      compression: 'gzip',
+    },
   ]);
 });
 
@@ -4126,6 +4192,67 @@ test('A10: an HTTP destination batches text or bytes as a JSON array of strings'
   ]);
 });
 
+// A10, sources and destinations from a form. Text as lines may refuse a line break; a JSON array of text holds it
+// in its string, so the choice goes.
+test('A10: an HTTP destination of text lines refuses line breaks, and a text array drops the choice', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  await goto(admin, leader, '#/build/destinations');
+  await admin.getByRole('button', { name: '+ Add destination' }).click();
+  const dialog = admin.getByRole('dialog');
+  await dialog.getByRole('button', { name: 'HTTP', exact: true }).click();
+  await dialog.getByRole('textbox', { name: /^id/ }).fill('intake');
+  await dialog.getByRole('textbox', { name: /^url/ }).fill('https://intake.example.com/v1/lines');
+  await expect(dialog.getByRole('combobox', { name: /^newlines/ })).toHaveCount(0);
+  await dialog.getByRole('combobox', { name: /^format/ }).selectOption('text');
+  await dialog.getByRole('combobox', { name: /^newlines/ }).selectOption('refuse');
+  await dialog.screenshot({ path: test.info().outputPath('http-text-newlines.png') });
+  await dialog.getByRole('combobox', { name: /^format/ }).selectOption('textArray');
+  await expect(dialog.getByRole('combobox', { name: /^newlines/ })).toHaveCount(0);
+  await dialog.getByRole('combobox', { name: /^format/ }).selectOption('text');
+  await expect(dialog.getByRole('combobox', { name: /^newlines/ })).toHaveValue('escape');
+  await dialog.getByRole('combobox', { name: /^newlines/ }).selectOption('refuse');
+  await dialog.getByRole('button', { name: 'Add', exact: true }).click();
+  await expect(dialog).toBeHidden();
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+
+  const saved = await api.get(`/api/areas/shared${ON}`);
+  expect(saved.config.destinations).toEqual([
+    {
+      id: 'intake',
+      type: 'http',
+      url: 'https://intake.example.com/v1/lines',
+      format: 'text',
+      newlines: 'refuse',
+    },
+  ]);
+});
+
+// A10, sources and destinations from a form. A text object refuses line breaks as a bytes one does.
+test('A10: an S3 destination of text refuses line breaks', async ({ admin, leader, api }) => {
+  await goto(admin, leader, '#/build/destinations');
+  await admin.getByRole('button', { name: '+ Add destination' }).click();
+  const dialog = admin.getByRole('dialog');
+  await dialog.getByRole('button', { name: 'S3', exact: true }).click();
+  await dialog.getByRole('textbox', { name: /^id/ }).fill('archive');
+  await dialog.getByRole('textbox', { name: /^bucket/ }).fill('archive-zone');
+  await dialog.getByRole('combobox', { name: /^format/ }).selectOption('text');
+  await dialog.getByRole('combobox', { name: /^newlines/ }).selectOption('refuse');
+  await dialog.screenshot({ path: test.info().outputPath('s3-text-newlines.png') });
+  await dialog.getByRole('button', { name: 'Add', exact: true }).click();
+  await expect(dialog).toBeHidden();
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+
+  const saved = await api.get(`/api/areas/shared${ON}`);
+  expect(saved.config.destinations).toMatchObject([
+    { id: 'archive', type: 's3', format: 'text', newlines: 'refuse' },
+  ]);
+});
+
 // A10, sources and destinations from a form. Prometheus remote_write takes the HTTP form's URL, headers and
 // credentials; remote_write fixes the body, so there is no format to pick.
 test('A10: a Prometheus remote_write destination is added from its form, its Authorization as a credential', async ({
@@ -4379,6 +4506,62 @@ test('A10: an Elasticsearch destination sends from each zone to its own address,
     },
   ]);
 });
+
+// A10, sources and destinations from a form.
+for (const [kind, button, url, zoneA, zoneB] of [
+  [
+    'otlp',
+    'OTLP',
+    'https://otel-collector.internal:4318',
+    'https://otel-collector-a.internal:4318',
+    'https://otel-collector-b.internal:4318',
+  ],
+  [
+    'prometheus',
+    'Prometheus remote_write',
+    'https://prometheus.internal/api/v1/write',
+    'https://prometheus-a.internal/api/v1/write',
+    'https://prometheus-b.internal/api/v1/write',
+  ],
+] as const) {
+  test(`A10: ${button === 'OTLP' ? 'an' : 'a'} ${button} destination sends from each zone to its own address`, async ({
+    admin,
+    leader,
+    api,
+  }) => {
+    await goto(admin, leader, '#/build/destinations');
+    await expect(admin.getByRole('heading', { name: 'Destinations' })).toBeVisible();
+    await admin.getByRole('button', { name: '+ Add destination' }).click();
+    const dialog = admin.getByRole('dialog');
+    await dialog.getByRole('button', { name: button, exact: true }).click();
+    await dialog.getByRole('textbox', { name: /^id/ }).fill('metrics');
+    await dialog.getByRole('textbox', { name: /^url/ }).fill(url);
+    await dialog.getByRole('button', { name: /^Advanced(?! TLS)/ }).click();
+
+    const zones = dialog.getByRole('textbox', { name: 'zone', exact: true });
+    const urls = dialog.getByRole('textbox', { name: 'zone URL', exact: true });
+    await dialog.getByRole('button', { name: '+ zone' }).click();
+    await expect(urls.last()).toHaveAttribute('placeholder', zoneA);
+    await zones.last().fill('us-east-1a');
+    await expect(dialog.getByText('Give this zone a URL.')).toBeVisible();
+    await urls.last().fill(zoneA);
+    await expect(dialog.getByText('Give this zone a URL.')).toBeHidden();
+    await dialog.getByRole('button', { name: '+ zone' }).click();
+    await zones.last().fill('us-east-1b');
+    await urls.last().fill(zoneB);
+    await urls.last().scrollIntoViewIfNeeded();
+    await dialog.screenshot({ path: test.info().outputPath(`${kind}-zone-urls.png`) });
+    await dialog.getByRole('button', { name: 'Add', exact: true }).click();
+    await expect(dialog).toBeHidden();
+    await admin.getByRole('button', { name: 'Save', exact: true }).click();
+    await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+
+    const saved = await api.get(`/api/areas/shared${ON}`);
+    expect(saved.config.destinations).toEqual([
+      { id: 'metrics', type: kind, url, zoneUrls: { 'us-east-1a': zoneA, 'us-east-1b': zoneB } },
+    ]);
+  });
+}
 
 // A10, sources and destinations from a form.
 test('A10: an S3 destination writes unmodified source bytes, which an S3 source reads back as escaped lines', async ({

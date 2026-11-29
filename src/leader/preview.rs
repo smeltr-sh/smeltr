@@ -615,7 +615,7 @@ fn route_plan(
 ) -> Result<(plan::compile::Plan, SourceMeta), String> {
     let meta = (system.topology.sources.iter())
         .find(|s| s.id == r.source)
-        .map(|s| s.kind.meta())
+        .map(|s| s.meta())
         .unwrap_or(SourceMeta::NONE);
     let p = (system.pipelines.iter())
         .find(|p| p.id == r.pipeline)
@@ -686,7 +686,7 @@ fn after_dot(
             let source = (system.topology.sources.iter())
                 .find(|s| s.name == *id)
                 .ok_or_else(|| format!("this config has no source {id:?}"))?;
-            let syms = SymbolTable::new(&plan::compile::ingest_fields(&source.kind.meta()));
+            let syms = SymbolTable::new(&plan::compile::ingest_fields(&source.meta()));
             expr.and_then(|e| type_in(&e, &syms))
         }
         DotAt::When(route) => {
@@ -1056,7 +1056,7 @@ fn as_sample(
     cut: &ShownCut,
     made: &[(crate::heartbeat::CaptureColumn, serde_json::Value)],
 ) -> crate::heartbeat::CaptureBatch {
-    let finished = crate::worker::capture::Finished::of(plan, tag_field);
+    let finished = crate::worker::capture::rows::Finished::of(plan, tag_field);
     let mut taken = Vec::new();
     for shown in rows.iter().filter(|r| cut.rows.contains(&r.row)) {
         let Some(doc) = &shown.json else {
