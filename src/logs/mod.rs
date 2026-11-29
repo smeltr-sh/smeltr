@@ -53,6 +53,34 @@ type Said = (Level, String, String, Vec<(String, String)>);
 /// Every event raised on this thread while `f` runs.
 #[cfg(test)]
 pub(crate) fn said(f: impl FnOnce()) -> Vec<Said> {
+    let (dispatch, seen) = catching();
+    tracing::dispatcher::with_default(&dispatch, f);
+    seen.lock().clone()
+}
+
+/// What `f` gives, and every event raised while it runs on a runtime of its own: on this thread, and on the
+/// runtime's blocking pool, where the store is written.
+#[cfg(test)]
+pub(crate) fn said_everywhere<T>(f: impl std::future::Future<Output = T>) -> (T, Vec<Said>) {
+    let (dispatch, seen) = catching();
+    let on_each = dispatch.clone();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .on_thread_start(move || {
+            // Held for the thread's whole life, which ends with the runtime.
+            std::mem::forget(tracing::dispatcher::set_default(&on_each));
+        })
+        .build()
+        .expect("a runtime for the test");
+    let gave = tracing::dispatcher::with_default(&dispatch, || runtime.block_on(f));
+    drop(runtime);
+    let seen = seen.lock().clone();
+    (gave, seen)
+}
+
+/// A dispatch that keeps every event it is given, and what it has kept.
+#[cfg(test)]
+fn catching() -> (tracing::Dispatch, std::sync::Arc<Mutex<Vec<Said>>>) {
     use tracing_subscriber::layer::SubscriberExt;
 
     #[derive(Default)]
@@ -80,8 +108,7 @@ pub(crate) fn said(f: impl FnOnce()) -> Vec<Said> {
     }
     let catch = Catch::default();
     let seen = catch.0.clone();
-    tracing::subscriber::with_default(tracing_subscriber::registry().with(catch), f);
-    seen.lock().clone()
+    (tracing::Dispatch::new(tracing_subscriber::registry().with(catch)), seen)
 }
 
 /// Events held between drains. Reached only when the drain thread is behind, so it buys time rather than storage.

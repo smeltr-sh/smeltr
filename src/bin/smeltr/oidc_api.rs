@@ -477,7 +477,8 @@ pub async fn callback(State(auth): State<Auth>, headers: HeaderMap, Query(query)
     if presented.map(|b| smeltr::leader::auth::hash_secret(&b)).as_deref() != Some(flow.binding.as_str()) {
         return back_to_gui(&auth, Ended::Expired, Some(state));
     }
-    // Recorded only now, for a flow this browser started, so an unauthenticated caller cannot fill the audit log.
+    // Said only for a flow this browser started. Anyone can start one, so a refusal here costs what any refused
+    // request costs: a log line.
     let refused = |target: &str| {
         accounts::record(
             auth.store.as_ref(),

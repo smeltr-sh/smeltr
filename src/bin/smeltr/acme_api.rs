@@ -440,7 +440,7 @@ async fn order_once(
     } else {
         ("certificate-ordered", issued.certificate.fingerprint.clone())
     };
-    certificates_api::record(auth, actor, what, &subject).await?;
+    certificates_api::record(auth, actor, what, &subject).await;
     let store = auth.store.clone();
     let listed = issued.clone();
     let entry = tokio::task::spawn_blocking(move || acme::list(store.as_ref(), &listed))

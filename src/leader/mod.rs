@@ -3791,19 +3791,14 @@ pub async fn cut_over_if_due(state: &AppState, now_ms: i64) {
         tls::reload(&dir);
         // Nobody asked for this one: it is the deadline arriving, or the fleet ready. The operator's own button
         // records itself, before it acts; this one is recorded after, because it is known only once it happened.
-        let event = accounts::event_for(
+        accounts::record_async(
+            state.store.clone(),
             &store::Actor::system(),
             "authority-cut-over",
             "leader",
             &rotation.incoming,
-        );
-        if let Err(e) = run_store(state.store.clone(), move |s| s.record_security_event(&event)).await {
-            tracing::warn!(
-                name: "cut_over_unrecorded", target: "enrollment",
-                error = %e,
-                "this leader cut over to the authority it was rotating to, and the audit row for it did not land"
-            );
-        }
+        )
+        .await;
         enrollment_codes::withdraw_off_authority(state, &store::Actor::system()).await;
     }
 }
@@ -5624,9 +5619,9 @@ mod authority_delivery_tests {
         assert_eq!(authority_to_hand(&data_dir, &[], false), None);
     }
 
-    /// A cutover nobody pressed for, on the deadline, is in the audit log as the system's.
-    #[tokio::test]
-    async fn a_cutover_on_the_deadline_is_recorded_as_the_systems() {
+    /// A cutover nobody pressed for, on the deadline, is said as the system's.
+    #[test]
+    fn a_cutover_on_the_deadline_is_recorded_as_the_systems() {
         let data_dir = a_leader_with_an_authority("cut-over-recorded");
         let dir = tls::dir_of(&data_dir);
         let now_ms = warnings::now_millis();
@@ -5651,17 +5646,22 @@ mod authority_delivery_tests {
             log_levels: Default::default(),
             data_dir,
         };
-        cut_over_if_due(&state, now_ms).await;
+        let ((), said) = crate::logs::said_everywhere(cut_over_if_due(&state, now_ms));
         assert!(
             tls::rotation(&dir).unwrap().is_none(),
             "the deadline did not end the rotation"
         );
-        let events = state.store.list_security_events(10).unwrap();
+        let wanted = [
+            ("action", "authority-cut-over"),
+            ("outcome", rotation.incoming.as_str()),
+            ("actor", store::Actor::SYSTEM_ID),
+        ];
         assert!(
-            events.iter().any(|e| e.action == "authority-cut-over"
-                && e.outcome == rotation.incoming
-                && e.actor == store::Actor::SYSTEM_ID),
-            "{events:?}"
+            said.iter().any(|(_, class, kind, fields)| {
+                (class.as_str(), kind.as_str()) == ("api", "recorded")
+                    && wanted.iter().all(|(key, value)| fields.iter().any(|(k, v)| k == key && v == value))
+            }),
+            "{said:?}"
         );
     }
 }

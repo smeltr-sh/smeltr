@@ -36,20 +36,14 @@ fn bootstrapping_and_recovering_raise_no_event_carrying_the_password() {
             "a one-time password reached the log pipeline:\n{said}"
         );
     }
-    // The audit rows are written, and they carry the account rather than its password.
-    let actions: Vec<String> = store
-        .list_security_events(10)
-        .unwrap()
-        .into_iter()
-        .map(|e| e.action)
-        .collect();
-    assert!(actions.contains(&"bootstrap".to_string()), "{actions:?}");
-    assert!(actions.contains(&"recover".to_string()), "{actions:?}");
-    let rendered = format!("{:?}", store.list_security_events(10).unwrap());
-    assert!(
-        !rendered.contains(&bootstrapped.password),
-        "an audit row carried a password"
-    );
+    // Both are said as security events, which the loop above found carry no password.
+    let recorded: Vec<&str> = said.lines().filter(|line| line.contains("\"recorded\"")).collect();
+    for action in ["bootstrap", "recover"] {
+        assert!(
+            recorded.iter().any(|line| line.contains(&format!("\"{action}\""))),
+            "no {action} was said:\n{said}"
+        );
+    }
 }
 
 /// Everything in the queue, rendered as a reader would see it. Drained until it stops yielding, because the drain

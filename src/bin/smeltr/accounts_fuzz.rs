@@ -26,6 +26,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::fuzz::{self, Coverage, Rng};
 use crate::gate::{self, Auth, CSRF_HEADER, Origin};
+use crate::heard::Heard;
 use crate::{accounts_api, key_accounts_api, roles_api};
 
 const ORIGIN: &str = "http://127.0.0.1:4000";
@@ -295,6 +296,7 @@ struct Leader {
     store: Arc<Store>,
     at: std::net::SocketAddr,
     by_agent: std::net::SocketAddr,
+    heard: Heard,
 }
 
 async fn reached() -> &'static str {
@@ -333,7 +335,7 @@ async fn serve(app: Router) -> std::net::SocketAddr {
 }
 
 impl Leader {
-    async fn start() -> Leader {
+    async fn start(heard: Heard) -> Leader {
         let key = std::env::temp_dir().join(format!(
             "smeltr-accounts-fuzz-{}-{}.key",
             std::process::id(),
@@ -358,6 +360,7 @@ impl Leader {
             store,
             at,
             by_agent,
+            heard,
         }
     }
 
@@ -396,10 +399,10 @@ impl Leader {
         (status, body)
     }
 
-    /// The newest audit row: who did what to whom.
+    /// The newest security event said: who did what to whom.
     fn last_event(&self) -> (String, String, String) {
-        let event = self.store.list_security_events(1).unwrap().remove(0);
-        (event.actor, event.action, event.target)
+        let event = self.heard.recorded().pop().expect("a security event was said");
+        (event.actor, event.action, event.subject)
     }
 }
 
@@ -477,14 +480,14 @@ fn expect(what: &str, got: u16, want: u16, body: &Value) -> Result<(), String> {
     }
 }
 
-/// The audit's newest row is `action` on `target`, by `actor`.
+/// The newest security event said is `action` on `target`, by `actor`.
 fn audited(leader: &Leader, actor: &str, action: &str, target: &str) -> Result<(), String> {
     let got = leader.last_event();
     let want = (actor.to_string(), action.to_string(), target.to_string());
     if got == want {
         Ok(())
     } else {
-        Err(format!("the audit holds {got:?}, the model says {want:?}"))
+        Err(format!("the newest security event is {got:?}, the model says {want:?}"))
     }
 }
 
@@ -1170,9 +1173,9 @@ async fn roster(leader: &Leader, model: &mut Model, rng: &mut Rng, cov: &mut Cov
     Ok(())
 }
 
-async fn journey(seed: u64, cov: &mut Coverage) -> Result<(), String> {
+async fn journey(seed: u64, cov: &mut Coverage, heard: &Heard) -> Result<(), String> {
     let mut rng = Rng::seeded(seed);
-    let leader = Leader::start().await;
+    let leader = Leader::start(heard.clone()).await;
     for (name, groups, gives) in ROLES {
         let role = Role {
             name: name.to_string(),
@@ -1247,10 +1250,9 @@ async fn journey(seed: u64, cov: &mut Coverage) -> Result<(), String> {
 #[test]
 fn accounts_fuzz() {
     let mut coverage = Coverage::new(OPTIONS.iter().copied());
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    fuzz::run(0..48, |seed| runtime.block_on(journey(seed, &mut coverage)));
+    let heard = Heard::default();
+    heard.run(tokio::runtime::Builder::new_multi_thread(), |runtime| {
+        fuzz::run(0..48, |seed| runtime.block_on(journey(seed, &mut coverage, &heard)));
+    });
     coverage.assert_complete();
 }
