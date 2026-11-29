@@ -665,8 +665,8 @@ fn build_scalars(ctx: &mut Ctx, to: &DataType, values: &[Option<Scalar>]) -> Col
 }
 
 /// `decode(bytes, label)`: the bytes read as text in the encoding the label names, `"auto"` included, as a source's
-/// `encoding` reads its records. Bytes that do not decode become U+FFFD. Null where the label names no encoding, or
-/// names `"none"`.
+/// `encoding` reads its records. Bytes that do not decode become U+FFFD, and the row is marked `InvalidUtf8`; under
+/// `"auto"`, a guessed encoding marks it `GuessedEncoding`. Null where the label names no encoding, or names `"none"`.
 pub(crate) fn decode(ctx: &mut Ctx, ins: &[&Column]) -> Column {
     let len = ins[0].len();
     let (Some(v), Some(labels)) = (side::var(ins[0]), side::var(ins[1])) else {

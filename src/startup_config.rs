@@ -661,9 +661,12 @@ pub fn worker_memory_bytes() -> Option<usize> {
     env("SMELTR_WORKER_MEMORY").map(|_| size_setting("SMELTR_WORKER_MEMORY", 0))
 }
 
-/// The ceiling on columnar memory every preview in a leader shares (`runtime::preview_memory_budget`).
+/// The ceiling on columnar memory every preview in a leader shares (`runtime::preview::preview_memory_budget`).
 pub(crate) fn preview_budget_bytes() -> usize {
-    size_setting("SMELTR_PREVIEW_BUDGET_BYTES", crate::runtime::PREVIEW_BUDGET_BYTES)
+    size_setting(
+        "SMELTR_PREVIEW_BUDGET_BYTES",
+        crate::runtime::preview::PREVIEW_BUDGET_BYTES,
+    )
 }
 
 /// How long one `Code` block may spend inside `while` loops per pipeline run ([`crate::plan::exec::DEFAULT_LOOP_BUDGET`]).

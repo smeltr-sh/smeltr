@@ -1,5 +1,7 @@
 # Conventions
 
+You are responsible for maintaining the code base.
+
 ## Agents
 
 A thread does its own work, in order. Threads already run side by side; agents within a thread would share its one

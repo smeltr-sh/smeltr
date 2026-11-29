@@ -2,6 +2,7 @@
 //! bound of rows, so `serde_json` holds them.
 
 use super::*;
+use crate::core::column::Column;
 
 impl SourceMeta {
     /// `record` as its record object, decoded on its own: for a sample, which reads a record or two. A null field is

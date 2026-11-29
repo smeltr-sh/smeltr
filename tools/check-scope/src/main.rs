@@ -2,7 +2,8 @@
 //! by side. `just check-all` runs every one and holds a merge to main, so a choice here that misses a test costs a
 //! round trip, never what reaches main.
 //!
-//! - Documents are read only by `tools/citations`.
+//! - Documents are read only by `tools/citations`, which runs on every change: a cited name resolves against the
+//!   whole tree, so a change to any file can leave a citation naming something that is gone.
 //! - A `src/` file picks its module's unit tests, the integration modules that name its module or share a word of
 //!   its name (`src/io/kafka.rs` picks `kafka_tests`), and the tests whose source names its path. One under
 //!   `src/bin/` picks the binaries' tests and the tests that launch the binary.
@@ -61,7 +62,6 @@ struct Plan {
     clippy: bool,
     frontend: bool,
     website: bool,
-    docs: bool,
     deny: bool,
     /// Report the breaking store steps since the last release, after every other check.
     breaking: bool,
@@ -88,6 +88,7 @@ impl Plan {
         if self.rust_all {
             jobs.push(job(&["check-rust"]));
         } else {
+            jobs.push(job(&["check-docs"]));
             jobs.push(job(&["fmt-check"]));
             if !self.tests.is_empty() {
                 let terms: Vec<String> = self.tests.iter().map(|t| format!("({t})")).collect();
@@ -101,7 +102,6 @@ impl Plan {
             (self.clippy, "clippy"),
             (self.frontend, "check-frontend"),
             (self.website, "website"),
-            (self.docs, "check-docs"),
             (self.deny, "deny"),
         ];
         jobs.extend(flags.iter().filter(|(on, _)| *on).map(|(_, r)| job(&[r])));
@@ -286,20 +286,17 @@ impl Tree {
                 return true;
             }
             plan.website = true;
-            plan.docs = true;
             plan.tests
                 .insert(Owner::Integration("website_reference_tests".into()).term().unwrap());
             why(plan, "the site and the tests that hold it to the engine");
             return true;
         }
         if path.starts_with("docs/") || path.ends_with(".md") || path == "LICENSE" {
-            plan.docs = true;
             why(plan, "the citation checks");
             return true;
         }
         if path.starts_with("gui-frontend/") {
             plan.frontend = true;
-            plan.docs = true;
             let mut readers = self.readers(path);
             if self.site_importers.contains(path) {
                 readers.push(Owner::Integration("gui_build_inputs_tests".into()));
@@ -611,16 +608,17 @@ mod tests {
     #[test]
     fn documents_alone_run_the_citation_checks() {
         let p = plan(&["docs/a.md", "README.md", "LICENSE"]);
-        assert!(p.docs && !p.all && !p.clippy && p.tests.is_empty());
+        assert!(!p.all && !p.clippy && p.tests.is_empty());
         assert_eq!(
             p.jobs(),
-            [vec!["fmt-check".to_string()], vec!["check-docs".to_string()]]
+            [vec!["check-docs".to_string()], vec!["fmt-check".to_string()]]
         );
     }
 
     #[test]
     fn a_source_file_picks_its_module_and_the_integration_modules_that_use_it() {
         let p = plan(&["src/io/kafka.rs"]);
+        assert!(p.jobs().contains(&vec!["check-docs".to_string()]));
         assert_eq!(
             p.tests.into_iter().collect::<Vec<_>>(),
             [
@@ -697,7 +695,7 @@ mod tests {
     #[test]
     fn the_gui_picks_its_checks_and_the_tests_that_read_it() {
         let p = plan(&["gui-frontend/src/stdlib.ts"]);
-        assert!(p.frontend && p.docs && !p.all);
+        assert!(p.frontend && !p.all);
         assert!(p.tests.contains("binary_id(=smeltr) & test(/^ops::stdfuncs::/)"));
         assert!(plan(&["gui-frontend/src/App.svelte"]).tests.is_empty());
     }
@@ -716,7 +714,7 @@ mod tests {
     fn the_site_runs_everything_only_where_the_gui_or_the_frontends_list_reads_it() {
         assert!(plan(&["website/src/lib/highlight/x.ts"]).all);
         let p = plan(&["website/src/routes/a.svelte"]);
-        assert!(p.website && p.docs && !p.all);
+        assert!(p.website && !p.all);
         assert!(
             p.tests
                 .contains("binary_id(=smeltr::integration) & test(/^website_reference_tests::/)")
@@ -730,6 +728,7 @@ mod tests {
         let p = plan(&["tools/frontends.json"]);
         assert!(p.rust_all && !p.deny);
         assert_eq!(p.jobs()[0], ["check-rust"]);
+        assert!(!p.jobs().contains(&vec!["check-docs".to_string()]));
     }
 
     #[test]

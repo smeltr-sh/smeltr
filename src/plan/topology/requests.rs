@@ -85,6 +85,7 @@ impl SourceMeta {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::error::ExceptionKind;
 
     /// A payload of `body`, sent as `content_type`.
     fn payload(body: &str, content_type: &str) -> SourceRecord {
