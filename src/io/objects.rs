@@ -54,8 +54,8 @@ use crate::core::column::DataType;
 use crate::format::json_scan::{Next, Reader};
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{
-    AssumedRole, AzureAccess, AzureCredential, AzureStore, Cloud, Compression, GcsAccess, GcsStore, ObjectFormat,
-    ObjectsDestinationConfig, Records, S3Access, S3Store, Tls,
+    AssumedRole, AzureAccess, AzureCredential, AzureStore, Cloud, Compression, DestinationConfig, GcsAccess, GcsStore,
+    ObjectFormat, ObjectsDestinationConfig, Records, S3Access, S3Store, Tls,
 };
 
 /// The placeholders a configured prefix may hold, each filled from the write time.
@@ -209,28 +209,29 @@ fn key_of(prefix: &str, id: &str, extension: &str) -> String {
     format!("{prefix}{id}.{extension}")
 }
 
-/// Opens `c` as a live destination, named `name` in its log lines, on an object store client and a runtime that it
-/// owns. `secrets` holds the credentials the client signs with. `records` is what each route writes, which the
-/// formats that write columns need.
+/// Opens destination `d` with its kind's settings `c`, on an object store client and a runtime that it owns; it names
+/// itself `d` in its log lines. `secrets` holds the credentials the client signs with. `records` is what
+/// each route writes, which the formats that write columns need.
 pub(crate) fn open(
     c: &ObjectsDestinationConfig,
-    name: &str,
+    d: &DestinationConfig,
     records: Option<&Records>,
     secrets: &HeldSecrets,
 ) -> Result<Box<dyn super::Destination>, IoError> {
     let runtime = runtime()?;
-    let store = store(c, secrets, &runtime)?;
+    let store = store(c, d, secrets, &runtime)?;
     Ok(Box::new(
-        destination(c, name, records, store, runtime).map_err(IoError::transient)?,
+        destination(c, d, records, store, runtime).map_err(IoError::transient)?,
     ))
 }
 
-/// An object store destination: the file destination writing `config`'s files into `store`, whose requests run on
-/// `runtime`. `records` is what a Parquet, Avro or CSV destination writes, route by route (`CompiledTopology::records`); a row from
-/// a route not in it is refused. The line formats write every route's rows alike and do not read it.
+/// Destination `d` with its kind's settings `config`: the file destination writing its files into `store`, whose
+/// requests run on `runtime`. `records` is what a Parquet, Avro or CSV destination writes, route by route
+/// (`CompiledTopology::records`); a row from a route not in it is refused. The line formats write every route's rows
+/// alike and do not read it.
 pub fn destination(
     config: &ObjectsDestinationConfig,
-    subject: &str,
+    d: &DestinationConfig,
     records: Option<&Records>,
     store: Arc<dyn ObjectStore>,
     runtime: Arc<tokio::runtime::Runtime>,
@@ -245,8 +246,8 @@ pub fn destination(
         commit_interval: config.file_interval,
         max_file_bytes: config.max_object_bytes,
         take_bytes: crate::io::files::TAKE_BYTES,
-        buffer_bytes: config.buffer_bytes,
-        stall_after: config.stall_after,
+        buffer_bytes: d.buffer_bytes,
+        stall_after: d.stall_after,
         attributes: attributes(
             content_type(&config.format, config.compression),
             config.storage_class.as_deref(),
@@ -256,7 +257,7 @@ pub fn destination(
     };
     FileDestination::new(
         cloud_name(&config.cloud),
-        subject,
+        &d.name,
         files,
         store,
         runtime,
@@ -368,21 +369,22 @@ pub fn runtime() -> Result<Arc<tokio::runtime::Runtime>, IoError> {
         .map_err(|e| IoError::transient(format!("object store: could not start its runtime: {e}")))
 }
 
-/// The bucket `config` names, signed with what it says to sign with. A credential this worker cannot obtain is an
-/// error here, never a client that silently signs with something else.
+/// The bucket `config` names, signed with what it says to sign with, over `d`'s TLS. A credential this worker cannot
+/// obtain is an error here, never a client that silently signs with something else.
 ///
 /// Every cloud goes through the one [`Connector`], so the same TLS, and plain HTTP only to an address the bundle
 /// names as http://.
 pub fn store(
     config: &ObjectsDestinationConfig,
+    d: &DestinationConfig,
     secrets: &HeldSecrets,
     runtime: &tokio::runtime::Runtime,
 ) -> Result<Arc<dyn ObjectStore>, IoError> {
     let connector = Connector {
-        tls: client_config(config.tls.as_ref(), secrets)?,
+        tls: client_config(d.tls.as_ref(), secrets)?,
     };
     let retry = object_store::RetryConfig {
-        retry_timeout: config.stall_after,
+        retry_timeout: d.stall_after,
         ..object_store::RetryConfig::default()
     };
     // Building does no I/O, but `object_store` expects to be inside a runtime when its client is made.

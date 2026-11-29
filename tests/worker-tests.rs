@@ -8,9 +8,10 @@ use std::sync::mpsc;
 use std::sync::{Arc, Once};
 use std::time::{Duration, Instant};
 
-use smeltr::format::encoding::Encoding;
-use smeltr::io::kafka::{KafkaDestination, KafkaSource};
-use smeltr::io::settings::{KafkaDestinationConfig, KafkaSourceConfig, StartPosition};
+use smeltr::io::kafka::KafkaSource;
+use smeltr::io::settings::{
+    DestinationConfig, DestinationKind, KafkaDestinationConfig, KafkaSourceConfig, StartPosition,
+};
 use smeltr::io::{Destination, OutgoingRecord, OwnedRecord, Source};
 use smeltr::leader::registry::Registry;
 use smeltr::leader::store::Store;
@@ -456,21 +457,20 @@ fn standalone_leader_runs_its_own_embedded_worker() {
     let bundle = passthrough_bundle(&brokers, &input_topic, &output_topic, &kafka_group);
     deploy_to_group(&data_dir, group_id, &bundle);
 
-    let mut dest = KafkaDestination::new(
-        &KafkaDestinationConfig {
-            payload: smeltr::plan::config::Payload::Record,
-            compression: smeltr::io::settings::Compression::None,
-            acks: smeltr::io::settings::Acks::All,
-            stall_after: std::time::Duration::from_secs(30),
-            brokers: brokers.clone(),
-            default_topic: input_topic,
-            service: smeltr::io::settings::KafkaService::Kafka,
-            tls: None,
-            buffer_bytes: 64 * 1024 * 1024,
-            props: Default::default(),
-            avro: None,
+    let mut dest = smeltr::io::kafka::KafkaDestination::new(
+        &DestinationConfig {
+            id: DestId::new(0),
+            ..crate::harness::destination(DestinationKind::Kafka(KafkaDestinationConfig {
+                payload: smeltr::plan::config::Payload::Record,
+                compression: smeltr::io::settings::Compression::None,
+                acks: smeltr::io::settings::Acks::All,
+                brokers: brokers.clone(),
+                default_topic: input_topic,
+                service: smeltr::io::settings::KafkaService::Kafka,
+                props: Default::default(),
+                avro: None,
+            }))
         },
-        DestId::new(0),
         kafka_metrics(),
         &Default::default(),
     )
@@ -481,12 +481,10 @@ fn standalone_leader_runs_its_own_embedded_worker() {
     let mut verify_source = KafkaSource::new(
         &KafkaSourceConfig {
             service: smeltr::io::settings::KafkaService::Kafka,
-            encoding: Encoding::Auto,
             fetch_bytes: 64 * 1024 * 1024,
             brokers,
             topics: vec![output_topic],
             group_id: unique("standalone-verify"),
-            tls: None,
             start: StartPosition::Earliest,
             stop: None,
             deployed_at: 0,
@@ -495,6 +493,7 @@ fn standalone_leader_runs_its_own_embedded_worker() {
             props: Default::default(),
             avro: None,
         },
+        None,
         &Default::default(),
     )
     .unwrap();
@@ -588,21 +587,20 @@ fn a_restarted_worker_runs_nothing_until_the_leader_answers() {
     // works at all before we ever pull the leader out from under it.
     let mut worker = spawn_worker(Some(enroll_code));
 
-    let mut dest = KafkaDestination::new(
-        &KafkaDestinationConfig {
-            payload: smeltr::plan::config::Payload::Record,
-            compression: smeltr::io::settings::Compression::None,
-            acks: smeltr::io::settings::Acks::All,
-            stall_after: std::time::Duration::from_secs(30),
-            brokers: brokers.clone(),
-            default_topic: input_topic.clone(),
-            service: smeltr::io::settings::KafkaService::Kafka,
-            tls: None,
-            buffer_bytes: 64 * 1024 * 1024,
-            props: Default::default(),
-            avro: None,
+    let mut dest = smeltr::io::kafka::KafkaDestination::new(
+        &DestinationConfig {
+            id: DestId::new(0),
+            ..crate::harness::destination(DestinationKind::Kafka(KafkaDestinationConfig {
+                payload: smeltr::plan::config::Payload::Record,
+                compression: smeltr::io::settings::Compression::None,
+                acks: smeltr::io::settings::Acks::All,
+                brokers: brokers.clone(),
+                default_topic: input_topic.clone(),
+                service: smeltr::io::settings::KafkaService::Kafka,
+                props: Default::default(),
+                avro: None,
+            }))
         },
-        DestId::new(0),
         kafka_metrics(),
         &Default::default(),
     )
@@ -613,12 +611,10 @@ fn a_restarted_worker_runs_nothing_until_the_leader_answers() {
     let mut verify_source = KafkaSource::new(
         &KafkaSourceConfig {
             service: smeltr::io::settings::KafkaService::Kafka,
-            encoding: Encoding::Auto,
             fetch_bytes: 64 * 1024 * 1024,
             brokers: brokers.clone(),
             topics: vec![output_topic.clone()],
             group_id: unique("offline-verify"),
-            tls: None,
             start: StartPosition::Earliest,
             stop: None,
             deployed_at: 0,
@@ -627,6 +623,7 @@ fn a_restarted_worker_runs_nothing_until_the_leader_answers() {
             props: Default::default(),
             avro: None,
         },
+        None,
         &Default::default(),
     )
     .unwrap();
@@ -775,21 +772,20 @@ fn a_revoked_worker_keeps_processing_records_after_revocation() {
     // own offline handling.
     std::thread::sleep(A_FEW_BEATS);
 
-    let mut dest = KafkaDestination::new(
-        &KafkaDestinationConfig {
-            payload: smeltr::plan::config::Payload::Record,
-            compression: smeltr::io::settings::Compression::None,
-            acks: smeltr::io::settings::Acks::All,
-            stall_after: std::time::Duration::from_secs(30),
-            brokers: brokers.clone(),
-            default_topic: input_topic,
-            service: smeltr::io::settings::KafkaService::Kafka,
-            tls: None,
-            buffer_bytes: 64 * 1024 * 1024,
-            props: Default::default(),
-            avro: None,
+    let mut dest = smeltr::io::kafka::KafkaDestination::new(
+        &DestinationConfig {
+            id: DestId::new(0),
+            ..crate::harness::destination(DestinationKind::Kafka(KafkaDestinationConfig {
+                payload: smeltr::plan::config::Payload::Record,
+                compression: smeltr::io::settings::Compression::None,
+                acks: smeltr::io::settings::Acks::All,
+                brokers: brokers.clone(),
+                default_topic: input_topic,
+                service: smeltr::io::settings::KafkaService::Kafka,
+                props: Default::default(),
+                avro: None,
+            }))
         },
-        DestId::new(0),
         kafka_metrics(),
         &Default::default(),
     )
@@ -800,12 +796,10 @@ fn a_revoked_worker_keeps_processing_records_after_revocation() {
     let mut verify_source = KafkaSource::new(
         &KafkaSourceConfig {
             service: smeltr::io::settings::KafkaService::Kafka,
-            encoding: Encoding::Auto,
             fetch_bytes: 64 * 1024 * 1024,
             brokers,
             topics: vec![output_topic],
             group_id: unique("revoke-verify"),
-            tls: None,
             start: StartPosition::Earliest,
             stop: None,
             deployed_at: 0,
@@ -814,6 +808,7 @@ fn a_revoked_worker_keeps_processing_records_after_revocation() {
             props: Default::default(),
             avro: None,
         },
+        None,
         &Default::default(),
     )
     .unwrap();

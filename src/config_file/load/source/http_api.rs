@@ -106,7 +106,7 @@ impl SourceSpec for HttpApiSourceDto {
         }
     }
 
-    fn to_kind(&self, of: &str) -> SourceKind {
+    fn to_kind(&self) -> SourceKind {
         let Self {
             unknown: _,
             url,
@@ -114,7 +114,7 @@ impl SourceSpec for HttpApiSourceDto {
             body,
             headers,
             credentials,
-            tls,
+            tls: _,
             framing,
             follow_links,
             since_param,
@@ -145,7 +145,6 @@ impl SourceSpec for HttpApiSourceDto {
                 }),
                 sign_in: to_app_sign_in(sign_in),
             })),
-            tls: to_tls(tls, of, Side::Client),
             poll_interval: Duration::from_secs(poll_interval_secs.0),
         })
     }

@@ -22,7 +22,8 @@ use super::{IoError, OwnedRecord, Payload};
 use crate::format::bytes_text::BytesForm;
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{
-    Compression, GzipLevel, HttpDestinationConfig, IgzipLevel, LogAnalyticsDestinationConfig, Newlines, RequestBody,
+    Compression, DestinationConfig, GzipLevel, HttpDestinationConfig, IgzipLevel, LogAnalyticsDestinationConfig,
+    Newlines, RequestBody,
 };
 
 /// One row as its request carries it.
@@ -70,25 +71,24 @@ impl Post {
     }
 }
 
-/// Opens `c` as a live destination, named `name` in its log lines and counting into `metrics` as destination `id`.
+/// Opens destination `d` with its kind's settings `c`; it names itself `d` in its log lines and counts into `metrics`
+/// as `d`.
 pub(crate) fn open(
     c: &HttpDestinationConfig,
-    id: crate::core::id::DestId,
-    name: &str,
+    d: &DestinationConfig,
     metrics: crate::metrics::MetricsHandle,
     secrets: &HeldSecrets,
 ) -> Result<Box<dyn super::Destination>, IoError> {
     let credentials = super::http::credential_headers("http destination", &c.credentials, secrets)?;
-    let config = super::http::agent_config(c.tls.as_ref(), secrets)?;
+    let config = super::http::agent_config(d.tls.as_ref(), secrets)?;
     let make = || transport(c, &credentials, &config);
-    Ok(Box::new(destination(c, make, "http", name, metrics, id)))
+    Ok(Box::new(destination(c, d, make, "http", metrics)))
 }
 
 /// [`open`] for Log Analytics: the same posts, each with an Entra access token.
 pub(crate) fn open_log_analytics(
     c: &LogAnalyticsDestinationConfig,
-    id: crate::core::id::DestId,
-    name: &str,
+    d: &DestinationConfig,
     metrics: crate::metrics::MetricsHandle,
     secrets: &HeldSecrets,
 ) -> Result<Box<dyn super::Destination>, IoError> {
@@ -97,40 +97,41 @@ pub(crate) fn open_log_analytics(
     let sign_in: super::http::SharedSignIn = Arc::new(crate::sync::Mutex::new(Box::new(super::entra::Entra::new(
         &c.sign_in, resource, secrets, what,
     )?)));
-    let config = super::http::agent_config(c.http.tls.as_ref(), secrets)?;
+    let config = super::http::agent_config(d.tls.as_ref(), secrets)?;
     let make = || transport(&c.http, &[], &config).signed_in(sign_in.clone());
-    Ok(Box::new(destination(&c.http, make, "logAnalytics", name, metrics, id)))
+    Ok(Box::new(destination(&c.http, d, make, "logAnalytics", metrics)))
 }
 
-/// The destination posting to `config`'s URL: as `name` in what it says of itself and as `subject` in its log lines,
-/// over the transports `make` makes ([`transport`], signed in where the service asks), counting into `metrics` as
-/// destination `id`.
+/// Destination `d` posting to `config`'s URL: as `name` in what it says of itself and as `d` in its log lines, over
+/// the transports `make` makes ([`transport`], signed in where the service asks), counting into `metrics` as `d`.
 fn destination(
     config: &HttpDestinationConfig,
+    d: &DestinationConfig,
     make: impl Fn() -> HttpTransport,
     name: &'static str,
-    subject: &str,
     metrics: crate::metrics::MetricsHandle,
-    id: crate::core::id::DestId,
 ) -> HttpDestination<Post, HttpTransport> {
-    destination_of(Post::new(config).named(name), config, make, subject, metrics, id)
+    destination_of(Post::new(config).named(name), config, d, make, metrics)
 }
 
-/// The destination speaking `protocol` to `config`'s URL, as [`destination`] makes one.
+/// Destination `d` speaking `protocol` to `config`'s URL, as [`destination`] makes one.
 pub(crate) fn destination_of<P: Protocol>(
     protocol: P,
     config: &HttpDestinationConfig,
+    d: &DestinationConfig,
     make: impl Fn() -> HttpTransport,
-    subject: &str,
     metrics: crate::metrics::MetricsHandle,
-    id: crate::core::id::DestId,
 ) -> HttpDestination<P, HttpTransport> {
     HttpDestinationBuilder::new(protocol)
-        .with_subject(subject)
-        .with_metrics(metrics, id)
+        .with_subject(&d.name)
+        .with_metrics(metrics, d.id)
         .with_max_request_bytes(config.max_request_bytes)
-        .with_stall_after(config.stall_after)
-        .with_senders_from(make, config.max_in_flight(), config.in_flight)
+        .with_stall_after(d.stall_after)
+        .with_senders_from(
+            make,
+            crate::io::settings::max_in_flight(d.buffer_bytes, config.max_request_bytes),
+            config.in_flight,
+        )
 }
 
 /// A transport to `config.url`, carrying its committed headers and `credentials`, each a header's name and its

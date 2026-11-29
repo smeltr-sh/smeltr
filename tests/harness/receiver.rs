@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use smeltr::io::secrets::HeldSecrets;
-use smeltr::io::settings::{ConnectionLimits, Receiver, ReceiverConfig, SecretRef, SourceKind};
+use smeltr::io::settings::{ConnectionLimits, Receiver, ReceiverConfig, SecretRef, SourceConfig, SourceKind};
 use smeltr::io::{CommitMap, Source, SourceRecord, TopicPartition, build_source};
 
 use crate::certs::{self, Authority, Issued};
@@ -357,7 +357,7 @@ pub fn configured(
     sender: &str,
     max_request_bytes: usize,
     pki: &Pki,
-) -> (ReceiverConfig, HeldSecrets) {
+) -> (SourceConfig, HeldSecrets) {
     let mut secrets = HeldSecrets::default();
     let stored: Vec<_> = (tokens.iter().enumerate())
         .map(|(i, token)| (format!("token{i}"), 1, token.clone()))
@@ -389,19 +389,30 @@ pub fn configured(
                 (format!("{sender}{i}"), reference)
             })
             .collect(),
-        tls,
         max_request_bytes,
         answer_after_delivery: true,
         connections: Default::default(),
     };
+    let config = SourceConfig {
+        tls,
+        ..crate::harness::source(SourceKind::Receiver(config))
+    };
     (config, secrets)
 }
 
+/// The receiver settings of `config`, which [`configured`] made a receiver.
+pub fn receiver_of(config: &mut SourceConfig) -> &mut ReceiverConfig {
+    let SourceKind::Receiver(receiver) = &mut config.kind else {
+        unreachable!("configured only makes a receiver")
+    };
+    receiver
+}
+
 /// `config` opened with `secrets`.
-pub fn opened(config: ReceiverConfig, secrets: &HeldSecrets) -> Box<dyn Source> {
+pub fn opened(config: SourceConfig, secrets: &HeldSecrets) -> Box<dyn Source> {
     let registry = Arc::new(smeltr::metrics::Metrics::new());
     let subjects = Arc::new(smeltr::metrics::Subjects::default());
-    build_source(&SourceKind::Receiver(config), &registry, &subjects, secrets, None).expect("opens")
+    build_source(&config, &registry, &subjects, secrets, None).expect("opens")
 }
 
 /// At least `n` records polled from `source`, waiting up to ten seconds for them.

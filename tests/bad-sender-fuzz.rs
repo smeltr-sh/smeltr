@@ -489,7 +489,7 @@ fn misbehaving_senders_never_get_a_record_invented_lost_or_taken_twice() {
         let tokens: Vec<String> = token.into_iter().map(String::from).collect();
         let (mut config, secrets) =
             receiver::configured(receiver_settings, listen, tls, &tokens, "sender", 1 << 20, &pki);
-        config.connections = limits;
+        receiver::receiver_of(&mut config).connections = limits;
         let mut source = receiver::opened(config, &secrets);
         let opening = kind.opening(token);
         let trusted = match tls {

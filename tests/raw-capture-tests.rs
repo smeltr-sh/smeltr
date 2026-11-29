@@ -12,7 +12,7 @@ use smeltr::io::framing::Framing;
 use smeltr::io::raw::{RawRead, RawTap};
 use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
-    HttpReceiverConfig, Receiver, ReceiverConfig, SocketReceiverConfig, SourceKind, Tls, Transport,
+    HttpReceiverConfig, Receiver, ReceiverConfig, SocketReceiverConfig, SourceConfig, SourceKind, Tls, Transport,
 };
 use smeltr::io::{Source, build_source};
 
@@ -65,46 +65,55 @@ impl Kept {
     }
 }
 
-fn syslog(listen: SocketAddr, transport: Transport, allow_from: &[&str], tls: Option<Tls>) -> ReceiverConfig {
-    ReceiverConfig {
+fn syslog(listen: SocketAddr, transport: Transport, allow_from: &[&str], tls: Option<Tls>) -> SourceConfig {
+    let receiver = ReceiverConfig {
         receiver: Receiver::Socket(SocketReceiverConfig {
             framing: smeltr::io::framing::Framing::Syslog(None),
             allow_from: allow_from.iter().map(|n| n.parse().unwrap()).collect(),
             transport,
-            ..Default::default()
         }),
         listen,
         tokens: Vec::new(),
-        tls,
         max_request_bytes: 1 << 16,
         answer_after_delivery: false,
         connections: Default::default(),
+    };
+    SourceConfig {
+        tls,
+        ..crate::harness::source(SourceKind::Receiver(receiver))
     }
 }
 
-fn http(listen: SocketAddr) -> ReceiverConfig {
-    ReceiverConfig {
+fn http(listen: SocketAddr) -> SourceConfig {
+    crate::harness::source(SourceKind::Receiver(ReceiverConfig {
         receiver: Receiver::Http(HttpReceiverConfig {
             path: "/ingest".into(),
             framing: Framing::Lines,
         }),
         listen,
         tokens: Vec::new(),
-        tls: None,
         max_request_bytes: 1 << 16,
         answer_after_delivery: false,
         connections: Default::default(),
-    }
+    }))
 }
 
 /// `config` opened as a deployment opens it, tapped by what is returned beside it.
-fn tapped(config: ReceiverConfig, secrets: &HeldSecrets) -> (Box<dyn Source>, Arc<Kept>) {
+fn tapped(config: SourceConfig, secrets: &HeldSecrets) -> (Box<dyn Source>, Arc<Kept>) {
     let registry = Arc::new(smeltr::metrics::Metrics::new());
     let subjects = Arc::new(smeltr::metrics::Subjects::default());
-    let mut source = build_source(&SourceKind::Receiver(config), &registry, &subjects, secrets, None).expect("opens");
+    let mut source = build_source(&config, &registry, &subjects, secrets, None).expect("opens");
     let kept = Arc::new(Kept::default());
     source.tap_raw(kept.clone());
     (source, kept)
+}
+
+/// The listener a capture opens for `config`.
+fn open_raw(config: &SourceConfig, secrets: &HeldSecrets) -> Result<Box<dyn Source>, smeltr::io::IoError> {
+    let SourceKind::Receiver(receiver) = &config.kind else {
+        panic!("{config:?} is not a receiver")
+    };
+    smeltr::io::receiver::open_raw(receiver, config.tls.as_ref(), secrets)
 }
 
 /// A TLS certificate for `localhost` under `authority`, held as the secret a [`Tls`] named "receiver" reads.
@@ -227,7 +236,7 @@ fn an_http_receiver_offers_the_request_as_written() {
 #[test]
 fn a_capture_listener_offers_what_arrives_and_answers_nothing() {
     let at = free_loopback();
-    let mut source = smeltr::io::receiver::open_raw(&http(at), &HeldSecrets::default()).expect("listens");
+    let mut source = open_raw(&http(at), &HeldSecrets::default()).expect("listens");
     let kept = Arc::new(Kept::default());
     source.tap_raw(kept.clone());
     let request = b"POST /ingest HTTP/1.1\r\nHost: receiver\r\nContent-Length: 2\r\n\r\nhi";
@@ -257,7 +266,7 @@ fn a_capture_listener_is_refused_a_port_a_receiver_holds() {
         let at = free_loopback();
         let config = syslog(at, transport, &[], None);
         let (_source, _kept) = tapped(config.clone(), &HeldSecrets::default());
-        let refused = smeltr::io::receiver::open_raw(&config, &HeldSecrets::default());
+        let refused = open_raw(&config, &HeldSecrets::default());
         assert!(refused.is_err(), "{transport:?} was shared");
     }
 }
