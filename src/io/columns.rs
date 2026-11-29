@@ -405,10 +405,10 @@ impl SourceMeta {
 }
 
 impl SourceMeta {
-    /// `payloads` as the records they hold, where this source's payloads are requests and these are payloads rather
-    /// than a sample's records: those records, their rows of one chunk, each filed under its resource and scope where
-    /// its protocol has them; each one's payload; and what was noted. A payload that does not decode is one record of
-    /// nulls, noted `Unparsable` with why.
+    /// The records `payloads` hold, for a source whose payloads are requests; `None` for any other. Returns the
+    /// records, their rows in one chunk, each filed under its resource and scope where its protocol has them; each
+    /// record's payload, by its place in `payloads`; and what was noted. A payload that does not decode is one record
+    /// of nulls, noted `Unparsable` with why.
     pub fn decode_requests(
         &self,
         payloads: &[crate::io::SourceRecord],
@@ -1304,8 +1304,8 @@ mod tests {
         }
     }
 
-    /// Each request decodes into its records, each filed under its own resource and named by its payload; one that
-    /// does not decode is one record that says why.
+    /// Each request decodes into its records, each filed under its own resource, and each record's payload is its
+    /// request's place in the batch; one that does not decode is one record that says why.
     #[test]
     fn each_request_decodes_into_its_records_filed_under_their_resources() {
         let resource = |r| {
@@ -1334,6 +1334,35 @@ mod tests {
         decoded.batch.reclaim(&mut pool);
     }
 
+    /// An export sent as no type OTLP takes, or with none, is one record that says which.
+    #[test]
+    fn an_export_of_no_type_otlp_takes_says_what_it_was_sent_as() {
+        let meta = SourceMeta::OTLP_LOGS;
+        let mut pool = crate::core::buffer::BufferPool::new();
+        let mut untyped = payload("{}", "text/plain");
+        let sent = [payload("{}", "text/plain"), {
+            untyped.headers = None;
+            untyped
+        }];
+        let decoded = meta.decode(&sent, None::<&[&str]>, None, None, &mut pool);
+        let why: Vec<_> = decoded
+            .noted
+            .iter()
+            .map(|(row, _, _, why)| (*row, why.clone()))
+            .collect();
+        assert_eq!(
+            why,
+            [
+                (
+                    0,
+                    Some("an export is sent as text/plain, which is none OTLP takes".to_string())
+                ),
+                (1, Some("an export is sent with no content type".to_string())),
+            ]
+        );
+        decoded.batch.reclaim(&mut pool);
+    }
+
     #[test]
     fn a_remote_write_request_that_does_not_decode_is_one_record_that_says_why() {
         let sent = payload("\u{ff}", "application/x-protobuf");
@@ -1350,7 +1379,7 @@ mod tests {
 
     /// A data point's arrays and structs are columns of their declared types, holding what the decoder wrote.
     #[test]
-    fn a_metric_point_s_arrays_and_structs_are_typed_columns() {
+    fn a_metric_points_arrays_and_structs_are_typed_columns() {
         use crate::core::column::DataType;
         let body = r#"{"resourceMetrics": [{"scopeMetrics": [{"metrics": [
             {"name": "h", "histogram": {"dataPoints": [{"bucketCounts": ["1", "2"], "explicitBounds": [1.5]}]}},

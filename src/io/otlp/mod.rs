@@ -164,13 +164,13 @@ pub enum Cell {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Row(pub Vec<Option<Cell>>);
 
-/// The records a batch's requests hold, in one chunk.
+/// The records a batch of requests holds, in one chunk.
 pub(crate) struct Decoded {
     /// Their rows, each filed under its resource and scope where its protocol files records.
     pub(crate) chunk: crate::io::RecordChunk,
-    /// Each record's request, ascending.
+    /// Each record's request, by its place in the batch, ascending.
     pub(crate) payload: Vec<u32>,
-    /// Each record of nulls that stands for a request that did not read, and why.
+    /// Each record of nulls that stands for a request that did not read, by its row, and why.
     pub(crate) unread: Vec<(u32, String)>,
 }
 
@@ -182,8 +182,10 @@ pub(crate) fn decode<'r>(
     pool: &mut BufferPool,
 ) -> Decoded {
     decode_each(fields, requests, true, pool, |body, content_type, push| {
-        let encoding = Encoding::of(content_type)
-            .ok_or_else(|| format!("an export is not sent as {}", content_type.unwrap_or("nothing")))?;
+        let encoding = Encoding::of(content_type).ok_or_else(|| match content_type {
+            Some(content_type) => format!("an export is sent as {content_type}, which is none OTLP takes"),
+            None => "an export is sent with no content type".to_string(),
+        })?;
         let mut export = Export::read(signal, encoding, body, crate::io::receiver::INBOX_BYTES)?;
         while let Some((row, under)) = export.next_record() {
             push(&row, Some(under));
@@ -192,9 +194,9 @@ pub(crate) fn decode<'r>(
     })
 }
 
-/// `requests` decoded into records of `fields` by `read`, which pushes each record a body holds, with what it is
-/// filed under where `files`, or says why the body does not read. A body that does not read is one record of nulls.
-/// A request reads within what a receiver's inbox holds, as no request it took is larger.
+/// `requests` decoded into records of `fields` by `read`. `read` pushes each record a body holds, with what it is
+/// filed under when `files`, or says why the body does not read. A body that does not read is one record of nulls. A
+/// request is read within `INBOX_BYTES`, the most a receiver takes in one.
 pub(crate) fn decode_each<'r>(
     fields: &[(Entry, DataType)],
     requests: impl Iterator<Item = (&'r [u8], Option<&'r str>)>,
@@ -203,7 +205,7 @@ pub(crate) fn decode_each<'r>(
     mut read: impl FnMut(&[u8], Option<&str>, &mut dyn FnMut(&Row, Option<Arc<Filed>>)) -> Result<(), String>,
 ) -> Decoded {
     // A request's records copy what they share, as a series' labels into each of its samples, so they may hold far
-    // more than the request: they are held to the budget as they are made.
+    // more than the request: they are counted against the budget as they are made.
     let _scratch = crate::core::buffer::Scratch::begin(pool.budget());
     let mut rows = Columns::new(fields, pool);
     let (mut filed, mut payload, mut unread) = (Vec::new(), Vec::new(), Vec::new());
@@ -254,7 +256,7 @@ impl Columns {
         self.rows
     }
 
-    /// Writes `row` as the next row. Unwinds with `OverBudget` where `pool`'s budget refuses what it holds.
+    /// Writes `row` as the next row. Unwinds with `OverBudget` where `pool`'s budget refuses the room the columns need.
     pub(crate) fn push(&mut self, row: &Row, pool: &mut BufferPool) {
         for ((b, time), cell) in self.builders.iter_mut().zip(&row.0) {
             let tag;
@@ -289,7 +291,7 @@ impl Columns {
         (self.builders.into_iter())
             .map(|(b, _)| {
                 let (column, failed) = b.finish(self.rows, pool);
-                // Each decoder writes its signal's record's types.
+                // Each decoder writes cells of the types its signal's record declares.
                 assert!(failed.is_empty(), "a row's cell is not its field's type: {failed:?}");
                 column
             })
