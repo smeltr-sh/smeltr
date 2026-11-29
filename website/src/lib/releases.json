@@ -78,6 +78,10 @@
           {
             "text": "In the editor's Save or download menu, Save output as sample keeps only the fields and rows on screen, and Download output keeps every field.",
             "prs": [947]
+          },
+          {
+            "text": "`decode(b, encoding)` now marks the row `InvalidUtf8` when it replaces a byte that does not decode, and `GuessedEncoding` when `\"auto\"` guesses the text encoding, as a source's `encoding` does.",
+            "prs": [1028]
           }
         ]
       },
@@ -189,6 +193,10 @@
           {
             "text": "A Splunk HEC destination with `endpoint` set to `event` sends a record's `_raw` as the event and its other fields as indexed fields, nested ones under dotted names. `_time`, `host`, `source` and `sourcetype` set those as before. It sent the whole record as the event, as JSON, with no indexed fields. A record with no `_raw`, or a blank one, is sent as the event `{}` with its fields.",
             "prs": [1089]
+          },
+          {
+            "text": "An object source reading Avro files now keeps a file's schema only until that file's records are delivered, so reading many files with different schemas no longer grows memory.",
+            "prs": [1027]
           }
         ]
       },
