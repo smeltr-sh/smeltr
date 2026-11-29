@@ -37,6 +37,7 @@ use smeltr::leader::sessions::{Due, Grant};
 use smeltr::leader::store::{Actor, OidcSignIn, SecretSave, Store, StoreError};
 use smeltr::leader::{accounts, blocking};
 
+use crate::auth_api::bounded;
 use crate::gate::{Auth, store_unavailable_because};
 
 pub const ENABLED_KEY: &str = "oidc.enabled";
@@ -822,16 +823,6 @@ fn fit_login(claims: &oidc::Claims) -> Option<String> {
 fn unprintable(c: char) -> bool {
     c.is_control()
         || matches!(c, '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}')
-}
-
-/// Text a caller chose, short enough for a log line or an audit row.
-fn bounded(text: &str) -> String {
-    const MOST: usize = 64;
-    if text.len() <= MOST {
-        return text.to_string();
-    }
-    let cut = (0..=MOST).rev().find(|i| text.is_char_boundary(*i)).unwrap_or(0);
-    format!("{}...", &text[..cut])
 }
 
 // -- settings -----------------------------------------------------------------
