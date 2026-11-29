@@ -510,7 +510,7 @@ fn check_loaded(draw: &Draw, loaded: &DestinationConfig, named: &[SecretRef]) ->
     let s = |key: &str| d.get(key).and_then(Value::as_str).map(str::trim);
     let url = format!("{}{}", s("endpoint").unwrap().trim_end_matches('/'), target_of(d));
     let h = &c.http;
-    expect("url", url, h.url.clone());
+    expect("url", url, h.address.url.clone());
     expect("body", format!("{:?}", RequestBody::JsonArray), format!("{:?}", h.body));
     expect("payload", format!("{:?}", Payload::Record), format!("{:?}", h.payload));
     expect(
