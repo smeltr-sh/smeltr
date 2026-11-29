@@ -13,15 +13,13 @@
 //! and a row with a value that does not convert is refused. A cell is quoted, its quotes doubled, when it holds a comma, a quote or a
 //! line break (RFC 4180). Lines end in `\n`.
 
-use std::borrow::Cow;
-
 use super::OwnedRecord;
 use super::files::{FileEncoder, FileFormat, FileRow, Partition, admit_line};
 use super::lines;
 use super::parquet::{REST, at};
-use crate::core::column::{DataType, Scalar};
-use crate::format::json::{write_json_string, write_scalar};
-use crate::format::row_value::{Converted, Read, RowValue, unclaimed_json};
+use crate::core::column::DataType;
+use crate::format::json::write_json_string;
+use crate::format::row_value::{LeafValue, Read, RowValue};
 use crate::io::settings::Compression;
 use crate::plan::config::Payload;
 
@@ -140,15 +138,10 @@ impl Cells<'_> {
         value: Option<RowValue>,
         path: &str,
     ) -> Result<(), String> {
-        let members = match value.map(RowValue::read) {
-            Some(Read::Object(members)) => members,
-            None | Some(Read::Null) => Vec::new(),
-            Some(_) => return Err(value.expect("read").refused(path, "struct")),
-        };
-        let member = |name: &str| (members.iter().find(|(key, _)| key == name)).map(|(_, v)| *v);
+        let members = value.map(|v| v.members(path)).transpose()?.unwrap_or_default();
         for (name, ty) in fields {
             let path = at(path, name);
-            let v = member(name).filter(|v| !v.is_null());
+            let v = members.get(name).filter(|v| !v.is_null());
             match ty {
                 DataType::Struct(inner, inner_open) => Cells {
                     now: self.now,
@@ -166,7 +159,7 @@ impl Cells<'_> {
         }
         if open {
             self.separate();
-            if let Some(rest) = unclaimed_json(&members, |key| fields.iter().any(|(name, _)| name == key)) {
+            if let Some(rest) = members.rest(fields) {
                 write_cell(&rest, self.out);
             }
         }
@@ -184,60 +177,27 @@ impl Cells<'_> {
 fn leaf_cell(ty: &DataType, value: RowValue, path: &str, now: i64, out: &mut Vec<u8>) -> Result<(), String> {
     match ty {
         DataType::Null => {}
-        DataType::Str => match text(value, path, now)?.as_ref() {
-            "" => out.extend_from_slice(b"\"\""),
-            text => write_cell(text.as_bytes(), out),
-        },
         DataType::Variant | DataType::Array(_) => {
             let mut json = Vec::new();
             write_json(ty, value, path, now, &mut json)?;
             write_cell(&json, out);
         }
-        // A number, a time, `true` or base64 holds nothing a cell quotes, and a time or base64 sheds JSON's.
-        _ => {
-            let mut json = Vec::new();
-            write_scalar(&scalar(ty, value, path, now)?, &mut json);
-            let bare = json
-                .strip_prefix(b"\"")
-                .and_then(|j| j.strip_suffix(b"\""))
-                .unwrap_or(&json);
-            out.extend_from_slice(bare);
-        }
+        _ => match value.leaf(ty, path, now)? {
+            LeafValue::Str(text) if text.is_empty() => out.extend_from_slice(b"\"\""),
+            LeafValue::Str(text) => write_cell(text.as_bytes(), out),
+            // A number, a time, `true` or base64 holds nothing a cell quotes, and a time or base64 sheds JSON's.
+            leaf => {
+                let mut json = Vec::new();
+                leaf.write_json(&mut json);
+                let bare = json
+                    .strip_prefix(b"\"")
+                    .and_then(|j| j.strip_suffix(b"\""))
+                    .unwrap_or(&json);
+                out.extend_from_slice(bare);
+            }
+        },
     }
     Ok(())
-}
-
-/// `value` as a `str`, converted if it is of another type.
-fn text<'r>(value: RowValue<'r>, path: &str, now: i64) -> Result<Cow<'r, str>, String> {
-    match value.read() {
-        Read::Str(s) => Ok(s),
-        read => match read.converted(&DataType::Str, now) {
-            Some(Converted::Str(s)) => Ok(Cow::Owned(s)),
-            _ => Err(value.refused(path, "str")),
-        },
-    }
-}
-
-/// `value` as a scalar of `ty`, a type that is neither a string, a variant, an array nor a struct.
-fn scalar(ty: &DataType, value: RowValue, path: &str, now: i64) -> Result<Scalar, String> {
-    let read = value.read();
-    Ok(match (ty, read) {
-        (DataType::Bool, Read::Bool(b)) => Scalar::Bool(b),
-        (DataType::I64, Read::I64(n) | Read::Duration(n)) => Scalar::I64(n),
-        (DataType::Duration, Read::I64(n) | Read::Duration(n)) => Scalar::Duration(n),
-        (DataType::F64, Read::F64(f)) => Scalar::F64(f),
-        (DataType::DateTime, Read::DateTime(t)) => Scalar::DateTime(t),
-        (DataType::Bytes, Read::Bytes(b)) => Scalar::Bytes(b.to_vec()),
-        (DataType::Bytes, _) => return Err(value.refused(path, "bytes")),
-        (_, read) => match (ty, read.converted(ty, now)) {
-            (DataType::Bool, Some(Converted::Bool(b))) => Scalar::Bool(b),
-            (DataType::I64, Some(Converted::I64(n))) => Scalar::I64(n),
-            (DataType::Duration, Some(Converted::I64(n))) => Scalar::Duration(n),
-            (DataType::F64, Some(Converted::F64(f))) => Scalar::F64(f),
-            (DataType::DateTime, Some(Converted::DateTime(t))) => Scalar::DateTime(t),
-            _ => return Err(value.refused(path, &ty.to_string())),
-        },
-    })
 }
 
 /// `value` as JSON of type `ty`, each value converted as a leaf's is. A null field of a struct is left out, as the JSON
@@ -252,7 +212,6 @@ fn write_json(ty: &DataType, value: RowValue, path: &str, now: i64, out: &mut Ve
         DataType::Variant => {
             value.write_json(out);
         }
-        DataType::Str => write_json_string(text(value, path, now)?.as_bytes(), out),
         DataType::Array(element) => {
             let Read::Array(items) = value.read() else {
                 return Err(value.refused(path, "array"));
@@ -267,13 +226,11 @@ fn write_json(ty: &DataType, value: RowValue, path: &str, now: i64, out: &mut Ve
             out.push(b']');
         }
         DataType::Struct(fields, open) => {
-            let Read::Object(members) = value.read() else {
-                return Err(value.refused(path, "struct"));
-            };
+            let members = value.members(path)?;
             out.push(b'{');
             let mut first = true;
             for (name, t) in fields {
-                let Some(v) = (members.iter().find(|(key, _)| key == name)).map(|(_, v)| *v) else {
+                let Some(v) = members.get(name) else {
                     continue;
                 };
                 if v.is_null() {
@@ -287,7 +244,7 @@ fn write_json(ty: &DataType, value: RowValue, path: &str, now: i64, out: &mut Ve
                 write_json(t, v, &at(path, name), now, out)?;
             }
             // The unclaimed keys join the struct's own members.
-            if *open && let Some(rest) = unclaimed_json(&members, |key| fields.iter().any(|(name, _)| name == key)) {
+            if *open && let Some(rest) = members.rest(fields) {
                 if !first {
                     out.push(b',');
                 }
@@ -296,7 +253,7 @@ fn write_json(ty: &DataType, value: RowValue, path: &str, now: i64, out: &mut Ve
             out.push(b'}');
         }
         _ => {
-            write_scalar(&scalar(ty, value, path, now)?, out);
+            value.leaf(ty, path, now)?.write_json(out);
         }
     }
     Ok(())

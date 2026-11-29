@@ -61,66 +61,72 @@ impl<'r> Read<'r> {
     }
 }
 
-/// A value of another type, converted to the record's type.
-pub(crate) enum Converted {
+/// A value written as a leaf of the record, of the leaf's own type: a bool, an `i64`, an `f64`, a string, bytes, a
+/// datetime or a duration.
+pub(crate) enum LeafValue<'r> {
     Bool(bool),
     I64(i64),
     F64(f64),
+    Str(Cow<'r, str>),
+    Bytes(&'r [u8]),
+    /// Microseconds since the epoch.
     DateTime(i64),
-    Str(String),
+    /// Microseconds.
+    Duration(i64),
 }
 
-impl Read<'_> {
-    /// This value as `ty` by the declared-type table (`format::typed::encode_as`), as a declared field converts it.
-    /// `None` where it does not convert. A time in text with no year takes its year from `now`.
-    pub(crate) fn converted(&self, ty: &DataType, now: i64) -> Option<Converted> {
-        use crate::format::tag::Tag;
-        let tag = match self {
-            Read::Bool(b) => Tag::Bool(*b),
-            Read::I64(n) => Tag::I64(*n),
-            Read::F64(f) => Tag::F64(*f),
-            Read::Str(s) => Tag::Str(Cow::Borrowed(s)),
-            Read::DateTime(t) => Tag::DateTime(*t),
-            Read::Duration(d) => Tag::Duration(*d),
-            Read::Bytes(_) | Read::Array(_) | Read::Object(_) | Read::Null => return None,
-        };
-        let mut encoded = Vec::new();
-        if !crate::format::typed::encode_as(&tag, ty, &mut 0, now, &mut encoded) {
-            return None;
+impl LeafValue<'_> {
+    /// Writes it as the record's JSON shows it. Returns `false`, having written nothing, for a float JSON cannot hold.
+    pub(crate) fn write_json(&self, out: &mut Vec<u8>) -> bool {
+        use crate::format::json;
+        match self {
+            LeafValue::Bool(b) => json::write_scalar(&Scalar::Bool(*b), out),
+            LeafValue::I64(n) => json::write_scalar(&Scalar::I64(*n), out),
+            LeafValue::F64(f) => json::write_scalar(&Scalar::F64(*f), out),
+            LeafValue::DateTime(t) => json::write_scalar(&Scalar::DateTime(*t), out),
+            LeafValue::Duration(d) => json::write_scalar(&Scalar::Duration(*d), out),
+            LeafValue::Str(s) => {
+                json::write_json_string(s.as_bytes(), out);
+                true
+            }
+            LeafValue::Bytes(b) => {
+                json::write_base64_string(b, out);
+                true
+            }
         }
-        Some(match variant::read(Encoded::check(&encoded)) {
-            Value::Bool(b) => Converted::Bool(b),
-            Value::I64(n) => Converted::I64(n),
-            Value::F64(f) => Converted::F64(f),
-            Value::DateTime(t) => Converted::DateTime(t),
-            Value::Str(s) => Converted::Str(s.to_string()),
-            _ => return None,
+    }
+}
+
+/// An object's members with their values, in the JSON's order: how a row holds a struct of the record.
+#[derive(Default)]
+pub(crate) struct Members<'r>(Vec<(Cow<'r, str>, RowValue<'r>)>);
+
+impl<'r> Members<'r> {
+    /// The value of the member named `name`, or `None` if there is none.
+    pub(crate) fn get(&self, name: &str) -> Option<RowValue<'r>> {
+        (self.0.iter().find(|(key, _)| key == name)).map(|(_, v)| *v)
+    }
+
+    /// The members that no field of `fields` names, as one JSON object in their order: the `rest` of an open struct.
+    /// `None` when no such member has a value.
+    pub(crate) fn rest<T>(&self, fields: &[(String, T)]) -> Option<Vec<u8>> {
+        let mut out = vec![b'{'];
+        for (key, v) in (self.0.iter()).filter(|(key, _)| !fields.iter().any(|(name, _)| name == key)) {
+            let before = out.len();
+            if out.len() > 1 {
+                out.push(b',');
+            }
+            crate::format::json::write_json_string(key.as_bytes(), &mut out);
+            out.push(b':');
+            if !v.write_json(&mut out) {
+                out.truncate(before);
+            }
+        }
+        (out.len() > 1).then(|| {
+            out.push(b'}');
+            out
         })
     }
-}
-
-/// The members of an open object that `claims` does not name, as one JSON object, in their order. `None` when none
-/// holds a value.
-pub(crate) fn unclaimed_json(
-    members: &[(Cow<'_, str>, RowValue<'_>)],
-    claims: impl Fn(&str) -> bool,
-) -> Option<Vec<u8>> {
-    let mut out = vec![b'{'];
-    for (key, v) in members.iter().filter(|(key, _)| !claims(key)) {
-        let before = out.len();
-        if out.len() > 1 {
-            out.push(b',');
-        }
-        crate::format::json::write_json_string(key.as_bytes(), &mut out);
-        out.push(b':');
-        if !v.write_json(&mut out) {
-            out.truncate(before);
-        }
-    }
-    (out.len() > 1).then(|| {
-        out.push(b'}');
-        out
-    })
 }
 
 impl<'r> RecordView<'r> {
@@ -175,6 +181,53 @@ impl<'r> RowValue<'r> {
             "{what} is {}, which does not convert to {ty}",
             String::from_utf8_lossy(&text)
         )
+    }
+
+    /// This value as a struct's members, empty for a null. An error at `path` if it is not an object.
+    pub(crate) fn members(self, path: &str) -> Result<Members<'r>, String> {
+        match self.read() {
+            Read::Object(members) => Ok(Members(members)),
+            Read::Null => Ok(Members::default()),
+            _ => Err(self.refused(path, "struct")),
+        }
+    }
+
+    /// This value as a leaf of type `ty` (`LeafValue`): as it is when it is of `ty`, else converted by the
+    /// declared-type table (`format::typed::encode_as`), as a declared field converts it. An error at `path` if it does
+    /// not convert. A datetime in text with no year takes its year from `now`.
+    pub(crate) fn leaf(self, ty: &DataType, path: &str, now: i64) -> Result<LeafValue<'r>, String> {
+        use crate::format::tag::Tag;
+        let tag = match (ty, self.read()) {
+            (DataType::Bool, Read::Bool(b)) => return Ok(LeafValue::Bool(b)),
+            (DataType::I64, Read::I64(n) | Read::Duration(n)) => return Ok(LeafValue::I64(n)),
+            (DataType::Duration, Read::I64(n) | Read::Duration(n)) => return Ok(LeafValue::Duration(n)),
+            (DataType::F64, Read::F64(f)) => return Ok(LeafValue::F64(f)),
+            (DataType::DateTime, Read::DateTime(t)) => return Ok(LeafValue::DateTime(t)),
+            (DataType::Str, Read::Str(s)) => return Ok(LeafValue::Str(s)),
+            (DataType::Bytes, Read::Bytes(b)) => return Ok(LeafValue::Bytes(b)),
+            (_, Read::Bool(b)) => Tag::Bool(b),
+            (_, Read::I64(n)) => Tag::I64(n),
+            (_, Read::F64(f)) => Tag::F64(f),
+            (_, Read::Str(s)) => Tag::Str(s),
+            (_, Read::DateTime(t)) => Tag::DateTime(t),
+            (_, Read::Duration(d)) => Tag::Duration(d),
+            (_, Read::Bytes(_) | Read::Array(_) | Read::Object(_) | Read::Null) => {
+                return Err(self.refused(path, &ty.to_string()));
+            }
+        };
+        let mut encoded = Vec::new();
+        if !crate::format::typed::encode_as(&tag, ty, &mut 0, now, &mut encoded) {
+            return Err(self.refused(path, &ty.to_string()));
+        }
+        Ok(match (ty, variant::read(Encoded::check(&encoded))) {
+            (DataType::Bool, Value::Bool(b)) => LeafValue::Bool(b),
+            (DataType::I64, Value::I64(n)) => LeafValue::I64(n),
+            (DataType::Duration, Value::I64(n) | Value::Duration(n)) => LeafValue::Duration(n),
+            (DataType::F64, Value::F64(f)) => LeafValue::F64(f),
+            (DataType::DateTime, Value::DateTime(t)) => LeafValue::DateTime(t),
+            (DataType::Str, Value::Str(s)) => LeafValue::Str(Cow::Owned(s.to_string())),
+            _ => return Err(self.refused(path, &ty.to_string())),
+        })
     }
 
     /// Whether it reads as no value, found without reading the members of an object.
