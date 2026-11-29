@@ -8,6 +8,7 @@ use crate::core::variant::EncodedBuf;
 use crate::plan::compile::ingest_fields;
 use crate::plan::fields::{Entry, Format, SOURCE_BYTES, SourceMeta, TOPIC_FIELDS};
 
+mod requests;
 mod stored;
 
 /// The bucket and key an SQS/S3 record's topic, `bucket/key`, names.
@@ -308,7 +309,7 @@ impl SourceMeta {
 
     /// Notes row `row`'s payload that did not read, and why, or each value of its that is not its field's type, by
     /// the field's index, as the payload spelled it.
-    fn note_read<'v>(
+    pub(super) fn note_read<'v>(
         &self,
         noted: &mut Vec<Noted>,
         row: u32,
@@ -330,7 +331,7 @@ impl SourceMeta {
 }
 
 /// The slot of the record's field `field`.
-fn record_slot(field: usize) -> crate::core::id::SlotId {
+pub(super) fn record_slot(field: usize) -> crate::core::id::SlotId {
     crate::core::id::SlotId::at(crate::core::batch::PREFIX_SLOTS + field)
 }
 
@@ -369,6 +370,11 @@ impl SourceMeta {
         pool: &mut crate::core::buffer::BufferPool,
     ) -> DecodedBatch {
         let (writers, of) = (writers.cloned(), writers.map(|w| &**w));
+        let (held, payload, mut noted) = match self.decode_requests(records, pool) {
+            Some((held, payload, noted)) => (Some(held), payload, noted),
+            None => (None, (0..records.len() as u32).collect(), Vec::new()),
+        };
+        let records = held.as_deref().unwrap_or(records);
         let rows = records.len();
         let layout: Vec<DataType> = ingest_fields(self).into_iter().map(|(_, t)| t).collect();
         let mut batch = Batch::new(&layout, rows, 0);
@@ -386,14 +392,15 @@ impl SourceMeta {
                 |row, kind| repairs.push((row as u32, kind)),
             ),
         });
-        let (noted, writer) = self.ingest(&mut batch, records, raw, of, source, pool);
+        let (ingested, writer) = self.ingest(&mut batch, records, raw, of, source, pool);
+        noted.extend(ingested);
         DecodedBatch {
             batch,
             noted,
             repairs,
             writers,
             writer,
-            payload: (0..rows as u32).collect(),
+            payload,
         }
     }
 }
@@ -562,12 +569,12 @@ fn var_column<'a>(
 
 /// What `record` is filed under at `key` (`io::hec::Filed`), which its source carries as a header, or its chunk for
 /// every record of it.
-fn filed<'a>(record: &'a crate::io::SourceRecord, key: &str) -> Option<&'a [u8]> {
+pub(super) fn filed<'a>(record: &'a crate::io::SourceRecord, key: &str) -> Option<&'a [u8]> {
     filed_at(
         record
             .headers
             .as_deref()
-            .or_else(|| record.chunk.filed().map(Vec::as_slice))?,
+            .or_else(|| record.chunk.filed(record.row as usize).map(|f| f.as_slice()))?,
         key,
     )
 }
@@ -576,12 +583,17 @@ fn filed_at<'a>(filed: &'a [(String, Vec<u8>)], key: &str) -> Option<&'a [u8]> {
     filed.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_slice())
 }
 
-/// What every record of `records` is filed under, where they share one chunk that carries it for them all. Each
-/// value of it is then one column's every row.
+/// What every record of `records` is filed under, where their chunks carry one value for them all. Each value of it
+/// is then one column's every row.
 fn shared_filed(records: &[crate::io::SourceRecord]) -> Option<&[(String, Vec<u8>)]> {
-    let first = records.first()?;
-    let shared = (records.iter()).all(|r| r.headers.is_none() && std::sync::Arc::ptr_eq(&r.chunk, &first.chunk));
-    shared.then(|| first.chunk.filed().map(Vec::as_slice)).flatten()
+    let filed = records.first()?.chunk.filed(records[0].row as usize)?;
+    let shared = (records.iter()).all(|r| {
+        r.headers.is_none()
+            && r.chunk
+                .filed(r.row as usize)
+                .is_some_and(|f| std::sync::Arc::ptr_eq(f, filed))
+    });
+    shared.then_some(filed.as_slice())
 }
 
 /// Each record's headers as one variant object. A record with none is an empty object, so a read of a header it

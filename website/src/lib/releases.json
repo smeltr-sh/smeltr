@@ -59,6 +59,14 @@
             "prs": [1062]
           },
           {
+            "text": "A Prometheus remote-write receiver answers 202 instead of 204. Its answer to a 2.0 request no longer carries the `X-Prometheus-Remote-Write-*-Written` headers that count the samples, histograms and exemplars written, because the request is decoded after it is answered. A client that reads those counts no longer gets them.",
+            "prs": [1039]
+          },
+          {
+            "text": "OTLP and Prometheus receivers: a request whose body does not decode is now accepted. Before, it was answered 400. It becomes one record with an `Unparsable` exception, and Routes → Exceptions → `Unparsable` decides what happens to it. A request too large to decode is still refused with 413.",
+            "prs": [1039]
+          },
+          {
             "text": "HTTP receivers and HTTP API sources: a new `encoding` setting, `auto` by default, reads some bodies and answers differently than before. One with a UTF-16 byte-order mark or NUL bytes in a UTF-16 pattern is read as UTF-16, and one that is otherwise not UTF-8 is read as Windows-1252 and marked `GuessedEncoding`. Before, each was read as UTF-8: bytes that did not decode became U+FFFD and the record was marked `InvalidUtf8`. To keep that, set `encoding` to `utf-8`.",
             "prs": [1082]
           }

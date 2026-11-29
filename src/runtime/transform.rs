@@ -1023,6 +1023,8 @@ impl Transform {
             }
             // Past the loop, so a refusal above returns first and the retry that resumes it places these instead: once.
             self.place_unmatched(lane, slice, &decoded, &taken, out);
+            // Every payload decodes into at least one record: one that does not decode is one record that says why.
+            out.outcomes.decoded_beyond += (decoded.rows() - slice.len()) as u64;
             Ok(None)
         };
         decoded.batch.reclaim(pool);
@@ -1507,6 +1509,11 @@ impl Transform {
 
     /// Count `o` for the batch just handed off.
     fn count_outcomes(&self, source_label: &str, o: Outcomes) {
+        self.metrics.incr(
+            "smeltr_rows_polled_total",
+            &[("source", source_label)],
+            o.decoded_beyond,
+        );
         // One count of what met `Unmatched`, by why: no route took the row, or no condition of its route did.
         for (cause, n) in [("route", o.unmatched), ("rule", o.no_rule)] {
             self.metrics.incr(

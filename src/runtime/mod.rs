@@ -674,6 +674,9 @@ struct Outcomes {
     sent: HashMap<(DestId, Option<u32>), Sent>,
     no_rule: u64,
     unmatched: u64,
+    /// The records this batch's payloads decoded into beyond one each. The reader counts one record polled for each
+    /// payload, as only transform knows how many records a payload holds.
+    decoded_beyond: u64,
     over_budget: u64,
     /// By reason.
     dropped: HashMap<&'static str, u64>,

@@ -37,6 +37,10 @@ pub(crate) enum Format {
     Text,
     /// Confluent-framed Avro, read with the writer's schema each names (`io::avro::decode`).
     Avro,
+    /// An OTLP export of a signal, in the encoding its content type names (`io::otlp::Export`).
+    Otlp(Signal),
+    /// A decompressed remote_write request, of the version its content type names (`io::prometheus::Samples`).
+    RemoteWrite,
 }
 
 /// The entries of a source's record, each with its type, in slot order. A source's own kinds declare theirs in a
@@ -404,6 +408,12 @@ const SQL_FIELDS: &[(&str, DataType)] = &[
 ];
 
 impl SourceMeta {
+    /// This meta, its payloads decoded as `format`.
+    const fn formatted(mut self, format: Format) -> SourceMeta {
+        self.format = format;
+        self
+    }
+
     /// A source of `kind` whose payloads are text, in the text encoding it detects.
     const fn new(kind: &'static str, record: RecordFields, source: &'static [(&'static str, DataType)]) -> SourceMeta {
         SourceMeta {
@@ -478,10 +488,12 @@ impl SourceMeta {
     pub const SOCKET_RECEIVER: SourceMeta = SourceMeta::new("socketReceiver", PAYLOAD_RECORD, RECEIVER_FIELDS);
 
     /// What an OTLP receiver of logs carries: a log record, its sender's address, and its resource and scope.
-    pub const OTLP_LOGS: SourceMeta = SourceMeta::new("otlpReceiver", OTLP_LOG, OTLP_RECEIVER_FIELDS);
+    pub const OTLP_LOGS: SourceMeta =
+        SourceMeta::new("otlpReceiver", OTLP_LOG, OTLP_RECEIVER_FIELDS).formatted(Format::Otlp(Signal::Logs));
 
     /// What an OTLP receiver of traces carries: a span, its sender's address, and its resource and scope.
-    pub const OTLP_TRACES: SourceMeta = SourceMeta::new("otlpReceiver", OTLP_SPAN, OTLP_RECEIVER_FIELDS);
+    pub const OTLP_TRACES: SourceMeta =
+        SourceMeta::new("otlpReceiver", OTLP_SPAN, OTLP_RECEIVER_FIELDS).formatted(Format::Otlp(Signal::Traces));
 
     /// What an OTLP receiver of `signal` carries: a log record, a metric's data point or a span, its sender's address,
     /// and its resource and scope.
@@ -489,7 +501,8 @@ impl SourceMeta {
         match signal {
             Signal::Logs => SourceMeta::OTLP_LOGS,
             // A data point's record holds arrays and structs, which no `const` can build.
-            Signal::Metrics => SourceMeta::new("otlpReceiver", otlp_metric_point(), OTLP_RECEIVER_FIELDS),
+            Signal::Metrics => SourceMeta::new("otlpReceiver", otlp_metric_point(), OTLP_RECEIVER_FIELDS)
+                .formatted(Format::Otlp(Signal::Metrics)),
             Signal::Traces => SourceMeta::OTLP_TRACES,
         }
     }
@@ -498,6 +511,7 @@ impl SourceMeta {
     // Its record holds arrays and structs, which no `const` can build.
     pub fn prometheus_receiver() -> SourceMeta {
         SourceMeta::new("prometheusReceiver", prometheus_record(), PROMETHEUS_RECEIVER_FIELDS)
+            .formatted(Format::RemoteWrite)
     }
 
     /// The kind `__source.type` names, or `None` for a kind no source has.
