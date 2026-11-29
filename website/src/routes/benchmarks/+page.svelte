@@ -66,6 +66,7 @@
     twoHosts && RESULTS.engine_host.machine === RESULTS.harness_host.machine
       ? `${RESULTS.engine_host.machine} × 2`
       : RESULTS.engine_host.machine;
+  const rows = Number(RESULTS.settings.ENGINE_ROWS ?? 2_000_000);
   const brokers = Number(RESULTS.settings.ENGINE_BROKERS ?? 1);
   const failed = RESULTS.rows.filter((r) => r.check_failed);
 
@@ -177,10 +178,13 @@
           loss or a duplicate fails the run.
         </li>
         <li>
-          The clock starts once the engine has run for 20 seconds and delivered a tenth of the run's
-          records, so the JVM engines have compiled their hot paths. Over Kafka, the warm-up ends
-          sooner once only enough records for the timed run are left in the topic. Each run then
-          times {fmt(Number(RESULTS.settings.ENGINE_ROWS ?? 2_000_000))} records.
+          The clock starts once 20 seconds have passed since the engine started and it has delivered
+          what it makes of {fmt(rows / 10)} input records, a tenth of a run, so the JVM engines have compiled
+          their hot paths. Over Kafka, the topic holds {fmt(3 * rows)} input records. There the clock
+          also starts, before the 20 seconds pass, once the engine has delivered what it makes of {fmt(
+            2 * rows,
+          )} of them, so {fmt(rows)} are left to time. Each run times
+          {fmt(rows)} input records.
         </li>
         <li>
           Each of {RESULTS.settings.ENGINE_ROUNDS ?? 3} rounds runs every engine at every thread count,
