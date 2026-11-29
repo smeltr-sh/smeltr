@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::harness::fake::{AsyncDestination, FakeSource};
+use crate::harness::tick::{Built, TickDriver};
 use smeltr::config_file::KafkaSourceDto;
 use smeltr::core::buffer::MemoryBudget;
 use smeltr::core::id::{ById, DestId, FunctionId, SourceId};
@@ -13,8 +14,8 @@ use smeltr::io::{SourceRecord, TopicPartition};
 use smeltr::metrics::{Metrics, MetricsHandle};
 use smeltr::plan::config::{Answer, FunctionConfig, FunctionKind, PipelineConfig, Step};
 use smeltr::runtime::egress::Egress;
-use smeltr::runtime::handoff::{Handed, Handoff, Ready, Report, reports};
-use smeltr::runtime::{DestinationTarget, Lane, Polled, Transform, Worker};
+use smeltr::runtime::handoff::{Handed, Ready, Report};
+use smeltr::runtime::{DestinationTarget, Lane, Polled, Transform};
 use smeltr::topology::{DeliverRule, RouteConfig, compile_topology};
 
 fn record(offset: i64) -> SourceRecord {
@@ -40,7 +41,7 @@ fn code(id: u32, body: &str) -> Step {
     Step::Function(FunctionConfig::new(id, FunctionKind::Code { body: body.into() }))
 }
 
-fn worker(source: &FakeSource, dest: &AsyncDestination) -> Worker {
+fn worker(source: &FakeSource, dest: &AsyncDestination) -> TickDriver {
     let routes = vec![RouteConfig {
         id: "r".to_string(),
         name: "r".to_string(),
@@ -60,7 +61,7 @@ fn worker(source: &FakeSource, dest: &AsyncDestination) -> Worker {
         produces: Vec::new(),
     }];
     let topology = compile_topology(&routes, &pipelines).unwrap();
-    let mut w = Worker::new(
+    let mut w = TickDriver::new(
         SourceId::new(0),
         Box::new(source.clone()),
         topology,
@@ -118,16 +119,9 @@ fn two_lanes_to(
     let mut lanes = Vec::new();
     let mut acks = Vec::new();
     for source_id in [SourceId::new(0), SourceId::new(1)] {
-        let (tx, rx) = reports();
-        lanes.push(Arc::new(Lane::new(
-            source_id,
-            Some(format!("source-{source_id}")),
-            topology.meta_for(source_id),
-            None,
-            Handoff::watched(ready.clone(), 8_000_000),
-            to[source_id].clone(),
-            tx,
-        )));
+        let name = format!("source-{source_id}");
+        let (lane, rx) = crate::harness::tick::lane(&topology, source_id, Some(&name), ready.clone());
+        lanes.push(lane);
         acks.push(rx);
     }
     let transform = Transform::new(
@@ -380,13 +374,14 @@ impl Running {
     }
 }
 
-fn spawn(w: Worker) -> Running {
-    let lane = w.lane().clone();
-    let Worker {
+fn spawn(w: TickDriver) -> Running {
+    let flushed = w.flushed();
+    let Built {
         mut reader,
         mut transform,
         acks,
-    } = w;
+    } = w.into_built();
+    let lane = transform.lanes[0].clone();
     let stop = Arc::new(AtomicBool::new(false));
 
     let r = {
@@ -419,7 +414,7 @@ fn spawn(w: Worker) -> Running {
                     break;
                 }
             }
-            let _ = transform.flush_destinations();
+            let _ = flushed.flush();
             let _ = transform.collect();
         })
     };
@@ -525,40 +520,23 @@ fn a_batch_the_queue_refuses_is_kept_and_still_commits() {
     let short = Duration::from_millis(10);
     let one = 1;
 
-    assert!(matches!(
-        w.reader
-            .step(&w.transform.lanes[0].batches, &w.acks, one, usize::MAX, short)
-            .unwrap(),
-        Polled::Handed
-    ));
-    assert!(matches!(
-        w.reader
-            .step(&w.transform.lanes[0].batches, &w.acks, one, usize::MAX, short)
-            .unwrap(),
-        Polled::Full
-    ));
+    assert!(matches!(w.poll(one, usize::MAX, short).unwrap(), Polled::Handed));
+    assert!(matches!(w.poll(one, usize::MAX, short).unwrap(), Polled::Full));
 
-    w.transform.step(Duration::ZERO).unwrap();
-    assert!(matches!(
-        w.reader
-            .step(&w.transform.lanes[0].batches, &w.acks, one, usize::MAX, short)
-            .unwrap(),
-        Polled::Handed
-    ));
-    w.transform.step(Duration::ZERO).unwrap();
-    w.reader
-        .step(&w.transform.lanes[0].batches, &w.acks, one, usize::MAX, short)
-        .unwrap();
-    w.transform.step(Duration::ZERO).unwrap();
+    w.transform().step(Duration::ZERO).unwrap();
+    assert!(matches!(w.poll(one, usize::MAX, short).unwrap(), Polled::Handed));
+    w.transform().step(Duration::ZERO).unwrap();
+    w.poll(one, usize::MAX, short).unwrap();
+    w.transform().step(Duration::ZERO).unwrap();
 
     // In dispatch order: the batches of records 1, 2 and 3. Record 2's is the one the queue refused.
     let out = dest.outstanding();
     assert_eq!(out.len(), 3, "the refused batch was delivered, not dropped");
     let tp = TopicPartition::new("t".into(), 0);
-    let settle = |w: &mut Worker| {
-        w.transform.step(Duration::ZERO).unwrap();
-        w.reader.apply(w.acks.drain());
-        w.reader.retire_and_commit().unwrap();
+    let settle = |w: &mut TickDriver| {
+        w.transform().step(Duration::ZERO).unwrap();
+        w.apply_reports();
+        w.reader().retire_and_commit().unwrap();
         source.committed().last().map(|m| m[&tp])
     };
 
@@ -568,7 +546,7 @@ fn a_batch_the_queue_refuses_is_kept_and_still_commits() {
 
     dest.complete(out[1]);
     assert_eq!(settle(&mut w), Some(3), "everything delivered was committed");
-    assert!(w.reader.commits.is_empty(), "nothing is left outstanding");
+    assert!(w.reader().commits.is_empty(), "nothing is left outstanding");
 }
 
 /// A source that never polls empty still commits on every step.
@@ -581,23 +559,18 @@ fn a_busy_source_still_commits_and_never_sticks_at_the_depth_limit() {
     let short = Duration::from_millis(10);
 
     for _ in 0..12 {
-        let polled = w
-            .reader
-            .step(&w.transform.lanes[0].batches, &w.acks, one, usize::MAX, short)
-            .unwrap();
+        let polled = w.poll(one, usize::MAX, short).unwrap();
         assert!(
             matches!(polled, Polled::Handed),
             "the reader stopped taking work while everything before was acknowledged"
         );
-        w.transform.step(Duration::ZERO).unwrap();
+        w.transform().step(Duration::ZERO).unwrap();
         for b in dest.outstanding() {
             dest.complete(b);
         }
-        w.transform.step(Duration::ZERO).unwrap();
+        w.transform().step(Duration::ZERO).unwrap();
     }
-    w.reader
-        .step(&w.transform.lanes[0].batches, &w.acks, one, usize::MAX, short)
-        .unwrap();
+    w.poll(one, usize::MAX, short).unwrap();
 
     let tp = TopicPartition::new("t".into(), 0);
     let commits = source.committed();
@@ -607,7 +580,7 @@ fn a_busy_source_still_commits_and_never_sticks_at_the_depth_limit() {
         commits.len()
     );
     assert_eq!(commits.last().map(|m| m[&tp]), Some(12));
-    assert!(w.reader.commits.is_empty());
+    assert!(w.reader().commits.is_empty());
 }
 
 /// Past the depth limit, a step waits for an acknowledgment rather than
@@ -621,25 +594,12 @@ fn a_full_reader_waits_for_an_acknowledgment() {
 
     // Hand every batch over and run them, acknowledging nothing.
     for _ in 0..=smeltr::runtime::MAX_IN_FLIGHT {
-        assert!(matches!(
-            w.reader
-                .step(&w.transform.lanes[0].batches, &w.acks, 1, usize::MAX, short)
-                .unwrap(),
-            Polled::Handed
-        ));
-        w.transform.step(Duration::ZERO).unwrap();
+        assert!(matches!(w.poll(1, usize::MAX, short).unwrap(), Polled::Handed));
+        w.transform().step(Duration::ZERO).unwrap();
     }
     let started = Instant::now();
     assert!(matches!(
-        w.reader
-            .step(
-                &w.transform.lanes[0].batches,
-                &w.acks,
-                1,
-                usize::MAX,
-                Duration::from_millis(100)
-            )
-            .unwrap(),
+        w.poll(1, usize::MAX, Duration::from_millis(100)).unwrap(),
         Polled::Full
     ));
     assert!(
@@ -650,18 +610,10 @@ fn a_full_reader_waits_for_an_acknowledgment() {
     // An acknowledgment wakes it before the timeout.
     let acked = dest.outstanding()[0];
     dest.complete(acked);
-    w.transform.step(Duration::ZERO).unwrap();
+    w.transform().step(Duration::ZERO).unwrap();
     let started = Instant::now();
     assert!(matches!(
-        w.reader
-            .step(
-                &w.transform.lanes[0].batches,
-                &w.acks,
-                1,
-                usize::MAX,
-                Duration::from_secs(5)
-            )
-            .unwrap(),
+        w.poll(1, usize::MAX, Duration::from_secs(5)).unwrap(),
         Polled::Handed
     ));
     assert!(started.elapsed() < Duration::from_secs(5));
@@ -723,16 +675,7 @@ fn capturing_routes(
 ) -> (Transform, Arc<Lane>) {
     let topology = Arc::new(compile_topology(&routes, &pipelines).unwrap());
     let ready = Arc::new(Ready::new());
-    let (tx, _rx) = reports();
-    let lane = Arc::new(Lane::new(
-        SourceId::new(0),
-        Some("source-0".to_string()),
-        topology.meta_for(SourceId::new(0)),
-        None,
-        Handoff::watched(ready.clone(), 8_000_000),
-        vec![DestId::new(0)],
-        tx,
-    ));
+    let (lane, _acks) = crate::harness::tick::lane(&topology, SourceId::new(0), Some("source-0"), ready.clone());
     let transform = Transform::new(
         vec![lane.clone()],
         ready,

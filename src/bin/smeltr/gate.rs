@@ -333,11 +333,11 @@ pub async fn require_principal(
 
 /// Let in a caller the gate has named, if what they hold meets what the route needs.
 ///
-/// An `Actor` is what an audit row and a git author both take: who is asking is one fact, and a second type for it
+/// An `Actor` is what a security event and a git author both take: who is asking is one fact, and a second type for it
 /// would be a second fact to keep in step. The gate constructs it and nothing else does, so no field of a request
 /// body reaches it.
 ///
-/// A change that recorded nothing -- no audit row, no signed commit -- is recorded here instead, under the
+/// A change that recorded nothing -- no security event, no signed commit -- is recorded here instead, under the
 /// method and path it came in by, and said at warn so the handler that forgot is found.
 async fn admit(
     auth: &Auth,
@@ -1055,6 +1055,8 @@ mod tests {
         /// recorded itself, or that changes nothing, is not recorded twice.
         #[tokio::test]
         async fn a_change_that_records_nothing_is_recorded_by_the_gate() {
+            smeltr::logs::start();
+            let tap = smeltr::logs::tap();
             let store = store();
             let admins = Role {
                 name: ADMINISTRATOR.into(),
@@ -1086,18 +1088,21 @@ mod tests {
             ] {
                 assert_eq!(ask(at, &auth, &person, method, target).await.0, 200, "{target}");
             }
-            let rows: Vec<(String, String)> = store
-                .list_security_events(10)
-                .unwrap()
-                .into_iter()
-                .filter(|e| e.actor == person.id)
-                .map(|e| (e.action, e.target))
-                .collect();
+            // They reach the tap on a thread of their own.
+            let mut rows = Vec::new();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while rows.len() < 2 && std::time::Instant::now() < deadline {
+                let theirs = crate::accounts_fuzz::recorded(&tap)
+                    .into_iter()
+                    .filter(|(actor, ..)| *actor == person.id);
+                rows.extend(theirs.map(|(_, action, subject)| (action, subject)));
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
             assert_eq!(
                 rows,
                 vec![
-                    ("careful".to_string(), String::new()),
                     ("unrecorded".to_string(), "PUT /api/forgetful".to_string()),
+                    ("careful".to_string(), String::new()),
                 ]
             );
         }

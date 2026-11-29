@@ -288,7 +288,6 @@ const OPERATOR_ROUTES: &[&str] = &[
     "/api/main/history",
     "/api/worker-groups",
     "/api/accounts",
-    "/api/security-events",
     "/api/areas/shared/pipeline-callers",
     "/api/areas/shared/pipelines/p1/connections",
     "/api/settings/oidc",
@@ -751,6 +750,51 @@ impl Leader {
         let parsed = response.into_body().read_json().unwrap_or(serde_json::Value::Null);
         (status, parsed)
     }
+
+    /// The security events this leader has logged, oldest first, each its fields by name, once `enough` holds of
+    /// them. A leader writes its own logs into its store about once a second, so this waits for them.
+    fn recorded(&self, session: &Session, enough: impl Fn(&[Recorded]) -> bool) -> Vec<Recorded> {
+        let read = || {
+            let (_, page) = self.get_as(session, "/api/logs?class=api&type=recorded&typeExact=true&limit=1000");
+            let mut events: Vec<Recorded> = page["rows"]
+                .as_array()
+                .map(|rows| rows.iter().map(recorded_fields).collect())
+                .unwrap_or_default();
+            events.reverse();
+            events
+        };
+        match crate::harness::wait_for("the security events", std::time::Duration::from_secs(15), || {
+            Some(read()).filter(|events| enough(events))
+        }) {
+            Ok(events) => events,
+            Err(late) => panic!("{late}: {:?}", read()),
+        }
+    }
+}
+
+/// One security event as the leader logged it: its fields by name.
+type Recorded = std::collections::BTreeMap<String, String>;
+
+/// A `recorded` log row's fields by name, its outcome, actor and subject among them.
+fn recorded_fields(row: &serde_json::Value) -> Recorded {
+    row["fields"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|pair| {
+            let name = pair[0].as_str()?;
+            let value = &pair[1]["value"];
+            Some((
+                name.to_string(),
+                value.as_str().map_or_else(|| value.to_string(), str::to_string),
+            ))
+        })
+        .collect()
+}
+
+/// Whether `events` holds one whose `action` is `action`.
+fn has(events: &[Recorded], action: &str) -> bool {
+    events.iter().any(|e| e.get("action").is_some_and(|a| a == action))
 }
 
 /// What the framework refuses before a handler runs -- a body, query or path that cannot be read, a wrong method,
@@ -1241,11 +1285,7 @@ fn ai_agents_turn_on_only_with_an_endpoint_that_answers() {
     let (_, session) = leader.get_as(&op.session, "/api/auth/session");
     assert_eq!(session["agents"], false);
 
-    let (_, events) = leader.get_as(&op.session, "/api/security-events");
-    assert!(
-        events.to_string().contains("agents-change"),
-        "no agents-change row: {events}"
-    );
+    leader.recorded(&op.session, |events| has(events, "agents-change"));
 }
 
 /// A person reads their agent permissions, viewer until they say otherwise, and sets it.
@@ -1725,24 +1765,21 @@ fn account_changes_are_audited_without_their_passwords() {
         serde_json::json!({ "authSource": "local", "roles": ["administrator"], "username": "dana", "displayName": "Dana" }),
     );
 
-    let (status, events) = leader.get_as(&op.session, "/api/security-events");
-    assert_eq!(status, 200);
-    let rendered = events.to_string();
-    let actions: Vec<&str> = events["events"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|e| e["action"].as_str())
-        .collect();
-    for expected in ["bootstrap", "login", "password-change", "account-create"] {
-        assert!(actions.contains(&expected), "{expected} is not in {actions:?}");
-    }
-    assert!(!rendered.contains(SETTLED_PASSWORD), "an audit row carried a password");
+    let events = leader.recorded(&op.session, |events| {
+        ["bootstrap", "login", "password-change", "account-create"]
+            .iter()
+            .all(|action| has(events, action))
+    });
+    let rendered = format!("{events:?}");
+    assert!(
+        !rendered.contains(SETTLED_PASSWORD),
+        "a security event carried a password"
+    );
     assert!(
         !rendered.contains(&leader.password),
-        "an audit row carried the bootstrap password"
+        "a security event carried the bootstrap password"
     );
-    assert!(!rendered.contains("argon2"), "an audit row carried a verifier");
+    assert!(!rendered.contains("argon2"), "a security event carried a verifier");
 }
 
 /// A display name reaches a git author line, where a newline would end it and start whatever came next.
@@ -1931,7 +1968,7 @@ fn a_sign_in_with_an_awkward_username_is_answered_rather_than_dropped() {
     }
 }
 
-/// An unauthenticated caller must not be able to write a body-sized audit row per attempt.
+/// An unauthenticated caller must not be able to make each attempt's security event as large as the body it sent.
 #[test]
 fn a_refused_sign_in_records_a_bounded_subject() {
     let leader = start("bounded-subject");
@@ -1949,19 +1986,19 @@ fn a_refused_sign_in_records_a_bounded_subject() {
             .send(&body);
     }
 
-    let (_, events) = leader.get_as(&op.session, "/api/security-events");
-    let recorded = |sent: &str| {
+    let refusal_of = |events: &[Recorded], sent: &str| {
         let head = &sent[..4];
-        events["events"]
-            .as_array()
-            .unwrap()
+        events
             .iter()
-            .filter(|e| e["outcome"] == "refused")
-            .filter_map(|e| e["target"].as_str())
-            .find(|target| target.starts_with(head))
-            .unwrap_or_else(|| panic!("the refusal of {head}... was not recorded: {events}"))
-            .len()
+            .filter(|e| e.get("outcome").is_some_and(|o| o == "refused"))
+            .filter_map(|e| e.get("subject"))
+            .find(|subject| subject.starts_with(head))
+            .map(String::len)
     };
+    let events = leader.recorded(&op.session, |events| {
+        refusal_of(events, &long).is_some() && refusal_of(events, &longer).is_some()
+    });
+    let recorded = |sent: &str| refusal_of(&events, sent).unwrap();
     let (subject, subject_of_longer) = (recorded(&long), recorded(&longer));
     assert_eq!(
         subject, subject_of_longer,
@@ -2317,6 +2354,20 @@ fn a_keys_last_use_that_cannot_be_written_logs_under_accounts() {
     leader.said_eventually("accounts identity_unavailable", "a key's last use could not be written");
 }
 
+/// Deleting a role that is not there changes nothing, and its security event says it was refused.
+#[test]
+fn deleting_a_missing_role_is_recorded_as_refused() {
+    let leader = start("missing-role");
+    let op = operator(&leader);
+    assert_eq!(leader.delete_as(&op, "/api/roles/nobody"), 404);
+    let events = leader.recorded(&op.session, |events| has(events, "role-delete"));
+    let delete = events.iter().find(|e| e["action"] == "role-delete").unwrap();
+    assert_eq!(
+        (delete["subject"].as_str(), delete["outcome"].as_str()),
+        ("nobody", "refused")
+    );
+}
+
 /// A key holds what its account's roles give, and nothing it does not.
 #[test]
 fn a_key_calls_the_api_with_what_its_accounts_roles_give() {
@@ -2384,13 +2435,8 @@ fn an_administrators_key_changes_things_as_its_account() {
         Some(serde_json::json!({ "areas": { "shared": "editor" } })),
     );
     assert_eq!(status, 200, "{body}");
-    let (_, events) = leader.get_as(&op.session, "/api/security-events");
-    let put = events["events"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|e| e["action"] == "role-put")
-        .expect("the role was audited");
+    let events = leader.recorded(&op.session, |events| has(events, "role-put"));
+    let put = events.iter().find(|e| e["action"] == "role-put").unwrap();
     assert_eq!(put["actor"], id.as_str());
 }
 
@@ -2442,23 +2488,21 @@ fn a_revoked_key_and_a_disabled_accounts_keys_are_refused() {
     let (status, _) = with_key(&leader, &second, "GET", "/api/accounts", None);
     assert_eq!(status, 403, "enabling brought a key back");
 
-    let (_, events) = leader.get_as(&op.session, "/api/security-events");
-    let actions: Vec<&str> = events["events"]
-        .as_array()
-        .unwrap()
+    let events = leader.recorded(&op.session, |events| {
+        [
+            "account-create",
+            "key-create",
+            "key-revoke",
+            "account-disable",
+            "account-enable",
+        ]
         .iter()
-        .filter_map(|e| e["action"].as_str())
-        .collect();
-    for expected in [
-        "account-create",
-        "key-create",
-        "key-revoke",
-        "account-disable",
-        "account-enable",
-    ] {
-        assert!(actions.contains(&expected), "{expected} is not in {actions:?}");
-    }
-    assert!(!events.to_string().contains(&second), "an audit row carried a key");
+        .all(|action| has(events, action))
+    });
+    assert!(
+        !format!("{events:?}").contains(&second),
+        "a security event carried a key"
+    );
 }
 
 /// A key is a sign-in like a password or a provider's: what it reaches is what its account holds, accounts and
@@ -2706,16 +2750,15 @@ fn every_account_is_renamed_and_disabled_alike() {
             assert_eq!(status, 200, "{body}");
         }
     }
-    let (_, events) = leader.get_as(&op.session, "/api/security-events");
-    let actions = |action: &str| {
-        events["events"]
-            .as_array()
-            .unwrap()
+    let count = |events: &[Recorded], action: &str| {
+        events
             .iter()
-            .filter(|e| e["action"] == action && (e["target"] == local.as_str() || e["target"] == key.as_str()))
+            .filter(|e| e["action"] == action && (e["subject"] == local.as_str() || e["subject"] == key.as_str()))
             .count()
     };
-    assert_eq!((actions("account-rename"), actions("account-disable")), (2, 2));
+    leader.recorded(&op.session, |events| {
+        (count(events, "account-rename"), count(events, "account-disable")) == (2, 2)
+    });
 }
 
 // -- OIDC sign-in --------------------------------------------------------------
@@ -3123,20 +3166,18 @@ fn a_provider_sign_in_ends_in_a_session_like_a_password_one() {
     assert_eq!(leader.get_as(&session, "/api/accounts").0, 401);
 
     // Every refusal is on the record, and so is what the settings change touched.
-    let (_, events) = leader.get_as(&op.session, "/api/security-events");
-    let rows = events["events"].as_array().unwrap();
-    let refused = rows
-        .iter()
-        .filter(|e| e["action"] == "login" && e["outcome"] == "refused")
-        .count();
-    assert_eq!(refused, 2, "{events}");
-    let change = rows
-        .iter()
-        .find(|e| e["action"] == "oidc-change")
-        .expect("an oidc-change row");
+    let refused = |events: &[Recorded]| {
+        events
+            .iter()
+            .filter(|e| e["action"] == "login" && e["outcome"] == "refused")
+            .count()
+    };
+    let events = leader.recorded(&op.session, |events| refused(events) >= 2 && has(events, "oidc-change"));
+    assert_eq!(refused(&events), 2, "{events:?}");
+    let change = events.iter().find(|e| e["action"] == "oidc-change").unwrap();
     assert_eq!(
-        change["target"], "turned on, issuer, client id, client secret",
-        "{events}"
+        change["subject"], "turned on, issuer, client id, client secret",
+        "{events:?}"
     );
 
     // And a password still signs in, whatever the provider does.

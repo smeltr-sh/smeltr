@@ -79,7 +79,7 @@ impl Reader {
 
     /// Whether the outstanding batches stop the reader: past `max_in_flight` of them, and past the byte budget in what
     /// they read or in what tracking them costs ([`TRACKED_BYTES`]).
-    pub(crate) fn over_depth(&self) -> bool {
+    pub fn over_depth(&self) -> bool {
         let depth = self.commits.depth();
         let budget = self.byte_budget;
         depth > self.max_in_flight && (self.commits.bytes() >= budget || depth * TRACKED_BYTES >= budget)

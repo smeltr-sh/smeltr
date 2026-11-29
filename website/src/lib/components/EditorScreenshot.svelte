@@ -5,7 +5,7 @@
     {
       label: 'Configure the step',
       x: 470,
-      y: 908,
+      y: 1080,
       width: 810,
       height: 490,
       alt: 'Open directory lookup step, with source_user as the input and directory (csv) as the lookup table.',
@@ -13,9 +13,9 @@
     {
       label: 'See what changes',
       x: 1350,
-      y: 778,
+      y: 1220,
       width: 1440,
-      height: 515,
+      height: 580,
       alt: 'Two expanded sample records show the added user.department and user.full_name fields.',
     },
   ];

@@ -137,7 +137,7 @@ impl MemoryBudget {
 /// Run `f`, turning a budget refusal inside it into an `Err`.
 ///
 /// The refusal travels as an unwind because every columnar allocation reaches `BufferPool::take` through infallible
-/// signatures. Any other panic is resumed untouched, so a real bug still reaches `Worker::tick`'s own `catch_unwind`
+/// signatures. Any other panic is resumed untouched, so a real bug still reaches `Transform::step`'s own `catch_unwind`
 /// and is still a poison batch.
 ///
 /// **The caller must discard everything `f` touched**: the batch it was building, and the pool it allocated from.

@@ -39,8 +39,8 @@
   <pre><code>{@html highlight(json(examples.azureBlobQueueSource))}</code></pre>
   <ProductScreenshot
     source="azure-blob-queue-source-form"
-    height={2100}
-    crop={{ x: 608, y: 444, width: 1664, height: 1212 }}
+    height={2600}
+    crop={{ x: 608, y: 380, width: 1664, height: 1840 }}
     alt="The Azure Blob via Storage queue form on the Sources page: id blob-logs, its queue URL, account acmelogs, framing lines."
     caption="The same source on the Sources page."
   />

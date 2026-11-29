@@ -44,7 +44,7 @@
   <ProductScreenshot
     source="sftp-source-form"
     height={3000}
-    crop={{ x: 608, y: 458, width: 1664, height: 2084 }}
+    crop={{ x: 608, y: 392, width: 1664, height: 2216 }}
     alt="The SFTP form on the Sources page: id partner-drop, host sftp.example.com, username smeltr, a private key, the host key, directory /srv/export, prefix incoming/, after commit move to done/."
     caption="The same source in the Sources page's add dialog, before you pick its private key."
   />

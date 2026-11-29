@@ -47,11 +47,7 @@ const MAX_KEY_LEN: usize = 128;
 /// Cut at a character boundary, because a key is arbitrary text: 127 ASCII bytes followed by one two-byte
 /// character puts byte 128 inside it, and slicing there panics rather than answering the request.
 fn bounded(key: &str) -> &str {
-    if key.len() <= MAX_KEY_LEN {
-        return key;
-    }
-    let cut = (0..=MAX_KEY_LEN).rev().find(|i| key.is_char_boundary(*i)).unwrap_or(0);
-    &key[..cut]
+    &key[..key.floor_char_boundary(MAX_KEY_LEN)]
 }
 
 /// A sliding window per key, bounded in keys and in what each key remembers.

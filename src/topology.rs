@@ -259,9 +259,9 @@ fn compile_route(r: &RouteConfig, meta: &SourceMeta) -> Result<CompiledRoute, Co
     })
 }
 
-/// Every route, compiled, plus every pipeline it can reference, compiled — what `runtime::Worker` needs to actually run
-/// a topology. Validates that every route's `pipeline` id resolves to a real compiled pipeline, so `runtime`'s driver
-/// loop can assume that rather than handle it as a per-batch runtime error.
+/// Every route, compiled, plus every pipeline it can reference, compiled — what `runtime::Transform` needs to actually
+/// run a topology. Validates that every route's `pipeline` id resolves to a real compiled pipeline, so `Transform` can
+/// assume that rather than handle it as a per-batch runtime error.
 pub struct CompiledTopology {
     pub routes: Vec<CompiledRoute>,
     /// Keyed by the source whose metadata the plan was compiled against, and the pipeline id. Keyed by the metadata a

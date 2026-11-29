@@ -5,7 +5,8 @@
     "themes": ["light", "dark"],
     "full": true,
     "delay": 2500,
-    "steps": [{ "delay": 2500 }, { "text": "15m" }, { "delay": 3000 }]
+    "steps": [{ "delay": 2500 }, { "click": "button[aria-label='Chart range'] >> nth=0" },
+      { "text": "10 min" }, { "delay": 3000 }]
   },
   { "name": "03-logs", "hash": "#/status/logs", "themes": ["light", "dark"], "delay": 2500 },
   {
@@ -74,7 +75,9 @@
       { "delay": 500 },
       { "card": 4, "expand": true, "diff": true },
       { "delay": 2500 },
-      { "text": "Changed only" },
+      { "click": "button[aria-label='View']" },
+      { "text": "Only changed fields" },
+      { "press": "Escape" },
       { "delay": 800 },
       { "click": "button[aria-label='row 0']" },
       { "click": "button[aria-label='row 2']" },
@@ -133,7 +136,9 @@
       { "delay": 500 },
       { "card": 2, "expand": true, "diff": true },
       { "delay": 2500 },
-      { "text": "Changed only" },
+      { "click": "button[aria-label='View']" },
+      { "text": "Only changed fields" },
+      { "press": "Escape" },
       { "delay": 800 },
       { "click": "button[aria-label='row 3']" },
       { "click": "button[aria-label='row 6']" },
@@ -182,15 +187,15 @@
     "scope": "apps",
     "branch": "work",
     "themes": ["light", "dark"],
-    "height": 1050,
+    "height": 1300,
     "steps": [
       { "delay": 2500 },
       { "text": "+ Add source" },
       { "click": "button:has-text('Pull, all workers')" },
       { "click": "button.tile:has-text('Kafka')" },
-      { "fill": ["dialog label:has(> .name:text-is('id')) input", "events-in"] },
-      { "fill": ["dialog label:has(> .name:text-is('brokers')) input", "localhost:9092"] },
-      { "fill": ["dialog label:has(> .name:text-is('topics')) input", "smeltr-events-in"] },
+      { "fill": ["dialog label:has(> .name :text-is('id')) input", "events-in"] },
+      { "fill": ["dialog label:has(> .name :text-is('brokers')) input", "localhost:9092"] },
+      { "fill": ["dialog label:has(> .name :text-is('topics')) input", "smeltr-events-in"] },
       { "blur": true }
     ]
   },
@@ -201,13 +206,13 @@
     "scope": "apps",
     "branch": "work",
     "themes": ["light", "dark"],
-    "height": 1050,
+    "height": 1300,
     "steps": [
       { "delay": 2500 },
       { "text": "+ Add source" },
       { "click": "button:has-text('Pull, all workers')" },
       { "click": "button.tile:has-text('S3 via SQS')" },
-      { "fill": ["dialog label:has(> .name:text-is('id')) input", "bucket-logs"] },
+      { "fill": ["dialog label:has(> .name :text-is('id')) input", "bucket-logs"] },
       {
         "fill": [
           "dialog label:has(> .name:has-text('queue URL')) input",
@@ -224,20 +229,20 @@
     "scope": "apps",
     "branch": "work",
     "themes": ["light", "dark"],
-    "height": 1050,
+    "height": 1300,
     "steps": [
       { "delay": 2500 },
       { "text": "+ Add source" },
       { "click": "button:has-text('Pull, all workers')" },
       { "click": "button.tile:has-text('Azure Blob via Storage queue')" },
-      { "fill": ["dialog label:has(> .name:text-is('id')) input", "blob-logs"] },
+      { "fill": ["dialog label:has(> .name :text-is('id')) input", "blob-logs"] },
       {
         "fill": [
           "dialog label:has(> .name:has-text('queue URL')) input",
           "https://acmelogs.queue.core.windows.net/blob-events"
         ]
       },
-      { "fill": ["dialog label:has(> .name:text-is('account')) input", "acmelogs"] },
+      { "fill": ["dialog label:has(> .name :text-is('account')) input", "acmelogs"] },
       { "blur": true }
     ]
   },
@@ -248,16 +253,16 @@
     "scope": "apps",
     "branch": "work",
     "themes": ["light", "dark"],
-    "height": 1050,
+    "height": 1300,
     "steps": [
       { "delay": 2500 },
       { "text": "+ Add source" },
       { "click": "button:has-text('Pull, all workers')" },
       { "click": "button.tile:has-text('GCS via Pub/Sub')" },
-      { "fill": ["dialog label:has(> .name:text-is('id')) input", "bucket-logs"] },
+      { "fill": ["dialog label:has(> .name :text-is('id')) input", "bucket-logs"] },
       {
         "fill": [
-          "dialog label:has(> .name:text-is('subscription')) input",
+          "dialog label:has(> .name :text-is('subscription')) input",
           "projects/acme/subscriptions/gcs-events"
         ]
       },
@@ -277,15 +282,15 @@
       { "text": "+ Add source" },
       { "click": "button:has-text('Pull, all workers')" },
       { "click": "button.tile:has-text('Azure Event Hubs')" },
-      { "fill": ["dialog label:has(> .name:text-is('id')) input", "entra-logs"] },
-      { "fill": ["dialog label:has(> .name:text-is('namespace')) input", "acme-logs"] },
+      { "fill": ["dialog label:has(> .name :text-is('id')) input", "entra-logs"] },
+      { "fill": ["dialog label:has(> .name :text-is('namespace')) input", "acme-logs"] },
       {
         "fill": [
-          "dialog label:has(> .name:text-is('event hubs')) input",
+          "dialog label:has(> .name :text-is('event hubs')) input",
           "insights-logs-signinlogs"
         ]
       },
-      { "fill": ["dialog label:has(> .name:text-is('consumer group')) input", "smeltr"] },
+      { "fill": ["dialog label:has(> .name :text-is('consumer group')) input", "smeltr"] },
       { "blur": true }
     ]
   },
@@ -302,15 +307,15 @@
       { "text": "+ Add source" },
       { "click": "button:has-text('Pull, one worker')" },
       { "click": "button.tile:has-text('HTTP API')" },
-      { "fill": ["dialog label:has(> .name:text-is('id')) input", "events"] },
+      { "fill": ["dialog label:has(> .name :text-is('id')) input", "events"] },
       {
         "fill": [
-          "dialog label:has(> .name:text-is('url')) input",
+          "dialog label:has(> .name :text-is('url')) input",
           "https://api.example.com/v1/events?limit=500"
         ]
       },
-      { "select": ["dialog label:has(> .name:text-is('pages')) select", "follow"] },
-      { "fill": ["dialog label:has(> .name:text-is('since parameter')) input", "since"] },
+      { "select": ["dialog label:has(> .name :text-is('pages')) select", "follow"] },
+      { "fill": ["dialog label:has(> .name :text-is('since parameter')) input", "since"] },
       { "blur": true }
     ]
   },
@@ -327,10 +332,10 @@
       { "text": "+ Add source" },
       { "click": "button:has-text('Pull, one worker')" },
       { "click": "button.tile:has-text('Okta System Log')" },
-      { "fill": ["dialog label:has(> .name:text-is('id')) input", "okta-audit"] },
-      { "fill": ["dialog label:has(> .name:text-is('org')) input", "https://acme.okta.com"] },
+      { "fill": ["dialog label:has(> .name :text-is('id')) input", "okta-audit"] },
+      { "fill": ["dialog label:has(> .name :text-is('org')) input", "https://acme.okta.com"] },
       {
-        "fill": ["dialog label:has(> .name:text-is('client id')) input", "0oa1b2c3d4e5f6g7h8i9"]
+        "fill": ["dialog label:has(> .name :text-is('client id')) input", "0oa1b2c3d4e5f6g7h8i9"]
       },
       { "blur": true }
     ]
@@ -348,8 +353,8 @@
       { "text": "+ Add source" },
       { "click": "button:has-text('Push, all workers')" },
       { "click": "button.tile:has-text('HEC receiver')" },
-      { "fill": ["dialog label:has(> .name:text-is('id')) input", "otel-logs"] },
-      { "fill": ["dialog label:has(> .name:text-is('port')) input", "8088"] },
+      { "fill": ["dialog label:has(> .name :text-is('id')) input", "otel-logs"] },
+      { "fill": ["dialog label:has(> .name :text-is('port')) input", "8088"] },
       { "blur": true }
     ]
   },
@@ -366,8 +371,8 @@
       { "text": "+ Add source" },
       { "click": "button:has-text('Push, all workers')" },
       { "click": "button.tile:has-text('S2S receiver')" },
-      { "fill": ["dialog label:has(> .name:text-is('id')) input", "forwarders"] },
-      { "fill": ["dialog label:has(> .name:text-is('port')) input", "9997"] },
+      { "fill": ["dialog label:has(> .name :text-is('id')) input", "forwarders"] },
+      { "fill": ["dialog label:has(> .name :text-is('port')) input", "9997"] },
       { "text": "+ sourcetype" },
       { "fill": ["dialog input[aria-label='sourcetype']", "java:app"] },
       { "fill": ["dialog input[aria-label='line breaker']", "([\\r\\n]+)\\d{4}-\\d{2}-\\d{2}"] },
@@ -390,8 +395,8 @@
       { "text": "+ Add source" },
       { "click": "button:has-text('Push, all workers')" },
       { "click": "button.tile:has-text('OTLP receiver')" },
-      { "fill": ["dialog label:has(> .name:text-is('id')) input", "otel-logs"] },
-      { "fill": ["dialog label:has(> .name:text-is('port')) input", "4318"] },
+      { "fill": ["dialog label:has(> .name :text-is('id')) input", "otel-logs"] },
+      { "fill": ["dialog label:has(> .name :text-is('port')) input", "4318"] },
       { "blur": true }
     ]
   },
@@ -408,8 +413,8 @@
       { "text": "+ Add source" },
       { "click": "button:has-text('Push, all workers')" },
       { "click": "button.tile:has-text('Syslog receiver')" },
-      { "fill": ["dialog label:has(> .name:text-is('id')) input", "network-syslog"] },
-      { "fill": ["dialog label:has(> .name:text-is('port')) input", "6514"] },
+      { "fill": ["dialog label:has(> .name :text-is('id')) input", "network-syslog"] },
+      { "fill": ["dialog label:has(> .name :text-is('port')) input", "6514"] },
       { "fill": ["dialog .chip-draft", "10.20.0.0/16"] },
       { "press": "Enter" },
       { "fill": ["dialog .chip-draft", "192.168.1.20"] },
@@ -430,10 +435,10 @@
       { "text": "+ Add source" },
       { "click": "button:has-text('Push, all workers')" },
       { "click": "button.tile:has-text('HTTP receiver')" },
-      { "fill": ["dialog label:has(> .name:text-is('id')) input", "ci-hooks"] },
-      { "fill": ["dialog label:has(> .name:text-is('port')) input", "8088"] },
-      { "fill": ["dialog label:has(> .name:text-is('path')) input", "/hooks/ci"] },
-      { "select": ["dialog label:has(> .name:text-is('framing')) select", "lines"] },
+      { "fill": ["dialog label:has(> .name :text-is('id')) input", "ci-hooks"] },
+      { "fill": ["dialog label:has(> .name :text-is('port')) input", "8088"] },
+      { "fill": ["dialog label:has(> .name :text-is('path')) input", "/hooks/ci"] },
+      { "select": ["dialog label:has(> .name :text-is('framing')) select", "lines"] },
       { "blur": true }
     ]
   },
@@ -450,12 +455,12 @@
       { "text": "+ Add source" },
       { "click": "button:has-text('Pull, one worker')" },
       { "click": "button.tile:has-text('S3 listing')" },
-      { "fill": ["dialog label:has(> .name:text-is('id')) input", "bucket-export"] },
-      { "fill": ["dialog label:has(> .name:text-is('bucket')) input", "acme-logs"] },
-      { "fill": ["dialog label:has(> .name:text-is('prefix')) input", "app/"] },
-      { "select": ["dialog label:has(> .name:text-is('after commit')) select", "move"] },
-      { "fill": ["dialog label:has(> .name:text-is('move prefix')) input", "done/"] },
-      { "select": ["dialog label:has(> .name:text-is('framing')) select", "lines"] },
+      { "fill": ["dialog label:has(> .name :text-is('id')) input", "bucket-export"] },
+      { "fill": ["dialog label:has(> .name :text-is('bucket')) input", "acme-logs"] },
+      { "fill": ["dialog label:has(> .name :text-is('prefix')) input", "app/"] },
+      { "select": ["dialog label:has(> .name :text-is('after commit')) select", "move"] },
+      { "fill": ["dialog label:has(> .name :text-is('move prefix')) input", "done/"] },
+      { "select": ["dialog label:has(> .name :text-is('framing')) select", "lines"] },
       { "blur": true }
     ]
   },
@@ -472,12 +477,12 @@
       { "text": "+ Add source" },
       { "click": "button:has-text('Pull, one worker')" },
       { "click": "button.tile:has-text('GCS listing')" },
-      { "fill": ["dialog label:has(> .name:text-is('id')) input", "bucket-export"] },
-      { "fill": ["dialog label:has(> .name:text-is('bucket')) input", "acme-logs"] },
-      { "fill": ["dialog label:has(> .name:text-is('prefix')) input", "app/"] },
-      { "select": ["dialog label:has(> .name:text-is('after commit')) select", "move"] },
-      { "fill": ["dialog label:has(> .name:text-is('move prefix')) input", "done/"] },
-      { "select": ["dialog label:has(> .name:text-is('framing')) select", "lines"] },
+      { "fill": ["dialog label:has(> .name :text-is('id')) input", "bucket-export"] },
+      { "fill": ["dialog label:has(> .name :text-is('bucket')) input", "acme-logs"] },
+      { "fill": ["dialog label:has(> .name :text-is('prefix')) input", "app/"] },
+      { "select": ["dialog label:has(> .name :text-is('after commit')) select", "move"] },
+      { "fill": ["dialog label:has(> .name :text-is('move prefix')) input", "done/"] },
+      { "select": ["dialog label:has(> .name :text-is('framing')) select", "lines"] },
       { "blur": true }
     ]
   },
@@ -488,19 +493,19 @@
     "scope": "apps",
     "branch": "work",
     "themes": ["light", "dark"],
-    "height": 1400,
+    "height": 1500,
     "steps": [
       { "delay": 2500 },
       { "text": "+ Add source" },
       { "click": "button:has-text('Pull, one worker')" },
       { "click": "button.tile:has-text('Azure Blob listing')" },
-      { "fill": ["dialog label:has(> .name:text-is('id')) input", "container-export"] },
-      { "fill": ["dialog label:has(> .name:text-is('account')) input", "acmelogs"] },
-      { "fill": ["dialog label:has(> .name:text-is('container')) input", "logs"] },
-      { "fill": ["dialog label:has(> .name:text-is('prefix')) input", "app/"] },
-      { "select": ["dialog label:has(> .name:text-is('after commit')) select", "move"] },
-      { "fill": ["dialog label:has(> .name:text-is('move prefix')) input", "done/"] },
-      { "select": ["dialog label:has(> .name:text-is('framing')) select", "lines"] },
+      { "fill": ["dialog label:has(> .name :text-is('id')) input", "container-export"] },
+      { "fill": ["dialog label:has(> .name :text-is('account')) input", "acmelogs"] },
+      { "fill": ["dialog label:has(> .name :text-is('container')) input", "logs"] },
+      { "fill": ["dialog label:has(> .name :text-is('prefix')) input", "app/"] },
+      { "select": ["dialog label:has(> .name :text-is('after commit')) select", "move"] },
+      { "fill": ["dialog label:has(> .name :text-is('move prefix')) input", "done/"] },
+      { "select": ["dialog label:has(> .name :text-is('framing')) select", "lines"] },
       { "blur": true }
     ]
   },
@@ -517,21 +522,21 @@
       { "text": "+ Add source" },
       { "click": "button:has-text('Pull, one worker')" },
       { "click": "button.tile:has-text('SFTP')" },
-      { "fill": ["dialog label:has(> .name:text-is('id')) input", "partner-drop"] },
-      { "fill": ["dialog label:has(> .name:text-is('host')) input", "sftp.example.com"] },
-      { "fill": ["dialog label:has(> .name:text-is('username')) input", "smeltr"] },
-      { "select": ["dialog label:has(> .name:text-is('credential')) select", "privateKey"] },
+      { "fill": ["dialog label:has(> .name :text-is('id')) input", "partner-drop"] },
+      { "fill": ["dialog label:has(> .name :text-is('host')) input", "sftp.example.com"] },
+      { "fill": ["dialog label:has(> .name :text-is('username')) input", "smeltr"] },
+      { "select": ["dialog label:has(> .name :text-is('credential')) select", "privateKey"] },
       {
         "fill": [
-          "dialog label:has(> .name:text-is('host key')) input",
+          "dialog label:has(> .name :text-is('host key')) input",
           "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAID3o82ivVxzYDbjz/HQTXSvCvoEb7fBpGzXPVbqK+q63"
         ]
       },
-      { "fill": ["dialog label:has(> .name:text-is('directory')) input", "/srv/export"] },
-      { "fill": ["dialog label:has(> .name:text-is('prefix')) input", "incoming/"] },
-      { "select": ["dialog label:has(> .name:text-is('after commit')) select", "move"] },
-      { "fill": ["dialog label:has(> .name:text-is('move prefix')) input", "done/"] },
-      { "select": ["dialog label:has(> .name:text-is('framing')) select", "lines"] },
+      { "fill": ["dialog label:has(> .name :text-is('directory')) input", "/srv/export"] },
+      { "fill": ["dialog label:has(> .name :text-is('prefix')) input", "incoming/"] },
+      { "select": ["dialog label:has(> .name :text-is('after commit')) select", "move"] },
+      { "fill": ["dialog label:has(> .name :text-is('move prefix')) input", "done/"] },
+      { "select": ["dialog label:has(> .name :text-is('framing')) select", "lines"] },
       { "blur": true }
     ]
   },
@@ -548,8 +553,8 @@
       { "text": "+ Add source" },
       { "click": "button:has-text('Local, each worker')" },
       { "click": "button.tile:has-text('smeltr metrics')" },
-      { "fill": ["dialog label:has(> .name:text-is('id')) input", "worker-metrics"] },
-      { "fill": ["dialog label:has(> .name:text-is('bucket seconds')) input", "10"] },
+      { "fill": ["dialog label:has(> .name :text-is('id')) input", "worker-metrics"] },
+      { "fill": ["dialog label:has(> .name :text-is('bucket seconds')) input", "10"] },
       { "blur": true }
     ]
   },
@@ -566,8 +571,8 @@
       { "text": "+ Add source" },
       { "click": "button:has-text('Local, each worker')" },
       { "click": "button.tile:has-text('smeltr logs')" },
-      { "fill": ["dialog label:has(> .name:text-is('id')) input", "worker-logs"] },
-      { "select": ["dialog label:has(> .name:text-is('min level')) select", "info"] },
+      { "fill": ["dialog label:has(> .name :text-is('id')) input", "worker-logs"] },
+      { "select": ["dialog label:has(> .name :text-is('min level')) select", "info"] },
       { "blur": true }
     ]
   },
@@ -584,8 +589,8 @@
       { "text": "+ Add source" },
       { "click": "button:has-text('Push, all workers')" },
       { "click": "button.tile:has-text('Prometheus receiver')" },
-      { "fill": ["dialog label:has(> .name:text-is('id')) input", "prometheus"] },
-      { "fill": ["dialog label:has(> .name:text-is('port')) input", "9090"] },
+      { "fill": ["dialog label:has(> .name :text-is('id')) input", "prometheus"] },
+      { "fill": ["dialog label:has(> .name :text-is('port')) input", "9090"] },
       { "blur": true }
     ]
   },
@@ -602,7 +607,7 @@
       { "text": "+ Add source" },
       { "click": "button:has-text('Push, all workers')" },
       { "click": "button.tile:has-text('Elasticsearch receiver')" },
-      { "fill": ["dialog label:has(> .name:text-is('id')) input", "beats"] },
+      { "fill": ["dialog label:has(> .name :text-is('id')) input", "beats"] },
       { "blur": true }
     ]
   },
@@ -613,19 +618,19 @@
     "scope": "apps",
     "branch": "work",
     "themes": ["light", "dark"],
-    "height": 1100,
+    "height": 1300,
     "steps": [
       { "delay": 2500 },
       { "text": "+ Add source" },
       { "click": "button:has-text('Pull, one worker')" },
       { "click": "button.tile:has-text('PostgreSQL')" },
-      { "fill": ["dialog label:has(> .name:text-is('id')) input", "auth-events"] },
-      { "fill": ["dialog label:has(> .name:text-is('host')) input", "db.internal"] },
-      { "fill": ["dialog label:has(> .name:text-is('database')) input", "auth"] },
-      { "fill": ["dialog label:has(> .name:text-matches('^user')) input", "smeltr_reader"] },
+      { "fill": ["dialog label:has(> .name :text-is('id')) input", "auth-events"] },
+      { "fill": ["dialog label:has(> .name :text-is('host')) input", "db.internal"] },
+      { "fill": ["dialog label:has(> .name :text-is('database')) input", "auth"] },
+      { "fill": ["dialog label:has(> .name :text-matches('^user')) input", "smeltr_reader"] },
       {
         "fill": [
-          "dialog [role=group]:has(> .name:text-matches('^query')) textarea",
+          "dialog [role=group]:has(> .name :text-matches('^query')) textarea",
           "SELECT event_id, occurred_at, user_name FROM auth.events"
         ]
       },
@@ -639,19 +644,19 @@
     "scope": "apps",
     "branch": "work",
     "themes": ["light", "dark"],
-    "height": 1100,
+    "height": 1300,
     "steps": [
       { "delay": 2500 },
       { "text": "+ Add source" },
       { "click": "button:has-text('Pull, one worker')" },
       { "click": "button.tile:has-text('MySQL')" },
-      { "fill": ["dialog label:has(> .name:text-is('id')) input", "auth-events"] },
-      { "fill": ["dialog label:has(> .name:text-is('host')) input", "db.internal"] },
-      { "fill": ["dialog label:has(> .name:text-is('database')) input", "auth"] },
-      { "fill": ["dialog label:has(> .name:text-matches('^user')) input", "smeltr_reader"] },
+      { "fill": ["dialog label:has(> .name :text-is('id')) input", "auth-events"] },
+      { "fill": ["dialog label:has(> .name :text-is('host')) input", "db.internal"] },
+      { "fill": ["dialog label:has(> .name :text-is('database')) input", "auth"] },
+      { "fill": ["dialog label:has(> .name :text-matches('^user')) input", "smeltr_reader"] },
       {
         "fill": [
-          "dialog [role=group]:has(> .name:text-matches('^query')) textarea",
+          "dialog [role=group]:has(> .name :text-matches('^query')) textarea",
           "SELECT event_id, occurred_at, user_name FROM events"
         ]
       },
@@ -692,8 +697,8 @@
       { "delay": 2500 },
       { "text": "+ Add destination" },
       { "click": "dialog button.tile:has(:text-is('S3')), dialog button.tile:text-is('S3')" },
-      { "fill": ["dialog label:has(> .name:text-is('id')) input", "archive"] },
-      { "fill": ["label:has(> .name:text-is('bucket')) input", "acme-logs"] },
+      { "fill": ["dialog label:has(> .name :text-is('id')) input", "archive"] },
+      { "fill": ["label:has(> .name :text-is('bucket')) input", "acme-logs"] },
       { "blur": true }
     ]
   },
@@ -709,8 +714,8 @@
       { "delay": 2500 },
       { "text": "+ Add destination" },
       { "click": "dialog button.tile:has(:text-is('GCS')), dialog button.tile:text-is('GCS')" },
-      { "fill": ["dialog label:has(> .name:text-is('id')) input", "archive"] },
-      { "fill": ["label:has(> .name:text-is('bucket')) input", "acme-logs"] },
+      { "fill": ["dialog label:has(> .name :text-is('id')) input", "archive"] },
+      { "fill": ["label:has(> .name :text-is('bucket')) input", "acme-logs"] },
       { "blur": true }
     ]
   },
@@ -728,9 +733,9 @@
       {
         "click": "dialog button.tile:has(:text-is('Azure Blob')), dialog button.tile:text-is('Azure Blob')"
       },
-      { "fill": ["dialog label:has(> .name:text-is('id')) input", "archive"] },
-      { "fill": ["dialog label:has(> .name:text-is('account')) input", "acmelogs"] },
-      { "fill": ["label:has(> .name:text-is('container')) input", "events"] },
+      { "fill": ["dialog label:has(> .name :text-is('id')) input", "archive"] },
+      { "fill": ["dialog label:has(> .name :text-is('account')) input", "acmelogs"] },
+      { "fill": ["label:has(> .name :text-is('container')) input", "events"] },
       { "blur": true }
     ]
   },
@@ -746,14 +751,14 @@
       { "delay": 2500 },
       { "text": "+ Add destination" },
       { "click": "dialog button.tile:has(:text-is('HTTP')), dialog button.tile:text-is('HTTP')" },
-      { "fill": ["dialog label:has(> .name:text-is('id')) input", "intake"] },
+      { "fill": ["dialog label:has(> .name :text-is('id')) input", "intake"] },
       {
         "fill": [
-          "dialog label:has(> .name:text-is('url')) input",
+          "dialog label:has(> .name :text-is('url')) input",
           "https://intake.example.com/v1/logs"
         ]
       },
-      { "select": ["dialog label:has(> .name:text-is('format')) select", "jsonArray"] },
+      { "select": ["dialog label:has(> .name :text-is('format')) select", "jsonArray"] },
       { "click": "dialog button:has-text('+ header')" },
       { "fill": ["dialog input[aria-label='header name']", "X-Source"] },
       { "fill": ["dialog input[aria-label='header value']", "smeltr"] },
@@ -795,7 +800,7 @@
     "delay": 2000,
     "steps": [
       { "delay": 2000 },
-      { "click": "button[aria-label='Choose a sample']" },
+      { "click": "button[aria-label^='Choose a sample']" },
       { "text": "Storefront access log" },
       { "text": "Run" },
       { "delay": 3000 }
@@ -810,7 +815,7 @@
     "delay": 2000,
     "steps": [
       { "delay": 2000 },
-      { "click": "button[aria-label='Choose a sample']" },
+      { "click": "button[aria-label^='Choose a sample']" },
       { "text": "FortiGate forward traffic" },
       { "text": "Run" },
       { "delay": 3000 }
@@ -834,18 +839,18 @@
     "themes": ["light", "dark"],
     "steps": [
       { "delay": 1500 },
-      { "text": "Add sample" },
+      { "text": "+ Add sample" },
       { "click": "dialog button.tile:has-text('Capture')" },
-      { "select": ["dialog label:has(> .name:text-is('Group')) select", "network"] },
-      { "select": ["dialog label:has(> .name:text-is('Capture target')) select", "panw-firewalls"] },
+      { "select": ["dialog label:has(> .name :text-is('Worker group')) select", "network"] },
+      { "select": ["dialog label:has(> .name :text-is('Capture target')) select", "panw-firewalls"] },
       {
         "fill": [
-          "dialog label:has(> .name:text-is('Keep records where')) input",
+          "dialog >> internal:role=textbox[name=\"Keep records where\"s]",
           "_raw.includes(\"block-high-risk-apps\")"
         ]
       },
       { "fill": ["dialog input[aria-label='records']", "200"] },
-      { "text": "Leave it empty to keep everything." }
+      { "blur": true }
     ]
   },
   {
@@ -854,18 +859,17 @@
     "hash": "#/build",
     "scope": "network",
     "branch": "work",
-    "height": 1640,
-    "clip": { "x": 0, "y": 0, "width": 1440, "height": 1100 },
+    "height": 1100,
     "themes": ["light", "dark"],
     "steps": [
       { "delay": 1500 },
-      { "text": "Add sample" },
+      { "text": "+ Add sample" },
       { "click": "dialog button.tile:has-text('Capture')" },
-      { "select": ["dialog label:has(> .name:text-is('Group')) select", "network"] },
-      { "select": ["dialog label:has(> .name:text-is('Capture target')) select", "panw-firewalls"] },
+      { "select": ["dialog label:has(> .name :text-is('Worker group')) select", "network"] },
+      { "select": ["dialog label:has(> .name :text-is('Capture target')) select", "panw-firewalls"] },
       {
         "fill": [
-          "dialog label:has(> .name:text-is('Keep records where')) input",
+          "dialog >> internal:role=textbox[name=\"Keep records where\"s]",
           "_raw.includes(\"block-high-risk-apps\")"
         ]
       },
@@ -884,19 +888,19 @@
     "themes": ["light", "dark"],
     "steps": [
       { "delay": 1500 },
-      { "text": "Add sample" },
+      { "text": "+ Add sample" },
       { "click": "dialog button.tile:has-text('Capture')" },
-      { "select": ["dialog label:has(> .name:text-is('Group')) select", "network"] },
-      { "select": ["dialog label:has(> .name:text-is('Capture target')) select", "panw-firewalls"] },
+      { "select": ["dialog label:has(> .name :text-is('Worker group')) select", "network"] },
+      { "select": ["dialog label:has(> .name :text-is('Capture target')) select", "panw-firewalls"] },
       {
         "fill": [
-          "dialog label:has(> .name:text-is('Keep records where')) input",
+          "dialog >> internal:role=textbox[name=\"Keep records where\"s]",
           "_raw.includes(\"block-high-risk-apps\")"
         ]
       },
       { "fill": ["dialog input[aria-label='records']", "200"] },
       { "click": "dialog button[type=submit]:has-text('Start')" },
-      { "wait": "text=Save the capture" }
+      { "wait": "text=/Finished\\. \\d+ records/" }
     ]
   },
   {
@@ -982,11 +986,11 @@
       { "delay": 2500 },
       {
         "fill": [
-          "label:has(> .name:text-is('URL')) input",
+          "label:has(> .name :text-is('URL')) input",
           "https://github.com/acme/smeltr-config.git"
         ]
       },
-      { "fill": ["label:has(> .name:text-is('User')) input", "smeltr"] },
+      { "fill": ["label:has(> .name :text-is('User')) input", "smeltr"] },
       { "blur": true }
     ]
   },
