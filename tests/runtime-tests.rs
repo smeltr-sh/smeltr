@@ -415,6 +415,10 @@ impl Source for LagFakeSource {
         self.inner.commit(done)
     }
 
+    fn waiting(&self) -> usize {
+        self.inner.waiting()
+    }
+
     fn lag(&mut self) -> Vec<PartitionLag> {
         std::mem::take(&mut self.samples)
     }

@@ -122,6 +122,10 @@ impl Source for FakeSource {
         Ok(())
     }
 
+    fn waiting(&self) -> usize {
+        self.0.lock().offsets.waiting()
+    }
+
     fn commit(&mut self, done: &[BatchId]) -> Result<(), IoError> {
         let mut s = self.0.lock();
         let committed = s.offsets.done(done);

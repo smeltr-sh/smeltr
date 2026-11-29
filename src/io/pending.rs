@@ -35,6 +35,8 @@ pub struct Pending<K, C> {
     held: HashMap<BatchId, Vec<K>>,
     /// Pieces that may have finished since [`take_each`](Self::take_each) last looked.
     maybe: Vec<K>,
+    /// Pieces finished and not yet taken.
+    waiting: usize,
 }
 
 impl<K, C> Default for Pending<K, C> {
@@ -43,6 +45,7 @@ impl<K, C> Default for Pending<K, C> {
             pieces: BTreeMap::new(),
             held: HashMap::new(),
             maybe: Vec::new(),
+            waiting: 0,
         }
     }
 }
@@ -64,6 +67,9 @@ impl<K: Ord + Copy, C> Pending<K, C> {
             return;
         }
         if let Some(piece) = self.pieces.get_mut(&key) {
+            if piece.finished() {
+                self.waiting -= 1;
+            }
             piece.batches += 1;
             keys.push(key);
         }
@@ -73,8 +79,10 @@ impl<K: Ord + Copy, C> Pending<K, C> {
     pub fn end(&mut self, key: K, carries: C) {
         self.open(key);
         let piece = self.pieces.get_mut(&key).expect("opened");
+        let was = piece.finished();
         piece.carries = Some(carries);
-        if piece.finished() {
+        if piece.finished() && !was {
+            self.waiting += 1;
             self.maybe.push(key);
         }
     }
@@ -85,6 +93,7 @@ impl<K: Ord + Copy, C> Pending<K, C> {
             if let Some(piece) = self.pieces.get_mut(&key) {
                 piece.batches -= 1;
                 if piece.finished() {
+                    self.waiting += 1;
                     self.maybe.push(key);
                 }
             }
@@ -99,6 +108,7 @@ impl<K: Ord + Copy, C> Pending<K, C> {
                 break;
             }
             let (key, piece) = entry.remove_entry();
+            self.waiting -= 1;
             taken.extend(piece.carries.map(|c| (key, c)));
         }
         self.maybe.clear();
@@ -111,6 +121,7 @@ impl<K: Ord + Copy, C> Pending<K, C> {
         for key in std::mem::take(&mut self.maybe) {
             if self.pieces.get(&key).is_some_and(Piece::finished) {
                 let piece = self.pieces.remove(&key).expect("there");
+                self.waiting -= 1;
                 taken.extend(piece.carries.map(|c| (key, c)));
             }
         }
@@ -119,7 +130,15 @@ impl<K: Ord + Copy, C> Pending<K, C> {
 
     /// Forgets `key`, whatever holds it: what it read is never committed.
     pub fn forget(&mut self, key: K) {
-        self.pieces.remove(&key);
+        if self.pieces.remove(&key).is_some_and(|p| p.finished()) {
+            self.waiting -= 1;
+        }
+    }
+
+    /// How many pieces are finished and not yet taken: in order, each waits on a piece opened before it. A reader
+    /// counts them as outstanding, so a piece that never finishes stops reading rather than letting these grow.
+    pub fn waiting(&self) -> usize {
+        self.waiting
     }
 
     /// Whether a piece is open.
@@ -209,6 +228,26 @@ mod tests {
         let mut p = Pending::default();
         p.end(1, "nothing read");
         assert_eq!(p.take_in_order(), [(1, "nothing read")]);
+    }
+
+    /// In order, the finished pieces behind an unfinished one wait, and are counted until they are taken.
+    #[test]
+    fn finished_pieces_not_yet_taken_are_counted_as_waiting() {
+        let mut p = Pending::default();
+        for key in [1, 2, 3] {
+            p.open(key);
+            p.hold(key * 10, key);
+            p.end(key, key);
+        }
+        p.done(20);
+        p.done(30);
+        assert!(p.take_in_order().is_empty());
+        assert_eq!(p.waiting(), 2, "two wait on the first");
+        p.forget(3);
+        assert_eq!(p.waiting(), 1);
+        p.done(10);
+        assert_eq!(p.take_in_order(), [(1, 1), (2, 2)]);
+        assert_eq!(p.waiting(), 0);
     }
 
     /// A forgotten piece is never taken, and a batch that held it changes nothing once done.

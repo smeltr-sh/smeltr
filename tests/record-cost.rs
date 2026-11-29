@@ -16,7 +16,7 @@ use crate::harness::tick::{Target, TickDriver};
 use smeltr::core::buffer::MemoryBudget;
 use smeltr::core::column::DataType;
 use smeltr::io::settings::SourceMetas;
-use smeltr::io::{CommitMap, IoError, RecordChunk, RecordObject, Source, SourceRecord};
+use smeltr::io::{BatchId, IoError, RecordChunk, RecordObject, Source, SourceRecord};
 use smeltr::metrics::{Metrics, MetricsHandle};
 use smeltr::plan::fields::SourceMeta;
 use smeltr::topology::compile_topology_with;
@@ -98,7 +98,7 @@ impl Source for Rows {
         Ok(out)
     }
 
-    fn commit(&mut self, _offsets: &[BatchId]) -> Result<(), IoError> {
+    fn commit(&mut self, _done: &[BatchId]) -> Result<(), IoError> {
         Ok(())
     }
 

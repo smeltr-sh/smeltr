@@ -970,6 +970,10 @@ impl<D: Driver + 'static> Source for SqlSource<D> {
         self.pacer.error().map(str::to_string)
     }
 
+    fn waiting(&self) -> usize {
+        self.reads.waiting()
+    }
+
     fn held_bytes(&self) -> Option<u64> {
         Some(self.pending.as_ref().map_or(0, |p| p.held.bytes()) as u64)
     }

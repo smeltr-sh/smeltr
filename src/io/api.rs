@@ -620,6 +620,10 @@ impl<A: Api, F: Fetch> Source for Poller<A, F> {
         self.pacer.error().map(str::to_string)
     }
 
+    fn waiting(&self) -> usize {
+        self.reads.waiting()
+    }
+
     /// The page being handed out, which is held whole until its last record goes, and the record it held back.
     fn held_bytes(&self) -> Option<u64> {
         let held = self

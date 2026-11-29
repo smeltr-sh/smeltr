@@ -894,6 +894,12 @@ pub trait Source: Send {
         0
     }
 
+    /// How many pieces of what done batches read the source still holds, each finished and waiting to commit on
+    /// something read before it (`io::pending`). The reader counts them as outstanding. The default is none.
+    fn waiting(&self) -> usize {
+        0
+    }
+
     /// The bytes it holds now that its reader has not taken: what senders sent a receiver, its reserve's and what it
     /// shares, what a shared client routed to its inbox, or what a poll or an object read and has not handed out.
     /// `None` for a source that holds nothing of its own.

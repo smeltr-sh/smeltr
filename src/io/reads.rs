@@ -124,6 +124,11 @@ impl<C> Reads<C> {
         }
     }
 
+    /// Reads finished and waiting on an older one.
+    pub(crate) fn waiting(&self) -> usize {
+        self.pending.waiting()
+    }
+
     /// Takes the oldest reads that are finished, yielding what each carried, oldest first.
     pub(crate) fn take(&mut self) -> Vec<C> {
         let taken = self.pending.take_in_order();

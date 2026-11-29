@@ -71,9 +71,11 @@ impl Reader {
     }
 
     /// Whether the outstanding batches stop the reader: past `max_in_flight` of them, and past the byte budget in what
-    /// they read or in what tracking them costs ([`TRACKED_BYTES`]).
+    /// they read or in what tracking them costs ([`TRACKED_BYTES`]). What the source still holds of done batches, waiting
+    /// on an earlier one to commit, counts as outstanding; otherwise, behind a batch that never finishes, what the
+    /// source holds would grow without bound.
     pub fn over_depth(&self) -> bool {
-        let depth = self.commits.depth();
+        let depth = self.commits.depth() + self.source.waiting();
         let budget = self.byte_budget;
         depth > self.max_in_flight && (self.commits.bytes() >= budget || depth * TRACKED_BYTES >= budget)
     }
@@ -529,6 +531,37 @@ mod tests {
 
     fn bare_reader(metrics: MetricsHandle) -> Reader {
         Reader::new(SourceId::new(7), Box::new(NullSource), MAX_IN_FLIGHT, metrics)
+    }
+
+    /// A test source that reads nothing and holds `.0` pieces of done batches, each waiting on an earlier one.
+    struct WaitingSource(usize);
+    impl Source for WaitingSource {
+        fn poll_batch(
+            &mut self,
+            _batch: BatchId,
+            _: usize,
+            _: usize,
+            _: Duration,
+        ) -> Result<Vec<SourceRecord>, IoError> {
+            Ok(Vec::new())
+        }
+        fn commit(&mut self, _: &[BatchId]) -> Result<(), IoError> {
+            Ok(())
+        }
+        fn waiting(&self) -> usize {
+            self.0
+        }
+    }
+
+    /// What a source still holds of done batches counts as outstanding: a batch that never finishes stops the reader
+    /// once the batches behind it pass the reader's depth, though the tracker holds none of them.
+    #[test]
+    fn what_a_source_holds_of_done_batches_counts_toward_the_readers_depth() {
+        let metrics = || MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "reader-7");
+        let reader =
+            |waiting| Reader::new(SourceId::new(7), Box::new(WaitingSource(waiting)), 2, metrics()).with_byte_budget(0);
+        assert!(!reader(2).over_depth(), "at its depth");
+        assert!(reader(3).over_depth(), "past its depth");
     }
 
     /// A source whose `connection_error` is fixed at construction (E4), to exercise `Reader::connection_error_fact`

@@ -625,6 +625,11 @@ impl Offsets {
     pub fn is_empty(&self) -> bool {
         self.partitions.is_empty()
     }
+
+    /// What done batches read that waits on an earlier batch of its partition to commit.
+    pub fn waiting(&self) -> usize {
+        self.partitions.values().map(Pending::waiting).sum()
+    }
 }
 
 impl KafkaSource {
@@ -919,6 +924,10 @@ impl Source for KafkaSource {
         }
         let state = self.slot.lock();
         state.inbox.is_empty() && !state.owned.is_empty() && state.owned.iter().all(|k| state.exhausted.contains(k))
+    }
+
+    fn waiting(&self) -> usize {
+        self.offsets.waiting()
     }
 
     /// Its inbox: what the client routed here and the reader has not taken.
@@ -1918,6 +1927,7 @@ mod tests {
             CommitMap::new(),
             "batch 1 holds both partitions back"
         );
+        assert_eq!(offsets.waiting(), 2, "batches 2 and 3 wait on batch 1");
         assert_eq!(offsets.done(&[1]), CommitMap::from([(tp(0), 11), (tp(1), 6)]));
         assert!(offsets.is_empty());
         offsets.read(4, &[at(&topic, 0, 12)], &[]);

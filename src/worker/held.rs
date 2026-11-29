@@ -542,6 +542,10 @@ impl Source for HeldSource {
         self.inner.as_ref().is_some_and(|s| s.counts_messages())
     }
 
+    fn waiting(&self) -> usize {
+        self.inner.as_ref().map_or(0, |s| s.waiting())
+    }
+
     /// None of it while this worker does not hold the source.
     fn held_bytes(&self) -> Option<u64> {
         Some(self.inner.as_ref().and_then(|s| s.held_bytes()).unwrap_or(0))
