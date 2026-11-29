@@ -801,7 +801,11 @@ mod tests {
             framer.push(&[b'x'; 100]);
         }
         framer.finish(&mut Framed::default()).unwrap();
-        assert_eq!(framer.capacity(), 1000, "a newline pushed on would double the framer's 1000 bytes to 2000");
+        assert_eq!(
+            framer.capacity(),
+            1000,
+            "a newline pushed on would double the framer's 1000 bytes to 2000"
+        );
     }
     use super::*;
 
