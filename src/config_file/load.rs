@@ -3716,4 +3716,64 @@ mod tests {
         let file: FileConfig = serde_json::from_str(&json).unwrap();
         assert!(validation_errors(file).is_empty());
     }
+
+    /// A source's record fields, and whether one worker reads it, are answered twice: by its bundle form, for a source
+    /// nothing has validated yet (a capture, Run), and by its loaded form, for one that runs. The two must agree.
+    #[test]
+    fn a_sources_bundle_and_loaded_forms_agree_on_its_record_fields_and_its_reader() {
+        let stored = |name: &str| serde_json::json!({ "secret": name, "version": 1 });
+        let token = serde_json::json!({ "ci": stored("hook") });
+        let host_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAID3o82ivVxzYDbjz/HQTXSvCvoEb7fBpGzXPVbqK+q63";
+        let sql = |kind: &str| {
+            serde_json::json!({ "id": kind, "type": kind, "host": "db.internal", "database": "auth", "user": "reader",
+                "password": stored("db"), "query": "SELECT event_id FROM auth.events",
+                "mode": { "type": "incrementing", "position": ["event_id"] },
+                "fields": [{ "name": "event_id", "type": "i64" }] })
+        };
+        let sources = serde_json::json!([
+            { "id": "kafka", "type": "kafka", "brokers": "b:9092", "topics": ["t"], "groupId": "g" },
+            { "id": "kafka-avro", "type": "kafka", "brokers": "b:9092", "topics": ["avro"], "groupId": "g",
+              "schemaRegistry": { "url": "https://registry.example.com" }, "format": "avro", "fields": [{ "name": "n", "type": "i64" }] },
+            { "id": "event-hubs", "type": "eventHubs", "namespace": "acme", "eventHubs": ["logs"],
+              "consumerGroup": "smeltr", "connectionString": "EVENTHUBS_CONNECTION_STRING" },
+            { "id": "metrics", "type": "metrics", "bucketSeconds": 10 },
+            { "id": "logs", "type": "logs" },
+            { "id": "s3-sqs", "type": "s3Sqs", "queueUrl": "https://sqs.us-east-1.amazonaws.com/123456789012/logs" },
+            { "id": "s3-list", "type": "s3List", "bucket": "acme-logs" },
+            { "id": "s3-list-avro", "type": "s3List", "bucket": "acme-logs",
+              "format": "avro", "fields": [{ "name": "n", "type": "i64" }] },
+            { "id": "gcs-list", "type": "gcsList", "bucket": "acme-logs" },
+            { "id": "azure-list", "type": "azureBlobList", "account": "acme", "container": "logs" },
+            { "id": "sftp", "type": "sftp", "host": "sftp.example.com", "username": "smeltr", "hostKey": host_key,
+              "password": stored("sftp") },
+            { "id": "azure-queue", "type": "azureBlobQueue", "account": "acme",
+              "queueUrl": "https://acme.queue.core.windows.net/blob-events" },
+            { "id": "gcs-pub-sub", "type": "gcsPubSub", "subscription": "projects/acme/subscriptions/gcs-events" },
+            { "id": "http-api", "type": "httpApi", "url": "https://api.example.com/events" },
+            { "id": "okta", "type": "oktaLogs", "org": "https://acme.okta.com", "token": stored("okta") },
+            sql("postgres"),
+            sql("mysql"),
+            { "id": "http", "type": "httpReceiver", "port": 8080, "tokens": token },
+            { "id": "hec", "type": "hecReceiver", "port": 8088, "tokens": { "ci": { "token": stored("hec") } } },
+            { "id": "s2s", "type": "s2sReceiver", "port": 9997, "tokens": token },
+            { "id": "otlp", "type": "otlpReceiver", "port": 4318, "tokens": token },
+            { "id": "prometheus", "type": "prometheusReceiver", "port": 9090, "tokens": token },
+            { "id": "elastic", "type": "elasticReceiver", "port": 9200, "tokens": token },
+            { "id": "socket", "type": "socketReceiver", "framing": "syslog", "port": 1514,
+              "allowFrom": ["10.0.0.0/8"] },
+        ]);
+        let json = serde_json::json!({ "version": 1, "sources": sources }).to_string();
+        let file: FileConfig = serde_json::from_str(&json).unwrap();
+        let system = load_str(&json).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(file.sources.len(), system.topology.sources.len());
+        for (dto, loaded) in file.sources.iter().zip(&system.topology.sources) {
+            assert_eq!(dto.kind.meta(), loaded.meta(), "{}", dto.id);
+            assert_eq!(
+                dto.kind.single_worker(),
+                loaded.kind.single_worker().is_some(),
+                "{}",
+                dto.id
+            );
+        }
+    }
 }
