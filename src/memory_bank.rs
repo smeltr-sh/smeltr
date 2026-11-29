@@ -11,13 +11,15 @@
 //! └─ the rest                        lent above each account's reserve, in equal shares while anyone waits
 //!
 //! MemoryAccount (reserve)
-//! └─ MemoryGrant per payload         borrowed from the bank, then the reserve
+//! └─ MemoryGrant per payload         taken whole: the bank, then the reserve; growing: the reserve, then the bank
 //! ```
 //!
 //! Two rules keep every stage moving whatever the others hold:
 //!
-//! 1. A grant borrows what the bank lends, and only the rest of its account's reserve, so the reserve is there for
-//!    whichever grant needs it once the bank runs dry. One grant at a time grows into the reserve: the reserve's turn.
+//! 1. A grant taken whole borrows what the bank lends, and only the rest of its account's reserve, so the reserve is
+//!    there for whichever grant needs it once the bank runs dry. A grant that grows takes its reserve first, so one
+//!    waiting for the bank's turn holds nothing of the bank. One grant at a time grows into the reserve: the
+//!    reserve's turn.
 //!    It takes the turn with its first reserve bytes, and lets it go once it holds none, is joined into another, or is dropped.
 //!    A grant taken whole never holds it. So the reserve always lets one payload of up to its size finish.
 //! 2. One grant at a time in a bank grows past its account's reserve: the bank's turn. A grant any larger waits for
@@ -220,8 +222,8 @@ impl MemoryAccount {
         self.reserve + self.bank.state.lock().lendable(self.bank.capacity)
     }
 
-    /// Completes once its bank is given something back: for a taker that grows a grant it cannot hold across the
-    /// wait. Enable it before trying, so a give between the try and the wait still wakes it.
+    /// Completes when room is given back to its bank, for a taker that cannot hold its grant across the wait. Enable
+    /// it before trying, so room given back between the try and the wait still wakes it.
     pub(crate) fn freed(&self) -> tokio::sync::futures::Notified<'_> {
         self.bank.freed.notified()
     }
@@ -233,11 +235,11 @@ impl MemoryAccount {
     }
 }
 
-/// Which a take draws on first.
+/// Which a take draws on first, the bank or the reserve.
 #[derive(Clone, Copy)]
 enum Order {
     /// The bank, so the reserve is there for whichever grant needs it once the bank runs dry: for a grant taken whole,
-    /// which never waits holding part of what it needs.
+    /// which holds nothing while it waits.
     BankFirst,
     /// The reserve, so a grant that grows waits for the bank's turn holding nothing of the bank.
     ReserveFirst,
@@ -305,8 +307,8 @@ impl MemoryGrant {
 
     /// Takes `bytes` more if there is room now: of its account's reserve while the reserve's turn is free or its own,
     /// and what the bank lends past that. A grant waiting for the bank's turn then holds only its reserve, so the grant
-    /// with the turn can always grow to the most. All or nothing: `false` takes nothing, and marks the account as
-    /// waiting.
+    /// with the turn can always grow as far as its account may hold ([`MemoryAccount::largest`]). All or nothing:
+    /// `false` takes nothing, and marks the account as waiting.
     pub(crate) fn try_grow(&mut self, bytes: usize) -> Result<bool, TooLarge> {
         self.try_grow_by(bytes, Order::ReserveFirst)
     }
@@ -331,7 +333,8 @@ impl MemoryGrant {
             .accounts
             .get(&self.account.id)
             .expect("an account is open while it has grants");
-        // The grant with the bank's turn borrows past its share: the accounts waiting for that turn cannot free it.
+        // The grant with the bank's turn borrows past its share: the accounts waiting for that turn hold only their
+        // reserves, so waiting on them frees nothing.
         let share = match state.growing_past == Some(self.id) {
             true => state.lendable(bank.capacity),
             false => state.share(self.account.id, bank.capacity),
@@ -533,7 +536,7 @@ mod tests {
     /// The grant growing past its reserve borrows past its share, though another account waits for the bank: that
     /// account waits for this grant's turn, so neither would move.
     #[test]
-    fn the_grant_with_the_bank_s_turn_grows_past_its_share() {
+    fn the_grant_with_the_banks_turn_grows_past_its_share() {
         let bank = MemoryBank::new(100);
         let (a, b) = (bank.open(10), bank.open(10));
         let mut first = a.grant();
@@ -543,14 +546,14 @@ mod tests {
         assert!(!second.try_grow(1).unwrap(), "the bank's turn is the first grant's");
         assert!(
             first.try_grow(20).unwrap(),
-            "past its share of the 80 the bank lends, with 20 still free"
+            "to 60 of the 80 the bank lends, past its share of 40"
         );
         drop(first);
         assert!(second.try_grow(1).unwrap(), "the turn was let go");
     }
 
     /// A grant that grows takes its reserve first: one waiting for the bank's turn then holds nothing of the bank, and
-    /// the grant with the turn can grow to the most.
+    /// the grant with the turn can grow as far as its account may hold.
     #[test]
     fn a_growing_grant_takes_its_reserve_before_it_borrows() {
         let bank = MemoryBank::new(120);

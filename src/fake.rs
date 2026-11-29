@@ -150,7 +150,7 @@ struct DestinationState {
     flushes: usize,
     fail_sends: usize,
     reject: bool,
-    /// Whether what it rejects it calls too large, not refused.
+    /// Whether it rejects as too large, not as refused.
     too_large: bool,
     flush_rejections: Vec<Rejection>,
     fail_flushes: usize,

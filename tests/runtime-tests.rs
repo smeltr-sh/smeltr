@@ -3918,7 +3918,7 @@ fn a_batch_waiting_for_room_is_handed_over_without_running_again() {
 }
 
 /// A batch handed over in parts waits for room for the part that found none, not for the rest of the batch too: that
-/// could be more than the destination ever holds, and the batch would be taken again at once rather than wait.
+/// could be more than the destination ever holds, and the batch would not wait but go again every tick.
 #[test]
 fn a_batch_handed_over_in_parts_waits_for_room_for_its_next_part() {
     let dest = AsyncDestination::new();

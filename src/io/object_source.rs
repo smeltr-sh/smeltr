@@ -1338,8 +1338,8 @@ impl Shared {
             freed.as_mut().enable();
             let current = self.current.load(Ordering::Relaxed);
             if current {
-                // Grown in place, under the lock the reader gives back through: the object's one grant keeps the
-                // bank's turn while it grows past its reserve, so two objects read at once never split the bank
+                // The object's one grant grows in place, under the lock its reader gives back through, so it keeps
+                // the bank's turn while it grows past its reserve: two objects read at once never split the bank
                 // between them and both wait.
                 {
                     let mut waiting = self.waiting();
@@ -1803,10 +1803,10 @@ mod tests {
     }
 
     /// Two sources each reading an object past its reserve: the first holds the bank's turn while it grows, so the
-    /// second waits holding only its reserve, and the first can finish. Taking each read on its own would let the
-    /// turn go between reads, and each could take half the bank and wait on the other.
+    /// second waits holding only its reserve, and the first can finish. Taking each read as a grant of its own would
+    /// let the turn go between reads, and each could take half the bank and wait on the other.
     #[test]
-    fn an_object_read_past_its_reserve_keeps_the_bank_until_it_is_done() {
+    fn an_object_read_past_its_reserve_keeps_the_banks_turn_until_it_is_done() {
         const RESERVE: usize = 10;
         let bank = MemoryBank::new(2 * RESERVE + 100);
         let room = MemoryBank::new(0).open(0);

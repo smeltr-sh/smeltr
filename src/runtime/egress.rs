@@ -188,8 +188,9 @@ impl Queue {
         if bytes > largest {
             return Err(TooLarge { bytes, most: largest });
         }
-        // Held while it looks and takes, so threads taking at once each see what the others took. What the rows hold
-        // is measured off the account: room taken and not yet queued counts, and gives itself back when dropped.
+        // The lock is held while it looks and takes, so threads taking at once each see what the others took. What the
+        // rows hold is measured off the account: room taken and not yet queued counts, and gives itself back when
+        // dropped.
         let st = self.state.lock();
         if st.closed {
             return Ok(Some(memory.account.grant()));

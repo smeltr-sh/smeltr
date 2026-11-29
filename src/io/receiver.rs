@@ -3842,11 +3842,10 @@ mod tests {
         assert!(matches!(admit(&shared, records(1)), Admitted::Later(_)));
     }
 
-    /// A connection takes room before it reads on, and waits while the receiver has none. It takes the receiver's
-    /// reserve first while no other connection holds it, and borrows past it, so one connection always reads on
-    /// whatever the others hold.
+    /// A connection takes the receiver's reserve first while no other connection holds it, then borrows past it, so
+    /// one connection always reads on whatever the others hold.
     #[tokio::test]
-    async fn a_connection_reads_on_into_its_reserve_or_borrowed_room() {
+    async fn a_connection_reads_on_into_the_receivers_reserve_or_borrowed_room() {
         let shared = Arc::new(Shared::new(MemoryBank::new(150).open(50)));
         let inlet = Inlet {
             remote: remote(),
@@ -3888,19 +3887,20 @@ mod tests {
         assert!(matches!(inlet.held().hold(151).await, Err(Closed)));
     }
 
-    /// A receiver's grant takes its reserve first, while no other grant holds it, and the others borrow from its bank.
+    /// A receiver's grant takes the receiver's reserve first while no other grant holds it; the others borrow from its
+    /// bank.
     #[test]
     fn a_receiver_takes_its_reserve_then_borrows_from_its_bank() {
         let bank = MemoryBank::new(16);
         let shared = Shared::new(bank.open(6));
         let mut first = shared.account.grant();
         assert!(first.try_grow(4).unwrap());
-        assert_eq!(bank.lent(), 0, "of the reserve");
+        assert_eq!(bank.lent(), 0, "all of it from the reserve");
         let mut second = shared.account.grant();
         assert!(second.try_grow(6).unwrap());
         let mut third = shared.account.grant();
         assert!(third.try_grow(4).unwrap());
-        assert_eq!(bank.lent(), 10, "another grant holds the reserve, so they borrow");
+        assert_eq!(bank.lent(), 10, "the reserve is held, so these borrowed");
         let mut fourth = shared.account.grant();
         assert!(
             !fourth.try_grow(1).unwrap(),
