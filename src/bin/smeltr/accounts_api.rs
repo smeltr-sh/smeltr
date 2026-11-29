@@ -11,7 +11,7 @@
 
 use axum::Json;
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 
 use std::time::Duration;
@@ -331,14 +331,14 @@ pub async fn patch_account(
             Ok(name) => name,
             Err(why) => return refuse(StatusCode::UNPROCESSABLE_ENTITY, why),
         };
+        let event = accounts::event_for(&actor, "account-rename", &id, "ok");
         let store = auth.store.clone();
         let target = id.clone();
-        match store_call(move || store.set_display_name(&target, &name)).await {
+        match store_call(move || store.set_display_name(&target, &name, &event)).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => return account_error(e),
             Err(response) => return *response,
         }
-        accounts::record(auth.store.as_ref(), &actor, "account-rename", &id, "ok");
     }
 
     if let Some(enabled) = request.enabled {
@@ -461,32 +461,6 @@ pub async fn delete_account(
     // A disabled account holds no session; this is for one issued in the instant before it was disabled.
     auth.sessions.remove_all_for(&id);
     Envelope::ok(serde_json::json!({})).into_response()
-}
-
-/// `GET /api/security-events`: what has happened to accounts, newest first.
-pub async fn list_security_events(State(auth): State<Auth>, headers: HeaderMap) -> Response {
-    let _ = headers;
-    const LIMIT: usize = 500;
-    let store = auth.store.clone();
-    match store_call(move || store.list_security_events(LIMIT)).await {
-        Ok(events) => {
-            let events: Vec<_> = events
-                .into_iter()
-                .map(|e| {
-                    serde_json::json!({
-                        "id": e.id,
-                        "at": e.at,
-                        "actor": e.actor,
-                        "action": e.action,
-                        "target": e.target,
-                        "outcome": e.outcome,
-                    })
-                })
-                .collect();
-            Envelope::ok(serde_json::json!({ "events": events })).into_response()
-        }
-        Err(response) => *response,
-    }
 }
 
 /// A display name, checked. `Err` carries the sentence to answer with.
@@ -675,9 +649,9 @@ pub async fn put_session_settings(
     // enforce one pair while the store, and the next restart, held the other.
     let _ordered = auth.settings_writes.lock().await;
 
-    // Durable first, carrying the audit row in the same transaction: a leader that enforced a deadline it would
-    // forget on restart is the outcome worth avoiding, and a change to how long a session lives must not land
-    // without the row saying who made it.
+    // Durable first, with its security event logged once the write commits: a leader that enforced a deadline it
+    // would forget on restart is the outcome worth avoiding, and a change to how long a session lives must not land
+    // without a line saying who made it.
     let event = accounts::event_for(
         &actor,
         "session-timeouts",

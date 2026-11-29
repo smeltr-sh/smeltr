@@ -259,9 +259,9 @@ fn compile_route(r: &RouteConfig, meta: &SourceMeta) -> Result<CompiledRoute, Co
     })
 }
 
-/// Every route, compiled, plus every pipeline it can reference, compiled — what `runtime::Worker` needs to actually run
-/// a topology. Validates that every route's `pipeline` id resolves to a real compiled pipeline, so `runtime`'s driver
-/// loop can assume that rather than handle it as a per-batch runtime error.
+/// Every route, compiled, plus every pipeline it can reference, compiled — what `runtime::Transform` needs to actually
+/// run a topology. Validates that every route's `pipeline` id resolves to a real compiled pipeline, so `Transform` can
+/// assume that rather than handle it as a per-batch runtime error.
 pub struct CompiledTopology {
     pub routes: Vec<CompiledRoute>,
     /// Keyed by the source whose metadata the plan was compiled against, and the pipeline id. Keyed by the metadata a
@@ -316,6 +316,15 @@ impl CompiledTopology {
             }
         }
         kept
+    }
+
+    /// By `meta`'s record field, whether a destination writes it as bytes, as the source read it.
+    pub(crate) fn kept_bytes(&self, meta: &SourceMeta) -> Vec<bool> {
+        let written =
+            |field: &str| (self.payloads.values()).any(|p| matches!(p, Payload::Bytes { field: f } if **f == *field));
+        (meta.record.iter())
+            .map(|(entry, ty)| *ty == DataType::Bytes && entry.field().is_some_and(written))
+            .collect()
     }
 
     /// Every field a destination writes as text, each once, sorted.
@@ -729,8 +738,10 @@ mod tests {
         let mut pool = BufferPool::new();
         let mut errors = ErrorSink::new();
         let mut batch = Batch::new(&layout, records.len(), 0);
-        let texts = vec![""; records.len()];
-        meta.ingest(&mut batch, records, &texts, None, |_| true, &mut pool);
+        let raw = meta
+            .raw_record()
+            .then(|| crate::io::str_column(&mut pool, records.iter().map(|_| Some(&b""[..]))));
+        meta.ingest(&mut batch, records, raw, None, None, &mut pool);
         let mut live = Column::alloc(&mut pool, &DataType::Bool, records.len());
         bits::fill_valid(live.bool_mut().unwrap().values, records.len());
         batch.put(SLOT_LIVE, live, &mut pool);

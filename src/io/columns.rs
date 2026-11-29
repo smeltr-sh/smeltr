@@ -1,12 +1,14 @@
 //! How a source's records become a batch's columns: each field of its record, and each of its `__source` fields.
 
-use crate::core::batch::Batch;
+use crate::core::batch::{Batch, SLOT_LIVE};
 use crate::core::column::{Column, DataType, Scalar};
 use crate::core::error::ExceptionKind;
 use crate::core::id::Id;
 use crate::core::variant::EncodedBuf;
-use crate::plan::fields::{SOURCE_BYTES, SourceMeta, TOPIC_FIELDS};
+use crate::plan::compile::ingest_fields;
+use crate::plan::fields::{Entry, Format, SOURCE_BYTES, SourceMeta, TOPIC_FIELDS};
 
+mod requests;
 mod stored;
 
 /// The bucket and key an SQS/S3 record's topic, `bucket/key`, names.
@@ -222,58 +224,78 @@ impl SourceMeta {
 }
 
 impl SourceMeta {
-    /// Put this meta's columns over `records` into `batch`: every field of the record, and each `__source` field
-    /// `wanted` names by its index. `text` is each record's payload decoded, read where the source `reads_bytes`;
-    /// `source` is what `__source.name` reads.
+    /// Put this meta's columns over `records` into `batch`: every field of the record, and every `__source` field: a
+    /// route condition may test any of them before a pipeline is chosen. `raw` is `_raw`'s column, for a source whose
+    /// record is `_raw`; `writers` holds the schemas an Avro source's payloads name; `source` is what `__source.name`
+    /// reads.
     ///
     /// Returns each value ingest could not take as it came, as its row, its slot, how, and the value as read: a
-    /// `__source` value repaired to valid UTF-8, or a record value that is not its field's type and is null.
-    pub fn ingest<T: AsRef<str>>(
+    /// `__source` value repaired to valid UTF-8, a payload that does not decode, or a record value that is not its
+    /// field's type and is null. With them, the writer's schema an Avro source's last payload was read with.
+    pub fn ingest(
         &self,
         batch: &mut Batch,
         records: &[crate::io::SourceRecord],
-        text: &[T],
+        raw: Option<Column>,
+        writers: Option<&crate::io::avro::Writers>,
         source: Option<&str>,
-        wanted: impl Fn(usize) -> bool,
         pool: &mut crate::core::buffer::BufferPool,
-    ) -> Vec<(u32, crate::core::id::SlotId, ExceptionKind, Option<String>)> {
+    ) -> (Vec<Noted>, Option<std::sync::Arc<crate::io::avro::Parsed>>) {
         let mut noted = Vec::new();
-        if self.decodes() {
-            let values = text.iter().map(|t| Some(t.as_ref().as_bytes()));
-            batch.put(crate::core::batch::SLOT_RAW, str_column(pool, values), pool);
-        } else if !self.reads_bytes() {
-            let fields = &self.record;
+        let mut writer = None;
+        debug_assert_eq!(
+            raw.is_some(),
+            self.raw_record(),
+            "`_raw` is given exactly for a source whose record is it"
+        );
+        if let Some(raw) = raw {
+            batch.put(crate::core::batch::SLOT_RAW, raw, pool);
+        } else if self.format == Format::Avro && records.first().is_some_and(|r| r.bytes().is_some()) {
+            // Payloads, not a sample's stored fields. With no schemas to read them by, each one is noted unread.
+            let none = crate::io::avro::Writers::default();
+            let writers = writers.unwrap_or(&none);
+            let payloads: Vec<&[u8]> = self.read_bytes_each(records).map(Option::unwrap_or_default).collect();
+            // A container file's schema comes with its chunks: each once.
+            let mut carried = std::collections::HashMap::new();
+            for (id, schema) in records.iter().filter_map(|r| r.chunk.avro_schema()) {
+                carried.entry(*id).or_insert_with(|| schema.clone());
+            }
+            let read = crate::io::avro::decode(
+                &self.record,
+                writers,
+                carried.into_iter(),
+                payloads.iter().copied(),
+                pool,
+            );
+            for (i, column) in read.columns.into_iter().enumerate() {
+                batch.put(record_slot(i), column, pool);
+            }
+            let (mut unread, mut failed) = (read.unread.iter().peekable(), read.failed.iter().peekable());
+            for row in 0..records.len() as u32 {
+                let why = unread.next_if(|(r, _)| *r == row).map(|(_, why)| why.as_str());
+                let fields = std::iter::from_fn(|| failed.next_if(|(r, _, _)| *r == row).map(|(_, f, v)| (*f, v)));
+                self.note_read(&mut noted, row, why, fields);
+            }
+            writer = read.newest;
+        } else if self.stored_as_fields() {
             let (chunk, rows) = chunk_rows(records);
-            let slot_of = |field: usize| crate::core::id::SlotId::at(crate::core::batch::PREFIX_SLOTS + field);
-            for (i, (_, ty)) in fields.iter().enumerate() {
-                let slot = slot_of(i);
+            for (i, (_, ty)) in self.record.iter().enumerate() {
                 let column = match &chunk {
                     Some(chunk) => chunk.column(i).gather(pool, &rows),
                     None => Column::empty(ty.clone(), 0),
                 };
-                batch.put(slot, column, pool);
+                batch.put(record_slot(i), column, pool);
             }
             if let Some(chunk) = &chunk {
                 for (at, &row) in rows.iter().enumerate() {
-                    // A payload that did not read has no field of its own to blame, so its record's first holds it.
-                    if let Some(why) = chunk.unread(row) {
-                        let kind = ExceptionKind::Unparsable;
-                        noted.push((at as u32, slot_of(0), kind, Some(why.to_string())));
-                        continue;
-                    }
                     let from = chunk.failed().partition_point(|(r, _, _)| *r < row);
-                    for (_, field, value) in chunk.failed()[from..].iter().take_while(|(r, _, _)| *r == row) {
-                        let kind = ExceptionKind::UnparsableField {
-                            to: fields[*field].1.clone(),
-                        };
-                        let slot = slot_of(*field);
-                        noted.push((at as u32, slot, kind, Some(value.clone())));
-                    }
+                    let failed = chunk.failed()[from..].iter().take_while(|(r, _, _)| *r == row);
+                    self.note_read(&mut noted, at as u32, None, failed.map(|(_, f, v)| (*f, v)));
                 }
             }
         }
         let mut repaired = Vec::new();
-        for i in (0..self.source.len()).filter(|i| wanted(*i)) {
+        for i in 0..self.source.len() {
             let slot = self.source_slot(i);
             batch.put(slot, self.column(i, records, source, pool, &mut repaired), pool);
             noted.extend(
@@ -282,7 +304,209 @@ impl SourceMeta {
                     .map(|row| (row, slot, ExceptionKind::InvalidUtf8, None)),
             );
         }
-        noted
+        (noted, writer)
+    }
+
+    /// Notes row `row`'s payload that did not read, and why, or each value of its that is not its field's type, by
+    /// the field's index, as the payload spelled it.
+    pub(super) fn note_read<'v>(
+        &self,
+        noted: &mut Vec<Noted>,
+        row: u32,
+        unread: Option<&str>,
+        failed: impl Iterator<Item = (usize, &'v String)>,
+    ) {
+        // A payload that did not read has no field of its own to blame, so its record's first holds it.
+        if let Some(why) = unread {
+            noted.push((row, record_slot(0), ExceptionKind::Unparsable, Some(why.to_string())));
+            return;
+        }
+        for (field, value) in failed {
+            let kind = ExceptionKind::UnparsableField {
+                to: self.record[field].1.clone(),
+            };
+            noted.push((row, record_slot(field), kind, Some(value.clone())));
+        }
+    }
+}
+
+/// The slot of the record's field `field`.
+pub(super) fn record_slot(field: usize) -> crate::core::id::SlotId {
+    crate::core::id::SlotId::at(crate::core::batch::PREFIX_SLOTS + field)
+}
+
+/// What decoding could not take as it came: the row, the slot, the kind of exception, and the value as read.
+pub type Noted = (u32, crate::core::id::SlotId, ExceptionKind, Option<String>);
+
+/// A batch's records as columns, decoded once. Routing reads them, each route's batch takes its own, and whatever
+/// shows a record as it arrived reads it here.
+pub struct DecodedBatch {
+    /// The prefix column `__live`, primed all-true, a column for each field of the record, and every `__source` field
+    /// the source declares.
+    pub batch: Batch,
+    /// What `SourceMeta::decode` noted while building them.
+    pub noted: Vec<Noted>,
+    /// What decoding a payload's text repaired or guessed, by row.
+    pub repairs: Vec<(u32, ExceptionKind)>,
+    /// The writers' schemas an Avro source's payloads were decoded with.
+    pub(crate) writers: Option<std::sync::Arc<crate::io::avro::Writers>>,
+    /// Of them, the one its last payload that read was read with.
+    pub(crate) writer: Option<std::sync::Arc<crate::io::avro::Parsed>>,
+    /// Each record's payload, as its place in the records decoded, ascending. One payload may decode into several
+    /// records; most decode into one.
+    pub(crate) payload: Vec<u32>,
+}
+
+impl SourceMeta {
+    /// `records` as columns. Each payload is decoded by the source's format: as text in its text encoding into
+    /// `_raw`, unless `text` already holds that, as a sample's does; or as Avro with the schemas in `writers`.
+    /// `source` is what `__source.name` reads.
+    pub fn decode<T: AsRef<str>>(
+        &self,
+        records: &[crate::io::SourceRecord],
+        text: Option<&[T]>,
+        writers: Option<&std::sync::Arc<crate::io::avro::Writers>>,
+        source: Option<&str>,
+        pool: &mut crate::core::buffer::BufferPool,
+    ) -> DecodedBatch {
+        let (writers, of) = (writers.cloned(), writers.map(|w| &**w));
+        let (held, payload, mut noted) = match self.decode_requests(records, pool) {
+            Some((held, payload, noted)) => (Some(held), payload, noted),
+            None => (None, (0..records.len() as u32).collect(), Vec::new()),
+        };
+        let records = held.as_deref().unwrap_or(records);
+        let rows = records.len();
+        let layout: Vec<DataType> = ingest_fields(self).into_iter().map(|(_, t)| t).collect();
+        let mut batch = Batch::new(&layout, rows, 0);
+        let mut live = Column::alloc(pool, &DataType::Bool, rows);
+        crate::core::bits::fill_valid(live.bool_mut().expect("a Bool column").values, rows);
+        batch.put(SLOT_LIVE, live, pool);
+
+        let mut repairs = Vec::new();
+        let raw = self.raw_record().then(|| match text {
+            Some(text) => str_column(pool, text.iter().map(|t| Some(t.as_ref().as_bytes()))),
+            None => crate::ops::convert::decode_each(
+                pool,
+                self.read_bytes_each(records).map(|b| Some(b.unwrap_or_default())),
+                |_| Some(self.encoding),
+                |row, kind| repairs.push((row as u32, kind)),
+            ),
+        });
+        let (ingested, writer) = self.ingest(&mut batch, records, raw, of, source, pool);
+        noted.extend(ingested);
+        DecodedBatch {
+            batch,
+            noted,
+            repairs,
+            writers,
+            writer,
+            payload,
+        }
+    }
+}
+
+impl DecodedBatch {
+    /// How many records decoding made.
+    pub fn rows(&self) -> usize {
+        self.payload.len()
+    }
+
+    /// The payloads of `records`, ascending, each once.
+    pub fn payloads_of(&self, records: impl Iterator<Item = usize>) -> impl Iterator<Item = usize> {
+        let mut last = None;
+        records
+            .map(|record| self.payload[record] as usize)
+            .filter(move |&payload| last.replace(payload) != Some(payload))
+    }
+
+    /// Puts the record's fields and each `__source` field `wanted` names into `batch`, a route's. They are copied, or
+    /// moved when `last` says nothing reads them here again, but for each record field `kept` names: a destination
+    /// reads its bytes here. Returns what was noted against the slots it put.
+    pub(crate) fn give(
+        &mut self,
+        batch: &mut Batch,
+        meta: &SourceMeta,
+        wanted: impl Fn(usize) -> bool,
+        last: bool,
+        kept: &[bool],
+        pool: &mut crate::core::buffer::BufferPool,
+    ) -> Vec<Noted> {
+        let record = (0..meta.record_len()).map(record_slot);
+        let source = (0..meta.source.len())
+            .filter(|field| wanted(*field))
+            .map(|field| meta.source_slot(field));
+        let slots: Vec<crate::core::id::SlotId> = record.chain(source).collect();
+        for (at, &slot) in slots.iter().enumerate() {
+            let column = if last && !kept.get(at).copied().unwrap_or(false) {
+                self.batch.take_dead(slot)
+            } else {
+                self.batch.peek(slot).deep_copy(pool)
+            };
+            batch.put(slot, column, pool);
+        }
+        let put = |note: &&Noted| slots.contains(&note.1);
+        self.noted.iter().filter(put).cloned().collect()
+    }
+
+    /// The record's fields, as columns under the names `meta` declares for them.
+    fn record<'a>(&'a self, meta: &'a SourceMeta) -> crate::format::record::RecordView<'a> {
+        crate::format::record::RecordView::from_places(meta.record.iter().enumerate().map(|(field, (entry, _))| {
+            let slot = record_slot(field);
+            (entry.place(), self.batch.peek(slot))
+        }))
+    }
+
+    /// Row `row` as the document a pipeline with no steps would write for it.
+    pub fn record_json(&self, meta: &SourceMeta, row: usize) -> Vec<u8> {
+        self.record(meta).row(row)
+    }
+
+    /// Row `row` as its record object. A null field is left out, as a document leaves it out.
+    pub fn record_object(&self, meta: &SourceMeta, row: usize) -> crate::io::RecordObject {
+        serde_json::from_slice(&self.record_json(meta, row)).expect("a serialized row is a JSON object")
+    }
+
+    /// Row `row` encoded as `payload`, a format with its own fields, or why the format cannot hold it. `avro` is the
+    /// record's schema, where `payload` is Avro.
+    pub(crate) fn record_fields(
+        &self,
+        meta: &SourceMeta,
+        row: usize,
+        payload: &crate::plan::config::Payload,
+        avro: Option<&crate::io::avro::row::RowSchema>,
+    ) -> Result<Vec<u8>, String> {
+        let view = self.record(meta);
+        crate::io::encode_fields(payload, view.row_value(row), avro, 0).expect("a format with its own fields")
+    }
+
+    /// The text of row `row`'s field `field`, as a destination writing one field's text takes it. `None` for a
+    /// field the record does not have, or a null.
+    pub(crate) fn record_text(&self, meta: &SourceMeta, row: usize, field: &str) -> Option<Vec<u8>> {
+        self.record(meta).text(field, row).map(String::into_bytes)
+    }
+
+    /// The bytes of row `row`'s field `field`, a `bytes` field of its record, as a destination writing that field's
+    /// bytes takes them. `None` for a null, or for a field the record does not have (loading refuses a destination
+    /// that names one, `check_bytes_fields`).
+    pub(crate) fn record_bytes(&self, meta: &SourceMeta, row: usize, field: &str) -> Option<Vec<u8>> {
+        let bytes = |(entry, t): &(Entry, DataType)| entry.field() == Some(field) && *t == DataType::Bytes;
+        let slot = record_slot(meta.record.iter().position(bytes)?);
+        let column = self.batch.peek(slot);
+        (column.is_valid(row)).then(|| column.varlen().expect("a bytes column").get(row).to_vec())
+    }
+
+    /// Each record's `_raw`, or no text for a record that has none.
+    pub(crate) fn raw(&self, meta: &SourceMeta) -> Vec<&str> {
+        let rows = self.batch.rows();
+        if !meta.raw_record() {
+            return vec![""; rows];
+        }
+        let text = self
+            .batch
+            .peek(crate::core::batch::SLOT_RAW)
+            .str()
+            .expect("`_raw` is a Str column");
+        (0..rows).map(|row| text.get(row)).collect()
     }
 }
 
@@ -297,7 +521,7 @@ impl SourceMeta {
     pub(crate) fn read_bytes_each<'r>(
         &self,
         records: &'r [crate::io::SourceRecord],
-    ) -> impl Iterator<Item = Option<&'r [u8]>> + 'r {
+    ) -> impl ExactSizeIterator<Item = Option<&'r [u8]>> + 'r {
         let reads = self.reads_bytes();
         let mut at: Option<(&'r crate::io::RecordChunk, Option<crate::core::column::VarLen<'r>>)> = None;
         records.iter().map(move |record| {
@@ -312,93 +536,6 @@ impl SourceMeta {
                 .and_then(|(_, v)| v.as_ref())
                 .map(|v| v.get(record.row as usize))
         })
-    }
-
-    /// What a destination writing `field`'s bytes takes of `record`: its `__source.bytes`, or a `bytes` field of its
-    /// record. `None` for a null, or a field it does not have, which loading refuses (`check_bytes_fields`).
-    pub(crate) fn field_bytes(&self, record: &crate::io::SourceRecord, field: &str) -> Option<Vec<u8>> {
-        if field == SOURCE_BYTES {
-            return self.read_bytes(record).map(<[u8]>::to_vec);
-        }
-        if self.reads_bytes() {
-            return None;
-        }
-        let at = self
-            .record
-            .iter()
-            .position(|(entry, t)| entry.field() == Some(field) && *t == DataType::Bytes)?;
-        let column = record.chunk.column(at);
-        let row = record.row as usize;
-        (column.is_valid(row)).then(|| column.varlen().expect("a bytes column").get(row).to_vec())
-    }
-
-    /// `record` encoded as `payload`, a format with its own fields, as a pipeline with no steps would leave it: its
-    /// decoded `text` as `_raw`, nothing for a source that decodes none, or a row's fields. `None` for a payload of
-    /// another kind. `avro` is the record's schema, where `payload` is Avro; a `{_raw: str}` reads no time, so none is
-    /// given.
-    pub(crate) fn record_fields(
-        &self,
-        record: &crate::io::SourceRecord,
-        text: &str,
-        payload: &crate::plan::config::Payload,
-        avro: Option<&crate::io::avro::row::RowSchema>,
-    ) -> Option<Result<Vec<u8>, String>> {
-        use crate::core::variant;
-        use crate::format::row_value::RowValue;
-        if self.reads_bytes() {
-            let mut object = Vec::new();
-            let open = variant::begin_object(&mut object);
-            let count = if self.decodes() {
-                variant::put_key(&mut object, "_raw");
-                variant::put_str(&mut object, text);
-                1
-            } else {
-                0
-            };
-            variant::end(&mut object, open, count);
-            crate::io::encode_fields(payload, RowValue::Variant(variant::Encoded::check(&object)), avro, 0)
-        } else {
-            let view = self.row_view(&record.chunk);
-            crate::io::encode_fields(payload, view.row_value(record.row as usize), avro, 0)
-        }
-    }
-
-    /// `record` as the document a pipeline with no steps would write for it: its decoded `text` as `_raw`, nothing
-    /// for a source that decodes none, or a row's fields.
-    pub fn record_json(&self, record: &crate::io::SourceRecord, text: &str) -> Vec<u8> {
-        if self.decodes() {
-            let mut json = br#"{"_raw":"#.to_vec();
-            crate::format::json::write_json_string(text.as_bytes(), &mut json);
-            json.push(b'}');
-            json
-        } else if self.reads_bytes() {
-            b"{}".to_vec()
-        } else {
-            self.row_view(&record.chunk).row(record.row as usize)
-        }
-    }
-
-    /// The text of `record`'s field `field`, as a destination writing one field's text takes it: its decoded `text`
-    /// for `_raw`, or a row's field. `None` for a field the record does not have, or a null.
-    pub(crate) fn record_text(&self, record: &crate::io::SourceRecord, text: &str, field: &str) -> Option<Vec<u8>> {
-        if self.reads_bytes() {
-            (self.decodes() && field == "_raw").then(|| text.as_bytes().to_vec())
-        } else {
-            self.row_view(&record.chunk)
-                .text(field, record.row as usize)
-                .map(String::into_bytes)
-        }
-    }
-
-    /// A view of `chunk`'s columns under the names this meta declares for them.
-    fn row_view<'a>(&'a self, chunk: &'a crate::io::RecordChunk) -> crate::format::record::RecordView<'a> {
-        assert!(!self.reads_bytes(), "a row's columns are its record's fields");
-        crate::format::record::RecordView::from_places(
-            self.record
-                .iter()
-                .enumerate()
-                .map(|(i, (entry, _))| (entry.place(), chunk.column(i))),
-        )
     }
 }
 
@@ -420,7 +557,7 @@ fn chunk_rows(records: &[crate::io::SourceRecord]) -> (Option<std::sync::Arc<cra
     (chunk.cloned(), rows)
 }
 
-fn str_column<'a>(
+pub(crate) fn str_column<'a>(
     pool: &mut crate::core::buffer::BufferPool,
     values: impl ExactSizeIterator<Item = Option<&'a [u8]>> + Clone,
 ) -> Column {
@@ -445,12 +582,12 @@ fn var_column<'a>(
 
 /// What `record` is filed under at `key` (`io::hec::Filed`), which its source carries as a header, or its chunk for
 /// every record of it.
-fn filed<'a>(record: &'a crate::io::SourceRecord, key: &str) -> Option<&'a [u8]> {
+pub(super) fn filed<'a>(record: &'a crate::io::SourceRecord, key: &str) -> Option<&'a [u8]> {
     filed_at(
         record
             .headers
             .as_deref()
-            .or_else(|| record.chunk.filed().map(Vec::as_slice))?,
+            .or_else(|| record.chunk.filed(record.row as usize).map(|f| f.as_slice()))?,
         key,
     )
 }
@@ -459,12 +596,17 @@ fn filed_at<'a>(filed: &'a [(String, Vec<u8>)], key: &str) -> Option<&'a [u8]> {
     filed.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_slice())
 }
 
-/// What every record of `records` is filed under, where they share one chunk that carries it for them all. Each
-/// value of it is then one column's every row.
+/// What every record of `records` is filed under, where their chunks carry one value for them all. Each value of it
+/// is then one column's every row.
 fn shared_filed(records: &[crate::io::SourceRecord]) -> Option<&[(String, Vec<u8>)]> {
-    let first = records.first()?;
-    let shared = (records.iter()).all(|r| r.headers.is_none() && std::sync::Arc::ptr_eq(&r.chunk, &first.chunk));
-    shared.then(|| first.chunk.filed().map(Vec::as_slice)).flatten()
+    let filed = records.first()?.chunk.filed(records[0].row as usize)?;
+    let shared = (records.iter()).all(|r| {
+        r.headers.is_none()
+            && r.chunk
+                .filed(r.row as usize)
+                .is_some_and(|f| std::sync::Arc::ptr_eq(f, filed))
+    });
+    shared.then_some(filed.as_slice())
 }
 
 /// Each record's headers as one variant object. A record with none is an empty object, so a read of a header it
@@ -594,17 +736,21 @@ mod tests {
             topic: std::sync::Arc::from("t"),
             headers: None,
         };
+        let mut pool = crate::core::buffer::BufferPool::new();
+        let one = std::slice::from_ref(&record);
+        let decoded = SourceMeta::KAFKA.decode(one, None::<&[&str]>, None, None, &mut pool);
         assert_eq!(SourceMeta::KAFKA.read_bytes(&record), Some(&read[..]));
-        assert_eq!(SourceMeta::KAFKA.field_bytes(&record, SOURCE_BYTES), Some(read.clone()));
-        assert_eq!(SourceMeta::KAFKA.field_bytes(&record, "_raw"), None);
+        assert_eq!(decoded.record_bytes(&SourceMeta::KAFKA, 0, "_raw"), None);
+        decoded.batch.reclaim(&mut pool);
 
         let typed = SourceMeta::KAFKA
             .declaring(vec![("payload".into(), DataType::Bytes)])
             .unwrap();
         assert_eq!(typed.read_bytes(&record), None);
         assert_eq!(typed.field_type(SOURCE_BYTES), None);
-        assert_eq!(typed.field_bytes(&record, SOURCE_BYTES), None);
-        assert_eq!(typed.field_bytes(&record, "payload"), Some(read));
+        let decoded = typed.decode(one, None::<&[&str]>, None, None, &mut pool);
+        assert_eq!(decoded.record_bytes(&typed, 0, "payload"), Some(read));
+        decoded.batch.reclaim(&mut pool);
     }
 
     /// A pipeline reads `__source.bytes` as a `bytes` column of each payload as read, invalid UTF-8 included, beside
@@ -632,7 +778,14 @@ mod tests {
             .iter()
             .position(|(n, _)| *n == SOURCE_BYTES)
             .unwrap();
-        let noted = meta.ingest(&mut batch, &records, &["caf\u{fffd}"], None, |i| i == at, &mut pool);
+        let (noted, _) = meta.ingest(
+            &mut batch,
+            &records,
+            Some(str_column(&mut pool, [Some("caf\u{fffd}".as_bytes())].into_iter())),
+            None,
+            None,
+            &mut pool,
+        );
 
         assert!(noted.is_empty(), "{noted:?}");
         let column = batch.get(meta.source_slot(at));
@@ -660,7 +813,7 @@ mod tests {
         }];
         let meta = SourceMeta::KAFKA.with_encoding(Encoding::None);
         assert!(meta.record.is_empty());
-        assert!(meta.reads_bytes() && !meta.decodes());
+        assert!(meta.reads_bytes() && !meta.raw_record());
         assert_eq!(meta.field_type("_raw"), None);
         assert_eq!(meta.field_type(SOURCE_BYTES), Some(DataType::Bytes));
         assert_eq!(SourceMeta::KAFKA.with_encoding(Encoding::Auto), SourceMeta::KAFKA);
@@ -681,14 +834,16 @@ mod tests {
             .iter()
             .position(|(n, _)| *n == SOURCE_BYTES)
             .unwrap();
-        let noted = meta.ingest(&mut batch, &records, &[""], None, |i| i == at, &mut pool);
+        let (noted, _) = meta.ingest(&mut batch, &records, None, None, None, &mut pool);
         assert!(noted.is_empty(), "{noted:?}");
         assert_eq!(batch.get(meta.source_slot(at)).varlen().unwrap().get(0), &read[..]);
         batch.reclaim(&mut pool);
 
-        assert_eq!(meta.record_json(&records[0], ""), b"{}");
-        assert_eq!(meta.record_text(&records[0], "", "_raw"), None);
-        assert_eq!(meta.field_bytes(&records[0], SOURCE_BYTES), Some(read));
+        assert_eq!(meta.record_json(&records[0]), b"{}");
+        let decoded = meta.decode(&records, None::<&[&str]>, None, None, &mut pool);
+        assert_eq!(decoded.record_text(&meta, 0, "_raw"), None);
+        assert_eq!(meta.read_bytes(&records[0]), Some(&read[..]));
+        decoded.batch.reclaim(&mut pool);
     }
 
     /// The GUI reads a table as records by the same rule (`gui-frontend/src/capture.ts`): both read these cases.
@@ -705,9 +860,12 @@ mod tests {
         for case in cases {
             let meta = SourceMeta::of_columns(&case.table.columns).unwrap();
             let read = crate::leader::preview::read_sample(&meta, &case.table).unwrap();
-            let records: Vec<_> = (read.records.iter().zip(&read.texts))
-                .map(|(record, text)| meta.record_object(record, text))
+            let mut pool = crate::core::buffer::BufferPool::new();
+            let decoded = meta.decode(&read.records, Some(&read.texts), None, None, &mut pool);
+            let records: Vec<_> = (0..read.records.len())
+                .map(|row| decoded.record_object(&meta, row))
                 .collect();
+            decoded.batch.reclaim(&mut pool);
             assert_eq!(records, case.records, "{}", case.name);
         }
     }
@@ -728,7 +886,7 @@ mod tests {
         for meta in [SourceMeta::KAFKA, SourceMeta::KAFKA.with_encoding(Encoding::None)] {
             let fields = meta.objects(&records, None);
             assert_eq!(fields[0]["bytes"], serde_json::json!("Y2Fm6Q=="));
-            let record = meta.record_object(&records[0], "caf\u{fffd}");
+            let record = meta.record_object(&records[0]);
             let back = meta.read_table(&pasted_from(&[(&record, &fields[0])])).unwrap();
             assert_eq!(meta.read_bytes(&back[0]), Some(&read[..]));
         }
@@ -740,6 +898,56 @@ mod tests {
             )]))
             .unwrap_err();
         assert!(err.contains("`__source.bytes`"), "{err}");
+    }
+
+    #[test]
+    fn the_payloads_of_records_are_each_named_once() {
+        let mut pool = BufferPool::new();
+        let mut decoded = SourceMeta::KAFKA.decode(&[], None::<&[&str]>, None, None, &mut pool);
+        decoded.payload = vec![0, 0, 1, 2, 2, 2];
+        assert_eq!(
+            decoded.payloads_of([0, 1, 3, 4].into_iter()).collect::<Vec<_>>(),
+            [0, 2]
+        );
+        decoded.batch.reclaim(&mut pool);
+    }
+
+    /// An Avro source's stored record is read as the fields it was shown with: the writer's schema its payload names
+    /// is only the worker's.
+    #[test]
+    fn an_avro_sources_stored_record_reads_as_its_fields() {
+        let meta = SourceMeta::KAFKA
+            .decoding_avro(vec![("id".into(), DataType::I64)])
+            .unwrap();
+        let shown = serde_json::json!({"id": 1}).as_object().unwrap().clone();
+        let records = meta
+            .read_table(&pasted_from(&[(&shown, &crate::io::SourceFields::new())]))
+            .unwrap();
+        assert_eq!(meta.record_object(&records[0]), shown);
+    }
+
+    /// An Avro payload decoded with no writers' schemas is noted unread, never read as stored fields.
+    #[test]
+    fn an_avro_payload_with_no_schemas_does_not_read() {
+        let meta = SourceMeta::KAFKA
+            .decoding_avro(vec![("id".into(), DataType::I64)])
+            .unwrap();
+        let payload = crate::io::avro::frame(crate::io::avro::SchemaId::new(7), b"\x02");
+        let records = [crate::io::SourceRecord {
+            chunk: crate::io::RecordChunk::of_bytes(&payload),
+            row: 0,
+            offset: 0,
+            partition: 0,
+            topic: std::sync::Arc::from("t"),
+            headers: None,
+        }];
+        let mut pool = crate::core::buffer::BufferPool::new();
+        let decoded = meta.decode(&records, None::<&[&str]>, None, None, &mut pool);
+        let [(0, _, ExceptionKind::Unparsable, Some(why))] = &decoded.noted[..] else {
+            panic!("{:?}", decoded.noted)
+        };
+        assert!(why.contains("schema 7"), "{why}");
+        decoded.batch.reclaim(&mut pool);
     }
 
     /// A stored record is read as its source reads: a payload source's must be one `_raw` text, and a typed source's may
@@ -769,12 +977,12 @@ mod tests {
         let chunk = &records[1].chunk;
         assert_eq!(chunk.failed(), &[(1, 0, "true".to_string())]);
         assert_eq!(
-            meta.record_object(&records[0], ""),
+            meta.record_object(&records[0]),
             object(serde_json::json!({"id": 1, "at": "2026-10-10T00:00:00.000000Z"}))
         );
         let records = meta.read_table(&pasted_from(&[(&raw, &fields)])).unwrap();
         assert!(
-            meta.record_object(&records[0], "").is_empty(),
+            meta.record_object(&records[0]).is_empty(),
             "a key its record does not declare is left out"
         );
 
@@ -810,14 +1018,14 @@ mod tests {
         let stored = object(serde_json::json!({"user": {"name": "ann"}, "labels": {"a.b": 2}}));
         let records = nested.read_table(&pasted_from(&[(&stored, &fields)])).unwrap();
         assert_eq!(
-            nested.record_object(&records[0], ""),
+            nested.record_object(&records[0]),
             stored,
             "a path's value is where its path names"
         );
         let extra = object(serde_json::json!({"user": {"name": "ann", "age": 3}}));
         let records = nested.read_table(&pasted_from(&[(&extra, &fields)])).unwrap();
         assert_eq!(
-            nested.record_object(&records[0], ""),
+            nested.record_object(&records[0]),
             object(serde_json::json!({"user": {"name": "ann"}})),
             "a key its record does not declare is left out"
         );
@@ -861,7 +1069,7 @@ mod tests {
             .read_table(&pasted_from(&[(&good, &fields), (&bad, &fields)]))
             .unwrap();
         assert_eq!(
-            meta.record_object(&records[0], ""),
+            meta.record_object(&records[0]),
             object(
                 serde_json::json!({"tags": [1, 2], "who": {"name": "ann", "at": "2026-10-10T00:00:00.000000Z", "took": 1500}})
             )
@@ -871,7 +1079,7 @@ mod tests {
             &[(1, 0, r#"[1,"x"]"#.to_string()), (1, 2, r#""never""#.to_string())]
         );
         assert_eq!(
-            meta.record_object(&records[1], ""),
+            meta.record_object(&records[1]),
             object(serde_json::json!({"who": {"name": "bo"}})),
             "a refused element nulls its array, and a refused member only itself"
         );
@@ -882,7 +1090,7 @@ mod tests {
         let blobs = object(serde_json::json!({"blobs": ["3q0="]}));
         let read = bytes.read_table(&pasted_from(&[(&blobs, &fields)])).unwrap();
         assert_eq!(
-            bytes.record_object(&read[0], ""),
+            bytes.record_object(&read[0]),
             blobs,
             "stored bytes are base64, and read back as bytes"
         );

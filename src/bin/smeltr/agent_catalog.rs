@@ -647,12 +647,6 @@ pub const CATALOG: &[Route] = &[
     },
     Route {
         method: "GET",
-        path: "/api/security-events",
-        what: "Account security events as `events`, newest first (up to 500). No query.",
-        body: "",
-    },
-    Route {
-        method: "GET",
         path: "/api/docs",
         what: "Every page of the user docs with its headings, as `pages`, or with q the sections holding every word of q, each with a snippet, as `hits`. Query: q.",
         body: "",

@@ -161,8 +161,8 @@ The gate names the area and level each route needs
 name is for administrators alone, so a route added without a decision is
 closed rather than open. Viewer covers reading samples, which hold production
 records, running a preview over them, and capturing a group's live records,
-since none of them changes the configuration. A capture's audit row says what
-it read. Editor covers saving, a captured sample included. Approving or deploying a
+since none of them changes the configuration. A capture's security event says
+what it read. Editor covers saving, a captured sample included. Approving or deploying a
 change takes deployer in every area its paths touch; a change to `shared` is
 judged as `shared`, so a `shared` deployer changes what every group runs.
 Running a change's own tests judges it the same way. Changing a change, its
