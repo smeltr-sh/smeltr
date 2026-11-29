@@ -42,7 +42,6 @@ use futures_util::StreamExt;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{Notify, oneshot};
 
-use super::api::Records;
 use super::batch_wait::BatchWait;
 use super::connections::{self, Connections, Marked};
 use super::elastic_receiver;
@@ -1080,8 +1079,8 @@ enum Answer {
 
 /// What cuts a request's records from its body.
 pub(super) enum Cutter {
-    /// Lines, each filed under what the request names.
-    Filed(Records, Arc<hec::Filed>),
+    /// Payloads framed already, each filed under what the request names.
+    Filed(Framed, Arc<hec::Filed>),
     Events(hec::Events),
     /// Records cut already, each filed under its own.
     Each(s2s_receiver::Cuts),
@@ -1134,12 +1133,10 @@ impl Rest {
         let mut filed = Vec::new();
         let out = match records {
             Cutter::Framed(framed) => framed,
-            Cutter::Filed(records, under) => Framed::of(|out| {
-                records.each(|record| {
-                    out.push(record);
-                    filed.push(under.clone());
-                })
-            }),
+            Cutter::Filed(framed, under) => {
+                filed = vec![under; framed.len()];
+                framed
+            }
             Cutter::Events(events) => {
                 let (framed, under) = events.into_parts();
                 filed.extend(under.into_iter().map(Arc::new));
@@ -1975,8 +1972,13 @@ async fn hec_raw(
             (Speaks::Hec(sourcetypes), Some(sourcetype)) => sourcetypes.get(sourcetype),
             _ => None,
         };
-        let records = Records::broken(body, line_breaker.cloned());
-        Ok(Cutter::Filed(records, Arc::new(hec::raw_filed(&query))))
+        // An event per line where the sourcetype names no line breaker, as an indexer breaks one.
+        let line_breaker = line_breaker.unwrap_or(LineBreaker::per_line()).clone();
+        // A body is at most `MaxRequestBytes::MAX`, which is `INBOX_BYTES`, so no event is longer than a frame may be
+        // and framing cannot fail.
+        let framed =
+            frame_whole(Framing::LineBreaker(line_breaker), INBOX_BYTES, body).expect("a body within INBOX_BYTES");
+        Ok(Cutter::Filed(framed, Arc::new(hec::raw_filed(&query))))
     };
     let named = hec_channel(&headers, &query);
     take_in(&server, peer, &headers, named, Incoming::Http(body), cut, |o| {
@@ -3746,7 +3748,7 @@ mod tests {
     fn a_poll_counts_what_each_record_is_filed_under() {
         let shared = Shared::default();
         let filed = vec![("host".to_string(), vec![b'h'; 1000])];
-        let lines = Records::broken(b"a\nb\nc\n".to_vec(), None);
+        let lines = frame_whole(Framing::Lines, INBOX_BYTES, b"a\nb\nc\n".to_vec()).unwrap();
         assert!(matches!(
             shared.admit(
                 Cutter::Filed(lines, Arc::new(filed)),
@@ -3765,7 +3767,7 @@ mod tests {
     fn an_inbox_holds_what_a_requests_lines_share_once() {
         let shared = Shared::default();
         let filed = vec![("host".to_string(), vec![b'h'; 1000])];
-        let lines = Records::broken(b"a\nb\nc\n".to_vec(), None);
+        let lines = frame_whole(Framing::Lines, INBOX_BYTES, b"a\nb\nc\n".to_vec()).unwrap();
         let charge = Charge::new(&shared.holdings);
         assert!(matches!(
             shared.admit(Cutter::Filed(lines, Arc::new(filed)), 6, remote(), None, charge),
