@@ -1554,12 +1554,11 @@ impl KafkaDestination {
             // carries a fifth of what it can. Without it a retried produce may duplicate a record, as a batch
             // smeltr sends again already may (at-least-once), or reorder it against its neighbors.
             .set("acks", config.acks.as_property())
-            // `produce` bounds the queue at the producer's share of `bufferBytes`, or at the pacing window, which
-            // never passes the share it is built with; it counts what librdkafka holds for each record, queued and
-            // in its request. This only stops librdkafka's own 1 GB default from being the bound
-            // should that count ever fall short. The egress queue in front of this one holds the other half of
-            // `bufferBytes` and counts rows a little differently, so a full producer queue is reachable from egress:
-            // `send` polls it down, and a queue that stays full is the stall it already reports.
+            // `produce` bounds the queue at `bufferBytes`, or at the most the egress queue may hold when the worker
+            // sizes this destination; it counts what librdkafka holds for each record, queued and in its request.
+            // This only stops librdkafka's own 1 GB default from being the bound should that count ever fall short.
+            // The egress queue in front of this one takes the same count with each row (`sending_cost`), so it holds
+            // the producer's queue below this bound; a full producer queue is the stall `send` already reports.
             .set("queue.buffering.max.kbytes", (d.buffer_bytes / 1024).to_string())
             // `produce` bounds the queue by what its records hold, so librdkafka's count, 100,000 by default, cannot
             // hold a far link to fewer records a round trip than the buffer has room for.

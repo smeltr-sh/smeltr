@@ -298,12 +298,6 @@ impl Lender for Senders {
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
             .is_ok()
     }
-
-    fn take(&self, _bytes: usize) -> Result<bool, smeltr::memory_bank::TooLarge> {
-        Ok(false)
-    }
-
-    fn give(&self, _bytes: usize) {}
 }
 
 /// A sender past the start is spawned only when it is lent its memory; refused, a batch waits for a spawned sender

@@ -34,7 +34,7 @@ const SETTLED: Duration = Duration::from_millis(50);
 fn offer(h: &mut EgressHandle, batch: u64, rows: &[OutgoingRecord<'_>]) -> Option<Dispatched> {
     let rows: Vec<OwnedRecord> = rows.iter().map(OwnedRecord::from).collect();
     let room = h
-        .try_take(smeltr::io::held_bytes(&rows))
+        .try_take(&rows)
         .expect("the destination could hold the rows")?;
     Some(h.send(batch, rows, room).unwrap())
 }
@@ -44,9 +44,13 @@ fn hand(h: &mut EgressHandle, batch: u64, rows: &[OutgoingRecord<'_>]) -> Dispat
     offer(h, batch, rows).expect("the destination has room")
 }
 
-/// Whether `h` has room for a delivery unit of `bytes` now. The room is given back at once.
+/// Whether `h` has room for a delivery unit of one row of `bytes` now. The room is given back at once.
 fn has_room(h: &EgressHandle, bytes: usize) -> bool {
-    matches!(h.try_take(bytes), Ok(Some(_)))
+    let row = OwnedRecord {
+        value: vec![0; bytes],
+        ..OwnedRecord::default()
+    };
+    matches!(h.try_take(std::slice::from_ref(&row)), Ok(Some(_)))
 }
 
 /// What `h` reports once `n` batches have completed on it, or the first failure it reports. Waits up to
