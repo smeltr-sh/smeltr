@@ -215,3 +215,46 @@ test('a refused delivery condition keeps its mark on its own rule as the rules c
   await expect(when.first()).toHaveAttribute('aria-invalid', 'true');
   await expect(when.last()).toHaveAttribute('aria-invalid', 'false');
 });
+
+test('a refused receiver setting is counted on the fold that holds it, folded or not', async ({
+  admin,
+  api,
+  leader,
+}) => {
+  await api.put('/api/areas/shared/sources?branch=work', [
+    { id: 'hook', type: 'httpReceiver', port: 8088, tokens: { ci: 'HOOK_TOKEN' } },
+  ]);
+  await goto(admin, leader, '#/build/sources');
+  await admin.getByRole('button', { name: /^hook\b/ }).click();
+  const advanced = admin.getByRole('button', { name: /^Advanced\b/ });
+  await advanced.click();
+  const encoding = admin.getByRole('textbox', { name: 'encoding', exact: true });
+  await encoding.fill('klingon');
+  await advanced.click();
+  const limits = admin.getByRole('button', { name: /^Limits\b/ });
+  await limits.click();
+  // The form bounds each field as it is typed, so the test puts a per-sender limit above the total by lowering the
+  // total after it.
+  const most = admin.getByRole('spinbutton', { name: 'max connections', exact: true });
+  await most.fill('100');
+  await admin
+    .getByRole('spinbutton', { name: 'max connections per sender', exact: true })
+    .fill('50');
+  await most.fill('10');
+  await limits.click();
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+
+  await expect(admin.locator('.advanced').getByText(/declares encoding "klingon"/)).toBeVisible();
+  await expect(advanced).toContainText('1 error');
+  await expect(limits).toContainText('1 error');
+  await expect(admin.getByRole('button', { name: /^TLS\b/ })).not.toContainText('error');
+
+  // Folded again, the fold still shows its error count.
+  await advanced.click();
+  await expect(encoding).toBeHidden();
+  await expect(advanced).toContainText('1 error');
+
+  await advanced.click();
+  await encoding.fill('utf-8');
+  await expect(advanced).not.toContainText('error');
+});

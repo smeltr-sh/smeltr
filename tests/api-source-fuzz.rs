@@ -17,14 +17,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use smeltr::format::encoding::Encoding;
 use smeltr::io::framing::Framing;
 use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
     Api, ApiMethod, ApiSourceConfig, AppProof, AppSignIn, HttpApiConfig, ListStart, OktaLogsConfig, OktaSignIn,
-    SecretRef, Since, SourceKind, TokenAt,
+    SecretRef, Since, SourceConfig, SourceKind, TokenAt,
 };
 use smeltr::io::{CommitMap, Source, SourceRecord, TopicPartition, build_source};
 
+use crate::harness::check_decoded;
 use crate::harness::fuzz::{self, Coverage, Rng};
 
 /// One request a service read.
@@ -183,11 +185,13 @@ type Cut = Vec<(Vec<u8>, Vec<u64>)>;
 /// What a sender of the source's records holds of one page: its records by offset.
 type Delivered = BTreeMap<(usize, i32), Vec<(i64, Vec<u8>)>>;
 
-/// Polls `source` once, taking what it hands out into `delivered` under `holder`, and commits all, some or none of
-/// what has been delivered so far, as `rng` draws, into `committed`, by page.
+/// Polls `source`, built from `config`, once. It checks that each record the poll hands out decodes as `config`'s
+/// encoding reads it, takes them into `delivered` under `holder`, and commits all, some or none of what has been
+/// delivered so far into `committed`, by page, as `rng` draws.
 fn poll(
     rng: &mut Rng,
     source: &mut Box<dyn Source>,
+    config: &SourceConfig,
     holder: usize,
     delivered: &mut Delivered,
     committed: &mut BTreeMap<(usize, i32), i64>,
@@ -206,6 +210,7 @@ fn poll(
             batch.len()
         ));
     }
+    check_decoded(&batch, &config.meta(), config.encoding)?;
     for record in &batch {
         let at = (holder, record.partition);
         delivered
@@ -264,22 +269,15 @@ fn add_events(rng: &mut Rng, events: &mut Vec<Event>, next_id: &mut u64) {
     }
 }
 
-/// The source `kind` builds with `secrets`, resumed from `progress` where one is given.
+/// The source `config` builds with `secrets`, resumed from `progress` where one is given.
 fn open(
-    kind: &SourceKind,
+    config: &SourceConfig,
     secrets: &HeldSecrets,
     progress: Option<smeltr::io::Progress>,
 ) -> Result<Box<dyn Source>, String> {
     let registry = Arc::new(smeltr::metrics::Metrics::new());
     let subjects = Arc::new(smeltr::metrics::Subjects::default());
-    let mut source = build_source(
-        &crate::harness::source(kind.clone()),
-        &registry,
-        &subjects,
-        secrets,
-        None,
-    )
-    .map_err(|e| e.message)?;
+    let mut source = build_source(config, &registry, &subjects, secrets, None).map_err(|e| e.message)?;
     if let Some(progress) = progress {
         source.resume(progress).map_err(|e| e.message)?;
     }
@@ -785,6 +783,7 @@ fn every_http_api_setting_delivers_each_page_once_and_every_event_in_the_end() {
     let mut cov = Coverage::new(
         ["framing Object", "framing Lines"]
             .into_iter()
+            .chain(["encoding Auto", "encoding None", "encoding Fixed"])
             .chain(["no since", "since from everything", "since from new", "an overlap"])
             .chain(["links followed", "links not followed", "an address with a query"])
             .chain([
@@ -833,6 +832,12 @@ fn every_http_api_setting_delivers_each_page_once_and_every_event_in_the_end() {
             false => Framing::Lines,
         };
         cov.reach(format!("framing {framing:?}"));
+        let encoding = *rng.pick(&[Encoding::Auto, Encoding::None, Encoding::Fixed(encoding_rs::UTF_8)]);
+        cov.reach(match encoding {
+            Encoding::Auto => "encoding Auto",
+            Encoding::None => "encoding None",
+            Encoding::Fixed(_) => "encoding Fixed",
+        });
         let since = match rng.below(3) {
             0 => None,
             n => Some(Since {
@@ -1024,7 +1029,11 @@ fn every_http_api_setting_delivers_each_page_once_and_every_event_in_the_end() {
         if !quiet_start {
             add_events(&mut rng, &mut state.lock().events, &mut next_id);
         }
-        let mut source = open(&kind, &secrets, None)?;
+        let config = SourceConfig {
+            encoding,
+            ..crate::harness::source(kind.clone())
+        };
+        let mut source = open(&config, &secrets, None)?;
         let mut holder = 0;
         let mut delivered = Delivered::new();
         let mut committed: BTreeMap<(usize, i32), i64> = BTreeMap::new();
@@ -1042,7 +1051,15 @@ fn every_http_api_setting_delivers_each_page_once_and_every_event_in_the_end() {
                 state.lock().loop_back = true;
             }
             for _ in 0..1 + rng.below(4) {
-                poll(&mut rng, &mut source, holder, &mut delivered, &mut committed, &mut cov)?;
+                poll(
+                    &mut rng,
+                    &mut source,
+                    &config,
+                    holder,
+                    &mut delivered,
+                    &mut committed,
+                    &mut cov,
+                )?;
                 stored = source.take_progress().or(stored);
                 let shown = source.connection_error();
                 if shown.is_some() {
@@ -1078,14 +1095,22 @@ fn every_http_api_setting_delivers_each_page_once_and_every_event_in_the_end() {
                     millis(SystemTime::now()),
                     stored.as_ref().and_then(|p| p.cursor.clone()),
                 ));
-                source = open(&kind, &secrets, stored.clone())?;
+                source = open(&config, &secrets, stored.clone())?;
             }
         }
         // Nothing more is added, and the source reads until every event is in, or long enough that one is lost.
         let deadline = Instant::now() + Duration::from_secs(10);
         let total = next_id;
         loop {
-            poll(&mut rng, &mut source, holder, &mut delivered, &mut committed, &mut cov)?;
+            poll(
+                &mut rng,
+                &mut source,
+                &config,
+                holder,
+                &mut delivered,
+                &mut committed,
+                &mut cov,
+            )?;
             let state = state.lock();
             let expected = state.events.iter().filter(|e| match &since {
                 Some(s) if s.start == ListStart::New => {
@@ -1672,7 +1697,8 @@ fn every_okta_setting_delivers_each_event_in_order_and_resumes_after_what_it_del
         let mut next_id = 0u64;
         let opened = millis(SystemTime::now());
         add_events(&mut rng, &mut state.lock().events, &mut next_id);
-        let mut source = open(&kind, &secrets, None)?;
+        let config = crate::harness::source(kind.clone());
+        let mut source = open(&config, &secrets, None)?;
         let mut holder = 0;
         let mut delivered = Delivered::new();
         let mut committed: BTreeMap<(usize, i32), i64> = BTreeMap::new();
@@ -1687,7 +1713,7 @@ fn every_okta_setting_delivers_each_event_in_order_and_resumes_after_what_it_del
                     stored: &mut Option<smeltr::io::Progress>,
                     cov: &mut Coverage|
          -> Result<(), String> {
-            poll(rng, source, holder, delivered, committed, cov)?;
+            poll(rng, source, &config, holder, delivered, committed, cov)?;
             *stored = source.take_progress().or(stored.take());
             if let Some(shown) = source.connection_error()
                 && shown.contains("(403)")
@@ -1748,7 +1774,7 @@ fn every_okta_setting_delivers_each_event_in_order_and_resumes_after_what_it_del
                 drop(source);
                 holder += 1;
                 state.lock().holder = holder;
-                source = open(&kind, &secrets, stored.clone())?;
+                source = open(&config, &secrets, stored.clone())?;
             }
         }
         // Nothing more is added, and the source reads until every event is in, or long enough that one is lost.
