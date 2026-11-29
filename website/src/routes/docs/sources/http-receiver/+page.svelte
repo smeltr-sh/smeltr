@@ -29,8 +29,8 @@
 >
   <h1>HTTP receiver</h1>
   <p class="lede">
-    Takes what senders POST to a path on its port, and answers each request once every destination
-    has its records.
+    Takes what senders POST to a path on its port, and answers each request as soon as it is
+    received.
   </p>
   <p>
     A webhook, a log shipper or a script sends to it. Every worker of the group listens on the
@@ -80,8 +80,10 @@
 
   <h2 id="fields-it-gives">Fields it gives</h2>
   <p>
-    Each record holds its text exactly as the sender wrote it. <code>__source.remote</code> holds the
-    IP address the request came from: the balancer's, when one is in front of the workers.
+    Each record's <code>__source.bytes</code> is what the sender sent for it, and its
+    <code>_raw</code> is that decoded as <code>encoding</code> says, or absent when
+    <code>encoding</code> is <code>none</code>. <code>__source.remote</code> holds the IP address the
+    request came from: the balancer's, when one is in front of the workers.
   </p>
   <FieldsTable names={kind(SOURCES, 'httpReceiver').fields ?? []} />
 
@@ -109,12 +111,16 @@
 
   <h2 id="answers">What it answers</h2>
   <p>
-    The receiver answers 200 only once every destination has the request's records, so a sender that
-    retries an unanswered request loses nothing.
+    The receiver answers 200 as soon as a request is received, so the sender never waits on a
+    destination. If the worker crashes before its records are delivered, they are lost. With
+    <code>answerAfterDelivery</code> on, it answers 200 only once every destination has the request's
+    records, so a sender that retries an unanswered request loses nothing.
   </p>
   <dl>
     <dt><strong>200</strong></dt>
-    <dd>Every destination has the request's records.</dd>
+    <dd>
+      The request is received. With <code>answerAfterDelivery</code> on, every destination has its records.
+    </dd>
     <dt><strong>503</strong> with <code>Retry-After</code></dt>
     <dd>
       The receiver is full, <a href="/docs/delivery#hold">blocked</a>, or stopping. It answers a new
@@ -169,7 +175,7 @@
   <h2 id="verify">Verify</h2>
   <p>
     POST a record you can recognize, as in the <a href="#example">example</a>. The receiver answers
-    200 once every destination has it. Find it at the destination.
+    200 once it has received it. Find it at the destination.
   </p>
 
   <h2 id="troubleshooting">Troubleshooting</h2>

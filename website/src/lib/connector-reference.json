@@ -2783,6 +2783,27 @@
             "what": "How many bytes every record is, for framing `fixed`, and required there."
           },
           {
+            "name": "encoding",
+            "type": "string",
+            "default": "auto",
+            "examples": ["utf-8"],
+            "what": "How a record's bytes become `_raw`'s text: `auto`, `none`, or a text encoding's name, such as `utf-8`, `utf-16le` or `shift_jis`.",
+            "values": [
+              {
+                "value": "auto",
+                "what": "Detects each record's text encoding."
+              },
+              {
+                "value": "utf-8",
+                "what": "Decodes every record as UTF-8, as any other name decodes as its own text encoding. Bytes that do not decode become U+FFFD."
+              },
+              {
+                "value": "none",
+                "what": "Decodes nothing: the record has no `_raw`, and its payload is `__source.bytes` alone. A pipeline reads it as text with `decode(__source.bytes, encoding)`."
+              }
+            ]
+          },
+          {
             "name": "followLinks",
             "type": "bool",
             "default": false,
@@ -2860,7 +2881,8 @@
               "scope",
               "start",
               "sinceOverlapSecs",
-              "pollIntervalSecs"
+              "pollIntervalSecs",
+              "encoding"
             ]
           }
         ]
@@ -3540,6 +3562,27 @@
             "what": "How many bytes every record is, for framing `fixed`, and required there."
           },
           {
+            "name": "encoding",
+            "type": "string",
+            "default": "auto",
+            "examples": ["utf-8"],
+            "what": "How a record's bytes become `_raw`'s text: `auto`, `none`, or a text encoding's name, such as `utf-8`, `utf-16le` or `shift_jis`.",
+            "values": [
+              {
+                "value": "auto",
+                "what": "Detects each record's text encoding."
+              },
+              {
+                "value": "utf-8",
+                "what": "Decodes every record as UTF-8, as any other name decodes as its own text encoding. Bytes that do not decode become U+FFFD."
+              },
+              {
+                "value": "none",
+                "what": "Decodes nothing: the record has no `_raw`, and its payload is `__source.bytes` alone. A pipeline reads it as text with `decode(__source.bytes, encoding)`."
+              }
+            ]
+          },
+          {
             "name": "maxRequestBytes",
             "type": "integer",
             "default": 10485760,
@@ -3589,18 +3632,21 @@
             ]
           },
           {
-            "section": "Advanced",
+            "section": "TLS",
+            "settings": ["certificate", "trustedAuthorities", "senderFingerprints", "senderNames"]
+          },
+          {
+            "section": "Limits",
             "settings": [
-              "certificate",
-              "trustedAuthorities",
-              "senderFingerprints",
-              "senderNames",
               "maxRequestBytes",
-              "answerAfterDelivery",
               "maxConnections",
               "maxConnectionsPerSender",
               "idleTimeoutSecs"
             ]
+          },
+          {
+            "section": "Advanced",
+            "settings": ["answerAfterDelivery", "encoding"]
           }
         ]
       },
@@ -3738,19 +3784,21 @@
             "settings": ["port", "tokens"]
           },
           {
-            "section": "Advanced",
+            "section": "TLS",
+            "settings": ["certificate", "trustedAuthorities", "senderFingerprints", "senderNames"]
+          },
+          {
+            "section": "Limits",
             "settings": [
-              "certificate",
-              "trustedAuthorities",
-              "senderFingerprints",
-              "senderNames",
-              "sourcetypes",
               "maxRequestBytes",
-              "answerAfterDelivery",
               "maxConnections",
               "maxConnectionsPerSender",
               "idleTimeoutSecs"
             ]
+          },
+          {
+            "section": "Advanced",
+            "settings": ["sourcetypes", "answerAfterDelivery"]
           }
         ]
       },
@@ -3882,12 +3930,12 @@
             "settings": ["port", "tokens", "sourcetypes"]
           },
           {
-            "section": "Advanced",
+            "section": "TLS",
+            "settings": ["certificate", "trustedAuthorities", "senderFingerprints", "senderNames"]
+          },
+          {
+            "section": "Limits",
             "settings": [
-              "certificate",
-              "trustedAuthorities",
-              "senderFingerprints",
-              "senderNames",
               "maxRequestBytes",
               "maxConnections",
               "maxConnectionsPerSender",
@@ -4030,18 +4078,21 @@
             "settings": ["port", "signal", "tokens"]
           },
           {
-            "section": "Advanced",
+            "section": "TLS",
+            "settings": ["certificate", "trustedAuthorities", "senderFingerprints", "senderNames"]
+          },
+          {
+            "section": "Limits",
             "settings": [
-              "certificate",
-              "trustedAuthorities",
-              "senderFingerprints",
-              "senderNames",
               "maxRequestBytes",
-              "answerAfterDelivery",
               "maxConnections",
               "maxConnectionsPerSender",
               "idleTimeoutSecs"
             ]
+          },
+          {
+            "section": "Advanced",
+            "settings": ["answerAfterDelivery"]
           }
         ]
       },
@@ -4243,18 +4294,21 @@
             ]
           },
           {
-            "section": "Advanced",
+            "section": "TLS",
+            "settings": ["certificate", "trustedAuthorities", "senderFingerprints", "senderNames"]
+          },
+          {
+            "section": "Limits",
             "settings": [
-              "certificate",
-              "trustedAuthorities",
-              "senderFingerprints",
-              "senderNames",
               "maxRequestBytes",
               "maxConnections",
               "maxConnectionsPerSender",
-              "idleTimeoutSecs",
-              "encoding"
+              "idleTimeoutSecs"
             ]
+          },
+          {
+            "section": "Advanced",
+            "settings": ["encoding"]
           }
         ]
       },
@@ -4363,18 +4417,21 @@
             "settings": ["port", "tokens"]
           },
           {
-            "section": "Advanced",
+            "section": "TLS",
+            "settings": ["certificate", "trustedAuthorities", "senderFingerprints", "senderNames"]
+          },
+          {
+            "section": "Limits",
             "settings": [
-              "certificate",
-              "trustedAuthorities",
-              "senderFingerprints",
-              "senderNames",
               "maxRequestBytes",
-              "answerAfterDelivery",
               "maxConnections",
               "maxConnectionsPerSender",
               "idleTimeoutSecs"
             ]
+          },
+          {
+            "section": "Advanced",
+            "settings": ["answerAfterDelivery"]
           }
         ]
       },
@@ -4491,18 +4548,21 @@
             "settings": ["port", "tokens"]
           },
           {
-            "section": "Advanced",
+            "section": "TLS",
+            "settings": ["certificate", "trustedAuthorities", "senderFingerprints", "senderNames"]
+          },
+          {
+            "section": "Limits",
             "settings": [
-              "certificate",
-              "trustedAuthorities",
-              "senderFingerprints",
-              "senderNames",
               "maxRequestBytes",
-              "answerAfterDelivery",
               "maxConnections",
               "maxConnectionsPerSender",
               "idleTimeoutSecs"
             ]
+          },
+          {
+            "section": "Advanced",
+            "settings": ["answerAfterDelivery"]
           }
         ]
       }
@@ -5224,6 +5284,30 @@
             "what": "The record field each document's ID is read from. A record with no ID gets one Elasticsearch generates."
           },
           {
+            "name": "compression",
+            "type": "string",
+            "default": "none",
+            "examples": ["gzip"],
+            "what": "How it compresses each request body.",
+            "values": [
+              {
+                "value": "none",
+                "what": "Sends it uncompressed."
+              },
+              {
+                "value": "gzip",
+                "what": "Compresses each body and sends it with `Content-Encoding: gzip`."
+              }
+            ]
+          },
+          {
+            "name": "compressionLevel",
+            "type": "integer",
+            "absent": "gzip's default, 1",
+            "examples": [3],
+            "what": "How hard gzip works, from 0, the fastest, to 3, the smallest output. Only gzip takes a level."
+          },
+          {
             "name": "inFlight",
             "type": "integer",
             "default": 4,
@@ -5285,6 +5369,8 @@
             "section": "Advanced",
             "settings": [
               "idField",
+              "compression",
+              "compressionLevel",
               "inFlight",
               "maxBulkBytes",
               "bufferBytes",
@@ -5453,6 +5539,30 @@
             "what": "Whether the public roots, Mozilla's and the host's, are trusted beside `trustedAuthorities`. `false` accepts only certificates from `trustedAuthorities`."
           },
           {
+            "name": "compression",
+            "type": "string",
+            "default": "none",
+            "examples": ["gzip"],
+            "what": "How it compresses each request body.",
+            "values": [
+              {
+                "value": "none",
+                "what": "Sends it uncompressed."
+              },
+              {
+                "value": "gzip",
+                "what": "Compresses each body and sends it with `Content-Encoding: gzip`."
+              }
+            ]
+          },
+          {
+            "name": "compressionLevel",
+            "type": "integer",
+            "absent": "gzip's default, 1",
+            "examples": [3],
+            "what": "How hard gzip works, from 0, the fastest, to 3, the smallest output. Only gzip takes a level."
+          },
+          {
             "name": "inFlight",
             "type": "integer",
             "default": 4,
@@ -5502,7 +5612,15 @@
           },
           {
             "section": "Advanced",
-            "settings": ["inFlight", "maxRequestBytes", "bufferBytes", "stallAfterSecs", "zoneUrls"]
+            "settings": [
+              "compression",
+              "compressionLevel",
+              "inFlight",
+              "maxRequestBytes",
+              "bufferBytes",
+              "stallAfterSecs",
+              "zoneUrls"
+            ]
           }
         ]
       },

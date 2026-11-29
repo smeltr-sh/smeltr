@@ -22,12 +22,8 @@ pub struct HttpDestinationDto {
     /// What `"text"` under `"lines"` does with a row that holds a line break. Absent is `"escape"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     newlines: Option<NewlinesDto>,
-    /// `"none"` (default) or `"gzip"`.
-    #[serde(default, skip_serializing_if = "CompressionDto::is_default")]
-    pub(crate) compression: CompressionDto,
-    /// When absent, the codec's default level is used (`CompressionDto::levels`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    compression_level: Option<u8>,
+    #[serde(flatten)]
+    compression: RequestCompressionDto,
     /// Header name -> its value, committed to the config repository.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     headers: BTreeMap<String, String>,
@@ -60,7 +56,6 @@ impl DestinationSpec for HttpDestinationDto {
             field,
             newlines,
             compression,
-            compression_level,
             headers,
             credentials,
             tls,
@@ -101,8 +96,7 @@ impl DestinationSpec for HttpDestinationDto {
             ));
         }
         refuse_avro(*format, &d.id, errors);
-        check_http_compression(&d.id, compression, errors);
-        check_compression_level(&d.id, *compression, *compression_level, Compressor::Smeltr, errors);
+        compression.check(&d.id, errors);
         check_http_headers(
             &format!("destination {:?}", d.id),
             headers,
@@ -113,7 +107,7 @@ impl DestinationSpec for HttpDestinationDto {
         );
     }
 
-    fn to_kind(&self, of: &str) -> DestinationKind {
+    fn to_kind(&self) -> DestinationKind {
         let Self {
             unknown: _,
             url,
@@ -123,14 +117,13 @@ impl DestinationSpec for HttpDestinationDto {
             field,
             newlines,
             compression,
-            compression_level,
             headers,
             credentials,
-            tls,
+            tls: _,
             in_flight,
             max_request_bytes,
             buffer_bytes,
-            stall_after_secs,
+            stall_after_secs: _,
         } = self;
         DestinationKind::Http(HttpDestinationConfig {
             zone_urls: zone_urls
@@ -144,17 +137,10 @@ impl DestinationSpec for HttpDestinationDto {
             },
             payload: to_payload(*format, field),
             newlines: to_newlines(*newlines),
-            compression: compression.to_plan(*compression_level, Compressor::Smeltr),
+            gzip: compression.gzip(),
             headers: headers.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
             credentials: credentials.iter().map(|(k, r)| (k.clone(), to_secret_ref(r))).collect(),
-            ..to_http_core(
-                as_parsed(url),
-                to_tls(tls, of, Side::Client),
-                in_flight,
-                max_request_bytes.0,
-                *buffer_bytes,
-                stall_after_secs,
-            )
+            ..to_http_core(as_parsed(url), in_flight, max_request_bytes.0, *buffer_bytes)
         })
     }
 
@@ -178,5 +164,13 @@ impl DestinationSpec for HttpDestinationDto {
 
     fn states_buffer(&self) -> bool {
         self.buffer_bytes.is_some()
+    }
+
+    fn stall_after(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.stall_after_secs.0)
+    }
+
+    fn buffer_bytes(&self) -> usize {
+        effective_buffer_bytes(self.buffer_bytes, self.max_request_bytes.0)
     }
 }

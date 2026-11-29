@@ -49,12 +49,20 @@
           {
             "text": "HTTP receivers and HTTP API sources with `records` set to `lines`: when the config loads, `framing` set to `lines` takes its place, and a blank line is now a record, as in every other source that reads lines. To drop blank lines, add a step `if (_raw == \"\") drop();`.",
             "prs": [1062]
+          },
+          {
+            "text": "HTTP receivers and HTTP API sources: a new `encoding` setting, `auto` by default, reads some bodies and answers differently than before. One with a UTF-16 byte-order mark or NUL bytes in a UTF-16 pattern is read as UTF-16, and one that is otherwise not UTF-8 is read as Windows-1252 and marked `GuessedEncoding`. Before, each was read as UTF-8: bytes that did not decode became U+FFFD and the record was marked `InvalidUtf8`. To keep that, set `encoding` to `utf-8`.",
+            "prs": [1082]
           }
         ]
       },
       {
         "title": "Build pipelines",
         "items": [
+          {
+            "text": "The pipeline editor underlines the part of a step's text that a compile error is about: where a parse error stopped, the name that is refused, or the expression whose types do not fit.",
+            "prs": [1048, 1078, 1106]
+          },
           {
             "text": "A collapsed step's card starts with its filter, written as `when <filter>:`. A long filter is cut short and shows whole on hover.",
             "prs": [961, 977]
@@ -95,6 +103,10 @@
           {
             "text": "An Elasticsearch receiver takes every `index` and `create` document as sent, including one that is not a JSON object, where it refused those.",
             "prs": [1018]
+          },
+          {
+            "text": "Elasticsearch and Splunk HEC destinations can send each request gzipped: set `compression` to `gzip`, and optionally `compressionLevel` (0 to 3, default 1).",
+            "prs": [1041]
           },
           {
             "text": "OTLP and Prometheus remote_write destinations take `zoneUrls`, an address per zone, as Elasticsearch, Splunk HEC and HTTP destinations do. A worker in a listed zone sends there instead of `url`.",
@@ -163,6 +175,10 @@
             "prs": [1040]
           },
           {
+            "text": "An object source reading Avro container files stays within its worker's memory. Before, a 64 MiB block of one-byte values could take about 1.4 GiB. A block of nulls or other values that take no bytes is now unreadable when it claims more than about 13 million of them.",
+            "prs": [1056]
+          },
+          {
             "text": "On Linux, a worker now returns the memory that the Kafka, TLS and compression libraries free to the system; before, it kept that memory.",
             "prs": [1035]
           },
@@ -221,7 +237,10 @@
       {
         "title": "Run a fleet",
         "items": [
-          "On the Senders tab, a sender's Last 24 hours band is now judged over five minutes, as the band on the sender's own 24-hour chart is. A sender with too few rows to judge over five minutes shows no band on its row, where it showed one judged over 30 minutes or longer."
+          {
+            "text": "On the Senders tab, a sender's Last 24 hours band is now judged over five minutes, as the band on the sender's own 24-hour chart is. A sender with too few rows to judge over five minutes shows no band on its row, where it showed one judged over 30 minutes or longer.",
+            "prs": [1101]
+          }
         ]
       }
     ]

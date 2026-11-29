@@ -83,8 +83,10 @@
 
   <h2 id="fields-it-gives">Fields it gives</h2>
   <p>
-    Each record holds its text exactly as the API wrote it. <code>__source.url</code> holds the address
-    of the page the source read it from.
+    Each record's <code>__source.bytes</code> is what the API sent for it, and its
+    <code>_raw</code> is that decoded as <code>encoding</code> says, or absent when
+    <code>encoding</code> is <code>none</code>. <code>__source.url</code> holds the address of the page
+    the source read it from.
   </p>
   <FieldsTable names={kind(SOURCES, 'httpApi').fields ?? []} />
 

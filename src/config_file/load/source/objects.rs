@@ -56,12 +56,10 @@ impl<Store, Access: AccessDto, Queue: QueueDto<Store, Access>> SourceSpec for Ob
         self.queue.check(&self.store, &what, errors);
     }
 
-    fn to_kind(&self, of: &str) -> SourceKind {
+    fn to_kind(&self) -> SourceKind {
         SourceKind::Objects(ObjectSourceConfig {
             queue: self.queue.queue(&self.store, &self.access),
-            tls: to_tls(&self.tls, of, Side::Client),
             framing: to_framing(&self.framing, FramingDto::Lines),
-            encoding: self.encoding(),
             avro: None,
             visibility: Duration::from_secs(self.queue.visibility().0),
         })
@@ -103,9 +101,7 @@ impl<Store, Access: AccessDto, Queue: QueueDto<Store, Access>> SourceSpec for Ob
     }
 
     fn encoding(&self) -> Encoding {
-        // Validation refuses an unknown label before a source loads, so the fallback is reached only on the way to a
-        // capture.
-        Encoding::for_label(&self.encoding.0).unwrap_or_default()
+        self.encoding.encoding()
     }
 
     fn framing(&self) -> Option<&FramingSettingsDto> {

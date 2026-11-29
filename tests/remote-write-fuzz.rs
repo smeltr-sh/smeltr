@@ -23,7 +23,7 @@ use smeltr::io::http::{
 use smeltr::io::prometheus::{Samples, Version, Written};
 use smeltr::io::remote_write::{RemoteWrite, transport};
 use smeltr::io::secrets::HeldSecrets;
-use smeltr::io::settings::{DestinationKind, PrometheusDestinationConfig, RemoteWriteVersion};
+use smeltr::io::settings::{DestinationKind, PrometheusDestinationConfig, RemoteWriteVersion, max_in_flight};
 use smeltr::io::{IoError, OwnedRecord, Rejection};
 use smeltr::plan::config::Payload;
 
@@ -447,8 +447,9 @@ fn settle(json: &str, secrets: &HeldSecrets, taken: &Taken) -> Result<Reached, S
         return Ok(Reached::Refused);
     }
     let system = loaded.map_err(|e| format!("passes the check and does not load: {e}"))?;
+    let destination = &system.topology.destinations[0];
     // What the worker runs: its own zone's address, taken at deploy.
-    let mut kind = system.topology.destinations[0].kind.clone();
+    let mut kind = destination.kind.clone();
     kind.take_zone(taken.zone);
     let DestinationKind::Prometheus(c) = &kind else {
         return Err(format!("loads as {kind:?}"));
@@ -464,7 +465,7 @@ fn settle(json: &str, secrets: &HeldSecrets, taken: &Taken) -> Result<Reached, S
     }
     let (Ok(credentials), Ok(agent)) = (
         credential_headers("prometheus destination", &c.credentials, secrets),
-        agent_config(c.tls.as_ref(), secrets),
+        agent_config(destination.tls.as_ref(), secrets),
     ) else {
         return Ok(Reached::Unresolved);
     };
@@ -476,8 +477,12 @@ fn settle(json: &str, secrets: &HeldSecrets, taken: &Taken) -> Result<Reached, S
     };
     let mut d = HttpDestinationBuilder::new(RemoteWrite::new(c))
         .with_max_request_bytes(c.max_request_bytes)
-        .with_stall_after(c.stall_after)
-        .with_senders_from(store, c.max_in_flight(), c.in_flight);
+        .with_stall_after(destination.stall_after)
+        .with_senders_from(
+            store,
+            max_in_flight(destination.buffer_bytes, c.max_request_bytes),
+            c.in_flight,
+        );
     let sample = br#"{"time":"2026-10-11T18:00:00Z","name":"up","value":1,"attributes":{"job":"api"}}"#;
     let refused = deliver(&mut d, vec![row(sample.to_vec())]).map_err(|e| format!("delivering a sample: {e}"))?;
     if !refused.is_empty() {
@@ -1163,11 +1168,8 @@ fn fuzz_one(seed: u64, coverage: &mut Coverage) -> Result<(), String> {
         version,
         headers: Vec::new(),
         credentials: Vec::new(),
-        tls: None,
         in_flight: 4,
         max_request_bytes,
-        buffer_bytes: max_request_bytes,
-        stall_after: Duration::from_millis(stall_after),
     };
     let unwritten = Unwritten::new(
         smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "remote-write-fuzz"),
@@ -1176,7 +1178,7 @@ fn fuzz_one(seed: u64, coverage: &mut Coverage) -> Result<(), String> {
     );
     let mut d = HttpDestinationBuilder::new(RemoteWrite::new(&config).with_unwritten(unwritten))
         .with_max_request_bytes(max_request_bytes)
-        .with_stall_after(config.stall_after)
+        .with_stall_after(Duration::from_millis(stall_after))
         .with_senders(vec![store], 1);
     // Miscounted histograms come only in seeds of their own, which the receiver may refuse, so every other seed
     // holds the round trip to every body.
@@ -1392,12 +1394,10 @@ fn live_run(seed: u64, base: &str, out_of_order: bool, coverage: &mut Coverage) 
         version,
         headers,
         credentials: Vec::new(),
-        tls: None,
         in_flight: 4,
         max_request_bytes,
-        buffer_bytes: *rng.pick(&[4 << 20, 64 << 20]).max(&max_request_bytes),
-        stall_after: Duration::from_secs(*rng.pick(&[5, 10, 30])),
     };
+    let stall_after = Duration::from_secs(*rng.pick(&[5, 10, 30]));
     let agent = agent_config(None, &HeldSecrets::default()).unwrap();
     let registry = Arc::new(smeltr::metrics::Metrics::new());
     let unwritten = Unwritten::new(
@@ -1407,7 +1407,7 @@ fn live_run(seed: u64, base: &str, out_of_order: bool, coverage: &mut Coverage) 
     );
     let mut d = HttpDestinationBuilder::new(RemoteWrite::new(&c).with_unwritten(unwritten))
         .with_max_request_bytes(c.max_request_bytes)
-        .with_stall_after(c.stall_after)
+        .with_stall_after(stall_after)
         .with_senders(vec![transport(&c, &[], &agent)], 1);
     let run = format!(
         "fuzz_{seed}_{}",

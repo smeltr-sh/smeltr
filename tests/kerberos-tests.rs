@@ -13,7 +13,6 @@
 
 use crate::live;
 
-use smeltr::format::encoding::Encoding;
 use smeltr::io::kafka::{KafkaSource, total_partitions};
 use smeltr::io::settings::{KafkaProps, KafkaSourceConfig, StartPosition};
 
@@ -60,14 +59,12 @@ fn a_gssapi_source_authenticates_through_the_paths_deploy_uses() {
 
     let config = KafkaSourceConfig {
         service: smeltr::io::settings::KafkaService::Kafka,
-        encoding: Encoding::Auto,
         // The least a config may ask for. A fetch is half of it, and librdkafka refuses a fetch cap below its
         // message cap.
         fetch_bytes: 4 * 1024 * 1024,
         brokers,
         topics: vec!["smeltr-kerberos-tests".to_string()],
         group_id: "smeltr-kerberos-tests".to_string(),
-        tls: None,
         start: StartPosition::Earliest,
         stop: None,
         deployed_at: 0,
@@ -81,11 +78,11 @@ fn a_gssapi_source_authenticates_through_the_paths_deploy_uses() {
     // returns `Some(0)` rather than an error, so a count is what tells a
     // real answer from a refused one.
     assert_eq!(
-        total_partitions(&config, &Default::default()),
+        total_partitions(&config, None, &Default::default()),
         Some(2),
         "counting partitions needs an authenticated metadata request"
     );
-    KafkaSource::new(&config, &Default::default()).expect("open a Kerberized source");
+    KafkaSource::new(&config, None, &Default::default()).expect("open a Kerberized source");
 
     // `just check-kerberos` puts a `kinit` that records it ran first on PATH, and starts the cache empty: the image
     // has no `kinit` and no shell, so the ticket must be smeltr's own.

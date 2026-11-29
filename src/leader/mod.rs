@@ -1351,10 +1351,10 @@ fn deployed_certificates(
 /// PEM the connector would refuse is passed over: a bundle holding one never validated, and the save that refused
 /// it is where that is said.
 fn tls_of(topology: &crate::topology::TopologyConfig) -> Vec<DeployedTls> {
-    let sources =
-        (topology.sources.iter()).filter_map(|s| Some((warnings::SubjectKind::Source, s.name.as_str(), s.kind.tls()?)));
+    let sources = (topology.sources.iter())
+        .filter_map(|s| Some((warnings::SubjectKind::Source, s.name.as_str(), s.tls.as_ref()?)));
     let destinations = (topology.destinations.iter())
-        .filter_map(|d| Some((warnings::SubjectKind::Destination, d.name.as_str(), d.kind.tls()?)));
+        .filter_map(|d| Some((warnings::SubjectKind::Destination, d.name.as_str(), d.tls.as_ref()?)));
     sources
         .chain(destinations)
         .map(|(subject_kind, id, tls)| DeployedTls {
@@ -1636,7 +1636,7 @@ fn stream_conditions(data_dir: &std::path::Path, unmatched: &mut [series::Stored
         else {
             continue;
         };
-        let meta = source.kind.meta();
+        let meta = source.meta();
         for key in &mut streams.keys {
             key.condition = meta.stream_condition(&key.key);
         }

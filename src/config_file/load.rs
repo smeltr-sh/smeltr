@@ -675,13 +675,12 @@ pub fn fill_default_group_ids(sources: &mut [SourceDto], worker_group: &str) {
 /// for a source that is not an SQL one.
 pub fn sql_connection(source: &SourceDto) -> Option<crate::io::settings::SqlDatabase> {
     let (_, sql) = source.kind.sql()?;
-    Some(sql_database(sql, &format!("source {:?}", source.id)))
+    Some(sql_database(sql))
 }
 
 /// `name` is the DTO's `id`: v1 has no separate display label.
 fn to_source(dto: &SourceDto, id: SourceId) -> SourceConfig {
-    let of = format!("source {:?}", dto.id);
-    let mut kind = dto.kind.spec().to_kind(&of);
+    let mut kind = dto.kind.spec().to_kind();
     if let Some(avro) = to_avro_read(&dto.kind) {
         match &mut kind {
             SourceKind::Kafka(k) => k.avro = Some(avro),
@@ -693,6 +692,8 @@ fn to_source(dto: &SourceDto, id: SourceId) -> SourceConfig {
         id,
         name: dto.id.clone(),
         kind,
+        tls: dto.loaded_tls(),
+        encoding: dto.kind.spec().encoding(),
     }
 }
 
@@ -745,12 +746,15 @@ pub fn check_shared_group_starts(groups: &[(String, &TopologyConfig)]) -> Vec<Va
 /// `dto` with the built-in answer to `Refused`, which the caller lays the group's and its own over.
 fn to_destination(dto: &DestinationDto, id: DestId) -> DestinationConfig {
     let of = format!("destination {:?}", dto.id);
-    let kind = dto.kind.spec().to_kind(&of);
+    let spec = dto.kind.spec();
     DestinationConfig {
         id,
         name: dto.id.clone(),
-        kind,
+        kind: spec.to_kind(),
         on_reject: Answer::Block,
+        tls: spec.loaded_tls(&of),
+        stall_after: spec.stall_after(),
+        buffer_bytes: spec.buffer_bytes(),
     }
 }
 
@@ -3081,10 +3085,7 @@ mod tests {
             .topology
             .sources
             .iter()
-            .find_map(|s| match &s.kind {
-                crate::io::settings::SourceKind::Kafka(k) => Some(k),
-                _ => None,
-            })
+            .find(|s| matches!(s.kind, crate::io::settings::SourceKind::Kafka(_)))
             .expect("a kafka source");
         let carried = kafka.tls.as_ref().expect("the TLS it speaks");
         assert_eq!(carried.of, "source \"kafka-main\"");
@@ -3465,14 +3466,17 @@ mod tests {
             panic!("expected a Delta destination, got {:?}", dest.kind);
         };
         assert_eq!(c.location, "s3://lake/tables/web");
-        assert!(c.partition_by.is_empty() && c.tls.is_none());
+        assert!(c.partition_by.is_empty() && dest.tls.is_none());
         assert!(c.storage.region.is_none() && c.storage.endpoint.is_none());
         assert!(c.storage.access_key.is_none() && c.storage.role.is_none());
         assert_eq!(c.compression, crate::io::settings::Compression::Zstd(3));
         assert_eq!(c.in_flight, InFlight::default().0);
         assert_eq!(c.max_object_bytes, ObjectBytes::default().0);
-        assert_eq!(c.buffer_bytes, BufferBytes::OBJECT_DEFAULT);
-        assert_eq!(c.stall_after, std::time::Duration::from_secs(StallAfter::default().0));
+        assert_eq!(dest.buffer_bytes, BufferBytes::OBJECT_DEFAULT);
+        assert_eq!(
+            dest.stall_after,
+            std::time::Duration::from_secs(StallAfter::default().0)
+        );
         assert_eq!(
             c.file_interval,
             std::time::Duration::from_secs(FileInterval::default().0)
