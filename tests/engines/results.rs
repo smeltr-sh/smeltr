@@ -94,7 +94,10 @@ struct Run<'a> {
 /// are its rounds in order.
 /// Writes `results` to [`path`].
 pub fn write(results: &Results) {
-    std::fs::write(path(), serde_json::to_string_pretty(results).unwrap()).unwrap();
+    // Through a file beside it and a rename, so a sweep stopped mid-write leaves the last results whole.
+    let partial = path().with_extension("json.partial");
+    std::fs::write(&partial, serde_json::to_string_pretty(results).unwrap()).unwrap();
+    std::fs::rename(partial, path()).unwrap();
 }
 
 /// The engine's host and the harness's, read once a sweep, after the engines' images are on the engine's host.
