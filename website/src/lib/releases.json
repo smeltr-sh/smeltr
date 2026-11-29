@@ -217,6 +217,10 @@
           {
             "text": "A Splunk HEC destination refuses a `zoneUrls` address that includes `/services/collector`, as it refuses such a `url`. A worker in that zone sent every request to a path with `/services/collector` in it twice.",
             "prs": [1103]
+          },
+          {
+            "text": "A Kafka destination stays within its memory: the `bufferBytes` it sets, or its share of the worker's memory when it sets none. Before, it could hold up to about twice what it counted while its broker had not yet answered. One that sets `bufferBytes` now has fewer records waiting on the broker at a time, so a distant broker may need a larger `bufferBytes` to keep its throughput.",
+            "prs": [1097]
           }
         ]
       },
