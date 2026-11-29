@@ -585,7 +585,7 @@ impl SymbolTable {
 
 /// Lower one expression. The node carries the type the checker judged (`expr::ir::Ir::ty`).
 pub(crate) fn resolve(e: &Expr, syms: &mut SymbolTable, res: &mut ResourceBuilder) -> Result<Ir, CompileError> {
-    // An error is about the innermost expression that raised it.
+    // An error points at the innermost expression that raised it.
     resolve_node(e, syms, res).map_err(|err| if err.span.is_some() { err } else { err.at(Some(e.span)) })
 }
 
