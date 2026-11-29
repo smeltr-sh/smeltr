@@ -30,7 +30,7 @@ use rcgen::{
 use time::OffsetDateTime;
 
 use super::store::{Issued, Kept, Store};
-use crate::disk::{self, Readers};
+use crate::disk::{self, Readers, write_whole};
 
 /// The authority's certificate. The file an operator copies to every worker.
 pub const CA_CERT: &str = "ca.pem";
@@ -859,7 +859,7 @@ fn write_served(dir: &Path, entry: &Entry) -> Result<(), String> {
     replaced_what_is_served(dir);
     let path = dir.join(SERVED);
     let json = serde_json::to_vec_pretty(entry).map_err(|e| e.to_string())?;
-    disk::write_whole(&path, &json, Readers::Anyone).map_err(|e| format!("{}: {e}", path.display()))
+    write_whole(&path, &json, Readers::Anyone).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Everything a list entry has to satisfy to be served. Run when it is chosen, and again at every start and at a
@@ -1147,7 +1147,7 @@ fn mint_rotation(dir: &Path, validity: Duration, deadline_millis: i64, now_ms: i
     // recoverable, and [`recover`] is where each is put right: a key nothing claims is removed, and an intent
     // whose root never reached `ca.pem` puts it there from the copy it carries.
     let next_key_path = dir.join(NEXT_CA_KEY);
-    disk::write_whole(&next_key_path, key.serialize_pem().as_bytes(), Readers::Owner)
+    write_whole(&next_key_path, key.serialize_pem().as_bytes(), Readers::Owner)
         .map_err(|e| format!("{}: {e}", next_key_path.display()))?;
     if let Err(e) = open(dir, &state, now_ms) {
         // A rotation whose root reached no file is one nothing can finish: promoting its key would leave
@@ -1677,7 +1677,7 @@ fn retire(bundle_path: &Path, fingerprint: &str) -> Result<(), String> {
         return Ok(());
     }
     let kept = without(&bundle, fingerprint)?;
-    disk::write_whole(bundle_path, &kept, Readers::Anyone).map_err(|e| format!("{}: {e}", bundle_path.display()))?;
+    write_whole(bundle_path, &kept, Readers::Anyone).map_err(|e| format!("{}: {e}", bundle_path.display()))?;
     tracing::info!(
         name: "authority_retired", target: "enrollment",
         fingerprint = %fingerprint,
@@ -1701,7 +1701,7 @@ fn retire_overlap(dir: &Path, state: &Rotation) -> Result<(), String> {
 /// The bundle at `bundle_path` as `serving` plus the rotation's incoming root, written whole.
 fn publish_bundle(bundle_path: &Path, serving: &[u8], state: &Rotation) -> Result<(), String> {
     let bundle = with_incoming(serving, state)?;
-    disk::write_whole(bundle_path, &bundle, Readers::Anyone).map_err(|e| format!("{}: {e}", bundle_path.display()))
+    write_whole(bundle_path, &bundle, Readers::Anyone).map_err(|e| format!("{}: {e}", bundle_path.display()))
 }
 
 /// `serving` with the incoming root of `state` after it, unless it carries that root already.
@@ -1758,7 +1758,7 @@ fn without(pem: &[u8], dropping: &str) -> Result<Vec<u8>, String> {
 fn write_rotation(dir: &Path, state: &Rotation) -> Result<(), String> {
     let path = dir.join(ROTATION);
     let json = serde_json::to_vec_pretty(state).map_err(|e| format!("write {ROTATION}: {e}"))?;
-    disk::write_whole(&path, &json, Readers::Anyone).map_err(|e| format!("{}: {e}", path.display()))
+    write_whole(&path, &json, Readers::Anyone).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 fn remove_rotation(dir: &Path) -> Result<(), String> {
@@ -2043,9 +2043,9 @@ fn create_authority(cert_path: &Path, key_path: &Path, validity: Duration) -> Re
     // re-reads `ca.pem` to check, so this ordering carries it, and both writes persist their directory entry as
     // well as their contents: half a name is half an authority, and a start that finds one mints another.
     let _ = std::fs::remove_file(key_path);
-    disk::write_whole(cert_path, cert.pem().as_bytes(), Readers::Anyone)
+    write_whole(cert_path, cert.pem().as_bytes(), Readers::Anyone)
         .map_err(|e| format!("{}: {e}", cert_path.display()))?;
-    disk::write_whole(key_path, key.serialize_pem().as_bytes(), Readers::Owner)
+    write_whole(key_path, key.serialize_pem().as_bytes(), Readers::Owner)
         .map_err(|e| format!("{}: {e}", key_path.display()))
 }
 
@@ -2499,7 +2499,7 @@ pub(crate) mod tests {
         let dir = rotating("torn-bundle");
         let state = begin_rotation(&dir, A_YEAR, A_WEEK_OUT, NOW).expect("a rotation");
         let outgoing_only = without(&std::fs::read(dir.join(CA_CERT)).unwrap(), &state.incoming).unwrap();
-        disk::write_whole(&dir.join(CA_CERT), &outgoing_only, Readers::Anyone).unwrap();
+        write_whole(&dir.join(CA_CERT), &outgoing_only, Readers::Anyone).unwrap();
         ensure(&dir, names(), A_YEAR, &[]).expect("a start");
         assert!(
             roots(&dir).contains(&state.incoming),
@@ -3180,7 +3180,7 @@ pub(crate) mod tests {
         let stale = describe(&stale_pem, CA_CERT).unwrap();
         let mut bundle = std::fs::read(dir.join(CA_CERT)).unwrap();
         bundle.extend_from_slice(&stale_pem);
-        disk::write_whole(&dir.join(CA_CERT), &bundle, Readers::Anyone).unwrap();
+        write_whole(&dir.join(CA_CERT), &bundle, Readers::Anyone).unwrap();
 
         // Long enough after that it has run out.
         let later = NOW + 400 * 24 * 60 * 60 * 1000;
@@ -3683,7 +3683,7 @@ pub(crate) mod tests {
         );
 
         // A rotation nothing can parse: the request is fine and the leader is not.
-        disk::write_whole(&dir.join(ROTATION), b"not a rotation", Readers::Anyone).expect("written");
+        write_whole(&dir.join(ROTATION), b"not a rotation", Readers::Anyone).expect("written");
         assert!(
             matches!(
                 rotation_may_begin(&dir, Installs::NextKey),
@@ -4168,7 +4168,7 @@ pub(crate) mod tests {
         assert!(json.contains("\"installs\": \"nextKey\""), "{json}");
         let mut old: serde_json::Value = serde_json::from_str(&json).unwrap();
         old.as_object_mut().unwrap().remove("installs");
-        disk::write_whole(&dir.join(ROTATION), old.to_string().as_bytes(), Readers::Anyone).unwrap();
+        write_whole(&dir.join(ROTATION), old.to_string().as_bytes(), Readers::Anyone).unwrap();
 
         let read = rotation(&dir).unwrap().expect("still a rotation");
         assert_eq!(read.installs, Installs::NextKey);
@@ -4528,7 +4528,7 @@ mod certificate_fuzz {
                 if open.is_some() {
                     return Ok("nothing stray while a rotation is open".to_string());
                 }
-                disk::write_whole(&dir.join(NEXT_CA_KEY), b"a key nothing claims", Readers::Anyone)
+                write_whole(&dir.join(NEXT_CA_KEY), b"a key nothing claims", Readers::Anyone)
                     .map_err(|e| e.to_string())?;
                 coverage.reach(step);
                 restart(dir)?;

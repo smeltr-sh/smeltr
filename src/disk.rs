@@ -1,16 +1,13 @@
 //! Files this process keeps on its own disk: how one is written whole, and how one is kept from everyone but its
 //! owner.
 //!
-//! Owner-only on Unix is a file mode. On Windows it is the parent directory's ACL; see [`check_private`]. The
-//! leader's database tightens its own files at every open instead (`leader::sqlite_store`), since SQLite creates
-//! them.
+//! Owner-only on Unix is a file mode. On Windows it is the parent directory's ACL; see [`check_private`].
 
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// Who may read a file [`write_whole`] writes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Readers {
     /// Its owner alone: a key, a token, anything that would leak.
     Owner,
@@ -32,27 +29,21 @@ pub(crate) fn create_private_dir(path: &Path) -> std::io::Result<()> {
     fs::create_dir_all(path)
 }
 
-/// A new file only its owner may read. It uses `create_new`, so two callers racing to write the first one cannot
-/// both win.
-pub(crate) fn create_private(path: &Path) -> std::io::Result<fs::File> {
-    create(path, Readers::Owner)
-}
-
+/// `create_new` so two callers racing to write the first one cannot both win.
 #[cfg(unix)]
-fn create(path: &Path, readers: Readers) -> std::io::Result<fs::File> {
+pub(crate) fn create(path: &Path) -> std::io::Result<fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
 
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    if readers == Readers::Owner {
-        options.mode(0o600);
-    }
-    options.open(path)
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
 }
 
-/// `create_new` still stops two callers racing; there is no mode to set here. See [`check_private`].
+/// `create_new` still holds the race; the mode does not exist to set. See [`check_private`].
 #[cfg(not(unix))]
-fn create(path: &Path, _readers: Readers) -> std::io::Result<fs::File> {
+pub(crate) fn create(path: &Path) -> std::io::Result<fs::File> {
     fs::OpenOptions::new().write(true).create_new(true).open(path)
 }
 
@@ -70,11 +61,14 @@ pub(crate) fn write_whole(path: &Path, contents: &[u8], readers: Readers) -> std
     beside.push(".new");
     let beside = PathBuf::from(beside);
 
-    // A `.new` file left by an interrupted write. Kept, it would block every later write, since `create_new` refuses
-    // it.
+    // A `.new` file left by an interrupted write. Kept, it would block every later owner-only write, since
+    // `create_new` refuses it.
     let _ = fs::remove_file(&beside);
 
-    let mut file = create(&beside, readers)?;
+    let mut file = match readers {
+        Readers::Owner => create(&beside)?,
+        Readers::Anyone => fs::File::create(&beside)?,
+    };
     file.write_all(contents)?;
     file.sync_all()?;
     drop(file);

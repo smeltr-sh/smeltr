@@ -15,7 +15,7 @@ use aws_lc_rs::hmac;
 use aws_lc_rs::rand::SecureRandom;
 
 use super::auth;
-use crate::disk::{self, Readers};
+use crate::disk::{self, Readers, write_whole};
 
 #[derive(Debug)]
 pub struct KeyError(pub String);
@@ -179,8 +179,7 @@ fn create(path: &Path) -> Result<EncryptionKey, KeyError> {
     }
     let material = auth::generate_secret();
     // Renamed into place whole: every store reads the key from disk, and one reading it half written would fail.
-    disk::write_whole(path, material.as_bytes(), Readers::Owner)
-        .map_err(|e| KeyError(format!("{}: {e}", path.display())))?;
+    write_whole(path, material.as_bytes(), Readers::Owner).map_err(|e| KeyError(format!("{}: {e}", path.display())))?;
     tracing::info!(
         name: "key_created", target: "secrets",
         path = %path.display(),

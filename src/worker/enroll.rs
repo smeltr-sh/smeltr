@@ -1,6 +1,6 @@
 //! A worker's identity and its enrollment with the leader.
 
-use crate::disk::Readers;
+use crate::disk::{Readers, write_whole};
 use crate::heartbeat;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -55,7 +55,7 @@ pub(crate) fn load_or_create_worker_id(state_dir: &Path) -> String {
         }
     }
     let id = generate_worker_id();
-    if let Err(e) = crate::disk::write_whole(&path, id.as_bytes(), Readers::Owner) {
+    if let Err(e) = write_whole(&path, id.as_bytes(), Readers::Owner) {
         tracing::warn!(
             name: "id_not_written", target: "enrollment",
             path = %path.display(),
@@ -88,15 +88,14 @@ pub(crate) fn load_credential(state_dir: &Path) -> Option<String> {
 /// The id a worker enrolled again under, in place of the one its leader forgot.
 pub(crate) fn save_worker_id(state_dir: &Path, worker_id: &str) -> Result<(), String> {
     let path = state_dir.join("worker_id");
-    crate::disk::write_whole(&path, worker_id.as_bytes(), Readers::Owner)
-        .map_err(|e| format!("{}: {e}", path.display()))
+    write_whole(&path, worker_id.as_bytes(), Readers::Owner).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// The other half of what a spent enrollment code bought. Durable, and loud when it is not: the enrollment code is gone
 /// either way, so a token that did not reach the disk is a worker that can never enroll and never says why.
 pub(crate) fn save_credential(state_dir: &Path, token: &str) -> Result<(), String> {
     let path = credential_path(state_dir);
-    crate::disk::write_whole(&path, token.as_bytes(), Readers::Owner).map_err(|e| format!("{}: {e}", path.display()))
+    write_whole(&path, token.as_bytes(), Readers::Owner).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 #[derive(serde::Deserialize)]
@@ -275,7 +274,7 @@ fn resolve_authority_from(config: &WorkerConfig) -> Result<Option<Vec<u8>>, Unre
     // goes -- and durably, because the enrollment code about to be spent is spent for good. A credential surviving a
     // power loss that this file did not is a worker that comes back holding a token, discards the enrollment code it no
     // longer needs, and falls back to the platform's roots against a leader they will never verify.
-    crate::disk::write_whole(&pinned_path(&config.state_dir), &pem, Readers::Owner)
+    write_whole(&pinned_path(&config.state_dir), &pem, Readers::Owner)
         .map_err(|e| Unresolved::Refused(format!("keep the authority this enrollment code names: {e}")))?;
     tracing::info!(
         name: "authority_pinned", target: "enrollment",
