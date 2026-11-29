@@ -8,14 +8,13 @@ use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::harness::tick::TickDriver;
+use crate::harness::tick::{Target, TickDriver};
 use smeltr::config_file::{BundleAt, DeclaredAt};
 use smeltr::core::buffer::MemoryBudget;
 use smeltr::io::{
     BatchCompletion, BatchId, CommitMap, Destination, Dispatched, IoError, OwnedRecord, Rejection, Source, SourceRecord,
 };
 use smeltr::metrics::{MetricValue, Metrics, MetricsHandle};
-use smeltr::runtime::DestinationTarget;
 
 use super::{CORPUS, GB, bundle_dir};
 
@@ -84,13 +83,14 @@ pub fn run(bundle: &str, line: fn(u64) -> String, rows: u64, max_rows: usize, ke
     let registry = Arc::new(Metrics::new());
     let source = Generator::new(rows, line);
     let sink = Counter::new(keep);
-    let destinations = vec![DestinationTarget {
-        id: system.topology.destinations[0].id,
-        name: system.topology.destinations[0].name.clone(),
-        destination: Box::new(sink.clone()),
-        on_reject: system.topology.destinations[0].on_reject.clone(),
-        placement: Some(smeltr::plan::fields::Placement::Topic),
-    }];
+    let destinations = vec![
+        Target::named(
+            system.topology.destinations[0].id,
+            &system.topology.destinations[0].name,
+            sink.clone(),
+        )
+        .answering(system.topology.destinations[0].on_reject.clone()),
+    ];
 
     let mut worker = TickDriver::new(
         system.topology.sources[0].id,
@@ -104,18 +104,15 @@ pub fn run(bundle: &str, line: fn(u64) -> String, rows: u64, max_rows: usize, ke
     // One batch before the clock starts: the first tick pays for the
     // lookup tables' first touch and every lazily-taken buffer.
     worker.tick(max_rows, MAX_BYTES, Duration::ZERO).expect("warm-up tick");
+    worker.settle().expect("the warm-up batch is delivered");
     let base = registry.snapshot();
     let (b_process, b_rows) = (counter(&base, "smeltr_tick_process_seconds_total"), source.totals().0);
     let b_bytes = source.totals().1;
     let (b_docs, b_out) = sink.totals();
 
     let wall = Instant::now();
-    loop {
-        match worker.tick(max_rows, MAX_BYTES, Duration::ZERO) {
-            Ok(0) => break,
-            Ok(_) => {}
-            Err(e) => panic!("tick failed: {e}"),
-        }
+    if let Err(e) = worker.drain(max_rows, MAX_BYTES, Duration::ZERO) {
+        panic!("tick failed: {e}");
     }
     let wall = wall.elapsed();
 
