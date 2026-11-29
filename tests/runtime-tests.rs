@@ -471,6 +471,24 @@ fn a_lag_sample_becomes_a_gauge_labeled_by_source_topic_and_partition() {
 
 // -- routing ----------------------------------------------------------------
 
+/// A batch with nothing for one of the destinations its route reaches is done there at once: that destination is
+/// never asked, and the batch commits once the other acknowledges it.
+#[test]
+fn a_batch_with_nothing_for_a_destination_commits_without_asking_it() {
+    let src = FakeSource::new([record("a", 0, 0)]);
+    let mut w = worker(diverting_route(), vec![pipeline(0, vec![])], &src);
+    let (main, other) = (FakeDestination::new(), FakeDestination::new());
+    w.add_destination(target(DestId::new(0), main.clone()));
+    w.add_destination(target(DestId::new(1), other.clone()));
+
+    tick(&mut w).unwrap();
+
+    assert_eq!(main.sent().len(), 1);
+    assert!(other.sent().is_empty());
+    assert_eq!(other.flushes(), 0, "never asked");
+    assert_eq!(src.committed().len(), 1);
+}
+
 /// A batch runs through its pipelines a slice at a time, and is still delivered whole, in source order, and committed
 /// once.
 #[test]

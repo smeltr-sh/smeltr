@@ -30,16 +30,19 @@ fn timeout() -> Duration {
 const SETTLED: Duration = Duration::from_millis(50);
 
 /// Hand `rows` to `h` as `batch` if it has room for them now, taking the room first as a transform thread does.
-/// `None` while it has none.
-fn offer(h: &mut EgressHandle, batch: u64, rows: &[OutgoingRecord<'_>]) -> Option<Dispatched> {
+/// Returns false while it has none.
+fn offer(h: &mut EgressHandle, batch: u64, rows: &[OutgoingRecord<'_>]) -> bool {
     let rows: Vec<OwnedRecord> = rows.iter().map(OwnedRecord::from).collect();
-    let room = h.try_take(&rows).expect("the destination could hold the rows")?;
-    Some(h.send(batch, rows, room).unwrap())
+    let Some(room) = h.try_take(&rows).expect("the destination could hold the rows") else {
+        return false;
+    };
+    h.send(batch, rows, room).unwrap();
+    true
 }
 
 /// Hand `rows` to `h` as `batch`, which has room for them.
-fn hand(h: &mut EgressHandle, batch: u64, rows: &[OutgoingRecord<'_>]) -> Dispatched {
-    offer(h, batch, rows).expect("the destination has room")
+fn hand(h: &mut EgressHandle, batch: u64, rows: &[OutgoingRecord<'_>]) {
+    assert!(offer(h, batch, rows), "the destination has room");
 }
 
 /// Whether `h` has room for a delivery unit of one row of `bytes` now. The room is given back at once.
@@ -165,27 +168,6 @@ fn a_finishing_destination_acknowledges_what_it_holds_without_waiting() {
     assert_eq!(done.iter().map(|c| c.batch).collect::<Vec<_>>(), vec![1]);
 }
 
-/// A batch that sent nothing here never touches the queue.
-#[test]
-fn a_batch_with_no_rows_for_this_destination_stays_off_the_queue() {
-    let dest = FakeDestination::new();
-    let mut egress = Egress::start(
-        DestId::new(0),
-        "d",
-        Box::new(dest.clone()),
-        timeout(),
-        BUDGET,
-        metrics(),
-    );
-    let mut h = egress.handle();
-
-    assert!(matches!(hand(&mut h, 1, &[]), smeltr::io::Dispatched::Complete));
-    std::thread::sleep(SETTLED);
-    assert!(h.poll_completions().unwrap().is_empty(), "nothing comes back for it");
-    assert!(dest.sent().is_empty());
-    assert_eq!(dest.flushes(), 0, "the destination was never asked");
-}
-
 /// A destination that will not take records is reported stalled, and its batch stays unacknowledged.
 #[test]
 fn a_destination_that_never_drains_is_stalled_and_acknowledges_nothing() {
@@ -265,7 +247,7 @@ fn each_destination_holds_its_own_budget() {
 
     let started = std::time::Instant::now();
     assert!(
-        offer(&mut h, 2, &[OutgoingRecord::new(&big)]).is_none(),
+        !offer(&mut h, 2, &[OutgoingRecord::new(&big)]),
         "this destination's own budget is full"
     );
     assert!(
@@ -298,7 +280,7 @@ fn freed_room_wakes_the_pool() {
         dest.outstanding().len() == 1
     });
     assert!(
-        offer(&mut h, 2, &[OutgoingRecord::new(b"row")]).is_none(),
+        !offer(&mut h, 2, &[OutgoingRecord::new(b"row")]),
         "the one unit fills the budget"
     );
     let bytes = 1;
@@ -343,7 +325,7 @@ fn rows_sent_but_not_acknowledged_still_count_against_the_budget() {
     assert_eq!(dest.outstanding().len(), 2, "both were sent");
 
     assert!(
-        offer(&mut h, 2, &[OutgoingRecord::new(&big)]).is_none(),
+        !offer(&mut h, 2, &[OutgoingRecord::new(&big)]),
         "the budget is full of unacknowledged rows"
     );
     assert!(!has_room(&h, big.len()));
@@ -355,7 +337,7 @@ fn rows_sent_but_not_acknowledged_still_count_against_the_budget() {
         h.poll_completions().map(|c| !c.is_empty()).unwrap_or(false)
     });
     assert!(has_room(&h, big.len()), "room again once the rows are acknowledged");
-    assert_eq!(hand(&mut h, 3, &[OutgoingRecord::new(&big)]), Dispatched::InFlight);
+    hand(&mut h, 3, &[OutgoingRecord::new(&big)]);
 }
 
 /// An idle destination still gets polled for completions.
@@ -1167,7 +1149,7 @@ fn a_paced_queue_grows_from_one_batch_while_its_source_presses() {
     let mut batch = 0;
     let mut most = 0;
     while started.elapsed() < Duration::from_secs(2) {
-        while let Some(Dispatched::InFlight) = offer(&mut h, batch, &[OutgoingRecord::new(&row)]) {
+        while offer(&mut h, batch, &[OutgoingRecord::new(&row)]) {
             batch += 1;
         }
         std::thread::sleep(Duration::from_millis(1));
@@ -1216,7 +1198,7 @@ fn paced_queues_on_one_pool_settle_near_an_equal_share_and_a_stall_starves_neith
         let (mut held, mut samples, mut delivered) = ([0usize; 2], 0, [0usize; 2]);
         while started.elapsed() < Duration::from_secs(secs) {
             for &i in pressing {
-                while let Some(Dispatched::InFlight) = offer(&mut handles[i], next[i], &[OutgoingRecord::new(&row)]) {
+                while offer(&mut handles[i], next[i], &[OutgoingRecord::new(&row)]) {
                     next[i] += 1;
                 }
             }
@@ -1290,10 +1272,7 @@ fn a_destination_answering_inside_deliver_leaves_the_pacing_model_as_it_began() 
     .unwrap();
 
     for batch in 0..20 {
-        assert!(matches!(
-            hand(&mut h, batch, &[OutgoingRecord::new(&row)]),
-            Dispatched::InFlight
-        ));
+        hand(&mut h, batch, &[OutgoingRecord::new(&row)]);
         wait_until("the batch to be answered", timeout(), || {
             dest.sent().len() == batch as usize + 1
         });

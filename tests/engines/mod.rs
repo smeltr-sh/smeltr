@@ -382,6 +382,14 @@ struct Records {
     line: Line,
 }
 
+impl Records {
+    /// The mean size in bytes of its records, as a source reads them, over the records each check sends.
+    fn record_bytes(self) -> f64 {
+        let bytes: usize = (0..CHECK_ROWS).map(|i| (self.line)(i).len()).sum();
+        bytes as f64 / CHECK_ROWS as f64
+    }
+}
+
 /// A service's JSON log, as `tests/reference/json_app.rs` makes it.
 const APP_LOG: Records = Records { name: "app", line };
 
@@ -2240,13 +2248,14 @@ fn speed() {
                     .map_err(|p| panic_message(&p));
                     match &result {
                         Ok(r) => println!(
-                            "{:<12} {:<6} {:<9} {:>2} threads {:>9.0} records/s  cpu {:>5.2}  peak {:>6.0} MB  service {:>5.2}  \
-                             harness {:>3.0}%{}",
+                            "{:<12} {:<6} {:<9} {:>2} threads {:>9.0} records/s {:>6.0} MB/s in  cpu {:>5.2}  peak {:>6.0} MB  \
+                             service {:>5.2}  harness {:>3.0}%{}",
                             w.name,
                             t.label(),
                             e.label(),
                             n * threads_per_core(),
                             r.rows_per_sec,
+                            r.rows_per_sec * w.records.record_bytes() / 1e6,
                             r.cpu,
                             r.peak as f64 / 1e6,
                             r.broker,
@@ -2298,8 +2307,8 @@ fn table(
     ceilings: &[(In, &str, f64)],
 ) -> String {
     let mut out = String::from(
-        "| Pipeline | Transport | Engine | Threads | records/s | Spread | records/s per thread used | Threads used | Peak memory | \
-         Service cores | Harness busy | Of harness ceiling |\n|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n",
+        "| Pipeline | Transport | Engine | Threads | records/s | Input MB/s | Spread | records/s per thread used | Threads used | \
+         Peak memory | Service cores | Harness busy | Of harness ceiling |\n|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n",
     );
     let one_line = |why: &str| why.replace('|', "/").replace('\n', " ");
     for &case in cases {
@@ -2314,7 +2323,7 @@ fn table(
                     n * threads_per_core()
                 );
                 if let Some((_, _, why)) = refused.iter().find(|r| same(r.0, case) && r.1 == e) {
-                    out.push_str(&format!("{head} check failed: {} | | | | | | | |\n", one_line(why)));
+                    out.push_str(&format!("{head} check failed: {} | | | | | | | | |\n", one_line(why)));
                     continue;
                 }
                 let runs: Vec<&Result<Timed, String>> = timed
@@ -2323,7 +2332,7 @@ fn table(
                     .map(|r| &r.3)
                     .collect();
                 if let Some(Err(why)) = runs.iter().find(|r| r.is_err()) {
-                    out.push_str(&format!("{head} failed: {} | | | | | | | |\n", one_line(why)));
+                    out.push_str(&format!("{head} failed: {} | | | | | | | | |\n", one_line(why)));
                     continue;
                 }
                 let mut ok: Vec<&Timed> = runs.iter().filter_map(|r| r.as_ref().ok()).collect();
@@ -2349,7 +2358,8 @@ fn table(
                 };
                 let share = share.map_or(String::new(), |s| format!("{:.0}%", s * 100.0));
                 out.push_str(&format!(
-                    "{head} {speed} | {:.0}% | {:.0} | {:.2} | {:.0} MB | {broker} | {:.0}% | {share} |\n",
+                    "{head} {speed} | {:.0} | {:.0}% | {:.0} | {:.2} | {:.0} MB | {broker} | {:.0}% | {share} |\n",
+                    median.rows_per_sec * w.records.record_bytes() / 1e6,
                     spread * 100.0,
                     median.rows_per_sec / median.cpu,
                     median.cpu,
