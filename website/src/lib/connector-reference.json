@@ -2783,6 +2783,27 @@
             "what": "How many bytes every record is, for framing `fixed`, and required there."
           },
           {
+            "name": "encoding",
+            "type": "string",
+            "default": "auto",
+            "examples": ["utf-8"],
+            "what": "How a record's bytes become `_raw`'s text: `auto`, `none`, or a text encoding's name, such as `utf-8`, `utf-16le` or `shift_jis`.",
+            "values": [
+              {
+                "value": "auto",
+                "what": "Detects each record's text encoding."
+              },
+              {
+                "value": "utf-8",
+                "what": "Decodes every record as UTF-8, as any other name decodes as its own text encoding. Bytes that do not decode become U+FFFD."
+              },
+              {
+                "value": "none",
+                "what": "Decodes nothing: the record has no `_raw`, and its payload is `__source.bytes` alone. A pipeline reads it as text with `decode(__source.bytes, encoding)`."
+              }
+            ]
+          },
+          {
             "name": "followLinks",
             "type": "bool",
             "default": false,
@@ -2860,7 +2881,8 @@
               "scope",
               "start",
               "sinceOverlapSecs",
-              "pollIntervalSecs"
+              "pollIntervalSecs",
+              "encoding"
             ]
           }
         ]
@@ -3540,6 +3562,27 @@
             "what": "How many bytes every record is, for framing `fixed`, and required there."
           },
           {
+            "name": "encoding",
+            "type": "string",
+            "default": "auto",
+            "examples": ["utf-8"],
+            "what": "How a record's bytes become `_raw`'s text: `auto`, `none`, or a text encoding's name, such as `utf-8`, `utf-16le` or `shift_jis`.",
+            "values": [
+              {
+                "value": "auto",
+                "what": "Detects each record's text encoding."
+              },
+              {
+                "value": "utf-8",
+                "what": "Decodes every record as UTF-8, as any other name decodes as its own text encoding. Bytes that do not decode become U+FFFD."
+              },
+              {
+                "value": "none",
+                "what": "Decodes nothing: the record has no `_raw`, and its payload is `__source.bytes` alone. A pipeline reads it as text with `decode(__source.bytes, encoding)`."
+              }
+            ]
+          },
+          {
             "name": "maxRequestBytes",
             "type": "integer",
             "default": 10485760,
@@ -3599,7 +3642,8 @@
               "answerAfterDelivery",
               "maxConnections",
               "maxConnectionsPerSender",
-              "idleTimeoutSecs"
+              "idleTimeoutSecs",
+              "encoding"
             ]
           }
         ]

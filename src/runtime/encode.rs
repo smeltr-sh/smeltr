@@ -143,17 +143,17 @@ pub(crate) struct Senders<'a> {
 }
 
 /// A batch's records as text, decoded once per attempt.
-pub(crate) struct RawText<'a> {
-    pub(crate) text: Vec<Cow<'a, str>>,
+pub struct RawText<'a> {
+    pub text: Vec<Cow<'a, str>>,
     /// What a decode had to do, per row. Replayed into every route's exception window, so a repaired or guessed-at
     /// row is marked wherever it is delivered.
-    pub(crate) notes: Vec<(u32, ExceptionKind)>,
+    pub notes: Vec<(u32, ExceptionKind)>,
 }
 
 /// Decode every record's `__source.bytes` with the source's encoding into its `_raw`; a row, which has none, has no
 /// text. One pass per batch:
 /// `_raw` is rebuilt per route, but from this text, so nothing decodes twice and a note is recorded once.
-pub(crate) fn decode_records<'a>(records: &'a [SourceRecord], meta: &SourceMeta) -> RawText<'a> {
+pub fn decode_records<'a>(records: &'a [SourceRecord], meta: &SourceMeta) -> RawText<'a> {
     let encoding = meta.encoding();
     let mut text = Vec::with_capacity(records.len());
     let mut notes = Vec::new();

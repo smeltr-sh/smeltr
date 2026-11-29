@@ -275,6 +275,8 @@ export type SourceDto =
         /** The OpenID issuer whose discovery document names the token endpoint. */
         issuer?: string;
         scope?: string;
+        /** As a Kafka source's. */
+        encoding?: string;
       })
   | (ApiSettings & {
       id: string;
@@ -298,6 +300,8 @@ export type SourceDto =
         path?: string;
         /** Token name to the credential holding a token a sender presents as `Authorization: Bearer`. */
         tokens?: Record<string, SecretRef>;
+        /** As a Kafka source's. */
+        encoding?: string;
       })
   | (ReceiverSettings &
       ConnectionLimits & {

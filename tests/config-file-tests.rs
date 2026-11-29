@@ -6201,6 +6201,29 @@ fn a_syslog_receiver_declares_its_encoding() {
     ));
 }
 
+/// An HTTP receiver and an HTTP API source detect each record's text encoding unless they declare one, as every source
+/// whose bytes may be any text does.
+#[test]
+fn the_http_sources_declare_their_encoding() {
+    use smeltr::format::encoding::Encoding;
+    let encoding = |json: &str| load_str(json).expect("must load").topology.sources[0].encoding;
+    let receiver = |extra: &str| http_receiver_config(8088, &format!("{RECEIVER_TOKEN}{extra}"));
+    let api = |extra: &str| http_api_config("https://api.example.com/events", extra);
+    for config in [&receiver as &dyn Fn(&str) -> String, &api] {
+        assert_eq!(encoding(&config("")), Encoding::Auto);
+        assert_eq!(
+            encoding(&config(r#","encoding":"windows-1252""#)),
+            Encoding::for_label("windows-1252").unwrap()
+        );
+        assert_eq!(encoding(&config(r#","encoding":"none""#)), Encoding::None);
+        assert!(refused_at(
+            &config(r#","encoding":"klingon""#),
+            "encoding",
+            "not a name smeltr knows"
+        ));
+    }
+}
+
 /// A syslog receiver may take UDP, and writes it back as given; it writes no transport for TCP, as absent is TCP.
 #[test]
 fn a_syslog_receiver_takes_udp() {
