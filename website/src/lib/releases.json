@@ -57,6 +57,12 @@
     ],
     "fixes": [
       {
+        "title": "Run a fleet",
+        "items": [
+          "After a worker moves to another group, its \"Worker silent\" and \"Worker group not deployed\" warnings name its new group. Before, they could name its old one, so \"Worker group not deployed\" could be raised for the old group, or missed for the new one."
+        ]
+      },
+      {
         "title": "Sources and destinations",
         "items": [
           "A Kafka source keeps to its worker's memory limit with many brokers and lz4 or other compressed records. Its client asks each broker for a share of `fetchBytes` and bounds its queue by records as well as bytes, so 10 brokers no longer run a 4 GB worker out of memory.",
