@@ -105,7 +105,7 @@ Each of these has been used for something above. The name on the right is the on
 2. A reader queues each batch for transform and tracks it until it commits.
 3. Transform decodes the batch, routes its records, runs their pipelines and encodes the result into payloads, in delivery units for each destination.
 4. Egress queues each delivery unit and hands it whole to its destination, whose own threads frame, compress and send its payloads. Egress retries until the destination acknowledges it.
-5. Egress tells the reader each delivery unit it acknowledges. Once transform has finished with a batch and every delivery unit of it is acknowledged, the reader commits the batch to its source.
+5. Egress tells the reader each delivery unit a destination acknowledges. Once transform has finished with a batch and every delivery unit of it is acknowledged, the reader commits the batch to its source.
 
 Commit and hold act on a whole batch, and retry on a delivery unit. Nothing outside transform touches a record.
 

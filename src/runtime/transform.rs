@@ -410,8 +410,8 @@ impl Transform {
         Ok(HandOff::Delivered(outcomes))
     }
 
-    /// Answer for the delivery units egress gave back to every lane this thread serves, and hand refused rows a DLQ had
-    /// no room for to it again.
+    /// Answer for the delivery units egress gave back to every lane this thread serves, and hand again to each DLQ the
+    /// refused rows it had no room for.
     pub fn answer_returned(&mut self) {
         for s in std::mem::take(&mut self.salvage) {
             if let Some(s) = self.offer_salvage(s) {
@@ -438,7 +438,7 @@ impl Transform {
     }
 
     /// `dest` refused `rejections` of one of `lane`'s delivery units and keeps them to send again, since it is set to
-    /// block: the source blocks until they are delivered. Counted each time, as each is a refusal.
+    /// block: the source blocks until they are acknowledged. Counted each time, as each is a refusal.
     fn note_held(&mut self, lane: usize, dest: DestId, rejections: Vec<Rejection>) {
         let Some(first) = rejections.first() else {
             return;

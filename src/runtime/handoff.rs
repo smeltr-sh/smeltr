@@ -5,8 +5,8 @@
 //! acknowledgment would hold up the commit it reports.
 //!
 //! Transform and egress both report on the one channel, so the reader reads a report sent before another before it.
-//! A delivery unit egress acknowledges with rows refused goes back to transform beside the channel (`Returned`), and
-//! transform reports it acknowledged once it has answered for them.
+//! A delivery unit a destination acknowledged with rows refused goes back to transform beside the channel
+//! (`Returned`), and transform reports it acknowledged once it has answered for them.
 
 use crate::sync::{Condvar, Mutex};
 use std::collections::VecDeque;
@@ -31,8 +31,8 @@ pub struct Handed {
 
 /// What transform and egress tell the reader about a batch it polled.
 pub enum Report {
-    /// Transform is about to hand a delivery unit of `batch` to egress, which owes its acknowledgment. Sent before the
-    /// hand-over, so the acknowledgment can never be read first.
+    /// Transform is about to hand a delivery unit of `batch` to egress; the batch then owes its acknowledgment. Sent
+    /// before the hand-over, so the acknowledgment can never be read first.
     Unit { batch: BatchId },
     /// A delivery unit of `batch` is acknowledged, and any rows of it a destination refused are answered for.
     Acked { batch: BatchId },
@@ -54,7 +54,7 @@ pub enum Returned {
         rejections: Vec<Rejection>,
     },
     /// `dest` refused `rejections` of a delivery unit of `batch` and keeps them to send again, since it is set to
-    /// block. Egress reports the unit acknowledged once they are delivered.
+    /// block. Egress reports the unit acknowledged once they are acknowledged.
     Held {
         batch: BatchId,
         dest: DestId,

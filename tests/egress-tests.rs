@@ -919,10 +919,10 @@ fn a_refusal_comes_back_with_its_document() {
     assert!(h.take_held().is_empty(), "not set to block: nothing is held");
 }
 
-/// Rule 3 of the commit tracker: a delivery unit delivered whole is reported acknowledged straight to its lane's
+/// Rule 3 of the commit tracker: a delivery unit the destination takes whole is reported acknowledged straight to its lane's
 /// reader, with no transform thread between, and nothing is given back to transform.
 #[test]
-fn a_unit_delivered_whole_is_acknowledged_straight_to_its_reader() {
+fn a_unit_taken_whole_is_acknowledged_straight_to_its_reader() {
     let egress = Egress::start(
         DestId::new(0),
         "d",

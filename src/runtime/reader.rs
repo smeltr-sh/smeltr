@@ -12,7 +12,7 @@ use super::refusals::{RefusalRing, truncate};
 use super::{MEMBERSHIP_AFTER, Polled, Reader, TRACKED_BYTES};
 
 impl Reader {
-    /// Ingest for one source.
+    /// The reader for one source, which polls it, tracks each batch and commits what is done.
     pub fn new(source_id: SourceId, source: Box<dyn Source>, max_in_flight: usize, metrics: MetricsHandle) -> Reader {
         // Started at 0, so a source that has read nothing yet reads idle rather than unreported.
         let source_label = source_id.to_string();

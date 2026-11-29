@@ -9,8 +9,8 @@
 //! destination that stops draining therefore stops the sources feeding it and nothing else.
 //!
 //! This thread keeps its own id space for the client it owns and maps each completion back to the delivery unit it
-//! came from. Each delivery unit carries its lane's return address: a unit delivered whole is reported acknowledged
-//! straight to its reader, and one with rows refused goes back to transform to answer for.
+//! came from. Each delivery unit carries its lane's return address: a delivery unit the destination takes whole is
+//! reported acknowledged straight to its reader, and one with rows refused goes back to transform to answer for.
 //!
 //! A destination set to block keeps what it refuses here too, and sends it again on a clock of its own: the fix for a
 //! refusal is usually on the destination's side, which tells nobody when it is done. Each refusal goes back with its
@@ -814,9 +814,9 @@ fn run(mut destination: Box<dyn Destination>, queue: &Arc<Queue>, metrics: &Metr
     abandon(&owner, &again);
 }
 
-/// A delivery unit the destination has answered for. Delivered whole, it is reported acknowledged to its reader.
-/// Each refusal gets its record back. A destination set to block keeps the rows it refused and sends them again after a
-/// wait, reporting the delivery unit only once they are delivered; any other refusal goes back to transform with the
+/// A delivery unit the destination has answered for. Taken whole, it is reported acknowledged to its reader. Each
+/// refusal gets its record back. A destination set to block keeps the rows it refused and sends them again after a
+/// wait, reporting the delivery unit only once they are acknowledged; any other refusal goes back to transform with the
 /// delivery unit, for transform to answer.
 fn finish(
     queue: &Queue,
@@ -980,7 +980,7 @@ fn take_back_all(
     }
 }
 
-/// Block the source of each delivery unit still outstanding: none of them will be delivered. Told once per delivery
+/// Block the source of each delivery unit still outstanding: none of them will be acknowledged. Told once per delivery
 /// unit; a reader blocked already stays blocked.
 fn abandon(owner: &HashMap<BatchId, Owed>, again: &[(Instant, DeliveryUnit)]) {
     let units = owner
@@ -1193,7 +1193,7 @@ fn clear_stall(metrics: &MetricsHandle, id: DestId, name: &str, stalled: &mut Op
 }
 
 /// One transform thread's view of one destination: `send` hands rows to the egress thread as one delivery unit. It
-/// holds no rows between calls, and hears nothing back: what a delivery unit comes to goes to its lane.
+/// holds no rows between calls, and hears nothing back: what becomes of a delivery unit goes to its lane.
 pub struct EgressHandle {
     queue: Arc<Queue>,
     stall_after: Duration,
@@ -1207,8 +1207,8 @@ impl EgressHandle {
         self.queue.try_take(bytes)
     }
 
-    /// Queue `batch`'s rows, with the room taken for them, as one delivery unit answered for to `to`. The caller has
-    /// reported the delivery unit to `to`'s reader first.
+    /// Queue `batch`'s rows, with the room taken for them, as one delivery unit whose answer goes to `to`. The
+    /// caller has reported the delivery unit to `to`'s reader first.
     pub fn send(
         &mut self,
         batch: BatchId,

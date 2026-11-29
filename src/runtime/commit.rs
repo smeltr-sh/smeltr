@@ -180,7 +180,7 @@ mod tests {
         assert_eq!(t.retire().expect("done once transform is").batches, 1);
     }
 
-    /// Rule 2: a unit reported before transform finishes is owed after it finishes.
+    /// Rule 2: a delivery unit reported before transform finishes is owed after it finishes.
     #[test]
     fn a_batch_owes_each_delivery_unit_transform_reports() {
         let mut t = CommitTracker::new();
@@ -194,13 +194,13 @@ mod tests {
         assert_eq!(t.retire().expect("both units acknowledged").batches, 1);
     }
 
-    /// Rules 3 and 4: an acknowledgment pays for one unit, whoever sends it.
+    /// Rules 3 and 4: an acknowledgment pays for one delivery unit, whoever sends it.
     #[test]
     fn each_acknowledgment_pays_for_one_unit() {
         let mut t = CommitTracker::new();
         let id = track_one(&mut t, 10);
         t.unit(id);
-        // A unit a DLQ takes for refused rows, reported before the refused unit is acknowledged.
+        // A delivery unit a DLQ takes for refused rows, reported before the refused one is acknowledged.
         t.unit(id);
         t.acknowledge(id);
         t.finish(id);
@@ -209,7 +209,7 @@ mod tests {
         assert!(t.retire().is_some());
     }
 
-    /// Rule 5: units all acknowledged do not make a batch done while transform may hand over more.
+    /// Rule 5: delivery units all acknowledged do not make a batch done while transform may hand over more.
     #[test]
     fn a_batch_is_not_done_before_transform_finishes_with_it() {
         let mut t = CommitTracker::new();
