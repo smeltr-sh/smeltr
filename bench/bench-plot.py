@@ -12,6 +12,7 @@ count, measures something else, so it is drawn but left out of that line.
 
 Usage: bench-plot.py bench-log.md bench-log.svg
 """
+import datetime
 import math
 import sys
 from html import escape
@@ -69,6 +70,17 @@ def panel(name, pts, lo, hi, x0, y0):
         cls = "base" if v == 1.0 else "grid"
         out.append(f'<line class="{cls}" x1="{x0 + PAD_L}" x2="{x0 + PAD_L + w}" y1="{py(v):.1f}" y2="{py(v):.1f}"/>')
         out.append(f'<text class="tick" x="{x0 + PAD_L - 4}" y="{py(v) + 3:.1f}" text-anchor="end">{v:.1f}</text>')
+    # The log samples a week apart further back and a day apart lately, on one even spacing, so a divider marks where
+    # the days begin and each side names its step.
+    days = [datetime.date.fromisoformat(d) for d, *_ in pts]
+    k = n - 1
+    while k > 0 and (days[k] - days[k - 1]).days <= 1:
+        k -= 1
+    if 0 < k < n - 1:
+        xd = (px(k - 1) + px(k)) / 2
+        out.append(f'<line class="divide" x1="{xd:.1f}" x2="{xd:.1f}" y1="{y0 + PAD_T}" y2="{y0 + PAD_T + h}"/>')
+        for x, anchor, label in (xd - 3, "end", "weekly"), (xd + 3, "start", "daily"):
+            out.append(f'<text class="tick" x="{x:.1f}" y="{y0 + PAD_T + 15}" text-anchor="{anchor}">{label}</text>')
     for i in sorted({0, n - 1}):
         anchor = "start" if i == 0 and n > 1 else "end" if i == n - 1 and n > 1 else "middle"
         out.append(f'<text class="tick" x="{px(i):.1f}" y="{y0 + PANEL_H - 6}" text-anchor="{anchor}">{pts[i][0][5:]}</text>')
@@ -97,6 +109,7 @@ def main(md, svg):
         "<style>",
         ".bg{fill:#fcfcfb}.title{fill:#0b0b0b;font-size:13px;font-weight:600}.note,.tick{fill:#52514e;font-size:10px}"
         ".grid{stroke:#e4e3df;stroke-width:1}.base{stroke:#8d8c86;stroke-width:1;stroke-dasharray:3 3}"
+        ".divide{stroke:#8d8c86;stroke-width:1}"
         ".line{fill:none;stroke:#2a78d6;stroke-width:2}.dot{fill:#2a78d6;stroke:#fcfcfb;stroke-width:2}",
         "@media (prefers-color-scheme: dark){.bg{fill:#1a1a19}.title{fill:#ffffff}.note,.tick{fill:#c3c2b7}"
         ".grid{stroke:#33332f}.base{stroke:#8d8c86}.line{stroke:#3987e5}.dot{fill:#3987e5;stroke:#1a1a19}}",
