@@ -136,7 +136,11 @@
         <span
           >{#if paste}Paste into <b>{paste.pasteInto}</b>{:else}{text.split('\n').length} lines{/if}</span
         >
-        <button onclick={() => copy(shown, text)}>{copied === shown ? 'Copied' : 'Copy'}</button>
+      </div>
+      <div class="copy-bar">
+        <button type="button" class="compact" onclick={() => copy(shown, text)}
+          >{copied === shown ? 'Copied' : 'Copy'}</button
+        >
       </div>
       <pre class="code">{#if shown.endsWith('.json')}{@html highlight(text)}{:else}{text}{/if}</pre>
     {/if}
@@ -172,7 +176,9 @@
     <div class="paste">
       <span>On the harness host, with the engine host's Docker reachable at ENGINE_DOCKER_HOST</span
       >
-      <button onclick={() => copy('rerun', rerun(line, threads))}
+    </div>
+    <div class="copy-bar">
+      <button type="button" class="compact" onclick={() => copy('rerun', rerun(line, threads))}
         >{copied === 'rerun' ? 'Copied' : 'Copy'}</button
       >
     </div>
@@ -221,8 +227,7 @@
     margin-bottom: 0.8rem;
   }
   .tabs button,
-  .files button,
-  .paste button {
+  .files button {
     border: 1px solid var(--border);
     background: var(--field);
     color: var(--ink);

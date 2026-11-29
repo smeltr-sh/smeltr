@@ -135,9 +135,10 @@
           <b>Engine host</b>
           <p>{host(RESULTS.engine_host)}</p>
           <p>
-            One engine at a time, in a container given whole physical cores, both hardware threads
-            of each, and
-            {RESULTS.settings.ENGINE_MEMORY_GB ?? 4} GiB of memory.
+            One engine runs at a time, in a container. Docker pins the container to the run's
+            hardware threads with <code>--cpuset-cpus</code>, taking both hardware threads of each
+            physical core it uses. Docker limits its memory to
+            {RESULTS.settings.ENGINE_MEMORY_GB ?? 4} GiB, with no swap.
           </p>
         </div>
         <div class="box">
@@ -210,12 +211,36 @@
     <details>
       <summary>Differences that remain</summary>
       <p>
-        No setting removes some differences in how the engines are built, such as where each keeps
-        what is in flight and when each commits a Kafka offset. Each is listed, with the engine it
-        favors, in
-        <a href={at('docs/engine-benchmarks.md#differences-that-remain')}>Differences that remain</a
-        >.
+        No setting removes these differences. The runs do not measure how much each one changes a
+        result.
       </p>
+      <ul>
+        <li>
+          <b>NiFi keeps its data on disk.</b> It writes its flowfile, content and provenance repositories
+          to the container's disk, so what it accepts survives a restart. The other engines hold what
+          is in flight in memory. NiFi's page cache counts toward its container's memory and its peak
+          memory.
+        </li>
+        <li>
+          <b>NiFi's HTTP listener takes requests without credentials.</b> ListenHTTP authenticates only
+          TLS client certificates. The other engines check a password or a token on every request. This
+          favors NiFi.
+        </li>
+        <li>
+          <b>Each engine commits a Kafka offset at a different point.</b> smeltr, and Vector with its
+          sink acknowledging, commit an offset once its records are delivered. NiFi commits once they
+          are in its repositories. Logstash commits on its Kafka client's interval, whether or not the
+          records were delivered. This favors Logstash.
+        </li>
+        <li>
+          <b>NiFi's passthrough moves each Kafka message or request body as one piece of content.</b
+          > The other engines read it as records, one event each. This favors NiFi in passthrough.
+        </li>
+        <li>
+          <b>smeltr's container runs its leader as well as its worker</b>, as a standalone smeltr
+          does. The threads used and the memory counted include both. This counts against smeltr.
+        </li>
+      </ul>
     </details>
     <details>
       <summary>Every run, raw</summary>

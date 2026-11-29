@@ -80,11 +80,15 @@
       >
     {/each}
     {#if file}
-      <button onclick={() => copy(file)}>{copied === file.path ? 'Copied' : 'Copy'}</button>
       {#if engine !== 'smeltr'}<a href={blob(file.path)}>{file.path} on GitHub ↗</a>{/if}
     {/if}
   </div>
   {#if file}
+    <div class="copy-bar">
+      <button type="button" class="compact" onclick={() => copy(file)}
+        >{copied === file.path ? 'Copied' : 'Copy'}</button
+      >
+    </div>
     <pre class="code">{#if file.path.endsWith('.json')}{@html highlight(
           file.text,
         )}{:else}{file.text}{/if}</pre>
