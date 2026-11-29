@@ -220,6 +220,12 @@ impl MemoryAccount {
         self.reserve + self.bank.state.lock().lendable(self.bank.capacity)
     }
 
+    /// Completes once its bank is given something back: for a taker that grows a grant it cannot hold across the
+    /// wait. Enable it before trying, so a give between the try and the wait still wakes it.
+    pub(crate) fn freed(&self) -> tokio::sync::futures::Notified<'_> {
+        self.bank.freed.notified()
+    }
+
     /// What its grants hold now.
     pub(crate) fn held(&self) -> usize {
         let state = self.bank.state.lock();

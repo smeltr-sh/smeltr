@@ -35,7 +35,7 @@ use crate::io::{
     SourceRecord, TopicPartition,
 };
 use crate::logs::Relog;
-use crate::memory_bank::{MemoryAccount, MemoryBank, MemoryGrant, TooLarge};
+use crate::memory_bank::{MemoryAccount, MemoryBank, MemoryGrant};
 
 /// How much of an object one GET fetches: what the source holds of an object at most, before decompression.
 const CHUNK: u64 = 8 * 1024 * 1024;
@@ -1334,25 +1334,36 @@ impl Shared {
             // Enabled before it looks, so a change between the look and the wait still wakes it.
             let mut changed = std::pin::pin!(self.changed.notified());
             changed.as_mut().enable();
+            let mut freed = std::pin::pin!(self.reading.freed());
+            freed.as_mut().enable();
             let current = self.current.load(Ordering::Relaxed);
-            {
-                let waiting = self.waiting();
-                if waiting.gone {
-                    return Err(Stop::ReaderGone);
+            if current {
+                // Grown in place, under the lock the reader gives back through: the object's one grant keeps the
+                // bank's turn while it grows past its reserve, so two objects read at once never split the bank
+                // between them and both wait.
+                {
+                    let mut waiting = self.waiting();
+                    if waiting.gone {
+                        return Err(Stop::ReaderGone);
+                    }
+                    if waiting.reading.try_grow(bytes).map_err(|e| Stop::from(e.to_string()))? {
+                        return Ok(());
+                    }
                 }
-                // Each take is a grant of its own, so what it already holds is added here.
-                let (needs, most) = (waiting.reading.bytes().saturating_add(bytes), self.reading.largest());
-                if current && needs > most {
-                    return Err(TooLarge { bytes: needs, most }.to_string().into());
-                }
+                runtime.block_on(async {
+                    tokio::select! {
+                        () = freed.as_mut() => {}
+                        () = changed.as_mut() => {}
+                    }
+                });
+                continue;
             }
-            let account = match current {
-                true => &self.reading,
-                false => &self.ahead,
-            };
+            if self.waiting().gone {
+                return Err(Stop::ReaderGone);
+            }
             let took = runtime.block_on(async {
                 tokio::select! {
-                    took = account.take(bytes) => Some(took),
+                    took = self.ahead.take(bytes) => Some(took),
                     () = changed.as_mut() => None,
                 }
             });
@@ -1362,13 +1373,9 @@ impl Shared {
                     if waiting.gone {
                         return Err(Stop::ReaderGone);
                     }
-                    match current {
-                        true => waiting.reading.join(grant),
-                        false => waiting.ahead.join(grant),
-                    }
+                    waiting.ahead.join(grant);
                     return Ok(());
                 }
-                Some(Err(too_large)) if current => return Err(too_large.to_string().into()),
                 // More than the room ahead: it waits to be the one read.
                 Some(Err(_)) => runtime.block_on(changed),
                 None => {}
@@ -1793,6 +1800,36 @@ mod tests {
         assert_eq!(accounts.held(), ROOM, "records queued are held until taken");
         first.forget();
         assert_eq!(accounts.held(), 0, "what a reader never took is given back with it");
+    }
+
+    /// Two sources each reading an object past its reserve: the first holds the bank's turn while it grows, so the
+    /// second waits holding only its reserve, and the first can finish. Taking each read on its own would let the
+    /// turn go between reads, and each could take half the bank and wait on the other.
+    #[test]
+    fn an_object_read_past_its_reserve_keeps_the_bank_until_it_is_done() {
+        const RESERVE: usize = 10;
+        let bank = MemoryBank::new(2 * RESERVE + 100);
+        let room = MemoryBank::new(0).open(0);
+        let (a, b) = (bank.open(RESERVE), bank.open(RESERVE));
+        let first = Arc::new(Shared::new(room.clone(), a));
+        let second = Arc::new(Shared::new(room, b));
+        let runtime = Arc::new(tokio::runtime::Builder::new_current_thread().build().unwrap());
+        first.make_current();
+        second.make_current();
+        first.hold(RESERVE as u64 + 50, &runtime).unwrap();
+        second.hold(RESERVE as u64, &runtime).unwrap();
+        let waiter = {
+            let (second, runtime) = (second.clone(), runtime.clone());
+            std::thread::spawn(move || second.hold(1, &runtime))
+        };
+        std::thread::sleep(SETTLE);
+        assert!(!waiter.is_finished(), "the first object's read has the bank's turn");
+        first.hold(50, &runtime).unwrap();
+        assert_eq!(bank.lent(), 100, "the first object grew into the whole bank");
+        first.release();
+        waiter.join().unwrap().unwrap();
+        second.release();
+        assert_eq!(bank.lent(), 0);
     }
 
     #[test]
