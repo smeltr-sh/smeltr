@@ -1344,10 +1344,11 @@ mod tests {
         cleanup_registry_db(&path);
     }
 
-    /// A worker behind its desired commit stays behind across a leader restart. The `NOT_DEPLOYING` fact ages
-    /// from when the worker fell behind, and the fact clock keeps a start time only while the fact reads as true;
-    /// a restored row that forgot its supervisor would read as caught up, drop the fact, and restart the clock on
-    /// the next beat -- so repeated restarts would hold the warning off indefinitely.
+    /// A worker behind its desired commit stays behind across a leader restart. The
+    /// `Condition::WorkerNotDeployingItsTarget` fact ages from when the worker fell behind, and the fact clock keeps a
+    /// start time only while the fact reads as true; a restored row that forgot its supervisor would read as caught
+    /// up, drop the fact, and restart the clock on the next beat -- so repeated restarts would hold the warning off
+    /// indefinitely.
     #[test]
     fn a_worker_behind_its_target_is_still_behind_after_a_restart() {
         let path = temp_registry_path("supervising-reopen");
