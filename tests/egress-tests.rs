@@ -1331,6 +1331,7 @@ fn only_the_rows_that_did_not_land_are_sent_again() {
     let refused = smeltr::io::Rejection {
         doc: 0,
         reason: "refused it".into(),
+        kind: smeltr::io::RejectionKind::Refused,
         record: None,
     };
     dest.fail_rows(first, vec![1], vec![refused], "the connection was reset");

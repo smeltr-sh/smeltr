@@ -6,8 +6,8 @@
 
 use super::io::parquet::Columns;
 use super::io::{
-    BatchCompletion, BatchId, CommitMap, Destination, Dispatched, IoError, OwnedRecord, Rejection, Source,
-    SourceRecord, TopicPartition, Undelivered,
+    BatchCompletion, BatchId, CommitMap, Destination, Dispatched, IoError, OwnedRecord, Rejection, RejectionKind,
+    Source, SourceRecord, TopicPartition, Undelivered,
 };
 use super::plan::config::Payload;
 use super::sync::Mutex;
@@ -360,6 +360,7 @@ impl FakeDestination {
             .map(|&doc| Rejection {
                 doc,
                 reason: "fake refusal".into(),
+                kind: RejectionKind::Refused,
                 record: None,
             })
             .collect();

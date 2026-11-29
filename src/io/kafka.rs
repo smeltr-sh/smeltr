@@ -177,6 +177,14 @@ impl RecordCost {
     }
 }
 
+/// Why a lent destination could not borrow what a record costs.
+enum Unlent {
+    /// More than its lender could ever lend: the record is too large for it.
+    TooLarge(crate::memory_bank::TooLarge),
+    /// Nothing it queued was delivered and gave room back for all of `stallAfterSecs`.
+    NotDraining(IoError),
+}
+
 /// What one queued record carries back to its delivery report, packed into the integer librdkafka keeps with it, so
 /// a record costs no allocation of its own: its batch's send-sequence, so the acknowledgment is attributed to the
 /// batch, and its position in the rows the batch was handed over with, so a failure names it. A batch has fewer rows
@@ -1073,6 +1081,7 @@ impl Completion {
                 Failure::Refused(reason) => failed.refused.push(Rejection {
                     doc: row,
                     reason,
+                    kind: crate::io::RejectionKind::Refused,
                     record: None,
                 }),
             }
@@ -1636,20 +1645,20 @@ impl KafkaDestination {
         }
     }
 
-    /// Borrow what the records of one batch cost from its lender, waiting as `produce` waits on a full queue. Forced
-    /// when it holds nothing, so a batch larger than what the pool lends still goes, alone.
-    fn borrow(&mut self, bytes: usize) -> Result<(), IoError> {
+    /// Borrow what one record costs from its lender, waiting as `produce` waits on a full queue, while the records
+    /// queued before it are delivered and give theirs back. The bytes borrowed: none without a lender.
+    fn borrow(&mut self, bytes: usize) -> Result<usize, Unlent> {
         let Some(lender) = self.lender.clone() else {
-            return Ok(());
+            return Ok(0);
         };
         let mut deadline = None;
-        while !lender.take(bytes, self.held.load(std::sync::atomic::Ordering::Relaxed) == 0) {
+        while !lender.take(bytes).map_err(Unlent::TooLarge)? {
             if Instant::now() >= *deadline.get_or_insert_with(|| Instant::now() + self.stall_after) {
-                return Err(self.not_draining());
+                return Err(Unlent::NotDraining(self.not_draining()));
             }
             self.poll(Duration::from_millis(10));
         }
-        Ok(())
+        Ok(bytes)
     }
 
     /// Give `bytes` borrowed back to its lender.
@@ -1713,19 +1722,6 @@ impl Destination for KafkaDestination {
         // record not yet counted would complete the batch early.
         let sendable = |i: &usize| rows[*i].unfit.is_none() && encoded.as_ref().is_none_or(|e| e[*i].is_ok());
         let to_send = (0..rows.len()).filter(sendable).count() as u64;
-        // A lent destination borrows the whole batch before queuing any of it, and gives back what it did not queue.
-        let borrowed = (0..rows.len())
-            .filter(sendable)
-            .map(|i| {
-                let out = rows[i].as_outgoing();
-                let value = encoded
-                    .as_ref()
-                    .map_or(out.value.len(), |e| e[i].as_ref().map_or(0, Vec::len));
-                self.cost.held(value, out.key.map_or(0, <[u8]>::len))
-            })
-            .sum::<usize>();
-        self.borrow(borrowed)?;
-        let mut queued = 0;
         if to_send > 0 {
             self.state.lock().outstanding.insert(self.seq, to_send);
         }
@@ -1745,13 +1741,36 @@ impl Destination for KafkaDestination {
                     }
                 }
             }
+            // A lent destination borrows what each record costs as it queues it, so a batch larger than it may hold
+            // goes a record at a time, as those before it are delivered.
+            let cost = self.cost.held(out.value.len(), out.key.map_or(0, <[u8]>::len));
+            let borrowed = match self.borrow(cost) {
+                Ok(borrowed) => borrowed,
+                Err(Unlent::TooLarge(why)) => {
+                    unsent -= 1;
+                    self.uncount(1);
+                    rejections.push(Rejection::too_large(
+                        &rows,
+                        i,
+                        format!("its copies in Kafka's client: {why}"),
+                    ));
+                    continue;
+                }
+                Err(Unlent::NotDraining(e)) => {
+                    self.uncount(unsent);
+                    self.state.lock().abandon(self.seq);
+                    self.seq = self.seq.wrapping_add(1);
+                    return Err(e);
+                }
+            };
             let result = self.produce(i, out);
             unsent -= 1;
             match result {
-                Ok(held) => queued += held,
+                Ok(_) => {}
                 // Refused before queuing: this record is refused, and the batch goes on without it.
                 Err(e) if e.is_rejection() => {
                     self.uncount(1);
+                    self.give_back(borrowed);
                     rejections.push(Rejection::of(&rows, i, e.message));
                 }
                 // The batch goes again whole, so what is already queued of it answers for nothing.
@@ -1759,12 +1778,11 @@ impl Destination for KafkaDestination {
                     self.uncount(unsent + 1);
                     self.state.lock().abandon(self.seq);
                     self.seq = self.seq.wrapping_add(1);
-                    self.give_back(borrowed - queued);
+                    self.give_back(borrowed);
                     return Err(e);
                 }
             }
         }
-        self.give_back(borrowed - queued);
         {
             let mut state = self.state.lock();
             state.sealed.insert(self.seq, batch);
@@ -3145,13 +3163,18 @@ mod tests {
             true
         }
 
-        fn take(&self, bytes: usize, forced: bool) -> bool {
+        fn take(&self, bytes: usize) -> Result<bool, crate::memory_bank::TooLarge> {
             use std::sync::atomic::Ordering::Relaxed;
-            self.lent
-                .try_update(Relaxed, Relaxed, |n| {
-                    (forced || n + bytes <= self.limit).then_some(n + bytes)
-                })
-                .is_ok()
+            if bytes > self.limit {
+                return Err(crate::memory_bank::TooLarge {
+                    bytes,
+                    most: self.limit,
+                });
+            }
+            Ok(self
+                .lent
+                .try_update(Relaxed, Relaxed, |n| (n + bytes <= self.limit).then_some(n + bytes))
+                .is_ok())
         }
 
         fn give(&self, bytes: usize) {
@@ -3162,11 +3185,12 @@ mod tests {
     /// How long a lent destination's records may take to be delivered and given back.
     const GIVEN_BACK_WITHIN: Duration = Duration::from_secs(10);
 
-    /// A lent destination borrows what a batch's records cost before queuing any, and gives each back once it is
-    /// delivered, or at once when it is refused. A batch the lender will not lend for waits, and fails as a full queue
-    /// does, though the destination's own budget has room.
+    /// A lent destination borrows what each record costs as it queues it, and gives it back once it is delivered, or at
+    /// once when it is refused. A batch larger than the lender lends goes a record at a time; a record the lender will
+    /// not lend for waits, and fails as a full queue does, though the destination's own budget has room; one it could
+    /// never lend for is too large.
     #[test]
-    fn a_lent_destination_borrows_a_batch_and_gives_it_back_as_it_is_delivered() {
+    fn a_lent_destination_borrows_each_record_and_gives_it_back_as_it_is_delivered() {
         use std::sync::atomic::Ordering::Relaxed;
         let mock = mock_cluster_with_topic("lent-topic");
         let mut dest = KafkaDestination::new(
@@ -3207,6 +3231,23 @@ mod tests {
 
         dest.send(1, Cow::Owned(rows(3))).unwrap();
         given_back(&mut dest);
+        let (_, rejections) = dest.send(5, Cow::Owned(rows(5))).unwrap();
+        assert!(
+            rejections.is_empty(),
+            "a batch larger than the lender lends goes a record at a time"
+        );
+        given_back(&mut dest);
+
+        let costly = vec![1u8; 4 * cost];
+        let (_, rejections) = dest
+            .send(6, Cow::Owned(vec![OwnedRecord::from(&OutgoingRecord::new(&costly))]))
+            .unwrap();
+        assert_eq!(
+            rejections.iter().map(|r| r.kind).collect::<Vec<_>>(),
+            [crate::io::RejectionKind::TooLarge],
+            "a record costing more than the lender could ever lend is too large"
+        );
+        assert_eq!(lender.lent.load(Relaxed), 0);
 
         let too_large = vec![1u8; 2_000_000];
         let (_, rejections) = dest

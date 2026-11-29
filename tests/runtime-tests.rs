@@ -2601,6 +2601,7 @@ fn an_unprocessable_batch_run_again_still_waits_for_the_dlq_a_refusal_reached() 
         vec![Rejection {
             doc: 0,
             reason: "refused".into(),
+            kind: smeltr::io::RejectionKind::Refused,
             record: None,
         }],
     );
@@ -3118,6 +3119,7 @@ fn a_late_rejection_for_an_older_batch_is_counted_and_both_commit() {
         vec![Rejection {
             doc: 1,
             reason: "mapping conflict".into(),
+            kind: smeltr::io::RejectionKind::Refused,
             record: None,
         }],
     );
@@ -3650,6 +3652,7 @@ fn refusal(doc: usize) -> Rejection {
     Rejection {
         doc,
         reason: "mapping conflict".into(),
+        kind: smeltr::io::RejectionKind::Refused,
         record: None,
     }
 }
@@ -4261,4 +4264,59 @@ fn an_unmatched_row_reaches_a_parquet_destination_as_its_raw_text() {
         .collect();
     assert_eq!(rows.iter().map(|c| c.row).collect::<Vec<_>>(), [0, 1]);
     assert!(Arc::ptr_eq(&rows[0].chunk, &rows[1].chunk), "one chunk for the batch");
+}
+
+/// A row a destination calls too large is Unprocessable: it meets that answer, not the destination's refusal answer,
+/// and the batch commits once both answers are acknowledged.
+#[test]
+fn a_row_too_large_for_its_destination_meets_the_unprocessable_answer() {
+    let src = FakeSource::new([record("a", 10, 0), record("b", 11, 0)]);
+    let (mut w, main, dlq1, dlq2) = salvaging_worker(&src);
+    let unprocessable = AsyncDestination::new();
+    w.add_destination(target(DestId::new(3), unprocessable.clone()));
+    let topology = Arc::get_mut(&mut w.transform.topology).expect("a test worker's topology is its own");
+    topology.on_exception.answers[ExceptionKind::Unprocessable.index()] = deliver(&[DestId::new(3)]);
+
+    tick(&mut w).unwrap();
+    let (batch, _) = main.units()[0].clone();
+    main.complete_with(
+        batch,
+        vec![
+            Rejection {
+                doc: 0,
+                reason: "refused".into(),
+                kind: smeltr::io::RejectionKind::Refused,
+                record: None,
+            },
+            Rejection {
+                doc: 1,
+                reason: "too large".into(),
+                kind: smeltr::io::RejectionKind::TooLarge,
+                record: None,
+            },
+        ],
+    );
+    tick(&mut w).unwrap();
+
+    let rows = |d: &AsyncDestination| salvaged_units(d).into_iter().map(|(_, rows)| rows.len()).sum::<usize>();
+    assert_eq!(
+        (rows(&dlq1), rows(&dlq2)),
+        (1, 1),
+        "the refused row meets the refusal answer"
+    );
+    assert_eq!(
+        rows(&unprocessable),
+        1,
+        "the row too large meets the Unprocessable answer"
+    );
+
+    for d in [&dlq1, &dlq2] {
+        complete_all(&mut w, d, batch, d.outstanding().len());
+    }
+    assert!(
+        src.committed().is_empty(),
+        "the Unprocessable answer has not acknowledged"
+    );
+    complete_all(&mut w, &unprocessable, batch, unprocessable.outstanding().len());
+    assert_eq!(src.committed(), vec![[(tp(0), 11i64)].into_iter().collect()]);
 }

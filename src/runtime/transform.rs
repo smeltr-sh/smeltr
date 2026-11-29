@@ -11,7 +11,9 @@ use crate::core::error::{ErrorSink, ExceptionKind};
 use crate::core::id::{ById, DestId, Id};
 use crate::core::time::DateTime;
 use crate::io::parquet::{Chunk, Columns};
-use crate::io::{BatchId, Dispatched, HeldRefusal, IoError, OwnedRecord, Rejection, SalvageTarget, SourceRecord};
+use crate::io::{
+    BatchId, Dispatched, HeldRefusal, IoError, OwnedRecord, Rejection, RejectionKind, SalvageTarget, SourceRecord,
+};
 use crate::memory_bank::{MemoryGrant, TooLarge};
 use crate::metrics::MetricsHandle;
 use crate::plan::config::{Answer, Payload};
@@ -569,10 +571,19 @@ impl Transform {
         self.lanes[lane].reports.send(Report::Block(BlockCause::Refused, why));
     }
 
-    /// One of `dest`'s delivery units of `batch` came back with `rejections`: its answer to `Refused` answers for them,
-    /// and then the delivery unit is settled. A DLQ answers for rows it was sent in salvage the same way, so DLQs
+    /// One of `dest`'s delivery units of `batch` came back with `rejections`: its answer to `Refused` answers for those
+    /// it refused, its group's `Unprocessable` answer for those too large for it, and then the delivery unit is
+    /// settled. A DLQ answers for rows it was sent in salvage the same way, so DLQs
     /// chain.
     fn answer_refusals(&mut self, lane: usize, batch: BatchId, dest: DestId, rejections: Vec<Rejection>) {
+        let (too_large, rejections): (Vec<_>, Vec<_>) =
+            rejections.into_iter().partition(|r| r.kind == RejectionKind::TooLarge);
+        if !too_large.is_empty() {
+            // Answered apart, as a delivery unit of their own, so the refused rows still settle this one.
+            self.owe(lane, batch, dest);
+            let answer = self.topology.on_exception.answer(&ExceptionKind::Unprocessable).clone();
+            self.answer_undelivered(lane, batch, dest, too_large, answer, Answering::TooLarge);
+        }
         if rejections.is_empty() {
             self.settle(batch, dest);
             return;
@@ -611,6 +622,7 @@ impl Transform {
         let rejection = Rejection {
             doc: 0,
             reason: format!("destination {name} cannot hold it: {why}"),
+            kind: crate::io::RejectionKind::TooLarge,
             record: Some(row),
         };
         self.answer_undelivered(lane, batch, dest, vec![rejection], answer, Answering::TooLarge);

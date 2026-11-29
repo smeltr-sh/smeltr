@@ -309,25 +309,28 @@ impl Queue {
 }
 
 /// What the destination holds beyond its rows is taken of the account it lends from ([`Egress::lending`]), or else of
-/// this queue's, beside the rows. A refusal contends the bank, as for a delivery unit. Nothing is forced: a destination
-/// that must always move has a reserve of its own that holds what one batch costs it.
+/// this queue's, beside the rows. A refusal contends the bank, as for a delivery unit. A destination that must always
+/// move takes room for one record at a time, of a reserve of its own, so the rows its queue holds never take that
+/// room.
 impl crate::io::Lender for Queue {
     /// Take what one more sender holds: the destination asks before it spawns one past those it started with.
     fn take_sender(&self) -> bool {
-        self.sender_bytes.get().is_none_or(|&bytes| self.take(bytes, false))
+        self.sender_bytes
+            .get()
+            .is_none_or(|&bytes| self.take(bytes) == Ok(true))
     }
 
-    fn take(&self, bytes: usize, _forced: bool) -> bool {
+    fn take(&self, bytes: usize) -> Result<bool, TooLarge> {
         let account = self.lending.get().unwrap_or(&self.memory().account);
-        let Ok(Some(grant)) = account.try_take(bytes) else {
-            return false;
+        let Some(grant) = account.try_take(bytes)? else {
+            return Ok(false);
         };
         let mut destination = self.destination.lock();
         match destination.as_mut() {
             Some(held) => held.join(grant),
             None => *destination = Some(grant),
         }
-        true
+        Ok(true)
     }
 
     /// What `close` already gave back is not given again.
@@ -1497,14 +1500,19 @@ mod tests {
     fn what_a_destination_holds_is_taken_of_its_account_and_narrows_the_share() {
         let bank = MemoryBank::new(4 + 16);
         let queue = borrowing(100, &bank, 4, 1);
-        assert!(queue.take(10, false));
+        assert_eq!(queue.take(10), Ok(true));
         assert_eq!(bank.lent(), 10);
         assert_eq!(
             queue.share(),
             4 + 16 - 10,
             "what the destination holds is not the queue's to hold"
         );
-        assert!(!queue.take(11, true), "the account holds no more, forced or not");
+        assert_eq!(queue.take(11), Ok(false), "the account has no room for it now");
+        assert_eq!(
+            queue.take(21),
+            Err(TooLarge { bytes: 21, most: 20 }),
+            "nor could it ever"
+        );
         queue.give(4);
         assert_eq!(bank.lent(), 6);
         queue.close();
@@ -1522,8 +1530,8 @@ mod tests {
         let _ = queue.lending.set(bank.open(6));
         queued(&queue, 4 + 8);
         assert_eq!(queue.share(), 4 + 8, "what the destination may take is not the queue's");
-        assert!(queue.take(6, true), "its reserve holds one batch's cost");
-        assert!(!queue.take(1, false), "and no more while the bank is lent");
+        assert_eq!(queue.take(6), Ok(true), "its reserve holds one record's cost");
+        assert_eq!(queue.take(1), Ok(false), "and no more while the bank is lent");
         queue.close();
         assert_eq!(
             queue.lending.get().map(|a| a.held()),

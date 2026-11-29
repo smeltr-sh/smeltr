@@ -459,6 +459,7 @@ fn deliver<P: Protocol, T: Transport>(
                         protocol.name(),
                         MAX_ANSWER_BYTES >> 20
                     ),
+                    kind: crate::io::RejectionKind::Refused,
                     record: None,
                 });
                 group.pending.clear();
@@ -487,6 +488,7 @@ fn deliver<P: Protocol, T: Transport>(
             round.rejections.push(Rejection {
                 doc: group.sent_index[*i],
                 reason: format!("{} refused it: {why}", protocol.name()),
+                kind: crate::io::RejectionKind::Refused,
                 record: None,
             });
         }

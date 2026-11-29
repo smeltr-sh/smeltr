@@ -125,9 +125,9 @@ pub trait Lender: Send + Sync {
     /// Borrow what one more sender holds, past those the destination started with. Held for as long as the destination
     /// lives.
     fn take_sender(&self) -> bool;
-    /// Borrow `bytes` if the pool lends them, or anyway when `forced`: a destination holding nothing it borrowed can
-    /// always send a batch. Returns whether they were lent.
-    fn take(&self, bytes: usize, forced: bool) -> bool;
+    /// Borrow `bytes` if there is room for them now. `TooLarge` when there could never be: the destination answers
+    /// what costs that much as too large for it.
+    fn take(&self, bytes: usize) -> Result<bool, crate::memory_bank::TooLarge>;
     /// Give back `bytes` that `take` lent.
     fn give(&self, bytes: usize);
 }
@@ -832,6 +832,7 @@ impl fmt::Display for IoError {
 pub struct Rejection {
     pub doc: usize,
     pub reason: String,
+    pub kind: RejectionKind,
     /// The record as it was sent, from whoever still held it when the refusal came back: `send` has it,
     /// and so does egress; a completion from a transport does not. What a DLQ is sent.
     pub record: Option<OwnedRecord>,
@@ -1347,18 +1348,37 @@ pub trait Destination: Send {
     }
 }
 
+/// Why a destination did not take a record.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RejectionKind {
+    /// The destination refused it: its group's `Refused` answer takes it.
+    #[default]
+    Refused,
+    /// It costs more alone than the destination could ever hold: its group's `Unprocessable` answer takes it.
+    TooLarge,
+}
+
 impl Rejection {
-    /// A refusal of `rows[doc]`, carrying the row.
     /// The rows this refusal stands for: its record's, or one when it kept none.
     pub(crate) fn rows(&self) -> u64 {
         self.record.as_ref().map_or(1, OwnedRecord::rows)
     }
 
+    /// A refusal of `rows[doc]`, carrying the row.
     pub fn of(rows: &[OwnedRecord], doc: usize, reason: impl Into<String>) -> Rejection {
         Rejection {
             doc,
             reason: reason.into(),
+            kind: RejectionKind::Refused,
             record: rows.get(doc).cloned(),
+        }
+    }
+
+    /// `rows[doc]`, which costs more alone than the destination could ever hold, carrying the row.
+    pub fn too_large(rows: &[OwnedRecord], doc: usize, reason: impl Into<String>) -> Rejection {
+        Rejection {
+            kind: RejectionKind::TooLarge,
+            ..Rejection::of(rows, doc, reason)
         }
     }
 }
