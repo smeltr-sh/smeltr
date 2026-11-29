@@ -1969,14 +1969,11 @@ async fn enroll(State(state): State<AppState>, Json(req): Json<EnrollRequest>) -
     .await;
 
     match spent {
-        // Read again, because the answer above was decided before it. The root was taken under the lock a certificate
-        // replacement holds, and that lock is gone by the time the store commits on another thread -- so a cutover in
-        // between spends this enrollment code against a root it has just retired, and no withdrawal can be in time for
-        // a worker already holding the credential. Asked again, because the answer above was decided before the spend.
-        // The roots were read under the lock a certificate replacement holds, and that lock is gone by the time the
-        // store commits on another thread -- so a cutover in between spends this enrollment code against a root it has
-        // just retired, and no withdrawal can be in time for a worker already holding the credential. The enrollment
-        // code's own fingerprint, as the leader wrote it down, measured against what it presents now.
+        // Asked again, because the answer above was decided before the code was spent. The roots were read under the
+        // lock a certificate replacement holds, and that lock is gone by the time the store commits on another thread,
+        // so a cutover in between spends this enrollment code against a root it has just retired, and no withdrawal can
+        // be in time for a worker already holding the credential. It measures the enrollment code's own fingerprint, as
+        // the leader wrote it down, against what it presents now.
         Ok(Spend::Spent { fingerprint, code_id }) => {
             // Whether the root that fingerprint names is one this leader still presents, and whether it could
             // tell. Not the same question: a rotation landing here retires a root outright, while the files
@@ -2152,7 +2149,7 @@ async fn shutdown_worker(
 }
 
 /// Asks `worker_id` to act, on its next heartbeat. The ask is in memory and the worker's to carry out, so the
-/// audit row says who asked, written once the ask is taken.
+/// security event says who asked, logged once the ask is taken.
 async fn ask_worker(
     state: &AppState,
     actor: &store::Actor,
@@ -2521,7 +2518,7 @@ async fn encryption_key(State(state): State<AppState>) -> Envelope<EncryptionKey
 
 async fn regenerate_encryption_key(
     State(state): State<AppState>,
-    // Inserted by the operator gate: who regenerated it is what the audit row says.
+    // Inserted by the operator gate: who regenerated it is what its security event says.
     axum::Extension(actor): axum::Extension<store::Actor>,
 ) -> Envelope<EncryptionKeyOut> {
     let event = accounts::event_for(&actor, "key-regenerate", "", "ok");
@@ -2574,7 +2571,7 @@ async fn is_certificate(state: &AppState, name: &str) -> Result<bool, StoreError
 }
 
 /// [`store_secret_value`] for a value already checked, with its certificate chain where it is a certificate's key.
-/// `actor` is who stored it, for the audit row; the retention that follows is the leader's own.
+/// `actor` is who stored it, for its security event; the retention that follows is the leader's own.
 async fn store_value(
     state: AppState,
     actor: &store::Actor,
@@ -3790,19 +3787,14 @@ pub async fn cut_over_if_due(state: &AppState, now_ms: i64) {
         tls::reload(&dir);
         // Nobody asked for this one: it is the deadline arriving, or the fleet ready. The operator's own button
         // records itself, before it acts; this one is recorded after, because it is known only once it happened.
-        let event = accounts::event_for(
+        accounts::record_async(
+            state.store.clone(),
             &store::Actor::system(),
             "authority-cut-over",
             "leader",
             &rotation.incoming,
-        );
-        if let Err(e) = run_store(state.store.clone(), move |s| s.record_security_event(&event)).await {
-            tracing::warn!(
-                name: "cut_over_unrecorded", target: "enrollment",
-                error = %e,
-                "this leader cut over to the authority it was rotating to, and the audit row for it did not land"
-            );
-        }
+        )
+        .await;
         enrollment_codes::withdraw_off_authority(state, &store::Actor::system()).await;
     }
 }
@@ -5623,9 +5615,11 @@ mod authority_delivery_tests {
         assert_eq!(authority_to_hand(&data_dir, &[], false), None);
     }
 
-    /// A cutover nobody pressed for, on the deadline, is in the audit log as the system's.
+    /// A cutover nobody pressed for, made on its deadline, is logged as the system's doing.
     #[tokio::test]
     async fn a_cutover_on_the_deadline_is_recorded_as_the_systems() {
+        crate::logs::start();
+        let tap = crate::logs::tap();
         let data_dir = a_leader_with_an_authority("cut-over-recorded");
         let dir = tls::dir_of(&data_dir);
         let now_ms = warnings::now_millis();
@@ -5655,13 +5649,28 @@ mod authority_delivery_tests {
             tls::rotation(&dir).unwrap().is_none(),
             "the deadline did not end the rotation"
         );
-        let events = state.store.list_security_events(10).unwrap();
-        assert!(
-            events.iter().any(|e| e.action == "authority-cut-over"
-                && e.outcome == rotation.incoming
-                && e.actor == store::Actor::SYSTEM_ID),
-            "{events:?}"
-        );
+        let wanted = [
+            ("action", "authority-cut-over"),
+            ("outcome", rotation.incoming.as_str()),
+            ("actor", store::Actor::SYSTEM_ID),
+        ];
+        let is_it = |event: &crate::logs::Event| {
+            (event.class.as_deref(), event.r#type.as_ref()) == (Some("api"), "recorded")
+                && wanted.iter().all(|(name, want)| {
+                    event
+                        .fields
+                        .iter()
+                        .any(|(n, v)| n == name && matches!(v, crate::logs::Value::Str(s) if s == want))
+                })
+        };
+        // The logs reach a tap on a thread of their own.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut said = Vec::new();
+        while !said.iter().any(is_it) && std::time::Instant::now() < deadline {
+            said.extend(tap.drain(1024));
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(said.iter().any(is_it), "{said:?}");
     }
 }
 

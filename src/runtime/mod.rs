@@ -2,9 +2,9 @@
 //! queue, its report channel and its parked batches. Egress lives in `egress`; commit is `commit::CommitTracker`,
 //! driven by the reader.
 //!
-//! `Worker::tick` drives both halves on one thread; `worker::deploy::deploy` runs readers and a transform pool in their
-//! own loops over the same lanes.
-//! Both call the same `step`, so a test that ticks and a deployment that threads run the same code.
+//! `worker::deploy::deploy` runs each reader and each thread of a transform pool in a loop of its own. A test runs the
+//! same `step`s in turn on one thread, over a lane [`lane`] builds as it builds a deployment's, so it runs the code a
+//! deployment runs.
 
 use crate::sync::Mutex;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -14,7 +14,7 @@ use std::time::Duration;
 use crate::core::buffer::{self, BufferPool, MemoryBudget};
 use crate::core::id::{DestId, SourceId};
 use crate::core::time::DateTime;
-use crate::io::{BatchId, Destination, IoError, OwnedRecord, Source, SourceRecord};
+use crate::io::{BatchId, Destination, OwnedRecord, Source, SourceRecord};
 use crate::metrics::MetricsHandle;
 use crate::plan::config::Answer;
 use crate::plan::fields::{Placement, SourceMeta};
@@ -175,8 +175,8 @@ pub struct Reader {
     /// Bytes past which a reader at `max_in_flight` stops polling: its destinations' largest queue, so every queue
     /// binds first however small its batches are. 0 is none: the batch count alone binds.
     pub byte_budget: usize,
-    /// Every destination reachable from this source: what a batch waits on from the moment it is polled. Kept in step
-    /// with `Transform::destinations` by [`Worker::add_destination`].
+    /// Every destination reachable from this source: what a batch waits on from the moment it is polled. The same
+    /// list as its lane's, since [`lane`] gives both.
     destinations: Vec<DestId>,
     metrics: MetricsHandle,
     pub source: Box<dyn Source>,
@@ -319,8 +319,8 @@ struct Salvage {
 /// handles a batch's rows are handed to -- stays on [`Transform`].
 pub struct Lane {
     source_id: SourceId,
-    /// The id the author gave this source, which is what a capture names. `None` on the single-source tick driver:
-    /// that is not a deployment, and a capture only ever reaches one.
+    /// The id the author gave this source, which is what a capture names. `None` outside a deployment, and a capture
+    /// only ever reaches a deployment's sources.
     source_name: Option<String>,
     /// What this source's records carry, and how their payloads are decoded.
     meta: SourceMeta,
@@ -329,9 +329,7 @@ pub struct Lane {
     /// Batches this source's reader has polled and no transform thread has taken.
     pub batches: Handoff,
     /// Every destination reachable from this source: what its batches are dispatched to, and what its reader waits on.
-    /// Behind a lock only because `Worker::add_destination` builds a worker in steps -- it does not change while a
-    /// deployment runs.
-    destinations: Mutex<Vec<DestId>>,
+    destinations: Vec<DestId>,
     /// Where a batch's outcome goes: this source's reader, and no other.
     reports: Reports,
     parked: Mutex<Parked>,
@@ -340,7 +338,7 @@ pub struct Lane {
 impl Lane {
     /// A lane fed through `batches`. Its parked batches are announced on the same `Ready` as its arrivals, which every
     /// lane one transform thread drains shares.
-    pub fn new(
+    fn new(
         source_id: SourceId,
         source_name: Option<String>,
         meta: SourceMeta,
@@ -355,19 +353,10 @@ impl Lane {
             meta,
             writers,
             batches,
-            destinations: Mutex::new(destinations),
+            destinations,
             reports,
             parked: Mutex::new(Parked::default()),
         }
-    }
-
-    /// Every destination a batch of this source's records is dispatched to.
-    fn destinations(&self) -> Vec<DestId> {
-        self.destinations.lock().clone()
-    }
-
-    fn add_destination(&self, id: DestId) {
-        self.destinations.lock().push(id);
     }
 
     /// The next parked batch. Taken under the lock, so two threads serving this source cannot run the same batch
@@ -491,6 +480,64 @@ impl Lane {
     }
 }
 
+/// How far ahead of the transform pool one reader may run: `lane` batches of at most `batch_bytes` each for the
+/// transform threads that could be working on it, and `ack` bytes more for the acknowledgment round trip.
+pub struct Depth {
+    pub lane: usize,
+    pub batch_bytes: usize,
+    pub ack: usize,
+}
+
+/// The source a lane is built for.
+pub struct LaneSource<'a> {
+    pub id: SourceId,
+    /// The id the author gave it, which is what a capture names and its records carry. `None` outside a deployment.
+    pub name: Option<&'a str>,
+    pub source: Box<dyn Source>,
+    /// The captures that may ask for it; its reader keeps its headers while one watches.
+    pub captures: Option<&'a Arc<crate::worker::capture::session::Captures>>,
+    /// The writers' schemas its payloads name, for an Avro source.
+    pub writers: Option<Arc<crate::io::avro::Writers>>,
+}
+
+/// A reader for `of` and the lane it hands batches to, whose arrivals are announced on `ready`. What the lane carries,
+/// the destinations both wait on, and whether the reader keeps headers all come from `topology`.
+pub fn lane(
+    topology: &CompiledTopology,
+    of: LaneSource,
+    ready: Arc<Ready>,
+    depth: Depth,
+    metrics: MetricsHandle,
+) -> (Reader, Arc<Lane>, Acks) {
+    let LaneSource {
+        id,
+        name,
+        source,
+        captures,
+        writers,
+    } = of;
+    let destinations = topology.destinations_reachable_from(id);
+    let (reports, acks) = crate::runtime::handoff::reports();
+    let lane = Arc::new(Lane::new(
+        id,
+        name.map(str::to_string),
+        topology.meta_for(id),
+        writers,
+        Handoff::watched(ready, depth.lane * depth.batch_bytes),
+        destinations.clone(),
+        reports,
+    ));
+    let mut reader = Reader::new(id, source, destinations, depth.lane + MAX_IN_FLIGHT, metrics)
+        .with_byte_budget(depth.lane * depth.batch_bytes + depth.ack);
+    if let Some(name) = name {
+        reader = reader.named(name);
+    }
+    let read = topology.reads(id, "__source.headers");
+    let watching = captures.cloned().zip(name.map(str::to_string));
+    let reader = reader.with_headers(move || read || watching.as_ref().is_some_and(|(c, name)| c.watching(name)));
+    (reader, lane, acks)
+}
+
 /// A pool for one of `threads` threads sharing `memory`. Idle buffers stay charged where a refused thread cannot free
 /// them, so together the threads' pools keep at most half the budget idle.
 fn idle_capped_pool(memory: &MemoryBudget, threads: usize) -> BufferPool {
@@ -533,7 +580,7 @@ pub struct Transform {
     /// one.
     refusals: Arc<RefusalRing>,
     /// What this deployment sees of its streams (design doc, Observability), shared by every thread of it. `None`
-    /// outside a deployment: a preview and the tick driver report to no leader.
+    /// outside a deployment: nothing else reports to a leader.
     streams: Option<Arc<crate::runtime::streams::Streams>>,
     /// Raw bytes of a batch run through the pipelines at once (`startup_config::slice_bytes`), so what a step writes is
     /// still in cache when the next reads it.
@@ -541,22 +588,6 @@ pub struct Transform {
     /// Run at the end of every attempt, under the pipelines' panic guard, with the turn's rows in hand. A pipeline
     /// never panics by design, so a test reaches the unprocessable path through this. `None` in a deployment.
     pub fault: Option<fn()>,
-}
-
-/// A `Reader` and a `Transform` over one lane: the whole runtime for one source, on one thread. A deployment runs the
-/// two halves in their own loops instead, over the same `Lane`.
-pub struct Worker {
-    pub reader: Reader,
-    pub transform: Transform,
-    /// The reader's end of the report channel. Transform's end is on the lane.
-    pub acks: Acks,
-}
-
-impl Worker {
-    /// The one lane both halves share.
-    pub fn lane(&self) -> &Arc<Lane> {
-        &self.transform.lanes[0]
-    }
 }
 
 /// What the pool took for one turn.
@@ -672,83 +703,6 @@ impl Outcomes {
 struct Refused {
     resume_from: usize,
     over: buffer::OverBudget,
-}
-
-impl Worker {
-    /// A worker over `source`, delivering to `destinations`. Both halves share `metrics`, so the worker reports into
-    /// one registry. The unprocessable answer is the topology's.
-    pub fn new(
-        source_id: SourceId,
-        source: Box<dyn Source>,
-        topology: CompiledTopology,
-        destinations: Vec<DestinationTarget>,
-        memory: MemoryBudget,
-        metrics: MetricsHandle,
-    ) -> Worker {
-        let (reports, acks) = crate::runtime::handoff::reports();
-        let lane = Arc::new(Lane::new(
-            source_id,
-            None,
-            topology.meta_for(source_id),
-            None,
-            Handoff::new(),
-            destinations.iter().map(|d| d.id).collect(),
-            reports,
-        ));
-        let ready = lane.batches.ready().clone();
-        Worker {
-            reader: Reader::new(
-                source_id,
-                source,
-                destinations.iter().map(|d| d.id).collect(),
-                MAX_IN_FLIGHT,
-                metrics.clone(),
-            ),
-            transform: Transform::new(vec![lane], ready, 0, Arc::new(topology), destinations, memory, metrics),
-            acks,
-        }
-    }
-
-    /// One turn of each half on this thread. Returns the number of records transform ran; `0` is an idle turn or a
-    /// poison retry.
-    ///
-    /// Nothing else runs to acknowledge batches, so this forces the destinations to complete whenever the depth limit
-    /// is reached.
-    pub fn tick(&mut self, max_rows: usize, max_bytes: usize, timeout: Duration) -> Result<usize, IoError> {
-        self.reader.step(
-            &self.transform.lanes[0].batches,
-            &self.acks,
-            max_rows,
-            max_bytes,
-            timeout,
-        )?;
-        let stepped = self.transform.step(Duration::ZERO);
-        // Even on failure: a block transform reported on its way out is the reason the source must stop.
-        self.reader.apply(self.acks.drain());
-        let rows = stepped?;
-        self.reader.retire_and_commit()?;
-
-        while self.reader.over_depth() {
-            self.transform.flush_destinations()?;
-            self.transform.collect_completions()?;
-            self.reader.apply(self.acks.drain());
-            self.reader.retire_and_commit()?;
-            if self.reader.over_depth() {
-                return Err(IoError::transient(
-                    "destinations acknowledged a flush without completing their batches",
-                ));
-            }
-        }
-        Ok(rows)
-    }
-
-    /// Add a destination to both halves. A reader waiting on a destination nothing dispatches to never commits; one
-    /// dispatching to a destination the reader is not waiting on commits past it.
-    pub fn add_destination(&mut self, target: DestinationTarget) {
-        self.reader.destinations.push(target.id);
-        self.transform.lanes[0].add_destination(target.id);
-        self.transform.destinations.push(target);
-    }
 }
 
 #[cfg(test)]

@@ -8,13 +8,14 @@ use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::harness::tick::TickDriver;
 use smeltr::config_file::{BundleAt, DeclaredAt};
 use smeltr::core::buffer::MemoryBudget;
 use smeltr::io::{
     BatchCompletion, BatchId, CommitMap, Destination, Dispatched, IoError, OwnedRecord, Rejection, Source, SourceRecord,
 };
 use smeltr::metrics::{MetricValue, Metrics, MetricsHandle};
-use smeltr::runtime::{DestinationTarget, Worker};
+use smeltr::runtime::DestinationTarget;
 
 use super::{CORPUS, GB, bundle_dir};
 
@@ -91,7 +92,7 @@ pub fn run(bundle: &str, line: fn(u64) -> String, rows: u64, max_rows: usize, ke
         placement: Some(smeltr::plan::fields::Placement::Topic),
     }];
 
-    let mut worker = Worker::new(
+    let mut worker = TickDriver::new(
         system.topology.sources[0].id,
         Box::new(source.clone()),
         topology,

@@ -43,8 +43,8 @@
   <pre><code>{@html highlight(json(examples.kafkaSource))}</code></pre>
   <ProductScreenshot
     source="kafka-source-form"
-    height={2100}
-    crop={{ x: 608, y: 243, width: 1664, height: 1614 }}
+    height={2600}
+    crop={{ x: 608, y: 348, width: 1664, height: 1904 }}
     alt="The Kafka form on the Sources page: id events-in, broker localhost:9092, topic smeltr-events-in."
     caption="The same source in the Sources page's add dialog."
   />

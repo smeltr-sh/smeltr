@@ -44,7 +44,7 @@
   <ProductScreenshot
     source="okta-logs-source-form"
     height={2100}
-    crop={{ x: 608, y: 551, width: 1664, height: 999 }}
+    crop={{ x: 608, y: 538, width: 1664, height: 1024 }}
     alt="The Okta System Log form on the Sources page: id okta-audit, org https://acme.okta.com, sign in as a service app, client id 0oa1b2c3d4e5f6g7h8i9."
     caption="The same source in the Sources page's add dialog, before you pick its private key."
   />

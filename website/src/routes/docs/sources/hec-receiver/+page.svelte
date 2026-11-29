@@ -72,7 +72,7 @@ service:
   <ProductScreenshot
     source="hec-receiver-source-form"
     height={2000}
-    crop={{ x: 608, y: 638, width: 1664, height: 724 }}
+    crop={{ x: 608, y: 490, width: 1664, height: 1020 }}
     alt="The HEC receiver form on the Sources page: id otel-logs, port 8088, no tokens yet."
     caption="The same source in the Sources page's add dialog, before you add its token and certificate."
   />

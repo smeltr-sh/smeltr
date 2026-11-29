@@ -67,7 +67,8 @@ its name, and its transports and settings in `tests/engines/mod.rs`.
   Each engine uses its own Kafka client, with a consumer thread for each hyperthread where it has them, the producer
   batching as the client batches by default, every write acknowledged by the broker, and no transactions. Logstash's
   producer is told to batch as librdkafka does, up to a megabyte waiting up to 5 ms, since by default it waits for no
-  batch to fill.
+  batch to fill. Every producer, the harness's and each engine's, compresses its batches with zstd at level 3, which
+  is the Java clients' own level: Logstash's and NiFi's Kafka outputs offer the codec but not its level.
 
 ## Pipelines
 

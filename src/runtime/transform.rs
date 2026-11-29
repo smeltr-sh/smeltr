@@ -72,7 +72,7 @@ impl Transform {
     }
 
     /// Watch `captures` for sessions naming any of this thread's lanes. Attached rather than taken by `new`, since
-    /// only a deployment ever has one -- the tick driver has no leader to be invited by.
+    /// only a deployment ever has one: a capture is invited by the leader.
     pub fn with_captures(mut self, captures: Arc<crate::worker::capture::session::Captures>) -> Transform {
         self.captures = Some(captures);
         self
@@ -215,7 +215,7 @@ impl Transform {
                             "a batch ran through its routes and pipelines"
                         );
                         Processed {
-                            dests: lane.destinations(),
+                            dests: lane.destinations.clone(),
                             rows: out.rows,
                             outcomes: out.outcomes,
                         }
@@ -336,8 +336,8 @@ impl Transform {
         } = processed;
         for (at, &dest_id) in dests.iter().enumerate() {
             let Some(i) = self.destinations.iter().position(|d| d.id == dest_id) else {
-                // `deploy` gives every thread a handle for every destination, so this is a worker built by hand with a
-                // short list. Parked like any other failed hand-over: the batch is tracked, and dropping it here
+                // `deploy` gives every thread a handle for every destination, so this is a transform built by hand with
+                // a short list. Parked like any other failed hand-over: the batch is tracked, and dropping it here
                 // would leave its reader waiting forever.
                 self.lanes[lane].park_retry(id, records, unprocessable);
                 return Err(IoError::transient(format!(
@@ -644,8 +644,8 @@ impl Transform {
             }
             let bytes = crate::io::held_bytes(&rows);
             let offered: u64 = rows.iter().map(OwnedRecord::rows).sum();
-            // No handle for a DLQ is a worker built by hand with a short list; a deployed one holds every destination
-            // its source reaches, DLQs included.
+            // No handle for a DLQ is a transform built by hand with a short list; a deployed one holds every
+            // destination its source reaches, DLQs included.
             let Some(slot) = self.destinations.iter().position(|d| d.id == dlq) else {
                 self.note_lost(dlq, offered);
                 continue;
@@ -1303,18 +1303,6 @@ impl Transform {
         }
     }
 
-    /// The barrier: wait for every destination to acknowledge everything outstanding. Bounded by each destination's
-    /// stall threshold, so a destination that has stopped answering fails the caller rather than holding it.
-    pub fn flush_destinations(&mut self) -> Result<(), IoError> {
-        for d in &mut self.destinations {
-            d.destination.flush()?;
-            let label = d.id.to_string();
-            self.metrics
-                .incr("smeltr_flushes_total", &[("destination", label.as_str())], 1);
-        }
-        Ok(())
-    }
-
     /// A batch a pipeline panicked on, answered as `Unprocessable` is: held, dropped, or sent where it names, each
     /// record as it arrived. Delivered, it is handed over like a routed batch -- parked for room, re-run on a failed
     /// hand-over -- to every destination it names, and its commit waits for each, and for every DLQ one of them sends a
@@ -1438,7 +1426,7 @@ impl Transform {
     /// no route or pipeline answered for, unmatched or unprocessable. They count as sent at hand-off, like any row; a
     /// destination that refuses one answers as it does for any row.
     ///
-    /// No handle for a target is a worker built by hand with a short list; `destinations_reachable_from` gives a
+    /// No handle for a target is a transform built by hand with a short list; `destinations_reachable_from` gives a
     /// deployed one every destination its source can write to. Its rows are counted dropped under `dropped`.
     fn place_delivered(
         &self,
