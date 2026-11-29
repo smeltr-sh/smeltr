@@ -238,3 +238,57 @@ pub fn cut(plan: &Plan, texts: &[&str]) -> std::sync::Arc<smeltr::io::parquet::C
 pub fn record(plan: &Plan) -> smeltr::core::column::DataType {
     smeltr::plan::dictionary::record_type(plan, smeltr::plan::config::DEFAULT_TAG_FIELD)
 }
+
+/// `Ok` when `records`, decoded as a source with `meta` decodes them, are what `encoding` reads; otherwise why not.
+/// With `none` there is no text. With `utf-8` the text is the bytes without their byte-order mark, any bytes that do
+/// not decode are replaced, and the record is marked. With `auto`, bytes with no NUL and no byte-order mark are read
+/// as UTF-8 when they are UTF-8, and otherwise as Windows-1252, marked as a guess; other bytes `auto` reads are
+/// `format::encoding`'s to test.
+pub fn check_decoded(
+    records: &[smeltr::io::SourceRecord],
+    meta: &SourceMeta,
+    encoding: Encoding,
+) -> Result<(), String> {
+    use smeltr::core::error::ExceptionKind;
+    let raw = smeltr::runtime::decode_records(records, meta);
+    for (row, record) in records.iter().enumerate() {
+        let bytes = record.bytes().unwrap();
+        let text = &raw.text[row];
+        let marks: Vec<&ExceptionKind> = (raw.notes.iter())
+            .filter(|(r, _)| *r as usize == row)
+            .map(|(_, k)| k)
+            .collect();
+        let wanted = match encoding {
+            Encoding::None => Some((String::new(), None)),
+            Encoding::Fixed(cs) if cs == encoding_rs::UTF_8 => {
+                let unmarked = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+                let replaced = std::str::from_utf8(unmarked)
+                    .is_err()
+                    .then_some(ExceptionKind::InvalidUtf8);
+                Some((String::from_utf8_lossy(unmarked).to_string(), replaced))
+            }
+            Encoding::Auto if !bytes.contains(&0) && encoding_rs::Encoding::for_bom(bytes).is_none() => {
+                Some(match std::str::from_utf8(bytes) {
+                    Ok(read) => (read.to_string(), None),
+                    Err(_) => (
+                        encoding_rs::WINDOWS_1252
+                            .decode_without_bom_handling(bytes)
+                            .0
+                            .to_string(),
+                        Some(ExceptionKind::GuessedEncoding {
+                            encoding: encoding_rs::WINDOWS_1252.name(),
+                        }),
+                    ),
+                })
+            }
+            _ => None,
+        };
+        let Some((read, mark)) = wanted else { continue };
+        if **text != *read || marks != mark.iter().collect::<Vec<_>>() {
+            return Err(format!(
+                "{encoding:?} read {bytes:?} as {text:?} marked {marks:?}, not {read:?} marked {mark:?}"
+            ));
+        }
+    }
+    Ok(())
+}
