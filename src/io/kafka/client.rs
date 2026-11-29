@@ -457,7 +457,7 @@ impl Client {
         set_sizing(&mut client_config, sizing);
         // Built before the old one closes, so a failure leaves the old one in place; it joins nothing until it runs.
         let mut consumer: BaseConsumer<Routes> = client_config.create_with_context(self.routes.clone())?;
-        // Taken up once the old one's are released, so the old one's rebalances never forward to them.
+        // Taken up once the old consumer's queues are released, so the old consumer's rebalances never forward to them.
         let queues = self.routes.open_queues(&mut consumer);
         let consumer = Arc::new(consumer);
         drop(std::mem::replace(&mut *engine, Engine::stopped(&self.routes)));
@@ -1192,9 +1192,9 @@ struct Expansion {
 const EXPANSION_SAMPLE_BYTES: u64 = 16 << 20;
 
 impl Routes {
-    /// Gives the client a queue of its own for its partitions' records, and has it and the consumer's queue wake the
-    /// client thread, once the client takes them up (`Engine::start`). Without one, records stay on the consumer's
-    /// queue, which the client thread polls too.
+    /// Gives the client a queue of its own for its partitions' records, and has that queue and the consumer's queue
+    /// wake the client thread. The client reads them once `Engine::start` takes them up. Without one, records stay on
+    /// the consumer's queue, which the client thread polls too.
     fn open_queues(&self, consumer: &mut BaseConsumer<Routes>) -> Option<Queues> {
         let wake = Arc::clone(&self.0.wake);
         consumer.set_nonempty_callback(move || wake.wake());
