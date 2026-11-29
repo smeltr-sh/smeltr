@@ -124,12 +124,8 @@ struct Queue {
     /// What the senders that the destination spawned beyond those it started with hold of the queue's account. Each
     /// holds its part for as long as it lives.
     senders: Mutex<Option<MemoryGrant>>,
-    /// What the destination holds beyond the rows the queue counts ([`crate::io::Lender`]): the copies of rows it
-    /// keeps until they are acknowledged.
-    destination: Mutex<Option<MemoryGrant>>,
-    /// Where the destination takes what it holds beyond the rows, when it has an account of its own
-    /// ([`Egress::lending`]); else the queue's.
-    lending: OnceLock<Arc<MemoryAccount>>,
+    /// What sending each row holds beside it ([`crate::io::Destination::sending_cost`]), taken with the row.
+    sending: Option<crate::io::SendingCost>,
     /// The captures told this destination is sent to here. See [`Egress::with_captures`].
     captures: OnceLock<Arc<crate::worker::capture::session::Captures>>,
     /// The deployment is stopping. See [`Egress::finish`].
@@ -156,7 +152,7 @@ enum Refused {
 }
 
 impl Queue {
-    fn new(budget: usize) -> Self {
+    fn new(budget: usize, sending: Option<crate::io::SendingCost>) -> Self {
         Queue {
             state: Mutex::new(QueueState::default()),
             budget: AtomicUsize::new(budget),
@@ -171,8 +167,7 @@ impl Queue {
             borrowed: OnceLock::new(),
             sender_bytes: OnceLock::new(),
             senders: Mutex::new(None),
-            destination: Mutex::new(None),
-            lending: OnceLock::new(),
+            sending,
             finishing: AtomicBool::new(false),
             captures: OnceLock::new(),
         }
@@ -182,16 +177,31 @@ impl Queue {
         self.borrowed.get().unwrap_or(&self.own)
     }
 
-    /// Room for a delivery unit of `bytes`, taken now, or `None` while there is none: the pacing budget is full, or
-    /// the account has no room. An empty queue passes the budget: a delivery unit larger than it goes in alone, and
-    /// the budget stops a second joining it. A closed queue gives room for nothing, so the offer reaches the refusal
-    /// that says so. `TooLarge` is a delivery unit its account could never hold, in the queue's own bytes.
-    fn try_take(&self, bytes: usize) -> Result<Option<MemoryGrant>, TooLarge> {
+    /// What `rows` hold of the queue's account: their bytes at its charge, and what sending each holds beside it.
+    fn charged(&self, rows: &[OwnedRecord]) -> usize {
+        let sending = (self.sending.as_ref()).map_or(0, |cost| rows.iter().map(|r| cost(r)).sum::<usize>());
+        self.memory().charged(crate::io::held_bytes(rows)) + sending
+    }
+
+    /// Room for a delivery unit of `rows`, taken now in one grant with what sending them holds, or `None` while there
+    /// is none: the pacing budget is full, or the account has no room. An empty queue passes the budget: a delivery
+    /// unit larger than it goes in alone, and the budget stops a second joining it. A closed queue gives room for
+    /// nothing, so the offer reaches the refusal that says so. `TooLarge` is a delivery unit its account could never
+    /// hold, in the bytes of its rows.
+    fn try_take(&self, rows: &[OwnedRecord]) -> Result<Option<MemoryGrant>, TooLarge> {
         let memory = self.memory();
+        let bytes = crate::io::held_bytes(rows);
+        let charged = self.charged(rows);
+        // What `account` bytes of the account are in the bytes of rows like these. No more than `account`, since the
+        // rows charge at least their bytes.
+        let in_rows = |account: usize| (account as u128 * bytes as u128 / charged.max(1) as u128) as usize;
         // The senders hold theirs for as long as the queue runs, so that room is never there for a delivery unit.
-        let largest = memory.account.largest().saturating_sub(held(&self.senders)) / memory.charge;
-        if bytes > largest {
-            return Err(TooLarge { bytes, most: largest });
+        let largest = memory.account.largest().saturating_sub(held(&self.senders));
+        if charged > largest {
+            return Err(TooLarge {
+                bytes,
+                most: in_rows(largest),
+            });
         }
         // The lock is held while it looks and takes, so threads taking at once each see what the others took. What the
         // rows hold is measured off the account: room taken and not yet queued counts, and gives itself back when
@@ -200,38 +210,28 @@ impl Queue {
         if st.closed {
             return Ok(Some(memory.account.grant()));
         }
-        let rows = self.rows_held();
-        if rows > 0 && rows + bytes > self.budget() {
+        let held_rows = self.rows_held();
+        if held_rows > 0 && held_rows + bytes > self.budget() {
             return Ok(None);
         }
-        memory.account.try_take(memory.charged(bytes)).map_err(|e| TooLarge {
+        memory.account.try_take(charged).map_err(|e| TooLarge {
             bytes,
-            most: e.most / memory.charge,
+            most: in_rows(e.most),
         })
     }
 
-    /// What the rows hold of the queue's account, in the queue's own bytes: all its grants hold, less what the
-    /// destination holds of it.
+    /// What the delivery units hold of the queue's account, at its charge: all its grants hold, less what the
+    /// senders hold of it.
     fn rows_held(&self) -> usize {
         let memory = self.memory();
-        memory.account.held().saturating_sub(self.destination_held()) / memory.charge
+        memory.account.held().saturating_sub(held(&self.senders)) / memory.charge
     }
 
-    /// The most a paced budget may be: what its account may hold now, less what its destination holds, in the
-    /// queue's own bytes. A hint: only a take decides.
+    /// The most a paced budget may be: what its account may hold now, less what its senders hold, at its charge. A
+    /// hint: only a take decides.
     fn share(&self) -> usize {
         let memory = self.memory();
-        memory.account.most().saturating_sub(self.destination_held()) / memory.charge
-    }
-
-    /// What the destination and its senders hold of the queue's account: the destination's copies count only when it
-    /// does not lend from an account of its own.
-    fn destination_held(&self) -> usize {
-        let copies = match self.lending.get() {
-            Some(_) => 0,
-            None => held(&self.destination),
-        };
-        copies + held(&self.senders)
+        memory.account.most().saturating_sub(held(&self.senders)) / memory.charge
     }
 
     /// Bytes this queue may hold now.
@@ -296,14 +296,15 @@ impl Queue {
         self.state.lock().delivery_units.is_empty()
     }
 
-    /// Give back what `delivery_unit` holds past `keep` bytes of its rows: on acknowledgment, never merely on send.
+    /// Give back what `delivery_unit` holds past what its rows `keep` hold: on acknowledgment, never merely on send.
     /// Every waiting pool thread is woken, since more than one lane may be parked on this queue and each has to look
     /// for itself, and a lane parked on another queue of the same bank may be waiting on these bytes too.
-    fn release(&self, delivery_unit: &mut DeliveryUnit, keep: usize) {
-        let freed = delivery_unit.bytes.saturating_sub(keep);
-        let kept = self.memory().charged(keep).min(delivery_unit.grant.bytes());
+    fn release(&self, delivery_unit: &mut DeliveryUnit, keep: &[OwnedRecord]) {
+        let bytes = crate::io::held_bytes(keep);
+        let freed = delivery_unit.bytes.saturating_sub(bytes);
+        let kept = self.charged(keep).min(delivery_unit.grant.bytes());
         drop(delivery_unit.grant.split(delivery_unit.grant.bytes() - kept));
-        delivery_unit.bytes = keep;
+        delivery_unit.bytes = bytes;
         let mut st = self.state.lock();
         st.bytes = st.bytes.saturating_sub(freed);
         drop(st);
@@ -320,8 +321,7 @@ impl Queue {
         let mut st = self.state.lock();
         st.closed = true;
         drop(st);
-        // The destination and its senders end with the queue.
-        drop(self.destination.lock().take());
+        // The senders end with the queue.
         drop(self.senders.lock().take());
         self.work.notify_all();
         if let Some(pool) = self.pool.lock().as_ref() {
@@ -330,9 +330,8 @@ impl Queue {
     }
 }
 
-/// What the destination holds beyond its rows is taken of the account it lends from ([`Egress::lending`]), or else of
-/// this queue's, beside the rows. A refusal contends the bank, as for a delivery unit. A destination that must always
-/// be able to send takes room from a reserve of its own, so the rows its queue holds never take that room.
+/// The senders a destination spawns past those it started with take their room of this queue's account, beside the
+/// rows. A refusal contends the bank, as for a delivery unit.
 impl crate::io::Lender for Queue {
     /// Take what one more sender holds: the destination asks before it spawns one past those it started with.
     fn take_sender(&self) -> bool {
@@ -344,25 +343,6 @@ impl crate::io::Lender for Queue {
         };
         join(&self.senders, grant);
         true
-    }
-
-    fn take(&self, bytes: usize) -> Result<bool, TooLarge> {
-        let account = self.lending.get().unwrap_or(&self.memory().account);
-        let Some(grant) = account.try_take(bytes)? else {
-            return Ok(false);
-        };
-        join(&self.destination, grant);
-        Ok(true)
-    }
-
-    /// What `close` already gave back is not given again.
-    fn give(&self, bytes: usize) {
-        if let Some(held) = self.destination.lock().as_mut() {
-            drop(held.split(bytes.min(held.bytes())));
-        }
-        if let Some(pool) = self.pool.lock().as_ref() {
-            pool.signal_all();
-        }
     }
 }
 
@@ -417,7 +397,7 @@ impl Egress {
         queue_bytes: usize,
         metrics: MetricsHandle,
     ) -> Egress {
-        let queue = Arc::new(Queue::new(queue_bytes));
+        let queue = Arc::new(Queue::new(queue_bytes, destination.sending_cost()));
         let returns: Arc<Returns> = Arc::new(Mutex::new(HashMap::new()));
         // Here rather than on the thread: the bound is known before anything is spawned, so a destination whose
         // thread has not been scheduled yet still states what it may hold.
@@ -478,13 +458,6 @@ impl Egress {
     pub fn paced(self, floor: usize) -> Egress {
         self.queue.set_budget(floor.max(1));
         let _ = self.queue.paced.set(floor.max(1));
-        self
-    }
-
-    /// Have the destination take what it holds beyond the rows from `account` rather than the queue's: a reserve of its
-    /// own, so the rows the queue holds never leave it without room for what one batch costs it.
-    pub(crate) fn lending(self, account: Arc<MemoryAccount>) -> Egress {
-        let _ = self.queue.lending.set(account);
         self
     }
 
@@ -926,7 +899,7 @@ fn finish(
                 undelivered: None,
             }),
         );
-        queue.release(&mut delivery_unit, 0);
+        queue.release(&mut delivery_unit, &[]);
         return;
     }
     let mut rows = Vec::with_capacity(kept.len());
@@ -937,9 +910,8 @@ fn finish(
         why.push(r.reason.clone());
         refusals.push(r);
     }
-    let bytes = crate::io::held_bytes(&rows);
     // The rest of the batch was delivered; what is kept still counts against the queue until it does too.
-    queue.release(&mut delivery_unit, bytes);
+    queue.release(&mut delivery_unit, &rows);
     report(
         returns,
         delivery_unit.reader,
@@ -1013,7 +985,7 @@ fn remainder(
     if let Some(held) = &mut delivery_unit.held {
         held.why = kept.iter().filter_map(|&i| held.why.get(i).cloned()).collect();
     }
-    queue.release(&mut delivery_unit, crate::io::held_bytes(&rows));
+    queue.release(&mut delivery_unit, &rows);
     DeliveryUnit { rows, ..delivery_unit }
 }
 
@@ -1302,8 +1274,8 @@ impl EgressHandle {
 }
 
 impl DeliveryQueue for EgressHandle {
-    fn try_take(&self, bytes: usize) -> Result<Option<MemoryGrant>, TooLarge> {
-        self.queue.try_take(bytes)
+    fn try_take(&self, rows: &[OwnedRecord]) -> Result<Option<MemoryGrant>, TooLarge> {
+        self.queue.try_take(rows)
     }
 
     /// Queues the rows as one delivery unit. Refuses nothing itself: the destination answers on the acknowledgment.
@@ -1385,6 +1357,14 @@ mod tests {
     use super::*;
     use crate::io::Lender;
 
+    /// One row holding `bytes`.
+    fn rows(bytes: usize) -> Vec<OwnedRecord> {
+        vec![OwnedRecord {
+            value: vec![0; bytes],
+            ..OwnedRecord::default()
+        }]
+    }
+
     /// A stall is logged when it begins and again once its last log is [`crate::logs::RELOG_EVERY`] old, so the
     /// leader's warning for it never fades while it lasts.
     #[test]
@@ -1399,14 +1379,15 @@ mod tests {
 
     /// A delivery unit of `bytes` on `queue`, with the room taken for it.
     fn delivery_unit(queue: &Queue, bytes: usize) -> DeliveryUnit {
+        let rows = rows(bytes);
         let grant = queue
-            .try_take(bytes)
+            .try_take(&rows)
             .expect("it fits the account")
             .expect("there is room");
         DeliveryUnit {
             reader: 0,
             batch: 0,
-            rows: Vec::new(),
+            rows,
             bytes,
             grant,
             held: None,
@@ -1425,11 +1406,11 @@ mod tests {
         let Popped::Work(mut unit) = queue.pop(Duration::ZERO) else {
             panic!("a delivery unit is queued");
         };
-        queue.release(&mut unit, 0);
+        queue.release(&mut unit, &[]);
     }
 
     fn borrowing(budget: usize, bank: &Arc<MemoryBank>, reserve: usize, charge: usize) -> Queue {
-        let queue = Queue::new(budget);
+        let queue = Queue::new(budget, None);
         let _ = queue.borrowed.set(Memory {
             account: bank.open(reserve),
             charge,
@@ -1438,7 +1419,7 @@ mod tests {
     }
 
     fn room(queue: &Queue, bytes: usize) -> bool {
-        matches!(queue.try_take(bytes), Ok(Some(_)))
+        matches!(queue.try_take(&rows(bytes)), Ok(Some(_)))
     }
 
     #[test]
@@ -1491,7 +1472,7 @@ mod tests {
 
     #[test]
     fn a_paced_queue_holds_what_its_budget_says_and_moves_with_it() {
-        let queue = Queue::new(100);
+        let queue = Queue::new(100, None);
         let _ = queue.paced.set(4);
         queue.set_budget(4);
         queued(&queue, 4);
@@ -1510,21 +1491,21 @@ mod tests {
     /// dropped unqueued gives itself back.
     #[test]
     fn room_taken_and_not_yet_queued_counts_against_the_budget() {
-        let queue = Queue::new(100);
+        let queue = Queue::new(100, None);
         let _ = queue.paced.set(4);
         queue.set_budget(4);
-        let first = queue.try_take(4).unwrap().expect("an empty queue has room");
+        let first = queue.try_take(&rows(4)).unwrap().expect("an empty queue has room");
         assert!(
-            queue.try_take(4).unwrap().is_none(),
+            queue.try_take(&rows(4)).unwrap().is_none(),
             "the first is not queued yet, but holds the budget"
         );
         drop(first);
-        assert!(queue.try_take(4).unwrap().is_some(), "dropped, it gave the budget back");
+        assert!(queue.try_take(&rows(4)).unwrap().is_some(), "dropped, it gave the budget back");
     }
 
     #[test]
     fn a_queue_on_an_account_of_its_own_grows_up_to_the_budget_it_started_with() {
-        let queue = Queue::new(100);
+        let queue = Queue::new(100, None);
         let _ = queue.paced.set(4);
         queue.set_budget(4);
         assert_eq!(queue.share(), 100, "its stated buffer, or its kind's default");
@@ -1554,49 +1535,24 @@ mod tests {
         );
     }
 
-    /// What a destination borrows narrows the queue's share and comes back when it gives it, or when the queue closes.
+    /// What sending a delivery unit holds is taken with its rows, in its one grant: so a delivery unit is queued only
+    /// with room for its own sending, and one whose rows and sending its account could never hold together is too
+    /// large, in the bytes of its rows.
     #[test]
-    fn what_a_destination_holds_is_taken_of_its_account_and_narrows_the_share() {
-        let bank = MemoryBank::new(4 + 16);
-        let queue = borrowing(100, &bank, 4, 1);
-        assert_eq!(queue.take(10), Ok(true));
-        assert_eq!(bank.lent(), 10 - 4, "the reserve first");
+    fn a_delivery_unit_takes_what_its_sending_holds_with_its_rows() {
+        let bank = MemoryBank::new(4 + 1);
+        let mut queue = borrowing(100, &bank, 4, 1);
+        queue.sending = Some(Arc::new(|r: &OwnedRecord| r.value.len()));
         assert_eq!(
-            queue.share(),
-            4 + 16 - 10,
-            "what the destination holds is not the queue's to hold"
+            queue.try_take(&rows(3)).map(|g| g.is_some()),
+            Err(TooLarge { bytes: 3, most: 2 }),
+            "its 3 bytes and the 3 sending them holds are more than the account's 5"
         );
-        assert_eq!(queue.take(11), Ok(false), "the account has no room for it now");
-        assert_eq!(
-            queue.take(21),
-            Err(TooLarge { bytes: 21, most: 20 }),
-            "nor could it ever"
-        );
-        queue.give(4);
-        assert_eq!(queue.share(), 4 + 16 - 6, "what it gave is the queue's again");
-        queue.close();
-        assert_eq!(bank.lent(), 0, "the destination ends with the queue");
-        queue.give(6);
-        assert_eq!(bank.lent(), 0, "what close gave back is not given again");
-    }
-
-    /// A destination lending from an account of its own keeps the queue's share whole, and its reserve is there for
-    /// one batch's cost whatever the rows hold.
-    #[test]
-    fn a_destination_lending_from_its_own_account_has_its_reserve_whatever_the_rows_hold() {
-        let bank = MemoryBank::new(4 + 6 + 8);
-        let queue = borrowing(100, &bank, 4, 1);
-        let _ = queue.lending.set(bank.open(6));
-        queued(&queue, 4 + 8);
-        assert_eq!(queue.share(), 4 + 8, "what the destination may take is not the queue's");
-        assert_eq!(queue.take(6), Ok(true), "its reserve holds one record's cost");
-        assert_eq!(queue.take(1), Ok(false), "and no more while the bank is lent");
-        queue.close();
-        assert_eq!(
-            queue.lending.get().map(|a| a.held()),
-            Some(0),
-            "the destination ends with the queue"
-        );
+        queued(&queue, 2);
+        assert_eq!(bank.lent(), 0, "its 2 and their sending's 2, of the reserve");
+        assert!(!room(&queue, 1), "a second needs 2, and 1 is left");
+        acknowledge(&queue);
+        assert!(room(&queue, 2), "acknowledged, its sending's room came back with its rows'");
     }
 
     #[test]
@@ -1604,14 +1560,14 @@ mod tests {
         let bank = MemoryBank::new(4 + 6);
         let queue = borrowing(100, &bank, 4, 2);
         assert_eq!(
-            queue.try_take(6).map(|g| g.is_some()),
+            queue.try_take(&rows(6)).map(|g| g.is_some()),
             Err(TooLarge { bytes: 6, most: 5 }),
             "each byte held counts twice"
         );
         queued(&queue, 5);
         assert_eq!(bank.lent(), 6, "each byte held counts twice");
         assert_eq!(
-            queue.try_take(6).map(|g| g.is_some()),
+            queue.try_take(&rows(6)).map(|g| g.is_some()),
             Err(TooLarge { bytes: 6, most: 5 }),
             "too large whatever is held"
         );
@@ -1626,7 +1582,7 @@ mod tests {
         let _ = queue.sender_bytes.set(6);
         assert!(queue.take_sender());
         assert_eq!(
-            queue.try_take(15).map(|g| g.is_some()),
+            queue.try_take(&rows(15)).map(|g| g.is_some()),
             Err(TooLarge { bytes: 15, most: 14 }),
             "the sender's 6 is never there for a unit"
         );

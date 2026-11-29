@@ -469,14 +469,13 @@ pub(crate) fn deploy(
     let wanted = delivered(system, &topology);
     // The destinations share a bank, which holds their reserves and lends the rest (`memory::fit`).
     let fitted_ids = &system.topology.fitted.destinations;
-    let reserves_of = |d: &crate::io::settings::DestinationConfig, f: &memory::Fit| {
-        memory::reserves(d, fitted_ids.contains(&d.id), f.batch_bytes)
+    let reserve_of = |d: &crate::io::settings::DestinationConfig, f: &memory::Fit| {
+        memory::reserve(d, fitted_ids.contains(&d.id), f.batch_bytes)
     };
     let egress_reserves: usize = fitted.map_or(0, |f| {
         (system.topology.destinations.iter())
             .filter(|d| wanted.contains(&d.id))
-            .map(|d| reserves_of(d, &f))
-            .map(|r| r.queue + r.producer)
+            .map(|d| reserve_of(d, &f))
             .sum()
     });
     let egress_bank = fitted.map(|f| MemoryBank::new(egress_reserves.saturating_add(f.egress)));
@@ -491,8 +490,8 @@ pub(crate) fn deploy(
     // A destination may borrow up to the whole egress bank above its reserve, so the bank is the most its queue may hold
     // and what a reader may have outstanding toward it; its pacing holds it to what its throughput asks.
     let queue_budget = |d: &crate::io::settings::DestinationConfig| match fitted {
-        Some(f) => (reserves_of(d, &f).queue / memory::queue_charge(&d.kind)).max(f.egress),
-        None => d.queue_bytes(),
+        Some(f) => (reserve_of(d, &f) / memory::queue_charge(&d.kind)).max(f.egress),
+        None => d.buffer_bytes,
     };
     let batch_bytes = fitted.map_or(TICK_MAX_BYTES, |f| f.batch_bytes);
     for d in system.topology.destinations.iter().filter(|d| wanted.contains(&d.id)) {
@@ -505,7 +504,7 @@ pub(crate) fn deploy(
         let built = match &d.kind {
             crate::io::settings::DestinationKind::Kafka(_) if egress_bank.is_some() => {
                 std::borrow::Cow::Owned(crate::io::settings::DestinationConfig {
-                    buffer_bytes: queue_budget(d).saturating_mul(2),
+                    buffer_bytes: queue_budget(d),
                     ..d.clone()
                 })
             }
@@ -523,16 +522,9 @@ pub(crate) fn deploy(
             .with_pool(ready.clone())
             .with_captures(captures.clone());
         let stage = match (&egress_bank, fitted) {
-            (Some(bank), Some(f)) => {
-                let reserves = reserves_of(d, &f);
-                let stage = stage
-                    .borrowing(bank.open(reserves.queue), memory::queue_charge(&d.kind))
-                    .charging_senders(memory::sender_bytes(d));
-                match reserves.producer {
-                    0 => stage,
-                    reserve => stage.lending(bank.open(reserve)),
-                }
-            }
+            (Some(bank), Some(f)) => stage
+                .borrowing(bank.open(reserve_of(d, &f)), memory::queue_charge(&d.kind))
+                .charging_senders(memory::sender_bytes(d)),
             _ => stage,
         };
         // Every destination but one that writes files is paced: up to its share of the egress bank on a worker that

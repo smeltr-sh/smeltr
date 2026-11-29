@@ -138,10 +138,10 @@ pub const TRACKED_BYTES: usize = 1024;
 /// goes with it. In a worker, the destination's egress queue ([`egress::EgressHandle`]); any [`Destination`] is one
 /// too, sent to directly and holding nothing.
 pub trait DeliveryQueue: Send {
-    /// Room for a delivery unit of `bytes`, taken now, or `None` while there is none: the rows wait for room and are
+    /// Room for a delivery unit of `rows`, taken now, or `None` while there is none: the rows wait for room and are
     /// asked for again once room is given back. `TooLarge` is a delivery unit that could never fit: the caller hands
     /// it over in parts that do.
-    fn try_take(&self, bytes: usize) -> Result<Option<MemoryGrant>, TooLarge>;
+    fn try_take(&self, rows: &[OwnedRecord]) -> Result<Option<MemoryGrant>, TooLarge>;
 
     /// Hand over `batch`'s rows with the room taken for them. As [`Destination::send`].
     fn send(
@@ -166,7 +166,7 @@ pub trait DeliveryQueue: Send {
 }
 
 impl<D: Destination> DeliveryQueue for D {
-    fn try_take(&self, _bytes: usize) -> Result<Option<MemoryGrant>, TooLarge> {
+    fn try_take(&self, _rows: &[OwnedRecord]) -> Result<Option<MemoryGrant>, TooLarge> {
         Ok(Some(MemoryGrant::nothing()))
     }
 
@@ -318,6 +318,14 @@ struct Undelivered {
 }
 
 /// What one run of a batch's pipelines made and has not handed over yet.
+impl Undelivered {
+    /// The rows of the part that waits on `w`'s destination.
+    fn waiting_rows(&self, w: &Waiting) -> &[OwnedRecord] {
+        let rows = (self.processed.as_ref()).and_then(|p| p.rows.get(&w.dest));
+        rows.map_or(&[], |rows| &rows[..w.rows.min(rows.len())])
+    }
+}
+
 struct Processed {
     /// The destinations still to be handed their rows, in hand-off order.
     dests: Vec<DestId>,
@@ -331,6 +339,8 @@ struct Processed {
 struct Waiting {
     dest: DestId,
     bytes: usize,
+    /// How many of its rows for `dest` are the part that waits: the first.
+    rows: usize,
     /// Since the first refusal: a re-run that is refused again keeps waiting from then, so a queue that is nearly
     /// full cannot keep a batch from ever counting as stalled.
     since: std::time::Instant,
@@ -485,7 +495,10 @@ impl Lane {
     /// The next parked batch. Taken under the lock, so two threads serving this source cannot run the same batch
     /// twice. `take_room` takes room on the destination an undelivered batch waits on; a batch it has none for stays,
     /// and so does everything behind it. A batch too large for it is taken, to be handed over in parts.
-    fn take_parked(&self, take_room: impl Fn(DestId, usize) -> Result<Option<MemoryGrant>, TooLarge>) -> ParkedTake {
+    fn take_parked(
+        &self,
+        take_room: impl Fn(DestId, &[OwnedRecord]) -> Result<Option<MemoryGrant>, TooLarge>,
+    ) -> ParkedTake {
         let mut parked = self.parked.lock();
         let Some(front) = parked.retry.front() else {
             return ParkedTake::Nothing;
@@ -494,7 +507,7 @@ impl Lane {
             return ParkedTake::Held;
         }
         let room = match front.waiting {
-            Some(w) => match take_room(w.dest, w.bytes) {
+            Some(w) => match take_room(w.dest, front.waiting_rows(&w)) {
                 Ok(None) => return ParkedTake::Waiting(w),
                 Ok(Some(grant)) => Some(Room { bytes: w.bytes, grant }),
                 Err(TooLarge { .. }) => None,

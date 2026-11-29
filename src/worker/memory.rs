@@ -252,7 +252,7 @@ pub const LEAST_BATCH_BYTES: usize = 512 * 1024;
 /// The parts held whatever the traffic are set aside first:
 /// - the worker's two processes, and the lanes (`lane_batches` batches);
 /// - the fetch queue of every source that states one;
-/// - each destination's reserves ([`reserves`]): the `bufferBytes` it states, or one batch for each destination that
+/// - each destination's reserve ([`reserve`]): the `bufferBytes` it states, or one batch for each destination that
 ///   states none (`TopologyConfig::fitted`); and the senders each starts with;
 /// - the reserve of each source's memory account (`source_reserve`), which holds the largest payload every worker
 ///   takes ([`crate::io::PAYLOAD_RESERVE`]).
@@ -261,7 +261,7 @@ pub const LEAST_BATCH_BYTES: usize = 512 * 1024;
 /// to 512 KiB when the lanes and reserves would otherwise take more than half the memory.
 ///
 /// The rest is shared: the columnar budget, the fetch queues the bundle leaves out, the egress bank every destination
-/// borrows from above its reserves, and the sources' memory bank, which their accounts borrow from above theirs. The columnar budget takes
+/// borrows from above its reserve, and the sources' memory bank, which their accounts borrow from above theirs. The columnar budget takes
 /// half, unless `stated_columnar` fixes it, and below 128 MiB for each of its `threads` transform threads. A queue's
 /// share follows its default, so an object store's buffer, which sets how large its files grow, weighs four times
 /// another's; a source's account weighs as one default queue. A claim held at a bound gives the rest what its share would have
@@ -291,7 +291,7 @@ pub(super) fn fit(
         .collect();
     let fitted_destinations = || destinations.iter().map(|&i| &topology.destinations[i]);
     let delivered_destinations = || (topology.destinations.iter()).filter(|d| delivered.contains(&d.id));
-    let batches = lane_batches + fitted_destinations().map(|d| reserve_batches(&d.kind)).sum::<usize>();
+    let batches = lane_batches + fitted_destinations().map(|d| queue_charge(&d.kind)).sum::<usize>();
     let batch_bytes = (memory.saturating_sub(2 * BASELINE_BYTES) / 2 / batches.max(1))
         .clamp(LEAST_BATCH_BYTES, crate::worker::deploy::TICK_MAX_BYTES)
         / LEAST_BATCH_BYTES
@@ -384,56 +384,31 @@ pub(super) fn fit(
     }
 }
 
-/// The bytes of memory each byte in a destination's egress queue stands for: twice for an object store or table,
-/// whose open files encode what its buffer holds. A Kafka destination's producer borrows for what it holds itself
-/// (`io::kafka::RecordCost`).
+/// The bytes of memory each byte of a destination's rows stands for in its egress queue: twice for an object store or
+/// table, whose open files encode what its buffer holds. What sending holds of each row beside it is measured as the
+/// row is taken, not charged here (`io::Destination::sending_cost`).
 pub(super) fn queue_charge(kind: &DestinationKind) -> usize {
     if kind.writes_files() { 2 } else { 1 }
 }
 
-/// The batches a destination sized to the worker's memory keeps for itself: its queue's reserve, one batch at its
-/// charge, and for a Kafka destination one batch more for what its producer holds of a batch (`io::kafka::RecordCost`),
-/// so one batch always goes whatever its queue holds.
-pub(super) fn reserve_batches(kind: &DestinationKind) -> usize {
-    queue_charge(kind) + producer_batches(kind)
-}
-
-/// The batches a destination's producer holds a reserve of its own for, beside its queue's: a Kafka destination's.
-pub(super) fn producer_batches(kind: &DestinationKind) -> usize {
-    usize::from(matches!(kind, DestinationKind::Kafka(_)))
-}
-
-/// What a destination keeps of the egress bank for itself, never lent to another: its queue's reserve and its
-/// producer's. Above them both borrow from the bank.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Reserves {
-    /// What its queue can always hold, at its charge ([`queue_charge`]).
-    pub(super) queue: usize,
-    /// What its producer can always hold to send what the queue holds. Kept apart from the queue's, so the delivery
-    /// units the queue holds never take the room their sending needs.
-    pub(super) producer: usize,
-}
-
-/// `destination`'s reserves on the egress bank. One that states `bufferBytes` keeps it, and a Kafka destination
-/// splits it between its queue and its producer (`DestinationConfig::queue_bytes`). One that states none, which the
-/// worker sizes to its memory (`fitted`), keeps [`reserve_batches`] of `batch_bytes`.
-pub(super) fn reserves(destination: &DestinationConfig, fitted: bool, batch_bytes: usize) -> Reserves {
-    let kind = &destination.kind;
-    let (rows, producer) = match fitted {
-        true => (batch_bytes, batch_bytes * producer_batches(kind)),
-        false => (destination.queue_bytes(), destination.producer_bytes()),
-    };
-    Reserves {
-        queue: rows * queue_charge(kind),
-        producer,
+/// `destination`'s reserve on the egress bank, never lent to another: the `bufferBytes` it states, or, for one the
+/// worker sizes to its memory (`fitted`), one batch of `batch_bytes` at its charge. Above it, it borrows from the
+/// bank.
+pub(super) fn reserve(destination: &DestinationConfig, fitted: bool, batch_bytes: usize) -> usize {
+    match fitted {
+        true => batch_bytes * queue_charge(&destination.kind),
+        false => destination.buffer_bytes,
     }
 }
 
-/// What `destination` keeps for itself when it borrows from the egress bank: its [`reserves`], and the senders it
+/// What `destination` keeps for itself when it borrows from the egress bank: its [`reserve`], and the senders it
 /// starts with.
 pub(super) fn reserve_parts(destination: &DestinationConfig, fitted: bool, batch_bytes: usize) -> Vec<Part> {
-    let Reserves { queue, producer } = reserves(destination, fitted, batch_bytes);
-    let mut parts = vec![Part::destination(destination, "reserve", queue + producer)];
+    let mut parts = vec![Part::destination(
+        destination,
+        "reserve",
+        reserve(destination, fitted, batch_bytes),
+    )];
     let senders = starting_senders_bytes(destination);
     if senders > 0 {
         parts.push(Part::destination(destination, "senders", senders));
@@ -838,7 +813,7 @@ mod tests {
         assert_eq!(fitted.columnar, (4096 * MIB - fixed() - RESERVES - 64 * MIB) / 2);
     }
 
-    /// A destination that states its buffer keeps it as its reserves and borrows above them, as one that states none
+    /// A destination that states its buffer keeps it as its reserve and borrows above it, as one that states none
     /// does.
     #[test]
     fn a_stated_buffer_is_its_reserve_and_borrows_from_the_egress_bank() {
@@ -854,7 +829,7 @@ mod tests {
         assert_eq!(
             fitted.egress,
             4096 * MIB - fixed() - fitted.columnar,
-            "the stated buffer is set aside as its reserves, and the bank lends the rest"
+            "the stated buffer is set aside as its reserve, and the bank lends the rest"
         );
         assert_eq!(
             buffer(&topology, "es"),
@@ -863,53 +838,22 @@ mod tests {
         );
     }
 
-    /// A stated buffer is a destination's reserves: a Kafka destination's split between its queue and its producer,
-    /// a file destination's held twice. One that states none keeps a batch at its charge, and a Kafka destination a
-    /// batch more for its producer.
+    /// A destination's reserve is the buffer it states, whatever its kind. One that states none keeps one batch at its
+    /// charge: two for a file destination.
     #[test]
     fn a_destination_reserves_its_stated_buffer_or_one_batch() {
         let topology = bundle();
         let named = |name: &str| topology.destinations.iter().find(|d| d.name == name).expect("named");
-        let reserve = |name: &str, fitted: bool| reserves(named(name), fitted, 4 * MIB);
-        assert_eq!(
-            reserve("out", false),
-            Reserves {
-                queue: 4 * MIB,
-                producer: 4 * MIB
-            }
-        );
-        assert_eq!(
-            reserve("out", true),
-            Reserves {
-                queue: 4 * MIB,
-                producer: 4 * MIB
-            }
-        );
-        assert_eq!(
-            reserve("es", true),
-            Reserves {
-                queue: 4 * MIB,
-                producer: 0
-            }
-        );
-        assert_eq!(
-            reserve("lake", true),
-            Reserves {
-                queue: 8 * MIB,
-                producer: 0
-            }
-        );
+        let reserve = |name: &str, fitted: bool| reserve(named(name), fitted, 4 * MIB);
+        assert_eq!(reserve("out", false), 8 * MIB, "the Kafka destination's stated buffer");
+        assert_eq!(reserve("out", true), 4 * MIB);
+        assert_eq!(reserve("es", true), 4 * MIB);
+        assert_eq!(reserve("lake", true), 8 * MIB);
         let lake = DestinationConfig {
             buffer_bytes: 16 * MIB,
             ..named("lake").clone()
         };
-        assert_eq!(
-            reserves(&lake, false, 4 * MIB),
-            Reserves {
-                queue: 32 * MIB,
-                producer: 0
-            }
-        );
+        assert_eq!(super::reserve(&lake, false, 4 * MIB), 16 * MIB);
     }
 
     #[test]
@@ -1035,7 +979,7 @@ mod tests {
             + topology
                 .destinations
                 .iter()
-                .map(|d| (fitted.batch_bytes * reserve_batches(&d.kind) + starting_senders_bytes(d)) as u64)
+                .map(|d| (fitted.batch_bytes * queue_charge(&d.kind) + starting_senders_bytes(d)) as u64)
                 .sum::<u64>()
             + fitted.egress as u64
             + fitted.columnar as u64
@@ -1064,7 +1008,7 @@ mod tests {
                     let reserves: u64 = topology
                         .destinations
                         .iter()
-                        .map(|d| (fitted.batch_bytes * reserve_batches(&d.kind) + starting_senders_bytes(d)) as u64)
+                        .map(|d| (fitted.batch_bytes * queue_charge(&d.kind) + starting_senders_bytes(d)) as u64)
                         .sum::<u64>()
                         + topology
                             .sources
