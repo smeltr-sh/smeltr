@@ -154,6 +154,11 @@ mod tests {
             check_private(&path, "a key").is_ok(),
             "a replaced file is still owner-only"
         );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
     }
 
     #[test]
@@ -234,18 +239,6 @@ mod tests {
         let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(fs::read(&path).unwrap(), b"second");
         assert_eq!(mode(&path), mode(&plain));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn an_owner_only_file_is_mode_600() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = scratch("owner");
-        let path = dir.join("key.pem");
-        write_whole(&path, b"secret", Readers::Owner).expect("write it");
-
-        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
     }
 
     #[cfg(unix)]
