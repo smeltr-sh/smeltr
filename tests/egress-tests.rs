@@ -1348,7 +1348,8 @@ fn paced_queues_on_one_pool_settle_near_an_equal_share_and_a_stall_starves_neith
     let mut next = [0u64; 2];
     let mut links: [Link; 2] = Default::default();
     // For `secs`, each of `pressing` sends while it has room and each of `answering` answers over its link.
-    // Answers each queue's budget in batches, on average over the last second, and how many batches each delivered.
+    // Answers each queue's budget in batches, on average over the last second, and how many batches each delivered in
+    // it, once the queues have settled.
     let mut run = |secs: u64, pressing: &[usize], answering: &[usize]| {
         let started = std::time::Instant::now();
         let (mut held, mut samples, mut delivered) = ([0usize; 2], 0, [0usize; 2]);
@@ -1361,10 +1362,9 @@ fn paced_queues_on_one_pool_settle_near_an_equal_share_and_a_stall_starves_neith
             std::thread::sleep(Duration::from_millis(1));
             let last_second = started.elapsed() + Duration::from_secs(1) >= Duration::from_secs(secs);
             for (i, d) in dests.iter().enumerate() {
-                if answering.contains(&i) {
-                    delivered[i] += links[i].answer(d);
-                }
+                let answered = if answering.contains(&i) { links[i].answer(d) } else { 0 };
                 if last_second {
+                    delivered[i] += answered;
                     held[i] += budget(&registry, i as u32).unwrap_or(0) / row.len();
                 }
             }
@@ -1399,8 +1399,8 @@ fn paced_queues_on_one_pool_settle_near_an_equal_share_and_a_stall_starves_neith
         "the first stalled, the second keeps its share: {stalled:?} of {batches}"
     );
     assert!(
-        6 * delivered_stalled[1] >= delivered[1],
-        "and carries at least half as much a second: {delivered_stalled:?} in one, {delivered:?} in three"
+        2 * delivered_stalled[1] >= delivered[1],
+        "and carries at least half as much a second: {delivered_stalled:?}, where both carried {delivered:?}"
     );
 }
 
