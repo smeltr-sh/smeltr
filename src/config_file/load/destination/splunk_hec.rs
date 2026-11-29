@@ -37,6 +37,8 @@ pub struct SplunkHecDestinationDto {
     pub(crate) acknowledgement: AcknowledgementDto,
     #[serde(flatten)]
     tls: TlsDto,
+    #[serde(flatten)]
+    compression: RequestCompressionDto,
     #[serde(default, skip_serializing_if = "InFlight::is_default")]
     pub(crate) in_flight: InFlight,
     #[serde(default, skip_serializing_if = "RequestBytes::is_default")]
@@ -64,12 +66,14 @@ impl DestinationSpec for SplunkHecDestinationDto {
             format,
             field,
             tls,
+            compression,
             in_flight,
             max_request_bytes,
             buffer_bytes,
             stall_after_secs,
             ..
         } = self;
+        compression.check(&d.id, errors);
         check_field(
             &d.id,
             matches!(format, FormatDto::Text | FormatDto::Bytes),
@@ -144,6 +148,7 @@ impl DestinationSpec for SplunkHecDestinationDto {
             field,
             acknowledgement,
             tls: _,
+            compression,
             in_flight,
             max_request_bytes,
             buffer_bytes,
@@ -166,6 +171,7 @@ impl DestinationSpec for SplunkHecDestinationDto {
                 AcknowledgementDto::Indexer => Acknowledgement::Indexer,
                 AcknowledgementDto::Receipt => Acknowledgement::Receipt,
             },
+            gzip: compression.gzip(),
             in_flight: in_flight.start(affords(*buffer_bytes, max_request_bytes.0)),
             max_request_bytes: max_request_bytes.0,
         })

@@ -13,7 +13,7 @@
 //! Live, the same draws, pointed at Splunk's HEC raw endpoint and signed with its token, land there and are searched
 //! back.
 
-use smeltr::io::settings::{DestinationConfig, GzipLevel, IgzipLevel};
+use smeltr::io::settings::DestinationConfig;
 use smeltr::sync::Mutex;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::TcpListener;
@@ -24,7 +24,7 @@ use base64::Engine;
 use serde_json::{Map, Value, json};
 use smeltr::config_file::load_str;
 use smeltr::io::secrets::HeldSecrets;
-use smeltr::io::settings::{Compression, DestinationKind, HttpDestinationConfig, Newlines, RequestBody, SecretRef};
+use smeltr::io::settings::{DestinationKind, HttpDestinationConfig, Newlines, RequestBody, SecretRef};
 use smeltr::io::{Destination, IoError, OwnedRecord, Rejection};
 use smeltr::plan::config::Payload;
 
@@ -277,16 +277,7 @@ fn draw(rng: &mut Rng, cov: &mut Reached, target: Target, stored: &mut Stored) -
         cov.reach(format!("newlines.{newlines}"));
         d.insert("newlines".into(), json!(newlines));
     }
-    let compression = *rng.pick(&["none", "gzip"]);
-    cov.reach(format!("compression.{compression}"));
-    if compression != "none" || rng.chance(2) {
-        d.insert("compression".into(), json!(compression));
-    }
-    if compression == "gzip" && rng.chance(2) {
-        cov.reach("compressionLevel");
-        // igzip's levels, 0 to 3.
-        d.insert("compressionLevel".into(), json!(rng.below(4)));
-    }
+    destination::draw_request_compression(rng, cov, &mut d);
 
     let mut taken: BTreeSet<String> = BTreeSet::new();
     let mut headers = Map::new();
@@ -536,17 +527,7 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> &'static str 
             d.insert("newlines".into(), json!(rng.pick(&["escape", "refuse"])));
             "newlines"
         }
-        "compression" => {
-            d.remove("compressionLevel");
-            d.insert("compression".into(), json!(rng.pick(&["snappy", "lz4", "zstd"])));
-            "compression"
-        }
-        // Past the top of gzip's levels, or any level for none.
-        "compressionLevel" => {
-            let gzip = d.get("compression").and_then(Value::as_str) == Some("gzip");
-            d.insert("compressionLevel".into(), json!(if gzip { 4 } else { 1 }));
-            "compressionLevel"
-        }
+        "compression" | "compressionLevel" => destination::break_request_compression(rng, d, what),
         "headers.name" | "headers.owned" | "headers.value" => {
             let in_credentials = what != "headers.value" && rng.chance(2);
             let key = if in_credentials { "credentials" } else { "headers" };
@@ -786,18 +767,10 @@ fn check_loaded(draw: &Draw, loaded: &DestinationConfig, named: &[SecretRef]) ->
         _ => Newlines::Escape,
     };
     expect("newlines", format!("{newlines:?}"), format!("{:?}", c.newlines));
-    let compression = match s("compression").unwrap_or("none") {
-        "gzip" => {
-            let level = d.get("compressionLevel").and_then(Value::as_u64).map(|l| l as u8);
-            let level = level.map_or(IgzipLevel::DEFAULT, |l| IgzipLevel::new(l).unwrap());
-            Compression::Gzip(GzipLevel::Igzip(level))
-        }
-        _ => Compression::None,
-    };
     expect(
         "compression",
-        format!("{compression:?}"),
-        format!("{:?}", c.compression),
+        format!("{:?}", destination::drawn_request_compression(d)),
+        format!("{:?}", c.gzip),
     );
     let headers: Vec<(String, String)> = match d.get("headers") {
         Some(Value::Object(h)) => h
@@ -1224,11 +1197,7 @@ fn check_requests(
         if seen.header("content-type") != [content_type(c)] {
             wrong.push(format!("content-type {:?}", seen.header("content-type")));
         }
-        let encoding: &[&str] = if matches!(c.compression, Compression::Gzip(_)) {
-            &["gzip"]
-        } else {
-            &[]
-        };
+        let encoding: &[&str] = if c.gzip.is_some() { &["gzip"] } else { &[] };
         if seen.header("content-encoding") != encoding {
             wrong.push(format!("content-encoding {:?}", seen.header("content-encoding")));
         }

@@ -97,6 +97,10 @@
             "prs": [1018]
           },
           {
+            "text": "Elasticsearch and Splunk HEC destinations can send each request gzipped: set `compression` to `gzip`, and optionally `compressionLevel` (0 to 3, default 1).",
+            "prs": [1041]
+          },
+          {
             "text": "OTLP and Prometheus remote_write destinations take `zoneUrls`, an address per zone, as Elasticsearch, Splunk HEC and HTTP destinations do. A worker in a listed zone sends there instead of `url`.",
             "prs": [1096]
           },

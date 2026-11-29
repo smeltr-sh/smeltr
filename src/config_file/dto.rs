@@ -1798,6 +1798,18 @@ impl CompressionDto {
     }
 }
 
+/// How a destination that POSTs requests compresses each body: `compression`, none (the default) or gzip, and gzip's
+/// `compressionLevel`. Checked and read by the loader (`load::shared`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RequestCompressionDto {
+    #[serde(default, skip_serializing_if = "CompressionDto::is_default")]
+    pub(crate) compression: CompressionDto,
+    /// When absent, gzip's default level (`CompressionDto::levels`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) compression_level: Option<u8>,
+}
+
 /// Whose code compresses a destination's output, which decides the levels its codec takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Compressor {

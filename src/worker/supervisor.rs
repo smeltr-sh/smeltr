@@ -2996,6 +2996,7 @@ mod tests {
                 auth: None,
                 basic: None,
                 action: BulkAction::default(),
+                gzip: None,
                 in_flight: 4,
                 max_bulk_bytes: 5 * 1024 * 1024,
                 id_field: None,
