@@ -189,8 +189,8 @@
         </li>
         <li>
           Each of {RESULTS.settings.ENGINE_ROUNDS ?? 3} rounds runs every engine at every thread count.
-          Each round starts with a different engine and runs the thread counts in the reverse of the round
-          before's order, so a host that slows as it warms costs every engine alike.
+          Each round starts with a different engine and runs the thread counts in the reverse order of
+          the round before, so a host that slows as it warms costs every engine alike.
         </li>
         <li>
           Each engine is set up for throughput with its own documented settings. Its configuration
