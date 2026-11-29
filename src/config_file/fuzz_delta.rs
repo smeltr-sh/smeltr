@@ -193,7 +193,14 @@ const BUFFER_BYTES: Pool = &[
     (r#""33 TiB""#, true),
 ];
 
-const STALL_AFTERS: Pool = &[("1", false), ("30", false), ("120", false), ("3600", false), ("0", true), ("3601", true)];
+const STALL_AFTERS: Pool = &[
+    ("1", false),
+    ("30", false),
+    ("120", false),
+    ("3600", false),
+    ("0", true),
+    ("3601", true),
+];
 
 const FILE_INTERVALS: Pool = &[
     ("5", false),

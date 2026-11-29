@@ -3784,7 +3784,11 @@ mod tests {
     fn the_stall_threshold_takes_up_to_its_max_and_refuses_past_it() {
         let check = |secs| {
             let mut found = Vec::new();
-            check_stall_after(StallAfter(secs), "out", &mut ItemErrors::new(&mut found, "destinations", "out"));
+            check_stall_after(
+                StallAfter(secs),
+                "out",
+                &mut ItemErrors::new(&mut found, "destinations", "out"),
+            );
             found
         };
         assert!(check(StallAfter::MIN).is_empty());
