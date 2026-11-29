@@ -254,7 +254,7 @@ pub(crate) const RESERVED_KAFKA_PROPS: &[(&str, &str)] = &[
     ("group.id", "set from this source's `groupId` field"),
     ("client.rack", "each worker sets it from its zone"),
     ("group.instance.id", "each worker sets it from its own id"),
-    // smeltr commits explicitly once a batch's destinations have flushed; letting librdkafka auto-commit would
+    // smeltr commits explicitly once a batch's destinations have acknowledged it; letting librdkafka auto-commit would
     // acknowledge offsets for rows that have not been delivered, silently breaking at-least-once.
     (
         "enable.auto.commit",

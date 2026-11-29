@@ -318,19 +318,33 @@ impl TickDriver {
     }
 
     /// Turns until a turn reads nothing with no batch outstanding: the source is drained and everything it read is
-    /// committed. Returns the records transform ran.
+    /// committed. Errs once [`SETTLE_WITHIN`] passes with no turn running a record. Returns the records transform ran.
     pub fn drain(&mut self, max_rows: usize, max_bytes: usize, timeout: Duration) -> Result<usize, IoError> {
         let mut rows = 0;
+        let mut failed = None;
         loop {
-            let ran = self.tick(max_rows, max_bytes, timeout)?;
-            rows += ran;
-            if ran > 0 {
-                continue;
+            // Waiting by turning, not by collecting alone: a batch parked for room goes out only on a turn.
+            let ran =
+                crate::harness::wait_for(
+                    "a record to run or every batch to be committed",
+                    SETTLE_WITHIN,
+                    || match self.tick(max_rows, max_bytes, timeout) {
+                        Ok(0) if !self.reader().commits.is_empty() => None,
+                        Ok(ran) => Some(ran),
+                        Err(e) => {
+                            failed = Some(e);
+                            Some(0)
+                        }
+                    },
+                )
+                .map_err(IoError::transient)?;
+            if let Some(e) = failed {
+                return Err(e);
             }
-            if self.reader().commits.is_empty() {
+            if ran == 0 {
                 return Ok(rows);
             }
-            self.settle()?;
+            rows += ran;
         }
     }
 

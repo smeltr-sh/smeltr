@@ -1307,21 +1307,11 @@ pub trait Destination: Send {
         records: Cow<'_, [OwnedRecord]>,
     ) -> Result<(Dispatched, Vec<Rejection>), IoError>;
 
-    /// The barrier: block until everything handed over so far is acknowledged. `Err` means nothing in flight may be
-    /// committed.
-    fn flush(&mut self) -> Result<(), IoError>;
-
     /// Batches answered for since the last call, in any order. A completion naming `undelivered` records says the
     /// destination delivered the rest: only those go again. `Err` means a send failed: nothing in flight may be
     /// committed.
     fn poll_completions(&mut self) -> Result<Vec<BatchCompletion>, IoError> {
         Ok(Vec::new())
-    }
-
-    /// Refusals this destination is holding to send again, drained: it is set to block, and those batches complete
-    /// only once it takes them. Empty for a destination that does not hold its own.
-    fn take_held(&mut self) -> Vec<HeldRefusal> {
-        Vec::new()
     }
 
     /// Where a destination takes what a sender it spawns past those it started with holds. Given once, before the

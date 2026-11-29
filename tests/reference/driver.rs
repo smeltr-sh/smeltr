@@ -258,10 +258,6 @@ impl Destination for Counter {
         Ok((Dispatched::Complete, Vec::new()))
     }
 
-    fn flush(&mut self) -> Result<(), IoError> {
-        Ok(())
-    }
-
     fn poll_completions(&mut self) -> Result<Vec<BatchCompletion>, IoError> {
         Ok(Vec::new())
     }

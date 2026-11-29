@@ -298,7 +298,7 @@ fn client_config(
     client_config
         .set("bootstrap.servers", &config.brokers)
         .set("group.id", &config.group_id)
-        // The runtime commits explicitly, once a batch's destinations have all flushed (design doc, Runtime
+        // The runtime commits explicitly, once a batch's destinations have all acknowledged it (design doc, Runtime
         // stages).
         .set("enable.auto.commit", "false")
         // librdkafka's default waits a second to fetch again once that queue is full, which idles a source whose

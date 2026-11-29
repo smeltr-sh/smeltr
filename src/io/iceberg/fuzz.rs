@@ -2,7 +2,7 @@
 //!
 //! Each seed draws a record, a partitioning, a sign-in, a namespace and table name, delivery limits, maybe a table
 //! an earlier record made, and faults for the catalog's commits. One or two writers then deliver batches of random
-//! rows, flushing now and then, until every batch is acknowledged. The table is read back from the catalog and the
+//! rows, committing now and then, until every batch is acknowledged. The table is read back from the catalog and the
 //! bucket and held to what was delivered:
 //!
 //! - a writer that cannot take the table, for a partition term its record cannot fill or a column of another type,
@@ -142,11 +142,11 @@ const COVERED: &[&str] = &[
     "inFlight several",
     "maxObjectBytes small",
     "file rolled",
+    "file interval short",
     "writers 2",
     "row unfit",
     "batch all unfit",
     "batches several",
-    "flush between",
     "fault Lost",
     "fault Late",
     "fault Dropped",
@@ -528,7 +528,6 @@ struct Batch {
     /// The rows the destination refuses: the unfit ones, and those with a value a column the table holds narrower
     /// cannot hold.
     refused: Vec<usize>,
-    flush: bool,
 }
 
 /// A chunk of `rows`' values of `leaves`, cut as egress cuts them, and the rows delivered from it. An unfit row
@@ -661,13 +660,10 @@ fn drive(
         if dispatched == Dispatched::InFlight {
             waiting.push(batch.id);
         }
-        if batch.flush {
-            d.flush().map_err(|e| format!("not flushed: {e:?}"))?;
-        }
         let done = d.poll_completions().map_err(|e| format!("not landed: {e:?}"))?;
         take(done, &mut waiting, &mut refused);
     }
-    d.flush().map_err(|e| format!("not flushed: {e:?}"))?;
+    d.finish();
     while !waiting.is_empty() {
         let done = d.poll_completions().map_err(|e| format!("not landed: {e:?}"))?;
         take(done, &mut waiting, &mut refused);
@@ -1122,6 +1118,14 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
         partition_by.push(term);
     }
 
+    // A short interval commits while batches are still coming, so a table takes more than one commit. By the seed, not
+    // a draw, so the seeds' other draws stay as they were.
+    let file_interval = if seed.is_multiple_of(5) {
+        reached.push("file interval short".into());
+        Duration::from_millis(20)
+    } else {
+        Duration::from_secs(60)
+    };
     let config = IcebergDestinationConfig {
         catalog: url.clone(),
         warehouse,
@@ -1133,7 +1137,7 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
         compression,
         in_flight,
         max_object_bytes,
-        file_interval: Duration::from_secs(60),
+        file_interval,
     };
     let d = DestinationConfig {
         id: crate::core::id::DestId::new(0),
@@ -1492,15 +1496,10 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
             if all_unfit {
                 reached.push("batch all unfit".into());
             }
-            let flush = rng.chance(3);
-            if flush {
-                reached.push("flush between".into());
-            }
             batches.push(Batch {
                 id: batch_id,
                 rows,
                 refused,
-                flush,
             });
         }
         plans.push(batches);
