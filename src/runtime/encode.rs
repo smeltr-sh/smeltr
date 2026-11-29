@@ -115,10 +115,8 @@ impl EncodedRecord {
     }
 }
 
-/// One batch as it arrived: the records, their text, what their source says they carry, and the instant it is
-/// processed at.
+/// One batch as it arrived: its records, what their source says they carry, and the instant it is processed at.
 pub(crate) struct Ingest<'a> {
-    pub(crate) records: &'a [SourceRecord],
     pub(crate) meta: &'a SourceMeta,
     /// The records' columns, as routing read them.
     pub(crate) decoded: &'a mut DecodedBatch,
@@ -153,6 +151,11 @@ pub(crate) struct Arrived<'a> {
 }
 
 impl Arrived<'_> {
+    /// Where in `records` row `row`'s payload is. Undecoded, each row is its own.
+    pub(crate) fn payload_of(&self, row: usize) -> usize {
+        self.decoded.map_or(row, |decoded| decoded.payload[row] as usize)
+    }
+
     /// Row `row` in the form `payload` names: the record as it arrived, the document a pipeline with no steps would
     /// write for it, or one of that document's fields. `None` for a field the record does not have.
     pub(crate) fn form(&self, payload: &Payload, row: usize) -> Option<Vec<u8>> {
@@ -168,7 +171,10 @@ impl Arrived<'_> {
     /// the source read it, or a `bytes` field of its record.
     pub(crate) fn bytes(&self, row: usize, field: &str) -> Option<Vec<u8>> {
         if field == SOURCE_BYTES {
-            return self.meta.read_bytes(&self.records[row]).map(<[u8]>::to_vec);
+            return self
+                .meta
+                .read_bytes(&self.records[self.payload_of(row)])
+                .map(<[u8]>::to_vec);
         }
         self.decoded?.record_bytes(self.meta, row, field)
     }
@@ -356,7 +362,15 @@ pub(crate) fn run_and_encode(
 
     let blocked = rows_answered(|a| *a == Answer::Block);
     if blocked > 0 {
-        let blocked = marked_block(plan, &batch, entries, &answers, on_exception, blocked);
+        let blocked = marked_block(
+            plan,
+            &batch,
+            &ingest.decoded.payload,
+            entries,
+            &answers,
+            on_exception,
+            blocked,
+        );
         batch.reclaim(pool);
         return Encoded::blocked(blocked, answers, raised);
     }
@@ -410,7 +424,11 @@ pub(crate) fn run_and_encode(
             .collect();
         if !declined.is_empty() {
             // By record, as a marked row's block is.
-            let records: std::collections::BTreeSet<usize> = declined.iter().map(|&row| origin[row] as usize).collect();
+            let payload = &ingest.decoded.payload;
+            let records: std::collections::BTreeSet<usize> = declined
+                .iter()
+                .map(|&row| payload[origin[row] as usize] as usize)
+                .collect();
             let blocked = Blocked {
                 rows: declined.len(),
                 cause: Cause::Declined {
@@ -499,7 +517,8 @@ pub(crate) fn run_and_encode(
         placed.push(out, row, reads.columns, watched, counted);
     }
     if let Some(Senders { tally, fields, first }) = ingest.senders {
-        let record = |row: usize| first + origin[row] as usize;
+        let payload = &ingest.decoded.payload;
+        let record = |row: usize| first + payload[origin[row] as usize] as usize;
         for field in fields {
             match field.slot {
                 Some(slot) => tally.count_column(&field.name, batch.peek(slot), &placed.delivered, record),
@@ -570,8 +589,8 @@ fn run_plan(
     metrics: &MetricsHandle,
     egress: &Egress<'_>,
 ) -> Batch {
-    let (records, meta) = (ingest.records, ingest.meta);
-    let rows = records.len();
+    let meta = ingest.meta;
+    let rows = ingest.decoded.rows();
     let mut batch = Batch::new(&plan.delivery_layout(), rows, 0);
     let mut origin = Column::alloc(pool, &DataType::I64, rows);
     for (row, at) in origin.i64_mut().unwrap().values.iter_mut().enumerate() {
@@ -608,11 +627,12 @@ fn run_plan(
     batch
 }
 
-/// The rows of `batch` whose answer is block, as a block: each record with its first exception. `blocked` is how many
-/// there are.
+/// The rows of `batch` whose answer is block, as a block: each record's payload, by `payload`, with its first
+/// exception. `blocked` is how many there are.
 fn marked_block(
     plan: &Plan,
     batch: &Batch,
+    payload: &[u32],
     entries: &[crate::core::error::Exception],
     answers: &[Answer],
     on_exception: &crate::plan::config::OnException,
@@ -630,12 +650,13 @@ fn marked_block(
         answers.get(a.row as usize) == Some(&Answer::Block) && *on_exception.answer(&a.kind) == Answer::Block
     });
     let first = blocking.clone().next().map(exception).unwrap_or_default();
-    // By record, not row: an `Unroll` may have made several rows of one record, and a capture shows records.
+    // By payload, not row: an `Unroll` may have made several rows of one record, and decode several records of one
+    // payload, and a block holds payloads.
     let origin = batch.peek(plan.origin_slot()).i64().unwrap().values;
     let mut by_record: std::collections::BTreeMap<usize, String> = std::collections::BTreeMap::new();
     for a in blocking {
         by_record
-            .entry(origin[a.row as usize] as usize)
+            .entry(payload[origin[a.row as usize] as usize] as usize)
             .or_insert_with(|| exception(a));
     }
     Blocked {

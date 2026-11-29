@@ -838,20 +838,17 @@ impl Transform {
             captures.tap(name, slice, &lane.meta, &decoded);
         }
         let ran = 'routes: {
+            let rows = decoded.rows();
             // Which rows a route took: the union of every mask, since routing leaves `SLOT_LIVE` as it came. Over every
             // route, including the ones a resumed attempt skips -- those matched on the attempt that was refused.
-            let mut taken = vec![0u64; bits::words_for(slice.len())];
+            let mut taken = vec![0u64; bits::words_for(rows)];
             for (_, mask) in &masks {
-                bits::or_assign(
-                    &mut taken,
-                    mask.bool().expect("a route mask is Bool").values,
-                    slice.len(),
-                );
+                bits::or_assign(&mut taken, mask.bool().expect("a route mask is Bool").values, rows);
             }
 
             tracing::trace!(
                 name: "routing", target: "pipelines",
-                records = slice.len(),
+                records = rows,
                 routes = masks.len(),
                 taken = bits::popcount(&taken),
                 "routing decided which routes take which records"
@@ -860,15 +857,14 @@ impl Transform {
             // Before any pipeline runs: the retry meets the same rows and the same routes, so running them now is work
             // the block throws away on every attempt until a redeploy.
             if *self.topology.on_exception.answer(&ExceptionKind::Unmatched) == Answer::Block {
-                let unmatched = slice.len() - bits::popcount(&taken);
+                let unmatched = rows - bits::popcount(&taken);
                 if unmatched > 0 {
-                    self.key_unmatched(lane, slice, &taken);
+                    self.key_unmatched(lane, slice, &decoded, &taken);
                     for (_, mask) in masks {
                         mask.reclaim(pool);
                     }
-                    out.blocking = (0..slice.len())
-                        .filter(|&i| !bits::get_row(&taken, i))
-                        .map(|i| (attempt.start + i, UNMATCHED_MESSAGE.to_string()))
+                    out.blocking = (decoded.payloads_of((0..rows).filter(|&i| !bits::get_row(&taken, i))))
+                        .map(|p| (attempt.start + p, UNMATCHED_MESSAGE.to_string()))
                         .collect();
                     let msg = unmatched_block_reason(unmatched);
                     break 'routes Err(IoError::transient(msg));
@@ -880,7 +876,7 @@ impl Transform {
             let mut masks = masks.into_iter().peekable();
             // Each record and source bytes destination it was written to, over every route of the batch: a record's bytes
             // go once.
-            let mut delivered: HashSet<(u32, DestId)> = HashSet::new();
+            let mut delivered: HashSet<(usize, DestId)> = HashSet::new();
             let fields = self.topology.text_fields();
             let kept = self.topology.kept_bytes(&lane.meta);
             let at_destinations = self.captures.as_ref().map_or_else(Vec::new, |c| c.at_destinations());
@@ -911,10 +907,11 @@ impl Transform {
                 // tally what they produce, which every other batch skips. A batch the route took no row of is not it.
                 let taken_by_route = mask.bool().expect("a route mask is Bool").values;
                 let matched = bits::popcount(taken_by_route) as u64;
-                let mut matched_bytes = 0u64;
-                bits::for_each_set(taken_by_route, slice.len(), |i| {
-                    matched_bytes += slice[i].read_size() as u64
-                });
+                let mut took = Vec::with_capacity(matched as usize);
+                bits::for_each_set(taken_by_route, rows, |i| took.push(i));
+                let matched_bytes: u64 = (decoded.payloads_of(took.into_iter()))
+                    .map(|p| slice[p].read_size() as u64)
+                    .sum();
                 let took_rows = matched > 0;
                 let observed = match (&self.streams, &lane.source_name) {
                     (Some(streams), Some(name)) if took_rows && streams.due(route_idx) => Some((streams, name)),
@@ -926,7 +923,7 @@ impl Transform {
                     _ => Vec::new(),
                 };
                 // `place_unmatched` reads `decoded` after the last route, when there are rows it delivers.
-                let unmatched_read = bits::popcount(&taken) < slice.len()
+                let unmatched_read = bits::popcount(&taken) < rows
                     && !self
                         .topology
                         .on_exception
@@ -938,7 +935,6 @@ impl Transform {
                     run_and_encode(
                         plan,
                         Ingest {
-                            records: slice,
                             meta: &lane.meta,
                             decoded: &mut decoded,
                             last,
@@ -1103,13 +1099,11 @@ impl Transform {
     /// The stream each row of `slice` that `taken` leaves out was filed under, to the leader. On every batch, dropped,
     /// delivered or blocked: a stream nothing routes is what these rows are, and the leader learns of it from here or
     /// not at all. A blocked batch is held until a new config, so its rows are keyed once.
-    fn key_unmatched(&self, lane: &Lane, slice: &[SourceRecord], taken: &[u64]) {
+    fn key_unmatched(&self, lane: &Lane, slice: &[SourceRecord], decoded: &DecodedBatch, taken: &[u64]) {
         if let (Some(streams), Some(name)) = (&self.streams, &lane.source_name) {
-            let keys = slice
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| !bits::get_row(taken, *i))
-                .map(|(_, r)| lane.meta.stream_key(r));
+            let keys = (0..decoded.rows())
+                .filter(|&i| !bits::get_row(taken, i))
+                .map(|i| lane.meta.stream_key(&slice[decoded.payload[i] as usize]));
             streams.saw_unmatched(name, keys);
         }
     }
@@ -1126,18 +1120,18 @@ impl Transform {
         taken: &[u64],
         out: &mut Output,
     ) {
-        let unmatched = (slice.len() - bits::popcount(taken)) as u64;
+        let unmatched = (decoded.rows() - bits::popcount(taken)) as u64;
         if unmatched == 0 {
             return;
         }
         out.outcomes.unmatched += unmatched;
-        self.key_unmatched(lane, slice, taken);
+        self.key_unmatched(lane, slice, decoded, taken);
         let targets = self.topology.on_exception.answer(&ExceptionKind::Unmatched).targets();
         if targets.is_empty() {
             out.outcomes.drop_rows(DROPPED_UNMATCHED, unmatched);
             return;
         }
-        let left: Vec<usize> = (0..slice.len()).filter(|i| !bits::get_row(taken, *i)).collect();
+        let left: Vec<usize> = (0..decoded.rows()).filter(|i| !bits::get_row(taken, *i)).collect();
         let arrived = Arrived {
             meta: &lane.meta,
             records: slice,
@@ -1155,7 +1149,7 @@ impl Transform {
         docs: Encoded,
         route: usize,
         arrived: &Arrived,
-        delivered: &mut HashSet<(u32, DestId)>,
+        delivered: &mut HashSet<(usize, DestId)>,
     ) {
         // Destination id -> position in `destinations`, so the per-row loop visits only the destinations a row goes
         // to. `id == index` is not assumed: the caller may hold any subset, in any order. Ids are allocated densely at
@@ -1194,7 +1188,9 @@ impl Transform {
                 let target = &self.destinations[slot];
                 let origin = row.origin as usize;
                 let payload = &payload_at[slot];
-                if matches!(payload, Payload::Bytes { .. }) && !delivered.insert((row.origin, target.id)) {
+                if matches!(payload, Payload::Bytes { .. })
+                    && !delivered.insert((arrived.payload_of(origin), target.id))
+                {
                     continue;
                 }
                 let doc_id = row.doc_id_for(target.id).map(str::to_string);
@@ -1414,7 +1410,7 @@ impl Transform {
                 &mut pool,
             )
         });
-        let rows: Vec<usize> = (0..records.len()).collect();
+        let rows: Vec<usize> = (0..decoded.as_ref().map_or(records.len(), DecodedBatch::rows)).collect();
         let arrived = Arrived {
             meta: &lane.meta,
             records,

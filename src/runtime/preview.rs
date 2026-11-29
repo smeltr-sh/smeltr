@@ -183,7 +183,7 @@ pub(crate) fn preview_routes_at(
                 // pipeline then dropped the record would otherwise have no way to report.
                 let matched = mask
                     .bool()
-                    .map(|b| b.validity.is_valid(0) && bits::get_row(b.values, 0))
+                    .map(|b| (0..decoded.rows()).any(|i| b.validity.is_valid(i) && bits::get_row(b.values, i)))
                     .unwrap_or(false);
                 if matched {
                     entry.matched.push(route_idx);
@@ -198,7 +198,6 @@ pub(crate) fn preview_routes_at(
                     run_and_encode(
                         plan,
                         Ingest {
-                            records: slice,
                             meta: &meta,
                             decoded: &mut decoded,
                             last: false,
