@@ -1230,11 +1230,6 @@ struct DeliveryTracker {
     reach: Arc<Mutex<Reach>>,
     /// Whether this producer sends gzip to Event Hubs, whose Basic and Standard tiers refuse it.
     gzip_to_event_hubs: bool,
-    /// Bytes the records cost while librdkafka holds them, by `cost`. Written by `produce` and the delivery reports,
-    /// both on egress's thread, since only its polls run them.
-    held: Arc<std::sync::atomic::AtomicUsize>,
-    /// What each record adds to `held`.
-    cost: RecordCost,
 }
 
 /// Whether the producer reaches a broker, as its callbacks tell it.
@@ -1334,11 +1329,6 @@ impl ProducerContext for DeliveryTracker {
     type DeliveryOpaque = usize;
 
     fn delivery(&self, result: &DeliveryResult<'_>, sent: Self::DeliveryOpaque) {
-        let message = match result {
-            Ok(m) | Err((_, m)) => m,
-        };
-        let held = self.cost.held(message.payload_len(), message.key_len());
-        self.held.fetch_sub(held, std::sync::atomic::Ordering::Relaxed);
         let (seq, row) = unpack(sent);
         let failure = result.as_ref().err().map(|(e, _)| {
             let why = match e {
@@ -1377,14 +1367,8 @@ pub struct KafkaDestination {
     seq: Seq,
     /// How its rows are written, where they are written as Avro.
     avro: Option<crate::io::avro::AvroWriter>,
-    /// Shared with the producer's own `DeliveryTracker`.
-    held: Arc<std::sync::atomic::AtomicUsize>,
-    /// What each record adds to `held`; its `DeliveryTracker` takes the same amount off.
+    /// What librdkafka holds of each record: what its egress queue takes with the row ([`Destination::sending_cost`]).
     cost: RecordCost,
-    /// What `held` stays under: its `bufferBytes`, or the most its queue may hold when the worker sizes this
-    /// destination. The egress queue's account holds what the records cost ([`Destination::sending_cost`]) and paces
-    /// it; this is the backstop.
-    budget: usize,
     /// The Kerberos ticket the producer signs in with, renewed while this lives. Last, so it outlives the producer.
     _ticket: Option<kerberos::Held>,
 }
@@ -1554,13 +1538,12 @@ impl KafkaDestination {
             // carries a fifth of what it can. Without it a retried produce may duplicate a record, as a batch
             // smeltr sends again already may (at-least-once), or reorder it against its neighbors.
             .set("acks", config.acks.as_property())
-            // `produce` bounds the queue at `bufferBytes`, or at the most the egress queue may hold when the worker
-            // sizes this destination; it counts what librdkafka holds for each record, queued and in its request.
-            // This only stops librdkafka's own 1 GB default from being the bound should that count ever fall short.
-            // The egress queue in front of this one takes the same count with each row (`sending_cost`), so it holds
-            // the producer's queue below this bound; a full producer queue is the stall `send` already reports.
+            // The egress queue in front of this one takes what librdkafka holds of each record with its row
+            // (`sending_cost`), so it keeps this queue within `bufferBytes`, or within the most the egress queue may
+            // hold when the worker sizes this destination. This only stops librdkafka's own 1 GB default from being
+            // the bound should that count ever fall short; a full producer queue is the stall `send` already reports.
             .set("queue.buffering.max.kbytes", (d.buffer_bytes / 1024).to_string())
-            // `produce` bounds the queue by what its records hold, so librdkafka's count, 100,000 by default, cannot
+            // The egress queue bounds it by what its records hold, so librdkafka's count, 100,000 by default, cannot
             // hold a far link to fewer records a round trip than the buffer has room for.
             .set("queue.buffering.max.messages", i32::MAX.to_string())
             .set("client.id", CLIENT_ID);
@@ -1610,10 +1593,7 @@ impl KafkaDestination {
             reach: Arc::default(),
             gzip_to_event_hubs: config.service == crate::io::settings::KafkaService::EventHubs
                 && matches!(config.compression, crate::io::settings::Compression::Gzip(_)),
-            held: Arc::default(),
-            cost,
         };
-        let held = tracker.held.clone();
         let state = tracker.state.clone();
         let reach = tracker.reach.clone();
         let producer: BaseProducer<DeliveryTracker> = producer_config.create_with_context(tracker)?;
@@ -1627,9 +1607,7 @@ impl KafkaDestination {
             reach,
             seq: 0,
             avro,
-            held,
             cost,
-            budget: d.buffer_bytes,
             _ticket: ticket,
         })
     }
@@ -1658,11 +1636,8 @@ impl KafkaDestination {
     /// Queue one record with librdkafka under the batch being handed over. `record.doc_id` is ignored. `key` is the
     /// partition key, and routing a document id into it would change partitioning and ordering on every Kafka
     /// destination in a deployment that only meant to turn on Elasticsearch dedupe.
-    /// Returns what the record adds to `held`.
-    fn produce(&mut self, row: usize, out: OutgoingRecord<'_>) -> Result<usize, IoError> {
-        use std::sync::atomic::Ordering::Relaxed;
+    fn produce(&mut self, row: usize, out: OutgoingRecord<'_>) -> Result<(), IoError> {
         let topic = out.placement.unwrap_or(&self.default_topic);
-        let held = self.cost.held(out.value.len(), out.key.map_or(0, <[u8]>::len));
         let mut record = BaseRecord::with_opaque_to(topic, sent(self.seq, row)).payload(out.value);
         if let Some(k) = out.key {
             record = record.key(k);
@@ -1670,21 +1645,13 @@ impl KafkaDestination {
         // Read only once the queue is full: a clock read per record is a measurable share of the egress thread.
         let mut deadline = None;
         loop {
-            // A record larger than the whole budget goes alone, rather than never.
-            let queued = self.held.load(Relaxed);
-            if queued == 0 || queued + held <= self.budget {
-                match self.producer.send(record) {
-                    // Added here, not before: only this thread's polls run delivery reports.
-                    Ok(()) => {
-                        self.held.fetch_add(held, Relaxed);
-                        return Ok(held);
-                    }
-                    Err((KafkaError::MessageProduction(RDKafkaErrorCode::QueueFull), rejected)) => record = rejected,
-                    // Refused synchronously, before queuing: a rejection of this record (`is_rejection`), distinct
-                    // from a delivery failure reported through `DeliveryTracker`. No callback will come for it, so
-                    // `send` takes the count back off.
-                    Err((e, _)) => return Err(e.into()),
-                }
+            match self.producer.send(record) {
+                Ok(()) => return Ok(()),
+                Err((KafkaError::MessageProduction(RDKafkaErrorCode::QueueFull), rejected)) => record = rejected,
+                // Refused synchronously, before queuing: a rejection of this record (`is_rejection`), distinct from a
+                // delivery failure reported through `DeliveryTracker`. No callback will come for it, so `send` takes
+                // the count back off.
+                Err((e, _)) => return Err(e.into()),
             }
             // A full queue is ordinarily momentary backpressure: poll to drain, since `BaseProducer` has no thread of
             // its own. Bounded, because a queue full for the whole budget means the destination is not draining, and
@@ -1825,9 +1792,10 @@ impl Destination for KafkaDestination {
     /// What librdkafka holds of each record, queued and in its request, until it is delivered.
     fn sending_cost(&self) -> Option<crate::io::SendingCost> {
         let cost = self.cost;
-        Some(Arc::new(move |row: &OwnedRecord| {
-            let out = row.as_outgoing();
-            cost.held(out.value.len(), out.key.map_or(0, <[u8]>::len))
+        Some(Arc::new(move |rows: &[OwnedRecord]| {
+            (rows.iter().map(OwnedRecord::as_outgoing))
+                .map(|out| cost.held(out.value.len(), out.key.map_or(0, <[u8]>::len)))
+                .sum()
         }))
     }
 }
@@ -1917,8 +1885,6 @@ mod tests {
             destination: "test".into(),
             reach: Arc::default(),
             gzip_to_event_hubs: false,
-            held: Arc::default(),
-            cost: uncompressed(),
         };
         let producer: BaseProducer<DeliveryTracker> = ClientConfig::new()
             .set("bootstrap.servers", "127.0.0.1:1")
@@ -3111,10 +3077,10 @@ mod tests {
         assert_eq!(answer(3, None), (None, vec![]), "and the next batch lands");
     }
 
-    /// A producer whose broker is gone queues records only while what they hold fits its share of `bufferBytes`,
-    /// counted with their overhead, then says it is not draining once `stallAfterSecs` runs out.
+    /// A producer whose broker is gone queues records only while librdkafka's queue, bounded by `bufferBytes`, has
+    /// room, then says it is not draining once `stallAfterSecs` runs out.
     #[test]
-    fn the_queue_holds_no_more_than_the_buffer_counting_each_record() {
+    fn a_full_queue_is_not_draining_once_its_stall_runs_out() {
         let mock = mock_cluster_with_topic("full-topic");
         let value = [b'x'; 1000];
         let mut dest = KafkaDestination::new(
@@ -3137,18 +3103,11 @@ mod tests {
             None,
         )
         .unwrap();
-        // The destination sizes its requests from what its broker allows, which `uncompressed` does not know.
-        let fits = dest.budget / dest.cost.held(value.len(), 0);
-        assert!(fits >= 50, "{fits}");
         mock.broker_down(1).unwrap();
-        let queued = (0..10 * fits)
+        let queued = (0..10_000)
             .take_while(|_| dest.produce(0, OutgoingRecord::new(&value)).is_ok())
             .count();
-        assert_eq!(queued, fits);
-        assert_eq!(
-            dest.held.load(std::sync::atomic::Ordering::Relaxed),
-            fits * dest.cost.held(value.len(), 0)
-        );
+        assert!((50..10_000).contains(&queued), "{queued}");
         let refused = dest.produce(0, OutgoingRecord::new(&value)).unwrap_err();
         assert!(refused.message.contains("not draining"), "{}", refused.message);
     }

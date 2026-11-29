@@ -490,7 +490,7 @@ pub(crate) fn deploy(
     // A destination may borrow up to the whole egress bank above its reserve, so the bank is the most its queue may hold
     // and what a reader may have outstanding toward it; its pacing holds it to what its throughput asks.
     let queue_budget = |d: &crate::io::settings::DestinationConfig| match fitted {
-        Some(f) => (reserve_of(d, &f) / memory::queue_charge(&d.kind)).max(f.egress),
+        Some(f) => reserve_of(d, &f).max(f.egress),
         None => d.buffer_bytes,
     };
     let batch_bytes = fitted.map_or(TICK_MAX_BYTES, |f| f.batch_bytes);
@@ -523,7 +523,7 @@ pub(crate) fn deploy(
             .with_captures(captures.clone());
         let stage = match (&egress_bank, fitted) {
             (Some(bank), Some(f)) => stage
-                .borrowing(bank.open(reserve_of(d, &f)), memory::queue_charge(&d.kind))
+                .borrowing(bank.open(reserve_of(d, &f)))
                 .charging_senders(memory::sender_bytes(d)),
             _ => stage,
         };
