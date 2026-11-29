@@ -16,7 +16,6 @@
 //! Event Hubs emulator at `EVENT_HUBS_TEST_BROKERS`. The emulator's hubs are fixed and outlive each run, so there a
 //! seed's ids are its own and it reads past what it did not write.
 
-use smeltr::core::id::DestId;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -487,7 +486,7 @@ fn bundle(draw: &Draw, service: Service, topics: [&str; 2], group: &str) -> Valu
 type Loaded = (
     smeltr::io::settings::KafkaSourceConfig,
     SourceMeta,
-    smeltr::io::settings::KafkaDestinationConfig,
+    smeltr::io::settings::DestinationConfig,
 );
 
 fn loaded(json: &str) -> Result<Loaded, String> {
@@ -499,13 +498,14 @@ fn loaded(json: &str) -> Result<Loaded, String> {
     let SourceKind::Kafka(s) = &source.kind else {
         return Err(format!("the source loaded as {:?}", source.kind));
     };
-    let DestinationKind::Kafka(d) = &system.topology.destinations[0].kind else {
+    let destination = &system.topology.destinations[0];
+    let DestinationKind::Kafka(d) = &destination.kind else {
         return Err("the destination loaded as no Kafka destination".into());
     };
     if d.avro.is_none() || s.avro.is_none() {
         return Err("loaded without its registry".into());
     }
-    Ok((s.clone(), source.kind.meta(), d.clone()))
+    Ok((s.clone(), source.meta(), destination.clone()))
 }
 
 fn secrets() -> HeldSecrets {
@@ -692,15 +692,8 @@ fn seed(
         .collect();
     let secrets = secrets();
     let metrics = smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "fuzz");
-    let mut d = smeltr::io::build_destination(
-        &DestinationKind::Kafka(destination_config),
-        DestId::new(0),
-        "d",
-        metrics,
-        &secrets,
-        None,
-    )
-    .map_err(|e| fail(format!("does not build: {e:?}")))?;
+    let mut d = smeltr::io::build_destination(&destination_config, metrics, &secrets, None)
+        .map_err(|e| fail(format!("does not build: {e:?}")))?;
     if faults.busy_destination {
         registry.unwrap().fail(1);
         match d.send(99, std::borrow::Cow::Borrowed(&rows)) {
@@ -744,7 +737,8 @@ fn seed(
     }
 
     // Read.
-    let mut source = KafkaSource::new(&source_config, &secrets).map_err(|e| fail(format!("does not open: {e:?}")))?;
+    let mut source =
+        KafkaSource::new(&source_config, None, &secrets).map_err(|e| fail(format!("does not open: {e:?}")))?;
     if faults.busy_source {
         registry.unwrap().fail(1);
     }

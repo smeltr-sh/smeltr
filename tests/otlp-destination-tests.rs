@@ -13,10 +13,8 @@ use smeltr::io::http::{HttpDestinationBuilder, agent_config};
 use smeltr::io::otlp::Encoding;
 use smeltr::io::otlp::export::Otlp;
 use smeltr::io::secrets::HeldSecrets;
-use smeltr::io::settings::{
-    Compression, DestinationKind, OtlpDestinationConfig, Receiver, ReceiverConfig, SecretRef, SourceKind,
-};
-use smeltr::io::settings::{GzipLevel, IgzipLevel};
+use smeltr::io::settings::IgzipLevel;
+use smeltr::io::settings::{DestinationKind, OtlpDestinationConfig, Receiver, ReceiverConfig, SecretRef, SourceKind};
 use smeltr::io::{Destination, OwnedRecord, Source, SourceRecord, build_source, http_post};
 use smeltr::plan::config::Payload;
 use smeltr::plan::fields::{Signal, SourceMeta};
@@ -43,14 +41,20 @@ pub fn receiver(listen: SocketAddr, signal: Signal) -> Box<dyn Source> {
                 version: 1,
             },
         )],
-        tls: None,
         max_request_bytes: 1 << 20,
         answer_after_delivery: true,
         connections: Default::default(),
     };
     let registry = Arc::new(smeltr::metrics::Metrics::new());
     let subjects = Arc::new(smeltr::metrics::Subjects::default());
-    build_source(&SourceKind::Receiver(config), &registry, &subjects, &secrets, None).expect("opens")
+    build_source(
+        &crate::harness::source(SourceKind::Receiver(config)),
+        &registry,
+        &subjects,
+        &secrets,
+        None,
+    )
+    .expect("opens")
 }
 
 /// POSTs `body`, an OTLP export of `content_type`, to `at`, and answers the status.
@@ -122,7 +126,7 @@ pub fn carried(signal: Signal, records: &[SourceRecord]) -> Vec<OwnedRecord> {
 }
 
 /// An OTLP destination of `signal` sending to `to`.
-fn destination(to: SocketAddr, signal: Signal, compression: Compression) -> OtlpDestinationConfig {
+fn destination(to: SocketAddr, signal: Signal, gzip: Option<IgzipLevel>) -> OtlpDestinationConfig {
     OtlpDestinationConfig {
         http: smeltr::io::settings::HttpDestinationConfig {
             url: format!("http://{to}"),
@@ -130,14 +134,11 @@ fn destination(to: SocketAddr, signal: Signal, compression: Compression) -> Otlp
             body: Default::default(),
             payload: Payload::Record,
             newlines: Default::default(),
-            compression,
+            gzip,
             headers: vec![("Authorization".into(), "Bearer s3cret".into())],
             credentials: Vec::new(),
-            tls: None,
             in_flight: 1,
             max_request_bytes: 1 << 20,
-            buffer_bytes: 1 << 22,
-            stall_after: Duration::from_secs(20),
         },
         signal,
     }
@@ -145,7 +146,7 @@ fn destination(to: SocketAddr, signal: Signal, compression: Compression) -> Otlp
 
 /// Receives `export` at one receiver, carries its records through [`CARRY`] to an OTLP destination, and answers what
 /// each receiver read.
-fn round_trip(signal: Signal, export: &Value, items: usize, compression: Compression) -> (Vec<Value>, Vec<Value>) {
+fn round_trip(signal: Signal, export: &Value, items: usize, gzip: Option<IgzipLevel>) -> (Vec<Value>, Vec<Value>) {
     let (from, to) = (free_loopback(), free_loopback());
     let (mut first, mut second) = (receiver(from, signal), receiver(to, signal));
     let body = export.to_string().into_bytes();
@@ -153,7 +154,7 @@ fn round_trip(signal: Signal, export: &Value, items: usize, compression: Compres
     let received = take(&mut first, items);
     assert_eq!(sent.join().unwrap(), 200);
 
-    let config = destination(to, signal, compression);
+    let config = destination(to, signal, gzip);
     let agent = agent_config(None, &HeldSecrets::default()).unwrap();
     let transport = http_post::transport_as(&config.http, Encoding::Protobuf.content_type(), &[], &agent);
     let rows = carried(signal, &received);
@@ -211,12 +212,9 @@ fn log_records_arrive_as_they_were_received() {
             {"body": {"kvlistValue": {"values": [{"key": "n", "value": {"intValue": "7"}}]}}},
         ])
     });
-    for compression in [
-        Compression::None,
-        Compression::Gzip(GzipLevel::Igzip(IgzipLevel::DEFAULT)),
-    ] {
-        let (received, arrived) = round_trip(Signal::Logs, &logs, 6, compression);
-        assert_eq!(arrived, received, "{compression:?}");
+    for gzip in [None, Some(IgzipLevel::DEFAULT)] {
+        let (received, arrived) = round_trip(Signal::Logs, &logs, 6, gzip);
+        assert_eq!(arrived, received, "{gzip:?}");
     }
 }
 
@@ -237,7 +235,7 @@ fn spans_arrive_as_they_were_received() {
             {"traceId": TRACE, "spanId": "0000000000000001"},
         ])
     });
-    let (received, arrived) = round_trip(Signal::Traces, &traces, 6, Compression::None);
+    let (received, arrived) = round_trip(Signal::Traces, &traces, 6, None);
     assert_eq!(arrived, received);
 }
 
@@ -270,12 +268,7 @@ fn metric_points_arrive_as_they_were_received() {
                 "quantileValues": [{"quantile": 0.5, "value": 2.0}, {"quantile": 0.99, "value": 4.5}]}))]}},
         ])
     });
-    let (received, arrived) = round_trip(
-        Signal::Metrics,
-        &metrics,
-        18,
-        Compression::Gzip(GzipLevel::Igzip(IgzipLevel::DEFAULT)),
-    );
+    let (received, arrived) = round_trip(Signal::Metrics, &metrics, 18, Some(IgzipLevel::DEFAULT));
     assert_eq!(arrived, received);
 }
 
@@ -317,7 +310,7 @@ fn a_pipeline_writes_under_a_points_buckets() {
 fn a_row_of_no_resource_lands_and_a_row_otlp_cannot_take_is_refused() {
     let to = free_loopback();
     let mut second = receiver(to, Signal::Traces);
-    let config = destination(to, Signal::Traces, Compression::None);
+    let config = destination(to, Signal::Traces, None);
     let agent = agent_config(None, &HeldSecrets::default()).unwrap();
     let transport = http_post::transport_as(&config.http, Encoding::Protobuf.content_type(), &[], &agent);
     let row = |json: &str| OwnedRecord {
@@ -365,10 +358,7 @@ fn an_otlp_destination_loads_from_a_bundle() {
         panic!("loads as {:?}", system.topology.destinations[0].kind);
     };
     assert_eq!(c.signal, Signal::Traces);
-    assert_eq!(
-        c.http.compression,
-        Compression::Gzip(GzipLevel::Igzip(IgzipLevel::DEFAULT))
-    );
+    assert_eq!(c.http.gzip, Some(IgzipLevel::DEFAULT));
     assert_eq!(c.http.url, "https://collector.example.com:4318/");
     assert_eq!(c.http.headers, vec![("X-Tenant".to_string(), "a".to_string())]);
 }

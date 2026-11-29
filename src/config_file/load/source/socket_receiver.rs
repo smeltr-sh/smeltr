@@ -45,7 +45,16 @@ impl ReceiverKindDto for SocketReceiverDto {
             )),
             Transport::Udp => {}
             // A receiver keeps a message to its largest request.
-            Transport::Tcp => check_framing(framing, &s.id, listener.max_request_bytes.0, "message", errors),
+            Transport::Tcp => check_framing(
+                FramingCheck {
+                    dto: framing,
+                    default: FramingDto::Lines,
+                    id: &s.id,
+                    max: listener.max_request_bytes.0,
+                    unit: "message",
+                },
+                errors,
+            ),
         }
     }
 
@@ -54,9 +63,8 @@ impl ReceiverKindDto for SocketReceiverDto {
             // Validation refused a block that does not parse, or a label that names no encoding, before any of this
             // ran.
             allow_from: self.allow_from.iter().filter_map(|b| b.trim().parse().ok()).collect(),
-            encoding: self.encoding(),
             transport: self.transport,
-            framing: to_framing(framing),
+            framing: to_framing(framing, FramingDto::Lines),
         })
     }
 

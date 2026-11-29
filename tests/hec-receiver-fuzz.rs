@@ -119,7 +119,7 @@ fn open(settings: &Settings, pki: &Pki, limits: ConnectionLimits) -> Box<dyn Sou
             settings.max_request_bytes,
             pki,
         );
-        config.connections = limits;
+        receiver::receiver_of(&mut config).connections = limits;
         receiver::opened(config, &secrets)
     }
 }

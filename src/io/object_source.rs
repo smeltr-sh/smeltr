@@ -26,10 +26,10 @@ use object_store::{GetOptions, GetRange, ObjectStore};
 use crate::io::avro::AvroReader;
 use crate::io::avro::Parsed;
 use crate::io::avro::container::Container;
-use crate::io::framing::{Framed, Framer, Framing};
+use crate::io::framing::{Framed, Framer, Framing, unreadable};
 use crate::io::holdings::{Counted, Holdings};
 use crate::io::secrets::HeldSecrets;
-use crate::io::settings::{AfterCommit, ListPlace, ObjectQueue, ObjectSourceConfig};
+use crate::io::settings::{AfterCommit, ListPlace, ObjectQueue, ObjectSourceConfig, Tls};
 use crate::io::{
     ChunkRows, CommitMap, IoError, PartitionLag, Progress, RecordChunk, RecordChunkBuilder, Source, SourceRecord,
     TopicPartition,
@@ -191,8 +191,8 @@ pub struct ObjectRef {
     pub version: Option<String>,
 }
 
-/// Opens `config` as a live source.
-pub fn open(config: &ObjectSourceConfig, secrets: &HeldSecrets) -> Result<Box<dyn Source>, IoError> {
+/// Opens `config` as a live source, its clients speaking `tls`.
+pub fn open(config: &ObjectSourceConfig, tls: Option<&Tls>, secrets: &HeldSecrets) -> Result<Box<dyn Source>, IoError> {
     let runtime = crate::io::objects::runtime()?;
     let entered = runtime.clone();
     let (queue, stores): (Arc<dyn Queue>, Stores) = match &config.queue {
@@ -203,7 +203,7 @@ pub fn open(config: &ObjectSourceConfig, secrets: &HeldSecrets) -> Result<Box<dy
             access.region = access
                 .region
                 .or_else(|| crate::io::sqs::region(queue_url).map(str::to_string));
-            let aws = crate::io::objects::Aws::new(&access, config.tls.as_ref(), secrets, &runtime)?;
+            let aws = crate::io::objects::Aws::new(&access, tls, secrets, &runtime)?;
             let queue = crate::io::sqs::Sqs::new(queue_url, aws.clone(), runtime.clone())?;
             let stores = move |bucket: &str| {
                 let _entered = entered.enter();
@@ -218,7 +218,6 @@ pub fn open(config: &ObjectSourceConfig, secrets: &HeldSecrets) -> Result<Box<dy
             start,
             after_commit,
         } => {
-            let tls = config.tls.as_ref();
             let (store, bucket) = match place {
                 ListPlace::S3 { bucket, access } => {
                     let aws = crate::io::objects::Aws::new(access, tls, secrets, &runtime)?;
@@ -267,7 +266,7 @@ pub fn open(config: &ObjectSourceConfig, secrets: &HeldSecrets) -> Result<Box<dy
             access,
             max_deliveries,
         } => {
-            let azure = crate::io::objects::Azure::new(access, config.tls.as_ref(), secrets, &runtime)?;
+            let azure = crate::io::objects::Azure::new(access, tls, secrets, &runtime)?;
             let queue = crate::io::storage_queue::StorageQueue::new(
                 queue_url,
                 access,
@@ -286,7 +285,7 @@ pub fn open(config: &ObjectSourceConfig, secrets: &HeldSecrets) -> Result<Box<dy
             endpoint,
             access,
         } => {
-            let gcp = crate::io::objects::Gcp::new(access, config.tls.as_ref(), secrets, &runtime)?;
+            let gcp = crate::io::objects::Gcp::new(access, tls, secrets, &runtime)?;
             let queue =
                 crate::io::pubsub::PubSub::new(subscription, endpoint.as_deref(), gcp.clone(), runtime.clone())?;
             let stores = move |bucket: &str| {
@@ -305,7 +304,7 @@ pub fn open(config: &ObjectSourceConfig, secrets: &HeldSecrets) -> Result<Box<dy
         MAX_RECORD_BYTES,
     )?;
     Ok(Box::new(match &config.avro {
-        Some(avro) => source.reading_avro(crate::io::avro::AvroReader::new(avro, config.tls.as_ref(), secrets)?),
+        Some(avro) => source.reading_avro(crate::io::avro::AvroReader::new(avro, tls, secrets)?),
         None => source,
     }))
 }
@@ -1038,9 +1037,6 @@ fn frames(
             shared.hold(framer.growth(n) as u64, runtime)?;
             framer.push(&ready[..n]);
             lines.consume(n);
-        } else {
-            // Finishing may end the last line with a newline.
-            shared.hold(framer.growth(1) as u64, runtime)?;
         }
         // The records framed are a copy of what the framer holds, sent once the reader has room for them.
         shared.wait_for_reader()?;
@@ -1053,13 +1049,9 @@ fn frames(
         };
         shared.free(copy - records.size() as u64);
         send_rows(records.into_records(), send)?;
-        match cut {
-            Err(malformed) => return Err(format!("{}, at byte {}", malformed.what, malformed.at)),
-            Ok(partial) if partial > 0 => {
-                return Err(format!("it ends partway through a record, {partial} bytes of it"));
-            }
-            Ok(_) if n == 0 => return Ok(()),
-            Ok(_) => {}
+        unreadable(cut)?;
+        if n == 0 {
+            return Ok(());
         }
     }
 }

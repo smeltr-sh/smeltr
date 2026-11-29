@@ -19,9 +19,8 @@ use rdkafka::producer::{BaseProducer, BaseRecord, DeliveryResult, Producer, Prod
 use rdkafka::statistics::Statistics;
 use rdkafka::topic_partition_list::{Offset, TopicPartitionList};
 
-use crate::core::id::DestId;
 use crate::io::secrets::HeldSecrets;
-use crate::io::settings::{KafkaDestinationConfig, KafkaProps, KafkaSourceConfig, StopPosition, Tls};
+use crate::io::settings::{DestinationConfig, DestinationKind, KafkaProps, KafkaSourceConfig, StopPosition, Tls};
 use crate::io::{
     BatchCompletion, BatchId, CommitMap, Destination, Dispatched, IoError, OutgoingRecord, OwnedRecord, PartitionLag,
     Rejection, Source, SourceRecord, TopicPartition, Undelivered,
@@ -255,15 +254,15 @@ pub(crate) fn topic_pattern(topic: &str) -> Option<Result<regex::Regex, regex::E
     Some(regex::Regex::new(&format!("^(?:{pattern})$")))
 }
 
-/// How many partitions `config`'s topics have in total, or `None` if the broker could not be asked.
-pub fn total_partitions(config: &KafkaSourceConfig, secrets: &HeldSecrets) -> Option<usize> {
+/// How many partitions `config`'s topics have in total, asked over `tls`, or `None` if the broker could not be asked.
+pub fn total_partitions(config: &KafkaSourceConfig, tls: Option<&Tls>, secrets: &HeldSecrets) -> Option<usize> {
     let mut client_config = ClientConfig::new();
     client_config
         .set("bootstrap.servers", &config.brokers)
         .set("group.id", &config.group_id);
     // The same configuration the source itself gets: a secured broker answers a metadata request no sooner than any
     // other, so without it this asks anonymously, fails, and the source is sized as `Unknown`.
-    apply_client_config(&mut client_config, &config.props, config.tls.as_ref(), secrets).ok()?;
+    apply_client_config(&mut client_config, &config.props, tls, secrets).ok()?;
     // A throwaway consumer for one metadata call, not a `KafkaSource`: nothing here reads its connectivity health
     // back.
     let _ticket = kerberos::hold(&client_config).ok()?;
@@ -509,14 +508,15 @@ fn owned_only(offsets: &CommitMap, owned: &HashSet<(String, i32)>) -> (Vec<(Topi
 }
 
 impl KafkaSource {
-    /// A source on a client of its own.
-    pub fn new(config: &KafkaSourceConfig, secrets: &HeldSecrets) -> Result<KafkaSource, IoError> {
-        KafkaSource::open(config, secrets, &Arc::new(Clients::default()))
+    /// A source on a client of its own, speaking `tls`.
+    pub fn new(config: &KafkaSourceConfig, tls: Option<&Tls>, secrets: &HeldSecrets) -> Result<KafkaSource, IoError> {
+        KafkaSource::open(config, tls, secrets, &Arc::new(Clients::default()))
     }
 
-    /// A source on the client of `clients` its configuration names.
+    /// A source on the client in `clients` that its configuration and `tls` call for.
     pub fn open(
         config: &KafkaSourceConfig,
+        tls: Option<&Tls>,
         secrets: &HeldSecrets,
         clients: &Arc<Clients>,
     ) -> Result<KafkaSource, IoError> {
@@ -524,9 +524,9 @@ impl KafkaSource {
             return Err(IoError::transient("a source must name at least one topic".to_string()));
         }
         let avro = (config.avro.as_ref())
-            .map(|a| crate::io::avro::AvroReader::new(a, config.tls.as_ref(), secrets))
+            .map(|a| crate::io::avro::AvroReader::new(a, tls, secrets))
             .transpose()?;
-        let (client, slot) = clients.attach(config, secrets)?;
+        let (client, slot) = clients.attach(config, tls, secrets)?;
         Ok(KafkaSource {
             avro,
             client,
@@ -1478,12 +1478,16 @@ fn request_sizes(ceiling: usize) -> (usize, usize) {
 }
 
 impl KafkaDestination {
+    /// Destination `d`, counting into `metrics` as `d`. Panics when `d` is not a Kafka destination.
     pub fn new(
-        config: &KafkaDestinationConfig,
-        id: DestId,
+        d: &DestinationConfig,
         metrics: MetricsHandle,
         secrets: &HeldSecrets,
     ) -> Result<KafkaDestination, IoError> {
+        let DestinationKind::Kafka(config) = &d.kind else {
+            panic!("destination {} is not a Kafka destination", d.id)
+        };
+        let id = d.id;
         let mut producer_config = ClientConfig::new();
         producer_config
             .set("bootstrap.servers", &config.brokers)
@@ -1498,10 +1502,7 @@ impl KafkaDestination {
             // should that count ever fall short. The egress queue in front of this one holds the other half of
             // `bufferBytes` and counts rows a little differently, so a full producer queue is reachable from egress:
             // `send` polls it down, and a queue that stays full is the stall it already reports.
-            .set(
-                "queue.buffering.max.kbytes",
-                (config.producer_bytes() / 1024).to_string(),
-            )
+            .set("queue.buffering.max.kbytes", (d.producer_bytes() / 1024).to_string())
             // `produce` bounds the queue by what its records hold, so librdkafka's count, 100,000 by default, cannot
             // hold a far link to fewer records a round trip than the buffer has room for.
             .set("queue.buffering.max.messages", i32::MAX.to_string())
@@ -1513,7 +1514,7 @@ impl KafkaDestination {
         }
         // Broker-enforced throttling and the producer queue's depth are reported nowhere else; see `publish_stats`.
         producer_config.set("statistics.interval.ms", STATS_INTERVAL.as_millis().to_string());
-        apply_client_config(&mut producer_config, &config.props, config.tls.as_ref(), secrets)?;
+        apply_client_config(&mut producer_config, &config.props, d.tls.as_ref(), secrets)?;
         // Before `message_ceiling`, whose client signs in too.
         let ticket = kerberos::hold(&producer_config)?;
         // `batch.size`, `linger.ms` and `max.in.flight.requests.per.connection` stay at librdkafka's own unless the
@@ -1542,7 +1543,7 @@ impl KafkaDestination {
             }
         }
         let avro = (config.avro.as_ref())
-            .map(|r| crate::io::avro::AvroWriter::new(r, config.tls.as_ref(), secrets))
+            .map(|r| crate::io::avro::AvroWriter::new(r, d.tls.as_ref(), secrets))
             .transpose()?;
         let cost = RecordCost::of(&producer_config, config.compression);
         let tracker = DeliveryTracker {
@@ -1566,7 +1567,7 @@ impl KafkaDestination {
         Ok(KafkaDestination {
             producer,
             default_topic: Arc::from(config.default_topic.as_str()),
-            stall_after: config.stall_after,
+            stall_after: d.stall_after,
             state,
             reach,
             seq: 0,
@@ -1575,7 +1576,7 @@ impl KafkaDestination {
             cost,
             freed,
             lender: None,
-            budget: config.producer_bytes(),
+            budget: d.producer_bytes(),
             _ticket: ticket,
         })
     }
@@ -1819,8 +1820,22 @@ impl Destination for KafkaDestination {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::io::settings::StartPosition;
+    use crate::core::id::DestId;
+    use crate::io::settings::{KafkaDestinationConfig, StartPosition};
     use rdkafka::consumer::ConsumerContext;
+
+    /// `config` as destination 7, with no TLS, a 30-second stall and a 64 MiB buffer.
+    fn destination(config: KafkaDestinationConfig) -> DestinationConfig {
+        DestinationConfig {
+            id: DestId::new(7),
+            name: "d".into(),
+            kind: DestinationKind::Kafka(config),
+            on_reject: crate::plan::config::Answer::Block,
+            tls: None,
+            stall_after: Duration::from_secs(30),
+            buffer_bytes: 64 * 1024 * 1024,
+        }
+    }
 
     /// The reason a save gives for refusing `max.poll.interval.ms` names this interval in minutes; it is text, so
     /// nothing else ties the two.
@@ -2372,12 +2387,10 @@ mod tests {
 
         let config = KafkaSourceConfig {
             service: crate::io::settings::KafkaService::Kafka,
-            encoding: crate::format::encoding::Encoding::Auto,
             fetch_bytes: 64 * 1024 * 1024,
             brokers: mock.bootstrap_servers(),
             topics: vec!["recovery-topic".to_string()],
             group_id: "recovery-group".to_string(),
-            tls: None,
             start: StartPosition::Earliest,
             stop: None,
             deployed_at: 0,
@@ -2386,7 +2399,7 @@ mod tests {
             props: Default::default(),
             avro: None,
         };
-        let mut source = KafkaSource::new(&config, &Default::default()).unwrap();
+        let mut source = KafkaSource::new(&config, None, &Default::default()).unwrap();
 
         let reason = poll_until_connection_error(&mut source, true, Duration::from_secs(10));
         assert!(
@@ -2407,8 +2420,12 @@ mod tests {
         let mock = mock_cluster_with_topic(topic);
         mock.broker_down(1).unwrap();
 
-        let mut source =
-            KafkaSource::new(&range_config(&mock, &[topic], "range-down-group"), &Default::default()).unwrap();
+        let mut source = KafkaSource::new(
+            &range_config(&mock, &[topic], "range-down-group"),
+            None,
+            &Default::default(),
+        )
+        .unwrap();
         poll_until_connection_error(&mut source, true, Duration::from_secs(10))
             .expect("a source whose broker is down must say so");
         assert!(!source.is_exhausted(), "a range not yet read is not finished");
@@ -2435,6 +2452,7 @@ mod tests {
 
         let mut source = KafkaSource::new(
             &range_config(&mock, &["range-a", "range-b"], "range-two-topics"),
+            None,
             &Default::default(),
         )
         .unwrap();
@@ -2460,8 +2478,8 @@ mod tests {
             .props
             .literal
             .push(("session.timeout.ms".to_string(), "6000".to_string()));
-        let mut first = KafkaSource::new(&config, &Default::default()).unwrap();
-        let mut second = KafkaSource::new(&config, &Default::default()).unwrap();
+        let mut first = KafkaSource::new(&config, None, &Default::default()).unwrap();
+        let mut second = KafkaSource::new(&config, None, &Default::default()).unwrap();
         // Held until each owns a partition, so neither reads what the group is about to hand the other.
         first.block().unwrap();
         second.block().unwrap();
@@ -2505,6 +2523,7 @@ mod tests {
 
         let mut source = KafkaSource::new(
             &range_config(&mock, &[topic], "range-unplaced-group"),
+            None,
             &Default::default(),
         )
         .unwrap();
@@ -2613,7 +2632,7 @@ mod tests {
 
         // Untagged: read on, and tagged from now on.
         produce_to(&mock, topic, 0, 1);
-        let mut source = KafkaSource::new(&config(StartPosition::Latest, 100), &Default::default()).unwrap();
+        let mut source = KafkaSource::new(&config(StartPosition::Latest, 100), None, &Default::default()).unwrap();
         let read = read_and_commit(&mut source, topic, 1);
         assert_eq!(offsets_of(&read, topic, 0), [5], "an untagged commit is read on from");
         drop(source);
@@ -2624,7 +2643,7 @@ mod tests {
 
         // A newer commit with another start: both partitions move there once.
         let moved = "smeltr-start=earliest;at=200";
-        let mut source = KafkaSource::new(&config(StartPosition::Earliest, 200), &Default::default()).unwrap();
+        let mut source = KafkaSource::new(&config(StartPosition::Earliest, 200), None, &Default::default()).unwrap();
         let read = read_and_commit(&mut source, topic, 11);
         assert_eq!(offsets_of(&read, topic, 0), [0, 1, 2, 3, 4, 5]);
         assert_eq!(offsets_of(&read, topic, 1), [0, 1, 2, 3, 4]);
@@ -2640,7 +2659,7 @@ mod tests {
         .enumerate()
         {
             produce_to(&mock, topic, 0, 1);
-            let mut source = KafkaSource::new(&config(start, at), &Default::default()).unwrap();
+            let mut source = KafkaSource::new(&config(start, at), None, &Default::default()).unwrap();
             let read = read_and_commit(&mut source, topic, 1);
             assert_eq!(
                 offsets_of(&read, topic, 0),
@@ -2656,7 +2675,7 @@ mod tests {
         }
 
         // A newer commit, to the end: committed there at once, before any record is read.
-        let mut source = KafkaSource::new(&config(StartPosition::Latest, 400), &Default::default()).unwrap();
+        let mut source = KafkaSource::new(&config(StartPosition::Latest, 400), None, &Default::default()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(30);
         let latest = "smeltr-start=latest;at=400";
         while committed_of(&mock, group, topic, 2) != both(latest, [8, 5]) {
@@ -2704,8 +2723,8 @@ mod tests {
             stop: None,
             ..range_config(&mock, &[topic], "shared-group")
         };
-        let mut a = KafkaSource::open(&config("shared-a"), &Default::default(), &clients).unwrap();
-        let mut b = KafkaSource::open(&config("shared-b"), &Default::default(), &clients).unwrap();
+        let mut a = KafkaSource::open(&config("shared-a"), None, &Default::default(), &clients).unwrap();
+        let mut b = KafkaSource::open(&config("shared-b"), None, &Default::default(), &clients).unwrap();
         assert!(Arc::ptr_eq(&a.client, &b.client), "one configuration, one client");
 
         a.block().unwrap();
@@ -2740,12 +2759,10 @@ mod tests {
     ) -> KafkaSourceConfig {
         KafkaSourceConfig {
             service: crate::io::settings::KafkaService::Kafka,
-            encoding: crate::format::encoding::Encoding::Auto,
             fetch_bytes: 64 * 1024 * 1024,
             brokers: mock.bootstrap_servers(),
             topics: topics.iter().map(|t| t.to_string()).collect(),
             group_id: group.to_string(),
-            tls: None,
             start: StartPosition::Earliest,
             stop: Some(StopPosition::Timestamp(RANGE_STOP)),
             deployed_at: 0,
@@ -2860,7 +2877,7 @@ mod tests {
         // An inbox of about a hundred records, fewer than a batch takes (`FETCH_BATCH`), so the inbox is what ends a
         // batch.
         config.fetch_bytes = 2 * 1024 * 1024;
-        let source = KafkaSource::new(&config, &Default::default()).unwrap();
+        let source = KafkaSource::new(&config, None, &Default::default()).unwrap();
         let cap = source.slot.cap;
         let deadline = Instant::now() + Duration::from_secs(30);
         while source.slot.held() + FILL_RECORD_BYTES <= cap {
@@ -2943,20 +2960,16 @@ mod tests {
     fn a_destination_reports_its_broker_down_and_back_without_sending() {
         let mock = mock_cluster_with_topic("down-topic");
         let mut dest = KafkaDestination::new(
-            &KafkaDestinationConfig {
+            &destination(KafkaDestinationConfig {
                 payload: crate::plan::config::Payload::Record,
                 compression: crate::io::settings::Compression::None,
                 acks: crate::io::settings::Acks::All,
-                stall_after: Duration::from_secs(30),
                 brokers: mock.bootstrap_servers(),
                 default_topic: "down-topic".to_string(),
                 service: crate::io::settings::KafkaService::Kafka,
-                tls: None,
-                buffer_bytes: 64 * 1024 * 1024,
                 props: Default::default(),
                 avro: None,
-            },
-            DestId::new(7),
+            }),
             MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "egress-7"),
             &Default::default(),
         )
@@ -3029,25 +3042,24 @@ mod tests {
         use rdkafka::types::{RDKafkaApiKey, RDKafkaRespErr};
         let mock = mock_cluster_with_topic("failing-topic");
         let mut dest = KafkaDestination::new(
-            &KafkaDestinationConfig {
-                payload: crate::plan::config::Payload::Record,
-                compression: crate::io::settings::Compression::None,
-                acks: crate::io::settings::Acks::All,
+            &DestinationConfig {
                 stall_after: Duration::from_secs(10),
-                brokers: mock.bootstrap_servers(),
-                default_topic: "failing-topic".to_string(),
-                service: crate::io::settings::KafkaService::Kafka,
-                tls: None,
-                buffer_bytes: 64 * 1024 * 1024,
-                // The two records of a batch go in one request, which the injected error answers, however late the
-                // second is queued: `flush` sends them.
-                props: crate::io::settings::KafkaProps {
-                    literal: vec![("linger.ms".to_string(), "1000".to_string())],
-                    ..Default::default()
-                },
-                avro: None,
+                ..destination(KafkaDestinationConfig {
+                    payload: crate::plan::config::Payload::Record,
+                    compression: crate::io::settings::Compression::None,
+                    acks: crate::io::settings::Acks::All,
+                    brokers: mock.bootstrap_servers(),
+                    default_topic: "failing-topic".to_string(),
+                    service: crate::io::settings::KafkaService::Kafka,
+                    // The two records of a batch go in one request, which the injected error answers, however late the
+                    // second is queued: `flush` sends them.
+                    props: crate::io::settings::KafkaProps {
+                        literal: vec![("linger.ms".to_string(), "1000".to_string())],
+                        ..Default::default()
+                    },
+                    avro: None,
+                })
             },
-            DestId::new(7),
             MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "egress-7"),
             &Default::default(),
         )
@@ -3088,20 +3100,20 @@ mod tests {
         let mock = mock_cluster_with_topic("full-topic");
         let value = [b'x'; 1000];
         let mut dest = KafkaDestination::new(
-            &KafkaDestinationConfig {
-                payload: crate::plan::config::Payload::Record,
-                compression: crate::io::settings::Compression::None,
-                acks: crate::io::settings::Acks::All,
+            &DestinationConfig {
                 stall_after: Duration::from_secs(1),
-                brokers: mock.bootstrap_servers(),
-                default_topic: "full-topic".to_string(),
-                service: crate::io::settings::KafkaService::Kafka,
-                tls: None,
                 buffer_bytes: 2 * 100 * uncompressed().held(value.len(), 0),
-                props: Default::default(),
-                avro: None,
+                ..destination(KafkaDestinationConfig {
+                    payload: crate::plan::config::Payload::Record,
+                    compression: crate::io::settings::Compression::None,
+                    acks: crate::io::settings::Acks::All,
+                    brokers: mock.bootstrap_servers(),
+                    default_topic: "full-topic".to_string(),
+                    service: crate::io::settings::KafkaService::Kafka,
+                    props: Default::default(),
+                    avro: None,
+                })
             },
-            DestId::new(7),
             MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "egress-7"),
             &Default::default(),
         )
@@ -3158,20 +3170,20 @@ mod tests {
         use std::sync::atomic::Ordering::Relaxed;
         let mock = mock_cluster_with_topic("lent-topic");
         let mut dest = KafkaDestination::new(
-            &KafkaDestinationConfig {
-                payload: crate::plan::config::Payload::Record,
-                compression: crate::io::settings::Compression::None,
-                acks: crate::io::settings::Acks::All,
+            &DestinationConfig {
                 stall_after: Duration::from_secs(1),
-                brokers: mock.bootstrap_servers(),
-                default_topic: "lent-topic".to_string(),
-                service: crate::io::settings::KafkaService::Kafka,
-                tls: None,
                 buffer_bytes: 1 << 20,
-                props: Default::default(),
-                avro: None,
+                ..destination(KafkaDestinationConfig {
+                    payload: crate::plan::config::Payload::Record,
+                    compression: crate::io::settings::Compression::None,
+                    acks: crate::io::settings::Acks::All,
+                    brokers: mock.bootstrap_servers(),
+                    default_topic: "lent-topic".to_string(),
+                    service: crate::io::settings::KafkaService::Kafka,
+                    props: Default::default(),
+                    avro: None,
+                })
             },
-            DestId::new(7),
             MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "egress-7"),
             &Default::default(),
         )
@@ -3251,12 +3263,10 @@ mod tests {
 
         let config = KafkaSourceConfig {
             service: crate::io::settings::KafkaService::Kafka,
-            encoding: crate::format::encoding::Encoding::Auto,
             fetch_bytes: 64 * 1024 * 1024,
             brokers: mock.bootstrap_servers(),
             topics: vec![topic.to_string()],
             group_id: "lag-group".to_string(),
-            tls: None,
             start: StartPosition::Earliest,
             stop: None,
             deployed_at: 0,
@@ -3265,7 +3275,7 @@ mod tests {
             props: Default::default(),
             avro: None,
         };
-        let mut source = KafkaSource::new(&config, &Default::default()).unwrap();
+        let mut source = KafkaSource::new(&config, None, &Default::default()).unwrap();
 
         // Read the first three, commit only the first, then block: everything produced from here on is unread, and the
         // two read but not committed are not lag.
@@ -3310,12 +3320,10 @@ mod tests {
         let mock = mock_cluster_with_topic("drop-topic");
         let config = KafkaSourceConfig {
             service: crate::io::settings::KafkaService::Kafka,
-            encoding: crate::format::encoding::Encoding::Auto,
             fetch_bytes: 64 * 1024 * 1024,
             brokers: mock.bootstrap_servers(),
             topics: vec!["drop-topic".to_string()],
             group_id: "drop-group".to_string(),
-            tls: None,
             start: StartPosition::Earliest,
             stop: None,
             deployed_at: 0,
@@ -3324,7 +3332,7 @@ mod tests {
             props: Default::default(),
             avro: None,
         };
-        let mut source = KafkaSource::new(&config, &Default::default()).unwrap();
+        let mut source = KafkaSource::new(&config, None, &Default::default()).unwrap();
         let _ = source.poll_batch(10, 1_000_000, Duration::from_millis(300));
         let consumer = Arc::downgrade(&source.client.consumer);
 
@@ -3350,12 +3358,10 @@ mod tests {
 
         let config = KafkaSourceConfig {
             service: crate::io::settings::KafkaService::Kafka,
-            encoding: crate::format::encoding::Encoding::Auto,
             fetch_bytes: 64 * 1024 * 1024,
             brokers: mock.bootstrap_servers(),
             topics: vec!["idle-topic".to_string()],
             group_id: "idle-group".to_string(),
-            tls: None,
             start: StartPosition::Earliest,
             stop: None,
             deployed_at: 0,
@@ -3364,7 +3370,7 @@ mod tests {
             props: Default::default(),
             avro: None,
         };
-        let mut source = KafkaSource::new(&config, &Default::default()).unwrap();
+        let mut source = KafkaSource::new(&config, None, &Default::default()).unwrap();
 
         for _ in 0..10 {
             let batch = source.poll_batch(10, 1_000_000, Duration::from_millis(300)).unwrap();
@@ -3387,20 +3393,16 @@ mod tests {
         let mock = mock_cluster_with_topic("stats-topic");
         let registry = Arc::new(Metrics::new());
         let mut dest = KafkaDestination::new(
-            &KafkaDestinationConfig {
+            &destination(KafkaDestinationConfig {
                 payload: crate::plan::config::Payload::Record,
                 compression: crate::io::settings::Compression::None,
                 acks: crate::io::settings::Acks::All,
-                stall_after: Duration::from_secs(30),
                 brokers: mock.bootstrap_servers(),
                 default_topic: "stats-topic".to_string(),
                 service: crate::io::settings::KafkaService::Kafka,
-                tls: None,
-                buffer_bytes: 64 * 1024 * 1024,
                 props: Default::default(),
                 avro: None,
-            },
-            DestId::new(7),
+            }),
             MetricsHandle::new(registry.clone(), "egress-7"),
             &Default::default(),
         )
@@ -3444,12 +3446,10 @@ mod tests {
         let mock = mock_cluster_with_topic("commit-topic");
         let config = KafkaSourceConfig {
             service: crate::io::settings::KafkaService::Kafka,
-            encoding: crate::format::encoding::Encoding::Auto,
             fetch_bytes: 64 * 1024 * 1024,
             brokers: mock.bootstrap_servers(),
             topics: vec!["commit-topic".to_string()],
             group_id: "commit-group".to_string(),
-            tls: None,
             start: StartPosition::Earliest,
             stop: None,
             deployed_at: 0,
@@ -3458,7 +3458,7 @@ mod tests {
             props: Default::default(),
             avro: None,
         };
-        let mut source = KafkaSource::new(&config, &Default::default()).unwrap();
+        let mut source = KafkaSource::new(&config, None, &Default::default()).unwrap();
 
         // Joining the group is what makes the partition this consumer's to commit.
         let deadline = Instant::now() + Duration::from_secs(20);
@@ -3555,12 +3555,10 @@ mod tests {
     fn poll_batch_against_a_broker_that_does_not_resolve_reports_the_reason() {
         let config = KafkaSourceConfig {
             service: crate::io::settings::KafkaService::Kafka,
-            encoding: crate::format::encoding::Encoding::Auto,
             fetch_bytes: 64 * 1024 * 1024,
             brokers: "kafka-nowhere.invalid:9092".to_string(),
             topics: vec!["a-topic".to_string()],
             group_id: "a-group".to_string(),
-            tls: None,
             start: StartPosition::Earliest,
             stop: None,
             deployed_at: 0,
@@ -3569,7 +3567,7 @@ mod tests {
             props: Default::default(),
             avro: None,
         };
-        let mut source = KafkaSource::new(&config, &Default::default()).unwrap();
+        let mut source = KafkaSource::new(&config, None, &Default::default()).unwrap();
         assert_eq!(
             source.connection_error(),
             None,

@@ -19,8 +19,7 @@ use std::time::{Duration, Instant};
 use smeltr::io::SourceRecord;
 use smeltr::io::framing::Framing;
 use smeltr::io::settings::{
-    ApiRecords, ConnectionLimits, HecReceiverConfig, HttpReceiverConfig, Receiver, S2sReceiverConfig,
-    SocketReceiverConfig,
+    ConnectionLimits, HecReceiverConfig, HttpReceiverConfig, Receiver, S2sReceiverConfig, SocketReceiverConfig,
 };
 use smeltr::plan::fields::{Signal, SourceMeta};
 
@@ -57,7 +56,7 @@ impl Kind {
         match self {
             Kind::Http => Receiver::Http(HttpReceiverConfig {
                 path: "/ingest".into(),
-                records: ApiRecords::Lines,
+                framing: Framing::Lines,
             }),
             Kind::Hec => Receiver::Hec(HecReceiverConfig::default()),
             Kind::Otlp => Receiver::Otlp(Signal::Logs),
@@ -490,7 +489,7 @@ fn misbehaving_senders_never_get_a_record_invented_lost_or_taken_twice() {
         let tokens: Vec<String> = token.into_iter().map(String::from).collect();
         let (mut config, secrets) =
             receiver::configured(receiver_settings, listen, tls, &tokens, "sender", 1 << 20, &pki);
-        config.connections = limits;
+        receiver::receiver_of(&mut config).connections = limits;
         let mut source = receiver::opened(config, &secrets);
         let opening = kind.opening(token);
         let trusted = match tls {

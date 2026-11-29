@@ -4631,7 +4631,19 @@ impl Compiler<'_> {
                     let before = self.errors.len();
                     match parse(src, Some(id)) {
                         Ok(value) => {
-                            self.code(&[Stmt::write(target.clone(), value)], here);
+                            // The target is a setting of its own, with no place in `expr`, so it is given an empty
+                            // span that no part of `expr` has; an error at that span is the target's.
+                            let at_target = Span::default();
+                            let assign = Stmt::Assign {
+                                target: target.clone(),
+                                target_span: at_target,
+                                value,
+                                typed: false,
+                            };
+                            self.code(&[assign], here);
+                            for e in self.errors[before..].iter_mut().filter(|e| e.span == Some(at_target)) {
+                                (e.field, e.span) = (Some("target"), None);
+                            }
                         }
                         Err(e) => self.errors.push(e),
                     }
@@ -5404,6 +5416,19 @@ mod tests {
         };
         f.filter = Some("x ==".into());
         assert_eq!(only(&filtered).0, Some("filter"));
+    }
+
+    /// An error about an assignment's target is the target setting's, not the expression's.
+    #[test]
+    fn an_error_about_an_eval_target_is_the_targets() {
+        let errs = compile(&eval_pipeline(&[("__inlx", "1 + 2")]), &SourceMeta::NONE).unwrap_err();
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert_eq!(
+            (errs[0].field, errs[0].span),
+            (Some("target"), None),
+            "{}",
+            errs[0].message
+        );
     }
 
     /// Two assignments can share a target -- `Eval` clobbers-always, so a reassignment is ordinary -- and only one

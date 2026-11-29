@@ -1,6 +1,6 @@
 <script lang="ts">
   import NavGroups from '#lib/components/NavGroups.svelte';
-  import { anchor, categorized, codeRuns, downloadHref, shippedOn } from '#lib/releases.ts';
+  import { anchor, categorized, codeRuns, downloadHref, prHref, shippedOn } from '#lib/releases.ts';
 
   let { data } = $props();
   const r = $derived(data.release);
@@ -46,10 +46,17 @@
           <div class="area" id={anchor(c.title, g.title)}>
             <h3>{g.title}</h3>
             <ul>
-              {#each g.items as item (item)}
+              {#each g.items as item (item.text)}
                 <li>
-                  {#each codeRuns(item) as run, i (i)}{#if run.code}<code>{run.text}</code
+                  {#each codeRuns(item.text) as run, i (i)}{#if run.code}<code>{run.text}</code
                       >{:else}{run.text}{/if}{/each}
+                  {#if item.prs?.length}
+                    <span class="prs"
+                      >{#each item.prs as pr, i (pr)}{#if i > 0},{' '}{/if}<a href={prHref(pr)}
+                          >#{pr}</a
+                        >{/each}</span
+                    >
+                  {/if}
                 </li>
               {/each}
             </ul>
@@ -147,6 +154,14 @@
   .area ul {
     margin: 0;
     padding-left: 1.1rem;
+  }
+  /* A note's pull requests never break across lines. */
+  .prs {
+    font-size: 0.85em;
+    white-space: nowrap;
+  }
+  .prs a {
+    color: var(--dim);
   }
   .area li + li {
     margin-top: 0.5rem;

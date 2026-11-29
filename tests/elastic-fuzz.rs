@@ -16,7 +16,6 @@
 //! the mapping of the record its documents are, so a document the mapping refuses and one that is not JSON are
 //! refused by the cluster itself, and the documents read back through the search API are the ones sent.
 
-use smeltr::core::id::DestId;
 use smeltr::sync::Mutex;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Read, Write};
@@ -31,12 +30,13 @@ use smeltr::core::column::DataType;
 use smeltr::io::OwnedRecord;
 use smeltr::io::elastic_mapping::mapping;
 use smeltr::io::secrets::HeldSecrets;
-use smeltr::io::settings::{BulkAction, DestinationKind, ElasticDestinationConfig, SecretRef};
+use smeltr::io::settings::{BulkAction, DestinationConfig, DestinationKind, ElasticDestinationConfig, SecretRef};
 
 use crate::harness::destination::{
     self, Broken, ClientTls, Head, Pki, Reached, connector_secrets, read_request, set_tls, unknown_key_taken,
 };
 use crate::harness::fuzz::{self, Coverage, Rng};
+use crate::harness::http::gunzip;
 use crate::live;
 
 const SEEDS: u64 = 250;
@@ -86,6 +86,9 @@ const OPTIONS: &[&str] = &[
     "action.docId",
     "idField.pipeline",
     "idField",
+    "compression.none",
+    "compression.gzip",
+    "compressionLevel",
     "inFlight",
     "maxBulkBytes",
     "bytes.text",
@@ -124,6 +127,8 @@ const OPTIONS: &[&str] = &[
     "broken.auth",
     "broken.username",
     "broken.password",
+    "broken.compression",
+    "broken.compressionLevel",
     "mangled",
 ];
 
@@ -278,6 +283,7 @@ fn draw(rng: &mut Rng, cov: &mut Reached, target: Target, index: &str) -> Draw {
         sets_id = true;
     }
 
+    destination::draw_request_compression(rng, cov, &mut d);
     draw_sizes(rng, cov, &mut d);
     if rng.chance(2) {
         cov.reach("stallAfterSecs");
@@ -430,6 +436,8 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> Option<&'stat
         "auth",
         "username",
         "password",
+        "compression",
+        "compressionLevel",
     ]);
     cov.reach(format!("broken.{what}"));
     let d = &mut draw.destination;
@@ -533,6 +541,7 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> Option<&'stat
                 Some("auth")
             }
         }
+        "compression" | "compressionLevel" => Some(destination::break_request_compression(rng, d, what)),
         other => unreachable!("{other}"),
     }
 }
@@ -545,7 +554,7 @@ fn bundle(draw: &Draw, pki: &Pki) -> Value {
         json!([])
     };
     let mut b = json!({
-        "version": 1,
+        "version": smeltr::config_file::CURRENT_VERSION,
         "sources": [{"id": "s", "type": "kafka", "brokers": "b:9092", "topics": ["t"], "groupId": "g"}],
         "destinations": [Value::Object(draw.destination.clone())],
         "pipelines": [{"id": "p", "name": "p", "steps": steps}],
@@ -585,30 +594,37 @@ fn secrets_held(draw: &Draw, pki: &Pki) -> (HeldSecrets, bool) {
 // -- what the save says -------------------------------------------------------------------------------------------
 
 /// The destination `json` loads as.
-fn loaded(json: &str) -> Result<(ElasticDestinationConfig, Vec<SecretRef>), String> {
+fn loaded(json: &str) -> Result<(DestinationConfig, Vec<SecretRef>), String> {
     let system = load_str(json).map_err(|e| format!("{e:?}"))?;
-    match &system.topology.destinations[0].kind {
-        DestinationKind::Elasticsearch(c) => Ok((c.clone(), connector_secrets(&system.topology))),
-        other => Err(format!("loaded as {other:?}")),
+    match &system.topology.destinations[0] {
+        d @ DestinationConfig {
+            kind: DestinationKind::Elasticsearch(_),
+            ..
+        } => Ok((d.clone(), connector_secrets(&system.topology))),
+        other => Err(format!("loaded as {:?}", other.kind)),
     }
 }
 
 /// Checks the save: a broken draw is refused on its field, and an unbroken one is accepted, loads as drawn, and
 /// loads the same once saved.
-fn check_save(draw: &Draw, json: &str) -> Result<Option<ElasticDestinationConfig>, String> {
+fn check_save(draw: &Draw, json: &str) -> Result<Option<DestinationConfig>, String> {
     let config = destination::check_save(json, draw.broken.map(Broken::Field), destination::compiles, loaded)?;
     if let Some((c, named)) = &config {
         check_loaded(draw, c, named)?;
     }
     // What the worker runs: its own zone's address, taken at deploy.
-    Ok(config.map(|(c, _)| {
-        let mut kind = DestinationKind::Elasticsearch(c);
-        kind.take_zone(draw.zone);
-        let DestinationKind::Elasticsearch(c) = kind else {
-            unreachable!()
-        };
-        c
+    Ok(config.map(|(mut d, _)| {
+        d.kind.take_zone(draw.zone);
+        d
     }))
+}
+
+/// The settings `d` has as an Elasticsearch destination, as [`loaded`] has checked.
+fn elastic(d: &DestinationConfig) -> &ElasticDestinationConfig {
+    let DestinationKind::Elasticsearch(c) = &d.kind else {
+        unreachable!("loaded only answers an Elasticsearch destination")
+    };
+    c
 }
 
 /// A byte count as drawn: a number, or text the bundle's own parser reads.
@@ -620,7 +636,8 @@ fn drawn_bytes(d: &Map<String, Value>, key: &str) -> Option<usize> {
 }
 
 /// What `draw` says, against what it loaded as.
-fn check_loaded(draw: &Draw, c: &ElasticDestinationConfig, named: &[SecretRef]) -> Result<(), String> {
+fn check_loaded(draw: &Draw, loaded: &DestinationConfig, named: &[SecretRef]) -> Result<(), String> {
+    let c = elastic(loaded);
     let d = &draw.destination;
     let mut wrong = Vec::new();
     let mut expect = |what: &str, want: String, got: String| {
@@ -630,6 +647,11 @@ fn check_loaded(draw: &Draw, c: &ElasticDestinationConfig, named: &[SecretRef]) 
     };
     let s = |key: &str| d.get(key).and_then(Value::as_str).map(str::to_string);
     expect("url", s("url").unwrap(), c.url.clone());
+    expect(
+        "compression",
+        format!("{:?}", destination::drawn_request_compression(d)),
+        format!("{:?}", c.gzip),
+    );
     expect(
         "zoneUrls",
         format!("{:?}", destination::drawn_zones(d)),
@@ -653,7 +675,7 @@ fn check_loaded(draw: &Draw, c: &ElasticDestinationConfig, named: &[SecretRef]) 
     let password = d.get("password").map(reference);
     let basic = s("username").zip(password.clone());
     expect("basic", format!("{basic:?}"), format!("{:?}", c.basic));
-    let tls = c.tls.as_ref().map(|t| match t.certificate {
+    let tls = loaded.tls.as_ref().map(|t| match t.certificate {
         Some(_) => ClientTls::Presents,
         None => ClientTls::Trusts,
     });
@@ -667,13 +689,17 @@ fn check_loaded(draw: &Draw, c: &ElasticDestinationConfig, named: &[SecretRef]) 
     let bulk = drawn_bytes(d, "maxBulkBytes").unwrap_or(5 * MIB);
     expect("maxBulkBytes", bulk.to_string(), c.max_bulk_bytes.to_string());
     let buffer = drawn_bytes(d, "bufferBytes").unwrap_or((64 * MIB).max(bulk));
-    expect("bufferBytes", buffer.to_string(), c.buffer_bytes.to_string());
+    expect("bufferBytes", buffer.to_string(), loaded.buffer_bytes.to_string());
     // Unstated, the start is the default or what the buffer affords, whichever is fewer.
-    let affords = (c.buffer_bytes / c.max_bulk_bytes.max(1)).max(1) as u64;
+    let affords = (loaded.buffer_bytes / c.max_bulk_bytes.max(1)).max(1) as u64;
     let in_flight = d.get("inFlight").map_or(4.min(affords), |v| v.as_u64().unwrap());
     expect("inFlight", in_flight.to_string(), c.in_flight.to_string());
     let stall = d.get("stallAfterSecs").map_or(30, |v| v.as_u64().unwrap());
-    expect("stallAfterSecs", stall.to_string(), c.stall_after.as_secs().to_string());
+    expect(
+        "stallAfterSecs",
+        stall.to_string(),
+        loaded.stall_after.as_secs().to_string(),
+    );
     let credentials: Vec<String> = named.iter().map(|r| format!("{r:?}")).collect();
     let drawn: Vec<String> = auth.iter().chain(&password).map(|r| format!("{r:?}")).collect();
     expect("credentials", format!("{drawn:?}"), format!("{credentials:?}"));
@@ -985,6 +1011,8 @@ struct Expect {
     auth: Option<String>,
     action: &'static str,
     max_bulk: usize,
+    /// Whether every bulk request must come gzipped.
+    gzip: bool,
 }
 
 /// How the cluster answers, beyond each document's fate.
@@ -1017,6 +1045,23 @@ struct Cluster {
 }
 
 impl Cluster {
+    /// `body` as Elasticsearch reads it, by its `Content-Encoding`; `None` for one that is not the gzip it says.
+    fn decoded(&mut self, head: &Head, body: Vec<u8>) -> Option<Vec<u8>> {
+        let gzip = head.header("content-encoding") == Some("gzip");
+        if head.method == "POST" && gzip != self.expect.gzip {
+            self.wrong
+                .push(format!("content encoding {:?}", head.header("content-encoding")));
+        }
+        if !gzip {
+            return Some(body);
+        }
+        let plain = gunzip(&body).ok();
+        if plain.is_none() {
+            self.wrong.push("a bulk body that is not the gzip it says".into());
+        }
+        plain
+    }
+
     fn answer(&mut self, head: &Head, body: &[u8]) -> (u16, Vec<(&'static str, String)>, String) {
         if head.method == "GET" && head.path.contains("/_nodes/http") {
             if head.header("authorization") != self.expect.auth.as_deref() {
@@ -1188,6 +1233,9 @@ fn contains(body: &[u8], doc: &[u8]) -> bool {
 fn converse(mut s: impl Read + Write, cluster: &Mutex<Cluster>) {
     let mut buf = Vec::new();
     while let Some((head, body)) = read_request(&mut s, &mut buf) {
+        let Some(body) = cluster.lock().decoded(&head, body) else {
+            return;
+        };
         let slow = {
             let mut cluster = cluster.lock();
             let carried = (cluster.answers.slow_on.as_ref()).is_some_and(|(doc, _)| contains(&body, doc));
@@ -1341,21 +1389,15 @@ fn offline_seed(seed: u64, reached: &mut Reached, pki: &Pki) -> Result<(), Strin
         }
         return Ok(());
     }
-    let Some(c) = check_save(&draw, &json).map_err(|e| format!("{e}\n{json}"))? else {
+    let Some(config) = check_save(&draw, &json).map_err(|e| format!("{e}\n{json}"))? else {
         return Ok(());
     };
+    let c = elastic(&config);
 
     let (secrets, unheld) = secrets_held(&draw, pki);
     let registry = Arc::new(smeltr::metrics::Metrics::new());
     let metrics = smeltr::metrics::MetricsHandle::new(registry.clone(), "fuzz");
-    let built = smeltr::io::build_destination(
-        &DestinationKind::Elasticsearch(c.clone()),
-        DestId::new(0),
-        "d",
-        metrics,
-        &secrets,
-        None,
-    );
+    let built = smeltr::io::build_destination(&config, metrics, &secrets, None);
     if let Some(value) = draw.held.as_ref().filter(|v| v.ends_with('\n')) {
         // Refused where it is built, naming the reference and never the value.
         let why = match built {
@@ -1395,7 +1437,7 @@ fn offline_seed(seed: u64, reached: &mut Reached, pki: &Pki) -> Result<(), Strin
     ];
     // A busy answer and a retried document each wait out a backoff, which a stall of a second or two would not
     // cover once a split sends documents one by one. At 30 seconds every wait a seed can draw fits.
-    let throttles = c.stall_after >= Duration::from_secs(30);
+    let throttles = config.stall_after >= Duration::from_secs(30);
     let rows = Rows {
         default_index: &c.default_index,
         max_bulk: c.max_bulk_bytes,
@@ -1417,7 +1459,7 @@ fn offline_seed(seed: u64, reached: &mut Reached, pki: &Pki) -> Result<(), Strin
     if busy {
         answers.busy_on = Some(rng.pick(&carried).to_vec());
     }
-    let slow = c.stall_after == Duration::from_secs(1) && !carried.is_empty() && rng.chance(8);
+    let slow = config.stall_after == Duration::from_secs(1) && !carried.is_empty() && rng.chance(4);
     if slow {
         answers.slow_on = Some((rng.pick(&carried).to_vec(), Duration::from_millis(1300)));
     }
@@ -1445,6 +1487,7 @@ fn offline_seed(seed: u64, reached: &mut Reached, pki: &Pki) -> Result<(), Strin
                 auth: draw.auth.clone(),
                 action: action(c.action),
                 max_bulk: c.max_bulk_bytes,
+                gzip: c.gzip.is_some(),
             },
             answers,
             policy: c.action,
@@ -1468,7 +1511,7 @@ fn offline_seed(seed: u64, reached: &mut Reached, pki: &Pki) -> Result<(), Strin
         return match written {
             Err(e)
                 if (e.contains("elasticsearch: request failed: timeout") || e.contains("still undelivered after"))
-                    && took < c.stall_after + Duration::from_secs(3) =>
+                    && took < config.stall_after + Duration::from_secs(3) =>
             {
                 reached.reach("answer.stall");
                 Ok(())
@@ -1906,9 +1949,10 @@ fn live_seed(seed: u64, url: &str, reached: &mut Reached, pki: &Pki) -> Result<(
     let draw = draw(&mut rng, reached, Target::Live(url), &base);
     let json = bundle(&draw, pki).to_string();
     let fail = |e: String| format!("{e}\n{json}");
-    let c = check_save(&draw, &json)
+    let config = check_save(&draw, &json)
         .map_err(fail)?
         .expect("a live draw is never broken");
+    let c = elastic(&config);
 
     // The record each document is: drawn, with the number every row carries and one a refused row breaks.
     let DataType::Struct(mut fields, open) = draw_struct(&mut rng, 0, TOP) else {
@@ -1928,15 +1972,8 @@ fn live_seed(seed: u64, url: &str, reached: &mut Reached, pki: &Pki) -> Result<(
 
     let (secrets, _) = secrets_held(&draw, pki);
     let metrics = smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "fuzz");
-    let mut d = smeltr::io::build_destination(
-        &DestinationKind::Elasticsearch(c.clone()),
-        DestId::new(0),
-        "d",
-        metrics,
-        &secrets,
-        None,
-    )
-    .map_err(|e| fail(format!("does not build: {e:?}")))?;
+    let mut d = smeltr::io::build_destination(&config, metrics, &secrets, None)
+        .map_err(|e| fail(format!("does not build: {e:?}")))?;
     let rows = Rows {
         default_index: &c.default_index,
         max_bulk: c.max_bulk_bytes,

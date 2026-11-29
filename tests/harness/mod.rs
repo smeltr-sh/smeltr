@@ -26,8 +26,11 @@ use smeltr::core::buffer::BufferPool;
 use smeltr::core::column::{StrBuilder, VarType};
 use smeltr::core::ctx::Ctx;
 use smeltr::core::error::ErrorSink;
-use smeltr::core::id::{FunctionId, SlotId};
+use smeltr::core::id::{DestId, FunctionId, SlotId, SourceId};
+use smeltr::format::encoding::Encoding;
+use smeltr::io::settings::{DestinationConfig, DestinationKind, SourceConfig, SourceKind};
 use smeltr::plan::compile::{Plan, compile};
+use smeltr::plan::config::Answer;
 use smeltr::plan::config::{CompileError, FunctionConfig, FunctionKind, PipelineConfig, Step};
 use smeltr::plan::fields::SourceMeta;
 use smeltr::plan::output::run_to_json;
@@ -57,6 +60,32 @@ pub fn wait_for<T>(what: &str, within: Duration, mut look: impl FnMut() -> Optio
 pub fn wait_until(what: &str, within: Duration, mut holds: impl FnMut() -> bool) {
     if let Err(late) = wait_for(what, within, || holds().then_some(())) {
         panic!("{late}");
+    }
+}
+
+/// `kind` as source 0, `s`, with no TLS, reading UTF-8. A test that needs other shared settings sets them over this
+/// one.
+pub fn source(kind: SourceKind) -> SourceConfig {
+    SourceConfig {
+        id: SourceId::new(0),
+        name: "s".into(),
+        kind,
+        tls: None,
+        encoding: Encoding::Fixed(encoding_rs::UTF_8),
+    }
+}
+
+/// `kind` as destination 0, `d`, with no TLS, a 30-second stall and a 64 MiB buffer. A test that needs other shared
+/// settings sets them over this one.
+pub fn destination(kind: DestinationKind) -> DestinationConfig {
+    DestinationConfig {
+        id: DestId::new(0),
+        name: "d".into(),
+        kind,
+        on_reject: Answer::Block,
+        tls: None,
+        stall_after: Duration::from_secs(30),
+        buffer_bytes: 64 * 1024 * 1024,
     }
 }
 

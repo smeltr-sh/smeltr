@@ -566,6 +566,19 @@ pub(crate) const STEPS: &[&str] = &[
          times    BLOB NOT NULL,
          PRIMARY KEY (group_id, source, route, pipeline, step, field, day_ms)
      ) WITHOUT ROWID;",
+    // 18 -- what a Parser read and what each of its fields held is counted in the day rows of step 17 alone, so the
+    // totals beside them go. Breaking: a build from before this step still writes the totals, so it cannot use a
+    // store at this step.
+    "ALTER TABLE stream_parsers DROP COLUMN rows;
+     ALTER TABLE stream_fields DROP COLUMN present;
+     ALTER TABLE stream_fields DROP COLUMN bools;
+     ALTER TABLE stream_fields DROP COLUMN ints;
+     ALTER TABLE stream_fields DROP COLUMN floats;
+     ALTER TABLE stream_fields DROP COLUMN strings;
+     ALTER TABLE stream_fields DROP COLUMN arrays;
+     ALTER TABLE stream_fields DROP COLUMN objects;
+     ALTER TABLE stream_fields DROP COLUMN failed;
+     ALTER TABLE stream_fields DROP COLUMN times;",
 ];
 
 /// Gives each log a build before lines had types wrote, before step 12 or after a rollback to it, its class and
@@ -2376,24 +2389,18 @@ fn write_streams(tx: &Connection, streams: &Streams<'_>, now_ms: i64) -> rusqlit
             }
             tx.execute(
                 "INSERT INTO stream_fields (group_id, source, route, pipeline, step, field, declared, suggested, \
-                     present, bools, ints, floats, strings, arrays, objects, failed, times, first_seen_ms, last_seen_ms, \
-                     present_last_ms, failed_last_ms, failing_since_ms) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?18, ?17, ?17, \
-                     CASE WHEN ?9 > 0 THEN ?17 END, CASE WHEN ?16 > 0 THEN ?17 END, CASE WHEN ?16 > 0 THEN ?17 END) \
+                     first_seen_ms, last_seen_ms, present_last_ms, failed_last_ms, failing_since_ms) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, \
+                     CASE WHEN ?10 > 0 THEN ?9 END, CASE WHEN ?11 > 0 THEN ?9 END, CASE WHEN ?11 > 0 THEN ?9 END) \
                  ON CONFLICT (group_id, source, route, pipeline, step, field) DO UPDATE SET \
                      declared = CASE WHEN excluded.last_seen_ms >= last_seen_ms THEN excluded.declared ELSE declared END, \
                      suggested = CASE WHEN excluded.last_seen_ms >= last_seen_ms THEN excluded.suggested ELSE suggested END, \
-                     present = present + excluded.present, bools = bools + excluded.bools, \
-                     ints = ints + excluded.ints, floats = floats + excluded.floats, \
-                     strings = strings + excluded.strings, arrays = arrays + excluded.arrays, \
-                     objects = objects + excluded.objects, failed = failed + excluded.failed, \
-                     times = times + excluded.times, \
-                     present_last_ms = CASE WHEN excluded.present > 0 THEN MAX(COALESCE(present_last_ms, 0), ?17) \
+                     present_last_ms = CASE WHEN ?10 > 0 THEN MAX(COALESCE(present_last_ms, 0), ?9) \
                          ELSE present_last_ms END, \
-                     failing_since_ms = CASE WHEN excluded.failed = 0 THEN failing_since_ms \
-                         WHEN failed_last_ms IS NULL OR ?17 - failed_last_ms > ?19 THEN ?17 \
+                     failing_since_ms = CASE WHEN ?11 = 0 THEN failing_since_ms \
+                         WHEN failed_last_ms IS NULL OR ?9 - failed_last_ms > ?12 THEN ?9 \
                          ELSE failing_since_ms END, \
-                     failed_last_ms = CASE WHEN excluded.failed > 0 THEN MAX(COALESCE(failed_last_ms, 0), ?17) \
+                     failed_last_ms = CASE WHEN ?11 > 0 THEN MAX(COALESCE(failed_last_ms, 0), ?9) \
                          ELSE failed_last_ms END, \
                      first_seen_ms = MIN(first_seen_ms, excluded.first_seen_ms), \
                  last_seen_ms = MAX(last_seen_ms, excluded.last_seen_ms)",
@@ -2406,16 +2413,9 @@ fn write_streams(tx: &Connection, streams: &Streams<'_>, now_ms: i64) -> rusqlit
                     field.name,
                     field.declared,
                     field.suggested,
-                    field.present as i64,
-                    field.bools as i64,
-                    field.ints as i64,
-                    field.floats as i64,
-                    field.strings as i64,
-                    field.arrays as i64,
-                    field.objects as i64,
-                    field.failed as i64,
                     now_ms,
-                    field.times as i64,
+                    field.present as i64,
+                    field.failed as i64,
                     millis(DRIFT_WINDOW),
                 ],
             )?;
@@ -2445,12 +2445,12 @@ fn write_streams(tx: &Connection, streams: &Streams<'_>, now_ms: i64) -> rusqlit
             )?;
         }
         tx.execute(
-            "INSERT INTO stream_parsers (group_id, source, route, pipeline, step, rows, fields_dropped, \
+            "INSERT INTO stream_parsers (group_id, source, route, pipeline, step, fields_dropped, \
                  first_seen_ms, last_seen_ms, read_last_ms) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, CASE WHEN ?6 > 0 THEN ?8 END) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?7, ?8, ?8, CASE WHEN ?6 > 0 THEN ?8 END) \
              ON CONFLICT (group_id, source, route, pipeline, step) DO UPDATE SET \
-                 rows = rows + excluded.rows, fields_dropped = fields_dropped + excluded.fields_dropped, \
-                 read_last_ms = CASE WHEN excluded.rows > 0 THEN MAX(COALESCE(read_last_ms, 0), ?8) \
+                 fields_dropped = fields_dropped + excluded.fields_dropped, \
+                 read_last_ms = CASE WHEN ?6 > 0 THEN MAX(COALESCE(read_last_ms, 0), ?8) \
                      ELSE read_last_ms END, \
                  first_seen_ms = MIN(first_seen_ms, excluded.first_seen_ms), \
                  last_seen_ms = MAX(last_seen_ms, excluded.last_seen_ms)",
@@ -2597,7 +2597,7 @@ impl RegistryStore {
         let conn = self.conn.lock();
         let mut parsers: Vec<StoredParserShape> = conn
             .prepare(
-                "SELECT group_id, source, route, pipeline, step, rows, fields_dropped, first_seen_ms, last_seen_ms \
+                "SELECT group_id, source, route, pipeline, step, fields_dropped, first_seen_ms, last_seen_ms \
                  FROM stream_parsers ORDER BY group_id, source, route, pipeline, step",
             )?
             .query_map([], |row| {
@@ -2607,18 +2607,16 @@ impl RegistryStore {
                     route: row.get(2)?,
                     pipeline: row.get(3)?,
                     step: row.get(4)?,
-                    rows: row.get(5)?,
-                    fields_dropped: row.get(6)?,
-                    first_seen_ms: row.get(7)?,
-                    last_seen_ms: row.get(8)?,
+                    rows: 0,
+                    fields_dropped: row.get(5)?,
+                    first_seen_ms: row.get(6)?,
+                    last_seen_ms: row.get(7)?,
                     fields: Vec::new(),
                 })
             })?
             .collect::<Result<_, _>>()?;
         let mut fields = conn.prepare(
-            "SELECT field, declared, suggested, present, bools, ints, floats, strings, arrays, objects, failed, \
-                 first_seen_ms, last_seen_ms, times \
-             FROM stream_fields \
+            "SELECT field, declared, suggested, first_seen_ms, last_seen_ms FROM stream_fields \
              WHERE group_id = ?1 AND source = ?2 AND route = ?3 AND pipeline = ?4 AND step = ?5 \
              ORDER BY first_seen_ms, field",
         )?;
@@ -2631,17 +2629,17 @@ impl RegistryStore {
                             name: row.get(0)?,
                             declared: row.get(1)?,
                             suggested: row.get(2)?,
-                            present: row.get(3)?,
-                            bools: row.get(4)?,
-                            ints: row.get(5)?,
-                            floats: row.get(6)?,
-                            strings: row.get(7)?,
-                            arrays: row.get(8)?,
-                            objects: row.get(9)?,
-                            failed: row.get(10)?,
-                            first_seen_ms: row.get(11)?,
-                            last_seen_ms: row.get(12)?,
-                            times: row.get(13)?,
+                            present: 0,
+                            bools: 0,
+                            ints: 0,
+                            floats: 0,
+                            strings: 0,
+                            arrays: 0,
+                            objects: 0,
+                            failed: 0,
+                            first_seen_ms: row.get(3)?,
+                            last_seen_ms: row.get(4)?,
+                            times: 0,
                         })
                     },
                 )?
@@ -3101,6 +3099,110 @@ mod tests {
         let hec = &streams.unmatched[0];
         assert_eq!((hec.rows, hec.keys.len()), (3, 2));
         assert_eq!(hec.keys[0].rows, 2);
+    }
+
+    /// The count columns `stream_parsers` and `stream_fields` held before step 18.
+    const STREAM_TOTALS: [(&str, &str); 10] = [
+        ("stream_parsers", "rows"),
+        ("stream_fields", "present"),
+        ("stream_fields", "bools"),
+        ("stream_fields", "ints"),
+        ("stream_fields", "floats"),
+        ("stream_fields", "strings"),
+        ("stream_fields", "arrays"),
+        ("stream_fields", "objects"),
+        ("stream_fields", "failed"),
+        ("stream_fields", "times"),
+    ];
+
+    fn stream_totals_held(conn: &Connection) -> Vec<(&'static str, &'static str)> {
+        STREAM_TOTALS
+            .into_iter()
+            .filter(|(table, column)| {
+                conn.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+                    params![table, column],
+                    |row| row.get(0),
+                )
+                .unwrap()
+            })
+            .collect()
+    }
+
+    /// What a Parser read and what each of its fields held is counted in its day rows alone.
+    #[test]
+    fn a_parsers_counts_are_kept_in_its_day_rows_alone() {
+        let store = memory_store();
+        assert_eq!(stream_totals_held(&store.conn.lock()), []);
+        let report = declared_window(10, 2);
+        store.record_streams("prod", &report, true, None, 1_000).unwrap();
+        store.record_streams("prod", &report, true, None, 2_000).unwrap();
+        let streams = store.streams(0).unwrap();
+        let field = &streams.parsers[0].fields[0];
+        assert_eq!((streams.parsers[0].rows, field.present, field.failed), (20, 20, 4));
+    }
+
+    /// Step 18 drops the totals, and a store at step 17 reads its counts from its day rows as before, keeping the
+    /// columns that are not totals.
+    #[test]
+    fn a_file_from_step_17_keeps_its_streams_and_reads_their_counts_from_the_day_rows() {
+        let path = temp_path("step-17");
+        let now = 1_000;
+        {
+            let mut conn = Connection::open(&path).unwrap();
+            super::super::steps::upgrade_sqlite(&mut conn, "registry.db", &STEPS[..17]).unwrap();
+            conn.execute_batch(
+                "INSERT INTO stream_parsers (group_id, source, route, pipeline, step, rows, fields_dropped, \
+                     first_seen_ms, last_seen_ms, read_last_ms) \
+                 VALUES ('prod', 'hec', 'r', 'p', 's', 999, 3, 1000, 1000, 1000);
+                 INSERT INTO stream_fields (group_id, source, route, pipeline, step, field, declared, suggested, \
+                     present, bools, ints, floats, strings, arrays, objects, failed, times, first_seen_ms, \
+                     last_seen_ms, present_last_ms, failed_last_ms, failing_since_ms) \
+                 VALUES ('prod', 'hec', 'r', 'p', 's', 'ts', 1, 'datetime', 999, 0, 0, 0, 999, 0, 0, 999, 999, \
+                     1000, 1000, 1000, 1000, 1000);",
+            )
+            .unwrap();
+            let key: [&dyn rusqlite::ToSql; 5] = [&"prod", &"hec", &"r", &"p", &"s"];
+            add_to_day(&conn, "stream_parser_days", &key, &[("rows", 10)], now).unwrap();
+            let key: [&dyn rusqlite::ToSql; 6] = [&"prod", &"hec", &"r", &"p", &"s", &"ts"];
+            let counts = [
+                ("present", 10),
+                ("bools", 0),
+                ("ints", 0),
+                ("floats", 0),
+                ("strings", 10),
+                ("arrays", 0),
+                ("objects", 0),
+                ("failed", 2),
+                ("times", 4),
+            ];
+            add_to_day(&conn, "stream_field_days", &key, &counts, now).unwrap();
+        }
+        assert!(
+            !super::super::steps::is_additive(STEPS[17]),
+            "a dropped column is breaking"
+        );
+        let store = RegistryStore::open(&path).unwrap();
+        assert_eq!(stream_totals_held(&store.conn.lock()), []);
+        let streams = store.streams(0).unwrap();
+        let parser = &streams.parsers[0];
+        assert_eq!((parser.rows, parser.fields_dropped), (10, 3));
+        let field = &parser.fields[0];
+        assert_eq!(
+            (field.present, field.strings, field.failed, field.times),
+            (10, 10, 2, 4)
+        );
+        let declared = store.declared_fields().unwrap().remove(0);
+        assert_eq!(
+            (
+                declared.read_last_ms,
+                declared.present_last_ms,
+                declared.failing_since_ms
+            ),
+            (Some(1_000), Some(1_000), Some(1_000))
+        );
+        drop(store);
+        cleanup(&path);
     }
 
     /// A Parser's counts are those of the buckets a range reaches, across days: a field held only before it is left

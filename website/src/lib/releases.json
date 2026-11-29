@@ -6,81 +6,233 @@
       {
         "title": "Before you upgrade",
         "items": [
-          "File and HTTP destinations writing text as lines now write a backslash as `\\\\`, a newline as `\\n` and a carriage return as `\\r`, so a record's text no longer spans lines and an HTTP destination's backslashes are doubled. With newlines refused, a record holding a line break is refused instead. A source reads these lines back with framing `escapedLines`.",
-          "Workers and leaders: a 1.4.0 worker cannot report to a 1.3 leader, because it sends its heartbeats in zstd, which a 1.3 leader refuses. Upgrade the leader and its workers together.",
-          "Gzip `compressionLevel` in HTTP, OTLP and Log Analytics destinations, and in files that file and object destinations write: it now takes 0 to 3, default 1, where it took 1 to 9, default 6. A saved level above 3 becomes 3. Gzip output can be somewhat larger than before, for much less CPU. Set a level from 0 to 3 to choose one yourself. Gzip in Kafka destinations and Parquet files is unchanged: 1 to 9, default 6.",
-          "`queued.min.messages` in a Kafka source's properties: a config that sets it is refused, because smeltr now sets it from the source's `fetchBytes`. Remove it from the properties.",
-          "Scripts that unpack the release extras: the Linux files have `linux` in their names, such as `smeltr-image-linux.tar.gz` in place of `smeltr-image.tar.gz`. Update the names in the script.",
-          "Alerts and dashboards that match `4294967295` in the `function` label of `smeltr_rows_errored_total`: an exception raised while decoding a payload, before any step runs, now has the label `decode`. Match `decode` instead.",
-          "Samples and locked tests saved before 1.4.0: 1.4.0 cannot read them. The Samples page lists each such sample as a file it cannot read, and the Tests page leaves each such test out. Capture each sample and lock each test again after you upgrade.",
-          "Object, Delta and Iceberg destinations at zstd 20 to 22 (NDJSON, JSON, text or bytes files), or zstd Parquet with very many columns: at the default `bufferBytes` they are refused, because the buffer must now hold twice what one file's compression uses. Saving such a configuration is refused, and after the upgrade a worker refuses one already saved, so it runs nothing until it is fixed. Raise `bufferBytes` before you upgrade, or use zstd 19 or lower."
+          {
+            "text": "File and HTTP destinations writing text as lines now write a backslash as `\\\\`, a newline as `\\n` and a carriage return as `\\r`, so a record's text no longer spans lines and an HTTP destination's backslashes are doubled. With newlines refused, a record holding a line break is refused instead. A source reads these lines back with framing `escapedLines`.",
+            "prs": [1061]
+          },
+          {
+            "text": "Workers and leaders: a 1.4.0 worker cannot report to a 1.3 leader, because it sends its heartbeats in zstd, which a 1.3 leader refuses. Upgrade the leader and its workers together.",
+            "prs": [1051]
+          },
+          {
+            "text": "Gzip `compressionLevel` in HTTP, OTLP and Log Analytics destinations, and in files that file and object destinations write: it now takes 0 to 3, default 1, where it took 1 to 9, default 6. A saved level above 3 becomes 3. Gzip output can be somewhat larger than before, for much less CPU. Set a level from 0 to 3 to choose one yourself. Gzip in Kafka destinations and Parquet files is unchanged: 1 to 9, default 6.",
+            "prs": [1034]
+          },
+          {
+            "text": "`queued.min.messages` in a Kafka source's properties: a config that sets it is refused, because smeltr now sets it from the source's `fetchBytes`. Remove it from the properties.",
+            "prs": [1040]
+          },
+          {
+            "text": "Scripts that unpack the release extras: the Linux files have `linux` in their names, such as `smeltr-image-linux.tar.gz` in place of `smeltr-image.tar.gz`. Update the names in the script.",
+            "prs": [983]
+          },
+          {
+            "text": "Alerts and dashboards that match `4294967295` in the `function` label of `smeltr_rows_errored_total`: an exception raised while decoding a payload, before any step runs, now has the label `decode`. Match `decode` instead.",
+            "prs": [980, 1083]
+          },
+          {
+            "text": "Samples and locked tests saved before 1.4.0: 1.4.0 cannot read them. The Samples page lists each such sample as a file it cannot read, and the Tests page leaves each such test out. Capture each sample and lock each test again after you upgrade.",
+            "prs": [947]
+          },
+          {
+            "text": "Object, Delta and Iceberg destinations at zstd 20 to 22 (NDJSON, JSON, text or bytes files), or zstd Parquet with very many columns: at the default `bufferBytes` they are refused, because the buffer must now hold twice what one file's compression uses. Saving such a configuration is refused, and after the upgrade a worker refuses one already saved, so it runs nothing until it is fixed. Raise `bufferBytes` before you upgrade, or use zstd 19 or lower.",
+            "prs": [1073]
+          },
+          {
+            "text": "Rolling a leader back to 1.3: once 1.4.0 has opened the leader's `registry.db`, a 1.3 leader refuses to start with it. Before you upgrade, stop the leader and copy `registry.db` from its data directory. To roll back, put that copy back; what the registry recorded since the upgrade is lost.",
+            "prs": [1100]
+          },
+          {
+            "text": "HTTP receivers and HTTP API sources with `records` set to `array`, and Okta sources: a request's body, an answer or an Okta page is now one record, where each element of its array was one. Add a step that reads it with `json` and splits it with `unroll`. `records` and `recordsAt` are removed.",
+            "prs": [1062]
+          },
+          {
+            "text": "HTTP receivers and HTTP API sources with `records` set to `lines`: when the config loads, `framing` set to `lines` takes its place, and a blank line is now a record, as in every other source that reads lines. To drop blank lines, add a step `if (_raw == \"\") drop();`.",
+            "prs": [1062]
+          }
         ]
       },
       {
         "title": "Build pipelines",
         "items": [
-          "A collapsed step's card starts with its filter, written as `when <filter>:`. A long filter is cut short and shows whole on hover.",
-          "Steps can write, delete and rename fields under an object a source fills, such as an Avro or SQL struct, where they could only read them.",
-          "Lock a test from a dialog in the pipeline editor or in Route a sample, without leaving the page.",
-          "A locked test checks each field's type as well as its value, so a field whose type changed fails the test.",
-          "Rows that differ from the open test are marked, and the find box offers Differs from the test.",
-          "In the editor's Save or download menu, Save output as sample keeps only the fields and rows on screen, and Download output keeps every field."
+          {
+            "text": "A collapsed step's card starts with its filter, written as `when <filter>:`. A long filter is cut short and shows whole on hover.",
+            "prs": [961, 977]
+          },
+          {
+            "text": "Steps can write, delete and rename fields under an object a source fills, such as an Avro or SQL struct, where they could only read them.",
+            "prs": [937]
+          },
+          {
+            "text": "Lock a test from a dialog in the pipeline editor or in Route a sample, without leaving the page.",
+            "prs": [947]
+          },
+          {
+            "text": "A locked test checks each field's type as well as its value, so a field whose type changed fails the test.",
+            "prs": [947]
+          },
+          {
+            "text": "Rows that differ from the open test are marked, and the find box offers Differs from the test.",
+            "prs": [947]
+          },
+          {
+            "text": "In the editor's Save or download menu, Save output as sample keeps only the fields and rows on screen, and Download output keeps every field.",
+            "prs": [947]
+          }
         ]
       },
       {
         "title": "Sources and destinations",
         "items": [
-          "A file or HTTP destination writing text one record per line keeps each record on one line, with newlines escaped or refused, as it already did for bytes.",
-          "A Prometheus destination sends several requests at once, as many as its starting concurrency to begin with, and adapts from there. Its requests can now arrive out of order, so turn on the store's out-of-order window, or it may refuse a sample older than its series' newest.",
-          "An Elasticsearch receiver takes every `index` and `create` document as sent, including one that is not a JSON object, where it refused those.",
-          "OTLP and Prometheus remote_write destinations take `zoneUrls`, an address per zone, as Elasticsearch, Splunk HEC and HTTP destinations do. A worker in a listed zone sends there instead of `url`."
+          {
+            "text": "A file or HTTP destination writing text one record per line keeps each record on one line, with newlines escaped or refused, as it already did for bytes.",
+            "prs": [1061]
+          },
+          {
+            "text": "A Prometheus destination sends several requests at once, as many as its starting concurrency to begin with, and adapts from there. Its requests can now arrive out of order, so turn on the store's out-of-order window, or it may refuse a sample older than its series' newest.",
+            "prs": [1008]
+          },
+          {
+            "text": "An Elasticsearch receiver takes every `index` and `create` document as sent, including one that is not a JSON object, where it refused those.",
+            "prs": [1018]
+          },
+          {
+            "text": "Elasticsearch and Splunk HEC destinations can send each request gzipped: set `compression` to `gzip`, and optionally `compressionLevel` (0 to 3, default 1).",
+            "prs": [1041]
+          },
+          {
+            "text": "OTLP and Prometheus remote_write destinations take `zoneUrls`, an address per zone, as Elasticsearch, Splunk HEC and HTTP destinations do. A worker in a listed zone sends there instead of `url`.",
+            "prs": [1096]
+          },
+          {
+            "text": "The HTTP receiver and HTTP API source take `framing`, like the other sources that read bytes, such as `lines` for one record per line. Without it, a request's body or an answer is one record, which a pipeline reads with `json` and splits with `unroll`.",
+            "prs": [1062]
+          }
         ]
       },
       {
         "title": "Run a fleet",
         "items": [
-          "The release extras include the Windows binary's SBOM and CVE report.",
-          "A smeltr process ends when a thread it cannot run without fails, rather than running on without it, so whatever runs it can start it again. A leader's background task that fails starts again after 5 seconds."
+          {
+            "text": "The release extras include the Windows binary's SBOM and CVE report.",
+            "prs": [983]
+          },
+          {
+            "text": "A smeltr process ends when a thread it cannot run without fails, rather than running on without it, so whatever runs it can start it again. A leader's background task that fails starts again after 5 seconds.",
+            "prs": [972]
+          }
         ]
       },
       {
         "title": "Faster",
         "items": [
-          "Kafka sources and destinations use less CPU per record, and Kafka sources read on several threads keep their batches full.",
-          "Receivers gather small requests into larger batches, waiting at most 2 ms.",
-          "A pipeline with several routes builds each batch's source fields once for all of them.",
-          "A Kafka source now reads the records its brokers fetched in batches of up to 256, not one at a time.",
-          "Object sources and receivers decompress with ISA-L: gzip of 275-byte JSON log lines takes about 44% less CPU to decompress. Avro's deflate and Splunk S2S receivers' compressed data decompress with it too."
+          {
+            "text": "Kafka sources and destinations use less CPU per record, and Kafka sources read on several threads keep their batches full.",
+            "prs": [939, 941, 944, 993, 1014]
+          },
+          {
+            "text": "Receivers gather small requests into larger batches, waiting at most 2 ms.",
+            "prs": [950]
+          },
+          {
+            "text": "A pipeline with several routes builds each batch's source fields once for all of them.",
+            "prs": [1019]
+          },
+          {
+            "text": "A Kafka source now reads the records its brokers fetched in batches of up to 256, not one at a time.",
+            "prs": [1054]
+          },
+          {
+            "text": "Object sources and receivers decompress with ISA-L: gzip of 275-byte JSON log lines takes about 44% less CPU to decompress. Avro's deflate and Splunk S2S receivers' compressed data decompress with it too.",
+            "prs": [1086]
+          }
         ]
       }
     ],
     "fixes": [
       {
+        "title": "Run a fleet",
+        "items": [
+          {
+            "text": "After a worker moves to another group, its \"Worker silent\" and \"Worker group not deployed\" warnings name its new group. Before, they could name its old one, so \"Worker group not deployed\" could be raised for the old group, or missed for the new one.",
+            "prs": [1098]
+          }
+        ]
+      },
+      {
         "title": "Sources and destinations",
         "items": [
-          "A Kafka source keeps to its worker's memory limit with many brokers and lz4 or other compressed records. Its client asks each broker for a share of `fetchBytes` and bounds its queue by records as well as bytes, so 10 brokers no longer run a 4 GB worker out of memory.",
-          "On Linux, a worker now returns the memory that the Kafka, TLS and compression libraries free to the system; before, it kept that memory.",
-          "A file or object destination writing many files at once with heavy compression, such as zstd at a high level, no longer takes its worker past the worker's memory limit. It counts each open file's compression in `bufferBytes`, the file it is writing included, and when its buffer fills, it uploads the open file using the most memory, so some files come out smaller.",
-          "When a destination has no room, a batch's records wait with their pipelines' output, then go only to the destinations still owed them, without running the pipelines again.",
-          "A Prometheus remote_write 2.0 destination takes a 202 answer without counts as delivered, rather than stalling.",
-          "An object source holds at most about 365 MiB of what it reads ahead, its decompressors included, where it could hold about 1.8 GiB, so many large compressed objects no longer exceed the worker's memory.",
-          "An object source reads every frame of an lz4 object, where it read only the first, and skips skippable frames. It reads legacy lz4 objects, as `lz4 -l` writes them, and lz4 or zstd objects that start with a skippable frame, which it read as raw bytes.",
-          "A Splunk HEC destination with `endpoint` set to `event` sends a record's `_raw` as the event and its other fields as indexed fields, nested ones under dotted names. `_time`, `host`, `source` and `sourcetype` set those as before. It sent the whole record as the event, as JSON, with no indexed fields. A record with no `_raw`, or a blank one, is sent as the event `{}` with its fields.",
-          "A Kafka destination stays within its memory: the `bufferBytes` it sets, or its share of the worker's memory when it sets none. Before, it could hold up to about twice what it counted while its broker had not yet answered. One that sets `bufferBytes` now has fewer records waiting on the broker at a time, so a distant broker may need a larger `bufferBytes` to keep its throughput."
+          {
+            "text": "A Kafka source keeps to its worker's memory limit with many brokers and lz4 or other compressed records. Its client asks each broker for a share of `fetchBytes` and bounds its queue by records as well as bytes, so 10 brokers no longer run a 4 GB worker out of memory.",
+            "prs": [1040]
+          },
+          {
+            "text": "On Linux, a worker now returns the memory that the Kafka, TLS and compression libraries free to the system; before, it kept that memory.",
+            "prs": [1035]
+          },
+          {
+            "text": "A file or object destination writing many files at once with heavy compression, such as zstd at a high level, no longer takes its worker past the worker's memory limit. It counts each open file's compression in `bufferBytes`, the file it is writing included, and when its buffer fills, it uploads the open file using the most memory, so some files come out smaller.",
+            "prs": [1036, 1073]
+          },
+          {
+            "text": "When a destination has no room, a batch's records wait with their pipelines' output, then go only to the destinations still owed them, without running the pipelines again.",
+            "prs": [940, 1054]
+          },
+          {
+            "text": "A Prometheus remote_write 2.0 destination takes a 202 answer without counts as delivered, rather than stalling.",
+            "prs": [1031]
+          },
+          {
+            "text": "An object source holds at most about 365 MiB of what it reads ahead, its decompressors included, where it could hold about 1.8 GiB, so many large compressed objects no longer exceed the worker's memory.",
+            "prs": [1042]
+          },
+          {
+            "text": "An object source reads every frame of an lz4 object, where it read only the first, and skips skippable frames. It reads legacy lz4 objects, as `lz4 -l` writes them, and lz4 or zstd objects that start with a skippable frame, which it read as raw bytes.",
+            "prs": [1042]
+          },
+          {
+            "text": "A Splunk HEC destination with `endpoint` set to `event` sends a record's `_raw` as the event and its other fields as indexed fields, nested ones under dotted names. `_time`, `host`, `source` and `sourcetype` set those as before. It sent the whole record as the event, as JSON, with no indexed fields. A record with no `_raw`, or a blank one, is sent as the event `{}` with its fields.",
+            "prs": [1089]
+          },
+          {
+            "text": "A Kafka destination stays within its memory: the `bufferBytes` it sets, or its share of the worker's memory when it sets none. Before, it could hold up to about twice what it counted while its broker had not yet answered. One that sets `bufferBytes` now has fewer records waiting on the broker at a time, so a distant broker may need a larger `bufferBytes` to keep its throughput.",
+            "prs": [1097]
+          }
         ]
       },
       {
         "title": "Build pipelines",
         "items": [
-          "The sample chip shows its failing-test count while a test is open.",
-          "A menu stays inside the window when what opened it scrolls out of view.",
-          "On the Map, Escape in an open dialog closes only the dialog."
+          {
+            "text": "The sample chip shows its failing-test count while a test is open.",
+            "prs": [945]
+          },
+          {
+            "text": "A menu stays inside the window when what opened it scrolls out of view.",
+            "prs": [954]
+          },
+          {
+            "text": "On the Map, Escape in an open dialog closes only the dialog.",
+            "prs": [1060]
+          }
         ]
       },
       {
         "title": "Security",
         "items": [
-          "The parquet library is updated to 60.2.0 for RUSTSEC-2026-0595, which affects encrypted Parquet files. Smeltr does not write encrypted Parquet files."
+          {
+            "text": "The parquet library is updated to 60.2.0 for RUSTSEC-2026-0595, which affects encrypted Parquet files. Smeltr does not write encrypted Parquet files.",
+            "prs": [955]
+          }
+        ]
+      },
+      {
+        "title": "Run a fleet",
+        "items": [
+          {
+            "text": "On the Senders tab, a sender's Last 24 hours band is now judged over five minutes, as the band on the sender's own 24-hour chart is. A sender with too few rows to judge over five minutes shows no band on its row, where it showed one judged over 30 minutes or longer.",
+            "prs": [1101]
+          }
         ]
       }
     ]
@@ -100,25 +252,43 @@
       {
         "title": "Build pipelines",
         "items": [
-          "The pipeline editor runs a pipeline's tests when it opens and after each save. The sample menu marks each test Failing, Could not run or Passing. The Pipelines list counts each pipeline's tests, and the count opens them on the Tests tab.",
-          "Download a sample from the Samples page, or a pipeline's input or output from the editor's Save or download menu, as NDJSON, one record per line. Viewers can download too.",
-          "Schemas offer OCSF 1.10.0 in place of 1.9.0."
+          {
+            "text": "The pipeline editor runs a pipeline's tests when it opens and after each save. The sample menu marks each test Failing, Could not run or Passing. The Pipelines list counts each pipeline's tests, and the count opens them on the Tests tab."
+          },
+          {
+            "text": "Download a sample from the Samples page, or a pipeline's input or output from the editor's Save or download menu, as NDJSON, one record per line. Viewers can download too."
+          },
+          {
+            "text": "Schemas offer OCSF 1.10.0 in place of 1.9.0."
+          }
         ]
       },
       {
         "title": "Run a fleet",
         "items": [
-          "Suggested fields read production over a range you pick, 7 days to start. Status, Metrics and a source's Routes tab say what range their counts cover, and pick it with the same range picker.",
-          "Choosing a source's warning preset, or marking a span Normal or Outage, asks first and says what changes.",
-          "Admin › System › General has Check now, which looks for a newer release at once."
+          {
+            "text": "Suggested fields read production over a range you pick, 7 days to start. Status, Metrics and a source's Routes tab say what range their counts cover, and pick it with the same range picker."
+          },
+          {
+            "text": "Choosing a source's warning preset, or marking a span Normal or Outage, asks first and says what changes."
+          },
+          {
+            "text": "Admin › System › General has Check now, which looks for a newer release at once."
+          }
         ]
       },
       {
         "title": "Faster",
         "items": [
-          "Listing and running tests reads each directory of a commit once. With 2,000 tests, listing them fell from 3.7 s to 0.3 s, and running them from 19 s to 4.7 s.",
-          "An object source reads each object's size from its first GET rather than a HEAD first, so an object of one chunk or less takes one request.",
-          "A worker reads its own memory use in microseconds rather than about 20 ms at each report."
+          {
+            "text": "Listing and running tests reads each directory of a commit once. With 2,000 tests, listing them fell from 3.7 s to 0.3 s, and running them from 19 s to 4.7 s."
+          },
+          {
+            "text": "An object source reads each object's size from its first GET rather than a HEAD first, so an object of one chunk or less takes one request."
+          },
+          {
+            "text": "A worker reads its own memory use in microseconds rather than about 20 ms at each report."
+          }
         ]
       }
     ],
@@ -126,22 +296,34 @@
       {
         "title": "Sources and destinations",
         "items": [
-          "A worker writing objects no longer grows past its container's memory limit and gets killed. When its memory use passes what smeltr planned for it, it hands freed memory back to the system at once.",
-          "A syslog or HTTP receiver that refuses a sender's certificate lets the sender read the refusal, rather than resetting the connection."
+          {
+            "text": "A worker writing objects no longer grows past its container's memory limit and gets killed. When its memory use passes what smeltr planned for it, it hands freed memory back to the system at once."
+          },
+          {
+            "text": "A syslog or HTTP receiver that refuses a sender's certificate lets the sender read the refusal, rather than resetting the connection."
+          }
         ]
       },
       {
         "title": "Build pipelines",
         "items": [
-          "Moving a source or destination to another area and back leaves the branch with nothing to deploy."
+          {
+            "text": "Moving a source or destination to another area and back leaves the branch with nothing to deploy."
+          }
         ]
       },
       {
         "title": "Security",
         "items": [
-          "The url library is updated to 2.5.9, which fixes RUSTSEC-2026-0592.",
-          "Kafka sources and destinations use librdkafka 2.16.0.",
-          "The CVE report in the extras lists each target and its count, even when it finds none. 1.3.0's CVE report was empty."
+          {
+            "text": "The url library is updated to 2.5.9, which fixes RUSTSEC-2026-0592."
+          },
+          {
+            "text": "Kafka sources and destinations use librdkafka 2.16.0."
+          },
+          {
+            "text": "The CVE report in the extras lists each target and its count, even when it finds none. 1.3.0's CVE report was empty."
+          }
         ]
       }
     ]
@@ -176,57 +358,99 @@
       {
         "title": "Before you upgrade",
         "items": [
-          "`rest(o)` is now `undeclared(o)`. A pipeline that calls `rest` does not compile on 1.3.0. Upgrade the leader, rename `rest` to `undeclared` and deploy, then upgrade the workers: until they are upgraded, a 1.2 worker keeps running what it has.",
-          "A CSV column name with a dot makes a path: `sub.rule` is the field `rule` in the object `sub`. To keep such a name one key, set `splitDots: false`.",
-          "A row from a syslog receiver has `__source.type` `socketReceiver`, where it was `syslogReceiver`. Change any step that tests for the old value.",
-          "`/api/cluster` is gone. Read the heartbeats from `/api/health`, the workers from `/api/workers` and the groups from `/api/worker-groups`."
+          {
+            "text": "`rest(o)` is now `undeclared(o)`. A pipeline that calls `rest` does not compile on 1.3.0. Upgrade the leader, rename `rest` to `undeclared` and deploy, then upgrade the workers: until they are upgraded, a 1.2 worker keeps running what it has."
+          },
+          {
+            "text": "A CSV column name with a dot makes a path: `sub.rule` is the field `rule` in the object `sub`. To keep such a name one key, set `splitDots: false`."
+          },
+          {
+            "text": "A row from a syslog receiver has `__source.type` `socketReceiver`, where it was `syslogReceiver`. Change any step that tests for the old value."
+          },
+          {
+            "text": "`/api/cluster` is gone. Read the heartbeats from `/api/health`, the workers from `/api/workers` and the groups from `/api/worker-groups`."
+          }
         ]
       },
       {
         "title": "Build pipelines",
         "items": [
-          "Drag a step into or out of an If's branches, at any depth. ↑ and ↓ move a step through an If's then and else and out past it.",
-          "The sample menu in the pipeline editor and in Route a sample lists the tests that run there above the samples. Choosing a test shows its sample with the fields and rows it checks.",
-          "Each list's row actions, Move to…, Export and Delete, are in one ⋯ menu. A route card's ⋯ moves every route on it.",
-          "The change review page shows an added or removed step one part per line, lined up, and a Lookup step names its table."
+          {
+            "text": "Drag a step into or out of an If's branches, at any depth. ↑ and ↓ move a step through an If's then and else and out past it."
+          },
+          {
+            "text": "The sample menu in the pipeline editor and in Route a sample lists the tests that run there above the samples. Choosing a test shows its sample with the fields and rows it checks."
+          },
+          {
+            "text": "Each list's row actions, Move to…, Export and Delete, are in one ⋯ menu. A route card's ⋯ moves every route on it."
+          },
+          {
+            "text": "The change review page shows an added or removed step one part per line, lined up, and a Lookup step names its table."
+          }
         ]
       },
       {
         "title": "Smeltr language",
         "items": [
-          "`declared(o)` gives an object's declared fields, and `undeclared(o)` its other fields.",
-          "`$ = e` works inside an `if`, a loop or a `try` when every key `e` may hold is known.",
-          "A parser may write a `__` field the engine does not use, as an Eval may. Writing `__live` warns that it drops each row where it is false, and that a Drop step is the way to drop rows."
+          {
+            "text": "`declared(o)` gives an object's declared fields, and `undeclared(o)` its other fields."
+          },
+          {
+            "text": "`$ = e` works inside an `if`, a loop or a `try` when every key `e` may hold is known."
+          },
+          {
+            "text": "A parser may write a `__` field the engine does not use, as an Eval may. Writing `__live` warns that it drops each row where it is false, and that a Drop step is the way to drop rows."
+          }
         ]
       },
       {
         "title": "Sources",
         "items": [
-          "A syslog receiver is a socket receiver with `framing: \"syslog\"`. A saved `syslogReceiver` is read as one, and the GUI still calls it Syslog receiver.",
-          "A receiver buffers into its share of the worker's memory, where it stopped at 64 MiB."
+          {
+            "text": "A syslog receiver is a socket receiver with `framing: \"syslog\"`. A saved `syslogReceiver` is read as one, and the GUI still calls it Syslog receiver."
+          },
+          {
+            "text": "A receiver buffers into its share of the worker's memory, where it stopped at 64 MiB."
+          }
         ]
       },
       {
         "title": "Destinations",
         "items": [
-          "Set a destination's compression level with `compressionLevel`: gzip 1 to 9 (default 6), zstd 1 to 22 (default 3), and Kafka's lz4 0 to 12."
+          {
+            "text": "Set a destination's compression level with `compressionLevel`: gzip 1 to 9 (default 6), zstd 1 to 22 (default 3), and Kafka's lz4 0 to 12."
+          }
         ]
       },
       {
         "title": "Run a fleet",
         "items": [
-          "Pointing at a warning on a source's History chart says why it began: the width whose rows fell below its range, or how long no row came. It draws that width's rows and range over the chart.",
-          "A worker that cannot confirm that a stopped deployment is gone exits after `exit_after_blocked_secs` (default 600), so Kubernetes, systemd or Docker starts it again.",
-          "Neither a leader's nor a worker's host needs Git: the leader serves, packs and pushes its configuration repository itself."
+          {
+            "text": "Pointing at a warning on a source's History chart says why it began: the width whose rows fell below its range, or how long no row came. It draws that width's rows and range over the chart."
+          },
+          {
+            "text": "A worker that cannot confirm that a stopped deployment is gone exits after `exit_after_blocked_secs` (default 600), so Kubernetes, systemd or Docker starts it again."
+          },
+          {
+            "text": "Neither a leader's nor a worker's host needs Git: the leader serves, packs and pushes its configuration repository itself."
+          }
         ]
       },
       {
         "title": "Teams",
         "items": [
-          "Editors and deployers can lock tests.",
-          "A deployer can roll back a deploy when they are a deployer in each area the rollback changes.",
-          "Someone who is not an administrator starts in their first group, not in shared.",
-          "Viewers read the logs of the groups they view."
+          {
+            "text": "Editors and deployers can lock tests."
+          },
+          {
+            "text": "A deployer can roll back a deploy when they are a deployer in each area the rollback changes."
+          },
+          {
+            "text": "Someone who is not an administrator starts in their first group, not in shared."
+          },
+          {
+            "text": "Viewers read the logs of the groups they view."
+          }
         ]
       }
     ],
@@ -234,35 +458,63 @@
       {
         "title": "Build pipelines",
         "items": [
-          "Lock again opens on the fields the test checks that the rows still hold, and on its rows.",
-          "Tests, Samples, Pipelines, Secrets and Certificates fit a phone: each row wraps, with its actions at the end.",
-          "The records pane no longer stops short of the agent panel, leaving a gap as tall as the panel."
+          {
+            "text": "Lock again opens on the fields the test checks that the rows still hold, and on its rows."
+          },
+          {
+            "text": "Tests, Samples, Pipelines, Secrets and Certificates fit a phone: each row wraps, with its actions at the end."
+          },
+          {
+            "text": "The records pane no longer stops short of the agent panel, leaving a gap as tall as the panel."
+          }
         ]
       },
       {
         "title": "Sources and destinations",
         "items": [
-          "A GCS bucket and an Azure container name are checked by their cloud's naming rule, as S3's already was, and every store name is trimmed.",
-          "The queue, slice and in-flight limits of a source whose records are typed (OTLP, Prometheus) count what each record's arrays and objects hold, so they hold what they say.",
-          "When one upload of a commit failed or hung, the files that had landed were neither committed nor deleted, and their rows came again on the retry. The commit now fails whole and leaves no file behind, so the retry writes each row once."
+          {
+            "text": "A GCS bucket and an Azure container name are checked by their cloud's naming rule, as S3's already was, and every store name is trimmed."
+          },
+          {
+            "text": "The queue, slice and in-flight limits of a source whose records are typed (OTLP, Prometheus) count what each record's arrays and objects hold, so they hold what they say."
+          },
+          {
+            "text": "When one upload of a commit failed or hung, the files that had landed were neither committed nor deleted, and their rows came again on the retry. The commit now fails whole and leaves no file behind, so the retry writes each row once."
+          }
         ]
       },
       {
         "title": "Run a fleet",
         "items": [
-          "Under load, a warning could end and start again at once, so a source showed two warnings for one drop.",
-          "Hovering a warning no longer stretches the warning icon in the chart's legend.",
-          "The status pages list a group a rollback brought back, though main has since deleted it.",
-          "History shows Roll back, Deploy this and Release only to someone who may use them."
+          {
+            "text": "Under load, a warning could end and start again at once, so a source showed two warnings for one drop."
+          },
+          {
+            "text": "Hovering a warning no longer stretches the warning icon in the chart's legend."
+          },
+          {
+            "text": "The status pages list a group a rollback brought back, though main has since deleted it."
+          },
+          {
+            "text": "History shows Roll back, Deploy this and Release only to someone who may use them."
+          }
         ]
       },
       {
         "title": "Security",
         "items": [
-          "The image holds no shell, git, curl or OpenSSL, and Trivy finds no known CVEs in it.",
-          "Kafka's TLS and SASL go through AWS-LC's FIPS module, as the rest of smeltr's cryptography does.",
-          "Revoking sessions, abandoning a certificate switch or rotation, and disconnecting the Git remote each ask first.",
-          "A capture's audit row names the secrets and certificates it lent its workers, and every address its source connects to."
+          {
+            "text": "The image holds no shell, git, curl or OpenSSL, and Trivy finds no known CVEs in it."
+          },
+          {
+            "text": "Kafka's TLS and SASL go through AWS-LC's FIPS module, as the rest of smeltr's cryptography does."
+          },
+          {
+            "text": "Revoking sessions, abandoning a certificate switch or rotation, and disconnecting the Git remote each ask first."
+          },
+          {
+            "text": "A capture's audit row names the secrets and certificates it lent its workers, and every address its source connects to."
+          }
         ]
       }
     ]
@@ -275,15 +527,23 @@
       {
         "title": "Sources and destinations",
         "items": [
-          "A Kafka source or destination that signs in over Kerberos (GSSAPI) gets its ticket from the keytab itself, so it works in the image, which has no `kinit`. Smeltr renews the ticket while the source or destination runs. One worker signs in as one Kerberos principal. With no keytab set, Smeltr uses the ticket `KRB5CCNAME` names.",
-          "A Kafka source or destination that sets `sasl.kerberos.min.time.before.relogin` is refused when it is saved or deployed: Smeltr renews the ticket itself."
+          {
+            "text": "A Kafka source or destination that signs in over Kerberos (GSSAPI) gets its ticket from the keytab itself, so it works in the image, which has no `kinit`. Smeltr renews the ticket while the source or destination runs. One worker signs in as one Kerberos principal. With no keytab set, Smeltr uses the ticket `KRB5CCNAME` names."
+          },
+          {
+            "text": "A Kafka source or destination that sets `sasl.kerberos.min.time.before.relogin` is refused when it is saved or deployed: Smeltr renews the ticket itself."
+          }
         ]
       },
       {
         "title": "Security",
         "items": [
-          "Alert email now uses lettre 0.11.24, the SMTP library, which fixes six advisories (RUSTSEC-2026-0560 to 0565).",
-          "The image includes the krb5-libs package that fixes 14 high and 5 medium CVEs."
+          {
+            "text": "Alert email now uses lettre 0.11.24, the SMTP library, which fixes six advisories (RUSTSEC-2026-0560 to 0565)."
+          },
+          {
+            "text": "The image includes the krb5-libs package that fixes 14 high and 5 medium CVEs."
+          }
         ]
       }
     ]
@@ -318,29 +578,55 @@
       {
         "title": "Build pipelines",
         "items": [
-          "The sample menu lists the capture the leader holds beside the saved samples, marked \"not saved\". Route a sample can route it too.",
-          "Duplicate a source or destination from its row's menu.",
-          "The change review page shows a changed step one part per line, and a change to a route's delivery says which destinations it gained or lost.",
-          "A destination setting a row can override carries a mark after its label. An Elasticsearch destination's ID field names the field each document's ID is read from, and wins over the pipeline's `__destination.id`."
+          {
+            "text": "The sample menu lists the capture the leader holds beside the saved samples, marked \"not saved\". Route a sample can route it too."
+          },
+          {
+            "text": "Duplicate a source or destination from its row's menu."
+          },
+          {
+            "text": "The change review page shows a changed step one part per line, and a change to a route's delivery says which destinations it gained or lost."
+          },
+          {
+            "text": "A destination setting a row can override carries a mark after its label. An Elasticsearch destination's ID field names the field each document's ID is read from, and wins over the pipeline's `__destination.id`."
+          }
         ]
       },
       {
         "title": "Smeltr language",
         "items": [
-          "A grok capture nothing declares takes its pattern's type: INT and POSINT give i64, NUMBER gives f64, and HTTPDATE, SYSLOGTIMESTAMP and TIMESTAMP_ISO8601 give datetime. A parsed field you don't declare takes its type from the schemas your pipeline produces. A field you declare keeps your type. A pipeline that read these fields as strings now reads numbers and datetimes.",
-          "A dotted field in an object type is a path: `{a.b: i64}` is `{a: {b: i64}}`. A quoted name stays one key.",
-          "`parseTime` reads more ISO 8601 forms, such as a comma before the fraction and the basic format `20231114T221305Z`, and `%y` reads a two-digit year. Auto-detect never guesses a two-digit year."
+          {
+            "text": "A grok capture nothing declares takes its pattern's type: INT and POSINT give i64, NUMBER gives f64, and HTTPDATE, SYSLOGTIMESTAMP and TIMESTAMP_ISO8601 give datetime. A parsed field you don't declare takes its type from the schemas your pipeline produces. A field you declare keeps your type. A pipeline that read these fields as strings now reads numbers and datetimes."
+          },
+          {
+            "text": "A dotted field in an object type is a path: `{a.b: i64}` is `{a: {b: i64}}`. A quoted name stays one key."
+          },
+          {
+            "text": "`parseTime` reads more ISO 8601 forms, such as a comma before the fraction and the basic format `20231114T221305Z`, and `%y` reads a two-digit year. Auto-detect never guesses a two-digit year."
+          }
         ]
       },
       {
         "title": "Run a fleet",
         "items": [
-          "A source is judged at four widths, from five minutes to a day, and by how long its quiet spells usually last. A source whose weekdays differ is judged against days of its kind.",
-          "A new source is judged at the four widths once its rows reach back a week, and each time of day once it has three days of its kind there. By its quiet spells it is judged once it has been watched four weeks.",
-          "The Status page totals each source, pipeline, route and destination under its chart, sorted by any column.",
-          "A source reading above its normal is info, not a warning.",
-          "The Map can widen an object's panel across the page.",
-          "Every page names a route by its source and pipeline, not its id. Where a route leaves smeltr, its id stays and its name goes beside it: an exception's `routeName`, a capture's `__destination.routeName`, and the `route_name` label on every metric with a `route` label."
+          {
+            "text": "A source is judged at four widths, from five minutes to a day, and by how long its quiet spells usually last. A source whose weekdays differ is judged against days of its kind."
+          },
+          {
+            "text": "A new source is judged at the four widths once its rows reach back a week, and each time of day once it has three days of its kind there. By its quiet spells it is judged once it has been watched four weeks."
+          },
+          {
+            "text": "The Status page totals each source, pipeline, route and destination under its chart, sorted by any column."
+          },
+          {
+            "text": "A source reading above its normal is info, not a warning."
+          },
+          {
+            "text": "The Map can widen an object's panel across the page."
+          },
+          {
+            "text": "Every page names a route by its source and pipeline, not its id. Where a route leaves smeltr, its id stays and its name goes beside it: an exception's `routeName`, a capture's `__destination.routeName`, and the `route_name` label on every metric with a `route` label."
+          }
         ]
       }
     ],
@@ -348,40 +634,78 @@
       {
         "title": "Build pipelines",
         "items": [
-          "Rows a Drop step drops take no later step, so they no longer raise exceptions or show in the preview.",
-          "A new route starts with no pipeline and no destination, and Save waits until its source and pipeline are chosen.",
-          "Lock this as a test waits until the pipeline's edits are saved.",
-          "Lock again on a failing test opens the test's sample in the pipeline editor, or in Route a sample for an end-to-end test, where you choose the fields and rows to lock, as for a new lock. A test whose fields were renamed no longer locks the old names as absent.",
-          "A new pipeline takes a name no other pipeline has.",
-          "Export, Import and a Call step show pipelines by name, not by id.",
-          "A datetime format with no specifier is refused.",
-          "A Lookup or parser step can write under an object an earlier step holds."
+          {
+            "text": "Rows a Drop step drops take no later step, so they no longer raise exceptions or show in the preview."
+          },
+          {
+            "text": "A new route starts with no pipeline and no destination, and Save waits until its source and pipeline are chosen."
+          },
+          {
+            "text": "Lock this as a test waits until the pipeline's edits are saved."
+          },
+          {
+            "text": "Lock again on a failing test opens the test's sample in the pipeline editor, or in Route a sample for an end-to-end test, where you choose the fields and rows to lock, as for a new lock. A test whose fields were renamed no longer locks the old names as absent."
+          },
+          {
+            "text": "A new pipeline takes a name no other pipeline has."
+          },
+          {
+            "text": "Export, Import and a Call step show pipelines by name, not by id."
+          },
+          {
+            "text": "A datetime format with no specifier is refused."
+          },
+          {
+            "text": "A Lookup or parser step can write under an object an earlier step holds."
+          }
         ]
       },
       {
         "title": "Sources",
         "items": [
-          "Kafka lag counts from the read position, so a destination holding a file open no longer shows as lag climbing.",
-          "A busy source behind an object store destination keeps reading while the destination's file is open.",
-          "A metrics source no longer loses counts at a batch's cap or across a redeploy."
+          {
+            "text": "Kafka lag counts from the read position, so a destination holding a file open no longer shows as lag climbing."
+          },
+          {
+            "text": "A busy source behind an object store destination keeps reading while the destination's file is open."
+          },
+          {
+            "text": "A metrics source no longer loses counts at a batch's cap or across a redeploy."
+          }
         ]
       },
       {
         "title": "Run a fleet",
         "items": [
-          "Status counts rows out when a destination acknowledges them, so a destination that is down no longer looks like it keeps up.",
-          "Each route's and pipeline's rows are counted once per batch, however often the batch is retried.",
-          "A deploy no longer waits out the full 30-second drain when a destination holds a batch.",
-          "A host name that does not resolve is named in the exception.",
-          "The leader's own worker reaches its leader by the certificate's name on any port, and a browser on the host can sign in at the published port.",
-          "A failed update check is logged at info and raises no issue.",
-          "A viewer's pages, and an editor's review form, no longer show permission exceptions."
+          {
+            "text": "Status counts rows out when a destination acknowledges them, so a destination that is down no longer looks like it keeps up."
+          },
+          {
+            "text": "Each route's and pipeline's rows are counted once per batch, however often the batch is retried."
+          },
+          {
+            "text": "A deploy no longer waits out the full 30-second drain when a destination holds a batch."
+          },
+          {
+            "text": "A host name that does not resolve is named in the exception."
+          },
+          {
+            "text": "The leader's own worker reaches its leader by the certificate's name on any port, and a browser on the host can sign in at the published port."
+          },
+          {
+            "text": "A failed update check is logged at info and raises no issue."
+          },
+          {
+            "text": "A viewer's pages, and an editor's review form, no longer show permission exceptions."
+          }
         ]
       },
       {
         "title": "Security",
         "items": [
-          "SQLite 3.54.1 (RUSTSEC-2026-0459), zlib in libz-sys 1.1.33 (RUSTSEC-2026-0544) and russh 0.65.1 (CVE-2026-128087, CVE-2026-128088)."
+          {
+            "text": "SQLite 3.54.1 (RUSTSEC-2026-0459), zlib in libz-sys 1.1.33 (RUSTSEC-2026-0544) and russh 0.65.1 (CVE-2026-128087, CVE-2026-128088)."
+          }
         ]
       }
     ]
@@ -416,59 +740,115 @@
       {
         "title": "Build pipelines",
         "items": [
-          "A new pipeline can propose a parser for Cisco ASA and FTD lines, which the new Grok pattern `CISCOASALINE` reads.",
-          "Add schema offers OCSF 1.3.0 beside 1.9.0, since Amazon Security Lake reads 1.3. It also offers a schema for the records of one OpenTelemetry signal, as an OTLP receiver gives them and the OTLP destination sends them.",
-          "Export a pipeline as a zip, with its tests and samples, and the routes, sources and destinations that run it if you choose, and import it on another leader. Untick any object you do not want to export or import. An import lets you keep or rename each object whose id is already taken there, and matches each secret and certificate it names to one there.",
-          "Save the output rows on screen as a sample. While the editor runs over a capture you have not saved, you can save that input as a sample too.",
-          "A viewer can read samples, run previews, start captures, and run the pipeline editor over a capture without saving it. Saving or deleting a sample and running tests still need an editor."
+          {
+            "text": "A new pipeline can propose a parser for Cisco ASA and FTD lines, which the new Grok pattern `CISCOASALINE` reads."
+          },
+          {
+            "text": "Add schema offers OCSF 1.3.0 beside 1.9.0, since Amazon Security Lake reads 1.3. It also offers a schema for the records of one OpenTelemetry signal, as an OTLP receiver gives them and the OTLP destination sends them."
+          },
+          {
+            "text": "Export a pipeline as a zip, with its tests and samples, and the routes, sources and destinations that run it if you choose, and import it on another leader. Untick any object you do not want to export or import. An import lets you keep or rename each object whose id is already taken there, and matches each secret and certificate it names to one there."
+          },
+          {
+            "text": "Save the output rows on screen as a sample. While the editor runs over a capture you have not saved, you can save that input as a sample too."
+          },
+          {
+            "text": "A viewer can read samples, run previews, start captures, and run the pipeline editor over a capture without saving it. Saving or deleting a sample and running tests still need an editor."
+          }
         ]
       },
       {
         "title": "Smeltr language",
         "items": [
-          "`formatTime` writes a datetime as text in a `parseTime` format.",
-          "`readInt`, `readFloat`, `readBytes` and `unpack` read binary messages, and `writeInt`, `writeFloat` and `pack` write them. `indexOf`, `lastIndexOf` and `includes` find a byte or a run of bytes.",
-          "`indexOf`, `lastIndexOf` and `includes` take a starting position, as they do in JavaScript, and arrays gain `lastIndexOf`."
+          {
+            "text": "`formatTime` writes a datetime as text in a `parseTime` format."
+          },
+          {
+            "text": "`readInt`, `readFloat`, `readBytes` and `unpack` read binary messages, and `writeInt`, `writeFloat` and `pack` write them. `indexOf`, `lastIndexOf` and `includes` find a byte or a run of bytes."
+          },
+          {
+            "text": "`indexOf`, `lastIndexOf` and `includes` take a starting position, as they do in JavaScript, and arrays gain `lastIndexOf`."
+          }
         ]
       },
       {
         "title": "Sources",
         "items": [
-          "A socket receiver takes what senders send in a protocol of their own, over TCP, TLS or UDP: lines, length-prefixed binary messages, or messages of a fixed size.",
-          "The object store sources can read an object's records by a length prefix or a fixed size, as well as by lines.",
-          "A receiver under TLS can admit senders by their certificate's fingerprint, whoever issued it. With trusted authorities set, it can limit admission to certificates issued to the host names it lists (RFC 5425).",
-          "Capture as sent, under Advanced on a receiver's capture, keeps what its senders wrote before any framing, with each sender's address, and downloads as NDJSON."
+          {
+            "text": "A socket receiver takes what senders send in a protocol of their own, over TCP, TLS or UDP: lines, length-prefixed binary messages, or messages of a fixed size."
+          },
+          {
+            "text": "The object store sources can read an object's records by a length prefix or a fixed size, as well as by lines."
+          },
+          {
+            "text": "A receiver under TLS can admit senders by their certificate's fingerprint, whoever issued it. With trusted authorities set, it can limit admission to certificates issued to the host names it lists (RFC 5425)."
+          },
+          {
+            "text": "Capture as sent, under Advanced on a receiver's capture, keeps what its senders wrote before any framing, with each sender's address, and downloads as NDJSON."
+          }
         ]
       },
       {
         "title": "Destinations",
         "items": [
-          "An OTLP destination sends logs, metrics or traces as OTLP/HTTP protobuf to any OTLP endpoint.",
-          "The S3 destination's page shows how to write to an Amazon Security Lake custom source, with each record filed under its own `eventDay`."
+          {
+            "text": "An OTLP destination sends logs, metrics or traces as OTLP/HTTP protobuf to any OTLP endpoint."
+          },
+          {
+            "text": "The S3 destination's page shows how to write to an Amazon Security Lake custom source, with each record filed under its own `eventDay`."
+          }
         ]
       },
       {
         "title": "Run a fleet",
         "items": [
-          "A deployment that stops or is replaced first delivers what it holds, waiting up to 30 seconds. Each destination writes its open files at once instead of at its interval. Each receiver stops taking new data and passes on the records it already took. The receivers that take requests (HTTP, HEC, OTLP, Prometheus, Elasticsearch) answer 503, so their senders try again; S2S and Syslog over TCP stop reading; Syslog over UDP drops what arrives and counts it.",
-          "Set log levels for the whole fleet in Admin › System › Logging: a default level, and overrides for a class, a class and one type, or a service. Each worker takes a change at its next heartbeat, with no restart. `SMELTR_LOG_LEVEL` is now the level a process starts at, until the leader's levels reach it.",
-          "Each log line has a class, a type and a service, and Status → Logs filters by each.",
-          "The log records when each issue began and cleared, as class `status`, types `began` and `cleared`, whether or not anyone has the Issues page open.",
-          "An editor can lower a Rows below or above normal warning to info, or reset a source's history so its normal is learned again from then on.",
-          "On a 10-second or 1-minute chart, the expected band comes from how far the source's rate swung at that resolution on past days.",
-          "The Map places each pipeline and destination beside what it connects to, so fewer lines cross, and stacks sources or destinations only when their names share a prefix.",
-          "Every disabled button says why it is disabled when you point at it or press it.",
-          "The leader's log now names, for each capture, what the workers were asked to read."
+          {
+            "text": "A deployment that stops or is replaced first delivers what it holds, waiting up to 30 seconds. Each destination writes its open files at once instead of at its interval. Each receiver stops taking new data and passes on the records it already took. The receivers that take requests (HTTP, HEC, OTLP, Prometheus, Elasticsearch) answer 503, so their senders try again; S2S and Syslog over TCP stop reading; Syslog over UDP drops what arrives and counts it."
+          },
+          {
+            "text": "Set log levels for the whole fleet in Admin › System › Logging: a default level, and overrides for a class, a class and one type, or a service. Each worker takes a change at its next heartbeat, with no restart. `SMELTR_LOG_LEVEL` is now the level a process starts at, until the leader's levels reach it."
+          },
+          {
+            "text": "Each log line has a class, a type and a service, and Status → Logs filters by each."
+          },
+          {
+            "text": "The log records when each issue began and cleared, as class `status`, types `began` and `cleared`, whether or not anyone has the Issues page open."
+          },
+          {
+            "text": "An editor can lower a Rows below or above normal warning to info, or reset a source's history so its normal is learned again from then on."
+          },
+          {
+            "text": "On a 10-second or 1-minute chart, the expected band comes from how far the source's rate swung at that resolution on past days."
+          },
+          {
+            "text": "The Map places each pipeline and destination beside what it connects to, so fewer lines cross, and stacks sources or destinations only when their names share a prefix."
+          },
+          {
+            "text": "Every disabled button says why it is disabled when you point at it or press it."
+          },
+          {
+            "text": "The leader's log now names, for each capture, what the workers were asked to read."
+          }
         ]
       },
       {
         "title": "Agent",
         "items": [
-          "Once a conversation outgrows the model's context, the agent can read back its older turns, by a range of turns or a search.",
-          "For a model that writes no summary itself, the leader asks it for one once a conversation gets long, even in the middle of a turn.",
-          "When the agent runs out of rounds of requests in a turn, it tells you where it stopped.",
-          "The agent can read the capture you have open, the models it can pick from and the warning metrics, and can create a key.",
-          "The Agent page opens from the agent panel, and the menu under a person's name no longer lists it."
+          {
+            "text": "Once a conversation outgrows the model's context, the agent can read back its older turns, by a range of turns or a search."
+          },
+          {
+            "text": "For a model that writes no summary itself, the leader asks it for one once a conversation gets long, even in the middle of a turn."
+          },
+          {
+            "text": "When the agent runs out of rounds of requests in a turn, it tells you where it stopped."
+          },
+          {
+            "text": "The agent can read the capture you have open, the models it can pick from and the warning metrics, and can create a key."
+          },
+          {
+            "text": "The Agent page opens from the agent panel, and the menu under a person's name no longer lists it."
+          }
         ]
       }
     ],
@@ -476,61 +856,111 @@
       {
         "title": "Build pipelines",
         "items": [
-          "A new pipeline proposes a parser for a capture only when the parser reads 99% of its records.",
-          "Every saved sample deploys, whether or not a test names it.",
-          "The pipeline editor opens each pipeline on its own sample when you move from one pipeline to another."
+          {
+            "text": "A new pipeline proposes a parser for a capture only when the parser reads 99% of its records."
+          },
+          {
+            "text": "Every saved sample deploys, whether or not a test names it."
+          },
+          {
+            "text": "The pipeline editor opens each pipeline on its own sample when you move from one pipeline to another."
+          }
         ]
       },
       {
         "title": "Smeltr language",
         "items": [
-          "`true`, `false` and `null` before a dot are values: `true.toString()` no longer looks for a field named `true.toString`.",
-          "A variable first set to `null` or `[]` refuses a later write that cannot blend with the writes before it: `let l = []; l = \"s\";` no longer compiles.",
-          "A float result that is infinite or not a number is null, with an Overflow or NaN exception, as an integer that overflows is. A float literal too large to hold, such as `1e400`, does not compile."
+          {
+            "text": "`true`, `false` and `null` before a dot are values: `true.toString()` no longer looks for a field named `true.toString`."
+          },
+          {
+            "text": "A variable first set to `null` or `[]` refuses a later write that cannot blend with the writes before it: `let l = []; l = \"s\";` no longer compiles."
+          },
+          {
+            "text": "A float result that is infinite or not a number is null, with an Overflow or NaN exception, as an integer that overflows is. A float literal too large to hold, such as `1e400`, does not compile."
+          }
         ]
       },
       {
         "title": "Sources",
         "items": [
-          "A syslog receiver with a line breaker keeps every whole message it holds when a sender over TLS hangs up without closing TLS.",
-          "An HTTP, HEC, OTLP, Prometheus or Elasticsearch receiver answers a request as soon as it has received it, so its sender is not held while a destination writes its file. Receivers already deployed change too when the worker is upgraded. A worker that crashes loses the records its receivers answered but had not yet delivered. To answer only after every destination has the records, as before, turn on `answerAfterDelivery`.",
-          "A worker raises its open-file limit to the most its host allows when it starts, and its receivers share the connections over TCP that the limit leaves room for, after what the worker keeps for its destinations and files. When they hold that many, a new connection takes the place of the one idle longest on any receiver, if that one has been idle a minute. Otherwise the new one is closed. The Cluster page shows how many connections each worker may hold. `maxConnections` caps one receiver's connections. `maxConnectionsPerSender` caps one address's connections, and `idleTimeoutSecs` closes idle ones. An HTTP, HEC, OTLP, Prometheus or Elasticsearch receiver also closes an HTTP/1 connection that sends no request for 30 seconds, so a sender that keeps its connection open between requests opens a new one.",
-          "A syslog message larger than its receiver's message size is cut to that size and the connection reads on; before, the connection was closed. A larger datagram is cut too, where it was dropped. Every receiver takes messages or requests of at least 2048 bytes, and a saved size below that runs at 2048."
+          {
+            "text": "A syslog receiver with a line breaker keeps every whole message it holds when a sender over TLS hangs up without closing TLS."
+          },
+          {
+            "text": "An HTTP, HEC, OTLP, Prometheus or Elasticsearch receiver answers a request as soon as it has received it, so its sender is not held while a destination writes its file. Receivers already deployed change too when the worker is upgraded. A worker that crashes loses the records its receivers answered but had not yet delivered. To answer only after every destination has the records, as before, turn on `answerAfterDelivery`."
+          },
+          {
+            "text": "A worker raises its open-file limit to the most its host allows when it starts, and its receivers share the connections over TCP that the limit leaves room for, after what the worker keeps for its destinations and files. When they hold that many, a new connection takes the place of the one idle longest on any receiver, if that one has been idle a minute. Otherwise the new one is closed. The Cluster page shows how many connections each worker may hold. `maxConnections` caps one receiver's connections. `maxConnectionsPerSender` caps one address's connections, and `idleTimeoutSecs` closes idle ones. An HTTP, HEC, OTLP, Prometheus or Elasticsearch receiver also closes an HTTP/1 connection that sends no request for 30 seconds, so a sender that keeps its connection open between requests opens a new one."
+          },
+          {
+            "text": "A syslog message larger than its receiver's message size is cut to that size and the connection reads on; before, the connection was closed. A larger datagram is cut too, where it was dropped. Every receiver takes messages or requests of at least 2048 bytes, and a saved size below that runs at 2048."
+          }
         ]
       },
       {
         "title": "Destinations",
         "items": [
-          "Object store and table destinations write their files every five minutes unless set otherwise, where it was every minute; destinations already deployed change too when the worker is upgraded. A table destination's file interval can be up to an hour, where it was 240 seconds."
+          {
+            "text": "Object store and table destinations write their files every five minutes unless set otherwise, where it was every minute; destinations already deployed change too when the worker is upgraded. A table destination's file interval can be up to an hour, where it was 240 seconds."
+          }
         ]
       },
       {
         "title": "Run a fleet",
         "items": [
-          "A source's normal is learned only from times no warning about it held, so an outage no longer lowers it.",
-          "Lag climbing is judged on the highest lag of each five minutes, over thirty minutes, so it no longer raises and clears with each commit.",
-          "On Windows, a leader listening on `[::]` takes IPv4 too.",
-          "The leader sets how often its workers report, with `SMELTR_LEADER_HEARTBEAT_INTERVAL_MS`. A worker's own heartbeat interval does nothing now, and a worker that sets it in its file says at start that it can be removed.",
-          "Furthest from normal on the Status page ranks sources against the normal their warnings use.",
-          "The leader keeps working after an internal error part way through a request, where it used to fail later requests until it restarted.",
-          "The Map names each source and destination card by its type, as the Sources and Destinations pages do, where a syslog receiver read as HTTP.",
-          "A viewer can read the warning metrics for the worker groups it views; before, that needed an administrator."
+          {
+            "text": "A source's normal is learned only from times no warning about it held, so an outage no longer lowers it."
+          },
+          {
+            "text": "Lag climbing is judged on the highest lag of each five minutes, over thirty minutes, so it no longer raises and clears with each commit."
+          },
+          {
+            "text": "On Windows, a leader listening on `[::]` takes IPv4 too."
+          },
+          {
+            "text": "The leader sets how often its workers report, with `SMELTR_LEADER_HEARTBEAT_INTERVAL_MS`. A worker's own heartbeat interval does nothing now, and a worker that sets it in its file says at start that it can be removed."
+          },
+          {
+            "text": "Furthest from normal on the Status page ranks sources against the normal their warnings use."
+          },
+          {
+            "text": "The leader keeps working after an internal error part way through a request, where it used to fail later requests until it restarted."
+          },
+          {
+            "text": "The Map names each source and destination card by its type, as the Sources and Destinations pages do, where a syslog receiver read as HTTP."
+          },
+          {
+            "text": "A viewer can read the warning metrics for the worker groups it views; before, that needed an administrator."
+          }
         ]
       },
       {
         "title": "Agent",
         "items": [
-          "Agent permissions keep \"as every area\" after Save; before, the area showed nothing.",
-          "Switching quickly between conversations no longer leaves the one you left on screen.",
-          "The agent panel's conversation list is disabled when there is no conversation to pick."
+          {
+            "text": "Agent permissions keep \"as every area\" after Save; before, the area showed nothing."
+          },
+          {
+            "text": "Switching quickly between conversations no longer leaves the one you left on screen."
+          },
+          {
+            "text": "The agent panel's conversation list is disabled when there is no conversation to pick."
+          }
         ]
       },
       {
         "title": "Security",
         "items": [
-          "A leader serving a stand-in certificate can rotate away from it; before, every rotation was refused until a restart, which did not help.",
-          "The update check sends the leader's operating system and CPU architecture beside its version.",
-          "The container image leaves out expat, which smeltr does not use."
+          {
+            "text": "A leader serving a stand-in certificate can rotate away from it; before, every rotation was refused until a restart, which did not help."
+          },
+          {
+            "text": "The update check sends the leader's operating system and CPU architecture beside its version."
+          },
+          {
+            "text": "The container image leaves out expat, which smeltr does not use."
+          }
         ]
       }
     ]
@@ -575,53 +1005,97 @@
       {
         "title": "Build pipelines",
         "items": [
-          "A pipeline editor that previews every step on sample records captured from a live source, as you type.",
-          "Steps: Parser (JSON, CSV, Key/value and Regex/Grok), Eval, Code, Drop, Rename, Remove, Lookup, Unroll, Call, If and Comment.",
-          "A CSV or Key/value Parser can leave out the columns or pairs it does not need and send the shorter line on in the same format. A skipped CSV column stays as an empty column; a skipped pair is gone.",
-          "Lock a preview as a test, and see after each save whether every test still gives its result.",
-          "Schemas: read ECS, OCSF, JSON Schema or a CSV of fields, see what a pipeline produces against them, and export an Elasticsearch mapping."
+          {
+            "text": "A pipeline editor that previews every step on sample records captured from a live source, as you type."
+          },
+          {
+            "text": "Steps: Parser (JSON, CSV, Key/value and Regex/Grok), Eval, Code, Drop, Rename, Remove, Lookup, Unroll, Call, If and Comment."
+          },
+          {
+            "text": "A CSV or Key/value Parser can leave out the columns or pairs it does not need and send the shorter line on in the same format. A skipped CSV column stays as an empty column; a skipped pair is gone."
+          },
+          {
+            "text": "Lock a preview as a test, and see after each save whether every test still gives its result."
+          },
+          {
+            "text": "Schemas: read ECS, OCSF, JSON Schema or a CSV of fields, see what a pipeline produces against them, and export an Elasticsearch mapping."
+          }
         ]
       },
       {
         "title": "Smeltr language",
         "items": [
-          "A typed, JavaScript-like language, compiled to run on whole columns, not row by row.",
-          "A standard library for text, numbers, times, addresses, URLs, user agents and hashes."
+          {
+            "text": "A typed, JavaScript-like language, compiled to run on whole columns, not row by row."
+          },
+          {
+            "text": "A standard library for text, numbers, times, addresses, URLs, user agents and hashes."
+          }
         ]
       },
       {
         "title": "Sources",
         "items": [
-          "Kafka and Event Hubs, with Avro read through a schema registry.",
-          "Object stores: S3 with SQS, Azure Blob with a queue, GCS with Pub/Sub, and listings of S3, GCS, Azure Blob and SFTP.",
-          "Receivers: HTTP, Splunk HEC and S2S, OTLP, Prometheus remote_write, syslog and the Elasticsearch Bulk API.",
-          "HTTP APIs, Okta's System Log, PostgreSQL and MySQL."
+          {
+            "text": "Kafka and Event Hubs, with Avro read through a schema registry."
+          },
+          {
+            "text": "Object stores: S3 with SQS, Azure Blob with a queue, GCS with Pub/Sub, and listings of S3, GCS, Azure Blob and SFTP."
+          },
+          {
+            "text": "Receivers: HTTP, Splunk HEC and S2S, OTLP, Prometheus remote_write, syslog and the Elasticsearch Bulk API."
+          },
+          {
+            "text": "HTTP APIs, Okta's System Log, PostgreSQL and MySQL."
+          }
         ]
       },
       {
         "title": "Destinations",
         "items": [
-          "Elasticsearch, Splunk HEC, HTTP, Prometheus remote_write and a Log Analytics workspace.",
-          "Kafka and Event Hubs, as JSON or Avro.",
-          "Object stores and SFTP as JSON, CSV, Avro or Parquet, and Apache Iceberg and Delta Lake tables."
+          {
+            "text": "Elasticsearch, Splunk HEC, HTTP, Prometheus remote_write and a Log Analytics workspace."
+          },
+          {
+            "text": "Kafka and Event Hubs, as JSON or Avro."
+          },
+          {
+            "text": "Object stores and SFTP as JSON, CSV, Avro or Parquet, and Apache Iceberg and Delta Lake tables."
+          }
         ]
       },
       {
         "title": "Run a fleet",
         "items": [
-          "One leader manages any number of workers in groups. Every change is a Git commit you review and deploy, and roll back.",
-          "A map of sources, pipelines and destinations, with volume, lag and warnings.",
-          "A worker runs each deployment in a process it can end, so a deployment that hangs or will not stop never keeps it from taking the next one.",
-          "Each worker sizes itself to its memory.",
-          "The leader tells you when a newer release is out."
+          {
+            "text": "One leader manages any number of workers in groups. Every change is a Git commit you review and deploy, and roll back."
+          },
+          {
+            "text": "A map of sources, pipelines and destinations, with volume, lag and warnings."
+          },
+          {
+            "text": "A worker runs each deployment in a process it can end, so a deployment that hangs or will not stop never keeps it from taking the next one."
+          },
+          {
+            "text": "Each worker sizes itself to its memory."
+          },
+          {
+            "text": "The leader tells you when a newer release is out."
+          }
         ]
       },
       {
         "title": "Security",
         "items": [
-          "Local, OIDC and key accounts, with roles per area. A key account is one a script calls the API as.",
-          "Workers enroll with a code and talk to the leader over mutual TLS. Certificates can come from ACME.",
-          "Credentials are kept encrypted in the leader, by name and version."
+          {
+            "text": "Local, OIDC and key accounts, with roles per area. A key account is one a script calls the API as."
+          },
+          {
+            "text": "Workers enroll with a code and talk to the leader over mutual TLS. Certificates can come from ACME."
+          },
+          {
+            "text": "Credentials are kept encrypted in the leader, by name and version."
+          }
         ]
       }
     ]

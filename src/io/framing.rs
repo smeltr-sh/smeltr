@@ -132,6 +132,11 @@ impl Framed {
         self.records.is_empty()
     }
 
+    /// How many payloads it holds.
+    pub(super) fn len(&self) -> usize {
+        self.records.len()
+    }
+
     /// What its payloads hold, as the inbox counts them.
     pub(super) fn size(&self) -> usize {
         self.records.size()
@@ -160,6 +165,89 @@ impl Framed {
             .into_iter()
             .map(|p| String::from_utf8(p).unwrap())
             .collect()
+    }
+}
+
+/// The payloads framed from `body`, the whole of a stream. Err says why it is unreadable, before any payload is
+/// handed on.
+pub(super) fn frame_whole(framing: Framing, max: usize, body: Vec<u8>) -> Result<Framed, String> {
+    let mut framer = Framer::holding(framing, max, body);
+    let mut framed = Framed::default();
+    let cut = framer.cut_whole(&mut framed).and_then(|()| framer.finish(&mut framed));
+    unreadable(cut)?;
+    Ok(framed)
+}
+
+/// Why a stream framed to its end is unreadable: a frame refused, or a frame it ends partway through, whose bytes
+/// `cut` counts.
+pub(super) fn unreadable(cut: Result<usize, Malformed>) -> Result<(), String> {
+    match cut {
+        Err(malformed) => Err(format!("{}, at byte {}", malformed.what, malformed.at)),
+        Ok(0) => Ok(()),
+        Ok(partial) => Err(format!("it ends partway through a record, {partial} bytes of it")),
+    }
+}
+
+/// A body held whole, its payloads framed one at a time as each is taken: the body is held once, never beside a copy
+/// of every payload.
+pub(crate) struct Body {
+    framer: Framer,
+    ended: bool,
+    /// What the body's end framed and is not yet handed out, last first.
+    last: Vec<Vec<u8>>,
+}
+
+impl std::fmt::Debug for Body {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Body")
+            .field("held", &self.held())
+            .field("ended", &self.ended)
+            .finish()
+    }
+}
+
+impl Body {
+    /// The payloads of `body`, framed by `framing`, none over `max` bytes. Err says why the body is unreadable: it is
+    /// framed to its end once first, so a body that is not what `framing` reads hands out no payload at all.
+    pub(crate) fn new(framing: Framing, max: usize, body: Vec<u8>) -> Result<Body, String> {
+        let mut check = Framer::holding(framing.clone(), max, body);
+        let mut one = Framed::default();
+        let cut = loop {
+            match check.cut_one(&mut one) {
+                Ok(true) => drop(one.records.pop()),
+                Ok(false) => break check.finish(&mut one),
+                Err(malformed) => break Err(malformed),
+            }
+        };
+        unreadable(cut)?;
+        Ok(Body {
+            framer: Framer::holding(framing, max, check.held),
+            ended: false,
+            last: Vec::new(),
+        })
+    }
+
+    /// The next payload, or `None` once there are none left.
+    pub(crate) fn next_payload(&mut self) -> Option<Vec<u8>> {
+        if !self.ended {
+            let mut one = Framed::default();
+            // The same bytes framed the same way to their end already, so this framing cannot fail.
+            if self.framer.cut_one(&mut one).expect("a body framed whole once") {
+                return one.records.pop().map(|(payload, _)| payload);
+            }
+            self.ended = true;
+            // The end can frame several: a line breaker's match held back until more arrives, then what follows it.
+            self.framer.finish(&mut one).expect("a body framed whole once");
+            while let Some((payload, _)) = one.records.pop() {
+                self.last.push(payload);
+            }
+        }
+        self.last.pop()
+    }
+
+    /// The bytes it holds: all of the body, until it is dropped.
+    pub(crate) fn held(&self) -> usize {
+        self.framer.held.len()
     }
 }
 
@@ -263,6 +351,14 @@ impl Framer {
         Framer::truncating(framing, max, false)
     }
 
+    /// A framer that holds `body`, the whole of a stream, and refuses a frame over `max` bytes. It holds the body
+    /// as given, never a copy.
+    fn holding(framing: Framing, max: usize, body: Vec<u8>) -> Framer {
+        let mut framer = Framer::refusing(framing, max);
+        framer.held = body;
+        framer
+    }
+
     fn truncating(framing: Framing, max: usize, truncates: bool) -> Framer {
         let (cuts, line_breaker) = match framing {
             Framing::Lines => (Cuts::Lines { escaped: false }, None),
@@ -345,6 +441,20 @@ impl Framer {
         }
     }
 
+    /// Frames until one frame is added to `framed`, which holds none. `false` when all it holds is a frame not yet whole.
+    fn cut_one(&mut self, framed: &mut Framed) -> Result<bool, Malformed> {
+        while framed.is_empty() {
+            if !self.discard() {
+                return Ok(false);
+            }
+            let frame = self.frame()?;
+            if !self.take(frame, framed)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Adds a whole frame to `framed` and moves past it. `false` for a partial frame, which stays held. A frame over
     /// the largest is refused where the framer does not truncate.
     fn take(&mut self, frame: Frame, framed: &mut Framed) -> Result<bool, Malformed> {
@@ -381,10 +491,10 @@ impl Framer {
         }
     }
 
-    /// Whether a frame of nothing but whitespace is no frame: a syslog message and a line breaker's event, as Splunk
-    /// skips one. A line, a counted frame and an object are what was sent, blank or not.
+    /// Whether this framing drops a frame of nothing but whitespace: syslog messages, a line breaker's events (as
+    /// Splunk's are) and an `object` do. A line or a counted frame is what was sent, blank or not.
     fn skips_blanks(&self) -> bool {
-        matches!(self.cuts, Cuts::Syslog | Cuts::Breaks)
+        matches!(self.cuts, Cuts::Syslog | Cuts::Breaks | Cuts::Object)
     }
 
     /// Moves past what it holds of a truncated frame's rest. `false` while all it holds is that rest.
@@ -439,9 +549,8 @@ impl Framer {
             Cuts::Syslog if matches!(self.held.get(self.cut), Some(b'1'..=b'9')) => Ok(self.held.len() - self.cut),
             Cuts::Syslog | Cuts::Lines { .. } | Cuts::Breaks => {
                 if self.cut < self.held.len() {
-                    // Grown as any push is, which `growth` tells before.
-                    self.push(b"\n");
-                    let frame = self.line(self.cut);
+                    // The last line, which no line end ends, framed where it is: a line end pushed on could copy all held.
+                    let frame = self.line_ending(self.cut, self.held.len(), self.held.len());
                     self.take(frame, framed)?;
                 }
                 Ok(0)
@@ -626,8 +735,11 @@ impl Framer {
         let Some(lf) = self.held[start..].iter().position(|&b| b == b'\n') else {
             return Frame::Partial;
         };
-        let next = start + lf + 1;
-        let mut end = start + lf;
+        self.line_ending(start, start + lf, start + lf + 1)
+    }
+
+    /// The line `start..end`, the next starting at `next`, a `\r` that ends it dropped.
+    fn line_ending(&self, start: usize, mut end: usize, next: usize) -> Frame {
         if end > start && self.held[end - 1] == b'\r' {
             end -= 1;
         }
@@ -683,14 +795,17 @@ impl Framer {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn a_last_line_grows_its_framer_by_what_growth_says() {
+    fn a_last_line_grows_its_framer_by_nothing() {
         let mut framer = Framer::refusing(Framing::Lines, 1000);
         for _ in 0..10 {
             framer.push(&[b'x'; 100]);
         }
-        let grows = framer.growth(1);
         framer.finish(&mut Framed::default()).unwrap();
-        assert_eq!(framer.capacity(), 1000 + grows, "a pushed newline doubles to 2000");
+        assert_eq!(
+            framer.capacity(),
+            1000,
+            "a newline pushed on would double the framer's 1000 bytes to 2000"
+        );
     }
     use super::*;
 
@@ -1081,10 +1196,25 @@ mod tests {
     }
 
     #[test]
+    fn the_last_line_is_framed_where_it_is_held() {
+        let body = b"a\nb\r".to_vec();
+        let mut framer = Framer::holding(Framing::Lines, MAX, body);
+        let mut framed = Framed::default();
+        framer.cut_whole(&mut framed).unwrap();
+        assert_eq!(framer.finish(&mut framed).unwrap(), 0);
+        assert_eq!(framer.held.len(), 4, "nothing pushed onto what it holds");
+        assert_eq!(framed.payloads(), [b"a".to_vec(), b"b".to_vec()]);
+    }
+
+    #[test]
     fn an_object_is_one_frame_and_one_over_the_largest_is_truncated() {
         let (cut, _) = frames_however_split(&Framing::Object, b"a\nb\n").unwrap();
         assert_eq!(cut, [b"a\nb\n".to_vec()]);
         assert_eq!(frames(&Framing::Object, b"", &[]).unwrap(), (vec![], 0));
+        assert_eq!(
+            frames_however_split(&Framing::Object, b" \r\n\t ").unwrap(),
+            (vec![], 0)
+        );
         let mut framer = Framer::new(Framing::Object, MAX);
         framer.push(&[b'x'; MAX + 1]);
         let mut framed = Framed::default();
@@ -1098,5 +1228,12 @@ mod tests {
         let framing = Framing::LineBreaker(line_breaker(r"(\x00)"));
         let (cut, partial) = frames_however_split(&framing, b"5 abcdef\x00 \x00g").unwrap();
         assert_eq!((cut, partial), (vec![b"5 abcdef".to_vec(), b"g".to_vec()], 0));
+    }
+    #[test]
+    fn a_body_hands_out_every_payload_its_end_frames() {
+        // The break before the last event is found only once the end shows nothing more follows it.
+        let mut body = Body::new(Framing::LineBreaker(line_breaker(r"(\n)\d")), MAX, b"a\n1".to_vec()).unwrap();
+        let payloads: Vec<_> = std::iter::from_fn(|| body.next_payload()).collect();
+        assert_eq!(payloads, [b"a".to_vec(), b"1".to_vec()]);
     }
 }
