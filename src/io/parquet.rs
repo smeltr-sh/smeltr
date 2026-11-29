@@ -1418,9 +1418,42 @@ pub fn write<'a>(rows: impl IntoIterator<Item = &'a Columns>, codec: Compression
     let Some(first) = rows.peek() else {
         return Vec::new();
     };
-    let mut writer = FileWriter::on(first.chunk.batch.schema(), &codec.into());
+    // The chunk's own names, but each `OTHER_KEYS` column under the name the default setting gives it.
+    let named = Arc::new(ArrowSchema::new(default_names(first.chunk.batch.schema_ref().fields())));
+    let mut writer = FileWriter {
+        written: Some(named.clone()),
+        ..FileWriter::on(named, &codec.into())
+    };
     writer.write(rows);
     writer.finish().0
+}
+
+/// `fields`, at any depth, with each `OTHER_KEYS` field named `OtherKeys::COLUMN`.
+fn default_names(fields: &Fields) -> Fields {
+    fn renamed(ty: &Arrow) -> Arrow {
+        match ty {
+            Arrow::Struct(children) => Arrow::Struct(default_names(children)),
+            Arrow::List(element) => Arrow::List(Arc::new(
+                element.as_ref().clone().with_data_type(renamed(element.data_type())),
+            )),
+            other => other.clone(),
+        }
+    }
+    (fields.iter())
+        .map(|f| {
+            let name = if f.name() == OTHER_KEYS {
+                OtherKeys::COLUMN
+            } else {
+                f.name().as_str()
+            };
+            Arc::new(
+                f.as_ref()
+                    .clone()
+                    .with_name(name)
+                    .with_data_type(renamed(f.data_type())),
+            )
+        })
+        .collect()
 }
 
 fn node(ty: &DataType, path: &str) -> Result<Node, String> {

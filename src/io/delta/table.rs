@@ -41,7 +41,7 @@ use crate::io::files::{
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{DeltaDestinationConfig, DestinationConfig, Records, UnityCatalogTable};
 use crate::io::table::{
-    Kind, Literal, ROW_GROUP_BYTES, column_at, column_stats, iso_date, one_record, read, url_encode,
+    Kind, Literal, ROW_GROUP_BYTES, column_at, column_stats, in_chunk, iso_date, one_record, read, url_encode,
 };
 use crate::io::vended::Vended;
 use crate::io::{IoError, OwnedRecord, objects, parquet};
@@ -416,8 +416,12 @@ impl DeltaCommitter {
 
     /// The partitioner of the record's rows, by the table's partition columns.
     fn partitioner(&self) -> Result<DeltaPartitioner, String> {
+        let in_chunk = (self.partitions.iter())
+            .map(|p| in_chunk(&self.record, &self.other_keys, std::slice::from_ref(&p.name)).remove(0))
+            .collect();
         Ok(DeltaPartitioner {
             columns: self.partitions.clone(),
+            in_chunk,
             defaults: self.partition_defaults()?,
             unpartitioned_key_bytes: self.root.key(&format!("{}.parquet", "0".repeat(32))).len(),
         })
@@ -800,7 +804,7 @@ fn create(record: &DataType, other_keys: &OtherKeys, partition_by: &[String]) ->
     if let Some(why) = schema::refused_column(&evolution.schema) {
         return Err(why);
     }
-    parquet::Schema::new(record)?;
+    parquet::Schema::route(record)?.with_other_keys(other_keys)?;
     let protocol = Protocol {
         min_reader_version: 1,
         min_writer_version: 2,
@@ -980,6 +984,8 @@ fn uri_path(path: &str) -> String {
 /// it, an empty string for null.
 struct DeltaPartitioner {
     columns: Vec<PartitionColumn>,
+    /// The name each of `columns` has in a row's chunk (`table::in_chunk`).
+    in_chunk: Vec<String>,
     /// The value each of `columns` takes in a row that does not write it.
     defaults: Vec<Option<Literal>>,
     /// The length of a data file's key with no partition directories.
@@ -1003,8 +1009,8 @@ impl Partitioner for DeltaPartitioner {
         let at = columns.row as usize;
         let mut path = Vec::with_capacity(self.columns.len());
         let mut values = Vec::with_capacity(self.columns.len());
-        for (column, default) in self.columns.iter().zip(&self.defaults) {
-            let names = [column.name.clone()];
+        for ((column, default), in_chunk) in self.columns.iter().zip(&self.defaults).zip(&self.in_chunk) {
+            let names = [in_chunk.clone()];
             let value = match column_at(batch, &names, at)? {
                 Some(c) => read(&c, at, &column.kind, &names)?,
                 None => default.clone(),
@@ -1624,6 +1630,18 @@ mod tests {
         assert_eq!(committer.partitions[0].physical, "host");
         assert_eq!(committer.written, committer.arrow);
         assert!(table.commit(1).is_none());
+    }
+
+    /// A record that declares the default other keys column's name creates its table when its other keys are
+    /// written under another name, or dropped.
+    #[test]
+    fn a_record_declaring_rest_creates_its_table_when_its_other_keys_go_elsewhere() {
+        let record = DataType::Struct(vec![("rest".into(), DataType::Str)], true);
+        for other_keys in [OtherKeys::Drop, OtherKeys::Column("extra".into())] {
+            let table = Table::new();
+            table.open_with(&record, &[], &other_keys).unwrap();
+            assert!(table.commit(0).is_some(), "{other_keys:?}");
+        }
     }
 
     #[test]
@@ -2635,6 +2653,7 @@ mod tests {
         let columns = partition_columns(&metadata(&schema, &[], &by), &schema).unwrap();
         let partitioner = DeltaPartitioner {
             defaults: vec![None; columns.len()],
+            in_chunk: columns.iter().map(|c| c.name.clone()).collect(),
             columns: columns.clone(),
             unpartitioned_key_bytes: 0,
         };
@@ -2703,6 +2722,7 @@ mod tests {
 
         let near_full = DeltaPartitioner {
             defaults: vec![None; columns.len()],
+            in_chunk: columns.iter().map(|c| c.name.clone()).collect(),
             columns,
             unpartitioned_key_bytes: 1000,
         };
@@ -2711,6 +2731,7 @@ mod tests {
 
         let unpartitioned = DeltaPartitioner {
             columns: Vec::new(),
+            in_chunk: Vec::new(),
             defaults: Vec::new(),
             unpartitioned_key_bytes: 0,
         }

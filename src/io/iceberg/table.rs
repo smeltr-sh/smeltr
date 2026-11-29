@@ -123,7 +123,8 @@ fn assemble(
     runtime: Arc<tokio::runtime::Runtime>,
 ) -> Result<FileDestination, IoError> {
     let refused = |why: String| IoError::transient(format!("iceberg table {}: {why}", config.table));
-    let partitioner = TablePartitioner::new(&committer.spec, &committer.schema).map_err(refused)?;
+    let partitioner = (TablePartitioner::new(&committer.spec, &committer.schema).map_err(refused)?)
+        .reading(record, &config.other_keys);
     let settings = WriteSettings::of(&committer.metadata.properties, config);
     let committer = Arc::new(Mutex::new(committer));
     let format = match config.other_keys {

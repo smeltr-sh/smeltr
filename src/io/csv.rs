@@ -176,7 +176,7 @@ impl Cells<'_> {
                 _ => {
                     self.separate();
                     if let Some(v) = v {
-                        leaf_cell(ty, v, &path, self.now, self.out)?;
+                        leaf_cell(ty, v, &path, self.now, self.other_keys, self.out)?;
                     }
                 }
             }
@@ -197,8 +197,16 @@ impl Cells<'_> {
     }
 }
 
-/// The cell of a leaf of type `ty` that holds `value`.
-fn leaf_cell(ty: &DataType, value: RowValue, path: &str, now: i64, out: &mut Vec<u8>) -> Result<(), String> {
+/// The cell of a leaf of type `ty` that holds `value`. An open struct inside it writes its other keys when
+/// `other_keys` says so.
+fn leaf_cell(
+    ty: &DataType,
+    value: RowValue,
+    path: &str,
+    now: i64,
+    other_keys: bool,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
     match ty {
         DataType::Null => {}
         DataType::Str => match text(value, path, now)?.as_ref() {
@@ -207,7 +215,7 @@ fn leaf_cell(ty: &DataType, value: RowValue, path: &str, now: i64, out: &mut Vec
         },
         DataType::Variant | DataType::Array(_) => {
             let mut json = Vec::new();
-            write_json(ty, value, path, now, &mut json)?;
+            write_json(ty, value, path, now, other_keys, &mut json)?;
             write_cell(&json, out);
         }
         // A number, a time, `true` or base64 holds nothing a cell quotes, and a time or base64 sheds JSON's.
@@ -258,8 +266,15 @@ fn scalar(ty: &DataType, value: RowValue, path: &str, now: i64) -> Result<Scalar
 }
 
 /// `value` as JSON of type `ty`, each value converted as a leaf's is. A null field of a struct is left out, as the JSON
-/// writer leaves it.
-fn write_json(ty: &DataType, value: RowValue, path: &str, now: i64, out: &mut Vec<u8>) -> Result<(), String> {
+/// writer leaves it. An open struct's other keys join its members when `other_keys` says so.
+fn write_json(
+    ty: &DataType,
+    value: RowValue,
+    path: &str,
+    now: i64,
+    other_keys: bool,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
     if value.is_null() {
         out.extend_from_slice(b"null");
         return Ok(());
@@ -279,7 +294,7 @@ fn write_json(ty: &DataType, value: RowValue, path: &str, now: i64, out: &mut Ve
                 if i > 0 {
                     out.push(b',');
                 }
-                write_json(element, item, &format!("{path}[{i}]"), now, out)?;
+                write_json(element, item, &format!("{path}[{i}]"), now, other_keys, out)?;
             }
             out.push(b']');
         }
@@ -301,10 +316,13 @@ fn write_json(ty: &DataType, value: RowValue, path: &str, now: i64, out: &mut Ve
                 }
                 write_json_string(name.as_bytes(), out);
                 out.push(b':');
-                write_json(t, v, &at(path, name), now, out)?;
+                write_json(t, v, &at(path, name), now, other_keys, out)?;
             }
             // The unclaimed keys join the struct's own members.
-            if *open && let Some(rest) = unclaimed_json(&members, |key| fields.iter().any(|(name, _)| name == key)) {
+            if *open
+                && other_keys
+                && let Some(rest) = unclaimed_json(&members, |key| fields.iter().any(|(name, _)| name == key))
+            {
                 if !first {
                     out.push(b',');
                 }
@@ -369,6 +387,19 @@ mod tests {
         assert_eq!(header(&record, &OtherKeys::default()), "n,o.a,o.rest,rest\n");
         assert_eq!(header(&record, &OtherKeys::Column("x".into())), "n,o.a,o.x,x\n");
         assert_eq!(header(&record, &OtherKeys::Drop), "n,o.a\n");
+    }
+
+    /// Inside an array's cell, an open struct's other keys join its members, unless they are dropped.
+    #[test]
+    fn other_keys_inside_an_array_are_dropped_with_the_rest() {
+        let element = of(vec![("k", DataType::I64)], true);
+        let record = of(vec![("l", DataType::Array(Box::new(element)))], false);
+        let json = r#"{"l":[{"k":1,"secret":2}]}"#;
+        assert_eq!(
+            line_with(&record, &OtherKeys::default(), json).unwrap(),
+            r#""[{""k"":1,""secret"":2}]""#
+        );
+        assert_eq!(line_with(&record, &OtherKeys::Drop, json).unwrap(), r#""[{""k"":1}]""#);
     }
 
     /// An open struct's other keys are a cell under the setting's name, or no cell at all.
