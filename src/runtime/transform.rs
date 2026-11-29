@@ -1285,10 +1285,10 @@ impl Transform {
         over: &buffer::OverBudget,
         out: &mut Output,
     ) -> Result<(), IoError> {
-        match self.topology.on_exception.answer(&ExceptionKind::Unprocessable) {
+        match self.topology.on_exception.answer(&ExceptionKind::Unprocessable).clone() {
             Answer::Deliver(targets) => {
                 out.outcomes.over_budget += records.len() as u64;
-                self.place_arrived(out, targets, records, lane);
+                self.place_arrived(out, &targets, records, lane);
                 Ok(())
             }
             Answer::Drop => {
@@ -1395,23 +1395,48 @@ impl Transform {
     }
 
     /// Puts `records`, a batch no pipeline finished, in `out` for `targets` as they arrived. They are decoded here only
-    /// for a form that reads the decoded record, and outside the memory budget: a record here may be one that does not
-    /// decode within it, and its form is what the destination it goes to is for.
-    fn place_arrived(&self, out: &mut Output, targets: &[DestId], records: &[SourceRecord], lane: &Lane) {
+    /// for a form that reads the decoded record, within the memory budget like the rest of transform's work: a range
+    /// the budget refuses is halved and decoded again, and a record it refuses alone has only its `__source.bytes`.
+    fn place_arrived(&mut self, out: &mut Output, targets: &[DestId], records: &[SourceRecord], lane: &Lane) {
         let decodes = |p: &Payload| !matches!(p, Payload::Bytes { field } if **field == *SOURCE_BYTES);
         let read = targets
             .iter()
             .any(|&to| decodes(&self.topology.payload(to)) || self.kept(to).iter().any(decodes));
-        let mut pool = BufferPool::new();
+        if read {
+            // Drops this thread's idle buffers: they stay charged to the budget the decode asks from, though nothing
+            // uses them, and could make it refuse.
+            self.pool = self.pool.empty_like();
+        }
+        self.place_range(out, targets, records, lane, read);
+    }
+
+    /// `place_arrived` for `records`, one range of a batch: decoded under the memory budget when `read` says a form
+    /// needs it. A range the budget refuses is halved and each half placed in order; a record it refuses alone has
+    /// only its `__source.bytes`.
+    fn place_range(&self, out: &mut Output, targets: &[DestId], records: &[SourceRecord], lane: &Lane, read: bool) {
+        let mut pool = BufferPool::with_budget(self.memory.clone());
         let decoded = read.then(|| {
-            lane.meta.decode(
-                records,
-                None::<&[&str]>,
-                lane.writers.as_ref(),
-                lane.source_name.as_deref(),
-                &mut pool,
-            )
+            buffer::catch_over_budget(|| {
+                lane.meta.decode(
+                    records,
+                    None::<&[&str]>,
+                    lane.writers.as_ref(),
+                    lane.source_name.as_deref(),
+                    &mut pool,
+                )
+            })
         });
+        let decoded = match decoded {
+            Some(Err(_)) if records.len() > 1 => {
+                drop(pool);
+                let (first, second) = records.split_at(records.len() / 2);
+                self.place_range(out, targets, first, lane, read);
+                self.place_range(out, targets, second, lane, read);
+                return;
+            }
+            Some(Ok(decoded)) => Some(decoded),
+            Some(Err(_)) | None => None,
+        };
         let rows: Vec<usize> = (0..decoded.as_ref().map_or(records.len(), DecodedBatch::rows)).collect();
         let arrived = Arrived {
             meta: &lane.meta,
