@@ -184,15 +184,15 @@ impl Queue {
 
     /// Room for a delivery unit of `rows`, taken now in one grant with what sending them holds, or `None` while there
     /// is none: the pacing budget is full, or the account has no room. An empty queue passes the budget: a delivery
-    /// unit larger than it goes in alone, and the budget stops a second joining it. A closed queue gives room for
-    /// nothing, so the offer reaches the refusal that says so. `TooLarge` is a delivery unit its account could never
+    /// unit larger than it goes in alone, and the budget stops a second joining it. A closed queue needs no room:
+    /// it gives an empty grant, so the offer reaches the refusal that says so. `TooLarge` is a delivery unit its account could never
     /// hold, in the bytes of its rows.
     fn try_take(&self, rows: &[OwnedRecord]) -> Result<Option<MemoryGrant>, TooLarge> {
         let memory = self.memory();
         let bytes = crate::io::held_bytes(rows);
         let charged = self.charged(rows);
-        // What `account` bytes of the account are in the bytes of rows like these. No more than `account`, since the
-        // rows charge at least their bytes.
+        // The most bytes of rows like these that `account` bytes of the account can hold: no more than `account`,
+        // since rows charge at least their bytes.
         let in_rows = |account: usize| (account as u128 * bytes as u128 / charged.max(1) as u128) as usize;
         // The senders hold theirs for as long as the queue runs, so that room is never there for a delivery unit.
         let largest = memory.account.largest().saturating_sub(held(&self.senders));
@@ -330,7 +330,7 @@ impl Queue {
 }
 
 /// The senders a destination spawns past those it started with take their room of this queue's account, beside the
-/// rows. A refusal contends the bank, as for a delivery unit.
+/// rows. One that finds no room is not spawned.
 impl crate::io::Lender for Queue {
     /// Take what one more sender holds: the destination asks before it spawns one past those it started with.
     fn take_sender(&self) -> bool {
@@ -1476,7 +1476,10 @@ mod tests {
             "the first is not queued yet, but holds the budget"
         );
         drop(first);
-        assert!(queue.try_take(&rows(4)).unwrap().is_some(), "dropped, it gave the budget back");
+        assert!(
+            queue.try_take(&rows(4)).unwrap().is_some(),
+            "dropped, it gave the budget back"
+        );
     }
 
     #[test]
@@ -1522,13 +1525,16 @@ mod tests {
         assert_eq!(
             queue.try_take(&rows(3)).map(|g| g.is_some()),
             Err(TooLarge { bytes: 3, most: 2 }),
-            "its 3 bytes and the 3 sending them holds are more than the account's 5"
+            "its 3 bytes and the 3 that sending them holds are more than the account's 5"
         );
         queued(&queue, 2);
         assert_eq!(bank.lent(), 0, "its 2 and their sending's 2, of the reserve");
         assert!(!room(&queue, 1), "a second needs 2, and 1 is left");
         acknowledge(&queue);
-        assert!(room(&queue, 2), "acknowledged, its sending's room came back with its rows'");
+        assert!(
+            room(&queue, 2),
+            "acknowledged, its sending's room came back with its rows'"
+        );
     }
 
     #[test]

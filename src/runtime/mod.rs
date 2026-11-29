@@ -274,7 +274,7 @@ struct Processed {
 struct Waiting {
     dest: DestId,
     bytes: usize,
-    /// How many of its rows for `dest` are the part that waits: the first.
+    /// How many of its rows for `dest` are in the part that waits: the first that many.
     rows: usize,
     /// Since the first refusal: a re-run that is refused again keeps waiting from then, so a queue that is nearly
     /// full cannot keep a batch from ever counting as stalled.

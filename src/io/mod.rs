@@ -1325,7 +1325,7 @@ pub trait Destination: Send {
     }
 
     /// Where a destination takes what a sender it spawns past those it started with holds. Given once, before the
-    /// first delivery, and only when its queue borrows from a memory bank. One that spawns none ignores it.
+    /// first delivery unit is sent, and only when its queue borrows from a memory bank. One that spawns none ignores it.
     fn lend(&mut self, _lender: std::sync::Arc<dyn Lender>) {}
 
     /// What sending each row holds beside the row, such as the copies Kafka's client keeps until the row is

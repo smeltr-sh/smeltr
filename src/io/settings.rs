@@ -315,9 +315,9 @@ pub struct DestinationConfig {
     /// How long one batch may take to deliver, its acknowledgement included, before it is a stall. For a destination
     /// that writes files, how long one store or catalog call may take, and one commit of its files.
     pub stall_after: std::time::Duration,
-    /// The destination's `bufferBytes`: its egress queue's budget and reserve, which a batch holds from acceptance
-    /// until the destination acknowledges it, with what sending it holds. So it also bounds what is sent and
-    /// unacknowledged, and the reader depth in front of it (`worker::deploy::reader_depth`).
+    /// The destination's `bufferBytes`: its egress queue's budget and reserve. A batch holds part of it from its
+    /// acceptance by the queue until the destination acknowledges it, together with what sending it holds. So it also
+    /// bounds what is sent and unacknowledged, and the reader depth in front of it (`worker::deploy::reader_depth`).
     pub buffer_bytes: usize,
 }
 

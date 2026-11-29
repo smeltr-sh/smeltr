@@ -33,9 +33,7 @@ const SETTLED: Duration = Duration::from_millis(50);
 /// `None` while it has none.
 fn offer(h: &mut EgressHandle, batch: u64, rows: &[OutgoingRecord<'_>]) -> Option<Dispatched> {
     let rows: Vec<OwnedRecord> = rows.iter().map(OwnedRecord::from).collect();
-    let room = h
-        .try_take(&rows)
-        .expect("the destination could hold the rows")?;
+    let room = h.try_take(&rows).expect("the destination could hold the rows")?;
     Some(h.send(batch, rows, room).unwrap())
 }
 
