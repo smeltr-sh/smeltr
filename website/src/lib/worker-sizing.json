@@ -45,9 +45,9 @@
         "elasticReceiver"
       ],
       "least": "one request",
-      "most": "64 MiB",
+      "most": "the shared memory for sources",
       "each": "source",
-      "what": "Bodies being read and bodies admitted."
+      "what": "Bodies being read and bodies admitted. One request as large as its `maxRequestBytes` is reserved for it. More borrows from the shared memory for sources, and a request larger than the worker can hold is refused."
     },
     {
       "id": "objectRecord",
@@ -62,24 +62,27 @@
         "gcsPubSub"
       ],
       "least": "64 MiB",
+      "most": "the shared memory for sources",
       "each": "source",
-      "what": "The largest record it reads from an object."
+      "what": "A record of 64 MiB is reserved for it, with its decoder and a copy of the record. A larger record borrows from the shared memory for sources, and one larger than the worker can hold makes its object unreadable."
     },
     {
       "id": "apiAnswer",
       "part": "Answer",
       "kinds": ["httpApi", "oktaLogs"],
-      "least": "512 MiB",
+      "least": "128 MiB",
+      "most": "the shared memory for sources",
       "each": "source",
-      "what": "Twice the largest answer it takes: a whole answer is held while it is framed into payloads."
+      "what": "Twice 64 MiB is reserved for it, since a whole answer is held while it is framed into payloads. A larger answer borrows from the shared memory for sources, and one larger than the worker can hold fails the poll."
     },
     {
       "id": "sqlResult",
       "part": "Result",
       "kinds": ["postgres", "mysql"],
-      "least": "256 MiB",
+      "least": "64 MiB",
+      "most": "the shared memory for sources",
       "each": "source",
-      "what": "The largest result one poll takes. A whole result is held while it is handed out; a larger one fails the poll."
+      "what": "A result of 64 MiB is reserved for it, since a whole result is held while it is handed out. A larger one borrows from the shared memory for sources, and one larger than the worker can hold fails the poll."
     },
     {
       "id": "buffer",
@@ -94,10 +97,10 @@
         "otlp",
         "prometheus"
       ],
-      "least": "one batch",
-      "most": "what is left",
+      "least": "one batch, two for Kafka",
+      "most": "the shared memory for destinations",
       "each": "destination",
-      "what": "Rows not yet delivered. A Kafka destination also counts its client's copies of them."
+      "what": "Rows not yet delivered. A Kafka destination also counts its client's copies of them. It keeps one batch more for those copies, so it can always send one batch."
     },
     {
       "id": "senders",
@@ -112,7 +115,7 @@
       "part": "Queue and open files",
       "kinds": ["s3", "gcs", "azureBlob", "sftp", "iceberg", "delta"],
       "least": "two batches",
-      "most": "what is left",
+      "most": "the shared memory for destinations",
       "each": "destination",
       "what": "Rows not yet in the bucket, and as much again for the open files encoding and uploading them. `bufferBytes` fixes the queue."
     }

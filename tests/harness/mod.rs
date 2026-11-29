@@ -18,6 +18,7 @@ pub mod leader_tls;
 pub mod receiver;
 pub mod registry;
 pub mod sender;
+pub mod sizing;
 pub mod tick;
 
 use std::time::{Duration, Instant};

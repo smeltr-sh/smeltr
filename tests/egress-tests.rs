@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use crate::harness::fake::{AsyncDestination, FakeDestination};
 use smeltr::io::{BatchId, Destination, Dispatched, OutgoingRecord, OwnedRecord, SalvageTarget};
+use smeltr::memory_bank::MemoryBank;
 use smeltr::metrics::{Metrics, MetricsHandle};
+use smeltr::runtime::DeliveryQueue;
 use smeltr::runtime::egress::Egress;
 use smeltr::runtime::handoff::Ready;
 use std::borrow::Cow;
@@ -26,12 +28,26 @@ fn timeout() -> Duration {
 /// Long enough for the egress thread to have acted on what it was handed.
 const SETTLED: Duration = Duration::from_millis(50);
 
-/// Hand `rows` to `h` as `batch`, in one call, as a transform thread does.
-fn hand(h: &mut dyn Destination, batch: u64, rows: &[OutgoingRecord<'_>]) -> Dispatched {
+/// Hand `rows` to `h` as `batch` if it has room for them now, taking the room first as a transform thread does.
+/// `None` while it has none.
+fn offer(h: &mut dyn DeliveryQueue, batch: u64, rows: &[OutgoingRecord<'_>]) -> Option<Dispatched> {
     let rows: Vec<OwnedRecord> = rows.iter().map(OwnedRecord::from).collect();
-    let (dispatched, refused) = h.send(batch, Cow::Owned(rows)).unwrap();
+    let room = h
+        .try_take(smeltr::io::held_bytes(&rows))
+        .expect("the destination could hold the rows")?;
+    let (dispatched, refused) = h.send(batch, rows, room).unwrap();
     assert!(refused.is_empty(), "a handle refuses nothing itself");
-    dispatched
+    Some(dispatched)
+}
+
+/// Hand `rows` to `h` as `batch`, which has room for them.
+fn hand(h: &mut dyn DeliveryQueue, batch: u64, rows: &[OutgoingRecord<'_>]) -> Dispatched {
+    offer(h, batch, rows).expect("the destination has room")
+}
+
+/// Whether `h` has room for a delivery unit of `bytes` now. The room is given back at once.
+fn has_room(h: &dyn DeliveryQueue, bytes: usize) -> bool {
+    matches!(h.try_take(bytes), Ok(Some(_)))
 }
 
 /// One client, however many readers.
@@ -235,21 +251,15 @@ fn each_destination_holds_its_own_budget() {
     assert_eq!(dest.outstanding().len(), 2, "both were sent");
 
     let started = std::time::Instant::now();
-    let answer = hand(&mut h, 2, &[OutgoingRecord::new(&big)]);
-    let Dispatched::NoRoom { bytes, rows } = answer else {
-        panic!("this destination's own budget is full: {answer:?}");
-    };
-    assert_eq!(
-        rows.len(),
-        1,
-        "the refused rows come back, so the pipelines need not run again"
+    assert!(
+        offer(&mut h, 2, &[OutgoingRecord::new(&big)]).is_none(),
+        "this destination's own budget is full"
     );
     assert!(
         started.elapsed() < Duration::from_millis(100),
         "a full queue answers at once; it does not hold the thread"
     );
-    assert_eq!(bytes, big.len(), "the size the batch needs, for asking again");
-    assert!(!h.has_room(bytes), "still full: nothing was acknowledged");
+    assert!(!has_room(&h, big.len()), "still full: nothing was acknowledged");
 }
 
 /// A queue that frees room wakes the transform pool, so a lane parked on it is run again without polling.
@@ -257,18 +267,29 @@ fn each_destination_holds_its_own_budget() {
 fn freed_room_wakes_the_pool() {
     let dest = AsyncDestination::new();
     let pool = Arc::new(Ready::new());
-    let mut egress =
-        Egress::start(DestId::new(0), "d", Box::new(dest.clone()), timeout(), 1, metrics()).with_pool(pool.clone());
+    let fills = [OutgoingRecord::new(b"fills the budget alone")];
+    let budget = smeltr::io::held_bytes(&fills.iter().map(OwnedRecord::from).collect::<Vec<_>>());
+    let mut egress = Egress::start(
+        DestId::new(0),
+        "d",
+        Box::new(dest.clone()),
+        timeout(),
+        budget,
+        metrics(),
+    )
+    .with_pool(pool.clone());
     let mut h = egress.handle();
 
-    hand(&mut h, 1, &[OutgoingRecord::new(b"fills the budget alone")]);
+    hand(&mut h, 1, &fills);
     wait_until("the batch to reach the destination", timeout(), || {
         dest.outstanding().len() == 1
     });
-    let Dispatched::NoRoom { bytes, .. } = hand(&mut h, 2, &[OutgoingRecord::new(b"row")]) else {
-        panic!("the one unit fills the budget");
-    };
-    assert!(!h.has_room(bytes));
+    assert!(
+        offer(&mut h, 2, &[OutgoingRecord::new(b"row")]).is_none(),
+        "the one unit fills the budget"
+    );
+    let bytes = 1;
+    assert!(!has_room(&h, bytes));
 
     let seen = pool.seen();
     for b in dest.outstanding() {
@@ -280,7 +301,7 @@ fn freed_room_wakes_the_pool() {
         started.elapsed() < Duration::from_secs(1),
         "woken by the release, not the timeout"
     );
-    assert!(h.has_room(bytes), "room again once the rows are acknowledged");
+    assert!(has_room(&h, bytes), "room again once the rows are acknowledged");
 }
 
 /// Sent-but-unacknowledged rows stay charged against the budget.
@@ -308,10 +329,11 @@ fn rows_sent_but_not_acknowledged_still_count_against_the_budget() {
     });
     assert_eq!(dest.outstanding().len(), 2, "both were sent");
 
-    let Dispatched::NoRoom { bytes, .. } = hand(&mut h, 2, &[OutgoingRecord::new(&big)]) else {
-        panic!("the budget is full of unacknowledged rows");
-    };
-    assert!(!h.has_room(bytes));
+    assert!(
+        offer(&mut h, 2, &[OutgoingRecord::new(&big)]).is_none(),
+        "the budget is full of unacknowledged rows"
+    );
+    assert!(!has_room(&h, big.len()));
 
     for b in dest.outstanding() {
         dest.complete(b);
@@ -319,7 +341,7 @@ fn rows_sent_but_not_acknowledged_still_count_against_the_budget() {
     wait_until("the rows to be acknowledged", timeout(), || {
         h.poll_completions().map(|c| !c.is_empty()).unwrap_or(false)
     });
-    assert!(h.has_room(big.len()), "room again once the rows are acknowledged");
+    assert!(has_room(&h, big.len()), "room again once the rows are acknowledged");
     assert_eq!(hand(&mut h, 3, &[OutgoingRecord::new(&big)]), Dispatched::InFlight);
 }
 
@@ -912,6 +934,35 @@ fn a_blocking_destination_holds_its_refusals_and_sends_them_again() {
     );
 }
 
+/// A destination set to block holds what it refuses, but not a row too large for it: that would be refused every time
+/// it went again, so it goes back with the batch's completion, for its `Unprocessable` answer.
+#[test]
+fn a_blocking_destination_passes_a_row_too_large_back() {
+    let dest = FakeDestination::new();
+    dest.reject_next_sends_as_too_large(1);
+    let mut egress = Egress::start(
+        DestId::new(0),
+        "d",
+        Box::new(dest.clone()),
+        timeout(),
+        BUDGET,
+        metrics(),
+    )
+    .holding_refusals();
+    let mut h = egress.handle();
+    hand(
+        &mut h,
+        3,
+        &[OutgoingRecord::new(b"large"), OutgoingRecord::new(b"taken")],
+    );
+
+    let done = completions_within(&mut h, timeout());
+    assert_eq!(done.len(), 1, "done, not held");
+    let kinds: Vec<_> = done[0].rejections.iter().map(|r| r.kind).collect();
+    assert_eq!(kinds, [smeltr::io::RejectionKind::TooLarge]);
+    assert!(h.take_held().is_empty(), "nothing is held");
+}
+
 /// A DLQ answers for what it refuses with its own policy, what it was sent in salvage included: set to block, it
 /// holds a salvaged row like any other.
 #[test]
@@ -1117,17 +1168,18 @@ fn budget(registry: &Metrics, id: u32) -> Option<usize> {
 fn a_paced_queue_grows_from_one_batch_while_its_source_presses() {
     let registry = Arc::new(Metrics::new());
     let row = vec![b'x'; 64 * 1024];
-    let pool = smeltr::runtime::egress::QueuePool::new(64 * 1024 * 1024);
+    let lends = 64 * 1024 * 1024;
+    let bank = MemoryBank::new(row.len() + lends);
     let dest = AsyncDestination::new();
     let mut egress = Egress::start(
         DestId::new(0),
         "d",
         Box::new(dest.clone()),
         timeout(),
-        pool.limit(),
+        lends,
         MetricsHandle::new(registry.clone(), "egress-0"),
     )
-    .borrowing(pool.clone(), row.len(), 1)
+    .borrowing(bank.open(row.len()), 1)
     .paced(row.len());
     let mut h = egress.handle();
 
@@ -1137,7 +1189,7 @@ fn a_paced_queue_grows_from_one_batch_while_its_source_presses() {
     let mut batch = 0;
     let mut most = 0;
     while started.elapsed() < Duration::from_secs(2) {
-        while let Dispatched::InFlight = hand(&mut h, batch, &[OutgoingRecord::new(&row)]) {
+        while let Some(Dispatched::InFlight) = offer(&mut h, batch, &[OutgoingRecord::new(&row)]) {
             batch += 1;
         }
         std::thread::sleep(Duration::from_millis(1));
@@ -1145,7 +1197,7 @@ fn a_paced_queue_grows_from_one_batch_while_its_source_presses() {
         most = most.max(budget(&registry, 0).unwrap_or(0));
     }
     assert!(most >= 8 * row.len(), "the budget grew from one batch: {most}");
-    assert!(most <= row.len() + pool.limit(), "never past the share: {most}");
+    assert!(most <= row.len() + lends, "never past the share: {most}");
 }
 
 /// Two paced queues on one pool smaller than either would hold alone. The first, alone, grows over most of it; once
@@ -1155,8 +1207,9 @@ fn a_paced_queue_grows_from_one_batch_while_its_source_presses() {
 fn paced_queues_on_one_pool_settle_near_an_equal_share_and_a_stall_starves_neither() {
     let registry = Arc::new(Metrics::new());
     let row = vec![b'x'; 64 * 1024];
-    let pool = smeltr::runtime::egress::QueuePool::new(8 * 64 * 1024);
-    let batches = pool.limit() / row.len();
+    let lends = 8 * 64 * 1024;
+    let bank = MemoryBank::new(2 * row.len() + lends);
+    let batches = lends / row.len();
     let dests = [AsyncDestination::new(), AsyncDestination::new()];
     let mut egresses: Vec<Egress> = dests
         .iter()
@@ -1168,10 +1221,10 @@ fn paced_queues_on_one_pool_settle_near_an_equal_share_and_a_stall_starves_neith
                 "d",
                 Box::new(d.clone()),
                 timeout(),
-                pool.limit(),
+                lends,
                 metrics,
             )
-            .borrowing(pool.clone(), row.len(), 1)
+            .borrowing(bank.open(row.len()), 1)
             .paced(row.len())
         })
         .collect();
@@ -1185,7 +1238,7 @@ fn paced_queues_on_one_pool_settle_near_an_equal_share_and_a_stall_starves_neith
         let (mut held, mut samples, mut delivered) = ([0usize; 2], 0, [0usize; 2]);
         while started.elapsed() < Duration::from_secs(secs) {
             for &i in pressing {
-                while let Dispatched::InFlight = hand(&mut handles[i], next[i], &[OutgoingRecord::new(&row)]) {
+                while let Some(Dispatched::InFlight) = offer(&mut handles[i], next[i], &[OutgoingRecord::new(&row)]) {
                     next[i] += 1;
                 }
             }
@@ -1307,6 +1360,7 @@ fn only_the_rows_that_did_not_land_are_sent_again() {
     let refused = smeltr::io::Rejection {
         doc: 0,
         reason: "refused it".into(),
+        kind: smeltr::io::RejectionKind::Refused,
         record: None,
     };
     dest.fail_rows(first, vec![1], vec![refused], "the connection was reset");

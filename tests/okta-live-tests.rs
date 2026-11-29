@@ -51,7 +51,14 @@ fn okta(org: &str, sign_in: OktaSignIn, secrets: &HeldSecrets) -> Box<dyn Source
     });
     let registry = std::sync::Arc::new(smeltr::metrics::Metrics::new());
     let subjects = std::sync::Arc::new(smeltr::metrics::Subjects::default());
-    build_source(&crate::harness::source(kind), &registry, &subjects, secrets, None).expect("opens")
+    build_source(
+        &crate::harness::source(kind),
+        &registry,
+        &subjects,
+        secrets,
+        &smeltr::memory_bank::MemoryBank::new(0),
+    )
+    .expect("opens")
 }
 
 /// Okta's pages read in order. The source resumes at a first page of two events, so the pages it then follows are

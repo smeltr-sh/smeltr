@@ -1,31 +1,34 @@
 //! One source's reader and one transform thread, built as a deployment builds them, and driven a turn at a time on
 //! the test's own thread.
 
-use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Duration;
 
 use smeltr::core::buffer::MemoryBudget;
 use smeltr::core::id::SourceId;
-use smeltr::io::{
-    BatchCompletion, BatchId, Destination, Dispatched, HeldRefusal, IoError, Lender, OwnedRecord, Rejection, Source,
-};
+use smeltr::io::{BatchCompletion, BatchId, Dispatched, HeldRefusal, IoError, OwnedRecord, Rejection, Source};
+use smeltr::memory_bank::{MemoryGrant, TooLarge};
 use smeltr::metrics::MetricsHandle;
 use smeltr::runtime::handoff::{Acks, Ready};
-use smeltr::runtime::{Depth, DestinationTarget, Lane, LaneSource, Polled, Reader, Transform};
+use smeltr::runtime::{DeliveryQueue, Depth, DestinationTarget, Lane, LaneSource, Polled, Reader, Transform};
 use smeltr::sync::Mutex;
 use smeltr::topology::CompiledTopology;
 
-/// A destination the driver can still flush once the transform owns it. Forwards every call, so the transform sees
-/// the destination it was given.
-struct Shared(Arc<Mutex<Box<dyn Destination>>>);
+/// A delivery queue the driver can still flush once the transform owns it. Forwards every call, so the transform sees
+/// the queue it was given.
+struct Shared(Arc<Mutex<Box<dyn DeliveryQueue>>>);
 
-impl Destination for Shared {
-    fn send(&mut self, batch: BatchId, rows: Cow<'_, [OwnedRecord]>) -> Result<(Dispatched, Vec<Rejection>), IoError> {
-        self.0.lock().send(batch, rows)
+impl DeliveryQueue for Shared {
+    fn try_take(&self, bytes: usize) -> Result<Option<MemoryGrant>, TooLarge> {
+        self.0.lock().try_take(bytes)
     }
-    fn flush(&mut self) -> Result<(), IoError> {
-        self.0.lock().flush()
+    fn send(
+        &mut self,
+        batch: BatchId,
+        rows: Vec<OwnedRecord>,
+        room: MemoryGrant,
+    ) -> Result<(Dispatched, Vec<Rejection>), IoError> {
+        self.0.lock().send(batch, rows, room)
     }
     fn poll_completions(&mut self) -> Result<Vec<BatchCompletion>, IoError> {
         self.0.lock().poll_completions()
@@ -33,23 +36,8 @@ impl Destination for Shared {
     fn take_held(&mut self) -> Vec<HeldRefusal> {
         self.0.lock().take_held()
     }
-    fn lend(&mut self, lender: Arc<dyn Lender>) {
-        self.0.lock().lend(lender)
-    }
-    fn finish(&mut self) {
-        self.0.lock().finish()
-    }
-    fn concurrency(&mut self) -> Option<usize> {
-        self.0.lock().concurrency()
-    }
-    fn open_bytes(&self) -> Option<usize> {
-        self.0.lock().open_bytes()
-    }
-    fn connection_error(&self) -> Option<String> {
-        self.0.lock().connection_error()
-    }
-    fn has_room(&self, bytes: usize) -> bool {
-        self.0.lock().has_room(bytes)
+    fn flush(&mut self) -> Result<(), IoError> {
+        self.0.lock().flush()
     }
     fn stall_after(&self) -> Duration {
         self.0.lock().stall_after()
@@ -58,7 +46,7 @@ impl Destination for Shared {
 
 /// Every destination a driver delivers to, still in its hands once the transform owns them.
 #[derive(Clone, Default)]
-pub struct Flushed(Vec<Arc<Mutex<Box<dyn Destination>>>>);
+pub struct Flushed(Vec<Arc<Mutex<Box<dyn DeliveryQueue>>>>);
 
 impl Flushed {
     /// Flush every destination, as egress does on its own thread.

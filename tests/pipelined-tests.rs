@@ -193,6 +193,7 @@ impl Sender for Failing {
                 rejections: vec![Rejection {
                     doc: 2,
                     reason: "mapping conflict".into(),
+                    kind: smeltr::io::RejectionKind::Refused,
                     record: None,
                 }],
                 throttled: false,
@@ -298,8 +299,8 @@ impl Lender for Senders {
             .is_ok()
     }
 
-    fn take(&self, _bytes: usize, _forced: bool) -> bool {
-        false
+    fn take(&self, _bytes: usize) -> Result<bool, smeltr::memory_bank::TooLarge> {
+        Ok(false)
     }
 
     fn give(&self, _bytes: usize) {}
@@ -395,6 +396,7 @@ impl Sender for Part {
             rejections: vec![Rejection {
                 doc,
                 reason: "mapping conflict".into(),
+                kind: smeltr::io::RejectionKind::Refused,
                 record: None,
             }],
             throttled: doc == 1,

@@ -33,7 +33,7 @@ impl SourceSpec for SftpSourceDto {
                 dto: &self.framing,
                 default: FramingDto::Lines,
                 id: &s.id,
-                max: MAX_RECORD_BYTES,
+                max: PAYLOAD_RESERVE,
                 unit: "record",
             },
             errors,

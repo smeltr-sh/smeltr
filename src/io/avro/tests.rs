@@ -8,6 +8,7 @@ use arrow_schema::{DataType as Arrow, Field};
 use std::collections::HashMap;
 
 use super::*;
+use crate::io::object_source::Stop;
 use crate::io::settings::SecretRef;
 use crate::io::{RecordChunk, SourceRecord};
 use crate::plan::fields::SourceMeta;
@@ -516,18 +517,23 @@ fn container_values(file: &[u8]) -> Result<Vec<Vec<i64>>, String> {
     let container = container::Container::open(&mut input)?;
     let reader = GenericDatumReader::builder(container.schema.schema()).build().unwrap();
     let mut blocks = Vec::new();
-    while let Some(block) = container.block(&mut input, 1 << 20, &|_| Ok(()))? {
+    while let Some(block) = container
+        .block(&mut input, 1 << 20, &|_| Ok(()))
+        .map_err(|e| e.to_string())?
+    {
         let mut values = Vec::new();
-        container.values(&block, |mut v| {
-            match reader.read_value(&mut v).unwrap() {
-                Avro::Record(f) => match f[0].1 {
-                    Avro::Long(n) => values.push(n),
+        container
+            .values(&block, |mut v| {
+                match reader.read_value(&mut v).unwrap() {
+                    Avro::Record(f) => match f[0].1 {
+                        Avro::Long(n) => values.push(n),
+                        _ => unreachable!(),
+                    },
                     _ => unreachable!(),
-                },
-                _ => unreachable!(),
-            }
-            Ok(())
-        })?;
+                }
+                Ok(())
+            })
+            .map_err(|e| e.to_string())?;
         blocks.push(values);
     }
     Ok(blocks)
@@ -569,8 +575,8 @@ fn a_container_block_takes_of_hold_what_it_holds_before_it_holds_it() {
         assert!(block.held >= block.bytes() as u64, "{codec:?}");
         let mut input = &file[..];
         let container = container::Container::open(&mut input).unwrap();
-        let refused = container.block(&mut input, 1 << 20, &|_| Err("full".to_string()));
-        assert_eq!(refused.err(), Some("full".to_string()), "{codec:?}");
+        let refused = container.block(&mut input, 1 << 20, &|_| Err("full".into()));
+        assert_eq!(refused.err(), Some("full".into()), "{codec:?}");
     }
 }
 
@@ -611,14 +617,14 @@ fn a_zstandard_block_holds_the_window_of_each_frame_before_it_decodes_it() {
         .unwrap();
     assert_eq!(block.count(), values.len());
     assert!(took.borrow().iter().sum::<u64>() >= 1 << 20, "{:?}", took.borrow());
-    // A refused window is the hold's own error, not a block that does not decompress.
+    // A refused window is the hold's own stop, carried through the decoder, not a block that does not decompress.
     let mut input = &file[..];
     let container = container::Container::open(&mut input).unwrap();
     let refused = container.block(&mut input, 1 << 20, &|bytes| match bytes > 1 << 19 {
-        true => Err("its reader is gone".to_string()),
+        true => Err(Stop::ReaderGone),
         false => Ok(()),
     });
-    assert_eq!(refused.err(), Some("its reader is gone".to_string()));
+    assert_eq!(refused.err(), Some(Stop::ReaderGone));
 }
 
 #[test]
@@ -659,7 +665,10 @@ fn a_compressed_block_longer_than_the_most_once_decompressed_is_refused() {
         };
         // Each value a long of 0, one byte, so the block decompresses to 10,000 bytes.
         assert_eq!(read(10_000), Ok(10_000), "{codec:?}");
-        assert!(read(9_999).err().unwrap().contains("more than 9999 bytes"), "{codec:?}");
+        assert!(
+            read(9_999).err().unwrap().to_string().contains("more than 9999 bytes"),
+            "{codec:?}"
+        );
     }
 }
 
@@ -682,6 +691,7 @@ fn a_container_file_that_does_not_hold_is_refused() {
             .block(&mut input, 1, &|_| Ok(()))
             .err()
             .unwrap()
+            .to_string()
             .contains("more than 1 bytes")
     );
 }

@@ -14,7 +14,11 @@ use std::time::Duration;
 use crate::core::buffer::{self, BufferPool, MemoryBudget};
 use crate::core::id::{DestId, SourceId};
 use crate::core::time::DateTime;
-use crate::io::{BatchId, Destination, OwnedRecord, Source, SourceRecord};
+use crate::io::{
+    BatchCompletion, BatchId, Destination, Dispatched, HeldRefusal, IoError, OwnedRecord, Rejection, Source,
+    SourceRecord,
+};
+use crate::memory_bank::{MemoryGrant, TooLarge};
 use crate::metrics::MetricsHandle;
 use crate::plan::config::Answer;
 use crate::plan::fields::{Placement, SourceMeta};
@@ -130,6 +134,68 @@ pub const MAX_IN_FLIGHT: usize = 4;
 /// fills must see the reader reach that much.
 pub const TRACKED_BYTES: usize = 1024;
 
+/// Where transform hands one destination a batch's delivery unit: room for it is taken first, and the delivery unit
+/// goes with it. In a worker, the destination's egress queue ([`egress::EgressHandle`]); any [`Destination`] is one
+/// too, sent to directly and holding nothing.
+pub trait DeliveryQueue: Send {
+    /// Room for a delivery unit of `bytes`, taken now, or `None` while there is none: the rows wait for room and are
+    /// asked for again once room is given back. `TooLarge` is a delivery unit that could never fit: the caller hands
+    /// it over in parts that do.
+    fn try_take(&self, bytes: usize) -> Result<Option<MemoryGrant>, TooLarge>;
+
+    /// Hand over `batch`'s rows with the room taken for them. As [`Destination::send`].
+    fn send(
+        &mut self,
+        batch: BatchId,
+        rows: Vec<OwnedRecord>,
+        room: MemoryGrant,
+    ) -> Result<(Dispatched, Vec<Rejection>), IoError>;
+
+    /// As [`Destination::poll_completions`].
+    fn poll_completions(&mut self) -> Result<Vec<BatchCompletion>, IoError>;
+
+    /// As [`Destination::take_held`].
+    fn take_held(&mut self) -> Vec<HeldRefusal>;
+
+    /// As [`Destination::flush`].
+    fn flush(&mut self) -> Result<(), IoError>;
+
+    /// How long a batch may wait for room before the wait is a stall, reported as a block. Asked only of a delivery
+    /// queue that had no room.
+    fn stall_after(&self) -> std::time::Duration;
+}
+
+impl<D: Destination> DeliveryQueue for D {
+    fn try_take(&self, _bytes: usize) -> Result<Option<MemoryGrant>, TooLarge> {
+        Ok(Some(MemoryGrant::nothing()))
+    }
+
+    fn send(
+        &mut self,
+        batch: BatchId,
+        rows: Vec<OwnedRecord>,
+        _room: MemoryGrant,
+    ) -> Result<(Dispatched, Vec<Rejection>), IoError> {
+        Destination::send(self, batch, std::borrow::Cow::Owned(rows))
+    }
+
+    fn poll_completions(&mut self) -> Result<Vec<BatchCompletion>, IoError> {
+        Destination::poll_completions(self)
+    }
+
+    fn take_held(&mut self) -> Vec<HeldRefusal> {
+        Destination::take_held(self)
+    }
+
+    fn flush(&mut self) -> Result<(), IoError> {
+        Destination::flush(self)
+    }
+
+    fn stall_after(&self) -> std::time::Duration {
+        std::time::Duration::MAX
+    }
+}
+
 /// A destination a route's `deliver` rules (bit `id` of a row's mask) can send rows to. Carries the per-destination
 /// config `place_rows` needs, because it has the target in hand and not the topology.
 pub struct DestinationTarget {
@@ -137,7 +203,7 @@ pub struct DestinationTarget {
     /// The author's name for it. Free text such as a block reason is never resolved to names on its way to the
     /// leader, so this is what the runtime writes there.
     pub name: String,
-    pub destination: Box<dyn Destination>,
+    pub destination: Box<dyn DeliveryQueue>,
     /// `DestinationConfig::on_reject`.
     pub on_reject: Answer,
     /// The `__destination` field that places a row in it, if it reads one.
@@ -276,8 +342,9 @@ struct Waiting {
 
 /// What a lane had for the pool.
 enum ParkedTake {
-    /// A batch to run, or to hand over again. Boxed: it carries its rows, and the other answers are small.
-    Batch(Box<Undelivered>),
+    /// A batch to run, or to hand over again, with the room taken for the rows it waited on. Boxed: it carries its
+    /// rows, and the other answers are small.
+    Batch(Box<Undelivered>, Option<Room>),
     /// The oldest parked batch waits on a queue with no room, so nothing on this lane may run: it is older than
     /// everything behind it, and a batch behind it would meet the same queue.
     Waiting(Waiting),
@@ -293,14 +360,6 @@ enum HandOff {
     /// A destination's queue had no room. The batch is parked on its lane and nothing was reported: a wait is not a
     /// hold until it has lasted.
     Parked,
-}
-
-/// A dispatched batch, until every destination that took it has reported: the delivery units each still owes. A
-/// destination can owe more than one -- its own rows, and rows another destination refused and salvaged to it -- and
-/// the reader hears it done with the batch only once the last has come back.
-struct Owed {
-    lane: usize,
-    outstanding: HashMap<DestId, usize>,
 }
 
 /// Rows a destination refused, on their way to its DLQs.
@@ -333,6 +392,69 @@ pub struct Lane {
     /// Where a batch's outcome goes: this source's reader, and no other.
     reports: Reports,
     parked: Mutex<Parked>,
+    /// What each destination still owes of each batch handed to it. It is kept on the lane because any thread that
+    /// serves the lane may hand over a batch's rows, and any may hear them acknowledged.
+    owed: Owing,
+}
+
+/// What each destination owes of each batch handed to it. The rules:
+///
+/// 1. A destination owes an answer for each delivery unit of the batch that it took and has not answered for. It can
+///    owe more than one: its rows in parts, and rows another destination refused and salvaged to it.
+/// 2. While its rows of the batch go in parts, it also owes an answer for the rows not handed over yet.
+/// 3. It is done with the batch once it owes nothing, and is reported done once.
+#[derive(Default)]
+struct Owing(Mutex<HashMap<(BatchId, DestId), Owed>>);
+
+/// What one destination owes of one batch.
+#[derive(Default)]
+struct Owed {
+    units: usize,
+    /// Whether its rows go in parts and some are not handed over yet.
+    rest: bool,
+}
+
+impl Owing {
+    /// `dest` took one more delivery unit of `batch`. Recorded before that unit can be answered for.
+    fn owe(&self, batch: BatchId, dest: DestId) {
+        self.0.lock().entry((batch, dest)).or_default().units += 1;
+    }
+
+    /// `dest`'s rows of `batch` go in parts from here, so it owes the rows not handed over yet.
+    fn in_parts(&self, batch: BatchId, dest: DestId) {
+        self.0.lock().entry((batch, dest)).or_default().rest = true;
+    }
+
+    /// Whether `dest` owes anything of `batch`.
+    fn owes(&self, batch: BatchId, dest: DestId) -> bool {
+        self.0.lock().contains_key(&(batch, dest))
+    }
+
+    /// Records that one of `dest`'s delivery units of `batch` is answered for, and returns whether that makes `dest`
+    /// done with the batch.
+    fn settle(&self, batch: BatchId, dest: DestId) -> bool {
+        self.paid(batch, dest, |o| o.units = o.units.saturating_sub(1))
+    }
+
+    /// Records that every part of `dest`'s rows of `batch` has been handed over, and returns whether that makes
+    /// `dest` done with the batch.
+    fn handed_parts(&self, batch: BatchId, dest: DestId) -> bool {
+        self.paid(batch, dest, |o| o.rest = false)
+    }
+
+    /// Applies `pay` to what `dest` owes of `batch`, and returns whether it owes nothing now.
+    fn paid(&self, batch: BatchId, dest: DestId, pay: impl FnOnce(&mut Owed)) -> bool {
+        let mut owed = self.0.lock();
+        let Some(o) = owed.get_mut(&(batch, dest)) else {
+            return false;
+        };
+        pay(o);
+        if o.units > 0 || o.rest {
+            return false;
+        }
+        owed.remove(&(batch, dest));
+        true
+    }
 }
 
 impl Lane {
@@ -356,13 +478,14 @@ impl Lane {
             destinations,
             reports,
             parked: Mutex::new(Parked::default()),
+            owed: Owing::default(),
         }
     }
 
     /// The next parked batch. Taken under the lock, so two threads serving this source cannot run the same batch
-    /// twice. `has_room` answers for the destination an undelivered batch waits on; a batch it says no to stays, and
-    /// so does everything behind it.
-    fn take_parked(&self, has_room: impl Fn(DestId, usize) -> bool) -> ParkedTake {
+    /// twice. `take_room` takes room on the destination an undelivered batch waits on; a batch it has none for stays,
+    /// and so does everything behind it. A batch too large for it is taken, to be handed over in parts.
+    fn take_parked(&self, take_room: impl Fn(DestId, usize) -> Result<Option<MemoryGrant>, TooLarge>) -> ParkedTake {
         let mut parked = self.parked.lock();
         let Some(front) = parked.retry.front() else {
             return ParkedTake::Nothing;
@@ -370,12 +493,15 @@ impl Lane {
         if front.held {
             return ParkedTake::Held;
         }
-        if let Some(w) = front.waiting
-            && !has_room(w.dest, w.bytes)
-        {
-            return ParkedTake::Waiting(w);
-        }
-        ParkedTake::Batch(Box::new(parked.retry.pop_front().expect("front was just seen")))
+        let room = match front.waiting {
+            Some(w) => match take_room(w.dest, w.bytes) {
+                Ok(None) => return ParkedTake::Waiting(w),
+                Ok(Some(grant)) => Some(Room { bytes: w.bytes, grant }),
+                Err(TooLarge { .. }) => None,
+            },
+            None => None,
+        };
+        ParkedTake::Batch(Box::new(parked.retry.pop_front().expect("front was just seen")), room)
     }
 
     /// Record that the reader has been told, if the oldest parked batch is still the one waiting on `dest` since
@@ -555,9 +681,6 @@ pub struct Transform {
     next_lane: usize,
     /// Signaled by every lane above. What this thread waits on when none of them had work.
     ready: Arc<Ready>,
-    /// Which lane a dispatched batch belongs to, and how many destinations still owe a completion for it. A completion
-    /// names only its batch, and this thread dispatches batches from every lane it serves.
-    owed: HashMap<BatchId, Owed>,
     /// Refused rows a DLQ's queue had no room for yet. The refusing destination's acknowledgment waits with them.
     salvage: Vec<Salvage>,
     pub metrics: MetricsHandle,
@@ -601,6 +724,14 @@ struct Turn {
     waiting_since: Option<std::time::Instant>,
     /// What its pipelines made, when they already ran and the rows waited only for room.
     processed: Option<Processed>,
+    /// The room taken for the rows it waited on, for its first destination.
+    room: Option<Room>,
+}
+
+/// Room taken on a destination for a delivery unit of `bytes`.
+struct Room {
+    bytes: usize,
+    grant: MemoryGrant,
 }
 
 /// One range of a batch's records and the route it resumes at. Routes before `resume_from` have their rows in the
@@ -723,6 +854,50 @@ mod tests {
     use crate::heartbeat::MAX_TEXT_LEN;
     use crate::plan::output::{RowException, row_exceptions};
     use crate::runtime::refusals::truncate;
+
+    const B: BatchId = 7;
+    const D: DestId = DestId::new(0);
+
+    /// Rule 1: a destination owes an answer for each delivery unit of the batch that it took and has not answered for.
+    #[test]
+    fn a_destination_owes_an_answer_for_each_delivery_unit_it_took() {
+        let owing = Owing::default();
+        owing.owe(B, D);
+        owing.owe(B, D);
+        assert!(!owing.settle(B, D), "one is still out");
+        assert!(owing.owes(B, D));
+        assert!(owing.settle(B, D), "the last");
+        assert!(!owing.owes(B, DestId::new(1)), "another destination owes nothing of it");
+    }
+
+    /// Rule 2: while its rows go in parts, a destination also owes an answer for the rows not handed over yet.
+    #[test]
+    fn while_its_rows_go_in_parts_a_destination_owes_an_answer_for_the_rest() {
+        let owing = Owing::default();
+        owing.in_parts(B, D);
+        owing.owe(B, D);
+        assert!(
+            !owing.settle(B, D),
+            "every part handed over is acknowledged, but rows are left"
+        );
+        owing.in_parts(B, D);
+        owing.owe(B, D);
+        assert!(!owing.handed_parts(B, D), "every part is handed over, one still out");
+        assert!(owing.settle(B, D));
+    }
+
+    /// Rule 3: a destination is done with the batch once it owes nothing, and is reported done once.
+    #[test]
+    fn a_destination_is_done_once_it_owes_nothing_and_reported_done_once() {
+        let owing = Owing::default();
+        owing.in_parts(B, D);
+        owing.owe(B, D);
+        assert!(!owing.settle(B, D));
+        assert!(owing.handed_parts(B, D), "nothing owed now");
+        assert!(!owing.owes(B, D));
+        assert!(!owing.settle(B, D), "told once");
+        assert!(!owing.handed_parts(B, D), "told once");
+    }
 
     #[test]
     fn a_batch_is_sliced_in_order_and_an_oversized_record_runs_alone() {

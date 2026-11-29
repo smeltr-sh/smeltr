@@ -157,23 +157,24 @@ on purpose.
 
 ## Queues are the memory budget
 
-Where the worker does not know its memory, every queue has a fixed cap, so
-flow memory is linear in the number of sources and destinations. A worker that knows its memory
-sizes the caps to it instead: what the bundle fixes is set aside, and the
-destination queues share the rest as one pool. Each queue holds one batch as
-its reserve and borrows above it as far as its pacing asks. While any queue
-wants more than the pool has, each holds an equal share at most, so a busy
-destination takes what idle ones leave and a slow one holds little. Receivers
-share a pool of their own the same way. A file destination's open files hold
-their encoded records and their codecs' state within its buffer. While they
-fill it, the open file holding the most bytes uploads what it has encoded so
-far, and with nothing to upload it is closed early. So many partitions behind a
-codec with a large state are written as more, smaller files. A save refuses a
-buffer under twice what one file's codecs hold. A configuration already
-committed with such a buffer still loads on the leader, and a worker refuses to
-deploy it when the destination starts, so the worker keeps running what it ran.
-The destination also counts its table's own columns and, for Iceberg, the
-table's codec, so it can refuse a buffer a save accepted.
+Where the worker does not know its memory, each queue's account is its buffer,
+so flow memory is linear in the number of sources and destinations. A worker
+that knows its memory sets aside what the bundle fixes and shares the rest
+through two memory banks ([definitions](../definitions.md#memory)), one for
+sources and one for egress queues, so a source never stops a queue from
+draining. `memory_bank` states the bank's rules. Pacing keeps each queue to its
+share of its bank, so a busy destination takes what idle ones leave. A delivery
+unit too large for its account goes in parts that fit; a record too large alone
+meets the `Unprocessable` answer. A file destination's open files hold their
+encoded records and their codecs' state within its buffer. While they fill it,
+the open file holding the most bytes uploads what it has encoded so far, and
+with nothing to upload it is closed early. So many partitions behind a codec
+with a large state are written as more, smaller files. A save refuses a buffer
+under twice what one file's codecs hold. A configuration already committed with
+such a buffer still loads on the leader, and a worker refuses to deploy it when
+the destination starts, so the worker keeps running what it ran. The
+destination also counts its table's own columns and, for Iceberg, the table's
+codec, so it can refuse a buffer a save accepted.
 
 Transform has one budget of its own, checked on allocation: the memory it
 takes to turn one batch into another, which no queue cap can see. The logs

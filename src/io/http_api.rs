@@ -5,7 +5,7 @@
 
 use std::time::SystemTime;
 
-use super::api::{Answer, Api, First, MAX_ANSWER_BYTES, Page, at_micros, next_link};
+use super::api::{Answer, Api, First, Page, at_micros, next_link};
 use super::framing::{Body, Framing};
 use crate::io::settings::{HttpApiConfig, ListStart, Since};
 use crate::logs::stamp;
@@ -62,7 +62,9 @@ impl Api for HttpApi {
             true => next_link(url, &answer)?,
             false => None,
         };
-        let records = Body::new(self.framing.clone(), MAX_ANSWER_BYTES, answer.body)?;
+        // No payload is longer than the answer it is framed from, which its source already holds.
+        let longest = answer.body.len();
+        let records = Body::new(self.framing.clone(), longest, answer.body)?;
         Ok(Page {
             records,
             cursor: None,
