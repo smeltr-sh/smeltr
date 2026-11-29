@@ -1,0 +1,321 @@
+<script lang="ts">
+  import { onMount } from 'svelte';
+  import Explorer from '#lib/components/benchmarks/Explorer.svelte';
+  import RunPanel from '#lib/components/benchmarks/RunPanel.svelte';
+  import {
+    at,
+    decodeLines,
+    encodeLines,
+    engineLabel,
+    featured,
+    MEASURES,
+    PIPELINE_NAMES,
+    points,
+    presets,
+    RESULTS,
+    rowOf,
+    TRANSPORT_NAMES,
+    type Host,
+    type Line,
+    type Picked,
+  } from '#lib/benchmarks.ts';
+
+  const PRESETS = presets();
+  const lead = featured();
+  const leadLines: Line[] = PRESETS['Engines on one pipeline'] ?? [];
+  let lines: Line[] = $state(leadLines.map((l) => ({ ...l })));
+  let picked: Picked = $state({ line: 0, threads: lead?.point.threads ?? 0 });
+
+  // A shared view comes in the link's query, and the link follows the view, so it can be copied at any time.
+  onMount(() => {
+    const shared = decodeLines(new URLSearchParams(location.search).get('lines') ?? '');
+    if (shared.length) lines = shared;
+  });
+  $effect(() => {
+    const url = new URL(location.href);
+    url.searchParams.set('lines', encodeLines(lines));
+    history.replaceState(history.state, '', url);
+  });
+
+  const line = $derived(lines[Math.min(picked.line, lines.length - 1)]);
+  const row = $derived(line && rowOf(line));
+  const runThreads = $derived.by(() => {
+    const ps = row ? points(row) : [];
+    return ps.find((p) => p.threads === picked.threads)?.threads ?? ps.at(-1)?.threads;
+  });
+
+  const fmt = (n: number) => Math.round(n).toLocaleString('en-US');
+  const measured = new Date(RESULTS.finished_unix_s * 1000).toISOString().slice(0, 10);
+  const commit = RESULTS.commit.slice(0, 7);
+  const gib = (b: number | null) => b && `${Math.round(b / 2 ** 30)}\u00a0GiB`;
+  const host = (h: Host) =>
+    [
+      h.machine,
+      h.cpu,
+      h.threads && `${h.threads} hardware threads`,
+      gib(h.memory_bytes),
+      h.os,
+      h.kernel && `kernel ${h.kernel}`,
+      h.docker && `Docker ${h.docker}`,
+    ]
+      .filter(Boolean)
+      .join(' · ');
+  const twoHosts = 'ENGINE_DOCKER_HOST' in RESULTS.settings;
+  const machines =
+    twoHosts && RESULTS.engine_host.machine === RESULTS.harness_host.machine
+      ? `${RESULTS.engine_host.machine} × 2`
+      : RESULTS.engine_host.machine;
+  const brokers = Number(RESULTS.settings.ENGINE_BROKERS ?? 1);
+  const failed = RESULTS.rows.filter((r) => r.check_failed);
+
+  function openLead() {
+    lines = leadLines.map((l) => ({ ...l }));
+    picked = {
+      line: Math.max(
+        0,
+        lines.findIndex((l) => l.engine === 'smeltr'),
+      ),
+      threads: lead!.point.threads,
+    };
+    document.getElementById('explore')?.scrollIntoView();
+  }
+</script>
+
+<svelte:head>
+  <title>Benchmarks — smeltr</title>
+  <meta
+    name="description"
+    content="smeltr, Vector, Logstash and NiFi on the same pipelines, machines and records, with every configuration file and every run."
+  />
+</svelte:head>
+
+<div class="marketing bench">
+  <section class="page-hero">
+    <p class="eyebrow">Benchmarks</p>
+    <h1>How fast smeltr runs real pipelines.</h1>
+    {#if lead}
+      {@const m = lead.point.median}
+      {@const t = TRANSPORT_NAMES[lead.row.transport]}
+      <button class="featured" onclick={openLead}>
+        <span class="tag"
+          >{PIPELINE_NAMES[lead.row.pipeline]} · {t} source to {t} destination · {lead.point
+            .threads} threads</span
+        >
+        <span class="kpis">
+          <span><b>{fmt(m.records_per_sec!)}</b>records/s</span>
+          <span><b>{fmt(MEASURES.perThread.of(m, lead.row))}</b>records/s per thread used</span>
+          <span><b>{fmt(MEASURES.mbps.of(m, lead.row))}</b>MiB/s of records</span>
+          <span><b>{fmt(m.peak_bytes! / 2 ** 20)} MiB</b>peak memory</span>
+        </span>
+        <span class="more">Explore this run →</span>
+      </button>
+    {/if}
+    <p class="meta">{machines} · commit <a href={at('')}>{commit}</a> · measured {measured}</p>
+  </section>
+
+  <section id="explore">
+    <Explorer bind:lines bind:picked presets={PRESETS} />
+    {#if row && runThreads !== undefined && !row.check_failed}
+      <RunPanel {line} {row} threads={runThreads} />
+    {/if}
+  </section>
+
+  <section class="facts">
+    <details open>
+      <summary>Setup</summary>
+      <div class="two">
+        <div class="box">
+          <b>Engine host</b>
+          <p>{host(RESULTS.engine_host)}</p>
+          <p>
+            One engine at a time, in a container given whole physical cores and
+            {RESULTS.settings.ENGINE_MEMORY_GB ?? 4} GiB of memory.
+          </p>
+        </div>
+        <div class="box">
+          <b>Harness host</b>
+          <p>{host(RESULTS.harness_host)}</p>
+          <p>
+            {brokers === 1 ? 'One Kafka broker' : `${brokers} Kafka brokers`},
+            <code>{RESULTS.kafka_image}</code>, with
+            {brokers === 1 ? 'its log' : 'their logs'} on tmpfs, the HTTP sender and the sink.
+          </p>
+        </div>
+      </div>
+      <table>
+        <thead><tr><th>Engine</th><th>Image</th></tr></thead>
+        <tbody>
+          {#each RESULTS.engines as e (e.engine)}
+            <tr>
+              <td>{engineLabel(e.engine)}</td>
+              <td
+                >{#if e.engine === 'smeltr'}the <code>optimized</code> build of {commit}{:else}<code
+                    >{e.image}</code
+                  >{/if}</td
+              >
+            </tr>
+          {/each}
+        </tbody>
+      </table>
+    </details>
+    <details>
+      <summary>Method</summary>
+      <ul>
+        <li>
+          Every engine takes the same records and must deliver the same records for them. Before it
+          is timed, every record it delivers for the first 20,000 is compared with the pipeline's:
+          none missing, none extra, none different.
+        </li>
+        <li>
+          After it is timed, the records it delivered are counted against the records it took. A
+          loss or a duplicate fails the run.
+        </li>
+        <li>
+          The clock starts after a warm-up, so the JVM engines have compiled their hot paths, and
+          then times
+          {fmt(Number(RESULTS.settings.ENGINE_ROWS ?? 2_000_000))} records.
+        </li>
+        <li>
+          Each of {RESULTS.settings.ENGINE_ROUNDS ?? 3} rounds runs every engine at every thread count,
+          each round in a different order, so a host that slows as it warms costs every engine alike.
+        </li>
+        <li>
+          Each engine is set up for throughput with its own documented settings. Its configuration
+          is under Configuration, as it ran.
+        </li>
+        <li>
+          Threads used and peak memory are what the engine's container measured, not what was
+          configured.
+        </li>
+      </ul>
+      <p>
+        The whole method is in <a href={at('docs/engine-benchmarks.md')}
+          >docs/engine-benchmarks.md</a
+        >.
+      </p>
+    </details>
+    <details>
+      <summary>Differences that remain</summary>
+      <p>
+        No setting removes some differences in how the engines are built, such as where each keeps
+        what is in flight and when each commits a Kafka offset. Each is listed, with the engine it
+        favors, in
+        <a href={at('docs/engine-benchmarks.md#differences-that-remain')}>Differences that remain</a
+        >.
+      </p>
+    </details>
+    <details>
+      <summary>Every run, raw</summary>
+      <p>
+        <a href="/benchmarks/results.json" download>results.json</a> holds every round of every run, the
+        hosts, the settings and every file the engines ran with. This page draws everything it shows from
+        it.
+      </p>
+      {#if failed.length}
+        <p>Runs that failed their check, so were not timed:</p>
+        <ul>
+          {#each failed as r (r.engine + r.pipeline + r.transport)}
+            <li>
+              {engineLabel(r.engine)} · {PIPELINE_NAMES[r.pipeline] ?? r.pipeline} ·
+              {TRANSPORT_NAMES[r.transport] ?? r.transport}: {r.check_failed}
+            </li>
+          {/each}
+        </ul>
+      {/if}
+    </details>
+  </section>
+</div>
+
+<style>
+  .bench .page-hero {
+    padding-bottom: 1.5rem;
+  }
+  .featured {
+    display: block;
+    width: 100%;
+    text-align: left;
+    margin-top: 2rem;
+    padding: 1.4rem 1.6rem;
+    border: 1px solid var(--border);
+    background: var(--panel);
+    border-radius: var(--radius-card);
+    cursor: pointer;
+    color: var(--ink);
+    font: inherit;
+  }
+  .featured:hover {
+    border-color: var(--accent);
+  }
+  .tag,
+  .meta {
+    color: var(--dim);
+    font-size: 0.88rem;
+  }
+  .kpis {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 1rem;
+    margin-block: 0.8rem;
+  }
+  @media (max-width: 50rem) {
+    .kpis {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+  .kpis span {
+    color: var(--dim);
+    font-size: 0.9rem;
+  }
+  .kpis b {
+    display: block;
+    color: var(--ink);
+    font-family: var(--font-display);
+    font-size: 2.3rem;
+  }
+  .more {
+    color: var(--accent);
+    font-weight: 600;
+  }
+  #explore {
+    padding-top: 1rem;
+  }
+  .two {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 1.5rem;
+  }
+  @media (max-width: 50rem) {
+    .two {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+  .box {
+    border: 1px solid var(--border);
+    border-radius: var(--radius-card);
+    padding: 0.8rem 1.2rem;
+  }
+  .facts {
+    border-top: 1px solid var(--border);
+    margin-top: 2rem;
+  }
+  .facts details {
+    border-bottom: 1px solid var(--border);
+    padding: 0.9rem 0;
+  }
+  .facts summary {
+    font-weight: 600;
+    cursor: pointer;
+    font-size: 1.1rem;
+  }
+  table {
+    border-collapse: collapse;
+    margin-top: 1rem;
+    font-size: 0.92rem;
+  }
+  th,
+  td {
+    padding: 0.3rem 0.8rem;
+    border-bottom: 1px solid var(--border);
+    text-align: left;
+  }
+</style>
