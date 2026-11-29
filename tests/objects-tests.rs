@@ -1,7 +1,7 @@
 //! The object store destinations (`io::objects`), writing into `object_store`'s in-memory store: how rows are grouped
 //! into objects by prefix, what an object holds in each format and codec, how it is named and typed, and when a batch
-//! is acknowledged. Every format runs on the file destination, a file open across batches until its interval or
-//! `flush`.
+//! is acknowledged. Every format runs on the file destination, a file open across batches until its interval or until
+//! the destination is told to finish.
 
 use crate::harness;
 
@@ -60,6 +60,8 @@ struct Fixture {
     store: Arc<InMemory>,
     runtime: Arc<tokio::runtime::Runtime>,
     destination: Box<dyn Destination>,
+    /// Batches handed over since the last `finish`.
+    handed: usize,
 }
 
 /// How long a test waits for what it expects.
@@ -88,6 +90,7 @@ fn open(config: &ObjectsDestinationConfig, records: Option<&Records>) -> Fixture
         store,
         runtime,
         destination: Box::new(destination),
+        handed: 0,
     }
 }
 
@@ -144,15 +147,19 @@ impl Fixture {
     fn hand_over(&mut self, batch: BatchId, rows: Vec<OwnedRecord>) -> Vec<smeltr::io::Rejection> {
         let (dispatched, refused) = self.destination.send(batch, Cow::Owned(rows)).unwrap();
         assert_eq!(dispatched, Dispatched::InFlight);
+        self.handed += 1;
         refused
     }
 
-    /// Finishes every open file, and answers the batches that completed, in order.
+    /// Finishes every open file, and answers the batches handed over since the last call, in order, once each is
+    /// acknowledged.
     fn finish(&mut self) -> Vec<BatchId> {
-        self.destination.flush().unwrap();
-        let done = self.destination.poll_completions().unwrap();
+        self.destination.finish();
+        let done = harness::fake::answered(self.destination.as_mut(), std::mem::take(&mut self.handed)).unwrap();
         assert!(done.iter().all(|c| c.rejections.is_empty()), "{done:?}");
-        done.iter().map(|c| c.batch).collect()
+        let mut batches: Vec<BatchId> = done.iter().map(|c| c.batch).collect();
+        batches.sort_unstable();
+        batches
     }
 }
 
@@ -563,7 +570,7 @@ fn a_finishing_destination_commits_its_queue_together() {
     );
 }
 
-/// A line object is finished at its interval with no `flush`, and its batch acknowledged then.
+/// A line object is finished at its interval, and its batch acknowledged then.
 #[test]
 fn a_line_object_is_finished_at_its_interval() {
     let mut c = config(ObjectFormat::Ndjson, Compression::Zstd(3));
@@ -910,7 +917,7 @@ fn batches_within_the_interval_share_one_parquet_object() {
     assert_eq!(ns, ["n: 1", "n: 2", "n: 3"]);
 }
 
-/// A file is finished at its interval with no `flush`, and its batch acknowledged then.
+/// A file is finished at its interval, and its batch acknowledged then.
 #[test]
 fn a_parquet_object_is_finished_at_its_interval() {
     let plan = parsing("n: i64;");

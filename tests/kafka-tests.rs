@@ -24,10 +24,11 @@ use smeltr::runtime::handoff::{Handoff, reports};
 use smeltr::runtime::{Polled, Reader};
 use std::borrow::Cow;
 
-/// Hand `rows` to `dest` as one batch.
+/// Hands `rows` over as one batch and waits until it is acknowledged.
 fn hand(dest: &mut dyn Destination, rows: &[OutgoingRecord<'_>]) {
     let rows: Vec<OwnedRecord> = rows.iter().map(OwnedRecord::from).collect();
     dest.send(0, Cow::Owned(rows)).unwrap();
+    crate::harness::fake::answered(dest, 1).unwrap();
 }
 
 /// A destination reports librdkafka's statistics through a handle; these tests do not read them.
@@ -414,7 +415,6 @@ fn live_a_partial_batch_returns_without_waiting_out_the_timeout() {
         .map(|m| OutgoingRecord::new(m.as_bytes()))
         .collect();
     hand(&mut dest, &rows);
-    dest.flush().unwrap();
 
     let mut source = KafkaSource::new(
         &KafkaSourceConfig {
@@ -466,7 +466,6 @@ fn live_a_reader_waiting_for_records_takes_a_whole_fetch_as_one_batch() {
     let values: Vec<String> = (0..RECORDS).map(|i| format!("record {i}")).collect();
     let rows: Vec<OutgoingRecord<'_>> = values.iter().map(|v| OutgoingRecord::new(v.as_bytes())).collect();
     hand(&mut dest, &rows);
-    dest.flush().unwrap();
 
     let mut source = KafkaSource::new(
         &KafkaSourceConfig {
@@ -612,7 +611,6 @@ fn live_commit_resumes_from_committed_offset_not_from_the_start() {
         .map(|m| OutgoingRecord::new(m.as_bytes()))
         .collect();
     hand(&mut dest, &rows);
-    dest.flush().unwrap();
 
     // First consumer reads all three (offsets 0, 1, 2) but only commits
     // through offset 1 ("b") -- "c" is deliberately left uncommitted, to
@@ -693,7 +691,6 @@ fn live_lag_reports_the_read_positions_distance_from_the_watermark() {
     let mut dest = dest_for(&brokers, &topic);
     let rows: Vec<OutgoingRecord<'_>> = ["a", "b"].iter().map(|m| OutgoingRecord::new(m.as_bytes())).collect();
     hand(&mut dest, &rows);
-    dest.flush().unwrap();
 
     let mut source = KafkaSource::new(
         &KafkaSourceConfig {
@@ -755,7 +752,6 @@ fn live_placement_routes_to_a_different_topic() {
         &mut dest,
         &[OutgoingRecord::new(b"goes-to-override").with_placement(Some(&override_topic))],
     );
-    dest.flush().unwrap();
 
     let mut source = KafkaSource::new(
         &KafkaSourceConfig {
@@ -906,7 +902,6 @@ fn live_bounded_read_resumes_from_committed_offset_on_restart() {
         .map(|m| OutgoingRecord::new(m.as_bytes()))
         .collect();
     hand(&mut dest, &rows);
-    dest.flush().unwrap();
 
     let config = KafkaSourceConfig {
         service: smeltr::io::settings::KafkaService::Kafka,
@@ -1167,7 +1162,6 @@ fn live_a_reader_at_its_in_flight_limit_still_lets_its_group_rebalance() {
         let bodies: Vec<String> = (0..50).map(|i| format!("row-{i}")).collect();
         let rows: Vec<OutgoingRecord<'_>> = bodies.iter().map(|b| OutgoingRecord::new(b.as_bytes())).collect();
         hand(&mut dest, &rows);
-        dest.flush().unwrap();
     }
 
     let mut waited = Vec::new();
@@ -1315,7 +1309,6 @@ fn live_a_partition_assigned_while_blocked_supplies_nothing() {
         let bodies: Vec<String> = (0..20).map(|i| format!("row-{i}")).collect();
         let rows: Vec<OutgoingRecord<'_>> = bodies.iter().map(|b| OutgoingRecord::new(b.as_bytes())).collect();
         hand(&mut dest, &rows);
-        dest.flush().unwrap();
     }
     // The second member leaves, and its partition moves to the blocked one.
     drop(second);
@@ -1360,7 +1353,6 @@ fn live_a_partition_moved_to_another_member_is_reported_revoked() {
     for topic in &topics {
         let mut dest = dest_for(&brokers, topic);
         hand(&mut dest, &[OutgoingRecord::new(b"row")]);
-        dest.flush().unwrap();
     }
     let config = KafkaSourceConfig {
         service: smeltr::io::settings::KafkaService::Kafka,
@@ -1934,7 +1926,6 @@ fn live_an_event_hubs_source_reads_and_commits_through_the_kafka_endpoint() {
     let sent: Vec<String> = (0..3).map(|i| format!("{run}-{i}")).collect();
     let rows: Vec<OutgoingRecord<'_>> = sent.iter().map(|m| OutgoingRecord::new(m.as_bytes())).collect();
     hand(&mut dest, &rows);
-    dest.flush().unwrap();
 
     let mut source = KafkaSource::new(config, None, &secrets).unwrap();
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -1986,7 +1977,6 @@ fn live_a_committed_offset_keeps_its_metadata() {
     let topic = unique("metadata");
     let mut dest = dest_for(&brokers, &topic);
     hand(&mut dest, &[OutgoingRecord::new(b"one")]);
-    dest.flush().unwrap();
     let mut config = rdkafka::ClientConfig::new();
     config
         .set("bootstrap.servers", &brokers)
@@ -2074,7 +2064,6 @@ fn live_a_start_changed_to_a_time_rereads_from_there_once() {
             OutgoingRecord::new(b"c"),
         ],
     );
-    dest.flush().unwrap();
     std::thread::sleep(CLOCK_MOVES);
     let at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2082,7 +2071,6 @@ fn live_a_start_changed_to_a_time_rereads_from_there_once() {
         .as_millis() as i64;
     std::thread::sleep(CLOCK_MOVES);
     hand(&mut dest, &[OutgoingRecord::new(b"d"), OutgoingRecord::new(b"e")]);
-    dest.flush().unwrap();
 
     let config = |start, deployed_at| KafkaSourceConfig {
         start,
@@ -2131,7 +2119,6 @@ fn live_an_older_deploy_does_not_move_a_partition_a_newer_one_holds_at_the_same_
     let records: Vec<_> = (0..5).map(|n| n.to_string()).collect();
     let records: Vec<_> = records.iter().map(|r| OutgoingRecord::new(r.as_bytes())).collect();
     hand(&mut dest, &records);
-    dest.flush().unwrap();
 
     let config = |start, deployed_at| KafkaSourceConfig {
         start,
@@ -2208,7 +2195,6 @@ fn live_an_event_hubs_start_moved_to_a_time_skips_what_came_before() {
     let run = unique("moved");
     let before = format!("{run}-before");
     hand(&mut dest, &[OutgoingRecord::new(before.as_bytes())]);
-    dest.flush().unwrap();
     std::thread::sleep(CLOCK_MOVES);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2259,7 +2245,6 @@ fn live_an_event_hubs_start_moved_to_a_time_skips_what_came_before() {
     }
     let after = format!("{run}-after");
     hand(&mut dest, &[OutgoingRecord::new(after.as_bytes())]);
-    dest.flush().unwrap();
     seen.retain(|raw| raw.starts_with(&run));
     let mut commit = CommitMap::new();
     while !seen.contains(&after) {
