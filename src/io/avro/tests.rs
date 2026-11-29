@@ -710,3 +710,45 @@ fn an_avro_codec_counts_once_for_each_encoder() {
     };
     assert_eq!(format.open(&partition).codec_bytes(), 0);
 }
+
+/// A payload's values are held to the budget as they are read: a long array of small items holds far more decoded
+/// than its bytes, and a batch of them past the budget unwinds rather than overruns.
+#[test]
+fn decoding_is_held_to_the_budget() {
+    let text = r#"{"type":"record","name":"R","fields":[{"name":"ns","type":{"type":"array","items":"long"}}]}"#;
+    let id = SchemaId::new(1);
+    let parsed = Arc::new(Parsed::new(text, &[]).unwrap());
+    let longs = Avro::Array(vec![Avro::Long(0); 100_000]);
+    let payload = written(
+        id,
+        &Schema::parse_str(text).unwrap(),
+        Avro::Record(vec![("ns".into(), longs)]),
+    );
+    assert!(payload.len() < 200_000, "{} bytes", payload.len());
+    let meta = SourceMeta::KAFKA
+        .declaring(vec![("ns".to_string(), DataType::Variant)])
+        .unwrap();
+    let payloads = vec![payload; 4];
+    let decoded = |budget| {
+        let mut pool = crate::core::buffer::BufferPool::with_budget(budget);
+        crate::core::buffer::catch_over_budget(|| {
+            let read = decode(
+                meta.record(),
+                &Writers::default(),
+                std::iter::once((id, parsed.clone())),
+                payloads.iter().map(Vec::as_slice),
+                &mut pool,
+            );
+            read.columns.into_iter().for_each(|c| c.reclaim(&mut pool));
+        })
+    };
+    // The records' column fits in 8 MiB; the values read for it, held until it is built, do not.
+    assert!(
+        decoded(crate::core::buffer::MemoryBudget::new(8 << 20)).is_err(),
+        "past the budget"
+    );
+    assert!(
+        decoded(crate::core::buffer::MemoryBudget::new(1 << 30)).is_ok(),
+        "within it"
+    );
+}
