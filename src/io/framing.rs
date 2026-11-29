@@ -132,6 +132,11 @@ impl Framed {
         self.records.is_empty()
     }
 
+    /// How many payloads it holds.
+    pub(super) fn len(&self) -> usize {
+        self.records.len()
+    }
+
     /// What its payloads hold, as the inbox counts them.
     pub(super) fn size(&self) -> usize {
         self.records.size()

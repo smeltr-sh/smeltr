@@ -18,6 +18,9 @@ if (!release?.date) {
   process.exit(1);
 }
 
+// A note's text and its pull requests, as `(#1061, #1083)`, each of which GitHub turns into a link.
+const noteLine = (note) =>
+  note.prs?.length ? `${note.text} (${note.prs.map((pr) => `#${pr}`).join(', ')})` : note.text;
 const absolute = (href) => (href.startsWith('/') ? SITE + href : href);
 const lines = [release.summary, ''];
 if (release.highlights?.length) {
@@ -30,7 +33,8 @@ for (const c of categories) {
   const groups = release[c.key] ?? [];
   if (!groups.length) continue;
   lines.push(`## ${c.title}`, '');
-  for (const g of groups) lines.push(`### ${g.title}`, '', ...g.items.map((i) => `- ${i}`), '');
+  for (const g of groups)
+    lines.push(`### ${g.title}`, '', ...g.items.map((i) => `- ${noteLine(i)}`), '');
 }
 lines.push(`[Smeltr ${version} on smeltr.sh](${SITE}/releases/${version})`);
 console.log(lines.join('\n'));

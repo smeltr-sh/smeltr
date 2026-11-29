@@ -500,31 +500,18 @@ fn authority_expiring(snapshot: &[ThreadHealth], credentials: &[WorkerCredential
         .collect();
 
     let notice = millis(AUTHORITY_NOTICE);
-    // What this worker said most recently, not the least of what it ever said. The registry never evicts, so a
-    // thread a deployment removed keeps its last report forever -- and with it the authority that worker held
-    // before it was given a new one. Taking the minimum lets that retired entry outvote every live one, and the
-    // warning it raises can never be cleared by the worker it names.
-    let mut latest: HashMap<&str, (u64, Option<i64>, Option<String>)> = HashMap::new();
-    for t in snapshot {
-        if revoked.contains(t.worker_id.as_str()) {
-            continue;
-        }
-        // Reports carrying no expiry are held with the rest. Skipping them here would leave the most recent thing
-        // this worker said out of the comparison, so a retired thread's older `Some` would go on raising a warning
-        // the worker's own live reports say nothing about and cannot clear.
-        let held = latest.entry(&t.worker_id).or_insert((u64::MAX, None, None));
-        if t.last_seen_millis_ago <= held.0 {
-            *held = (
-                t.last_seen_millis_ago,
-                t.authority_expires_millis,
-                Some(t.report.group_id.clone()).filter(|g| !g.is_empty()),
-            );
-        }
-    }
-    // A worker whose most recent report names no expiry is one saying nothing about the authority it holds.
-    let soonest: HashMap<&str, (i64, Option<String>)> = latest
+    // The freshest row of each worker, not the soonest expiry it ever reported. The registry never evicts, so a
+    // thread a deployment removed keeps its last row forever, with the authority the worker held before it was
+    // given a new one. Taking the soonest expiry lets that retired row outvote every live one, and the warning it
+    // raises can never be cleared by the worker it names. A worker whose freshest row names no expiry says nothing
+    // about the authority it holds.
+    let soonest: HashMap<&str, (i64, Option<String>)> = freshest_per_worker(snapshot)
         .into_iter()
-        .filter_map(|(id, (_, expires, group))| expires.map(|expires| (id, (expires, group))))
+        .filter(|(worker_id, _)| !revoked.contains(worker_id))
+        .filter_map(|(worker_id, t)| {
+            let group = Some(t.report.group_id.clone()).filter(|g| !g.is_empty());
+            t.authority_expires_millis.map(|expires| (worker_id, (expires, group)))
+        })
         .collect();
 
     let mut out: Vec<Warning> = soonest
@@ -1218,23 +1205,13 @@ fn spread_clause(reporting: usize, running: usize) -> String {
     }
 }
 
-/// Every worker currently heartbeating, with the group it reports. A worker belongs to one group for the life of
-/// its process, so its threads agree; the last one seen wins over the first, which matters only if that ever stops
-/// being true.
-fn worker_groups(snapshot: &[ThreadHealth]) -> HashMap<String, String> {
-    let mut out = HashMap::new();
-    for t in snapshot {
-        out.insert(t.worker_id.clone(), t.report.group_id.clone());
-    }
-    out
-}
-
-/// Every worker heartbeating for a group the deployed commit holds no subtree for, keyed by worker id, with the group it
-/// reports.
+/// Every worker heartbeating for a group the deployed commit holds no subtree for, keyed by worker id, with the group
+/// that worker's freshest row reports.
 fn groups_not_deployed(snapshot: &[ThreadHealth], deployed_groups: &HashSet<String>) -> HashMap<String, String> {
-    worker_groups(snapshot)
+    freshest_per_worker(snapshot)
         .into_iter()
-        .filter(|(_, group_id)| !deployed_groups.contains(group_id))
+        .filter(|(_, t)| !deployed_groups.contains(&t.report.group_id))
+        .map(|(worker_id, t)| (worker_id.to_string(), t.report.group_id.clone()))
         .collect()
 }
 
@@ -1526,30 +1503,20 @@ fn worker_silent(
         .map(|c| c.worker_id.as_str())
         .collect();
     let stale_after = stale_after_ms(heartbeat_interval);
-    let groups = worker_groups(snapshot);
     let stopped = stopped_on_notice(snapshot);
 
-    // A worker's threads all land in one heartbeat request, so their ages agree; the minimum is the freshest
-    // evidence this worker is still there, from any of them.
-    let mut freshest_ago: HashMap<&str, u64> = HashMap::new();
-    for t in snapshot {
-        freshest_ago
-            .entry(t.worker_id.as_str())
-            .and_modify(|ago| *ago = (*ago).min(t.last_seen_millis_ago))
-            .or_insert(t.last_seen_millis_ago);
-    }
-
-    let mut out: Vec<Warning> = freshest_ago
+    let mut out: Vec<Warning> = freshest_per_worker(snapshot)
         .into_iter()
-        .filter(|(worker_id, ago)| {
-            !revoked.contains(worker_id) && !stopped.contains(worker_id) && *ago as i64 > stale_after
+        .filter(|(worker_id, t)| {
+            !revoked.contains(worker_id) && !stopped.contains(worker_id) && t.last_seen_millis_ago as i64 > stale_after
         })
-        .map(|(worker_id, ago)| {
+        .map(|(worker_id, t)| {
+            let ago = t.last_seen_millis_ago;
             Warning::new(
                 Condition::WorkerSilent,
                 SubjectKind::Worker,
                 worker_id.to_string(),
-                groups.get(worker_id).cloned(),
+                Some(t.report.group_id.clone()),
                 Severity::Failed,
                 Some(now_ms - ago as i64),
                 format!(
@@ -6658,6 +6625,73 @@ mod tests {
         );
         assert_eq!(w.severity, Severity::Warning);
         assert!(w.message.contains("\"g\""), "{}", w.message);
+    }
+
+    /// One worker restarted from group `a` into group `b`: its old thread's row, older, still names `a`. Returns
+    /// two snapshots, with its rows in each order, since a snapshot promises no order.
+    fn moved_from_a_to_b() -> [Vec<ThreadHealth>; 2] {
+        let old = || thread_health_in("a", "w1", "t-old", 20_000, vec![]);
+        let new = || thread_health_in("b", "w1", "t-new", 10_000, vec![]);
+        [vec![old(), new()], vec![new(), old()]]
+    }
+
+    fn deployed_at(groups: &[&str]) -> HashMap<String, String> {
+        groups.iter().map(|g| (g.to_string(), "config".to_string())).collect()
+    }
+
+    fn of(warnings: &[Warning], condition: Condition) -> Vec<&Warning> {
+        warnings.iter().filter(|w| w.condition == condition).collect()
+    }
+
+    #[test]
+    fn worker_silent_names_the_group_of_the_workers_freshest_row() {
+        for snapshot in moved_from_a_to_b() {
+            let warnings = derive(
+                &snapshot,
+                &[],
+                &HashMap::new(),
+                NOW,
+                INTERVAL,
+                None,
+                &deployed_at(&["a", "b"]),
+            );
+            let silent = of(&warnings, Condition::WorkerSilent);
+            assert_eq!(silent.len(), 1);
+            assert_eq!(silent[0].group.as_deref(), Some("b"));
+        }
+    }
+
+    #[test]
+    fn group_not_deployed_judges_a_worker_by_the_group_of_its_freshest_row() {
+        for snapshot in moved_from_a_to_b() {
+            let only_b = derive(
+                &snapshot,
+                &[],
+                &HashMap::new(),
+                NOW,
+                INTERVAL,
+                None,
+                &deployed_at(&["b"]),
+            );
+            assert!(of(&only_b, Condition::GroupNotDeployed).is_empty());
+            assert!(
+                !currently_active_facts(&snapshot, NOW, INTERVAL, &HashSet::from(["b".to_string()]))
+                    .contains(&FactKey::new(GROUP_NOT_DEPLOYED, "w1"))
+            );
+
+            let only_a = derive(
+                &snapshot,
+                &[],
+                &HashMap::new(),
+                NOW,
+                INTERVAL,
+                None,
+                &deployed_at(&["a"]),
+            );
+            let not_deployed = of(&only_a, Condition::GroupNotDeployed);
+            assert_eq!(not_deployed.len(), 1);
+            assert_eq!(not_deployed[0].group.as_deref(), Some("b"));
+        }
     }
 
     #[test]
