@@ -43,10 +43,9 @@ const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
 const PLACE_TIMEOUT: Duration = Duration::from_secs(5);
 const PLACE_RETRY_EVERY: Duration = Duration::from_secs(5);
 
-/// How long the consumer may go between polls before the broker evicts it and rebalances its partitions away. The
-/// client thread polls it without pause, so the broker never evicts it for that. smeltr applies the same limit to a
-/// reader: one that has not read for this long has its topics leave the subscription (`client::note_stalls`).
-const MAX_POLL_INTERVAL: Duration = Duration::from_secs(300);
+/// How long a reader may go without reading before its topics leave the subscription, and the group gives their
+/// partitions to members that read (`client::note_stalls`).
+const READER_STALL_AFTER: Duration = Duration::from_secs(300);
 
 /// How often a source's lag sampler pays for a broker round trip. The read positions are the client's own, but
 /// `fetch_watermarks` has no batched form -- one call per assigned partition, every interval. E2's window is
@@ -1907,18 +1906,6 @@ mod tests {
             stall_after: Duration::from_secs(30),
             buffer_bytes: 64 * 1024 * 1024,
         }
-    }
-
-    /// The reason a save gives for refusing `max.poll.interval.ms` names this interval in minutes; it is text, so
-    /// nothing else ties the two.
-    #[test]
-    fn the_reserved_poll_interval_reason_names_the_interval() {
-        let (_, why) = crate::config_file::RESERVED_KAFKA_PROPS
-            .iter()
-            .find(|(key, _)| *key == "max.poll.interval.ms")
-            .expect("reserved");
-        let minutes = MAX_POLL_INTERVAL.as_secs() / 60;
-        assert!(why.starts_with(&format!("fixed at {minutes} minutes")), "{why}");
     }
 
     /// A commit names only the partitions this consumer still owns. One the group moved away is left out, and

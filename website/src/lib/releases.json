@@ -145,6 +145,10 @@
             "prs": [1142]
           },
           {
+            "text": "A Kafka source takes `max.poll.interval.ms` in its `properties`. Left unset, it is still 5 minutes. Before, smeltr set it and refused another value.",
+            "prs": [1142]
+          },
+          {
             "text": "Object, SFTP, HTTP API and SQL sources can read a larger record, answer or result when their worker has the memory for it. Each keeps room for a 64 MiB record and borrows above that from the shared memory for sources. Before, a record over 64 MiB, or an answer or result over 256 MiB, was refused.",
             "prs": [1120]
           }

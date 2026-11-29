@@ -264,12 +264,6 @@ pub(crate) const RESERVED_KAFKA_PROPS: &[(&str, &str)] = &[
         "it does nothing on the consumer smeltr runs, and smeltr keeps auto-commit off",
     ),
     ("auto.offset.reset", "set from this source's `start` field"),
-    // `io::kafka::MAX_POLL_INTERVAL`, which is also how long a reader may go without reading before its topics leave the
-    // subscription (`client::note_stalls`).
-    (
-        "max.poll.interval.ms",
-        "fixed at 5 minutes: a source that has not read for 5 minutes gives its partitions to the group's other members until it reads again",
-    ),
     // That field offers exactly the codecs this build can produce.
     ("compression.type", "set from this destination's `compression` field"),
     (

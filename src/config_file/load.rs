@@ -2638,7 +2638,6 @@ mod tests {
             "queue.buffering.max.kbytes",
             "queued.max.messages.kbytes",
             "queued.min.messages",
-            "max.poll.interval.ms",
             "enable.idempotence",
             "statistics.interval.ms",
             "fetch.max.bytes",
@@ -2659,6 +2658,20 @@ mod tests {
                 "{key} was accepted: {errors:?}"
             );
         }
+    }
+
+    /// A Kafka source accepts `max.poll.interval.ms` as a property: its client polls the consumer on a thread of its
+    /// own, so smeltr has no interval to hold it to.
+    #[test]
+    fn a_kafka_source_takes_max_poll_interval() {
+        let json = example_json().replacen(
+            r#""groupId": "smeltr""#,
+            r#""groupId": "smeltr", "properties": {"max.poll.interval.ms": "600000"}"#,
+            1,
+        );
+        let file: FileConfig = serde_json::from_str(&json).unwrap();
+        let errors = validation_errors(file);
+        assert!(!errors.iter().any(|e| e.contains("max.poll.interval.ms")), "{errors:?}");
     }
 
     /// A transactional producer refuses every record sent outside a transaction, and smeltr begins none.
