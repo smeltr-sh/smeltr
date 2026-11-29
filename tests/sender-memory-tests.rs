@@ -12,7 +12,9 @@ use std::time::{Duration, Instant};
 
 use smeltr::config_file::load_str;
 use smeltr::io::OwnedRecord;
+use smeltr::io::http::Protocol;
 use smeltr::io::secrets::HeldSecrets;
+use smeltr::io::settings::DestinationKind;
 use smeltr::plan::config::Payload;
 
 const SENDERS: usize = 4;
@@ -116,7 +118,7 @@ fn holds_what_it_is_counted_at(destination: impl Fn(&str) -> String, row: impl F
                 ..OwnedRecord::default()
             },
         });
-        bytes += rows.last().expect("a row was pushed").value.len();
+        bytes += counted_at(kind, rows.last().expect("a row was pushed"));
     }
     // The rows are egress's, counted in the destination's buffer.
     let before = kib("VmRSS:");
@@ -140,6 +142,22 @@ fn holds_what_it_is_counted_at(destination: impl Fn(&str) -> String, row: impl F
         each >> 20,
         counted >> 20
     );
+}
+
+/// What `row` adds to a request of `kind`, as the destination counts it toward `maxRequestBytes`: for OTLP and
+/// Prometheus remote_write more than its bytes, which a request of small rows would otherwise outgrow.
+fn counted_at(kind: &DestinationKind, row: &OwnedRecord) -> usize {
+    match kind {
+        DestinationKind::Prometheus(p) => {
+            let protocol = smeltr::io::remote_write::RemoteWrite::new(p);
+            protocol.size(&protocol.item(row).expect("a sample"), None)
+        }
+        DestinationKind::Otlp(o) => {
+            let protocol = smeltr::io::otlp::export::Otlp::new(o);
+            protocol.size(&protocol.item(row).expect("a record"), None)
+        }
+        _ => row.value.len(),
+    }
 }
 
 fn sized(url: &str, kind: &str, extra: &str) -> String {
