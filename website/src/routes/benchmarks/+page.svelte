@@ -2,6 +2,7 @@
   import { onMount } from 'svelte';
   import Explorer from '#lib/components/benchmarks/Explorer.svelte';
   import RunPanel from '#lib/components/benchmarks/RunPanel.svelte';
+  import Configs from '#lib/components/benchmarks/Configs.svelte';
   import {
     at,
     decodeLines,
@@ -118,6 +119,11 @@
     {#if row && runThreads !== undefined && !row.check_failed}
       <RunPanel {line} {row} threads={runThreads} />
     {/if}
+  </section>
+
+  <section id="configurations">
+    <h2>Every engine's configuration</h2>
+    <Configs />
   </section>
 
   <section class="facts">
