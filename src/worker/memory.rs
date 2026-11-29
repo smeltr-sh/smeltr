@@ -374,12 +374,10 @@ pub(super) fn fit(
 /// The bytes of memory each byte in a destination's egress queue stands for: twice for Kafka, whose producer holds a
 /// copy, and for an object store or table, whose open files encode what its buffer holds.
 pub(super) fn queue_charge(kind: &DestinationKind) -> usize {
-    match kind {
-        DestinationKind::Kafka(_)
-        | DestinationKind::Objects(_)
-        | DestinationKind::Iceberg(_)
-        | DestinationKind::Delta(_) => 2,
-        _ => 1,
+    if kind.writes_files() || matches!(kind, DestinationKind::Kafka(_)) {
+        2
+    } else {
+        1
     }
 }
 
@@ -423,19 +421,15 @@ fn fetch_claims<'a>(sources: impl IntoIterator<Item = &'a SourceConfig>) -> Fetc
 /// How many halves of its `bufferBytes` a destination holds: an object store or table holds it twice, once more for
 /// the open files encoding it.
 fn buffer_halves(kind: &DestinationKind) -> u64 {
-    match kind {
-        DestinationKind::Objects(_) | DestinationKind::Iceberg(_) | DestinationKind::Delta(_) => 4,
-        _ => 2,
-    }
+    if kind.writes_files() { 4 } else { 2 }
 }
 
 /// A destination's weight in sharing memory: its default, against a default buffer's 2.
 fn buffer_weight(kind: &DestinationKind) -> u64 {
-    match kind {
-        DestinationKind::Objects(_) | DestinationKind::Iceberg(_) | DestinationKind::Delta(_) => {
-            2 * (BufferBytes::OBJECT_DEFAULT / BufferBytes::DEFAULT) as u64
-        }
-        _ => 2,
+    if kind.writes_files() {
+        2 * (BufferBytes::OBJECT_DEFAULT / BufferBytes::DEFAULT) as u64
+    } else {
+        2
     }
 }
 
