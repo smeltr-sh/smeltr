@@ -18,7 +18,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use super::framing::Body;
-use super::line_breaker::{self, LineBreaker};
 use super::pacer::Pacer;
 use super::reads::Reads;
 use super::{CommitMap, IoError, Progress, ReadAt, Source, SourceRecord};
@@ -115,71 +114,6 @@ pub(crate) struct Page {
     pub(crate) cursor: Option<String>,
     /// The next page of this poll. `None` ends the poll.
     pub(crate) next: Option<String>,
-}
-
-/// The events of a body a Splunk sender sends, framed one at a time as they are handed out: a body of many small events
-/// costs its own bytes and one event at a time, never a copy of each up front.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Records {
-    body: Vec<u8>,
-    /// Where the next event starts.
-    at: usize,
-    /// Each event the line breaker frames, or each line without one. `None` once every event is framed.
-    cut: Option<Option<LineBreaker>>,
-}
-
-impl Records {
-    /// Each event of `body` that holds more than whitespace, broken as an S2S receiver breaks a stream that ends
-    /// with it: where `line_breaker` breaks it, or without one at each line end `line_breaker::next_line` finds.
-    pub(crate) fn broken(body: Vec<u8>, line_breaker: Option<LineBreaker>) -> Records {
-        Records {
-            body,
-            at: 0,
-            cut: Some(line_breaker),
-        }
-    }
-
-    /// Each event in order, handed to `each`.
-    pub(crate) fn each(mut self, mut each: impl FnMut(&[u8])) {
-        while let Some(range) = self.next_range() {
-            each(&self.body[range]);
-        }
-    }
-
-    /// Where the next event is in `body`.
-    fn next_range(&mut self) -> Option<std::ops::Range<usize>> {
-        loop {
-            let at = self.at;
-            let rest = &self.body[at..];
-            match self.cut.as_ref()? {
-                Some(line_breaker) => {
-                    let mut events = line_breaker.events(rest, true);
-                    let record = events.next().map(|event| at + event.start..at + event.end);
-                    self.at += events.rest();
-                    if record.is_none() {
-                        self.cut = None;
-                    }
-                    return record;
-                }
-                None => {
-                    let found = line_breaker::next_line(rest);
-                    let (event, next) = match found {
-                        Some((end, next)) => (&rest[..end], next),
-                        None => (LineBreaker::last_event(rest), rest.len()),
-                    };
-                    // An event starts where its line does; only its end is trimmed.
-                    let record = (!event.trim_ascii().is_empty()).then(|| at..at + event.len());
-                    self.at += next;
-                    if found.is_none() {
-                        self.cut = None;
-                    }
-                    if record.is_some() {
-                        return record;
-                    }
-                }
-            }
-        }
-    }
 }
 
 /// Sends one request: a GET of an address, or a POST of the source's body to it.
