@@ -6,9 +6,10 @@
 //! pipeline reads is the bundle's. A schema is asked for once per id and kept for as long as the source.
 //!
 //! Writing, a route's record is an Avro record, its schema made of the record as Parquet's columns
-//! (`io::parquet::Schema`). Transform writes each row with it from the batch (`row`), and the destination registers it
-//! under `<topic>-value` the first time a row of it goes to that topic and frames each row with its id. The types are
-//! written as Parquet writes them:
+//! (`io::parquet::Schema`). Transform writes each row with it from the batch (`row`). A Kafka destination registers it
+//! under `<topic>-value` the first time a row of it goes to that topic and frames each row with its id; a file
+//! destination writes the rows into container files headed by it (`container`). The types are written as Parquet
+//! writes them:
 //!
 //! | record | Avro |
 //! |---|---|
@@ -31,9 +32,6 @@ use apache_avro::Schema;
 use apache_avro::reader::datum::GenericDatumReader;
 use apache_avro::schema::{NamesRef, ResolvedSchema};
 use apache_avro::types::Value as Avro;
-use arrow_array::cast::AsArray;
-use arrow_array::types::{Float64Type, Int64Type, TimestampMicrosecondType};
-use arrow_array::{Array, RecordBatch};
 use arrow_schema::{DataType as Arrow, Fields, Schema as ArrowSchema};
 
 use self::registry::{Registry, Unread};
@@ -735,13 +733,6 @@ fn refuse_name(name: &str) -> Option<String> {
     })
 }
 
-/// `schema_of`'s text, and that text parsed.
-fn parsed_schema_of(arrow: &ArrowSchema) -> Result<(String, Schema), String> {
-    let text = schema_of(arrow)?;
-    let parsed = Schema::parse_str(&text).map_err(|e| e.to_string())?;
-    Ok((text, parsed))
-}
-
 /// A route's record, as Parquet's columns, as an Avro record schema's text. Err names a field Avro cannot name.
 pub(crate) fn schema_of(arrow: &ArrowSchema) -> Result<String, String> {
     let mut taken = Vec::new();
@@ -791,49 +782,6 @@ fn type_of(arrow: &Arrow, name: &str, taken: &mut Vec<String>) -> Result<serde_j
         Arrow::Struct(fields) => record_of(fields, name, taken)?,
         other => unreachable!("`io::parquet::Schema` cuts no {other} column"),
     })
-}
-
-/// Row `row` of `batch`, as a value of the record schema `schema_of` made of its schema.
-fn row_of(batch: &RecordBatch, row: usize) -> Avro {
-    Avro::Record(
-        (batch.schema().fields().iter().zip(batch.columns()))
-            .map(|(f, column)| (f.name().clone(), field_value(column.as_ref(), row)))
-            .collect(),
-    )
-}
-
-/// Row `row` of `array`, as its field's union with `null`.
-fn field_value(array: &dyn Array, row: usize) -> Avro {
-    match array.data_type() {
-        Arrow::Null => Avro::Null,
-        _ if array.is_null(row) => Avro::Union(0, Box::new(Avro::Null)),
-        _ => Avro::Union(1, Box::new(value_at(array, row))),
-    }
-}
-
-fn value_at(array: &dyn Array, row: usize) -> Avro {
-    match array.data_type() {
-        Arrow::Null => Avro::Null,
-        Arrow::Boolean => Avro::Boolean(array.as_boolean().value(row)),
-        Arrow::Int64 => Avro::Long(array.as_primitive::<Int64Type>().value(row)),
-        Arrow::Float64 => Avro::Double(array.as_primitive::<Float64Type>().value(row)),
-        Arrow::Utf8 => Avro::String(array.as_string::<i32>().value(row).to_string()),
-        Arrow::Binary => Avro::Bytes(array.as_binary::<i32>().value(row).to_vec()),
-        Arrow::Timestamp(..) => Avro::TimestampMicros(array.as_primitive::<TimestampMicrosecondType>().value(row)),
-        Arrow::List(_) => {
-            let items = array.as_list::<i32>().value(row);
-            Avro::Array((0..items.len()).map(|i| field_value(items.as_ref(), i)).collect())
-        }
-        Arrow::Struct(fields) => {
-            let s = array.as_struct();
-            Avro::Record(
-                (fields.iter().zip(s.columns()))
-                    .map(|(f, column)| (f.name().clone(), field_value(column.as_ref(), row)))
-                    .collect(),
-            )
-        }
-        other => unreachable!("`io::parquet::Schema` cuts no {other} column"),
-    }
 }
 
 /// How a Kafka destination frames the Avro transform wrote its rows in (`row`): the registry it registers each

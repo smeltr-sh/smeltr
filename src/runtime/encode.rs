@@ -11,9 +11,8 @@ use crate::core::error::{ErrorSink, ExceptionKind, Read};
 use crate::core::id::DestId;
 use crate::core::time::DateTime;
 use crate::format::record::RecordView;
-use crate::io::SourceRecord;
-use crate::io::avro::row::RowSchema;
 use crate::io::parquet::{self, Chunk, Columns};
+use crate::io::{RowSchemas, SourceRecord};
 use crate::metrics::MetricsHandle;
 use crate::plan::compile::Plan;
 use crate::plan::config::{Answer, Payload};
@@ -195,17 +194,17 @@ pub(crate) fn source_form(
     meta: &SourceMeta,
     record: &SourceRecord,
     text: &str,
-    avro: Option<&RowSchema>,
+    schemas: Option<&RowSchemas>,
 ) -> Result<Vec<u8>, String> {
     let form = match payload {
         Payload::Bytes { field } => meta.field_bytes(record, field),
         Payload::Record => Some(meta.record_json(record, text)),
         Payload::Text { field } => meta.record_text(record, text, field),
         // Only a payload source's record is a `{_raw: str}`.
-        Payload::Avro if !meta.decodes() => None,
-        Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro => {
+        Payload::Avro | Payload::Csv if !meta.decodes() => None,
+        Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro | Payload::Csv => {
             return meta
-                .record_fields(record, text, payload, avro)
+                .record_fields(record, text, payload, schemas)
                 .expect("a format with its own fields");
         }
     };
@@ -256,15 +255,15 @@ pub(crate) struct RouteTap {
 }
 
 /// What each destination writes of a row, and each route's record (`CompiledTopology::records`): as columns for those
-/// that write Parquet, and as an Avro schema for those that write Avro, which is a row format.
+/// that write Parquet, and as the row formats need it for those that write Avro or CSV.
 #[derive(Default)]
 pub(crate) struct Columnar {
     /// The destinations that write columns.
     dests: HashSet<DestId>,
     /// By route, `None` for the rows no pipeline ran on.
     schemas: HashMap<Option<u32>, parquet::Schema>,
-    /// By route, for the routes that reach a destination writing Avro.
-    avro: HashMap<Option<u32>, Arc<RowSchema>>,
+    /// By route, for the routes that reach a destination writing Avro or CSV.
+    rows: HashMap<Option<u32>, Arc<RowSchemas>>,
 }
 
 /// `Columnar` for one route.
@@ -273,8 +272,8 @@ pub(crate) struct RouteColumns<'a> {
     dests: &'a HashSet<DestId>,
     /// `None` where no record was made for the route: no destination it reaches writes columns.
     pub(crate) schema: Option<&'a parquet::Schema>,
-    /// The route's record as Avro, where a destination it reaches writes Avro and Avro can write the record.
-    pub(crate) avro: Option<&'a Arc<RowSchema>>,
+    /// The route's record as the row formats need it, where a destination it reaches writes Avro or CSV.
+    pub(crate) rows: Option<&'a Arc<RowSchemas>>,
     /// What each destination writes.
     topology: &'a CompiledTopology,
     /// `CompiledTopology::text_fields`: what a row's `texts` hold, in this order.
@@ -284,19 +283,25 @@ pub(crate) struct RouteColumns<'a> {
 impl Columnar {
     pub(crate) fn of(topology: &CompiledTopology) -> Columnar {
         let mut schemas = HashMap::new();
-        let mut avro = HashMap::new();
         let mut records = HashMap::new();
-        let writes_avro = |dest: &DestId| topology.payload(*dest) == Payload::Avro;
-        for (_, routes) in topology.records.iter().filter(|(dest, _)| writes_avro(dest)) {
+        let writes_rows = |dest: &DestId| matches!(topology.payload(*dest), Payload::Avro | Payload::Csv);
+        // By route, its record and each row format a destination on it writes.
+        let mut row_formats: HashMap<Option<u32>, (&DataType, Vec<Payload>)> = HashMap::new();
+        for (dest, routes) in topology.records.iter().filter(|(dest, _)| writes_rows(dest)) {
+            let payload = topology.payload(*dest);
             for (&route, record) in routes {
-                // A record Avro cannot write fails the bundle's compile. One built by hand is refused row by row.
-                if let Ok(schema) = RowSchema::of(record) {
-                    avro.entry(route).or_insert_with(|| Arc::new(schema));
+                let (_, payloads) = row_formats.entry(route).or_insert((record, Vec::new()));
+                if !payloads.contains(&payload) {
+                    payloads.push(payload.clone());
                 }
             }
         }
+        // A record Avro or CSV cannot write fails the bundle's compile. One built by hand is refused row by row.
+        let rows = (row_formats.into_iter())
+            .map(|(route, (record, payloads))| (route, Arc::new(RowSchemas::of(record, &payloads))))
+            .collect();
         for (&route, record) in (topology.records.iter())
-            .filter(|(dest, _)| !writes_avro(dest))
+            .filter(|(dest, _)| !writes_rows(dest))
             .flat_map(|(_, routes)| routes)
         {
             // A route has one record, the pipeline's, and every destination on it takes the chunk cut to that record.
@@ -330,9 +335,9 @@ impl Columnar {
             })
             .collect();
         Columnar {
-            dests: topology.records.keys().filter(|d| !writes_avro(d)).copied().collect(),
+            dests: topology.records.keys().filter(|d| !writes_rows(d)).copied().collect(),
             schemas,
-            avro,
+            rows,
         }
     }
 
@@ -346,7 +351,7 @@ impl Columnar {
         RouteColumns {
             dests: &self.dests,
             schema: self.schemas.get(&route),
-            avro: self.avro.get(&route),
+            rows: self.rows.get(&route),
             topology,
             fields,
         }
@@ -362,8 +367,8 @@ pub(crate) struct Reads {
     text: bool,
     /// Each payload of a format with its own fields, once.
     fields: Vec<Payload>,
-    /// The route's record as Avro, which `Payload::Avro` is written with.
-    pub(crate) avro: Option<Arc<RowSchema>>,
+    /// The route's record as the row formats need it, which `Payload::Avro` and `Payload::Csv` are written with.
+    pub(crate) rows: Option<Arc<RowSchemas>>,
 }
 
 impl RouteColumns<'_> {
@@ -376,18 +381,19 @@ impl RouteColumns<'_> {
                 Payload::Record => json = true,
                 Payload::Text { .. } => text = true,
                 Payload::Bytes { .. } => {}
-                p @ (Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro) => {
+                p @ (Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro | Payload::Csv) => {
                     if !fields.contains(&p) {
                         fields.push(p);
                     }
                 }
             }
         }
+        let writes_rows = fields.iter().any(|p| matches!(p, Payload::Avro | Payload::Csv));
         Reads {
             json,
             columns,
             text,
-            avro: fields.contains(&Payload::Avro).then(|| self.avro.cloned()).flatten(),
+            rows: writes_rows.then(|| self.rows.cloned()).flatten(),
             fields,
         }
     }
@@ -573,7 +579,7 @@ pub(crate) fn run_and_encode(
         out.fields = (reads.fields.iter())
             .map(|p| {
                 let encoded =
-                    crate::io::encode_fields(p, encoder.row_value(row), reads.avro.as_deref(), now.as_micros());
+                    crate::io::encode_fields(p, encoder.row_value(row), reads.rows.as_deref(), now.as_micros());
                 (p.clone(), encoded.expect("a format with its own fields"))
             })
             .collect();
@@ -768,7 +774,7 @@ impl Placed {
                         columns: false,
                         text: false,
                         fields: Vec::new(),
-                        avro: None,
+                        rows: None,
                     },
                 },
                 // A destination whose `id_field` names nothing this pipeline produces is not an error: the same

@@ -268,7 +268,7 @@ pub trait Committer: Send + 'static {
 pub enum FileRow {
     /// A row of a Parquet chunk, cut to its part's schema.
     Columns(Columns),
-    /// A row's line, without its separator (the encoder adds framing).
+    /// A row as transform or egress wrote it, without a separator (the encoder adds framing): a line, or an Avro value.
     Line(Vec<u8>),
 }
 

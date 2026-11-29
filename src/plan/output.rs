@@ -41,21 +41,16 @@ pub fn run_to_payloads<'a>(
     payload: &crate::plan::config::Payload,
 ) -> Vec<Result<Vec<u8>, String>> {
     run(plan, batch, ctx);
-    // A record Avro cannot write refuses every row.
-    let avro = (*payload == crate::plan::config::Payload::Avro)
-        .then(|| {
-            let record = crate::plan::dictionary::record_type(plan, crate::plan::config::DEFAULT_TAG_FIELD);
-            crate::io::avro::row::RowSchema::of(&record)
-        })
-        .transpose();
+    // A record Avro or CSV cannot write refuses every row.
+    let record = crate::plan::dictionary::record_type(plan, crate::plan::config::DEFAULT_TAG_FIELD);
+    let schemas = crate::io::RowSchemas::of(&record, std::slice::from_ref(payload));
     let view = RecordView::new(&plan.tree, |slot| batch.peek(slot));
     let live = batch.peek(plan.live_slot).bool().unwrap();
     (0..batch.rows())
         .filter(|&row| live.validity.is_valid(row) && bits::get_row(live.values, row))
-        .map(|row| match &avro {
-            Err(why) => Err(why.clone()),
-            Ok(avro) => (crate::io::encode_fields(payload, view.row_value(row), avro.as_ref(), 0))
-                .expect("a format with its own fields"),
+        .map(|row| {
+            (crate::io::encode_fields(payload, view.row_value(row), Some(&schemas), 0))
+                .expect("a format with its own fields")
         })
         .collect()
 }

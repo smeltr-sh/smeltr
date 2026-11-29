@@ -438,11 +438,9 @@ impl DestinationKind {
             DestinationKind::SplunkHec(c) => c.payload.clone(),
             DestinationKind::Http(c) => c.payload.clone(),
             DestinationKind::Objects(c) => match &c.format {
-                ObjectFormat::Ndjson
-                | ObjectFormat::Json
-                | ObjectFormat::Parquet { .. }
-                | ObjectFormat::Avro
-                | ObjectFormat::Csv => Payload::Record,
+                ObjectFormat::Ndjson | ObjectFormat::Json | ObjectFormat::Parquet { .. } => Payload::Record,
+                ObjectFormat::Avro => Payload::Avro,
+                ObjectFormat::Csv => Payload::Csv,
                 ObjectFormat::Text { field, .. } => Payload::Text { field: field.clone() },
                 ObjectFormat::Bytes { field, .. } => Payload::Bytes { field: field.clone() },
             },

@@ -3,14 +3,9 @@
 //! written as the table in `io::avro` says, and a value the record types otherwise is converted by the declared-type
 //! table (`format::typed::encode_as`), as a Parquet column takes it.
 
-use std::borrow::Cow;
-
 use super::container::{put_bytes, put_long};
 use crate::core::column::DataType;
-use crate::core::variant::{self, Value};
-use crate::format::json::write_json_string;
-use crate::format::row_value::{Read, RowValue};
-use crate::format::tag::Tag;
+use crate::format::row_value::{Converted, Read, RowValue, unclaimed_json};
 use crate::io::parquet::at;
 
 /// A route's record as an Avro schema: its text, as it is registered, and how a row is written with it.
@@ -109,34 +104,19 @@ fn record(
     let members = match value.read() {
         Read::Object(members) => members,
         Read::Null => Vec::new(),
-        _ => return Err(no(value, path, "struct")),
+        _ => return Err(value.refused(path, "struct")),
     };
     let member = |name: &str| members.iter().find(|(key, _)| key == name).map(|(_, v)| *v);
     for (name, node) in fields {
         field(node, member(name), &at(path, name), now, out)?;
     }
     if open {
-        let mut rest = vec![b'{'];
-        for (key, v) in members
-            .iter()
-            .filter(|(key, _)| !fields.iter().any(|(name, _)| name == key))
-        {
-            let before = rest.len();
-            if rest.len() > 1 {
-                rest.push(b',');
+        match unclaimed_json(&members, |key| fields.iter().any(|(name, _)| name == key)) {
+            None => put_long(out, 0),
+            Some(rest) => {
+                put_long(out, 1);
+                put_bytes(out, &rest);
             }
-            write_json_string(key.as_bytes(), &mut rest);
-            rest.push(b':');
-            if !v.write_json(&mut rest) {
-                rest.truncate(before);
-            }
-        }
-        if rest.len() == 1 {
-            put_long(out, 0);
-        } else {
-            rest.push(b'}');
-            put_long(out, 1);
-            put_bytes(out, &rest);
         }
     }
     Ok(())
@@ -166,73 +146,31 @@ fn put(node: &Node, value: RowValue, path: &str, now: i64, out: &mut Vec<u8>) ->
         (Node::Double, Read::F64(f)) => out.extend_from_slice(&f.to_le_bytes()),
         (Node::Str, Read::Str(s)) => put_bytes(out, s.as_bytes()),
         (Node::Bytes, Read::Bytes(b)) => put_bytes(out, b),
-        (Node::Long(ty), read) => match converted(&read, ty, now) {
+        (Node::Long(ty), read) => match read.converted(ty, now) {
             Some(Converted::I64(n)) => put_long(out, n),
-            _ => return Err(no(value, path, &ty.to_string())),
+            _ => return Err(value.refused(path, &ty.to_string())),
         },
-        (Node::Double, read) => match converted(&read, &DataType::F64, now) {
+        (Node::Double, read) => match read.converted(&DataType::F64, now) {
             Some(Converted::F64(f)) => out.extend_from_slice(&f.to_le_bytes()),
-            _ => return Err(no(value, path, "f64")),
+            _ => return Err(value.refused(path, "f64")),
         },
-        (Node::Time, read) => match converted(&read, &DataType::DateTime, now) {
+        (Node::Time, read) => match read.converted(&DataType::DateTime, now) {
             Some(Converted::DateTime(t)) => put_long(out, t),
-            _ => return Err(no(value, path, "datetime")),
+            _ => return Err(value.refused(path, "datetime")),
         },
-        (Node::Bool, read) => match converted(&read, &DataType::Bool, now) {
+        (Node::Bool, read) => match read.converted(&DataType::Bool, now) {
             Some(Converted::Bool(b)) => out.push(u8::from(b)),
-            _ => return Err(no(value, path, "bool")),
+            _ => return Err(value.refused(path, "bool")),
         },
-        (Node::Str, read) => match converted(&read, &DataType::Str, now) {
+        (Node::Str, read) => match read.converted(&DataType::Str, now) {
             Some(Converted::Str(s)) => put_bytes(out, s.as_bytes()),
-            _ => return Err(no(value, path, "str")),
+            _ => return Err(value.refused(path, "str")),
         },
-        (Node::Array(_), _) => return Err(no(value, path, "array")),
-        (Node::Bytes, _) => return Err(no(value, path, "bytes")),
+        (Node::Array(_), _) => return Err(value.refused(path, "array")),
+        (Node::Bytes, _) => return Err(value.refused(path, "bytes")),
         (Node::Null, _) => {}
     }
     Ok(())
-}
-
-/// A value converted to the record's type.
-enum Converted {
-    Bool(bool),
-    I64(i64),
-    F64(f64),
-    DateTime(i64),
-    Str(String),
-}
-
-/// `read`, a value of another type, as `ty` by the declared-type table. `None` where it does not fit.
-fn converted(read: &Read, ty: &DataType, now: i64) -> Option<Converted> {
-    let tag = match read {
-        Read::Bool(b) => Tag::Bool(*b),
-        Read::I64(n) => Tag::I64(*n),
-        Read::F64(f) => Tag::F64(*f),
-        Read::Str(s) => Tag::Str(Cow::Borrowed(s)),
-        Read::DateTime(t) => Tag::DateTime(*t),
-        Read::Duration(d) => Tag::Duration(*d),
-        Read::Bytes(_) | Read::Array(_) | Read::Object(_) | Read::Null => return None,
-    };
-    let mut encoded = Vec::new();
-    if !crate::format::typed::encode_as(&tag, ty, &mut 0, now, &mut encoded) {
-        return None;
-    }
-    Some(match variant::read(variant::Encoded::check(&encoded)) {
-        Value::Bool(b) => Converted::Bool(b),
-        Value::I64(n) => Converted::I64(n),
-        Value::F64(f) => Converted::F64(f),
-        Value::DateTime(t) => Converted::DateTime(t),
-        Value::Str(s) => Converted::Str(s.to_string()),
-        _ => return None,
-    })
-}
-
-/// Why `value` at `path` is refused: it is no `ty`.
-fn no(value: RowValue, path: &str, ty: &str) -> String {
-    let mut text = Vec::new();
-    value.write_json(&mut text);
-    let what = if path.is_empty() { "the record" } else { path };
-    format!("{what} is {}, which is no {ty}", String::from_utf8_lossy(&text))
 }
 
 #[cfg(test)]

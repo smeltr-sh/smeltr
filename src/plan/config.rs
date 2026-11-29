@@ -160,6 +160,8 @@ pub enum Payload {
     RemoteWrite,
     /// The record in Avro's binary encoding, written with its route's record as the schema (`io::avro::row`).
     Avro,
+    /// The record as one line of CSV, a cell for each leaf of its route's record (`io::csv`).
+    Csv,
 }
 
 impl Payload {

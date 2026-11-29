@@ -298,11 +298,6 @@ impl Schema {
     pub(crate) fn arrow(&self) -> &Arc<ArrowSchema> {
         &self.arrow
     }
-
-    /// The record these columns hold, for a format that tells a variant from text, which Arrow types alike.
-    pub(crate) fn record(&self) -> &DataType {
-        &self.root.ty
-    }
 }
 
 impl Chunk {

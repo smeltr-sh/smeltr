@@ -1209,7 +1209,7 @@ impl Transform {
                             Payload::Record => row.bytes.as_slice().into(),
                             Payload::Text { field } => text_of(fields, &row.texts, field)?.as_bytes().into(),
                             Payload::Bytes { field } => field_bytes(&**field)?,
-                            Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro => {
+                            Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro | Payload::Csv => {
                                 row.fields_as(p)?.as_ref().ok()?.as_slice().into()
                             }
                         };
@@ -1228,11 +1228,13 @@ impl Transform {
                         Some(bytes) => (bytes.to_vec(), None),
                         None => (Vec::new(), Some(crate::io::no_form(payload))),
                     },
-                    Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro => match row.fields_as(payload) {
-                        Some(Ok(bytes)) => (bytes.clone(), None),
-                        Some(Err(why)) => (Vec::new(), Some(why.clone())),
-                        None => (Vec::new(), Some(crate::io::no_form(payload))),
-                    },
+                    Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro | Payload::Csv => {
+                        match row.fields_as(payload) {
+                            Some(Ok(bytes)) => (bytes.clone(), None),
+                            Some(Err(why)) => (Vec::new(), Some(why.clone())),
+                            None => (Vec::new(), Some(crate::io::no_form(payload))),
+                        }
+                    }
                 };
                 out.push(
                     target.id,
@@ -1447,7 +1449,7 @@ impl Transform {
                 _ => None,
             };
             for (i, (&(_, record), text)) in records.iter().zip(&text).enumerate() {
-                let (value, unfit) = match source_form(&payload, &lane.meta, record, text, columns.avro.map(|a| &**a)) {
+                let (value, unfit) = match source_form(&payload, &lane.meta, record, text, columns.rows.map(|a| &**a)) {
                     Ok(value) => (value, None),
                     Err(why) => (Vec::new(), Some(why)),
                 };
@@ -1462,7 +1464,7 @@ impl Transform {
                             .filter_map(|p| {
                                 Some((
                                     p.clone(),
-                                    source_form(p, &lane.meta, record, text, columns.avro.map(|a| &**a))
+                                    source_form(p, &lane.meta, record, text, columns.rows.map(|a| &**a))
                                         .ok()?
                                         .into(),
                                 ))

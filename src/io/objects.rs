@@ -292,14 +292,17 @@ fn format(
                 });
                 part_of.insert(route, at);
             }
-            let mut schemas = types.into_iter().map(Schema::new).collect::<Result<Vec<_>, _>>()?;
-            if let ObjectFormat::Parquet { native_variants: true } = config.format {
-                schemas = schemas.into_iter().map(Schema::with_native_variants).collect();
-            }
             let format: Arc<dyn FileFormat> = match config.format {
-                ObjectFormat::Avro => Arc::new(AvroFormat::new(schemas, config.compression)?),
-                ObjectFormat::Csv => Arc::new(CsvFormat::new(schemas, config.compression)),
-                _ => Arc::new(ParquetFormat::new(schemas, config.compression.into())),
+                ObjectFormat::Avro => Arc::new(AvroFormat::new(&types, config.compression)?),
+                ObjectFormat::Csv => Arc::new(CsvFormat::new(&types, config.compression)?),
+                ObjectFormat::Parquet { native_variants } => {
+                    let mut schemas = types.into_iter().map(Schema::new).collect::<Result<Vec<_>, _>>()?;
+                    if native_variants {
+                        schemas = schemas.into_iter().map(Schema::with_native_variants).collect();
+                    }
+                    Arc::new(ParquetFormat::new(schemas, config.compression.into()))
+                }
+                _ => unreachable!("only Parquet, Avro and CSV write the route's record"),
             };
             (format, Some(part_of))
         }

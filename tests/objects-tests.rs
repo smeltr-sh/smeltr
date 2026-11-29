@@ -21,6 +21,7 @@ use smeltr::io::settings::{
 use smeltr::io::settings::{GzipLevel, IgzipLevel};
 use smeltr::io::{BatchId, Destination, Dispatched, OwnedRecord};
 use smeltr::plan::compile::Plan;
+use smeltr::plan::config::Payload;
 
 /// The destination is the same for every cloud; S3 stands in for them all.
 fn config(format: ObjectFormat, compression: Compression) -> ObjectsDestinationConfig {
@@ -591,6 +592,15 @@ fn cut_row(chunk: &Arc<Chunk>, at: u32, route: Option<u32>) -> OwnedRecord {
     }
 }
 
+/// `plan`'s rows over `texts` as transform writes them for a destination writing `payload`, a row format.
+fn written(plan: &Plan, texts: &[&str], payload: &Payload) -> Vec<OwnedRecord> {
+    let mut env = harness::Env::new();
+    let mut batch = harness::raw_batch(plan, texts, &mut env.pool);
+    let rows = env.run_payloads(plan, &mut batch, payload);
+    batch.reclaim(&mut env.pool);
+    rows
+}
+
 /// `declarations`, then the JSON parse: a pipeline whose record a Parquet destination writes.
 fn parsing(declarations: &str) -> Plan {
     harness::compile_ok(vec![harness::code(
@@ -780,12 +790,13 @@ fn variant_text(v: &parquet_variant::Variant<'_, '_>) -> String {
 #[test]
 fn a_csv_object_holds_the_records_leaves() {
     let plan = parsing("n: i64; msg: str; f: f64; v: variant; tags: array<str>; o: {a: i64, ...};");
-    let chunk = harness::cut(
+    let rows = written(
         &plan,
         &[
             r#"{"n":1,"msg":"a, \"b\"","f":2,"v":{"x":1},"tags":["p","q"],"o":{"a":5,"z":"y"},"extra":true}"#,
             r#"{"n":2,"msg":""}"#,
         ],
+        &Payload::Csv,
     );
     let record = harness::record(&plan);
     let mut f = writing(
@@ -795,7 +806,7 @@ fn a_csv_object_holds_the_records_leaves() {
         ),
         &record,
     );
-    let refused = f.hand_over(0, (0..2).map(|at| cut_row(&chunk, at, None)).collect());
+    let refused = f.hand_over(0, rows);
     assert!(refused.is_empty(), "{refused:?}");
     assert_eq!(f.finish(), [0]);
     let objects = f.objects();

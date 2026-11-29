@@ -61,6 +61,68 @@ impl<'r> Read<'r> {
     }
 }
 
+/// A value converted to the record's type, from a value of another.
+pub(crate) enum Converted {
+    Bool(bool),
+    I64(i64),
+    F64(f64),
+    DateTime(i64),
+    Str(String),
+}
+
+impl Read<'_> {
+    /// It, a value of another type, as `ty` by the declared-type table (`format::typed::encode_as`), as a declared field
+    /// takes it. `None` where it does not fit. A time read with no year takes it from `now`.
+    pub(crate) fn converted(&self, ty: &DataType, now: i64) -> Option<Converted> {
+        use crate::format::tag::Tag;
+        let tag = match self {
+            Read::Bool(b) => Tag::Bool(*b),
+            Read::I64(n) => Tag::I64(*n),
+            Read::F64(f) => Tag::F64(*f),
+            Read::Str(s) => Tag::Str(Cow::Borrowed(s)),
+            Read::DateTime(t) => Tag::DateTime(*t),
+            Read::Duration(d) => Tag::Duration(*d),
+            Read::Bytes(_) | Read::Array(_) | Read::Object(_) | Read::Null => return None,
+        };
+        let mut encoded = Vec::new();
+        if !crate::format::typed::encode_as(&tag, ty, &mut 0, now, &mut encoded) {
+            return None;
+        }
+        Some(match variant::read(Encoded::check(&encoded)) {
+            Value::Bool(b) => Converted::Bool(b),
+            Value::I64(n) => Converted::I64(n),
+            Value::F64(f) => Converted::F64(f),
+            Value::DateTime(t) => Converted::DateTime(t),
+            Value::Str(s) => Converted::Str(s.to_string()),
+            _ => return None,
+        })
+    }
+}
+
+/// The members of an open object that `claims` does not name, as one JSON object, in their order. `None` when none
+/// holds a value.
+pub(crate) fn unclaimed_json(
+    members: &[(Cow<'_, str>, RowValue<'_>)],
+    claims: impl Fn(&str) -> bool,
+) -> Option<Vec<u8>> {
+    let mut out = vec![b'{'];
+    for (key, v) in members.iter().filter(|(key, _)| !claims(key)) {
+        let before = out.len();
+        if out.len() > 1 {
+            out.push(b',');
+        }
+        crate::format::json::write_json_string(key.as_bytes(), &mut out);
+        out.push(b':');
+        if !v.write_json(&mut out) {
+            out.truncate(before);
+        }
+    }
+    (out.len() > 1).then(|| {
+        out.push(b'}');
+        out
+    })
+}
+
 impl<'r> RecordView<'r> {
     /// The record on `row`: its own object.
     pub(crate) fn row_value(&'r self, row: usize) -> RowValue<'r> {
@@ -102,6 +164,14 @@ impl<'r> RowValue<'r> {
             RowValue::Variant(v) => json::write_variant(v, out),
             RowValue::Scalar(s) => json::write_scalar(s, out),
         }
+    }
+
+    /// Why it is refused at `path`, the record itself where empty: it is no `ty`.
+    pub(crate) fn refused(self, path: &str, ty: &str) -> String {
+        let mut text = Vec::new();
+        self.write_json(&mut text);
+        let what = if path.is_empty() { "the record" } else { path };
+        format!("{what} is {}, which is no {ty}", String::from_utf8_lossy(&text))
     }
 
     /// Whether it reads as no value, found without reading the members of an object.
