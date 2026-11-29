@@ -694,6 +694,8 @@ export type DestinationDto = {
       /** The field `text` or `bytes` writes, and only those. Absent is `_raw` for `text`, `__source.bytes` for
        * `bytes`. */
       field?: string;
+      /** What `text` in `lines` does with a row that holds a line break, and only that. Absent is `escape`. */
+      newlines?: Newlines;
       /** Absent is `none`. */
       compression?: HttpCompression;
       compressionLevel?: number;
@@ -997,10 +999,13 @@ export interface ListingSettings extends ReadFormat, FramingSettings {
   movePrefix?: string;
 }
 
+/** What a row written as one line does when it holds a line break. */
+export type Newlines = 'escape' | 'refuse';
+
 /** How a stream's bytes become records, an object source's objects, what a socket receiver's senders send over
  * TCP, an HTTP receiver's request bodies or an HTTP API's answers: one per line, the whole stream as one, one per
- * line unescaped as a `bytes` object destination wrote it, one per message or record that says its own length, one
- * per so many bytes, or one per syslog message (RFC 6587).
+ * line, its escapes read back as a smeltr destination wrote them, one per message or record that says its own
+ * length, one per so many bytes, or one per syslog message (RFC 6587).
  * `lines` and `syslog` take the source's `lineBreaker`, a regex whose first capture group is where a record ends,
  * the group dropped, as Splunk's `LINE_BREAKER`; absent, a record ends at a line end. */
 export type Framing = 'lines' | 'object' | 'escapedLines' | 'lengthPrefix' | 'fixed' | 'syslog';
@@ -1046,8 +1051,8 @@ export interface ObjectSettings {
   /** The field `text` or `bytes` writes, and only those. Absent is `_raw` for `text`, `__source.bytes` for
    * `bytes`. */
   field?: string;
-  /** What `bytes` does with a row that holds a line break. Absent is `escape`. */
-  newlines?: 'escape' | 'refuse';
+  /** What `text` or `bytes` does with a row that holds a line break. Absent is `escape`. */
+  newlines?: Newlines;
   /** How `parquet` holds a variant: its JSON text, or Parquet's own variant. Absent is `json`. */
   variant?: 'json' | 'native';
   /** Absent is `gzip`. */
