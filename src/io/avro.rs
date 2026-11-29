@@ -286,6 +286,9 @@ pub(crate) fn decode<'p>(
     let mut schemas = writers.of(ids.into_iter());
     schemas.extend(carried.map(|(id, schema)| (id, Ok(schema))));
     let rows = payloads.len();
+    // A payload's values may hold far more than its bytes, as a long array of small items: they are held to the
+    // budget as they are read, so a batch past it unwinds rather than overruns.
+    let _scratch = crate::core::buffer::Scratch::begin(pool.budget());
     let mut columns: Vec<Vec<Value>> = vec![Vec::with_capacity(rows); fields.len()];
     let (mut failed, mut unread, mut newest) = (Vec::new(), Vec::new(), None);
     // One datum reader per schema per batch: building one resolves the schema's names.
@@ -306,6 +309,7 @@ pub(crate) fn decode<'p>(
                 columns.iter_mut().for_each(|c| c.push(Value::Null));
             }
         }
+        crate::core::buffer::check();
     }
     let mut built = Vec::with_capacity(columns.len());
     for (f, (field, values)) in fields.iter().zip(&columns).enumerate() {
