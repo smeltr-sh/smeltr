@@ -4838,8 +4838,8 @@ mod tests {
             label(&[("part", "lanes")]),
             label(&[("part", "reserve"), ("destination", destination)]),
             label(&[("part", "senders"), ("destination", destination)]),
-            label(&[("part", "destination pool")]),
-            label(&[("part", "source pool")]),
+            label(&[("part", "destination shared memory")]),
+            label(&[("part", "source shared memory")]),
             label(&[("part", "columnar")]),
         ];
         expected.sort();

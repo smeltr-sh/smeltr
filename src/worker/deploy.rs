@@ -110,8 +110,8 @@ pub(crate) struct Deployment {
     /// ([`Deployment::relog_memory_warning`]). `None` when they fit.
     memory_warning: Option<memory::Overcommit>,
     /// The banks sized to the worker's memory, the destination queues' and the sources', and where what they have
-    /// lent is reported ([`Deployment::note_pools`]).
-    pools: (Option<Arc<MemoryBank>>, Option<Arc<MemoryBank>>),
+    /// lent is reported ([`Deployment::note_banks`]).
+    banks: (Option<Arc<MemoryBank>>, Option<Arc<MemoryBank>>),
     registry: Arc<Metrics>,
 }
 
@@ -140,15 +140,15 @@ impl Deployment {
         }
     }
 
-    /// Reports what each pool has lent and what the process's allocations hold, for the runtime's report loop to call
-    /// each pass. A pool lent to its limit is memory, not a destination or a sender, setting the pace.
-    pub(crate) fn note_pools(&self) {
-        let ((destinations, receivers), registry) = (&self.pools, &self.registry);
-        if let Some(pool) = destinations {
-            registry_gauge(registry, "smeltr_destination_shared_memory_bytes", pool.lent() as f64);
+    /// Reports what each bank has lent and what the process's allocations hold, for the runtime's report loop to call
+    /// each pass. A bank lent to its capacity is memory, not a destination or a sender, setting the pace.
+    pub(crate) fn note_banks(&self) {
+        let ((destinations, sources), registry) = (&self.banks, &self.registry);
+        if let Some(bank) = destinations {
+            registry_gauge(registry, "smeltr_destination_shared_memory_bytes", bank.lent() as f64);
         }
-        if let Some(pool) = receivers {
-            registry_gauge(registry, "smeltr_source_shared_memory_bytes", pool.lent() as f64);
+        if let Some(bank) = sources {
+            registry_gauge(registry, "smeltr_source_shared_memory_bytes", bank.lent() as f64);
         }
         let allocated = crate::core::buffer::allocated_bytes();
         registry_gauge(registry, "smeltr_memory_allocated_bytes", allocated as f64);
@@ -504,7 +504,7 @@ pub(crate) fn deploy(
             .map(|d| f.batch_bytes * memory::queue_charge(&d.kind))
             .sum()
     });
-    let queue_pool = fitted.map(|f| MemoryBank::new(egress_reserves.saturating_add(f.egress)));
+    let egress_bank = fitted.map(|f| MemoryBank::new(egress_reserves.saturating_add(f.egress)));
     // The sources share a bank of their own, which holds their reserves and lends the rest.
     let reserves: usize = system
         .topology
@@ -512,8 +512,8 @@ pub(crate) fn deploy(
         .iter()
         .filter_map(|s| memory::source_reserve(&s.kind))
         .sum();
-    let source_pool = fitted.map(|f| MemoryBank::new(reserves.saturating_add(f.sources)));
-    // A destination sized to the worker's memory may borrow up to the whole pool, so the pool is the most it may hold
+    let source_bank = fitted.map(|f| MemoryBank::new(reserves.saturating_add(f.sources)));
+    // A destination sized to the worker's memory may borrow up to the whole egress bank, so the bank is the most it may hold
     // and what a reader may have outstanding toward it; its pacing holds it to what its throughput asks.
     let fitted_destinations = fitted.map(|_| &system.topology.fitted.destinations);
     let queue_budget = |d: &crate::io::settings::DestinationConfig| match (fitted, fitted_destinations) {
@@ -522,7 +522,7 @@ pub(crate) fn deploy(
     };
     let batch_bytes = fitted.map_or(TICK_MAX_BYTES, |f| f.batch_bytes);
     let borrows = |d: &crate::io::settings::DestinationConfig| {
-        queue_pool
+        egress_bank
             .as_ref()
             .filter(|_| system.topology.fitted.destinations.contains(&d.id))
     };
@@ -532,7 +532,7 @@ pub(crate) fn deploy(
         // queue's bound then; the egress queue holds it to the target from the first send.
         //
         // A paced HTTP destination is built with as many senders as its target could use, each spawned when every
-        // one it has is busy and lent from the pool.
+        // one it has is busy and taken from its queue's account.
         let built = match &d.kind {
             crate::io::settings::DestinationKind::Kafka(_) if borrows(d).is_some() => {
                 std::borrow::Cow::Owned(crate::io::settings::DestinationConfig {
@@ -562,7 +562,7 @@ pub(crate) fn deploy(
             }
             None => stage,
         };
-        // Every destination but one that writes files is paced: up to its share of the pool when sized to the
+        // Every destination but one that writes files is paced: up to its share of the egress bank when sized to the
         // worker's memory, else up to the buffer it states or its kind's default. A file destination acknowledges a
         // batch only once its file commits, at most of its buffer, so what it holds is the file it is building, not
         // what is on the wire.
@@ -621,7 +621,7 @@ pub(crate) fn deploy(
         held: held.clone(),
         // Unfitted, the sources share one inbox above their reserves: a stream receiver's connection holds more than
         // its reserve while it frames.
-        sources: source_pool
+        sources: source_bank
             .clone()
             .unwrap_or_else(|| MemoryBank::new(reserves + crate::io::receiver::INBOX_BYTES)),
         kafka: Arc::default(),
@@ -654,7 +654,7 @@ pub(crate) fn deploy(
                     subjects,
                     streams: streams.clone(),
                     memory_warning: None,
-                    pools: (None, None),
+                    banks: (None, None),
                     registry: registry.clone(),
                 });
                 return Err(format!(
@@ -681,7 +681,7 @@ pub(crate) fn deploy(
                         subjects,
                         streams: streams.clone(),
                         memory_warning: None,
-                        pools: (None, None),
+                        banks: (None, None),
                         registry: registry.clone(),
                     });
                     return Err(e);
@@ -720,7 +720,7 @@ pub(crate) fn deploy(
                         subjects,
                         streams: streams.clone(),
                         memory_warning: None,
-                        pools: (None, None),
+                        banks: (None, None),
                         registry: registry.clone(),
                     });
                     return Err(format!("transform thread {i} did not start: {e}"));
@@ -768,14 +768,18 @@ pub(crate) fn deploy(
     // The reserves are counted above, each its destination's.
     if let Some(lends) = fitted.map(|f| f.egress).filter(|&lends| lends > 0) {
         ceilings.push(memory::Part::worker(
-            "destination queue pool",
-            "destination pool",
+            "destination shared memory",
+            "destination shared memory",
             lends,
         ));
     }
     // The reserves are counted above, each its source's.
     if let Some(lends) = fitted.map(|f| f.sources).filter(|&lends| lends > 0) {
-        ceilings.push(memory::Part::worker("source pool", "source pool", lends));
+        ceilings.push(memory::Part::worker(
+            "source shared memory",
+            "source shared memory",
+            lends,
+        ));
     }
     if let Some(f) = fitted {
         registry_gauge(
@@ -800,7 +804,7 @@ pub(crate) fn deploy(
         subjects,
         streams,
         memory_warning,
-        pools: (queue_pool, source_pool),
+        banks: (egress_bank, source_bank),
         registry,
     })
 }
@@ -941,7 +945,7 @@ mod tests {
                 ]],
             }),
             memory_warning: None,
-            pools: (None, None),
+            banks: (None, None),
             registry: registry.clone(),
         });
 

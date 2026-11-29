@@ -8,8 +8,8 @@
 //! its warning fades.
 //!
 //! A worker that knows its memory sizes each deployment to it ([`fit`]): what the bundle fixes is set aside, and the
-//! columnar budget, the fetch queues the bundle leaves out and the pool its destination queues borrow from share the
-//! rest.
+//! columnar budget, the fetch queues the bundle leaves out, and what the destination queues and the sources borrow
+//! share the rest.
 
 use std::cell::Cell;
 use std::time::Instant;
@@ -275,8 +275,8 @@ pub(super) fn fit(
             delivered.contains(&d.id) && topology.fitted.destinations.contains(&d.id)
         })
         .collect();
-    let pooled = || destinations.iter().map(|&i| &topology.destinations[i]);
-    let batches = lane_batches + pooled().map(|d| queue_charge(&d.kind)).sum::<usize>();
+    let fitted_destinations = || destinations.iter().map(|&i| &topology.destinations[i]);
+    let batches = lane_batches + fitted_destinations().map(|d| queue_charge(&d.kind)).sum::<usize>();
     let batch_bytes = (memory.saturating_sub(2 * BASELINE_BYTES) / 2 / batches.max(1))
         .clamp(LEAST_BATCH_BYTES, crate::worker::deploy::TICK_MAX_BYTES)
         / LEAST_BATCH_BYTES
@@ -306,15 +306,17 @@ pub(super) fn fit(
             .flat_map(destination_parts)
             .map(|p| p.bytes)
             .sum::<u64>()
-        + pooled()
+        + fitted_destinations()
             .map(|d| (batch_bytes * queue_charge(&d.kind) + starting_senders_bytes(d)) as u64)
             .sum::<u64>();
     let FetchClaims { mut claims, floor } = fetch_claims(sources.iter().map(|&i| &topology.sources[i]));
     let left = (memory as u64).saturating_sub(fixed + floor) as usize;
 
-    // The pool weighs what its queues would together: each its weight, as often as its buffer is held. Nothing
+    // The egress bank weighs what its queues would together: each its weight, as often as its buffer is held. Nothing
     // bounds it above: a queue grows as far as its throughput asks and its share allows.
-    let buffers: u64 = pooled().map(|d| buffer_weight(&d.kind) * buffer_halves(&d.kind)).sum();
+    let buffers: u64 = fitted_destinations()
+        .map(|d| buffer_weight(&d.kind) * buffer_halves(&d.kind))
+        .sum();
     if buffers > 0 {
         claims.push(Claim {
             weight: buffers / 2,
@@ -355,8 +357,8 @@ pub(super) fn fit(
             .kind
             .set_fetch_bytes(sizes.next().expect("one size per claim"));
     }
-    let pool = if buffers > 0 {
-        sizes.next().expect("the pool's size")
+    let egress = if buffers > 0 {
+        sizes.next().expect("the egress bank's size")
     } else {
         0
     };
@@ -367,7 +369,7 @@ pub(super) fn fit(
     };
     Fit {
         columnar: stated_columnar.unwrap_or_else(|| sizes.next().expect("the columnar budget's size")),
-        egress: pool,
+        egress,
         batch_bytes,
         sources,
     }
@@ -454,14 +456,14 @@ fn share(claims: &[Claim], bytes: usize) -> Vec<usize> {
             .zip(&sizes)
             .filter_map(|(c, s)| s.map(|s| c.halves * s as u64 / 2))
             .sum();
-        let pool = (bytes as u64).saturating_sub(settled);
+        let unsettled = (bytes as u64).saturating_sub(settled);
         let shares: u64 = claims
             .iter()
             .zip(&sizes)
             .filter(|(_, s)| s.is_none())
             .map(|(c, _)| c.weight * c.halves)
             .sum();
-        let size = |c: &Claim| (pool.saturating_mul(2 * c.weight) / shares.max(1)).min(usize::MAX as u64) as usize;
+        let size = |c: &Claim| (unsettled.saturating_mul(2 * c.weight) / shares.max(1)).min(usize::MAX as u64) as usize;
         // A claim below its least is settled first: raising it takes from the others. One above its most is settled
         // once none is below, as lowering it gives to them.
         let below: Vec<usize> = (0..claims.len())
@@ -653,11 +655,11 @@ mod tests {
     /// The reserves of the buffers the bundle leaves out: Elasticsearch's 4 MiB, and the object store's held twice.
     const RESERVES: usize = 4 * MIB + 2 * 4 * MIB + SENDERS;
 
-    /// Elasticsearch's senders: the four it starts with. Those it spawns past them borrow from the pool.
+    /// Elasticsearch's senders: the four it starts with. Those it spawns past them borrow from the egress bank.
     const SENDERS: usize = 4 * SENDER_BYTES;
 
     #[test]
-    fn the_columnar_budget_and_the_pool_share_what_the_bundle_leaves_half_each() {
+    fn the_columnar_budget_and_the_egress_bank_share_what_the_bundle_leaves_half_each() {
         let mut topology = bundle();
         let delivered = every(&topology);
         let left = 4096 * MIB - fixed() - RESERVES;
@@ -673,7 +675,7 @@ mod tests {
     }
 
     #[test]
-    fn the_columnar_budget_stops_at_128_mib_a_thread_and_the_pool_takes_the_rest() {
+    fn the_columnar_budget_stops_at_128_mib_a_thread_and_the_egress_bank_takes_the_rest() {
         let mut topology = bundle();
         let delivered = every(&topology);
         let left = 4096 * MIB - fixed() - RESERVES;
@@ -687,7 +689,7 @@ mod tests {
     }
 
     #[test]
-    fn a_stated_columnar_budget_leaves_the_rest_to_the_pool() {
+    fn a_stated_columnar_budget_leaves_the_rest_to_the_egress_bank() {
         let mut topology = bundle();
         let delivered = every(&topology);
         let fitted = fit(&mut topology, &delivered, 0, 1024 * MIB, 8, Some(256 * MIB));
@@ -720,7 +722,7 @@ mod tests {
             panic!("a Kafka source")
         };
         // `fetchBytes` is held twice: once in the source's inbox and once in its client, beyond the least request the
-        // client asks of each broker; the pool once; the columnar budget as much as both together.
+        // client asks of each broker; the egress bank once; the columnar budget as much as both together.
         assert_eq!(fitted.columnar, left / 2);
         assert_eq!(k.fetch_bytes, left / 6);
         assert_eq!(fitted.egress, left / 6);
@@ -899,7 +901,7 @@ mod tests {
     }
 
     /// Every part a deployment of `topology`, all of whose destinations the worker fitted, holds at most: the fixed
-    /// parts, each queue's reserve, the pool and the columnar budget.
+    /// parts, each queue's reserve, the egress bank and the columnar budget.
     fn held(topology: &TopologyConfig, lane_batches: usize, fitted: Fit) -> u64 {
         2 * BASELINE_BYTES as u64
             + topology
@@ -932,7 +934,7 @@ mod tests {
     /// holds stays within its memory. Run with `--nocapture` for the table.
     #[test]
     fn every_likely_mix_fits_its_memory() {
-        println!("sources dests threads memory | batch KiB fixed reserves columnar fetch pool sources | held fits");
+        println!("sources dests threads memory | batch KiB fixed reserves columnar fetch egress sources | held fits");
         let mixes = [1, 10, 100]
             .into_iter()
             .flat_map(|s| [1, 3, 20].map(|d| (s, d)))

@@ -163,17 +163,17 @@ describe('workerMemory', () => {
     const memory = workerMemory([
       thread('worker', [
         part('columnar', 500),
-        part('destination pool', 300),
-        part('source pool', 200),
+        part('destination shared memory', 300),
+        part('source shared memory', 200),
         gauge('smeltr_destination_shared_memory_bytes', [], 30),
         gauge('smeltr_source_shared_memory_bytes', [], 0),
       ]),
       thread('transform', [gauge('smeltr_memory_peak_bytes', [], 40)], 't1'),
       thread('transform', [gauge('smeltr_memory_peak_bytes', [], 90)], 't2'),
     ]);
-    expect(find(memory, 'destination pool')?.currentBytes).toBe(30);
+    expect(find(memory, 'destination shared memory')?.currentBytes).toBe(30);
     // A measured zero is a reading, unlike a part nothing measures.
-    expect(find(memory, 'source pool')?.currentBytes).toBe(0);
+    expect(find(memory, 'source shared memory')?.currentBytes).toBe(0);
     expect(find(memory, 'columnar')).toMatchObject({ currentBytes: 90, peak: true });
   });
 
