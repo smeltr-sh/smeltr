@@ -9,7 +9,7 @@ use crate::core::buffer::{self, BufferPool, Scratch};
 use crate::core::column::{Column, DataType, StrBuilder, Validity, VarType};
 use crate::core::ctx::{Ctx, OpenRegion};
 use crate::core::error::{ExceptionKind, Read};
-use crate::core::id::{ById, FunctionId, Id, SlotId, Slots};
+use crate::core::id::{FunctionId, SlotId, Slots};
 use crate::expr::ast::Region;
 use crate::expr::eval::{eval, eval_for_slot};
 use crate::format::{csv_parse, grok_parse, json_parse, kv_parse, spread};
@@ -28,79 +28,68 @@ pub fn run<'a>(plan: &'a Plan, batch: &mut Batch, ctx: &mut Ctx<'a>) {
 }
 
 /// The series one thread writes as it runs one plan, each resolved once (`MetricsHandle::counter`), so running an
-/// instruction records with atomic adds alone. `run_scoped` takes it only with the plan it was built for.
+/// instruction records with atomic adds alone. It has the shape of the plan's instructions, so `run_scoped` takes it
+/// only with the plan it was built for.
 pub struct PlanMetrics {
     metrics: MetricsHandle,
-    /// The series of each function an instruction names, a loop body's included.
-    steps: ById<FunctionId, Option<StepMetrics>>,
-    /// Each top-level instruction's `smeltr_rows_dropped_total`, where it is a `Drop` step's: the one whose output
-    /// slot is named `__live`.
-    dropped: Vec<Option<Counter>>,
+    /// One per top-level instruction, in order.
+    instrs: Vec<InstrMetrics>,
 }
 
-/// One function's series.
-struct StepMetrics {
+/// One instruction's series. Instructions of one function share them.
+struct InstrMetrics {
+    /// `smeltr_function_calls_total`.
     calls: Counter,
-    seconds: FloatCounter,
-    /// `smeltr_rows_in_total` and `smeltr_rows_out_total`, where the function holds a loop.
+    /// `smeltr_function_seconds_total`, kept for a top-level instruction only: a loop body's instructions are not
+    /// timed.
+    seconds: Option<FloatCounter>,
+    /// `smeltr_rows_dropped_total`, for a `Drop` step's top-level instruction: the one whose output slot is named
+    /// `__live`.
+    dropped: Option<Counter>,
+    /// `smeltr_rows_in_total` and `smeltr_rows_out_total`, for a loop.
     loop_rows: Option<(Counter, Counter)>,
+    /// One per instruction of a loop's body, in order.
+    body: Vec<InstrMetrics>,
 }
 
 impl PlanMetrics {
     /// Resolves every series `plan` writes, starting each at 0.
     pub fn of(plan: &Plan, metrics: &MetricsHandle) -> PlanMetrics {
-        let pipeline = plan.id_label.as_str();
-        let resolve = |name, function: FunctionId| {
-            metrics.counter(name, &[("pipeline", pipeline), ("function", &function.to_string())])
-        };
-        let resolve_seconds = |function: FunctionId| {
-            let labels = [("pipeline", pipeline), ("function", &function.to_string())];
-            metrics.float_counter("smeltr_function_seconds_total", &labels)
-        };
-
-        let mut named: Vec<(FunctionId, bool)> = Vec::new();
-        fn walk(instrs: &[Instr], named: &mut Vec<(FunctionId, bool)>) {
-            for instr in instrs {
-                named.push((instr.function, matches!(instr.op, Op::Loop(_))));
-                match &instr.op {
-                    Op::Loop(Loop { body, .. }) | Op::ArrayFold(ArrayFold { body, .. }) => walk(body, named),
-                    _ => {}
-                }
-            }
-        }
-        walk(&plan.instrs, &mut named);
-
-        let len = named.iter().map(|(f, _)| f.index() + 1).max().unwrap_or(0);
-        let mut steps: ById<FunctionId, Option<StepMetrics>> = (0..len).map(|_| None).collect();
-        for (function, loops) in named {
-            let step = steps[function].get_or_insert_with(|| StepMetrics {
-                calls: resolve("smeltr_function_calls_total", function),
-                seconds: resolve_seconds(function),
-                loop_rows: None,
-            });
-            if loops && step.loop_rows.is_none() {
-                step.loop_rows = Some((
-                    resolve("smeltr_rows_in_total", function),
-                    resolve("smeltr_rows_out_total", function),
-                ));
-            }
-        }
-        let dropped = (plan.instrs.iter())
-            .map(|instr| {
-                let drops = plan.provenance.get(instr.out).is_some_and(|o| o.name == "__live");
-                drops.then(|| resolve("smeltr_rows_dropped_total", instr.function))
-            })
-            .collect();
         PlanMetrics {
             metrics: metrics.clone(),
-            steps,
-            dropped,
+            instrs: InstrMetrics::of(&plan.instrs, true, plan, metrics),
         }
     }
+}
 
-    fn step(&self, function: FunctionId) -> &StepMetrics {
-        (self.steps.get(function).and_then(Option::as_ref))
-            .expect("`PlanMetrics::of` resolves every function its plan names")
+impl InstrMetrics {
+    fn of(instrs: &[Instr], top: bool, plan: &Plan, metrics: &MetricsHandle) -> Vec<InstrMetrics> {
+        let pipeline = plan.id_label.as_str();
+        (instrs.iter())
+            .map(|instr| {
+                let function = instr.function.to_string();
+                let labels = [("pipeline", pipeline), ("function", function.as_str())];
+                let drops = top && plan.provenance.get(instr.out).is_some_and(|o| o.name == "__live");
+                let (loop_rows, body) = match &instr.op {
+                    Op::Loop(l) => (
+                        Some((
+                            metrics.counter("smeltr_rows_in_total", &labels),
+                            metrics.counter("smeltr_rows_out_total", &labels),
+                        )),
+                        InstrMetrics::of(&l.body, false, plan, metrics),
+                    ),
+                    Op::ArrayFold(f) => (None, InstrMetrics::of(&f.body, false, plan, metrics)),
+                    _ => (None, Vec::new()),
+                };
+                InstrMetrics {
+                    calls: metrics.counter("smeltr_function_calls_total", &labels),
+                    seconds: top.then(|| metrics.float_counter("smeltr_function_seconds_total", &labels)),
+                    dropped: drops.then(|| metrics.counter("smeltr_rows_dropped_total", &labels)),
+                    loop_rows,
+                    body,
+                }
+            })
+            .collect()
     }
 }
 
@@ -129,15 +118,16 @@ pub fn run_scoped<'a>(
     let own_start = ctx.errors.len();
 
     for (at, instr) in plan.instrs.iter().enumerate() {
-        let dropped = metrics.and_then(|m| m.dropped[at].as_ref());
+        let recorded = metrics.and_then(|m| m.instrs.get(at));
+        let dropped = recorded.and_then(|m| m.dropped.as_ref());
         let live_before = match (dropped, instr.live) {
             (Some(_), Some(live)) => live_popcount(batch, live),
             _ => 0,
         };
-        let started = metrics.map(|_| Instant::now());
+        let started = recorded.map(|_| Instant::now());
         // One `Scratch` per top-level instruction: a loop's is charged for everything its trips hold.
         let scratch = Scratch::begin(ctx.pool.budget());
-        run_instr(&plan.slot_layout, instr, batch, ctx, metrics);
+        run_instr(&plan.slot_layout, instr, batch, ctx, recorded);
         buffer::check();
         drop(scratch);
 
@@ -147,10 +137,11 @@ pub fn run_scoped<'a>(
         // A loop is timed here, at its own dispatch, and not inside: its body runs once per wave over a handful of
         // live rows, so per-wave timing cost more than the instruction it measured. One reading of the whole loop per
         // run says what that was trying to.
-        if let (Some(m), Some(t0)) = (metrics, started) {
-            let step = m.step(instr.function);
-            step.calls.add(1);
-            step.seconds.add(t0.elapsed().as_secs_f64());
+        if let (Some(m), Some(t0)) = (recorded, started) {
+            m.calls.add(1);
+            if let Some(seconds) = &m.seconds {
+                seconds.add(t0.elapsed().as_secs_f64());
+            }
         }
     }
 
@@ -160,7 +151,13 @@ pub fn run_scoped<'a>(
 }
 
 /// Run one instruction on `batch`: the pipeline's, or a loop's wave.
-fn run_instr(layout: &Slots<DataType>, instr: &Instr, batch: &mut Batch, ctx: &mut Ctx, metrics: Option<&PlanMetrics>) {
+fn run_instr(
+    layout: &Slots<DataType>,
+    instr: &Instr,
+    batch: &mut Batch,
+    ctx: &mut Ctx,
+    metrics: Option<&InstrMetrics>,
+) {
     ctx.function = instr.function;
     ctx.field = Some(instr.out);
     if let Some(dead) = instr.reuse {
@@ -586,7 +583,7 @@ fn run_loop(
     batch: &mut Batch,
     ctx: &mut Ctx,
     taken: &[bool],
-    metrics: Option<&PlanMetrics>,
+    metrics: Option<&InstrMetrics>,
 ) {
     let rows = batch.rows();
     // `run_wave` overwrites `ctx.function` per nested instruction.
@@ -669,7 +666,14 @@ fn run_loop(
             wave.put(s, v, ctx.pool);
         }
 
-        leaving.extend(run_wave(layout, &spec.body, &mut wave, &active, ctx, metrics));
+        leaving.extend(run_wave(
+            layout,
+            &spec.body,
+            &mut wave,
+            &active,
+            ctx,
+            metrics.map(|m| m.body.as_slice()),
+        ));
 
         // Read before the accumulators are taken.
         let stayed = spec.stay.map(|s| spread::selected(&wave, Some(s), None));
@@ -719,8 +723,7 @@ fn run_loop(
         leave(batch, ctx, &[row], Some(to));
     }
 
-    if let Some(m) = metrics {
-        let (rows_in, out) = (m.step(function).loop_rows.as_ref()).expect("`PlanMetrics::of` resolves a loop's rows");
+    if let Some((rows_in, out)) = metrics.and_then(|m| m.loop_rows.as_ref()) {
         rows_in.add(rows as u64);
         out.add(rows_out);
     }
@@ -819,20 +822,21 @@ fn run_wave(
     wave: &mut Batch,
     active: &[u32],
     ctx: &mut Ctx,
-    metrics: Option<&PlanMetrics>,
+    metrics: Option<&[InstrMetrics]>,
 ) -> Vec<(u32, Region)> {
     let start = ctx.errors.len();
     let outer = std::mem::take(&mut ctx.leaving);
     ctx.regions.push(None);
-    for instr in body {
-        run_instr(layout, instr, wave, ctx, metrics);
+    for (at, instr) in body.iter().enumerate() {
+        let recorded = metrics.and_then(|m| m.get(at));
+        run_instr(layout, instr, wave, ctx, recorded);
         // Counted, never timed. A `FunctionId` is a step's, so every instruction a step compiles to shares one:
         // this count is that step's dispatches, which is how many waves its loop took -- what says a `break` left
         // the wavefront rather than spinning to the budget. A loop is timed at its own top-level dispatch.
         if !matches!(instr.op, Op::Loop(_))
-            && let Some(m) = metrics
+            && let Some(m) = recorded
         {
-            m.step(instr.function).calls.add(1);
+            m.calls.add(1);
         }
     }
     let begun = ctx.regions.pop();
@@ -984,7 +988,7 @@ fn run_array_fold(
     batch: &mut Batch,
     ctx: &mut Ctx,
     taken: &[bool],
-    metrics: Option<&PlanMetrics>,
+    metrics: Option<&InstrMetrics>,
 ) {
     use crate::plan::compile::FoldOp;
     let rows = batch.rows();
@@ -997,7 +1001,14 @@ fn run_array_fold(
         taken,
         ctx,
     );
-    let leaving = run_wave(layout, &spec.body, &mut exploded, &element_row, ctx, metrics);
+    let leaving = run_wave(
+        layout,
+        &spec.body,
+        &mut exploded,
+        &element_row,
+        ctx,
+        metrics.map(|m| m.body.as_slice()),
+    );
     debug_assert!(leaving.is_empty(), "nothing in a vectorized body leaves the loop");
 
     for fold in &spec.folds {
