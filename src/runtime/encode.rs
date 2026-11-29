@@ -177,7 +177,10 @@ impl Arrived<'_> {
             (_, None) => None,
             (Payload::Record, Some(decoded)) => Some(decoded.record_json(self.meta, row)),
             (Payload::Text { field }, Some(decoded)) => decoded.record_text(self.meta, row, field),
-            (Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro { .. } | Payload::Csv { .. }, Some(decoded)) => {
+            (
+                Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro { .. } | Payload::Csv { .. },
+                Some(decoded),
+            ) => {
                 return decoded.record_fields(self.meta, row, payload, schemas);
             }
         };

@@ -39,11 +39,11 @@ use crate::core::column::DataType;
 use crate::core::time::DateTime;
 use crate::core::variant::{self, Encoded};
 use crate::format::row_value::RowValue;
+use crate::io::IoError;
 use crate::io::other_keys::{self, Widening};
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{AvroRead, AvroWrite, Records, Tls};
 use crate::io::values::{self, Value};
-use crate::io::IoError;
 use crate::plan::config::OtherKeys;
 
 /// The byte a framed payload starts with.
