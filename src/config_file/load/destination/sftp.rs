@@ -29,7 +29,7 @@ impl DestinationSpec for SftpDestinationDto {
         check_sftp_access(&self.access, &format!("destination {:?}", d.id), errors);
     }
 
-    fn to_kind(&self, of: &str) -> DestinationKind {
+    fn to_kind(&self) -> DestinationKind {
         let Self {
             unknown: _,
             directory,
@@ -44,8 +44,6 @@ impl DestinationSpec for SftpDestinationDto {
             objects,
             // An SFTP server has no storage classes, and is trusted by its host key.
             &CloudSettingsDto::default(),
-            &TlsDto::default(),
-            of,
         )
     }
 
@@ -67,5 +65,13 @@ impl DestinationSpec for SftpDestinationDto {
 
     fn states_buffer(&self) -> bool {
         self.objects.buffer_bytes.is_some()
+    }
+
+    fn stall_after(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.objects.stall_after_secs.0)
+    }
+
+    fn buffer_bytes(&self) -> usize {
+        self.objects.buffer_bytes.map_or(BufferBytes::OBJECT_DEFAULT, |b| b.0)
     }
 }

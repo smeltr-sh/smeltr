@@ -37,7 +37,7 @@
   <ProductScreenshot
     source="http-destination-form"
     height={2500}
-    crop={{ x: 608, y: 656, width: 1664, height: 1188 }}
+    crop={{ x: 608, y: 646, width: 1664, height: 1208 }}
     alt="The HTTP form on the Destinations page: id intake, its URL, batched requests as a JSON array, and the header X-Source."
     caption="The Destinations page's HTTP form. Choose batched or one record per request, then the format. Credentials name a secret; Advanced holds the rest."
   />
@@ -90,9 +90,10 @@
         >
         <tr
           ><th scope="row">lines</th><td>text</td><td
-            >One field's text per line, as <code>text/plain</code>. The destination writes a line
-            break inside the text as <code>\n</code> and a carriage return as <code>\r</code>, so
-            each record stays one line.</td
+            >One field's text per line, as <code>text/plain</code>. Each record stays one line: with
+            newlines escaped, a newline is written as <code>\n</code>, a carriage return as
+            <code>\r</code> and a backslash as <code>\\</code>; with newlines refused, a record
+            holding a line break is refused.</td
           ></tr
         >
         <tr

@@ -11,7 +11,7 @@
 //! and the second receiver.
 
 use smeltr::core::id::DestId;
-use smeltr::io::settings::{GzipLevel, IgzipLevel};
+use smeltr::io::settings::IgzipLevel;
 use smeltr::sync::Mutex;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -22,21 +22,21 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 use smeltr::io::http::{
-    HttpDestination, HttpDestinationBuilder, Response, Transport, Unwritten, agent_config, credential_headers,
+    HttpDestination, HttpDestinationBuilder, HttpTransport, Response, Transport, Unwritten, agent_config,
+    credential_headers,
 };
 use smeltr::io::otlp::Encoding;
 use smeltr::io::otlp::export::Otlp;
 use smeltr::io::secrets::HeldSecrets;
-use smeltr::io::settings::{Compression, DestinationKind, HttpDestinationConfig, OtlpDestinationConfig};
+use smeltr::io::settings::{Address, DestinationKind, HttpDestinationConfig, OtlpDestinationConfig};
 use smeltr::io::{IoError, OwnedRecord, Rejection, Source, SourceRecord, http_post};
 use smeltr::plan::config::Payload;
 use smeltr::plan::fields::Signal;
 
 use crate::certs;
-use crate::harness::destination::send_and_wait;
+use crate::harness::destination::{self, Taken, send_and_wait};
 use crate::harness::docker::{Container, Scratch, container_logs, share};
 use crate::harness::fuzz::{self, Coverage, Rng};
-use crate::harness::http::gunzip;
 use crate::harness::receiver::{commit, free_loopback};
 use crate::otlp_destination_tests::{carried, documents, post, receiver};
 use crate::otlp_receiver_fuzz::{Gen, pb_export, random_export};
@@ -157,7 +157,7 @@ fn size(rng: &mut Rng) -> Value {
 
 /// A system with one OTLP destination of random settings, and the settings it sets. Half the systems take every
 /// setting from values the check passes, so valid ones are reached as often as refused ones.
-fn random_system(rng: &mut Rng, authority: &str) -> (String, Vec<String>) {
+fn random_system(rng: &mut Rng, authority: &str) -> (String, Vec<String>, Option<Taken>) {
     let wild = rng.chance(2);
     // Whether this setting may be anything at all.
     let loose = |rng: &mut Rng| wild && rng.chance(2);
@@ -170,6 +170,28 @@ fn random_system(rng: &mut Rng, authority: &str) -> (String, Vec<String>) {
         }
     } else {
         d.insert("url".into(), json!(rng.pick(&URLS[..2])));
+    }
+    // Each zone's address is checked as `url` is, and a worker takes its own: the drawn `url` is where rows go.
+    let mut taken = None;
+    if rng.chance(3) {
+        if loose(rng) {
+            if rng.chance(2) {
+                destination::break_zones(rng, &mut d);
+            } else {
+                let zones = any(
+                    rng,
+                    vec![
+                        json!({"us-east-1a": "https://collector.example/v1/logs/"}),
+                        json!({"us-east-1a": "ftp://collector.example"}),
+                        json!({"us-east-1a": 3}),
+                        json!(["us-east-1a"]),
+                    ],
+                );
+                d.insert("zoneUrls".into(), zones);
+            }
+        } else {
+            taken = destination::draw_taken(rng, &mut d);
+        }
     }
     if rng.chance(2) {
         let signal = if loose(rng) {
@@ -311,7 +333,10 @@ fn random_system(rng: &mut Rng, authority: &str) -> (String, Vec<String>) {
         "pipelines": [{"id": "p", "name": "p", "steps": []}],
         "routes": [{"id": "r", "source": "s", "pipeline": "p", "deliver": [{"to": ["collector"]}]}],
     });
-    (system.to_string(), set)
+    if let Some(taken) = &taken {
+        set.push(format!("zoneUrls {}", taken.outcome));
+    }
+    (system.to_string(), set, taken)
 }
 
 /// How far a bundle's settings got.
@@ -338,7 +363,7 @@ fn sample(signal: Signal) -> &'static [u8] {
 
 /// Checks `json` as a save does and, where it passes, loads it, builds its destination and its transport, and
 /// delivers one row through the destination to a service that takes it.
-fn settle(json: &str, secrets: &HeldSecrets) -> Result<Reached, String> {
+fn settle(json: &str, secrets: &HeldSecrets, taken: Option<&Taken>) -> Result<Reached, String> {
     let Ok(file) = serde_json::from_str::<smeltr::config_file::FileConfig>(json) else {
         return Ok(Reached::Unparsed);
     };
@@ -348,13 +373,25 @@ fn settle(json: &str, secrets: &HeldSecrets) -> Result<Reached, String> {
         return Ok(Reached::Refused);
     }
     let system = loaded.map_err(|e| format!("passes the check and does not load: {e}"))?;
-    let kind = &system.topology.destinations[0].kind;
-    let DestinationKind::Otlp(c) = kind else {
+    let destination = &system.topology.destinations[0];
+    // What the worker runs: its own zone's address, taken at deploy.
+    let mut kind = destination.kind.clone();
+    kind.take_zone(taken.and_then(|t| t.zone));
+    let DestinationKind::Otlp(c) = &kind else {
         return Err(format!("loads as {kind:?}"));
     };
+    if let Some(taken) = taken {
+        let expect = taken.expected_url();
+        if c.http.address.url != expect {
+            return Err(format!(
+                "a worker in zone {:?} sends to {}, not {expect}",
+                taken.zone, c.http.address.url
+            ));
+        }
+    }
     let (Ok(credentials), Ok(agent)) = (
         credential_headers("otlp destination", &c.http.credentials, secrets),
-        agent_config(c.http.tls.as_ref(), secrets),
+        agent_config(destination.tls.as_ref(), secrets),
     ) else {
         return Ok(Reached::Unresolved);
     };
@@ -363,12 +400,11 @@ fn settle(json: &str, secrets: &HeldSecrets) -> Result<Reached, String> {
     let landed = Landed::default();
     let service = Takes {
         signal: c.signal,
-        gzip: matches!(c.http.compression, Compression::Gzip(_)),
         landed: Arc::clone(&landed),
     };
     let mut d = HttpDestinationBuilder::new(Otlp::new(c))
         .with_max_request_bytes(c.http.max_request_bytes)
-        .with_stall_after(c.http.stall_after)
+        .with_stall_after(destination.stall_after)
         .with_senders(vec![service], 1);
     let refused =
         deliver(&mut d, vec![row(c.signal, sample(c.signal).to_vec())]).map_err(|e| format!("delivering a row: {e}"))?;
@@ -388,32 +424,28 @@ fn settle(json: &str, secrets: &HeldSecrets) -> Result<Reached, String> {
     Ok(Reached::Delivered)
 }
 
-/// The bodies a service took, as they were before their compression.
+/// The bodies a service took. A transport compresses a body after these services see it.
 type Landed = Arc<Mutex<Vec<Vec<u8>>>>;
 
-/// Opens a body as the service reads it, checking it went to its signal's path.
-fn opened(path: &str, signal: Signal, gzip: bool, body: &[u8]) -> Vec<u8> {
+/// Checks a body went to its signal's path.
+fn opened(path: &str, signal: Signal, body: &[u8]) -> Vec<u8> {
     assert_eq!(
         path,
         smeltr::io::otlp::http_path(signal),
         "a request goes to its signal's path"
     );
-    match gzip {
-        true => gunzip(body).expect("a gzip destination sends gzip"),
-        false => body.to_vec(),
-    }
+    body.to_vec()
 }
 
 /// A service that takes every request.
 struct Takes {
     signal: Signal,
-    gzip: bool,
     landed: Landed,
 }
 
 impl Transport for Takes {
     fn post(&mut self, path: &str, body: &[u8], _budget: Duration) -> Result<Response, IoError> {
-        let body = opened(path, self.signal, self.gzip, body);
+        let body = opened(path, self.signal, body);
         self.landed.lock().push(body);
         Ok(Response {
             status: 200,
@@ -424,8 +456,9 @@ impl Transport for Takes {
 }
 
 /// Every setting of an OTLP destination, as a bundle names it.
-const SETTINGS: [&str; 13] = [
+const SETTINGS: [&str; 14] = [
     "url",
+    "zoneUrls",
     "signal",
     "compression",
     "compressionLevel",
@@ -462,12 +495,13 @@ fn random_settings_are_refused_or_build_a_destination_that_delivers() {
         (SETTINGS.iter().map(|s| s.to_string()))
             .chain(SETTINGS.iter().map(|s| delivering(s)))
             .chain(["signal metrics", "signal traces", "compression gzip"].map(delivering))
+            .chain(["zoneUrls own", "zoneUrls other", "zoneUrls noZone"].map(delivering))
             .chain(["Unparsed", "Refused", "Delivered", "Unresolved"].map(String::from)),
     );
     fuzz::run(1..10_000, |seed| {
         let mut rng = Rng::seeded(seed);
-        let (json, set) = random_system(&mut rng, &authority.pem);
-        let reached = match catch_unwind(AssertUnwindSafe(|| settle(&json, &secrets))) {
+        let (json, set, taken) = random_system(&mut rng, &authority.pem);
+        let reached = match catch_unwind(AssertUnwindSafe(|| settle(&json, &secrets, taken.as_ref()))) {
             Ok(Ok(reached)) => reached,
             Ok(Err(e)) => return Err(format!("{e}\n{json}")),
             Err(_) => return Err(format!("panicked on {json}")),
@@ -495,7 +529,6 @@ type Answered = Arc<Mutex<Vec<&'static str>>>;
 struct FuzzService {
     seed: u64,
     signal: Signal,
-    gzip: bool,
     /// How often each body, by its hash, was sent.
     attempts: HashMap<u64, u64>,
     landed: Landed,
@@ -536,7 +569,7 @@ impl Transport for FuzzService {
         let attempt = self.attempts.entry(key).or_default();
         *attempt += 1;
         let rng = &mut Rng::seeded(self.seed ^ key ^ *attempt);
-        let plain = opened(path, self.signal, self.gzip, body);
+        let plain = opened(path, self.signal, body);
         if plain.len() > self.max_request_bytes && read_back(self.signal, &plain).unwrap_or(0) > 1 {
             self.oversized.lock().push(plain.len());
         }
@@ -584,15 +617,40 @@ impl Transport for FuzzService {
 /// gave for it. The receiver answers once those are committed, so each was taken by the time the post returns.
 fn exchange(source: &mut Box<dyn Source>, at: SocketAddr, signal: Signal, body: Vec<u8>) -> (u16, Vec<SourceRecord>) {
     let sent = std::thread::spawn(move || post(at, signal, "application/x-protobuf", &body));
+    let records = taken(source, || sent.is_finished());
+    (sent.join().unwrap(), records)
+}
+
+/// [`exchange`], the body sent through `transport` as a destination's sender sends it, compressed as it compresses.
+fn forwarded(
+    source: &mut Box<dyn Source>,
+    transport: &mut HttpTransport,
+    signal: Signal,
+    body: &[u8],
+) -> (u16, Vec<SourceRecord>) {
+    std::thread::scope(|s| {
+        let sent = s.spawn(|| {
+            let answer = transport.post(smeltr::io::otlp::http_path(signal), body, Duration::from_secs(10));
+            answer
+                .unwrap_or_else(|e| panic!("posting to the second receiver: {e}"))
+                .status
+        });
+        let records = taken(source, || sent.is_finished());
+        (sent.join().unwrap(), records)
+    })
+}
+
+/// Every record `source` gives, each batch committed, until `answered` and a poll gives none.
+fn taken(source: &mut Box<dyn Source>, answered: impl Fn() -> bool) -> Vec<SourceRecord> {
     let mut records = Vec::new();
     loop {
-        let answered = sent.is_finished();
+        let answered = answered();
         let batch = source.poll_batch(10_000, 1 << 26, Duration::from_millis(5)).unwrap();
         commit(source, &batch);
         let none = batch.is_empty();
         records.extend(batch);
         if answered && none {
-            return (sent.join().unwrap(), records);
+            return records;
         }
     }
 }
@@ -739,20 +797,26 @@ fn fuzz_one(seed: u64, receivers: &mut [Ends], coverage: &mut Coverage) -> Resul
     } = &mut receivers[at];
     let signal = *signal;
     coverage.reach(format!("signal {}", signal.name()));
-    let gzip = g.rng.chance(2);
-    coverage.reach(if gzip { "gzip" } else { "no compression" });
     let max_request_bytes = *g.rng.pick(&[64, 512, 4096, 1 << 16, 1 << 20]);
     coverage.reach(format!("maxRequestBytes {max_request_bytes}"));
     // Most are short, so the stall threshold is reached.
     let stall_after = *g.rng.pick(&[0, 2, 20, 50, 50, 50, 300]);
     coverage.reach(format!("stall {stall_after}ms"));
+    // The protocol hands its bodies on plain; the transport that carries them to the second receiver compresses.
+    let gzip = g
+        .rng
+        .pick(&[None, Some(0), Some(1), Some(2), Some(3)])
+        .map(|l| IgzipLevel::new(l).unwrap());
+    coverage.reach(match gzip {
+        Some(level) => format!("gzip {}", level.get()),
+        None => "no compression".into(),
+    });
     let landed = Landed::default();
     let answered = Answered::default();
     let oversized = Arc::default();
     let service = FuzzService {
         seed: !seed,
         signal,
-        gzip,
         attempts: HashMap::new(),
         landed: Arc::clone(&landed),
         answered: Arc::clone(&answered),
@@ -761,22 +825,15 @@ fn fuzz_one(seed: u64, receivers: &mut [Ends], coverage: &mut Coverage) -> Resul
     };
     let config = OtlpDestinationConfig {
         http: HttpDestinationConfig {
-            url: "http://collector:4318".into(),
-            zone_urls: Default::default(),
+            address: Address::new("http://collector:4318"),
             body: Default::default(),
             payload: Payload::Record,
-            compression: if gzip {
-                Compression::Gzip(GzipLevel::Igzip(IgzipLevel::DEFAULT))
-            } else {
-                Compression::None
-            },
+            newlines: Default::default(),
+            gzip,
             headers: Vec::new(),
             credentials: Vec::new(),
-            tls: None,
             in_flight: 1,
             max_request_bytes,
-            buffer_bytes: max_request_bytes,
-            stall_after: Duration::from_millis(stall_after),
         },
         signal,
     };
@@ -785,9 +842,18 @@ fn fuzz_one(seed: u64, receivers: &mut [Ends], coverage: &mut Coverage) -> Resul
         DestId::new(0),
         "d",
     );
+    let mut to_second = http_post::transport_as(
+        &HttpDestinationConfig {
+            address: Address::new(format!("http://{to}")),
+            ..config.http.clone()
+        },
+        Encoding::Protobuf.content_type(),
+        &[("Authorization".into(), "Bearer s3cret".into())],
+        &agent_config(None, &HeldSecrets::default()).unwrap(),
+    );
     let mut d = HttpDestinationBuilder::new(Otlp::new(&config).with_unwritten(unwritten))
         .with_max_request_bytes(max_request_bytes)
-        .with_stall_after(config.http.stall_after)
+        .with_stall_after(Duration::from_millis(stall_after))
         .with_senders(vec![service], 1);
     if wild {
         coverage.reach("rows made wrong");
@@ -823,7 +889,7 @@ fn fuzz_one(seed: u64, receivers: &mut [Ends], coverage: &mut Coverage) -> Resul
         // What landed is what the second receiver takes, each body whole.
         let mut arrived = Vec::new();
         for body in std::mem::take(&mut *landed.lock()) {
-            let (status, records) = exchange(second, *to, signal, body.clone());
+            let (status, records) = forwarded(second, &mut to_second, signal, &body);
             if status != 200 {
                 return Err(format!(
                     "the receiver answered {status} to what the destination sent: {body:02x?}"
@@ -909,8 +975,11 @@ const ROW_OPTIONS: &[&str] = &[
     "signal logs",
     "signal metrics",
     "signal traces",
-    "gzip",
     "no compression",
+    "gzip 0",
+    "gzip 1",
+    "gzip 2",
+    "gzip 3",
     "maxRequestBytes 64",
     "maxRequestBytes 512",
     "maxRequestBytes 4096",
@@ -1166,9 +1235,8 @@ fn live_a_collector_passes_on_what_the_fuzzed_destination_sends() {
             settings,
         );
         let system = smeltr::config_file::load_str(&json).map_err(|e| format!("does not load: {e}\n{json}"))?;
-        let kind = &system.topology.destinations[0].kind;
         let metrics = smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "otlp-live");
-        let mut d = smeltr::io::build_destination(kind, DestId::new(0), "collector", metrics, &secrets, None)
+        let mut d = smeltr::io::build_destination(&system.topology.destinations[0], metrics, &secrets, None)
             .map_err(|e| format!("does not build: {e}\n{json}"))?;
         let rows = given.clone();
         // The collector answers each request once the receiver has committed what it passed on, so the receiver is

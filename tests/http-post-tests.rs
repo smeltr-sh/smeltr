@@ -1,8 +1,7 @@
 //! The HTTP destination's protocol (`io::http_post`) over the HTTP core: how rows make a body, what each answer means,
 //! and what goes on the wire.
 
-use smeltr::core::id::DestId;
-use smeltr::io::settings::{GzipLevel, IgzipLevel};
+use smeltr::io::settings::IgzipLevel;
 use smeltr::sync::Mutex;
 use std::borrow::Cow;
 use std::collections::VecDeque;
@@ -14,24 +13,21 @@ use crate::harness::destination::send_and_wait;
 use smeltr::io::http::{HttpDestination, HttpDestinationBuilder, Response, Transport, agent_config};
 use smeltr::io::http_post::{Post, transport};
 use smeltr::io::secrets::HeldSecrets;
-use smeltr::io::settings::{Compression, DestinationKind, HttpDestinationConfig, RequestBody, SecretRef};
+use smeltr::io::settings::{Address, DestinationKind, HttpDestinationConfig, Newlines, RequestBody, SecretRef};
 use smeltr::io::{Destination, Dispatched, IoError, OwnedRecord, Rejection};
 use smeltr::plan::config::Payload;
 
 fn config(url: &str, body: RequestBody) -> HttpDestinationConfig {
     HttpDestinationConfig {
-        zone_urls: Default::default(),
-        url: url.to_string(),
+        address: Address::new(url),
         body,
         payload: Payload::Record,
-        compression: Compression::None,
+        newlines: Newlines::Escape,
+        gzip: None,
         headers: Vec::new(),
         credentials: Vec::new(),
-        tls: None,
         in_flight: 1,
         max_request_bytes: 1024 * 1024,
-        buffer_bytes: 1024 * 1024,
-        stall_after: Duration::from_secs(5),
     }
 }
 
@@ -135,13 +131,28 @@ fn lines_is_a_line_per_row() {
     assert_eq!(bodies(&sent), vec!["{\"a\":1}\nplain words\nPDE0PnJhdwrp\n"]);
 }
 
-/// A line is one row, so a line break inside text is written as `\n`.
+/// A line is one row, so text is escaped as a file's lines are: `\` as `\\`, a line break as `\n` or `\r`.
 #[test]
 fn lines_writes_a_line_break_in_text_as_an_escape() {
     let (mut d, sent) = destination(&config("http://unused", RequestBody::Lines), &[200]);
-    let refused = deliver(&mut d, vec![text(b"one\ntwo\r\nthree"), text(b"four")]).unwrap();
+    let refused = deliver(&mut d, vec![text(b"one\ntwo\r\nthree"), text(b"c:\\four")]).unwrap();
     assert!(refused.is_empty());
-    assert_eq!(bodies(&sent), vec!["one\\ntwo\\r\\nthree\nfour\n"]);
+    assert_eq!(bodies(&sent), vec!["one\\ntwo\\r\\nthree\nc:\\\\four\n"]);
+}
+
+#[test]
+fn lines_refuses_text_with_a_line_break_when_newlines_refuse() {
+    let c = HttpDestinationConfig {
+        payload: Payload::Text { field: "_raw".into() },
+        newlines: Newlines::Refuse,
+        ..config("http://unused", RequestBody::Lines)
+    };
+    let (mut d, sent) = destination(&c, &[200]);
+    let refused = deliver(&mut d, vec![text(b"one\ntwo"), text(b"c:\\three"), text(b"four\r")]).unwrap();
+    let refused: Vec<(usize, &str)> = refused.iter().map(|r| (r.doc, r.reason.as_str())).collect();
+    let why = "it holds a line break, which this destination refuses";
+    assert_eq!(refused, vec![(0, why), (2, why)]);
+    assert_eq!(bodies(&sent), vec!["c:\\three\n"]);
 }
 
 #[test]
@@ -174,22 +185,6 @@ fn single_rows_go_to_the_pool_as_one_batch() {
     let done = d.poll_completions().unwrap();
     assert_eq!(done.iter().map(|c| c.batch).collect::<Vec<_>>(), vec![7]);
     assert_eq!(bodies(&sent).len(), 3);
-}
-
-#[test]
-fn gzip_compresses_the_whole_body() {
-    let c = HttpDestinationConfig {
-        compression: Compression::Gzip(GzipLevel::Igzip(IgzipLevel::DEFAULT)),
-        ..config("http://unused", RequestBody::Lines)
-    };
-    let (mut d, sent) = destination(&c, &[200]);
-    deliver(&mut d, vec![row(b"{\"a\":1}"), row(b"{\"a\":2}")]).unwrap();
-    let gz = sent.lock()[0].1.clone();
-    let mut plain = String::new();
-    flate2::read::GzDecoder::new(&gz[..])
-        .read_to_string(&mut plain)
-        .unwrap();
-    assert_eq!(plain, "{\"a\":1}\n{\"a\":2}\n");
 }
 
 /// The transport trims a base address's trailing slashes; the path puts them back, so the URL is the one given.
@@ -430,7 +425,7 @@ fn answering(n: usize, status: &'static str) -> (String, std::thread::JoinHandle
 fn every_request_carries_the_headers_and_says_what_its_body_is() {
     let (url, served) = service(1);
     let c = HttpDestinationConfig {
-        compression: Compression::Gzip(GzipLevel::Igzip(IgzipLevel::DEFAULT)),
+        gzip: Some(IgzipLevel::DEFAULT),
         headers: vec![("X-Source".to_string(), "smeltr".to_string())],
         ..config(&url, RequestBody::JsonArray)
     };
@@ -489,8 +484,16 @@ fn a_credential_holding_a_line_break_is_refused_when_built() {
     let mut secrets = HeldSecrets::default();
     secrets.set_stored([("dd".to_string(), 1, "k-123\n".to_string())]);
     let metrics = smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "test");
-    let Err(e) = smeltr::io::build_destination(&DestinationKind::Http(c), DestId::new(0), "d", metrics, &secrets, None)
-    else {
+    let Err(e) = smeltr::io::build_destination(
+        &smeltr::io::settings::DestinationConfig {
+            stall_after: Duration::from_secs(5),
+            buffer_bytes: 1024 * 1024,
+            ..crate::harness::destination(DestinationKind::Http(c))
+        },
+        metrics,
+        &secrets,
+        None,
+    ) else {
         panic!("a header value holding a line break must not build");
     };
     assert!(

@@ -166,7 +166,7 @@ async fn open_capture(
     };
     let mut invalid = config_file::validation_errors(one_source.clone());
     // Run reads an SQL source's query before its author has declared fields or chosen a mode: the worker declares
-    // every column the query returns and reads every poll (`worker::capture::run_sql_capture`).
+    // every column the query returns and reads every poll (`worker::capture::cold::run_sql_capture`).
     if source.kind.undeclared() {
         invalid.retain(|e| e.field != Some("fields"));
         // Nor does it refuse the query's own ORDER BY, which only orders the rows Run shows; a save still does.
@@ -190,7 +190,7 @@ async fn open_capture(
                 .map(|_| ())
                 .map_err(|e| e.to_string())
         } else {
-            smeltr::worker::capture::Filter::compile(Some(filter), source.kind.meta(), &source.id).map(|_| ())
+            smeltr::worker::capture::session::Filter::compile(Some(filter), source.kind.meta(), &source.id).map(|_| ())
         };
         if let Err(e) = compiled {
             return Err(Refusal::invalid(e));
@@ -299,12 +299,16 @@ fn leader_stored_refs(one_source: &config_file::FileConfig) -> (Vec<(String, i64
             system.topology.named_secrets.into_iter().map(|s| s.reference).collect(),
             system.topology.named_certificates.into_iter().map(|c| c.name).collect(),
         ),
-        // An SQL source that declares no fields yet does not load, though Run reads it, so its credentials are read
-        // from its connection.
-        Err(_) => match one_source.sources.first().and_then(config_file::sql_connection) {
-            Some(database) => (
+        // An SQL source that declares no fields yet does not load, yet the editor's Run queries it to show what it
+        // returns. Its credentials are read from the connection and TLS it names, which need no loaded source.
+        Err(_) => match one_source
+            .sources
+            .first()
+            .and_then(|s| Some((config_file::sql_connection(s)?, s)))
+        {
+            Some((database, source)) => (
                 database.password().cloned().into_iter().collect(),
-                database.tls().and_then(|t| t.certificate.clone()).into_iter().collect(),
+                source.loaded_tls().and_then(|t| t.certificate).into_iter().collect(),
             ),
             None => (Vec::new(), Vec::new()),
         },

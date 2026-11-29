@@ -55,7 +55,7 @@ impl SourceMeta {
     }
 
     /// The `__source` field that names what [`Self::stream_key`] files a record under, where a sender is counted
-    /// under it (`streams::SenderTally`). `None` where the kind declares none.
+    /// under it (`runtime::streams::SenderTally`). `None` where the kind declares none.
     pub(crate) fn stream_field(&self) -> Option<&'static str> {
         let declares = |field: &str| self.source.iter().any(|(f, _)| *f == field);
         match self.kind {

@@ -49,8 +49,9 @@ job = attributes["job"] as str;`;
 >
   <h1>Prometheus receiver</h1>
   <p class="lede">
-    Takes the samples Prometheus sends over remote_write to its port. It answers each request once
-    every destination has its samples.
+    Takes the samples Prometheus sends over remote_write to its port. By default it answers each
+    request as soon as it is received. With <code>answerAfterDelivery</code> on, it answers only once
+    every destination has the request's samples.
   </p>
   <p>
     Prometheus and any agent that speaks remote_write 1.0 or 2.0 send to it. Every worker in the
@@ -68,7 +69,7 @@ job = attributes["job"] as str;`;
   <ProductScreenshot
     source="prometheus-receiver-source-form"
     height={2000}
-    crop={{ x: 608, y: 638, width: 1664, height: 724 }}
+    crop={{ x: 608, y: 490, width: 1664, height: 1020 }}
     alt="The Prometheus receiver form on the Sources page: id prometheus, port 9090, no tokens yet."
     caption="The same source in the Sources page's add dialog, before you add its token and certificate."
   />
@@ -236,13 +237,17 @@ job = attributes["job"] as str;`;
 
   <h2 id="answers">What it answers</h2>
   <p>
-    The receiver answers success only once every destination has the request's samples, so a sender
-    that retries an unanswered request loses nothing. The receiver takes a request whole or refuses
-    it whole, and each refusal's body says why.
+    The receiver answers success as soon as a request is received, so the sender never waits on a
+    destination. If the worker crashes before its samples are delivered, they are lost. With
+    <code>answerAfterDelivery</code> on, it answers success only once every destination has the request's
+    samples, so a sender that retries an unanswered request loses nothing. The receiver takes a request
+    whole or refuses it whole, and each refusal's body says why.
   </p>
   <dl>
     <dt><strong>204</strong></dt>
-    <dd>Every destination has the request's samples.</dd>
+    <dd>
+      The request is received. With <code>answerAfterDelivery</code> on, every destination has its samples.
+    </dd>
     <dt><strong>503</strong>, with <code>Retry-After</code></dt>
     <dd>
       The receiver is full, <a href="/docs/delivery#hold">blocked</a> or stopping, or the sender took

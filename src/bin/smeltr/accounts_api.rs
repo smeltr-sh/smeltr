@@ -5,8 +5,9 @@
 //! never from the body: a caller naming themselves in JSON is naming nothing.
 //!
 //! An account signs in with a password, through an OpenID provider, or with a key (`key_accounts_api`). A local
-//! account is an administrator. An OIDC account holds what its roles give (`roles_api`), which the roster reports
-//! beside it. A key account holds the roles it is given here, or everything when it is made an administrator.
+//! account holds the roles it is given here. An OIDC account holds the roles its provider's groups give it
+//! (`roles_api`), which the roster reports beside it. A key account holds the roles it is given here, or
+//! everything when it is made an administrator.
 
 use axum::Json;
 use axum::extract::{Path, State};
@@ -497,13 +498,20 @@ pub fn display_name(raw: &str) -> Result<String, &'static str> {
     if trimmed.is_empty() || trimmed.chars().count() > 128 {
         return Err("a display name is between 1 and 128 characters");
     }
-    if trimmed.chars().any(|c| c.is_control()) {
-        return Err("a display name holds no control characters");
+    if trimmed.chars().any(unprintable) {
+        return Err("a display name holds no control or invisible characters");
     }
     if trimmed.contains(['<', '>']) {
         return Err("a display name holds no angle brackets");
     }
     Ok(trimmed.to_string())
+}
+
+/// A character that shows nothing of its own: a control, or one that only steers how the text around it is laid
+/// out. A right-to-left override in a name would make the roster show something other than it holds.
+pub(crate) fn unprintable(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}')
 }
 
 #[cfg(test)]
@@ -518,8 +526,8 @@ mod tests {
 
     /// A newline in a display name would end the author line of a commit and start whatever came next.
     #[test]
-    fn a_display_name_holds_no_control_characters() {
-        for bad in ["a\nb", "a\rb", "a\tb", "a\u{0}b"] {
+    fn a_display_name_holds_no_control_or_invisible_characters() {
+        for bad in ["a\nb", "a\rb", "a\tb", "a\u{0}b", "a\u{202E}b", "a\u{200B}b"] {
             assert!(display_name(bad).is_err(), "{bad:?}");
         }
     }

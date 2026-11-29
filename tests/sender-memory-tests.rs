@@ -11,7 +11,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use smeltr::config_file::load_str;
-use smeltr::core::id::DestId;
 use smeltr::io::OwnedRecord;
 use smeltr::io::secrets::HeldSecrets;
 use smeltr::plan::config::Payload;
@@ -97,11 +96,12 @@ fn holds_what_it_is_counted_at(destination: impl Fn(&str) -> String, row: impl F
         destination(&url)
     );
     let system = load_str(&json).unwrap_or_else(|e| panic!("{e:?}"));
-    let kind = &system.topology.destinations[0].kind;
+    let destination = &system.topology.destinations[0];
+    let kind = &destination.kind;
     let metrics = smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "test");
     let mut secrets = HeldSecrets::default();
     secrets.set_stored([("hec".to_string(), 1, "token".to_string())]);
-    let mut d = smeltr::io::build_destination(kind, DestId::new(0), "d", metrics, &secrets, None).unwrap();
+    let mut d = smeltr::io::build_destination(destination, metrics, &secrets, None).unwrap();
     let mut seed = 0x9e37_79b9_7f4a_7c15;
     let mut rows = Vec::new();
     let mut bytes = 0;
@@ -132,7 +132,7 @@ fn holds_what_it_is_counted_at(destination: impl Fn(&str) -> String, row: impl F
         std::thread::sleep(Duration::from_millis(50));
     }
     let each = (kib("VmHWM:").saturating_sub(before) << 10) / SENDERS;
-    let counted = smeltr::worker::sender_bytes(kind);
+    let counted = smeltr::worker::sender_bytes(destination);
     println!("each sender held {} MiB, counted at {} MiB", each >> 20, counted >> 20);
     assert!(
         each <= counted,

@@ -196,7 +196,7 @@ fn read_message(name: &str, message: &[u8]) -> Result<(), String> {
         }
         "capture-report.json" => serde_json::from_slice::<crate::heartbeat::CaptureReport>(message).map(drop),
         "enroll-request.json" => serde_json::from_slice::<crate::leader::EnrollRequest>(message).map(drop),
-        "enroll-result.json" => serde_json::from_slice::<crate::worker::EnrollResponse>(message).map(drop),
+        "enroll-result.json" => serde_json::from_slice::<crate::worker::enroll::EnrollResponse>(message).map(drop),
         _ => panic!("no reader for {name}"),
     }
     .map_err(|e| format!("{name}: {e}"))

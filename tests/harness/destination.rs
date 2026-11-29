@@ -77,33 +77,70 @@ pub fn draw_zones(
     if !rng.chance(3) {
         return None;
     }
+    let (zone, outcome) = draw_zone_urls(rng, d);
+    cov.reach(format!("zoneUrls.{outcome}"));
+    zone
+}
+
+/// The zone of the worker that runs a drawn destination, and the address it must send to there.
+pub struct Taken {
+    pub zone: Option<&'static str>,
+    /// The drawn `url`: where the worker must send, whether [`draw_taken`] left it as `url` or moved it to the
+    /// worker's own zone in `zoneUrls`.
+    pub url: String,
+    /// Which way the worker's zone was drawn: `own`, `other` or `noZone`.
+    pub outcome: &'static str,
+}
+
+impl Taken {
+    /// The address the worker sends to, as a destination loads it.
+    pub fn expected_url(&self) -> String {
+        loaded_url(&self.url)
+    }
+}
+
+/// A drawn address as a destination loads it: parsed, so a bare host ends in `/`.
+pub fn loaded_url(url: &str) -> String {
+    reqwest::Url::parse(url.trim()).map_or_else(|_| url.trim().to_string(), String::from)
+}
+
+/// Draws `zoneUrls` onto `d` as [`draw_zones`] does, except that it always draws them, where `draw_zones` draws
+/// none two times in three, and says what the worker must send to. `None` where `d` has no `url` to draw them from.
+pub fn draw_taken(rng: &mut Rng, d: &mut serde_json::Map<String, serde_json::Value>) -> Option<Taken> {
+    let url = d.get("url")?.as_str()?.to_string();
+    let (zone, outcome) = draw_zone_urls(rng, d);
+    Some(Taken { zone, url, outcome })
+}
+
+/// Draws `zoneUrls` onto `d` and the zone of the worker that runs it, and names which way it drew them.
+fn draw_zone_urls(
+    rng: &mut Rng,
+    d: &mut serde_json::Map<String, serde_json::Value>,
+) -> (Option<&'static str>, &'static str) {
     let own = *rng.pick(ZONES);
     let mut zone_urls = serde_json::Map::new();
     for zone in ZONES.iter().filter(|z| **z != own && rng.chance(2)) {
         zone_urls.insert(zone.to_string(), serde_json::json!(ELSEWHERE));
     }
-    let zone = match rng.below(3) {
+    let drawn = match rng.below(3) {
         0 => {
-            cov.reach("zoneUrls.own");
             zone_urls.insert(own.to_string(), d["url"].clone());
             d.insert("url".into(), serde_json::json!(ELSEWHERE));
-            Some(own)
+            (Some(own), "own")
         }
         1 => {
-            cov.reach("zoneUrls.other");
             zone_urls
                 .entry(ZONES.iter().find(|z| **z != own).unwrap().to_string())
                 .or_insert(serde_json::json!(ELSEWHERE));
-            Some(own)
+            (Some(own), "other")
         }
         _ => {
-            cov.reach("zoneUrls.noZone");
             zone_urls.entry(own.to_string()).or_insert(serde_json::json!(ELSEWHERE));
-            None
+            (None, "noZone")
         }
     };
     d.insert("zoneUrls".into(), serde_json::Value::Object(zone_urls));
-    zone
+    drawn
 }
 
 /// Breaks `d`'s `zoneUrls`: a zone with no address, or an address with no zone. The save refuses it on `zoneUrls`.
@@ -124,8 +161,62 @@ pub fn drawn_zones(d: &serde_json::Map<String, serde_json::Value>) -> std::colle
         .and_then(serde_json::Value::as_object)
         .into_iter()
         .flatten()
-        .map(|(zone, url)| (zone.clone(), url.as_str().unwrap().to_string()))
+        .map(|(zone, url)| (zone.clone(), loaded_url(url.as_str().unwrap())))
         .collect()
+}
+
+/// Draws the compression of a destination that POSTs requests onto `d`: none or gzip, either sometimes stated, and
+/// gzip sometimes at a level. Reaches `compression.none`, `compression.gzip` and `compressionLevel`.
+pub fn draw_request_compression(rng: &mut Rng, cov: &mut Reached, d: &mut serde_json::Map<String, serde_json::Value>) {
+    let compression = *rng.pick(&["none", "gzip"]);
+    cov.reach(format!("compression.{compression}"));
+    if compression != "none" || rng.chance(2) {
+        d.insert("compression".into(), serde_json::json!(compression));
+    }
+    if compression == "gzip" && rng.chance(2) {
+        cov.reach("compressionLevel");
+        // igzip's levels, 0 to 3.
+        d.insert("compressionLevel".into(), serde_json::json!(rng.below(4)));
+    }
+}
+
+/// Breaks `d`'s `compression` (a codec no request takes) or `compressionLevel` (past the top of gzip's levels, or
+/// any level for none), as `what` names. The save refuses it on that field.
+pub fn break_request_compression(
+    rng: &mut Rng,
+    d: &mut serde_json::Map<String, serde_json::Value>,
+    what: &str,
+) -> &'static str {
+    if what == "compression" {
+        d.remove("compressionLevel");
+        d.insert(
+            "compression".into(),
+            serde_json::json!(rng.pick(&["snappy", "lz4", "zstd"])),
+        );
+        return "compression";
+    }
+    let gzip = d.get("compression").and_then(serde_json::Value::as_str) == Some("gzip");
+    d.insert("compressionLevel".into(), serde_json::json!(if gzip { 4 } else { 1 }));
+    "compressionLevel"
+}
+
+/// The gzip level drawn onto `d`, as a loaded destination holds it: `None` for no compression.
+pub fn drawn_request_compression(
+    d: &serde_json::Map<String, serde_json::Value>,
+) -> Option<smeltr::io::settings::IgzipLevel> {
+    use smeltr::io::settings::IgzipLevel;
+    match d.get("compression").and_then(serde_json::Value::as_str) {
+        Some("gzip") => Some(d.get("compressionLevel").and_then(serde_json::Value::as_u64).map_or(
+            IgzipLevel::DEFAULT,
+            |l| {
+                u8::try_from(l)
+                    .ok()
+                    .and_then(IgzipLevel::new)
+                    .expect("a drawn level is 0 to 3")
+            },
+        )),
+        _ => None,
+    }
 }
 
 /// Runs each of `seeds` with a fresh [`Reached`], credits what a passing seed reached, and fails naming every seed

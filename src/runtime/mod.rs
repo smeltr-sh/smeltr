@@ -2,8 +2,8 @@
 //! queue, its report channel and its parked batches. Egress lives in `egress`; commit is `commit::CommitTracker`,
 //! driven by the reader.
 //!
-//! `Worker::tick` drives both halves on one thread; `worker::deploy` runs readers and a transform pool in their own
-//! loops over the same lanes.
+//! `Worker::tick` drives both halves on one thread; `worker::deploy::deploy` runs readers and a transform pool in their
+//! own loops over the same lanes.
 //! Both call the same `step`, so a test that ticks and a deployment that threads run the same code.
 
 use crate::sync::Mutex;
@@ -11,26 +11,31 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::commit::CommitTracker;
 use crate::core::buffer::{self, BufferPool, MemoryBudget};
 use crate::core::id::{DestId, SourceId};
 use crate::core::time::DateTime;
-use crate::handoff::{Acks, BlockCause, Handed, Handoff, Ready, Reports};
 use crate::io::{BatchId, Destination, IoError, OwnedRecord, Source, SourceRecord};
 use crate::metrics::MetricsHandle;
 use crate::plan::config::Answer;
 use crate::plan::fields::{Placement, SourceMeta};
+use crate::runtime::commit::CommitTracker;
+use crate::runtime::handoff::{Acks, BlockCause, Handed, Handoff, Ready, Reports};
 use crate::topology::CompiledTopology;
 
 mod capture_copy;
+mod commit;
+pub mod egress;
 pub(crate) mod encode;
+pub mod handoff;
 pub mod preview;
 mod reader;
 pub(crate) mod refusals;
 mod seed;
+pub mod streams;
 mod transform;
 
-use encode::{Blocked, Cause, Columnar, RouteFilter, decode_records};
+use encode::{Blocked, Cause, Columnar, RouteFilter};
+pub use encode::{RawText, decode_records};
 use refusals::RefusalRing;
 
 /// The block reason for a destination that stopped taking records. The cause is quoted: a missing topic, an unreachable
@@ -115,7 +120,7 @@ fn unprocessable_block_reason(rows: usize, why: &str) -> String {
 
 /// The fewest batches a reader may have outstanding for the acknowledgment round trip, on top of what the transform
 /// pool could be working on for it (`Reader::max_in_flight`). A deployed reader takes more when its destinations'
-/// queues hold more (`worker::reader_depth`).
+/// queues hold more (`worker::deploy::reader_depth`).
 ///
 /// A pipelining depth, not a memory bound: an outstanding batch costs the reader its offsets and nothing more, and the
 /// rows are bounded by the destination's egress queue.
@@ -245,7 +250,7 @@ struct Undelivered {
     processed: Option<Processed>,
     /// While `held`: that this worker holds records for a capture of the source, until the batch is gone. Kept for its
     /// drop.
-    _hold: Option<crate::worker::capture::Holding>,
+    _hold: Option<crate::worker::capture::session::Holding>,
 }
 
 /// What one run of a batch's pipelines made and has not handed over yet.
@@ -414,7 +419,7 @@ impl Lane {
 
     /// Show the records the held batch blocked on to each capture of `name` that has not been shown them. Under the
     /// lock, so two threads serving this source cannot show a capture the same records twice.
-    fn show_held(&self, captures: &crate::worker::capture::Captures, name: &str) {
+    fn show_held(&self, captures: &crate::worker::capture::session::Captures, name: &str) {
         let mut parked = self.parked.lock();
         let Some(held) = parked.retry.front_mut().filter(|u| u.held) else {
             return;
@@ -437,12 +442,12 @@ impl Lane {
         batch: BatchId,
         mut records: Vec<SourceRecord>,
         blocking: Vec<(usize, String)>,
-        captures: Option<&Arc<crate::worker::capture::Captures>>,
+        captures: Option<&Arc<crate::worker::capture::session::Captures>>,
     ) {
         crate::io::own_rows(&mut records);
         let hold = captures
             .zip(self.source_name.as_ref())
-            .map(|(c, name)| c.holding(crate::worker::capture::HeldAt::Source(name.clone())));
+            .map(|(c, name)| c.holding(crate::worker::capture::session::HeldAt::Source(name.clone())));
         self.parked.lock().retry.push_front(Undelivered {
             batch,
             records,
@@ -514,7 +519,7 @@ pub struct Transform {
     /// Kept across attempts, so a batch reuses the buffers the last one gave back.
     pool: BufferPool,
     /// Capture sessions this worker is running, if any. `None` outside a deployment.
-    captures: Option<Arc<crate::worker::capture::Captures>>,
+    captures: Option<Arc<crate::worker::capture::session::Captures>>,
     /// Each capture at a destination's filter, compiled against each route feeding it, by session, admission and route
     /// index. Compiled once per session rather than per batch: a parser has no place on the hot path.
     capture_filters: HashMap<(String, u64, usize), RouteFilter>,
@@ -524,7 +529,7 @@ pub struct Transform {
     refusals: Arc<RefusalRing>,
     /// What this deployment sees of its streams (design doc, Observability), shared by every thread of it. `None`
     /// outside a deployment: a preview and the tick driver report to no leader.
-    streams: Option<Arc<crate::streams::Streams>>,
+    streams: Option<Arc<crate::runtime::streams::Streams>>,
     /// Raw bytes of a batch run through the pipelines at once (`startup_config::slice_bytes`), so what a step writes is
     /// still in cache when the next reads it.
     pub slice_bytes: usize,
@@ -636,7 +641,7 @@ struct Outcomes {
     over_budget: u64,
     /// By reason.
     dropped: HashMap<&'static str, u64>,
-    senders: crate::streams::SenderTally,
+    senders: crate::runtime::streams::SenderTally,
 }
 
 #[derive(Default)]
@@ -675,7 +680,7 @@ impl Worker {
         memory: MemoryBudget,
         metrics: MetricsHandle,
     ) -> Worker {
-        let (reports, acks) = crate::handoff::reports();
+        let (reports, acks) = crate::runtime::handoff::reports();
         let lane = Arc::new(Lane::new(
             source_id,
             None,

@@ -18,6 +18,9 @@ pub(super) fn sources(version: u32, sources: &mut [Value]) {
     if version < 2 {
         sources.iter_mut().for_each(syslog_is_a_socket_receiver);
     }
+    if version < 4 {
+        sources.iter_mut().for_each(http_frames_as_every_source_does);
+    }
 }
 
 /// Brings destinations written at `version` to the current version.
@@ -82,6 +85,25 @@ fn smeltr_gzips_at_most_3(destination: &mut Value) {
     }
 }
 
+/// Version 4: the two HTTP kinds frame their bodies by `framing`, as every source that reads bytes does. `records:
+/// lines` becomes `framing: lines`. `records: body` and `records: array` become the default framing, one payload per
+/// body, which a pipeline unrolls. So `records` and `recordsAt` are removed.
+fn http_frames_as_every_source_does(source: &mut Value) {
+    let Some(source) = source.as_object_mut() else {
+        return;
+    };
+    if !matches!(
+        source.get("type").and_then(Value::as_str),
+        Some("httpReceiver" | "httpApi")
+    ) {
+        return;
+    }
+    if source.remove("records").as_ref().and_then(Value::as_str) == Some("lines") {
+        source.insert("framing".into(), "lines".into());
+    }
+    source.remove("recordsAt");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -125,6 +147,26 @@ mod tests {
                 gzip("s3", Some("parquet"), 9), gzip("kafka", None, 9), gzip("eventHubs", None, 9),
                 gzip("delta", None, 9), gzip("iceberg", None, 9),
                 {"id": "z", "type": "http", "compression": "zstd", "compressionLevel": 19}]})
+        );
+    }
+
+    #[test]
+    fn a_version_3_http_source_frames_by_framing() {
+        let mut v3 = json!({"version": 3, "sources": [
+            {"id": "a", "type": "httpApi", "url": "https://a/", "records": "array", "recordsAt": "/data"},
+            {"id": "b", "type": "httpReceiver", "port": 8080, "records": "lines"},
+            {"id": "c", "type": "httpReceiver", "port": 8081, "records": "body"},
+            {"id": "d", "type": "httpApi", "url": "https://d/", "records": "array"},
+            {"id": "e", "type": "socketReceiver", "port": 514, "records": "lines"}]});
+        file(&mut v3);
+        assert_eq!(
+            v3,
+            json!({"version": CURRENT_VERSION, "sources": [
+                {"id": "a", "type": "httpApi", "url": "https://a/"},
+                {"id": "b", "type": "httpReceiver", "port": 8080, "framing": "lines"},
+                {"id": "c", "type": "httpReceiver", "port": 8081},
+                {"id": "d", "type": "httpApi", "url": "https://d/"},
+                {"id": "e", "type": "socketReceiver", "port": 514, "records": "lines"}]})
         );
     }
 

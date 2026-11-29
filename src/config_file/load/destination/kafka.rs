@@ -69,32 +69,29 @@ impl DestinationSpec for KafkaDestinationDto {
         }
     }
 
-    fn to_kind(&self, of: &str) -> DestinationKind {
+    fn to_kind(&self) -> DestinationKind {
         let Self {
             unknown: _,
             brokers,
             default_topic,
-            tls,
+            tls: _,
             props,
             compression,
             compression_level,
             acks,
-            stall_after_secs,
-            buffer_bytes,
+            stall_after_secs: _,
+            buffer_bytes: _,
             format,
             field,
             schema_registry,
         } = self;
         DestinationKind::Kafka(KafkaDestinationConfig {
             payload: to_payload(*format, field),
-            tls: to_tls(tls, of, Side::Client),
             brokers: brokers.clone(),
             props: to_kafka_props(props),
             default_topic: default_topic.clone(),
             compression: compression.to_plan(*compression_level, Compressor::Librdkafka),
             acks: acks.to_plan(),
-            stall_after: std::time::Duration::from_secs(stall_after_secs.0),
-            buffer_bytes: buffer_bytes.map_or(BufferBytes::DEFAULT, |b| b.0),
             service: KafkaService::Kafka,
             avro: avro_write(*format, schema_registry),
         })
@@ -128,5 +125,13 @@ impl DestinationSpec for KafkaDestinationDto {
 
     fn states_buffer(&self) -> bool {
         self.buffer_bytes.is_some()
+    }
+
+    fn stall_after(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.stall_after_secs.0)
+    }
+
+    fn buffer_bytes(&self) -> usize {
+        self.buffer_bytes.map_or(BufferBytes::DEFAULT, |b| b.0)
     }
 }

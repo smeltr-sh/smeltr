@@ -219,6 +219,7 @@ mod tests {
             "columns",
             "csv",
             "gzip",
+            "holdings",
             "line_breaker",
             "lines",
             "logs",

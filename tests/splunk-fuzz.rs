@@ -11,7 +11,6 @@
 //!
 //! Live, the same draws, pointed at the Splunk `just live-up` runs, land there and are searched back.
 
-use smeltr::core::id::DestId;
 use smeltr::sync::Mutex;
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -25,7 +24,7 @@ use serde_json::{Map, Value, json};
 use smeltr::config_file::load_str;
 use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
-    Acknowledgement, DestinationKind, Endpoint, SecretRef, SplunkHecDestinationConfig, take_zone,
+    Acknowledgement, DestinationConfig, DestinationKind, Endpoint, SecretRef, SplunkHecDestinationConfig,
 };
 use smeltr::io::{Destination, OwnedRecord, Rejection};
 use smeltr::plan::config::Payload;
@@ -34,6 +33,7 @@ use crate::harness::destination::{
     self, AUTHORITIES, Broken, ClientTls, Pki, Reached, connector_secrets, set_tls, unknown_key_taken,
 };
 use crate::harness::fuzz::Rng;
+use crate::harness::http::gunzip;
 use crate::live;
 
 const SEEDS: u64 = 300;
@@ -85,6 +85,9 @@ const OPTIONS: &[&str] = &[
     "acknowledgement.indexer",
     "acknowledgement.default",
     "acknowledgement.receipt",
+    "compression.none",
+    "compression.gzip",
+    "compressionLevel",
     "tls.trustedAuthorities",
     "tls.certificate",
     "inFlight",
@@ -143,6 +146,8 @@ const OPTIONS: &[&str] = &[
     "broken.endpoint",
     "broken.acknowledgement",
     "broken.format",
+    "broken.compression",
+    "broken.compressionLevel",
     "mangled",
 ];
 
@@ -268,6 +273,8 @@ fn draw(rng: &mut Rng, cov: &mut Reached, target: Target) -> Draw {
             d.insert("acknowledgement".into(), json!("receipt"));
         }
     }
+
+    destination::draw_request_compression(rng, cov, &mut d);
 
     for key in ["index", "sourcetype", "source", "host"] {
         // Splunk parses a raw line by its sourcetype, and `_json` is one line one event whatever the line holds.
@@ -423,6 +430,8 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> Broken {
         "endpoint",
         "acknowledgement",
         "format",
+        "compression",
+        "compressionLevel",
     ];
     let what = *rng.pick(&breaks);
     cov.reach(format!("broken.{what}"));
@@ -536,6 +545,7 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> Broken {
             set("format", json!(rng.pick(&["ndjson", "JSON", "raw"])));
             Broken::Unread
         }
+        "compression" | "compressionLevel" => Broken::Field(Some(destination::break_request_compression(rng, d, what))),
         other => unreachable!("{other}"),
     }
 }
@@ -549,7 +559,7 @@ fn pki() -> &'static Pki {
 /// `draw` as a whole bundle: a Kafka source, one route to the destination, and the authority it trusts.
 fn bundle(draw: &Draw) -> Value {
     let mut b = json!({
-        "version": 1,
+        "version": smeltr::config_file::CURRENT_VERSION,
         "sources": [{"id": "s", "type": "kafka", "brokers": "b:9092", "topics": ["t"], "groupId": "g"}],
         "destinations": [Value::Object(draw.destination.clone())],
         "pipelines": [{"id": "p", "name": "p", "steps": []}],
@@ -591,25 +601,36 @@ fn held(draw: &Draw, token: &str) -> (HeldSecrets, bool) {
 // -- what the save says ------------------------------------------------------------------------------------------
 
 /// The destination `json` loads as.
-fn loaded(json: &str) -> Result<(SplunkHecDestinationConfig, Vec<SecretRef>), String> {
+fn loaded(json: &str) -> Result<(DestinationConfig, Vec<SecretRef>), String> {
     let system = load_str(json).map_err(|e| format!("{e:?}"))?;
-    match &system.topology.destinations[0].kind {
-        DestinationKind::SplunkHec(c) => Ok((c.clone(), connector_secrets(&system.topology))),
-        other => Err(format!("loaded as {other:?}")),
+    match &system.topology.destinations[0] {
+        d @ DestinationConfig {
+            kind: DestinationKind::SplunkHec(_),
+            ..
+        } => Ok((d.clone(), connector_secrets(&system.topology))),
+        other => Err(format!("loaded as {:?}", other.kind)),
     }
+}
+
+/// The settings `d` has as its own kind, as [`loaded`] has checked.
+fn splunk(d: &DestinationConfig) -> &SplunkHecDestinationConfig {
+    let DestinationKind::SplunkHec(c) = &d.kind else {
+        unreachable!("loaded only answers this kind")
+    };
+    c
 }
 
 /// Checks the save: a broken draw is refused as its break says, and an unbroken one is accepted, loads as drawn, and
 /// loads the same once saved.
-fn check_save(draw: &Draw, json: &str) -> Result<Option<SplunkHecDestinationConfig>, String> {
+fn check_save(draw: &Draw, json: &str) -> Result<Option<DestinationConfig>, String> {
     let config = destination::check_save(json, draw.broken, destination::loads, loaded)?;
     if let Some((c, named)) = &config {
         check_loaded(draw, c, named)?;
     }
     // What the worker runs: its own zone's address, taken at deploy.
-    Ok(config.map(|(mut c, _)| {
-        take_zone(&mut c.url, &mut c.zone_urls, draw.zone);
-        c
+    Ok(config.map(|(mut d, _)| {
+        d.kind.take_zone(draw.zone);
+        d
     }))
 }
 
@@ -632,7 +653,8 @@ fn bytes_of(v: &Value) -> u64 {
 }
 
 /// What `draw` says, against what it loaded as.
-fn check_loaded(draw: &Draw, c: &SplunkHecDestinationConfig, named: &[SecretRef]) -> Result<(), String> {
+fn check_loaded(draw: &Draw, loaded: &DestinationConfig, named: &[SecretRef]) -> Result<(), String> {
+    let c = splunk(loaded);
     let d = &draw.destination;
     let s = |key: &str| d.get(key).map(|v| v.as_str().unwrap().to_string());
     let mut wrong = Vec::new();
@@ -641,11 +663,15 @@ fn check_loaded(draw: &Draw, c: &SplunkHecDestinationConfig, named: &[SecretRef]
             wrong.push(format!("{what}: drawn {want}, loaded {got}"));
         }
     };
-    expect("url", s("url").unwrap(), c.url.clone());
+    expect(
+        "url",
+        destination::loaded_url(&s("url").unwrap()),
+        c.address.url.clone(),
+    );
     expect(
         "zoneUrls",
         format!("{:?}", destination::drawn_zones(d)),
-        format!("{:?}", c.zone_urls),
+        format!("{:?}", c.address.zone_urls),
     );
     let token = match &d["token"] {
         Value::String(var) => SecretRef::WorkerLocal(var.clone()),
@@ -689,20 +715,29 @@ fn check_loaded(draw: &Draw, c: &SplunkHecDestinationConfig, named: &[SecretRef]
         format!("{:?}", c.acknowledgement),
     );
     expect(
+        "compression",
+        format!("{:?}", destination::drawn_request_compression(d)),
+        format!("{:?}", c.gzip),
+    );
+    expect(
         "tls",
         format!("{:?}", draw.tls),
-        format!("{:?}", c.tls.as_ref().map(|t| t.certificate.is_some())),
+        format!("{:?}", loaded.tls.as_ref().map(|t| t.certificate.is_some())),
     );
     let request = d.get("maxRequestBytes").map_or(MIB, bytes_of);
     expect("maxRequestBytes", request.to_string(), c.max_request_bytes.to_string());
     let buffer = d.get("bufferBytes").map_or((64 * MIB).max(request), bytes_of);
-    expect("bufferBytes", buffer.to_string(), c.buffer_bytes.to_string());
+    expect("bufferBytes", buffer.to_string(), loaded.buffer_bytes.to_string());
     // Unstated, the start is the default or what the buffer affords, whichever is fewer.
-    let affords = (c.buffer_bytes / c.max_request_bytes.max(1)).max(1) as u64;
+    let affords = (loaded.buffer_bytes / c.max_request_bytes.max(1)).max(1) as u64;
     let in_flight = d.get("inFlight").map_or(4.min(affords), |v| v.as_u64().unwrap());
     expect("inFlight", in_flight.to_string(), c.in_flight.to_string());
     let stall = d.get("stallAfterSecs").map_or(30, |v| v.as_u64().unwrap());
-    expect("stallAfterSecs", stall.to_string(), c.stall_after.as_secs().to_string());
+    expect(
+        "stallAfterSecs",
+        stall.to_string(),
+        loaded.stall_after.as_secs().to_string(),
+    );
     let named: Vec<String> = named.iter().map(|r| format!("{r:?}")).collect();
     expect(
         "credentials",
@@ -1153,17 +1188,9 @@ fn mismatch_option(c: &SplunkHecDestinationConfig) -> &'static str {
     }
 }
 
-fn build(c: &SplunkHecDestinationConfig, secrets: &HeldSecrets) -> Result<Box<dyn Destination>, String> {
+fn build(d: &DestinationConfig, secrets: &HeldSecrets) -> Result<Box<dyn Destination>, String> {
     let metrics = smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "fuzz");
-    smeltr::io::build_destination(
-        &DestinationKind::SplunkHec(c.clone()),
-        DestId::new(0),
-        "d",
-        metrics,
-        secrets,
-        None,
-    )
-    .map_err(|e| e.to_string())
+    smeltr::io::build_destination(d, metrics, secrets, None).map_err(|e| e.to_string())
 }
 
 // -- the collector in this process -------------------------------------------------------------------------------
@@ -1188,6 +1215,8 @@ struct Faults {
 struct Hec {
     token: String,
     acks_on: bool,
+    /// Whether every request, an acknowledgement poll among them, must come gzipped.
+    gzip: bool,
     base_path: &'static str,
     faults: Faults,
 }
@@ -1217,6 +1246,7 @@ struct Logged {
     landed: bool,
 }
 
+#[derive(Clone)]
 struct Request {
     method: String,
     target: String,
@@ -1380,6 +1410,23 @@ fn answer(hec: &Hec, seen: &mut Seen, r: &Request) -> (u16, String) {
     if r.header("content-type") != Some("application/json") {
         seen.wrong.push(format!("content type {:?}", r.header("content-type")));
     }
+    // Splunk reads a body by its `Content-Encoding`, and refuses one that is not what it says.
+    let gzip = r.header("content-encoding") == Some("gzip");
+    if gzip != hec.gzip {
+        seen.wrong
+            .push(format!("content encoding {:?}", r.header("content-encoding")));
+    }
+    let decoded;
+    let r = if gzip {
+        let Ok(body) = gunzip(&r.body) else {
+            seen.wrong.push("a body that is not the gzip it says".to_string());
+            return (400, String::new());
+        };
+        decoded = Request { body, ..r.clone() };
+        &decoded
+    } else {
+        r
+    };
     let channel = r.header("x-splunk-request-channel").map(str::to_string);
     if let Some(c) = &channel
         && !is_guid(c)
@@ -1699,7 +1746,7 @@ fn offline_seed(seed: u64, reached: &mut Reached) -> Result<(), String> {
             &mut rng,
             reached,
             &mut draw.destination,
-            &["unknownSetting", "compression", "channel", "indexes"],
+            &["unknownSetting", "gzip", "channel", "indexes"],
         );
     let json = bundle(&draw).to_string();
     if mangled {
@@ -1708,9 +1755,10 @@ fn offline_seed(seed: u64, reached: &mut Reached) -> Result<(), String> {
         }
         return Ok(());
     }
-    let Some(c) = check_save(&draw, &json).map_err(|e| format!("{e}\n{json}"))? else {
+    let Some(config) = check_save(&draw, &json).map_err(|e| format!("{e}\n{json}"))? else {
         return Ok(());
     };
+    let c = splunk(&config);
 
     // A token holding a line break would split the Authorization header: the build refuses it, naming the reference
     // and never the value.
@@ -1718,7 +1766,7 @@ fn offline_seed(seed: u64, reached: &mut Reached) -> Result<(), String> {
         let broken = format!("{TOKEN}\n");
         let (secrets, _) = held(&draw, &broken);
         reached.keep_only(&[]);
-        return match build(&c, &secrets) {
+        return match build(&config, &secrets) {
             Err(e) if e.contains("line break or control character") && !e.contains(TOKEN) => {
                 reached.reach("token.lineBreak");
                 Ok(())
@@ -1728,7 +1776,7 @@ fn offline_seed(seed: u64, reached: &mut Reached) -> Result<(), String> {
         };
     }
     let (secrets, names_unheld) = held(&draw, TOKEN);
-    let mut d = match (build(&c, &secrets), names_unheld) {
+    let mut d = match (build(&config, &secrets), names_unheld) {
         (Ok(d), false) => d,
         (Err(e), true) if e.contains(UNSET_VARIABLE) => {
             // Only the refusal to build was checked: nothing was delivered under the rest of the draw.
@@ -1741,10 +1789,10 @@ fn offline_seed(seed: u64, reached: &mut Reached) -> Result<(), String> {
 
     let mismatch = rng.chance(6);
     let token_acks = (c.acknowledgement == Acknowledgement::Indexer) != mismatch;
-    let sent = batches_for(&mut rng, reached, &c, None);
+    let sent = batches_for(&mut rng, reached, c, None);
     // Each wait fault costs 100 ms or more, so few seeds draw one, and none whose stall threshold all of them together
     // with the round trips of a split could come near.
-    let waits = !mismatch && c.stall_after >= Duration::from_secs(5);
+    let waits = !mismatch && config.stall_after >= Duration::from_secs(5);
     let faults = if mismatch {
         Faults::default()
     } else {
@@ -1767,6 +1815,7 @@ fn offline_seed(seed: u64, reached: &mut Reached) -> Result<(), String> {
     let hec = Hec {
         token: TOKEN.to_string(),
         acks_on: token_acks,
+        gzip: c.gzip.is_some(),
         base_path: draw.base_path,
         faults,
     };
@@ -1782,7 +1831,7 @@ fn offline_seed(seed: u64, reached: &mut Reached) -> Result<(), String> {
         let says = mismatch_says(token_acks);
         return match written {
             Err(e) if e.contains(says) && seen.landed.is_empty() => {
-                reached.reach(mismatch_option(&c));
+                reached.reach(mismatch_option(c));
                 Ok(())
             }
             // Every row was refused before a request went, so the token was never asked.
@@ -2009,14 +2058,15 @@ fn live_seed(seed: u64, s: &live::Splunk, reached: &mut Reached) -> Result<(), S
         mismatched(&mut draw.destination, seed / 4 % 3);
     }
     let json = bundle(&draw).to_string();
-    let c = check_save(&draw, &json)
+    let config = check_save(&draw, &json)
         .map_err(|e| format!("{e}\n{json}"))?
         .expect("a live draw is never broken");
+    let c = splunk(&config);
     let token_acks = (c.acknowledgement == Acknowledgement::Indexer) != mismatch;
     let token = if token_acks { &s.ack_token } else { &s.token };
     let (secrets, _) = held(&draw, token);
-    let mut d = build(&c, &secrets).map_err(|e| format!("does not build: {e}\n{json}"))?;
-    let sent = batches_for(&mut rng, reached, &c, Some(&marker));
+    let mut d = build(&config, &secrets).map_err(|e| format!("does not build: {e}\n{json}"))?;
+    let sent = batches_for(&mut rng, reached, c, Some(&marker));
     let batches: Vec<Vec<OwnedRecord>> = sent.iter().map(|b| b.iter().map(|s| s.row.clone()).collect()).collect();
     let written = destination::write(d.as_mut(), &batches, Duration::from_secs(180));
     drop(d);
@@ -2038,7 +2088,7 @@ fn live_seed(seed: u64, s: &live::Splunk, reached: &mut Reached) -> Result<(), S
                 if !found.is_empty() {
                     return Err(format!("stopped, yet landed {found:?}\n{json}"));
                 }
-                reached.reach(mismatch_option(&c));
+                reached.reach(mismatch_option(c));
                 Ok(())
             }
             // Every row was refused before a request went, so the token was never asked.

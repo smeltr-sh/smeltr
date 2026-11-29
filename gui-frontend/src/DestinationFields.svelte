@@ -18,6 +18,7 @@
   import PropsEditor from './PropsEditor.svelte';
   import ZoneUrls from './ZoneUrls.svelte';
   import RequestDelivery, { requestDeliveryModified } from './RequestDelivery.svelte';
+  import RequestCompression, { compressionModified } from './RequestCompression.svelte';
   import Toggle from './Toggle.svelte';
   import {
     batchedFormat,
@@ -40,10 +41,10 @@
     type BulkAction,
     type Compression,
     type SchemaRegistry,
-    type HttpCompression,
     type OtlpSignal,
     type Acks,
     type KafkaFacts,
+    type Newlines,
     COMPRESSIONS,
     ACKS,
     STORAGE_CLASSES,
@@ -115,6 +116,7 @@
     if (d.type !== 'elasticsearch') return false;
     return (
       d.idField !== undefined ||
+      compressionModified(d) ||
       d.zoneUrls !== undefined ||
       d.sniff === true ||
       requestDeliveryModified(d, 'maxBulkBytes', LIMITS.maxBulkBytes.default)
@@ -124,18 +126,19 @@
   function splunkModified(d: DestinationDto): boolean {
     if (d.type !== 'splunkHec') return false;
     return (
+      compressionModified(d) ||
       d.zoneUrls !== undefined ||
       requestDeliveryModified(d, 'maxRequestBytes', LIMITS.maxRequestBytes.default)
     );
   }
 
   /** What the shared format select edits: a destination's `format`, the `field` only `text` and `bytes` write,
-   * the `newlines` only `bytes` reads, the `variant` only `parquet` reads, the `compressionLevel` whose range `parquet` changes, the `schemaRegistry` only a stream's `avro` registers in, and the
+   * the `newlines` only `text` and `bytes` read, the `variant` only `parquet` reads, the `compressionLevel` whose range `parquet` changes, the `schemaRegistry` only a stream's `avro` registers in, and the
    * `compression` an Avro file has no `lz4` of. */
   type Formatted = {
     format?: string;
     field?: string;
-    newlines?: string;
+    newlines?: Newlines;
     variant?: string;
     compressionLevel?: number;
     schemaRegistry?: SchemaRegistry;
@@ -421,6 +424,7 @@
           placeholder="__destination.id"
         />
       </Field>
+      <RequestCompression value={destination} />
       <RequestDelivery
         value={destination}
         size="maxBulkBytes"
@@ -582,6 +586,7 @@
     </Field>
     <TlsFields value={destination} farEnd="destination" />
     <Advanced label="Advanced" modified={splunkModified(destination)}>
+      <RequestCompression value={destination} />
       <RequestDelivery
         value={destination}
         sizeDefault={LIMITS.maxRequestBytes.default}
@@ -702,6 +707,9 @@
                 placeholder={fieldDefault}
               />
             </Field>
+            {#if batchedFormat(h) === 'text'}
+              {@render newlinesField(h)}
+            {/if}
           </Nested>
         {/if}
       {/if}
@@ -732,25 +740,7 @@
     <Advanced label="Advanced" modified={httpModified(h)}>
       <TlsFields value={h} farEnd="destination" />
       {#if h.type === 'http' || h.type === 'otlp'}
-        <Field field="compression" label="compression">
-          {#snippet help()}
-            Each request body is sent gzipped, with <code>Content-Encoding: gzip</code>; the service
-            must accept it.
-          {/snippet}
-          <select
-            value={h.compression ?? 'none'}
-            onchange={(e) => {
-              const v = e.currentTarget.value as HttpCompression;
-              if (v === 'none') delete h.compression;
-              else h.compression = v;
-              delete h.compressionLevel;
-            }}
-          >
-            <option value="none">none</option>
-            <option value="gzip">gzip</option>
-          </select>
-        </Field>
-        <CompressionLevel value={h} codec={h.compression ?? 'none'} />
+        <RequestCompression value={h} />
       {/if}
       <RequestDelivery
         value={h}
@@ -761,14 +751,16 @@
           service accepts, or it refuses the request.
         {/snippet}
       </RequestDelivery>
-      {#if h.type === 'http'}
-        <ZoneUrls
-          value={h}
-          sends={sendsCredential(h)}
-          placeholder="https://collector-a.internal/ingest"
-          help={zoneHelp}
-        />
-      {/if}
+      <ZoneUrls
+        value={h}
+        sends={sendsCredential(h)}
+        placeholder={h.type === 'prometheus'
+          ? 'https://prometheus-a.internal/api/v1/write'
+          : h.type === 'otlp'
+            ? 'https://otel-collector-a.internal:4318'
+            : 'https://collector-a.internal/ingest'}
+        help={zoneHelp}
+      />
     </Advanced>
   {:else if destination.type === 'iceberg'}
     <IcebergFields value={destination} {secrets} />
@@ -824,28 +816,9 @@
       />
     </Field>
     {@render formatFields(o, OBJECT_FORMATS, 'ndjson', objectFormatHelp)}
-    {#if o.format === 'bytes'}
+    {#if o.format === 'text' || o.format === 'bytes'}
       <Nested>
-        <Field field="newlines" label="newlines">
-          {#snippet help()}
-            <code>escape</code>: <code>\</code>, newline and carriage return are written
-            <code>\\</code>, <code>\n</code> and <code>\r</code>, which an SQS/S3 source with
-            framing
-            <code>escapedLines</code> reverses. <code>refuse</code>: a row holding a line break is
-            refused.
-          {/snippet}
-          <select
-            value={o.newlines ?? 'escape'}
-            onchange={(e) => {
-              const v = e.currentTarget.value;
-              if (v === 'refuse') o.newlines = v;
-              else delete o.newlines;
-            }}
-          >
-            <option value="escape">escape</option>
-            <option value="refuse">refuse</option>
-          </select>
-        </Field>
+        {@render newlinesField(o)}
       </Nested>
     {/if}
     {#if o.format === 'parquet'}
@@ -1010,6 +983,27 @@
   {/if}
 {/snippet}
 
+<!-- What a row written as one line does when it holds a line break. -->
+{#snippet newlinesField(d: { newlines?: Newlines })}
+  <Field field="newlines" label="newlines">
+    {#snippet help()}
+      <code>escape</code>: keeps each row on one line by writing a newline as <code>\n</code>, a
+      carriage return as <code>\r</code> and a backslash as <code>\\</code>. <code>refuse</code>:
+      refuses a row that holds a line break.
+    {/snippet}
+    <select
+      value={d.newlines ?? 'escape'}
+      onchange={(e) => {
+        if (e.currentTarget.value === 'refuse') d.newlines = 'refuse';
+        else delete d.newlines;
+      }}
+    >
+      <option value="escape">escape</option>
+      <option value="refuse">refuse</option>
+    </select>
+  </Field>
+{/snippet}
+
 {#snippet formatFields(
   d: Formatted,
   formats: readonly string[],
@@ -1027,8 +1021,8 @@
         if (v !== was) delete d.field;
         if (v === fallback) delete d.format;
         else d.format = v;
-        // Only bytes reads newlines; the load refuses it beside any other format.
-        if (v !== 'bytes') delete d.newlines;
+        // Only text and bytes read newlines; the load refuses it beside any other format.
+        if (v !== 'text' && v !== 'bytes') delete d.newlines;
         // Only parquet reads variant.
         if (v !== 'parquet') delete d.variant;
         // The parquet writer compresses a parquet file, and its levels are not smeltr's.

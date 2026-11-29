@@ -33,7 +33,7 @@ use super::traces::Span;
 use super::{InstrumentationScope, Resource, http_path, rows};
 use crate::format::row_value::RowValue;
 use crate::io::http::{Outcome, Protocol, Response, Unwritten};
-use crate::io::http_post::{answered, compressed};
+use crate::io::http_post::answered;
 use crate::io::settings::OtlpDestinationConfig;
 use crate::io::{IoError, OwnedRecord};
 use crate::plan::fields::Signal;
@@ -110,7 +110,6 @@ struct Part {
 #[derive(Clone, Debug)]
 pub struct Otlp {
     signal: Signal,
-    gzip: Option<crate::io::settings::IgzipLevel>,
     /// What the last payload came under, which the next most often shares. Shared by every clone, though only the
     /// destination's own thread makes items of payloads.
     last: Arc<Mutex<Last>>,
@@ -153,7 +152,6 @@ impl Otlp {
     pub fn new(config: &OtlpDestinationConfig) -> Otlp {
         Otlp {
             signal: config.signal,
-            gzip: crate::io::http_post::igzip_level(config.http.compression),
             last: Arc::default(),
             unwritten: None,
         }
@@ -240,7 +238,7 @@ impl Protocol for Otlp {
     }
 
     fn body(&self, items: &[Item]) -> Vec<u8> {
-        compressed(request(items), self.gzip)
+        request(items)
     }
 
     fn read(&self, response: &Response, items: &[Self::Item]) -> Result<Outcome, IoError> {
@@ -413,22 +411,20 @@ fn field(tag: u32, len: usize, out: &mut Vec<u8>) {
     encode_varint(len as u64, out);
 }
 
-/// Opens `c` as a live destination, named `name` in its log lines and counting into `metrics` as destination `id`.
+/// Opens destination `d` with its kind's settings `c`; it names itself `d` in its log lines and counts into `metrics`
+/// as `d`.
 pub(crate) fn open(
     c: &OtlpDestinationConfig,
-    id: crate::core::id::DestId,
-    name: &str,
+    d: &crate::io::settings::DestinationConfig,
     metrics: crate::metrics::MetricsHandle,
     secrets: &crate::io::secrets::HeldSecrets,
 ) -> Result<Box<dyn crate::io::Destination>, IoError> {
     use crate::io::{http, http_post};
     let credentials = http::credential_headers("otlp destination", &c.http.credentials, secrets)?;
-    let config = http::agent_config(c.http.tls.as_ref(), secrets)?;
+    let config = http::agent_config(d.tls.as_ref(), secrets)?;
     let make = || http_post::transport_as(&c.http, super::Encoding::Protobuf.content_type(), &credentials, &config);
-    let protocol = Otlp::new(c).with_unwritten(Unwritten::new(metrics.clone(), id, name));
-    Ok(Box::new(http_post::destination_of(
-        protocol, &c.http, make, name, metrics, id,
-    )))
+    let protocol = Otlp::new(c).with_unwritten(Unwritten::new(metrics.clone(), d.id, &d.name));
+    Ok(Box::new(http_post::destination_of(protocol, &c.http, d, make, metrics)))
 }
 
 #[cfg(test)]
@@ -443,18 +439,15 @@ mod tests {
     fn protocol(signal: Signal) -> Otlp {
         Otlp::new(&OtlpDestinationConfig {
             http: HttpDestinationConfig {
-                url: "http://collector:4318".into(),
-                zone_urls: Default::default(),
+                address: crate::io::settings::Address::new("http://collector:4318"),
                 body: Default::default(),
                 payload: Payload::Record,
-                compression: crate::io::settings::Compression::None,
+                newlines: crate::io::settings::Newlines::Escape,
+                gzip: None,
                 headers: Vec::new(),
                 credentials: Vec::new(),
-                tls: None,
                 in_flight: 1,
                 max_request_bytes: 1 << 20,
-                buffer_bytes: 1 << 22,
-                stall_after: std::time::Duration::from_secs(30),
             },
             signal,
         })

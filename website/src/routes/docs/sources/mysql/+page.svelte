@@ -46,8 +46,8 @@ LIMIT 5000`;
   {#snippet screenshot()}
     <ProductScreenshot
       source="mysql-source-form"
-      height={2200}
-      crop={{ x: 608, y: 226, width: 1664, height: 1748 }}
+      height={2600}
+      crop={{ x: 608, y: 284, width: 1664, height: 2032 }}
       alt="The MySQL / MariaDB form on the Sources page: id auth-events, host db.internal, database auth, user smeltr_reader, and the query SELECT event_id, occurred_at, user_name FROM events."
       caption="The same source in the Sources page's add dialog, before you pick its password or run its query."
     />
