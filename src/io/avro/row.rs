@@ -5,7 +5,7 @@
 
 use super::container::{put_bytes, put_long};
 use crate::core::column::DataType;
-use crate::format::row_value::{Converted, Read, RowValue, unclaimed_json};
+use crate::format::row_value::{LeafValue, Read, RowValue};
 use crate::io::parquet::at;
 use crate::plan::config::OtherKeys;
 
@@ -20,14 +20,9 @@ pub(crate) struct RowSchema {
 #[derive(Debug)]
 enum Node {
     Null,
-    Bool,
-    /// An `i64`, or a duration's microseconds.
-    Long(DataType),
-    Double,
-    /// Microseconds since the epoch.
-    Time,
-    Str,
-    Bytes,
+    /// A bool, a long (an `i64`, a duration's microseconds or a datetime's microseconds since the epoch), a double, a
+    /// string or bytes.
+    Leaf(DataType),
     /// A variant, as its JSON text.
     Json,
     Array(Box<Node>),
@@ -67,12 +62,6 @@ impl RowSchema {
 fn node(ty: &DataType, other_keys: bool) -> Node {
     match ty {
         DataType::Null => Node::Null,
-        DataType::Bool => Node::Bool,
-        DataType::I64 | DataType::Duration => Node::Long(ty.clone()),
-        DataType::F64 => Node::Double,
-        DataType::DateTime => Node::Time,
-        DataType::Str => Node::Str,
-        DataType::Bytes => Node::Bytes,
         DataType::Variant => Node::Json,
         DataType::Array(item) => Node::Array(Box::new(node(item, other_keys))),
         DataType::Struct(fields, open) => Node::Record(
@@ -81,6 +70,7 @@ fn node(ty: &DataType, other_keys: bool) -> Node {
                 .collect(),
             *open && other_keys,
         ),
+        _ => Node::Leaf(ty.clone()),
     }
 }
 
@@ -107,17 +97,12 @@ fn record(
     now: i64,
     out: &mut Vec<u8>,
 ) -> Result<(), String> {
-    let members = match value.read() {
-        Read::Object(members) => members,
-        Read::Null => Vec::new(),
-        _ => return Err(value.refused(path, "struct")),
-    };
-    let member = |name: &str| members.iter().find(|(key, _)| key == name).map(|(_, v)| *v);
+    let members = value.members(path)?;
     for (name, node) in fields {
-        field(node, member(name), &at(path, name), now, out)?;
+        field(node, members.get(name), &at(path, name), now, out)?;
     }
     if open {
-        match unclaimed_json(&members, |key| fields.iter().any(|(name, _)| name == key)) {
+        match members.rest(fields) {
             None => put_long(out, 0),
             Some(rest) => {
                 put_long(out, 1);
@@ -145,35 +130,14 @@ fn put(node: &Node, value: RowValue, path: &str, now: i64, out: &mut Vec<u8>) ->
             }
             put_long(out, 0);
         }
-        (Node::Bool, Read::Bool(b)) => out.push(u8::from(b)),
-        (Node::Long(_), Read::I64(n) | Read::Duration(n)) | (Node::Time, Read::DateTime(n)) => {
-            put_long(out, n);
-        }
-        (Node::Double, Read::F64(f)) => out.extend_from_slice(&f.to_le_bytes()),
-        (Node::Str, Read::Str(s)) => put_bytes(out, s.as_bytes()),
-        (Node::Bytes, Read::Bytes(b)) => put_bytes(out, b),
-        (Node::Long(ty), read) => match read.converted(ty, now) {
-            Some(Converted::I64(n)) => put_long(out, n),
-            _ => return Err(value.refused(path, &ty.to_string())),
-        },
-        (Node::Double, read) => match read.converted(&DataType::F64, now) {
-            Some(Converted::F64(f)) => out.extend_from_slice(&f.to_le_bytes()),
-            _ => return Err(value.refused(path, "f64")),
-        },
-        (Node::Time, read) => match read.converted(&DataType::DateTime, now) {
-            Some(Converted::DateTime(t)) => put_long(out, t),
-            _ => return Err(value.refused(path, "datetime")),
-        },
-        (Node::Bool, read) => match read.converted(&DataType::Bool, now) {
-            Some(Converted::Bool(b)) => out.push(u8::from(b)),
-            _ => return Err(value.refused(path, "bool")),
-        },
-        (Node::Str, read) => match read.converted(&DataType::Str, now) {
-            Some(Converted::Str(s)) => put_bytes(out, s.as_bytes()),
-            _ => return Err(value.refused(path, "str")),
+        (Node::Leaf(ty), _) => match value.leaf(ty, path, now)? {
+            LeafValue::Bool(b) => out.push(u8::from(b)),
+            LeafValue::I64(n) | LeafValue::Duration(n) | LeafValue::DateTime(n) => put_long(out, n),
+            LeafValue::F64(f) => out.extend_from_slice(&f.to_le_bytes()),
+            LeafValue::Str(s) => put_bytes(out, s.as_bytes()),
+            LeafValue::Bytes(b) => put_bytes(out, b),
         },
         (Node::Array(_), _) => return Err(value.refused(path, "array")),
-        (Node::Bytes, _) => return Err(value.refused(path, "bytes")),
         (Node::Null, _) => {}
     }
     Ok(())
