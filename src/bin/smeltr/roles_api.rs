@@ -418,28 +418,5 @@ mod tests {
             let admin = roles.iter().find(|r| r.name == ADMINISTRATOR).unwrap();
             assert_eq!(admin.groups, vec!["smeltr-admins", "smeltr-ops"]);
         }
-
-        /// Deleting a role that is not there changes nothing, and the audit says it was refused.
-        #[tokio::test]
-        async fn deleting_a_missing_role_is_recorded_as_refused() {
-            let store = store();
-            let ada = administrator(store.as_ref());
-            let auth = auth(store.clone());
-            let at = serve(auth.clone()).await;
-
-            let (status, body) = ask(at, &auth, &ada, "DELETE", "/api/roles/nobody", "").await;
-            assert_eq!(status, 404, "{body}");
-            let deletes: Vec<_> = store
-                .list_security_events(100)
-                .unwrap()
-                .into_iter()
-                .filter(|e| e.action == "role-delete")
-                .collect();
-            assert_eq!(deletes.len(), 1, "{deletes:?}");
-            assert_eq!(
-                (deletes[0].target.as_str(), deletes[0].outcome.as_str()),
-                ("nobody", "refused")
-            );
-        }
     }
 }

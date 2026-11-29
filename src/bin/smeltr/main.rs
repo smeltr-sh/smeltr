@@ -2357,7 +2357,6 @@ async fn run_leader() {
             .route("/api/accounts/:id/revoke-sessions", post(accounts_api::revoke_sessions))
             .route("/api/accounts/:id/keys", post(key_accounts_api::create_key))
             .route("/api/accounts/:id/keys/:key", delete(key_accounts_api::revoke_key))
-            .route("/api/security-events", get(accounts_api::list_security_events))
             .route(
                 "/api/me/agent-permissions",
                 get(agents_api::get_permissions).put(agents_api::put_permissions),

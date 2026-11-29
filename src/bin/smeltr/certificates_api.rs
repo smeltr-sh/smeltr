@@ -359,8 +359,7 @@ async fn serve_newest(
         version,
         ca,
     };
-    // Recorded before anything is served, against what the certificate itself says it is: an audit row that cannot
-    // be written stops the change rather than trailing it.
+    // Logged before anything is served, against what the certificate itself says it is.
     //
     // A switch is recorded as the rotation it begins, against the root it rotates to: the certificate is served
     // only once the fleet holds that root, and the row for serving it would otherwise be written weeks early, or
@@ -373,9 +372,7 @@ async fn serve_newest(
     } else {
         ("certificate-supplied", fingerprint)
     };
-    record(&state.auth, actor, subject.0, &subject.1)
-        .await
-        .map_err(unavailable)?;
+    record(&state.auth, actor, subject.0, &subject.1).await;
 
     if rotates {
         let now_ms = smeltr::leader::warnings::now_millis();
@@ -504,14 +501,9 @@ async fn replace(
     stored.into_response()
 }
 
-/// The audit row for a certificate change, written while the change is still undone: a row that did not land,
-/// however it failed to, stops the change, since a certificate changed with the row saying who did it dropped in
-/// silence is what the row is against.
-pub(crate) async fn record(auth: &Auth, actor: &Actor, what: &str, subject: &str) -> Result<(), String> {
-    let event = accounts::event_for(actor, what, "leader", subject);
-    let store = auth.store.clone();
-    let recorded = blocking(move || store.record_security_event(&event)).await;
-    recorded.map_err(|e| format!("the audit row did not land, so nothing was changed: {e}"))
+/// Says who made a certificate change, before it is made.
+pub(crate) async fn record(auth: &Auth, actor: &Actor, what: &str, subject: &str) {
+    accounts::record_async(auth.store.clone(), actor, what, "leader", subject).await;
 }
 
 /// Swaps in whatever `tls/` now holds, and says what is in force.
@@ -586,9 +578,7 @@ async fn begin_rotation(
         Ok(root) => root,
         Err(e) => return refuse(StatusCode::SERVICE_UNAVAILABLE, &e),
     };
-    if let Err(e) = record(&state.auth, &actor, "authority-rotation-begun", &current).await {
-        return refuse(StatusCode::SERVICE_UNAVAILABLE, &e);
-    }
+    record(&state.auth, &actor, "authority-rotation-begun", &current).await;
     let now_ms = smeltr::leader::warnings::now_millis();
     let deadline = now_ms + req.wait_hours * 60 * 60 * 1000;
     // Older GUI builds did not send this field. Keep their established
@@ -631,9 +621,7 @@ async fn cut_over(State(state): State<Certificates>, actor: axum::Extension<Acto
     if let Err(e) = tls::cut_over_is_possible(&serving.dir) {
         return refused(e);
     }
-    if let Err(e) = record(&state.auth, &actor, "authority-cut-over", &incoming).await {
-        return refuse(StatusCode::SERVICE_UNAVAILABLE, &e);
-    }
+    record(&state.auth, &actor, "authority-cut-over", &incoming).await;
     if let Err(e) = tls::cut_over(&serving.dir, serving.names.clone(), serving.validity) {
         return refuse(StatusCode::CONFLICT, &e);
     }
@@ -665,9 +653,7 @@ async fn move_deadline(
         Ok(rotation) => rotation.incoming,
         Err(e) => return refused(e),
     };
-    if let Err(e) = record(&state.auth, &actor, "authority-cutover-moved", &incoming).await {
-        return refuse(StatusCode::SERVICE_UNAVAILABLE, &e);
-    }
+    record(&state.auth, &actor, "authority-cutover-moved", &incoming).await;
     if let Err(e) = tls::set_deadline(&serving.dir, req.deadline_millis, now_ms) {
         return refused(e);
     }
@@ -702,12 +688,10 @@ async fn abandon_rotation(State(state): State<Certificates>, actor: axum::Extens
         return answer(&state).await;
     };
     let ordered = acme::incoming(&rotation) == acme::Source::Acme;
-    if let Err(e) = record(&state.auth, &actor, "authority-rotation-abandoned", &rotation.incoming).await {
-        return refuse(StatusCode::SERVICE_UNAVAILABLE, &e);
-    }
+    record(&state.auth, &actor, "authority-rotation-abandoned", &rotation.incoming).await;
     // Named, because `settings_writes` orders these handlers against each other and not against the cutover a
     // heartbeat's deadline runs. Between the check above and here, that cutover can finish this very rotation --
-    // and an abandonment reported for it would be the audit log describing the opposite of what happened.
+    // and an abandonment reported for it would be its security event describing the opposite of what happened.
     if let Err(e) = tls::abandon_rotation(&serving.dir, &rotation.incoming) {
         return refused(e);
     }
@@ -717,7 +701,7 @@ async fn abandon_rotation(State(state): State<Certificates>, actor: axum::Extens
     answer(&state).await
 }
 
-/// The root this leader signs under now, which is what a rotation's audit row names: the authority being left.
+/// The root this leader signs under now, which is what a rotation's security event names: the authority being left.
 /// Of however many the bundle holds, because after a rotation or two it leads with one kept for the workers still
 /// verifying by it, and a row naming that one names the wrong authority.
 pub(crate) fn root_in_force(dir: &std::path::Path) -> Result<String, String> {

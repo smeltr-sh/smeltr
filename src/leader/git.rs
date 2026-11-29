@@ -5731,7 +5731,7 @@ mod tests {
         assert_eq!(read_change(&repo, "work").unwrap().unwrap(), closed);
     }
 
-    /// A commit signed for a request records it, as an audit row does: the gate then owes it nothing.
+    /// A commit signed for a request records it, as a security event does: the gate then owes it nothing.
     #[test]
     fn a_signed_commit_marks_its_request_recorded() {
         let data = data_with_branch("signed-recorded", "work");
