@@ -43,9 +43,9 @@ const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
 const PLACE_TIMEOUT: Duration = Duration::from_secs(5);
 const PLACE_RETRY_EVERY: Duration = Duration::from_secs(5);
 
-/// How long the consumer may go between polls before the broker evicts it and rebalances its partitions away. A
-/// destination's stall threshold must stay under it: a flush that outlasts this turns one unreachable destination into
-/// group-wide rebalance churn.
+/// How long the consumer may go between polls before the broker evicts it and rebalances its partitions away. The
+/// client thread polls it without pause, so the broker never evicts it for that. smeltr applies the same limit to a
+/// reader: one that has not read for this long has its topics leave the subscription (`client::note_stalls`).
 const MAX_POLL_INTERVAL: Duration = Duration::from_secs(300);
 
 /// How often a source's lag sampler pays for a broker round trip. The read positions are the client's own, but
@@ -1708,8 +1708,8 @@ impl KafkaDestination {
                 }
             }
             // A full queue is ordinarily momentary backpressure: poll to drain, since `BaseProducer` has no thread of
-            // its own. Bounded, because a queue full for the whole budget means the destination is not draining, and
-            // blocking would stop the consumer polling (`MAX_POLL_INTERVAL`).
+            // its own. Bounded, because a queue full for the whole stall threshold means the destination is not
+            // draining: the batch fails as transient, and egress sends it again.
             if Instant::now() >= *deadline.get_or_insert_with(|| Instant::now() + self.stall_after) {
                 return Err(self.not_draining());
             }

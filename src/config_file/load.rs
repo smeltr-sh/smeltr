@@ -3777,4 +3777,27 @@ mod tests {
             );
         }
     }
+
+    /// Every threshold the loader takes is added to `Instant::now()` for a deadline, so the largest must not overflow
+    /// it, and one past it is refused at its field.
+    #[test]
+    fn the_stall_threshold_takes_up_to_its_max_and_refuses_past_it() {
+        let check = |secs| {
+            let mut found = Vec::new();
+            check_stall_after(StallAfter(secs), "out", &mut ItemErrors::new(&mut found, "destinations", "out"));
+            found
+        };
+        assert!(check(StallAfter::MIN).is_empty());
+        assert!(check(StallAfter::MAX).is_empty());
+        assert!(
+            std::time::Instant::now()
+                .checked_add(std::time::Duration::from_secs(StallAfter::MAX))
+                .is_some()
+        );
+        for refused in [StallAfter::MIN - 1, StallAfter::MAX + 1] {
+            let found = check(refused);
+            assert_eq!(found.len(), 1, "{refused}");
+            assert_eq!(found[0].field, Some("stallAfterSecs"), "{refused}");
+        }
+    }
 }

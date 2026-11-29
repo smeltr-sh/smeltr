@@ -211,14 +211,10 @@ pub(super) fn sql_database(sql: &SqlSourceDto) -> crate::io::settings::SqlDataba
     }
 }
 
-/// A flush that outlasts the consumer's `max.poll.interval.ms` gets the consumer evicted, which turns one stalled
-/// destination into a group-wide rebalance.
 pub(super) fn check_stall_after(t: StallAfter, id: &str, errors: &mut ItemErrors<'_>) {
     if t.0 < StallAfter::MIN || t.0 > StallAfter::MAX {
         errors.at("stallAfterSecs").push(format!(
-            "destination {id:?} sets a stall threshold of {}s; it must be between {} and {}. \
-             A flush that outlasts the consumer's poll interval gets the consumer evicted, \
-             which turns one stalled destination into a group-wide rebalance",
+            "destination {id:?} sets a stall threshold of {}s; it must be between {} and {}.",
             t.0,
             StallAfter::MIN,
             StallAfter::MAX
@@ -268,10 +264,11 @@ pub(crate) const RESERVED_KAFKA_PROPS: &[(&str, &str)] = &[
         "it does nothing on the consumer smeltr runs, and smeltr keeps auto-commit off",
     ),
     ("auto.offset.reset", "set from this source's `start` field"),
-    // `io::kafka::MAX_POLL_INTERVAL`. A flush must not outlast it (`StallAfter::MAX`), or the group evicts the consumer.
+    // `io::kafka::MAX_POLL_INTERVAL`, which is also how long a reader may go without reading before its topics leave the
+    // subscription (`client::note_stalls`).
     (
         "max.poll.interval.ms",
-        "fixed at 5 minutes, which caps each destination's `stallAfterSecs` field, so a slow destination cannot rebalance the group",
+        "fixed at 5 minutes: a source that has not read for 5 minutes gives its partitions to the group's other members until it reads again",
     ),
     // That field offers exactly the codecs this build can produce.
     ("compression.type", "set from this destination's `compression` field"),
