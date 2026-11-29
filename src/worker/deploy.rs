@@ -519,7 +519,7 @@ pub(crate) fn deploy(
         let stage = match borrows(d) {
             Some(pool) => stage
                 .borrowing(pool.clone(), batch_bytes, memory::queue_charge(&d.kind))
-                .charging_senders(memory::SENDER_BYTES),
+                .charging_senders(memory::sender_bytes(d)),
             None => stage,
         };
         // Every destination but one that writes files is paced: up to its share of the pool when sized to the

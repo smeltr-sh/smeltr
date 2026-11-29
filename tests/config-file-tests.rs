@@ -2646,7 +2646,7 @@ fn a_prometheus_destination_loads_and_names_its_credentials() {
     assert_eq!(p.address.url, "https://mimir.example/api/v1/push");
     assert_eq!(p.headers, vec![("X-Scope-OrgID".to_string(), "t1".to_string())]);
     assert_eq!(p.max_request_bytes, 1024 * 1024);
-    assert_eq!(kind.payload(), smeltr::plan::config::Payload::Record);
+    assert_eq!(kind.payload(), smeltr::plan::config::Payload::RemoteWrite);
     assert_eq!(kind.placement(), None);
     let key = SecretRef::LeaderStored {
         name: "mimir".into(),

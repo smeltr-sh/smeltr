@@ -185,7 +185,7 @@ pub trait Protocol: Clone + Send + 'static {
     }
 
     /// The item for `row`, or why the service could never take it.
-    fn admit(&self, row: &OwnedRecord) -> Result<Self::Item, String>;
+    fn item(&self, row: &OwnedRecord) -> Result<Self::Item, String>;
 
     /// What `item` adds to a request body after `previous`, the item before it in the same request, or as the
     /// request's first item where `previous` is `None`. Counted against the request size limit, so never less than
@@ -596,7 +596,7 @@ impl<P: Protocol, T: Transport> Destination for HttpDestination<P, T> {
                 refused.push(Rejection::of(&rows, i, why.clone()));
                 continue;
             }
-            let item = match self.protocol.admit(row) {
+            let item = match self.protocol.item(row) {
                 Ok(item) => item,
                 Err(why) => {
                     refused.push(Rejection::of(&rows, i, why));

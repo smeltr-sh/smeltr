@@ -466,6 +466,19 @@ impl DecodedBatch {
         serde_json::from_slice(&self.record_json(meta, row)).expect("a serialized row is a JSON object")
     }
 
+    /// Row `row` encoded as `payload`, a format with its own fields, or why the format cannot hold it. `avro` is the
+    /// record's schema, where `payload` is Avro.
+    pub(crate) fn record_fields(
+        &self,
+        meta: &SourceMeta,
+        row: usize,
+        payload: &crate::plan::config::Payload,
+        avro: Option<&crate::io::avro::row::RowSchema>,
+    ) -> Result<Vec<u8>, String> {
+        let view = self.record(meta);
+        crate::io::encode_fields(payload, view.row_value(row), avro, 0).expect("a format with its own fields")
+    }
+
     /// The text of row `row`'s field `field`, as a destination writing one field's text takes it. `None` for a
     /// field the record does not have, or a null.
     pub(crate) fn record_text(&self, meta: &SourceMeta, row: usize, field: &str) -> Option<Vec<u8>> {

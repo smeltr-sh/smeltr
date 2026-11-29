@@ -3,8 +3,9 @@ use std::sync::Arc;
 use apache_avro::Schema;
 use apache_avro::types::Value as Avro;
 use apache_avro::writer::datum::GenericDatumWriter;
-use arrow_array::{ArrayRef, BooleanArray, Int64Array, RecordBatch, StringArray, StructArray};
 use arrow_schema::{DataType as Arrow, Field};
+
+use std::collections::HashMap;
 
 use super::*;
 use crate::io::settings::SecretRef;
@@ -263,32 +264,40 @@ fn a_registry_password_signs_in_and_one_not_held_is_an_error() {
     );
 }
 
-/// A batch of `id: i64`, `ok: bool` and `who: {name: str}`, its second row all null.
-fn batch() -> RecordBatch {
-    let name: ArrayRef = Arc::new(StringArray::from(vec![Some("ann"), None]));
-    let who = StructArray::from(vec![(Arc::new(Field::new("name", Arrow::Utf8, true)), name)]);
-    RecordBatch::try_from_iter_with_nullable(vec![
-        ("id", Arc::new(Int64Array::from(vec![Some(1), None])) as ArrayRef, true),
-        (
-            "ok",
-            Arc::new(BooleanArray::from(vec![Some(true), None])) as ArrayRef,
-            true,
-        ),
-        ("who", Arc::new(who) as ArrayRef, true),
-    ])
-    .unwrap()
+/// One route's record, `{id: i64, ok: bool, who: {name: str}}`.
+fn records() -> Records {
+    let who = DataType::Struct(vec![("name".into(), DataType::Str)], false);
+    let record = DataType::Struct(
+        vec![
+            ("id".into(), DataType::I64),
+            ("ok".into(), DataType::Bool),
+            ("who".into(), who),
+        ],
+        false,
+    );
+    HashMap::from([(Some(0), record)])
+}
+
+/// `json`, a row of `records`' route, in Avro's binary encoding, as transform writes it.
+fn value(json: &str) -> Vec<u8> {
+    let schema = row::RowSchema::of(&records()[&Some(0)]).unwrap();
+    let variant = crate::format::row_value::variant_of(json);
+    schema
+        .write(crate::format::row_value::RowValue::Variant(variant.get()), 0)
+        .unwrap()
 }
 
 #[test]
 fn a_row_written_reads_back_as_it_was() {
     let fake = Fake::default();
     let url = fake.serve();
-    let mut writer = AvroWriter::new(&registry(&url), None, &HeldSecrets::default()).unwrap();
-    let batch = batch();
-    writer.register("t", batch.schema_ref()).unwrap();
-    writer.register("t", batch.schema_ref()).unwrap();
-    let mut encoder = writer.encoder();
-    let payloads: Vec<Vec<u8>> = (0..2).map(|row| encoder.encode("t", &batch, row).unwrap()).collect();
+    let mut writer = AvroWriter::new(&registry(&url), None, &HeldSecrets::default(), Some(&records())).unwrap();
+    writer.register("t", Some(0)).unwrap();
+    writer.register("t", Some(0)).unwrap();
+    let payloads: Vec<Vec<u8>> = [r#"{"id":1,"ok":true,"who":{"name":"ann"}}"#, "{}"]
+        .iter()
+        .map(|json| writer.framed("t", Some(0), &value(json)).unwrap())
+        .collect();
     {
         let schemas = fake.schemas();
         assert_eq!(fake.seen().len(), 1, "registered once");
@@ -321,13 +330,12 @@ fn a_schema_the_subject_refuses_refuses_its_rows_there() {
     let fake = Fake::default();
     fake.refuse("no-value");
     let url = fake.serve();
-    let mut writer = AvroWriter::new(&registry(&url), None, &HeldSecrets::default()).unwrap();
-    let batch = batch();
-    writer.register("no", batch.schema_ref()).unwrap();
-    writer.register("yes", batch.schema_ref()).unwrap();
-    let mut encoder = writer.encoder();
-    assert!(encoder.encode("no", &batch, 0).unwrap_err().contains("incompatible"));
-    assert!(encoder.encode("yes", &batch, 0).is_ok());
+    let mut writer = AvroWriter::new(&registry(&url), None, &HeldSecrets::default(), Some(&records())).unwrap();
+    writer.register("no", Some(0)).unwrap();
+    writer.register("yes", Some(0)).unwrap();
+    let row = value(r#"{"id":1}"#);
+    assert!(writer.framed("no", Some(0), &row).unwrap_err().contains("incompatible"));
+    assert!(writer.framed("yes", Some(0), &row).is_ok());
 }
 
 #[test]
@@ -335,11 +343,33 @@ fn a_registry_that_does_not_answer_a_registration_is_asked_again() {
     let fake = Fake::default();
     fake.fail(1);
     let url = fake.serve();
-    let mut writer = AvroWriter::new(&registry(&url), None, &HeldSecrets::default()).unwrap();
-    let batch = batch();
-    assert!(writer.register("t", batch.schema_ref()).is_err());
-    writer.register("t", batch.schema_ref()).unwrap();
-    assert!(writer.encoder().encode("t", &batch, 0).is_ok());
+    let mut writer = AvroWriter::new(&registry(&url), None, &HeldSecrets::default(), Some(&records())).unwrap();
+    assert!(writer.register("t", Some(0)).is_err());
+    writer.register("t", Some(0)).unwrap();
+    assert!(writer.framed("t", Some(0), &value("{}")).is_ok());
+}
+
+/// Two routes of one record register it once; a route whose record Avro cannot write refuses its rows with why.
+#[test]
+fn routes_of_one_record_share_its_schema_and_one_avro_cannot_write_refuses_its_rows() {
+    let fake = Fake::default();
+    let url = fake.serve();
+    let mut records = records();
+    records.insert(Some(1), records[&Some(0)].clone());
+    records.insert(None, DataType::Struct(vec![("a b".into(), DataType::I64)], false));
+    let mut writer = AvroWriter::new(&registry(&url), None, &HeldSecrets::default(), Some(&records)).unwrap();
+    for route in [Some(0), Some(1), None] {
+        writer.register("t", route).unwrap();
+    }
+    assert_eq!(fake.seen().len(), 1, "one schema, registered once");
+    assert!(writer.framed("t", Some(1), &value("{}")).is_ok());
+    assert!(writer.framed("t", None, &[]).unwrap_err().contains("`a b`"));
+    assert!(
+        writer
+            .framed("t", Some(7), &[])
+            .unwrap_err()
+            .contains("cannot be written as Avro")
+    );
 }
 
 #[test]

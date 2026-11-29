@@ -155,6 +155,12 @@ pub enum Payload {
     Record,
     /// One field's text.
     Text { field: std::sync::Arc<str> },
+    /// The record as an OTLP export of `signal` carries it, encoded from its fields.
+    Otlp { signal: crate::plan::fields::Signal },
+    /// The record as remote_write's series, encoded from its fields.
+    RemoteWrite,
+    /// The record in Avro's binary encoding, with its route's record type as the schema (`io::avro::row`).
+    Avro,
 }
 
 impl Payload {

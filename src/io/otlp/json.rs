@@ -149,7 +149,7 @@ pub(super) fn enumerated(r: &mut Reader, name: &str, values: &[&str]) -> Result<
     read.ok_or_else(|| format!("`{name}` is not one of its enum's numbers or names"))
 }
 
-fn unhex(text: &str) -> Option<Vec<u8>> {
+pub(super) fn unhex(text: &str) -> Option<Vec<u8>> {
     let digits = text.as_bytes();
     if !digits.len().is_multiple_of(2) {
         return None;

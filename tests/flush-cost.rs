@@ -58,7 +58,7 @@ fn dest(brokers: &str, topic: &str, props: &[(&str, &str)]) -> KafkaDestination 
         stall_after: Duration::from_secs(30),
         buffer_bytes: 64 * 1024 * 1024,
     };
-    KafkaDestination::new(&destination, kafka_metrics(), &Default::default()).expect("producer")
+    KafkaDestination::new(&destination, kafka_metrics(), &Default::default(), None).expect("producer")
 }
 
 /// Hand over `rows`, then time `flush()` alone, `reps` times against one

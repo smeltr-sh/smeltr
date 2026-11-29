@@ -700,21 +700,27 @@ fn seed(
             Value::Object(object).to_string()
         })
         .collect();
-    let chunk = harness::cut(&plan, &texts.iter().map(String::as_str).collect::<Vec<_>>());
-    let rows: Vec<OwnedRecord> = (0..texts.len() as u32)
-        .map(|row| OwnedRecord {
-            payload: Payload::Record,
-            placement: draw.placed[row as usize].then(|| topics[1].to_string()),
-            columns: Some(smeltr::io::parquet::Columns {
-                chunk: chunk.clone(),
-                row,
-            }),
-            ..OwnedRecord::default()
-        })
-        .collect();
+    let mut env = harness::Env::new();
+    let mut batch = harness::raw_batch(
+        &plan,
+        &texts.iter().map(String::as_str).collect::<Vec<_>>(),
+        &mut env.pool,
+    );
+    let rows: Vec<OwnedRecord> = (env
+        .run_payloads(&plan, &mut batch, &Payload::Avro)
+        .into_iter()
+        .enumerate())
+    .map(|(i, row)| OwnedRecord {
+        placement: draw.placed[i].then(|| topics[1].to_string()),
+        route: Some(0),
+        ..row
+    })
+    .collect();
+    batch.reclaim(&mut env.pool);
+    let records = std::collections::HashMap::from([(Some(0), harness::record(&plan))]);
     let secrets = secrets();
     let metrics = smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "fuzz");
-    let mut d = smeltr::io::build_destination(&destination_config, metrics, &secrets, None)
+    let mut d = smeltr::io::build_destination(&destination_config, metrics, &secrets, Some(&records))
         .map_err(|e| fail(format!("does not build: {e:?}")))?;
     if faults.busy_destination {
         registry.unwrap().fail(1);
