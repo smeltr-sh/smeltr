@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::fmt;
 
 use self::parquet::Columns;
+pub use self::settings::RecordOf;
 use crate::core::column::DataType;
 use crate::core::id::DestId;
 use crate::plan::config::Payload;
@@ -822,14 +823,6 @@ pub struct Rejection {
     pub record: Option<OwnedRecord>,
 }
 
-/// Refusals a destination set to block keeps and sends again on its own, reported so the source can be blocked. The
-/// batch is not finished: its completion follows once the destination takes them.
-#[derive(Clone, Debug, PartialEq)]
-pub struct HeldRefusal {
-    pub batch: BatchId,
-    pub rejections: Vec<Rejection>,
-}
-
 impl std::error::Error for IoError {}
 
 /// A source of records, driven by one reader thread. `Send` so it may be built on one thread and run on another.
@@ -1012,9 +1005,9 @@ pub struct OutgoingRecord<'a> {
     salvage_to: Option<&'a [SalvageTarget]>,
     /// The row in the forms the DLQs down its destination's chain write, but its own.
     kept: &'a [(Payload, Arc<[u8]>)],
-    /// The route whose pipeline made this record, by its index in `CompiledTopology::routes`. `None` for a record no
-    /// pipeline ran on. A destination that writes a schema writes each route's records under that route's record.
-    route: Option<u32>,
+    /// Whose record type this record has. A destination that writes a schema writes the record against it. `None`
+    /// for a record built by hand, which such a destination refuses.
+    record_of: Option<RecordOf>,
     /// The record as Parquet columns, for a destination that writes them (`io::parquet`). Cut at egress for a row
     /// whose destinations, or the DLQs down their chains, write columns.
     columns: Option<&'a Columns>,
@@ -1042,7 +1035,7 @@ impl<'a> OutgoingRecord<'a> {
             salvaged: false,
             salvage_to: None,
             kept: &[],
-            route: None,
+            record_of: None,
             columns: None,
         }
     }
@@ -1104,7 +1097,7 @@ pub struct OwnedRecord {
     pub salvaged: bool,
     pub salvage_to: Option<Vec<SalvageTarget>>,
     pub kept: Vec<(Payload, Arc<[u8]>)>,
-    pub route: Option<u32>,
+    pub record_of: Option<RecordOf>,
     pub columns: Option<Columns>,
     /// The other rows of this record's source record, sent to a DLQ that writes source bytes as this one copy. They
     /// hold no value of their own: refused, each takes this one's back and goes on as itself.
@@ -1128,7 +1121,7 @@ impl OwnedRecord {
             salvaged: r.salvaged,
             salvage_to: r.salvage_to.map(<[_]>::to_vec),
             kept: r.kept.to_vec(),
-            route: r.route,
+            record_of: r.record_of,
             columns: r.columns.cloned(),
             riders: Vec::new(),
         }
@@ -1145,7 +1138,7 @@ impl OwnedRecord {
             salvaged: self.salvaged,
             salvage_to: self.salvage_to.as_deref(),
             kept: &self.kept,
-            route: self.route,
+            record_of: self.record_of,
             columns: self.columns.as_ref(),
         }
     }
@@ -1175,7 +1168,7 @@ impl OwnedRecord {
             salvaged: true,
             salvage_to: self.salvage_to.as_deref(),
             kept: &self.kept,
-            route: self.route,
+            record_of: self.record_of,
             columns: self.columns.as_ref(),
         })
     }
@@ -1216,7 +1209,7 @@ pub(crate) fn encode_fields(
         Payload::RemoteWrite => Some(remote_write::payload(record)),
         Payload::Avro => Some(match avro {
             Some(schema) => schema.write(record, now),
-            None => Err("the route's record type cannot be written as Avro".to_string()),
+            None => Err("this row's record type cannot be written as Avro".to_string()),
         }),
         Payload::Record | Payload::Text { .. } | Payload::Bytes { .. } => None,
     }

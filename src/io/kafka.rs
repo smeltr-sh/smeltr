@@ -101,6 +101,10 @@ const REQUEST_PIECE_BYTES: usize = 72;
 /// librdkafka: at an 8 MB limit and a 1 MB batch, a request held about twice its batch.
 const REQUEST_BATCHES: usize = 2;
 
+/// The most report events one `poll` runs after its timeout, so a producer whose reports never stop coming still
+/// returns to its caller.
+const REPORT_EVENTS_A_POLL: usize = 1024;
+
 /// The most memory an allocation of `bytes` takes: jemalloc rounds a size up to one of four sizes between each power
 /// of two and the next, so by less than a quarter.
 fn allocated(bytes: usize) -> usize {
@@ -1146,6 +1150,8 @@ struct Completion {
     abandoned: HashSet<Seq>,
     /// Sealed and wholly reported, waiting to be returned.
     done: Vec<BatchCompletion>,
+    /// Every record reported so far, so `poll` can tell whether a poll ran a report.
+    reports: u64,
 }
 
 /// What a sequence's records that did not land said.
@@ -1168,6 +1174,7 @@ enum Failure {
 impl Completion {
     /// Row `row` of sequence `seq` was reported: landed, or `failure`.
     fn reported(&mut self, seq: Seq, row: usize, failure: Option<Failure>) {
+        self.reports += 1;
         if let Some(failure) = failure.filter(|_| !self.abandoned.contains(&seq)) {
             let failed = self.failed.entry(seq).or_default();
             match failure {
@@ -1738,9 +1745,18 @@ impl KafkaDestination {
         }
     }
 
-    /// Run delivery reports for up to `timeout`.
+    /// Runs delivery reports for up to `timeout`. librdkafka reports the records it sent together in one event, and
+    /// `BaseProducer::poll` runs at most one event once `timeout` is spent, so this polls again without waiting, for as
+    /// long as a poll runs a report.
     fn poll(&self, timeout: Duration) {
         self.producer.poll(timeout);
+        for _ in 0..REPORT_EVENTS_A_POLL {
+            let before = self.state.lock().reports;
+            self.producer.poll(Duration::ZERO);
+            if self.state.lock().reports == before {
+                return;
+            }
+        }
     }
 
     /// Why a batch fails when the producer cannot take its records for all of `stallAfterSecs`.
@@ -1762,13 +1778,13 @@ fn avro_values(
 ) -> Result<Vec<Result<Vec<u8>, String>>, IoError> {
     let topic = |row: &OwnedRecord| row.placement.as_deref().unwrap_or(default_topic).to_string();
     for row in rows.iter().filter(|r| r.unfit.is_none()) {
-        avro.register(&topic(row), row.route)?;
+        avro.register(&topic(row), row.record_of)?;
     }
     Ok(rows
         .iter()
         .map(|row| match &row.unfit {
             Some(why) => Err(why.clone()),
-            None => avro.framed(&topic(row), row.route, &row.value),
+            None => avro.framed(&topic(row), row.record_of, &row.value),
         })
         .collect())
 }
@@ -3232,6 +3248,51 @@ mod tests {
         assert!((50..10_000).contains(&queued), "{queued}");
         let refused = dest.produce(0, OutgoingRecord::new(&value)).unwrap_err();
         assert!(refused.message.contains("not draining"), "{}", refused.message);
+    }
+
+    /// One `poll_completions` collects the reports of every batch that is ready, though librdkafka reports each
+    /// partition's records in an event of its own. Purging the queue reports every queued record at once, one event
+    /// for each partition of each topic, without a broker answering, so every batch's reports are ready before the
+    /// one poll.
+    #[test]
+    fn one_poll_collects_every_batch_whose_reports_are_ready() {
+        const BATCHES: u64 = 20;
+        let topics: Vec<String> = (0..BATCHES).map(|n| format!("ready-topic-{n}")).collect();
+        let mock = mock_cluster_with_topic(&topics[0]);
+        for topic in &topics[1..] {
+            mock.create_topic(topic, 1, 1).unwrap();
+        }
+        let mut dest = KafkaDestination::new(
+            &destination(KafkaDestinationConfig {
+                payload: crate::plan::config::Payload::Record,
+                compression: crate::io::settings::Compression::None,
+                acks: crate::io::settings::Acks::All,
+                brokers: mock.bootstrap_servers(),
+                default_topic: topics[0].clone(),
+                service: crate::io::settings::KafkaService::Kafka,
+                // Long enough that no records are sent before the purge reports them.
+                props: crate::io::settings::KafkaProps {
+                    literal: vec![("linger.ms".to_string(), "60000".to_string())],
+                    ..Default::default()
+                },
+                avro: None,
+            }),
+            MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "egress-7"),
+            &Default::default(),
+            None,
+        )
+        .unwrap();
+        for (batch, topic) in (1..=BATCHES).zip(&topics) {
+            let rows = (0..3)
+                .map(|_| OwnedRecord::from(&OutgoingRecord::new(b"x").with_placement(Some(topic))))
+                .collect();
+            dest.send(batch, Cow::Owned(rows)).unwrap();
+        }
+
+        dest.producer.purge(rdkafka::producer::PurgeConfig::default().queue());
+        let mut collected: Vec<BatchId> = dest.poll_completions().unwrap().iter().map(|c| c.batch).collect();
+        collected.sort_unstable();
+        assert_eq!(collected, (1..=BATCHES).collect::<Vec<_>>());
     }
 
     /// Produces `n` one-byte records to `topic` on `mock` and waits for every delivery.

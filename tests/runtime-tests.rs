@@ -2635,16 +2635,13 @@ fn a_reader_that_can_take_no_work_keeps_its_sources_membership() {
     for (after, keeps) in [(Duration::from_secs(3600), false), (Duration::ZERO, true)] {
         let src = FakeSource::new((0..5).map(|i| record("{}", i, 0)));
         let metrics = MetricsHandle::new(Arc::new(Metrics::new()), "test");
-        let mut reader = Reader::new(
-            SourceId::new(0),
-            Box::new(src.clone()),
-            vec![DestId::new(0)],
-            1,
-            metrics,
-        );
+        let mut reader = Reader::new(SourceId::new(0), Box::new(src.clone()), 1, metrics);
         reader.membership_after = after;
         let handoff = Handoff::new();
-        let (_reports, acks) = reports();
+        let (_reports, acks) = reports(
+            smeltr::core::id::SourceId::new(0),
+            Arc::new(smeltr::runtime::handoff::Ready::new()),
+        );
 
         let mut full = 0;
         for _ in 0..6 {
@@ -3889,16 +3886,17 @@ fn a_blocking_destination_blocks_the_source_until_its_refused_row_lands() {
     let dest = FakeDestination::new();
     dest.reject_next_sends(1);
     let src = FakeSource::new([record("a", 7, 0)]);
+    let mut w = worker(plain_route(), vec![pipeline(0, vec![])], &src);
+    // The worker's own registry: egress counts the refusals it keeps.
     let stage = Egress::start(
         DestId::new(0),
         "d",
         Box::new(dest.clone()),
         Duration::from_secs(5),
         16_000_000,
-        MetricsHandle::new(Arc::new(Metrics::new()), "test"),
+        w.metrics().clone(),
     )
     .holding_refusals();
-    let mut w = worker(plain_route(), vec![pipeline(0, vec![])], &src);
     w.add_destination(Target::of(DestId::new(0), stage));
 
     let _ = turn(&mut w);
@@ -4313,7 +4311,9 @@ fn a_parquet_destination_is_handed_columns_and_no_json() {
     let mut topology = compile_topology(&routes, &pipelines).expect("topology compiles");
     let written =
         smeltr::plan::dictionary::record_type(topology.plan_for(SourceId::new(0), 0).unwrap(), DEFAULT_TAG_FIELD);
-    topology.records.insert(DestId::new(0), [(Some(0), written)].into());
+    topology
+        .records
+        .insert(DestId::new(0), [(smeltr::io::RecordOf::Route(0), written)].into());
     let src = FakeSource::new([record("1", 10, 0), record("x", 11, 0)]);
     let mut w = TickDriver::new(
         SourceId::new(0),
@@ -4373,7 +4373,10 @@ fn an_unmatched_row_reaches_a_parquet_destination_as_its_raw_text() {
     on_exception.answers[ExceptionKind::Unmatched.index()] = deliver(&[DestId::new(0)]);
     let mut topology = compile_topology_with(&routes, &pipelines, on_exception, &metas).expect("topology compiles");
     let raw = DataType::Struct(vec![("_raw".into(), DataType::Str)], false);
-    topology.records.insert(DestId::new(0), [(None, raw)].into());
+    topology.records.insert(
+        DestId::new(0),
+        [(smeltr::io::RecordOf::Source(SourceId::new(0)), raw)].into(),
+    );
     let src = FakeSource::new([record("a", 10, 0), record("b", 11, 0)]);
     let mut w = TickDriver::new(
         SourceId::new(0),
@@ -4393,6 +4396,88 @@ fn an_unmatched_row_reaches_a_parquet_destination_as_its_raw_text() {
         .collect();
     assert_eq!(rows.iter().map(|c| c.row).collect::<Vec<_>>(), [0, 1]);
     assert!(Arc::ptr_eq(&rows[0].chunk, &rows[1].chunk), "one chunk for the batch");
+}
+
+/// A record no route takes from a source that declares its fields reaches a Parquet destination and one writing Avro
+/// through the group's answer with its source's record type: each of its fields is written.
+#[test]
+fn an_unmatched_record_of_declared_fields_is_written_with_its_source_s_record_type() {
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::Int64Type;
+    use smeltr::core::column::DataType;
+    use smeltr::io::parquet::write;
+    use smeltr::io::settings::Compression;
+    use smeltr::plan::fields::Entry;
+
+    let declared = vec![("id".to_string(), DataType::I64), ("name".to_string(), DataType::Str)];
+    let meta = SourceMeta::KAFKA.declaring(declared.clone()).unwrap();
+    let routes = vec![route_cfg(Some("false"), 0, deliver_to(&[DestId::new(0)]))];
+    let pipelines = vec![pipeline(0, vec![])];
+    let metas = SourceMetas::from([(SourceId::new(0), meta.clone())]);
+    let mut on_exception = OnException::default();
+    on_exception.answers[ExceptionKind::Unmatched.index()] = deliver(&[DestId::new(0), DestId::new(1)]);
+    let mut topology = compile_topology_with(&routes, &pipelines, on_exception, &metas).expect("topology compiles");
+    let record = smeltr::plan::dictionary::source_record_type(&meta);
+    let of = smeltr::io::RecordOf::Source(SourceId::new(0));
+    for dest in [DestId::new(0), DestId::new(1)] {
+        topology.records.insert(dest, [(of, record.clone())].into());
+    }
+    topology.payloads.insert(DestId::new(1), Payload::Avro);
+
+    let fields: Vec<(Entry, DataType)> = (declared.iter())
+        .map(|(name, ty)| (Entry::Field(name.clone().into()), ty.clone()))
+        .collect();
+    let objects = [
+        serde_json::json!({"id": 7, "name": "a"}),
+        serde_json::json!({"id": 8, "name": "b"}),
+    ]
+    .map(|v| v.as_object().unwrap().clone());
+    let table = smeltr::heartbeat::CaptureBatch::pasted(objects.to_vec());
+    let chunk = Arc::new(smeltr::io::RecordChunk::from_cells(&fields, &table.columns, &table.rows).unwrap());
+    let records = (0..2).map(|row| SourceRecord {
+        chunk: chunk.clone(),
+        row,
+        offset: 10 + i64::from(row),
+        partition: 0,
+        topic: Arc::from(TEST_TOPIC),
+        headers: None,
+    });
+    let mut w = TickDriver::new(
+        SourceId::new(0),
+        Box::new(FakeSource::new(records)),
+        topology,
+        Vec::new(),
+        MemoryBudget::unlimited(),
+        MetricsHandle::new(Arc::new(Metrics::new()), "t0"),
+    );
+    let (lake, avro) = (FakeDestination::new(), FakeDestination::new());
+    w.add_destination(target(DestId::new(0), lake.clone()));
+    w.add_destination(target(DestId::new(1), avro.clone()));
+    tick(&mut w).unwrap();
+
+    let rows: Vec<_> = (lake.sent().iter())
+        .map(|r| r.columns.clone().expect("cut into columns"))
+        .collect();
+    let path = std::env::temp_dir().join(format!("smeltr-runtime-declared-{}.parquet", std::process::id()));
+    std::fs::write(&path, write(&rows, Compression::None)).unwrap();
+    let file = std::fs::File::open(&path).unwrap();
+    let batch = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)
+        .unwrap()
+        .build()
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let id = batch.column_by_name("id").unwrap().as_primitive::<Int64Type>();
+    assert_eq!(id.iter().collect::<Vec<_>>(), [Some(7), Some(8)]);
+    let name = batch.column_by_name("name").unwrap().as_string::<i32>();
+    assert_eq!(name.iter().collect::<Vec<_>>(), [Some("a"), Some("b")]);
+
+    // Avro writes each field in its union's second branch: the union's index, then the value, zigzag-encoded.
+    let sent = avro.sent();
+    assert_eq!(sent[0].value, [2, 14, 2, 2, b'a'], "{:?}", sent[0].value);
+    assert_eq!(sent[1].value, [2, 16, 2, 2, b'b'], "{:?}", sent[1].value);
 }
 
 /// A row a destination calls too large is Unprocessable: it meets that answer, not the destination's refusal answer,

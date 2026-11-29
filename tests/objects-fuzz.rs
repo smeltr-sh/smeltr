@@ -688,6 +688,7 @@ fn rows_for(
                     row: OwnedRecord {
                         payload: Payload::Record,
                         placement: prefix.clone(),
+                        record_of: Some(smeltr::io::RecordOf::Route(0)),
                         columns: Some(smeltr::io::parquet::Columns {
                             chunk: chunk.clone(),
                             row: i as u32,
@@ -1030,7 +1031,7 @@ fn check_written(
 /// The plan a Parquet destination's rows come from, and the records it writes.
 fn parquet_plan() -> (smeltr::plan::compile::Plan, Records) {
     let plan = harness::compile_ok(vec![harness::code(0, PARQUET_PIPELINE)]);
-    let records = Records::from([(None, harness::record(&plan))]);
+    let records = Records::from([(smeltr::io::RecordOf::Route(0), harness::record(&plan))]);
     (plan, records)
 }
 
