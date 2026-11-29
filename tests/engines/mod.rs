@@ -630,6 +630,10 @@ fn rows() -> u64 {
 /// hot paths as they run.
 const WARM_SECS: u64 = 20;
 
+/// The zstd level of every Kafka producer: the seeded input, the ceiling and each engine's Kafka destination. 3 is
+/// the Java clients' own level, which Logstash's and NiFi's Kafka outputs cannot change.
+const ZSTD_LEVEL: u8 = 3;
+
 /// Seconds an engine keeps adding to an object before it writes it: smeltr's file interval, Vector's batch timeout.
 const STORE_SECS: u64 = 5;
 
@@ -953,6 +957,8 @@ impl Broker {
             .set("bootstrap.servers", &self.brokers)
             .set("linger.ms", "20")
             .set("queue.buffering.max.messages", "1000000")
+            .set("compression.type", "zstd")
+            .set("compression.level", ZSTD_LEVEL.to_string())
             .create()
             .expect("a Kafka producer");
         let partitions = partitions();
@@ -1032,6 +1038,8 @@ impl Broker {
                     let producer: BaseProducer = rdkafka::ClientConfig::new()
                         .set("bootstrap.servers", &brokers)
                         .set("acks", "all")
+                        .set("compression.type", "zstd")
+                        .set("compression.level", ZSTD_LEVEL.to_string())
                         .create()
                         .expect("a Kafka producer");
                     while !stop.load(Ordering::Relaxed) {
@@ -1273,7 +1281,8 @@ fn start(engine: Engine, w: &Workload, run: &str, cpus: &[usize], ends: &Ends) -
                     Out::Kafka | Out::S3 | Out::AzureBlob => unreachable!("{to:?} is no sink"),
                 },
                 Give::Kafka { brokers, topic } => {
-                    json!({"id": "out", "type": "kafka", "brokers": brokers, "defaultTopic": topic})
+                    json!({"id": "out", "type": "kafka", "brokers": brokers, "defaultTopic": topic,
+                           "compression": "zstd", "compressionLevel": ZSTD_LEVEL})
                 }
                 Give::Store(store) => {
                     // Its files are finished as often as Vector's batches, so neither holds the run's last records
@@ -1388,7 +1397,7 @@ mod logstash {
                     ),
                     format!(
                         "kafka {{ bootstrap_servers => \"{brokers}\" topic_id => \"{to}\" codec => {codec} \
-                         acks => \"all\" linger_ms => 5 batch_size => 1000000 }}"
+                         acks => \"all\" linger_ms => 5 batch_size => 1000000 compression_type => \"zstd\" }}"
                     ),
                 )
             }
@@ -1482,7 +1491,8 @@ mod vector {
             },
             Give::Kafka { brokers, topic } => {
                 json!({"type": "kafka", "bootstrap_servers": brokers, "topic": topic, "encoding": {"codec": encoding},
-                       "acknowledgements": {"enabled": true}})
+                       "acknowledgements": {"enabled": true}, "compression": "zstd",
+                       "librdkafka_options": {"compression.level": ZSTD_LEVEL.to_string()}})
             }
             // Both its batches and smeltr's files end every `STORE_SECS`, and are gzipped, as both do by default.
             Give::Store(store) => {
@@ -2547,7 +2557,7 @@ mod nifi {
                     api.processor(
                         "org.apache.nifi.kafka.processors.PublishKafka",
                         json!({"Kafka Connection Service": kafka, "Topic Name": to, "Message Demarcator": "\n",
-                               "Transactions Enabled": "false"}),
+                               "Transactions Enabled": "false", "compression.type": "zstd"}),
                         &["success"],
                         2 * cores,
                     ),
