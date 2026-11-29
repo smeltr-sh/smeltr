@@ -37,7 +37,7 @@
   <ProductScreenshot
     source="http-destination-form"
     height={2500}
-    crop={{ x: 608, y: 656, width: 1664, height: 1188 }}
+    crop={{ x: 608, y: 646, width: 1664, height: 1208 }}
     alt="The HTTP form on the Destinations page: id intake, its URL, batched requests as a JSON array, and the header X-Source."
     caption="The Destinations page's HTTP form. Choose batched or one record per request, then the format. Credentials name a secret; Advanced holds the rest."
   />

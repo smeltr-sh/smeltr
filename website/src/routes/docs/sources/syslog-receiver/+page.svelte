@@ -113,7 +113,7 @@ log { source(s_src); destination(d_smeltr); };`;
   <ProductScreenshot
     source="syslog-receiver-source-form"
     height={2000}
-    crop={{ x: 608, y: 548, width: 1664, height: 904 }}
+    crop={{ x: 608, y: 286, width: 1664, height: 1428 }}
     alt="The syslog receiver form on the Sources page: id network-syslog, port 6514, transport tcp, allow from 10.20.0.0/16 and 192.168.1.20."
     caption="The same source in the Sources page's add dialog, before you pick its certificate."
   />

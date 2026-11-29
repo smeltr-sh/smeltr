@@ -282,7 +282,6 @@ mod tests {
             (Method::GET, "/api/roles"),
             (Method::PUT, "/api/roles/smeltr-payments"),
             (Method::DELETE, "/api/roles/smeltr-payments"),
-            (Method::GET, "/api/security-events"),
             (Method::GET, "/api/settings/sessions"),
             (Method::PUT, "/api/settings/oidc"),
             (Method::GET, "/api/settings/agent"),

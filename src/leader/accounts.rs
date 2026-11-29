@@ -167,7 +167,7 @@ pub fn canonical_username(raw: &str) -> Option<String> {
 }
 
 /// An opaque account id. Never a username: a display name changes and a name is only unique among the names, so
-/// what a preference, an audit row and a git author address are keyed by has to be neither.
+/// what a preference, a security event and a git author address are keyed by has to be neither.
 pub fn generate_user_id() -> String {
     format!("u_{}", auth::generate_secret().split_at(24).0)
 }
@@ -411,7 +411,7 @@ pub fn choose_first_password(
     written(store.set_local_password(user_id, &hash, false, Some(generation), Some(&event))?)
 }
 
-/// One audit row, for a caller to hand to the store operation it belongs to.
+/// One security event, for a caller to hand to the store operation it belongs to.
 pub fn event_for(actor: &Actor, action: &str, target: &str, outcome: &str) -> SecurityEvent {
     SecurityEvent {
         id: auth::generate_secret().split_at(24).0.to_string(),
@@ -424,21 +424,28 @@ pub fn event_for(actor: &Actor, action: &str, target: &str, outcome: &str) -> Se
     }
 }
 
-/// Write one audit row on its own, for something with no durable mutation to ride along with: a sign-in, a
-/// sign-out, a refused attempt. A mutation records itself in the transaction that makes it.
-pub fn record(store: &Store, actor: &Actor, action: &str, target: &str, outcome: &str) {
-    let event = event_for(actor, action, target, outcome);
-    if let Err(e) = store.record_security_event(&event) {
-        tracing::error!(
-            name: "security_event_lost", target: "accounts",
-            action, outcome, error = %e,
-            "a security event could not be recorded"
-        );
+/// What a settings save changed, for its security event: the name of each field that moved, in the order given, joined
+/// with ", ", or "nothing". Each of `fields` is whether the field moved, then its name.
+pub fn changed(fields: &[(bool, &str)]) -> String {
+    let moved: Vec<&str> = fields
+        .iter()
+        .filter(|(moved, _)| *moved)
+        .map(|(_, name)| *name)
+        .collect();
+    match moved.is_empty() {
+        true => "nothing".to_string(),
+        false => moved.join(", "),
     }
 }
 
-/// [`record`] from async code: on the blocking pool, where the store is read and written, and awaited, so the row
-/// is there before the answer goes out.
+/// Say one security event on its own, for something with no write of its own to ride along with: a sign-in, a
+/// sign-out, a refused attempt. A write says its own once its transaction commits.
+pub fn record(store: &Store, actor: &Actor, action: &str, target: &str, outcome: &str) {
+    store.record_security_event(&event_for(actor, action, target, outcome));
+}
+
+/// [`record`] from async code: on the blocking pool, where the store reads the names the line carries, and awaited,
+/// so the line is said before the answer goes out.
 pub async fn record_async(store: std::sync::Arc<Store>, actor: &Actor, action: &str, target: &str, outcome: &str) {
     let (actor, action, target, outcome) = (
         actor.clone(),
@@ -456,6 +463,16 @@ pub async fn record_async(store: std::sync::Arc<Store>, actor: &Actor, action: &
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_save_names_the_fields_that_moved_in_order_or_nothing() {
+        assert_eq!(changed(&[(false, "issuer"), (false, "client id")]), "nothing");
+        assert_eq!(changed(&[]), "nothing");
+        assert_eq!(
+            changed(&[(true, "issuer"), (false, "client id"), (true, "client secret")]),
+            "issuer, client secret"
+        );
+    }
 
     /// Cheap parameters. The tests here are about what the code decides, not about how long Argon2 takes, and the
     /// real cost is what makes a suite that hashes dozens of times unusable.

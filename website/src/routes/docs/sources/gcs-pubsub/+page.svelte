@@ -43,8 +43,8 @@
   <pre><code>{@html highlight(json(examples.gcsPubSubSource))}</code></pre>
   <ProductScreenshot
     source="gcs-pubsub-source-form"
-    height={2100}
-    crop={{ x: 608, y: 512, width: 1664, height: 1076 }}
+    height={2600}
+    crop={{ x: 608, y: 446, width: 1664, height: 1708 }}
     alt="The Google Cloud Storage via Pub/Sub form on the Sources page: id bucket-logs, its subscription, framing lines."
     caption="A Google Cloud Storage via Pub/Sub source on the Sources page, signed in with the host's Application Default Credentials."
   />

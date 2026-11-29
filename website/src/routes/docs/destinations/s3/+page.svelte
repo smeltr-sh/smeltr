@@ -36,7 +36,7 @@
   <ProductScreenshot
     source="s3-destination-form"
     height={2500}
-    crop={{ x: 608, y: 644, width: 1664, height: 1212 }}
+    crop={{ x: 608, y: 464, width: 1664, height: 1574 }}
     alt="The Amazon S3 form on the Destinations page: id archive, bucket acme-logs, format ndjson."
     caption="The same destination on the Destinations page. Region sits under Endpoint and delivery."
   />
