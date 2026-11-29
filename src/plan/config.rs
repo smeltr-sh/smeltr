@@ -150,7 +150,8 @@ pub enum Payload {
     /// One `bytes` field of the source record as it was read, byte for byte, once per source record: by default
     /// `__source.bytes`, the payload as the source read it.
     Bytes { field: std::sync::Arc<str> },
-    /// The record as far as it got: the pipeline's output, or, where no pipeline ran, its decoded text as `_raw`.
+    /// The record as far as it got: the pipeline's output, or, where no pipeline ran, the record as decoded (`_raw` for
+    /// a text source); a record too big to decode within the memory budget is not decoded, so this form refuses it.
     Record,
     /// One field's text.
     Text { field: std::sync::Arc<str> },

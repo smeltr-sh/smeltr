@@ -479,7 +479,8 @@ pub async fn callback(State(auth): State<Auth>, headers: HeaderMap, Query(query)
     if presented.map(|b| smeltr::leader::auth::hash_secret(&b)).as_deref() != Some(flow.binding.as_str()) {
         return back_to_gui(&auth, Ended::Expired, Some(state));
     }
-    // Recorded only now, for a flow this browser started, so an unauthenticated caller cannot fill the audit log.
+    // Said only for a flow this browser started. Anyone can start one, so a refusal here costs what any refused
+    // request costs: a log line.
     let refused = |target: &str| {
         accounts::record(
             auth.store.as_ref(),
@@ -882,8 +883,8 @@ pub async fn get_settings(State(auth): State<Auth>) -> Envelope<OidcSettings> {
 /// The most a client id or claim name may be. Far beyond any provider's, and short enough to show.
 const MOST_TEXT: usize = 256;
 
-/// `PUT /api/settings/oidc`. Recorded with who set it and what changed, in the transaction that sets it; the client
-/// secret is sealed before it is stored.
+/// `PUT /api/settings/oidc`. Recorded with who set it and what changed, once the transaction that sets it commits; the
+/// client secret is sealed before it is stored.
 ///
 /// Turning sign-in on reads the provider and its keys first, so a setting that cannot work is refused here rather
 /// than at the next person's sign-in.

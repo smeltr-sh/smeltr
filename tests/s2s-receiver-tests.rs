@@ -54,7 +54,7 @@ fn receiver(listen: SocketAddr, token: Option<&str>, tls: Option<Tls>, secrets: 
         &registry,
         &subjects,
         secrets,
-        None,
+        &smeltr::memory_bank::MemoryBank::new(0),
     )
     .expect("opens")
 }
@@ -709,7 +709,7 @@ fn hec_receiver(listen: SocketAddr, max: usize) -> Box<dyn Source> {
         &registry,
         &subjects,
         &secrets,
-        None,
+        &smeltr::memory_bank::MemoryBank::new(0),
     )
     .expect("opens")
 }

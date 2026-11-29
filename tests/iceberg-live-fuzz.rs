@@ -650,19 +650,9 @@ fn drive(d: &mut dyn Destination, plan: &smeltr::plan::compile::Plan, tags: bool
                 ..OwnedRecord::default()
             })
             .collect();
-        let in_flight = harness::wait_for(&format!("batch {} to find room", batch.id), REACH_DESTINATION, || {
-            let (dispatched, refused) = d.send(batch.id, Cow::Borrowed(&rows)).expect("delivered");
-            assert!(refused.is_empty(), "{refused:?}");
-            match dispatched {
-                Dispatched::InFlight => Some(true),
-                Dispatched::Complete => Some(false),
-                Dispatched::NoRoom { .. } => {
-                    take(d, &mut waiting);
-                    None
-                }
-            }
-        })
-        .unwrap_or_else(|late| panic!("{late}"));
+        let (dispatched, refused) = d.send(batch.id, Cow::Borrowed(&rows)).expect("delivered");
+        assert!(refused.is_empty(), "{refused:?}");
+        let in_flight = dispatched == Dispatched::InFlight;
         if in_flight {
             waiting.insert(batch.id);
         }

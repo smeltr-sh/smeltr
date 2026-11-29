@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::harness::fake::FakeDestination;
+use crate::harness::tick::TickDriver;
 use smeltr::core::buffer::MemoryBudget;
 use smeltr::core::id::{DestId, FunctionId, SourceId};
 use smeltr::io::logs::{LogsSource, LogsSourceConfig};
@@ -14,7 +15,7 @@ use smeltr::io::settings::SourceMetas;
 use smeltr::metrics::{Metrics, MetricsHandle};
 use smeltr::plan::config::{Answer, FunctionConfig, FunctionKind, PipelineConfig, Step};
 use smeltr::plan::fields::SourceMeta;
-use smeltr::runtime::{DestinationTarget, Worker};
+use smeltr::runtime::DestinationTarget;
 use smeltr::topology::{DeliverRule, RouteConfig, compile_topology_with};
 
 fn code(id: u32, body: &str) -> Step {
@@ -66,7 +67,7 @@ fn a_worker_around_a_logs_source_ships_this_process_s_own_logs_as_json_rows() {
     );
 
     let registry = Arc::new(Metrics::new());
-    let mut w = Worker::new(
+    let mut w = TickDriver::new(
         SourceId::new(9),
         Box::new(source),
         topology,

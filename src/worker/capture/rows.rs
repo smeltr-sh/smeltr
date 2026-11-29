@@ -1,7 +1,8 @@
 use crate::core::batch::Batch;
 use crate::core::column::DataType;
+use crate::core::id::Id;
 use crate::heartbeat::{CaptureColumn, CapturedRow};
-use crate::io::SourceRecord;
+use crate::io::{DecodedBatch, Noted};
 use crate::plan::fields::{Entry, SourceMeta};
 
 /// The column a record a block holds says why it blocked in: an exception's failure, or why the batch was held. Not a
@@ -39,27 +40,35 @@ pub(crate) fn source_columns(meta: &SourceMeta) -> Vec<CaptureColumn> {
     record_columns(meta.record()).chain(source).collect()
 }
 
-/// One record as a row of `source_columns(meta)`: its fields from its record object, a value that failed its type as
-/// the source spelled it, then its `__source` fields from `source`, the record's `__source` object.
+/// What `decoded` noted, by row.
+pub(crate) fn noted_by_row(decoded: &DecodedBatch) -> Vec<Vec<&Noted>> {
+    let mut by_row = vec![Vec::new(); decoded.batch.rows()];
+    for note in &decoded.noted {
+        by_row[note.0 as usize].push(note);
+    }
+    by_row
+}
+
+/// Row `row` of `decoded` as a row of `source_columns(meta)`: its fields from its record object, a value that failed
+/// its type as the source spelled it, then its `__source` fields from `source`, the row's `__source` object. `noted`
+/// is what decoding noted against the row.
 pub(crate) fn source_row(
     meta: &SourceMeta,
-    record: &SourceRecord,
-    text: &str,
+    decoded: &DecodedBatch,
+    row: usize,
     source: &crate::io::SourceFields,
+    noted: &[&Noted],
 ) -> CapturedRow {
-    let mut values = record_values(meta.record(), &meta.record_object(record, text));
+    let mut values = record_values(meta.record(), &decoded.record_object(meta, row));
     let mut failed = Vec::new();
-    for (_, field, original) in record.chunk.failed().iter().filter(|(r, _, _)| *r == record.row) {
-        values[*field] = serde_json::Value::String(original.clone());
-        failed.push(*field);
-    }
-    // A payload that did not read has no field of its own to blame, so its record's first holds why, as the
-    // pipeline's exception does.
-    if let Some(why) = record.chunk.unread(record.row)
-        && !values.is_empty()
-    {
-        values[0] = serde_json::Value::String(why.to_string());
-        failed.push(0);
+    // What decoding noted against a field of the record, with the value as read: a value that is not its field's
+    // type, or why the payload could not be read, held in the record's first field.
+    for (_, slot, _, original) in noted {
+        let field = slot.index().checked_sub(crate::core::batch::PREFIX_SLOTS);
+        if let (Some(field), Some(original)) = (field.filter(|field| *field < values.len()), original) {
+            values[field] = serde_json::Value::String(original.clone());
+            failed.push(field);
+        }
     }
     values.extend(meta.source_fields().iter().map(|(name, _)| {
         let name = name
@@ -323,6 +332,8 @@ pub(crate) fn held_row(record: &crate::io::OwnedRecord, why: &str) -> (Vec<Captu
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::core::buffer::BufferPool;
+    use crate::worker::capture::session::Admitted;
     use crate::worker::capture::session::tests::held;
 
     use std::collections::HashSet;
@@ -334,17 +345,22 @@ pub(crate) mod tests {
     use crate::plan::fields::SourceMeta;
     use crate::plan::tree::UNCLAIMED;
     use crate::worker::capture::session::Captures;
-    use crate::worker::capture::tests::{at_destination, columns, invitation, object, record, records, refused};
+    use crate::worker::capture::tests::{
+        at_destination, columns, first_row, invitation, object, record, records, refused, tap,
+    };
 
     /// A session reports the fields of the newest Avro writer's schema its records were read with.
     #[test]
     fn a_session_reports_the_fields_of_the_avro_schema_it_read_with() {
         let writer = |text: &str| Arc::new(crate::io::avro::Parsed::new(text, &[]).unwrap());
-        let read = |base: i64, writer: &Arc<crate::io::avro::Parsed>| {
-            let mut out = records(base, &["one"]);
-            let chunk = Arc::try_unwrap(crate::io::RecordChunk::of_bytes("one")).ok().unwrap();
-            out[0].chunk = Arc::new(chunk.read_with(vec![writer.clone()]));
-            out
+        // A batch of one record, decoded as an Avro source's last payload was read with `writer`.
+        let offer = |captures: &Captures, s: &Admitted, base: i64, writer: &Arc<crate::io::avro::Parsed>| {
+            let records = records(base, &["one"]);
+            let mut pool = BufferPool::new();
+            let mut decoded = SourceMeta::KAFKA.decode(&records, Some(&["one"]), None, Some("orders"), &mut pool);
+            decoded.writer = Some(writer.clone());
+            captures.offer(s, &records, &SourceMeta::KAFKA, &decoded);
+            decoded.batch.reclaim(&mut pool);
         };
         let a = writer(r#"{"type":"record","name":"A","fields":[{"name":"id","type":"long"}]}"#);
         let b = writer(r#"{"type":"record","name":"B","fields":[{"name":"n","type":"string"}]}"#);
@@ -352,17 +368,17 @@ pub(crate) mod tests {
         let captures = Arc::new(Captures::default());
         let s1 = captures.admit(&[invitation("s1", 3, 1_000_000, 60)]).remove(0);
 
-        captures.offer(&s1, &read(0, &a), &["one"]);
+        offer(&captures, &s1, 0, &a);
         assert_eq!(names(&captures.progress("w1")[0]), ["id"]);
         assert!(captures.progress("w1").is_empty(), "nothing new");
-        captures.offer(&s1, &read(1, &a), &["one"]);
+        offer(&captures, &s1, 1, &a);
         assert_eq!(
             names(&captures.progress("w1")[0]),
             ["id"],
             "a report carries the fields it holds"
         );
 
-        captures.offer(&s1, &read(2, &b), &["one"]);
+        offer(&captures, &s1, 2, &b);
         assert!(!captures.open(&s1), "hit its match count");
         assert_eq!(names(&captures.finished("w1")[0]), ["n"], "the newest schema's");
     }
@@ -370,15 +386,17 @@ pub(crate) mod tests {
     /// A payload that did not read is captured with why, in its record's first field.
     #[test]
     fn a_payload_that_did_not_read_is_captured_with_why() {
-        let captures = Arc::new(Captures::default());
-        let s1 = captures.admit(&[invitation("s1", 10, 1_000_000, 60)]).remove(0);
-        let mut unread = records(0, &["one"]);
-        let chunk = Arc::try_unwrap(crate::io::RecordChunk::of_bytes("one")).ok().unwrap();
-        unread[0].chunk = Arc::new(chunk.with_unread(vec![(0, "no schema 9".to_string())]));
-        captures.offer(&s1, &unread, &["one"]);
+        let meta = SourceMeta::KAFKA
+            .decoding_avro(vec![("id".into(), DataType::I64)])
+            .unwrap();
+        let unread = records(0, &["\0\0\0\0\x09"]);
 
-        let row = &held(&captures, "s1")[0].rows[0];
-        assert_eq!(row.values[0], "no schema 9");
+        let row = first_row(&meta, &unread);
+        assert!(
+            row.values[0].as_str().unwrap().contains("schema 9"),
+            "{:?}",
+            row.values[0]
+        );
         assert_eq!(row.failed, [0]);
     }
 
@@ -392,7 +410,7 @@ pub(crate) mod tests {
         stamped.push_stamped(b"one", 7, 0, "orders".into(), headers, Some(1_700_000_000_250_000));
         let recs = stamped.finish();
 
-        captures.tap("orders", &recs, &["one"]);
+        tap(&captures, &recs, &["one"]);
 
         let [batch] = &held(&captures, "s1")[..] else {
             panic!("one record, one batch");
@@ -439,7 +457,7 @@ pub(crate) mod tests {
         let stored = [object(serde_json::json!({"id": true, "name": "ann"}))];
         let records = meta.read_table(&pasted_from(&[(&stored[0], &none)])).unwrap();
 
-        let row = source_row(&meta, &records[0], "", &none);
+        let row = first_row(&meta, &records);
         assert_eq!(&row.values[..2], [serde_json::json!("true"), serde_json::json!("ann")]);
         assert_eq!(row.failed, [0]);
         assert_eq!(source_columns(&meta)[0].ty, "i64");
@@ -465,7 +483,7 @@ pub(crate) mod tests {
             captured,
             columns(&[("id", "i64"), ("home.city", "str"), ("home....", "{...}")])
         );
-        let row = source_row(&meta, &records[0], "", &none);
+        let row = first_row(&meta, &records);
         assert_eq!(
             row.values[..3],
             [
@@ -478,7 +496,7 @@ pub(crate) mod tests {
         let sample = SourceMeta::of_columns(&captured).unwrap();
         assert_eq!(sample.record(), meta.record());
         let read = sample.read_table(&pasted_from(&[(&stored, &none)])).unwrap();
-        assert_eq!(sample.record_object(&read[0], ""), stored);
+        assert_eq!(sample.record_object(&read[0]), stored);
     }
 
     /// Two routes into one destination: one declares `id`, the other passes it through undeclared. A sample of both
@@ -498,9 +516,9 @@ pub(crate) mod tests {
         let table = crate::config_file::sample_table(&[declared, passed]);
         let sample = SourceMeta::of_columns(&table.columns).unwrap();
         let read = sample.read_table(&table).unwrap();
-        assert_eq!(sample.record_object(&read[0], ""), object(serde_json::json!({"id": 7})));
+        assert_eq!(sample.record_object(&read[0]), object(serde_json::json!({"id": 7})));
         assert_eq!(
-            sample.record_object(&read[1], ""),
+            sample.record_object(&read[1]),
             object(serde_json::json!({"id": 1, "x": 2}))
         );
     }

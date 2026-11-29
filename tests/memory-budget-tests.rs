@@ -6,13 +6,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::harness::fake::{FakeDestination, FakeSource};
+use crate::harness::tick::TickDriver;
 use smeltr::core::buffer::MemoryBudget;
 use smeltr::core::error::ExceptionKind;
 use smeltr::core::id::{DestId, SourceId};
 use smeltr::io::SourceRecord;
 use smeltr::metrics::{MetricValue, Metrics, MetricsHandle};
-use smeltr::plan::config::{Answer, PipelineConfig, Step};
-use smeltr::runtime::{DestinationTarget, Worker};
+use smeltr::plan::config::{Answer, Payload, PipelineConfig, Step};
+use smeltr::runtime::DestinationTarget;
 use smeltr::topology::{DeliverRule, RouteConfig, compile_topology};
 
 use crate::harness;
@@ -76,7 +77,7 @@ fn worker(
     pipelines: Vec<PipelineConfig>,
     source: &FakeSource,
     memory: MemoryBudget,
-) -> (Worker, Arc<Metrics>) {
+) -> (TickDriver, Arc<Metrics>) {
     let topology = compile_topology(&routes, &pipelines).unwrap_or_else(|e| {
         panic!(
             "topology compile failed: {}",
@@ -84,7 +85,7 @@ fn worker(
         )
     });
     let registry = Arc::new(Metrics::new());
-    let w = Worker::new(
+    let w = TickDriver::new(
         SourceId::new(0),
         Box::new(source.clone()),
         topology,
@@ -121,7 +122,7 @@ fn catch_all(pipeline_id: usize) -> RouteConfig {
 }
 
 /// A poll big enough to hand the whole fixture over in one batch.
-fn tick(w: &mut Worker) -> usize {
+fn tick(w: &mut TickDriver) -> usize {
     w.tick(4000, 256 * 1024 * 1024, Duration::from_millis(50))
         .expect("the pipeline delivers")
 }
@@ -191,7 +192,7 @@ fn a_batch_that_does_not_fit_is_split_until_it_does() {
     let src = FakeSource::new((0..8).map(|i| fanning_record(5_000, i)).collect::<Vec<_>>());
     let (mut w, registry) = worker(vec![catch_all(0)], vec![unrolling_pipeline(0)], &src, budget.clone());
     // One slice, so the whole batch asks for more than the budget holds.
-    w.transform.slice_bytes = usize::MAX;
+    w.set_slice_bytes(usize::MAX);
     let dest = FakeDestination::new();
     w.add_destination(target(DestId::new(0), &dest));
 
@@ -213,22 +214,32 @@ fn a_batch_that_does_not_fit_is_split_until_it_does() {
     assert!(budget.peak() <= limit, "the ceiling held: peaked at {}", budget.peak());
 }
 
-/// A record that will not fit alone leaves the pipeline alone, for where the deployment sends unprocessable rows.
-#[test]
-fn a_record_that_will_not_fit_alone_goes_where_unprocessable_rows_go_by_itself() {
+/// A worker whose one pipeline fans the third of its five records out past a 2 MiB budget, and whose unprocessable rows
+/// go to `dlq`, which writes `payload`.
+fn worker_with_a_record_that_will_not_fit(
+    dest: &FakeDestination,
+    dlq: &FakeDestination,
+    payload: Payload,
+) -> (TickDriver, Arc<Metrics>) {
     let budget = MemoryBudget::new(2 * 1024 * 1024);
     let mut records: Vec<SourceRecord> = (0..4).map(|i| record(r#"{"items":["a"]}"#, i)).collect();
     records.insert(2, fanning_record(50_000, 99));
     let src = FakeSource::new(records);
     let (mut w, registry) = worker(vec![catch_all(0)], vec![unrolling_pipeline(0)], &src, budget);
-    let dest = FakeDestination::new();
-    let dlq = FakeDestination::new();
-    w.add_destination(target(DestId::new(0), &dest));
-    w.add_destination(target(DestId::new(1), &dlq));
-    Arc::get_mut(&mut w.transform.topology)
-        .expect("a test worker's topology is its own")
-        .on_exception
-        .answers[ExceptionKind::Unprocessable.index()] = Answer::Deliver(vec![DestId::new(1)]);
+    w.add_destination(target(DestId::new(0), dest));
+    w.add_destination(target(DestId::new(1), dlq));
+    let topology = w.topology();
+    topology.on_exception.answers[ExceptionKind::Unprocessable.index()] = Answer::Deliver(vec![DestId::new(1)]);
+    topology.payloads.insert(DestId::new(1), payload);
+    (w, registry)
+}
+
+/// A record that will not fit alone leaves the pipeline alone, for where the deployment sends unprocessable rows, as
+/// the source read it.
+#[test]
+fn a_record_that_will_not_fit_alone_goes_where_unprocessable_rows_go_by_itself() {
+    let (dest, dlq) = (FakeDestination::new(), FakeDestination::new());
+    let (mut w, registry) = worker_with_a_record_that_will_not_fit(&dest, &dlq, Payload::source_bytes());
 
     assert_eq!(tick(&mut w), 5, "every record committed");
 
@@ -237,12 +248,64 @@ fn a_record_that_will_not_fit_alone_goes_where_unprocessable_rows_go_by_itself()
         1,
         "exactly the one record that could not be split further"
     );
-    assert_eq!(dlq.sent().len(), 1, "and it went where unprocessable rows go");
+    let sent = dlq.sent();
+    assert_eq!(sent.len(), 1, "and it went where unprocessable rows go");
+    assert_eq!(
+        sent[0].value,
+        fanning_record(50_000, 99).bytes().expect("a payload record has bytes"),
+        "as the source read it"
+    );
     assert_eq!(
         dest.sent().len(),
         4,
         "the four records that fit were delivered, not punished for it"
     );
+}
+
+/// A record too big to decode within the budget even alone has no record to write: a DLQ that writes the record
+/// refuses it.
+#[test]
+fn a_record_too_big_to_decode_alone_is_refused_by_a_dlq_that_writes_the_record() {
+    let (dest, dlq) = (FakeDestination::new(), FakeDestination::new());
+    let (mut w, registry) = worker_with_a_record_that_will_not_fit(&dest, &dlq, Payload::Record);
+
+    assert_eq!(tick(&mut w), 5, "every record committed: the DLQ drops what it refuses");
+
+    assert!(dlq.sent().is_empty(), "the DLQ had no record to write");
+    assert_eq!(counter(&registry, "smeltr_rows_rejected_total"), 1, "and refused it");
+    assert_eq!(dest.sent().len(), 4, "the four records that fit were delivered");
+}
+
+/// Records no pipeline finished are decoded within the budget too: a batch too big to decode together is halved until
+/// each range fits, and every record arrives decoded.
+#[test]
+fn unprocessable_records_that_do_not_decode_together_are_halved_until_they_do() {
+    let limit = 2 * 1024 * 1024;
+    let budget = MemoryBudget::new(limit);
+    let raw = |i: usize| format!("{i}{}", "x".repeat(400_000));
+    let src = FakeSource::new((0..8).map(|i| record(&raw(i), i as i64)).collect::<Vec<_>>());
+    let (mut w, registry) = worker(vec![catch_all(0)], vec![pipeline(0, Vec::new())], &src, budget.clone());
+    let (dest, dlq) = (FakeDestination::new(), FakeDestination::new());
+    w.add_destination(target(DestId::new(0), &dest));
+    w.add_destination(target(DestId::new(1), &dlq));
+    w.set_fault(|| panic!("an injected fault: the batch is unprocessable"));
+    let topology = w.topology();
+    topology.on_exception.answers[ExceptionKind::Unprocessable.index()] = Answer::Deliver(vec![DestId::new(1)]);
+    topology.payloads.insert(DestId::new(1), Payload::Record);
+
+    assert_eq!(tick(&mut w), 8, "every record committed");
+
+    let written: Vec<Vec<u8>> = dlq.sent().into_iter().map(|row| row.value).collect();
+    let expected: Vec<Vec<u8>> = (0..8)
+        .map(|i| format!(r#"{{"_raw":"{}"}}"#, raw(i)).into_bytes())
+        .collect();
+    assert!(written == expected, "every record, in order, decoded as `_raw`");
+    assert_eq!(
+        counter(&registry, "smeltr_rows_rejected_total"),
+        0,
+        "none was left undecoded"
+    );
+    assert!(budget.peak() <= limit, "the ceiling held: peaked at {}", budget.peak());
 }
 
 /// Under block, a record that will not fit alone holds its whole batch until the config changes: nothing of it is
@@ -308,7 +371,7 @@ fn a_later_routes_refusal_does_not_re_send_an_earlier_routes_rows() {
     let src = FakeSource::new((0..8).map(|i| fanning_record(5_000, i)).collect::<Vec<_>>());
     let (mut w, registry) = worker(routes, pipelines, &src, budget);
     // One slice, so the whole batch asks for more than the budget holds.
-    w.transform.slice_bytes = usize::MAX;
+    w.set_slice_bytes(usize::MAX);
     let first = FakeDestination::new();
     let second = FakeDestination::new();
     w.add_destination(target(DestId::new(0), &first));
@@ -404,7 +467,7 @@ fn a_record_refused_beside_idle_buffers_runs_again_without_them() {
     let src = FakeSource::new(wide);
     let (mut w, registry) = worker(vec![catch_all(0)], vec![parse()], &src, budget.clone());
     // One slice: what the pool keeps idle follows the slice, which otherwise follows this machine's L2.
-    w.transform.slice_bytes = usize::MAX;
+    w.set_slice_bytes(usize::MAX);
     let dest = FakeDestination::new();
     w.add_destination(target(DestId::new(0), &dest));
     tick(&mut w);

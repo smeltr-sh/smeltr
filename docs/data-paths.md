@@ -7,8 +7,8 @@ Every path a record takes through a worker, from the poll to the commit. Five st
 | success | the destinations the route's deliver rules pick | the pipeline's record, in the format each destination writes | every destination's acknowledgment |
 | unmatched | by the `Unmatched` answer, the group's for a record no route took and the route's over it for one no rule took: blocked by default, dropped, or delivered to every destination named | in each destination's format, the record object as it arrived, or the pipeline's record for one no rule took | under block, a new config; otherwise every destination's acknowledgment, the ones named included |
 | pipeline exception | by the answer to each kind, the route's over the group's: tagged and placed by the deliver rules, delivered, blocked, or dropped | the pipeline's record, with its tag field, in each destination's format | under block, a new config; otherwise every destination's acknowledgment |
-| unprocessable | by the `Unprocessable` answer, once a pipeline panics on the batch: blocked by default, dropped, or delivered to every destination named | in each destination's format, the record object as it arrived | under block, a new config; under deliver, the acknowledgment of every destination named, and of every target a refusal reaches |
-| over budget | one record that will not fit alone meets the `Unprocessable` answer; under block the whole batch is held, otherwise the rest of the batch goes on | in each destination's format, the record object as it arrived | under block, a new config; otherwise every destination's acknowledgment |
+| unprocessable | by the `Unprocessable` answer, once a pipeline panics on the batch: blocked by default, dropped, or delivered to every destination named | in each destination's format, the record object as decoded; a record that does not decode within the memory budget alone has only its `__source.bytes`, so every destination refuses it unless it writes `__source.bytes` in format `bytes` | under block, a new config; under deliver, the acknowledgment of every destination named, and of every target a refusal reaches |
+| over budget | one record that will not fit alone meets the `Unprocessable` answer; under block the whole batch is held, otherwise the rest of the batch goes on | in each destination's format, the record object as decoded; a record that does not decode within the memory budget alone has only its `__source.bytes`, so every destination refuses it unless it writes `__source.bytes` in format `bytes` | under block, a new config; otherwise every destination's acknowledgment |
 | dropped | nowhere: a `Drop` step took the record | | every destination's acknowledgment, for the rest of the batch |
 | refused | by the `Refused` answer, the destination's over the group's: kept and sent again, delivered to its targets, or dropped | the record, in the format each target writes | under block, the destination taking the refused records; under deliver, every target's acknowledgment; under drop, the acknowledgment that carries the refusal |
 | unreachable | retried by egress until it is delivered | the same delivery unit again | holds until it is delivered |
@@ -34,7 +34,7 @@ sequenceDiagram
   R->>R: track the batch id and offsets, waiting on every reachable destination
   R->>H: push the batch
   H->>T: take the batch
-  T->>T: decode_records: each payload into _raw text
+  T->>T: decode: each payload into its record
   T->>T: route_masks: which routes match each row
   T->>T: per route, run the pipeline, encode, apply the deliver rules
   T->>T: keep each destination's records for the turn
@@ -50,7 +50,7 @@ sequenceDiagram
 
 - A destination the batch has nothing for answers at once from `deliver` and is acknowledged in the same turn.
 - Nothing leaves before the turn ends clean. A block, a memory refusal or a panic drops the turn's records with the turn, and the batch is held or run again whole.
-- The handoff queue is bounded in bytes, and one batch larger than the bound goes in alone; each egress queue is bounded in bytes too. An Elasticsearch destination's queue holds up to its whole `bufferBytes`, as much as its pacing asks; a Kafka destination's up to half, and the producer's own queue the other half. A full egress queue refuses the unit at once, and the batch waits on its lane (Unreachable, below).
+- The handoff queue is bounded in bytes, and one batch larger than the bound goes in alone; each egress queue is bounded in bytes too. An Elasticsearch destination's queue holds up to its whole `bufferBytes`, as much as its pacing asks; a Kafka destination's up to half, and the producer's own queue the other half. Transform takes room on the queue before it hands a delivery unit over; a full queue has none, at once, and the batch waits on its lane (Unreachable, below). A delivery unit larger than its queue could ever hold goes in parts that fit.
 - Egress keeps each unit until it is acknowledged. The reader holds offsets, and at most one polled batch the handoff queue had no room for.
 - A partition the group moves to another member commits nothing from the batches read before the move, however they finish: the source reports it revoked and the tracker forgets it. The new owner reads from the last committed offset and may already be past them, so a late commit would move it back. A record the source held from that partition is dropped.
 - A commit the source refuses is counted as `smeltr_commits_dropped_total` and reading goes on: the batches are already retired, the next watermark for the same partition covers their offsets, and if none lands before the worker stops they replay from the last commit that did.

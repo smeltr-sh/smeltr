@@ -20,6 +20,8 @@ pub mod avro;
 mod batch_wait;
 pub(crate) mod client_credentials;
 mod columns;
+pub(crate) use columns::str_column;
+pub use columns::{DecodedBatch, Noted};
 pub mod connections;
 mod csv;
 pub mod delta;
@@ -33,7 +35,6 @@ pub mod files;
 pub mod framing;
 mod gzip;
 pub(crate) mod hec;
-mod holdings;
 pub mod http;
 mod http_api;
 pub mod http_post;
@@ -81,15 +82,19 @@ mod vended;
 
 pub use stored::{Cells, RecordObject, SourceFields, raw_object, unclaimed_of, value_at};
 
+/// The largest payload every worker takes from one source: what a source's reserve is sized to hold whatever the
+/// others hold. A larger payload borrows the rest from the sources' memory bank.
+pub const PAYLOAD_RESERVE: u64 = 64 * 1024 * 1024;
+
 /// Opens `source` as a live source. `secrets` is what this worker can obtain a credential from; one it cannot is an
 /// error here, never a connection that silently fails to authenticate. A metrics source labels its subjects by the
-/// names in `subjects`. A receiver borrows above its reserve from `receivers`, when given.
+/// names in `subjects`. A receiver borrows above its reserve from `sources`, the bank the deployment's sources share.
 pub fn build_source(
     source: &crate::io::settings::SourceConfig,
     registry: &std::sync::Arc<crate::metrics::Metrics>,
     subjects: &std::sync::Arc<crate::metrics::Subjects>,
     secrets: &crate::io::secrets::HeldSecrets,
-    receivers: Option<&std::sync::Arc<crate::runtime::egress::QueuePool>>,
+    sources: &std::sync::Arc<crate::memory_bank::MemoryBank>,
 ) -> Result<Box<dyn Source>, IoError> {
     use crate::io::settings::SourceKind;
     let tls = source.tls.as_ref();
@@ -99,17 +104,19 @@ pub fn build_source(
             crate::metrics::MetricsSource::new(registry.clone(), *cfg).with_subjects(subjects.clone()),
         )),
         SourceKind::Logs(cfg) => Ok(Box::new(logs::LogsSource::new(*cfg))),
-        SourceKind::Objects(cfg) => object_source::open(cfg, tls, secrets),
-        SourceKind::Api(cfg) => api::open(cfg, tls, secrets),
-        SourceKind::Receiver(cfg) => receiver::open(cfg, tls, secrets, receivers),
+        SourceKind::Objects(cfg) => object_source::open(cfg, tls, secrets, sources),
+        SourceKind::Api(cfg) => api::open(cfg, tls, secrets, sources),
+        SourceKind::Receiver(cfg) => receiver::open(cfg, tls, secrets, sources),
         SourceKind::Sql(cfg) => match &cfg.database {
             crate::io::settings::SqlDatabase::Postgres(connection) => Ok(Box::new(sql_source::SqlSource::new(
                 postgres::PostgresDriver::new(connection.clone(), tls, secrets)?,
                 cfg.source.clone(),
+                sources,
             ))),
             crate::io::settings::SqlDatabase::MySql(connection) => Ok(Box::new(sql_source::SqlSource::new(
                 mysql::MySqlDriver::new(connection.clone(), tls, secrets)?,
                 cfg.source.clone(),
+                sources,
             ))),
         },
     }
@@ -121,9 +128,9 @@ pub trait Lender: Send + Sync {
     /// Borrow what one more sender holds, past those the destination started with. Held for as long as the destination
     /// lives.
     fn take_sender(&self) -> bool;
-    /// Borrow `bytes` if the pool lends them, or anyway when `forced`: a destination holding nothing it borrowed can
-    /// always send a batch. Returns whether they were lent.
-    fn take(&self, bytes: usize, forced: bool) -> bool;
+    /// Borrow `bytes` if there is room for them now. `TooLarge` when there never could be room, so what costs that
+    /// much is too large for the destination.
+    fn take(&self, bytes: usize) -> Result<bool, crate::memory_bank::TooLarge>;
     /// Give back `bytes` that `take` lent.
     fn give(&self, bytes: usize);
 }
@@ -189,11 +196,7 @@ impl SourceRecord {
     /// The bytes this record holds: what it read, every header it kept, and what its chunk files it under, which a
     /// reader that needs rows copies to each. What batch and queue limits count.
     pub fn size(&self) -> usize {
-        let filed: usize = self
-            .chunk
-            .filed()
-            .into_iter()
-            .flatten()
+        let filed: usize = (self.chunk.filed(self.row as usize).into_iter().flat_map(|f| f.iter()))
             .map(|(k, v)| k.len() + v.len())
             .sum();
         self.read_size() + headers_size(&self.headers) + filed
@@ -449,17 +452,16 @@ pub struct RecordChunk {
     failed: Vec<(u32, usize, String)>,
     /// Where its buffers go back to: the reader thread's that built it, if one did.
     home: Option<Arc<crate::sync::Mutex<Home>>>,
-    /// What every record of it is filed under (`hec::Filed`), where its source files them under one value. A record's
-    /// own `headers` are `None` then.
-    filed: Option<Arc<hec::Filed>>,
+    /// What its records are filed under (`hec::Filed`), where its source files them: none, one value every record
+    /// shares, or one a row. A record's own `headers` are `None` then.
+    filed: Vec<Arc<hec::Filed>>,
     /// Each row's time as its source stamped it, in microseconds since the epoch, where its source stamps one.
     time: Option<Vec<Option<i64>>>,
-    /// Each row whose payload did not read at all, and why, by row ascending. Its every field is null.
-    unread: Vec<(u32, String)>,
-    /// The Avro writers' schemas its rows were read with, newest last, where its source reads Avro.
-    avro_writers: Vec<Arc<avro::Parsed>>,
     /// What each row's values hold, counted once when the chunk is made: every limit asks it of each record.
     sizes: Vec<u32>,
+    /// The writer's schema each row's value is framed with, where the chunk carries its own: an Avro container file's,
+    /// which no registry holds. It lives as long as a batch holds a row of the chunk.
+    avro: Option<(avro::SchemaId, Arc<avro::Parsed>)>,
 }
 
 impl RecordChunk {
@@ -480,55 +482,43 @@ impl RecordChunk {
             columns,
             failed,
             home: None,
-            filed: None,
+            filed: Vec::new(),
             time: None,
-            unread: Vec::new(),
-            avro_writers: Vec::new(),
+            avro: None,
         }
     }
 
-    /// This chunk, each row stamped by its source at `time`, as `RecordChunkBuilder::push_stamped` takes it.
-    fn stamped(mut self, time: Vec<Option<i64>>) -> RecordChunk {
-        assert_eq!(time.len(), self.len(), "a time per row");
-        if time.iter().any(Option::is_some) {
-            self.time = Some(time);
-        }
+    /// This chunk, each row's value framed with `id`, the id of `schema`.
+    pub(crate) fn written_with(mut self, id: avro::SchemaId, schema: Arc<avro::Parsed>) -> RecordChunk {
+        self.avro = Some((id, schema));
         self
     }
 
-    /// This chunk, each of `unread`'s rows one whose payload did not read, and why.
-    pub(crate) fn with_unread(mut self, mut unread: Vec<(u32, String)>) -> RecordChunk {
-        unread.sort_by_key(|(row, _)| *row);
-        self.unread = unread;
-        self
-    }
-
-    /// Why row `row`'s payload did not read, if it did not.
-    pub fn unread(&self, row: u32) -> Option<&str> {
-        let at = self.unread.binary_search_by_key(&row, |(r, _)| *r).ok()?;
-        Some(&self.unread[at].1)
-    }
-
-    /// This chunk, its rows read with `writers`, newest last.
-    pub(crate) fn read_with(mut self, writers: Vec<Arc<avro::Parsed>>) -> RecordChunk {
-        self.avro_writers = writers;
-        self
-    }
-
-    /// The Avro writers' schemas this chunk's rows were read with, newest last.
-    pub(crate) fn avro_writers(&self) -> &[Arc<avro::Parsed>] {
-        &self.avro_writers
+    /// The writer's schema this chunk carries for its rows, and the id they are framed with.
+    pub(crate) fn avro_schema(&self) -> Option<&(avro::SchemaId, Arc<avro::Parsed>)> {
+        self.avro.as_ref()
     }
 
     /// This chunk, its every record filed under `filed`.
+    #[cfg(test)]
     pub(crate) fn filed_under(mut self, filed: Arc<hec::Filed>) -> RecordChunk {
-        self.filed = Some(filed);
+        self.filed = vec![filed];
         self
     }
 
-    /// What every record of this chunk is filed under, where they share one value.
-    pub fn filed(&self) -> Option<&hec::Filed> {
-        self.filed.as_deref()
+    /// This chunk, each row filed under its own of `filed`.
+    pub fn filed_each(mut self, filed: Vec<Arc<hec::Filed>>) -> RecordChunk {
+        assert_eq!(filed.len(), self.len(), "a value per row");
+        self.filed = filed;
+        self
+    }
+
+    /// What row `row` is filed under, where its source files it.
+    pub fn filed(&self, row: usize) -> Option<&Arc<hec::Filed>> {
+        match &self.filed[..] {
+            [shared] => Some(shared),
+            each => each.get(row),
+        }
     }
 
     /// Row `row`'s time as its source stamped it, in microseconds since the epoch, or `None` where it stamped none.
@@ -578,12 +568,12 @@ impl RecordChunk {
             })
             .collect();
         let mut chunk = RecordChunk::new(columns, failed);
-        chunk.filed = self.filed.clone();
-        chunk.avro_writers = self.avro_writers.clone();
+        chunk.filed = match &self.filed[..] {
+            [_, _, ..] => rows.iter().map(|&row| self.filed[row as usize].clone()).collect(),
+            shared => shared.to_vec(),
+        };
+        chunk.avro = self.avro.clone();
         chunk.time = (self.time.as_ref()).map(|time| rows.iter().map(|&row| time[row as usize]).collect());
-        chunk.unread = (rows.iter().enumerate())
-            .filter_map(|(to, &row)| Some((to as u32, self.unread(row)?.to_string())))
-            .collect();
         chunk
     }
 
@@ -828,6 +818,7 @@ impl fmt::Display for IoError {
 pub struct Rejection {
     pub doc: usize,
     pub reason: String,
+    pub kind: RejectionKind,
     /// The record as it was sent, from whoever still held it when the refusal came back: `send` has it,
     /// and so does egress; a completion from a transport does not. What a DLQ is sent.
     pub record: Option<OwnedRecord>,
@@ -1339,11 +1330,6 @@ pub enum Dispatched {
     /// Handed to the transport. The batch's id comes back from [`Destination::poll_completions`] once it is
     /// acknowledged.
     InFlight,
-    /// Not taken: the destination's queue has no room for a batch of `bytes`. Nothing was sent and `rows` come
-    /// back, so the caller keeps them and hands them over again once [`Destination::has_room`] says so, without
-    /// running the pipelines again. A batch kept waiting longer than [`Destination::stall_after`] is a stall,
-    /// reported as a block.
-    NoRoom { bytes: usize, rows: Vec<OwnedRecord> },
 }
 
 /// A destination for payloads, driven by one egress thread. `Send` so it may be built on one thread and run
@@ -1420,33 +1406,39 @@ pub trait Destination: Send {
     fn connection_error(&self) -> Option<String> {
         None
     }
+}
 
-    /// Whether a batch of `bytes` would be taken now. Asked before handing rows over, so rows a full queue would
-    /// refuse wait for room instead, and again before handing over the rows an earlier `send` answered with
-    /// [`Dispatched::NoRoom`]. A transport that never answers `NoRoom` always has room.
-    fn has_room(&self, _bytes: usize) -> bool {
-        true
-    }
-
-    /// How long a batch may wait for room before the wait is a stall, reported as a block. Asked only of a
-    /// destination that had no room.
-    fn stall_after(&self) -> std::time::Duration {
-        std::time::Duration::MAX
-    }
+/// Why a destination did not take a record.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RejectionKind {
+    /// The destination refused it: its group's `Refused` answer takes it.
+    #[default]
+    Refused,
+    /// It costs more alone than the destination could ever hold: its group's `Unprocessable` answer takes it.
+    TooLarge,
 }
 
 impl Rejection {
-    /// A refusal of `rows[doc]`, carrying the row.
     /// The rows this refusal stands for: its record's, or one when it kept none.
     pub(crate) fn rows(&self) -> u64 {
         self.record.as_ref().map_or(1, OwnedRecord::rows)
     }
 
+    /// A refusal of `rows[doc]`, carrying the row.
     pub fn of(rows: &[OwnedRecord], doc: usize, reason: impl Into<String>) -> Rejection {
         Rejection {
             doc,
             reason: reason.into(),
+            kind: RejectionKind::Refused,
             record: rows.get(doc).cloned(),
+        }
+    }
+
+    /// As [`Rejection::of`], for `rows[doc]`, which costs more alone than the destination could ever hold.
+    pub fn too_large(rows: &[OwnedRecord], doc: usize, reason: impl Into<String>) -> Rejection {
+        Rejection {
+            kind: RejectionKind::TooLarge,
+            ..Rejection::of(rows, doc, reason)
         }
     }
 }

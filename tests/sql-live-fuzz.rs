@@ -144,7 +144,7 @@ impl Server for Postgres {
             encrypted: Encrypted::Disable,
         };
         let driver = PostgresDriver::new(connection, None, &secrets()).expect("a driver");
-        Box::new(SqlSource::new(driver, config))
+        Box::new(SqlSource::new(driver, config, &smeltr::memory_bank::MemoryBank::new(0)))
     }
 }
 
@@ -208,7 +208,7 @@ impl Server for MySql {
             encrypted: Encrypted::Disable,
         };
         let driver = MySqlDriver::new(connection, None, &secrets()).expect("a driver");
-        Box::new(SqlSource::new(driver, config))
+        Box::new(SqlSource::new(driver, config, &smeltr::memory_bank::MemoryBank::new(0)))
     }
 }
 
@@ -413,7 +413,7 @@ impl Run<'_> {
             return Err(format!("{} records past max_rows {max_rows}", records.len()));
         }
         for r in &records {
-            let object = self.meta.record_object(r, "");
+            let object = self.meta.record_object(r);
             let at = |f: &str| object[f].as_i64().unwrap_or_else(|| panic!("{f} in {object:?}"));
             self.delivered.push((at("id"), at("ver")));
         }

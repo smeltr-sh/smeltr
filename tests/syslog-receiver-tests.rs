@@ -65,7 +65,7 @@ fn open(
         &registry,
         &subjects,
         secrets,
-        None,
+        &smeltr::memory_bank::MemoryBank::new(0),
     )
     .expect("opens")
 }

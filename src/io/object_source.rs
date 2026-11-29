@@ -24,18 +24,17 @@ use object_store::path::Path;
 use object_store::{GetOptions, GetRange, ObjectStore};
 
 use crate::io::avro;
-use crate::io::avro::AvroReader;
-use crate::io::avro::Parsed;
+use crate::io::avro::SchemaId;
 use crate::io::avro::container::Container;
 use crate::io::framing::{Framed, Framer, Framing, unreadable};
-use crate::io::holdings::{Counted, Holdings};
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{AfterCommit, ListPlace, ObjectQueue, ObjectSourceConfig, Tls};
 use crate::io::{
-    ChunkRows, CommitMap, IoError, PartitionLag, Progress, RecordChunk, RecordChunkBuilder, Source, SourceRecord,
-    TopicPartition,
+    ChunkRows, CommitMap, IoError, PAYLOAD_RESERVE, PartitionLag, Progress, RecordChunk, RecordChunkBuilder, Source,
+    SourceRecord, TopicPartition,
 };
 use crate::logs::Relog;
+use crate::memory_bank::{MemoryAccount, MemoryBank, MemoryGrant};
 
 /// How much of an object one GET fetches: what the source holds of an object at most, before decompression.
 const CHUNK: u64 = 8 * 1024 * 1024;
@@ -67,7 +66,7 @@ const RECEIVE_WAIT: Duration = Duration::from_secs(20);
 
 /// What the objects fetched ahead of the one being read may hold together: their chunks, decoders, framers, the records
 /// they frame and those they queued. A fetch ahead waits for room.
-const ROOM: u64 = AHEAD as u64 * (CHUNK + QUEUED);
+pub(crate) const ROOM: u64 = AHEAD as u64 * (CHUNK + QUEUED);
 
 /// What gzip's decoder holds: igzip's state, the 8 KiB buffer it is read through, and 1 KiB for the readers around that
 /// buffer.
@@ -85,17 +84,16 @@ const ZSTD_WINDOW: u64 = 1 << 27;
 /// What a decoder holds at most: zstd's at its largest window.
 const LARGEST_DECODER: u64 = ZSTD_WINDOW + ZSTD_DECODER;
 
-/// What the object being read holds at most: its chunk, its queue, its decoder at its largest, and, twice over, a record
-/// as long as the longest with the push that ends it: once in its framer and once framed. Held for it above the room, so
-/// it is read whatever the objects fetched ahead hold.
-const READING: u64 = CHUNK + QUEUED + LARGEST_DECODER + 2 * (MAX_RECORD_BYTES + READ_AHEAD as u64);
+/// What the object being read holds at most with a record of `record` bytes: its read from the store, its queue, its decoder at its
+/// largest, and, twice over, the record with the push that ends it: once in its framer and once framed.
+pub(crate) const fn reading(record: u64) -> u64 {
+    CHUNK + QUEUED + LARGEST_DECODER + 2 * (record + READ_AHEAD as u64)
+}
 
-/// The most an object source holds beyond its lane: the room, and what the object being read holds.
-pub(crate) const HELD_BYTES: u64 = ROOM + READING;
-
-/// The longest record read: one record must fit in memory. A longer one, such as a decompression bomb's, makes its
-/// object unreadable, which leaves its message to the queue's redrive policy.
-pub const MAX_RECORD_BYTES: u64 = 64 * 1024 * 1024;
+/// The longest record the object being read holds in `bytes`: [`reading`] turned around.
+fn longest_record(bytes: u64) -> u64 {
+    (bytes.saturating_sub(CHUNK + QUEUED + LARGEST_DECODER) / 2).saturating_sub(READ_AHEAD as u64)
+}
 
 /// What a queue announces and is told: received messages, kept hidden while held, deleted when done.
 /// Shared, because a receive waits on a thread of its own while the source extends and deletes.
@@ -194,7 +192,12 @@ pub struct ObjectRef {
 }
 
 /// Opens `config` as a live source, its clients speaking `tls`.
-pub fn open(config: &ObjectSourceConfig, tls: Option<&Tls>, secrets: &HeldSecrets) -> Result<Box<dyn Source>, IoError> {
+pub fn open(
+    config: &ObjectSourceConfig,
+    tls: Option<&Tls>,
+    secrets: &HeldSecrets,
+    sources: &Arc<MemoryBank>,
+) -> Result<Box<dyn Source>, IoError> {
     let runtime = crate::io::objects::runtime()?;
     let entered = runtime.clone();
     let (queue, stores): (Arc<dyn Queue>, Stores) = match &config.queue {
@@ -303,10 +306,11 @@ pub fn open(config: &ObjectSourceConfig, tls: Option<&Tls>, secrets: &HeldSecret
         runtime,
         config.framing.clone(),
         config.visibility,
-        MAX_RECORD_BYTES,
+        sources,
+        PAYLOAD_RESERVE,
     )?;
     Ok(Box::new(match &config.avro {
-        Some(avro) => source.reading_avro(crate::io::avro::AvroReader::new(avro, tls, secrets)?),
+        Some(_) => source.reading_avro(),
         None => source,
     }))
 }
@@ -343,17 +347,11 @@ struct Current {
 }
 
 impl Current {
-    /// Whether a row is ready in `rows`, waiting on the fetch for one; `false` at the end of the object. A schema the
-    /// fetch sends is told to `avro`.
-    fn ready(&mut self, avro: &mut Option<AvroReader>) -> Result<bool, String> {
+    /// Whether a row is ready in `rows`, waiting on the fetch for one; `false` at the end of the object.
+    fn ready(&mut self) -> Result<bool, String> {
         while self.rows.as_ref().is_none_or(ChunkRows::is_done) {
             match self.fetched.recv()? {
                 Fetch::Rows(chunk, _) => self.rows = Some(ChunkRows::new(chunk)),
-                Fetch::Schema(schema) => {
-                    if let Some(avro) = avro {
-                        avro.tell(self.partition as u32, schema);
-                    }
-                }
                 Fetch::End => return Ok(false),
             }
         }
@@ -374,13 +372,10 @@ pub struct ObjectSource {
     built: HashMap<String, Arc<dyn ObjectStore>>,
     runtime: Arc<tokio::runtime::Runtime>,
     framing: Framing,
-    /// How each object reads where it is an Avro container file, in place of `framing`: by the schema in its header,
-    /// told as the object's partition (`AvroReader::tell`).
-    avro: Option<AvroReader>,
-    /// The partitions of objects ended since the last poll, whose schemas go once that poll's values are read.
-    ended: Vec<i32>,
+    /// Where each object is an Avro container file, read in place of `framing`: the id the next one's schema is framed
+    /// with. Each object's chunks carry its schema, so the id need only tell apart the objects of one batch.
+    avro: Option<u32>,
     visibility: Duration,
-    max_record: u64,
     held: HeldMap,
     /// Stops the thread that extends `held` when dropped, and that thread.
     keeper: Option<(Sender<()>, std::thread::JoinHandle<()>)>,
@@ -396,9 +391,10 @@ pub struct ObjectSource {
     waiting: VecDeque<(u64, ObjectRef)>,
     /// Objects being fetched, in the order they are read, with the message that named each.
     ahead: VecDeque<(u64, ObjectRef, Fetched)>,
-    /// What the objects fetched hold together, shared with their fetches: the room for those fetched ahead, and what
-    /// the one being read holds of it or above it.
-    holdings: Arc<Holdings>,
+    /// The room the objects fetched ahead share, a bank of their own: what they hold never waits on another source.
+    room: Arc<MemoryAccount>,
+    /// What the object being read holds: its reserve, and what it borrows of the sources' bank.
+    account: Arc<MemoryAccount>,
     /// How many objects to fetch ahead, from 1 to [`AHEAD`]. When an object is opened it doubles if that object had
     /// nothing ready for the reader, and falls by one if its fetch had to wait for the reader.
     ahead_target: usize,
@@ -423,15 +419,17 @@ pub struct ObjectSource {
 
 impl ObjectSource {
     /// Reads what `queue` announces from the store `stores` gives for each bucket, on `runtime`. A message is received
-    /// hidden for `visibility`, and extended before that runs out while it is held. An object with a record longer
-    /// than `max_record` bytes is unreadable; [`MAX_RECORD_BYTES`] but in tests.
+    /// hidden for `visibility`, and extended before that runs out while it is held. Its reserve in `sources` holds the
+    /// object being read with a record of `reserved_record` bytes; a longer record borrows, and one longer than it
+    /// could ever hold makes its object unreadable, which leaves its message to the queue's redrive policy.
     pub fn new(
         queue: Arc<dyn Queue>,
         stores: Stores,
         runtime: Arc<tokio::runtime::Runtime>,
         framing: Framing,
         visibility: Duration,
-        max_record: u64,
+        sources: &Arc<MemoryBank>,
+        reserved_record: u64,
     ) -> Result<ObjectSource, IoError> {
         let held = HeldMap::default();
         let (stop, stopped) = std::sync::mpsc::channel();
@@ -450,9 +448,7 @@ impl ObjectSource {
             runtime,
             framing,
             avro: None,
-            ended: Vec::new(),
             visibility,
-            max_record,
             held,
             keeper: Some((stop, thread)),
             lag,
@@ -461,7 +457,9 @@ impl ObjectSource {
             next_message: 0,
             waiting: VecDeque::new(),
             ahead: VecDeque::new(),
-            holdings: Arc::new(Holdings::within(ROOM as usize, READING as usize)),
+            room: MemoryBank::new(ROOM as usize).open(0),
+            // A reserve fits in `usize` wherever a record of it could be held.
+            account: sources.open(usize::try_from(reading(reserved_record)).unwrap_or(usize::MAX)),
             ahead_target: 1,
             current: None,
             reads: HashMap::new(),
@@ -476,9 +474,9 @@ impl ObjectSource {
         })
     }
 
-    /// This source reading each object as an Avro container file with `reader`.
-    pub fn reading_avro(mut self, reader: AvroReader) -> ObjectSource {
-        self.avro = Some(reader);
+    /// This source reading each object as an Avro container file.
+    pub fn reading_avro(mut self) -> ObjectSource {
+        self.avro = Some(0);
         self
     }
 
@@ -658,12 +656,20 @@ impl ObjectSource {
         let path = Path::parse(&object.key).map_err(|e| format!("the key is no path the store can read: {e}"))?;
         let partition = self.next_partition;
         self.next_partition = self.next_partition.wrapping_add(1);
-        let cutting = match self.avro {
-            Some(_) => Cutting::Avro(partition as u32, self.max_record),
-            None => Cutting::Frames(Framer::refusing(self.framing.clone(), self.max_record as usize)),
+        let longest = longest_record(self.account.largest() as u64);
+        let cutting = match &mut self.avro {
+            Some(next) => {
+                let id = SchemaId::new(*next);
+                *next = next.wrapping_add(1);
+                Cutting::Avro(id, longest)
+            }
+            None => Cutting::Frames(Framer::refusing(
+                self.framing.clone(),
+                usize::try_from(longest).unwrap_or(usize::MAX),
+            )),
         };
         let (tx, blocks) = std::sync::mpsc::channel();
-        let shared = Arc::new(Shared::new(self.holdings.clone()));
+        let shared = Arc::new(Shared::new(self.room.clone(), self.account.clone()));
         let (runtime, version, counted) = (self.runtime.clone(), object.version.clone(), shared.clone());
         std::thread::Builder::new()
             .name("object-source-fetch".to_string())
@@ -693,7 +699,6 @@ impl ObjectSource {
     /// Ends `current`: read to the end, so done once committed up to its last record.
     fn end_current(&mut self) {
         let partition = self.current.take().expect("a current object").partition;
-        self.ended.push(partition);
         if let Some(read) = self.reads.get_mut(&partition) {
             read.ended = true;
         }
@@ -849,7 +854,7 @@ impl Source for ObjectSource {
                 continue;
             }
             let current = self.current.as_mut().expect("current");
-            match current.ready(&mut self.avro) {
+            match current.ready() {
                 Ok(true) => {
                     let rows = current.rows.as_mut().expect("a row ready");
                     let size = rows.next_size();
@@ -875,23 +880,12 @@ impl Source for ObjectSource {
                 Ok(false) => self.end_current(),
                 Err(why) => {
                     let partition = self.current.take().expect("current").partition;
-                    self.ended.push(partition);
                     let read = self.reads.remove(&partition).expect("a read per current object");
                     let (bucket, key) = read.topic.split_once('/').unwrap_or((&read.topic, ""));
                     let (bucket, key) = (bucket.to_string(), key.to_string());
                     self.give_up(read.message, &bucket, &key, &why);
                 }
             }
-        }
-        let Some(avro) = &mut self.avro else {
-            return Ok(records);
-        };
-        let records = match records.is_empty() {
-            true => records,
-            false => avro.read(records),
-        };
-        for partition in self.ended.drain(..) {
-            avro.forget(partition as u32);
         }
         Ok(records)
     }
@@ -941,7 +935,7 @@ impl Source for ObjectSource {
             .iter()
             .map(|c| &c.fetched)
             .chain(self.ahead.iter().map(|(_, _, f)| f));
-        Some(untaken + fetches.map(|f| f.shared.waiting().counted.total() as u64).sum::<u64>())
+        Some(untaken + fetches.map(|f| f.shared.waiting().held()).sum::<u64>())
     }
 
     /// The queue's depth, as its sampler last measured it. Never a call to the queue on this thread.
@@ -970,20 +964,64 @@ impl Source for ObjectSource {
 enum Fetch {
     /// Its next records, and what they hold.
     Rows(RecordChunk, usize),
-    /// Its schema, before its first value, where it is an Avro container file.
-    Schema(Arc<Parsed>),
     End,
 }
 
 /// How a fetch cuts an object into records.
 enum Cutting {
     Frames(Framer),
-    /// As an Avro container file: each value framed with this schema id, none longer than this many bytes.
-    Avro(u32, u64),
+    /// As an Avro container file: each value framed with this id for its schema, none longer than this many bytes.
+    Avro(SchemaId, u64),
 }
 
-/// Why a fetch stops early: its reader is gone.
-const READER_GONE: &str = "its reader is gone";
+/// Why a fetch stops before its object's end. Carried through [`Read`] as itself, inside an [`std::io::Error`], so a
+/// hold refused while a decoder reads can be told from a stream that does not decompress.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Stop {
+    /// Its reader is gone, so nothing it reads is wanted: it ends without an error.
+    ReaderGone,
+    /// Why its object is unreadable.
+    Unreadable(String),
+}
+
+impl Stop {
+    /// `e`, a read's error: the stop it carries, or else unreadable as `describe` says.
+    pub(crate) fn reading(e: std::io::Error, describe: impl FnOnce(std::io::Error) -> String) -> Stop {
+        match e.downcast::<Stop>() {
+            Ok(stop) => stop,
+            Err(e) => Stop::Unreadable(describe(e)),
+        }
+    }
+}
+
+impl From<String> for Stop {
+    fn from(why: String) -> Stop {
+        Stop::Unreadable(why)
+    }
+}
+
+impl From<&str> for Stop {
+    fn from(why: &str) -> Stop {
+        Stop::Unreadable(why.to_string())
+    }
+}
+
+impl From<std::io::Error> for Stop {
+    fn from(e: std::io::Error) -> Stop {
+        Stop::reading(e, |e| e.to_string())
+    }
+}
+
+impl std::fmt::Display for Stop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Stop::ReaderGone => f.write_str("its reader is gone"),
+            Stop::Unreadable(why) => f.write_str(why),
+        }
+    }
+}
+
+impl std::error::Error for Stop {}
 
 /// Reads the object at `path` to its end, decompressed, frames it as `cutting` says and sends it into `tx`, counting in
 /// `shared` the bytes sent and not yet taken, whether it waited for the reader, and what it holds besides. An error,
@@ -997,12 +1035,12 @@ fn fetch(
     tx: &Sender<Result<Fetch, String>>,
     shared: Arc<Shared>,
 ) {
-    let send = |fetch: Fetch| -> Result<(), String> {
+    let send = |fetch: Fetch| -> Result<(), Stop> {
         if let Fetch::Rows(_, size) = &fetch {
             shared.wait_for_reader()?;
             shared.queue(*size as u64)?;
         }
-        tx.send(Ok(fetch)).map_err(|_| READER_GONE.to_string())
+        tx.send(Ok(fetch)).map_err(|_| Stop::ReaderGone)
     };
     let hold = {
         let (shared, runtime) = (shared.clone(), runtime.clone());
@@ -1017,23 +1055,23 @@ fn fetch(
     shared.release();
     match cut {
         Ok(()) => drop(send(Fetch::End)),
-        Err(why) if why == READER_GONE => {}
-        Err(why) => drop(tx.send(Err(why))),
+        Err(Stop::ReaderGone) => {}
+        Err(Stop::Unreadable(why)) => drop(tx.send(Err(why))),
     }
 }
 
 /// Frames `lines` into records with `framer`, sending each block's records as they are framed, and first taking what
-/// they hold of `shared`'s holdings. Err says why the object is unreadable: a record the framer refuses, one over the longest, or one the
+/// they hold of what `shared` may hold. Err says why the object is unreadable: a record the framer refuses, one over the longest, or one the
 /// object ends partway through.
 fn frames(
     lines: &mut dyn BufRead,
     mut framer: Framer,
-    send: &impl Fn(Fetch) -> Result<(), String>,
+    send: &impl Fn(Fetch) -> Result<(), Stop>,
     shared: &Shared,
     runtime: &tokio::runtime::Runtime,
-) -> Result<(), String> {
+) -> Result<(), Stop> {
     loop {
-        let ready = lines.fill_buf().map_err(|e| e.to_string())?;
+        let ready = lines.fill_buf()?;
         let n = ready.len().min(READ_AHEAD);
         if n > 0 {
             shared.hold(framer.growth(n) as u64, runtime)?;
@@ -1058,23 +1096,33 @@ fn frames(
     }
 }
 
-/// Reads `lines` as an Avro container file, sending its schema and then its values framed with `id`, about
-/// [`READ_AHEAD`] bytes of them at a time, and first taking what each block and its records hold of `shared`'s
-/// holdings. A block whose values outnumber its bytes makes the object unreadable if the surplus values, framed, would
-/// take more than `max_record` bytes. An empty object sends nothing.
+/// Reads `lines` as an Avro container file, its values framed with `id` about [`READ_AHEAD`] bytes of them at a time,
+/// in chunks that carry the file's schema, first taking what each block and its records hold of `shared`. A block
+/// whose values outnumber its bytes makes the object unreadable if the surplus values, framed, would take more than
+/// `max_record` bytes. An empty object sends nothing.
 fn values(
     lines: &mut dyn BufRead,
-    id: u32,
+    id: SchemaId,
     max_record: u64,
-    send: &impl Fn(Fetch) -> Result<(), String>,
+    send: &impl Fn(Fetch) -> Result<(), Stop>,
     shared: &Shared,
     runtime: &tokio::runtime::Runtime,
-) -> Result<(), String> {
-    if lines.fill_buf().map_err(|e| e.to_string())?.is_empty() {
+) -> Result<(), Stop> {
+    if lines.fill_buf()?.is_empty() {
         return Ok(());
     }
     let container = Container::open(lines)?;
-    send(Fetch::Schema(container.schema.clone()))?;
+    // Each chunk carries the file's schema, so the schema is held only while the file's records are.
+    let rows = |out: RecordChunkBuilder| {
+        if out.is_empty() {
+            return Ok(());
+        }
+        let size = out.size();
+        send(Fetch::Rows(
+            out.into_chunk().written_with(id, container.schema.clone()),
+            size,
+        ))
+    };
     let prefix = avro::prefix(id);
     while let Some(block) = container.block(lines, max_record, &|bytes| shared.hold(bytes, runtime))? {
         shared.free(block.gone);
@@ -1086,7 +1134,8 @@ fn values(
                 "an Avro block of {} values in {} bytes, too many to frame within {max_record} bytes",
                 block.count(),
                 block.bytes()
-            ));
+            )
+            .into());
         }
         // Bytes held for values not yet framed, taken READ_AHEAD at a time so one hold serves many.
         let mut ahead = 0;
@@ -1101,18 +1150,18 @@ fn values(
             ahead -= size;
             records.push_parts(&[&prefix, value]);
             match records.size() >= READ_AHEAD {
-                true => send_rows(std::mem::take(&mut records).into_records(), send),
+                true => rows(std::mem::take(&mut records).into_records()),
                 false => Ok(()),
             }
         })?;
-        send_rows(records.into_records(), send)?;
+        rows(records.into_records())?;
         shared.free(ahead + block.held);
     }
     Ok(())
 }
 
 /// Sends the records pushed to `out` as one chunk, if there are any.
-fn send_rows(out: RecordChunkBuilder, send: &impl Fn(Fetch) -> Result<(), String>) -> Result<(), String> {
+fn send_rows(out: RecordChunkBuilder, send: &impl Fn(Fetch) -> Result<(), Stop>) -> Result<(), Stop> {
     if out.is_empty() {
         return Ok(());
     }
@@ -1127,8 +1176,8 @@ fn open_object(
     runtime: Arc<tokio::runtime::Runtime>,
     path: Path,
     version: Option<String>,
-    hold: impl Fn(u64) -> Result<(), String> + Send + 'static,
-) -> Result<Box<dyn BufRead + Send>, String> {
+    hold: impl Fn(u64) -> Result<(), Stop> + Send + 'static,
+) -> Result<Box<dyn BufRead + Send>, Stop> {
     // One GET reads the first chunk, and the whole of an object no larger, with the size and version the ranges after
     // it need. Unranged, since a range of an empty object is refused, and some stores answer a range with all of it.
     let get = GetOptions {
@@ -1160,8 +1209,8 @@ fn open_object(
         chunk: chunk.into(),
         taken: 0,
     };
-    skip_skippable(&mut raw).map_err(|e| e.to_string())?;
-    let magic = raw.fill_buf().map_err(|e| e.to_string())?;
+    skip_skippable(&mut raw)?;
+    let magic = raw.fill_buf()?;
     hold(decoder_bytes(magic))?;
     Ok(if magic.starts_with(&[0x1f, 0x8b]) {
         Box::new(BufReader::new(crate::io::gzip::Inflating::new(
@@ -1201,35 +1250,59 @@ struct Shared {
     waiting: Mutex<Waiting>,
     /// Told when the reader takes a chunk or is gone.
     taken: Condvar,
+    /// Told when its object becomes the one read, or its reader is gone: a fetch waiting for room looks again.
+    changed: tokio::sync::Notify,
     /// The fetch found [`QUEUED`] bytes waiting and waited for the reader to take some.
     stalled: AtomicBool,
-    /// Whether its object is the one being read, which takes of the holdings' reserve where the room is spent.
+    /// Whether its object is the one being read, which takes of `reading` rather than `ahead`.
     current: AtomicBool,
-    /// What the objects its source fetches hold together.
-    holdings: Arc<Holdings>,
+    /// The room the objects its source fetches ahead share.
+    ahead: Arc<MemoryAccount>,
+    /// What the object being read takes of the sources' bank, above its reserve.
+    reading: Arc<MemoryAccount>,
 }
 
-#[derive(Default)]
 struct Waiting {
     /// The bytes of records sent and not yet taken.
     bytes: u64,
     /// The reader is dropped, so nothing more is taken.
     gone: bool,
-    /// What the fetch has taken of its source's holdings: what it holds, and the records it sent and are not yet
+    /// What the fetch took while its object was fetched ahead: what it holds, and the records it sent and are not yet
     /// taken.
-    counted: Counted,
-    /// Whether it holds the holdings' turn, which only the object being read takes.
-    turn: bool,
+    ahead: MemoryGrant,
+    /// What it took once its object was the one read.
+    reading: MemoryGrant,
+}
+
+impl Waiting {
+    fn held(&self) -> u64 {
+        (self.ahead.bytes() + self.reading.bytes()) as u64
+    }
+
+    /// Gives back `bytes` it holds, what it took ahead first, so the room ahead is free for the next fetch soonest.
+    fn give(&mut self, bytes: u64) {
+        let bytes = usize::try_from(bytes).expect("it gives back no more than it holds");
+        let ahead = bytes.min(self.ahead.bytes());
+        drop(self.ahead.split(ahead));
+        drop(self.reading.split(bytes - ahead));
+    }
 }
 
 impl Shared {
-    fn new(holdings: Arc<Holdings>) -> Shared {
+    fn new(ahead: Arc<MemoryAccount>, reading: Arc<MemoryAccount>) -> Shared {
         Shared {
-            waiting: Mutex::default(),
+            waiting: Mutex::new(Waiting {
+                bytes: 0,
+                gone: false,
+                ahead: ahead.grant(),
+                reading: reading.grant(),
+            }),
             taken: Condvar::default(),
+            changed: tokio::sync::Notify::new(),
             stalled: AtomicBool::default(),
             current: AtomicBool::default(),
-            holdings,
+            ahead,
+            reading,
         }
     }
 
@@ -1242,35 +1315,61 @@ impl Shared {
         self.waiting().bytes
     }
 
-    /// Takes `bytes` more of the holdings, waiting on `runtime` until they fit: while its object is fetched ahead, in
-    /// the room; once it is the one read, of the reserve too, which is sized for what that object holds at most
-    /// ([`READING`]). Err once its reader is gone.
-    fn hold(&self, bytes: u64, runtime: &tokio::runtime::Runtime) -> Result<(), String> {
-        // More than the room and the reserve could ever hold never fits.
+    /// Takes `bytes` more, waiting on `runtime` until they fit: while its object is fetched ahead, in the room ahead;
+    /// once it is the one read, of its reserve and what the sources' bank lends. Err once its reader is gone, or when
+    /// the object being read needs more than its source could ever hold.
+    fn hold(&self, bytes: u64, runtime: &tokio::runtime::Runtime) -> Result<(), Stop> {
         let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
-        if !self
-            .holdings
-            .could_hold(self.waiting().counted.total().saturating_add(bytes))
-        {
-            return Err(format!("it needs {bytes} bytes more than the source may hold"));
-        }
         loop {
-            let mut freed = std::pin::pin!(self.holdings.freed.notified());
+            // Enabled before it looks, so a change between the look and the wait still wakes it.
+            let mut changed = std::pin::pin!(self.changed.notified());
+            changed.as_mut().enable();
+            let mut freed = std::pin::pin!(self.reading.freed());
             freed.as_mut().enable();
-            let mut waiting = self.waiting();
-            if waiting.gone {
-                return Err(READER_GONE.to_string());
+            let current = self.current.load(Ordering::Relaxed);
+            if current {
+                // The object's one grant grows in place, under the lock its reader gives back through, so it keeps
+                // the bank's turn while it grows past its reserve: two objects read at once never split the bank
+                // between them and both wait.
+                {
+                    let mut waiting = self.waiting();
+                    if waiting.gone {
+                        return Err(Stop::ReaderGone);
+                    }
+                    if waiting.reading.try_grow(bytes).map_err(|e| Stop::from(e.to_string()))? {
+                        return Ok(());
+                    }
+                }
+                runtime.block_on(async {
+                    tokio::select! {
+                        () = freed.as_mut() => {}
+                        () = changed.as_mut() => {}
+                    }
+                });
+                continue;
             }
-            let Waiting { counted, turn, .. } = &mut *waiting;
-            let took = match self.current.load(Ordering::Relaxed) {
-                true => self.holdings.take(bytes, counted, turn),
-                false => self.holdings.take_shared(bytes, counted),
-            };
-            if took {
-                return Ok(());
+            if self.waiting().gone {
+                return Err(Stop::ReaderGone);
             }
-            drop(waiting);
-            runtime.block_on(freed);
+            let took = runtime.block_on(async {
+                tokio::select! {
+                    took = self.ahead.take(bytes) => Some(took),
+                    () = changed.as_mut() => None,
+                }
+            });
+            match took {
+                Some(Ok(grant)) => {
+                    let mut waiting = self.waiting();
+                    if waiting.gone {
+                        return Err(Stop::ReaderGone);
+                    }
+                    waiting.ahead.join(grant);
+                    return Ok(());
+                }
+                // More than the room ahead: it waits to be the one read.
+                Some(Err(_)) => runtime.block_on(changed),
+                None => {}
+            }
         }
     }
 
@@ -1279,24 +1378,22 @@ impl Shared {
         let mut waiting = self.waiting();
         // Once its reader is gone, everything it held is given back already.
         if !waiting.gone {
-            let part = waiting.counted.split_off(bytes as usize);
-            drop(waiting);
-            self.holdings.give(part);
+            waiting.give(bytes);
         }
     }
 
     /// Queues `bytes` of records it holds for the reader. Err once the reader is gone.
-    fn queue(&self, bytes: u64) -> Result<(), String> {
+    fn queue(&self, bytes: u64) -> Result<(), Stop> {
         let mut waiting = self.waiting();
         if waiting.gone {
-            return Err(READER_GONE.to_string());
+            return Err(Stop::ReaderGone);
         }
         waiting.bytes += bytes;
         Ok(())
     }
 
     /// Waits while [`QUEUED`] bytes of records wait for the reader. Err once it is gone.
-    fn wait_for_reader(&self) -> Result<(), String> {
+    fn wait_for_reader(&self) -> Result<(), Stop> {
         let mut waiting = self.waiting();
         if waiting.bytes >= QUEUED {
             self.stalled.store(true, Ordering::Relaxed);
@@ -1305,24 +1402,23 @@ impl Shared {
             waiting = self.taken.wait(waiting);
         }
         match waiting.gone {
-            true => Err(READER_GONE.to_string()),
+            true => Err(Stop::ReaderGone),
             false => Ok(()),
         }
     }
 
-    /// Its object is the one being read now, so it takes of the reserve where the room is spent.
+    /// Its object is the one being read now, so it takes of its reserve and the sources' bank.
     fn make_current(&self) {
         self.current.store(true, Ordering::Relaxed);
-        self.holdings.freed.notify_waiters();
+        self.changed.notify_waiters();
     }
 
     /// The reader took `bytes` of records it sent.
     fn take_queued(&self, bytes: u64) {
         let mut waiting = self.waiting();
         waiting.bytes -= bytes;
-        let part = waiting.counted.split_off(bytes as usize);
+        waiting.give(bytes);
         drop(waiting);
-        self.holdings.give(part);
         self.taken.notify_one();
     }
 
@@ -1332,26 +1428,20 @@ impl Shared {
         if waiting.gone {
             return;
         }
-        let held = waiting.counted.total() - waiting.bytes as usize;
-        let part = waiting.counted.split_off(held);
-        drop(waiting);
-        self.holdings.give(part);
+        let held = waiting.held() - waiting.bytes;
+        waiting.give(held);
     }
 
     /// Its reader is gone: everything it took is given back, what it queued dropped, and its fetch, should it wait for
-    /// the holdings or the reader, ends.
+    /// room or the reader, ends.
     fn forget(&self) {
         let mut waiting = self.waiting();
         waiting.gone = true;
         waiting.bytes = 0;
-        let counted = std::mem::take(&mut waiting.counted);
-        let turn = std::mem::take(&mut waiting.turn);
+        waiting.ahead = self.ahead.grant();
+        waiting.reading = self.reading.grant();
         drop(waiting);
-        self.holdings.give(counted);
-        if turn {
-            self.holdings.release();
-        }
-        self.holdings.freed.notify_waiters();
+        self.changed.notify_waiters();
         self.taken.notify_one();
     }
 }
@@ -1406,22 +1496,9 @@ fn decoder_bytes(magic: &[u8]) -> u64 {
     }
 }
 
-/// Why a hold made while reading was refused, carried through [`Read`] as itself, so the caller can tell it from a
-/// stream that does not decompress.
-#[derive(Debug)]
-pub(crate) struct Unheld(pub(crate) String);
-
-impl std::fmt::Display for Unheld {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for Unheld {}
-
 /// `raw`, zstd frames one after another, decoded one frame at a time. Before a frame that states a larger window than
 /// any before it is decoded, that window is taken of `hold`.
-pub(crate) fn zstd_frames<R: BufRead>(raw: R, hold: impl Fn(u64) -> Result<(), String>) -> impl Read {
+pub(crate) fn zstd_frames<R: BufRead>(raw: R, hold: impl Fn(u64) -> Result<(), Stop>) -> impl Read {
     ZstdFrames {
         frame: Some(Frame::Between(raw)),
         header: Vec::new(),
@@ -1449,7 +1526,7 @@ enum Frame<R: BufRead> {
     Within(zstd::stream::read::Decoder<'static, std::io::Chain<std::io::Cursor<Vec<u8>>, R>>),
 }
 
-impl<R: BufRead, H: Fn(u64) -> Result<(), String>> Read for ZstdFrames<R, H> {
+impl<R: BufRead, H: Fn(u64) -> Result<(), Stop>> Read for ZstdFrames<R, H> {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
         loop {
             let Some(frame) = self.frame.take() else {
@@ -1486,7 +1563,7 @@ impl<R: BufRead, H: Fn(u64) -> Result<(), String>> Read for ZstdFrames<R, H> {
     }
 }
 
-impl<R: BufRead, H: Fn(u64) -> Result<(), String>> ZstdFrames<R, H> {
+impl<R: BufRead, H: Fn(u64) -> Result<(), Stop>> ZstdFrames<R, H> {
     /// Takes the next frame's header from `raw` and holds its window. False once the object has ended.
     fn begin(&mut self, raw: &mut R) -> std::io::Result<bool> {
         fill_header(raw, &mut self.header)?;
@@ -1500,7 +1577,7 @@ impl<R: BufRead, H: Fn(u64) -> Result<(), String>> ZstdFrames<R, H> {
             false => 0,
         };
         if window > self.window {
-            (self.hold)(window - self.window).map_err(|why| std::io::Error::other(Unheld(why)))?;
+            (self.hold)(window - self.window).map_err(std::io::Error::other)?;
             self.window = window;
         }
         Ok(true)
@@ -1649,18 +1726,29 @@ mod tests {
     use super::*;
     use std::io::Write;
 
-    /// Fetches sharing one source's holdings, and the runtime they wait on.
-    fn fetches() -> (Arc<Holdings>, Arc<Shared>, Arc<Shared>, Arc<tokio::runtime::Runtime>) {
-        let holdings = Arc::new(Holdings::within(ROOM as usize, READING as usize));
+    /// What one source's fetches hold: the room ahead and the account of the object being read.
+    struct Accounts(Arc<MemoryAccount>, Arc<MemoryAccount>);
+
+    impl Accounts {
+        fn held(&self) -> u64 {
+            (self.0.held() + self.1.held()) as u64
+        }
+    }
+
+    /// Fetches of one source, whose object being read holds its reserve and nothing more, and the runtime they wait
+    /// on.
+    fn fetches() -> (Accounts, Arc<Shared>, Arc<Shared>, Arc<tokio::runtime::Runtime>) {
+        let room = MemoryBank::new(ROOM as usize).open(0);
+        let account = MemoryBank::new(0).open(reading(PAYLOAD_RESERVE) as usize);
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_time()
             .build()
             .unwrap();
         (
-            holdings.clone(),
-            Arc::new(Shared::new(holdings.clone())),
-            Arc::new(Shared::new(holdings)),
+            Accounts(room.clone(), account.clone()),
+            Arc::new(Shared::new(room.clone(), account.clone())),
+            Arc::new(Shared::new(room, account)),
             Arc::new(runtime),
         )
     }
@@ -1670,7 +1758,7 @@ mod tests {
 
     #[test]
     fn a_fetch_ahead_waits_for_room_until_its_object_is_read() {
-        let (holdings, first, second, runtime) = fetches();
+        let (accounts, first, second, runtime) = fetches();
         first.hold(ROOM - CHUNK, &runtime).unwrap();
         let waiter = {
             let (second, runtime) = (second.clone(), runtime.clone());
@@ -1680,19 +1768,15 @@ mod tests {
         assert!(!waiter.is_finished(), "a fetch ahead took more than the room");
         second.make_current();
         waiter.join().unwrap().unwrap();
-        assert_eq!(
-            holdings.held() as u64,
-            ROOM + CHUNK,
-            "the object read holds above the room"
-        );
+        assert_eq!(accounts.held(), ROOM + CHUNK, "the object read holds above the room");
         first.release();
         second.release();
-        assert_eq!(holdings.held(), 0);
+        assert_eq!(accounts.held(), 0);
     }
 
     #[test]
     fn a_fetch_ahead_waiting_for_room_ends_once_its_reader_is_gone() {
-        let (holdings, first, second, runtime) = fetches();
+        let (accounts, first, second, runtime) = fetches();
         first.hold(ROOM, &runtime).unwrap();
         first.waiting().bytes += ROOM;
         let waiter = {
@@ -1701,37 +1785,67 @@ mod tests {
         };
         std::thread::sleep(SETTLE);
         second.forget();
-        assert_eq!(waiter.join().unwrap(), Err(READER_GONE.to_string()));
+        assert_eq!(waiter.join().unwrap(), Err(Stop::ReaderGone));
         first.release();
-        assert_eq!(holdings.held() as u64, ROOM, "records queued are held until taken");
+        assert_eq!(accounts.held(), ROOM, "records queued are held until taken");
         first.forget();
-        assert_eq!(holdings.held(), 0, "what a reader never took is given back with it");
+        assert_eq!(accounts.held(), 0, "what a reader never took is given back with it");
+    }
+
+    /// Two sources each reading an object past its reserve: the first holds the bank's turn while it grows, so the
+    /// second waits holding only its reserve, and the first can finish. Taking each read as a grant of its own would
+    /// let the turn go between reads, and each could take half the bank and wait on the other.
+    #[test]
+    fn an_object_read_past_its_reserve_keeps_the_banks_turn_until_it_is_done() {
+        const RESERVE: usize = 10;
+        let bank = MemoryBank::new(2 * RESERVE + 100);
+        let room = MemoryBank::new(0).open(0);
+        let (a, b) = (bank.open(RESERVE), bank.open(RESERVE));
+        let first = Arc::new(Shared::new(room.clone(), a));
+        let second = Arc::new(Shared::new(room, b));
+        let runtime = Arc::new(tokio::runtime::Builder::new_current_thread().build().unwrap());
+        first.make_current();
+        second.make_current();
+        first.hold(RESERVE as u64 + 50, &runtime).unwrap();
+        second.hold(RESERVE as u64, &runtime).unwrap();
+        let waiter = {
+            let (second, runtime) = (second.clone(), runtime.clone());
+            std::thread::spawn(move || second.hold(1, &runtime))
+        };
+        std::thread::sleep(SETTLE);
+        assert!(!waiter.is_finished(), "the first object's read has the bank's turn");
+        first.hold(50, &runtime).unwrap();
+        assert_eq!(bank.lent(), 100, "the first object grew into the whole bank");
+        first.release();
+        waiter.join().unwrap().unwrap();
+        second.release();
+        assert_eq!(bank.lent(), 0);
     }
 
     #[test]
     fn a_fetch_that_could_never_hold_what_it_needs_ends() {
-        let (holdings, first, _, runtime) = fetches();
+        let (accounts, first, _, runtime) = fetches();
         first.make_current();
-        first.hold(READING, &runtime).unwrap();
+        first.hold(reading(PAYLOAD_RESERVE), &runtime).unwrap();
         assert!(first.hold(ROOM + 1, &runtime).is_err(), "it would wait forever");
         first.forget();
-        assert_eq!(holdings.held(), 0);
+        assert_eq!(accounts.held(), 0);
     }
 
     #[test]
     fn a_fetch_whose_reader_went_while_it_framed_gives_back_nothing_twice() {
-        let (holdings, first, _, runtime) = fetches();
+        let (accounts, first, _, runtime) = fetches();
         first.hold(CHUNK, &runtime).unwrap();
         first.forget();
         first.free(CHUNK);
-        assert_eq!(first.queue(1), Err(READER_GONE.to_string()));
+        assert_eq!(first.queue(1), Err(Stop::ReaderGone));
         first.release();
-        assert_eq!(holdings.held(), 0);
+        assert_eq!(accounts.held(), 0);
     }
 
     #[test]
     fn what_the_reader_takes_makes_room_for_a_fetch_ahead() {
-        let (holdings, first, second, runtime) = fetches();
+        let (accounts, first, second, runtime) = fetches();
         first.hold(ROOM, &runtime).unwrap();
         first.waiting().bytes += ROOM;
         let waiter = {
@@ -1742,7 +1856,7 @@ mod tests {
         assert!(!waiter.is_finished(), "a fetch ahead took more than the room");
         first.take_queued(CHUNK);
         waiter.join().unwrap().unwrap();
-        assert_eq!(holdings.held() as u64, ROOM);
+        assert_eq!(accounts.held(), ROOM);
     }
 
     #[test]
@@ -1954,22 +2068,32 @@ mod tests {
     /// The size of each batch `values` sends of `file`, each taken off the queue as soon as it is sent. Err says why the
     /// file is unreadable. Asserts that every batch sent is held, and that nothing is held once the fetch ends.
     fn avro_values(file: &[u8]) -> Result<Vec<u64>, String> {
-        let (holdings, shared, _, runtime) = fetches();
+        let (accounts, shared, _, runtime) = fetches();
         shared.make_current();
         let sizes = std::cell::RefCell::new(Vec::new());
         let send = |fetch: Fetch| {
             if let Fetch::Rows(_, size) = fetch {
                 shared.waiting().bytes += size as u64;
-                assert!(holdings.held() >= size, "a batch of {size} bytes was sent unheld");
+                assert!(
+                    accounts.held() >= size as u64,
+                    "a batch of {size} bytes was sent unheld"
+                );
                 shared.take_queued(size as u64);
                 sizes.borrow_mut().push(size as u64);
             }
             Ok(())
         };
-        let read = values(&mut &file[..], 1, MAX_RECORD_BYTES, &send, &shared, &runtime);
+        let read = values(
+            &mut &file[..],
+            SchemaId::new(1),
+            PAYLOAD_RESERVE,
+            &send,
+            &shared,
+            &runtime,
+        );
         shared.release();
-        assert_eq!(holdings.held(), 0, "what it held is given back");
-        read.map(|()| sizes.into_inner())
+        assert_eq!(accounts.held(), 0, "what it held is given back");
+        read.map(|()| sizes.into_inner()).map_err(|e| e.to_string())
     }
 
     #[test]
@@ -1991,37 +2115,25 @@ mod tests {
     /// How long a fetch is given to reach a hold it must wait on.
     const REACH: Duration = Duration::from_secs(10);
 
-    #[test]
-    fn an_avro_fetch_whose_reader_goes_while_it_waits_for_a_zstd_window_ends_without_an_error() {
-        let (holdings, first, second, runtime) = fetches();
-        // Room for the chunk, the block and its decoder, not for the block's 32 MiB window.
+    /// What a fetch of `file`, framed as `cutting` says, sent before its reader went while it waited for a zstd window
+    /// there is no room for, once it held more than `before`. Asserts that it waited, and that everything it held is
+    /// given back.
+    fn sent_once_the_reader_goes(file: Vec<u8>, cutting: Cutting, before: u64) -> Vec<Result<Fetch, String>> {
+        let (accounts, first, second, runtime) = fetches();
+        // Room for the chunk, a block and the decoder, not for a 32 MiB window.
         first.hold(ROOM - 2 * CHUNK, &runtime).unwrap();
-        let mut block = zstd::stream::write::Encoder::new(Vec::new(), 3).unwrap();
-        block.window_log(25).unwrap();
-        block.write_all(&[0; 1000]).unwrap();
-        let file = avro_file_of("zstandard", r#""long""#, 1000, &block.finish().unwrap());
         let store = Arc::new(object_store::memory::InMemory::new());
-        let path = Path::from("values.avro");
+        let path = Path::from("object");
         runtime
             .block_on(object_store::ObjectStoreExt::put(&*store, &path, file.into()))
             .unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let fetching = {
             let (second, runtime) = (second.clone(), runtime.clone());
-            std::thread::spawn(move || {
-                fetch(
-                    store,
-                    runtime,
-                    path,
-                    None,
-                    Cutting::Avro(1, MAX_RECORD_BYTES),
-                    &tx,
-                    second,
-                );
-            })
+            std::thread::spawn(move || fetch(store, runtime, path, None, cutting, &tx, second))
         };
         let deadline = Instant::now() + REACH;
-        while second.waiting().counted.total() as u64 <= CHUNK + ZSTD_DECODER {
+        while second.waiting().held() <= before {
             assert!(Instant::now() < deadline, "the fetch never reached the window");
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -2029,14 +2141,45 @@ mod tests {
         assert!(!fetching.is_finished(), "the fetch took a window there is no room for");
         second.forget();
         fetching.join().unwrap();
-        // The fetch sends the schema before its first block, then nothing: no error, and no end.
-        let sent: Vec<_> = rx.try_iter().collect();
+        first.release();
+        assert_eq!(accounts.held(), 0);
+        rx.try_iter().collect()
+    }
+
+    /// `data` compressed as one zstd frame that states a 32 MiB window.
+    fn zstd_with_a_large_window(data: &[u8]) -> Vec<u8> {
+        let mut frame = zstd::stream::write::Encoder::new(Vec::new(), 3).unwrap();
+        frame.window_log(25).unwrap();
+        frame.write_all(data).unwrap();
+        frame.finish().unwrap()
+    }
+
+    #[test]
+    fn an_avro_fetch_whose_reader_goes_while_it_waits_for_a_zstd_window_ends_without_an_error() {
+        let block = zstd_with_a_large_window(&[0; 1000]);
+        let file = avro_file_of("zstandard", r#""long""#, 1000, &block);
+        let sent = sent_once_the_reader_goes(
+            file,
+            Cutting::Avro(SchemaId::new(1), PAYLOAD_RESERVE),
+            CHUNK + ZSTD_DECODER,
+        );
+        // The fetch sends nothing: no error, and no end.
         assert!(
-            matches!(sent[..], [Ok(Fetch::Schema(_))]),
+            sent.is_empty(),
             "a fetch whose reader had gone sent {:?}",
             sent.iter().map(|f| f.as_ref().map(|_| ())).collect::<Vec<_>>()
         );
-        first.release();
-        assert_eq!(holdings.held(), 0);
+    }
+
+    #[test]
+    fn a_zstd_object_whose_reader_goes_while_it_waits_for_its_window_ends_without_an_error() {
+        let file = zstd_with_a_large_window(b"a\nb\n");
+        let framer = Framer::refusing(Framing::Lines, 1024);
+        let sent = sent_once_the_reader_goes(file, Cutting::Frames(framer), CHUNK);
+        assert!(
+            sent.is_empty(),
+            "a fetch whose reader had gone sent {:?}",
+            sent.iter().map(|f| f.as_ref().map(|_| ())).collect::<Vec<_>>()
+        );
     }
 }

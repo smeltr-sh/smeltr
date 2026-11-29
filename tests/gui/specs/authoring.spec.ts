@@ -299,10 +299,15 @@ test('A1: a viewer captures a deployed source from the map and downloads it', as
   await expect(captured.getByRole('button', { name: 'Save sample' })).toHaveCount(0);
   await expect(captured.getByLabel('Save as')).toHaveCount(0);
 
-  const { events } = await api.get('/api/security-events');
-  expect(
-    events.map((e: { action: string; target: string }) => `${e.action} ${e.target}`),
-  ).toContain('capture-start default: source own-metrics as deployed');
+  // The leader writes its own logs into its store about once a second.
+  const recorded = async () => {
+    const { rows } = await api.get('/api/logs?class=api&type=recorded&typeExact=true&limit=1000');
+    return rows.map((row: { fields: [string, { value: unknown }][] }) => {
+      const field = Object.fromEntries(row.fields.map(([name, { value }]) => [name, value]));
+      return `${field.action} ${field.subject}`;
+    });
+  };
+  await expect.poll(recorded).toContain('capture-start default: source own-metrics as deployed');
   await captured.getByRole('button', { name: 'Use these records' }).click();
   await expect(captured).toBeHidden();
 

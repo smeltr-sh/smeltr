@@ -102,7 +102,14 @@ fn http(listen: SocketAddr) -> SourceConfig {
 fn tapped(config: SourceConfig, secrets: &HeldSecrets) -> (Box<dyn Source>, Arc<Kept>) {
     let registry = Arc::new(smeltr::metrics::Metrics::new());
     let subjects = Arc::new(smeltr::metrics::Subjects::default());
-    let mut source = build_source(&config, &registry, &subjects, secrets, None).expect("opens");
+    let mut source = build_source(
+        &config,
+        &registry,
+        &subjects,
+        secrets,
+        &smeltr::memory_bank::MemoryBank::new(0),
+    )
+    .expect("opens");
     let kept = Arc::new(Kept::default());
     source.tap_raw(kept.clone());
     (source, kept)

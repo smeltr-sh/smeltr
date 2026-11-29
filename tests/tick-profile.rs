@@ -1,7 +1,6 @@
 //! Where a batch's wall clock goes: polling the broker, running the
-//! pipeline, handing the result to the destination. Drives a real
-//! `runtime::Worker` over a real Kafka source and destination through
-//! `Worker::tick`, and reads the `smeltr_tick_*` phase counters the
+//! pipeline, handing the result to the destination. Drives
+//! `harness::tick::TickDriver` over a real Kafka source and destination, and reads the `smeltr_tick_*` phase counters the
 //! runtime records.
 //!
 //! Needs a broker (`KAFKA_TEST_BROKERS`) and skips otherwise. It prints a
@@ -17,12 +16,14 @@ use smeltr::core::id::DestId;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::harness::tick::TickDriver;
 use smeltr::core::buffer::MemoryBudget;
 use smeltr::io::kafka::{KafkaDestination, KafkaSource};
 use smeltr::io::settings::{DestinationConfig, DestinationKind, KafkaDestinationConfig};
 use smeltr::io::{Destination, OutgoingRecord, OwnedRecord};
 use smeltr::metrics::{MetricValue, Metrics, MetricsHandle};
-use smeltr::runtime::{DestinationTarget, Worker};
+use smeltr::runtime::DestinationTarget;
+use smeltr::runtime::egress::Egress;
 use std::borrow::Cow;
 
 /// A destination reports librdkafka's statistics through a handle; these tests do not read them.
@@ -30,6 +31,8 @@ fn kafka_metrics() -> smeltr::metrics::MetricsHandle {
     smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "test")
 }
 
+mod certs;
+mod harness;
 mod live;
 
 fn live_brokers(test_name: &str) -> Option<String> {
@@ -199,14 +202,14 @@ impl Gate {
         }
     }
 
-    fn wait(&self, worker: &mut Worker) {
+    fn wait(&self, worker: &mut TickDriver) {
         use std::sync::atomic::Ordering;
         self.warmed.fetch_add(1, Ordering::SeqCst);
         while self.warmed.load(Ordering::SeqCst) < self.members {
             // The timeout is how late a member can see the last one arrive, and so how far apart the timed runs
             // can start. librdkafka counts whole milliseconds: less than one does not block, and the loop spins.
             worker
-                .reader
+                .reader()
                 .source
                 .keep_membership(Duration::from_millis(1))
                 .expect("keep membership");
@@ -231,26 +234,35 @@ fn run_bundle(bundle: &str, rows: usize, max_rows: usize, gate: Option<&Gate>) -
     )
     .expect("consumer");
 
-    let destinations = system
+    // Each destination behind an egress queue, as a worker deploys it; kept until the profile ends.
+    let metrics = MetricsHandle::new(Arc::new(Metrics::new()), "profile");
+    let mut egresses: Vec<Egress> = system
         .topology
         .destinations
         .iter()
-        .map(|d| DestinationTarget {
+        .map(|d| {
+            let destination = smeltr::io::build_destination(d, metrics.clone(), &Default::default(), None);
+            Egress::start(
+                d.id,
+                &d.name,
+                destination.expect("destination"),
+                Duration::from_secs(30),
+                1 << 30,
+                metrics.clone(),
+            )
+        })
+        .collect();
+    let destinations = (system.topology.destinations.iter().zip(&mut egresses))
+        .map(|(d, egress)| DestinationTarget {
             id: d.id,
             name: d.name.clone(),
-            destination: smeltr::io::build_destination(
-                d,
-                smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "profile"),
-                &Default::default(),
-                None,
-            )
-            .expect("destination"),
+            destination: Box::new(egress.handle()),
             on_reject: d.on_reject.clone(),
             placement: d.kind.placement(),
         })
         .collect();
 
-    let mut worker = Worker::new(
+    let mut worker = TickDriver::new(
         system.topology.sources[0].id,
         Box::new(source),
         topology,

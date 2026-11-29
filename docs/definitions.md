@@ -64,6 +64,14 @@ The five stages a batch passes through, as [runtime stages](architecture/runtime
 | slice | A run of a batch's records that transform works on at one time, sized to fit a thread's cache. Only transform knows of slices. |
 | delivery unit | The payloads one batch makes for one destination. What egress queues and retries. |
 
+## Memory
+
+| name | what it is |
+|---|---|
+| memory bank | The memory that one stage's sources or queues share: one bank for sources, one for egress queues. A worker sizes each bank to the memory it may use when a deployment starts. Each source or queue borrows only from its own stage's bank, so a source waits only on its reader and a queue only on its destination. |
+| memory account | What one source or one destination's egress queue holds: its reserve, plus whatever it borrows from its stage's memory bank. It waits when the bank has no room. A source gives its bytes back once its reader takes them, and a queue once its destination acknowledges them. |
+| reserve | The bytes a memory account keeps for its source or queue alone, whatever the others hold, so that it can always take one payload. A source's reserve is the largest payload every worker takes, and a larger payload borrows the rest from the bank. |
+
 ## Formats
 
 | name | what it is |
@@ -89,6 +97,7 @@ Each of these has been used for something above. The name on the right is the on
 | serialize | encode |
 | encoding, for UTF-8 and the like | text encoding |
 | unit | delivery unit |
+| holdings, lend, queue pool, pool, for memory a stage shares | memory bank, or memory account for what one source or queue holds. |
 
 ## The processing model in these terms
 

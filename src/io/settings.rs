@@ -125,6 +125,16 @@ impl SourceKind {
         }
     }
 
+    /// The writers' schemas its payloads name, where it reads them as Avro: shared by the source and transform.
+    pub fn avro_writers(&self) -> Option<std::sync::Arc<crate::io::avro::Writers>> {
+        let avro = match self {
+            SourceKind::Kafka(k) => k.avro.as_ref(),
+            SourceKind::Objects(o) => o.avro.as_ref(),
+            _ => None,
+        };
+        avro.map(|a| a.writers.clone())
+    }
+
     /// The address a receiver listens on: every worker of the group binds it, and its supervisor holds it across a
     /// deploy. `None` for a kind that reaches out.
     pub fn listens(&self) -> Option<Listen> {
@@ -215,9 +225,10 @@ pub struct AvroRead {
     /// Where a stream's payloads are Confluent-framed: the registry holding each writer's schema. `None` for an
     /// object, a container file holding its own.
     pub(crate) registry: Option<SchemaRegistry>,
-    /// What a record carries: the record each payload is read into, and its source's `__source` fields but its
-    /// bytes.
+    /// What a record carries: the record each payload is read into, and its source's `__source` fields.
     pub meta: SourceMeta,
+    /// The writers' schemas the source has met, which transform decodes its payloads with.
+    pub writers: std::sync::Arc<crate::io::avro::Writers>,
 }
 
 /// Operator-supplied librdkafka properties, already split by whether the value is a credential. `credentials` maps a

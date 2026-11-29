@@ -176,10 +176,12 @@ per retry; what a loop refuses it reports once with a count. A call site
 names a literal class and type with one constant sentence, and what varies
 rides in fields: `subject` names the thing the line is about, `error` carries
 what failed. Every refused answer the leader gives is logged by the layer
-that shapes it, and every audit row by the store that writes it, so neither
-depends on the handler remembering to. Every request a person or a key
-makes that changes something leaves a record of who made it: an audit row, or
-a commit signed for them. One that left neither is recorded by the gate, under
+that shapes it, and every security event by the store, once the change it
+records has committed, so neither depends on the handler remembering to. A
+security event is a `recorded` line of class `api`, and nothing else holds
+it. Every request a person
+or a key makes that changes something leaves a record of who made it: a
+security event, or a commit signed for them. One that left neither is recorded by the gate, under
 the method and path it came by, and logged at warn, so the handler that forgot
 is found. Every request and its answer are logged at trace, with who asked, the
 status and how long it took, and never a body.

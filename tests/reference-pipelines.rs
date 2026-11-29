@@ -3,6 +3,8 @@
 //! pipeline that produces the wrong document measures nothing, so the
 //! mapping checks run with the ordinary tests.
 
+mod certs;
+mod harness;
 mod panos;
 mod reference;
 

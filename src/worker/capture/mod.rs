@@ -26,9 +26,56 @@ pub(crate) mod tests {
 
     use crate::config_file::KafkaSourceDto;
     use crate::config_file::{SourceDto, SourceKindDto};
+    use crate::core::buffer::BufferPool;
     use crate::core::column::DataType;
     use crate::heartbeat::{CaptureBatch, CaptureColumn, CaptureInvitation};
-    use crate::io::SourceRecord;
+    use crate::io::{DecodedBatch, SourceRecord};
+    use crate::plan::fields::SourceMeta;
+
+    use super::rows::{noted_by_row, source_row};
+    use super::session::{Admitted, Captures, Filter};
+    use crate::heartbeat::CapturedRow;
+
+    /// Runs `read` over `records` decoded as those of a Kafka source named `orders`, each with its text of `text`.
+    pub(crate) fn decoded<T>(records: &[SourceRecord], text: &[&str], read: impl FnOnce(&DecodedBatch) -> T) -> T {
+        let mut pool = BufferPool::new();
+        let decoded = SourceMeta::KAFKA.decode(records, Some(text), None, Some("orders"), &mut pool);
+        let out = read(&decoded);
+        decoded.batch.reclaim(&mut pool);
+        out
+    }
+
+    pub(crate) fn offer(captures: &Captures, admitted: &Admitted, records: &[SourceRecord], text: &[&str]) {
+        decoded(records, text, |decoded| {
+            captures.offer(admitted, records, &SourceMeta::KAFKA, decoded)
+        })
+    }
+
+    pub(crate) fn tap(captures: &Captures, records: &[SourceRecord], text: &[&str]) {
+        decoded(records, text, |decoded| {
+            captures.tap("orders", records, &SourceMeta::KAFKA, decoded)
+        })
+    }
+
+    pub(crate) fn kept(filter: &Filter, records: &[SourceRecord], text: &[&str]) -> Vec<bool> {
+        decoded(records, text, |decoded| filter.keeps(decoded))
+    }
+
+    /// The first of `records` as `source_row` shows it, with no `__source` object.
+    pub(crate) fn first_row(meta: &SourceMeta, records: &[SourceRecord]) -> CapturedRow {
+        let mut pool = BufferPool::new();
+        let writers = Arc::default();
+        let decoded = meta.decode(records, None::<&[&str]>, Some(&writers), None, &mut pool);
+        let row = source_row(
+            meta,
+            &decoded,
+            0,
+            &crate::io::SourceFields::new(),
+            &noted_by_row(&decoded)[0],
+        );
+        decoded.batch.reclaim(&mut pool);
+        row
+    }
 
     pub(crate) fn kafka_source(id: &str) -> SourceDto {
         SourceDto {

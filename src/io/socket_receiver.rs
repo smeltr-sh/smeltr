@@ -31,9 +31,9 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 use super::framing::{Framed, Framer, Framing, Malformed, Truncations};
-use super::holdings::Counted;
 use super::receiver::{Closed, Connection, Cutter, Held, STREAM_STEP};
 use crate::io::settings::SocketReceiverConfig;
+use crate::memory_bank::MemoryGrant;
 
 /// How much one read of the socket takes.
 const READ_STEP: usize = 64 * 1024;
@@ -163,7 +163,7 @@ impl Handler {
     async fn read<R, A, F>(&self, mut reader: R, remote: &str, mut admit: A, held: &mut Held) -> End
     where
         R: AsyncRead + Unpin,
-        A: FnMut(Framed, Counted) -> F,
+        A: FnMut(Framed, MemoryGrant) -> F,
         F: Future<Output = Result<(), Closed>>,
     {
         let mut framer = Framer::new(self.framing.clone(), self.max_message_bytes);
@@ -279,8 +279,8 @@ mod tests {
             .read(
                 receiver,
                 "127.0.0.1",
-                |framed: Framed, bytes: Counted| {
-                    admitted.push((framed.strings(), bytes.total()));
+                |framed: Framed, bytes: MemoryGrant| {
+                    admitted.push((framed.strings(), bytes.bytes()));
                     async { Ok(()) }
                 },
                 &mut Held::alone(),

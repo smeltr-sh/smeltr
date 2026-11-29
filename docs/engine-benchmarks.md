@@ -67,7 +67,8 @@ its name, and its transports and settings in `tests/engines/mod.rs`.
   Each engine uses its own Kafka client, with a consumer thread for each hyperthread where it has them, the producer
   batching as the client batches by default, every write acknowledged by the broker, and no transactions. Logstash's
   producer is told to batch as librdkafka does, up to a megabyte waiting up to 5 ms, since by default it waits for no
-  batch to fill.
+  batch to fill. Every producer, the harness's and each engine's, compresses its batches with zstd at level 3, which
+  is the Java clients' own level: Logstash's and NiFi's Kafka outputs offer the codec but not its level.
 
 ## Pipelines
 
@@ -171,6 +172,8 @@ The engines are built differently, and some of the difference cannot be set away
 
 - **records/s** is input records a second, the median of the rounds. **Spread** is the fastest round minus the
   slowest, divided by the median.
+- **Input MB/s** is records/s times the mean size in bytes of the input's records before parsing, in MB of 10^6
+  bytes.
 - **records/s per thread used** divides by the hardware threads the container used, as its cgroup counts them.
 - **Peak memory** is the most the container held, page cache included, as its cgroup counts it.
 - **Service cores** is what the service at the other end used: the Kafka broker, or the object store. Near the number

@@ -48,7 +48,7 @@ impl<Store, Access: AccessDto, Queue: QueueDto<Store, Access>> SourceSpec for Ob
                 dto: &self.framing,
                 default: FramingDto::Lines,
                 id: &s.id,
-                max: MAX_RECORD_BYTES,
+                max: PAYLOAD_RESERVE,
                 unit: "record",
             },
             errors,

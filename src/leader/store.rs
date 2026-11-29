@@ -297,7 +297,7 @@ pub struct SecurityEvent {
     pub(crate) recorded: Recorded,
 }
 
-/// Whether what one request did has been recorded: an audit row written, or a commit signed, for its [`Actor`].
+/// Whether what one request did has been recorded: a security event logged, or a commit signed, for its [`Actor`].
 /// The gate arms it for each request it admits and reads it once the handler has answered, so a change that
 /// records nothing is caught where every request passes rather than in each handler. Every clone of the request's
 /// actor shares it, onto whatever thread the work runs. An actor no request made carries none.
@@ -331,7 +331,7 @@ impl Recorded {
 /// what the commit says is who wrote it, as they were called then.
 #[derive(Clone, Debug)]
 pub struct Actor {
-    /// A user id, or one of the reserved ids below. What an audit row is keyed by.
+    /// A user id, or one of the reserved ids below. What a security event names.
     pub id: String,
     pub display_name: String,
     /// The request this actor made, when a request made it.

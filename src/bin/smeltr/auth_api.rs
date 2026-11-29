@@ -320,7 +320,7 @@ pub async fn login(
         .into_response()
 }
 
-/// Text a caller chose, short enough for a log line or an audit row, so a flood of such text cannot fill a disk.
+/// Text a caller chose, short enough for a log line, so a flood of such text cannot fill a disk.
 ///
 /// Text as short as a username is kept as it is. Anything longer is cut at a character boundary and marked, so a
 /// reader can tell "this account exists and the password was wrong" from "somebody is sending rubbish" without

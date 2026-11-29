@@ -25,14 +25,16 @@ use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 use serde_json::{Map, Value, json};
 use smeltr::config_file::load_str;
 use smeltr::format::encoding::Encoding;
+use smeltr::io::PAYLOAD_RESERVE;
 use smeltr::io::framing::Framing;
 use smeltr::io::framing::{ByteOrder, Counts, LengthPrefix};
 use smeltr::io::line_breaker::LineBreaker;
-use smeltr::io::object_source::{MAX_RECORD_BYTES, Message, ObjectRef, ObjectSource, Queue};
+use smeltr::io::object_source::{Message, ObjectRef, ObjectSource, Queue};
 use smeltr::io::settings::{
     AfterCommit, ListPlace, ListStart, ObjectQueue, ObjectSourceConfig, SecretRef, SourceConfig, SourceKind,
 };
 use smeltr::io::{CommitMap, IoError, Source, SourceRecord, TopicPartition};
+use smeltr::memory_bank::MemoryBank;
 
 use crate::harness::destination::{self, loads};
 use crate::harness::fuzz::{self, Coverage, Rng};
@@ -1510,12 +1512,21 @@ fn commit(source: &mut dyn Source, records: &[SourceRecord]) -> Result<(), Strin
 /// An Avro record is its record object as JSON, whose keys `serde_json` writes in order.
 fn check_records(c: &ObjectSourceConfig, records: &[SourceRecord], objects: &[Object]) -> Result<(), String> {
     let mut got: BTreeMap<String, Vec<(i32, i64, Vec<u8>)>> = BTreeMap::new();
-    for r in records {
-        let bytes = match &c.avro {
-            Some(avro) => {
-                let json = avro.meta.record_json(r, "");
+    // Decoded as transform decodes them.
+    let mut pool = smeltr::core::buffer::BufferPool::new();
+    let decoded = (c.avro.as_ref()).map(|avro| {
+        let batch = (avro.meta).decode(records, None::<&[&str]>, Some(&avro.writers), None, &mut pool);
+        let json: Vec<Vec<u8>> = (0..records.len())
+            .map(|row| batch.record_json(&avro.meta, row))
+            .collect();
+        batch.batch.reclaim(&mut pool);
+        json
+    });
+    for (row, r) in records.iter().enumerate() {
+        let bytes = match &decoded {
+            Some(json) => {
                 let value: Value =
-                    serde_json::from_slice(&json).map_err(|e| format!("a record that is no JSON: {e}"))?;
+                    serde_json::from_slice(&json[row]).map_err(|e| format!("a record that is no JSON: {e}"))?;
                 serde_json::to_vec(&value).unwrap()
             }
             None => r.bytes().ok_or("a record with no bytes")?.to_vec(),
@@ -1964,7 +1975,12 @@ fn offline_seed(seed: u64, reached: &mut Reached, runtime: &Arc<tokio::runtime::
 
     let (secrets, unheld) = held(&draw.source);
     match (
-        smeltr::io::object_source::open(c, config.tls.as_ref(), &secrets),
+        smeltr::io::object_source::open(
+            c,
+            config.tls.as_ref(),
+            &secrets,
+            &smeltr::memory_bank::MemoryBank::new(0),
+        ),
         unheld,
     ) {
         (Ok(_), false) => {}
@@ -2026,10 +2042,11 @@ fn offline_seed(seed: u64, reached: &mut Reached, runtime: &Arc<tokio::runtime::
                 runtime.clone(),
                 framing,
                 visibility,
-                MAX_RECORD_BYTES,
+                &MemoryBank::new(0),
+                PAYLOAD_RESERVE,
             )
             .map_err(|e| format!("no source: {e:?}"))?;
-            Ok(Box::new(reading(source, avro.as_ref())?) as Box<dyn Source>)
+            Ok(Box::new(reading(source, avro.as_ref())) as Box<dyn Source>)
         };
         let backend = Backend {
             stores,
@@ -2054,20 +2071,19 @@ fn in_memory(
         runtime.clone(),
         c.framing.clone(),
         c.visibility,
-        MAX_RECORD_BYTES,
+        &MemoryBank::new(0),
+        PAYLOAD_RESERVE,
     )
     .map_err(|e| format!("no source: {e:?}"))?;
-    Ok(Box::new(reading(source, c.avro.as_ref())?))
+    Ok(Box::new(reading(source, c.avro.as_ref())))
 }
 
 /// `source`, reading Avro where `avro` says, as `object_source::open` builds it.
-fn reading(source: ObjectSource, avro: Option<&smeltr::io::settings::AvroRead>) -> Result<ObjectSource, String> {
-    Ok(match avro {
-        Some(avro) => source.reading_avro(
-            smeltr::io::avro::AvroReader::new(avro, None, &Default::default()).map_err(|e| format!("{e:?}"))?,
-        ),
+fn reading(source: ObjectSource, avro: Option<&smeltr::io::settings::AvroRead>) -> ObjectSource {
+    match avro {
+        Some(_) => source.reading_avro(),
         None => source,
-    })
+    }
 }
 
 // -- the live fuzzers -------------------------------------------------------------------------------------------
@@ -2115,8 +2131,13 @@ fn live_fuzz(
         let (secrets, _) = held(&draw.source);
         let stores = live_stores(c, &secrets, &runtime, &made.buckets).map_err(|e| format!("{e:?}\n{json}"))?;
         let open = || {
-            smeltr::io::object_source::open(c, config.tls.as_ref(), &secrets)
-                .map_err(|e| format!("does not build: {e:?}"))
+            smeltr::io::object_source::open(
+                c,
+                config.tls.as_ref(),
+                &secrets,
+                &smeltr::memory_bank::MemoryBank::new(0),
+            )
+            .map_err(|e| format!("does not build: {e:?}"))
         };
         let backend = Backend {
             stores,
