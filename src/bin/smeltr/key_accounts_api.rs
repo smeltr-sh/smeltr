@@ -16,7 +16,7 @@ use smeltr::leader::store::{Actor, ApiKeyRecord, NewApiKey, NewKeyAccount};
 use smeltr::leader::warnings::now_millis;
 use smeltr::leader::{accounts, auth as tokens};
 
-use crate::accounts_api::{account_error, current_account, display_name, known_roles, store_call};
+use crate::accounts_api::{account_error, current_account, display_name, known_roles, store_call, unprintable};
 use crate::gate::{Auth, refuse};
 
 /// The longest key label, in characters: room for what the key is for, and no more.
@@ -106,19 +106,10 @@ pub async fn create_key(
     Path(id): Path<String>,
     Json(request): Json<CreateKeyRequest>,
 ) -> Response {
-    let label = request.label.trim().to_string();
-    if label.chars().count() > MAX_LABEL_CHARS {
-        return refuse(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            &format!("a key's label is at most {MAX_LABEL_CHARS} characters"),
-        );
-    }
-    if label.chars().any(char::is_control) {
-        return refuse(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "a key's label holds no control characters",
-        );
-    }
+    let label = match label(&request.label) {
+        Ok(label) => label,
+        Err(why) => return refuse(StatusCode::UNPROCESSABLE_ENTITY, &why),
+    };
     if request.expires_in_days == Some(0) {
         return refuse(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -189,9 +180,29 @@ pub async fn revoke_key(
     }
 }
 
+/// A key's label, checked. `Err` carries the sentence to answer with.
+fn label(raw: &str) -> Result<String, String> {
+    let label = raw.trim();
+    if label.chars().count() > MAX_LABEL_CHARS {
+        return Err(format!("a key's label is at most {MAX_LABEL_CHARS} characters"));
+    }
+    if label.chars().any(unprintable) {
+        return Err("a key's label holds no control or invisible characters".to_string());
+    }
+    Ok(label.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_key_label_holds_only_what_shows() {
+        assert_eq!(label("  nightly  ").unwrap(), "nightly");
+        for bad in ["a\nb", "a\u{202E}b", "a\u{200B}b"] {
+            assert!(label(bad).is_err(), "{bad:?}");
+        }
+    }
 
     #[test]
     fn a_key_label_names_only_itself() {
