@@ -30,7 +30,9 @@ pub mod held;
 mod memory;
 mod slot;
 // What the sizing guide states of how a deployment is sized (`website/src/lib/worker-sizing.json`).
-pub use memory::{BASELINE_BYTES, COLUMNAR_BYTES_PER_THREAD, LEAST_BATCH_BYTES, LEAST_COLUMNAR_BYTES, SENDER_BYTES};
+pub use memory::{
+    BASELINE_BYTES, COLUMNAR_BYTES_PER_THREAD, LEAST_BATCH_BYTES, LEAST_COLUMNAR_BYTES, SENDER_BYTES, sender_bytes,
+};
 pub mod metrics_endpoint;
 
 use crate::config_file::LoadedSystem;
@@ -1353,7 +1355,7 @@ fn deploy(
         let stage = match borrows(d) {
             Some(pool) => stage
                 .borrowing(pool.clone(), batch_bytes, memory::queue_charge(&d.kind))
-                .charging_senders(memory::SENDER_BYTES),
+                .charging_senders(memory::sender_bytes(&d.kind)),
             None => stage,
         };
         // Every destination but one that writes files is paced: up to its share of the pool when sized to the

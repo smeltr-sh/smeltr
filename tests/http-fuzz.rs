@@ -872,6 +872,7 @@ fn item(c: &HttpDestinationConfig, row: &OwnedRecord) -> Vec<u8> {
         (Payload::Bytes { .. }, RequestBody::Lines) => b64(&row.value).into_bytes(),
         (Payload::Bytes { .. }, RequestBody::JsonArray) => format!("\"{}\"", b64(&row.value)).into_bytes(),
         (_, RequestBody::Single) => row.value.clone(),
+        (Payload::Otlp { .. } | Payload::RemoteWrite, _) => unreachable!("an HTTP destination writes a record, text or bytes"),
     }
 }
 
@@ -916,6 +917,7 @@ fn row(
             }
             (v, Payload::Bytes { field: field.clone() })
         }
+        Payload::Otlp { .. } | Payload::RemoteWrite => unreachable!("an HTTP destination writes a record, text or bytes"),
     };
     OwnedRecord {
         value,
@@ -1138,6 +1140,7 @@ fn content_type(c: &HttpDestinationConfig) -> &'static str {
         (_, Payload::Text { .. }) => "text/plain; charset=utf-8",
         (RequestBody::Single, Payload::Bytes { .. }) => "application/octet-stream",
         (RequestBody::Lines, Payload::Bytes { .. }) => "text/plain",
+        (_, Payload::Otlp { .. } | Payload::RemoteWrite) => unreachable!("an HTTP destination writes a record, text or bytes"),
     }
 }
 

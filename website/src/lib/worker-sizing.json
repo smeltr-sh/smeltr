@@ -102,10 +102,10 @@
     {
       "id": "senders",
       "part": "Senders",
-      "kinds": ["elasticsearch", "splunkHec", "http", "logAnalytics", "otlp"],
+      "kinds": ["elasticsearch", "splunkHec", "http", "logAnalytics", "otlp", "prometheus"],
       "least": "6 MiB",
       "each": "request it starts sending at once, `inFlight`",
-      "what": "Each request on its way, with its connection."
+      "what": "Each request on its way: its connection, and three or four copies of the request, each up to `maxRequestBytes` (`maxBulkBytes` for Elasticsearch)."
     },
     {
       "id": "objectBuffer",

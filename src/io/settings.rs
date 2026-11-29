@@ -420,11 +420,11 @@ impl DestinationKind {
                 ObjectFormat::Text { field } => Payload::Text { field: field.clone() },
                 ObjectFormat::Bytes { field, .. } => Payload::Bytes { field: field.clone() },
             },
-            DestinationKind::Prometheus(_)
-            | DestinationKind::LogAnalytics(_)
-            | DestinationKind::Otlp(_)
-            | DestinationKind::Iceberg(_)
-            | DestinationKind::Delta(_) => Payload::Record,
+            DestinationKind::Prometheus(_) => Payload::RemoteWrite,
+            DestinationKind::Otlp(c) => Payload::Otlp { signal: c.signal },
+            DestinationKind::LogAnalytics(_) | DestinationKind::Iceberg(_) | DestinationKind::Delta(_) => {
+                Payload::Record
+            }
         }
     }
 

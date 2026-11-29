@@ -1209,6 +1209,9 @@ impl Transform {
                             Payload::Record => row.bytes.as_slice().into(),
                             Payload::Text { field } => text_of(fields, &row.texts, field)?.as_bytes().into(),
                             Payload::Bytes { field } => field_bytes(&**field)?,
+                            Payload::Otlp { .. } | Payload::RemoteWrite => {
+                                row.fields_as(p)?.as_ref().ok()?.as_slice().into()
+                            }
                         };
                         Some((p.clone(), form))
                     })
@@ -1223,6 +1226,11 @@ impl Transform {
                     },
                     Payload::Bytes { field } => match field_bytes(&**field) {
                         Some(bytes) => (bytes.to_vec(), None),
+                        None => (Vec::new(), Some(crate::io::no_form(payload))),
+                    },
+                    Payload::Otlp { .. } | Payload::RemoteWrite => match row.fields_as(payload) {
+                        Some(Ok(bytes)) => (bytes.clone(), None),
+                        Some(Err(why)) => (Vec::new(), Some(why.clone())),
                         None => (Vec::new(), Some(crate::io::no_form(payload))),
                     },
                 };
@@ -1440,8 +1448,8 @@ impl Transform {
             };
             for (i, (&(_, record), text)) in records.iter().zip(&text).enumerate() {
                 let (value, unfit) = match source_form(&payload, &lane.meta, record, text) {
-                    Some(value) => (value, None),
-                    None => (Vec::new(), Some(crate::io::no_form(&payload))),
+                    Ok(value) => (value, None),
+                    Err(why) => (Vec::new(), Some(why)),
                 };
                 out.push(
                     to,
@@ -1451,7 +1459,7 @@ impl Transform {
                         unfit,
                         kept: kept
                             .iter()
-                            .filter_map(|p| Some((p.clone(), source_form(p, &lane.meta, record, text)?.into())))
+                            .filter_map(|p| Some((p.clone(), source_form(p, &lane.meta, record, text).ok()?.into())))
                             .collect(),
                         columns: chunk.clone().map(|chunk| Columns { chunk, row: i as u32 }),
                         ..OwnedRecord::default()

@@ -59,7 +59,8 @@
           "When a destination has no room, a batch's records wait with their pipelines' output, then go only to the destinations still owed them, without running the pipelines again.",
           "A Prometheus remote_write 2.0 destination takes a 202 answer without counts as delivered, rather than stalling.",
           "An object source holds at most about 365 MiB of what it reads ahead, its decompressors included, where it could hold about 1.8 GiB, so many large compressed objects no longer exceed the worker's memory.",
-          "An object source reads every frame of an lz4 object, where it read only the first, and skips skippable frames. It reads legacy lz4 objects, as `lz4 -l` writes them, and lz4 or zstd objects that start with a skippable frame, which it read as raw bytes."
+          "An object source reads every frame of an lz4 object, where it read only the first, and skips skippable frames. It reads legacy lz4 objects, as `lz4 -l` writes them, and lz4 or zstd objects that start with a skippable frame, which it read as raw bytes.",
+          "An HTTP, Log Analytics, Elasticsearch or Splunk HEC destination counts what each of its requests holds on the way, three or four times `maxRequestBytes` (`maxBulkBytes` for Elasticsearch), where it counted a fixed 6 MiB, so large requests no longer take a worker past its memory limit. A worker sized to its memory sends fewer such requests at once."
         ]
       },
       {

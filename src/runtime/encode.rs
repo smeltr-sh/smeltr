@@ -102,9 +102,17 @@ pub(crate) struct EncodedRecord {
     pub(crate) origin: u32,
     /// The row as columns, where a destination it is bound for, or a DLQ down a chain from one, writes them.
     pub(crate) columns: Option<Columns>,
+    /// The row encoded in each format with its own fields that a destination it is bound for, or a DLQ down a chain
+    /// from one, writes, or why that format cannot hold it.
+    pub(crate) fields: Vec<(Payload, Result<Vec<u8>, String>)>,
 }
 
 impl EncodedRecord {
+    /// The row encoded as `payload`, a format with its own fields, or why that format cannot hold it.
+    pub(crate) fn fields_as(&self, payload: &Payload) -> Option<&Result<Vec<u8>, String>> {
+        self.fields.iter().find(|(p, _)| p == payload).map(|(_, encoded)| encoded)
+    }
+
     /// The identity `dest` files this row under: the value of its own `id_field` where it names one, the pipeline's
     /// `__destination.id` where it does not.
     pub(crate) fn doc_id_for(&self, dest: DestId) -> Option<&str> {
@@ -176,13 +184,22 @@ pub(crate) fn decode_records<'a>(records: &'a [SourceRecord], meta: &SourceMeta)
 
 /// A record in the form `payload` names, for a row no pipeline made: what it read as it arrived, the document a
 /// pipeline with no steps would write for it, or one of that document's fields. `text` is a payload record's
-/// `_raw`. `None` for a field the record does not have.
-pub(crate) fn source_form(payload: &Payload, meta: &SourceMeta, record: &SourceRecord, text: &str) -> Option<Vec<u8>> {
-    match payload {
+/// `_raw`. `Err` says why there is none: a field the record does not have, or a record its format cannot hold.
+pub(crate) fn source_form(
+    payload: &Payload,
+    meta: &SourceMeta,
+    record: &SourceRecord,
+    text: &str,
+) -> Result<Vec<u8>, String> {
+    let form = match payload {
         Payload::Bytes { field } => meta.field_bytes(record, field),
         Payload::Record => Some(meta.record_json(record, text)),
         Payload::Text { field } => meta.record_text(record, text, field),
-    }
+        Payload::Otlp { .. } | Payload::RemoteWrite => {
+            return meta.record_fields(record, text, payload).expect("a format with its own fields");
+        }
+    };
+    form.ok_or_else(|| crate::io::no_form(payload))
 }
 
 /// Where a route's output goes: the route itself, and the destination config its rules can reach.
@@ -307,27 +324,39 @@ impl Columnar {
 }
 
 /// What a row bound for a set of destinations is read as there, or at a DLQ down a chain from there.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct Reads {
     json: bool,
     pub(crate) columns: bool,
     /// One of `Columnar::fields`.
     text: bool,
+    /// Each payload of a format with its own fields, once.
+    fields: Vec<Payload>,
 }
 
 impl RouteColumns<'_> {
     pub(crate) fn reads(&self, set: &[DestId], dlq_of: &HashMap<DestId, Vec<DestId>>) -> Reads {
         let chains = set.iter().flat_map(|d| dlq_of.get(d).into_iter().flatten());
-        let (mut json, mut columns, mut text) = (false, false, false);
+        let (mut json, mut columns, mut text, mut fields) = (false, false, false, Vec::new());
         for d in set.iter().chain(chains) {
             match self.topology.payload(*d) {
                 _ if self.dests.contains(d) => columns = self.schema.is_some(),
                 Payload::Record => json = true,
                 Payload::Text { .. } => text = true,
                 Payload::Bytes { .. } => {}
+                p @ (Payload::Otlp { .. } | Payload::RemoteWrite) => {
+                    if !fields.contains(&p) {
+                        fields.push(p);
+                    }
+                }
             }
         }
-        Reads { json, columns, text }
+        Reads {
+            json,
+            columns,
+            text,
+            fields,
+        }
     }
 }
 
@@ -490,6 +519,7 @@ pub(crate) fn run_and_encode(
             doc_id_by_dest: Vec::new(),
             origin: origin[row] as u32,
             columns: None,
+            fields: Vec::new(),
         };
         if by_rules {
             out.placements = plan
@@ -507,6 +537,12 @@ pub(crate) fn run_and_encode(
         if reads.text {
             out.texts = fields.iter().map(|f| encoder.text(f, row)).collect();
         }
+        out.fields = (reads.fields.iter())
+            .map(|p| {
+                let encoded = crate::io::encode_fields(p, encoder.row_value(row));
+                (p.clone(), encoded.expect("a format with its own fields"))
+            })
+            .collect();
         placed.push(out, row, reads.columns, watched, counted);
     }
     if let Some(Senders { tally, fields, first }) = ingest.senders {
@@ -697,6 +733,7 @@ impl Placed {
                         json: true,
                         columns: false,
                         text: false,
+                        fields: Vec::new(),
                     },
                 },
                 // A destination whose `id_field` names nothing this pipeline produces is not an error: the same

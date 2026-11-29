@@ -6,8 +6,9 @@ use prost::Message as _;
 
 use super::json::{self, Reader, each, fields};
 use super::rows;
+use crate::format::row_value::RowValue;
 use super::{
-    AnyValue, Cell, Cursor, Filed, InstrumentationScope, KeyValue, Nested, Resource, Row, Shape, id, int, micros, nest,
+    AnyValue, Cell, Cursor, Filed, InstrumentationScope, KeyValue, Resource, Row, Shape, id, int, micros,
     pairs, put_any, text, variant_of,
 };
 
@@ -161,31 +162,21 @@ fn row(log: LogRecord) -> Row {
     ])
 }
 
-/// The logs request of `resources`, each with its scopes, each with its log records.
-pub(super) fn request(resources: Nested<LogRecord>) -> Vec<u8> {
-    let resource_logs = nest(
-        resources,
-        |scope, log_records| ScopeLogs { scope, log_records },
-        |resource, scope_logs| ResourceLogs { resource, scope_logs },
-    );
-    ExportLogsServiceRequest { resource_logs }.encode_to_vec()
-}
-
 impl LogRecord {
     /// Reads field `key` of a row, as `SourceMeta::OTLP_LOGS` names it, where it is one of a log record's.
-    pub(super) fn field(&mut self, key: &str, r: &mut Reader) -> Result<bool, String> {
+    pub(super) fn field(&mut self, key: &str, v: RowValue) -> Result<bool, String> {
         match key {
-            "time" => self.time_unix_nano = rows::time(r, key)?,
-            "observedTime" => self.observed_time_unix_nano = rows::time(r, key)?,
-            "severityNumber" => self.severity_number = json::int(r, key)?,
-            "severityText" => self.severity_text = json::text(r, key)?,
-            "body" => self.body = Some(rows::any(r, key)?),
-            "attributes" => self.attributes = rows::attributes(r, key)?,
-            "traceId" => self.trace_id = rows::trace_id(r, key)?,
-            "spanId" => self.span_id = rows::span_id(r, key)?,
-            "flags" => self.flags = json::int(r, key)?,
-            "eventName" => self.event_name = json::text(r, key)?,
-            "droppedAttributesCount" => self.dropped_attributes_count = json::int(r, key)?,
+            "time" => self.time_unix_nano = rows::time(v, key)?,
+            "observedTime" => self.observed_time_unix_nano = rows::time(v, key)?,
+            "severityNumber" => self.severity_number = rows::int(v, key)?,
+            "severityText" => self.severity_text = rows::text(v, key)?,
+            "body" => self.body = Some(rows::any(v, key)?),
+            "attributes" => self.attributes = rows::attributes(v, key)?,
+            "traceId" => self.trace_id = rows::trace_id(v, key)?,
+            "spanId" => self.span_id = rows::span_id(v, key)?,
+            "flags" => self.flags = rows::int(v, key)?,
+            "eventName" => self.event_name = rows::text(v, key)?,
+            "droppedAttributesCount" => self.dropped_attributes_count = rows::int(v, key)?,
             _ => return Ok(false),
         }
         Ok(true)

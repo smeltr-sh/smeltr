@@ -343,7 +343,7 @@ mod tests {
 
     use crate::plan::config::{Answer, Payload};
 
-    use crate::plan::fields::SourceMeta;
+    use crate::plan::fields::{Signal, SourceMeta};
 
     use crate::config_file;
     use crate::runtime::encode::source_form;
@@ -598,7 +598,7 @@ mod tests {
         let fields = crate::io::SourceFields::new();
         let records = meta.read_table(&pasted_from(&[(&object, &fields)])).unwrap();
         let form =
-            |payload: Payload| source_form(&payload, &meta, &records[0], "").map(|v| String::from_utf8(v).unwrap());
+            |payload: Payload| source_form(&payload, &meta, &records[0], "").ok().map(|v| String::from_utf8(v).unwrap());
 
         assert_eq!(form(Payload::Record).as_deref(), Some(r#"{"id":7,"name":"a"}"#));
         assert_eq!(form(Payload::source_bytes()), None);
@@ -611,11 +611,16 @@ mod tests {
 
         let bytes = crate::io::SourceRecord::read(crate::io::RecordChunk::of_bytes(b"line"), 0, &fields);
         let raw = |payload: Payload| {
-            source_form(&payload, &SourceMeta::KAFKA, &bytes, "line").map(|v| String::from_utf8(v).unwrap())
+            source_form(&payload, &SourceMeta::KAFKA, &bytes, "line").ok().map(|v| String::from_utf8(v).unwrap())
         };
         assert_eq!(raw(Payload::Record).as_deref(), Some(r#"{"_raw":"line"}"#));
         assert_eq!(raw(Payload::source_bytes()).as_deref(), Some("line"));
         assert_eq!(raw(Payload::Text { field: "_raw".into() }).as_deref(), Some("line"));
+        // Encoded from its fields, it is what the format makes of `{_raw}`, or why it cannot.
+        let encoded = |payload: Payload| source_form(&payload, &SourceMeta::KAFKA, &bytes, "line");
+        assert!(encoded(Payload::Otlp { signal: Signal::Logs }).is_ok());
+        let refused = encoded(Payload::RemoteWrite).unwrap_err();
+        assert!(refused.contains("name"), "{refused}");
     }
 
     /// An unmatched record under block holds the rest of the sample as a pipeline block does.

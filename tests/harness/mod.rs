@@ -132,6 +132,14 @@ impl Env {
         run_to_json(plan, batch, &mut ctx)
     }
 
+    /// The rows transform hands a destination writing `payload`, a format with its own fields, of what `plan` makes.
+    pub fn run_payloads(&mut self, plan: &Plan, batch: &mut Batch, payload: &plan::config::Payload) -> Vec<io::OwnedRecord> {
+        let mut ctx = Ctx::new(&mut self.pool, &mut self.errors);
+        (smeltr::plan::output::run_to_payloads(plan, batch, &mut ctx, payload).into_iter())
+            .map(|encoded| handed(payload, encoded))
+            .collect()
+    }
+
     /// The same rows, parsed -- for asserting on fields rather than bytes.
     pub fn run_json(&mut self, plan: &Plan, batch: &mut Batch) -> Vec<serde_json::Value> {
         self.run(plan, batch).iter().map(|row| parsed(row)).collect()
@@ -180,6 +188,44 @@ pub fn raw_batch(plan: &Plan, texts: &[&str], pool: &mut BufferPool) -> Batch {
 /// `rows` rows whose `_raw` is empty -- for a pipeline that never reads it.
 pub fn seed_raw_empty(env: &mut Env, batch: &mut Batch, rows: usize) {
     seed_raw(env, batch, &vec![""; rows]);
+}
+
+/// Each of `documents`, one record's JSON each, as transform encodes it for a destination writing `payload`, a
+/// format with its own fields: the record a pipeline makes reading the document into its fields, encoded, or why the
+/// format cannot hold it.
+pub fn payloads(payload: &plan::config::Payload, documents: &[&str]) -> Vec<Result<Vec<u8>, String>> {
+    thread_local! {
+        static READS: Plan = compile_ok(vec![code(0, "Object.assign($, json(_raw));")]);
+    }
+    READS.with(|plan| {
+        let mut env = Env::new();
+        let mut batch = raw_batch(plan, documents, &mut env.pool);
+        let mut ctx = Ctx::new(&mut env.pool, &mut env.errors);
+        let encoded = smeltr::plan::output::run_to_payloads(plan, &mut batch, &mut ctx, payload);
+        batch.reclaim(&mut env.pool);
+        encoded
+    })
+}
+
+/// The row transform hands a destination writing `payload`, a format with its own fields, for the record `document`
+/// is: its payload, or no value and why the format cannot hold it.
+pub fn encoded(payload: &plan::config::Payload, document: &str) -> io::OwnedRecord {
+    handed(payload, payloads(payload, &[document]).remove(0))
+}
+
+/// The row transform hands a destination writing `payload` of a record `encoded` into it: its payload, or no value
+/// and why the format cannot hold the record.
+fn handed(payload: &plan::config::Payload, encoded: Result<Vec<u8>, String>) -> io::OwnedRecord {
+    let (value, unfit) = match encoded {
+        Ok(value) => (value, None),
+        Err(why) => (Vec::new(), Some(why)),
+    };
+    io::OwnedRecord {
+        value,
+        payload: payload.clone(),
+        unfit,
+        ..io::OwnedRecord::default()
+    }
 }
 
 pub fn parsed(bytes: &[u8]) -> serde_json::Value {

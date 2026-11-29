@@ -140,35 +140,50 @@ pub(super) fn receiver_reserve(kind: &SourceKind) -> Option<usize> {
 }
 
 /// What one sender of an HTTP-like destination holds whatever it sends: its thread, its connection, and what the
-/// allocator keeps of the requests it sent. Measured under load at about 6 MiB.
+/// allocator keeps of it. Measured at about 4 MiB, and 4.5 MiB gzipping; counted at 6 MiB for what the allocator keeps
+/// besides.
 pub const SENDER_BYTES: usize = 6 * 1024 * 1024;
+
+/// What one sender of `kind` holds with its request in flight: [`SENDER_BYTES`], and its request's copies, each up
+/// to the destination's request size. 0 for a destination with no senders. `tests/sender-memory-tests.rs` measures
+/// it.
+pub fn sender_bytes(kind: &DestinationKind) -> usize {
+    senders(kind).map_or(0, |s| s.each)
+}
 
 /// What the senders of a destination hold: one per request it may have outstanding. 0 for a destination with none.
 pub(super) fn senders_bytes(kind: &DestinationKind) -> usize {
-    senders(kind).map_or(0, |s| s.most) * SENDER_BYTES
+    senders(kind).map_or(0, |s| s.most * s.each)
 }
 
 /// What the senders a destination starts with hold. A destination sized to the worker's memory holds these whatever
 /// the traffic; each it spawns past them borrows its own from the pool (`egress::Egress::charging_senders`).
 pub(super) fn starting_senders_bytes(kind: &DestinationKind) -> usize {
-    senders(kind).map_or(0, |s| s.start) * SENDER_BYTES
+    senders(kind).map_or(0, |s| s.start * s.each)
 }
 
-/// The senders of a destination that sends requests: the most it may have outstanding and the count it starts with.
-/// `None` for a destination with none.
+/// The senders of a destination that sends requests: the most it may have outstanding, the count it starts with, and
+/// what each holds. `None` for a destination with none.
 struct Senders {
     most: usize,
     start: usize,
+    each: usize,
 }
 
 fn senders(kind: &DestinationKind) -> Option<Senders> {
-    let (most, start) = match kind {
-        DestinationKind::Elasticsearch(e) => (e.max_in_flight(), e.in_flight),
-        DestinationKind::SplunkHec(s) => (s.max_in_flight(), s.in_flight),
-        DestinationKind::Http(h) => (h.max_in_flight(), h.in_flight),
-        DestinationKind::Prometheus(p) => (p.max_in_flight(), p.in_flight),
-        DestinationKind::LogAnalytics(LogAnalyticsDestinationConfig { http, .. })
-        | DestinationKind::Otlp(OtlpDestinationConfig { http, .. }) => (http.max_in_flight(), http.in_flight),
+    // A request's copies while it is in flight: the items it carries, which a retry is built from, the body made of
+    // them, and what the body becomes on the way: compressed, or for OTLP and Prometheus, encoded from messages.
+    let (most, start, request, copies) = match kind {
+        DestinationKind::Elasticsearch(e) => (e.max_in_flight(), e.in_flight, e.max_bulk_bytes, 4),
+        DestinationKind::SplunkHec(s) => (s.max_in_flight(), s.in_flight, s.max_request_bytes, 3),
+        DestinationKind::Http(h) => (h.max_in_flight(), h.in_flight, h.max_request_bytes, 3),
+        DestinationKind::LogAnalytics(LogAnalyticsDestinationConfig { http, .. }) => {
+            (http.max_in_flight(), http.in_flight, http.max_request_bytes, 3)
+        }
+        DestinationKind::Prometheus(p) => (p.max_in_flight(), p.in_flight, p.max_request_bytes, 4),
+        DestinationKind::Otlp(OtlpDestinationConfig { http, .. }) => {
+            (http.max_in_flight(), http.in_flight, http.max_request_bytes, 4)
+        }
         DestinationKind::Kafka(_)
         | DestinationKind::Objects(_)
         | DestinationKind::Iceberg(_)
@@ -177,6 +192,7 @@ fn senders(kind: &DestinationKind) -> Option<Senders> {
     Some(Senders {
         most,
         start: start.clamp(1, most),
+        each: SENDER_BYTES + copies * request,
     })
 }
 
@@ -635,7 +651,10 @@ mod tests {
         };
         let parts = destination_parts(&topology.destinations[0]);
         let senders = parts.iter().find(|p| p.part == "senders").expect("senders").bytes;
-        assert_eq!(senders, (p.max_in_flight() * SENDER_BYTES) as u64);
+        assert_eq!(
+            senders,
+            (p.max_in_flight() * (SENDER_BYTES + 4 * p.max_request_bytes)) as u64
+        );
     }
 
     #[test]
@@ -653,8 +672,9 @@ mod tests {
     /// The reserves of the buffers the bundle leaves out: Elasticsearch's 4 MiB, and the object store's held twice.
     const RESERVES: usize = 4 * MIB + 2 * 4 * MIB + SENDERS;
 
-    /// Elasticsearch's senders: the four it starts with. Those it spawns past them borrow from the pool.
-    const SENDERS: usize = 4 * SENDER_BYTES;
+    /// Elasticsearch's senders: the four it starts with, each with four copies of its 5 MiB bulk request. Those it
+    /// spawns past them borrow from the pool.
+    const SENDERS: usize = 4 * (SENDER_BYTES + 4 * 5 * MIB);
 
     #[test]
     fn the_columnar_budget_and_the_pool_share_what_the_bundle_leaves_half_each() {
@@ -953,20 +973,18 @@ mod tests {
                             .filter_map(|s| receiver_reserve(&s.kind))
                             .sum::<usize>() as u64;
                     let total = held(&topology, lane_batches, fitted);
+                    let fetch = fetch_claims(
+                        topology
+                            .sources
+                            .iter()
+                            .filter(|s| topology.fitted.sources.contains(&s.id))
+                            .map(|s| &s.kind),
+                    );
                     let least = fixed
                         + reserves
                         + LEAST_COLUMNAR_BYTES as u64
-                        + fetch_claims(
-                            topology
-                                .sources
-                                .iter()
-                                .filter(|s| topology.fitted.sources.contains(&s.id))
-                                .map(|s| &s.kind),
-                        )
-                        .claims
-                        .iter()
-                        .map(|c| c.halves * c.least as u64 / 2)
-                        .sum::<u64>();
+                        + fetch.floor
+                        + fetch.claims.iter().map(|c| c.halves * c.least as u64 / 2).sum::<u64>();
                     println!(
                         "{sources:>6}{} {destinations:>5} {threads:>7} {gib:>4}GiB | {:>9} {:>5} {:>8} {:>8} {:>5} {:>5} {:>9} | {:>5} {}",
                         if receiving { "r" } else { "k" },

@@ -332,6 +332,35 @@ impl SourceMeta {
         (column.is_valid(row)).then(|| column.varlen().expect("a bytes column").get(row).to_vec())
     }
 
+    /// `record` encoded as `payload`, a format with its own fields, as a pipeline with no steps would leave it: its
+    /// decoded `text` as `_raw`, nothing for a source that decodes none, or a row's fields. `None` for a payload of
+    /// another kind.
+    pub(crate) fn record_fields(
+        &self,
+        record: &crate::io::SourceRecord,
+        text: &str,
+        payload: &crate::plan::config::Payload,
+    ) -> Option<Result<Vec<u8>, String>> {
+        use crate::core::variant;
+        use crate::format::row_value::RowValue;
+        if self.reads_bytes() {
+            let mut object = Vec::new();
+            let open = variant::begin_object(&mut object);
+            let count = if self.decodes() {
+                variant::put_key(&mut object, "_raw");
+                variant::put_str(&mut object, text);
+                1
+            } else {
+                0
+            };
+            variant::end(&mut object, open, count);
+            crate::io::encode_fields(payload, RowValue::Variant(variant::Encoded::check(&object)))
+        } else {
+            let view = self.row_view(&record.chunk);
+            crate::io::encode_fields(payload, view.row_value(record.row as usize))
+        }
+    }
+
     /// `record` as the document a pipeline with no steps would write for it: its decoded `text` as `_raw`, nothing
     /// for a source that decodes none, or a row's fields.
     pub fn record_json(&self, record: &crate::io::SourceRecord, text: &str) -> Vec<u8> {

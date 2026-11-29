@@ -25,24 +25,94 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use prost::Message as _;
+use prost::encoding::{WireType, encode_key, encode_varint, encoded_len_varint};
 
 use super::logs::LogRecord;
-use super::metrics::{self, DataPoint, Metric, PointRow};
+use super::metrics::{self, PointRow};
 use super::traces::Span;
-use super::{InstrumentationScope, Nested, Resource, http_path, logs, rows, traces};
+use super::{InstrumentationScope, Resource, http_path, rows};
+use crate::format::row_value::RowValue;
 use crate::io::http::{Outcome, Protocol, Response, Unwritten};
 use crate::io::http_post::{answered, compressed};
 use crate::io::settings::OtlpDestinationConfig;
 use crate::io::{IoError, OwnedRecord};
 use crate::plan::fields::Signal;
 
+/// The payload of the record `v` to a destination of `signal`: the record encoded, with what it came under, or why
+/// OTLP would refuse it. Transform encodes it; the destination frames payloads into a request.
+pub(crate) fn payload(signal: Signal, v: RowValue) -> Result<Vec<u8>, String> {
+    let (mut resource, mut scope) = (Resource::default(), InstrumentationScope::default());
+    let mut reading = match signal {
+        Signal::Logs => Reading::Log(LogRecord::default()),
+        Signal::Traces => Reading::Span(Span::default()),
+        Signal::Metrics => Reading::Point(Box::default()),
+    };
+    rows::fields(v, "a record", |key, v| match key {
+        "resource" => rows::resource(v).map(|read| resource = read).map(|()| true),
+        "scope" => rows::scope(v).map(|read| scope = read).map(|()| true),
+        _ => match &mut reading {
+            Reading::Log(log) => log.field(key, v),
+            Reading::Span(span) => span.field(key, v),
+            Reading::Point(point) => point.field(key, v),
+        },
+    })?;
+    let mut part = Part {
+        resource: resource.encode_to_vec(),
+        scope: scope.encode_to_vec(),
+        ..Part::default()
+    };
+    match reading {
+        Reading::Log(log) => part.record = log.encode_to_vec(),
+        Reading::Span(span) => match span.refused() {
+            Some(why) => return Err(why.into()),
+            None => part.record = span.encode_to_vec(),
+        },
+        Reading::Point(point) => {
+            let (metric, point) = point.point()?;
+            (part.metric, part.data, part.data_head) = metrics::encoded_apart(metric);
+            part.record = point.encode_to_vec();
+        }
+    }
+    Ok(part.encode_to_vec())
+}
+
+/// A row being read, before it is a record.
+enum Reading {
+    Log(LogRecord),
+    Span(Span),
+    Point(Box<PointRow>),
+}
+
+/// One record's payload: its encoding, and the encodings of what it came under, which a request carries once each.
+#[derive(Clone, PartialEq, prost::Message)]
+struct Part {
+    /// A `Resource`.
+    #[prost(bytes = "vec", tag = "1")]
+    resource: Vec<u8>,
+    /// An `InstrumentationScope`.
+    #[prost(bytes = "vec", tag = "2")]
+    scope: Vec<u8>,
+    /// A point's `Metric`, without its data.
+    #[prost(bytes = "vec", tag = "3")]
+    metric: Vec<u8>,
+    /// The `Metric` field that holds the point's data, by the point's type.
+    #[prost(uint32, tag = "4")]
+    data: u32,
+    /// That data's message, without its points.
+    #[prost(bytes = "vec", tag = "5")]
+    data_head: Vec<u8>,
+    /// A `LogRecord`, a `Span` or a data point.
+    #[prost(bytes = "vec", tag = "6")]
+    record: Vec<u8>,
+}
+
 /// The request and the answer.
 #[derive(Clone, Debug)]
 pub struct Otlp {
     signal: Signal,
     gzip: Option<crate::io::settings::IgzipLevel>,
-    /// What the last row admitted came under, which the next most often shares. Shared by every clone, though only
-    /// the egress thread admits.
+    /// What the last payload came under, which the next most often shares. Shared by every clone, though only the
+    /// egress thread reads payloads.
     last: Arc<Mutex<Last>>,
     /// Counts what the service says it refused, where the destination reports on itself.
     unwritten: Option<Unwritten>,
@@ -51,7 +121,32 @@ pub struct Otlp {
 #[derive(Debug, Default)]
 struct Last {
     scoped: Option<Arc<Scoped>>,
-    metric: Option<Arc<Family>>,
+    family: Option<Arc<Family>>,
+}
+
+/// A resource and a scope of it, as encoded.
+#[derive(Debug, PartialEq)]
+struct Scoped {
+    resource: Vec<u8>,
+    scope: Vec<u8>,
+}
+
+/// A metric holding no points, as encoded: its fields, which field of it holds its points, and that field's message
+/// without them.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Family {
+    metric: Vec<u8>,
+    data: u32,
+    head: Vec<u8>,
+}
+
+/// One record as its request carries it.
+#[derive(Clone, Debug)]
+pub struct Item {
+    scoped: Arc<Scoped>,
+    /// A point's metric; `None` for a log record or a span.
+    family: Option<Arc<Family>>,
+    record: Vec<u8>,
 }
 
 impl Otlp {
@@ -69,78 +164,14 @@ impl Otlp {
         self
     }
 
-    /// What a row of `resource` and `scope` came under: the last row's where it is the same, so the rows of one
-    /// resource and scope share it.
-    fn scoped(&self, resource: Resource, scope: InstrumentationScope) -> Arc<Scoped> {
-        let mut last = self.last.lock();
-        if let Some(held) = &last.scoped
-            && held.resource == resource
-            && held.scope == scope
-        {
-            return held.clone();
+    /// The last payload's `held` where `made` is the same, so the payloads of one resource and scope, or one metric,
+    /// share it.
+    fn shared<T: PartialEq>(held: &mut Option<Arc<T>>, made: T) -> Arc<T> {
+        match held {
+            Some(held) if **held == made => held.clone(),
+            _ => held.insert(Arc::new(made)).clone(),
         }
-        let scoped = Arc::new(Scoped {
-            resource_key: resource.encode_to_vec(),
-            scope_key: scope.encode_to_vec(),
-            resource,
-            scope,
-        });
-        last.scoped = Some(scoped.clone());
-        scoped
     }
-
-    /// `metric`, which holds no points: the last row's where it is the same.
-    fn family(&self, metric: Metric) -> Arc<Family> {
-        let mut last = self.last.lock();
-        if let Some(held) = &last.metric
-            && held.metric == metric
-        {
-            return held.clone();
-        }
-        let family = Arc::new(Family {
-            key: metric.encode_to_vec(),
-            metric,
-        });
-        last.metric = Some(family.clone());
-        family
-    }
-}
-
-/// One row as its request carries it.
-#[derive(Clone, Debug)]
-pub struct Item {
-    scoped: Arc<Scoped>,
-    record: Record,
-}
-
-#[derive(Clone, Debug)]
-enum Record {
-    Log(Box<LogRecord>),
-    Span(Box<Span>),
-    Point(Arc<Family>, Box<DataPoint>),
-}
-
-/// A resource and a scope of it, each with its encoding, which tells it apart.
-#[derive(Debug)]
-struct Scoped {
-    resource: Resource,
-    scope: InstrumentationScope,
-    resource_key: Vec<u8>,
-    scope_key: Vec<u8>,
-}
-
-/// A metric holding no points, with its encoding, which tells it apart.
-#[derive(Debug)]
-struct Family {
-    metric: Metric,
-    key: Vec<u8>,
-}
-
-/// A row being read, before it is a record.
-enum Reading {
-    Log(LogRecord),
-    Span(Span),
-    Point(Box<PointRow>),
 }
 
 impl Protocol for Otlp {
@@ -155,92 +186,61 @@ impl Protocol for Otlp {
     }
 
     fn admit(&self, row: &OwnedRecord) -> Result<Item, String> {
-        let (mut resource, mut scope) = (Resource::default(), InstrumentationScope::default());
-        let mut reading = match self.signal {
-            Signal::Logs => Reading::Log(LogRecord::default()),
-            Signal::Traces => Reading::Span(Span::default()),
-            Signal::Metrics => Reading::Point(Box::default()),
-        };
-        rows::row(&row.value, |key, r| match key {
-            "resource" => rows::resource(r).map(|read| resource = read).map(|()| true),
-            "scope" => rows::scope(r).map(|read| scope = read).map(|()| true),
-            _ => match &mut reading {
-                Reading::Log(log) => log.field(key, r),
-                Reading::Span(span) => span.field(key, r),
-                Reading::Point(point) => point.field(key, r),
+        let part = Part::decode(row.value.as_slice()).map_err(|_| "an OTLP destination's payload is no record it encoded")?;
+        let mut last = self.last.lock();
+        let scoped = Self::shared(
+            &mut last.scoped,
+            Scoped {
+                resource: part.resource,
+                scope: part.scope,
             },
-        })?;
-        let record = match reading {
-            Reading::Log(log) => Record::Log(Box::new(log)),
-            Reading::Span(span) => match span.refused() {
-                Some(why) => return Err(why.into()),
-                None => Record::Span(Box::new(span)),
-            },
-            Reading::Point(point) => {
-                let (metric, point) = point.point()?;
-                Record::Point(self.family(metric), Box::new(point))
-            }
-        };
+        );
+        let family = (self.signal == Signal::Metrics).then(|| {
+            Self::shared(
+                &mut last.family,
+                Family {
+                    metric: part.metric,
+                    data: part.data,
+                    head: part.data_head,
+                },
+            )
+        });
         Ok(Item {
-            scoped: self.scoped(resource, scope),
-            record,
+            scoped,
+            family,
+            record: part.record,
         })
     }
 
     /// The record as it is encoded, with its field's key and length, and each of the resource, scope and metric it
-    /// came under that `previous` did not: a request carries each once, and its rows sharing one come together. A
+    /// came under that `previous` did not: a request carries each once, and its records sharing one come together. A
     /// resource, scope or metric a request already carried further back is counted again, which only overcounts.
     fn size(&self, item: &Item, previous: Option<&Item>) -> usize {
         // A key and a length for the message itself, and for the one that holds it.
         const FRAMED: usize = 12;
-        let (record, family) = match &item.record {
-            Record::Log(log) => (log.encoded_len(), None),
-            Record::Span(span) => (span.encoded_len(), None),
-            Record::Point(family, point) => (point.encoded_len(), Some(family)),
-        };
         let s = &item.scoped;
-        let shared = |p: &Item| Arc::ptr_eq(&p.scoped, s);
-        let same_resource = previous.is_some_and(|p| shared(p) || p.scoped.resource_key == s.resource_key);
-        let same_scope = same_resource && previous.is_some_and(|p| shared(p) || p.scoped.scope_key == s.scope_key);
+        let same_resource = previous.is_some_and(|p| Arc::ptr_eq(&p.scoped, s) || p.scoped.resource == s.resource);
+        let same_scope = same_resource && previous.is_some_and(|p| Arc::ptr_eq(&p.scoped, s) || p.scoped == *s);
         let same_metric = same_scope
-            && match (previous.map(|p| &p.record), family) {
-                (Some(Record::Point(before, _)), Some(family)) => {
-                    Arc::ptr_eq(before, family) || before.key == family.key
-                }
+            && match (previous.and_then(|p| p.family.as_ref()), &item.family) {
+                (Some(before), Some(family)) => Arc::ptr_eq(before, family) || before == family,
                 _ => false,
             };
-        let mut size = record + 6;
+        let mut size = item.record.len() + 1 + prost::encoding::encoded_len_varint(item.record.len() as u64);
         if !same_resource {
-            size += s.resource_key.len() + FRAMED;
+            size += s.resource.len() + FRAMED;
         }
         if !same_scope {
-            size += s.scope_key.len() + FRAMED;
+            size += s.scope.len() + FRAMED;
         }
-        if let Some(family) = family.filter(|_| !same_metric) {
-            size += family.key.len() + FRAMED;
+        if let Some(family) = item.family.as_ref().filter(|_| !same_metric) {
+            size += family.metric.len() + family.head.len() + 2 * FRAMED;
         }
         size
     }
 
     fn body(&self, items: &[Item]) -> Vec<u8> {
-        let request = match self.signal {
-            Signal::Logs => logs::request(nested(items, |record| match record {
-                Record::Log(log) => (**log).clone(),
-                _ => unreachable!("a logs destination admits log records"),
-            })),
-            Signal::Traces => traces::request(nested(items, |record| match record {
-                Record::Span(span) => (**span).clone(),
-                _ => unreachable!("a traces destination admits spans"),
-            })),
-            Signal::Metrics => {
-                let points = nested(items, |record| match record {
-                    Record::Point(family, point) => (family.clone(), (**point).clone()),
-                    _ => unreachable!("a metrics destination admits points"),
-                });
-                metrics::request(by_metric(points))
-            }
-        };
-        compressed(request, self.gzip)
+        compressed(request(items), self.gzip)
     }
 
     fn read(&self, response: &Response, items: &[Self::Item]) -> Result<Outcome, IoError> {
@@ -255,8 +255,8 @@ impl Protocol for Otlp {
                     Signal::Metrics => ("dataPoint", "data points"),
                     Signal::Traces => ("span", "spans"),
                 };
-                // A request holds one item per row, and a service that names more refused than it was sent is held
-                // to what it was.
+                // A request holds one item per record, and a service that names more refused than it was sent is
+                // held to what it was.
                 let rejected = (partial.rejected as u64).min(items.len() as u64);
                 unwritten.note(kind, rejected, || {
                     format!(
@@ -286,60 +286,128 @@ struct PartialSuccess {
     error_message: String,
 }
 
-/// Where in a [`Nested`] each resource is, by its key, and each scope of it, by the scope's key.
-type Places<'k> = HashMap<&'k [u8], (usize, HashMap<&'k [u8], usize>)>;
-
-/// `items`' records, each made by `take`, under their scopes under their resources, each in the order its first row
-/// came.
-fn nested<T>(items: &[Item], take: impl Fn(&Record) -> T) -> Nested<T> {
-    let mut resources: Nested<T> = Vec::new();
-    let mut at = Places::new();
-    for item in items {
-        let s = &item.scoped;
-        let (r, scopes) = at.entry(&s.resource_key).or_insert_with(|| {
-            resources.push((s.resource.clone(), Vec::new()));
-            (resources.len() - 1, HashMap::new())
-        });
-        let held = &mut resources[*r].1;
-        let i = *scopes.entry(&s.scope_key).or_insert_with(|| {
-            held.push((s.scope.clone(), Vec::new()));
-            held.len() - 1
-        });
-        held[i].1.push(take(&item.record));
-    }
-    resources
+/// A group of a request: what its items came under, and its items, each by its place in the request's items, in the
+/// order its first came.
+struct Group<'i, K: ?Sized> {
+    key: &'i K,
+    items: Vec<usize>,
 }
 
-/// Each scope's points as its metrics, each holding its points in the order they came.
-fn by_metric(resources: Nested<(Arc<Family>, DataPoint)>) -> Nested<Metric> {
-    (resources.into_iter())
-        .map(|(resource, scopes)| {
-            let scopes = (scopes.into_iter())
-                .map(|(scope, points)| {
-                    // Each point's metric, by where it first came.
-                    let mut at: HashMap<&[u8], usize> = HashMap::new();
-                    let places: Vec<usize> = (points.iter())
-                        .map(|(family, _)| {
-                            let next = at.len();
-                            *at.entry(&family.key).or_insert(next)
-                        })
-                        .collect();
-                    let mut families: Vec<(Arc<Family>, Vec<DataPoint>)> = Vec::with_capacity(at.len());
-                    for ((family, point), i) in points.into_iter().zip(places) {
-                        if i == families.len() {
-                            families.push((family, Vec::new()));
-                        }
-                        families[i].1.push(point);
-                    }
-                    let metrics = (families.into_iter())
-                        .map(|(family, points)| metrics::with_points(family.metric.clone(), points.into_iter()))
-                        .collect();
-                    (scope, metrics)
-                })
+/// `indices` of `items` grouped by `key`, each group in the order its first came.
+fn grouped<'i, K: ?Sized + Eq + std::hash::Hash>(
+    items: &'i [Item],
+    indices: impl IntoIterator<Item = usize>,
+    key: impl Fn(&'i Item) -> &'i K,
+) -> Vec<Group<'i, K>> {
+    let mut at: HashMap<&K, usize> = HashMap::new();
+    let mut groups: Vec<Group<K>> = Vec::new();
+    for i in indices {
+        let k = key(&items[i]);
+        let g = *at.entry(k).or_insert_with(|| {
+            groups.push(Group { key: k, items: Vec::new() });
+            groups.len() - 1
+        });
+        groups[g].items.push(i);
+    }
+    groups
+}
+
+/// The export request of `items`, whatever their signal. Every signal's request nests alike: resources (field 1),
+/// each its resource (1) and its scopes (2), each its scope (1) and its records (2). A metrics request's records are
+/// metrics, each a metric's fields and its data, which holds its points (1).
+fn request(items: &[Item]) -> Vec<u8> {
+    let resources = grouped(items, 0..items.len(), |i| i.scoped.resource.as_slice());
+    let tree: Vec<(&[u8], Vec<(&[u8], Vec<Record>)>)> = (resources.into_iter())
+        .map(|r| {
+            let scopes = (grouped(items, r.items, |i| i.scoped.scope.as_slice()).into_iter())
+                .map(|s| (s.key, records(items, s.items)))
                 .collect();
-            (resource, scopes)
+            (r.key, scopes)
         })
+        .collect();
+    let len = |bytes: usize| 1 + encoded_len_varint(bytes as u64) + bytes;
+    let scope_len = |scope: &[u8], records: &[Record]| len(scope.len()) + records.iter().map(|r| len(r.len(items))).sum::<usize>();
+    let resource_len = |resource: &[u8], scopes: &[(&[u8], Vec<Record>)]| {
+        len(resource.len()) + scopes.iter().map(|(s, r)| len(scope_len(s, r))).sum::<usize>()
+    };
+    let total: usize = tree.iter().map(|(r, s)| len(resource_len(r, s))).sum();
+    let mut out = Vec::with_capacity(total);
+    for (resource, scopes) in &tree {
+        field(1, resource_len(resource, scopes), &mut out);
+        field(1, resource.len(), &mut out);
+        out.extend_from_slice(resource);
+        for (scope, records) in scopes {
+            field(2, scope_len(scope, records), &mut out);
+            field(1, scope.len(), &mut out);
+            out.extend_from_slice(scope);
+            for record in records {
+                field(2, record.len(items), &mut out);
+                record.write(items, &mut out);
+            }
+        }
+    }
+    out
+}
+
+/// What a scope holds: a log record or a span, by its place in the request's items, or a metric with its points.
+enum Record {
+    One(usize),
+    Metric(usize, Vec<usize>),
+}
+
+/// The records of a scope's `indices`: each item on its own, or for points, each metric holding its points.
+fn records(items: &[Item], indices: Vec<usize>) -> Vec<Record> {
+    if items[indices[0]].family.is_none() {
+        return indices.into_iter().map(Record::One).collect();
+    }
+    fn family(i: &Item) -> &Family {
+        i.family.as_deref().expect("a point has its metric")
+    }
+    (grouped(items, indices, family).into_iter())
+        .map(|g| Record::Metric(g.items[0], g.items))
         .collect()
+}
+
+impl Record {
+    fn data_len(points: &[usize], items: &[Item], head: &[u8]) -> usize {
+        head.len()
+            + (points.iter())
+                .map(|&p| 1 + encoded_len_varint(items[p].record.len() as u64) + items[p].record.len())
+                .sum::<usize>()
+    }
+
+    fn len(&self, items: &[Item]) -> usize {
+        match self {
+            Record::One(i) => items[*i].record.len(),
+            Record::Metric(first, points) => {
+                let family = items[*first].family.as_deref().expect("a point has its metric");
+                let data = Self::data_len(points, items, &family.head);
+                family.metric.len() + encoded_len_varint(u64::from(family.data << 3 | 2)) + encoded_len_varint(data as u64) + data
+            }
+        }
+    }
+
+    fn write(&self, items: &[Item], out: &mut Vec<u8>) {
+        match self {
+            Record::One(i) => out.extend_from_slice(&items[*i].record),
+            Record::Metric(first, points) => {
+                let family = items[*first].family.as_deref().expect("a point has its metric");
+                out.extend_from_slice(&family.metric);
+                field(family.data, Self::data_len(points, items, &family.head), out);
+                out.extend_from_slice(&family.head);
+                for &p in points {
+                    field(1, items[p].record.len(), out);
+                    out.extend_from_slice(&items[p].record);
+                }
+            }
+        }
+    }
+}
+
+/// The key and length of a message field `tag` of `len` bytes.
+fn field(tag: u32, len: usize, out: &mut Vec<u8>) {
+    encode_key(tag, WireType::LengthDelimited, out);
+    encode_varint(len as u64, out);
 }
 
 /// Opens `c` as a live destination, named `name` in its log lines and counting into `metrics` as destination `id`.
@@ -366,6 +434,7 @@ mod tests {
     use crate::core::id::DestId;
     use crate::io::otlp::{Cell, Export};
     use crate::io::settings::HttpDestinationConfig;
+    use crate::format::row_value::variant_of;
     use crate::plan::config::Payload;
 
     fn protocol(signal: Signal) -> Otlp {
@@ -414,12 +483,14 @@ mod tests {
     fn admitted(otlp: &Otlp, rows: &[&str]) -> Vec<Item> {
         (rows.iter())
             .map(|json| {
+                let value = payload(otlp.signal, RowValue::Variant(variant_of(json).get()))
+                    .unwrap_or_else(|e| panic!("{json}: {e}"));
                 let row = OwnedRecord {
-                    value: json.as_bytes().to_vec(),
-                    payload: Payload::Record,
+                    value,
+                    payload: Payload::Otlp { signal: otlp.signal },
                     ..OwnedRecord::default()
                 };
-                otlp.admit(&row).unwrap_or_else(|e| panic!("{json}: {e}"))
+                otlp.admit(&row).unwrap()
             })
             .collect()
     }
@@ -535,13 +606,7 @@ mod tests {
 
     #[test]
     fn a_row_otlp_cannot_take_is_refused_naming_why() {
-        let row = |signal, json: &str| {
-            protocol(signal).admit(&OwnedRecord {
-                value: json.as_bytes().to_vec(),
-                payload: Payload::Record,
-                ..OwnedRecord::default()
-            })
-        };
+        let row = |signal, json: &str| payload(signal, RowValue::Variant(variant_of(json).get()));
         let refused = |signal, json: &str| row(signal, json).expect_err(json);
         assert!(refused(Signal::Metrics, r#"{"name":"up","value":1}"#).contains("type"));
         assert!(refused(Signal::Metrics, r#"{"name":"up","type":"stateset"}"#).contains("type"));
@@ -550,7 +615,7 @@ mod tests {
         assert!(refused(Signal::Logs, r#"{"traceId":"abc"}"#).contains("traceId"));
         assert!(refused(Signal::Logs, r#"{"time":7}"#).contains("time"));
         assert!(refused(Signal::Logs, r#"{"resource":"x"}"#).contains("resource"));
-        assert!(refused(Signal::Logs, "[1]").contains("row"));
+        assert!(refused(Signal::Logs, "[1]").contains("record"));
         assert!(
             row(Signal::Logs, r#"{"anything":{"else":1},"body":null}"#).is_ok(),
             "a field OTLP has no place for is left out"
