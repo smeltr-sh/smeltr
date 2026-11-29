@@ -1160,7 +1160,7 @@ fn a_paced_queue_grows_from_one_batch_while_its_source_presses() {
         lends,
         MetricsHandle::new(registry.clone(), "egress-0"),
     )
-    .borrowing(bank.open(row.len()), 1)
+    .borrowing(bank.open(row.len()))
     .paced(row.len());
     let mut h = egress.handle();
 
@@ -1205,7 +1205,7 @@ fn paced_queues_on_one_pool_settle_near_an_equal_share_and_a_stall_starves_neith
                 lends,
                 metrics,
             )
-            .borrowing(bank.open(row.len()), 1)
+            .borrowing(bank.open(row.len()))
             .paced(row.len())
         })
         .collect();

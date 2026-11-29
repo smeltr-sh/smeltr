@@ -129,9 +129,9 @@ pub trait Lender: Send + Sync {
     fn take_sender(&self) -> bool;
 }
 
-/// What sending one row holds beside the row itself until the row is acknowledged, measured from the row: see
-/// [`Destination::sending_cost`].
-pub type SendingCost = std::sync::Arc<dyn Fn(&OwnedRecord) -> usize + Send + Sync>;
+/// What sending a delivery unit's rows holds beside the rows themselves until they are acknowledged, measured from the
+/// rows: see [`Destination::sending_cost`].
+pub type SendingCost = std::sync::Arc<dyn Fn(&[OwnedRecord]) -> usize + Send + Sync>;
 
 /// Opens `destination` as a live destination. `records` is what it writes, route by route, which only a Parquet
 /// destination needs (`CompiledTopology::records`). Every kind is compiled into every build, so any binary can run any
@@ -1325,12 +1325,14 @@ pub trait Destination: Send {
     }
 
     /// Where a destination takes what a sender it spawns past those it started with holds. Given once, before the
-    /// first delivery unit is sent, and only when its queue borrows from a memory bank. One that spawns none ignores it.
+    /// first delivery unit is sent, and only when its queue borrows from a memory bank. One that spawns none ignores
+    /// it.
     fn lend(&mut self, _lender: std::sync::Arc<dyn Lender>) {}
 
-    /// What sending each row holds beside the row, such as the copies Kafka's client keeps until the row is
-    /// delivered. Its egress queue takes it with the row, in the delivery unit's one grant, so a delivery unit is
-    /// queued only with room for its own sending. `None` from one that holds nothing per row beside it.
+    /// What sending a delivery unit's rows holds beside them, such as the copies Kafka's client keeps until they are
+    /// acknowledged, or the open files a file destination encodes them into. Its egress queue takes it with the rows, in
+    /// the delivery unit's one grant, so a delivery unit is queued only with room for its own sending. `None` from one
+    /// that holds nothing beside its rows.
     fn sending_cost(&self) -> Option<SendingCost> {
         None
     }

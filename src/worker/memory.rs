@@ -291,7 +291,7 @@ pub(super) fn fit(
         .collect();
     let fitted_destinations = || destinations.iter().map(|&i| &topology.destinations[i]);
     let delivered_destinations = || (topology.destinations.iter()).filter(|d| delivered.contains(&d.id));
-    let batches = lane_batches + fitted_destinations().map(|d| queue_charge(&d.kind)).sum::<usize>();
+    let batches = lane_batches + fitted_destinations().count();
     let batch_bytes = (memory.saturating_sub(2 * BASELINE_BYTES) / 2 / batches.max(1))
         .clamp(LEAST_BATCH_BYTES, crate::worker::deploy::TICK_MAX_BYTES)
         / LEAST_BATCH_BYTES
@@ -384,19 +384,11 @@ pub(super) fn fit(
     }
 }
 
-/// The bytes of memory each byte of a destination's rows stands for in its egress queue: twice for an object store or
-/// table, whose open files encode what its buffer holds. What sending holds of each row beside it is measured as the
-/// row is taken, not charged here (`io::Destination::sending_cost`).
-pub(super) fn queue_charge(kind: &DestinationKind) -> usize {
-    if kind.writes_files() { 2 } else { 1 }
-}
-
 /// `destination`'s reserve on the egress bank, never lent to another: the `bufferBytes` it states, or, for one the
-/// worker sizes to its memory (`fitted`), one batch of `batch_bytes` at its charge. Above it, it borrows from the
-/// bank.
+/// worker sizes to its memory (`fitted`), one batch of `batch_bytes`. Above it, it borrows from the bank.
 pub(super) fn reserve(destination: &DestinationConfig, fitted: bool, batch_bytes: usize) -> usize {
     match fitted {
-        true => batch_bytes * queue_charge(&destination.kind),
+        true => batch_bytes,
         false => destination.buffer_bytes,
     }
 }
@@ -683,8 +675,8 @@ mod tests {
         assert_eq!(fitted, ["es", "lake"]);
     }
 
-    /// The reserves of the buffers the bundle leaves out: Elasticsearch's 4 MiB, and the object store's held twice.
-    const RESERVES: usize = 4 * MIB + 2 * 4 * MIB + SENDERS;
+    /// The reserves of the buffers the bundle leaves out: one 4 MiB batch each for Elasticsearch and the object store.
+    const RESERVES: usize = 4 * MIB + 4 * MIB + SENDERS;
 
     /// Elasticsearch's senders: the four it starts with, each with four copies of its 5 MiB bulk request. Those it
     /// spawns past them borrow from the egress bank.
@@ -838,8 +830,7 @@ mod tests {
         );
     }
 
-    /// A destination's reserve is the buffer it states, whatever its kind. One that states none keeps one batch at its
-    /// charge: two for a file destination.
+    /// A destination's reserve is the buffer it states, or one batch when it states none, whatever its kind.
     #[test]
     fn a_destination_reserves_its_stated_buffer_or_one_batch() {
         let topology = bundle();
@@ -848,7 +839,7 @@ mod tests {
         assert_eq!(reserve("out", false), 8 * MIB, "the Kafka destination's stated buffer");
         assert_eq!(reserve("out", true), 4 * MIB);
         assert_eq!(reserve("es", true), 4 * MIB);
-        assert_eq!(reserve("lake", true), 8 * MIB);
+        assert_eq!(reserve("lake", true), 4 * MIB);
         let lake = DestinationConfig {
             buffer_bytes: 16 * MIB,
             ..named("lake").clone()
@@ -979,7 +970,7 @@ mod tests {
             + topology
                 .destinations
                 .iter()
-                .map(|d| (fitted.batch_bytes * queue_charge(&d.kind) + starting_senders_bytes(d)) as u64)
+                .map(|d| (fitted.batch_bytes + starting_senders_bytes(d)) as u64)
                 .sum::<u64>()
             + fitted.egress as u64
             + fitted.columnar as u64
@@ -1008,7 +999,7 @@ mod tests {
                     let reserves: u64 = topology
                         .destinations
                         .iter()
-                        .map(|d| (fitted.batch_bytes * queue_charge(&d.kind) + starting_senders_bytes(d)) as u64)
+                        .map(|d| (fitted.batch_bytes + starting_senders_bytes(d)) as u64)
                         .sum::<u64>()
                         + topology
                             .sources
