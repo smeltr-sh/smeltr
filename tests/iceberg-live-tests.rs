@@ -50,7 +50,7 @@ fn deliver(d: &mut dyn Destination, batch: u64, rows: Vec<OwnedRecord>) {
     if dispatched == Dispatched::Complete {
         return;
     }
-    d.flush().expect("flushed");
+    d.finish();
     let done = harness::wait_for(&format!("batch {batch} to finish"), Duration::from_secs(90), || {
         d.poll_completions()
             .expect("landed")
@@ -137,7 +137,7 @@ fn live_rows_are_committed_as_snapshots_of_a_table_it_creates() {
         ("key".to_string(), 1, "test".to_string()),
     ]);
     let metrics = smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "live");
-    let records = smeltr::io::settings::Records::from([(None, record)]);
+    let records = smeltr::io::settings::Records::from([(smeltr::io::RecordOf::Route(0), record)]);
     let mut d = smeltr::io::build_destination(
         &smeltr::io::settings::DestinationConfig {
             buffer_bytes: 4 * 1024 * 1024,
@@ -312,7 +312,7 @@ fn live_a_table_made_with_narrower_columns_takes_rows_as_its_types() {
         ("key".to_string(), 1, "test".to_string()),
     ]);
     let metrics = smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "live");
-    let records = smeltr::io::settings::Records::from([(None, record)]);
+    let records = smeltr::io::settings::Records::from([(smeltr::io::RecordOf::Route(0), record)]);
     let mut d = smeltr::io::build_destination(
         &smeltr::io::settings::DestinationConfig {
             buffer_bytes: 4 * 1024 * 1024,
@@ -348,7 +348,7 @@ fn live_a_table_made_with_narrower_columns_takes_rows_as_its_types() {
             "n is 4000000000, which a 32-bit integer column cannot hold".to_string()
         )]
     );
-    d.flush().expect("flushed");
+    d.finish();
     harness::wait_until("the batch to finish", Duration::from_secs(90), || {
         d.poll_completions().expect("landed").iter().any(|c| c.batch == 1)
     });

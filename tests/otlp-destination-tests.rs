@@ -54,7 +54,7 @@ pub fn receiver(listen: SocketAddr, signal: Signal) -> Box<dyn Source> {
         &registry,
         &subjects,
         &secrets,
-        None,
+        &smeltr::memory_bank::MemoryBank::new(0),
     )
     .expect("opens")
 }

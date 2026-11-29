@@ -497,6 +497,18 @@ impl DecodedBatch {
         }))
     }
 
+    /// Rows `rows` of the record, which no pipeline ran on, cut to `schema`: its source's record type
+    /// (`plan::dictionary::source_record_type`).
+    pub(crate) fn cut(
+        &self,
+        meta: &SourceMeta,
+        schema: &crate::io::parquet::Schema,
+        rows: &[u32],
+        pool: &mut crate::core::buffer::BufferPool,
+    ) -> crate::io::parquet::Chunk {
+        crate::io::parquet::Chunk::cut(schema, &[(&self.record(meta), rows)], 0, pool)
+    }
+
     /// Row `row` as the document a pipeline with no steps would write for it.
     pub fn record_json(&self, meta: &SourceMeta, row: usize) -> Vec<u8> {
         self.record(meta).row(row)

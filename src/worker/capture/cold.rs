@@ -158,7 +158,14 @@ pub fn run_cold_capture(
     // arrived, the supervisor otherwise.
     let subjects = captures.deployed.lock().clone();
     let writers = loaded.kind.avro_writers();
-    let mut source = match crate::io::build_source(&loaded, registry, &subjects, &secrets, None) {
+    let mut source = match crate::io::build_source(
+        &loaded,
+        registry,
+        &subjects,
+        &secrets,
+        // A capture's source holds only its reserve.
+        &crate::memory_bank::MemoryBank::new(0),
+    ) {
         Ok(source) => source,
         Err(e) => {
             tracing::warn!(
@@ -375,7 +382,7 @@ fn run_sql_capture_on<D: crate::io::sql_source::Driver + 'static>(
             start: crate::io::sql_source::Start::Beginning,
         });
     }
-    let mut source = SqlSource::new(driver, config);
+    let mut source = SqlSource::new(driver, config, &crate::memory_bank::MemoryBank::new(0));
     // Only a mode that reads past the last row can be served by an index; the others read the whole result by design.
     let verdict = match reads_past.then(|| source.plan()).flatten() {
         Some(Ok(crate::io::sql_source::Verdict::Indexed { indexes, rows })) => {

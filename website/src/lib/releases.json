@@ -69,6 +69,10 @@
           {
             "text": "HTTP receivers and HTTP API sources: a new `encoding` setting, `auto` by default, reads some bodies and answers differently than before. One with a UTF-16 byte-order mark or NUL bytes in a UTF-16 pattern is read as UTF-16, and one that is otherwise not UTF-8 is read as Windows-1252 and marked `GuessedEncoding`. Before, each was read as UTF-8: bytes that did not decode became U+FFFD and the record was marked `InvalidUtf8`. To keep that, set `encoding` to `utf-8`.",
             "prs": [1082]
+          },
+          {
+            "text": "Alerts and dashboards that use the receiver or destination pool metrics: they are renamed. `smeltr_receiver_pool_bytes` is now `smeltr_source_shared_memory_bytes`, `smeltr_receiver_pool_budget_bytes` is now `smeltr_source_shared_memory_budget_bytes`, `smeltr_destination_pool_bytes` is now `smeltr_destination_shared_memory_bytes`, and `smeltr_destination_pool_budget_bytes` is now `smeltr_destination_shared_memory_budget_bytes`. In `smeltr_memory_part_bytes`, the part `destination pool` is now `destination shared memory`, and `receiver pool` is now `source shared memory`. The two source metrics now count what every source borrows, not only receivers. Rename them in each alert and dashboard.",
+            "prs": [1120]
           }
         ]
       },
@@ -135,6 +139,22 @@
           {
             "text": "The HTTP receiver and HTTP API source take `framing`, like the other sources that read bytes, such as `lines` for one record per line. Without it, a request's body or an answer is one record, which a pipeline reads with `json` and splits with `unroll`.",
             "prs": [1062]
+          },
+          {
+            "text": "A destination's `stallAfterSecs` now goes up to 3600, an hour. Before, it stopped at 120.",
+            "prs": [1142]
+          },
+          {
+            "text": "A Kafka source takes `max.poll.interval.ms` in its `properties`. Left unset, it is still 5 minutes. Before, smeltr set it and refused another value.",
+            "prs": [1142]
+          },
+          {
+            "text": "Object, SFTP, HTTP API and SQL sources can read a larger record, answer or result when their worker has the memory for it. Each keeps room for a 64 MiB record and borrows above that from the shared memory for sources. Before, a record over 64 MiB, or an answer or result over 256 MiB, was refused.",
+            "prs": [1120]
+          },
+          {
+            "text": "A destination that sets `bufferBytes` now has it reserved, and borrows above it from the shared memory for destinations, as one without `bufferBytes` does. Before, it held no more than its `bufferBytes`. When every destination sets `bufferBytes`, transform now shares what the worker has left with them, so on a worker short of memory transform may get less.",
+            "prs": [1135]
           }
         ]
       },
@@ -173,6 +193,10 @@
           {
             "text": "Object sources and receivers decompress with ISA-L: gzip of 275-byte JSON log lines takes about 44% less CPU to decompress. Avro's deflate and Splunk S2S receivers' compressed data decompress with it too.",
             "prs": [1086]
+          },
+          {
+            "text": "Pipelines that rename or delete keys that no field declares use less CPU. Our Suricata reference pipeline, which renames 16 such keys, takes 25% less CPU per record.",
+            "prs": [1139]
           }
         ]
       }
@@ -259,6 +283,10 @@
             "prs": [1097]
           },
           {
+            "text": "A destination's queue and its senders now hold what they deliver within the shared memory for destinations. A batch of large records no longer takes a worker past its memory limit. A batch too large for what its destination can hold is handed over in parts. A single record too large for it is unprocessable, and Routes → Exceptions → `Unprocessable` decides what happens to it. By default it blocks.",
+            "prs": [1120]
+          },
+          {
             "text": "HTTP, Log Analytics, Elasticsearch, Splunk HEC, OTLP and Prometheus remote_write destinations count the memory each request holds on its way out: four times `maxRequestBytes` for OTLP and Prometheus remote_write, four times `maxBulkBytes` for Elasticsearch, and three times `maxRequestBytes` for the others. Before, they counted a fixed 6 MiB, so large requests could take a worker past its memory limit. A worker sized to its memory now sends fewer such requests at once.",
             "prs": [1124]
           },
@@ -269,6 +297,14 @@
           {
             "text": "An object source reading Avro files now keeps a file's schema only until that file's records are delivered, so reading many files with different schemas no longer grows memory.",
             "prs": [1027]
+          },
+          {
+            "text": "`smeltr_rows_salvaged_total` counts only the records a dead-letter destination took. Before, a record it refused was counted as both salvaged and lost.",
+            "prs": [1137]
+          },
+          {
+            "text": "Records that Routes → Exceptions → `Unmatched` or `Unprocessable` sends to a destination are now written with their source's record type. Before, a SQL source's records, or a Kafka source's records read as Avro, went to a Kafka destination writing Avro without their fields, and a Parquet, Avro or CSV file refused them.",
+            "prs": [1145]
           }
         ]
       },

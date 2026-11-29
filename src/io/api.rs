@@ -20,16 +20,13 @@ use std::time::{Duration, Instant, SystemTime};
 use super::framing::Body;
 use super::pacer::Pacer;
 use super::reads::Reads;
-use super::{CommitMap, IoError, Progress, ReadAt, Source, SourceRecord};
+use super::{CommitMap, IoError, PAYLOAD_RESERVE, Progress, ReadAt, Source, SourceRecord};
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::ApiSourceConfig;
-
-/// The most one answer may hold, and so the longest payload it frames. An answer is held whole until its records are
-/// handed out.
-pub const MAX_ANSWER_BYTES: usize = 256 * 1024 * 1024;
+use crate::memory_bank::{MemoryAccount, MemoryBank, MemoryGrant};
 
 /// How long one request may take, connecting and reading the answer included. Long enough to read an answer of
-/// [`MAX_ANSWER_BYTES`] at about 2 MiB/s.
+/// [`PAYLOAD_RESERVE`] at about 1 MiB/s.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// The longest a `Retry-After` is waited out. An API asking for longer is asked again then.
@@ -118,8 +115,18 @@ pub(crate) struct Page {
 
 /// Sends one request: a GET of an address, or a POST of the source's body to it.
 trait Fetch: Send {
-    fn ask(&mut self, url: &str) -> Result<Answer, IoError>;
+    /// Its answer to `url`, its body taken into `held` as it is read, twice over: once read and once handed over to the
+    /// reader.
+    fn ask(&mut self, url: &str, held: &mut MemoryGrant) -> Result<Answer, IoError>;
 }
+
+/// What an answer's body holds per byte: once whole while it is framed into records, and once more for a record as
+/// large as the answer, copied as it is handed over to the reader.
+const HELD_PER_BYTE: usize = 2;
+
+/// What an API source keeps for itself: an answer of [`PAYLOAD_RESERVE`], held as [`HELD_PER_BYTE`] says. A larger
+/// answer borrows the rest from the sources' bank.
+pub const RESERVE: u64 = HELD_PER_BYTE as u64 * PAYLOAD_RESERVE;
 
 /// How a source signs its requests in: the headers each carries, and what the API's answers say about them.
 pub(crate) trait Authorize: Send {
@@ -175,7 +182,7 @@ impl UreqFetch {
         self
     }
 
-    fn send(&self, url: &str, auth: &[(String, String)]) -> Result<Answer, IoError> {
+    fn send(&self, url: &str, auth: &[(String, String)], held: &mut MemoryGrant) -> Result<Answer, IoError> {
         let sent = match (self.post, &self.body) {
             (false, _) => self.prepared(self.agent.get(url), auth).call(),
             (true, None) => self.prepared(self.agent.post(url), auth).send_empty(),
@@ -194,12 +201,22 @@ impl UreqFetch {
             .filter_map(|(n, v)| Some((n.as_str().to_ascii_lowercase(), v.to_str().ok()?.to_string())))
             .collect();
         let status = response.status().as_u16();
-        let body = response
-            .body_mut()
-            .with_config()
-            .limit(MAX_ANSWER_BYTES as u64)
-            .read_to_vec()
-            .map_err(|e| IoError::transient(format!("could not read the answer: {e}")))?;
+        // It holds one answer: what a refused one before it took is given back.
+        drop(held.split(held.bytes()));
+        let mut reader = response.body_mut().with_config().limit(u64::MAX).reader();
+        let mut body = Vec::new();
+        let mut piece = [0u8; 64 * 1024];
+        loop {
+            let read = std::io::Read::read(&mut reader, &mut piece)
+                .map_err(|e| IoError::transient(format!("could not read the answer: {e}")))?;
+            if read == 0 {
+                break;
+            }
+            // Taken before the body grows by it, waiting while the sources' bank has no room.
+            held.grow_blocking(HELD_PER_BYTE * read)
+                .map_err(|e| IoError::transient(format!("the answer is too large: {e}")))?;
+            body.extend_from_slice(&piece[..read]);
+        }
         Ok(Answer { status, headers, body })
     }
 
@@ -220,11 +237,11 @@ impl UreqFetch {
 }
 
 impl Fetch for UreqFetch {
-    fn ask(&mut self, url: &str) -> Result<Answer, IoError> {
+    fn ask(&mut self, url: &str, held: &mut MemoryGrant) -> Result<Answer, IoError> {
         let Some(mut sign_in) = self.sign_in.take() else {
-            return self.send(url, &[]);
+            return self.send(url, &[], held);
         };
-        let answer = self.signed(&mut sign_in, url);
+        let answer = self.signed(&mut sign_in, url, held);
         self.sign_in = Some(sign_in);
         answer
     }
@@ -233,11 +250,11 @@ impl Fetch for UreqFetch {
 impl UreqFetch {
     /// A request with `sign_in`'s token. A 401 naming a nonce, and one refusing a token used before, are each asked
     /// again: the API's nonces and tokens change while it runs.
-    fn signed(&self, sign_in: &mut Box<dyn Authorize>, url: &str) -> Result<Answer, IoError> {
+    fn signed(&self, sign_in: &mut Box<dyn Authorize>, url: &str, held: &mut MemoryGrant) -> Result<Answer, IoError> {
         let mut refusals = 0;
         loop {
             let auth = sign_in.authorize(&self.agent, REQUEST_TIMEOUT, url)?;
-            let answer = self.send(url, &auth)?;
+            let answer = self.send(url, &auth, held)?;
             if answer.status != 401 {
                 sign_in.used(&answer);
                 return Ok(answer);
@@ -250,12 +267,15 @@ impl UreqFetch {
     }
 }
 
-/// Opens `config` as a live source, its client speaking `tls`.
+/// Opens `config` as a live source, its client speaking `tls` and its answers held of an account in `sources`.
 pub(crate) fn open(
     config: &ApiSourceConfig,
     tls: Option<&crate::io::settings::Tls>,
     secrets: &HeldSecrets,
+    sources: &Arc<MemoryBank>,
 ) -> Result<Box<dyn Source>, IoError> {
+    // A reserve fits in `usize` wherever an answer of it could be held.
+    let account = sources.open(usize::try_from(RESERVE).unwrap_or(usize::MAX));
     use crate::io::settings::Api as Kind;
     let agent = super::http::agent_config(tls, secrets)?;
     match &config.api {
@@ -274,7 +294,7 @@ pub(crate) fn open(
             if let Some(sign_in) = &c.sign_in {
                 fetch = fetch.signed_in(app_sign_in("HTTP API source", sign_in, secrets)?);
             }
-            Ok(Box::new(Poller::new(api, fetch, config.poll_interval)))
+            Ok(Box::new(Poller::new(api, fetch, config.poll_interval, account)))
         }
         Kind::OktaLogs(c) => {
             use crate::io::settings::OktaSignIn;
@@ -306,7 +326,7 @@ pub(crate) fn open(
                     UreqFetch::new(&agent, headers).signed_in(sign_in)
                 }
             };
-            Ok(Box::new(Poller::new(api, fetch, config.poll_interval)))
+            Ok(Box::new(Poller::new(api, fetch, config.poll_interval, account)))
         }
     }
 }
@@ -340,6 +360,8 @@ const OKTA_SCOPE: &str = "okta.logs.read";
 /// The page whose records are being handed out.
 struct Current {
     records: Body,
+    /// What its answer holds until its last record is handed over to the reader.
+    _held: MemoryGrant,
     /// A record a batch had no room for, handed out first next time.
     held_back: Option<Vec<u8>>,
     next: Option<String>,
@@ -349,6 +371,8 @@ struct Current {
 struct Poller<A, F> {
     api: A,
     fetch: F,
+    /// What its answers hold: its reserve, and what it borrows of the sources' bank.
+    account: Arc<MemoryAccount>,
     interval: Duration,
     /// When the next poll may start.
     next_poll: Instant,
@@ -371,10 +395,11 @@ struct Poller<A, F> {
 }
 
 impl<A: Api, F: Fetch> Poller<A, F> {
-    fn new(api: A, fetch: F, interval: Duration) -> Self {
+    fn new(api: A, fetch: F, interval: Duration, account: Arc<MemoryAccount>) -> Self {
         Poller {
             api,
             fetch,
+            account,
             interval,
             next_poll: Instant::now(),
             request: None,
@@ -421,7 +446,8 @@ impl<A: Api, F: Fetch> Poller<A, F> {
             }
         }
         let url = self.request.clone().expect("a request");
-        let answer = match self.fetch.ask(&url) {
+        let mut held = self.account.grant();
+        let answer = match self.fetch.ask(&url, &mut held) {
             Ok(answer) => answer,
             Err(e) => return self.pacer.failed(e.message, None),
         };
@@ -474,6 +500,7 @@ impl<A: Api, F: Fetch> Poller<A, F> {
         self.reads.open(Arc::from(url.as_str()), page.cursor);
         self.current = Some(Current {
             records: page.records,
+            _held: held,
             held_back: None,
             next: page.next,
         });
@@ -714,9 +741,12 @@ mod tests {
     }
 
     impl Fetch for Scripted {
-        fn ask(&mut self, url: &str) -> Result<Answer, IoError> {
+        fn ask(&mut self, url: &str, held: &mut MemoryGrant) -> Result<Answer, IoError> {
             self.asked.lock().push(url.to_string());
-            self.answers.pop_front().unwrap_or_else(|| Ok(ok("")))
+            let answer = self.answers.pop_front().unwrap_or_else(|| Ok(ok("")))?;
+            held.try_grow(HELD_PER_BYTE * answer.body.len())
+                .map_err(|e| IoError::transient(format!("the answer is too large: {e}")))?;
+            Ok(answer)
         }
     }
 
@@ -765,7 +795,15 @@ mod tests {
             answers: answers.into(),
             asked: asked.clone(),
         };
-        (Poller::new(Lines, fetch, Duration::from_secs(3600)), asked)
+        (
+            Poller::new(
+                Lines,
+                fetch,
+                Duration::from_secs(3600),
+                MemoryBank::new(1 << 20).open(0),
+            ),
+            asked,
+        )
     }
 
     /// A poll whose deadline passes before its first step returns empty, so a deadline a busy machine can overrun
@@ -785,6 +823,28 @@ mod tests {
             *o = (*o).max(r.offset);
         }
         p.commit(&map).unwrap();
+    }
+
+    /// A page's answer is held twice over until its last record is handed over to the reader, and then given back.
+    #[test]
+    fn a_page_holds_its_answer_until_its_last_record_goes() {
+        let body = "a\nb\n";
+        let (mut p, _) = poller(vec![Ok(ok(body))]);
+        p.step(Instant::now());
+        assert_eq!(p.account.held(), HELD_PER_BYTE * body.len());
+        assert_eq!(poll(&mut p).len(), 2);
+        assert!(poll(&mut p).is_empty());
+        assert_eq!(p.account.held(), 0);
+    }
+
+    /// An answer larger than its source could ever hold fails the poll rather than wait for room.
+    #[test]
+    fn an_answer_past_what_its_source_could_hold_fails_the_poll() {
+        let (mut p, _) = poller(vec![Ok(ok(&"x".repeat(600 * 1024)))]);
+        assert!(poll(&mut p).is_empty());
+        let error = p.connection_error().expect("the poll failed");
+        assert!(error.contains("too large"), "{error}");
+        assert_eq!(p.account.held(), 0);
     }
 
     #[test]
@@ -918,7 +978,15 @@ mod tests {
             answers: answers.into_iter().map(Ok).collect(),
             asked: asked.clone(),
         };
-        (Poller::new(Onward, fetch, Duration::from_secs(3600)), asked)
+        (
+            Poller::new(
+                Onward,
+                fetch,
+                Duration::from_secs(3600),
+                MemoryBank::new(1 << 20).open(0),
+            ),
+            asked,
+        )
     }
 
     #[test]
@@ -980,7 +1048,7 @@ mod tests {
 
     /// A page of `body`'s lines.
     fn lines(body: Vec<u8>) -> Body {
-        Body::new(crate::io::framing::Framing::Lines, MAX_ANSWER_BYTES, body).unwrap()
+        Body::new(crate::io::framing::Framing::Lines, PAYLOAD_RESERVE as usize, body).unwrap()
     }
 
     #[test]

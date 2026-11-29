@@ -14,7 +14,8 @@ use std::time::Duration;
 use crate::core::buffer::{self, BufferPool, MemoryBudget};
 use crate::core::id::{DestId, SourceId};
 use crate::core::time::DateTime;
-use crate::io::{BatchId, Destination, OwnedRecord, Source, SourceRecord};
+use crate::io::{BatchId, OwnedRecord, Source, SourceRecord};
+use crate::memory_bank::{MemoryGrant, TooLarge};
 use crate::metrics::MetricsHandle;
 use crate::plan::config::Answer;
 use crate::plan::fields::{Placement, SourceMeta};
@@ -124,9 +125,8 @@ fn unprocessable_block_reason(rows: usize, why: &str) -> String {
 /// rows are bounded by the destination's egress queue.
 pub const MAX_IN_FLIGHT: usize = 4;
 
-/// What one outstanding batch costs the commit tracker, at most: its entry, its offsets and the destinations it waits
-/// on. Each outstanding batch is charged this much against the reader's byte budget, so batches that read nothing stop
-/// it too. The charge is kept apart from what the batches read: a destination that finishes a file when its buffer
+/// What one outstanding batch costs the commit tracker, at most: its entry and its offsets. Each outstanding batch is
+/// charged this much against the reader's byte budget, so batches that read nothing still stop the reader. The charge is kept apart from what the batches read: a destination that finishes a file when its buffer
 /// fills must see the reader reach that much.
 pub const TRACKED_BYTES: usize = 1024;
 
@@ -137,7 +137,7 @@ pub struct DestinationTarget {
     /// The author's name for it. Free text such as a block reason is never resolved to names on its way to the
     /// leader, so this is what the runtime writes there.
     pub name: String,
-    pub destination: Box<dyn Destination>,
+    pub destination: egress::EgressHandle,
     /// `DestinationConfig::on_reject`.
     pub on_reject: Answer,
     /// The `__destination` field that places a row in it, if it reads one.
@@ -175,9 +175,6 @@ pub struct Reader {
     /// Bytes past which a reader at `max_in_flight` stops polling: its destinations' largest queue, so every queue
     /// binds first however small its batches are. 0 is none: the batch count alone binds.
     pub byte_budget: usize,
-    /// Every destination reachable from this source: what a batch waits on from the moment it is polled. The same
-    /// list as its lane's, since [`lane`] gives both.
-    destinations: Vec<DestId>,
     metrics: MetricsHandle,
     pub source: Box<dyn Source>,
     /// At-least-once bookkeeping. Carries offsets, never rows: egress keeps whatever may have to be re-sent.
@@ -252,6 +249,14 @@ struct Undelivered {
 }
 
 /// What one run of a batch's pipelines made and has not handed over yet.
+impl Undelivered {
+    /// The rows of the part that waits on `w`'s destination.
+    fn waiting_rows(&self, w: &Waiting) -> &[OwnedRecord] {
+        let rows = (self.processed.as_ref()).and_then(|p| p.rows.get(&w.dest));
+        rows.map_or(&[], |rows| &rows[..w.rows.min(rows.len())])
+    }
+}
+
 struct Processed {
     /// The destinations still to be handed their rows, in hand-off order.
     dests: Vec<DestId>,
@@ -265,6 +270,8 @@ struct Processed {
 struct Waiting {
     dest: DestId,
     bytes: usize,
+    /// How many of its rows for `dest` are in the part that waits: the first that many.
+    rows: usize,
     /// Since the first refusal: a re-run that is refused again keeps waiting from then, so a queue that is nearly
     /// full cannot keep a batch from ever counting as stalled.
     since: std::time::Instant,
@@ -276,8 +283,9 @@ struct Waiting {
 
 /// What a lane had for the pool.
 enum ParkedTake {
-    /// A batch to run, or to hand over again. Boxed: it carries its rows, and the other answers are small.
-    Batch(Box<Undelivered>),
+    /// A batch to run, or to hand over again, with the room taken for the rows it waited on. Boxed: it carries its
+    /// rows, and the other answers are small.
+    Batch(Box<Undelivered>, Option<Room>),
     /// The oldest parked batch waits on a queue with no room, so nothing on this lane may run: it is older than
     /// everything behind it, and a batch behind it would meet the same queue.
     Waiting(Waiting),
@@ -295,20 +303,11 @@ enum HandOff {
     Parked,
 }
 
-/// A dispatched batch, until every destination that took it has reported: the delivery units each still owes. A
-/// destination can owe more than one -- its own rows, and rows another destination refused and salvaged to it -- and
-/// the reader hears it done with the batch only once the last has come back.
-struct Owed {
-    lane: usize,
-    outstanding: HashMap<DestId, usize>,
-}
-
 /// Rows a destination refused, on their way to its DLQs.
 struct Salvage {
     lane: usize,
+    /// Its refused delivery unit is reported acknowledged once every DLQ has them.
     batch: BatchId,
-    /// The destination that refused them. Its acknowledgment of `batch` is sent once every DLQ has them.
-    dest: DestId,
     rows: Vec<OwnedRecord>,
     /// The DLQs that have not taken them yet.
     left: Vec<DestId>,
@@ -328,7 +327,7 @@ pub struct Lane {
     writers: Option<Arc<crate::io::avro::Writers>>,
     /// Batches this source's reader has polled and no transform thread has taken.
     pub batches: Handoff,
-    /// Every destination reachable from this source: what its batches are dispatched to, and what its reader waits on.
+    /// Every destination reachable from this source: what its batches are handed to.
     destinations: Vec<DestId>,
     /// Where a batch's outcome goes: this source's reader, and no other.
     reports: Reports,
@@ -360,9 +359,12 @@ impl Lane {
     }
 
     /// The next parked batch. Taken under the lock, so two threads serving this source cannot run the same batch
-    /// twice. `has_room` answers for the destination an undelivered batch waits on; a batch it says no to stays, and
-    /// so does everything behind it.
-    fn take_parked(&self, has_room: impl Fn(DestId, usize) -> bool) -> ParkedTake {
+    /// twice. `take_room` takes room on the destination an undelivered batch waits on; a batch it has none for stays,
+    /// and so does everything behind it. A batch too large for it is taken, to be handed over in parts.
+    fn take_parked(
+        &self,
+        take_room: impl Fn(DestId, &[OwnedRecord]) -> Result<Option<MemoryGrant>, TooLarge>,
+    ) -> ParkedTake {
         let mut parked = self.parked.lock();
         let Some(front) = parked.retry.front() else {
             return ParkedTake::Nothing;
@@ -370,12 +372,15 @@ impl Lane {
         if front.held {
             return ParkedTake::Held;
         }
-        if let Some(w) = front.waiting
-            && !has_room(w.dest, w.bytes)
-        {
-            return ParkedTake::Waiting(w);
-        }
-        ParkedTake::Batch(Box::new(parked.retry.pop_front().expect("front was just seen")))
+        let room = match front.waiting {
+            Some(w) => match take_room(w.dest, front.waiting_rows(&w)) {
+                Ok(None) => return ParkedTake::Waiting(w),
+                Ok(Some(grant)) => Some(Room { bytes: w.bytes, grant }),
+                Err(TooLarge { .. }) => None,
+            },
+            None => None,
+        };
+        ParkedTake::Batch(Box::new(parked.retry.pop_front().expect("front was just seen")), room)
     }
 
     /// Record that the reader has been told, if the oldest parked batch is still the one waiting on `dest` since
@@ -517,7 +522,7 @@ pub fn lane(
         writers,
     } = of;
     let destinations = topology.destinations_reachable_from(id);
-    let (reports, acks) = crate::runtime::handoff::reports();
+    let (reports, acks) = crate::runtime::handoff::reports(id, ready.clone());
     let lane = Arc::new(Lane::new(
         id,
         name.map(str::to_string),
@@ -527,7 +532,7 @@ pub fn lane(
         destinations.clone(),
         reports,
     ));
-    let mut reader = Reader::new(id, source, destinations, depth.lane + MAX_IN_FLIGHT, metrics)
+    let mut reader = Reader::new(id, source, depth.lane + MAX_IN_FLIGHT, metrics)
         .with_byte_budget(depth.lane * depth.batch_bytes + depth.ack);
     if let Some(name) = name {
         reader = reader.named(name);
@@ -555,9 +560,6 @@ pub struct Transform {
     next_lane: usize,
     /// Signaled by every lane above. What this thread waits on when none of them had work.
     ready: Arc<Ready>,
-    /// Which lane a dispatched batch belongs to, and how many destinations still owe a completion for it. A completion
-    /// names only its batch, and this thread dispatches batches from every lane it serves.
-    owed: HashMap<BatchId, Owed>,
     /// Refused rows a DLQ's queue had no room for yet. The refusing destination's acknowledgment waits with them.
     salvage: Vec<Salvage>,
     pub metrics: MetricsHandle,
@@ -601,6 +603,14 @@ struct Turn {
     waiting_since: Option<std::time::Instant>,
     /// What its pipelines made, when they already ran and the rows waited only for room.
     processed: Option<Processed>,
+    /// The room taken for the rows it waited on, for its first destination.
+    room: Option<Room>,
+}
+
+/// Room taken on a destination for a delivery unit of `bytes`.
+struct Room {
+    bytes: usize,
+    grant: MemoryGrant,
 }
 
 /// One range of a batch's records and the route it resumes at. Routes before `resume_from` have their rows in the
@@ -657,7 +667,11 @@ struct Output {
 
 impl Output {
     fn push(&mut self, dest: DestId, row: OwnedRecord) {
-        let sent = self.outcomes.sent.entry((dest, row.route)).or_default();
+        let route = match row.record_of {
+            Some(crate::io::RecordOf::Route(r)) => Some(r),
+            _ => None,
+        };
+        let sent = self.outcomes.sent.entry((dest, route)).or_default();
         sent.rows += 1;
         sent.bytes += row.sent_bytes() as u64;
         self.rows.entry(dest).or_default().push(row);

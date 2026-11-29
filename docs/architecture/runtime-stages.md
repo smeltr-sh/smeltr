@@ -19,7 +19,9 @@ flowchart LR
   T -->|bounded queue| E[egress]
   E --> D[destination]
   D -.->|acknowledged| E
-  E -.->|done| R
+  E -.->|acknowledged| R
+  E -.->|refused| T
+  T -.->|finished| R
   R -.->|commit| S
 ```
 
@@ -88,17 +90,22 @@ and keeps whatever membership the source's protocol requires. A stalled
 destination never costs a source its membership.
 
 The reader runs the source's commit tracker, the only component that knows
-the at-least-once rule: a batch is committed once every destination it
-reached has acknowledged it. It tracks batches in the order they were read
-and retires a prefix, so a batch that finishes early waits for its elders. A
-source commits by a watermark, by acknowledging each record, or not at all.
-With no commit, a record the worker holds is the only copy, so at-least-once
-ends at the source's edge.
+the at-least-once rule: a batch is committed once transform has finished with
+it and every delivery unit of it is acknowledged. Transform tells the reader
+of each delivery unit before handing it to egress, and egress tells the
+reader once it is acknowledged, on the same channel, so the reader never
+reads an acknowledgment before the delivery unit it answers. A delivery unit
+with records refused goes back to transform, which answers for them first.
+The tracker keeps batches in the order they were read and retires a prefix,
+so a batch that finishes early waits for its elders. A source commits by a
+watermark, by acknowledging each record, or not at all. With no commit, a
+record the worker holds is the only copy, so at-least-once ends at the
+source's edge.
 
 ## Transform
 
 Transform is stateless per batch. It is the only stage running user-authored
-logic, so panic isolation lives here. One batch fans out to one delivery unit
+logic, so panic isolation lives here. One batch fans out to delivery units
 for each destination it touched, encoded once. A capture taps a batch at
 both ends of transform: as its records arrive, and as each route's pipeline
 finishes its records.
@@ -157,23 +164,28 @@ on purpose.
 
 ## Queues are the memory budget
 
-Where the worker does not know its memory, every queue has a fixed cap, so
-flow memory is linear in the number of sources and destinations. A worker that knows its memory
-sizes the caps to it instead: what the bundle fixes is set aside, and the
-destination queues share the rest as one pool. Each queue holds one batch as
-its reserve and borrows above it as far as its pacing asks. While any queue
-wants more than the pool has, each holds an equal share at most, so a busy
-destination takes what idle ones leave and a slow one holds little. Receivers
-share a pool of their own the same way. A file destination's open files hold
-their encoded records and their codecs' state within its buffer. While they
-fill it, the open file holding the most bytes uploads what it has encoded so
-far, and with nothing to upload it is closed early. So many partitions behind a
-codec with a large state are written as more, smaller files. A save refuses a
-buffer under twice what one file's codecs hold. A configuration already
-committed with such a buffer still loads on the leader, and a worker refuses to
-deploy it when the destination starts, so the worker keeps running what it ran.
-The destination also counts its table's own columns and, for Iceberg, the
-table's codec, so it can refuse a buffer a save accepted.
+Where the worker does not know its memory, each queue's account is its buffer,
+so flow memory is linear in the number of sources and destinations. A worker
+that knows its memory sets aside what the bundle fixes and every reserve, and
+shares the rest through two memory banks
+([definitions](../definitions.md#memory)), one for sources and one for egress
+queues, so a source never stops a queue from draining. A destination's
+`bufferBytes` is its reserve, and its queue borrows above it. A delivery unit
+takes one grant for its rows and what sending them holds, so it is queued only
+with room for its own sending.
+`memory_bank` states the bank's rules. Pacing keeps each queue to its share of
+its bank, so a busy destination takes what idle ones leave. A delivery
+unit too large for its account goes in parts that fit; a record too large alone
+meets the `Unprocessable` answer. A file destination's open files hold their
+encoded records and their codecs' state within its buffer. While they fill it,
+the open file holding the most bytes uploads what it has encoded so far, and
+with nothing to upload it is closed early. So many partitions behind a codec
+with a large state are written as more, smaller files. A save refuses a buffer
+under twice what one file's codecs hold. A configuration already committed with
+such a buffer still loads on the leader, and a worker refuses to deploy it when
+the destination starts, so the worker keeps running what it ran. The
+destination also counts its table's own columns and, for Iceberg, the table's
+codec, so it can refuse a buffer a save accepted.
 
 Transform has one budget of its own, checked on allocation: the memory it
 takes to turn one batch into another, which no queue cap can see. The logs

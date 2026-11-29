@@ -3063,20 +3063,20 @@ mod tests {
         // it for every batch, and its buffer holds four polls, but the flow goes to Elasticsearch and that queue is
         // what sizes the reader.
         assert_eq!(
-            reader_depth(&topology, &destinations, SourceId::new(0), |d| d.queue_bytes()),
+            reader_depth(&topology, &destinations, SourceId::new(0), |d| d.buffer_bytes),
             64 * 1024 * 1024
         );
         // Deliver to it as well and it is a destination like any other: the largest queue rules, so a destination
         // that acknowledges late can fill before the reader stops, and the smaller queue still binds on its own.
         topology.routes = vec![route(vec![DestId::new(1), DestId::new(2)])];
-        assert!(destinations[1].queue_bytes() < 64 * 1024 * 1024);
+        assert!(destinations[1].buffer_bytes < 64 * 1024 * 1024);
         assert_eq!(
-            reader_depth(&topology, &destinations, SourceId::new(0), |d| d.queue_bytes()),
+            reader_depth(&topology, &destinations, SourceId::new(0), |d| d.buffer_bytes),
             64 * 1024 * 1024
         );
         // A source with no routes has no flow to size for: its batch floor alone binds.
         assert_eq!(
-            reader_depth(&topology, &destinations, SourceId::new(5), |d| d.queue_bytes()),
+            reader_depth(&topology, &destinations, SourceId::new(5), |d| d.buffer_bytes),
             0
         );
     }
@@ -4837,8 +4837,8 @@ mod tests {
             label(&[("part", "lanes")]),
             label(&[("part", "reserve"), ("destination", destination)]),
             label(&[("part", "senders"), ("destination", destination)]),
-            label(&[("part", "destination pool")]),
-            label(&[("part", "receiver pool")]),
+            label(&[("part", "destination shared memory")]),
+            label(&[("part", "source shared memory")]),
             label(&[("part", "columnar")]),
         ];
         expected.sort();

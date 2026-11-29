@@ -260,7 +260,6 @@ const FIELD_LABELS = new Map([
   ['acks', 'acks'],
   ['fetchBytes', 'fetch buffer'],
   ['bufferBytes', 'buffer'],
-  ['stallAfterSecs', 'stall after'],
 ]);
 
 /** A reason the leader gives, which names a field by its JSON key in backticks, with the form's label for each. */

@@ -1966,9 +1966,9 @@ pub(crate) struct StallAfter(pub(crate) u64);
 impl StallAfter {
     pub(crate) const DEFAULT: u64 = 30;
     pub(crate) const MIN: u64 = 1;
-    /// A fraction of the consumer's `max.poll.interval.ms` (300 s), which a flush must not outlast
-    /// (`io::kafka::MAX_POLL_INTERVAL`).
-    pub(crate) const MAX: u64 = 120;
+    /// An hour, long enough for the slowest single call to a store. A deadline is the present instant plus the
+    /// threshold, so the threshold has a ceiling, or a huge one would overflow that sum.
+    pub(crate) const MAX: u64 = 3600;
 
     pub(crate) fn is_default(&self) -> bool {
         self.0 == Self::DEFAULT

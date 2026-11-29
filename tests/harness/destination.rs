@@ -377,9 +377,9 @@ impl Pki {
 
 // -- delivering ---------------------------------------------------------------------------------------------------
 
-/// Hands `batches` to `d` one after another, flushes, waits for every one, and answers what each refused, by batch.
-/// Rows the destination was asked to send less of go again after the wait it was asked for, as egress sends them; a
-/// batch some of whose rows were not delivered otherwise is an error.
+/// Hands `batches` to `d` one after another, tells it to finish, waits for every one, and answers what each refused,
+/// by batch. Rows the destination answered with a wait go again after that wait, as egress sends them; a batch with any
+/// other row not delivered is an error.
 pub fn write(
     d: &mut dyn Destination,
     batches: &[Vec<OwnedRecord>],
@@ -399,7 +399,8 @@ pub fn write(
             &mut refused,
         )?;
     }
-    d.flush().map_err(|e| format!("not flushed: {e}"))?;
+    // A destination that holds batches until it commits commits them now.
+    d.finish();
     let until = Instant::now() + deadline;
     let mut next = batches.len() as u64;
     while !pending.is_empty() {
@@ -591,7 +592,7 @@ pub struct Answer {
     pub undelivered: Option<smeltr::io::Undelivered>,
 }
 
-/// Hands `rows` to `d` as batch `batch` and waits for its answer.
+/// Hands `rows` to `d` as batch `batch`, tells it to finish, and waits for its answer.
 pub fn send_and_answer(
     d: &mut dyn Destination,
     batch: smeltr::io::BatchId,
@@ -600,8 +601,8 @@ pub fn send_and_answer(
     let (dispatched, mut refused) = d.send(batch, Cow::Borrowed(&rows))?;
     let mut undelivered = None;
     if dispatched == Dispatched::InFlight {
-        d.flush()?;
-        for c in d.poll_completions()? {
+        d.finish();
+        for c in crate::harness::fake::answered(d, 1)? {
             refused.extend(c.rejections);
             undelivered = undelivered.or(c.undelivered);
         }

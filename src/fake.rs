@@ -6,8 +6,8 @@
 
 use super::io::parquet::Columns;
 use super::io::{
-    BatchCompletion, BatchId, CommitMap, Destination, Dispatched, IoError, OwnedRecord, Rejection, Source,
-    SourceRecord, TopicPartition, Undelivered,
+    BatchCompletion, BatchId, CommitMap, Destination, Dispatched, IoError, OwnedRecord, Rejection, RejectionKind,
+    Source, SourceRecord, TopicPartition, Undelivered,
 };
 use super::plan::config::Payload;
 use super::sync::Mutex;
@@ -150,8 +150,34 @@ struct DestinationState {
     flushes: usize,
     fail_sends: usize,
     reject: bool,
-    flush_rejections: Vec<Rejection>,
-    fail_flushes: usize,
+    /// Whether it rejects as too large, not as refused.
+    too_large: bool,
+    late_rejections: Vec<Rejection>,
+    fail_acknowledgments: usize,
+}
+
+/// How long [`answered`] waits for a destination's completions.
+pub const ANSWER_WITHIN: Duration = Duration::from_secs(30);
+
+/// The completions `dest` reports until `n` batches are answered, or the first failure it reports. Errs once
+/// [`ANSWER_WITHIN`] has passed. A destination that holds batches until it commits answers them sooner once told to
+/// `finish`.
+pub fn answered(dest: &mut dyn Destination, n: usize) -> Result<Vec<BatchCompletion>, IoError> {
+    let deadline = std::time::Instant::now() + ANSWER_WITHIN;
+    let mut done = Vec::new();
+    loop {
+        done.extend(dest.poll_completions()?);
+        if done.len() >= n {
+            return Ok(done);
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(IoError::transient(format!(
+                "{} of {n} batches answered after {ANSWER_WITHIN:?}",
+                done.len()
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 /// A destination that acknowledges out of band: `send` returns without waiting and a batch completes only when
@@ -267,6 +293,18 @@ impl AsyncDestination {
     pub fn set_connection_error(&self, error: Option<&str>) {
         self.0.lock().connection_error = error.map(str::to_string);
     }
+
+    /// Acknowledge every batch handed over and not yet acknowledged.
+    pub fn acknowledge_all(&self) {
+        let mut st = self.0.lock();
+        let pending = std::mem::take(&mut st.dispatched);
+        st.ready.extend(pending.into_iter().map(|batch| BatchCompletion {
+            batch,
+            rejections: Vec::new(),
+            throttled: false,
+            undelivered: None,
+        }));
+    }
 }
 
 impl Destination for AsyncDestination {
@@ -282,21 +320,9 @@ impl Destination for AsyncDestination {
         Ok((Dispatched::InFlight, Vec::new()))
     }
 
-    fn flush(&mut self) -> Result<(), IoError> {
-        let mut st = self.0.lock();
-        let pending = std::mem::take(&mut st.dispatched);
-        st.ready.extend(pending.into_iter().map(|batch| BatchCompletion {
-            batch,
-            rejections: Vec::new(),
-            throttled: false,
-            undelivered: None,
-        }));
-        Ok(())
-    }
-
     /// As a file destination does: what it holds is acknowledged without waiting for `complete`.
     fn finish(&mut self) {
-        let _ = self.flush();
+        self.acknowledge_all();
     }
 
     fn poll_completions(&mut self) -> Result<Vec<BatchCompletion>, IoError> {
@@ -353,27 +379,34 @@ impl FakeDestination {
         st.reject = true;
     }
 
-    /// Refuse these positions of the next batch once it is flushed, as a batched acknowledgment does.
-    pub fn reject_on_flush(&self, docs: &[usize]) {
-        self.0.lock().flush_rejections = docs
+    /// Reject the next `n` records sent as costing more alone than the destination could ever hold.
+    pub fn reject_next_sends_as_too_large(&self, n: usize) {
+        self.reject_next_sends(n);
+        self.0.lock().too_large = true;
+    }
+
+    /// Refuse these positions of the next batch as it is acknowledged, as a batched acknowledgment does.
+    pub fn reject_when_acknowledged(&self, docs: &[usize]) {
+        self.0.lock().late_rejections = docs
             .iter()
             .map(|&doc| Rejection {
                 doc,
                 reason: "fake refusal".into(),
+                kind: RejectionKind::Refused,
                 record: None,
             })
             .collect();
     }
 
-    /// Make the next `n` `flush` calls fail: accepted, never drained.
-    pub fn fail_next_flushes(&self, n: usize) {
-        self.0.lock().fail_flushes = n;
+    /// Make the next `n` sends take their rows and fail without acknowledging them.
+    pub fn fail_next_acknowledgments(&self, n: usize) {
+        self.0.lock().fail_acknowledgments = n;
     }
 
     /// A destination that takes records and never acknowledges them.
     pub fn stalled() -> Self {
         let d = FakeDestination::default();
-        d.fail_next_flushes(usize::MAX);
+        d.fail_next_acknowledgments(usize::MAX);
         d
     }
 }
@@ -391,7 +424,9 @@ impl Destination for FakeDestination {
                 }
                 if st.fail_sends > 0 {
                     st.fail_sends -= 1;
-                    if st.reject {
+                    if st.reject && st.too_large {
+                        rejections.push(Rejection::too_large(&rows, i, "fake destination: record too large"));
+                    } else if st.reject {
                         rejections.push(Rejection::of(&rows, i, "fake destination: record refused"));
                     } else {
                         failed = Some(IoError::transient("fake destination: send failed"));
@@ -412,23 +447,16 @@ impl Destination for FakeDestination {
         if let Some(e) = failed {
             return Err(e);
         }
-        self.flush()?;
-        for mut r in std::mem::take(&mut self.0.lock().flush_rejections) {
+        let mut st = self.0.lock();
+        if st.fail_acknowledgments > 0 {
+            st.fail_acknowledgments -= 1;
+            return Err(IoError::transient("fake destination: stalled, never acknowledged"));
+        }
+        st.flushes += 1;
+        for mut r in std::mem::take(&mut st.late_rejections) {
             r.record = rows.get(r.doc).cloned();
             rejections.push(r);
         }
         Ok((Dispatched::Complete, rejections))
-    }
-
-    fn flush(&mut self) -> Result<(), IoError> {
-        let mut st = self.0.lock();
-        if st.fail_flushes > 0 {
-            st.fail_flushes = st.fail_flushes.saturating_sub(1);
-            return Err(IoError::transient(
-                "fake destination: stalled, flush timed out".to_string(),
-            ));
-        }
-        st.flushes += 1;
-        Ok(())
     }
 }

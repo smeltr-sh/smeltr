@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::fmt;
 
 use self::parquet::Columns;
+pub use self::settings::RecordOf;
 use crate::core::column::DataType;
 use crate::core::id::DestId;
 use crate::plan::config::Payload;
@@ -35,7 +36,6 @@ pub mod files;
 pub mod framing;
 mod gzip;
 pub(crate) mod hec;
-mod holdings;
 pub mod http;
 mod http_api;
 pub mod http_post;
@@ -82,15 +82,19 @@ mod vended;
 
 pub use stored::{Cells, RecordObject, SourceFields, raw_object, unclaimed_of, value_at};
 
+/// The largest payload every worker takes from one source: what a source's reserve is sized to hold whatever the
+/// others hold. A larger payload borrows the rest from the sources' memory bank.
+pub const PAYLOAD_RESERVE: u64 = 64 * 1024 * 1024;
+
 /// Opens `source` as a live source. `secrets` is what this worker can obtain a credential from; one it cannot is an
 /// error here, never a connection that silently fails to authenticate. A metrics source labels its subjects by the
-/// names in `subjects`. A receiver borrows above its reserve from `receivers`, when given.
+/// names in `subjects`. A receiver borrows above its reserve from `sources`, the bank the deployment's sources share.
 pub fn build_source(
     source: &crate::io::settings::SourceConfig,
     registry: &std::sync::Arc<crate::metrics::Metrics>,
     subjects: &std::sync::Arc<crate::metrics::Subjects>,
     secrets: &crate::io::secrets::HeldSecrets,
-    receivers: Option<&std::sync::Arc<crate::runtime::egress::QueuePool>>,
+    sources: &std::sync::Arc<crate::memory_bank::MemoryBank>,
 ) -> Result<Box<dyn Source>, IoError> {
     use crate::io::settings::SourceKind;
     let tls = source.tls.as_ref();
@@ -100,34 +104,35 @@ pub fn build_source(
             crate::metrics::MetricsSource::new(registry.clone(), *cfg).with_subjects(subjects.clone()),
         )),
         SourceKind::Logs(cfg) => Ok(Box::new(logs::LogsSource::new(*cfg))),
-        SourceKind::Objects(cfg) => object_source::open(cfg, tls, secrets),
-        SourceKind::Api(cfg) => api::open(cfg, tls, secrets),
-        SourceKind::Receiver(cfg) => receiver::open(cfg, tls, secrets, receivers),
+        SourceKind::Objects(cfg) => object_source::open(cfg, tls, secrets, sources),
+        SourceKind::Api(cfg) => api::open(cfg, tls, secrets, sources),
+        SourceKind::Receiver(cfg) => receiver::open(cfg, tls, secrets, sources),
         SourceKind::Sql(cfg) => match &cfg.database {
             crate::io::settings::SqlDatabase::Postgres(connection) => Ok(Box::new(sql_source::SqlSource::new(
                 postgres::PostgresDriver::new(connection.clone(), tls, secrets)?,
                 cfg.source.clone(),
+                sources,
             ))),
             crate::io::settings::SqlDatabase::MySql(connection) => Ok(Box::new(sql_source::SqlSource::new(
                 mysql::MySqlDriver::new(connection.clone(), tls, secrets)?,
                 cfg.source.clone(),
+                sources,
             ))),
         },
     }
 }
 
-/// Where a destination borrows the memory it holds beyond the rows its egress queue counts, from the pool that queue
-/// borrows from: see [`Destination::lend`].
+/// Where a destination takes the memory a sender it spawns holds, from its egress queue's memory account: see
+/// [`Destination::lend`].
 pub trait Lender: Send + Sync {
-    /// Borrow what one more sender holds, past those the destination started with. Held for as long as the destination
+    /// Take what one more sender holds, past those the destination started with. Held for as long as the destination
     /// lives.
     fn take_sender(&self) -> bool;
-    /// Borrow `bytes` if the pool lends them, or anyway when `forced`: a destination holding nothing it borrowed can
-    /// always send a batch. Returns whether they were lent.
-    fn take(&self, bytes: usize, forced: bool) -> bool;
-    /// Give back `bytes` that `take` lent.
-    fn give(&self, bytes: usize);
 }
+
+/// What sending a delivery unit's rows holds beside the rows themselves until they are acknowledged, measured from the
+/// rows: see [`Destination::sending_cost`].
+pub type SendingCost = std::sync::Arc<dyn Fn(&[OwnedRecord]) -> usize + Send + Sync>;
 
 /// Opens `destination` as a live destination. `records` is what it writes, route by route, which only a Parquet
 /// destination needs (`CompiledTopology::records`). Every kind is compiled into every build, so any binary can run any
@@ -812,17 +817,10 @@ impl fmt::Display for IoError {
 pub struct Rejection {
     pub doc: usize,
     pub reason: String,
+    pub kind: RejectionKind,
     /// The record as it was sent, from whoever still held it when the refusal came back: `send` has it,
     /// and so does egress; a completion from a transport does not. What a DLQ is sent.
     pub record: Option<OwnedRecord>,
-}
-
-/// Refusals a destination set to block keeps and sends again on its own, reported so the source can be blocked. The
-/// batch is not finished: its completion follows once the destination takes them.
-#[derive(Clone, Debug, PartialEq)]
-pub struct HeldRefusal {
-    pub batch: BatchId,
-    pub rejections: Vec<Rejection>,
 }
 
 impl std::error::Error for IoError {}
@@ -1007,9 +1005,9 @@ pub struct OutgoingRecord<'a> {
     salvage_to: Option<&'a [SalvageTarget]>,
     /// The row in the forms the DLQs down its destination's chain write, but its own.
     kept: &'a [(Payload, Arc<[u8]>)],
-    /// The route whose pipeline made this record, by its index in `CompiledTopology::routes`. `None` for a record no
-    /// pipeline ran on. A destination that writes a schema writes each route's records under that route's record.
-    route: Option<u32>,
+    /// Whose record type this record has. A destination that writes a schema writes the record against it. `None`
+    /// for a record built by hand, which such a destination refuses.
+    record_of: Option<RecordOf>,
     /// The record as Parquet columns, for a destination that writes them (`io::parquet`). Cut at egress for a row
     /// whose destinations, or the DLQs down their chains, write columns.
     columns: Option<&'a Columns>,
@@ -1037,7 +1035,7 @@ impl<'a> OutgoingRecord<'a> {
             salvaged: false,
             salvage_to: None,
             kept: &[],
-            route: None,
+            record_of: None,
             columns: None,
         }
     }
@@ -1099,7 +1097,7 @@ pub struct OwnedRecord {
     pub salvaged: bool,
     pub salvage_to: Option<Vec<SalvageTarget>>,
     pub kept: Vec<(Payload, Arc<[u8]>)>,
-    pub route: Option<u32>,
+    pub record_of: Option<RecordOf>,
     pub columns: Option<Columns>,
     /// The other rows of this record's source record, sent to a DLQ that writes source bytes as this one copy. They
     /// hold no value of their own: refused, each takes this one's back and goes on as itself.
@@ -1123,7 +1121,7 @@ impl OwnedRecord {
             salvaged: r.salvaged,
             salvage_to: r.salvage_to.map(<[_]>::to_vec),
             kept: r.kept.to_vec(),
-            route: r.route,
+            record_of: r.record_of,
             columns: r.columns.cloned(),
             riders: Vec::new(),
         }
@@ -1140,7 +1138,7 @@ impl OwnedRecord {
             salvaged: self.salvaged,
             salvage_to: self.salvage_to.as_deref(),
             kept: &self.kept,
-            route: self.route,
+            record_of: self.record_of,
             columns: self.columns.as_ref(),
         }
     }
@@ -1170,7 +1168,7 @@ impl OwnedRecord {
             salvaged: true,
             salvage_to: self.salvage_to.as_deref(),
             kept: &self.kept,
-            route: self.route,
+            record_of: self.record_of,
             columns: self.columns.as_ref(),
         })
     }
@@ -1211,7 +1209,7 @@ pub(crate) fn encode_fields(
         Payload::RemoteWrite => Some(remote_write::payload(record)),
         Payload::Avro => Some(match avro {
             Some(schema) => schema.write(record, now),
-            None => Err("the route's record type cannot be written as Avro".to_string()),
+            None => Err("this row's record type cannot be written as Avro".to_string()),
         }),
         Payload::Record | Payload::Text { .. } | Payload::Bytes { .. } => None,
     }
@@ -1271,11 +1269,6 @@ pub enum Dispatched {
     /// Handed to the transport. The batch's id comes back from [`Destination::poll_completions`] once it is
     /// acknowledged.
     InFlight,
-    /// Not taken: the destination's queue has no room for a batch of `bytes`. Nothing was sent and `rows` come
-    /// back, so the caller keeps them and hands them over again once [`Destination::has_room`] says so, without
-    /// running the pipelines again. A batch kept waiting longer than [`Destination::stall_after`] is a stall,
-    /// reported as a block.
-    NoRoom { bytes: usize, rows: Vec<OwnedRecord> },
 }
 
 /// A destination for payloads, driven by one egress thread. `Send` so it may be built on one thread and run
@@ -1307,10 +1300,6 @@ pub trait Destination: Send {
         records: Cow<'_, [OwnedRecord]>,
     ) -> Result<(Dispatched, Vec<Rejection>), IoError>;
 
-    /// The barrier: block until everything handed over so far is acknowledged. `Err` means nothing in flight may be
-    /// committed.
-    fn flush(&mut self) -> Result<(), IoError>;
-
     /// Batches answered for since the last call, in any order. A completion naming `undelivered` records says the
     /// destination delivered the rest: only those go again. `Err` means a send failed: nothing in flight may be
     /// committed.
@@ -1318,16 +1307,18 @@ pub trait Destination: Send {
         Ok(Vec::new())
     }
 
-    /// Refusals this destination is holding to send again, drained: it is set to block, and those batches complete
-    /// only once it takes them. Empty for a destination that does not hold its own.
-    fn take_held(&mut self) -> Vec<HeldRefusal> {
-        Vec::new()
-    }
-
-    /// Where a destination borrows what it holds beyond the rows its queue counts: a sender it spawns past those it
-    /// started with, and the copies of rows it keeps until they are acknowledged. Given once, before the first
-    /// delivery, and only when its queue borrows from a pool. One that holds nothing more ignores it.
+    /// Where a destination takes what a sender it spawns past those it started with holds. Given once, before the
+    /// first delivery unit is sent, and only when its queue borrows from a memory bank. One that spawns none ignores
+    /// it.
     fn lend(&mut self, _lender: std::sync::Arc<dyn Lender>) {}
+
+    /// What sending a delivery unit's rows holds beside them, such as the copies Kafka's client keeps until they are
+    /// acknowledged, or the open files a file destination encodes them into. Its egress queue takes it with the rows, in
+    /// the delivery unit's one grant, so a delivery unit is queued only with room for its own sending. `None` from one
+    /// that holds nothing beside its rows.
+    fn sending_cost(&self) -> Option<SendingCost> {
+        None
+    }
 
     /// Its deployment is stopping: from now on, finish what it holds as soon as it can, rather than when its own
     /// interval says. Returns at once; what is delivered is reported by `poll_completions`. The default does nothing: a
@@ -1352,33 +1343,39 @@ pub trait Destination: Send {
     fn connection_error(&self) -> Option<String> {
         None
     }
+}
 
-    /// Whether a batch of `bytes` would be taken now. Asked before handing rows over, so rows a full queue would
-    /// refuse wait for room instead, and again before handing over the rows an earlier `send` answered with
-    /// [`Dispatched::NoRoom`]. A transport that never answers `NoRoom` always has room.
-    fn has_room(&self, _bytes: usize) -> bool {
-        true
-    }
-
-    /// How long a batch may wait for room before the wait is a stall, reported as a block. Asked only of a
-    /// destination that had no room.
-    fn stall_after(&self) -> std::time::Duration {
-        std::time::Duration::MAX
-    }
+/// Why a destination did not take a record.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RejectionKind {
+    /// The destination refused it: its group's `Refused` answer takes it.
+    #[default]
+    Refused,
+    /// It costs more alone than the destination could ever hold: its group's `Unprocessable` answer takes it.
+    TooLarge,
 }
 
 impl Rejection {
-    /// A refusal of `rows[doc]`, carrying the row.
     /// The rows this refusal stands for: its record's, or one when it kept none.
     pub(crate) fn rows(&self) -> u64 {
         self.record.as_ref().map_or(1, OwnedRecord::rows)
     }
 
+    /// A refusal of `rows[doc]`, carrying the row.
     pub fn of(rows: &[OwnedRecord], doc: usize, reason: impl Into<String>) -> Rejection {
         Rejection {
             doc,
             reason: reason.into(),
+            kind: RejectionKind::Refused,
             record: rows.get(doc).cloned(),
+        }
+    }
+
+    /// As [`Rejection::of`], for `rows[doc]`, which costs more alone than the destination could ever hold.
+    pub fn too_large(rows: &[OwnedRecord], doc: usize, reason: impl Into<String>) -> Rejection {
+        Rejection {
+            kind: RejectionKind::TooLarge,
+            ..Rejection::of(rows, doc, reason)
         }
     }
 }

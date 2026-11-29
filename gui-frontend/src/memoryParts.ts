@@ -40,8 +40,8 @@ const WORKER_PARTS = [
   'runtime',
   'lanes',
   'columnar',
-  'destination pool',
-  'receiver pool',
+  'destination shared memory',
+  'source shared memory',
 ];
 const SOURCE_PARTS = ['inbox', 'kafka client', 'requests', 'reserve', 'record', 'answer', 'result'];
 const DESTINATION_PARTS = ['buffer', 'reserve', 'senders', 'open files'];
@@ -129,10 +129,10 @@ export function workerMemory(threads: ThreadHealth[]): WorkerMemory | null {
         // The supervisor holds no buffers, so its whole process is its part. The runtime's whole process holds every
         // other part too, so it measures the runtime as a whole, not its own part.
         currentBytes = latest(fresh, 'smeltr_process_memory_bytes', 'process', 'supervisor');
-      } else if (owner === null && part === 'destination pool') {
-        currentBytes = latest(fresh, 'smeltr_destination_pool_bytes');
-      } else if (owner === null && part === 'receiver pool') {
-        currentBytes = latest(fresh, 'smeltr_receiver_pool_bytes');
+      } else if (owner === null && part === 'destination shared memory') {
+        currentBytes = latest(fresh, 'smeltr_destination_shared_memory_bytes');
+      } else if (owner === null && part === 'source shared memory') {
+        currentBytes = latest(fresh, 'smeltr_source_shared_memory_bytes');
       } else if (owner === null && part === 'columnar') {
         currentBytes = columnarPeak;
         peak = currentBytes !== null;
@@ -164,8 +164,8 @@ export function workerMemory(threads: ThreadHealth[]): WorkerMemory | null {
   };
 }
 
-/** A part holding more than its max. A reserve does this by design: its queue borrows from the
- * pool above it. */
+/** A part holding more than its max. A part whose max is a reserve does this by design: its queue
+ * borrows shared memory above the reserve. */
 export function isOver(p: MemoryPart): boolean {
   return p.currentBytes !== null && p.currentBytes > p.maxBytes;
 }

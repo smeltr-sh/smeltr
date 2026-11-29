@@ -7,12 +7,12 @@ pub(super) use std::time::Duration;
 
 pub(super) use crate::core::column::DataType;
 pub(super) use crate::format::encoding::Encoding;
+pub(super) use crate::io::PAYLOAD_RESERVE;
 pub(super) use crate::io::entra::IMDS_API_VERSION;
 pub(super) use crate::io::framing::Framing;
 pub(super) use crate::io::framing::{ByteOrder, Counts, LengthPrefix};
 pub(super) use crate::io::line_breaker::{LineBreaker, PER_LINE};
 pub(super) use crate::io::logs::LogsSourceConfig;
-pub(super) use crate::io::object_source::MAX_RECORD_BYTES;
 pub(super) use crate::io::settings::{
     AccessKey, Acknowledgement, Address, AfterCommit, AssumedRole, AzureAccess, AzureCredential, BulkAction,
     CatalogSignIn, Cloud, ConnectionLimits, DeltaDestinationConfig, DestinationKind, Endpoint, EntraSignIn, GcsAccess,
@@ -211,14 +211,10 @@ pub(super) fn sql_database(sql: &SqlSourceDto) -> crate::io::settings::SqlDataba
     }
 }
 
-/// A flush that outlasts the consumer's `max.poll.interval.ms` gets the consumer evicted, which turns one stalled
-/// destination into a group-wide rebalance.
 pub(super) fn check_stall_after(t: StallAfter, id: &str, errors: &mut ItemErrors<'_>) {
     if t.0 < StallAfter::MIN || t.0 > StallAfter::MAX {
         errors.at("stallAfterSecs").push(format!(
-            "destination {id:?} sets a stall threshold of {}s; it must be between {} and {}. \
-             A flush that outlasts the consumer's poll interval gets the consumer evicted, \
-             which turns one stalled destination into a group-wide rebalance",
+            "destination {id:?} sets a stall threshold of {}s; it must be between {} and {}.",
             t.0,
             StallAfter::MIN,
             StallAfter::MAX
@@ -254,7 +250,7 @@ pub(crate) const RESERVED_KAFKA_PROPS: &[(&str, &str)] = &[
     ("group.id", "set from this source's `groupId` field"),
     ("client.rack", "each worker sets it from its zone"),
     ("group.instance.id", "each worker sets it from its own id"),
-    // smeltr commits explicitly once a batch's destinations have flushed; letting librdkafka auto-commit would
+    // smeltr commits explicitly once a batch's destinations have acknowledged it; letting librdkafka auto-commit would
     // acknowledge offsets for rows that have not been delivered, silently breaking at-least-once.
     (
         "enable.auto.commit",
@@ -268,11 +264,6 @@ pub(crate) const RESERVED_KAFKA_PROPS: &[(&str, &str)] = &[
         "it does nothing on the consumer smeltr runs, and smeltr keeps auto-commit off",
     ),
     ("auto.offset.reset", "set from this source's `start` field"),
-    // `io::kafka::MAX_POLL_INTERVAL`. A flush must not outlast it (`StallAfter::MAX`), or the group evicts the consumer.
-    (
-        "max.poll.interval.ms",
-        "fixed at 5 minutes, which caps each destination's `stallAfterSecs` field, so a slow destination cannot rebalance the group",
-    ),
     // That field offers exactly the codecs this build can produce.
     ("compression.type", "set from this destination's `compression` field"),
     (
@@ -290,7 +281,7 @@ pub(crate) const RESERVED_KAFKA_PROPS: &[(&str, &str)] = &[
         "set from this source's `fetchBytes` field",
     ),
     ("queued.min.messages", "set from this source's `fetchBytes` field"),
-    // The producer holds half of that field, and the egress queue in front of it the other half.
+    // That field bounds the producer's queue.
     (
         "queue.buffering.max.kbytes",
         "set from this destination's `bufferBytes` field",

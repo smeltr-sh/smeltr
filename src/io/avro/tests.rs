@@ -8,6 +8,7 @@ use arrow_schema::{DataType as Arrow, Field};
 use std::collections::HashMap;
 
 use super::*;
+use crate::io::object_source::Stop;
 use crate::io::settings::SecretRef;
 use crate::io::{RecordChunk, SourceRecord};
 use crate::plan::fields::SourceMeta;
@@ -275,12 +276,12 @@ fn records() -> Records {
         ],
         false,
     );
-    HashMap::from([(Some(0), record)])
+    HashMap::from([(RecordOf::Route(0), record)])
 }
 
 /// `json`, a row of `records`' route, in Avro's binary encoding, as transform writes it.
 fn value(json: &str) -> Vec<u8> {
-    let schema = row::RowSchema::of(&records()[&Some(0)]).unwrap();
+    let schema = row::RowSchema::of(&records()[&RecordOf::Route(0)]).unwrap();
     let variant = crate::format::row_value::variant_of(json);
     schema
         .write(crate::format::row_value::RowValue::Variant(variant.get()), 0)
@@ -292,11 +293,11 @@ fn a_row_written_reads_back_as_it_was() {
     let fake = Fake::default();
     let url = fake.serve();
     let mut writer = AvroWriter::new(&registry(&url), None, &HeldSecrets::default(), Some(&records())).unwrap();
-    writer.register("t", Some(0)).unwrap();
-    writer.register("t", Some(0)).unwrap();
+    writer.register("t", Some(RecordOf::Route(0))).unwrap();
+    writer.register("t", Some(RecordOf::Route(0))).unwrap();
     let payloads: Vec<Vec<u8>> = [r#"{"id":1,"ok":true,"who":{"name":"ann"}}"#, "{}"]
         .iter()
-        .map(|json| writer.framed("t", Some(0), &value(json)).unwrap())
+        .map(|json| writer.framed("t", Some(RecordOf::Route(0)), &value(json)).unwrap())
         .collect();
     {
         let schemas = fake.schemas();
@@ -331,11 +332,16 @@ fn a_schema_the_subject_refuses_refuses_its_rows_there() {
     fake.refuse("no-value");
     let url = fake.serve();
     let mut writer = AvroWriter::new(&registry(&url), None, &HeldSecrets::default(), Some(&records())).unwrap();
-    writer.register("no", Some(0)).unwrap();
-    writer.register("yes", Some(0)).unwrap();
+    writer.register("no", Some(RecordOf::Route(0))).unwrap();
+    writer.register("yes", Some(RecordOf::Route(0))).unwrap();
     let row = value(r#"{"id":1}"#);
-    assert!(writer.framed("no", Some(0), &row).unwrap_err().contains("incompatible"));
-    assert!(writer.framed("yes", Some(0), &row).is_ok());
+    assert!(
+        writer
+            .framed("no", Some(RecordOf::Route(0)), &row)
+            .unwrap_err()
+            .contains("incompatible")
+    );
+    assert!(writer.framed("yes", Some(RecordOf::Route(0)), &row).is_ok());
 }
 
 #[test]
@@ -344,9 +350,9 @@ fn a_registry_that_does_not_answer_a_registration_is_asked_again() {
     fake.fail(1);
     let url = fake.serve();
     let mut writer = AvroWriter::new(&registry(&url), None, &HeldSecrets::default(), Some(&records())).unwrap();
-    assert!(writer.register("t", Some(0)).is_err());
-    writer.register("t", Some(0)).unwrap();
-    assert!(writer.framed("t", Some(0), &value("{}")).is_ok());
+    assert!(writer.register("t", Some(RecordOf::Route(0))).is_err());
+    writer.register("t", Some(RecordOf::Route(0))).unwrap();
+    assert!(writer.framed("t", Some(RecordOf::Route(0)), &value("{}")).is_ok());
 }
 
 /// Two routes of one record register it once; a route whose record Avro cannot write refuses its rows with why.
@@ -355,18 +361,19 @@ fn routes_of_one_record_share_its_schema_and_one_avro_cannot_write_refuses_its_r
     let fake = Fake::default();
     let url = fake.serve();
     let mut records = records();
-    records.insert(Some(1), records[&Some(0)].clone());
-    records.insert(None, DataType::Struct(vec![("a b".into(), DataType::I64)], false));
+    records.insert(RecordOf::Route(1), records[&RecordOf::Route(0)].clone());
+    let source = RecordOf::Source(crate::core::id::SourceId::new(0));
+    records.insert(source, DataType::Struct(vec![("a b".into(), DataType::I64)], false));
     let mut writer = AvroWriter::new(&registry(&url), None, &HeldSecrets::default(), Some(&records)).unwrap();
-    for route in [Some(0), Some(1), None] {
+    for route in [Some(RecordOf::Route(0)), Some(RecordOf::Route(1)), Some(source)] {
         writer.register("t", route).unwrap();
     }
     assert_eq!(fake.seen().len(), 1, "one schema, registered once");
-    assert!(writer.framed("t", Some(1), &value("{}")).is_ok());
-    assert!(writer.framed("t", None, &[]).unwrap_err().contains("`a b`"));
+    assert!(writer.framed("t", Some(RecordOf::Route(1)), &value("{}")).is_ok());
+    assert!(writer.framed("t", Some(source), &[]).unwrap_err().contains("`a b`"));
     assert!(
         writer
-            .framed("t", Some(7), &[])
+            .framed("t", Some(RecordOf::Route(7)), &[])
             .unwrap_err()
             .contains("cannot be written as Avro")
     );
@@ -516,18 +523,23 @@ fn container_values(file: &[u8]) -> Result<Vec<Vec<i64>>, String> {
     let container = container::Container::open(&mut input)?;
     let reader = GenericDatumReader::builder(container.schema.schema()).build().unwrap();
     let mut blocks = Vec::new();
-    while let Some(block) = container.block(&mut input, 1 << 20, &|_| Ok(()))? {
+    while let Some(block) = container
+        .block(&mut input, 1 << 20, &|_| Ok(()))
+        .map_err(|e| e.to_string())?
+    {
         let mut values = Vec::new();
-        container.values(&block, |mut v| {
-            match reader.read_value(&mut v).unwrap() {
-                Avro::Record(f) => match f[0].1 {
-                    Avro::Long(n) => values.push(n),
+        container
+            .values(&block, |mut v| {
+                match reader.read_value(&mut v).unwrap() {
+                    Avro::Record(f) => match f[0].1 {
+                        Avro::Long(n) => values.push(n),
+                        _ => unreachable!(),
+                    },
                     _ => unreachable!(),
-                },
-                _ => unreachable!(),
-            }
-            Ok(())
-        })?;
+                }
+                Ok(())
+            })
+            .map_err(|e| e.to_string())?;
         blocks.push(values);
     }
     Ok(blocks)
@@ -569,8 +581,8 @@ fn a_container_block_takes_of_hold_what_it_holds_before_it_holds_it() {
         assert!(block.held >= block.bytes() as u64, "{codec:?}");
         let mut input = &file[..];
         let container = container::Container::open(&mut input).unwrap();
-        let refused = container.block(&mut input, 1 << 20, &|_| Err("full".to_string()));
-        assert_eq!(refused.err(), Some("full".to_string()), "{codec:?}");
+        let refused = container.block(&mut input, 1 << 20, &|_| Err("full".into()));
+        assert_eq!(refused.err(), Some("full".into()), "{codec:?}");
     }
 }
 
@@ -611,14 +623,14 @@ fn a_zstandard_block_holds_the_window_of_each_frame_before_it_decodes_it() {
         .unwrap();
     assert_eq!(block.count(), values.len());
     assert!(took.borrow().iter().sum::<u64>() >= 1 << 20, "{:?}", took.borrow());
-    // A refused window is the hold's own error, not a block that does not decompress.
+    // A refused window is the hold's own stop, carried through the decoder, not a block that does not decompress.
     let mut input = &file[..];
     let container = container::Container::open(&mut input).unwrap();
     let refused = container.block(&mut input, 1 << 20, &|bytes| match bytes > 1 << 19 {
-        true => Err("its reader is gone".to_string()),
+        true => Err(Stop::ReaderGone),
         false => Ok(()),
     });
-    assert_eq!(refused.err(), Some("its reader is gone".to_string()));
+    assert_eq!(refused.err(), Some(Stop::ReaderGone));
 }
 
 #[test]
@@ -659,7 +671,10 @@ fn a_compressed_block_longer_than_the_most_once_decompressed_is_refused() {
         };
         // Each value a long of 0, one byte, so the block decompresses to 10,000 bytes.
         assert_eq!(read(10_000), Ok(10_000), "{codec:?}");
-        assert!(read(9_999).err().unwrap().contains("more than 9999 bytes"), "{codec:?}");
+        assert!(
+            read(9_999).err().unwrap().to_string().contains("more than 9999 bytes"),
+            "{codec:?}"
+        );
     }
 }
 
@@ -682,6 +697,7 @@ fn a_container_file_that_does_not_hold_is_refused() {
             .block(&mut input, 1, &|_| Ok(()))
             .err()
             .unwrap()
+            .to_string()
             .contains("more than 1 bytes")
     );
 }
