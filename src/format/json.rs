@@ -81,7 +81,7 @@ pub(crate) fn write_object(
         // An object with nothing on this row is skipped without a visit. On the Suricata reference 23 of 38 object visits
         // per row wrote nothing.
         if let Field::Object(child) = field
-            && !child.present(&Present::Every).holds(row)
+            && !child.can_write(row)
         {
             continue;
         }
@@ -964,9 +964,9 @@ mod tests {
         assert_eq!(s.row(0), br#"{"o":{"a":1},"p":{"b":2}}"#);
         assert_eq!(s.row(1), br#"{"p":{"b":2}}"#);
         let (o, p) = (object_at(&s, "o"), object_at(&s, "p"));
-        assert!(o.present(&Present::Every).holds(0));
-        assert!(!o.present(&Present::Every).holds(1));
-        assert!(p.present(&Present::Every).holds(1));
+        assert!(o.can_write(0));
+        assert!(!o.can_write(1));
+        assert!(p.can_write(1));
         a.reclaim(&mut pool);
         b.reclaim(&mut pool);
     }
@@ -985,8 +985,8 @@ mod tests {
         assert_eq!(s.row(0), br#"{"o":{"k":1}}"#);
         assert_eq!(s.row(1), b"{}");
         let o = object_at(&s, "o");
-        assert!(o.present(&Present::Every).holds(0));
-        assert!(!o.present(&Present::Every).holds(1));
+        assert!(o.can_write(0));
+        assert!(!o.can_write(1));
         b.reclaim(&mut pool);
         rest.reclaim(&mut pool);
     }

@@ -47,32 +47,39 @@ pub(crate) enum Present {
 }
 
 impl Present {
-    /// The rows a column can write: its valid rows. A column with no bitmap of its own (a constant, a struct) can
-    /// write on every row, and an unbound column on none.
-    fn of_column(col: &Column) -> Present {
+    /// Adds to these rows the rows a column can write, which are its valid rows. A column with no bitmap of its own (a
+    /// constant, a struct) can write on every row, and an unbound column on none.
+    fn or_column(self, col: &Column) -> Present {
         if col.is_unbound() {
-            return Present::Nothing;
+            return self;
         }
-        Present::of_validity(col.validity())
+        self.or_validity(col.validity())
     }
 
-    fn of_validity(validity: Option<&Validity>) -> Present {
+    fn or_validity(self, validity: Option<&Validity>) -> Present {
         match validity {
-            Some(v) if v.has_nulls() => Present::Rows(v.bits().to_vec()),
+            Some(v) if v.has_nulls() => self.or_bits(v.bits()),
             _ => Present::Every,
         }
     }
 
     /// The rows that `self` or `other` holds. Both are of one batch, so their bitmaps are one length.
     fn or(self, other: &Present) -> Present {
-        match (self, other) {
-            (Present::Every, _) | (_, Present::Every) => Present::Every,
-            (p, Present::Nothing) => p,
-            (Present::Nothing, p) => p.clone(),
-            (Present::Rows(mut a), Present::Rows(b)) => {
-                a.iter_mut().zip(b).for_each(|(x, y)| *x |= y);
+        match other {
+            Present::Nothing => self,
+            Present::Rows(bits) => self.or_bits(bits),
+            Present::Every => Present::Every,
+        }
+    }
+
+    fn or_bits(self, bits: &[u64]) -> Present {
+        match self {
+            Present::Nothing => Present::Rows(bits.to_vec()),
+            Present::Rows(mut a) => {
+                a.iter_mut().zip(bits).for_each(|(x, y)| *x |= y);
                 Present::Rows(a)
             }
+            Present::Every => Present::Every,
         }
     }
 
@@ -153,18 +160,24 @@ impl<'a> Object<'a> {
         self.present.get_or_init(|| {
             let own = match &self.unclaimed {
                 Unclaimed::None => Present::Nothing,
-                Unclaimed::Slot(v) => Present::of_validity(Some(v.validity)),
+                Unclaimed::Slot(v) => Present::Nothing.or_validity(Some(v.validity)),
                 Unclaimed::Inherit => inherited.clone(),
             };
             let mut rows = own.clone();
             for (_, field) in &self.fields {
                 rows = match field {
-                    Field::Leaf(col, _) => rows.or(&Present::of_column(col)),
+                    Field::Leaf(col, _) => rows.or_column(col),
                     Field::Object(child) => rows.or(child.present(&own)),
                 };
             }
             rows
         })
+    }
+
+    /// Whether anything under this object can be written on `row`. The rows are made by the first `present` on this
+    /// object or on its parent; until then every row can be.
+    pub(crate) fn can_write(&self, row: usize) -> bool {
+        self.present.get().is_none_or(|p| p.holds(row))
     }
 
     pub(crate) fn field(&self, key: &str) -> Option<&Field<'a>> {
