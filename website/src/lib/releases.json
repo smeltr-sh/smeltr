@@ -49,6 +49,10 @@
           {
             "text": "HTTP receivers and HTTP API sources with `records` set to `lines`: when the config loads, `framing` set to `lines` takes its place, and a blank line is now a record, as in every other source that reads lines. To drop blank lines, add a step `if (_raw == \"\") drop();`.",
             "prs": [1062]
+          },
+          {
+            "text": "A Prometheus remote-write receiver answers 202 instead of 204. Its answer to a 2.0 request no longer carries the `X-Prometheus-Remote-Write-*-Written` headers that count the samples, histograms and exemplars written, because the request is decoded after it is answered. A client that reads those counts no longer gets them.",
+            "prs": [1039]
           }
         ]
       },
