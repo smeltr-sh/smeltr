@@ -1540,11 +1540,13 @@ impl KafkaDestination {
             .set("acks", config.acks.as_property())
             // The egress queue in front of this one takes what librdkafka holds of each record with its row
             // (`sending_cost`), so it keeps this queue within `bufferBytes`, or within the most the egress queue may
-            // hold when the worker sizes this destination. This only stops librdkafka's own 1 GB default from being
-            // the bound should that count ever fall short; a full producer queue is the stall `send` already reports.
+            // hold when the worker sizes this destination. `queue.buffering.max.kbytes` only stops librdkafka's own 1 GB
+            // default from being the bound should the egress queue's count ever fall short; a full producer queue is
+            // the stall `send` already reports.
             .set("queue.buffering.max.kbytes", (d.buffer_bytes / 1024).to_string())
-            // The egress queue bounds it by what its records hold, so librdkafka's count, 100,000 by default, cannot
-            // hold a far link to fewer records a round trip than the buffer has room for.
+            // The egress queue bounds the records by their bytes, so librdkafka's limit on their count, 100,000 by
+            // default, is never what stops a link with a long round trip from having as many records in flight as the
+            // buffer has room for.
             .set("queue.buffering.max.messages", i32::MAX.to_string())
             .set("client.id", CLIENT_ID);
         // From the destination's own field; the passthrough reserves `compression.type`.
@@ -1650,7 +1652,7 @@ impl KafkaDestination {
                 Err((KafkaError::MessageProduction(RDKafkaErrorCode::QueueFull), rejected)) => record = rejected,
                 // Refused synchronously, before queuing: a rejection of this record (`is_rejection`), distinct from a
                 // delivery failure reported through `DeliveryTracker`. No callback will come for it, so `send` takes
-                // the count back off.
+                // it off the batch's outstanding records.
                 Err((e, _)) => return Err(e.into()),
             }
             // A full queue is ordinarily momentary backpressure: poll to drain, since `BaseProducer` has no thread of

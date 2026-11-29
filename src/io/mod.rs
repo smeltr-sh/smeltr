@@ -1330,7 +1330,7 @@ pub trait Destination: Send {
     fn lend(&mut self, _lender: std::sync::Arc<dyn Lender>) {}
 
     /// What sending a delivery unit's rows holds beside them, such as the copies Kafka's client keeps until they are
-    /// delivered, or the open files a file destination encodes them into. Its egress queue takes it with the rows, in
+    /// acknowledged, or the open files a file destination encodes them into. Its egress queue takes it with the rows, in
     /// the delivery unit's one grant, so a delivery unit is queued only with room for its own sending. `None` from one
     /// that holds nothing beside its rows.
     fn sending_cost(&self) -> Option<SendingCost> {
