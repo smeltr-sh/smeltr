@@ -76,6 +76,7 @@ const BODY_READ_SECS: u64 = 30;
 const RETRY_AFTER_SECS: &str = "1";
 
 /// The environment a supervisor names the sockets it hands a runtime in: `address=fd` pairs, comma-separated.
+#[cfg(unix)]
 pub(crate) const SOCKETS_ENV: &str = "SMELTR_RECEIVER_SOCKETS";
 
 /// What a receiver started from `config` keeps for its turn: the most one request holds, decoded where its protocol
@@ -772,7 +773,8 @@ struct ReceiverSource {
     shared: Arc<Shared>,
     /// Dropped with the source, which ends the server and every connection it holds.
     serving: Option<Serving>,
-    /// An OTLP receiver's place on the port it shares with the receivers of other signals.
+    /// An OTLP receiver's place on the port it shares with the receivers of other signals. Nothing reads it: it is held
+    /// so that dropping the source leaves the port, which closes when its last receiver leaves.
     _port: Option<Joined>,
 }
 

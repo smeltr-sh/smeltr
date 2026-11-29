@@ -7,7 +7,7 @@ use parquet::file::metadata::ParquetMetaData;
 
 use super::OwnedRecord;
 use super::files::{FileEncoder, FileFormat, FileRow, Partition};
-use crate::plan::topology::{Compression, Newlines, ObjectFormat};
+use crate::plan::topology::{Compression, GzipLevel, Newlines, ObjectFormat};
 
 /// Rows as lines: NDJSON, a JSON array, one field's text, or bytes as they arrived, compressed as a stream.
 pub struct LineFormat {
@@ -69,6 +69,8 @@ struct LineEncoder {
     plain_since_take: usize,
     /// What the rows written since the last `take` hold, by `FileRow::bytes`.
     row_bytes_since_take: usize,
+    /// What its codec holds while the file is open (`files::stream_codec_bytes`).
+    codec_bytes: usize,
 }
 
 impl LineEncoder {
@@ -80,6 +82,7 @@ impl LineEncoder {
             taken: 0,
             plain_since_take: 0,
             row_bytes_since_take: 0,
+            codec_bytes: super::files::stream_codec_bytes(compression),
         }
     }
 
@@ -109,6 +112,10 @@ impl FileEncoder for LineEncoder {
 
     fn in_progress_bytes(&self) -> usize {
         self.row_bytes_since_take
+    }
+
+    fn codec_bytes(&self) -> usize {
+        self.codec_bytes
     }
 
     fn take(&mut self) -> Vec<u8> {
@@ -149,7 +156,7 @@ impl FileEncoder for LineEncoder {
 /// its output, so draining it between writes leaves the stream whole.
 enum Stream {
     None(Vec<u8>),
-    Gzip(Box<flate2::write::GzEncoder<Vec<u8>>>),
+    Gzip(Box<super::gzip::GzipStream>),
     // Snappy and lz4 are written framed, as their command-line tools read them.
     Snappy(Box<snap::write::FrameEncoder<Vec<u8>>>),
     Lz4(Box<lz4_flex::frame::FrameEncoder<Vec<u8>>>),
@@ -160,12 +167,16 @@ impl Stream {
     fn open(compression: Compression) -> Stream {
         match compression {
             Compression::None => Stream::None(Vec::new()),
-            Compression::Gzip(level) => Stream::Gzip(Box::new(flate2::write::GzEncoder::new(
-                Vec::new(),
-                flate2::Compression::new(level.into()),
-            ))),
+            Compression::Gzip(GzipLevel::Igzip(level)) => Stream::Gzip(Box::new(super::gzip::GzipStream::new(level))),
+            Compression::Gzip(GzipLevel::Zlib(_)) => {
+                unreachable!("a lines file is gzipped by smeltr, at an igzip level")
+            }
             Compression::Snappy => Stream::Snappy(Box::new(snap::write::FrameEncoder::new(Vec::new()))),
-            Compression::Lz4(_) => Stream::Lz4(Box::new(lz4_flex::frame::FrameEncoder::new(Vec::new()))),
+            // A fixed block, so its buffers are the size `files::LZ4_BYTES` counts, whatever the first line's length.
+            Compression::Lz4(_) => Stream::Lz4(Box::new(lz4_flex::frame::FrameEncoder::with_frame_info(
+                lz4_flex::frame::FrameInfo::new().block_size(lz4_flex::frame::BlockSize::Max64KB),
+                Vec::new(),
+            ))),
             Compression::Zstd(level) => Stream::Zstd(Box::new(
                 zstd::stream::write::Encoder::new(Vec::new(), level.into()).expect("a zstd level the loader checked"),
             )),
@@ -175,7 +186,7 @@ impl Stream {
     fn write(&mut self, bytes: &[u8]) {
         match self {
             Stream::None(out) => out.extend_from_slice(bytes),
-            Stream::Gzip(out) => out.write_all(bytes).expect("writing to memory"),
+            Stream::Gzip(out) => out.write(bytes),
             Stream::Snappy(out) => out.write_all(bytes).expect("writing to memory"),
             Stream::Lz4(out) => out.write_all(bytes).expect("writing to memory"),
             Stream::Zstd(out) => out.write_all(bytes).expect("writing to memory"),
@@ -186,7 +197,7 @@ impl Stream {
     fn pending(&self) -> usize {
         match self {
             Stream::None(out) => out.len(),
-            Stream::Gzip(out) => out.get_ref().len(),
+            Stream::Gzip(out) => out.pending(),
             Stream::Snappy(out) => out.get_ref().len(),
             Stream::Lz4(out) => out.get_ref().len(),
             Stream::Zstd(out) => out.get_ref().len(),
@@ -198,7 +209,7 @@ impl Stream {
     fn take(&mut self) -> Vec<u8> {
         let out = match self {
             Stream::None(out) => out,
-            Stream::Gzip(out) => out.get_mut(),
+            Stream::Gzip(out) => return out.take(),
             Stream::Snappy(out) => {
                 out.flush().expect("writing to memory");
                 out.get_mut()
@@ -219,7 +230,7 @@ impl Stream {
     fn finish(self) -> Vec<u8> {
         match self {
             Stream::None(out) => out,
-            Stream::Gzip(out) => (*out).finish().expect("writing to memory"),
+            Stream::Gzip(out) => (*out).finish(),
             Stream::Snappy(out) => (*out)
                 .into_inner()
                 .map_err(|e| e.to_string())
@@ -269,14 +280,64 @@ mod tests {
     use std::io::Read;
 
     use super::*;
+    use crate::plan::topology::IgzipLevel;
 
     const CODECS: [Compression; 5] = [
         Compression::None,
-        Compression::Gzip(6),
+        Compression::Gzip(GzipLevel::Igzip(IgzipLevel::DEFAULT)),
         Compression::Snappy,
         Compression::Lz4(0),
         Compression::Zstd(3),
     ];
+
+    /// Each codec's state as `codec_bytes` says, against what the allocator counts it holding besides its output once
+    /// it has compressed a few mebibytes. zstd's context is outside Rust's allocator, so zstd is asked instead.
+    #[test]
+    fn codec_bytes_hold_what_each_codec_holds() {
+        let line: Vec<u8> = (0..4096u32)
+            .map(|i| b'a' + (i.wrapping_mul(2_654_435_761) >> 27) as u8)
+            .collect();
+        for codec in [
+            Compression::Gzip(GzipLevel::Igzip(IgzipLevel::new(0).unwrap())),
+            Compression::Gzip(GzipLevel::Igzip(IgzipLevel::MAX)),
+            Compression::Snappy,
+            Compression::Lz4(0),
+        ] {
+            let before = crate::core::buffer::allocated_bytes();
+            let mut encoder = LineEncoder::open(false, codec);
+            // A first line longer than any lz4 block: lz4_flex, left to size its block by the first write, would take
+            // 4 MiB.
+            encoder.put(&line.repeat(1024));
+            for _ in 0..1024 {
+                encoder.put(&line);
+            }
+            // Gzip's output is taken, so what is left is its state.
+            if let Stream::Gzip(out) = &mut encoder.stream {
+                drop(out.take());
+            }
+            let output = match &encoder.stream {
+                Stream::Gzip(_) => 0,
+                Stream::Snappy(out) => out.get_ref().capacity(),
+                Stream::Lz4(out) => out.get_ref().capacity(),
+                Stream::None(_) | Stream::Zstd(_) => unreachable!("not measured"),
+            };
+            let held = crate::core::buffer::allocated_bytes() - before - output;
+            let said = encoder.codec_bytes();
+            assert!(
+                (said / 2..=said).contains(&held),
+                "{codec:?} holds {held} bytes, said {said}"
+            );
+        }
+        assert_eq!(LineEncoder::open(false, Compression::None).codec_bytes(), 0);
+        let zstd = |level| LineEncoder::open(false, Compression::Zstd(level)).codec_bytes();
+        assert_eq!(zstd(3), crate::io::files::zstd_bytes(3, None));
+        assert!(
+            zstd(3) > 1 << 20 && zstd(19) > 16 * zstd(3),
+            "{} and {}",
+            zstd(3),
+            zstd(19)
+        );
+    }
 
     fn partition() -> Partition {
         Partition {

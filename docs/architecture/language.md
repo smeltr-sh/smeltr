@@ -84,7 +84,9 @@ base64, wherever they become text without a form named: the encoder,
 Elasticsearch index read from a `bytes` field. `toString(b, form)` names the
 form, `"base64"`, `"hex"` or `"binary"`, and `parseBytes(text, form)` reads
 it back; `as bytes` and a declared `bytes` field read base64. `decode(b, encoding)` reads bytes as text in an encoding, as a
-source's `encoding` reads its records, and `encode(text, encoding)` is the
+source's `encoding` reads its records, and marks the row `InvalidUtf8` where it
+replaces a byte or `GuessedEncoding` where `"auto"` guesses, as a source does;
+`encode(text, encoding)` is the
 text's bytes in a charset. A form or an encoding the call cannot use, text
 that is not the form, or a character the charset cannot spell is null with a
 `CoercionRefused` error.
