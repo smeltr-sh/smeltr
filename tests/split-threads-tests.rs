@@ -265,12 +265,33 @@ fn a_lane_waiting_on_a_full_destination_leaves_the_pool_to_the_others() {
     let slow = AsyncDestination::new();
     let fast = AsyncDestination::new();
     let stall_after = Duration::from_millis(200);
+    // Room for one of lane 0's delivery units.
+    let one_unit = {
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sizing = DestinationTarget {
+            destination: Box::new(crate::harness::sizing::Sizing::new(
+                AsyncDestination::new(),
+                asked.clone(),
+            )),
+            ..async_target(DestId::new(0), &AsyncDestination::new())
+        };
+        let (mut probe, lanes, _acks) = two_lanes_to(
+            vec![sizing, async_target(DestId::new(1), &AsyncDestination::new())],
+            [vec![DestId::new(0)], vec![DestId::new(1)]],
+        );
+        push(&lanes[0], 100, br#"{"lane":"A"}"#);
+        until("the probe's unit to ask for room", || {
+            let _ = probe.step(Duration::ZERO);
+            !asked.lock().unwrap().is_empty()
+        });
+        asked.lock().unwrap()[0]
+    };
     let mut egress = Egress::start(
         DestId::new(0),
         "d",
         Box::new(slow.clone()),
         stall_after,
-        1,
+        one_unit,
         MetricsHandle::new(Arc::new(Metrics::new()), "egress-0"),
     );
     let slow_handle = DestinationTarget {

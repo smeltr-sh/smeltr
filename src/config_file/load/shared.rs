@@ -7,12 +7,12 @@ pub(super) use std::time::Duration;
 
 pub(super) use crate::core::column::DataType;
 pub(super) use crate::format::encoding::Encoding;
+pub(super) use crate::io::PAYLOAD_RESERVE;
 pub(super) use crate::io::entra::IMDS_API_VERSION;
 pub(super) use crate::io::framing::Framing;
 pub(super) use crate::io::framing::{ByteOrder, Counts, LengthPrefix};
 pub(super) use crate::io::line_breaker::{LineBreaker, PER_LINE};
 pub(super) use crate::io::logs::LogsSourceConfig;
-pub(super) use crate::io::object_source::MAX_RECORD_BYTES;
 pub(super) use crate::io::settings::{
     AccessKey, Acknowledgement, Address, AfterCommit, AssumedRole, AzureAccess, AzureCredential, BulkAction,
     CatalogSignIn, Cloud, ConnectionLimits, DeltaDestinationConfig, DestinationKind, Endpoint, EntraSignIn, GcsAccess,

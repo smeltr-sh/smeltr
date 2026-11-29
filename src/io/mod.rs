@@ -35,7 +35,6 @@ pub mod files;
 pub mod framing;
 mod gzip;
 pub(crate) mod hec;
-mod holdings;
 pub mod http;
 mod http_api;
 pub mod http_post;
@@ -82,15 +81,19 @@ mod vended;
 
 pub use stored::{Cells, RecordObject, SourceFields, raw_object, unclaimed_of, value_at};
 
+/// The largest payload every worker takes from one source: what a source's reserve is sized to hold whatever the
+/// others hold. A larger payload borrows the rest from the sources' memory bank.
+pub const PAYLOAD_RESERVE: u64 = 64 * 1024 * 1024;
+
 /// Opens `source` as a live source. `secrets` is what this worker can obtain a credential from; one it cannot is an
 /// error here, never a connection that silently fails to authenticate. A metrics source labels its subjects by the
-/// names in `subjects`. A receiver borrows above its reserve from `receivers`, when given.
+/// names in `subjects`. A receiver borrows above its reserve from `sources`, the bank the deployment's sources share.
 pub fn build_source(
     source: &crate::io::settings::SourceConfig,
     registry: &std::sync::Arc<crate::metrics::Metrics>,
     subjects: &std::sync::Arc<crate::metrics::Subjects>,
     secrets: &crate::io::secrets::HeldSecrets,
-    receivers: Option<&std::sync::Arc<crate::runtime::egress::QueuePool>>,
+    sources: &std::sync::Arc<crate::memory_bank::MemoryBank>,
 ) -> Result<Box<dyn Source>, IoError> {
     use crate::io::settings::SourceKind;
     let tls = source.tls.as_ref();
@@ -100,17 +103,19 @@ pub fn build_source(
             crate::metrics::MetricsSource::new(registry.clone(), *cfg).with_subjects(subjects.clone()),
         )),
         SourceKind::Logs(cfg) => Ok(Box::new(logs::LogsSource::new(*cfg))),
-        SourceKind::Objects(cfg) => object_source::open(cfg, tls, secrets),
-        SourceKind::Api(cfg) => api::open(cfg, tls, secrets),
-        SourceKind::Receiver(cfg) => receiver::open(cfg, tls, secrets, receivers),
+        SourceKind::Objects(cfg) => object_source::open(cfg, tls, secrets, sources),
+        SourceKind::Api(cfg) => api::open(cfg, tls, secrets, sources),
+        SourceKind::Receiver(cfg) => receiver::open(cfg, tls, secrets, sources),
         SourceKind::Sql(cfg) => match &cfg.database {
             crate::io::settings::SqlDatabase::Postgres(connection) => Ok(Box::new(sql_source::SqlSource::new(
                 postgres::PostgresDriver::new(connection.clone(), tls, secrets)?,
                 cfg.source.clone(),
+                sources,
             ))),
             crate::io::settings::SqlDatabase::MySql(connection) => Ok(Box::new(sql_source::SqlSource::new(
                 mysql::MySqlDriver::new(connection.clone(), tls, secrets)?,
                 cfg.source.clone(),
+                sources,
             ))),
         },
     }
@@ -122,9 +127,9 @@ pub trait Lender: Send + Sync {
     /// Borrow what one more sender holds, past those the destination started with. Held for as long as the destination
     /// lives.
     fn take_sender(&self) -> bool;
-    /// Borrow `bytes` if the pool lends them, or anyway when `forced`: a destination holding nothing it borrowed can
-    /// always send a batch. Returns whether they were lent.
-    fn take(&self, bytes: usize, forced: bool) -> bool;
+    /// Borrow `bytes` if there is room for them now. `TooLarge` when there never could be room, so what costs that
+    /// much is too large for the destination.
+    fn take(&self, bytes: usize) -> Result<bool, crate::memory_bank::TooLarge>;
     /// Give back `bytes` that `take` lent.
     fn give(&self, bytes: usize);
 }
@@ -812,6 +817,7 @@ impl fmt::Display for IoError {
 pub struct Rejection {
     pub doc: usize,
     pub reason: String,
+    pub kind: RejectionKind,
     /// The record as it was sent, from whoever still held it when the refusal came back: `send` has it,
     /// and so does egress; a completion from a transport does not. What a DLQ is sent.
     pub record: Option<OwnedRecord>,
@@ -1271,11 +1277,6 @@ pub enum Dispatched {
     /// Handed to the transport. The batch's id comes back from [`Destination::poll_completions`] once it is
     /// acknowledged.
     InFlight,
-    /// Not taken: the destination's queue has no room for a batch of `bytes`. Nothing was sent and `rows` come
-    /// back, so the caller keeps them and hands them over again once [`Destination::has_room`] says so, without
-    /// running the pipelines again. A batch kept waiting longer than [`Destination::stall_after`] is a stall,
-    /// reported as a block.
-    NoRoom { bytes: usize, rows: Vec<OwnedRecord> },
 }
 
 /// A destination for payloads, driven by one egress thread. `Send` so it may be built on one thread and run
@@ -1352,33 +1353,39 @@ pub trait Destination: Send {
     fn connection_error(&self) -> Option<String> {
         None
     }
+}
 
-    /// Whether a batch of `bytes` would be taken now. Asked before handing rows over, so rows a full queue would
-    /// refuse wait for room instead, and again before handing over the rows an earlier `send` answered with
-    /// [`Dispatched::NoRoom`]. A transport that never answers `NoRoom` always has room.
-    fn has_room(&self, _bytes: usize) -> bool {
-        true
-    }
-
-    /// How long a batch may wait for room before the wait is a stall, reported as a block. Asked only of a
-    /// destination that had no room.
-    fn stall_after(&self) -> std::time::Duration {
-        std::time::Duration::MAX
-    }
+/// Why a destination did not take a record.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RejectionKind {
+    /// The destination refused it: its group's `Refused` answer takes it.
+    #[default]
+    Refused,
+    /// It costs more alone than the destination could ever hold: its group's `Unprocessable` answer takes it.
+    TooLarge,
 }
 
 impl Rejection {
-    /// A refusal of `rows[doc]`, carrying the row.
     /// The rows this refusal stands for: its record's, or one when it kept none.
     pub(crate) fn rows(&self) -> u64 {
         self.record.as_ref().map_or(1, OwnedRecord::rows)
     }
 
+    /// A refusal of `rows[doc]`, carrying the row.
     pub fn of(rows: &[OwnedRecord], doc: usize, reason: impl Into<String>) -> Rejection {
         Rejection {
             doc,
             reason: reason.into(),
+            kind: RejectionKind::Refused,
             record: rows.get(doc).cloned(),
+        }
+    }
+
+    /// As [`Rejection::of`], for `rows[doc]`, which costs more alone than the destination could ever hold.
+    pub fn too_large(rows: &[OwnedRecord], doc: usize, reason: impl Into<String>) -> Rejection {
+        Rejection {
+            kind: RejectionKind::TooLarge,
+            ..Rejection::of(rows, doc, reason)
         }
     }
 }

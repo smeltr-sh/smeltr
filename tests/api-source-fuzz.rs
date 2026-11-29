@@ -277,7 +277,14 @@ fn open(
 ) -> Result<Box<dyn Source>, String> {
     let registry = Arc::new(smeltr::metrics::Metrics::new());
     let subjects = Arc::new(smeltr::metrics::Subjects::default());
-    let mut source = build_source(config, &registry, &subjects, secrets, None).map_err(|e| e.message)?;
+    let mut source = build_source(
+        config,
+        &registry,
+        &subjects,
+        secrets,
+        &smeltr::memory_bank::MemoryBank::new(0),
+    )
+    .map_err(|e| e.message)?;
     if let Some(progress) = progress {
         source.resume(progress).map_err(|e| e.message)?;
     }

@@ -82,16 +82,13 @@ struct Fake {
     dialect: Dialect,
 }
 
-impl Driver for Fake {
-    fn dialect(&self) -> Dialect {
-        self.dialect
-    }
-
-    fn run(&mut self, statement: &Statement, values: &[Value]) -> Result<Rows, String> {
+impl Fake {
+    /// What it answers `statement` with, before what that holds is taken.
+    fn rows(&mut self, statement: &Statement, values: &[Value]) -> Result<Rows, String> {
         let fault = self.db.lock().fault.take();
         match fault {
             Some(Fault::Fails) => return Err("server closed the connection unexpectedly".into()),
-            Some(Fault::TooLarge) => return Err(too_large()),
+            Some(Fault::TooLarge) => return Err(too_large(&TooLarge { bytes: 2, most: 1 })),
             Some(Fault::Late) => std::thread::sleep(Duration::from_millis(3)),
             _ => {}
         }
@@ -174,6 +171,22 @@ impl Driver for Fake {
             _ => {}
         }
         Ok(Rows { columns, rows, as_text })
+    }
+}
+
+impl Driver for Fake {
+    fn dialect(&self) -> Dialect {
+        self.dialect
+    }
+
+    fn run(
+        &mut self,
+        statement: &Statement,
+        values: &[Value],
+        account: &Arc<MemoryAccount>,
+    ) -> Result<(Rows, MemoryGrant), String> {
+        let rows = self.rows(statement, values)?;
+        held_whole(account, rows)
     }
 
     fn describe(&mut self, _: &Statement) -> Result<Vec<Described>, String> {
@@ -510,7 +523,7 @@ impl Run<'_> {
             db: self.db.clone(),
             dialect: self.case.dialect,
         };
-        self.source = SqlSource::new(driver, self.config.clone());
+        self.source = SqlSource::new(driver, self.config.clone(), &MemoryBank::new(0));
         let known = self.source.from_known;
         self.source
             .resume(self.kept.clone())
@@ -594,7 +607,7 @@ fn engine_seed(seed: u64, coverage: &mut Coverage) -> Result<(), String> {
     let mut run = Run {
         rng,
         coverage,
-        source: SqlSource::new(driver, config.clone()),
+        source: SqlSource::new(driver, config.clone(), &MemoryBank::new(0)),
         config,
         db,
         next_id: 1,

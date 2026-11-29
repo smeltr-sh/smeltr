@@ -602,7 +602,7 @@ pub fn run_runtime_child() -> ! {
 
     while !stopping.load(Ordering::Relaxed) && !SIGNALED.load(Ordering::Relaxed) {
         deployment.relog_memory_warning();
-        deployment.note_pools();
+        deployment.note_banks();
         let mut locked = out.lock();
         let pending = collect_report(&facts, registry, held);
         let owed = Pending {

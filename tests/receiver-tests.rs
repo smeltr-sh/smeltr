@@ -52,7 +52,14 @@ fn open_under(config: ReceiverConfig, tls: Option<Tls>, secrets: &HeldSecrets) -
         tls,
         ..crate::harness::source(SourceKind::Receiver(config))
     };
-    build_source(&source, &registry, &subjects, secrets, None).expect("opens")
+    build_source(
+        &source,
+        &registry,
+        &subjects,
+        secrets,
+        &smeltr::memory_bank::MemoryBank::new(0),
+    )
+    .expect("opens")
 }
 
 fn receiver(listen: SocketAddr, framing: Framing) -> Box<dyn Source> {

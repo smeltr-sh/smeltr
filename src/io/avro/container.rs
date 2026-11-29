@@ -21,7 +21,7 @@ use parquet::file::metadata::ParquetMetaData;
 use super::{Parsed, parsed_schema_of, row_of};
 use crate::io::OwnedRecord;
 use crate::io::files::{FileEncoder, FileFormat, FileRow, Partition, admit_columns};
-use crate::io::object_source::{Unheld, ZSTD_DECODER, zstd_frames};
+use crate::io::object_source::{Stop, ZSTD_DECODER, zstd_frames};
 use crate::io::parquet::Schema as Columns;
 use crate::io::settings::{Compression, GzipLevel};
 
@@ -111,7 +111,7 @@ impl Codec {
     /// `data` decompressed, at most `max` bytes of it, taking of `hold` each byte its buffer grows by before it grows.
     /// Each zstandard frame's window is taken of `windows` before the frame is decoded: a second `Hold`, since a window
     /// is given back once the block is decompressed and the buffer is not.
-    fn decompress(self, data: Vec<u8>, max: u64, hold: &Hold, windows: &Hold) -> Result<Vec<u8>, String> {
+    fn decompress(self, data: Vec<u8>, max: u64, hold: &Hold, windows: &Hold) -> Result<Vec<u8>, Stop> {
         match self {
             Codec::Null => Ok(data),
             Codec::Deflate => grown(
@@ -122,18 +122,18 @@ impl Codec {
             ),
             Codec::Snappy => {
                 let Some((compressed, crc)) = data.split_last_chunk::<4>() else {
-                    return Err("a snappy block too short to hold its checksum".to_string());
+                    return Err("a snappy block too short to hold its checksum".into());
                 };
                 let len = snap::raw::decompress_len(compressed).map_err(|e| e.to_string())?;
                 if len as u64 > max {
-                    return Err(format!("a block of more than {max} bytes"));
+                    return Err(format!("a block of more than {max} bytes").into());
                 }
                 hold(len as u64)?;
                 let out = snap::raw::Decoder::new()
                     .decompress_vec(compressed)
                     .map_err(|e| format!("a snappy block that does not decompress: {e}"))?;
                 if crc32fast::hash(&out).to_be_bytes() != *crc {
-                    return Err("a snappy block whose checksum does not match".to_string());
+                    return Err("a snappy block whose checksum does not match".into());
                 }
                 Ok(out)
             }
@@ -143,21 +143,21 @@ impl Codec {
 }
 
 /// Takes bytes of what a source may hold, before they are held. Err says why they cannot be taken.
-pub(crate) type Hold<'a> = dyn Fn(u64) -> Result<(), String> + 'a;
+pub(crate) type Hold<'a> = dyn Fn(u64) -> Result<(), Stop> + 'a;
 
 /// The size a decompressed block's buffer first grows to; it doubles from there.
 const FIRST_GROWTH: usize = 64 * 1024;
 
 /// All of `input`, a `codec` decompressor, read, at most `max` bytes, taking of `hold` each byte the buffer grows by
 /// before it grows.
-fn grown(codec: Codec, mut input: impl Read, max: u64, hold: &Hold) -> Result<Vec<u8>, String> {
+fn grown(codec: Codec, mut input: impl Read, max: u64, hold: &Hold) -> Result<Vec<u8>, Stop> {
     // One past `max`, so an input longer than `max` is told from one exactly `max` long.
     let most = usize::try_from(max.saturating_add(1)).unwrap_or(usize::MAX);
     let mut out: Vec<u8> = Vec::new();
     loop {
         if out.len() == out.capacity() {
             if out.len() == most {
-                return Err(format!("a block of more than {max} bytes"));
+                return Err(format!("a block of more than {max} bytes").into());
             }
             let next = out.capacity().saturating_mul(2).max(FIRST_GROWTH).min(most);
             hold((next - out.capacity()) as u64)?;
@@ -165,12 +165,10 @@ fn grown(codec: Codec, mut input: impl Read, max: u64, hold: &Hold) -> Result<Ve
         }
         let spare = out.capacity() - out.len();
         // Read to the capacity reserved and no further, so the buffer never grows past what was held.
-        let read = (&mut input).take(spare as u64).read_to_end(&mut out).map_err(|e| {
-            match e.get_ref().and_then(|e| e.downcast_ref::<Unheld>()) {
-                Some(Unheld(why)) => why.clone(),
-                None => format!("a {} block that does not decompress: {e}", codec.name()),
-            }
-        })?;
+        let read = (&mut input)
+            .take(spare as u64)
+            .read_to_end(&mut out)
+            .map_err(|e| Stop::reading(e, |e| format!("a {} block that does not decompress: {e}", codec.name())))?;
         if read < spare {
             return Ok(out);
         }
@@ -253,29 +251,29 @@ impl Container {
     /// The next block off `input`, decompressed, or `None` past the last block, taking of `hold` each byte it holds
     /// before it holds it. A block over `max` bytes, compressed or not, is Err; what it took of `hold` is then the
     /// caller's to give back.
-    pub(crate) fn block(&self, input: &mut dyn BufRead, max: u64, hold: &Hold) -> Result<Option<Block>, String> {
-        if input.fill_buf().map_err(|e| e.to_string())?.is_empty() {
+    pub(crate) fn block(&self, input: &mut dyn BufRead, max: u64, hold: &Hold) -> Result<Option<Block>, Stop> {
+        if input.fill_buf()?.is_empty() {
             return Ok(None);
         }
         let count = read_long(input)?;
         let size = read_long(input)?;
         let (Ok(count), Ok(size)) = (usize::try_from(count), u64::try_from(size)) else {
-            return Err(format!("an Avro block of {count} values in {size} bytes"));
+            return Err(format!("an Avro block of {count} values in {size} bytes").into());
         };
         if size > max {
-            return Err(format!("an Avro block of more than {max} bytes"));
+            return Err(format!("an Avro block of more than {max} bytes").into());
         }
         hold(size)?;
         let mut data = vec![0; size as usize];
         input
             .read_exact(&mut data)
-            .map_err(|e| format!("an Avro block that ends early: {e}"))?;
+            .map_err(|e| Stop::reading(e, |e| format!("an Avro block that ends early: {e}")))?;
         let mut sync = [0; 16];
         input
             .read_exact(&mut sync)
-            .map_err(|e| format!("an Avro block that ends early: {e}"))?;
+            .map_err(|e| Stop::reading(e, |e| format!("an Avro block that ends early: {e}")))?;
         if sync != self.sync {
-            return Err("an Avro block whose sync marker is not its file's".to_string());
+            return Err("an Avro block whose sync marker is not its file's".into());
         }
         let (grew, state) = (Cell::new(0), Cell::new(size));
         let decoder = |bytes: u64| {
@@ -305,11 +303,7 @@ impl Container {
 
     /// Hands `each` the bytes of each of `block`'s values, in order. Err says why a value does not read with the file's
     /// schema, or is what `each` returned as Err.
-    pub(crate) fn values(
-        &self,
-        block: &Block,
-        mut each: impl FnMut(&[u8]) -> Result<(), String>,
-    ) -> Result<(), String> {
+    pub(crate) fn values(&self, block: &Block, mut each: impl FnMut(&[u8]) -> Result<(), Stop>) -> Result<(), Stop> {
         let resolved = self.schema.resolved()?;
         let reader = GenericDatumReader::builder(&self.schema.schema)
             .resolved_writer_schemata(resolved)
@@ -324,7 +318,7 @@ impl Container {
             each(&before[..before.len() - rest.len()])?;
         }
         if !rest.is_empty() {
-            return Err(format!("an Avro block with {} bytes after its values", rest.len()));
+            return Err(format!("an Avro block with {} bytes after its values", rest.len()).into());
         }
         Ok(())
     }

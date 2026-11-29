@@ -410,11 +410,18 @@ pub fn receiver_of(config: &mut SourceConfig) -> &mut ReceiverConfig {
     receiver
 }
 
-/// `config` opened with `secrets`.
+/// `config` opened with `secrets`, its sources' bank that of a worker whose memory is unknown.
 pub fn opened(config: SourceConfig, secrets: &HeldSecrets) -> Box<dyn Source> {
     let registry = Arc::new(smeltr::metrics::Metrics::new());
     let subjects = Arc::new(smeltr::metrics::Subjects::default());
-    build_source(&config, &registry, &subjects, secrets, None).expect("opens")
+    build_source(
+        &config,
+        &registry,
+        &subjects,
+        secrets,
+        &smeltr::memory_bank::MemoryBank::new(smeltr::io::receiver::INBOX_BYTES),
+    )
+    .expect("opens")
 }
 
 /// At least `n` records polled from `source`, waiting up to ten seconds for them.

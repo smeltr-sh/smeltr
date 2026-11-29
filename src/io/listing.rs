@@ -670,9 +670,11 @@ mod tests {
     use object_store::memory::InMemory;
 
     use super::*;
+    use crate::io::PAYLOAD_RESERVE;
     use crate::io::framing::Framing;
-    use crate::io::object_source::{MAX_RECORD_BYTES, ObjectSource};
+    use crate::io::object_source::ObjectSource;
     use crate::io::{CommitMap, Source, TopicPartition};
+    use crate::memory_bank::MemoryBank;
 
     const HOUR: Duration = Duration::from_secs(3600);
 
@@ -1220,7 +1222,8 @@ mod tests {
             s.runtime.clone(),
             Framing::Lines,
             HOUR,
-            MAX_RECORD_BYTES,
+            &MemoryBank::new(0),
+            PAYLOAD_RESERVE,
         )
         .unwrap()
     }

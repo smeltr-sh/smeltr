@@ -24,6 +24,7 @@ pub mod io;
 pub mod leader;
 pub mod logs;
 pub mod lookup;
+pub mod memory_bank;
 pub mod metrics;
 pub mod ops;
 pub mod paths;
