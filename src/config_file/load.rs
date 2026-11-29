@@ -3778,8 +3778,8 @@ mod tests {
         }
     }
 
-    /// Every threshold the loader takes is added to `Instant::now()` for a deadline, so the largest must not overflow
-    /// it, and one past it is refused at its field.
+    /// Both bounds are taken, and the largest threshold makes a deadline that does not overflow. A value past either
+    /// bound is refused at its field, `stallAfterSecs`.
     #[test]
     fn the_stall_threshold_takes_up_to_its_max_and_refuses_past_it() {
         let check = |secs| {
