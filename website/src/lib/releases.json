@@ -143,6 +143,10 @@
           {
             "text": "Object, SFTP, HTTP API and SQL sources can read a larger record, answer or result when their worker has the memory for it. Each keeps room for a 64 MiB record and borrows above that from the shared memory for sources. Before, a record over 64 MiB, or an answer or result over 256 MiB, was refused.",
             "prs": [1120]
+          },
+          {
+            "text": "A Kafka destination can be idempotent, so the client's own retries write each record once and keep each partition's records in order. Turn on `idempotent`. It needs `acks` set to `all`, and sends at most five requests at a time to each broker, which slows delivery to a distant broker.",
+            "prs": [1146]
           }
         ]
       },
@@ -214,6 +218,10 @@
       {
         "title": "Sources and destinations",
         "items": [
+          {
+            "text": "A Kafka destination whose properties set `enable.gapless.guarantee` is refused when saved, unless `idempotent` is on. Before, the save took it, and the destination failed to start.",
+            "prs": [1146]
+          },
           {
             "text": "A Kafka source keeps to its worker's memory limit with many brokers and lz4 or other compressed records. Its client asks each broker for a share of `fetchBytes` and bounds its queue by records as well as bytes, so 10 brokers no longer run a 4 GB worker out of memory.",
             "prs": [1040]
