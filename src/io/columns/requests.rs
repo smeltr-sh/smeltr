@@ -3,10 +3,8 @@
 use std::sync::Arc;
 
 use super::*;
+use crate::io::receiver::INBOX_BYTES;
 use crate::io::{RecordChunk, SourceRecord, hec, otlp, prometheus};
-
-/// What one request decodes within at most, as a receiver's inbox holds at most that of what it takes.
-const REQUEST_BYTES: usize = crate::io::receiver::INBOX_BYTES;
 
 impl SourceMeta {
     /// `payloads` as the records they hold, where this source's payloads are requests and these are payloads rather
@@ -24,43 +22,45 @@ impl SourceMeta {
         // A request's records copy what they share, as a series' labels into each of its samples, so they may hold
         // far more than the request: they are held to the budget as they are made.
         let _scratch = crate::core::buffer::Scratch::begin(pool.budget());
-        let (mut rows, mut filed, mut payload, mut noted) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut rows = otlp::Columns::new(&self.record, pool);
+        let (mut filed, mut payload, mut noted) = (Vec::new(), Vec::new(), Vec::new());
         let unfiled: Arc<hec::Filed> = Arc::default();
+        // A request decodes within what a receiver's inbox holds, as no request it took is larger.
         for (at, record) in payloads.iter().enumerate() {
             let body = record.bytes().unwrap_or_default();
             let content_type = super::filed(record, hec::CONTENT_TYPE).and_then(|v| std::str::from_utf8(v).ok());
-            let before = rows.len();
+            let before = rows.rows();
             let read = match self.format {
                 Format::Otlp(signal) => otlp::Encoding::of(content_type)
                     .ok_or_else(|| format!("an export is not sent as {}", content_type.unwrap_or("nothing")))
-                    .and_then(|encoding| otlp::Export::read(signal, encoding, body, REQUEST_BYTES))
+                    .and_then(|encoding| otlp::Export::read(signal, encoding, body, INBOX_BYTES))
                     .map(|mut export| {
                         while let Some((row, under)) = export.next_record() {
-                            rows.push(row);
+                            rows.push(&row, pool);
                             filed.push(under);
                             crate::core::buffer::check();
                         }
                     }),
                 _ => prometheus::readable(content_type)
-                    .and_then(|version| prometheus::Samples::read(body, version, REQUEST_BYTES))
+                    .and_then(|version| prometheus::Samples::read(body, version, INBOX_BYTES))
                     .map(|mut samples| {
                         while let Some(row) = samples.next_record() {
-                            rows.push(row);
+                            rows.push(&row, pool);
                             crate::core::buffer::check();
                         }
                     }),
             };
             if let Err(why) = read {
-                rows.push(otlp::Row(vec![None; self.record.len()]));
+                rows.push_null();
                 self.note_read(&mut noted, before as u32, Some(&why), std::iter::empty());
             }
             // Only OTLP files its records, under their resource and scope.
             if matches!(self.format, Format::Otlp(_)) {
-                filed.resize(rows.len(), unfiled.clone());
+                filed.resize(rows.rows(), unfiled.clone());
             }
-            payload.resize(rows.len(), at as u32);
+            payload.resize(rows.rows(), at as u32);
         }
-        let mut chunk = RecordChunk::new(otlp::columns(&rows, &self.record, pool), Vec::new());
+        let mut chunk = RecordChunk::new(rows.finish(pool), Vec::new());
         if !filed.is_empty() {
             chunk = chunk.filed_each(filed);
         }

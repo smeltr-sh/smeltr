@@ -19,6 +19,8 @@ use super::hec::Filed;
 use crate::core::buffer::BufferPool;
 use crate::core::column::{Column, DataType};
 use crate::core::variant;
+use crate::format::tag::Tag;
+use crate::format::typed::{self, TypedBuilder};
 use crate::plan::fields::{Entry, Signal};
 
 pub mod export;
@@ -162,97 +164,70 @@ pub enum Cell {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Row(pub Vec<Option<Cell>>);
 
-/// `rows`, typed rows of a record of `fields`, as its columns.
-pub(crate) fn columns(rows: &[Row], fields: &[(Entry, DataType)], pool: &mut BufferPool) -> Vec<Column> {
-    use crate::core::column::{StrBuilder, VarType};
+/// The columns of a record of `fields`, written a row at a time as each record is made, so no record is held once it
+/// is written.
+pub(crate) struct Columns {
+    /// Each field's builder, and whether its `Cell::Int` is a time.
+    builders: Vec<(TypedBuilder, bool)>,
+    rows: usize,
+}
 
-    let mismatch = |name: &Entry, ty: &DataType| -> ! { unreachable!("{name} is a {ty}, and a row gave it otherwise") };
-    (fields.iter().enumerate())
-        .map(|(at, (name, ty))| {
-            let cells = rows.iter().map(|r| r.0[at].as_ref());
-            match ty {
-                DataType::I64 | DataType::DateTime | DataType::F64 | DataType::Bool => {
-                    let mut column = Column::alloc(pool, ty, rows.len());
-                    match ty {
-                        DataType::Bool => {
-                            let out = column.bool_mut().expect("a column of its own type");
-                            for (row, cell) in cells.enumerate() {
-                                match cell {
-                                    Some(Cell::Bool(b)) => _ = crate::core::bits::set_row(out.values, row, *b),
-                                    None => out.validity.set_valid(row, false),
-                                    Some(_) => mismatch(name, ty),
-                                }
-                            }
-                        }
-                        DataType::F64 => {
-                            let out = column.f64_mut().expect("a column of its own type");
-                            for (row, cell) in cells.enumerate() {
-                                match cell {
-                                    Some(Cell::Float(f)) => out.values[row] = *f,
-                                    None => out.validity.set_valid(row, false),
-                                    Some(_) => mismatch(name, ty),
-                                }
-                            }
-                        }
-                        _ => {
-                            let out = match ty {
-                                DataType::DateTime => column.datetime_mut(),
-                                _ => column.i64_mut(),
-                            }
-                            .expect("a column of its own type");
-                            for (row, cell) in cells.enumerate() {
-                                match cell {
-                                    Some(Cell::Int(i)) => out.values[row] = *i,
-                                    None => out.validity.set_valid(row, false),
-                                    Some(_) => mismatch(name, ty),
-                                }
-                            }
-                        }
-                    }
-                    column
+impl Columns {
+    pub(crate) fn new(fields: &[(Entry, DataType)], pool: &mut BufferPool) -> Columns {
+        Columns {
+            builders: (fields.iter())
+                .map(|(_, ty)| (TypedBuilder::new(ty, None, 0, pool), *ty == DataType::DateTime))
+                .collect(),
+            rows: 0,
+        }
+    }
+
+    /// Rows written so far.
+    pub(crate) fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// Writes `row` as the next row. Unwinds with `OverBudget` where `pool`'s budget refuses what it holds.
+    pub(crate) fn push(&mut self, row: &Row, pool: &mut BufferPool) {
+        for ((b, time), cell) in self.builders.iter_mut().zip(&row.0) {
+            let tag;
+            let cell = match cell {
+                None => continue,
+                Some(Cell::Text(text)) => typed::Cell::Text { text, quoted: true },
+                Some(Cell::Variant(bytes)) => typed::Cell::Variant(crate::core::variant::Encoded::check(bytes)),
+                Some(Cell::Int(i)) => {
+                    tag = if *time { Tag::DateTime(*i) } else { Tag::I64(*i) };
+                    typed::Cell::Tag(&tag)
                 }
-                DataType::Str | DataType::Variant => {
-                    let var = if *ty == DataType::Str {
-                        VarType::Str
-                    } else {
-                        VarType::Variant
-                    };
-                    fn bytes(cell: Option<&Cell>, var: VarType) -> Result<Option<&[u8]>, ()> {
-                        match cell {
-                            Some(Cell::Text(t)) if var == VarType::Str => Ok(Some(t.as_bytes())),
-                            Some(Cell::Variant(v)) if var == VarType::Variant => Ok(Some(v)),
-                            None => Ok(None),
-                            Some(_) => Err(()),
-                        }
-                    }
-                    let bytes = |cell| bytes(cell, var).unwrap_or_else(|()| mismatch(name, ty));
-                    let mut b = StrBuilder::new(pool, var, rows.len());
-                    b.reserve(pool, cells.clone().filter_map(bytes).map(<[u8]>::len).sum());
-                    for cell in cells {
-                        match bytes(cell) {
-                            Some(v) => b.push(v),
-                            None => b.push_null(),
-                        }
-                    }
-                    b.finish()
+                Some(Cell::Float(f)) => {
+                    tag = Tag::F64(*f);
+                    typed::Cell::Tag(&tag)
                 }
-                // An array or struct cell is a variant the decoder wrote in its type's shape.
-                DataType::Array(_) | DataType::Struct(..) => {
-                    let values = cells.map(|cell| match cell {
-                        Some(Cell::Variant(v)) => Some(crate::format::typed::Cell::Variant(
-                            crate::core::variant::Encoded::check(v),
-                        )),
-                        None => None,
-                        Some(_) => mismatch(name, ty),
-                    });
-                    let (column, failed) = crate::format::typed::build(values, rows.len(), ty, 0, pool);
-                    assert!(failed.is_empty(), "{name}: a row's variant is not a {ty}");
-                    column
+                Some(Cell::Bool(v)) => {
+                    tag = Tag::Bool(*v);
+                    typed::Cell::Tag(&tag)
                 }
-                _ => unreachable!("a typed record has no {ty} field"),
-            }
-        })
-        .collect()
+            };
+            b.set(self.rows, cell, pool);
+        }
+        self.rows += 1;
+    }
+
+    /// Writes a row of nulls.
+    pub(crate) fn push_null(&mut self) {
+        self.rows += 1;
+    }
+
+    pub(crate) fn finish(self, pool: &mut BufferPool) -> Vec<Column> {
+        (self.builders.into_iter())
+            .map(|(b, _)| {
+                let (column, failed) = b.finish(self.rows, pool);
+                // Each decoder writes its signal's record's types.
+                assert!(failed.is_empty(), "a row's cell is not its field's type: {failed:?}");
+                column
+            })
+            .collect()
+    }
 }
 
 /// What a protobuf export of `signal` will hold once decoded, in bytes, read from its wire form without decoding it,
