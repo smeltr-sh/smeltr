@@ -9,6 +9,7 @@ use crate::core::time::DateTime;
 use crate::io::SourceRecord;
 use crate::metrics::MetricsHandle;
 use crate::plan::config::Answer;
+use crate::plan::exec::PlanMetrics;
 use crate::plan::fields::Placement;
 use crate::topology::{CompiledTopology, route_masks};
 
@@ -209,7 +210,7 @@ pub(crate) fn preview_routes_at(
                         mask,
                         &mut pool,
                         &mut errors,
-                        &metrics,
+                        &PlanMetrics::of(plan, &metrics),
                         Egress {
                             route,
                             id_fields: &topology.id_fields,

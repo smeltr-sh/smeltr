@@ -13,10 +13,9 @@ use crate::format::record::RecordView;
 use crate::io::SourceRecord;
 use crate::io::avro::row::RowSchema;
 use crate::io::parquet::{self, Chunk, Columns};
-use crate::metrics::MetricsHandle;
 use crate::plan::compile::Plan;
 use crate::plan::config::{Answer, Payload};
-use crate::plan::exec;
+use crate::plan::exec::{self, PlanMetrics};
 use crate::plan::fields::{Placement, SourceMeta};
 use crate::plan::output::{RaisedIn, answer_rows, tag_column, tag_or_not};
 use crate::topology::{CompiledRoute, CompiledTopology};
@@ -393,7 +392,7 @@ pub(crate) fn run_and_encode(
     mask: Column,
     pool: &mut BufferPool,
     errors: &mut ErrorSink,
-    metrics: &MetricsHandle,
+    metrics: &PlanMetrics,
     egress: Egress<'_>,
 ) -> Encoded {
     let route = egress.route;
@@ -647,7 +646,7 @@ fn run_plan(
     mask: Column,
     pool: &mut BufferPool,
     errors: &mut ErrorSink,
-    metrics: &MetricsHandle,
+    metrics: &PlanMetrics,
     egress: &Egress<'_>,
 ) -> Batch {
     let meta = ingest.meta;

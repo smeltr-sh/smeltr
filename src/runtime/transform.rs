@@ -31,6 +31,7 @@ use super::{
     unmatched_block_reason, unprocessable_block_reason,
 };
 use crate::io::DecodedBatch;
+use crate::plan::exec::PlanMetrics;
 use crate::plan::fields::SOURCE_BYTES;
 
 impl Transform {
@@ -51,6 +52,7 @@ impl Transform {
             ready,
             salvage: Vec::new(),
             metrics,
+            plan_metrics: HashMap::new(),
             columnar: Columnar::of(&topology),
             topology,
             destinations,
@@ -994,6 +996,8 @@ impl Transform {
                     .topology
                     .plan_for(lane.source_id, pipeline_id)
                     .expect("compile_topology validated every route's pipeline id");
+                let plan_metrics = (self.plan_metrics.entry((lane.source_id, pipeline_id)))
+                    .or_insert_with(|| PlanMetrics::of(plan, &self.metrics));
                 let taps = Self::route_taps(
                     &mut self.capture_filters,
                     self.captures.as_deref(),
@@ -1049,7 +1053,7 @@ impl Transform {
                         mask,
                         pool,
                         &mut errors,
-                        &self.metrics,
+                        plan_metrics,
                         Egress {
                             route: &self.topology.routes[route_idx],
                             id_fields,
