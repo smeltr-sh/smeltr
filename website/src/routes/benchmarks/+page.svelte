@@ -15,6 +15,7 @@
     presets,
     RESULTS,
     rowOf,
+    SOURCE,
     TRANSPORT_NAMES,
     type Host,
     type Line,
@@ -68,6 +69,16 @@
       : RESULTS.engine_host.machine;
   const rows = Number(RESULTS.settings.ENGINE_ROWS ?? 2_000_000);
   const brokers = Number(RESULTS.settings.ENGINE_BROKERS ?? 1);
+  const MOD_RS = `${SOURCE}/blob/main/tests/engines/mod.rs`;
+  const NIFI_ADMIN =
+    'https://nifi.apache.org/docs/nifi-docs/html/administration-guide.html#system_requirements';
+  const LISTEN_HTTP =
+    'https://nifi.apache.org/components/org.apache.nifi.processors.standard.ListenHTTP/';
+  const CONSUME_KAFKA =
+    'https://nifi.apache.org/components/org.apache.nifi.kafka.processors.ConsumeKafka/';
+  const LOGSTASH_KAFKA =
+    'https://www.elastic.co/guide/en/logstash/current/plugins-inputs-kafka.html#plugins-inputs-kafka-auto_commit_interval_ms';
+  const CGROUP = 'https://docs.kernel.org/admin-guide/cgroup-v2.html#memory-interface-files';
   const failed = RESULTS.rows.filter((r) => r.check_failed);
 
   function openLead() {
@@ -216,29 +227,39 @@
       </p>
       <ul>
         <li>
-          <b>NiFi keeps its data on disk.</b> It writes its flowfile, content and provenance repositories
-          to the container's disk, so what it accepts survives a restart. The other engines hold what
-          is in flight in memory. NiFi's page cache counts toward its container's memory and its peak
-          memory.
+          <b>NiFi keeps the data it is processing on disk</b>, in its FlowFile, content and
+          provenance repositories (<a href={NIFI_ADMIN}>NiFi's Administration Guide</a>). The other
+          engines, as configured here, hold what is in flight in memory (<a href={MOD_RS}
+            >tests/engines/mod.rs</a
+          >). Linux counts NiFi's page cache toward its container's memory (<a href={CGROUP}
+            >cgroup v2</a
+          >), and so toward its peak memory. This counts against NiFi's peak memory.
         </li>
         <li>
-          <b>NiFi's HTTP listener takes requests without credentials.</b> ListenHTTP authenticates only
-          TLS client certificates. The other engines check a password or a token on every request. This
-          favors NiFi.
+          <b>NiFi's HTTP listener takes requests without credentials.</b> ListenHTTP authenticates
+          only TLS client certificates (<a href={LISTEN_HTTP}>ListenHTTP</a>), and these runs use
+          plain HTTP. The other engines check a password or a token on every request (<a
+            href={MOD_RS}>tests/engines/mod.rs</a
+          >). This favors NiFi.
         </li>
         <li>
-          <b>Each engine commits a Kafka offset at a different point.</b> smeltr, and Vector with its
-          sink acknowledging, commit an offset once its records are delivered. NiFi commits once they
-          are in its repositories. Logstash commits on its Kafka client's interval, whether or not the
-          records were delivered. This favors Logstash.
+          <b>Logstash commits a Kafka offset before its records are delivered.</b> Its Kafka input
+          commits the offsets of the messages its consumer has returned, every 5,000 ms by default (<a
+            href={LOGSTASH_KAFKA}>Logstash's Kafka input</a
+          >), and these runs keep that default. smeltr commits an offset once its records are
+          delivered. This favors Logstash.
         </li>
         <li>
-          <b>NiFi's passthrough moves each Kafka message or request body as one piece of content.</b
-          > The other engines read it as records, one event each. This favors NiFi in passthrough.
+          <b>NiFi's passthrough moves content, not records.</b> Over HTTP each request body is one
+          FlowFile. Over Kafka, ConsumeKafka joins the messages of each poll into one FlowFile, a
+          line each (<a href={CONSUME_KAFKA}>ConsumeKafka</a>, Processing Strategy DEMARCATOR), and
+          PublishKafka splits it into messages again (<a href={MOD_RS}>tests/engines/mod.rs</a>).
+          The other engines read each record as an event. This favors NiFi in passthrough.
         </li>
         <li>
           <b>smeltr's container runs its leader as well as its worker</b>, as a standalone smeltr
-          does. The threads used and the memory counted include both. This counts against smeltr.
+          does (<a href={MOD_RS}>tests/engines/mod.rs</a>). The threads used and the memory counted
+          include both. This counts against smeltr.
         </li>
       </ul>
     </details>
