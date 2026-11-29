@@ -17,10 +17,12 @@
 use std::borrow::Cow;
 
 use super::OwnedRecord;
-use super::files::{FileEncoder, FileFormat, FileRow, Partition, admit_line};
+use super::files::{FileEncoder, FileFormat, FileRow, Partition};
 use super::lines;
+use super::other_keys::RowParts;
 use super::parquet::{at, written_type};
 use crate::core::column::{DataType, Scalar};
+use crate::core::time::DateTime;
 use crate::format::json::{write_json_string, write_scalar};
 use crate::format::row_value::{Converted, Read, RowValue, unclaimed_json};
 use crate::io::settings::Compression;
@@ -79,12 +81,11 @@ impl CsvSchema {
     }
 }
 
-/// Rows as CSV, each part's file headed by its record's leaves.
+/// Rows as CSV, each part's file headed by its record's leaves. Under `each`, a row is written here, with its record
+/// type widened by its keys (`other_keys::RowParts`).
 pub(crate) struct CsvFormat {
-    /// Each part's header row.
-    headers: Vec<Vec<u8>>,
-    /// What each row was written as on transform.
-    payload: Payload,
+    /// Each part's schema, whose header row opens its files.
+    parts: RowParts<CsvSchema>,
     compression: Compression,
 }
 
@@ -95,27 +96,25 @@ impl CsvFormat {
         other_keys: &OtherKeys,
         compression: Compression,
     ) -> Result<CsvFormat, String> {
-        let headers = (records.iter())
-            .map(|r| CsvSchema::of(r, other_keys).map(|s| s.header))
-            .collect::<Result<_, String>>()?;
+        let payload = Payload::Csv {
+            other_keys: other_keys.clone(),
+        };
         Ok(CsvFormat {
-            headers,
-            payload: Payload::Csv {
-                other_keys: other_keys.clone(),
-            },
+            parts: RowParts::new(records, other_keys, payload, CsvSchema::of)?,
             compression,
         })
     }
 }
 
 impl FileFormat for CsvFormat {
-    fn admit(&self, row: &OwnedRecord, partition: &Partition) -> Result<FileRow, String> {
-        admit_line(row, partition, &self.payload, self.headers.len())
+    fn admit(&self, row: &OwnedRecord, partition: &mut Partition) -> Result<FileRow, String> {
+        let build = |widened: &DataType| CsvSchema::of(widened, &OtherKeys::Each);
+        let write = |schema: &CsvSchema, value: RowValue<'_>| schema.write(value, DateTime::now().as_micros());
+        self.parts.admit(row, partition, build, write)
     }
 
     fn open(&self, partition: &Partition) -> Box<dyn FileEncoder> {
-        // `admit` let through only parts this format has a header for.
-        lines::encoder(self.compression, &self.headers[partition.part])
+        lines::encoder(self.compression, &self.parts.schema(partition.part).header)
     }
 
     fn codec_bytes(&self) -> super::files::CodecBytes {
@@ -474,6 +473,38 @@ mod tests {
         );
     }
 
+    /// Under `each`, a row that brings a key not seen before goes to a new part whose header names it, and the parts
+    /// already open keep their headers.
+    #[test]
+    fn a_new_key_opens_a_part_whose_header_names_it() {
+        let record = of(vec![("n", DataType::I64)], true);
+        let format = CsvFormat::new(&[&record], &OtherKeys::Each, Compression::None).unwrap();
+        let each = Payload::Csv {
+            other_keys: OtherKeys::Each,
+        };
+        let admitted = |json: &str| {
+            let row = OwnedRecord {
+                value: crate::format::row_value::variant_of(json).get().bytes().to_vec(),
+                payload: each.clone(),
+                ..OwnedRecord::default()
+            };
+            let mut partition = Partition {
+                part: 0,
+                path: Vec::new(),
+                values: Vec::new(),
+            };
+            let FileRow::Line(line) = format.admit(&row, &mut partition).unwrap() else {
+                panic!("a CSV row is a line")
+            };
+            (partition.part, String::from_utf8(line).unwrap())
+        };
+        assert_eq!(admitted(r#"{"n":1}"#), (0, "1".to_string()));
+        assert_eq!(admitted(r#"{"n":2,"k":5}"#), (1, "2,5".to_string()));
+        assert_eq!(admitted(r#"{"n":3}"#), (1, "3,".to_string()));
+        assert_eq!(format.parts.schema(0).header, b"n\n");
+        assert_eq!(format.parts.schema(1).header, b"n,k\n");
+    }
+
     /// A row is admitted only as CSV, and only for a part the format has a header for.
     #[test]
     fn a_row_of_another_payload_or_part_is_refused() {
@@ -492,17 +523,27 @@ mod tests {
             payload,
             ..OwnedRecord::default()
         };
-        assert!(matches!(format.admit(&row(csv()), &partition(0)), Ok(FileRow::Line(l)) if l == b"1"));
+        assert!(matches!(format.admit(&row(csv()), &mut partition(0)), Ok(FileRow::Line(l)) if l == b"1"));
         assert!(
             format
-                .admit(&row(Payload::Record), &partition(0))
+                .admit(&row(Payload::Record), &mut partition(0))
                 .unwrap_err()
                 .contains("Record")
         );
         let dropped = Payload::Csv {
             other_keys: OtherKeys::Drop,
         };
-        assert!(format.admit(&row(dropped), &partition(0)).unwrap_err().contains("Drop"));
-        assert!(format.admit(&row(csv()), &partition(1)).unwrap_err().contains("part 1"));
+        assert!(
+            format
+                .admit(&row(dropped), &mut partition(0))
+                .unwrap_err()
+                .contains("Drop")
+        );
+        assert!(
+            format
+                .admit(&row(csv()), &mut partition(1))
+                .unwrap_err()
+                .contains("part 1")
+        );
     }
 }

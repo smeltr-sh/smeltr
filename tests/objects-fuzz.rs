@@ -93,6 +93,11 @@ const OPTIONS: &[&str] = &[
     "newlines.refuse",
     "variant.json",
     "variant.native",
+    "otherKeys.column",
+    "otherKeys.drop",
+    "otherKeys.each",
+    "otherKeysColumn",
+    "row.otherKeyColumn",
     "compression.none",
     "compression.gzip",
     "compression.snappy",
@@ -252,11 +257,12 @@ fn draw_objects(rng: &mut Rng, cov: &mut Reached, store: Store, d: &mut Map<Stri
         _ => {}
     }
     if matches!(format, "parquet" | "avro" | "csv") && rng.chance(2) {
-        let other_keys = *rng.pick(&["column", "drop"]);
+        let other_keys = *rng.pick(&["column", "drop", "each"]);
         cov.reach(format!("otherKeys.{other_keys}"));
         d.insert("otherKeys".into(), json!(other_keys));
     }
-    if matches!(format, "parquet" | "avro" | "csv") && d.get("otherKeys") != Some(&json!("drop")) && rng.chance(2) {
+    let named = !matches!(text(d, "otherKeys").as_deref(), Some("drop" | "each"));
+    if matches!(format, "parquet" | "avro" | "csv") && named && rng.chance(2) {
         cov.reach("otherKeysColumn");
         d.insert(
             "otherKeysColumn".into(),
@@ -373,17 +379,17 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> Option<&'stat
             Some("variant")
         }
         "otherKeys" => {
-            set("otherKeys", json!(rng.pick(&["column", "drop"])));
+            set("otherKeys", json!(rng.pick(&["column", "drop", "each"])));
             Some("otherKeys")
         }
         // A name that is blank or starts with `__`, which is never written, or a column named when the keys are
-        // dropped.
+        // dropped or each written in a column of its own.
         "otherKeysColumn" => {
             match rng.below(3) {
                 0 => set("otherKeysColumn", json!(" ")),
                 1 => set("otherKeysColumn", json!("__rest")),
                 _ => {
-                    set("otherKeys", json!("drop"));
+                    set("otherKeys", json!(rng.pick(&["drop", "each"])));
                     set("otherKeysColumn", json!("rest"));
                 }
             }
@@ -542,6 +548,7 @@ fn check_save(draw: &Draw, json: &str, reached: &mut Reached) -> Result<Option<D
 fn other_keys(d: &Map<String, Value>) -> OtherKeys {
     match (text(d, "otherKeys").as_deref(), text(d, "otherKeysColumn")) {
         (Some("drop"), _) => OtherKeys::Drop,
+        (Some("each"), _) => OtherKeys::Each,
         (_, Some(column)) => OtherKeys::Column(column.into()),
         _ => OtherKeys::default(),
     }
@@ -645,6 +652,8 @@ struct Sent {
     /// The prefix its object's key starts with: the row's own, literal, or `None` for the destination's.
     prefix: Option<String>,
     line: Option<Vec<u8>>,
+    /// What the row's printed columns also hold, apart from `line`: its key's own column when `otherKeys` is `each`.
+    also: Option<String>,
 }
 
 /// A JSON record, maybe padded with what the line formats trim.
@@ -740,7 +749,25 @@ fn rows_for(
         format if format.writes_columns() => {
             let plan = plan.expect("a plan for Parquet, Avro and CSV");
             let drawn_records: Vec<(String, String, String)> = (0..rows).map(|i| record_text(rng, first + i)).collect();
-            let refs: Vec<&str> = drawn_records.iter().map(|(_, body, _)| body.as_str()).collect();
+            // Some records hold a key no field declares, which `each` writes in a column of its own.
+            let keyed: Vec<bool> = (0..rows).map(|_| rng.chance(3)).collect();
+            let bodies: Vec<String> = (drawn_records.iter().zip(&keyed))
+                .enumerate()
+                .map(|(i, ((_, body, msg), &keyed))| match keyed {
+                    true => serde_json::to_string(&json!({"n": first + i, "msg": msg, "k": first + i})).unwrap(),
+                    false => body.clone(),
+                })
+                .collect();
+            let refs: Vec<&str> = bodies.iter().map(String::as_str).collect();
+            // A key's column as the reader prints it, where the format writes its variant as JSON text.
+            let each = match format {
+                ObjectFormat::Parquet {
+                    native_variants,
+                    other_keys,
+                } => *other_keys == OtherKeys::Each && !native_variants,
+                ObjectFormat::Avro { other_keys } | ObjectFormat::Csv { other_keys } => *other_keys == OtherKeys::Each,
+                _ => false,
+            };
             // Parquet's rows are their places in a chunk; Avro's and CSV's are each row as transform writes it.
             let mut written = match format {
                 ObjectFormat::Avro { other_keys } => Some(payloads(
@@ -782,6 +809,10 @@ fn rows_for(
                         (None, None) => unreachable!("a chunk where no row is written"),
                     },
                     prefix,
+                    also: (each && keyed[i] && placed).then(|| {
+                        cov.reach("row.otherKeyColumn");
+                        format!("k: \"{}\"", first + i)
+                    }),
                     // The columns as the reader prints them, CSV's cells all quoted (`csv_rows`).
                     line: placed.then(|| {
                         let n = first + i;
@@ -827,6 +858,7 @@ fn rows_for(
                     },
                     prefix,
                     line: if placed { line } else { None },
+                    also: None,
                 }
             })
             .collect(),
@@ -1017,11 +1049,13 @@ fn csv_rows(text: &[u8], other_keys: &OtherKeys) -> Result<Vec<Vec<u8>>, String>
         .flatten()
         .collect();
     let expected = match other_keys {
-        OtherKeys::Column(column) => format!("{CSV_HEADER},{column}"),
-        OtherKeys::Drop => CSV_HEADER.to_string(),
+        OtherKeys::Column(column) => vec![format!("{CSV_HEADER},{column}")],
+        OtherKeys::Drop => vec![CSV_HEADER.to_string()],
+        // A file opened before the key arrived has no column for it; one opened after has.
+        OtherKeys::Each => vec![CSV_HEADER.to_string(), format!("{CSV_HEADER},k")],
     };
-    if header.join(",") != expected {
-        return Err(format!("the header is {header:?}, not {expected}"));
+    if !expected.contains(&header.join(",")) {
+        return Err(format!("the header is {header:?}, not one of {expected:?}"));
     }
     records
         .map(|record| {
@@ -1044,6 +1078,9 @@ fn csv_rows(text: &[u8], other_keys: &OtherKeys) -> Result<Vec<Vec<u8>>, String>
         .collect()
 }
 
+/// A row's line and what its printed columns also hold (`Sent::also`).
+type Wanted = (Vec<u8>, Option<String>);
+
 /// Checks that `objects` hold exactly the rows of `sent` not refused, each once, under its prefix, and that what was
 /// refused is what had to be.
 fn check_written(
@@ -1056,10 +1093,12 @@ fn check_written(
     destination::check_refused(sent, refused, |s| s.line.is_none())?;
     let ext = extension(c);
     // Each written row, by the prefix it was placed under, in the form the object reads back as.
-    let mut want: BTreeMap<Option<String>, Vec<Vec<u8>>> = BTreeMap::new();
+    let mut want: BTreeMap<Option<String>, Vec<Wanted>> = BTreeMap::new();
     for s in sent.iter().flatten() {
         if let Some(line) = &s.line {
-            want.entry(s.prefix.clone()).or_default().push(line.clone());
+            want.entry(s.prefix.clone())
+                .or_default()
+                .push((line.clone(), s.also.clone()));
         }
     }
     let mut got: BTreeMap<Option<String>, Vec<Vec<u8>>> = BTreeMap::new();
@@ -1089,14 +1128,25 @@ fn check_written(
         let found = got.remove(prefix).unwrap_or_default();
         if c.format.writes_columns() {
             // A Parquet, Avro or CSV row prints every column; the row is the one holding its columns.
-            for line in lines.iter() {
+            for (line, also) in lines.iter() {
                 let n = String::from_utf8_lossy(line);
-                let holding = found
-                    .iter()
-                    .filter(|f| String::from_utf8_lossy(f).contains(&*n))
-                    .count();
-                if holding != 1 {
-                    return Err(format!("under {prefix:?}, {holding} rows hold `{n}`: {found:?}"));
+                let holding: Vec<String> = (found.iter())
+                    .map(|f| String::from_utf8_lossy(f).into_owned())
+                    .filter(|f| f.contains(&*n))
+                    .collect();
+                if holding.len() != 1 {
+                    return Err(format!(
+                        "under {prefix:?}, {} rows hold `{n}`: {found:?}",
+                        holding.len()
+                    ));
+                }
+                if let Some(also) = also
+                    && !holding[0].contains(also.as_str())
+                {
+                    return Err(format!(
+                        "under {prefix:?}, the row holding `{n}` has no `{also}`: {}",
+                        holding[0]
+                    ));
                 }
             }
             if found.len() != lines.len() {
@@ -1106,8 +1156,9 @@ fn check_written(
         }
         let mut found = found;
         found.sort();
+        let mut lines: Vec<Vec<u8>> = lines.drain(..).map(|(line, _)| line).collect();
         lines.sort();
-        if found != *lines {
+        if found != lines {
             return Err(format!(
                 "under {prefix:?}:\n  wrote {:?}\n  found {:?}",
                 lines.iter().map(|l| String::from_utf8_lossy(l)).collect::<Vec<_>>(),

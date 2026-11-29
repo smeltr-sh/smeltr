@@ -203,8 +203,12 @@ column takes its value in the column's type, under the same refusal.
 A destination that writes each row against the route's record, in Parquet,
 Avro or CSV or into an Iceberg or Delta table, writes each open object's
 unclaimed fields as its `otherKeys` setting says: as one JSON object in a
-column of that object, named `rest` unless `otherKeysColumn` names another, or
-not at all. A config is refused at load if a declared field has that column's
+column of that object, named `rest` unless `otherKeysColumn` names another;
+each in a variant column of its own, named by its key; or not at all. A key's
+own column is added the first time the key arrives, and stays: a file closes
+and the next opens with it, a table adds it to its schema, and a Kafka
+destination registers the wider schema. Each new key costs a file closed early
+or a schema change, and a column kept from then on. A config is refused at load if a declared field has that column's
 name, or if an open object with no fields drops its unclaimed fields and so
 writes nothing.
 

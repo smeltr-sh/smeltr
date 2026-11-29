@@ -1624,12 +1624,14 @@ pub(crate) enum VariantDto {
 }
 
 /// What a destination that writes the route's record type writes of an object's other keys, the keys an open struct
-/// holds that none of its fields declares: `column`, all of them in one column (`otherKeysColumn`), or `drop`.
+/// holds that none of its fields declares: `column`, all of them in one column (`otherKeysColumn`), `drop`, or
+/// `each`, a column for each key.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum OtherKeysDto {
     Column,
     Drop,
+    Each,
 }
 
 /// The largest file an object destination puts in its bucket, compressed.

@@ -62,6 +62,7 @@ const COVERED: &[&str] = &[
     "open record, other keys Column(\"rest\")",
     "open record, other keys Column(\"extra\")",
     "open record, other keys Drop",
+    "open record, other keys Each",
     "type bool",
     "type i64",
     "type f64",
@@ -352,9 +353,10 @@ fn other_keys(rng: &mut Rng, reached: &mut Vec<String>) -> (bool, OtherKeys) {
     if !rng.chance(2) {
         return (false, OtherKeys::default());
     }
-    let other_keys = match rng.below(3) {
+    let other_keys = match rng.below(4) {
         0 => OtherKeys::default(),
         1 => OtherKeys::Column("extra".into()),
+        2 => OtherKeys::Each,
         _ => OtherKeys::Drop,
     };
     reached.push(format!("open record, other keys {other_keys:?}"));

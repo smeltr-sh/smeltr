@@ -25,7 +25,7 @@ impl LineFormat {
 }
 
 impl FileFormat for LineFormat {
-    fn admit(&self, row: &OwnedRecord, _partition: &Partition) -> Result<FileRow, String> {
+    fn admit(&self, row: &OwnedRecord, _partition: &mut Partition) -> Result<FileRow, String> {
         // Egress made the row in this destination's form.
         let line = match &self.format {
             ObjectFormat::Parquet { .. } | ObjectFormat::Avro { .. } | ObjectFormat::Csv { .. } => {
@@ -427,7 +427,7 @@ mod tests {
         let lines = LineFormat::new(format.clone(), compression);
         let rows: Vec<FileRow> = values
             .iter()
-            .map(|v| lines.admit(&record(v), &partition()).unwrap())
+            .map(|v| lines.admit(&record(v), &mut partition()).unwrap())
             .collect();
         let (first, second) = rows.split_at(rows.len() / 2);
         let mut encoder = lines.open(&partition());
@@ -545,7 +545,7 @@ mod tests {
         for format in formats {
             let lines = LineFormat::new(format, Compression::None);
             for value in [&b"a\nb"[..], b"a\rb"] {
-                let refused = lines.admit(&record(value), &partition()).unwrap_err();
+                let refused = lines.admit(&record(value), &mut partition()).unwrap_err();
                 assert_eq!(refused, "it holds a line break, which this destination refuses");
             }
         }

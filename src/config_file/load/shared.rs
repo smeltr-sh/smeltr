@@ -2016,6 +2016,9 @@ pub(super) fn check_other_keys(
         (Some(OtherKeysDto::Drop), Some(_)) => errors.at("otherKeysColumn").push(format!(
             "{what} names a column for its other keys, and drops them; leave otherKeysColumn out, or set otherKeys to \"column\""
         )),
+        (Some(OtherKeysDto::Each), Some(_)) => errors.at("otherKeysColumn").push(format!(
+            "{what} sets otherKeys to \"each\", which writes a column for each key, and names a column for them; leave otherKeysColumn out, or set otherKeys to \"column\""
+        )),
         (_, Some("")) => errors.at("otherKeysColumn").push(format!(
             "{what} has an empty otherKeysColumn; name one, or leave it out for `{}`",
             OtherKeys::COLUMN
@@ -2031,6 +2034,7 @@ pub(super) fn check_other_keys(
 pub(super) fn to_other_keys(other_keys: Option<OtherKeysDto>, column: &Option<String>) -> OtherKeys {
     match other_keys {
         Some(OtherKeysDto::Drop) => OtherKeys::Drop,
+        Some(OtherKeysDto::Each) => OtherKeys::Each,
         None | Some(OtherKeysDto::Column) => match column {
             Some(name) => OtherKeys::Column(name.trim().into()),
             None => OtherKeys::default(),

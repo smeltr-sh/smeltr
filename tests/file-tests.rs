@@ -916,7 +916,7 @@ struct LineEncoder {
 }
 
 impl FileFormat for HeavyCodecLines {
-    fn admit(&self, row: &OwnedRecord, partition: &Partition) -> Result<FileRow, String> {
+    fn admit(&self, row: &OwnedRecord, partition: &mut Partition) -> Result<FileRow, String> {
         Lines.admit(row, partition)
     }
 
@@ -936,7 +936,7 @@ impl FileFormat for HeavyCodecLines {
 }
 
 impl FileFormat for SlowHeavyCodecLines {
-    fn admit(&self, row: &OwnedRecord, partition: &Partition) -> Result<FileRow, String> {
+    fn admit(&self, row: &OwnedRecord, partition: &mut Partition) -> Result<FileRow, String> {
         Lines.admit(row, partition)
     }
 
@@ -957,7 +957,7 @@ impl FileFormat for SlowHeavyCodecLines {
 }
 
 impl FileFormat for Lines {
-    fn admit(&self, row: &OwnedRecord, _partition: &Partition) -> Result<FileRow, String> {
+    fn admit(&self, row: &OwnedRecord, _partition: &mut Partition) -> Result<FileRow, String> {
         Ok(FileRow::Line(row.value.clone()))
     }
 
@@ -971,7 +971,7 @@ impl FileFormat for Lines {
 }
 
 impl FileFormat for SlowLines {
-    fn admit(&self, row: &OwnedRecord, partition: &Partition) -> Result<FileRow, String> {
+    fn admit(&self, row: &OwnedRecord, partition: &mut Partition) -> Result<FileRow, String> {
         Lines.admit(row, partition)
     }
 

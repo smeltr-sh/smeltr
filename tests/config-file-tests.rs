@@ -2949,6 +2949,11 @@ fn an_iceberg_destination_with_bad_settings_is_refused() {
             "and drops them",
         ),
         (
+            r#","otherKeys":"each","otherKeysColumn":"rest""#.to_string(),
+            "otherKeysColumn",
+            "writes a column for each",
+        ),
+        (
             r#","signingName":"Glue""#.to_string(),
             "signingName",
             "glue or s3tables",
@@ -6957,6 +6962,10 @@ fn a_destinations_other_keys_load_as_set_and_only_where_the_record_type_is_writt
         objects(r#","format":"csv","otherKeys":"drop""#),
         ObjectFormat::Csv { other_keys } if other_keys == OtherKeys::Drop
     ));
+    assert!(matches!(
+        objects(r#","format":"parquet","otherKeys":"each""#),
+        ObjectFormat::Parquet { other_keys, .. } if other_keys == OtherKeys::Each
+    ));
     assert!(refused_at(
         &s3_config(r#","otherKeys":"drop""#),
         "otherKeys",
@@ -6964,6 +6973,8 @@ fn a_destinations_other_keys_load_as_set_and_only_where_the_record_type_is_writt
     ));
     let system = load_str(&iceberg_config(r#","otherKeys":"drop""#)).expect("must load");
     assert_eq!(iceberg(&system).other_keys, OtherKeys::Drop);
+    let system = load_str(&iceberg_config(r#","otherKeys":"each""#)).expect("must load");
+    assert_eq!(iceberg(&system).other_keys, OtherKeys::Each);
 }
 
 /// A column for the other keys cannot be written under the name of a field the pipeline declares: the bundle does not

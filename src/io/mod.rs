@@ -48,6 +48,7 @@ mod oauth;
 pub mod object_source;
 pub mod objects;
 mod okta;
+pub(crate) mod other_keys;
 pub mod otlp;
 mod pacer;
 pub mod parquet;
@@ -1226,6 +1227,13 @@ impl RowSchemas {
         let mut schemas = RowSchemas::default();
         for payload in payloads {
             match payload {
+                // Written as one variant on transform, and as the destination's widened record where it is delivered.
+                Payload::Avro {
+                    other_keys: OtherKeys::Each,
+                }
+                | Payload::Csv {
+                    other_keys: OtherKeys::Each,
+                } => {}
                 Payload::Avro { other_keys } => {
                     (schemas.avro.entry(other_keys.clone()))
                         .or_insert_with(|| avro::row::RowSchema::of(record, other_keys));
@@ -1252,6 +1260,17 @@ pub(crate) fn encode_fields(
     match payload {
         Payload::Otlp { signal } => Some(otlp::export::payload(*signal, record)),
         Payload::RemoteWrite => Some(remote_write::payload(record)),
+        // Its keys are written where it is delivered, each a column of the destination's (`other_keys::RowParts`).
+        Payload::Avro {
+            other_keys: OtherKeys::Each,
+        }
+        | Payload::Csv {
+            other_keys: OtherKeys::Each,
+        } => {
+            let mut out = Vec::new();
+            record.write_variant(&mut out);
+            Some(Ok(out))
+        }
         Payload::Avro { other_keys } => Some(match schemas.and_then(|s| s.avro.get(other_keys)) {
             Some(Ok(schema)) => schema.write(record, now),
             Some(Err(why)) => Err(why.clone()),

@@ -100,6 +100,10 @@ const OPTIONS: &[&str] = &[
     "field.unclaimed",
     "topic.default",
     "topic.placed",
+    "otherKeys.column",
+    "otherKeys.drop",
+    "otherKeys.each",
+    "otherKeysColumn",
     "registry.trailingSlash",
     "registry.signsIn",
     "registry.refusesSubject",
@@ -184,12 +188,14 @@ impl Kind {
     }
 
     /// As the source declares it: a variant is written as its JSON text, and an open struct's other keys as the JSON
-    /// text of the column the destination writes them in, where it writes them.
+    /// text of the column the destination writes them in, or of each key's own column, where it writes them.
     fn read(self, other_keys: &OtherKeys) -> String {
         match (self, other_keys) {
             (Kind::Variant, _) => "str".into(),
             (Kind::Open, OtherKeys::Column(column)) => format!("{{name: str, {column}: str}}"),
             (Kind::Open, OtherKeys::Drop) => "{name: str}".into(),
+            // The one other key a row's open struct holds, in a column of its own.
+            (Kind::Open, OtherKeys::Each) => "{name: str, more: str}".into(),
             (other, _) => other.written().into(),
         }
     }
@@ -291,10 +297,15 @@ fn draw(rng: &mut Rng, cov: &mut Reached, url: &str, live: bool) -> Draw {
     }
 
     let other_keys = rng.chance(2).then(|| *rng.pick(&["column", "drop"]));
+    // Drawn apart, so the seeds reach what they reached before the setting had `each`.
+    let other_keys = match other_keys {
+        Some("drop") if Rng::seeded(!rng.0).chance(2) => Some("each"),
+        o => o,
+    };
     if let Some(o) = other_keys {
         cov.reach(format!("otherKeys.{o}"));
     }
-    let other_keys_column = (other_keys != Some("drop") && rng.chance(2)).then(|| {
+    let other_keys_column = (!matches!(other_keys, Some("drop" | "each")) && rng.chance(2)).then(|| {
         cov.reach("otherKeysColumn");
         *rng.pick(&["rest", "extra"])
     });
@@ -454,6 +465,7 @@ fn other_keys(draw: &Draw) -> OtherKeys {
 fn other_keys_of(other_keys: Option<&str>, column: Option<&str>) -> OtherKeys {
     match (other_keys, column) {
         (Some("drop"), _) => OtherKeys::Drop,
+        (Some("each"), _) => OtherKeys::Each,
         (_, Some(column)) => OtherKeys::Column(column.into()),
         _ => OtherKeys::default(),
     }
@@ -602,6 +614,13 @@ fn normal(draw: &Draw, read: Value) -> Value {
             Kind::Variant => {
                 if let Some(text) = v.as_str() {
                     *v = serde_json::from_str(text).unwrap_or(json!({ "unparsed": text }));
+                }
+            }
+            Kind::Open if other_keys(draw) == OtherKeys::Each => {
+                if let Some(more) = v.get_mut("more")
+                    && let Some(text) = more.as_str()
+                {
+                    *more = serde_json::from_str(text).unwrap_or(json!({ "unparsed": text }));
                 }
             }
             Kind::Open => {

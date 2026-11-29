@@ -4650,7 +4650,7 @@ test('A10: a Parquet destination writes native variants, and another format drop
 });
 
 // A10, sources and destinations from a form.
-test('A10: a destination that writes the record type names or drops its other keys, and a line format drops the choice', async ({
+test('A10: a destination that writes the record type writes its other keys in one column or a column each, or drops them, and a line format drops the choice', async ({
   admin,
   leader,
   api,
@@ -4671,6 +4671,9 @@ test('A10: a destination that writes the record type names or drops its other ke
     await expect(column).toHaveAttribute('placeholder', 'rest');
   }
   await keys.selectOption('drop');
+  await expect(column).toBeHidden();
+  await keys.selectOption('each');
+  await expect(keys).toHaveValue('each');
   await expect(column).toBeHidden();
   await format.selectOption('ndjson');
   await expect(keys).toBeHidden();

@@ -172,6 +172,9 @@ pub enum OtherKeys {
     Column(std::sync::Arc<str>),
     /// None of them.
     Drop,
+    /// Each in a variant column of its own, named by its key, added the first time the key arrives; a destination
+    /// with no variant type writes it as JSON text (`io::other_keys`).
+    Each,
 }
 
 impl OtherKeys {

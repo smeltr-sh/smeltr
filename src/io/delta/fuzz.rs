@@ -351,6 +351,11 @@ fn other_keys(rng: &mut Rng) -> OtherKeys {
             reach("other keys named");
             OtherKeys::Column("extra".into())
         }
+        // Neither writes a column of the keys, so the seeds draw the same partitioning either way.
+        _ if rng.chance(2) => {
+            reach("other keys each");
+            OtherKeys::Each
+        }
         _ => {
             reach("other keys dropped");
             OtherKeys::Drop

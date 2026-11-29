@@ -48,8 +48,10 @@ use object_store::{
 use parquet::file::metadata::ParquetMetaData;
 use tokio_util::bytes::Bytes;
 
+use super::other_keys::Parts;
 use super::parquet::{Columns, FileWriter, Schema, WriteOptions};
 use super::{BatchCompletion, BatchId, Destination, Dispatched, IoError, OwnedRecord, Rejection};
+use crate::core::column::DataType;
 use crate::plan::config::Payload;
 
 /// Files open per destination, across its encoders. An encoder that has files open and would open one more closes its
@@ -264,6 +266,17 @@ pub trait Committer: Send + 'static {
     fn commit(&mut self, files: &[DataFile]) -> Result<(), CommitError>;
 }
 
+/// A committer a table's format shares, to widen the table as a new key arrives (`OtherKeys::Each`).
+impl<C: Committer> Committer for Arc<Mutex<C>> {
+    fn file_path(&self, partition: &Partition, id: &str) -> String {
+        self.lock().file_path(partition, id)
+    }
+
+    fn commit(&mut self, files: &[DataFile]) -> Result<(), CommitError> {
+        self.lock().commit(files)
+    }
+}
+
 /// One admitted row as its file's encoder takes it.
 #[derive(Clone, Debug)]
 pub enum FileRow {
@@ -286,7 +299,8 @@ impl FileRow {
 /// How rows become a destination's files.
 pub trait FileFormat: Send + Sync + 'static {
     /// `row`, whose partition is `partition`, as its file takes it; `Err` is why it is refused.
-    fn admit(&self, row: &OwnedRecord, partition: &Partition) -> Result<FileRow, String>;
+    /// The format may move the row to another of its parts, as a widening does (`other_keys::Parts`).
+    fn admit(&self, row: &OwnedRecord, partition: &mut Partition) -> Result<FileRow, String>;
     /// A new file's encoder for `partition`.
     fn open(&self, partition: &Partition) -> Box<dyn FileEncoder>;
     /// What its codecs hold besides the bytes they encode.
@@ -359,27 +373,77 @@ pub trait FileEncoder: Send {
     fn finish(self: Box<Self>) -> (Vec<u8>, Option<ParquetMetaData>);
 }
 
-/// Parquet files, one record per part: each row's chunk is cut to its part's schema.
+/// Parquet files, one schema per part (`other_keys::Parts`): each row's chunk is cut to its record type's schema, and
+/// its file is written with its part's.
 pub struct ParquetFormat {
-    /// The records the destination writes, one per part. A table has one.
-    schemas: Vec<Schema>,
+    /// The schemas the destination writes, a part for each record type at first. A table has one record type.
+    parts: Parts<Schema>,
+    /// Under `each`, what builds the schema of record type `i` widened by the keys seen (`other_keys::widened`), and
+    /// the destination's buffer, which every part's codecs must fit.
+    widen: Option<(Widen, usize)>,
     options: WriteOptions,
     /// What a file of the part whose schema has the most columns holds in its columns' codecs.
-    codec_bytes: usize,
+    codec_bytes: AtomicUsize,
 }
 
+/// Builds the schema of a record type, by its index, widened to the record given.
+type Widen = Box<dyn Fn(usize, &DataType) -> Result<Schema, String> + Send + Sync>;
+
 impl ParquetFormat {
+    /// The format of `schemas`, one for each record type, which never widen.
     pub fn new(schemas: Vec<Schema>, options: WriteOptions) -> ParquetFormat {
         let codec_bytes = (schemas.iter())
             .map(|schema| super::parquet::codec_bytes(schema, &options))
             .max()
             .unwrap_or(0);
         ParquetFormat {
-            schemas,
+            parts: Parts::fixed(schemas),
+            widen: None,
+            options,
+            codec_bytes: AtomicUsize::new(codec_bytes),
+        }
+    }
+
+    /// The format of `records`, each widened by the keys its rows bring (`OtherKeys::Each`): `widen` builds record
+    /// type `i`'s schema for its record widened. A widening whose columns' codecs would not fit `buffer_bytes`
+    /// (`CodecBytes::check`) is refused, with the row that brought it; the records as they are before any key arrives
+    /// are checked as every format's are, when the destination starts.
+    pub fn widening(records: &[&DataType], widen: Widen, options: WriteOptions, buffer_bytes: usize) -> ParquetFormat {
+        let codec_bytes = AtomicUsize::new(0);
+        let mut at = 0;
+        let parts = Parts::new(records, true, |record| {
+            let built = widen(at, record).inspect(|s| {
+                codec_bytes.fetch_max(super::parquet::codec_bytes(s, &options), Ordering::Relaxed);
+            });
+            at += 1;
+            built
+        });
+        ParquetFormat {
+            parts,
+            widen: Some((widen, buffer_bytes)),
             options,
             codec_bytes,
         }
     }
+}
+
+/// Returns `schema` if its columns' codecs fit `buffer_bytes`, and keeps in `codec_bytes` the most any part's codecs
+/// hold.
+fn fitted(
+    schema: Schema,
+    options: &WriteOptions,
+    buffer_bytes: usize,
+    codec_bytes: &AtomicUsize,
+) -> Result<Schema, String> {
+    let bytes = super::parquet::codec_bytes(&schema, options);
+    (CodecBytes {
+        file: bytes,
+        encoder: 0,
+    })
+    .check(buffer_bytes)
+    .map_err(|e| format!("the columns for this row's new keys do not fit: {e}"))?;
+    codec_bytes.fetch_max(bytes, Ordering::Relaxed);
+    Ok(schema)
 }
 
 /// `row` as a file of a row format takes it: the line or value transform wrote, when it was written as `payload` and
@@ -402,42 +466,46 @@ pub(crate) fn admit_line(
     Ok(FileRow::Line(row.value.clone()))
 }
 
-/// `row` as a file of one record per part takes it: its columns, cut to `schemas[partition.part]`.
-pub(crate) fn admit_columns(schemas: &[Schema], row: &OwnedRecord, partition: &Partition) -> Result<FileRow, String> {
-    let Some(columns) = &row.columns else {
-        return Err("the row has no columns".into());
-    };
-    let Some(schema) = schemas.get(partition.part) else {
-        return Err(format!(
-            "the row's partition is of part {}, and the destination has {} schemas",
-            partition.part,
-            schemas.len()
-        ));
-    };
-    if !schema.matches(columns) {
-        return Err("the row's record is not its part's schema".into());
-    }
-    if let Some(why) = schema.unfit(columns) {
-        return Err(why);
-    }
-    // Egress made the row in this destination's form; a row the cut could not fit is marked in its chunk.
-    if let Some(why) = columns.chunk.unfit(columns.row) {
-        return Err(why.to_string());
-    }
-    // Last, as a computed column may set a value aside for each row it admits.
-    schema.admit(columns)?;
-    Ok(FileRow::Columns(columns.clone()))
-}
-
 impl FileFormat for ParquetFormat {
-    fn admit(&self, row: &OwnedRecord, partition: &Partition) -> Result<FileRow, String> {
-        admit_columns(&self.schemas, row, partition)
+    /// `row`'s columns, cut to its record type's schema; under `each`, written to its record type's newest part, once
+    /// that part has widened by the row's keys.
+    fn admit(&self, row: &OwnedRecord, partition: &mut Partition) -> Result<FileRow, String> {
+        let Some(columns) = &row.columns else {
+            return Err("the row has no columns".into());
+        };
+        let record = partition.part;
+        let (part, schema) = match &self.widen {
+            None => (record, self.parts.schema(record)?),
+            Some((widen, buffer)) => {
+                let keys = super::parquet::keys_of_row(columns);
+                self.parts.place(record, &keys, |widened| {
+                    widen(record, widened).and_then(|s| fitted(s, &self.options, *buffer, &self.codec_bytes))
+                })?
+            }
+        };
+        if !schema.matches(columns) {
+            return Err("the row's record is not its part's schema".into());
+        }
+        if schema.writes_nothing() {
+            return Err(super::other_keys::NOTHING.into());
+        }
+        if let Some(why) = schema.unfit(columns) {
+            return Err(why);
+        }
+        // Egress made the row in this destination's form; a row the cut could not fit is marked in its chunk.
+        if let Some(why) = columns.chunk.unfit(columns.row) {
+            return Err(why.to_string());
+        }
+        // Last, as a computed column may set a value aside for each row it admits.
+        schema.admit(columns)?;
+        partition.part = part;
+        Ok(FileRow::Columns(columns.clone()))
     }
 
     fn open(&self, partition: &Partition) -> Box<dyn FileEncoder> {
-        // `admit` let through only parts this format has a schema for.
+        let schema = (self.parts.schema(partition.part)).expect("`admit` let through only parts with a schema");
         Box::new(ParquetEncoder(FileWriter::of_partition(
-            &self.schemas[partition.part],
+            &schema,
             &self.options,
             &partition.values,
         )))
@@ -445,7 +513,7 @@ impl FileFormat for ParquetFormat {
 
     fn codec_bytes(&self) -> CodecBytes {
         CodecBytes {
-            file: self.codec_bytes,
+            file: self.codec_bytes.load(Ordering::Relaxed),
             encoder: 0,
         }
     }
@@ -652,7 +720,8 @@ impl Destination for FileDestination {
                     continue;
                 }
             };
-            let admitted = match self.format.admit(row, &partition) {
+            let mut partition = partition;
+            let admitted = match self.format.admit(row, &mut partition) {
                 Ok(r) => r,
                 Err(why) => {
                     refused.push(Rejection::of(&rows, i, why));

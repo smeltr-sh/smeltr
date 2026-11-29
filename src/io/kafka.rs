@@ -1751,15 +1751,19 @@ fn avro_values(
     rows: &[OwnedRecord],
 ) -> Result<Vec<Result<Vec<u8>, String>>, IoError> {
     let topic = |row: &OwnedRecord| row.placement.as_deref().unwrap_or(default_topic).to_string();
-    for row in rows.iter().filter(|r| r.unfit.is_none()) {
-        avro.register(&topic(row), row.route)?;
-    }
-    Ok(rows
-        .iter()
+    let encoded: Vec<_> = (rows.iter())
         .map(|row| match &row.unfit {
             Some(why) => Err(why.clone()),
-            None => avro.framed(&topic(row), row.route, &row.value),
+            None => avro.encoded(row.route, &row.value),
         })
+        .collect();
+    for (row, encoded) in rows.iter().zip(&encoded) {
+        if let Ok((at, _)) = encoded {
+            avro.register(&topic(row), *at)?;
+        }
+    }
+    Ok((rows.iter().zip(encoded))
+        .map(|(row, encoded)| encoded.and_then(|(at, value)| avro.framed(&topic(row), at, &value)))
         .collect())
 }
 

@@ -842,9 +842,9 @@ export type DestinationDto = {
 
 /** What a destination that writes the route's record type writes of an object's other keys, the keys an open
  * struct holds that none of its fields declares. Absent `otherKeys` is `column`: all of them in one column, named
- * by `otherKeysColumn`, or `rest` when that is absent. */
+ * by `otherKeysColumn`, or `rest` when that is absent. `each` writes each key in a column of its own. */
 export interface OtherKeys {
-  otherKeys?: 'column' | 'drop';
+  otherKeys?: 'column' | 'drop' | 'each';
   otherKeysColumn?: string;
 }
 

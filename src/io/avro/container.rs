@@ -19,9 +19,12 @@ use parquet::file::metadata::ParquetMetaData;
 use super::Parsed;
 use super::row::RowSchema;
 use crate::core::column::DataType;
+use crate::core::time::DateTime;
+use crate::format::row_value::RowValue;
 use crate::io::OwnedRecord;
-use crate::io::files::{FileEncoder, FileFormat, FileRow, Partition, admit_line};
+use crate::io::files::{FileEncoder, FileFormat, FileRow, Partition};
 use crate::io::object_source::{Unheld, ZSTD_DECODER, zstd_frames};
+use crate::io::other_keys::RowParts;
 use crate::io::settings::{Compression, GzipLevel};
 use crate::plan::config::{OtherKeys, Payload};
 
@@ -394,13 +397,12 @@ pub(crate) fn header(schema: &str, codec: &str, metadata: &[(&str, &[u8])], sync
     out
 }
 
-/// Container files, one record type per part: each row is its Avro value as transform wrote it with its route's record
-/// type (`avro::row`), and the file's schema is that record type's.
+/// Container files, one schema per part: each row is its Avro value as transform wrote it with its route's record
+/// type (`avro::row`), and the file's schema is that record type's. Under `each`, a row is written here, with its record
+/// type widened by its keys (`other_keys::RowParts`).
 pub(crate) struct AvroFormat {
-    /// Each part's schema, as text.
-    schemas: Vec<Arc<str>>,
-    /// What each row was written as on transform.
-    payload: Payload,
+    /// Each part's schema.
+    parts: RowParts<RowSchema>,
     codec: Codec,
     /// The destination's compression, which `codec` writes.
     compression: Compression,
@@ -416,14 +418,11 @@ impl AvroFormat {
         other_keys: &OtherKeys,
         compression: Compression,
     ) -> Result<AvroFormat, String> {
-        let schemas = (records.iter())
-            .map(|r| RowSchema::of(r, other_keys).map(|s| Arc::from(s.text())))
-            .collect::<Result<_, String>>()?;
+        let payload = Payload::Avro {
+            other_keys: other_keys.clone(),
+        };
         Ok(AvroFormat {
-            schemas,
-            payload: Payload::Avro {
-                other_keys: other_keys.clone(),
-            },
+            parts: RowParts::new(records, other_keys, payload, RowSchema::of)?,
             codec: Codec::of(compression)?,
             compression,
             codec_bytes: match compression {
@@ -437,16 +436,19 @@ impl AvroFormat {
 }
 
 impl FileFormat for AvroFormat {
-    fn admit(&self, row: &OwnedRecord, partition: &Partition) -> Result<FileRow, String> {
-        admit_line(row, partition, &self.payload, self.schemas.len())
+    fn admit(&self, row: &OwnedRecord, partition: &mut Partition) -> Result<FileRow, String> {
+        let build = |widened: &DataType| RowSchema::of(widened, &OtherKeys::Each);
+        let write = |schema: &RowSchema, value: RowValue<'_>| schema.write(value, DateTime::now().as_micros());
+        self.parts.admit(row, partition, build, write)
     }
 
     fn open(&self, partition: &Partition) -> Box<dyn FileEncoder> {
-        let schema = self.schemas[partition.part].clone();
+        let schema = self.parts.schema(partition.part);
+        let schema = schema.text();
         // Any 16 bytes no value is likely to hold, so a reader can find a block's end.
         let mut sync = [0; 16];
         aws_lc_rs::rand::fill(&mut sync).expect("the system's random source answers");
-        let header = header(&schema, self.codec.name(), &[], &sync);
+        let header = header(schema, self.codec.name(), &[], &sync);
         Box::new(AvroEncoder {
             codec: self.codec,
             compression: self.compression,

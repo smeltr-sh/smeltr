@@ -15,18 +15,21 @@
     Keys an object holds that no field declares.<br />
     <code>one column</code>: all of them in one object, written as JSON text, in the column named
     below.<br />
+    <code>a column each</code>: a column for each key, added the first time the key arrives.<br />
     <code>drop</code>: not written.
   {/snippet}
   <select
     value={value.otherKeys ?? 'column'}
     onchange={(e) => {
-      if (e.currentTarget.value === 'drop') {
-        value.otherKeys = 'drop';
+      const v = e.currentTarget.value;
+      if (v === 'drop' || v === 'each') {
+        value.otherKeys = v;
         delete value.otherKeysColumn;
       } else delete value.otherKeys;
     }}
   >
     <option value="column">one column</option>
+    <option value="each">a column each</option>
     <option value="drop">drop</option>
   </select>
 </Field>
