@@ -3150,8 +3150,8 @@ test('A10: a MySQL source takes its own port, and a Run that cannot connect says
   await expect(dialog.getByRole('button', { name: 'Add', exact: true })).toBeDisabled();
 });
 
-// A10, sources and destinations from a form. Receivers share one form: a port and tokens, and under Advanced where
-// they listen and how large a request they read. HTTP adds its path and records; a HEC token its acknowledgement.
+// A10, sources and destinations from a form. Receivers share one form: a port and tokens. HTTP adds its path and
+// framing; a HEC token its acknowledgement.
 test('A10: HTTP, HEC, OTLP, Prometheus and Elasticsearch receivers are added from their forms and saved as the leader accepts them', async ({
   admin,
   leader,
@@ -3325,7 +3325,7 @@ test('A10: S2S and syslog receivers show as receivers, and a syslog receiver edi
   const draft = admin.locator('.chip-draft');
   await draft.fill('192.168.0.0/16');
   await draft.press('Enter');
-  await admin.getByRole('button', { name: /^Advanced(?! TLS)/ }).click();
+  await admin.getByRole('button', { name: /^TLS\b/ }).click();
   const certificate = admin.getByRole('combobox', { name: /^server certificate/ });
   await expect(certificate).toBeVisible();
   const lineBreaker = admin.getByRole('textbox', { name: 'line breaker' });
@@ -3341,6 +3341,7 @@ test('A10: S2S and syslog receivers show as receivers, and a syslog receiver edi
   await admin.getByRole('combobox', { name: /^transport/ }).selectOption('udp');
   await expect(certificate).toBeHidden();
   await expect(lineBreaker).toBeHidden();
+  await admin.getByRole('button', { name: /^Limits\b/ }).click();
   await expect(admin.getByRole('textbox', { name: /^message size/ })).toBeVisible();
   await admin.getByRole('button', { name: 'Save', exact: true }).click();
   await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
@@ -3400,9 +3401,9 @@ test('A10: a socket receiver is cut by the framing its form chooses, and over UD
   await expect(admin.getByText(/each datagram is one record, without TLS/)).toBeVisible();
   await admin.screenshot({ path: test.info().outputPath('socket-transport-help.png') });
   await admin.keyboard.press('Escape');
-  // Under Advanced, the connections it holds: as many as the worker allows unless tightened, with no cap per sender
+  // Under Limits, the connections it holds: as many as the worker allows unless tightened, with no cap per sender
   // and no idle timeout.
-  await admin.getByRole('button', { name: /^Advanced(?! TLS)/ }).click();
+  await admin.getByRole('button', { name: /^Limits\b/ }).click();
   const maxConnections = admin.getByRole('spinbutton', { name: /^max connections(?! per)/ });
   await expect(maxConnections).toHaveValue('');
   await expect(maxConnections).toHaveAttribute('placeholder', 'as the worker allows');
