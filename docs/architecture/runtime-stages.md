@@ -159,11 +159,13 @@ on purpose.
 
 Where the worker does not know its memory, each queue's account is its buffer,
 so flow memory is linear in the number of sources and destinations. A worker
-that knows its memory sets aside what the bundle fixes and shares the rest
-through two memory banks ([definitions](../definitions.md#memory)), one for
-sources and one for egress queues, so a source never stops a queue from
-draining. `memory_bank` states the bank's rules. Pacing keeps each queue to its
-share of its bank, so a busy destination takes what idle ones leave. A delivery
+that knows its memory sets aside what the bundle fixes and every reserve, and
+shares the rest through two memory banks
+([definitions](../definitions.md#memory)), one for sources and one for egress
+queues, so a source never stops a queue from draining. A destination's
+`bufferBytes` is its reserve, and its queue borrows above it.
+`memory_bank` states the bank's rules. Pacing keeps each queue to its share of
+its bank, so a busy destination takes what idle ones leave. A delivery
 unit too large for its account goes in parts that fit; a record too large alone
 meets the `Unprocessable` answer. A file destination's open files hold their
 encoded records and their codecs' state within its buffer. While they fill it,
