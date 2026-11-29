@@ -375,11 +375,7 @@ pub(super) fn fit(
 /// whose open files encode what its buffer holds. A Kafka destination's producer borrows for what it holds itself
 /// (`io::kafka::RecordCost`).
 pub(super) fn queue_charge(kind: &DestinationKind) -> usize {
-    if kind.writes_files() {
-        2
-    } else {
-        1
-    }
+    if kind.writes_files() { 2 } else { 1 }
 }
 
 /// What the Kafka sources being fitted hold of their `fetchBytes`, and what their clients hold whatever `fetchBytes` is.
