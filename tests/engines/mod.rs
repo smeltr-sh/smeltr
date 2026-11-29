@@ -1308,10 +1308,7 @@ fn start(engine: Engine, w: &Workload, run: &str, cpus: &[usize], ends: &Ends) -
                     _ => destination["format"] = json!("text"),
                 }
             }
-            let steps = (w.steps)();
-            let bundle = json!({"sources": [&source], "destinations": [&destination], "steps": &steps});
-            std::fs::write(dir.join("smeltr.json"), serde_json::to_string_pretty(&bundle).unwrap()).unwrap();
-            deploy(&dir, source, destination, steps, &(w.tables)(), &lookups);
+            deploy(&dir, source, destination, w.name, (w.steps)(), &(w.tables)(), &lookups);
         }
         Engine::Nifi | Engine::NifiGroovy => nifi::build(&container, run, api_port, ends, w, cores, engine),
         Engine::Logstash | Engine::Vector => {}
@@ -1778,16 +1775,21 @@ fn check(
 const SAMPLE: usize = 20;
 
 /// Keeps what `engine` ran with for the row of `w` over `transport`, which `run` checked and found `made` right:
-/// its container's arguments, its configuration as the engine read it, and the first records sent and documents
-/// made, under `target/engine-speed/published/{pipeline}/{transport}/{engine}`.
+/// its container's arguments, its configuration as the engine read it, smeltr's as it was deployed, the lookup files,
+/// and the first records sent and documents made, under `target/engine-speed/published/{pipeline}/{transport}/{engine}`.
 fn publish(engine: Engine, w: &Workload, run: &str, transport: Transport, made: &[Value]) {
     let from = repo().join("target/engine-speed").join(run);
     let to = published_dir(w, transport, engine);
     let _ = std::fs::remove_dir_all(&to);
     std::fs::create_dir_all(&to).unwrap();
+    let pipeline = format!("deployed/pipelines/{}.json", w.name);
     let files = [
         "docker-run.txt",
-        "smeltr.json",
+        "deployed/sources.json",
+        "deployed/destinations.json",
+        "deployed/lookup-tables.json",
+        pipeline.as_str(),
+        "deployed/routes.json",
         "vector.json",
         "logstash.yml",
         "pipeline/p.conf",
@@ -1795,6 +1797,13 @@ fn publish(engine: Engine, w: &Workload, run: &str, transport: Transport, made: 
     ];
     for file in files.iter().filter(|f| from.join(f).exists()) {
         std::fs::copy(from.join(file), to.join(file.replace('/', "-"))).unwrap();
+    }
+    // The lookup files every engine read, for a reader to load beside the configuration.
+    if let Ok(lookups) = std::fs::read_dir(from.join("lookups")) {
+        std::fs::create_dir_all(to.join("lookups")).unwrap();
+        for file in lookups.flatten() {
+            std::fs::copy(file.path(), to.join("lookups").join(file.file_name())).unwrap();
+        }
     }
     let lines = |docs: &mut dyn Iterator<Item = Value>| docs.map(|d| d.to_string() + "\n").collect::<String>();
     let sent = lines(&mut (0..SAMPLE as u64).map(|i| transport.from.sent(i, w.records)));

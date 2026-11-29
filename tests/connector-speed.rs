@@ -1197,7 +1197,7 @@ impl Smeltr {
 
     /// Deploys `source` routed unchanged to `destination`, as approving a change does.
     fn deploy(&self, source: Value, destination: Value) {
-        deploy(&self.data_dir, source, destination, json!([]), &[], &[]);
+        deploy(&self.data_dir, source, destination, "p", json!([]), &[], &[]);
     }
 
     /// Waits until the receiver on `port` takes connections. Its supervisor binds the port before the runtime serves
@@ -1272,12 +1272,15 @@ impl Drop for Smeltr {
     }
 }
 
-/// Deploys to the leader in `data_dir` `source` routed through a pipeline of `steps` to `destination`, as approving a
-/// change does. The pipeline reads `tables`, over `lookups`, each file by its name under `lookups/`.
+/// Deploys to the leader in `data_dir` `source` routed through the pipeline `pipeline` of `steps` to `destination`, as
+/// approving a change does. The pipeline reads `tables`, over `lookups`, each file by its name under `lookups/`. Each
+/// configuration file it commits is also written under `data_dir/deployed/`, as committed, for a reader to load into a
+/// smeltr of their own.
 fn deploy(
     data_dir: &std::path::Path,
     source: Value,
     destination: Value,
+    pipeline: &str,
     steps: Value,
     tables: &[Value],
     lookups: &[(&str, Vec<u8>)],
@@ -1289,19 +1292,25 @@ fn deploy(
         path: format!("groups/standalone/{path}"),
         content: Some(content),
     };
-    let text = |path: &str, content: String| file(path, content.into_bytes());
+    let deployed = data_dir.join("deployed");
+    let text = |path: &str, content: Value| {
+        let content = serde_json::to_string_pretty(&content).unwrap();
+        std::fs::create_dir_all(deployed.join(path).parent().unwrap()).unwrap();
+        std::fs::write(deployed.join(path), &content).unwrap();
+        file(path, content.into_bytes())
+    };
     let mut edits = vec![
-        text("system.json", json!({"version": 1}).to_string()),
-        text("sources.json", json!([source]).to_string()),
-        text("destinations.json", json!([destination]).to_string()),
-        text("lookup-tables.json", json!(tables).to_string()),
+        text("system.json", json!({"version": 1})),
+        text("sources.json", json!([source])),
+        text("destinations.json", json!([destination])),
+        text("lookup-tables.json", json!(tables)),
         text(
-            "pipelines/p.json",
-            json!({"id": "p", "name": "p", "steps": steps}).to_string(),
+            &format!("pipelines/{pipeline}.json"),
+            json!({"id": pipeline, "name": pipeline, "steps": steps}),
         ),
         text(
             "routes.json",
-            json!([{"id": "r", "source": "in", "pipeline": "p", "deliver": [{"to": ["out"]}]}]).to_string(),
+            json!([{"id": "r", "source": "in", "pipeline": pipeline, "deliver": [{"to": ["out"]}]}]),
         ),
     ];
     // A commit names a lookup file by a pointer to the bytes, which the leader's store holds, as an upload leaves them.
