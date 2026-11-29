@@ -38,7 +38,7 @@ use self::registry::{Registry, Unread};
 use crate::core::column::DataType;
 use crate::core::variant::{self, Encoded};
 use crate::io::secrets::HeldSecrets;
-use crate::io::settings::{AvroRead, Records, SchemaRegistry, Tls};
+use crate::io::settings::{AvroRead, AvroWrite, Records, Tls};
 use crate::io::values::{self, Value};
 use crate::io::{IoError, RecordChunk, SourceRecord};
 
@@ -799,7 +799,7 @@ pub(crate) struct AvroWriter {
 impl AvroWriter {
     /// A writer for the routes' record types (`CompiledTopology::records`), registering with `config`'s registry.
     pub(crate) fn new(
-        config: &SchemaRegistry,
+        config: &AvroWrite,
         tls: Option<&Tls>,
         secrets: &HeldSecrets,
         records: Option<&Records>,
@@ -807,7 +807,7 @@ impl AvroWriter {
         let mut texts: Vec<String> = Vec::new();
         let routes = (records.into_iter().flatten())
             .map(|(&route, record)| {
-                let place = row::RowSchema::of(record).map(|schema| {
+                let place = row::RowSchema::of(record, &config.other_keys).map(|schema| {
                     // Routes whose record types make one schema share its registration.
                     (texts.iter().position(|t| t == schema.text())).unwrap_or_else(|| {
                         texts.push(schema.text().to_string());
@@ -818,7 +818,7 @@ impl AvroWriter {
             })
             .collect();
         Ok(AvroWriter {
-            registry: Registry::new(config, tls, secrets)?,
+            registry: Registry::new(&config.registry, tls, secrets)?,
             texts,
             routes,
             ids: HashMap::new(),

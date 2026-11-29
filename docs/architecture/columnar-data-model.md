@@ -200,6 +200,14 @@ record has an `i64`, takes each value converted as its file is written, and
 refuses a record whose value the column cannot hold. A partition over such a
 column takes its value in the column's type, under the same refusal.
 
+A destination that writes each row against the route's record, in Parquet,
+Avro or CSV or into an Iceberg or Delta table, writes each open object's
+unclaimed fields as its `otherKeys` setting says: as one JSON object in a
+column of that object, named `rest` unless `otherKeysColumn` names another, or
+not at all. A config is refused at load if a declared field has that column's
+name, or if an open object with no fields drops its unclaimed fields and so
+writes nothing.
+
 ## Seams
 
 The [compiler](compiler.md) resolves every name to a column slot. The

@@ -159,9 +159,30 @@ pub enum Payload {
     /// The record as remote_write's series, encoded from its fields.
     RemoteWrite,
     /// The record in Avro's binary encoding, with its route's record type as the schema (`io::avro::row`).
-    Avro,
+    Avro { other_keys: OtherKeys },
     /// The record as one line of CSV, a cell for each leaf of its route's record (`io::csv`).
-    Csv,
+    Csv { other_keys: OtherKeys },
+}
+
+/// What a format that writes the route's record type writes of an object's other keys: the keys an open struct holds
+/// that none of its fields declares.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum OtherKeys {
+    /// All of them as one JSON object, in a column of this name beside the struct's fields.
+    Column(std::sync::Arc<str>),
+    /// None of them.
+    Drop,
+}
+
+impl OtherKeys {
+    /// The column's name where none is set.
+    pub const COLUMN: &str = "rest";
+}
+
+impl Default for OtherKeys {
+    fn default() -> Self {
+        OtherKeys::Column(OtherKeys::COLUMN.into())
+    }
 }
 
 impl Payload {

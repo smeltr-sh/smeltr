@@ -35,6 +35,12 @@ pub struct EventHubsDestinationDto {
     /// As a Kafka destination's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     schema_registry: Option<SchemaRegistryDto>,
+    /// As a Kafka destination's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    other_keys: Option<OtherKeysDto>,
+    /// As a Kafka destination's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    other_keys_column: Option<String>,
     #[serde(flatten, default)]
     unknown: NoUnknownKeys,
 }
@@ -49,6 +55,13 @@ impl DestinationSpec for EventHubsDestinationDto {
             errors,
         );
         check_stream_avro(self.format, &self.schema_registry, &d.id, errors);
+        check_other_keys(
+            &d.id,
+            self.format == FormatDto::Avro,
+            self.other_keys,
+            &self.other_keys_column,
+            errors,
+        );
         check_stall_after(self.stall_after_secs, &d.id, errors);
         check_kafka_buffer(self.buffer_bytes, &d.id, errors);
         check_event_hubs_namespace(&self.namespace, &format!("destination {:?}", d.id), errors);
@@ -94,6 +107,8 @@ impl DestinationSpec for EventHubsDestinationDto {
             stall_after_secs: _,
             buffer_bytes: _,
             schema_registry,
+            other_keys,
+            other_keys_column,
         } = self;
         let brokers = event_hubs_brokers(namespace);
         DestinationKind::Kafka(KafkaDestinationConfig {
@@ -104,7 +119,7 @@ impl DestinationSpec for EventHubsDestinationDto {
             compression: compression.to_plan(*compression_level, Compressor::Librdkafka),
             acks: crate::io::settings::Acks::All,
             service: KafkaService::EventHubs,
-            avro: avro_write(*format, schema_registry),
+            avro: avro_write(*format, schema_registry, to_other_keys(*other_keys, other_keys_column)),
         })
     }
 

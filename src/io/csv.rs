@@ -2,11 +2,12 @@
 //! A row is written on transform, from the batch (`format::row_value`); the file destination only joins the lines under
 //! the header, framed and compressed as other lines are (`io::lines`).
 //!
-//! A leaf is a field that holds no struct, at any depth. Its column is named by its path joined at dots, and an open
-//! struct's unclaimed keys are one more leaf, `rest`, a JSON object. A cell is written:
+//! A leaf is a field that holds no struct, at any depth. Its column is named by its path joined at dots. An open
+//! struct's other keys are one more leaf, a JSON object, named as the destination's other keys setting says, or none
+//! where it drops them. A cell is written:
 //! - `datetime` as ISO 8601 (`1970-01-01T00:00:00.000000Z`); `duration` as microseconds.
 //! - `bytes` as base64, as the JSON writer spells them.
-//! - A variant, an array and `rest` as their JSON text.
+//! - A variant, an array and the other keys as their JSON text.
 //! - A null as nothing; an empty string as `""`, so the two differ.
 //!
 //! A value of another type than the record's is converted by the declared-type table, as a Parquet column converts it,
@@ -18,31 +19,34 @@ use std::borrow::Cow;
 use super::OwnedRecord;
 use super::files::{FileEncoder, FileFormat, FileRow, Partition, admit_line};
 use super::lines;
-use super::parquet::{REST, at};
+use super::parquet::{at, written_type};
 use crate::core::column::{DataType, Scalar};
 use crate::format::json::{write_json_string, write_scalar};
 use crate::format::row_value::{Converted, Read, RowValue, unclaimed_json};
 use crate::io::settings::Compression;
-use crate::plan::config::Payload;
+use crate::plan::config::{OtherKeys, Payload};
 
 /// A route's record as CSV: its header row, and how a row of it is written as a line.
 #[derive(Debug)]
 pub(crate) struct CsvSchema {
     fields: Vec<(String, DataType)>,
     open: bool,
+    /// Whether an open struct writes its other keys.
+    other_keys: bool,
     /// The header row, its line break included.
     header: Vec<u8>,
 }
 
 impl CsvSchema {
-    /// Err where Parquet's columns cannot hold the record, since CSV writes their leaves.
-    pub(crate) fn of(record: &DataType) -> Result<CsvSchema, String> {
-        crate::io::parquet::Schema::new(record)?;
+    /// The record, its other keys written as `other_keys` says. Err where Parquet's columns cannot hold the record,
+    /// since CSV writes their leaves.
+    pub(crate) fn of(record: &DataType, other_keys: &OtherKeys) -> Result<CsvSchema, String> {
+        crate::io::parquet::Schema::route(record)?.with_other_keys(other_keys)?;
         let DataType::Struct(fields, open) = record else {
-            unreachable!("`parquet::Schema::new` takes only a struct")
+            unreachable!("`parquet::Schema::route` takes only a struct")
         };
         let mut names = Vec::new();
-        leaf_names(record, "", &mut names);
+        leaf_names(&written_type(record, other_keys)?, "", &mut names);
         let mut header = Vec::new();
         for (i, name) in names.iter().enumerate() {
             if i > 0 {
@@ -54,6 +58,7 @@ impl CsvSchema {
         Ok(CsvSchema {
             fields: fields.clone(),
             open: *open,
+            other_keys: matches!(other_keys, OtherKeys::Column(_)),
             header,
         })
     }
@@ -65,6 +70,7 @@ impl CsvSchema {
         let mut first = true;
         let cells = Cells {
             now,
+            other_keys: self.other_keys,
             first: &mut first,
             out: &mut out,
         };
@@ -77,22 +83,34 @@ impl CsvSchema {
 pub(crate) struct CsvFormat {
     /// Each part's header row.
     headers: Vec<Vec<u8>>,
+    /// What each row was written as on transform.
+    payload: Payload,
     compression: Compression,
 }
 
 impl CsvFormat {
-    /// One part for each of `records`.
-    pub(crate) fn new(records: &[&DataType], compression: Compression) -> Result<CsvFormat, String> {
+    /// One part for each of `records`, each written with its other keys as `other_keys` says.
+    pub(crate) fn new(
+        records: &[&DataType],
+        other_keys: &OtherKeys,
+        compression: Compression,
+    ) -> Result<CsvFormat, String> {
         let headers = (records.iter())
-            .map(|r| CsvSchema::of(r).map(|s| s.header))
+            .map(|r| CsvSchema::of(r, other_keys).map(|s| s.header))
             .collect::<Result<_, String>>()?;
-        Ok(CsvFormat { headers, compression })
+        Ok(CsvFormat {
+            headers,
+            payload: Payload::Csv {
+                other_keys: other_keys.clone(),
+            },
+            compression,
+        })
     }
 }
 
 impl FileFormat for CsvFormat {
     fn admit(&self, row: &OwnedRecord, partition: &Partition) -> Result<FileRow, String> {
-        admit_line(row, partition, Payload::Csv, self.headers.len())
+        admit_line(row, partition, &self.payload, self.headers.len())
     }
 
     fn open(&self, partition: &Partition) -> Box<dyn FileEncoder> {
@@ -108,15 +126,12 @@ impl FileFormat for CsvFormat {
     }
 }
 
-/// The names of `ty`'s leaves under `path`, in the record's order.
+/// The names of `ty`'s leaves under `path`, in the record's order, for a type `written_type` made.
 fn leaf_names(ty: &DataType, path: &str, out: &mut Vec<String>) {
     match ty {
-        DataType::Struct(fields, open) => {
+        DataType::Struct(fields, _) => {
             for (name, t) in fields {
                 leaf_names(t, &at(path, name), out);
-            }
-            if *open {
-                out.push(at(path, REST));
             }
         }
         _ => out.push(path.to_string()),
@@ -126,6 +141,8 @@ fn leaf_names(ty: &DataType, path: &str, out: &mut Vec<String>) {
 /// One line being written.
 struct Cells<'a> {
     now: i64,
+    /// Whether an open struct writes its other keys.
+    other_keys: bool,
     first: &'a mut bool,
     out: &'a mut Vec<u8>,
 }
@@ -152,6 +169,7 @@ impl Cells<'_> {
             match ty {
                 DataType::Struct(inner, inner_open) => Cells {
                     now: self.now,
+                    other_keys: self.other_keys,
                     first: &mut *self.first,
                     out: &mut *self.out,
                 }
@@ -164,7 +182,7 @@ impl Cells<'_> {
                 }
             }
         }
-        if open {
+        if open && self.other_keys {
             self.separate();
             if let Some(rest) = unclaimed_json(&members, |key| fields.iter().any(|(name, _)| name == key)) {
                 write_cell(&rest, self.out);
@@ -329,18 +347,44 @@ mod tests {
 
     /// `json` written as a line of `record`.
     fn line(record: &DataType, json: &str) -> Result<String, String> {
+        line_with(record, &OtherKeys::default(), json)
+    }
+
+    /// `json` written as a line of `record`, its other keys as `other_keys` says.
+    fn line_with(record: &DataType, other_keys: &OtherKeys, json: &str) -> Result<String, String> {
         let variant = variant_of(json);
-        let bytes = CsvSchema::of(record)?.write(RowValue::Variant(variant.get()), 0)?;
+        let bytes = CsvSchema::of(record, other_keys)?.write(RowValue::Variant(variant.get()), 0)?;
         Ok(String::from_utf8(bytes).unwrap())
     }
 
+    fn header(record: &DataType, other_keys: &OtherKeys) -> String {
+        String::from_utf8(CsvSchema::of(record, other_keys).unwrap().header).unwrap()
+    }
+
     #[test]
-    fn the_header_names_each_leaf_by_its_path_and_an_open_struct_its_rest() {
+    fn the_header_names_each_leaf_by_its_path_and_an_open_struct_its_other_keys() {
         let record = of(
             vec![("n", DataType::I64), ("o", of(vec![("a", DataType::Str)], true))],
             true,
         );
-        assert_eq!(CsvSchema::of(&record).unwrap().header, b"n,o.a,o.rest,rest\n");
+        assert_eq!(header(&record, &OtherKeys::default()), "n,o.a,o.rest,rest\n");
+        assert_eq!(header(&record, &OtherKeys::Column("x".into())), "n,o.a,o.x,x\n");
+        assert_eq!(header(&record, &OtherKeys::Drop), "n,o.a\n");
+    }
+
+    /// An open struct's other keys are a cell under the setting's name, or no cell at all.
+    #[test]
+    fn other_keys_are_written_as_their_setting_says() {
+        let record = of(
+            vec![("a", DataType::Str), ("o", of(vec![("k", DataType::I64)], true))],
+            true,
+        );
+        let json = r#"{"a":"b","x":{"y":"z"},"o":{"k":1,"j":2}}"#;
+        assert_eq!(
+            line_with(&record, &OtherKeys::Column("x".into()), json).unwrap(),
+            r#"b,1,"{""j"":2}","{""x"":{""y"":""z""}}""#
+        );
+        assert_eq!(line_with(&record, &OtherKeys::Drop, json).unwrap(), "b,1");
     }
 
     #[test]
@@ -416,14 +460,28 @@ mod tests {
 
     #[test]
     fn a_record_parquet_cannot_hold_is_refused() {
-        let clash = of(vec![("o", of(vec![(REST, DataType::Str)], true))], false);
-        assert!(CsvSchema::of(&clash).unwrap_err().contains("o.rest"));
+        let clash = of(vec![("o", of(vec![("rest", DataType::Str)], true))], false);
+        assert!(
+            CsvSchema::of(&clash, &OtherKeys::default())
+                .unwrap_err()
+                .contains("o.rest")
+        );
+        let clash = of(vec![("o", of(vec![("x", DataType::Str)], true))], false);
+        assert!(
+            CsvSchema::of(&clash, &OtherKeys::Column("x".into()))
+                .unwrap_err()
+                .contains("o.x")
+        );
     }
 
     /// A row is admitted only as CSV, and only for a part the format has a header for.
     #[test]
     fn a_row_of_another_payload_or_part_is_refused() {
-        let format = CsvFormat::new(&[&of(vec![("n", DataType::I64)], false)], Compression::None).unwrap();
+        let record = of(vec![("n", DataType::I64)], false);
+        let format = CsvFormat::new(&[&record], &OtherKeys::default(), Compression::None).unwrap();
+        let csv = || Payload::Csv {
+            other_keys: OtherKeys::default(),
+        };
         let partition = |part| Partition {
             part,
             path: Vec::new(),
@@ -434,18 +492,17 @@ mod tests {
             payload,
             ..OwnedRecord::default()
         };
-        assert!(matches!(format.admit(&row(Payload::Csv), &partition(0)), Ok(FileRow::Line(l)) if l == b"1"));
+        assert!(matches!(format.admit(&row(csv()), &partition(0)), Ok(FileRow::Line(l)) if l == b"1"));
         assert!(
             format
                 .admit(&row(Payload::Record), &partition(0))
                 .unwrap_err()
                 .contains("Record")
         );
-        assert!(
-            format
-                .admit(&row(Payload::Csv), &partition(1))
-                .unwrap_err()
-                .contains("part 1")
-        );
+        let dropped = Payload::Csv {
+            other_keys: OtherKeys::Drop,
+        };
+        assert!(format.admit(&row(dropped), &partition(0)).unwrap_err().contains("Drop"));
+        assert!(format.admit(&row(csv()), &partition(1)).unwrap_err().contains("part 1"));
     }
 }

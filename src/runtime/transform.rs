@@ -1209,9 +1209,10 @@ impl Transform {
                             Payload::Record => row.bytes.as_slice().into(),
                             Payload::Text { field } => text_of(fields, &row.texts, field)?.as_bytes().into(),
                             Payload::Bytes { field } => field_bytes(&**field)?,
-                            Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro | Payload::Csv => {
-                                row.fields_as(p)?.as_ref().ok()?.as_slice().into()
-                            }
+                            Payload::Otlp { .. }
+                            | Payload::RemoteWrite
+                            | Payload::Avro { .. }
+                            | Payload::Csv { .. } => row.fields_as(p)?.as_ref().ok()?.as_slice().into(),
                         };
                         Some((p.clone(), form))
                     })
@@ -1228,7 +1229,7 @@ impl Transform {
                         Some(bytes) => (bytes.to_vec(), None),
                         None => (Vec::new(), Some(crate::io::no_form(payload))),
                     },
-                    Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro | Payload::Csv => {
+                    Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro { .. } | Payload::Csv { .. } => {
                         match row.fields_as(payload) {
                             Some(Ok(bytes)) => (bytes.clone(), None),
                             Some(Err(why)) => (Vec::new(), Some(why.clone())),

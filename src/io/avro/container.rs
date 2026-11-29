@@ -23,7 +23,7 @@ use crate::io::OwnedRecord;
 use crate::io::files::{FileEncoder, FileFormat, FileRow, Partition, admit_line};
 use crate::io::object_source::{Unheld, ZSTD_DECODER, zstd_frames};
 use crate::io::settings::{Compression, GzipLevel};
-use crate::plan::config::Payload;
+use crate::plan::config::{OtherKeys, Payload};
 
 /// What every container file starts with.
 const MAGIC: &[u8; 4] = b"Obj\x01";
@@ -399,6 +399,8 @@ pub(crate) fn header(schema: &str, codec: &str, metadata: &[(&str, &[u8])], sync
 pub(crate) struct AvroFormat {
     /// Each part's schema, as text.
     schemas: Vec<Arc<str>>,
+    /// What each row was written as on transform.
+    payload: Payload,
     codec: Codec,
     /// The destination's compression, which `codec` writes.
     compression: Compression,
@@ -407,13 +409,21 @@ pub(crate) struct AvroFormat {
 }
 
 impl AvroFormat {
-    /// One part for each of `records`. Err names a record Avro cannot write, or a compression it has no codec for.
-    pub(crate) fn new(records: &[&DataType], compression: Compression) -> Result<AvroFormat, String> {
+    /// One part for each of `records`, each written with its other keys as `other_keys` says. Err names a record Avro
+    /// cannot write, or a compression it has no codec for.
+    pub(crate) fn new(
+        records: &[&DataType],
+        other_keys: &OtherKeys,
+        compression: Compression,
+    ) -> Result<AvroFormat, String> {
         let schemas = (records.iter())
-            .map(|r| RowSchema::of(r).map(|s| Arc::from(s.text())))
+            .map(|r| RowSchema::of(r, other_keys).map(|s| Arc::from(s.text())))
             .collect::<Result<_, String>>()?;
         Ok(AvroFormat {
             schemas,
+            payload: Payload::Avro {
+                other_keys: other_keys.clone(),
+            },
             codec: Codec::of(compression)?,
             compression,
             codec_bytes: match compression {
@@ -428,7 +438,7 @@ impl AvroFormat {
 
 impl FileFormat for AvroFormat {
     fn admit(&self, row: &OwnedRecord, partition: &Partition) -> Result<FileRow, String> {
-        admit_line(row, partition, Payload::Avro, self.schemas.len())
+        admit_line(row, partition, &self.payload, self.schemas.len())
     }
 
     fn open(&self, partition: &Partition) -> Box<dyn FileEncoder> {

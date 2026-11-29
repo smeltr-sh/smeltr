@@ -4649,6 +4649,48 @@ test('A10: a Parquet destination writes native variants, and another format drop
   ]);
 });
 
+// A10, sources and destinations from a form.
+test('A10: a destination that writes the record type names or drops its other keys, and a line format drops the choice', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  await goto(admin, leader, '#/build/destinations');
+  await expect(admin.getByRole('heading', { name: 'Destinations' })).toBeVisible();
+  await admin.getByRole('button', { name: '+ Add destination' }).click();
+  const dialog = admin.getByRole('dialog');
+  await dialog.getByRole('button', { name: 'S3', exact: true }).click();
+  await dialog.getByRole('textbox', { name: /^bucket/ }).fill('lake-zone');
+  const format = dialog.getByRole('combobox', { name: /^format/ });
+  const keys = dialog.getByRole('combobox', { name: /^other keys/ });
+  const column = dialog.getByRole('textbox', { name: /^column name/ });
+  await expect(keys).toBeHidden();
+  for (const f of ['parquet', 'avro', 'csv']) {
+    await format.selectOption(f);
+    await expect(keys).toHaveValue('column');
+    await expect(column).toHaveAttribute('placeholder', 'rest');
+  }
+  await keys.selectOption('drop');
+  await expect(column).toBeHidden();
+  await format.selectOption('ndjson');
+  await expect(keys).toBeHidden();
+  await format.selectOption('parquet');
+  await expect(keys).toHaveValue('column');
+  await column.fill('extra');
+  await dialog.getByRole('textbox', { name: /^id/ }).fill('lake');
+  await dialog.screenshot({ path: test.info().outputPath('destination-other-keys.png') });
+  await dialog.getByRole('button', { name: 'Add', exact: true }).click();
+  await expect(dialog).toBeHidden();
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+
+  const saved = await api.get(`/api/areas/shared${ON}`);
+  expect(saved.config.destinations).toMatchObject([
+    { id: 'lake', type: 's3', format: 'parquet', otherKeysColumn: 'extra' },
+  ]);
+  expect(saved.config.destinations[0].otherKeys).toBeUndefined();
+});
+
 // A10, sources and destinations from a form. smeltr gzips a line file itself, at igzip's levels; the parquet writer
 // gzips a parquet file, at its own.
 test("A10: a parquet file takes the parquet writer's gzip levels, and changing format drops the level", async ({

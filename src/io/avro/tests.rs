@@ -9,7 +9,8 @@ use std::collections::HashMap;
 
 use super::*;
 use crate::io::RecordChunkBuilder;
-use crate::io::settings::SecretRef;
+use crate::io::settings::{SchemaRegistry, SecretRef};
+use crate::plan::config::OtherKeys;
 use crate::plan::fields::SourceMeta;
 
 /// The integration tests' fake registry.
@@ -22,6 +23,14 @@ fn registry(url: &str) -> SchemaRegistry {
     SchemaRegistry {
         url: url.to_string(),
         basic: None,
+    }
+}
+
+/// Avro written with `url`'s registry, the other keys in one column named `rest`.
+fn written_to(url: &str) -> AvroWrite {
+    AvroWrite {
+        registry: registry(url),
+        other_keys: OtherKeys::default(),
     }
 }
 
@@ -275,7 +284,7 @@ fn records() -> Records {
 
 /// `json`, a row of `records`' route, in Avro's binary encoding, as transform writes it.
 fn value(json: &str) -> Vec<u8> {
-    let schema = row::RowSchema::of(&records()[&Some(0)]).unwrap();
+    let schema = row::RowSchema::of(&records()[&Some(0)], &OtherKeys::default()).unwrap();
     let variant = crate::format::row_value::variant_of(json);
     schema
         .write(crate::format::row_value::RowValue::Variant(variant.get()), 0)
@@ -286,7 +295,7 @@ fn value(json: &str) -> Vec<u8> {
 fn a_row_written_reads_back_as_it_was() {
     let fake = Fake::default();
     let url = fake.serve();
-    let mut writer = AvroWriter::new(&registry(&url), None, &HeldSecrets::default(), Some(&records())).unwrap();
+    let mut writer = AvroWriter::new(&written_to(&url), None, &HeldSecrets::default(), Some(&records())).unwrap();
     writer.register("t", Some(0)).unwrap();
     writer.register("t", Some(0)).unwrap();
     let payloads: Vec<Vec<u8>> = [r#"{"id":1,"ok":true,"who":{"name":"ann"}}"#, "{}"]
@@ -325,7 +334,7 @@ fn a_schema_the_subject_refuses_refuses_its_rows_there() {
     let fake = Fake::default();
     fake.refuse("no-value");
     let url = fake.serve();
-    let mut writer = AvroWriter::new(&registry(&url), None, &HeldSecrets::default(), Some(&records())).unwrap();
+    let mut writer = AvroWriter::new(&written_to(&url), None, &HeldSecrets::default(), Some(&records())).unwrap();
     writer.register("no", Some(0)).unwrap();
     writer.register("yes", Some(0)).unwrap();
     let row = value(r#"{"id":1}"#);
@@ -338,7 +347,7 @@ fn a_registry_that_does_not_answer_a_registration_is_asked_again() {
     let fake = Fake::default();
     fake.fail(1);
     let url = fake.serve();
-    let mut writer = AvroWriter::new(&registry(&url), None, &HeldSecrets::default(), Some(&records())).unwrap();
+    let mut writer = AvroWriter::new(&written_to(&url), None, &HeldSecrets::default(), Some(&records())).unwrap();
     assert!(writer.register("t", Some(0)).is_err());
     writer.register("t", Some(0)).unwrap();
     assert!(writer.framed("t", Some(0), &value("{}")).is_ok());
@@ -352,7 +361,7 @@ fn routes_of_one_record_share_its_schema_and_one_avro_cannot_write_refuses_its_r
     let mut records = records();
     records.insert(Some(1), records[&Some(0)].clone());
     records.insert(None, DataType::Struct(vec![("a b".into(), DataType::I64)], false));
-    let mut writer = AvroWriter::new(&registry(&url), None, &HeldSecrets::default(), Some(&records)).unwrap();
+    let mut writer = AvroWriter::new(&written_to(&url), None, &HeldSecrets::default(), Some(&records)).unwrap();
     for route in [Some(0), Some(1), None] {
         writer.register("t", route).unwrap();
     }
@@ -831,7 +840,12 @@ fn a_read_carries_the_schemas_it_read_with_newest_last() {
 fn an_avro_codec_counts_once_for_each_encoder() {
     use crate::io::files::FileFormat;
     let record = DataType::Struct(vec![("a".into(), DataType::Str)], false);
-    let format = super::container::AvroFormat::new(&[&record], crate::io::settings::Compression::Zstd(3)).unwrap();
+    let format = super::container::AvroFormat::new(
+        &[&record],
+        &OtherKeys::default(),
+        crate::io::settings::Compression::Zstd(3),
+    )
+    .unwrap();
     let codecs = format.codec_bytes();
     assert_eq!(codecs.file, 0);
     assert_eq!(

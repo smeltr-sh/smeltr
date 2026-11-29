@@ -171,9 +171,9 @@ fn attributes(content_type: &'static str, storage_class: Option<&str>) -> Attrib
 fn extension(format: &ObjectFormat, compression: Compression) -> String {
     let format = match format {
         ObjectFormat::Parquet { .. } => return "parquet".into(),
-        ObjectFormat::Avro => return "avro".into(),
+        ObjectFormat::Avro { .. } => return "avro".into(),
         ObjectFormat::Ndjson => "ndjson",
-        ObjectFormat::Csv => "csv",
+        ObjectFormat::Csv { .. } => "csv",
         ObjectFormat::Json => "json",
         ObjectFormat::Text { .. } => "txt",
         ObjectFormat::Bytes { .. } => "raw",
@@ -191,14 +191,14 @@ fn extension(format: &ObjectFormat, compression: Compression) -> String {
 fn content_type(format: &ObjectFormat, compression: Compression) -> &'static str {
     match (format, compression) {
         (ObjectFormat::Parquet { .. }, _) => "application/vnd.apache.parquet",
-        (ObjectFormat::Avro, _) => "application/avro",
+        (ObjectFormat::Avro { .. }, _) => "application/avro",
         (_, Compression::Gzip(_)) => "application/gzip",
         (_, Compression::Snappy) => "application/x-snappy-framed",
         (_, Compression::Lz4(_)) => "application/x-lz4",
         (_, Compression::Zstd(_)) => "application/zstd",
         (ObjectFormat::Ndjson, Compression::None) => "application/x-ndjson",
         (ObjectFormat::Json, Compression::None) => "application/json",
-        (ObjectFormat::Csv, Compression::None) => "text/csv; charset=utf-8",
+        (ObjectFormat::Csv { .. }, Compression::None) => "text/csv; charset=utf-8",
         (ObjectFormat::Text { .. }, Compression::None) => "text/plain; charset=utf-8",
         (ObjectFormat::Bytes { .. }, Compression::None) => "application/octet-stream",
     }
@@ -291,10 +291,15 @@ fn format(
         part_of.insert(route, at);
     }
     let format: Arc<dyn FileFormat> = match &config.format {
-        ObjectFormat::Avro => Arc::new(AvroFormat::new(&types, config.compression)?),
-        ObjectFormat::Csv => Arc::new(CsvFormat::new(&types, config.compression)?),
-        ObjectFormat::Parquet { native_variants } => {
-            let mut schemas = types.into_iter().map(Schema::new).collect::<Result<Vec<_>, _>>()?;
+        ObjectFormat::Avro { other_keys } => Arc::new(AvroFormat::new(&types, other_keys, config.compression)?),
+        ObjectFormat::Csv { other_keys } => Arc::new(CsvFormat::new(&types, other_keys, config.compression)?),
+        ObjectFormat::Parquet {
+            native_variants,
+            other_keys,
+        } => {
+            let mut schemas = (types.into_iter())
+                .map(|t| Schema::route(t)?.with_other_keys(other_keys))
+                .collect::<Result<Vec<_>, _>>()?;
             if *native_variants {
                 schemas = schemas.into_iter().map(Schema::with_native_variants).collect();
             }

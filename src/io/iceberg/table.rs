@@ -123,8 +123,9 @@ fn assemble(
 ) -> Result<FileDestination, IoError> {
     let refused = |why: String| IoError::transient(format!("iceberg table {}: {why}", config.table));
     let partitioner = TablePartitioner::new(&committer.spec, &committer.schema).map_err(refused)?;
-    let file_schema = parquet::Schema::new(record).map_err(refused)?;
-    let (written, defaults) = with_field_ids(file_schema.arrow(), &committer.schema).map_err(refused)?;
+    let file_schema =
+        (parquet::Schema::route(record).and_then(|s| s.with_other_keys(&config.other_keys))).map_err(refused)?;
+    let (written, defaults) = with_field_ids(file_schema.named(), &committer.schema).map_err(refused)?;
     let settings = WriteSettings::of(&committer.metadata.properties, config);
     let file_schema = (file_schema.with_written(written).with_defaults(defaults))
         .with_annotations(parquet_annotations(&committer.schema));
@@ -354,7 +355,7 @@ fn create(
     record: &DataType,
 ) -> Result<Loaded, IoError> {
     let refused = |why: String| IoError::transient(format!("creating the iceberg table {}: {why}", config.table));
-    let fresh = table_schema(record, None, 0, FORMAT_VERSION).map_err(refused)?;
+    let fresh = table_schema(record, &config.other_keys, None, 0, FORMAT_VERSION).map_err(refused)?;
     let spec = spec_of(&config.partition_by, &fresh.schema).map_err(refused)?;
     let properties = BTreeMap::from([
         ("format-version".to_string(), "2".to_string()),
@@ -420,8 +421,14 @@ fn evolve(
     for _ in 0..=MAX_CONFLICT_RETRIES {
         let table = &loaded.metadata;
         let current = table.schema();
-        let mut evolution =
-            table_schema(record, current, table.last_column_id, table.format_version).map_err(refused)?;
+        let mut evolution = table_schema(
+            record,
+            &config.other_keys,
+            current,
+            table.last_column_id,
+            table.format_version,
+        )
+        .map_err(refused)?;
         if !evolution.changed {
             return Ok((loaded, evolution.schema));
         }
@@ -1400,6 +1407,7 @@ mod tests {
 
     fn config(url: &str, partition_by: &[&str]) -> IcebergDestinationConfig {
         IcebergDestinationConfig {
+            other_keys: Default::default(),
             catalog: url.to_string(),
             warehouse: None,
             sign_in: CatalogSignIn::None,

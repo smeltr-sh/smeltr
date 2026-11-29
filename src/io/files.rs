@@ -387,10 +387,10 @@ impl ParquetFormat {
 pub(crate) fn admit_line(
     row: &OwnedRecord,
     partition: &Partition,
-    payload: Payload,
+    payload: &Payload,
     parts: usize,
 ) -> Result<FileRow, String> {
-    if row.payload != payload {
+    if row.payload != *payload {
         return Err(format!("the row is written as {:?}, not {payload:?}", row.payload));
     }
     if partition.part >= parts {

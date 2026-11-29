@@ -4683,6 +4683,30 @@
         ]
       },
       {
+        "name": "otherKeys",
+        "type": "string",
+        "absent": "`column`",
+        "examples": ["drop"],
+        "what": "Where the keys an object holds that no field declares are written. Only with format `parquet`, `avro` or `csv`.",
+        "values": [
+          {
+            "value": "column",
+            "what": "Writes all of them as one JSON object, in the column `otherKeysColumn` names."
+          },
+          {
+            "value": "drop",
+            "what": "Leaves them out."
+          }
+        ]
+      },
+      {
+        "name": "otherKeysColumn",
+        "type": "string",
+        "absent": "`rest`",
+        "examples": ["extra"],
+        "what": "The column the other keys are written in, for `otherKeys` `column`. A field the record type declares cannot take its name, and a name that starts with `__` is refused. Only with format `parquet`, `avro` or `csv`."
+      },
+      {
         "name": "compression",
         "type": "string",
         "default": "gzip",
@@ -4817,6 +4841,30 @@
               }
             ],
             "what": "The schema registry the Avro schema is registered in. Set `url`. If the registry needs a sign-in, also set `username` and `password`. Needed for format `avro`."
+          },
+          {
+            "name": "otherKeys",
+            "type": "string",
+            "absent": "`column`",
+            "examples": ["drop"],
+            "what": "Where the keys an object holds that no field declares are written. Only with format `avro`.",
+            "values": [
+              {
+                "value": "column",
+                "what": "Writes all of them as one JSON object, in the column `otherKeysColumn` names."
+              },
+              {
+                "value": "drop",
+                "what": "Leaves them out."
+              }
+            ]
+          },
+          {
+            "name": "otherKeysColumn",
+            "type": "string",
+            "absent": "`rest`",
+            "examples": ["extra"],
+            "what": "The column the other keys are written in, for `otherKeys` `column`. A field the record type declares cannot take its name, and a name that starts with `__` is refused. Only with format `avro`."
           },
           {
             "name": "field",
@@ -4958,6 +5006,8 @@
               "defaultTopic",
               "format",
               "schemaRegistry",
+              "otherKeys",
+              "otherKeysColumn",
               "field",
               "certificate",
               "trustedAuthorities",
@@ -5096,6 +5146,30 @@
             "what": "The schema registry the Avro schema is registered in. Set `url`. If the registry needs a sign-in, also set `username` and `password`. Needed for format `avro`."
           },
           {
+            "name": "otherKeys",
+            "type": "string",
+            "absent": "`column`",
+            "examples": ["drop"],
+            "what": "Where the keys an object holds that no field declares are written. Only with format `avro`.",
+            "values": [
+              {
+                "value": "column",
+                "what": "Writes all of them as one JSON object, in the column `otherKeysColumn` names."
+              },
+              {
+                "value": "drop",
+                "what": "Leaves them out."
+              }
+            ]
+          },
+          {
+            "name": "otherKeysColumn",
+            "type": "string",
+            "absent": "`rest`",
+            "examples": ["extra"],
+            "what": "The column the other keys are written in, for `otherKeys` `column`. A field the record type declares cannot take its name, and a name that starts with `__` is refused. Only with format `avro`."
+          },
+          {
             "name": "field",
             "type": "string",
             "absent": "`_raw` for `text`, `__source.bytes` for `bytes`",
@@ -5154,6 +5228,8 @@
               "managedIdentityClientId",
               "format",
               "schemaRegistry",
+              "otherKeys",
+              "otherKeysColumn",
               "field"
             ]
           },
@@ -6443,6 +6519,8 @@
               "field",
               "newlines",
               "variant",
+              "otherKeys",
+              "otherKeysColumn",
               "certificate",
               "trustedAuthorities",
               "trustPublic"
@@ -6544,6 +6622,8 @@
               "field",
               "newlines",
               "variant",
+              "otherKeys",
+              "otherKeysColumn",
               "certificate",
               "trustedAuthorities",
               "trustPublic"
@@ -6710,6 +6790,8 @@
               "field",
               "newlines",
               "variant",
+              "otherKeys",
+              "otherKeysColumn",
               "certificate",
               "trustedAuthorities",
               "trustPublic"
@@ -6817,7 +6899,9 @@
               "format",
               "field",
               "newlines",
-              "variant"
+              "variant",
+              "otherKeys",
+              "otherKeysColumn"
             ]
           },
           {
@@ -6880,6 +6964,30 @@
               ["truncate(4, name)", "hour(ts)"]
             ],
             "what": "How a table it creates is partitioned: a column, or `year`, `month`, `day` or `hour` of one, or `bucket(n, column)` or `truncate(width, column)`. A table that exists keeps its own."
+          },
+          {
+            "name": "otherKeys",
+            "type": "string",
+            "absent": "`column`",
+            "examples": ["drop"],
+            "what": "Where the keys an object holds that no field declares are written.",
+            "values": [
+              {
+                "value": "column",
+                "what": "Writes all of them as one JSON object, in the column `otherKeysColumn` names."
+              },
+              {
+                "value": "drop",
+                "what": "Leaves them out."
+              }
+            ]
+          },
+          {
+            "name": "otherKeysColumn",
+            "type": "string",
+            "absent": "`rest`",
+            "examples": ["extra"],
+            "what": "The column the other keys are written in, for `otherKeys` `column`. A field the record type declares cannot take its name, and a name that starts with `__` is refused."
           },
           {
             "name": "token",
@@ -7109,6 +7217,8 @@
               "clientId",
               "clientSecret",
               "signingName",
+              "otherKeys",
+              "otherKeysColumn",
               "certificate",
               "trustedAuthorities",
               "trustPublic"
@@ -7184,6 +7294,30 @@
             "absent": "none, an unpartitioned table",
             "examples": [["host"], ["dt", "host"]],
             "what": "The top-level columns a table it creates is partitioned by. A table that exists keeps its own."
+          },
+          {
+            "name": "otherKeys",
+            "type": "string",
+            "absent": "`column`",
+            "examples": ["drop"],
+            "what": "Where the keys an object holds that no field declares are written.",
+            "values": [
+              {
+                "value": "column",
+                "what": "Writes all of them as one JSON object, in the column `otherKeysColumn` names."
+              },
+              {
+                "value": "drop",
+                "what": "Leaves them out."
+              }
+            ]
+          },
+          {
+            "name": "otherKeysColumn",
+            "type": "string",
+            "absent": "`rest`",
+            "examples": ["extra"],
+            "what": "The column the other keys are written in, for `otherKeys` `column`. A field the record type declares cannot take its name, and a name that starts with `__` is refused."
           },
           {
             "name": "accessKeyId",
@@ -7356,6 +7490,8 @@
               "partitionBy",
               "accessKeyId",
               "secretAccessKey",
+              "otherKeys",
+              "otherKeysColumn",
               "certificate",
               "trustedAuthorities",
               "trustPublic"

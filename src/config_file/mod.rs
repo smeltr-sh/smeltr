@@ -46,7 +46,7 @@ use crate::core::column::DataType;
 use crate::core::error::ExceptionKind;
 use crate::core::id::{DestId, FunctionId};
 use crate::io::settings::{Compression, DestinationKind, Records};
-use crate::plan::config::{Answer, CompileError, PipelineConfig};
+use crate::plan::config::{Answer, CompileError, OtherKeys, PipelineConfig};
 use crate::topology::{CompiledTopology, TopologyConfig};
 
 pub use bundle::{
@@ -194,9 +194,9 @@ impl LoadedSystem {
     /// Iceberg, the table's codec, which neither the record nor the configuration gives.
     pub(crate) fn refused_on_save(&self, compiled: &CompiledTopology) -> Vec<load::ValidationError> {
         use crate::io::files::{FileFormat, ParquetFormat};
-        let table = |record: Option<&Records>, compression: Compression| -> Result<_, String> {
+        let table = |record: Option<&Records>, compression: Compression, keys: &OtherKeys| -> Result<_, String> {
             let schemas = (record.into_iter().flat_map(|r| r.values()))
-                .map(crate::io::parquet::Schema::new)
+                .map(|r| crate::io::parquet::Schema::route(r)?.with_other_keys(keys))
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(ParquetFormat::new(schemas, compression.into()).codec_bytes())
         };
@@ -205,8 +205,8 @@ impl LoadedSystem {
                 let records = compiled.records.get(&d.id);
                 let (codecs, buffer) = match &d.kind {
                     DestinationKind::Objects(o) => (crate::io::objects::codec_bytes(o, records), d.buffer_bytes),
-                    DestinationKind::Iceberg(i) => (table(records, i.compression), d.buffer_bytes),
-                    DestinationKind::Delta(t) => (table(records, t.compression), d.buffer_bytes),
+                    DestinationKind::Iceberg(i) => (table(records, i.compression, &i.other_keys), d.buffer_bytes),
+                    DestinationKind::Delta(t) => (table(records, t.compression, &t.other_keys), d.buffer_bytes),
                     _ => return None,
                 };
                 // A record that cannot be written has no codecs to check: `parquet_records` refuses it.
@@ -466,12 +466,7 @@ impl LoadedSystem {
             .topology
             .destinations
             .iter()
-            .filter(|d| match &d.kind {
-                DestinationKind::Objects(o) => o.format.writes_columns(),
-                DestinationKind::Iceberg(_) | DestinationKind::Delta(_) => true,
-                DestinationKind::Kafka(k) => k.avro.is_some(),
-                _ => false,
-            })
+            .filter(|d| d.kind.other_keys().is_some())
             .collect();
         let mut records: HashMap<DestId, Records> = HashMap::new();
         let mut write = |dests: Vec<DestId>, route: Option<u32>, record: &DataType| {
@@ -512,8 +507,12 @@ impl LoadedSystem {
                     DestinationKind::Objects(o) => o.format.column_format().unwrap_or("Parquet"),
                     _ => "Parquet",
                 };
-                let why = match crate::io::parquet::Schema::new(record) {
-                    Ok(schema) if format == "Avro" => crate::io::avro::schema_of(schema.arrow()).err()?,
+                let other_keys = d
+                    .kind
+                    .other_keys()
+                    .expect("only a destination that writes the record type");
+                let why = match crate::io::parquet::Schema::route(record).and_then(|s| s.with_other_keys(other_keys)) {
+                    Ok(schema) if format == "Avro" => crate::io::avro::schema_of(schema.named()).err()?,
                     Ok(_) => return None,
                     Err(why) => why,
                 };

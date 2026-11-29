@@ -24,7 +24,7 @@ pub(super) use crate::io::settings::{
 };
 pub(super) use crate::io::trust::Side;
 pub(super) use crate::metrics::MetricsSourceConfig;
-pub(super) use crate::plan::config::Payload;
+pub(super) use crate::plan::config::{OtherKeys, Payload};
 pub(super) use crate::plan::fields::{Signal, SourceMeta};
 
 pub(super) use super::super::bytes;
@@ -716,12 +716,18 @@ pub(super) fn check_sftp_access(a: &SftpAccessDto, what: &str, errors: &mut Item
     }
 }
 
-/// The registry a Kafka or Event Hubs destination registers its Avro schemas in, where its format is Avro.
+/// How a Kafka or Event Hubs destination writes Avro, where its format is Avro: the registry it registers its schemas
+/// in, and its other keys.
 pub(super) fn avro_write(
     format: FormatDto,
     registry: &Option<crate::config_file::dto::SchemaRegistryDto>,
-) -> Option<crate::io::settings::SchemaRegistry> {
-    registry.as_ref().filter(|_| format == FormatDto::Avro).map(to_registry)
+    other_keys: OtherKeys,
+) -> Option<crate::io::settings::AvroWrite> {
+    let registry = registry.as_ref().filter(|_| format == FormatDto::Avro)?;
+    Some(crate::io::settings::AvroWrite {
+        registry: to_registry(registry),
+        other_keys,
+    })
 }
 
 pub(super) fn to_registry(dto: &crate::config_file::dto::SchemaRegistryDto) -> crate::io::settings::SchemaRegistry {
@@ -1843,6 +1849,11 @@ pub(super) fn check_objects(id: &str, o: &ObjectSettingsDto, url: &str, tls: &Tl
             "destination {id:?} names variant, which only the \"parquet\" format reads"
         ));
     }
+    let writes_record = matches!(
+        o.format,
+        ObjectFormatDto::Parquet | ObjectFormatDto::Avro | ObjectFormatDto::Csv
+    );
+    check_other_keys(id, writes_record, o.other_keys, &o.other_keys_column, errors);
     check_compression_level(id, o.compression, o.compression_level, o.format.compressor(), errors);
     if o.format == ObjectFormatDto::Avro && o.compression == CompressionDto::Lz4 {
         errors.at("compression").push(format!(
@@ -1974,6 +1985,55 @@ pub(super) fn check_field(id: &str, reads_field: bool, field: &Option<String>, e
             "destination {id:?} has an empty field; name one, or leave it out"
         )),
         _ => {}
+    }
+}
+
+/// Refuses `otherKeys` and `otherKeysColumn` where the destination does not write the route's record type, a column
+/// named where the other keys are dropped, and a column name that is blank or starts with `__`, which is never written.
+pub(super) fn check_other_keys(
+    id: &str,
+    writes_record: bool,
+    other_keys: Option<OtherKeysDto>,
+    column: &Option<String>,
+    errors: &mut ItemErrors<'_>,
+) {
+    let what = format!("destination {id:?}");
+    if !writes_record {
+        if other_keys.is_some() || column.is_some() {
+            let at = if other_keys.is_some() {
+                "otherKeys"
+            } else {
+                "otherKeysColumn"
+            };
+            errors.at(at).push(format!(
+                "{what} names other keys, which only a format that writes the record type reads: \"parquet\", \"avro\" or \"csv\""
+            ));
+        }
+        return;
+    }
+    match (other_keys, column.as_deref().map(str::trim)) {
+        (Some(OtherKeysDto::Drop), Some(_)) => errors.at("otherKeysColumn").push(format!(
+            "{what} names a column for its other keys, and drops them; leave otherKeysColumn out, or set otherKeys to \"column\""
+        )),
+        (_, Some("")) => errors.at("otherKeysColumn").push(format!(
+            "{what} has an empty otherKeysColumn; name one, or leave it out for `{}`",
+            OtherKeys::COLUMN
+        )),
+        (_, Some(name)) if name.starts_with("__") => errors.at("otherKeysColumn").push(format!(
+            "{what} names the column {name:?} for its other keys, and a name that starts with __ is never written"
+        )),
+        _ => {}
+    }
+}
+
+/// What `otherKeys` and `otherKeysColumn` name, where absent is one column named `rest`.
+pub(super) fn to_other_keys(other_keys: Option<OtherKeysDto>, column: &Option<String>) -> OtherKeys {
+    match other_keys {
+        Some(OtherKeysDto::Drop) => OtherKeys::Drop,
+        None | Some(OtherKeysDto::Column) => match column {
+            Some(name) => OtherKeys::Column(name.trim().into()),
+            None => OtherKeys::default(),
+        },
     }
 }
 
@@ -3004,9 +3064,14 @@ pub(super) fn to_objects(cloud: Cloud, o: &ObjectSettingsDto, settings: &CloudSe
             ObjectFormatDto::Json => ObjectFormat::Json,
             ObjectFormatDto::Parquet => ObjectFormat::Parquet {
                 native_variants: o.variant == Some(VariantDto::Native),
+                other_keys: to_other_keys(o.other_keys, &o.other_keys_column),
             },
-            ObjectFormatDto::Avro => ObjectFormat::Avro,
-            ObjectFormatDto::Csv => ObjectFormat::Csv,
+            ObjectFormatDto::Avro => ObjectFormat::Avro {
+                other_keys: to_other_keys(o.other_keys, &o.other_keys_column),
+            },
+            ObjectFormatDto::Csv => ObjectFormat::Csv {
+                other_keys: to_other_keys(o.other_keys, &o.other_keys_column),
+            },
             ObjectFormatDto::Bytes => ObjectFormat::Bytes {
                 field: bytes_field(&o.field).into(),
                 newlines: to_newlines(o.newlines),

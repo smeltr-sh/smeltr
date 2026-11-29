@@ -10,6 +10,7 @@
   import Advanced from './Advanced.svelte';
   import TableDelivery from './TableDelivery.svelte';
   import Field from './Field.svelte';
+  import OtherKeysField from './OtherKeysField.svelte';
   import Nested from './Nested.svelte';
   import UrlField from './UrlField.svelte';
   import TlsFields from './TlsFields.svelte';
@@ -158,6 +159,7 @@
 {#if naming === 'location'}
   <ConnectorAccess store="s3" value={d} show="credential" {secrets} />
 {/if}
+<OtherKeysField value={d} />
 <TlsFields value={d} farEnd="destination" />
 <Advanced label="Storage" modified={storageModified(d)} bind:open={storageOpen}>
   {#if naming === 'unityCatalog'}
