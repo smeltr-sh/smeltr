@@ -372,35 +372,61 @@ pub enum DestinationKind {
     Delta(DeltaDestinationConfig),
 }
 
-/// Sets `url` to `zone`'s address in `zone_urls` where it names one, and empties `zone_urls`, as
-/// [`DestinationKind::take_zone`] does for a destination's config.
-pub fn take_zone(url: &mut String, zone_urls: &mut std::collections::BTreeMap<String, String>, zone: Option<&str>) {
-    // The worker's zone is trimmed (`startup_config::worker_zone`); a bundle written by hand may not be.
-    if let Some(own) = zone.and_then(|z| zone_urls.iter().find(|(name, _)| name.trim() == z)) {
-        *url = own.1.clone();
+/// Where a destination sends: one address, or each zone's own.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Address {
+    /// The address a worker sends to when its zone has none in `zone_urls`.
+    pub url: String,
+    /// Zone -> the address a worker in that zone sends to instead of `url`. Emptied at deploy, once the worker has
+    /// taken its own zone's ([`Address::take_zone`]).
+    pub zone_urls: std::collections::BTreeMap<String, String>,
+}
+
+impl Address {
+    /// One address, for every zone.
+    pub fn new(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            zone_urls: Default::default(),
+        }
     }
-    zone_urls.clear();
+
+    /// Sets `url` to `zone`'s address where `zone_urls` names one, and empties `zone_urls`: this worker uses none
+    /// of the other zones' addresses. `None` (a worker that names no zone) keeps `url`.
+    pub fn take_zone(&mut self, zone: Option<&str>) {
+        // The worker's zone is trimmed (`startup_config::worker_zone`); a bundle written by hand may not be.
+        if let Some(own) = zone.and_then(|z| self.zone_urls.iter().find(|(name, _)| name.trim() == z)) {
+            self.url = own.1.clone();
+        }
+        self.zone_urls.clear();
+    }
 }
 
 impl DestinationKind {
-    /// Sends to `zone`'s own address where the destination names one, in place of its `url`. `None` (a worker that
-    /// names no zone) keeps `url`. Either way the other zones' addresses are dropped: this worker uses none of them.
+    /// Where this destination sends, for a kind whose address a zone may replace.
+    pub fn address_mut(&mut self) -> Option<&mut Address> {
+        match self {
+            DestinationKind::Elasticsearch(ElasticDestinationConfig { address, .. })
+            | DestinationKind::SplunkHec(SplunkHecDestinationConfig { address, .. })
+            | DestinationKind::Http(HttpDestinationConfig { address, .. })
+            | DestinationKind::Otlp(OtlpDestinationConfig {
+                http: HttpDestinationConfig { address, .. },
+                ..
+            })
+            | DestinationKind::Prometheus(PrometheusDestinationConfig { address, .. }) => Some(address),
+            _ => None,
+        }
+    }
+
+    /// Points the destination at `zone`'s own address where it names one ([`Address::take_zone`]), and has a sniffing
+    /// Elasticsearch destination prefer `zone`'s nodes.
     pub fn take_zone(&mut self, zone: Option<&str>) {
-        let (url, zone_urls) = match self {
-            DestinationKind::Elasticsearch(c) => {
-                if let Some(sniff) = &mut c.sniff {
-                    sniff.zone = zone.map(str::to_string);
-                }
-                (&mut c.url, &mut c.zone_urls)
-            }
-            DestinationKind::SplunkHec(c) => (&mut c.url, &mut c.zone_urls),
-            DestinationKind::Http(c) | DestinationKind::Otlp(OtlpDestinationConfig { http: c, .. }) => {
-                (&mut c.url, &mut c.zone_urls)
-            }
-            DestinationKind::Prometheus(c) => (&mut c.url, &mut c.zone_urls),
-            _ => return,
-        };
-        take_zone(url, zone_urls, zone);
+        if let DestinationKind::Elasticsearch(ElasticDestinationConfig { sniff: Some(sniff), .. }) = self {
+            sniff.zone = zone.map(str::to_string);
+        }
+        if let Some(address) = self.address_mut() {
+            address.take_zone(zone);
+        }
     }
 
     /// What this destination writes of each row.
@@ -485,11 +511,8 @@ impl DestinationKind {
 /// construction from what the worker holds (`HeldSecrets`) -- its own environment, or a value the leader sent it.
 #[derive(Clone, Debug)]
 pub struct ElasticDestinationConfig {
-    /// The cluster's base address, e.g. `https://es.internal:9200`.
-    pub url: String,
-    /// Zone -> the address a worker in that zone sends to instead of `url`. Emptied at deploy, once the worker has
-    /// taken its own zone's (`DestinationKind::take_zone`).
-    pub zone_urls: std::collections::BTreeMap<String, String>,
+    /// The cluster's base address, e.g. `https://es.internal:9200`, and each zone's.
+    pub address: Address,
     /// Used when a row has no live `__destination.index`.
     pub default_index: String,
     /// The credential holding the API key, or a complete `Authorization` header value (`io::elastic::authorization`).
@@ -547,11 +570,8 @@ impl Sniff {
 /// of one HEC envelope.
 #[derive(Clone, Debug)]
 pub struct SplunkHecDestinationConfig {
-    /// The collector's base address, e.g. `https://splunk.internal:8088`.
-    pub url: String,
-    /// Zone -> the address a worker in that zone sends to instead of `url`. Emptied at deploy, once the worker has
-    /// taken its own zone's (`DestinationKind::take_zone`).
-    pub zone_urls: std::collections::BTreeMap<String, String>,
+    /// The collector's base address, e.g. `https://splunk.internal:8088`, and each zone's.
+    pub address: Address,
     /// The credential holding the HEC token, never the token itself.
     pub token: SecretRef,
     /// Used when a row has no live `__destination.index`. `None` leaves the token's own default index.
@@ -654,11 +674,8 @@ pub enum CatalogSignIn {
 /// Where an HTTP destination POSTs, and how its rows make a request's body. Every row goes to the one URL.
 #[derive(Clone, Debug)]
 pub struct HttpDestinationConfig {
-    /// The whole address each request is POSTed to.
-    pub url: String,
-    /// Zone -> the address a worker in that zone sends to instead of `url`. Emptied at deploy, once the worker has
-    /// taken its own zone's (`DestinationKind::take_zone`).
-    pub zone_urls: std::collections::BTreeMap<String, String>,
+    /// The whole address each request is POSTed to, and each zone's.
+    pub address: Address,
     pub body: RequestBody,
     /// What each row is: the record, one field's text, or the source's bytes.
     pub payload: Payload,
@@ -715,11 +732,8 @@ pub enum EntraSignIn {
 /// out-of-order window to take them all.
 #[derive(Clone, Debug)]
 pub struct PrometheusDestinationConfig {
-    /// The whole address each request is POSTed to: a store's remote_write endpoint.
-    pub url: String,
-    /// Zone -> the address a worker in that zone sends to instead of `url`. Emptied at deploy, once the worker has
-    /// taken its own zone's (`DestinationKind::take_zone`).
-    pub zone_urls: std::collections::BTreeMap<String, String>,
+    /// The whole address each request is POSTed to, a store's `remote_write` endpoint. Each zone may have its own.
+    pub address: Address,
     /// The version of remote_write each request is sent in.
     pub version: RemoteWriteVersion,
     /// Headers sent on every request, by name, with their committed values.

@@ -738,13 +738,12 @@ fn check_loaded(draw: &Draw, loaded: &DestinationConfig, named: &[SecretRef]) ->
         }
     };
     let s = |key: &str| d.get(key).and_then(Value::as_str);
-    let url = s("url").unwrap().trim();
-    expect("url", reqwest::Url::parse(url).unwrap().to_string(), c.url.clone());
-    let zone_urls: BTreeMap<String, String> = destination::drawn_zones(d)
-        .into_iter()
-        .map(|(zone, url)| (zone, reqwest::Url::parse(url.trim()).unwrap().to_string()))
-        .collect();
-    expect("zoneUrls", format!("{zone_urls:?}"), format!("{:?}", c.zone_urls));
+    expect("url", destination::loaded_url(s("url").unwrap()), c.address.url.clone());
+    expect(
+        "zoneUrls",
+        format!("{:?}", destination::drawn_zones(d)),
+        format!("{:?}", c.address.zone_urls),
+    );
     let body = match s("body").unwrap_or("lines") {
         "lines" => RequestBody::Lines,
         "jsonArray" => RequestBody::JsonArray,
@@ -1180,7 +1179,7 @@ fn check_requests(
     if let Some(wrong) = script.cookie_wrong.first() {
         return Err(format!("a cookie: {wrong}"));
     }
-    let target = target_of(&c.url);
+    let target = target_of(&c.address.url);
     let mut landed: BTreeMap<Id, usize> = BTreeMap::new();
     let mut requests: BTreeMap<usize, usize> = BTreeMap::new();
     for (seen, ids, status) in &script.log {

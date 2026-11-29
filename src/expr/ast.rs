@@ -417,6 +417,29 @@ impl Stmt {
         }
     }
 
+    /// Where an error about this statement, rather than one of its expressions, is shown: the name it writes, or the
+    /// condition or expression it is built around. `None` for a block, whose errors belong to its statements.
+    pub(crate) fn head_span(&self) -> Option<Span> {
+        match self {
+            Stmt::Assign { target_span: s, .. }
+            | Stmt::IndexAssign { target_span: s, .. }
+            | Stmt::Let { name_span: s, .. }
+            | Stmt::Declare { name_span: s, .. }
+            | Stmt::For { var_span: s, .. }
+            | Stmt::Function { name_span: s, .. }
+            | Stmt::Leave { span: s, .. }
+            | Stmt::Unroll { span: s, .. }
+            | Stmt::Delete { span: s, .. }
+            | Stmt::Drop(s) => Some(*s),
+            Stmt::Expr(e)
+            | Stmt::Return(e)
+            | Stmt::Throw(e)
+            | Stmt::If { cond: e, .. }
+            | Stmt::While { cond: e, .. } => Some(e.span),
+            Stmt::Body(_) | Stmt::Try { .. } => None,
+        }
+    }
+
     /// The spans this statement carries itself, outside its expressions and its blocks: where its names are written,
     /// and where a `delete`, `drop`, `unroll`, `break`, `continue` or inlined `return` is.
     pub(crate) fn spans_mut(&mut self) -> Vec<&mut Span> {
