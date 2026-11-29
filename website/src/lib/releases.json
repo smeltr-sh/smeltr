@@ -217,6 +217,12 @@
             "prs": [955]
           }
         ]
+      },
+      {
+        "title": "Run a fleet",
+        "items": [
+          "On the Senders tab, a sender's Last 24 hours band is now judged over five minutes, as the band on the sender's own 24-hour chart is. A sender with too few rows to judge over five minutes shows no band on its row, where it showed one judged over 30 minutes or longer."
+        ]
       }
     ]
   },
