@@ -822,12 +822,10 @@ impl Store {
         if let Some(event) = event {
             // The version is the store's to take, so the line names it here.
             let target = format!("{} version {version}", event.target);
-            tx.note(
-                &SecurityEvent {
-                    target,
-                    ..event.clone()
-                },
-            );
+            tx.note(&SecurityEvent {
+                target,
+                ..event.clone()
+            });
         }
         tx.commit()?;
         Ok(version)
@@ -3595,7 +3593,10 @@ mod tests {
         left.sort();
         assert_eq!(left, ["incoming-live", "rootless"]);
         assert_eq!(
-            events.iter().filter(|(_, subject, _)| subject == "outgoing-live").count(),
+            events
+                .iter()
+                .filter(|(_, subject, _)| subject == "outgoing-live")
+                .count(),
             1,
             "an enrollment code was withdrawn with nobody recorded as having withdrawn it"
         );
@@ -4978,12 +4979,16 @@ mod tests {
         let s = store();
         s.bootstrap_administrator(new_user("u_1", "admin")).unwrap();
         let (refused, events) = recording(|| {
-            s.set_user_enabled("u_1", false, &crate::leader::accounts::event_for(
-                &crate::leader::store::Actor::system(),
-                "account-disable",
+            s.set_user_enabled(
                 "u_1",
-                "ok",
-            ))
+                false,
+                &crate::leader::accounts::event_for(
+                    &crate::leader::store::Actor::system(),
+                    "account-disable",
+                    "u_1",
+                    "ok",
+                ),
+            )
             .unwrap()
         });
         assert_eq!(refused, Err(AccountError::LastAdministrator));
@@ -5051,7 +5056,10 @@ mod tests {
                 .unwrap();
             s.delete_secret("api", Some(&event("secret-delete", "api"))).unwrap();
         });
-        let rows: Vec<(String, String)> = events.into_iter().map(|(action, subject, _)| (action, subject)).collect();
+        let rows: Vec<(String, String)> = events
+            .into_iter()
+            .map(|(action, subject, _)| (action, subject))
+            .collect();
         let expected = [
             ("secret-create", "api"),
             ("secret-store", "api version 2"),
@@ -5363,6 +5371,31 @@ mod tests {
             })
             .unwrap();
         assert_eq!(roles, r#"["kept","administrator"]"#);
+    }
+
+    /// Step 20 drops the security events a store before it kept, and an older build can no longer use it.
+    #[test]
+    fn the_security_events_step_drops_the_table_and_is_breaking() {
+        assert!(!super::super::steps::is_additive(STEPS[19]));
+        let mut conn = Connection::open_in_memory().unwrap();
+        super::super::steps::upgrade_sqlite(&mut conn, "leader.db", &STEPS[..19]).unwrap();
+        conn.execute_batch(
+            "INSERT INTO security_events (at, actor, action, target, outcome) VALUES (0, 'u_1', 'login', 'ada', 'ok');",
+        )
+        .unwrap();
+        super::super::steps::upgrade_sqlite(&mut conn, "leader.db", STEPS).unwrap();
+        let tables: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE name IN ('security_events', 'security_events_at')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(tables, 0);
+        let min_reader: i64 = conn
+            .query_row("SELECT steps FROM min_reader", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(min_reader, 20);
     }
 
     /// Step 18 drops an override that names the service syslogReceiver, and keeps every other.

@@ -5658,7 +5658,9 @@ mod authority_delivery_tests {
         assert!(
             said.iter().any(|(_, class, kind, fields)| {
                 (class.as_str(), kind.as_str()) == ("api", "recorded")
-                    && wanted.iter().all(|(key, value)| fields.iter().any(|(k, v)| k == key && v == value))
+                    && wanted
+                        .iter()
+                        .all(|(key, value)| fields.iter().any(|(k, v)| k == key && v == value))
             }),
             "{said:?}"
         );

@@ -784,7 +784,10 @@ fn recorded_fields(row: &serde_json::Value) -> Recorded {
         .filter_map(|pair| {
             let name = pair[0].as_str()?;
             let value = &pair[1]["value"];
-            Some((name.to_string(), value.as_str().map_or_else(|| value.to_string(), str::to_string)))
+            Some((
+                name.to_string(),
+                value.as_str().map_or_else(|| value.to_string(), str::to_string),
+            ))
         })
         .collect()
 }
@@ -1768,7 +1771,10 @@ fn account_changes_are_audited_without_their_passwords() {
             .all(|action| has(events, action))
     });
     let rendered = format!("{events:?}");
-    assert!(!rendered.contains(SETTLED_PASSWORD), "a security event carried a password");
+    assert!(
+        !rendered.contains(SETTLED_PASSWORD),
+        "a security event carried a password"
+    );
     assert!(
         !rendered.contains(&leader.password),
         "a security event carried the bootstrap password"
@@ -2469,11 +2475,20 @@ fn a_revoked_key_and_a_disabled_accounts_keys_are_refused() {
     assert_eq!(status, 403, "enabling brought a key back");
 
     let events = leader.recorded(&op.session, |events| {
-        ["account-create", "key-create", "key-revoke", "account-disable", "account-enable"]
-            .iter()
-            .all(|action| has(events, action))
+        [
+            "account-create",
+            "key-create",
+            "key-revoke",
+            "account-disable",
+            "account-enable",
+        ]
+        .iter()
+        .all(|action| has(events, action))
     });
-    assert!(!format!("{events:?}").contains(&second), "a security event carried a key");
+    assert!(
+        !format!("{events:?}").contains(&second),
+        "a security event carried a key"
+    );
 }
 
 /// A key is a sign-in like a password or a provider's: what it reaches is what its account holds, accounts and
@@ -3146,7 +3161,10 @@ fn a_provider_sign_in_ends_in_a_session_like_a_password_one() {
     let events = leader.recorded(&op.session, |events| refused(events) >= 2 && has(events, "oidc-change"));
     assert_eq!(refused(&events), 2, "{events:?}");
     let change = events.iter().find(|e| e["action"] == "oidc-change").unwrap();
-    assert_eq!(change["subject"], "turned on, issuer, client id, client secret", "{events:?}");
+    assert_eq!(
+        change["subject"], "turned on, issuer, client id, client secret",
+        "{events:?}"
+    );
 
     // And a password still signs in, whatever the provider does.
     leader.sign_in("admin", SETTLED_PASSWORD);
