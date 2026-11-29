@@ -57,11 +57,7 @@
         "items": [
           {
             "text": "The pipeline editor underlines the part of a step's text that a compile error is about: where a parse error stopped, the name that is refused, or the expression whose types do not fit.",
-            "prs": [
-              1048,
-              1078,
-              1106
-            ]
+            "prs": [1048, 1078, 1106]
           },
           {
             "text": "A collapsed step's card starts with its filter, written as `when <filter>:`. A long filter is cut short and shows whole on hover.",

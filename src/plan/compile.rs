@@ -5436,7 +5436,10 @@ mod tests {
         ] {
             assert_eq!(at_fault(&code_pipeline(body), body), fault, "{body}");
         }
-        assert_eq!(at_fault(&eval_pipeline(&[("y", "1 + nope(2)")]), "1 + nope(2)"), "nope(2)");
+        assert_eq!(
+            at_fault(&eval_pipeline(&[("y", "1 + nope(2)")]), "1 + nope(2)"),
+            "nope(2)"
+        );
     }
 
     /// An error about an assignment's target is the target setting's, not the expression's.
