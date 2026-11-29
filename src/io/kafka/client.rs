@@ -47,7 +47,7 @@ use crate::io::{IoError, PartitionLag, SourceRecord, TopicPartition};
 
 use super::{
     CLIENT_ID, ClientSizing, DECOMPRESS_SLACK_QUARTERS, FETCHED_RECORD_BYTES, LAG_QUERY_TIMEOUT, LAG_SAMPLE_INTERVAL,
-    MAX_POLL_INTERVAL, PLACE_TIMEOUT, STATS_INTERVAL, apply_client_config, headers_of, topic_pattern,
+    PLACE_TIMEOUT, READER_STALL_AFTER, STATS_INTERVAL, apply_client_config, headers_of, topic_pattern,
 };
 
 /// How long the client thread waits in one poll: how soon it sees a stop, a subscription to send, or a reader that
@@ -306,7 +306,6 @@ fn client_config(
         .set("fetch.queue.backoff.ms", "10")
         // What the client received, for `Routes::stats` to weigh against what it took.
         .set("statistics.interval.ms", STATS_INTERVAL.as_millis().to_string())
-        .set("max.poll.interval.ms", MAX_POLL_INTERVAL.as_millis().to_string())
         // librdkafka's default assignors are eager: every rebalance revokes every partition from every member. A
         // group here spans many topics and routinely thousands of partitions, so one restart would stop all of
         // them; cooperative rebalancing revokes only what moves.
@@ -1631,12 +1630,12 @@ impl Routes {
     }
 
     /// Takes out of the subscription the topics of every source whose reader has not read for
-    /// [`MAX_POLL_INTERVAL`], so the group gives their partitions to members that read. The client keeps polling, so
+    /// [`READER_STALL_AFTER`], so the group gives their partitions to members that read. The client keeps polling, so
     /// without this a reader that stopped would hold its partitions forever.
     fn note_stalls(&self) {
         for slot in self.slots() {
             let mut state = slot.lock();
-            if !state.stalled && state.refused.is_none() && state.seen.elapsed() >= MAX_POLL_INTERVAL {
+            if !state.stalled && state.refused.is_none() && state.seen.elapsed() >= READER_STALL_AFTER {
                 state.stalled = true;
                 tracing::warn!(
                     name: "reader_stalled", target: "sources",
@@ -2746,6 +2745,18 @@ mod tests {
             panic!("attached")
         };
         assert!(e.to_string().contains("orders-("), "{e}");
+    }
+
+    /// smeltr leaves `max.poll.interval.ms` to librdkafka's default, or to the source's own properties.
+    #[test]
+    fn max_poll_interval_is_the_sources_own() {
+        let built = client_config(&config(&["a"]), None, &Default::default()).unwrap();
+        assert_eq!(built.get("max.poll.interval.ms"), None);
+        let mut own = config(&["a"]);
+        own.props.literal = vec![("max.poll.interval.ms".into(), "600000".into())];
+        let built = client_config(&own, None, &Default::default()).unwrap();
+        assert_eq!(built.get("max.poll.interval.ms"), Some("600000"));
+        built.create_native_config().expect("librdkafka takes it");
     }
 
     /// A worker's zone is its consumers' rack.

@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 
 use serde_json::{Value, json};
 
-use super::dto::{BufferBytes, ObjectBytes};
+use super::dto::{BufferBytes, ObjectBytes, StallAfter};
 use super::fuzz_loader::{self, Fuzzed, Pool, Verdict, garbage_value, parse, random_text, random_value};
 use super::test_fixtures::example_json;
 use crate::fuzz::Rng;
@@ -193,7 +193,14 @@ const BUFFER_BYTES: Pool = &[
     (r#""33 TiB""#, true),
 ];
 
-const STALL_AFTERS: Pool = &[("1", false), ("30", false), ("120", false), ("0", true), ("121", true)];
+const STALL_AFTERS: Pool = &[
+    ("1", false),
+    ("30", false),
+    ("120", false),
+    ("3600", false),
+    ("0", true),
+    ("3601", true),
+];
 
 const FILE_INTERVALS: Pool = &[
     ("5", false),
@@ -595,7 +602,7 @@ fn built(case: &Case, system: &super::LoadedSystem) -> Result<(), String> {
     let in_range = (1..=MAX_SENDERS).contains(&c.in_flight)
         && (ObjectBytes::MIN..=ObjectBytes::MAX).contains(&c.max_object_bytes)
         && (BufferBytes::MIN..=BufferBytes::OBJECT_MAX).contains(&dest.buffer_bytes)
-        && (1..=120).contains(&dest.stall_after.as_secs())
+        && (StallAfter::MIN..=StallAfter::MAX).contains(&dest.stall_after.as_secs())
         && (5..=3600).contains(&c.file_interval.as_secs());
     if !in_range {
         return Err(format!("built limits out of range: {dest:?}"));

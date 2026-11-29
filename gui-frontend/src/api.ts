@@ -554,7 +554,7 @@ export const LIMITS = {
   /** A receiver's `maxConnections` (`ConnectionLimits::MOST`), on each worker. Absent, the worker's budget. */
   maxConnections: { min: 1, max: 1_000_000 },
   maxObjectBytes: { min: 64 * 1024, max: 64 * 1024 * 1024 * 1024, default: 64 * 1024 * 1024 },
-  stallAfterSecs: { min: 1, max: 120, default: 30 },
+  stallAfterSecs: { min: 1, max: 3600, default: 30 },
   bufferBytes: { min: 4 * 1024 * 1024, max: 1024 * 1024 * 1024, default: 64 * 1024 * 1024 },
   /** An object store or table destination's `fileIntervalSecs` (`FileInterval`). */
   fileIntervalSecs: { min: 5, max: 3600, default: 300 },
