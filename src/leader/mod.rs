@@ -5619,8 +5619,10 @@ mod authority_delivery_tests {
     }
 
     /// A cutover nobody pressed for, made on its deadline, is logged as the system's doing.
-    #[test]
-    fn a_cutover_on_the_deadline_is_recorded_as_the_systems() {
+    #[tokio::test]
+    async fn a_cutover_on_the_deadline_is_recorded_as_the_systems() {
+        crate::logs::start();
+        let tap = crate::logs::tap();
         let data_dir = a_leader_with_an_authority("cut-over-recorded");
         let dir = tls::dir_of(&data_dir);
         let now_ms = warnings::now_millis();
@@ -5645,7 +5647,7 @@ mod authority_delivery_tests {
             log_levels: Default::default(),
             data_dir,
         };
-        let ((), said) = crate::logs::said_everywhere(cut_over_if_due(&state, now_ms));
+        cut_over_if_due(&state, now_ms).await;
         assert!(
             tls::rotation(&dir).unwrap().is_none(),
             "the deadline did not end the rotation"
@@ -5655,15 +5657,23 @@ mod authority_delivery_tests {
             ("outcome", rotation.incoming.as_str()),
             ("actor", store::Actor::SYSTEM_ID),
         ];
-        assert!(
-            said.iter().any(|(_, class, kind, fields)| {
-                (class.as_str(), kind.as_str()) == ("api", "recorded")
-                    && wanted
+        let is_it = |event: &crate::logs::Event| {
+            (event.class.as_deref(), event.r#type.as_ref()) == (Some("api"), "recorded")
+                && wanted.iter().all(|(name, want)| {
+                    event
+                        .fields
                         .iter()
-                        .all(|(key, value)| fields.iter().any(|(k, v)| k == key && v == value))
-            }),
-            "{said:?}"
-        );
+                        .any(|(n, v)| n == name && matches!(v, crate::logs::Value::Str(s) if s == want))
+                })
+        };
+        // The logs reach a tap on a thread of their own.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut said = Vec::new();
+        while !said.iter().any(is_it) && std::time::Instant::now() < deadline {
+            said.extend(tap.drain(1024));
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(said.iter().any(is_it), "{said:?}");
     }
 }
 

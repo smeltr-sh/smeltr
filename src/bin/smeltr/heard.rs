@@ -1,80 +1,46 @@
-//! The security events a test hears said: every `recorded` line raised on the threads of a runtime it builds, the
-//! blocking pool's among them, since the store says each on the thread that writes it.
+//! The security events a test hears: this process's `recorded` lines, read through a tap as a logs source reads
+//! them. Each test runs in a process of its own, so what a tap hears is its own test's.
 
-use std::sync::Arc;
+use std::cell::RefCell;
+use std::time::{Duration, Instant};
 
-use smeltr::sync::Mutex;
-use tracing_subscriber::layer::SubscriberExt;
+/// A security event by its line's fields: `actor`, `action`, `subject` and `outcome` among them.
+pub(crate) type Recorded = std::collections::BTreeMap<String, String>;
 
-/// A security event as its `recorded` line says it.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Recorded {
-    pub actor: String,
-    pub action: String,
-    pub subject: String,
-    pub outcome: String,
-}
-
-/// What a test's runtime has said, oldest first.
-#[derive(Clone, Default)]
-pub(crate) struct Heard(Arc<Mutex<Vec<Recorded>>>);
+/// The security events this process logs from the moment it is opened.
+pub(crate) struct Heard(smeltr::logs::Tap, RefCell<Vec<Recorded>>);
 
 impl Heard {
-    /// Runs `f` on a runtime whose threads, and this one, report each security event they log to this.
-    pub(crate) fn run<T>(&self, runtime: tokio::runtime::Builder, f: impl FnOnce(&tokio::runtime::Runtime) -> T) -> T {
-        let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(Catch(self.0.clone())));
-        let on_each = dispatch.clone();
-        let mut runtime = runtime;
-        let runtime = runtime
-            .enable_all()
-            .on_thread_start(move || {
-                // Held for the thread's whole life, which ends with the runtime.
-                std::mem::forget(tracing::dispatcher::set_default(&on_each));
-            })
-            .build()
-            .expect("a runtime for the test");
-        tracing::dispatcher::with_default(&dispatch, || f(&runtime))
+    /// Starts this process's logs, unless something already has, and listens from now on.
+    pub(crate) fn open() -> Heard {
+        smeltr::logs::start();
+        Heard(smeltr::logs::tap(), RefCell::default())
     }
 
-    /// Every security event said so far, oldest first.
-    pub(crate) fn recorded(&self) -> Vec<Recorded> {
-        self.0.lock().clone()
-    }
-}
-
-struct Catch(Arc<Mutex<Vec<Recorded>>>);
-
-impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Catch {
-    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
-        if (event.metadata().target(), event.metadata().name()) != ("api", "recorded") {
-            return;
+    /// Every security event heard so far, oldest first, once `enough` holds of them, or what was heard within five
+    /// seconds: the logs reach a tap on a thread of their own.
+    pub(crate) fn until(&self, enough: impl Fn(&[Recorded]) -> bool) -> Vec<Recorded> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut heard = self.1.borrow_mut();
+            for event in self.0.drain(1024) {
+                let log = serde_json::to_value(smeltr::heartbeat::LogDto::from(&event)).unwrap_or_default();
+                if (log["class"].as_str(), log["type"].as_str()) == (Some("api"), Some("recorded")) {
+                    let fields = log["fields"].as_array().into_iter().flatten();
+                    heard.push(
+                        fields
+                            .filter_map(|pair| {
+                                Some((pair[0].as_str()?.to_string(), pair[1]["value"].as_str()?.to_string()))
+                            })
+                            .collect(),
+                    );
+                }
+            }
+            if enough(&heard) || Instant::now() >= deadline {
+                return heard.clone();
+            }
+            drop(heard);
+            std::thread::sleep(Duration::from_millis(10));
         }
-        let mut fields = Fields(Vec::new());
-        event.record(&mut fields);
-        let field = |key: &str| {
-            fields
-                .0
-                .iter()
-                .find(|(k, _)| k == key)
-                .map(|(_, v)| v.clone())
-                .unwrap_or_default()
-        };
-        self.0.lock().push(Recorded {
-            actor: field("actor"),
-            action: field("action"),
-            subject: field("subject"),
-            outcome: field("outcome"),
-        });
-    }
-}
-
-struct Fields(Vec<(String, String)>);
-
-impl tracing::field::Visit for Fields {
-    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-        self.0.push((
-            field.name().to_string(),
-            format!("{value:?}").trim_matches('"').to_string(),
-        ));
     }
 }

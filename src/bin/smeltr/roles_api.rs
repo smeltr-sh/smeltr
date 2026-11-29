@@ -262,8 +262,9 @@ mod tests {
         use smeltr::leader::store::{OidcSignIn, Store, UserRecord};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        use crate::gate::{CSRF_HEADER, Origin, require_principal};
         use crate::heard::Heard;
+
+        use crate::gate::{CSRF_HEADER, Origin, require_principal};
 
         const ORIGIN: &str = "http://127.0.0.1:4000";
 
@@ -420,29 +421,25 @@ mod tests {
             assert_eq!(admin.groups, vec!["smeltr-admins", "smeltr-ops"]);
         }
 
-        /// Deleting a role that is not there changes nothing, and is said to have been refused.
-        #[test]
-        fn deleting_a_missing_role_is_recorded_as_refused() {
-            let heard = Heard::default();
-            heard.run(tokio::runtime::Builder::new_current_thread(), |runtime| {
-                runtime.block_on(async {
-                    let store = store();
-                    let ada = administrator(store.as_ref());
-                    let auth = auth(store.clone());
-                    let at = serve(auth.clone()).await;
+        /// Deleting a role that is not there changes nothing, and the audit says it was refused.
+        #[tokio::test]
+        async fn deleting_a_missing_role_is_recorded_as_refused() {
+            let heard = Heard::open();
+            let store = store();
+            let ada = administrator(store.as_ref());
+            let auth = auth(store.clone());
+            let at = serve(auth.clone()).await;
 
-                    let (status, body) = ask(at, &auth, &ada, "DELETE", "/api/roles/nobody", "").await;
-                    assert_eq!(status, 404, "{body}");
-                })
-            });
+            let (status, body) = ask(at, &auth, &ada, "DELETE", "/api/roles/nobody", "").await;
+            assert_eq!(status, 404, "{body}");
             let deletes: Vec<_> = heard
-                .recorded()
+                .until(|events| events.iter().any(|e| e["action"] == "role-delete"))
                 .into_iter()
-                .filter(|e| e.action == "role-delete")
+                .filter(|e| e["action"] == "role-delete")
                 .collect();
             assert_eq!(deletes.len(), 1, "{deletes:?}");
             assert_eq!(
-                (deletes[0].subject.as_str(), deletes[0].outcome.as_str()),
+                (deletes[0]["subject"].as_str(), deletes[0]["outcome"].as_str()),
                 ("nobody", "refused")
             );
         }

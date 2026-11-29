@@ -842,11 +842,11 @@ mod tests {
     /// The gate over real routes and a real store, with roles: what an OIDC account holds is what it may do.
     mod access {
         use super::*;
-        use crate::heard::Heard;
 
         use std::collections::BTreeMap;
         use std::path::Path;
 
+        use crate::heard::{Heard, Recorded};
         use axum::Router;
         use axum::routing::{get, put};
         use smeltr::leader::access::{ADMINISTRATOR, AgentPermissions, Role};
@@ -1054,51 +1054,48 @@ mod tests {
 
         /// A change that wrote nothing of its own is recorded by the gate, under the way it came in. One that
         /// recorded itself, or that changes nothing, is not recorded twice.
-        #[test]
-        fn a_change_that_records_nothing_is_recorded_by_the_gate() {
-            let heard = Heard::default();
-            let person = heard.run(tokio::runtime::Builder::new_current_thread(), |runtime| {
-                runtime.block_on(async {
-                    let store = store();
-                    let admins = Role {
-                        name: ADMINISTRATOR.into(),
-                        groups: vec!["smeltr-admins".into()],
-                        areas: BTreeMap::new(),
-                    };
-                    let event = accounts::event_for(&Actor::system(), "role-put", ADMINISTRATOR, "ok");
-                    store.put_role(&admins, &event).unwrap();
-                    let person = sign_in(store.as_ref(), "ada", &["smeltr-admins"]);
-                    let auth = auth(store.clone());
-                    let recording = store.clone();
-                    let app = Router::new()
-                        .route("/api/forgetful", put(|| async { "changed" }))
-                        .route(
-                            "/api/careful",
-                            put(move |axum::Extension(actor): axum::Extension<Actor>| async move {
-                                accounts::record(recording.as_ref(), &actor, "careful", "", "ok");
-                                "changed"
-                            }),
-                        )
-                        .route("/api/preview/thing", axum::routing::post(|| async { "looked" }))
-                        .route_layer(axum::middleware::from_fn_with_state(auth.clone(), require_principal));
-                    let at = serve_routes(app).await;
+        #[tokio::test]
+        async fn a_change_that_records_nothing_is_recorded_by_the_gate() {
+            let heard = Heard::open();
+            let store = store();
+            let admins = Role {
+                name: ADMINISTRATOR.into(),
+                groups: vec!["smeltr-admins".into()],
+                areas: BTreeMap::new(),
+            };
+            let event = accounts::event_for(&Actor::system(), "role-put", ADMINISTRATOR, "ok");
+            store.put_role(&admins, &event).unwrap();
+            let person = sign_in(store.as_ref(), "ada", &["smeltr-admins"]);
+            let auth = auth(store.clone());
+            let recording = store.clone();
+            let app = Router::new()
+                .route("/api/forgetful", put(|| async { "changed" }))
+                .route(
+                    "/api/careful",
+                    put(move |axum::Extension(actor): axum::Extension<Actor>| async move {
+                        accounts::record(recording.as_ref(), &actor, "careful", "", "ok");
+                        "changed"
+                    }),
+                )
+                .route("/api/preview/thing", axum::routing::post(|| async { "looked" }))
+                .route_layer(axum::middleware::from_fn_with_state(auth.clone(), require_principal));
+            let at = serve_routes(app).await;
 
-                    for (method, target) in [
-                        ("PUT", "/api/forgetful"),
-                        ("PUT", "/api/careful"),
-                        ("POST", "/api/preview/thing"),
-                    ] {
-                        assert_eq!(ask(at, &auth, &person, method, target).await.0, 200, "{target}");
-                    }
-                    person
-                })
-            });
-            let rows: Vec<(String, String)> = heard
-                .recorded()
-                .into_iter()
-                .filter(|e| e.actor == person.id)
-                .map(|e| (e.action, e.subject))
-                .collect();
+            for (method, target) in [
+                ("PUT", "/api/forgetful"),
+                ("PUT", "/api/careful"),
+                ("POST", "/api/preview/thing"),
+            ] {
+                assert_eq!(ask(at, &auth, &person, method, target).await.0, 200, "{target}");
+            }
+            let theirs = |events: &[Recorded]| -> Vec<(String, String)> {
+                events
+                    .iter()
+                    .filter(|e| e["actor"] == person.id)
+                    .map(|e| (e["action"].clone(), e["subject"].clone()))
+                    .collect()
+            };
+            let rows = theirs(&heard.until(|events| theirs(events).len() >= 2));
             assert_eq!(
                 rows,
                 vec![
