@@ -14,6 +14,19 @@ pub struct SourceConfig {
     pub id: SourceId,
     pub name: String,
     pub kind: SourceKind,
+    /// The TLS this source speaks: the client's for a kind that connects out, the certificate it serves for a
+    /// receiver. `None` is no certificate and the platform's own roots, or a receiver that serves plain TCP.
+    pub tls: Option<Tls>,
+    /// The text encoding of this source's payloads. A kind whose payloads are always JSON, or that writes its records
+    /// itself, is UTF-8; one whose bytes may be any text is what its settings name, `Auto` detecting per record.
+    pub encoding: Encoding,
+}
+
+impl SourceConfig {
+    /// What a record from this source carries, beyond its bytes.
+    pub fn meta(&self) -> SourceMeta {
+        self.kind.declared_meta().with_encoding(self.encoding)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -37,18 +50,6 @@ pub enum SourceKind {
 }
 
 impl SourceKind {
-    /// The TLS this source speaks, where it speaks any of its own.
-    pub fn tls(&self) -> Option<&Tls> {
-        match self {
-            SourceKind::Kafka(k) => k.tls.as_ref(),
-            SourceKind::Objects(o) => o.tls.as_ref(),
-            SourceKind::Api(a) => a.tls.as_ref(),
-            SourceKind::Receiver(r) => r.tls.as_ref(),
-            SourceKind::Sql(c) => c.database.tls(),
-            SourceKind::Metrics(_) | SourceKind::Logs(_) => None,
-        }
-    }
-
     /// Sets a Kafka source's `fetchBytes`. Other kinds have none.
     pub(crate) fn set_fetch_bytes(&mut self, bytes: usize) {
         if let SourceKind::Kafka(k) = self {
@@ -56,11 +57,7 @@ impl SourceKind {
         }
     }
 
-    /// What a record from this kind carries, beyond its bytes.
-    pub fn meta(&self) -> SourceMeta {
-        self.declared_meta().with_encoding(self.encoding())
-    }
-
+    /// What a record from this kind carries, beyond its bytes and their text encoding (`SourceConfig::meta`).
     fn declared_meta(&self) -> SourceMeta {
         match self {
             SourceKind::Kafka(KafkaSourceConfig { avro: Some(a), .. })
@@ -96,25 +93,6 @@ impl SourceKind {
                 Receiver::Socket(_) => SourceMeta::SOCKET_RECEIVER,
                 Receiver::Elastic => SourceMeta::ELASTIC_RECEIVER,
             },
-        }
-    }
-
-    /// How this source's records become text. The built-in sources write their own JSON, so they declare UTF-8
-    /// rather than paying for detection or ever guessing.
-    pub fn encoding(&self) -> Encoding {
-        match self {
-            SourceKind::Kafka(k) => k.encoding,
-            SourceKind::Objects(o) => o.encoding,
-            SourceKind::Receiver(ReceiverConfig {
-                receiver: Receiver::Socket(s),
-                ..
-            }) => s.encoding,
-            // An API answers in JSON, which is UTF-8, and so does what is sent to any other receiver.
-            SourceKind::Metrics(_)
-            | SourceKind::Logs(_)
-            | SourceKind::Api(_)
-            | SourceKind::Receiver(_)
-            | SourceKind::Sql(_) => Encoding::Fixed(encoding_rs::UTF_8),
         }
     }
 
@@ -274,8 +252,6 @@ pub struct KafkaSourceConfig {
     pub brokers: String,
     pub topics: Vec<String>,
     pub group_id: String,
-    /// The TLS this consumer speaks. `None` is no certificate and the platform's own roots.
-    pub tls: Option<Tls>,
     /// Where it reads from. A committed offset is read on from, unless it descends from another `start` and a
     /// deployed commit older than this one's: then the partition moves here once (`io::kafka::client::resolve_starts`).
     pub start: StartPosition,
@@ -294,8 +270,6 @@ pub struct KafkaSourceConfig {
     pub rack: Option<String>,
     /// Extra librdkafka properties for this consumer (TLS, SASL, fetch tuning). See [`KafkaProps`].
     pub props: KafkaProps,
-    /// How this source's bytes become `_raw`'s text. `Auto` detects per record; see `format::encoding`.
-    pub encoding: Encoding,
     /// What the brokers are, which is what the source is called. Reading is the same either way.
     pub service: KafkaService,
     /// Each payload read as Avro into a record of its own, in place of `_raw`. `None` reads payloads as text.
@@ -335,6 +309,44 @@ pub struct DestinationConfig {
     /// The answer to a record *this* destination refuses: the group's answer to `Refused`, or the destination's own.
     /// Never ignore or tag: no destination is left to carry the row.
     pub on_reject: Answer,
+    /// The TLS this destination's client speaks, to its service and to wherever it obtains credentials. `None` is
+    /// no certificate and the platform's own roots, which do not trust an internally issued server certificate.
+    pub tls: Option<Tls>,
+    /// How long one batch may take to deliver, its acknowledgement included, before it is a stall. For a destination
+    /// that writes files, how long one store or catalog call may take, and one commit of its files.
+    pub stall_after: std::time::Duration,
+    /// The destination's `bufferBytes`: all it holds of what it has not yet delivered, queued and sent but
+    /// unacknowledged. A Kafka destination holds it in two queues ([`DestinationConfig::queue_bytes`]).
+    pub buffer_bytes: usize,
+}
+
+impl DestinationConfig {
+    /// Bytes egress may hold for this destination before a reader pushing to it waits: the egress queue's budget,
+    /// which a batch holds from acceptance until the destination acknowledges it. So it also bounds what is sent and
+    /// unacknowledged, and so bounds the reader depth in front of it (`worker::deploy::reader_depth`).
+    ///
+    /// For a destination that sends requests that is the whole of `buffer_bytes`: the senders hold the same bytes the
+    /// queue counts. A Kafka destination holds a batch twice, once in egress and once in librdkafka's own queue, so its
+    /// `buffer_bytes` is split between the two and this is egress's half.
+    pub fn queue_bytes(&self) -> usize {
+        match self.kind {
+            DestinationKind::Kafka(_) => self.buffer_bytes / 2,
+            _ => self.buffer_bytes,
+        }
+    }
+
+    /// A Kafka destination's producer's share of `buffer_bytes`: its queue's bound (`queue.buffering.max.kbytes`),
+    /// and what its batches are sized from at deployment.
+    pub(crate) fn producer_bytes(&self) -> usize {
+        self.buffer_bytes - self.queue_bytes()
+    }
+}
+
+/// The most requests a destination that sends them may have outstanding at once: as many whole requests of
+/// `request_bytes` as its `buffer_bytes` holds, and never more senders than one destination may own. Its `in_flight`
+/// is where pacing starts; this is where it stops.
+pub fn max_in_flight(buffer_bytes: usize, request_bytes: usize) -> usize {
+    (buffer_bytes / request_bytes.max(1)).clamp(1, MAX_SENDERS)
 }
 
 /// Every DLQ a refusal at `dest` can reach, given each destination's own list: its DLQs, theirs, and so on, each once,
@@ -371,51 +383,61 @@ pub enum DestinationKind {
     Delta(DeltaDestinationConfig),
 }
 
-/// Sets `url` to `zone`'s address in `zone_urls` where it names one, and empties `zone_urls`, as
-/// [`DestinationKind::take_zone`] does for a destination's config.
-pub fn take_zone(url: &mut String, zone_urls: &mut std::collections::BTreeMap<String, String>, zone: Option<&str>) {
-    // The worker's zone is trimmed (`startup_config::worker_zone`); a bundle written by hand may not be.
-    if let Some(own) = zone.and_then(|z| zone_urls.iter().find(|(name, _)| name.trim() == z)) {
-        *url = own.1.clone();
-    }
-    zone_urls.clear();
+/// Where a destination sends: one address, or each zone's own.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Address {
+    /// The address a worker sends to when its zone has none in `zone_urls`.
+    pub url: String,
+    /// Zone -> the address a worker in that zone sends to instead of `url`. Emptied at deploy, once the worker has
+    /// taken its own zone's ([`Address::take_zone`]).
+    pub zone_urls: std::collections::BTreeMap<String, String>,
 }
 
-impl DestinationKind {
-    /// The TLS this destination speaks, where it speaks any of its own.
-    pub(crate) fn tls(&self) -> Option<&Tls> {
-        match self {
-            DestinationKind::Kafka(k) => k.tls.as_ref(),
-            DestinationKind::Elasticsearch(e) => e.tls.as_ref(),
-            DestinationKind::SplunkHec(h) => h.tls.as_ref(),
-            DestinationKind::Objects(o) => o.tls.as_ref(),
-            DestinationKind::Http(h) => h.tls.as_ref(),
-            DestinationKind::Prometheus(p) => p.tls.as_ref(),
-            DestinationKind::LogAnalytics(LogAnalyticsDestinationConfig { http, .. })
-            | DestinationKind::Otlp(OtlpDestinationConfig { http, .. }) => http.tls.as_ref(),
-            DestinationKind::Iceberg(i) => i.tls.as_ref(),
-            DestinationKind::Delta(d) => d.tls.as_ref(),
+impl Address {
+    /// One address, for every zone.
+    pub fn new(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            zone_urls: Default::default(),
         }
     }
 
-    /// Sends to `zone`'s own address where the destination names one, in place of its `url`. `None` (a worker that
-    /// names no zone) keeps `url`. Either way the other zones' addresses are dropped: this worker uses none of them.
+    /// Sets `url` to `zone`'s address where `zone_urls` names one, and empties `zone_urls`: this worker uses none
+    /// of the other zones' addresses. `None` (a worker that names no zone) keeps `url`.
     pub fn take_zone(&mut self, zone: Option<&str>) {
-        let (url, zone_urls) = match self {
-            DestinationKind::Elasticsearch(c) => {
-                if let Some(sniff) = &mut c.sniff {
-                    sniff.zone = zone.map(str::to_string);
-                }
-                (&mut c.url, &mut c.zone_urls)
-            }
-            DestinationKind::SplunkHec(c) => (&mut c.url, &mut c.zone_urls),
-            DestinationKind::Http(c) | DestinationKind::Otlp(OtlpDestinationConfig { http: c, .. }) => {
-                (&mut c.url, &mut c.zone_urls)
-            }
-            DestinationKind::Prometheus(c) => (&mut c.url, &mut c.zone_urls),
-            _ => return,
-        };
-        take_zone(url, zone_urls, zone);
+        // The worker's zone is trimmed (`startup_config::worker_zone`); a bundle written by hand may not be.
+        if let Some(own) = zone.and_then(|z| self.zone_urls.iter().find(|(name, _)| name.trim() == z)) {
+            self.url = own.1.clone();
+        }
+        self.zone_urls.clear();
+    }
+}
+
+impl DestinationKind {
+    /// Where this destination sends, for a kind whose address a zone may replace.
+    pub fn address_mut(&mut self) -> Option<&mut Address> {
+        match self {
+            DestinationKind::Elasticsearch(ElasticDestinationConfig { address, .. })
+            | DestinationKind::SplunkHec(SplunkHecDestinationConfig { address, .. })
+            | DestinationKind::Http(HttpDestinationConfig { address, .. })
+            | DestinationKind::Otlp(OtlpDestinationConfig {
+                http: HttpDestinationConfig { address, .. },
+                ..
+            })
+            | DestinationKind::Prometheus(PrometheusDestinationConfig { address, .. }) => Some(address),
+            _ => None,
+        }
+    }
+
+    /// Points the destination at `zone`'s own address where it names one ([`Address::take_zone`]), and has a sniffing
+    /// Elasticsearch destination prefer `zone`'s nodes.
+    pub fn take_zone(&mut self, zone: Option<&str>) {
+        if let DestinationKind::Elasticsearch(ElasticDestinationConfig { sniff: Some(sniff), .. }) = self {
+            sniff.zone = zone.map(str::to_string);
+        }
+        if let Some(address) = self.address_mut() {
+            address.take_zone(zone);
+        }
     }
 
     /// What this destination writes of each row.
@@ -457,45 +479,6 @@ impl DestinationKind {
         }
     }
 
-    /// How long one batch may take to deliver before it is a stall.
-    pub(crate) fn stall_after(&self) -> std::time::Duration {
-        match self {
-            DestinationKind::Kafka(k) => k.stall_after,
-            DestinationKind::Elasticsearch(e) => e.stall_after,
-            DestinationKind::SplunkHec(s) => s.stall_after,
-            DestinationKind::Objects(o) => o.stall_after,
-            DestinationKind::Http(h) => h.stall_after,
-            DestinationKind::Prometheus(p) => p.stall_after,
-            DestinationKind::LogAnalytics(LogAnalyticsDestinationConfig { http, .. })
-            | DestinationKind::Otlp(OtlpDestinationConfig { http, .. }) => http.stall_after,
-            DestinationKind::Iceberg(i) => i.stall_after,
-            DestinationKind::Delta(d) => d.stall_after,
-        }
-    }
-
-    /// Bytes egress may hold for this destination before a reader pushing to it waits: the egress queue's budget,
-    /// which a batch holds from acceptance until the destination acknowledges it. So it also bounds what is sent and
-    /// unacknowledged, and the reader depth in front of it (`worker::deploy::reader_depth`).
-    ///
-    /// What the egress queue in front of this destination may hold. For an HTTP destination that is the whole of the
-    /// destination's `bufferBytes`: the senders hold the same bytes the queue counts. A Kafka destination holds a
-    /// batch twice, once in egress and once in librdkafka's own queue, so its `bufferBytes` is split between the two
-    /// and this is egress's half ([`KafkaDestinationConfig::queue_bytes`]).
-    pub fn queue_bytes(&self) -> usize {
-        match self {
-            DestinationKind::Kafka(k) => k.queue_bytes(),
-            DestinationKind::Elasticsearch(e) => e.buffer_bytes,
-            DestinationKind::SplunkHec(s) => s.buffer_bytes,
-            DestinationKind::Objects(o) => o.buffer_bytes,
-            DestinationKind::Http(h) => h.buffer_bytes,
-            DestinationKind::Prometheus(p) => p.buffer_bytes,
-            DestinationKind::LogAnalytics(LogAnalyticsDestinationConfig { http, .. })
-            | DestinationKind::Otlp(OtlpDestinationConfig { http, .. }) => http.buffer_bytes,
-            DestinationKind::Iceberg(i) => i.buffer_bytes,
-            DestinationKind::Delta(d) => d.buffer_bytes,
-        }
-    }
-
     /// Whether the destination writes files, and so acknowledges a batch only once the file holding it is
     /// committed: when it holds most of its buffer, or its interval passes.
     pub(crate) fn writes_files(&self) -> bool {
@@ -503,31 +486,6 @@ impl DestinationKind {
             self,
             DestinationKind::Objects(_) | DestinationKind::Iceberg(_) | DestinationKind::Delta(_)
         )
-    }
-
-    /// The destination's `bufferBytes`: all it holds of what it has not yet delivered, egress's queue and, for Kafka,
-    /// librdkafka's own queue together.
-    pub(crate) fn buffer_bytes(&self) -> usize {
-        match self {
-            DestinationKind::Kafka(k) => k.buffer_bytes,
-            kind => kind.queue_bytes(),
-        }
-    }
-
-    /// Sets the destination's `bufferBytes`.
-    pub(crate) fn set_buffer_bytes(&mut self, bytes: usize) {
-        match self {
-            DestinationKind::Kafka(k) => k.buffer_bytes = bytes,
-            DestinationKind::Elasticsearch(e) => e.buffer_bytes = bytes,
-            DestinationKind::SplunkHec(s) => s.buffer_bytes = bytes,
-            DestinationKind::Objects(o) => o.buffer_bytes = bytes,
-            DestinationKind::Http(h) => h.buffer_bytes = bytes,
-            DestinationKind::Prometheus(p) => p.buffer_bytes = bytes,
-            DestinationKind::LogAnalytics(LogAnalyticsDestinationConfig { http, .. })
-            | DestinationKind::Otlp(OtlpDestinationConfig { http, .. }) => http.buffer_bytes = bytes,
-            DestinationKind::Iceberg(i) => i.buffer_bytes = bytes,
-            DestinationKind::Delta(d) => d.buffer_bytes = bytes,
-        }
     }
 
     /// Whether this destination may hold a variant as Parquet's variant, and so reads its bytes (`parquet::Schema`).
@@ -564,11 +522,8 @@ impl DestinationKind {
 /// construction from what the worker holds (`HeldSecrets`) -- its own environment, or a value the leader sent it.
 #[derive(Clone, Debug)]
 pub struct ElasticDestinationConfig {
-    /// The cluster's base address, e.g. `https://es.internal:9200`.
-    pub url: String,
-    /// Zone -> the address a worker in that zone sends to instead of `url`. Emptied at deploy, once the worker has
-    /// taken its own zone's (`DestinationKind::take_zone`).
-    pub zone_urls: std::collections::BTreeMap<String, String>,
+    /// The cluster's base address, e.g. `https://es.internal:9200`, and each zone's.
+    pub address: Address,
     /// Used when a row has no live `__destination.index`.
     pub default_index: String,
     /// The credential holding the API key, or a complete `Authorization` header value (`io::elastic::authorization`).
@@ -576,11 +531,10 @@ pub struct ElasticDestinationConfig {
     pub auth: Option<SecretRef>,
     /// Basic auth: the user, and where the password lives. Never beside `auth`.
     pub basic: Option<(String, SecretRef)>,
-    /// The TLS this client speaks. `None` is no certificate and the platform's own roots -- which an
-    /// internally-issued server certificate will not be under.
-    pub tls: Option<Tls>,
     /// What happens to a document whose `_id` is already in the index. See `BulkAction`.
     pub action: BulkAction,
+    /// The gzip level every request is sent at, or `None` to send each plain.
+    pub gzip: Option<IgzipLevel>,
     /// How many bulk requests this destination starts with outstanding, each on its own connection.
     ///
     /// Where it begins, not where it stays: see `max_in_flight` for where it stops, and `runtime::egress::pacing` for
@@ -593,12 +547,6 @@ pub struct ElasticDestinationConfig {
     pub in_flight: usize,
     /// Bytes of documents one bulk request may carry before the destination sends early.
     pub max_bulk_bytes: usize,
-    /// Bytes egress may hold for this destination -- queued, and sent but unacknowledged. Divided by `max_bulk_bytes`
-    /// it is also the most requests that can be outstanding at once, since a batch holds its budget until the cluster
-    /// answers for it.
-    pub buffer_bytes: usize,
-    /// How long one batch may take to deliver before it is a stall.
-    pub stall_after: std::time::Duration,
     /// Which of the row's own fields holds the document's `_id`. `None` (the default) reads the pipeline's
     /// `__destination.id`. A row where that field is null has Elasticsearch generate the `_id`.
     ///
@@ -633,11 +581,8 @@ impl Sniff {
 /// of one HEC envelope.
 #[derive(Clone, Debug)]
 pub struct SplunkHecDestinationConfig {
-    /// The collector's base address, e.g. `https://splunk.internal:8088`.
-    pub url: String,
-    /// Zone -> the address a worker in that zone sends to instead of `url`. Emptied at deploy, once the worker has
-    /// taken its own zone's (`DestinationKind::take_zone`).
-    pub zone_urls: std::collections::BTreeMap<String, String>,
+    /// The collector's base address, e.g. `https://splunk.internal:8088`, and each zone's.
+    pub address: Address,
     /// The credential holding the HEC token, never the token itself.
     pub token: SecretRef,
     /// Used when a row has no live `__destination.index`. `None` leaves the token's own default index.
@@ -650,23 +595,12 @@ pub struct SplunkHecDestinationConfig {
     /// What each event is: the record, one field's text, or, on the raw endpoint, the source's bytes.
     pub payload: Payload,
     pub acknowledgement: Acknowledgement,
-    /// The TLS this client speaks. `None` is no certificate and the platform's own roots.
-    pub tls: Option<Tls>,
+    /// The gzip level every request is sent at, acknowledgement polls included, or `None` to send each plain.
+    pub gzip: Option<IgzipLevel>,
     /// How many requests this destination starts with outstanding. See `ElasticDestinationConfig::in_flight`.
     pub in_flight: usize,
     /// Bytes of events one request may carry before the destination sends early.
     pub max_request_bytes: usize,
-    /// Bytes egress may hold for this destination -- queued, and sent but unacknowledged.
-    pub buffer_bytes: usize,
-    /// How long one batch may take to deliver, its acknowledgement included, before it is a stall.
-    pub stall_after: std::time::Duration,
-}
-
-impl SplunkHecDestinationConfig {
-    /// The most requests this destination may have outstanding at once. See `ElasticDestinationConfig::max_in_flight`.
-    pub(crate) fn max_in_flight(&self) -> usize {
-        (self.buffer_bytes / self.max_request_bytes.max(1)).clamp(1, MAX_SENDERS)
-    }
 }
 
 /// An Iceberg table in a REST catalog. The route's record is the table's schema; a missing table is created.
@@ -686,16 +620,10 @@ pub struct IcebergDestinationConfig {
     /// Storage credentials of its own. `None` uses what the catalog vends.
     pub storage: Option<S3Access>,
     pub compression: Compression,
-    /// The TLS this client speaks, to the catalog and to storage.
-    pub tls: Option<Tls>,
     /// Parts of one file uploading at once.
     pub in_flight: usize,
     /// The largest data file, compressed.
     pub max_object_bytes: usize,
-    /// Bytes egress may hold for this destination -- queued, and sent but not yet committed.
-    pub buffer_bytes: usize,
-    /// How long one store or catalog call may take, and one commit, before it is a stall.
-    pub stall_after: std::time::Duration,
     /// How long files stay open before they are committed and their batches acknowledged.
     pub file_interval: std::time::Duration,
 }
@@ -716,16 +644,10 @@ pub struct DeltaDestinationConfig {
     /// How the bucket is reached and signed for.
     pub storage: S3Access,
     pub compression: Compression,
-    /// The TLS this client speaks.
-    pub tls: Option<Tls>,
     /// Parts of one file uploading at once.
     pub in_flight: usize,
     /// The largest data file, compressed.
     pub max_object_bytes: usize,
-    /// Bytes egress may hold for this destination -- queued, and sent but not yet committed.
-    pub buffer_bytes: usize,
-    /// How long one store call may take, and one commit, before it is a stall.
-    pub stall_after: std::time::Duration,
     /// How long files stay open before they are committed and their batches acknowledged.
     pub file_interval: std::time::Duration,
 }
@@ -763,39 +685,23 @@ pub enum CatalogSignIn {
 /// Where an HTTP destination POSTs, and how its rows make a request's body. Every row goes to the one URL.
 #[derive(Clone, Debug)]
 pub struct HttpDestinationConfig {
-    /// The whole address each request is POSTed to.
-    pub url: String,
-    /// Zone -> the address a worker in that zone sends to instead of `url`. Emptied at deploy, once the worker has
-    /// taken its own zone's (`DestinationKind::take_zone`).
-    pub zone_urls: std::collections::BTreeMap<String, String>,
+    /// The whole address each request is POSTed to, and each zone's.
+    pub address: Address,
     pub body: RequestBody,
     /// What each row is: the record, one field's text, or the source's bytes.
     pub payload: Payload,
     /// What is done with a text row holding a line break under [`RequestBody::Lines`]: it is escaped or refused.
     pub newlines: Newlines,
-    /// `None` or `Gzip`; load refuses the others.
-    pub compression: Compression,
+    /// The gzip level every request is sent at, or `None` to send each plain.
+    pub gzip: Option<IgzipLevel>,
     /// Headers sent on every request, by name, with their committed values.
     pub headers: Vec<(String, String)>,
     /// Headers whose values are credentials: the header's name, and where its value lives.
     pub credentials: Vec<(String, SecretRef)>,
-    /// The TLS this client speaks. `None` is no certificate and the platform's own roots.
-    pub tls: Option<Tls>,
     /// How many requests this destination starts with outstanding. See `ElasticDestinationConfig::in_flight`.
     pub in_flight: usize,
     /// Bytes of rows one request may carry, before compression, before the destination sends early.
     pub max_request_bytes: usize,
-    /// Bytes egress may hold for this destination -- queued, and sent but unacknowledged.
-    pub buffer_bytes: usize,
-    /// How long one batch may take to deliver before it is a stall.
-    pub stall_after: std::time::Duration,
-}
-
-impl HttpDestinationConfig {
-    /// The most requests this destination may have outstanding at once. See `ElasticDestinationConfig::max_in_flight`.
-    pub(crate) fn max_in_flight(&self) -> usize {
-        (self.buffer_bytes / self.max_request_bytes.max(1)).clamp(1, MAX_SENDERS)
-    }
 }
 
 /// Where a Log Analytics destination sends rows: a stream of a data collection rule, through Azure Monitor's Logs
@@ -837,35 +743,19 @@ pub enum EntraSignIn {
 /// out-of-order window to take them all.
 #[derive(Clone, Debug)]
 pub struct PrometheusDestinationConfig {
-    /// The whole address each request is POSTed to: a store's remote_write endpoint.
-    pub url: String,
-    /// Zone -> the address a worker in that zone sends to instead of `url`. Emptied at deploy, once the worker has
-    /// taken its own zone's (`DestinationKind::take_zone`).
-    pub zone_urls: std::collections::BTreeMap<String, String>,
+    /// The whole address each request is POSTed to, a store's `remote_write` endpoint. Each zone may have its own.
+    pub address: Address,
     /// The version of remote_write each request is sent in.
     pub version: RemoteWriteVersion,
     /// Headers sent on every request, by name, with their committed values.
     pub headers: Vec<(String, String)>,
     /// Headers whose values are credentials: the header's name, and where its value lives.
     pub credentials: Vec<(String, SecretRef)>,
-    /// The TLS this client speaks. `None` is no certificate and the platform's own roots.
-    pub tls: Option<Tls>,
     /// How many requests this destination starts with outstanding. See `ElasticDestinationConfig::in_flight`.
     pub in_flight: usize,
     /// Bytes of samples one request may carry, before compression, before the destination sends early: each sample
     /// counted with its labels, which a request sends once per series, so a request is smaller.
     pub max_request_bytes: usize,
-    /// Bytes egress may hold for this destination -- queued, and sent but unacknowledged.
-    pub buffer_bytes: usize,
-    /// How long one batch may take to deliver before it is a stall.
-    pub stall_after: std::time::Duration,
-}
-
-impl PrometheusDestinationConfig {
-    /// The most requests this destination may have outstanding at once. See `ElasticDestinationConfig::max_in_flight`.
-    pub fn max_in_flight(&self) -> usize {
-        (self.buffer_bytes / self.max_request_bytes.max(1)).clamp(1, MAX_SENDERS)
-    }
 }
 
 /// The version of remote_write a Prometheus destination sends. Every store takes 1.0; 2.0 also carries each series'
@@ -906,16 +796,10 @@ pub struct ObjectsDestinationConfig {
     pub compression: Compression,
     /// One of the cloud's own classes. `None` leaves the bucket's default.
     pub storage_class: Option<String>,
-    /// The TLS this client speaks. `None` is no certificate and the platform's own roots.
-    pub tls: Option<Tls>,
     /// Parts of one file uploading at once.
     pub in_flight: usize,
     /// The largest file this destination puts in its bucket, compressed; one is finished there, even within one batch.
     pub max_object_bytes: usize,
-    /// Bytes egress may hold for this destination -- queued, and sent but unacknowledged.
-    pub buffer_bytes: usize,
-    /// How long one store call may take, and one finishing of the files, before it is a stall.
-    pub stall_after: std::time::Duration,
     /// How long a file stays open, taking batch after batch, before it is finished and its batches acknowledged.
     pub file_interval: std::time::Duration,
 }
@@ -963,9 +847,6 @@ pub struct ReceiverConfig {
     /// The tokens a sender may present, each by its name. Empty is a receiver that admits whoever its authorities
     /// vouch for.
     pub tokens: Vec<(String, SecretRef)>,
-    /// What it serves: its certificate and key, and, with `authorities`, the roots a sender's own certificate must
-    /// chain to. `None` serves plain TCP.
-    pub tls: Option<Tls>,
     /// The largest request body it reads. A larger one is refused whole.
     pub max_request_bytes: usize,
     /// A request is answered once every destination has its records, rather than once it is in the inbox. A worker
@@ -1063,7 +944,6 @@ impl Transport {
 pub struct SocketReceiverConfig {
     /// The networks a sender may connect from. Empty admits whoever TLS admitted.
     pub allow_from: Vec<ipnetwork::IpNetwork>,
-    pub encoding: Encoding,
     pub transport: Transport,
     /// Where a record over TCP ends. Over UDP a datagram is one.
     pub framing: Framing,
@@ -1123,14 +1003,6 @@ impl SqlDatabase {
         }
     }
 
-    /// The TLS it speaks, where it speaks any of its own.
-    pub fn tls(&self) -> Option<&Tls> {
-        match self {
-            SqlDatabase::Postgres(p) => p.tls.as_ref(),
-            SqlDatabase::MySql(m) => m.tls.as_ref(),
-        }
-    }
-
     /// `host:port/database`: where it reads, as a place names it.
     pub(crate) fn address(&self) -> String {
         let (host, port, database) = match self {
@@ -1146,8 +1018,6 @@ impl SqlDatabase {
 #[derive(Clone, Debug)]
 pub struct ApiSourceConfig {
     pub api: Api,
-    /// The TLS this client speaks. `None` is no certificate and the platform's own roots.
-    pub tls: Option<Tls>,
     /// How long after a poll starts the next one does.
     pub poll_interval: std::time::Duration,
 }
@@ -1276,12 +1146,8 @@ pub struct Since {
 #[derive(Clone, Debug)]
 pub struct ObjectSourceConfig {
     pub queue: ObjectQueue,
-    /// The TLS this client speaks. `None` is no certificate and the platform's own roots.
-    pub tls: Option<Tls>,
     /// How an object's bytes, decompressed, become records.
     pub framing: Framing,
-    /// How a record's bytes become text.
-    pub encoding: Encoding,
     /// Each object read as an Avro container file into a record of its own, in place of `framing`'s records.
     pub avro: Option<AvroRead>,
     /// How long a received message stays hidden from every other worker. Extended while its records are in flight.
@@ -1660,16 +1526,6 @@ pub enum Acknowledgement {
 /// own 429s, which is what the loop reads.
 pub const MAX_SENDERS: usize = 64;
 
-impl ElasticDestinationConfig {
-    /// The most requests this destination may have outstanding at once: whole bulk requests its buffer affords, and
-    /// never more senders than one destination may own.
-    ///
-    /// `in_flight` is where the loop starts; this is where it stops.
-    pub fn max_in_flight(&self) -> usize {
-        (self.buffer_bytes / self.max_bulk_bytes.max(1)).clamp(1, MAX_SENDERS)
-    }
-}
-
 /// The bulk action an Elasticsearch destination writes each document with, named as Elasticsearch names it. A
 /// document goes with the `_id` its row's id field holds, and with none where that is null, so Elasticsearch generates
 /// one and a re-send after a crash is a second document.
@@ -1695,37 +1551,16 @@ pub struct KafkaDestinationConfig {
     pub payload: Payload,
     pub compression: Compression,
     pub acks: Acks,
-    /// How long one batch may take to deliver before it is a stall.
-    pub stall_after: std::time::Duration,
     pub brokers: String,
     /// Used when a row has no live `__destination.topic` (see the design doc's "Pipeline-set config variables") — the
     /// destination's own default, not a per-row override.
     pub default_topic: String,
-    /// The TLS this producer speaks. `None` is no certificate and the platform's own roots.
-    pub tls: Option<Tls>,
-    /// The most one worker may hold for this destination, in all: half in the egress queue and half in the
-    /// producer's own queue, since each keeps its copy of a batch until the broker acknowledges it. An upper bound
-    /// rather than the exact figure -- see `config_file::dto::BufferBytes`.
-    pub buffer_bytes: usize,
     /// Extra librdkafka properties for this producer (TLS, SASL, `compression.type`). See [`KafkaProps`].
     pub props: KafkaProps,
     /// What the brokers are, which is what the destination is called, and which a refusal it explains names.
     pub service: KafkaService,
     /// Each row written as Avro, its route's record registered here. `None` writes `payload`.
     pub avro: Option<SchemaRegistry>,
-}
-
-impl KafkaDestinationConfig {
-    /// The egress queue's share of `buffer_bytes`.
-    fn queue_bytes(&self) -> usize {
-        self.buffer_bytes / 2
-    }
-
-    /// The producer's share of `buffer_bytes`: its queue's bound (`queue.buffering.max.kbytes`), and what its
-    /// batches are sized from at deployment.
-    pub(crate) fn producer_bytes(&self) -> usize {
-        self.buffer_bytes - self.queue_bytes()
-    }
 }
 
 #[cfg(test)]
@@ -1757,25 +1592,26 @@ mod tests {
             payload: crate::plan::config::Payload::Record,
             compression: Compression::None,
             acks: Acks::All,
-            stall_after: std::time::Duration::from_secs(30),
             brokers: "k:9092".into(),
             default_topic: "t".into(),
             service: crate::io::settings::KafkaService::Kafka,
-            tls: None,
-            buffer_bytes: 200_000_001,
             props: KafkaProps {
                 literal: Vec::new(),
                 credentials: Vec::new(),
             },
             avro: None,
         };
-        let (queue, producer) = (k.queue_bytes(), k.producer_bytes());
+        let d = DestinationConfig {
+            id: DestId::new(0),
+            name: "d".into(),
+            kind: DestinationKind::Kafka(k),
+            on_reject: Answer::Block,
+            tls: None,
+            stall_after: std::time::Duration::from_secs(30),
+            buffer_bytes: 200_000_001,
+        };
+        let (queue, producer) = (d.queue_bytes(), d.producer_bytes());
         assert_eq!(queue + producer, 200_000_001);
         assert!(queue > 0 && producer > 0, "queue {queue}, producer {producer}");
-        assert_eq!(
-            DestinationKind::Kafka(k).queue_bytes(),
-            queue,
-            "egress sizes its queue from its own share"
-        );
     }
 }

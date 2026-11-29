@@ -585,6 +585,11 @@ impl SymbolTable {
 
 /// Lower one expression. The node carries the type the checker judged (`expr::ir::Ir::ty`).
 pub(crate) fn resolve(e: &Expr, syms: &mut SymbolTable, res: &mut ResourceBuilder) -> Result<Ir, CompileError> {
+    // An error points at the innermost expression that raised it.
+    resolve_node(e, syms, res).map_err(|err| if err.span.is_some() { err } else { err.at(Some(e.span)) })
+}
+
+fn resolve_node(e: &Expr, syms: &mut SymbolTable, res: &mut ResourceBuilder) -> Result<Ir, CompileError> {
     Ok(match &e.kind {
         ExprKind::Literal(v) => Ir::new(
             v.data_type().unwrap_or(DataType::Null),
@@ -1094,7 +1099,8 @@ pub(crate) fn refuse_variant(ir: &Ir, e: &Expr, syms: &SymbolTable) -> Result<()
             }
             None => format!("this value {}", variant_use(None)),
         },
-    ))
+    )
+    .at(Some(e.span)))
 }
 
 /// The conversion that gives `name`, a variant, a type: `name: type = name;`, or, for a key under a variant, the

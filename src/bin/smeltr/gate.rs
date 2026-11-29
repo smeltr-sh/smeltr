@@ -401,7 +401,7 @@ async fn key_account_of(auth: &Auth, key: String, by_agent: bool) -> Result<(Act
             && presented.last_used_at.is_none_or(|at| now - at >= LAST_USED_EVERY)
             && let Err(e) = store.mark_api_key_used(&presented.id, now)
         {
-            tracing::warn!(name: "identity_unavailable", target: "enrollment", error = %e, "a key's last use could not be written");
+            tracing::warn!(name: "identity_unavailable", target: "accounts", error = %e, "a key's last use could not be written");
         }
         Ok::<_, StoreError>(Some((user, access)))
     })
