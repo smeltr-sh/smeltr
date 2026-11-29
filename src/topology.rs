@@ -318,6 +318,15 @@ impl CompiledTopology {
         kept
     }
 
+    /// By `meta`'s record field, whether a destination writes it as bytes, as the source read it.
+    pub(crate) fn kept_bytes(&self, meta: &SourceMeta) -> Vec<bool> {
+        let written =
+            |field: &str| (self.payloads.values()).any(|p| matches!(p, Payload::Bytes { field: f } if **f == *field));
+        (meta.record.iter())
+            .map(|(entry, ty)| *ty == DataType::Bytes && entry.field().is_some_and(written))
+            .collect()
+    }
+
     /// Every field a destination writes as text, each once, sorted.
     pub(crate) fn text_fields(&self) -> Vec<String> {
         let mut fields: Vec<String> = Vec::new();
@@ -730,7 +739,7 @@ mod tests {
         let mut errors = ErrorSink::new();
         let mut batch = Batch::new(&layout, records.len(), 0);
         let texts = vec![""; records.len()];
-        meta.ingest(&mut batch, records, &texts, None, |_| true, &mut pool);
+        meta.ingest(&mut batch, records, &texts, None, None, &mut pool);
         let mut live = Column::alloc(&mut pool, &DataType::Bool, records.len());
         bits::fill_valid(live.bool_mut().unwrap().values, records.len());
         batch.put(SLOT_LIVE, live, &mut pool);

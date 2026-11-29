@@ -185,6 +185,7 @@ impl TickDriver {
                 name: None,
                 source: plan.source,
                 captures: None,
+                writers: None,
             };
             let (reader, lane, acks) =
                 smeltr::runtime::lane(&plan.topology, of, ready.clone(), depth, self.metrics.clone());
@@ -285,6 +286,7 @@ pub fn lane(topology: &CompiledTopology, id: SourceId, name: Option<&str>, ready
         name,
         source: Box::new(crate::harness::fake::FakeSource::default()),
         captures: None,
+        writers: None,
     };
     let depth = Depth {
         lane: 1,

@@ -406,6 +406,7 @@ fn spawn_reader(
         name: Some(source_name),
         source,
         captures: Some(&shared.captures),
+        writers: kind.avro_writers(),
     };
     let metrics = MetricsHandle::new(shared.registry.clone(), &thread_id);
     let (reader, lane, acks) = crate::runtime::lane(topology, of, shared.ready.clone(), depth, metrics);

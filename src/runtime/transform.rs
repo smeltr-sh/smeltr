@@ -14,23 +14,22 @@ use crate::io::parquet::{Chunk, Columns};
 use crate::io::{BatchId, Dispatched, HeldRefusal, IoError, OwnedRecord, Rejection, SalvageTarget, SourceRecord};
 use crate::metrics::MetricsHandle;
 use crate::plan::config::{Answer, Payload};
-use crate::plan::fields::SourceMeta;
 use crate::runtime::commit::WaitsOn;
 use crate::runtime::handoff::{BlockCause, Ready, Report, Taken};
 use crate::topology::{CompiledTopology, route_masks};
 
 use super::encode::{
-    Columnar, Egress, Encoded, Ingest, OutputFilter, RouteFilter, RouteTap, Senders, decode_records, run_and_encode,
-    source_form,
+    Arrived, Columnar, Egress, Encoded, Ingest, OutputFilter, RouteFilter, RouteTap, Senders, run_and_encode,
 };
 use super::refusals::{RefusalRing, report_rejections};
-use super::seed::seed_ingest_batch;
 use super::{
     Attempt, DROPPED_EXCEPTION, DROPPED_REJECTED, DROPPED_UNMATCHED, DROPPED_UNPROCESSABLE, DestinationTarget, HandOff,
     Lane, Outcomes, Output, Owed, PANICKED, ParkedTake, Processed, Refused, RouteRows, Salvage, Transform, Turn,
     UNMATCHED_MESSAGE, Waiting, block_reason, dest_name, failed_block_reason, idle_capped_pool, slices, undeliverable,
     unmatched_block_reason, unprocessable_block_reason,
 };
+use crate::io::DecodedBatch;
+use crate::plan::fields::SOURCE_BYTES;
 
 impl Transform {
     /// One thread of the transform pool, draining `lanes`. `start_at` staggers where each thread begins its scan, so
@@ -807,7 +806,28 @@ impl Transform {
         let mut errors = ErrorSink::new();
         let began = std::time::Instant::now();
 
-        let raw = decode_records(slice, &lane.meta);
+        // Routing, every route's pipeline and every delivery rule read the same `now()`, the one a split carries over.
+        let now = attempt.now.unwrap_or_else(DateTime::now);
+        let routed = buffer::catch_over_budget(|| {
+            let mut decoded = lane.meta.decode(
+                slice,
+                None::<&[&str]>,
+                lane.writers.as_ref(),
+                lane.source_name.as_deref(),
+                pool,
+            );
+            let masks = {
+                let mut ctx = Ctx::at(pool, &mut errors, now);
+                route_masks(&self.topology.routes, lane.source_id, &mut decoded.batch, &mut ctx)
+            };
+            (decoded, masks)
+        });
+        let (mut decoded, masks) = match routed {
+            Ok(routed) => routed,
+            Err(over) => {
+                return Ok(Some(self.abandon(lane, began, attempt.resume_from, over)));
+            }
+        };
 
         // A capture sees what this batch is about to be run over: after decode, before any pipeline, so what it
         // keeps is the record as it arrived. A worker nobody is debugging answers `watching` from one atomic load
@@ -815,26 +835,8 @@ impl Transform {
         if let (Some(captures), Some(name)) = (&self.captures, &lane.source_name)
             && captures.watching(name)
         {
-            let text: Vec<&str> = raw.text.iter().map(|t| t.as_ref()).collect();
-            captures.tap(name, slice, &text);
+            captures.tap(name, slice, &lane.meta, &decoded);
         }
-
-        // Routing, every route's pipeline and every delivery rule read the same `now()`, the one a split carries over.
-        let now = attempt.now.unwrap_or_else(DateTime::now);
-        let routed = buffer::catch_over_budget(|| {
-            let mut seeded = seed_ingest_batch(pool, slice, &raw, &lane.meta, lane.source_name.as_deref());
-            let masks = {
-                let mut ctx = Ctx::at(pool, &mut errors, now);
-                route_masks(&self.topology.routes, lane.source_id, &mut seeded.batch, &mut ctx)
-            };
-            (seeded, masks)
-        });
-        let (mut seeded, masks) = match routed {
-            Ok(routed) => routed,
-            Err(over) => {
-                return Ok(Some(self.abandon(lane, began, attempt.resume_from, over)));
-            }
-        };
         let ran = 'routes: {
             // Which rows a route took: the union of every mask, since routing leaves `SLOT_LIVE` as it came. Over every
             // route, including the ones a resumed attempt skips -- those matched on the attempt that was refused.
@@ -880,6 +882,7 @@ impl Transform {
             // go once.
             let mut delivered: HashSet<(u32, DestId)> = HashSet::new();
             let fields = self.topology.text_fields();
+            let kept = self.topology.kept_bytes(&lane.meta);
             let at_destinations = self.captures.as_ref().map_or_else(Vec::new, |c| c.at_destinations());
             self.capture_filters.retain(|(session, admission, _), _| {
                 at_destinations
@@ -922,16 +925,24 @@ impl Transform {
                     (Some(streams), Some(name)) if took_rows => streams.sender_fields(name, plan),
                     _ => Vec::new(),
                 };
-                let last = masks.peek().is_none();
+                // `place_unmatched` reads `decoded` after the last route, when there are rows it delivers.
+                let unmatched_read = bits::popcount(&taken) < slice.len()
+                    && !self
+                        .topology
+                        .on_exception
+                        .answer(&ExceptionKind::Unmatched)
+                        .targets()
+                        .is_empty();
+                let last = masks.peek().is_none() && !unmatched_read;
                 let docs = buffer::catch_over_budget(|| {
                     run_and_encode(
                         plan,
                         Ingest {
                             records: slice,
-                            raw: &raw,
                             meta: &lane.meta,
-                            seeded: &mut seeded,
+                            decoded: &mut decoded,
                             last,
+                            kept: &kept,
                             now,
                             tally: tally.as_mut(),
                             senders: (!counted.is_empty()).then_some(Senders {
@@ -1004,16 +1015,21 @@ impl Transform {
                         captures.offer_sent(&at_destinations[tap.at], rows);
                     }
                 }
-                self.place_rows(out, docs, route_idx, &lane.meta, slice, &mut delivered);
+                let arrived = Arrived {
+                    meta: &lane.meta,
+                    records: slice,
+                    decoded: Some(&decoded),
+                };
+                self.place_rows(out, docs, route_idx, &arrived, &mut delivered);
                 out.outcomes.drop_rows(DROPPED_EXCEPTION, dropped);
                 out.outcomes.no_rule += no_rule;
                 out.outcomes.drop_rows(DROPPED_UNMATCHED, no_rule_dropped);
             }
             // Past the loop, so a refusal above returns first and the retry that resumes it places these instead: once.
-            self.place_unmatched(lane, slice, &raw.text, &taken, out);
+            self.place_unmatched(lane, slice, &decoded, &taken, out);
             Ok(None)
         };
-        seeded.batch.reclaim(pool);
+        decoded.batch.reclaim(pool);
         ran
     }
 
@@ -1101,12 +1117,12 @@ impl Transform {
     /// The rows of `slice` that `taken` leaves out, answered as `Unmatched` is: put in `out` for every destination it
     /// delivers to, or dropped (design doc, Exception taxonomy). Counted either way, because a source silently matching
     /// nothing is what this exists to make visible. Block never gets here: `run_attempt` stops the batch before any
-    /// pipeline runs. `text` is the batch's decoded text, for a `record` payload.
+    /// pipeline runs.
     fn place_unmatched(
         &self,
         lane: &Lane,
         slice: &[SourceRecord],
-        text: &[Cow<'_, str>],
+        decoded: &DecodedBatch,
         taken: &[u64],
         out: &mut Output,
     ) {
@@ -1121,12 +1137,13 @@ impl Transform {
             out.outcomes.drop_rows(DROPPED_UNMATCHED, unmatched);
             return;
         }
-        let left: Vec<_> = slice
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| !bits::get_row(taken, *i))
-            .collect();
-        self.place_delivered(out, targets, &left, lane, Some(text), DROPPED_UNMATCHED);
+        let left: Vec<usize> = (0..slice.len()).filter(|i| !bits::get_row(taken, *i)).collect();
+        let arrived = Arrived {
+            meta: &lane.meta,
+            records: slice,
+            decoded: Some(decoded),
+        };
+        self.place_delivered(out, targets, &arrived, &left, lane, DROPPED_UNMATCHED);
     }
 
     /// Put every row in `docs`, which route `route` made, in `out`, once for each destination its set names, in that
@@ -1137,8 +1154,7 @@ impl Transform {
         out: &mut Output,
         docs: Encoded,
         route: usize,
-        meta: &SourceMeta,
-        slice: &[SourceRecord],
+        arrived: &Arrived,
         delivered: &mut HashSet<(u32, DestId)>,
     ) {
         // Destination id -> position in `destinations`, so the per-row loop visits only the destinations a row goes
@@ -1199,7 +1215,7 @@ impl Transform {
                 let mut field_bytes = |field| {
                     source_bytes_of
                         .entry((origin, field))
-                        .or_insert_with(|| meta.field_bytes(&slice[origin], field).map(Into::into))
+                        .or_insert_with(|| arrived.bytes(origin, field).map(Into::into))
                         .clone()
                 };
                 let kept: Vec<(Payload, Arc<[u8]>)> = kept_at[slot]
@@ -1274,8 +1290,7 @@ impl Transform {
         match self.topology.on_exception.answer(&ExceptionKind::Unprocessable) {
             Answer::Deliver(targets) => {
                 out.outcomes.over_budget += records.len() as u64;
-                let records: Vec<_> = records.iter().enumerate().collect();
-                self.place_delivered(out, targets, &records, lane, None, DROPPED_UNPROCESSABLE);
+                self.place_arrived(out, targets, records, lane);
                 Ok(())
             }
             Answer::Drop => {
@@ -1339,9 +1354,7 @@ impl Transform {
                     });
                 }
                 let mut out = Output::default();
-                let these: Vec<_> = turn.records.iter().enumerate().collect();
-                self.place_delivered(&mut out, &targets, &these, &lane, None, DROPPED_UNPROCESSABLE);
-                drop(these);
+                self.place_arrived(&mut out, &targets, &turn.records, &lane);
                 turn.unprocessable = true;
                 let processed = Processed {
                     dests: to.clone(),
@@ -1383,9 +1396,39 @@ impl Transform {
         Ok(rows)
     }
 
-    /// Put `records` in `out` for each of `targets`, each in that destination's form (`source_form`): rows no route
-    /// or pipeline answered for, unmatched or unprocessable. `text` is the batch's decoded text, where the caller has
-    /// it. Counted sent at hand-off like any row; a destination that refuses one answers as it does for any row.
+    /// Puts `records`, a batch no pipeline finished, in `out` for `targets` as they arrived. They are decoded here only
+    /// for a form that reads the decoded record, and outside the memory budget: a record here may be one that does not
+    /// decode within it, and its form is what the destination it goes to is for.
+    fn place_arrived(&self, out: &mut Output, targets: &[DestId], records: &[SourceRecord], lane: &Lane) {
+        let decodes = |p: &Payload| !matches!(p, Payload::Bytes { field } if **field == *SOURCE_BYTES);
+        let read = targets
+            .iter()
+            .any(|&to| decodes(&self.topology.payload(to)) || self.kept(to).iter().any(decodes));
+        let mut pool = BufferPool::new();
+        let decoded = read.then(|| {
+            lane.meta.decode(
+                records,
+                None::<&[&str]>,
+                lane.writers.as_ref(),
+                lane.source_name.as_deref(),
+                &mut pool,
+            )
+        });
+        let rows: Vec<usize> = (0..records.len()).collect();
+        let arrived = Arrived {
+            meta: &lane.meta,
+            records,
+            decoded: decoded.as_ref(),
+        };
+        self.place_delivered(out, targets, &arrived, &rows, lane, DROPPED_UNPROCESSABLE);
+        if let Some(decoded) = decoded {
+            decoded.batch.reclaim(&mut pool);
+        }
+    }
+
+    /// Puts `rows` of `arrived` in `out` for each of `targets`, each in that destination's form (`Arrived::form`): rows
+    /// no route or pipeline answered for, unmatched or unprocessable. They count as sent at hand-off, like any row; a
+    /// destination that refuses one answers as it does for any row.
     ///
     /// No handle for a target is a transform built by hand with a short list; `destinations_reachable_from` gives a
     /// deployed one every destination its source can write to. Its rows are counted dropped under `dropped`.
@@ -1393,26 +1436,19 @@ impl Transform {
         &self,
         out: &mut Output,
         targets: &[DestId],
-        records: &[(usize, &SourceRecord)],
+        arrived: &Arrived,
+        rows: &[usize],
         lane: &Lane,
-        text: Option<&[Cow<'_, str>]>,
         dropped: &'static str,
     ) {
-        let text: Vec<Cow<'_, str>> = records
-            .iter()
-            .map(|&(i, r)| match (text, lane.meta.read_bytes(r)) {
-                (Some(text), _) => Cow::Borrowed(text[i].as_ref()),
-                (None, Some(bytes)) => lane.meta.encoding().decode(bytes).text,
-                (None, None) => Cow::Borrowed(""),
-            })
-            .collect();
+        let text = arrived.decoded.map(|decoded| decoded.raw(&lane.meta));
         // The record no pipeline ran on, `{_raw: str}`, as columns: cut once, for every target that reads them. Only a
         // payload source's record has that type; a typed record gets no columns, so a Parquet target refuses it.
         let mut raw: Option<Arc<Chunk>> = None;
-        let raw_record = lane.meta.decodes();
+        let raw_record = lane.meta.raw_record();
         for &to in targets {
             if !self.destinations.iter().any(|d| d.id == to) {
-                out.outcomes.drop_rows(dropped, records.len() as u64);
+                out.outcomes.drop_rows(dropped, rows.len() as u64);
                 continue;
             }
             let payload = self.topology.payload(to);
@@ -1420,14 +1456,14 @@ impl Transform {
             let fields = self.topology.text_fields();
             let columns = self.columnar.route(None, &self.topology, &fields);
             let chunk = match (columns.reads(&[to], &self.topology.dlq_of).columns, columns.schema) {
-                (true, Some(schema)) if raw_record => Some(
-                    raw.get_or_insert_with(|| Arc::new(Chunk::raw(schema, text.iter().map(AsRef::as_ref))))
-                        .clone(),
-                ),
+                (true, Some(schema)) if raw_record => text.as_ref().map(|text| {
+                    raw.get_or_insert_with(|| Arc::new(Chunk::raw(schema, rows.iter().map(|&row| text[row]))))
+                        .clone()
+                }),
                 _ => None,
             };
-            for (i, (&(_, record), text)) in records.iter().zip(&text).enumerate() {
-                let (value, unfit) = match source_form(&payload, &lane.meta, record, text) {
+            for (i, &row) in rows.iter().enumerate() {
+                let (value, unfit) = match arrived.form(&payload, row) {
                     Some(value) => (value, None),
                     None => (Vec::new(), Some(crate::io::no_form(&payload))),
                 };
@@ -1439,7 +1475,7 @@ impl Transform {
                         unfit,
                         kept: kept
                             .iter()
-                            .filter_map(|p| Some((p.clone(), source_form(p, &lane.meta, record, text)?.into())))
+                            .filter_map(|p| Some((p.clone(), arrived.form(p, row)?.into())))
                             .collect(),
                         columns: chunk.clone().map(|chunk| Columns { chunk, row: i as u32 }),
                         ..OwnedRecord::default()

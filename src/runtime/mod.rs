@@ -30,12 +30,10 @@ pub mod handoff;
 pub mod preview;
 mod reader;
 pub(crate) mod refusals;
-mod seed;
 pub mod streams;
 mod transform;
 
 use encode::{Blocked, Cause, Columnar, RouteFilter};
-pub use encode::{RawText, decode_records};
 use refusals::RefusalRing;
 
 /// The block reason for a destination that stopped taking records. The cause is quoted: a missing topic, an unreachable
@@ -324,8 +322,10 @@ pub struct Lane {
     /// The id the author gave this source, which is what a capture names. `None` outside a deployment, and a capture
     /// only ever reaches a deployment's sources.
     source_name: Option<String>,
-    /// What this source's records carry, and how their bytes become `_raw`'s text; the ingest batch is built from it.
+    /// What this source's records carry, and how their payloads are decoded.
     meta: SourceMeta,
+    /// The writers' schemas an Avro source's payloads name, which its batches are decoded with.
+    writers: Option<Arc<crate::io::avro::Writers>>,
     /// Batches this source's reader has polled and no transform thread has taken.
     pub batches: Handoff,
     /// Every destination reachable from this source: what its batches are dispatched to, and what its reader waits on.
@@ -342,6 +342,7 @@ impl Lane {
         source_id: SourceId,
         source_name: Option<String>,
         meta: SourceMeta,
+        writers: Option<Arc<crate::io::avro::Writers>>,
         batches: Handoff,
         destinations: Vec<DestId>,
         reports: Reports,
@@ -350,6 +351,7 @@ impl Lane {
             source_id,
             source_name,
             meta,
+            writers,
             batches,
             destinations,
             reports,
@@ -419,9 +421,12 @@ impl Lane {
         }
         let records: Vec<SourceRecord> = held.blocking.iter().map(|(i, _)| held.records[*i].clone()).collect();
         let why: Vec<String> = held.blocking.iter().map(|(_, why)| why.clone()).collect();
-        let raw = decode_records(&records, &self.meta);
-        let text: Vec<&str> = raw.text.iter().map(|t| t.as_ref()).collect();
-        captures.tap_held(name, &mut held.shown, &records, &text, &why);
+        let mut pool = BufferPool::new();
+        let decoded = self
+            .meta
+            .decode(&records, None::<&[&str]>, self.writers.as_ref(), Some(name), &mut pool);
+        captures.tap_held(name, &mut held.shown, &records, &self.meta, &decoded, &why);
+        decoded.batch.reclaim(&mut pool);
     }
 
     /// Kept until the config changes, with `blocking`, the records that blocked and why, for a capture of the source
@@ -491,6 +496,8 @@ pub struct LaneSource<'a> {
     pub source: Box<dyn Source>,
     /// The captures that may ask for it; its reader keeps its headers while one watches.
     pub captures: Option<&'a Arc<crate::worker::capture::session::Captures>>,
+    /// The writers' schemas its payloads name, for an Avro source.
+    pub writers: Option<Arc<crate::io::avro::Writers>>,
 }
 
 /// A reader for `of` and the lane it hands batches to, whose arrivals are announced on `ready`. What the lane carries,
@@ -507,6 +514,7 @@ pub fn lane(
         name,
         source,
         captures,
+        writers,
     } = of;
     let destinations = topology.destinations_reachable_from(id);
     let (reports, acks) = crate::runtime::handoff::reports();
@@ -514,6 +522,7 @@ pub fn lane(
         id,
         name.map(str::to_string),
         topology.meta_for(id),
+        writers,
         Handoff::watched(ready, depth.lane * depth.batch_bytes),
         destinations.clone(),
         reports,

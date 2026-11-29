@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -23,7 +22,8 @@ use crate::topology::{CompiledRoute, CompiledTopology};
 
 use super::DECLINED_MESSAGE;
 use super::capture_copy::{copy_for_captures, read_text};
-use super::seed::Seeded;
+use crate::io::DecodedBatch;
+use crate::plan::fields::SOURCE_BYTES;
 
 /// One route's output: its rows, and the distinct destination sets they go to. A row names its set by index, so the
 /// common route -- one rule, one destination -- costs every row a copy of one integer and the table one entry.
@@ -119,12 +119,14 @@ impl EncodedRecord {
 /// processed at.
 pub(crate) struct Ingest<'a> {
     pub(crate) records: &'a [SourceRecord],
-    pub(crate) raw: &'a RawText<'a>,
     pub(crate) meta: &'a SourceMeta,
     /// The records' columns, as routing read them.
-    pub(crate) seeded: &'a mut Seeded,
-    /// Whether no later route reads `seeded`, so this one takes its columns.
+    pub(crate) decoded: &'a mut DecodedBatch,
+    /// Whether nothing reads `decoded` after this route, so it takes its columns: no later route, and no row left
+    /// unmatched.
     pub(crate) last: bool,
+    /// By the record's field, whether a destination writes it as bytes: it stays in `decoded`, which it is read from.
+    pub(crate) kept: &'a [bool],
     /// What `now()` reads for every row and every route of these records. See [`Ctx::now`].
     pub(crate) now: DateTime,
     /// Where each Parser tallies the fields it produces, for the one batch an interval describes to the leader
@@ -142,46 +144,33 @@ pub(crate) struct Senders<'a> {
     pub(crate) first: usize,
 }
 
-/// A batch's records as text, decoded once per attempt.
-pub struct RawText<'a> {
-    pub text: Vec<Cow<'a, str>>,
-    /// What a decode had to do, per row. Replayed into every route's exception window, so a repaired or guessed-at
-    /// row is marked wherever it is delivered.
-    pub notes: Vec<(u32, ExceptionKind)>,
+/// Records as they arrived, and the batch decoding made of them: what a row no pipeline made is written from, in each
+/// destination's form. `decoded` is `None` for records not decoded; they have only their `__source.bytes` to write.
+pub(crate) struct Arrived<'a> {
+    pub(crate) meta: &'a SourceMeta,
+    pub(crate) records: &'a [SourceRecord],
+    pub(crate) decoded: Option<&'a DecodedBatch>,
 }
 
-/// Decode every record's `__source.bytes` with the source's encoding into its `_raw`; a row, which has none, has no
-/// text. One pass per batch:
-/// `_raw` is rebuilt per route, but from this text, so nothing decodes twice and a note is recorded once.
-pub fn decode_records<'a>(records: &'a [SourceRecord], meta: &SourceMeta) -> RawText<'a> {
-    let encoding = meta.encoding();
-    let mut text = Vec::with_capacity(records.len());
-    let mut notes = Vec::new();
-    for (row, read) in meta.read_bytes_each(records).enumerate() {
-        let Some(bytes) = read else {
-            text.push(Cow::Borrowed(""));
-            continue;
-        };
-        let decoded = encoding.decode(bytes);
-        if decoded.replaced {
-            notes.push((row as u32, ExceptionKind::InvalidUtf8));
+impl Arrived<'_> {
+    /// Row `row` in the form `payload` names: the record as it arrived, the document a pipeline with no steps would
+    /// write for it, or one of that document's fields. `None` for a field the record does not have.
+    pub(crate) fn form(&self, payload: &Payload, row: usize) -> Option<Vec<u8>> {
+        match (payload, self.decoded) {
+            (Payload::Bytes { field }, _) => self.bytes(row, field),
+            (_, None) => None,
+            (Payload::Record, Some(decoded)) => Some(decoded.record_json(self.meta, row)),
+            (Payload::Text { field }, Some(decoded)) => decoded.record_text(self.meta, row, field),
         }
-        if let Some(guess) = decoded.guessed {
-            notes.push((row as u32, ExceptionKind::GuessedEncoding { encoding: guess.name() }));
-        }
-        text.push(decoded.text);
     }
-    RawText { text, notes }
-}
 
-/// A record in the form `payload` names, for a row no pipeline made: what it read as it arrived, the document a
-/// pipeline with no steps would write for it, or one of that document's fields. `text` is a payload record's
-/// `_raw`. `None` for a field the record does not have.
-pub(crate) fn source_form(payload: &Payload, meta: &SourceMeta, record: &SourceRecord, text: &str) -> Option<Vec<u8>> {
-    match payload {
-        Payload::Bytes { field } => meta.field_bytes(record, field),
-        Payload::Record => Some(meta.record_json(record, text)),
-        Payload::Text { field } => meta.record_text(record, text, field),
+    /// What a destination writing `field`'s bytes takes of row `row`: its `__source.bytes`, read off its record as
+    /// the source read it, or a `bytes` field of its record.
+    pub(crate) fn bytes(&self, row: usize, field: &str) -> Option<Vec<u8>> {
+        if field == SOURCE_BYTES {
+            return self.meta.read_bytes(&self.records[row]).map(<[u8]>::to_vec);
+        }
+        self.decoded?.record_bytes(self.meta, row, field)
     }
 }
 
@@ -581,7 +570,7 @@ fn run_plan(
     metrics: &MetricsHandle,
     egress: &Egress<'_>,
 ) -> Batch {
-    let (records, raw, meta) = (ingest.records, ingest.raw, ingest.meta);
+    let (records, meta) = (ingest.records, ingest.meta);
     let rows = records.len();
     let mut batch = Batch::new(&plan.delivery_layout(), rows, 0);
     let mut origin = Column::alloc(pool, &DataType::I64, rows);
@@ -597,13 +586,15 @@ fn run_plan(
     let watched = !egress.taps.is_empty();
     let wanted =
         |i: usize| watched || plan.reads_meta[i] || egress.id_fields.iter().any(|(_, field)| field == fields[i].0);
-    let noted = ingest.seeded.give(&mut batch, meta, wanted, ingest.last, pool);
+    let noted = ingest
+        .decoded
+        .give(&mut batch, meta, wanted, ingest.last, ingest.kept, pool);
 
     let mut ctx = Ctx::at(pool, errors, ingest.now);
     ctx.fields = ingest.tally.take();
     // Ingest's repairs, inside this route's window so a repaired row is marked wherever it goes and an `Unroll`
     // remaps it with the rest.
-    for (row, kind) in &raw.notes {
+    for (row, kind) in &ingest.decoded.repairs {
         let raw = ctx.errors.raise(*row as usize, None, Some(SLOT_RAW), kind.clone());
         raw.read = vec![Read::new(Some((SLOT_RAW, String::new())), None)];
     }

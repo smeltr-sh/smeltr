@@ -1,13 +1,12 @@
-use crate::core::batch::{Batch, SLOT_LIVE};
 use crate::core::bits;
 use crate::core::buffer::BufferPool;
-use crate::core::column::{Column, DataType};
+use crate::core::column::DataType;
 use crate::core::ctx::Ctx;
 use crate::core::error::ErrorSink;
 use crate::expr::eval::eval;
 use crate::expr::ir::{Ir, flatten};
 use crate::heartbeat::{CaptureBatch, CaptureColumn, CaptureEnd, CaptureInvitation, CaptureReport, CapturedRow};
-use crate::io::SourceRecord;
+use crate::io::{DecodedBatch, SourceRecord};
 use crate::plan::compile::parse;
 use crate::plan::compile::{compile_patterns, ingest_fields};
 use crate::plan::fields::SourceMeta;
@@ -18,7 +17,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use super::rows::{AtDestination, EXCEPTION_MESSAGE, held_row, raw_row, source_columns, source_row};
+use super::rows::{AtDestination, EXCEPTION_MESSAGE, held_row, noted_by_row, raw_row, source_columns, source_row};
 
 /// A compiled filter, or nothing when the invitation carried none.
 #[derive(Debug)]
@@ -62,33 +61,24 @@ impl Filter {
         }
     }
 
-    /// Which of `records` the filter keeps, given their decoded text. All of them when there is no filter.
+    /// The rows of `decoded` the filter keeps; `decoded` is the records decoded as this filter's source declares
+    /// them. All of them when there is no filter.
     ///
     /// A row the filter errors on is not kept: a capture that cannot say a record matched must not claim it did.
-    pub fn keeps(&self, records: &[SourceRecord], text: &[&str]) -> Vec<bool> {
+    pub fn keeps(&self, decoded: &DecodedBatch) -> Vec<bool> {
+        let rows = decoded.batch.rows();
         let Some(ir) = &self.ir else {
-            return vec![true; records.len()];
+            return vec![true; rows];
         };
-        let rows = records.len();
         let mut pool = BufferPool::new();
         let mut errors = ErrorSink::new();
-
-        let layout: Vec<DataType> = ingest_fields(&self.meta).into_iter().map(|(_, t)| t).collect();
-        let mut batch = Batch::new(&layout, rows, 0);
-
-        let mut live = Column::alloc(&mut pool, &DataType::Bool, rows);
-        bits::fill_valid(live.bool_mut().unwrap().values, rows);
-        batch.put(SLOT_LIVE, live, &mut pool);
-
-        // A filter keeps or leaves a record whole; what ingest notes is the pipeline's to note.
-        self.meta
-            .ingest(&mut batch, records, text, Some(&self.source), |_| true, &mut pool);
+        let batch = &decoded.batch;
 
         let mut keep = vec![false; rows];
         {
             let mut ctx = Ctx::new(&mut pool, &mut errors);
             ctx.patterns = &self.patterns;
-            let mask = eval(ir, &batch, &mut ctx);
+            let mask = eval(ir, batch, &mut ctx);
             if let Ok(b) = mask.bool() {
                 for (row, k) in keep.iter_mut().enumerate() {
                     *k = b.validity.is_valid(row) && bits::get_row(b.values, row);
@@ -96,7 +86,6 @@ impl Filter {
             }
             mask.reclaim(&mut pool);
         }
-        batch.reclaim(&mut pool);
         keep
     }
 }
@@ -659,10 +648,10 @@ impl Captures {
 
     /// Offer one batch to every session watching `source`, each keeping what its own filter matches.
     ///
-    /// Called from a transform thread on the batch it is about to run. `text` is the decoded records, which is what
-    /// a filter reads and what a captured record carries -- the decode has already happened for this batch, so a
-    /// capture never makes a worker decode twice.
-    pub(crate) fn tap(&self, source: &str, records: &[SourceRecord], text: &[&str]) {
+    /// Called from a transform thread on the batch it is about to run. `decoded` is the batch's records as their
+    /// source's `meta` declares them: what a filter reads and a captured record carries. The batch is already
+    /// decoded, so a capture never decodes twice.
+    pub(crate) fn tap(&self, source: &str, records: &[SourceRecord], meta: &SourceMeta, decoded: &DecodedBatch) {
         let watching: Vec<(String, u64)> = {
             let mut sessions = self.sessions.lock();
             sessions
@@ -671,7 +660,7 @@ impl Captures {
                 .collect()
         };
         for (session, admission) in watching {
-            self.fill(&session, admission, records, text, None);
+            self.fill(&session, admission, records, meta, decoded, None);
         }
     }
 
@@ -691,12 +680,13 @@ impl Captures {
         source: &str,
         shown: &mut HashSet<u64>,
         records: &[SourceRecord],
-        text: &[&str],
+        meta: &SourceMeta,
+        decoded: &DecodedBatch,
         why: &[String],
     ) {
         let watching = self.owed(shown, |s| s.reads(source));
         for (session, admission) in &watching {
-            self.fill(session, *admission, records, text, Some(why));
+            self.fill(session, *admission, records, meta, decoded, Some(why));
         }
         let mut sessions = self.sessions.lock();
         for (session, admission) in &watching {
@@ -708,8 +698,21 @@ impl Captures {
     }
 
     /// Offer records to one admission of a session, for the cold path, which polls a source of its own.
-    pub(crate) fn offer(&self, admitted: &Admitted, records: &[SourceRecord], text: &[&str]) {
-        self.fill(&admitted.invitation.session, admitted.admission, records, text, None);
+    pub(crate) fn offer(
+        &self,
+        admitted: &Admitted,
+        records: &[SourceRecord],
+        meta: &SourceMeta,
+        decoded: &DecodedBatch,
+    ) {
+        self.fill(
+            &admitted.invitation.session,
+            admitted.admission,
+            records,
+            meta,
+            decoded,
+            None,
+        );
     }
 
     /// Keep what `session`'s filter matches, while the session held under that id is admission `admission`.
@@ -719,7 +722,15 @@ impl Captures {
     /// one source would pace the transform threads of all the others.
     ///
     /// `why`, for records a block holds, says why each blocked, and is kept beside it as [`EXCEPTION_MESSAGE`].
-    fn fill(&self, session: &str, admission: u64, records: &[SourceRecord], text: &[&str], why: Option<&[String]>) {
+    fn fill(
+        &self,
+        session: &str,
+        admission: u64,
+        records: &[SourceRecord],
+        meta: &SourceMeta,
+        decoded: &DecodedBatch,
+        why: Option<&[String]>,
+    ) {
         let filter = {
             let mut sessions = self.sessions.lock();
             let Some(s) = admitted_session(&mut sessions, session, admission) else {
@@ -733,13 +744,35 @@ impl Captures {
             };
             filter
         };
-        let keep = filter.keeps(records, text);
+        // A session invited with a source declaration that differs from the running one's reads the records as the
+        // session's declaration has them.
+        let mut pool = BufferPool::new();
+        let own = (filter.meta != *meta).then(|| {
+            filter.meta.decode(
+                records,
+                Some(&decoded.raw(meta)),
+                decoded.writers.as_ref(),
+                Some(&filter.source),
+                &mut pool,
+            )
+        });
+        let rows: Vec<Option<CapturedRow>> = {
+            let decoded = own.as_ref().unwrap_or(decoded);
+            let fields = decoded.source_objects(&filter.meta);
+            let noted = noted_by_row(decoded);
+            (filter.keeps(decoded).iter().zip(&fields).enumerate())
+                .map(|(row, (keep, source))| keep.then(|| source_row(&filter.meta, decoded, row, source, &noted[row])))
+                .collect()
+        };
+        if let Some(own) = own {
+            own.batch.reclaim(&mut pool);
+        }
 
         let mut sessions = self.sessions.lock();
         let Some(s) = admitted_session(&mut sessions, session, admission) else {
             return;
         };
-        if let Some(writer) = records.iter().rev().find_map(|r| r.chunk.avro_writers().last()) {
+        if let Some(writer) = &decoded.writer {
             s.read_with(writer);
         }
         // A record polled before the reader saw this capture had its headers left behind. Kept, it would say it had
@@ -749,7 +782,6 @@ impl Captures {
             .source_fields()
             .iter()
             .any(|(name, _)| *name == "__source.headers");
-        let fields = filter.meta.objects(records, Some(&filter.source));
         let mut columns = source_columns(&filter.meta);
         // First, since why a record blocked is what a capture of a blocked source is opened to see.
         if why.is_some() {
@@ -761,19 +793,13 @@ impl Captures {
                 },
             );
         }
-        for (i, source) in fields.into_iter().enumerate() {
+        for (i, row) in rows.into_iter().enumerate() {
+            let Some(mut row) = row else { continue };
             // A held record was polled before any capture of it, so it never kept its headers. It is shown without
             // them: it is the record that has to be found.
-            if !keep.get(i).copied().unwrap_or(false) || (why.is_none() && has_headers && records[i].headers.is_none())
-            {
+            if why.is_none() && has_headers && records[i].headers.is_none() {
                 continue;
             }
-            let mut row = source_row(
-                &filter.meta,
-                &records[i],
-                text.get(i).copied().unwrap_or_default(),
-                &source,
-            );
             if let Some(why) = why {
                 row.values.insert(0, why.get(i).cloned().unwrap_or_default().into());
                 for field in &mut row.failed {
@@ -973,7 +999,7 @@ pub(crate) mod tests {
     use crate::heartbeat::{CaptureBatch, CaptureEnd, CaptureInvitation};
     use crate::plan::fields::SourceMeta;
     use crate::worker::capture::tests::{
-        at_destination, column, invitation, kafka_source, records, refused, rows, syslog_receiver,
+        at_destination, column, invitation, kafka_source, kept, offer, records, refused, rows, syslog_receiver, tap,
     };
 
     #[test]
@@ -981,14 +1007,14 @@ pub(crate) mod tests {
         let filter = Filter::compile(Some(r#"includes(_raw, "keep")"#), SourceMeta::KAFKA, "orders").expect("compiles");
         let recs = records(0, &["{\"a\":\"keep me\"}", "{\"a\":\"not this\"}"]);
         let text: Vec<&str> = vec!["{\"a\":\"keep me\"}", "{\"a\":\"not this\"}"];
-        assert_eq!(filter.keeps(&recs, &text), vec![true, false]);
+        assert_eq!(kept(&filter, &recs, &text), vec![true, false]);
     }
 
     #[test]
     fn no_filter_keeps_everything() {
         let filter = Filter::compile(None, SourceMeta::KAFKA, "orders").expect("compiles");
         let recs = records(0, &["a", "b"]);
-        assert_eq!(filter.keeps(&recs, &["a", "b"]), vec![true, true]);
+        assert_eq!(kept(&filter, &recs, &["a", "b"]), vec![true, true]);
     }
 
     /// A filter runs before any pipeline, so it reads the record as it arrived. Naming a parsed field is a compile
@@ -1010,7 +1036,7 @@ pub(crate) mod tests {
         let captures = Arc::new(Captures::default());
         let s1 = captures.admit(&[invitation("s1", 2, 1_000_000, 60)]).remove(0);
         let recs = records(0, &["one", "two", "three"]);
-        captures.offer(&s1, &recs, &["one", "two", "three"]);
+        offer(&captures, &s1, &recs, &["one", "two", "three"]);
 
         let reports = captures.finished("w1");
         assert_eq!(reports.len(), 1);
@@ -1024,7 +1050,7 @@ pub(crate) mod tests {
         let s0 = captures.admit(&[invitation("s0", raws.len(), 1_000_000, 60)]).remove(0);
         let mut recs = records(0, raws);
         recs.iter_mut().for_each(|r| r.headers = headers.clone());
-        captures.offer(&s0, &recs, raws);
+        offer(&captures, &s0, &recs, raws);
         captures.finished("w1").remove(0).batches.remove(0)
     }
 
@@ -1038,7 +1064,7 @@ pub(crate) mod tests {
 
         let captures = Arc::new(Captures::default());
         let s1 = captures.admit(&[invitation("s1", 1000, ceiling, 60)]).remove(0);
-        captures.offer(&s1, &recs, &["12345", "67890"]);
+        offer(&captures, &s1, &recs, &["12345", "67890"]);
 
         let reports = captures.finished("w1");
         assert_eq!(rows(&reports[0].batches), 1, "the second would have passed the ceiling");
@@ -1051,7 +1077,7 @@ pub(crate) mod tests {
         let one = captured(&["12345"], Some(Vec::new()));
         let captures = Arc::new(Captures::default());
         let s1 = captures.admit(&[invitation("s1", 1000, one.size() - 1, 60)]).remove(0);
-        captures.offer(&s1, &records(0, &["12345"]), &["12345"]);
+        offer(&captures, &s1, &records(0, &["12345"]), &["12345"]);
 
         let reports = captures.finished("w1");
         assert!(reports[0].batches.is_empty(), "{:?}", reports[0].batches);
@@ -1068,7 +1094,7 @@ pub(crate) mod tests {
             .remove(0);
         let mut recs = records(0, &["1"]);
         recs[0].headers = Some(vec![("k".to_string(), vec![b'v'; 200])]);
-        captures.offer(&s1, &recs, &["1"]);
+        offer(&captures, &s1, &recs, &["1"]);
 
         let reports = captures.finished("w1");
         assert!(reports[0].batches.is_empty(), "{:?}", reports[0].batches);
@@ -1084,14 +1110,14 @@ pub(crate) mod tests {
         assert_eq!(admitted.len(), 1);
         let s1 = admitted.remove(0);
         let one = records(0, &["one"]);
-        captures.offer(&s1, &one, &["one"]);
+        offer(&captures, &s1, &one, &["one"]);
         assert!(
             captures.admit(&[invitation("s1", 10, 1_000_000, 60)]).is_empty(),
             "the second admit is a no-op"
         );
 
         let two = records(1, &["two"]);
-        captures.offer(&s1, &two, &["two"]);
+        offer(&captures, &s1, &two, &["two"]);
         assert_eq!(rows(&held(&captures, "s1")), 2, "nothing was lost");
     }
 
@@ -1161,7 +1187,7 @@ pub(crate) mod tests {
     fn an_open_session_reports_its_growth_as_progress() {
         let captures = Arc::new(Captures::default());
         let s1 = captures.admit(&[invitation("s1", 10, 1_000_000, 60)]).remove(0);
-        captures.offer(&s1, &records(0, &["one"]), &["one"]);
+        offer(&captures, &s1, &records(0, &["one"]), &["one"]);
 
         let progress = captures.progress("w1");
         assert_eq!(progress.len(), 1);
@@ -1177,12 +1203,12 @@ pub(crate) mod tests {
     fn a_session_with_nothing_new_reports_no_progress() {
         let captures = Arc::new(Captures::default());
         let s1 = captures.admit(&[invitation("s1", 10, 1_000_000, 60)]).remove(0);
-        captures.offer(&s1, &records(0, &["one"]), &["one"]);
+        offer(&captures, &s1, &records(0, &["one"]), &["one"]);
 
         assert_eq!(captures.progress("w1").len(), 1, "the first record is news");
         assert!(captures.progress("w1").is_empty(), "nothing has arrived since");
 
-        captures.offer(&s1, &records(1, &["two"]), &["two"]);
+        offer(&captures, &s1, &records(1, &["two"]), &["two"]);
         let second = captures.progress("w1");
         assert_eq!(second.len(), 1, "the second record is news again");
         assert_eq!(
@@ -1198,7 +1224,7 @@ pub(crate) mod tests {
     fn a_finished_session_reports_no_further_progress() {
         let captures = Arc::new(Captures::default());
         let s1 = captures.admit(&[invitation("s1", 1, 1_000_000, 60)]).remove(0);
-        captures.offer(&s1, &records(0, &["one"]), &["one"]);
+        offer(&captures, &s1, &records(0, &["one"]), &["one"]);
         assert!(!captures.open(&s1), "hit its match count");
 
         assert!(captures.progress("w1").is_empty(), "finished, not filling");
@@ -1211,7 +1237,7 @@ pub(crate) mod tests {
     fn a_finished_capture_is_offered_until_the_leader_has_it() {
         let captures = Arc::new(Captures::default());
         let s1 = captures.admit(&[invitation("s1", 1, 1_000_000, 60)]).remove(0);
-        captures.offer(&s1, &records(0, &["one"]), &["one"]);
+        offer(&captures, &s1, &records(0, &["one"]), &["one"]);
 
         let first = captures.finished("w1");
         assert_eq!(rows(&first[0].batches), 1);
@@ -1231,8 +1257,8 @@ pub(crate) mod tests {
         let s1 = captures.admit(&[invitation("s1", 10, 1_000_000, 60)]).remove(0);
         let recs = records(7, &["one", "two"]);
 
-        captures.offer(&s1, &recs, &["one", "two"]);
-        captures.tap("orders", &recs, &["one", "two"]);
+        offer(&captures, &s1, &recs, &["one", "two"]);
+        tap(&captures, &recs, &["one", "two"]);
 
         let held = held(&captures, "s1");
         assert_eq!(rows(&held), 2, "two records, read twice");
@@ -1247,7 +1273,7 @@ pub(crate) mod tests {
         let mut recs = records(7, &["before", "after"]);
         recs[0].headers = None;
 
-        captures.tap("orders", &recs, &["before", "after"]);
+        tap(&captures, &recs, &["before", "after"]);
 
         assert_eq!(column(&held(&captures, "s1"), "_raw"), ["after"]);
     }
@@ -1275,8 +1301,8 @@ pub(crate) mod tests {
         payments.source = Some(kafka_source("payments"));
         captures.admit(&[payments]);
         let s3 = captures.admit(&[invitation("s3", 1, 1_000_000, 60)]).remove(0);
-        captures.offer(&s1, &records(0, &["one"]), &["one"]);
-        captures.offer(&s3, &records(1, &["two"]), &["two"]);
+        offer(&captures, &s1, &records(0, &["one"]), &["one"]);
+        offer(&captures, &s3, &records(1, &["two"]), &["two"]);
         assert!(!captures.open(&s3), "s3 reached its match count");
 
         captures.drop_unlisted(&["s2".to_string()].into());

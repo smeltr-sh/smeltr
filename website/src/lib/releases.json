@@ -241,6 +241,10 @@
           {
             "text": "A Kafka destination stays within its memory: the `bufferBytes` it sets, or its share of the worker's memory when it sets none. Before, it could hold up to about twice what it counted while its broker had not yet answered. One that sets `bufferBytes` now has fewer records waiting on the broker at a time, so a distant broker may need a larger `bufferBytes` to keep its throughput.",
             "prs": [1097]
+          },
+          {
+            "text": "An object source reading Avro files now keeps a file's schema only until that file's records are delivered, so reading many files with different schemas no longer grows memory.",
+            "prs": [1027]
           }
         ]
       },

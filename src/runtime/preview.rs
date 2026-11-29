@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::sync::Arc;
 
 use crate::core::bits;
@@ -13,8 +12,7 @@ use crate::plan::config::Answer;
 use crate::plan::fields::Placement;
 use crate::topology::{CompiledTopology, route_masks};
 
-use super::encode::{Cause, Egress, Ingest, RawText, run_and_encode};
-use super::seed::seed_ingest_batch;
+use super::encode::{Cause, Egress, Ingest, run_and_encode};
 
 // -- route preview ------------------------------------------------------
 //
@@ -149,10 +147,6 @@ pub(crate) fn preview_routes_at(
     let mut rows: Vec<PreviewedRow> = (0..records.len())
         .map(|row| {
             let slice = &records[row..row + 1];
-            let raw = RawText {
-                text: vec![Cow::Borrowed(texts[row].as_str())],
-                notes: Vec::new(),
-            };
             let mut entry = PreviewedRow {
                 row,
                 matched: Vec::new(),
@@ -166,14 +160,14 @@ pub(crate) fn preview_routes_at(
             let mut errors = ErrorSink::new();
 
             let masks = buffer::catch_over_budget(|| {
-                let mut seeded = seed_ingest_batch(&mut pool, slice, &raw, &meta, Some(source_name));
+                let mut decoded = meta.decode(slice, Some(&texts[row..row + 1]), None, Some(source_name), &mut pool);
                 let masks = {
                     let mut ctx = Ctx::at(&mut pool, &mut errors, now);
-                    route_masks(&topology.routes, source, &mut seeded.batch, &mut ctx)
+                    route_masks(&topology.routes, source, &mut decoded.batch, &mut ctx)
                 };
-                (seeded, masks)
+                (decoded, masks)
             });
-            let (mut seeded, masks) = match masks {
+            let (mut decoded, masks) = match masks {
                 Ok(routed) => routed,
                 Err(over) => {
                     entry.refused = Some(over.to_string());
@@ -205,10 +199,10 @@ pub(crate) fn preview_routes_at(
                         plan,
                         Ingest {
                             records: slice,
-                            raw: &raw,
                             meta: &meta,
-                            seeded: &mut seeded,
+                            decoded: &mut decoded,
                             last: false,
+                            kept: &[],
                             now,
                             tally: None,
                             senders: None,
@@ -233,7 +227,7 @@ pub(crate) fn preview_routes_at(
                         for (_, unrun) in masks {
                             unrun.reclaim(&mut pool);
                         }
-                        seeded.batch.reclaim(&mut pool);
+                        decoded.batch.reclaim(&mut pool);
                         return entry;
                     }
                 };
@@ -283,7 +277,7 @@ pub(crate) fn preview_routes_at(
                     for (_, unrun) in masks {
                         unrun.reclaim(&mut pool);
                     }
-                    seeded.batch.reclaim(&mut pool);
+                    decoded.batch.reclaim(&mut pool);
                     return entry;
                 }
                 let sets = docs.sets;
@@ -313,7 +307,7 @@ pub(crate) fn preview_routes_at(
                 blocker.get_or_insert(row);
                 entry.refused = Some("no route matched it, and Unmatched is answered with block".into());
             }
-            seeded.batch.reclaim(&mut pool);
+            decoded.batch.reclaim(&mut pool);
             entry
         })
         .collect();
@@ -346,7 +340,7 @@ mod tests {
     use crate::plan::fields::SourceMeta;
 
     use crate::config_file;
-    use crate::runtime::encode::source_form;
+    use crate::runtime::encode::Arrived;
 
     use crate::heartbeat::pasted_from;
 
@@ -597,8 +591,17 @@ mod tests {
         let object = serde_json::json!({"id": 7, "name": "a"}).as_object().unwrap().clone();
         let fields = crate::io::SourceFields::new();
         let records = meta.read_table(&pasted_from(&[(&object, &fields)])).unwrap();
-        let form =
-            |payload: Payload| source_form(&payload, &meta, &records[0], "").map(|v| String::from_utf8(v).unwrap());
+        let mut pool = BufferPool::new();
+        let typed = meta.decode(&records, None::<&[&str]>, None, None, &mut pool);
+        let form = |payload: Payload| {
+            Arrived {
+                meta: &meta,
+                records: &records,
+                decoded: Some(&typed),
+            }
+            .form(&payload, 0)
+            .map(|v| String::from_utf8(v).unwrap())
+        };
 
         assert_eq!(form(Payload::Record).as_deref(), Some(r#"{"id":7,"name":"a"}"#));
         assert_eq!(form(Payload::source_bytes()), None);
@@ -610,12 +613,22 @@ mod tests {
         );
 
         let bytes = crate::io::SourceRecord::read(crate::io::RecordChunk::of_bytes(b"line"), 0, &fields);
+        let bytes = [bytes];
+        let line = SourceMeta::KAFKA.decode(&bytes, None::<&[&str]>, None, None, &mut pool);
         let raw = |payload: Payload| {
-            source_form(&payload, &SourceMeta::KAFKA, &bytes, "line").map(|v| String::from_utf8(v).unwrap())
+            Arrived {
+                meta: &SourceMeta::KAFKA,
+                records: &bytes,
+                decoded: Some(&line),
+            }
+            .form(&payload, 0)
+            .map(|v| String::from_utf8(v).unwrap())
         };
         assert_eq!(raw(Payload::Record).as_deref(), Some(r#"{"_raw":"line"}"#));
         assert_eq!(raw(Payload::source_bytes()).as_deref(), Some("line"));
         assert_eq!(raw(Payload::Text { field: "_raw".into() }).as_deref(), Some("line"));
+        typed.batch.reclaim(&mut pool);
+        line.batch.reclaim(&mut pool);
     }
 
     /// An unmatched record under block holds the rest of the sample as a pipeline block does.
