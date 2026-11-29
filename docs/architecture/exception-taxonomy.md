@@ -13,6 +13,7 @@ names who decides, what stops, and what bounds memory while it is stopped.
 | the pipeline marked a record | the answer to each of its kinds: the route's over the group's | under block, the batch in hand is kept until the config changes; otherwise nothing buffers, and the record leaves on this tick |
 | the code panicked on a batch | the group's `Unprocessable` answer takes the batch: the same records meet the same code again, so a second attempt has nothing to find out | as the answer says |
 | a batch's own materialization exceeds the memory budget | the runtime: split the route's range and re-run, down to one record | only a record that will not fit alone meets the `Unprocessable` answer, alone |
+| a delivery unit exceeds what its destination could ever hold | the runtime: hand it over in parts that fit, down to one record | only a record that will not fit alone meets the `Unprocessable` answer, alone |
 
 ## One answer list for every exception
 

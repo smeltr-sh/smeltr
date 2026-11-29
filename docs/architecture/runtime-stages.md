@@ -134,9 +134,9 @@ asked for, so the model hears a throttle within the round trip that drew it, as
 TCP hears a loss. A destination that delivers a batch in order waits a throttle
 out itself, since its rows cannot go back behind those after them.
 
-A full queue refuses a batch at once and never holds the thread that offered
-it. The refused batch waits and transform passes over that source until the
-queue has room. Once the wait outlasts the destination's stall threshold, the
+Transform takes room on a destination's queue before it hands the batch over.
+A full queue has none, at once, and never holds the thread that asked. The
+batch waits and transform passes over that source until the queue has room. Once the wait outlasts the destination's stall threshold, the
 source's reader is told, which stops the source. So a stalled destination stops every source
 feeding it and nothing else.
 
@@ -152,8 +152,9 @@ on purpose.
 
 ## Queues are the memory budget
 
-Where the worker does not know its memory, every queue has a fixed cap, so
-flow memory is linear in the number of sources and destinations. A worker that knows its memory
+Where the worker does not know its memory, every queue holds an account of its
+own the size of its buffer, so flow memory is linear in the number of sources
+and destinations. A worker that knows its memory
 sizes the caps to it instead: what the bundle fixes is set aside, and the rest
 is shared through memory banks ([definitions](../definitions.md#memory)), one
 for each stage that holds what it is sent.
@@ -179,7 +180,9 @@ one holds little. One grant at a time in a bank grows past its account's
 reserve, so two large payloads never each hold half of what both need. A source and a queue never
 wait on the same bank, so a full queue can stop its sources but a source can
 never stop a queue from draining. A payload larger than its reserve and all
-its bank lends is refused. A file destination's open files hold
+its bank lends is refused. A delivery unit that large goes to its destination
+in parts that fit, each waiting for room, and its batch commits once every part
+is acknowledged; a record too large alone meets the `Unprocessable` answer. A file destination's open files hold
 their encoded records and their codecs' state within its buffer. While they
 fill it, the open file holding the most bytes uploads what it has encoded so
 far, and with nothing to upload it is closed early. So many partitions behind a
