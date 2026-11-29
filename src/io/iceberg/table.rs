@@ -49,6 +49,7 @@ use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{CatalogSignIn, Compression, DestinationConfig, IcebergDestinationConfig, Records, S3Access};
 use crate::io::table::{ROW_GROUP_BYTES, one_record};
 use crate::io::vended::Vended;
+use crate::plan::config::OtherKeys;
 
 /// The schemes of an S3 location.
 const S3_SCHEMES: [&str; 3] = ["s3", "s3a", "s3n"];
@@ -122,13 +123,22 @@ fn assemble(
     runtime: Arc<tokio::runtime::Runtime>,
 ) -> Result<FileDestination, IoError> {
     let refused = |why: String| IoError::transient(format!("iceberg table {}: {why}", config.table));
-    let partitioner = TablePartitioner::new(&committer.spec, &committer.schema).map_err(refused)?;
-    let file_schema = parquet::Schema::new(record).map_err(refused)?;
-    let (written, defaults) = with_field_ids(file_schema.arrow(), &committer.schema).map_err(refused)?;
+    let partitioner = (TablePartitioner::new(&committer.spec, &committer.schema).map_err(refused)?)
+        .reading(record, &config.other_keys);
     let settings = WriteSettings::of(&committer.metadata.properties, config);
-    let file_schema = (file_schema.with_written(written).with_defaults(defaults))
-        .with_annotations(parquet_annotations(&committer.schema));
-    let format = ParquetFormat::new(vec![file_schema], settings.options);
+    let committer = Arc::new(Mutex::new(committer));
+    let format = match config.other_keys {
+        OtherKeys::Each => {
+            let (table, config, route) = (committer.clone(), config.clone(), record.clone());
+            let widen = move |_: usize, widened: &DataType| table.lock().widen(&config, &route, widened);
+            ParquetFormat::widening(&[record], Box::new(widen), settings.options, d.buffer_bytes)
+        }
+        _ => {
+            let schema = parquet::Schema::route(record).and_then(|s| s.with_other_keys(&config.other_keys));
+            let file_schema = schema.and_then(|s| committer.lock().file_schema(s)).map_err(refused)?;
+            ParquetFormat::new(vec![file_schema], settings.options)
+        }
+    };
     let files = FileConfig {
         format: Arc::new(format),
         partitioner: Arc::new(partitioner),
@@ -354,7 +364,7 @@ fn create(
     record: &DataType,
 ) -> Result<Loaded, IoError> {
     let refused = |why: String| IoError::transient(format!("creating the iceberg table {}: {why}", config.table));
-    let fresh = table_schema(record, None, 0, FORMAT_VERSION).map_err(refused)?;
+    let fresh = table_schema(record, &config.other_keys, None, 0, FORMAT_VERSION).map_err(refused)?;
     let spec = spec_of(&config.partition_by, &fresh.schema).map_err(refused)?;
     let properties = BTreeMap::from([
         ("format-version".to_string(), "2".to_string()),
@@ -420,8 +430,14 @@ fn evolve(
     for _ in 0..=MAX_CONFLICT_RETRIES {
         let table = &loaded.metadata;
         let current = table.schema();
-        let mut evolution =
-            table_schema(record, current, table.last_column_id, table.format_version).map_err(refused)?;
+        let mut evolution = table_schema(
+            record,
+            &config.other_keys,
+            current,
+            table.last_column_id,
+            table.format_version,
+        )
+        .map_err(refused)?;
         if !evolution.changed {
             return Ok((loaded, evolution.schema));
         }
@@ -851,6 +867,35 @@ impl IcebergCommitter {
             partition_types,
             lost: Lost::none(),
         })
+    }
+
+    /// `schema`, its files carrying the table's field ids, the table's columns it lacks taking their write defaults.
+    fn file_schema(&self, schema: parquet::Schema) -> Result<parquet::Schema, String> {
+        let (written, defaults) = with_field_ids(schema.named(), &self.schema)?;
+        Ok((schema.with_written(written).with_defaults(defaults)).with_annotations(parquet_annotations(&self.schema)))
+    }
+
+    /// The schema that files of `record` widened by its keys (`OtherKeys::Each`) are written with, once the table
+    /// holds a column for each key. Err when the table is gone or replaced, or cannot take a key's column.
+    fn widen(
+        &mut self,
+        config: &IcebergDestinationConfig,
+        record: &DataType,
+        widened: &DataType,
+    ) -> Result<parquet::Schema, String> {
+        let schema = parquet::Schema::route(record)?.with_keys(widened)?;
+        let loaded = (self.catalog.load_table(&self.namespace, &self.table))
+            .map_err(|e| e.to_string())?
+            .ok_or("the table was dropped")?;
+        if loaded.metadata.table_uuid != self.uuid {
+            return Err("the table was replaced by another of its name; the destination restarts on it".into());
+        }
+        let (loaded, table) =
+            evolve(&mut self.catalog, &self.subject, config, widened, loaded).map_err(|e| e.to_string())?;
+        self.partition_types = partition_types(&self.spec, &table, &loaded.metadata.schemas)?;
+        self.metadata = loaded.metadata;
+        self.schema = table;
+        self.file_schema(schema)
     }
 
     /// Whether a lost commit is in the table as last read.
@@ -1400,6 +1445,7 @@ mod tests {
 
     fn config(url: &str, partition_by: &[&str]) -> IcebergDestinationConfig {
         IcebergDestinationConfig {
+            other_keys: Default::default(),
             catalog: url.to_string(),
             warehouse: None,
             sign_in: CatalogSignIn::None,
@@ -1589,6 +1635,57 @@ mod tests {
             panic!("a column of another type must be refused");
         };
         assert!(e.message.contains('a'), "{e}");
+    }
+
+    #[test]
+    fn a_key_written_in_a_column_of_its_own_adds_the_column_as_it_arrives() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let store = Arc::new(InMemory::new());
+        let config = IcebergDestinationConfig {
+            other_keys: OtherKeys::Each,
+            ..config(&url, &[])
+        };
+        let route = DataType::Struct(vec![("a".into(), DataType::Str)], true);
+        let mut committer = committer(&url, &config, &route, &store);
+        assert_eq!(committer.schema.fields.len(), 1, "no key has arrived");
+
+        let widened = DataType::Struct(vec![("a".into(), DataType::Str), ("k".into(), DataType::Variant)], true);
+        let schema = committer.widen(&config, &route, &widened).unwrap();
+        let table = fake.lock().table.clone().unwrap();
+        let k = table.schema().unwrap().fields.iter().find(|f| f.name == "k").cloned();
+        assert_eq!(
+            k.map(|f| (f.id, f.field_type)),
+            Some((2, Type::Primitive(Primitive::String)))
+        );
+        assert_eq!(committer.schema.schema_id, table.current_schema_id);
+        let field = schema.written().field_with_name("k").unwrap();
+        assert_eq!(field.metadata().get("PARQUET:field_id").map(String::as_str), Some("2"));
+        // Widened again by the same key, the table already holds its column and no schema is added.
+        committer.widen(&config, &route, &widened).unwrap();
+        assert_eq!(fake.lock().table.as_ref().unwrap().schemas.len(), 2);
+    }
+
+    #[test]
+    fn a_key_whose_column_the_table_holds_as_another_type_is_refused() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let url = serve(fake.clone());
+        let store = Arc::new(InMemory::new());
+        let config = IcebergDestinationConfig {
+            other_keys: OtherKeys::Each,
+            ..config(&url, &[])
+        };
+        committer(
+            &url,
+            &config,
+            &st(&[("a", DataType::Str), ("k", DataType::I64)]),
+            &store,
+        );
+        let route = DataType::Struct(vec![("a".into(), DataType::Str)], true);
+        let mut committer = committer(&url, &config, &route, &store);
+        let widened = DataType::Struct(vec![("a".into(), DataType::Str), ("k".into(), DataType::Variant)], true);
+        let why = committer.widen(&config, &route, &widened).unwrap_err();
+        assert!(why.contains('k'), "{why}");
     }
 
     #[test]

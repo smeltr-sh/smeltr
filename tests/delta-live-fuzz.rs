@@ -611,6 +611,7 @@ fn run(s3: &str, seed: u64, case: &Case) -> Seen {
     )]);
     let record = harness::record(&plan);
     let config = DeltaDestinationConfig {
+        other_keys: Default::default(),
         location: if case.unity {
             String::new()
         } else {

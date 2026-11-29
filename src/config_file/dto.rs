@@ -1408,6 +1408,12 @@ pub(crate) struct ObjectSettingsDto {
     /// How `"parquet"` writes a variant. Absent is `"json"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) variant: Option<VariantDto>,
+    /// What `"parquet"`, `"avro"` or `"csv"` writes of an object's other keys. Absent is `"column"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) other_keys: Option<OtherKeysDto>,
+    /// The column `"column"` writes the other keys in. Absent is `rest`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) other_keys_column: Option<String>,
     /// Absent is gzip.
     #[serde(default = "CompressionDto::gzip", skip_serializing_if = "CompressionDto::is_gzip")]
     pub(crate) compression: CompressionDto,
@@ -1615,6 +1621,17 @@ pub(crate) enum NewlinesDto {
 pub(crate) enum VariantDto {
     Json,
     Native,
+}
+
+/// What a destination that writes the route's record type writes of an object's other keys, the keys an open struct
+/// holds that none of its fields declares: `column`, all of them in one column (`otherKeysColumn`), `drop`, or
+/// `each`, a column for each key.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum OtherKeysDto {
+    Column,
+    Drop,
+    Each,
 }
 
 /// The largest file an object destination puts in its bucket, compressed.

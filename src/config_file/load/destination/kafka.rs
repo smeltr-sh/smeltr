@@ -34,6 +34,12 @@ pub struct KafkaDestinationDto {
     /// Where `format` is `"avro"`: the registry each route's record is registered with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) schema_registry: Option<SchemaRegistryDto>,
+    /// What `"avro"` writes of an object's other keys. Absent is `"column"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) other_keys: Option<OtherKeysDto>,
+    /// The column `"column"` writes the other keys in. Absent is `rest`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) other_keys_column: Option<String>,
     #[serde(default, flatten, skip_serializing_if = "KafkaPropsDto::is_empty")]
     pub(crate) props: KafkaPropsDto,
     #[serde(flatten, default)]
@@ -49,6 +55,13 @@ impl DestinationSpec for KafkaDestinationDto {
             errors,
         );
         check_stream_avro(self.format, &self.schema_registry, &d.id, errors);
+        check_other_keys(
+            &d.id,
+            self.format == FormatDto::Avro,
+            self.other_keys,
+            &self.other_keys_column,
+            errors,
+        );
         check_stall_after(self.stall_after_secs, &d.id, errors);
         check_compression_level(
             &d.id,
@@ -100,6 +113,8 @@ impl DestinationSpec for KafkaDestinationDto {
             format,
             field,
             schema_registry,
+            other_keys,
+            other_keys_column,
         } = self;
         DestinationKind::Kafka(KafkaDestinationConfig {
             payload: to_payload(*format, field),
@@ -112,7 +127,7 @@ impl DestinationSpec for KafkaDestinationDto {
                 false => KafkaDelivery::Acks(acks.to_plan()),
             },
             service: KafkaService::Kafka,
-            avro: avro_write(*format, schema_registry),
+            avro: avro_write(*format, schema_registry, to_other_keys(*other_keys, other_keys_column)),
         })
     }
 

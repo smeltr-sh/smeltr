@@ -7,6 +7,7 @@ use super::container::{put_bytes, put_long};
 use crate::core::column::DataType;
 use crate::format::row_value::{LeafValue, Read, RowValue};
 use crate::io::parquet::at;
+use crate::plan::config::OtherKeys;
 
 /// A route's record as an Avro schema: its text, as it is registered, and how a row is written with it.
 #[derive(Debug)]
@@ -25,17 +26,18 @@ enum Node {
     /// A variant, as its JSON text.
     Json,
     Array(Box<Node>),
-    /// Its fields, and whether it is open: its unclaimed fields are its `rest`, a JSON object.
+    /// Its fields, and whether it writes its other keys after them, as a JSON object.
     Record(Vec<(String, Node)>, bool),
 }
 
 impl RowSchema {
-    /// Err where Avro cannot write the record: a name it does not allow, or a record Parquet's columns cannot hold.
-    pub(crate) fn of(record: &DataType) -> Result<RowSchema, String> {
-        let text = super::schema_of(crate::io::parquet::Schema::new(record)?.arrow())?;
+    /// The record, its other keys written as `other_keys` says. Err where Avro cannot write the record: a name it does
+    /// not allow, or a record Parquet's columns cannot hold.
+    pub(crate) fn of(record: &DataType, other_keys: &OtherKeys) -> Result<RowSchema, String> {
+        let written = crate::io::parquet::Schema::route(record)?.with_other_keys(other_keys)?;
         Ok(RowSchema {
-            text,
-            root: node(record),
+            text: super::schema_of(written.named())?,
+            root: node(record, matches!(other_keys, OtherKeys::Column(_))),
         })
     }
 
@@ -56,14 +58,18 @@ impl RowSchema {
     }
 }
 
-fn node(ty: &DataType) -> Node {
+/// `ty` as Avro writes it, each open struct writing its other keys when `other_keys` is true.
+fn node(ty: &DataType, other_keys: bool) -> Node {
     match ty {
         DataType::Null => Node::Null,
         DataType::Variant => Node::Json,
-        DataType::Array(item) => Node::Array(Box::new(node(item))),
-        DataType::Struct(fields, open) => {
-            Node::Record(fields.iter().map(|(name, t)| (name.clone(), node(t))).collect(), *open)
-        }
+        DataType::Array(item) => Node::Array(Box::new(node(item, other_keys))),
+        DataType::Struct(fields, open) => Node::Record(
+            (fields.iter())
+                .map(|(name, t)| (name.clone(), node(t, other_keys)))
+                .collect(),
+            *open && other_keys,
+        ),
         _ => Node::Leaf(ty.clone()),
     }
 }
@@ -146,7 +152,12 @@ mod tests {
 
     /// `json` written as a row of `record`, read back with the schema's text.
     fn written(record: &DataType, json: &str) -> Result<Avro, String> {
-        let schema = RowSchema::of(record)?;
+        written_with(record, &OtherKeys::default(), json)
+    }
+
+    /// `json` written as a row of `record` with its other keys as `other_keys` says, read back with the schema's text.
+    fn written_with(record: &DataType, other_keys: &OtherKeys, json: &str) -> Result<Avro, String> {
+        let schema = RowSchema::of(record, other_keys)?;
         let variant = variant_of(json);
         let bytes = schema.write(RowValue::Variant(variant.get()), 0)?;
         let parsed = apache_avro::Schema::parse_str(schema.text()).unwrap();
@@ -242,6 +253,47 @@ mod tests {
     #[test]
     fn a_name_avro_does_not_allow_is_refused() {
         let ty = of(vec![("a b", DataType::I64)], false);
-        assert!(RowSchema::of(&ty).unwrap_err().contains("`a b`"));
+        assert!(RowSchema::of(&ty, &OtherKeys::default()).unwrap_err().contains("`a b`"));
+    }
+
+    /// An open struct's other keys are written under the column the setting names, or not at all.
+    #[test]
+    fn other_keys_are_written_as_their_setting_says() {
+        let ty = of(vec![("a", DataType::Str), ("o", of(vec![], true))], true);
+        let json = r#"{"a":"b","x":{"y":"z"},"o":{"k":1}}"#;
+        assert_eq!(
+            written_with(&ty, &OtherKeys::Column("extra".into()), json).unwrap(),
+            record(vec![
+                ("a", some(Avro::String("b".into()))),
+                (
+                    "o",
+                    some(record(vec![("extra", some(Avro::String(r#"{"k":1}"#.into())))]))
+                ),
+                ("extra", some(Avro::String(r#"{"x":{"y":"z"}}"#.into()))),
+            ])
+        );
+        let named = of(vec![("a", DataType::Str), ("extra", DataType::Str)], true);
+        assert_eq!(
+            RowSchema::of(&named, &OtherKeys::Column("extra".into())).unwrap_err(),
+            "extra is a field of an open struct, whose other keys the column extra holds"
+        );
+        // With the column named `rest`, the declared field `extra` does not share its name, so the record is written.
+        RowSchema::of(&named, &OtherKeys::Column("rest".into())).unwrap();
+
+        let ty = of(
+            vec![("a", DataType::Str), ("o", of(vec![("k", DataType::I64)], true))],
+            true,
+        );
+        assert_eq!(
+            written_with(&ty, &OtherKeys::Drop, json).unwrap(),
+            record(vec![
+                ("a", some(Avro::String("b".into()))),
+                ("o", some(record(vec![("k", some(Avro::Long(1)))]))),
+            ])
+        );
+        assert_eq!(
+            RowSchema::of(&of(vec![("o", of(vec![], true))], false), &OtherKeys::Drop).unwrap_err(),
+            "o is an open struct with no fields, and with its other keys dropped it writes nothing"
+        );
     }
 }

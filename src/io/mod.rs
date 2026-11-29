@@ -11,7 +11,7 @@ use self::parquet::Columns;
 pub use self::settings::RecordOf;
 use crate::core::column::DataType;
 use crate::core::id::DestId;
-use crate::plan::config::Payload;
+use crate::plan::config::{OtherKeys, Payload};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -50,6 +50,7 @@ mod oauth;
 pub mod object_source;
 pub mod objects;
 mod okta;
+pub(crate) mod other_keys;
 pub mod otlp;
 mod pacer;
 pub mod parquet;
@@ -1188,31 +1189,45 @@ impl OwnedRecord {
 pub(crate) fn no_form(payload: &Payload) -> String {
     match payload {
         Payload::Text { field } => format!("it has no {field} to write as text"),
-        Payload::Record | Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro | Payload::Csv => {
+        Payload::Record | Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro { .. } | Payload::Csv { .. } => {
             "it carries no record".to_string()
         }
         Payload::Bytes { field } => format!("it has no {field} to write as bytes"),
     }
 }
 
-/// A route's record type as each row format that writes it needs it: Avro's schema, CSV's cells.
+/// A route's record type as each row format that writes it needs it, for each other keys setting a destination on the
+/// route writes it with: Avro's schema, CSV's cells. Err says why the format cannot write the record that way.
 #[derive(Debug, Default)]
 pub(crate) struct RowSchemas {
-    /// `None` where no destination on the route writes Avro; Err says why Avro cannot write the record.
-    avro: Option<Result<avro::row::RowSchema, String>>,
-    /// `None` where no destination on the route writes CSV; Err says why CSV cannot write the record.
-    csv: Option<Result<csv::CsvSchema, String>>,
+    avro: HashMap<OtherKeys, Result<avro::row::RowSchema, String>>,
+    csv: HashMap<OtherKeys, Result<csv::CsvSchema, String>>,
 }
 
 impl RowSchemas {
     /// `record` as each of `payloads` that writes with it needs it.
     pub(crate) fn of(record: &DataType, payloads: &[Payload]) -> RowSchemas {
-        RowSchemas {
-            avro: payloads
-                .contains(&Payload::Avro)
-                .then(|| avro::row::RowSchema::of(record)),
-            csv: payloads.contains(&Payload::Csv).then(|| csv::CsvSchema::of(record)),
+        let mut schemas = RowSchemas::default();
+        for payload in payloads {
+            match payload {
+                // Written as one variant on transform, and as the destination's widened record where it is delivered.
+                Payload::Avro {
+                    other_keys: OtherKeys::Each,
+                }
+                | Payload::Csv {
+                    other_keys: OtherKeys::Each,
+                } => {}
+                Payload::Avro { other_keys } => {
+                    (schemas.avro.entry(other_keys.clone()))
+                        .or_insert_with(|| avro::row::RowSchema::of(record, other_keys));
+                }
+                Payload::Csv { other_keys } => {
+                    (schemas.csv.entry(other_keys.clone())).or_insert_with(|| csv::CsvSchema::of(record, other_keys));
+                }
+                _ => {}
+            }
         }
+        schemas
     }
 }
 
@@ -1228,12 +1243,23 @@ pub(crate) fn encode_fields(
     match payload {
         Payload::Otlp { signal } => Some(otlp::export::payload(*signal, record)),
         Payload::RemoteWrite => Some(remote_write::payload(record)),
-        Payload::Avro => Some(match schemas.and_then(|s| s.avro.as_ref()) {
+        // Its keys are written where it is delivered, each a column of the destination's (`other_keys::RowParts`).
+        Payload::Avro {
+            other_keys: OtherKeys::Each,
+        }
+        | Payload::Csv {
+            other_keys: OtherKeys::Each,
+        } => {
+            let mut out = Vec::new();
+            record.write_variant(&mut out);
+            Some(Ok(out))
+        }
+        Payload::Avro { other_keys } => Some(match schemas.and_then(|s| s.avro.get(other_keys)) {
             Some(Ok(schema)) => schema.write(record, now),
             Some(Err(why)) => Err(why.clone()),
             None => Err("this row's record type cannot be written as Avro".to_string()),
         }),
-        Payload::Csv => Some(match schemas.and_then(|s| s.csv.as_ref()) {
+        Payload::Csv { other_keys } => Some(match schemas.and_then(|s| s.csv.get(other_keys)) {
             Some(Ok(schema)) => schema.write(record, now),
             Some(Err(why)) => Err(why.clone()),
             None => Err("this row's record type cannot be written as CSV".to_string()),

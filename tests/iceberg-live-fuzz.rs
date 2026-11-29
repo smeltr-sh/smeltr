@@ -503,6 +503,7 @@ fn run(catalog: &str, s3: &str, seed: u64, case: &Case) -> Seen {
     }
 
     let config = IcebergDestinationConfig {
+        other_keys: Default::default(),
         catalog: catalog.to_string(),
         warehouse: None,
         sign_in: CatalogSignIn::None,

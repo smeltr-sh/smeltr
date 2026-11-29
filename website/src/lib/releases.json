@@ -153,6 +153,10 @@
             "prs": [1120]
           },
           {
+            "text": "Object and SFTP destinations writing Parquet, Avro or CSV, Kafka and Event Hubs destinations writing Avro, and Iceberg and Delta destinations take `otherKeys`, for the keys an object holds that no field declares. With `otherKeys` set to `column`, the default, they are written as JSON text in a column named `rest`, or the name `otherKeysColumn` gives. With it set to `each`, every such key gets a column of its own, named for the key and added the first time the key arrives. With it set to `drop`, they are left out.",
+            "prs": [1132]
+          },
+          {
             "text": "A destination that sets `bufferBytes` now has it reserved, and borrows above it from the shared memory for destinations, as one without `bufferBytes` does. Before, it held no more than its `bufferBytes`. When every destination sets `bufferBytes`, transform now shares what the worker has left with them, so on a worker short of memory transform may get less.",
             "prs": [1135]
           },

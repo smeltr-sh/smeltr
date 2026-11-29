@@ -177,7 +177,10 @@ impl Arrived<'_> {
             (_, None) => None,
             (Payload::Record, Some(decoded)) => Some(decoded.record_json(self.meta, row)),
             (Payload::Text { field }, Some(decoded)) => decoded.record_text(self.meta, row, field),
-            (Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro | Payload::Csv, Some(decoded)) => {
+            (
+                Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro { .. } | Payload::Csv { .. },
+                Some(decoded),
+            ) => {
                 return decoded.record_fields(self.meta, row, payload, schemas);
             }
         };
@@ -270,7 +273,7 @@ impl Columnar {
     pub(crate) fn of(topology: &CompiledTopology) -> Columnar {
         let mut schemas = HashMap::new();
         let mut records = HashMap::new();
-        let writes_rows = |dest: &DestId| matches!(topology.payload(*dest), Payload::Avro | Payload::Csv);
+        let writes_rows = |dest: &DestId| matches!(topology.payload(*dest), Payload::Avro { .. } | Payload::Csv { .. });
         // By whose record type it is, the record type and each row format a destination writes it in.
         let mut row_formats: HashMap<RecordOf, (&DataType, Vec<Payload>)> = HashMap::new();
         for (dest, routes) in topology.records.iter().filter(|(dest, _)| writes_rows(dest)) {
@@ -299,7 +302,7 @@ impl Columnar {
             );
             // A record Parquet cannot hold fails the bundle's compile. One built by hand cuts no columns, and its rows
             // are refused where they are delivered.
-            if let Ok(schema) = parquet::Schema::new(record) {
+            if let Ok(schema) = parquet::Schema::route(record) {
                 schemas.entry(of).or_insert(schema);
             }
         }
@@ -368,14 +371,16 @@ impl RouteColumns<'_> {
                 Payload::Record => json = true,
                 Payload::Text { .. } => text = true,
                 Payload::Bytes { .. } => {}
-                p @ (Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro | Payload::Csv) => {
+                p @ (Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro { .. } | Payload::Csv { .. }) => {
                     if !fields.contains(&p) {
                         fields.push(p);
                     }
                 }
             }
         }
-        let writes_rows = fields.iter().any(|p| matches!(p, Payload::Avro | Payload::Csv));
+        let writes_rows = fields
+            .iter()
+            .any(|p| matches!(p, Payload::Avro { .. } | Payload::Csv { .. }));
         Reads {
             json,
             columns,
