@@ -15,7 +15,7 @@ use smeltr::core::column::{Column, DataType, StrBuilder, VarType};
 use smeltr::core::ctx::Ctx;
 use smeltr::core::error::ErrorSink;
 use smeltr::core::error::ExceptionKind;
-use smeltr::io::settings::BulkAction;
+use smeltr::io::settings::{Address, BulkAction};
 use smeltr::plan::compile::compile;
 use smeltr::plan::config::{Answer, Payload};
 use smeltr::plan::output::run_to_json;
@@ -1541,8 +1541,7 @@ fn an_id_field_names_where_the_id_is_read() {
 #[test]
 fn a_missing_credential_environment_variable_is_refused_at_construction() {
     let kind = smeltr::io::settings::DestinationKind::Elasticsearch(smeltr::io::settings::ElasticDestinationConfig {
-        url: "http://localhost:9200".into(),
-        zone_urls: Default::default(),
+        address: Address::new("http://localhost:9200"),
         sniff: None,
         default_index: "logs".into(),
         auth: Some(smeltr::io::settings::SecretRef::WorkerLocal(
@@ -1967,7 +1966,7 @@ fn an_http_destination_url_loads_encoded() {
         let json = json(url);
         assert!(refusal(&json).is_empty(), "{url}: {}", refusal(&json));
         match &load_str(&json).expect("loads").topology.destinations[0].kind {
-            smeltr::io::settings::DestinationKind::Http(h) => assert_eq!(h.url, loaded),
+            smeltr::io::settings::DestinationKind::Http(h) => assert_eq!(h.address.url, loaded),
             _ => panic!("http"),
         }
     }
@@ -2447,7 +2446,7 @@ fn a_minimal_splunk_hec_destination_loads_with_the_defaults() {
     let system = load_str(&json).expect("must load");
     system.compile_topology().expect("must compile");
     let h = splunk(&system);
-    assert_eq!(h.url, "https://splunk.internal:8088");
+    assert_eq!(h.address.url, "https://splunk.internal:8088/");
     assert_eq!(h.acknowledgement, Acknowledgement::Indexer);
     assert_eq!(h.endpoint, smeltr::io::settings::Endpoint::Event);
     assert_eq!(h.index.as_deref(), None);
@@ -2579,7 +2578,7 @@ fn a_minimal_http_destination_loads_with_the_defaults() {
     let system = load_str(&json).expect("must load");
     system.compile_topology().expect("must compile");
     let h = http(&system);
-    assert_eq!(h.url, "https://intake.example/v1/logs");
+    assert_eq!(h.address.url, "https://intake.example/v1/logs");
     assert_eq!(h.body, RequestBody::Lines);
     assert_eq!(h.payload, smeltr::plan::config::Payload::Record);
     assert_eq!(h.gzip, None);
@@ -2644,7 +2643,7 @@ fn a_prometheus_destination_loads_and_names_its_credentials() {
     let DestinationKind::Prometheus(p) = kind else {
         panic!("expected a Prometheus destination, got {kind:?}")
     };
-    assert_eq!(p.url, "https://mimir.example/api/v1/push");
+    assert_eq!(p.address.url, "https://mimir.example/api/v1/push");
     assert_eq!(p.headers, vec![("X-Scope-OrgID".to_string(), "t1".to_string())]);
     assert_eq!(p.max_request_bytes, 1024 * 1024);
     assert_eq!(kind.payload(), smeltr::plan::config::Payload::Record);

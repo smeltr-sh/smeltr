@@ -200,7 +200,7 @@ pub struct RemoteWrite {
 
 impl RemoteWrite {
     pub fn new(config: &PrometheusDestinationConfig) -> RemoteWrite {
-        let url = config.url.as_str();
+        let url = config.address.url.as_str();
         RemoteWrite {
             path: url[url.trim_end_matches('/').len()..].to_string(),
             version: config.version,
@@ -230,7 +230,7 @@ pub fn transport(
     headers.push(("Content-Encoding".to_string(), "snappy".to_string()));
     headers.push(("X-Prometheus-Remote-Write-Version".to_string(), version.to_string()));
     // A redirect would land nothing and carry the credential headers to wherever it points.
-    HttpTransport::new(&config.url, content_type, headers, agent).without_redirects()
+    HttpTransport::new(&config.address.url, content_type, headers, agent).without_redirects()
 }
 
 /// Opens destination `d` with its kind's settings `c`; it names itself `d` in its log lines and counts into `metrics`
