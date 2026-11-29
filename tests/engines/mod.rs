@@ -1742,13 +1742,7 @@ fn check(
 ) {
     let from = transport.from;
     let mut want: Vec<String> = (0..CHECK_ROWS)
-        .filter_map(|i| {
-            if w.forwards {
-                Some(from.sent(i, w.records))
-            } else {
-                (w.expect)(&(w.records.line)(i))
-            }
-        })
+        .filter_map(|i| expected(w, from, i))
         .map(|d| canonical(&d))
         .collect();
     let made = made(engine, w, run, cpus, rest, transport, services);
@@ -1771,12 +1765,22 @@ fn check(
     publish(engine, w, run, transport, &made);
 }
 
+/// The document a row of `w` must make of record `i` sent `from`, or none when the pipeline drops the record.
+fn expected(w: &Workload, from: In, i: u64) -> Option<Value> {
+    if w.forwards {
+        Some(from.sent(i, w.records))
+    } else {
+        (w.expect)(&(w.records.line)(i))
+    }
+}
+
 /// How many of the records sent and the documents made a row publishes.
 const SAMPLE: usize = 20;
 
 /// Keeps what `engine` ran with for the row of `w` over `transport`, which `run` checked and found `made` right:
 /// its container's arguments, its configuration as the engine read it, smeltr's as it was deployed, the lookup files,
-/// and the first records sent and documents made, under `target/engine-speed/published/{pipeline}/{transport}/{engine}`.
+/// the first records sent, the documents they must make, and the first documents made, under
+/// `target/engine-speed/published/{pipeline}/{transport}/{engine}`.
 fn publish(engine: Engine, w: &Workload, run: &str, transport: Transport, made: &[Value]) {
     let from = repo().join("target/engine-speed").join(run);
     let to = published_dir(w, transport, engine);
@@ -1808,6 +1812,9 @@ fn publish(engine: Engine, w: &Workload, run: &str, transport: Transport, made: 
     let lines = |docs: &mut dyn Iterator<Item = Value>| docs.map(|d| d.to_string() + "\n").collect::<String>();
     let sent = lines(&mut (0..SAMPLE as u64).map(|i| transport.from.sent(i, w.records)));
     std::fs::write(to.join("sent.ndjson"), sent).unwrap();
+    // Line for line with `sent.ndjson`: what every engine must make of each record, `null` for one it drops.
+    let mut expected = (0..SAMPLE as u64).map(|i| expected(w, transport.from, i).unwrap_or(Value::Null));
+    std::fs::write(to.join("expected.ndjson"), lines(&mut expected)).unwrap();
     std::fs::write(to.join("made.ndjson"), lines(&mut made.iter().take(SAMPLE).cloned())).unwrap();
 }
 
@@ -3152,5 +3159,25 @@ mod stores {
             let body = response.bytes().await.ok()?.to_vec();
             ok.then_some((body, gzipped))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_record_is_expected_as_sent_when_forwarded_and_as_none_when_dropped() {
+        let forwards = WORKLOADS.iter().find(|w| w.forwards).unwrap();
+        assert_eq!(
+            expected(forwards, In::Kafka, 0),
+            Some(In::Kafka.sent(0, forwards.records))
+        );
+        let json_app = WORKLOADS.iter().find(|w| w.name == "json_app").unwrap();
+        assert!(expected(json_app, In::Kafka, 0).is_some());
+        assert!(
+            (0..100).any(|i| expected(json_app, In::Kafka, i).is_none()),
+            "json_app drops its debug records"
+        );
     }
 }
