@@ -89,12 +89,11 @@ def panel(name, pts, lo, hi, x0, y0):
     path = " ".join(f"{'M' if i == 0 else 'L'}{px(i):.1f},{py(v):.1f}" for i, v in enumerate(ys))
     out.append(f'<path class="line" d="{path}"/>')
     for i, (date, head, b, v) in enumerate(pts):
-        # A move past the noise floor from the log before, against the same basis, shows in its color, and its size grows
-        # with the move.
+        # A move past the noise floor from the log before, against the same basis, shows in its color.
         step = round(v - pts[i - 1][3], 2) if i and pts[i - 1][2] == b else 0
         cls = "dot up" if step > NOISE else "dot down" if step < -NOISE else "dot"
         out.append(
-            f'<circle class="{cls}" cx="{px(i):.1f}" cy="{py(v):.1f}" r="{2 if cls == "dot" else min(6, 3 + 4 * abs(step)):.1f}">'
+            f'<circle class="{cls}" cx="{px(i):.1f}" cy="{py(v):.1f}" r="2.5">'
             f"<title>{escape(name)} {date} {head}: {v:.2f}</title></circle>"
         )
     return out
@@ -116,10 +115,10 @@ def main(md, svg):
         ".bg{fill:#fcfcfb}.title{fill:#0b0b0b;font-size:13px;font-weight:600}.note,.tick{fill:#52514e;font-size:10px}"
         ".grid{stroke:#e4e3df;stroke-width:1}.base{stroke:#8d8c86;stroke-width:1;stroke-dasharray:3 3}"
         ".divide{stroke:#8d8c86;stroke-width:1}"
-        ".line{fill:none;stroke:#77766f;stroke-width:1}.dot{fill:#77766f}.up,.down{stroke:#fcfcfb;stroke-width:2}"
+        ".line{fill:none;stroke:#77766f;stroke-width:1}.dot{fill:#77766f}"
         ".up{fill:#20b04b}.down{fill:#e0342b}",
         "@media (prefers-color-scheme: dark){.bg{fill:#1a1a19}.title{fill:#ffffff}.note,.tick{fill:#c3c2b7}"
-        ".grid{stroke:#33332f}.base{stroke:#8d8c86}.line{stroke:#9b9a93}.dot{fill:#9b9a93}.up,.down{stroke:#1a1a19}"
+        ".grid{stroke:#33332f}.base{stroke:#8d8c86}.line{stroke:#9b9a93}.dot{fill:#9b9a93}"
         ".up{fill:#3fb950}.down{fill:#f85149}}",
         "</style>",
         f'<rect class="bg" width="{width}" height="{height}" rx="6"/>',
