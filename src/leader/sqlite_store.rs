@@ -2838,7 +2838,7 @@ impl Said {
     }
 
     /// The `recorded` line, which marks the request it answers for as recorded. An outcome other than "refused" is
-    /// a success, and said at info.
+    /// a success, and logged at info.
     fn say(self) {
         let Said {
             event,
