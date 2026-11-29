@@ -13,12 +13,8 @@ pub struct OtlpDestinationDto {
     /// The signal it sends. Absent is logs.
     #[serde(default, skip_serializing_if = "is_logs")]
     signal: Signal,
-    /// `"none"` (default) or `"gzip"`.
-    #[serde(default, skip_serializing_if = "CompressionDto::is_default")]
-    pub(crate) compression: CompressionDto,
-    /// When absent, the codec's default level is used (`CompressionDto::levels`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    compression_level: Option<u8>,
+    #[serde(flatten)]
+    compression: RequestCompressionDto,
     /// Header name -> its value, committed to the config repository.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     headers: BTreeMap<String, String>,
@@ -47,7 +43,6 @@ impl DestinationSpec for OtlpDestinationDto {
             address,
             signal: _,
             compression,
-            compression_level,
             headers,
             credentials,
             tls,
@@ -73,8 +68,7 @@ impl DestinationSpec for OtlpDestinationDto {
             },
             errors,
         );
-        check_http_compression(&d.id, compression, errors);
-        check_compression_level(&d.id, *compression, *compression_level, Compressor::Smeltr, errors);
+        compression.check(&d.id, errors);
         // An exporter's per-signal endpoint, as `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` holds one, names its path.
         let signals = [Signal::Logs, Signal::Metrics, Signal::Traces].map(crate::io::otlp::http_path);
         for (field, url) in address.urls() {
@@ -109,7 +103,6 @@ impl DestinationSpec for OtlpDestinationDto {
             address,
             signal,
             compression,
-            compression_level,
             headers,
             credentials,
             tls: _,
@@ -120,7 +113,7 @@ impl DestinationSpec for OtlpDestinationDto {
         } = self;
         DestinationKind::Otlp(OtlpDestinationConfig {
             http: HttpDestinationConfig {
-                compression: compression.to_plan(*compression_level, Compressor::Smeltr),
+                gzip: compression.gzip(),
                 headers: headers.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
                 credentials: credentials.iter().map(|(k, r)| (k.clone(), to_secret_ref(r))).collect(),
                 ..to_http_core(address.to_address(), in_flight, max_request_bytes.0, *buffer_bytes)

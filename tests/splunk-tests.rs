@@ -34,6 +34,7 @@ fn config(url: &str, acknowledgement: Acknowledgement) -> SplunkHecDestinationCo
         host: None,
         endpoint: Endpoint::Event,
         acknowledgement,
+        gzip: None,
         in_flight: 1,
         max_request_bytes: 1024 * 1024,
     }

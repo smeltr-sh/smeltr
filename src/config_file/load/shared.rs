@@ -2915,7 +2915,7 @@ pub(super) fn to_http_core(
         body: RequestBody::default(),
         payload: Payload::Record,
         newlines: Newlines::Escape,
-        compression: crate::io::settings::Compression::None,
+        gzip: None,
         headers: Vec::new(),
         credentials: Vec::new(),
         in_flight: in_flight.start(affords(buffer_bytes, max_request_bytes)),
@@ -2947,12 +2947,29 @@ pub(super) fn check_compression_level(
     }
 }
 
-/// An HTTP request is sent as none or gzip.
-pub(super) fn check_http_compression(id: &str, compression: &CompressionDto, errors: &mut ItemErrors<'_>) {
-    if !matches!(compression, CompressionDto::None | CompressionDto::Gzip) {
-        errors.at("compression").push(format!(
-            "destination {id:?} compresses with {compression:?}; set compression to none or gzip"
-        ));
+impl RequestCompressionDto {
+    /// Refuses a codec other than none or gzip, and a level gzip does not take.
+    pub(super) fn check(&self, id: &str, errors: &mut ItemErrors<'_>) {
+        let Self {
+            compression,
+            compression_level,
+        } = self;
+        if !matches!(compression, CompressionDto::None | CompressionDto::Gzip) {
+            errors.at("compression").push(format!(
+                "destination {id:?} compresses with {compression:?}; set compression to none or gzip"
+            ));
+        }
+        check_compression_level(id, *compression, *compression_level, Compressor::Smeltr, errors);
+    }
+
+    /// The gzip level each request is sent at, or `None` to send it plain. [`Self::check`] has passed.
+    pub(super) fn gzip(&self) -> Option<crate::io::settings::IgzipLevel> {
+        use crate::io::settings::{Compression, GzipLevel};
+        match self.compression.to_plan(self.compression_level, Compressor::Smeltr) {
+            Compression::Gzip(GzipLevel::Igzip(level)) => Some(level),
+            Compression::None => None,
+            other => unreachable!("check refused a request compressed with {other:?}"),
+        }
     }
 }
 

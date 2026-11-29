@@ -26,6 +26,8 @@ pub struct ElasticsearchDestinationDto {
     /// The row field holding the document's `_id`. Omitted, it is `__destination.id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     id_field: Option<String>,
+    #[serde(flatten)]
+    compression: RequestCompressionDto,
     #[serde(default, skip_serializing_if = "InFlight::is_default")]
     pub(crate) in_flight: InFlight,
     #[serde(default, skip_serializing_if = "BulkBytes::is_default")]
@@ -63,6 +65,7 @@ impl DestinationSpec for ElasticsearchDestinationDto {
             username,
             password,
             id_field,
+            compression,
             ..
         } = self;
         check_elastic_sign_in(&d.id, auth, username, password, errors);
@@ -99,6 +102,7 @@ impl DestinationSpec for ElasticsearchDestinationDto {
             },
             errors,
         );
+        compression.check(&d.id, errors);
         if blank(default_index) {
             errors
                 .at("defaultIndex")
@@ -117,6 +121,7 @@ impl DestinationSpec for ElasticsearchDestinationDto {
             password,
             action,
             id_field,
+            compression,
             in_flight,
             max_bulk_bytes,
             buffer_bytes,
@@ -135,6 +140,7 @@ impl DestinationSpec for ElasticsearchDestinationDto {
             }),
             address: address.to_address(),
             default_index: default_index.clone(),
+            gzip: compression.gzip(),
             auth: auth.as_ref().map(to_secret_ref),
             // Validation refused a username without a password, and a password without a username.
             basic: username.clone().zip(password.as_ref().map(to_secret_ref)),

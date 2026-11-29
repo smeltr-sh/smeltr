@@ -96,7 +96,7 @@ impl SourceSpec for SftpSourceDto {
     }
 
     fn encoding(&self) -> Encoding {
-        Encoding::for_label(&self.encoding.0).unwrap_or_default()
+        self.encoding.encoding()
     }
 
     fn framing(&self) -> Option<&FramingSettingsDto> {

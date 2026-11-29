@@ -51,6 +51,7 @@ fn config(s: &live::Splunk, acknowledgement: Acknowledgement) -> SplunkHecDestin
         host: None,
         endpoint: Endpoint::Event,
         acknowledgement,
+        gzip: None,
         in_flight: 2,
         max_request_bytes: 1024 * 1024,
     }

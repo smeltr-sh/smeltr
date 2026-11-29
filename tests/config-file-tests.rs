@@ -1549,6 +1549,7 @@ fn a_missing_credential_environment_variable_is_refused_at_construction() {
         )),
         basic: None,
         action: Default::default(),
+        gzip: None,
         id_field: None,
         in_flight: 4,
         max_bulk_bytes: 5 * 1024 * 1024,
@@ -2455,6 +2456,48 @@ fn a_minimal_splunk_hec_destination_loads_with_the_defaults() {
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
 }
 
+/// Elasticsearch and Splunk HEC take the HTTP destination's compression: none unless set, gzip at a level, no other
+/// codec.
+#[test]
+fn elasticsearch_and_splunk_hec_compress_with_gzip_alone() {
+    use smeltr::io::settings::{DestinationKind, IgzipLevel};
+
+    let es = |extra: &str| {
+        cfg(
+            &elastic_out(extra),
+            EMPTY_PIPELINE,
+            r#"{"id":"r","source":"s","pipeline":"p","deliver":[{"to":["out"]}]}"#,
+        )
+    };
+    let gzip = |json: &str| match &load_str(json).expect("must load").topology.destinations[0].kind {
+        DestinationKind::Elasticsearch(e) => e.gzip,
+        DestinationKind::SplunkHec(h) => h.gzip,
+        other => panic!("expected Elasticsearch or Splunk HEC, got {other:?}"),
+    };
+    let configs: [&dyn Fn(&str) -> String; 2] = [&es, &hec_config];
+    for config in configs {
+        // At the current version, which no upgrade step brings a level into range for.
+        let config = |extra: &str| {
+            let current = format!(r#""version":{}"#, smeltr::config_file::CURRENT_VERSION);
+            config(extra).replacen(r#""version":1"#, &current, 1)
+        };
+        assert_eq!(gzip(&config("")), None);
+        assert_eq!(gzip(&config(r#","compression":"gzip""#)), IgzipLevel::new(1));
+        assert_eq!(
+            gzip(&config(r#","compression":"gzip","compressionLevel":3"#)),
+            IgzipLevel::new(3)
+        );
+        for (extra, says) in [
+            (r#","compression":"zstd""#, "none or gzip"),
+            (r#","compression":"gzip","compressionLevel":4"#, "gzip takes levels"),
+            (r#","compressionLevel":3"#, "does not take"),
+        ] {
+            let e = refusal(&config(extra));
+            assert!(e.contains(says), "{extra}: {e}");
+        }
+    }
+}
+
 /// The token is named, never valued, and it is one of the secrets the bundle needs.
 #[test]
 fn a_splunk_hec_token_is_listed_as_a_secret() {
@@ -2529,7 +2572,7 @@ fn http_config(url: &str, extra: &str) -> String {
 /// An HTTP destination needs only its URL: the rows go as NDJSON records, uncompressed, with no headers of its own.
 #[test]
 fn a_minimal_http_destination_loads_with_the_defaults() {
-    use smeltr::io::settings::{Compression, RequestBody};
+    use smeltr::io::settings::RequestBody;
 
     let json = http_config("https://intake.example/v1/logs", "");
     let system = load_str(&json).expect("must load");
@@ -2538,7 +2581,7 @@ fn a_minimal_http_destination_loads_with_the_defaults() {
     assert_eq!(h.address.url, "https://intake.example/v1/logs");
     assert_eq!(h.body, RequestBody::Lines);
     assert_eq!(h.payload, smeltr::plan::config::Payload::Record);
-    assert_eq!(h.compression, Compression::None);
+    assert_eq!(h.gzip, None);
     assert!(h.headers.is_empty() && h.credentials.is_empty());
     assert_eq!(h.max_request_bytes, 4 * 1024 * 1024);
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
@@ -6155,6 +6198,29 @@ fn a_syslog_receiver_declares_its_encoding() {
         "encoding",
         "not a name smeltr knows"
     ));
+}
+
+/// An HTTP receiver and an HTTP API source detect each record's text encoding unless they declare one, as every source
+/// whose bytes may be any text does.
+#[test]
+fn the_http_sources_declare_their_encoding() {
+    use smeltr::format::encoding::Encoding;
+    let encoding = |json: &str| load_str(json).expect("must load").topology.sources[0].encoding;
+    let receiver = |extra: &str| http_receiver_config(8088, &format!("{RECEIVER_TOKEN}{extra}"));
+    let api = |extra: &str| http_api_config("https://api.example.com/events", extra);
+    for config in [&receiver as &dyn Fn(&str) -> String, &api] {
+        assert_eq!(encoding(&config("")), Encoding::Auto);
+        assert_eq!(
+            encoding(&config(r#","encoding":"windows-1252""#)),
+            Encoding::for_label("windows-1252").unwrap()
+        );
+        assert_eq!(encoding(&config(r#","encoding":"none""#)), Encoding::None);
+        assert!(refused_at(
+            &config(r#","encoding":"klingon""#),
+            "encoding",
+            "not a name smeltr knows"
+        ));
+    }
 }
 
 /// A syslog receiver may take UDP, and writes it back as given; it writes no transport for TCP, as absent is TCP.
