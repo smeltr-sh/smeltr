@@ -37,6 +37,7 @@ use smeltr::leader::sessions::{Due, Grant};
 use smeltr::leader::store::{Actor, OidcSignIn, SecretSave, Store, StoreError};
 use smeltr::leader::{accounts, blocking};
 
+use crate::accounts_api::unprintable;
 use crate::gate::{Auth, store_unavailable_because};
 
 pub const ENABLED_KEY: &str = "oidc.enabled";
@@ -817,13 +818,6 @@ fn fit_login(claims: &oidc::Claims) -> Option<String> {
         .find(|s| !s.is_empty())
 }
 
-/// A character that shows nothing of its own: a control, or one that only steers how the text around it is laid
-/// out. A right-to-left override in a provider's name would make the roster show something other than it holds.
-fn unprintable(c: char) -> bool {
-    c.is_control()
-        || matches!(c, '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}')
-}
-
 /// Text a caller chose, short enough for a log line or an audit row.
 fn bounded(text: &str) -> String {
     const MOST: usize = 64;
@@ -1053,6 +1047,7 @@ mod tests {
         assert_eq!(fit_display_name("  ", "00u1abc"), "00u1abc");
         assert_eq!(fit_display_name("", "\n"), "OIDC user");
         assert_eq!(fit_display_name(&"é".repeat(200), "s").chars().count(), 128);
+        assert_eq!(fit_display_name("Ada\u{202E}\u{200B}Lovelace", "s"), "Ada Lovelace");
     }
 
     fn claims(email: Option<&str>, preferred_username: Option<&str>) -> oidc::Claims {
