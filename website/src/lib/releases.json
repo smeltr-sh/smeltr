@@ -285,6 +285,10 @@
           {
             "text": "An object source reading Avro files now keeps a file's schema only until that file's records are delivered, so reading many files with different schemas no longer grows memory.",
             "prs": [1027]
+          },
+          {
+            "text": "`smeltr_rows_salvaged_total` counts only the records a dead-letter destination took. Before, a record it refused was counted as both salvaged and lost.",
+            "prs": [1137]
           }
         ]
       },

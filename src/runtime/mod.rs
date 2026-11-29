@@ -14,10 +14,7 @@ use std::time::Duration;
 use crate::core::buffer::{self, BufferPool, MemoryBudget};
 use crate::core::id::{DestId, SourceId};
 use crate::core::time::DateTime;
-use crate::io::{
-    BatchCompletion, BatchId, Destination, Dispatched, HeldRefusal, IoError, OwnedRecord, Rejection, Source,
-    SourceRecord,
-};
+use crate::io::{BatchId, OwnedRecord, Source, SourceRecord};
 use crate::memory_bank::{MemoryGrant, TooLarge};
 use crate::metrics::MetricsHandle;
 use crate::plan::config::Answer;
@@ -134,68 +131,6 @@ pub const MAX_IN_FLIGHT: usize = 4;
 /// fills must see the reader reach that much.
 pub const TRACKED_BYTES: usize = 1024;
 
-/// Where transform hands one destination a batch's delivery unit: room for it is taken first, and the delivery unit
-/// goes with it. In a worker, the destination's egress queue ([`egress::EgressHandle`]); any [`Destination`] is one
-/// too, sent to directly and holding nothing.
-pub trait DeliveryQueue: Send {
-    /// Room for a delivery unit of `rows`, taken now, or `None` while there is none: the rows wait for room and are
-    /// asked for again once room is given back. `TooLarge` is a delivery unit that could never fit: the caller hands
-    /// it over in parts that do.
-    fn try_take(&self, rows: &[OwnedRecord]) -> Result<Option<MemoryGrant>, TooLarge>;
-
-    /// Hand over `batch`'s rows with the room taken for them. As [`Destination::send`].
-    fn send(
-        &mut self,
-        batch: BatchId,
-        rows: Vec<OwnedRecord>,
-        room: MemoryGrant,
-    ) -> Result<(Dispatched, Vec<Rejection>), IoError>;
-
-    /// As [`Destination::poll_completions`].
-    fn poll_completions(&mut self) -> Result<Vec<BatchCompletion>, IoError>;
-
-    /// As [`Destination::take_held`].
-    fn take_held(&mut self) -> Vec<HeldRefusal>;
-
-    /// As [`Destination::flush`].
-    fn flush(&mut self) -> Result<(), IoError>;
-
-    /// How long a batch may wait for room before the wait is a stall, reported as a block. Asked only of a delivery
-    /// queue that had no room.
-    fn stall_after(&self) -> std::time::Duration;
-}
-
-impl<D: Destination> DeliveryQueue for D {
-    fn try_take(&self, _rows: &[OwnedRecord]) -> Result<Option<MemoryGrant>, TooLarge> {
-        Ok(Some(MemoryGrant::nothing()))
-    }
-
-    fn send(
-        &mut self,
-        batch: BatchId,
-        rows: Vec<OwnedRecord>,
-        _room: MemoryGrant,
-    ) -> Result<(Dispatched, Vec<Rejection>), IoError> {
-        Destination::send(self, batch, std::borrow::Cow::Owned(rows))
-    }
-
-    fn poll_completions(&mut self) -> Result<Vec<BatchCompletion>, IoError> {
-        Destination::poll_completions(self)
-    }
-
-    fn take_held(&mut self) -> Vec<HeldRefusal> {
-        Destination::take_held(self)
-    }
-
-    fn flush(&mut self) -> Result<(), IoError> {
-        Destination::flush(self)
-    }
-
-    fn stall_after(&self) -> std::time::Duration {
-        std::time::Duration::MAX
-    }
-}
-
 /// A destination a route's `deliver` rules (bit `id` of a row's mask) can send rows to. Carries the per-destination
 /// config `place_rows` needs, because it has the target in hand and not the topology.
 pub struct DestinationTarget {
@@ -203,7 +138,7 @@ pub struct DestinationTarget {
     /// The author's name for it. Free text such as a block reason is never resolved to names on its way to the
     /// leader, so this is what the runtime writes there.
     pub name: String,
-    pub destination: Box<dyn DeliveryQueue>,
+    pub destination: egress::EgressHandle,
     /// `DestinationConfig::on_reject`.
     pub on_reject: Answer,
     /// The `__destination` field that places a row in it, if it reads one.

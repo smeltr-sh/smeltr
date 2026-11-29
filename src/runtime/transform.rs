@@ -411,7 +411,7 @@ impl Transform {
                 };
                 let count = these.len() as u64;
                 match self.destinations[i].destination.send(id, these, grant) {
-                    Ok((dispatched, refused)) => self.handed(lane, id, dest_id, dispatched, refused),
+                    Ok(dispatched) => self.handed(lane, id, dest_id, dispatched),
                     Err(e) => {
                         let dest_label = dest_id.to_string();
                         self.metrics.incr(
@@ -439,21 +439,13 @@ impl Transform {
         Ok(HandOff::Delivered(outcomes))
     }
 
-    /// `dest` took its delivery unit of `batch`. In flight, it is owed until its completion. Refusals it answered with
-    /// at once are a delivery unit of their own, answered now by its answer to `Refused`; a destination that finished
-    /// inside `send` answers for all of them there, and nothing will report it later.
-    fn handed(&mut self, lane: usize, batch: BatchId, dest: DestId, dispatched: Dispatched, refused: Vec<Rejection>) {
+    /// `dest` took a delivery unit of `batch`, for which it owes an answer until its completion comes back. One with
+    /// no rows is complete at once.
+    fn handed(&mut self, lane: usize, batch: BatchId, dest: DestId, dispatched: Dispatched) {
         // Recorded before anything can report it: `collect_completions` has only the batch id to go on.
-        if dispatched == Dispatched::InFlight {
-            self.owe(lane, batch, dest);
-        } else {
-            let dest_label = dest.to_string();
-            self.metrics
-                .incr("smeltr_flushes_total", &[("destination", dest_label.as_str())], 1);
-        }
-        if dispatched == Dispatched::Complete || !refused.is_empty() {
-            self.owe(lane, batch, dest);
-            self.answer_refusals(lane, batch, dest, refused);
+        self.owe(lane, batch, dest);
+        if dispatched == Dispatched::Complete {
+            self.settle(lane, batch, dest);
         }
     }
 
@@ -756,14 +748,12 @@ impl Transform {
                 }
             };
             match handle.send(s.batch, rows, grant) {
-                Ok((dispatched, refused)) => {
+                Ok(dispatched) => {
                     reports.send(Report::Owes {
                         batch: s.batch,
                         dest: dlq,
                     });
-                    let refused_rows: u64 = refused.iter().map(Rejection::rows).sum();
-                    self.note_salvaged(dlq, offered - refused_rows);
-                    self.handed(s.lane, s.batch, dlq, dispatched, refused);
+                    self.handed(s.lane, s.batch, dlq, dispatched);
                 }
                 Err(_) => still.push(dlq),
             }
@@ -1622,17 +1612,6 @@ impl Transform {
     fn kept(&self, dest: DestId) -> Vec<Payload> {
         self.topology
             .kept(dest, self.topology.dlq_of.get(&dest).into_iter().flatten())
-    }
-
-    /// Rows handed to `dlq` in salvage and taken. Counted at once: they are handed over under their own delivery unit,
-    /// which nothing will run again.
-    fn note_salvaged(&self, dlq: DestId, saved: u64) {
-        if saved == 0 {
-            return;
-        }
-        let label = dlq.to_string();
-        self.metrics
-            .incr("smeltr_rows_salvaged_total", &[("destination", label.as_str())], saved);
     }
 
     /// Rows `dest` refused with nowhere left to send them.
