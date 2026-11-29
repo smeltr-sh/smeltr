@@ -1282,9 +1282,7 @@ impl EgressHandle {
         }
         Ok(out)
     }
-}
 
-impl EgressHandle {
     /// Room for a delivery unit of `bytes`, taken now, or `None` while there is none: the rows wait for room, which is
     /// asked for again once it is given back. `TooLarge` is a delivery unit that could never fit: the caller hands
     /// it over in parts that do.
@@ -1292,13 +1290,9 @@ impl EgressHandle {
         self.queue.try_take(bytes)
     }
 
-    /// Queue `batch`'s rows, with the room taken for them, as one delivery unit. `Complete` is a batch with no rows,
-    /// which stays off the queue; everything else is in flight until its completion comes back, which carries any
-    /// refusals.
-    pub fn send(&mut self, batch: BatchId, rows: Vec<OwnedRecord>, room: MemoryGrant) -> Result<Dispatched, IoError> {
-        if rows.is_empty() {
-            return Ok(Dispatched::Complete);
-        }
+    /// Queue `batch`'s rows, with the room taken for them, as one delivery unit. The delivery unit is in flight until
+    /// its completion comes back, which carries any refusals.
+    pub fn send(&mut self, batch: BatchId, rows: Vec<OwnedRecord>, room: MemoryGrant) -> Result<(), IoError> {
         let delivery_unit = DeliveryUnit {
             reader: self.reader,
             batch,
@@ -1309,10 +1303,7 @@ impl EgressHandle {
             carried: Vec::new(),
             retry: None,
         };
-        match self.queue.offer(delivery_unit) {
-            Ok(()) => Ok(Dispatched::InFlight),
-            Err(Refused::Closed) => Err(IoError::transient("destination is shutting down")),
-        }
+        (self.queue.offer(delivery_unit)).map_err(|Refused::Closed| IoError::transient("destination is shutting down"))
     }
 
     /// How long a batch may wait for room before the wait is a stall, reported as a block.
