@@ -177,9 +177,9 @@ impl RecordCost {
     }
 }
 
-/// Why a lent destination could not borrow what a record costs.
+/// Why a lent destination could not borrow what it asked for.
 enum Unlent {
-    /// More than its lender could ever lend: the record is too large for it.
+    /// More than its lender could ever lend.
     TooLarge(crate::memory_bank::TooLarge),
     /// Nothing it queued was delivered and gave room back for all of `stallAfterSecs`.
     NotDraining(IoError),
@@ -1654,8 +1654,8 @@ impl KafkaDestination {
         }
     }
 
-    /// Borrow what one record costs from its lender, waiting as `produce` waits on a full queue, while the records
-    /// queued before it are delivered and give theirs back. The bytes borrowed: none without a lender.
+    /// Borrow `bytes` from its lender, waiting as `produce` waits on a full queue, while the records queued before
+    /// are delivered and give theirs back. The bytes borrowed: none without a lender.
     fn borrow(&mut self, bytes: usize) -> Result<usize, Unlent> {
         let Some(lender) = self.lender.clone() else {
             return Ok(0);
