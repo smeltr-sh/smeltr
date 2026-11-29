@@ -41,7 +41,7 @@ fn bootstrapping_and_recovering_raise_no_event_carrying_the_password() {
     for action in ["bootstrap", "recover"] {
         assert!(
             recorded.iter().any(|line| line.contains(&format!("\"{action}\""))),
-            "no {action} was said:\n{said}"
+            "no {action} was logged:\n{said}"
         );
     }
 }

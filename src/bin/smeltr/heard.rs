@@ -20,7 +20,7 @@ pub(crate) struct Recorded {
 pub(crate) struct Heard(Arc<Mutex<Vec<Recorded>>>);
 
 impl Heard {
-    /// Runs `f` on a runtime whose every thread, and this one, tells this what is said.
+    /// Runs `f` on a runtime whose threads, and this one, report each security event they log to this.
     pub(crate) fn run<T>(&self, runtime: tokio::runtime::Builder, f: impl FnOnce(&tokio::runtime::Runtime) -> T) -> T {
         let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(Catch(self.0.clone())));
         let on_each = dispatch.clone();

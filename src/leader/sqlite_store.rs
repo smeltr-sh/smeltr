@@ -466,7 +466,7 @@ pub(crate) const STEPS: &[&str] = &[
      UPDATE agent_turns SET turn = json_remove(turn, '$.Answered.summary')
       WHERE json_type(turn, '$.Answered.summary') IS NOT NULL;
      DROP TABLE summaries;",
-    // 20 -- a security event is a log line, said once its write commits (`Store::record_security_event`), so the
+    // 20 -- a security event is a log line, logged once its write commits (`Store::record_security_event`), so the
     // table that kept them goes, and nothing a caller who is not signed in does makes the store grow. Breaking: an
     // older build writes every security event into the table.
     "DROP TABLE security_events;",
@@ -2838,7 +2838,7 @@ impl Said {
     }
 
     /// The `recorded` line, which marks the request it answers for as recorded. An outcome other than "refused" is
-    /// a success, some of which keep their detail there.
+    /// a success, and said at info.
     fn say(self) {
         let Said {
             event,
@@ -4514,7 +4514,7 @@ mod tests {
             recorded
                 .iter()
                 .any(|(action, _, outcome)| action == "session-timeouts" && outcome.contains("900")),
-            "the settings landed with nobody said to have made them: {recorded:?}"
+            "the settings changed, and no security event names who made them: {recorded:?}"
         );
     }
 
@@ -5373,7 +5373,7 @@ mod tests {
         assert_eq!(roles, r#"["kept","administrator"]"#);
     }
 
-    /// Step 20 drops the security events a store before it kept, and an older build can no longer use it.
+    /// Step 20 drops the table of security events that an earlier store kept, and an older build can no longer use the store.
     #[test]
     fn the_security_events_step_drops_the_table_and_is_breaking() {
         assert!(!super::super::steps::is_additive(STEPS[19]));

@@ -5618,7 +5618,7 @@ mod authority_delivery_tests {
         assert_eq!(authority_to_hand(&data_dir, &[], false), None);
     }
 
-    /// A cutover nobody pressed for, on the deadline, is said as the system's.
+    /// A cutover nobody pressed for, made on its deadline, is logged as the system's doing.
     #[test]
     fn a_cutover_on_the_deadline_is_recorded_as_the_systems() {
         let data_dir = a_leader_with_an_authority("cut-over-recorded");

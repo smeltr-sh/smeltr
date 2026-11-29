@@ -47,7 +47,7 @@
             "prs": [1100, 0]
           },
           {
-            "text": "Scripts that read `GET /api/security-events`: the route is gone, and the leader no longer stores security events. Each is now a line in the leader's logs, of class `api` and type `recorded`, with who did it, what they did, to what and the outcome as fields. Read them on the Logs page or with `GET /api/logs?class=api&type=recorded`. To keep them longer than the leader keeps its logs, collect the leader's console. The security events stored before the upgrade are deleted.",
+            "text": "Scripts that read `GET /api/security-events`: the route is gone. The leader no longer stores security events, and deletes those it stored when it upgrades. To keep them, read `GET /api/security-events` before you upgrade. Each new one is a line in the leader's logs, of class `api` and type `recorded`, with who did it, what they did, to what and the outcome as fields. Read them on the Logs page or with `GET /api/logs?class=api&type=recorded`. To keep them longer than the leader keeps its logs, collect the leader's console output.",
             "prs": [0]
           },
           {

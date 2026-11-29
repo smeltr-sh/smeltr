@@ -13,10 +13,10 @@ in-memory registry assembled from heartbeats, and the GUI. One leader owns a
 data directory: a second started on it is refused, and the refusal names the
 directory and says to stop the other leader or give this one a directory of
 its own. What somebody did to an account, a role, a setting, a secret or an
-enrollment code is a security event: a line in the leader's logs, said once
+enrollment code is a security event: a line in the leader's logs, logged once
 its write commits ([observability.md](observability.md)). The leader keeps it
 as long as it keeps those logs, and whoever must keep it longer collects the
-leader's console. It validates people, distributes commits, previews changes over
+leader's console output. It validates people, distributes commits, previews changes over
 captured data and shows the fleet. It keeps each person's conversations with their AI agent, and
 deletes one nobody has added to for the days an administrator sets. What the model is sent of a conversation stays
 bounded: past a size, a summary stands in for its older turns, written by the provider where it can and by the
