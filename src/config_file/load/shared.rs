@@ -735,14 +735,7 @@ pub(super) fn kafka_keys(props: &KafkaPropsDto) -> impl Iterator<Item = (&'stati
 }
 
 /// Checks one Kafka client's operator-supplied properties.
-/// `producer` is the delivery of a destination's producer, which its properties are checked against. A source's
-/// consumer passes none.
-pub(super) fn validate_kafka_props(
-    dto: &KafkaPropsDto,
-    what: &str,
-    producer: Option<KafkaDelivery>,
-    errors: &mut ItemErrors<'_>,
-) {
+pub(super) fn validate_kafka_props(dto: &KafkaPropsDto, what: &str, errors: &mut ItemErrors<'_>) {
     for (map, key) in kafka_keys(dto) {
         if let Some((_, why)) = RESERVED_KAFKA_PROPS.iter().find(|(k, _)| k == key) {
             errors.at(map).push(format!(
@@ -802,15 +795,6 @@ pub(super) fn validate_kafka_props(
     };
     let mut refused = Vec::new();
     crate::io::kafka::validate_literal_props(&remaining, what, &mut refused);
-    // Only after each property has passed its own check, which would otherwise refuse it again here.
-    if let Some(delivery) = producer
-        && refused.is_empty()
-        && let Some(reason) = crate::io::kafka::producer_refusal(&remaining, delivery)
-    {
-        refused.push(format!(
-            "{what} sets properties librdkafka will not build a producer with: {reason}"
-        ));
-    }
     for message in refused {
         errors.at("properties").push(message);
     }
