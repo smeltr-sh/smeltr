@@ -17,7 +17,7 @@ use prost::Message as _;
 
 use super::hec::Filed;
 use crate::core::variant;
-use crate::plan::topology::Signal;
+use crate::plan::fields::Signal;
 
 pub mod export;
 mod json;
@@ -692,7 +692,7 @@ mod testing {
     /// A row as JSON, each field under its name's keys, leaving out its nulls: a time an integer of microseconds, and a
     /// variant as [`shown`].
     pub(crate) fn row_json(signal: Signal, row: &Row) -> Value {
-        let meta = crate::plan::topology::SourceMeta::otlp(signal);
+        let meta = crate::plan::fields::SourceMeta::otlp(signal);
         assert_eq!(
             row.0.len(),
             meta.record().len(),

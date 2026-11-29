@@ -24,11 +24,13 @@ use mysql_async::prelude::Queryable as _;
 use smeltr::core::column::DataType;
 use smeltr::io::mysql::{MySqlConnection, MySqlDriver};
 use smeltr::io::postgres::{PostgresConnection, PostgresDriver};
+use smeltr::io::secrets::HeldSecrets;
+use smeltr::io::settings::SecretRef;
 use smeltr::io::sql::{Dialect, Query};
 use smeltr::io::sql_source::{Encrypted, Mode, Position, SqlSource, SqlSourceConfig, Start};
 use smeltr::io::values::Value;
 use smeltr::io::{CommitMap, Progress, Source, SourceRecord, TopicPartition};
-use smeltr::plan::topology::{HeldSecrets, SecretRef, SourceMeta};
+use smeltr::plan::fields::SourceMeta;
 
 const OWNER: &str = "smeltr";
 const READER: &str = "smeltr_reader";

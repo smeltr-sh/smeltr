@@ -7,8 +7,9 @@ use arrow_array::{ArrayRef, BooleanArray, Int64Array, RecordBatch, StringArray, 
 use arrow_schema::{DataType as Arrow, Field};
 
 use super::*;
+use crate::io::settings::SecretRef;
 use crate::io::{RecordChunk, SourceRecord};
-use crate::plan::topology::{SecretRef, SourceMeta};
+use crate::plan::fields::SourceMeta;
 
 /// The integration tests' fake registry.
 #[allow(dead_code)]
@@ -687,4 +688,25 @@ fn a_read_names_the_schema_its_last_payload_that_read_was_read_with() {
         "id",
         "a row that does not read names no schema"
     );
+}
+
+/// An Avro block is compressed on its encoder's thread when it is taken, so its codec counts once for each encoder and
+/// never for a file, however many are open.
+#[test]
+fn an_avro_codec_counts_once_for_each_encoder() {
+    use crate::io::files::FileFormat;
+    let record = crate::io::parquet::Schema::new(&DataType::Struct(vec![("a".into(), DataType::Str)], false)).unwrap();
+    let format = super::container::AvroFormat::new(vec![record], crate::io::settings::Compression::Zstd(3)).unwrap();
+    let codecs = format.codec_bytes();
+    assert_eq!(codecs.file, 0);
+    assert_eq!(
+        codecs.encoder,
+        crate::io::files::stream_codec_bytes(crate::io::settings::Compression::Zstd(3))
+    );
+    let partition = crate::io::files::Partition {
+        part: 0,
+        path: Vec::new(),
+        values: Vec::new(),
+    };
+    assert_eq!(format.open(&partition).codec_bytes(), 0);
 }

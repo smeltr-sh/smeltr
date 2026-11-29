@@ -9,7 +9,7 @@ use smeltr::core::column::DataType;
 use smeltr::core::error::ExceptionKind;
 use smeltr::plan::config::{FunctionKind, Step};
 
-use smeltr::plan::topology::SourceMeta;
+use smeltr::plan::fields::SourceMeta;
 
 use crate::harness;
 use harness::*;

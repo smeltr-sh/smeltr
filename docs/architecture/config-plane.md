@@ -232,8 +232,8 @@ Every worker of a group runs one bundle, so what must differ between them is
 the worker's to set, never the bundle's: its id, and the availability zone and
 listen address its startup settings name. A connector that can prefer what sits
 in its own zone is told the zone when it is built; a Kafka consumer names it as
-its rack. An Elasticsearch, Splunk HEC or HTTP POST destination may name an
-address per zone, and a worker sends to its own zone's, or to the destination's
+its rack. An Elasticsearch, Splunk HEC, HTTP POST, OTLP or Prometheus
+destination may name an address per zone, and a worker sends to its own zone's, or to the destination's
 URL when its zone has none. An Elasticsearch destination that sniffs learns the
 cluster's nodes from that address and sends to those in its zone first, by the
 node attribute it names; while the nodes cannot be learned it sends to the

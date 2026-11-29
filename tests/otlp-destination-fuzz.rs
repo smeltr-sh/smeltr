@@ -11,7 +11,7 @@
 //! and the second receiver.
 
 use smeltr::core::id::DestId;
-use smeltr::plan::topology::{GzipLevel, IgzipLevel};
+use smeltr::io::settings::{GzipLevel, IgzipLevel};
 use smeltr::sync::Mutex;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -26,14 +26,14 @@ use smeltr::io::http::{
 };
 use smeltr::io::otlp::Encoding;
 use smeltr::io::otlp::export::Otlp;
+use smeltr::io::secrets::HeldSecrets;
+use smeltr::io::settings::{Compression, DestinationKind, HttpDestinationConfig, OtlpDestinationConfig};
 use smeltr::io::{IoError, OwnedRecord, Rejection, Source, SourceRecord, http_post};
 use smeltr::plan::config::Payload;
-use smeltr::plan::topology::{
-    Compression, DestinationKind, HeldSecrets, HttpDestinationConfig, OtlpDestinationConfig, Signal,
-};
+use smeltr::plan::fields::Signal;
 
 use crate::certs;
-use crate::harness::destination::send_and_wait;
+use crate::harness::destination::{self, send_and_wait};
 use crate::harness::docker::{Container, Scratch, container_logs, share};
 use crate::harness::fuzz::{self, Coverage, Rng};
 use crate::harness::http::gunzip;
@@ -161,7 +161,7 @@ fn size(rng: &mut Rng) -> Value {
 
 /// A system with one OTLP destination of random settings, and the settings it sets. Half the systems take every
 /// setting from values the check passes, so valid ones are reached as often as refused ones.
-fn random_system(rng: &mut Rng, authority: &str) -> (String, Vec<String>) {
+fn random_system(rng: &mut Rng, authority: &str) -> (String, Vec<String>, Taken) {
     let wild = rng.chance(2);
     // Whether this setting may be anything at all.
     let loose = |rng: &mut Rng| wild && rng.chance(2);
@@ -174,6 +174,36 @@ fn random_system(rng: &mut Rng, authority: &str) -> (String, Vec<String>) {
         }
     } else {
         d.insert("url".into(), json!(rng.pick(&URLS[..2])));
+    }
+    // Each zone's address is checked as `url` is, and a worker takes its own: the drawn `url` is where rows go.
+    let mut taken = Taken::default();
+    if rng.chance(3) {
+        if loose(rng) {
+            if rng.chance(2) {
+                destination::break_zones(rng, &mut d);
+            } else {
+                let zones = any(
+                    rng,
+                    vec![
+                        json!({"us-east-1a": "https://collector.example/v1/logs/"}),
+                        json!({"us-east-1a": "ftp://collector.example"}),
+                        json!({"us-east-1a": 3}),
+                        json!(["us-east-1a"]),
+                    ],
+                );
+                d.insert("zoneUrls".into(), zones);
+            }
+        } else if let Some(url) = d.get("url").and_then(Value::as_str).map(str::to_string) {
+            let mut drawn = destination::Reached::default();
+            let zone = destination::draw_zones(rng, &mut drawn, &mut d);
+            taken = Taken {
+                zone,
+                url: Some(url),
+                drawn: ["own", "other", "noZone"]
+                    .into_iter()
+                    .find(|outcome| drawn.reached(&format!("zoneUrls.{outcome}"))),
+            };
+        }
     }
     if rng.chance(2) {
         let signal = if loose(rng) {
@@ -315,7 +345,21 @@ fn random_system(rng: &mut Rng, authority: &str) -> (String, Vec<String>) {
         "pipelines": [{"id": "p", "name": "p", "steps": []}],
         "routes": [{"id": "r", "source": "s", "pipeline": "p", "deliver": [{"to": ["collector"]}]}],
     });
-    (system.to_string(), set)
+    if let Some(outcome) = taken.drawn {
+        set.push(format!("zoneUrls {outcome}"));
+    }
+    (system.to_string(), set, taken)
+}
+
+/// The zone of the worker that runs a drawn destination, and the address it must send to there.
+#[derive(Default)]
+struct Taken {
+    zone: Option<&'static str>,
+    /// The address the worker must send to: the drawn `url`, which `draw_zones` may move to the worker's own zone
+    /// in `zoneUrls`. `None` where no `zoneUrls` were drawn.
+    url: Option<String>,
+    /// Which way the worker's zone was drawn: `own`, `other` or `noZone` (`destination::draw_zones`).
+    drawn: Option<&'static str>,
 }
 
 /// How far a bundle's settings got.
@@ -342,7 +386,7 @@ fn sample(signal: Signal) -> &'static [u8] {
 
 /// Checks `json` as a save does and, where it passes, loads it, builds its destination and its transport, and
 /// delivers one row through the destination to a service that takes it.
-fn settle(json: &str, secrets: &HeldSecrets) -> Result<Reached, String> {
+fn settle(json: &str, secrets: &HeldSecrets, taken: &Taken) -> Result<Reached, String> {
     let Ok(file) = serde_json::from_str::<smeltr::config_file::FileConfig>(json) else {
         return Ok(Reached::Unparsed);
     };
@@ -352,10 +396,21 @@ fn settle(json: &str, secrets: &HeldSecrets) -> Result<Reached, String> {
         return Ok(Reached::Refused);
     }
     let system = loaded.map_err(|e| format!("passes the check and does not load: {e}"))?;
-    let kind = &system.topology.destinations[0].kind;
-    let DestinationKind::Otlp(c) = kind else {
+    // What the worker runs: its own zone's address, taken at deploy.
+    let mut kind = system.topology.destinations[0].kind.clone();
+    kind.take_zone(taken.zone);
+    let DestinationKind::Otlp(c) = &kind else {
         return Err(format!("loads as {kind:?}"));
     };
+    if let Some(url) = &taken.url {
+        let expect = reqwest::Url::parse(url.trim()).map_or_else(|_| url.trim().to_string(), String::from);
+        if c.http.url != expect {
+            return Err(format!(
+                "a worker in zone {:?} sends to {}, not {expect}",
+                taken.zone, c.http.url
+            ));
+        }
+    }
     let (Ok(credentials), Ok(agent)) = (
         credential_headers("otlp destination", &c.http.credentials, secrets),
         agent_config(c.http.tls.as_ref(), secrets),
@@ -428,8 +483,9 @@ impl Transport for Takes {
 }
 
 /// Every setting of an OTLP destination, as a bundle names it.
-const SETTINGS: [&str; 13] = [
+const SETTINGS: [&str; 14] = [
     "url",
+    "zoneUrls",
     "signal",
     "compression",
     "compressionLevel",
@@ -466,12 +522,13 @@ fn random_settings_are_refused_or_build_a_destination_that_delivers() {
         (SETTINGS.iter().map(|s| s.to_string()))
             .chain(SETTINGS.iter().map(|s| delivering(s)))
             .chain(["signal metrics", "signal traces", "compression gzip"].map(delivering))
+            .chain(["zoneUrls own", "zoneUrls other", "zoneUrls noZone"].map(delivering))
             .chain(["Unparsed", "Refused", "Delivered", "Unresolved"].map(String::from)),
     );
     fuzz::run(1..10_000, |seed| {
         let mut rng = Rng::seeded(seed);
-        let (json, set) = random_system(&mut rng, &authority.pem);
-        let reached = match catch_unwind(AssertUnwindSafe(|| settle(&json, &secrets))) {
+        let (json, set, taken) = random_system(&mut rng, &authority.pem);
+        let reached = match catch_unwind(AssertUnwindSafe(|| settle(&json, &secrets, &taken))) {
             Ok(Ok(reached)) => reached,
             Ok(Err(e)) => return Err(format!("{e}\n{json}")),
             Err(_) => return Err(format!("panicked on {json}")),
@@ -769,6 +826,7 @@ fn fuzz_one(seed: u64, receivers: &mut [Ends], coverage: &mut Coverage) -> Resul
             zone_urls: Default::default(),
             body: Default::default(),
             payload: Payload::Record,
+            newlines: Default::default(),
             compression: if gzip {
                 Compression::Gzip(GzipLevel::Igzip(IgzipLevel::DEFAULT))
             } else {

@@ -8,7 +8,7 @@
 //! (including compile-time regex interning), and eval — agrees end to end.
 
 use smeltr::core::batch::Batch;
-use smeltr::plan::topology::SourceMeta;
+use smeltr::plan::fields::SourceMeta;
 
 use smeltr::core::column::{Column, DataType};
 use smeltr::plan::compile::compile;
