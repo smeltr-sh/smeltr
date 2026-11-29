@@ -34,12 +34,8 @@ fn config(format: ObjectFormat, compression: Compression) -> ObjectsDestinationC
         format,
         compression,
         storage_class: None,
-        tls: None,
         in_flight: 1,
         max_object_bytes: 1024 * 1024,
-        // Twice what a zstd stream at level 3 holds.
-        buffer_bytes: 8 * 1024 * 1024,
-        stall_after: Duration::from_secs(5),
         file_interval: Duration::from_secs(60),
     }
 }
@@ -81,7 +77,13 @@ fn completed_within(f: &mut Fixture, what: &str) -> Vec<smeltr::io::BatchComplet
 fn open(config: &ObjectsDestinationConfig, records: Option<&Records>) -> Fixture {
     let store = Arc::new(InMemory::new());
     let runtime = smeltr::io::objects::runtime().unwrap();
-    let destination = smeltr::io::objects::destination(config, "d", records, store.clone(), runtime.clone()).unwrap();
+    let d = smeltr::io::settings::DestinationConfig {
+        stall_after: Duration::from_secs(5),
+        // Twice what a zstd stream at level 3 holds.
+        buffer_bytes: 8 * 1024 * 1024,
+        ..crate::harness::destination(smeltr::io::settings::DestinationKind::Objects(config.clone()))
+    };
+    let destination = smeltr::io::objects::destination(config, &d, records, store.clone(), runtime.clone()).unwrap();
     Fixture {
         store,
         runtime,
@@ -259,7 +261,10 @@ fn every_line_format_and_codec_names_types_and_reads_back() {
             vec![br#"{"n":1}"#, br#"{"n":2}"#],
         ),
         (
-            ObjectFormat::Text { field: "_raw".into() },
+            ObjectFormat::Text {
+                field: "_raw".into(),
+                newlines: Newlines::Escape,
+            },
             "txt",
             "text/plain; charset=utf-8",
             vec![text(" first line ", None), text("second", None)],
@@ -369,7 +374,10 @@ fn json_writes_one_array_and_text_writes_one_field() {
     assert!(objects[0].0.ends_with(".json"), "{}", objects[0].0);
     assert_eq!(String::from_utf8_lossy(&objects[0].1), "[{\"n\":1},{\"n\":2}]\n");
 
-    let plain = ObjectFormat::Text { field: "_raw".into() };
+    let plain = ObjectFormat::Text {
+        field: "_raw".into(),
+        newlines: Newlines::Escape,
+    };
     let mut f = fixture(&config(plain, Compression::Zstd(3)));
     let lacking = OwnedRecord {
         unfit: Some("it has no _raw to write as text".to_string()),
@@ -430,7 +438,7 @@ fn a_source_bytes_object_may_refuse_line_breaks() {
     assert!(
         refused[0]
             .reason
-            .contains("it holds a line break, which this bytes object refuses"),
+            .contains("it holds a line break, which this destination refuses"),
         "{}",
         refused[0].reason
     );

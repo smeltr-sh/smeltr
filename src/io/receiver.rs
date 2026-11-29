@@ -42,11 +42,10 @@ use futures_util::StreamExt;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{Notify, oneshot};
 
-use super::api::Records;
 use super::batch_wait::BatchWait;
 use super::connections::{self, Connections, Marked};
 use super::elastic_receiver;
-use super::framing::Framed;
+use super::framing::{Framed, Framing, frame_whole};
 use super::hec;
 use super::holdings::{Counted, Holdings};
 use super::line_breaker::LineBreaker;
@@ -59,7 +58,7 @@ use super::{ChunkRows, CommitMap, IoError, RecordChunk, Source, SourceRecord};
 use crate::format::json::write_json_string;
 use crate::format::json_scan::{Next, Reader};
 use crate::io::secrets::HeldSecrets;
-use crate::io::settings::{ApiRecords, ConnectionLimits, Listen, Receiver, ReceiverConfig, Transport};
+use crate::io::settings::{ConnectionLimits, Listen, Receiver, ReceiverConfig, Tls, Transport};
 use crate::plan::fields::{Signal, SourceMeta};
 use crate::runtime::egress::QueuePool;
 
@@ -99,6 +98,7 @@ pub(super) const STREAM_STEP: usize = 256 * 1024;
 /// `pool`, it holds one request of its own and borrows above that from `pool`, which the deployment's receivers share.
 pub(crate) fn open(
     config: &ReceiverConfig,
+    tls: Option<&Tls>,
     secrets: &HeldSecrets,
     pool: Option<&Arc<QueuePool>>,
 ) -> Result<Box<dyn Source>, IoError> {
@@ -144,7 +144,7 @@ pub(crate) fn open(
     use axum::routing::{get, post};
     let (speaks, router) = match &config.receiver {
         Receiver::Otlp(signal) => {
-            let joined = OtlpPort::join(config, *signal, server(Speaks::Otlp, tokens), secrets)?;
+            let joined = OtlpPort::join(config, *signal, server(Speaks::Otlp, tokens), tls, secrets)?;
             return Ok(Box::new(ReceiverSource {
                 shared,
                 serving: None,
@@ -180,12 +180,12 @@ pub(crate) fn open(
             let tokens = tokens.into_iter().map(|admits| admits.token).collect();
             let handler = Arc::new(s2s_receiver::Handler::new(s2s, tokens, config.max_request_bytes));
             let handle = move |connection| handler.clone().serve(connection);
-            return open_streams(config, secrets, shared, Vec::new(), handle);
+            return open_streams(config, tls, secrets, shared, Vec::new(), handle);
         }
         Receiver::Socket(socket) => {
             let handler = Arc::new(socket_receiver::Handler::new(socket, config.max_request_bytes));
             let handle = move |connection| handler.clone().serve(connection);
-            return open_streams(config, secrets, shared, socket.allow_from.clone(), handle);
+            return open_streams(config, tls, secrets, shared, socket.allow_from.clone(), handle);
         }
         Receiver::Http(http) => {
             // A client percent-encodes what it must of a path, so a path that is not plain ASCII is asked encoded
@@ -208,7 +208,7 @@ pub(crate) fn open(
                 .route(&http.path, post(receive))
                 .route(HEALTH_PATH, get(health))
                 .fallback(encoded);
-            (Speaks::Http(http.records.clone()), router)
+            (Speaks::Http(http.framing.clone()), router)
         }
         // Each path as Splunk serves it, with and without its version.
         Receiver::Hec(hec) => (
@@ -254,7 +254,7 @@ pub(crate) fn open(
     let listener = TcpListener::from(bound(config.listens())?);
     let server = serve_router(
         listener,
-        http_tls(config, secrets)?,
+        http_tls(tls, secrets)?,
         router,
         config.listen,
         "receiver",
@@ -268,10 +268,11 @@ pub(crate) fn open(
     }))
 }
 
-/// Serves `config`'s address as a receiver that streams: `handle` takes each connection, after TLS where `config`
-/// serves it, from a peer in `allow_from`; an empty `allow_from` admits every peer.
+/// Serves `config`'s address as a receiver that streams: `handle` takes each connection, after `tls` where
+/// it serves any, from a peer in `allow_from`; an empty `allow_from` admits every peer.
 fn open_streams<H, F>(
     config: &ReceiverConfig,
+    tls: Option<&Tls>,
     secrets: &HeldSecrets,
     shared: Arc<Shared>,
     allow_from: Vec<ipnetwork::IpNetwork>,
@@ -283,7 +284,7 @@ where
 {
     let runtime = receiver_runtime()?;
     let listener = TcpListener::from(bound(config.listens())?);
-    let tls = match &config.tls {
+    let tls = match tls {
         Some(tls) => Some(server_tls(tls, secrets)?),
         None => None,
     };
@@ -315,7 +316,7 @@ where
 ///
 /// Binds the address afresh rather than taking a socket the supervisor handed over, so a port a deployment's receiver
 /// holds is refused rather than split between the two.
-pub fn open_raw(config: &ReceiverConfig, secrets: &HeldSecrets) -> Result<Box<dyn Source>, IoError> {
+pub fn open_raw(config: &ReceiverConfig, tls: Option<&Tls>, secrets: &HeldSecrets) -> Result<Box<dyn Source>, IoError> {
     let listen = config.listens();
     let unserved = |e: std::io::Error| {
         IoError::transient(format!(
@@ -351,7 +352,7 @@ pub fn open_raw(config: &ReceiverConfig, secrets: &HeldSecrets) -> Result<Box<dy
             ))
         }
         Transport::Tcp => {
-            let tls = match &config.tls {
+            let tls = match tls {
                 Some(tls) => Some(server_tls(tls, secrets)?),
                 None => None,
             };
@@ -393,8 +394,8 @@ fn bound(listen: Listen) -> Result<socket2::Socket, IoError> {
 }
 
 /// The TLS an HTTP receiver serves, offering HTTP/2, which gRPC needs, and HTTP/1.1.
-fn http_tls(config: &ReceiverConfig, secrets: &HeldSecrets) -> Result<Option<Arc<rustls::ServerConfig>>, IoError> {
-    let Some(tls) = &config.tls else {
+fn http_tls(tls: Option<&Tls>, secrets: &HeldSecrets) -> Result<Option<Arc<rustls::ServerConfig>>, IoError> {
+    let Some(tls) = tls else {
         return Ok(None);
     };
     let mut tls = server_tls(tls, secrets)?;
@@ -689,13 +690,14 @@ impl OtlpPort {
         config: &ReceiverConfig,
         signal: Signal,
         server: Arc<Server>,
+        tls: Option<&Tls>,
         secrets: &HeldSecrets,
     ) -> Result<Joined, IoError> {
         let mut ports = otlp_ports().lock();
         let port = match ports.get(&config.listen).and_then(Weak::upgrade) {
             Some(port) => port,
             None => {
-                let port = Arc::new(OtlpPort::serve(config, secrets)?);
+                let port = Arc::new(OtlpPort::serve(config, tls, secrets)?);
                 ports.insert(config.listen, Arc::downgrade(&port));
                 port
             }
@@ -713,11 +715,11 @@ impl OtlpPort {
         Ok(Joined { port, signal, server })
     }
 
-    fn serve(config: &ReceiverConfig, secrets: &HeldSecrets) -> Result<OtlpPort, IoError> {
+    fn serve(config: &ReceiverConfig, tls: Option<&Tls>, secrets: &HeldSecrets) -> Result<OtlpPort, IoError> {
         use axum::routing::{get, post};
 
         let listener = TcpListener::from(bound(config.listens())?);
-        let tls = http_tls(config, secrets)?;
+        let tls = http_tls(tls, secrets)?;
         let receivers = Arc::new(OtlpReceivers::default());
         let mut router = axum::Router::new().route(HEALTH_PATH, get(otlp_health));
         for signal in [Signal::Logs, Signal::Metrics, Signal::Traces] {
@@ -1080,9 +1082,8 @@ enum Answer {
 
 /// What cuts a request's records from its body.
 pub(super) enum Cutter {
-    Records(Records),
-    /// Lines, each filed under what the request names.
-    Filed(Records, Arc<hec::Filed>),
+    /// Payloads framed already, each filed under what the request names.
+    Filed(Framed, Arc<hec::Filed>),
     Events(hec::Events),
     /// Records cut already, each filed under its own.
     Each(s2s_receiver::Cuts),
@@ -1135,13 +1136,10 @@ impl Rest {
         let mut filed = Vec::new();
         let out = match records {
             Cutter::Framed(framed) => framed,
-            Cutter::Records(records) => Framed::of(|out| records.each(|record| out.push(record))),
-            Cutter::Filed(records, under) => Framed::of(|out| {
-                records.each(|record| {
-                    out.push(record);
-                    filed.push(under.clone());
-                })
-            }),
+            Cutter::Filed(framed, under) => {
+                filed = vec![under; framed.len()];
+                framed
+            }
             Cutter::Events(events) => {
                 let (framed, under) = events.into_parts();
                 filed.extend(under.into_iter().map(Arc::new));
@@ -1568,7 +1566,7 @@ struct Admits {
 /// each answer.
 enum Speaks {
     /// A POST of one record, a record per line, or a record per element of a JSON array, with a bearer token.
-    Http(ApiRecords),
+    Http(Framing),
     /// Splunk's HTTP Event Collector, with a `Splunk` token, and where a raw body of each sourcetype breaks.
     Hec(BTreeMap<String, LineBreaker>),
     /// OpenTelemetry's OTLP exports, with a bearer token.
@@ -1791,12 +1789,15 @@ async fn receive(
     headers: HeaderMap,
     body: axum::body::Body,
 ) -> Response {
-    let Speaks::Http(records) = &server.speaks else {
+    let Speaks::Http(framing) = &server.speaks else {
         unreachable!("only an HTTP receiver routes here")
     };
-    let cut = |body, _: &mut Holding<'_>| match split(records, body) {
-        Ok(records) => Ok(Cutter::Records(records)),
-        Err(why) => Err(Box::new((StatusCode::BAD_REQUEST, format!("{why}\n")).into_response())),
+    // A body is held whole before it is framed, so a frame is never longer than the most a receiver takes.
+    let cut = |body, _: &mut Holding<'_>| match frame_whole(framing.clone(), INBOX_BYTES, body) {
+        Ok(framed) => Ok(Cutter::Framed(framed)),
+        Err(why) => Err(Box::new(
+            (StatusCode::BAD_REQUEST, format!("the body is unreadable: {why}\n")).into_response(),
+        )),
     };
     take_in(&server, peer, &headers, Ok(None), Incoming::Http(body), cut, |o| {
         server.answer(o)
@@ -1974,8 +1975,13 @@ async fn hec_raw(
             (Speaks::Hec(sourcetypes), Some(sourcetype)) => sourcetypes.get(sourcetype),
             _ => None,
         };
-        let records = Records::broken(body, line_breaker.cloned());
-        Ok(Cutter::Filed(records, Arc::new(hec::raw_filed(&query))))
+        // An event per line where the sourcetype names no line breaker, as an indexer breaks one.
+        let line_breaker = line_breaker.unwrap_or(LineBreaker::per_line()).clone();
+        // A body is at most `MaxRequestBytes::MAX`, which is `INBOX_BYTES`, so no event is longer than a frame may be
+        // and framing cannot fail.
+        let framed =
+            frame_whole(Framing::LineBreaker(line_breaker), INBOX_BYTES, body).expect("a body within INBOX_BYTES");
+        Ok(Cutter::Filed(framed, Arc::new(hec::raw_filed(&query))))
     };
     let named = hec_channel(&headers, &query);
     take_in(&server, peer, &headers, named, Incoming::Http(body), cut, |o| {
@@ -2828,22 +2834,6 @@ async fn health(State(server): State<Arc<Server>>) -> Response {
     }
 }
 
-/// What cuts a request body's records, each as it was written. A body that is not what `records` reads is refused
-/// whole, before any of it reaches the inbox.
-fn split(records: &ApiRecords, body: Vec<u8>) -> Result<Records, String> {
-    Ok(match records {
-        ApiRecords::Body => Records::whole(body),
-        ApiRecords::Lines => Records::lines(body),
-        ApiRecords::Array(pointer) => {
-            match super::http_api::array_at(&body, pointer).map_err(|e| e.replace("the answer", "the body"))? {
-                Some(open) => Records::array(body, open),
-                None if pointer.is_empty() => return Err("the body is not a JSON array".into()),
-                None => return Err(format!("the body holds no array at {pointer}")),
-            }
-        }
-    })
-}
-
 /// What a receiver serves: its certificate and key, and, when it names authorities, a sender's certificate required
 /// to chain to one of them. It offers no application protocol: the caller adds what it speaks.
 fn server_tls(tls: &crate::io::settings::Tls, secrets: &HeldSecrets) -> Result<rustls::ServerConfig, IoError> {
@@ -3600,24 +3590,19 @@ mod tests {
     }
 
     /// `n` records of two bytes each, and the size of the body they are cut from.
-    fn records(n: usize) -> (Records, usize) {
+    fn records(n: usize) -> (Cutter, usize) {
         let body: String = (0..n).map(|i| format!("r{i}\n")).collect();
         let bytes = body.len();
-        (Records::lines(body.into_bytes()), bytes)
+        (lines(body.into_bytes()), bytes)
     }
 
-    fn admit(shared: &Shared, (records, bytes): (Records, usize)) -> Admitted {
-        shared.admit(
-            Cutter::Records(records),
-            bytes,
-            remote(),
-            None,
-            Charge::new(&shared.holdings),
-        )
+    /// A request of `body`'s lines.
+    fn lines(body: Vec<u8>) -> Cutter {
+        Cutter::Framed(frame_whole(Framing::Lines, INBOX_BYTES, body).unwrap())
     }
 
-    fn all(mut records: Records) -> Vec<Vec<u8>> {
-        std::iter::from_fn(|| records.next_record()).collect()
+    fn admit(shared: &Shared, (records, bytes): (Cutter, usize)) -> Admitted {
+        shared.admit(records, bytes, remote(), None, Charge::new(&shared.holdings))
     }
 
     /// `bytes` taken of `shared`'s holdings, as a connection takes them before it admits a request.
@@ -3657,10 +3642,7 @@ mod tests {
             let t = Instant::now();
             for body in bodies {
                 let bytes = body.len();
-                assert!(matches!(
-                    admit(&shared, (Records::lines(body), bytes)),
-                    Admitted::Later(_)
-                ));
+                assert!(matches!(admit(&shared, (lines(body), bytes)), Admitted::Later(_)));
             }
             admitting += t.elapsed();
             let t = Instant::now();
@@ -3769,7 +3751,7 @@ mod tests {
     fn a_poll_counts_what_each_record_is_filed_under() {
         let shared = Shared::default();
         let filed = vec![("host".to_string(), vec![b'h'; 1000])];
-        let lines = Records::lines(b"a\nb\nc\n".to_vec());
+        let lines = frame_whole(Framing::Lines, INBOX_BYTES, b"a\nb\nc\n".to_vec()).unwrap();
         assert!(matches!(
             shared.admit(
                 Cutter::Filed(lines, Arc::new(filed)),
@@ -3788,7 +3770,7 @@ mod tests {
     fn an_inbox_holds_what_a_requests_lines_share_once() {
         let shared = Shared::default();
         let filed = vec![("host".to_string(), vec![b'h'; 1000])];
-        let lines = Records::lines(b"a\nb\nc\n".to_vec());
+        let lines = frame_whole(Framing::Lines, INBOX_BYTES, b"a\nb\nc\n".to_vec()).unwrap();
         let charge = Charge::new(&shared.holdings);
         assert!(matches!(
             shared.admit(Cutter::Filed(lines, Arc::new(filed)), 6, remote(), None, charge),
@@ -3893,7 +3875,7 @@ mod tests {
     #[test]
     fn a_full_inbox_answers_busy_and_takes_one_again_once_drained() {
         let shared = Shared::default();
-        let big = Records::whole(vec![b'x'; INBOX_BYTES]);
+        let big = Cutter::Framed(frame_whole(Framing::Object, INBOX_BYTES, vec![b'x'; INBOX_BYTES]).unwrap());
         assert!(matches!(admit(&shared, (big, INBOX_BYTES)), Admitted::Later(_)));
         assert!(matches!(admit(&shared, records(1)), Admitted::Busy));
         assert!(!shared.ready());
@@ -3981,7 +3963,7 @@ mod tests {
         let peer = "10.0.0.1".parse().unwrap();
         let held = INBOX_BYTES / (1 + DATAGRAM_COST);
         for _ in 0..held + 10 {
-            shared.admit_datagram(Cutter::Records(Records::whole(b"x".to_vec())), 1, peer);
+            shared.admit_datagram(lines(b"x".to_vec()), 1, peer);
         }
         assert_eq!(shared.state.lock().queued.len(), held);
         assert_eq!(shared.dropped.load(std::sync::atomic::Ordering::Relaxed), 10);
@@ -4025,25 +4007,27 @@ mod tests {
 
     #[test]
     fn a_body_splits_as_its_receiver_reads_it() {
-        let split = |records: &ApiRecords, body: Vec<u8>| split(records, body).map(all);
-        let lines = split(&ApiRecords::Lines, b"a\r\nb\n\nc".to_vec()).unwrap();
-        assert_eq!(lines, [b"a".to_vec(), b"b".to_vec(), b"c".to_vec()]);
-        let whole = split(&ApiRecords::Body, b"{\"a\":1}".to_vec()).unwrap();
+        let split = |framing: Framing, body: &[u8]| {
+            frame_whole(framing, INBOX_BYTES, body.to_vec()).map(|framed| {
+                let mut records = framed.into_records();
+                let mut payloads = Vec::new();
+                while let Some((payload, _)) = records.pop() {
+                    payloads.push(payload);
+                }
+                payloads.reverse();
+                payloads
+            })
+        };
+        let lines = split(Framing::Lines, b"a\r\nb\n\nc").unwrap();
+        assert_eq!(lines, [b"a".to_vec(), b"b".to_vec(), b"".to_vec(), b"c".to_vec()]);
+        let whole = split(Framing::Object, b"{\"a\":1}").unwrap();
         assert_eq!(whole, [b"{\"a\":1}".to_vec()]);
-        let array = split(
-            &ApiRecords::Array("/events".into()),
-            br#"{"events":[{"a":1}, 2]}"#.to_vec(),
-        )
-        .unwrap();
-        assert_eq!(array, [br#"{"a":1}"#.to_vec(), b"2".to_vec()]);
-        assert!(split(&ApiRecords::Array(String::new()), b"not json".to_vec()).is_err());
-        assert!(split(&ApiRecords::Array("/events".into()), b"{}".to_vec()).is_err());
     }
 
     /// A body takes from the receiver's holdings what it sent, not what it may send, and keeps it until it is let go.
     #[tokio::test]
     async fn a_body_takes_the_budget_its_bytes_need() {
-        let server = server(Speaks::Http(ApiRecords::Body), &[], 10);
+        let server = server(Speaks::Http(Framing::Object), &[], 10);
         let body = |n: usize| axum::body::Body::from(vec![b'x'; n]);
 
         let (first, held) = read_body(body(8), None, &server).await.ok().unwrap();
@@ -4072,7 +4056,7 @@ mod tests {
             encoder.write_all(bytes).unwrap();
             axum::body::Body::from(encoder.finish().unwrap())
         };
-        let server = server(Speaks::Http(ApiRecords::Body), &[], INBOX_BYTES);
+        let server = server(Speaks::Http(Framing::Object), &[], INBOX_BYTES);
         let (inflated, held) = read_body(gzip(b"a\nb\n"), Some("gzip"), &server).await.ok().unwrap();
         assert_eq!(inflated, b"a\nb\n");
         assert!(server.shared.holdings.held() > 0);
@@ -4110,9 +4094,9 @@ mod tests {
 
         // What it inflates to, and the inflater's state while it inflates, is all the budget it needs.
         let state = crate::io::gzip::INFLATE_STATE_BYTES;
-        let short = super::tests::server(Speaks::Http(ApiRecords::Body), &[], 999 + state);
+        let short = super::tests::server(Speaks::Http(Framing::Object), &[], 999 + state);
         assert!(read_body(gzip(&[0; 1000]), Some("gzip"), &short).await.is_err());
-        let tight = super::tests::server(Speaks::Http(ApiRecords::Body), &[], 1000 + state);
+        let tight = super::tests::server(Speaks::Http(Framing::Object), &[], 1000 + state);
         let (inflated, held) = read_body(gzip(&[0; 1000]), Some("gzip"), &tight).await.ok().unwrap();
         assert_eq!(inflated.len(), 1000);
         assert_eq!(
@@ -4152,7 +4136,7 @@ mod tests {
 
     #[test]
     fn only_a_listed_token_is_admitted() {
-        let http = server(Speaks::Http(ApiRecords::Body), &["one", "two"], INBOX_BYTES);
+        let http = server(Speaks::Http(Framing::Object), &["one", "two"], INBOX_BYTES);
         let admitted = Token::Admitted { acknowledges: false };
         assert_eq!(http.token(&with("Bearer two")), admitted);
         assert_eq!(
@@ -4246,11 +4230,11 @@ mod tests {
                 let mut read = vec![0; 1024];
                 let mut held = c.inlet.held();
                 while let Ok(n @ 1..) = c.stream.read(&mut read).await {
-                    let lines = Records::lines(read[..n].to_vec());
+                    let request = lines(read[..n].to_vec());
                     if held.hold(n).await.is_err() {
                         return;
                     }
-                    let Ok(delivered) = c.inlet.admit(Cutter::Records(lines), held.part(n)).await else {
+                    let Ok(delivered) = c.inlet.admit(request, held.part(n)).await else {
                         return;
                     };
                     if delivered.await.is_err() || c.stream.write_all(b"ok").await.is_err() {
@@ -4395,8 +4379,8 @@ mod tests {
         let waiting = tokio::spawn({
             let shared = shared.clone();
             async move {
-                let lines = Cutter::Records(Records::lines(b"b\n".to_vec()));
-                shared.admit_waiting(lines, taken(&shared, 2), remote()).await
+                let request = lines(b"b\n".to_vec());
+                shared.admit_waiting(request, taken(&shared, 2), remote()).await
             }
         });
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -4437,14 +4421,14 @@ mod tests {
         let waiting = tokio::spawn({
             let shared = shared.clone();
             async move {
-                let lines = Cutter::Records(Records::lines(b"a\n".to_vec()));
-                shared.admit_waiting(lines, taken(&shared, 2), remote()).await
+                let request = lines(b"a\n".to_vec());
+                shared.admit_waiting(request, taken(&shared, 2), remote()).await
             }
         });
         tokio::time::sleep(Duration::from_millis(100)).await;
         shared.close();
         assert!(matches!(waiting.await.unwrap(), Err(Closed)));
-        let empty = Cutter::Records(Records::lines(Vec::new()));
+        let empty = lines(Vec::new());
         let mut now = shared.admit_waiting(empty, taken(&shared, 1), remote()).await.unwrap();
         assert!(answered(&mut now), "a request of no records is answered at once");
         assert_eq!(shared.holdings.held(), 0, "what each took is given back");

@@ -535,6 +535,7 @@ flowchart TD
   load the deployment they hold, and read every message.
 - **Each release says what it changed.** Its notes are written in
   `website/src/lib/releases.json`, which the release pages on smeltr.sh show.
+  From 1.4.0 on, each note links to the pull requests that made its change.
   `just cut-release` and the release workflow refuse a release without dated
   notes there. A GitHub release carries the same notes, and a pre-release has
   none.

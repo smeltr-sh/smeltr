@@ -133,7 +133,7 @@ impl DestinationSpec for SplunkHecDestinationDto {
         }
     }
 
-    fn to_kind(&self, of: &str) -> DestinationKind {
+    fn to_kind(&self) -> DestinationKind {
         let Self {
             unknown: _,
             url,
@@ -147,12 +147,12 @@ impl DestinationSpec for SplunkHecDestinationDto {
             format,
             field,
             acknowledgement,
-            tls,
+            tls: _,
             compression,
             in_flight,
             max_request_bytes,
             buffer_bytes,
-            stall_after_secs,
+            stall_after_secs: _,
         } = self;
         DestinationKind::SplunkHec(SplunkHecDestinationConfig {
             payload: to_payload(*format, field),
@@ -172,11 +172,8 @@ impl DestinationSpec for SplunkHecDestinationDto {
                 AcknowledgementDto::Receipt => Acknowledgement::Receipt,
             },
             gzip: compression.gzip(),
-            tls: to_tls(tls, of, Side::Client),
             in_flight: in_flight.start(affords(*buffer_bytes, max_request_bytes.0)),
             max_request_bytes: max_request_bytes.0,
-            buffer_bytes: effective_buffer_bytes(*buffer_bytes, max_request_bytes.0),
-            stall_after: std::time::Duration::from_secs(stall_after_secs.0),
         })
     }
 
@@ -200,5 +197,13 @@ impl DestinationSpec for SplunkHecDestinationDto {
 
     fn states_buffer(&self) -> bool {
         self.buffer_bytes.is_some()
+    }
+
+    fn stall_after(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.stall_after_secs.0)
+    }
+
+    fn buffer_bytes(&self) -> usize {
+        effective_buffer_bytes(self.buffer_bytes, self.max_request_bytes.0)
     }
 }

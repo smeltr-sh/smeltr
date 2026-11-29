@@ -144,7 +144,6 @@ fn open(settings: &Settings, pki: &Pki) -> Box<dyn Source> {
         allow_from: settings.allow_from.iter().map(|n| n.parse().unwrap()).collect(),
         transport: settings.transport,
         framing: settings.framing.clone(),
-        encoding: settings.encoding,
     });
     let (mut config, secrets) = receiver::configured(
         socket,
@@ -155,7 +154,8 @@ fn open(settings: &Settings, pki: &Pki) -> Box<dyn Source> {
         settings.max_request_bytes,
         pki,
     );
-    config.connections = settings.connections;
+    receiver::receiver_of(&mut config).connections = settings.connections;
+    config.encoding = settings.encoding;
     receiver::opened(config, &secrets)
 }
 

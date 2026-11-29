@@ -68,7 +68,7 @@ impl SourceSpec for EventHubsSourceDto {
         }
     }
 
-    fn to_kind(&self, _of: &str) -> SourceKind {
+    fn to_kind(&self) -> SourceKind {
         let Self {
             unknown: _,
             namespace,
@@ -79,16 +79,13 @@ impl SourceSpec for EventHubsSourceDto {
             start,
             stop,
             fetch_bytes,
-            encoding,
+            encoding: _,
             schema_registry: _,
             read: _,
         } = self;
         let brokers = event_hubs_brokers(namespace);
         SourceKind::Kafka(KafkaSourceConfig {
-            tls: None,
             fetch_bytes: fetch_bytes.map_or(FetchBytes::DEFAULT, |f| f.0),
-            // Validation refused an unknown label before any of this ran, so the fallback is unreachable.
-            encoding: Encoding::for_label(&encoding.0).unwrap_or_default(),
             props: event_hubs_props(&brokers, connection_string.as_ref(), sign_in),
             brokers,
             topics: event_hubs.clone(),

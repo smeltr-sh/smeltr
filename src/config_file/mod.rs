@@ -88,7 +88,7 @@ pub use test::{
 
 /// The `"version"` this build writes and reads. A change to the format bumps it and adds a converter from the
 /// version before it, so a file nobody has saved since still loads (`docs/architecture/control-plane.md`, Upgrades).
-pub const CURRENT_VERSION: u32 = 3;
+pub const CURRENT_VERSION: u32 = 4;
 
 /// Structural resolution, then compilation. The one check every write path runs. `declared_at` says where each lookup
 /// table was declared, which is what a relative lookup path resolves against.
@@ -144,7 +144,7 @@ struct CheckedRoute<'a> {
 impl LoadedSystem {
     /// Compile every pipeline and route. Expression errors surface here, as a `CompileError` naming the function.
     pub fn compile_topology(&self) -> Result<CompiledTopology, Vec<CompileError>> {
-        let metas = self.topology.sources.iter().map(|s| (s.id, s.kind.meta())).collect();
+        let metas = self.topology.sources.iter().map(|s| (s.id, s.meta())).collect();
         let mut compiled = crate::topology::compile_topology_with(
             &self.topology.routes,
             &self.pipelines,
@@ -204,9 +204,9 @@ impl LoadedSystem {
             .filter_map(|d| {
                 let records = compiled.records.get(&d.id);
                 let (codecs, buffer) = match &d.kind {
-                    DestinationKind::Objects(o) => (crate::io::objects::codec_bytes(o, records), o.buffer_bytes),
-                    DestinationKind::Iceberg(i) => (table(records, i.compression), i.buffer_bytes),
-                    DestinationKind::Delta(t) => (table(records, t.compression), t.buffer_bytes),
+                    DestinationKind::Objects(o) => (crate::io::objects::codec_bytes(o, records), d.buffer_bytes),
+                    DestinationKind::Iceberg(i) => (table(records, i.compression), d.buffer_bytes),
+                    DestinationKind::Delta(t) => (table(records, t.compression), d.buffer_bytes),
                     _ => return None,
                 };
                 // A record that cannot be written has no codecs to check: `parquet_records` refuses it.
@@ -531,7 +531,7 @@ impl LoadedSystem {
     fn check_bytes_fields(&self, compiled: &CompiledTopology) -> Vec<CompileError> {
         let mut errors = Vec::new();
         for source in &self.topology.sources {
-            let meta = source.kind.meta();
+            let meta = source.meta();
             for to in compiled.destinations_reachable_from(source.id) {
                 let Some(dest) = self.topology.destinations.iter().find(|d| d.id == to) else {
                     continue;

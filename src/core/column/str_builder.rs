@@ -224,7 +224,6 @@ impl StrBuilder {
     }
 
     /// The bytes of the row last pushed.
-    #[cfg(test)]
     pub(crate) fn last(&self) -> &[u8] {
         debug_assert!(self.row > 0, "nothing pushed");
         let offsets = self.offsets.as_slice::<u32>();
@@ -232,7 +231,6 @@ impl StrBuilder {
     }
 
     /// Take back the row last pushed, so the next push replaces it. Its bytes are overwritten by that push.
-    #[cfg(test)]
     pub(crate) fn pop_last(&mut self) {
         debug_assert!(self.row > 0, "nothing pushed to take back");
         self.truncate(self.row - 1);

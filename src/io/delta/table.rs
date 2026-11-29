@@ -39,7 +39,7 @@ use crate::io::files::{
     Partition, Partitioner,
 };
 use crate::io::secrets::HeldSecrets;
-use crate::io::settings::{DeltaDestinationConfig, Records, UnityCatalogTable};
+use crate::io::settings::{DeltaDestinationConfig, DestinationConfig, Records, UnityCatalogTable};
 use crate::io::table::{
     Kind, Literal, ROW_GROUP_BYTES, column_at, column_stats, iso_date, one_record, read, url_encode,
 };
@@ -100,14 +100,14 @@ const NULL_PARTITION: &str = "__HIVE_DEFAULT_PARTITION__";
 /// cannot take the record, which a restart asks again.
 pub(crate) fn destination(
     config: &DeltaDestinationConfig,
-    subject: &str,
+    d: &DestinationConfig,
     records: Option<&Records>,
     secrets: &HeldSecrets,
 ) -> Result<FileDestination, IoError> {
     let (location, grant) = match &config.unity_catalog {
         None => (config.location.clone(), None),
         Some(table) => {
-            let (location, grant) = unity_table(config, table, secrets)
+            let (location, grant) = unity_table(d, table, secrets)
                 .map_err(|e| IoError::transient(format!("delta table {}: {e}", table.table)))?;
             (location, Some(grant))
         }
@@ -120,12 +120,12 @@ pub(crate) fn destination(
         &config.storage,
         &root.bucket,
         grant,
-        config.tls.as_ref(),
-        config.stall_after,
+        d.tls.as_ref(),
+        d.stall_after,
         secrets,
         &runtime,
     )?;
-    let log = Log::new(store.clone(), runtime.clone(), config.stall_after, &root.key).named(subject);
+    let log = Log::new(store.clone(), runtime.clone(), d.stall_after, &root.key).named(&d.name);
     let committer = DeltaCommitter::open(log, root, &config.partition_by, record).map_err(refused)?;
     let partitioner = committer.partitioner().map_err(refused)?;
     let file_schema = committer.file_schema().map_err(refused)?;
@@ -140,20 +140,20 @@ pub(crate) fn destination(
         commit_interval: config.file_interval,
         max_file_bytes: file_bytes,
         take_bytes: ROW_GROUP_BYTES,
-        buffer_bytes: config.buffer_bytes,
-        stall_after: config.stall_after,
+        buffer_bytes: d.buffer_bytes,
+        stall_after: d.stall_after,
         attributes: Attributes::new(),
         parts_in_flight: config.in_flight,
         encoders: crate::startup_config::worker_thread_limit(),
     };
-    FileDestination::new("delta", subject, files, store, runtime, Box::new(committer))
+    FileDestination::new("delta", &d.name, files, store, runtime, Box::new(committer))
         .map_err(|e| IoError::transient(e.to_string()))
 }
 
 /// The root of the Unity Catalog table `table`, and what Unity Catalog vends for its storage, the credentials renewed
 /// before they expire. Its client is the provider's own: a put may need fresh credentials at any time.
 fn unity_table(
-    config: &DeltaDestinationConfig,
+    d: &DestinationConfig,
     table: &UnityCatalogTable,
     secrets: &HeldSecrets,
 ) -> Result<(String, objects::CatalogGrant), IoError> {
@@ -166,7 +166,7 @@ fn unity_table(
         table.client_id.clone(),
         secret,
         agent,
-        config.stall_after / 2,
+        d.stall_after / 2,
     );
     let found = catalog.table(&table.table)?;
     let first = catalog.credentials(&found.id)?;

@@ -1,10 +1,10 @@
 use super::super::shared::*;
-use super::receiver::{NoFramingDto, ReceiverKindDto, ReceiverSourceDto};
+use super::receiver::{ReceiverKindDto, ReceiverSourceDto};
 use crate::io::settings::{HttpReceiverConfig, Receiver};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub type HttpReceiverSourceDto = ReceiverSourceDto<HttpReceiverDto, NoFramingDto>;
+pub type HttpReceiverSourceDto = ReceiverSourceDto<HttpReceiverDto, FramingSettingsDto>;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -19,29 +19,36 @@ pub struct HttpReceiverDto {
     /// Token name -> the credential holding a token a sender may present as `Authorization: Bearer`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     tokens: BTreeMap<String, SecretRefDto>,
-    /// `"body"` (default), `"lines"` or `"array"`.
-    #[serde(default, skip_serializing_if = "ApiRecordsDto::is_default")]
-    pub(crate) records: ApiRecordsDto,
-    /// The JSON pointer to the array `"array"` reads, such as `/events`. Absent is a body that is the array.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    records_at: Option<String>,
 }
 
 impl ReceiverKindDto for HttpReceiverDto {
-    type Framing = NoFramingDto;
+    /// Where one payload of a body ends and the next starts. Absent is the whole body.
+    type Framing = FramingSettingsDto;
 
     fn meta(&self) -> SourceMeta {
         SourceMeta::HTTP_RECEIVER
     }
 
-    fn check(&self, _: &SourceDto, what: &str, _: &ReceiverSettingsDto, _: &NoFramingDto, errors: &mut ItemErrors<'_>) {
-        let Self {
-            path,
-            records,
-            records_at,
-            ..
-        } = self;
-        check_records_at(what, *records, records_at, errors);
+    fn check(
+        &self,
+        s: &SourceDto,
+        what: &str,
+        listener: &ReceiverSettingsDto,
+        framing: &FramingSettingsDto,
+        errors: &mut ItemErrors<'_>,
+    ) {
+        let Self { path, .. } = self;
+        // A body is framed whole, so a payload is at most its largest request.
+        check_framing(
+            FramingCheck {
+                dto: framing,
+                default: FramingDto::Object,
+                id: &s.id,
+                max: listener.max_request_bytes.0,
+                unit: "record",
+            },
+            errors,
+        );
         if !path.starts_with('/') || path.contains(['?', '#', ':', '*']) || path.chars().any(char::is_whitespace) {
             errors.at("path").push(format!(
                 "{what} takes requests at {path:?}; a path starts with / and holds no ?, #, :, * or space"
@@ -54,14 +61,10 @@ impl ReceiverKindDto for HttpReceiverDto {
         }
     }
 
-    fn receiver(&self, _: &NoFramingDto) -> Receiver {
+    fn receiver(&self, framing: &FramingSettingsDto) -> Receiver {
         Receiver::Http(HttpReceiverConfig {
             path: self.path.clone(),
-            records: match self.records {
-                ApiRecordsDto::Body => ApiRecords::Body,
-                ApiRecordsDto::Lines => ApiRecords::Lines,
-                ApiRecordsDto::Array => ApiRecords::Array(self.records_at.clone().unwrap_or_default()),
-            },
+            framing: to_framing(framing, FramingDto::Object),
         })
     }
 

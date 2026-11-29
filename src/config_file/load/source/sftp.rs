@@ -28,17 +28,26 @@ impl SourceSpec for SftpSourceDto {
         let what = format!("source {:?}", s.id);
         check_sftp_access(&self.access, &what, errors);
         check_encoding(&self.encoding, &s.id, errors);
-        check_framing(&self.framing, &s.id, MAX_RECORD_BYTES, "record", errors);
+        check_framing(
+            FramingCheck {
+                dto: &self.framing,
+                default: FramingDto::Lines,
+                id: &s.id,
+                max: MAX_RECORD_BYTES,
+                unit: "record",
+            },
+            errors,
+        );
         check_listing(&self.listing, &what, errors);
     }
 
-    fn to_kind(&self, _of: &str) -> SourceKind {
+    fn to_kind(&self) -> SourceKind {
         let Self {
             unknown: _,
             directory,
             access,
             framing,
-            encoding,
+            encoding: _,
             read: _,
             listing,
         } = self;
@@ -50,9 +59,7 @@ impl SourceSpec for SftpSourceDto {
                 }),
                 listing,
             ),
-            None,
             framing,
-            encoding,
         )
     }
 
