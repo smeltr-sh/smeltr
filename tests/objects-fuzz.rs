@@ -383,7 +383,7 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> Option<&'stat
         }
         "stallAfterSecs" => {
             let low = if draw.store == Store::Sftp { 14 } else { 0 };
-            set("stallAfterSecs", json!(rng.pick(&[low, 121])));
+            set("stallAfterSecs", json!(rng.pick(&[low, 3601])));
             Some("stallAfterSecs")
         }
         "fileIntervalSecs" => {

@@ -2638,7 +2638,6 @@ mod tests {
             "queue.buffering.max.kbytes",
             "queued.max.messages.kbytes",
             "queued.min.messages",
-            "max.poll.interval.ms",
             "enable.idempotence",
             "statistics.interval.ms",
             "fetch.max.bytes",
@@ -2709,6 +2708,20 @@ mod tests {
         assert!(!refused(false, "max.in.flight", "6"));
         assert!(refused(false, "enable.gapless.guarantee", "true"));
         assert!(!refused(true, "enable.gapless.guarantee", "true"));
+    }
+
+    /// A Kafka source accepts `max.poll.interval.ms` as a property: its client polls the consumer on a thread of its
+    /// own, so smeltr has no interval to hold it to.
+    #[test]
+    fn a_kafka_source_takes_max_poll_interval() {
+        let json = example_json().replacen(
+            r#""groupId": "smeltr""#,
+            r#""groupId": "smeltr", "properties": {"max.poll.interval.ms": "600000"}"#,
+            1,
+        );
+        let file: FileConfig = serde_json::from_str(&json).unwrap();
+        let errors = validation_errors(file);
+        assert!(!errors.iter().any(|e| e.contains("max.poll.interval.ms")), "{errors:?}");
     }
 
     /// A transactional producer refuses every record sent outside a transaction, and smeltr begins none.
@@ -3825,6 +3838,33 @@ mod tests {
                 "{}",
                 dto.id
             );
+        }
+    }
+
+    /// Both bounds are taken, and the largest threshold makes a deadline that does not overflow. A value past either
+    /// bound is refused at its field, `stallAfterSecs`.
+    #[test]
+    fn the_stall_threshold_takes_up_to_its_max_and_refuses_past_it() {
+        let check = |secs| {
+            let mut found = Vec::new();
+            check_stall_after(
+                StallAfter(secs),
+                "out",
+                &mut ItemErrors::new(&mut found, "destinations", "out"),
+            );
+            found
+        };
+        assert!(check(StallAfter::MIN).is_empty());
+        assert!(check(StallAfter::MAX).is_empty());
+        assert!(
+            std::time::Instant::now()
+                .checked_add(std::time::Duration::from_secs(StallAfter::MAX))
+                .is_some()
+        );
+        for refused in [StallAfter::MIN - 1, StallAfter::MAX + 1] {
+            let found = check(refused);
+            assert_eq!(found.len(), 1, "{refused}");
+            assert_eq!(found[0].field, Some("stallAfterSecs"), "{refused}");
         }
     }
 }

@@ -16,13 +16,12 @@ use smeltr::core::id::DestId;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::harness::tick::TickDriver;
+use crate::harness::tick::{Target, TickDriver};
 use smeltr::core::buffer::MemoryBudget;
 use smeltr::io::kafka::{KafkaDestination, KafkaSource};
 use smeltr::io::settings::{DestinationConfig, DestinationKind, KafkaDestinationConfig};
 use smeltr::io::{Destination, OutgoingRecord, OwnedRecord};
 use smeltr::metrics::{MetricValue, Metrics, MetricsHandle};
-use smeltr::runtime::DestinationTarget;
 use smeltr::runtime::egress::Egress;
 use std::borrow::Cow;
 
@@ -106,7 +105,7 @@ fn produce_with(brokers: &str, topic: &str, n: usize, row: impl Fn(usize) -> Vec
         .map(|i| OwnedRecord::from(&OutgoingRecord::new(&row(i))))
         .collect();
     dest.send(0, Cow::Owned(rows)).expect("deliver");
-    dest.flush().expect("flush");
+    crate::harness::fake::answered(&mut dest, 1).expect("acknowledged");
 }
 
 /// A pipeline that parses and does a little work, so this measures more
@@ -236,29 +235,24 @@ fn run_bundle(bundle: &str, rows: usize, max_rows: usize, gate: Option<&Gate>) -
 
     // Each destination behind an egress queue, as a worker deploys it; kept until the profile ends.
     let metrics = MetricsHandle::new(Arc::new(Metrics::new()), "profile");
-    let mut egresses: Vec<Egress> = system
+    let destinations = system
         .topology
         .destinations
         .iter()
         .map(|d| {
             let destination = smeltr::io::build_destination(d, metrics.clone(), &Default::default(), None);
-            Egress::start(
+            let egress = Egress::start(
                 d.id,
                 &d.name,
                 destination.expect("destination"),
                 Duration::from_secs(30),
                 1 << 30,
                 metrics.clone(),
-            )
-        })
-        .collect();
-    let destinations = (system.topology.destinations.iter().zip(&mut egresses))
-        .map(|(d, egress)| DestinationTarget {
-            id: d.id,
-            name: d.name.clone(),
-            destination: Box::new(egress.handle()),
-            on_reject: d.on_reject.clone(),
-            placement: d.kind.placement(),
+            );
+            let mut target = Target::of(d.id, egress).answering(d.on_reject.clone());
+            target.name = d.name.clone();
+            target.placement = d.kind.placement();
+            target
         })
         .collect();
 

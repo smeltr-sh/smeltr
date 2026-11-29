@@ -530,7 +530,7 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> &'static str 
             "properties"
         }
         "stallAfterSecs" => {
-            d.insert("stallAfterSecs".into(), json!(rng.pick(&[0, 121, 3600])));
+            d.insert("stallAfterSecs".into(), json!(rng.pick(&[0, 3601, 86_400])));
             "stallAfterSecs"
         }
         "bufferBytes" => {
@@ -809,7 +809,7 @@ fn deliver(d: &mut dyn Destination, batches: &[Vec<Sent>]) -> Result<(Vec<Vec<Re
     Ok((refused, pending))
 }
 
-/// Hands every batch to `d`, flushes, and waits for each to complete, sending again the rows a completion names
+/// Hands every batch to `d` and waits for each to complete, sending again the rows a completion names
 /// undelivered, as egress does. Answers each batch's refused rows, by its own positions, and how many rows went again.
 fn write(
     d: &mut dyn Destination,
@@ -824,15 +824,6 @@ fn write(
     let mut next = batches.len() as u64;
     let mut sent_again = 0;
     let until = Instant::now() + deadline;
-    // A flush that times out leaves its rows in flight, as the next tick's flush finds them.
-    let flush = |d: &mut dyn Destination| loop {
-        match d.flush() {
-            Ok(()) => return Ok(()),
-            Err(e) if Instant::now() > until => return Err(format!("not flushed: {e:?}")),
-            Err(_) => {}
-        }
-    };
-    flush(d)?;
     while !pending.is_empty() {
         for done in d.poll_completions().map_err(|e| format!("not landed: {e:?}"))? {
             let Some((batch, rows)) = pending.remove(&done.batch) else {
@@ -850,7 +841,6 @@ fn write(
                 pending.insert(next, (batch, again));
             }
             next += 1;
-            flush(d)?;
         }
         if Instant::now() > until {
             return Err(format!(
@@ -867,8 +857,8 @@ fn write(
 type Read = (String, Option<Vec<u8>>, Vec<u8>);
 
 /// Reads every partition of `topics` from the start to its end. Returns each record carrying `marker`. With `expect`,
-/// reads on until that many have arrived: a producer that waits for no acknowledgement has its flush end once its rows
-/// are sent, which can be before the broker has written them.
+/// reads on until that many have arrived: a producer that waits for no acknowledgment answers once its rows are sent,
+/// which can be before the broker has written them.
 fn read_back(brokers: &str, topics: &[&str], marker: &str, expect: Option<usize>) -> Result<Vec<Read>, String> {
     let consumer: BaseConsumer = ClientConfig::new()
         .set("bootstrap.servers", brokers)
@@ -1139,25 +1129,34 @@ fn offline_seed(seed: u64, reached: &mut Reached, pki: &Pki) -> Result<(), Strin
     let sent = batches(&mut rng, reached, c, &marker, OTHER_TOPIC);
     let taken = sent.iter().flatten().filter(|s| s.topic.is_some()).count();
     if config.stall_after <= Duration::from_secs(5) && taken > 0 && rng.chance(4) {
-        // Every broker gone: the batches cannot land. A queue too small for them stops taking rows once the stall runs
-        // out; otherwise the flush says so once it does.
+        // Every broker gone: the batches cannot be delivered. A queue too small for them stops taking rows once the
+        // stall runs out; otherwise none is acknowledged, however long it waits, and egress sees the stall.
         for id in 1..=brokers {
             mock.broker_down(id).map_err(|e| e.to_string())?;
         }
         let started = Instant::now();
-        let failed = match deliver(d.as_mut(), &sent) {
-            Err(e) if e.message.contains("not draining") => Ok(()),
-            Err(e) => Err(format!("with every broker down, not delivered: {e:?}")),
-            Ok(_) => match d.flush() {
-                Ok(()) => Err("flushed with every broker down".to_string()),
-                Err(e) if e.message.to_ascii_lowercase().contains("timed out") => Ok(()),
-                Err(e) => Err(format!("with every broker down, not flushed: {e:?}")),
-            },
-        };
-        let took = started.elapsed();
-        failed.map_err(|e| format!("{e}\n{json}"))?;
-        if took < config.stall_after || took > config.stall_after + Duration::from_secs(5) {
-            return Err(format!("with every broker down, gave up after {took:?}\n{json}"));
+        match deliver(d.as_mut(), &sent) {
+            Err(e) if e.message.contains("not draining") => {
+                let took = started.elapsed();
+                if took < config.stall_after || took > config.stall_after + Duration::from_secs(5) {
+                    return Err(format!("with every broker down, gave up after {took:?}\n{json}"));
+                }
+            }
+            Err(e) => return Err(format!("with every broker down, not delivered: {e:?}\n{json}")),
+            Ok(_) => {
+                while started.elapsed() < config.stall_after {
+                    let done = d
+                        .poll_completions()
+                        .map_err(|e| format!("with every broker down: {e:?}\n{json}"))?;
+                    if let Some(c) = done.iter().find(|c| c.undelivered.is_none()) {
+                        return Err(format!(
+                            "with every broker down, batch {} acknowledged\n{json}",
+                            c.batch
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
         }
         // Nothing but the fault was checked: no row was read back.
         reached.keep_only(&["fault.brokersDown"]);

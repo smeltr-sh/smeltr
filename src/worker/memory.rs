@@ -236,8 +236,7 @@ pub const COLUMNAR_BYTES_PER_THREAD: usize = 128 * 1024 * 1024;
 pub(crate) struct Fit {
     /// The columnar budget.
     pub(crate) columnar: usize,
-    /// What the egress bank lends above the reserves of the destination queues the bundle leaves unset, together. 0
-    /// when there are none.
+    /// What the egress bank lends above the destinations' reserves, together. 0 when no destination is delivered to.
     pub(crate) egress: usize,
     /// The most raw bytes one batch holds. A lane holds its batches, and a destination queue left unset reserves one.
     pub(crate) batch_bytes: usize,
@@ -252,23 +251,23 @@ pub const LEAST_BATCH_BYTES: usize = 512 * 1024;
 ///
 /// The parts held whatever the traffic are set aside first:
 /// - the worker's two processes, and the lanes (`lane_batches` batches);
-/// - the fetch queue and buffer of every source and destination that states one;
-/// - the reserve of each destination queue the bundle leaves out (`TopologyConfig::fitted`), one batch, and the
-///   senders each starts with;
+/// - the fetch queue of every source that states one;
+/// - each destination's reserve ([`reserve`]): the `bufferBytes` it states, or one batch for each destination that
+///   states none (`TopologyConfig::fitted`); and the senders each starts with;
 /// - the reserve of each source's memory account (`source_reserve`), which holds the largest payload every worker
 ///   takes ([`crate::io::PAYLOAD_RESERVE`]).
 ///
 /// Those grow with the count of sources and destinations, so the batch is cut when memory is short: 4 MiB, cut down
 /// to 512 KiB when the lanes and reserves would otherwise take more than half the memory.
 ///
-/// The rest is shared: the columnar budget, the fetch queues the bundle leaves out, the egress bank those destination
-/// queues borrow from above their reserves, and the sources' memory bank, which their accounts borrow from above theirs. The columnar budget takes
+/// The rest is shared: the columnar budget, the fetch queues the bundle leaves out, the egress bank every destination
+/// borrows from above its reserve, and the sources' memory bank, which their accounts borrow from above theirs. The columnar budget takes
 /// half, unless `stated_columnar` fixes it, and below 128 MiB for each of its `threads` transform threads. A queue's
 /// share follows its default, so an object store's buffer, which sets how large its files grow, weighs four times
 /// another's; a source's account weighs as one default queue. A claim held at a bound gives the rest what its share would have
 /// exceeded.
 ///
-/// The queue of a destination left out holds what raises its throughput (`runtime::egress::pacing`), borrowing from the
+/// A destination's queue holds what raises its throughput (`runtime::egress::pacing`), borrowing from the
 /// egress bank as far as its share of it, so a busy one takes what idle ones leave and a slow one holds little. A source's
 /// account grows as far as its share of the sources' bank. Only `delivered` destinations are sized: the rest are never built.
 ///
@@ -291,7 +290,8 @@ pub(super) fn fit(
         })
         .collect();
     let fitted_destinations = || destinations.iter().map(|&i| &topology.destinations[i]);
-    let batches = lane_batches + fitted_destinations().map(|d| reserve_batches(&d.kind)).sum::<usize>();
+    let delivered_destinations = || (topology.destinations.iter()).filter(|d| delivered.contains(&d.id));
+    let batches = lane_batches + fitted_destinations().count();
     let batch_bytes = (memory.saturating_sub(2 * BASELINE_BYTES) / 2 / batches.max(1))
         .clamp(LEAST_BATCH_BYTES, crate::worker::deploy::TICK_MAX_BYTES)
         / LEAST_BATCH_BYTES
@@ -314,22 +314,16 @@ pub(super) fn fit(
         .sum::<u64>()
         + reserves.iter().sum::<usize>() as u64
         + (lane_batches * batch_bytes) as u64
-        + topology
-            .destinations
-            .iter()
-            .filter(|d| delivered.contains(&d.id) && !topology.fitted.destinations.contains(&d.id))
-            .flat_map(destination_parts)
+        + delivered_destinations()
+            .flat_map(|d| reserve_parts(d, topology.fitted.destinations.contains(&d.id), batch_bytes))
             .map(|p| p.bytes)
-            .sum::<u64>()
-        + fitted_destinations()
-            .map(|d| (batch_bytes * reserve_batches(&d.kind) + starting_senders_bytes(d)) as u64)
             .sum::<u64>();
     let FetchClaims { mut claims, floor } = fetch_claims(sources.iter().map(|&i| &topology.sources[i]));
     let left = (memory as u64).saturating_sub(fixed + floor) as usize;
 
     // The egress bank weighs what its queues would together: each its weight, as often as its buffer is held. Nothing
     // bounds it above: a queue grows as far as its throughput asks and its share allows.
-    let buffers: u64 = fitted_destinations()
+    let buffers: u64 = delivered_destinations()
         .map(|d| buffer_weight(&d.kind) * buffer_halves(&d.kind))
         .sum();
     if buffers > 0 {
@@ -390,23 +384,28 @@ pub(super) fn fit(
     }
 }
 
-/// The bytes of memory each byte in a destination's egress queue stands for: twice for an object store or table,
-/// whose open files encode what its buffer holds. A Kafka destination's producer borrows for what it holds itself
-/// (`io::kafka::RecordCost`).
-pub(super) fn queue_charge(kind: &DestinationKind) -> usize {
-    if kind.writes_files() { 2 } else { 1 }
+/// `destination`'s reserve on the egress bank, never lent to another: the `bufferBytes` it states, or, for one the
+/// worker sizes to its memory (`fitted`), one batch of `batch_bytes`. Above it, it borrows from the bank.
+pub(super) fn reserve(destination: &DestinationConfig, fitted: bool, batch_bytes: usize) -> usize {
+    match fitted {
+        true => batch_bytes,
+        false => destination.buffer_bytes,
+    }
 }
 
-/// The batches a destination sized to the worker's memory keeps for itself: its queue's reserve, one batch at its
-/// charge, and for a Kafka destination one batch more for what its producer holds of a batch (`io::kafka::RecordCost`),
-/// so one batch always goes whatever its queue holds.
-pub(super) fn reserve_batches(kind: &DestinationKind) -> usize {
-    queue_charge(kind) + producer_batches(kind)
-}
-
-/// The batches a destination's producer holds a reserve of its own for, beside its queue's: a Kafka destination's.
-pub(super) fn producer_batches(kind: &DestinationKind) -> usize {
-    usize::from(matches!(kind, DestinationKind::Kafka(_)))
+/// What `destination` keeps for itself when it borrows from the egress bank: its [`reserve`], and the senders it
+/// starts with.
+pub(super) fn reserve_parts(destination: &DestinationConfig, fitted: bool, batch_bytes: usize) -> Vec<Part> {
+    let mut parts = vec![Part::destination(
+        destination,
+        "reserve",
+        reserve(destination, fitted, batch_bytes),
+    )];
+    let senders = starting_senders_bytes(destination);
+    if senders > 0 {
+        parts.push(Part::destination(destination, "senders", senders));
+    }
+    parts
 }
 
 /// What the Kafka sources being fitted hold of their `fetchBytes`, and what their clients hold whatever `fetchBytes` is.
@@ -676,8 +675,8 @@ mod tests {
         assert_eq!(fitted, ["es", "lake"]);
     }
 
-    /// The reserves of the buffers the bundle leaves out: Elasticsearch's 4 MiB, and the object store's held twice.
-    const RESERVES: usize = 4 * MIB + 2 * 4 * MIB + SENDERS;
+    /// The reserves of the buffers the bundle leaves out: one 4 MiB batch each for Elasticsearch and the object store.
+    const RESERVES: usize = 4 * MIB + 4 * MIB + SENDERS;
 
     /// Elasticsearch's senders: the four it starts with, each with four copies of its 5 MiB bulk request. Those it
     /// spawns past them borrow from the egress bank.
@@ -806,8 +805,10 @@ mod tests {
         assert_eq!(fitted.columnar, (4096 * MIB - fixed() - RESERVES - 64 * MIB) / 2);
     }
 
+    /// A destination that states its buffer keeps it as its reserve and borrows above it, as one that states none
+    /// does.
     #[test]
-    fn with_no_buffer_left_out_the_columnar_budget_takes_its_threads_most() {
+    fn a_stated_buffer_is_its_reserve_and_borrows_from_the_egress_bank() {
         let mut topology = bundle();
         let delivered: Vec<DestId> = topology
             .destinations
@@ -817,12 +818,33 @@ mod tests {
             .collect();
         let fitted = fit(&mut topology, &delivered, 0, 4096 * MIB, 8, None);
         assert_eq!(fitted.columnar, 8 * COLUMNAR_BYTES_PER_THREAD);
-        assert_eq!(fitted.egress, 0);
+        assert_eq!(
+            fitted.egress,
+            4096 * MIB - fixed() - fitted.columnar,
+            "the stated buffer is set aside as its reserve, and the bank lends the rest"
+        );
         assert_eq!(
             buffer(&topology, "es"),
             BufferBytes::DEFAULT,
             "an undelivered destination is not sized"
         );
+    }
+
+    /// A destination's reserve is the buffer it states, or one batch when it states none, whatever its kind.
+    #[test]
+    fn a_destination_reserves_its_stated_buffer_or_one_batch() {
+        let topology = bundle();
+        let named = |name: &str| topology.destinations.iter().find(|d| d.name == name).expect("named");
+        let reserve = |name: &str, fitted: bool| reserve(named(name), fitted, 4 * MIB);
+        assert_eq!(reserve("out", false), 8 * MIB, "the Kafka destination's stated buffer");
+        assert_eq!(reserve("out", true), 4 * MIB);
+        assert_eq!(reserve("es", true), 4 * MIB);
+        assert_eq!(reserve("lake", true), 4 * MIB);
+        let lake = DestinationConfig {
+            buffer_bytes: 16 * MIB,
+            ..named("lake").clone()
+        };
+        assert_eq!(super::reserve(&lake, false, 4 * MIB), 16 * MIB);
     }
 
     #[test]
@@ -948,7 +970,7 @@ mod tests {
             + topology
                 .destinations
                 .iter()
-                .map(|d| (fitted.batch_bytes * reserve_batches(&d.kind) + starting_senders_bytes(d)) as u64)
+                .map(|d| (fitted.batch_bytes + starting_senders_bytes(d)) as u64)
                 .sum::<u64>()
             + fitted.egress as u64
             + fitted.columnar as u64
@@ -977,7 +999,7 @@ mod tests {
                     let reserves: u64 = topology
                         .destinations
                         .iter()
-                        .map(|d| (fitted.batch_bytes * reserve_batches(&d.kind) + starting_senders_bytes(d)) as u64)
+                        .map(|d| (fitted.batch_bytes + starting_senders_bytes(d)) as u64)
                         .sum::<u64>()
                         + topology
                             .sources

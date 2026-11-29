@@ -264,7 +264,6 @@ fn expected_partition(value: Option<&Value>) -> Option<String> {
 #[derive(Clone, Copy, Debug)]
 enum Then {
     Nothing,
-    Flush,
     /// Waits out the file interval, so the commit that ends it is the writer's own.
     WaitInterval,
 }
@@ -458,8 +457,6 @@ fn case(seed: u64, rng: &mut Rng, coverage: &mut Coverage) -> Case {
             }
             let then = if wait_once && w == 0 && b == 0 {
                 Then::WaitInterval
-            } else if size != "big" && rng.chance(3) {
-                Then::Flush
             } else {
                 Then::Nothing
             };
@@ -558,7 +555,6 @@ fn live_generated_tables_hold_every_row_once_in_a_consistent_log() {
             "writers 1",
             "writers 2",
             "then Nothing",
-            "then Flush",
             "then WaitInterval",
             "checkpoint written",
             "multipart upload",
@@ -780,12 +776,11 @@ fn drive(d: &mut dyn Destination, batches: Vec<(u64, Vec<OwnedRecord>, Then)>, i
         }
         match then {
             Then::Nothing => {}
-            Then::Flush => d.flush().expect("flushed"),
             Then::WaitInterval => std::thread::sleep(interval + Duration::from_millis(500)),
         }
         take(d, &mut waiting);
     }
-    d.flush().expect("flushed");
+    d.finish();
     harness::wait_for("every batch to reach the destination", REACH_DESTINATION, || {
         take(d, &mut waiting);
         waiting.is_empty().then_some(())

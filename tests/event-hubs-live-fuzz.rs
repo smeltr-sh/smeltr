@@ -248,10 +248,7 @@ fn write(
     // The emulator, like Event Hubs' Basic and Standard tiers, refuses gzip: what was compressed comes back
     // undelivered with its batch, and the error says why.
     if matches!(config.compression, Compression::Gzip(_)) {
-        dest.flush()
-            .map_err(|e| format!("gzip on the emulator did not flush: {e:?}"))?;
-        let done = dest
-            .poll_completions()
+        let done = crate::harness::fake::answered(&mut dest, in_flight.len())
             .map_err(|e| format!("gzip on the emulator: {e:?}"))?;
         let errors: Vec<String> = done
             .into_iter()
@@ -273,8 +270,7 @@ fn write(
         }
         return Ok(());
     }
-    dest.flush().map_err(|e| format!("flushing: {e}"))?;
-    for c in dest.poll_completions().map_err(|e| format!("completions: {e}"))? {
+    for c in crate::harness::fake::answered(&mut dest, in_flight.len()).map_err(|e| format!("completions: {e}"))? {
         if !c.rejections.is_empty() {
             return Err(format!("batch {} refused late: {:?}", c.batch, c.rejections));
         }
