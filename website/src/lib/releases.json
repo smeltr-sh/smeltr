@@ -181,6 +181,10 @@
           {
             "text": "Object sources and receivers decompress with ISA-L: gzip of 275-byte JSON log lines takes about 44% less CPU to decompress. Avro's deflate and Splunk S2S receivers' compressed data decompress with it too.",
             "prs": [1086]
+          },
+          {
+            "text": "Pipelines that rename or delete keys that no field declares use less CPU. Our Suricata reference pipeline, which renames 16 such keys, takes 25% less CPU per record.",
+            "prs": [1139]
           }
         ]
       }

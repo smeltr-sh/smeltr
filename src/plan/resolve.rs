@@ -1607,8 +1607,8 @@ fn tree_read_ir(name: &str, span: Span, syms: &mut SymbolTable, res: &mut Resour
 }
 
 /// `name` read through the deepest object on its way to it, where that object is open and has no field of the next
-/// key: the key's value in its unclaimed fields, a variant, and on down the path from there. `None` where that object
-/// holds no key besides its fields (`SymbolTable::no_keys`) or has the field.
+/// key: the key's value in its unclaimed fields, a variant, and on down the path from there; null where a step took
+/// the key out. `None` where that object holds no key besides its fields (`SymbolTable::no_keys`) or has the field.
 fn open_member_ir(name: &str, span: Span, syms: &SymbolTable) -> Result<Option<Ir>, CompileError> {
     let (o, at, rest) = syms.root().deepest(name);
     if syms.no_keys(o) {
@@ -1619,17 +1619,14 @@ fn open_member_ir(name: &str, span: Span, syms: &SymbolTable) -> Result<Option<I
     if o.fields.contains_key(key.as_ref()) {
         return Ok(None);
     }
-    let unclaimed = unclaimed_or_null(o, span);
-    let ir = unclaimed_member(unclaimed, str_ir(&key, span), span);
+    // Taking keys out of the unclaimed fields changes no other key, so the column is read as it is.
+    let ir = match o.unclaimed {
+        Some(u) if !o.removed.iter().any(|k| *k == *key) => {
+            unclaimed_member(field_ir(u, span, syms), str_ir(&key, span), span)
+        }
+        _ => Ir::new(DataType::Variant, span, IrKind::Literal(Value::Null)),
+    };
     path_under(ir, &tree::child(at, &key), keys, span).map(Some)
-}
-
-/// The unclaimed fields of `o`, or null where it has none.
-fn unclaimed_or_null(o: &Object, span: Span) -> Ir {
-    match o.unclaimed {
-        Some(u) => unclaimed_ir(u, &o.removed, span),
-        None => Ir::new(DataType::Variant, span, IrKind::Literal(Value::Null)),
-    }
 }
 
 /// The value at `key` in `unclaimed`, an open object's unclaimed fields: a variant.
