@@ -280,34 +280,29 @@ fn format(
     config: &ObjectsDestinationConfig,
     records: Option<&Records>,
 ) -> Result<(Arc<dyn FileFormat>, Option<PartOf>), String> {
-    Ok(match &config.format {
-        format if format.writes_columns() => {
-            let mut types: Vec<&DataType> = Vec::new();
-            let mut part_of = HashMap::new();
-            for (&route, record) in records.into_iter().flatten() {
-                // Routes running one pipeline write one record, and share its files.
-                let at = types.iter().position(|t| *t == record).unwrap_or_else(|| {
-                    types.push(record);
-                    types.len() - 1
-                });
-                part_of.insert(route, at);
+    // Routes running one pipeline write one record type, and share its files.
+    let mut types: Vec<&DataType> = Vec::new();
+    let mut part_of = HashMap::new();
+    for (&route, record) in records.into_iter().flatten() {
+        let at = types.iter().position(|t| *t == record).unwrap_or_else(|| {
+            types.push(record);
+            types.len() - 1
+        });
+        part_of.insert(route, at);
+    }
+    let format: Arc<dyn FileFormat> = match &config.format {
+        ObjectFormat::Avro => Arc::new(AvroFormat::new(&types, config.compression)?),
+        ObjectFormat::Csv => Arc::new(CsvFormat::new(&types, config.compression)?),
+        ObjectFormat::Parquet { native_variants } => {
+            let mut schemas = types.into_iter().map(Schema::new).collect::<Result<Vec<_>, _>>()?;
+            if *native_variants {
+                schemas = schemas.into_iter().map(Schema::with_native_variants).collect();
             }
-            let format: Arc<dyn FileFormat> = match config.format {
-                ObjectFormat::Avro => Arc::new(AvroFormat::new(&types, config.compression)?),
-                ObjectFormat::Csv => Arc::new(CsvFormat::new(&types, config.compression)?),
-                ObjectFormat::Parquet { native_variants } => {
-                    let mut schemas = types.into_iter().map(Schema::new).collect::<Result<Vec<_>, _>>()?;
-                    if native_variants {
-                        schemas = schemas.into_iter().map(Schema::with_native_variants).collect();
-                    }
-                    Arc::new(ParquetFormat::new(schemas, config.compression.into()))
-                }
-                _ => unreachable!("only Parquet, Avro and CSV write the route's record"),
-            };
-            (format, Some(part_of))
+            Arc::new(ParquetFormat::new(schemas, config.compression.into()))
         }
-        lines => (Arc::new(LineFormat::new(lines.clone(), config.compression)), None),
-    })
+        lines => return Ok((Arc::new(LineFormat::new(lines.clone(), config.compression)), None)),
+    };
+    Ok((format, Some(part_of)))
 }
 
 /// A row's partition: the prefix its file goes under, and for Parquet, Avro and CSV its record's part.

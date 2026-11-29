@@ -50,6 +50,7 @@ use tokio_util::bytes::Bytes;
 
 use super::parquet::{Columns, FileWriter, Schema, WriteOptions};
 use super::{BatchCompletion, BatchId, Destination, Dispatched, IoError, OwnedRecord, Rejection};
+use crate::plan::config::Payload;
 
 /// Files open per destination, across its encoders. An encoder that has files open and would open one more closes its
 /// least recently written first; one with none opens one whatever the others hold.
@@ -379,6 +380,26 @@ impl ParquetFormat {
             codec_bytes,
         }
     }
+}
+
+/// `row` as a file of a row format takes it: the line or value transform wrote, when it was written as `payload` and
+/// its partition is of one of the `parts` record types.
+pub(crate) fn admit_line(
+    row: &OwnedRecord,
+    partition: &Partition,
+    payload: Payload,
+    parts: usize,
+) -> Result<FileRow, String> {
+    if row.payload != payload {
+        return Err(format!("the row is written as {:?}, not {payload:?}", row.payload));
+    }
+    if partition.part >= parts {
+        return Err(format!(
+            "the row's partition is of part {}, and the destination has {parts} record types",
+            partition.part
+        ));
+    }
+    Ok(FileRow::Line(row.value.clone()))
 }
 
 /// `row` as a file of one record per part takes it: its columns, cut to `schemas[partition.part]`.

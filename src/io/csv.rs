@@ -16,7 +16,7 @@
 use std::borrow::Cow;
 
 use super::OwnedRecord;
-use super::files::{FileEncoder, FileFormat, FileRow, Partition};
+use super::files::{FileEncoder, FileFormat, FileRow, Partition, admit_line};
 use super::lines;
 use super::parquet::{REST, at};
 use crate::core::column::{DataType, Scalar};
@@ -106,26 +106,6 @@ impl FileFormat for CsvFormat {
             encoder: 0,
         }
     }
-}
-
-/// `row` as a file of a row format takes it: the line or value transform wrote, when it was written as `payload` and
-/// its partition is of one of the `parts` record types.
-pub(crate) fn admit_line(
-    row: &OwnedRecord,
-    partition: &Partition,
-    payload: Payload,
-    parts: usize,
-) -> Result<FileRow, String> {
-    if row.payload != payload {
-        return Err(format!("the row is written as {:?}, not {payload:?}", row.payload));
-    }
-    if partition.part >= parts {
-        return Err(format!(
-            "the row's partition is of part {}, and the destination has {parts} record types",
-            partition.part
-        ));
-    }
-    Ok(FileRow::Line(row.value.clone()))
 }
 
 /// The names of `ty`'s leaves under `path`, in the record's order.
