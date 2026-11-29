@@ -3934,10 +3934,14 @@ fn a_batch_handed_over_in_parts_waits_for_room_for_its_next_part() {
     let mut w = worker(plain_route(), vec![pipeline(0, vec![])], &src);
     w.add_destination(target(DestId::new(0), stage.handle()));
 
+    wait_until("the first part to fill the queue", Duration::from_secs(5), || {
+        let _ = w.tick(5, 1 << 20, Duration::from_millis(1));
+        dest.sent() == 2
+    });
     for _ in 0..5 {
         let _ = w.tick(5, 1 << 20, Duration::from_millis(1));
     }
-    assert_eq!(dest.sent(), 2, "the first part fills the queue");
+    assert_eq!(dest.sent(), 2, "the next part waits for room");
     assert_eq!(
         counter(&w, "smeltr_batches_waiting_for_room_total", &[("source", "0")]),
         Some(1),
