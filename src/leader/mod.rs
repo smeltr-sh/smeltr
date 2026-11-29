@@ -1969,14 +1969,11 @@ async fn enroll(State(state): State<AppState>, Json(req): Json<EnrollRequest>) -
     .await;
 
     match spent {
-        // Read again, because the answer above was decided before it. The root was taken under the lock a certificate
-        // replacement holds, and that lock is gone by the time the store commits on another thread -- so a cutover in
-        // between spends this enrollment code against a root it has just retired, and no withdrawal can be in time for
-        // a worker already holding the credential. Asked again, because the answer above was decided before the spend.
-        // The roots were read under the lock a certificate replacement holds, and that lock is gone by the time the
-        // store commits on another thread -- so a cutover in between spends this enrollment code against a root it has
-        // just retired, and no withdrawal can be in time for a worker already holding the credential. The enrollment
-        // code's own fingerprint, as the leader wrote it down, measured against what it presents now.
+        // Asked again, because the answer above was decided before the code was spent. The roots were read under the
+        // lock a certificate replacement holds, and that lock is gone by the time the store commits on another thread,
+        // so a cutover in between spends this enrollment code against a root it has just retired, and no withdrawal can
+        // be in time for a worker already holding the credential. It measures the enrollment code's own fingerprint, as
+        // the leader wrote it down, against what it presents now.
         Ok(Spend::Spent { fingerprint, code_id }) => {
             // Whether the root that fingerprint names is one this leader still presents, and whether it could
             // tell. Not the same question: a rotation landing here retires a root outright, while the files

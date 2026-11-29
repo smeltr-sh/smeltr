@@ -261,7 +261,7 @@ async fn put_settings(
             "DNS-01 through Cloudflare needs an API token",
         );
     }
-    let changed: Vec<&str> = [
+    let what = accounts::changed(&[
         (request.enabled && !was.enabled, "turned on"),
         (!request.enabled && was.enabled, "turned off"),
         (directory != was.directory, "directory"),
@@ -273,14 +273,7 @@ async fn put_settings(
         (key_moved, "external account key"),
         (dns_provider != was.dns_provider, "DNS provider"),
         (token_moved, "Cloudflare API token"),
-    ]
-    .into_iter()
-    .filter_map(|(moved, name)| moved.then_some(name))
-    .collect();
-    let what = match changed.is_empty() {
-        true => "nothing".to_string(),
-        false => changed.join(", "),
-    };
+    ]);
     let event = accounts::event_for(&actor, "acme-change", &what, "ok");
     let store = state.auth.store.clone();
     let challenge = request.challenge;

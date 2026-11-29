@@ -24,7 +24,9 @@
 //! with the harness. `CONNECTOR_PIN=off` pins nothing: every thread and service shares every core.
 #![cfg(target_os = "linux")]
 
+mod certs;
 mod engines;
+mod harness;
 mod live;
 mod panos;
 mod reference;

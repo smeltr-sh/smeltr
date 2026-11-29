@@ -38,6 +38,7 @@ use smeltr::leader::store::{Actor, OidcSignIn, SecretSave, Store, StoreError};
 use smeltr::leader::{accounts, blocking};
 
 use crate::accounts_api::unprintable;
+use crate::auth_api::bounded;
 use crate::gate::{Auth, store_unavailable_because};
 
 pub const ENABLED_KEY: &str = "oidc.enabled";
@@ -818,16 +819,6 @@ fn fit_login(claims: &oidc::Claims) -> Option<String> {
         .find(|s| !s.is_empty())
 }
 
-/// Text a caller chose, short enough for a log line or an audit row.
-fn bounded(text: &str) -> String {
-    const MOST: usize = 64;
-    if text.len() <= MOST {
-        return text.to_string();
-    }
-    let cut = (0..=MOST).rev().find(|i| text.is_char_boundary(*i)).unwrap_or(0);
-    format!("{}...", &text[..cut])
-}
-
 // -- settings -----------------------------------------------------------------
 
 #[derive(serde::Serialize)]
@@ -967,21 +958,14 @@ async fn write_settings(auth: &Auth, actor: Actor, request: PutSettings) -> Enve
         claim => claim,
     };
     let secret_moved = secret.held(was.client_secret.as_deref()) != was.client_secret.as_deref();
-    let changed: Vec<&str> = [
+    let what = accounts::changed(&[
         (request.enabled && !was.enabled, "turned on"),
         (!request.enabled && was.enabled, "turned off"),
         (issuer != was.issuer, "issuer"),
         (client_id != was.client_id, "client id"),
         (secret_moved, "client secret"),
         (claim_now != was.groups_claim, "groups claim"),
-    ]
-    .into_iter()
-    .filter_map(|(moved, name)| moved.then_some(name))
-    .collect();
-    let what = match changed.is_empty() {
-        true => "nothing".to_string(),
-        false => changed.join(", "),
-    };
+    ]);
     let event = accounts::event_for(&actor, "oidc-change", &what, "ok");
     let store = auth.store.clone();
     let written = blocking(move || {
