@@ -301,9 +301,9 @@ pub(crate) fn purge_freed() -> bool {
             0,
         ) == 0
     };
-    // SAFETY: `mi_collect` takes no pointers and touches only this thread's heap and the arenas it shares.
     #[cfg(windows)]
     let purged = {
+        // SAFETY: `mi_collect` takes no pointers and touches only this thread's heap and the arenas it shares.
         unsafe { libmimalloc_sys::mi_collect(true) };
         true
     };
