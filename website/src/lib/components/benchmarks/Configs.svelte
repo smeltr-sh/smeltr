@@ -39,8 +39,12 @@
   let chosen = $state('');
 
   const shown = $derived.by((): File[] => {
+    // The pipeline itself first, then the files it reads.
+    const side = (f: File) => Number(/\.(json|avsc)$/.test(f.path));
     if (engine !== 'smeltr')
-      return files.filter((f) => f.engine === engine && f.pipeline === pipeline);
+      return files
+        .filter((f) => f.engine === engine && f.pipeline === pipeline)
+        .sort((a, b) => side(a) - side(b));
     const text = deployed(pipeline);
     return text ? [{ engine, pipeline, path: `pipelines/${pipeline}.json`, text }] : [];
   });
