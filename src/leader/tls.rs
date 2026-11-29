@@ -3594,7 +3594,7 @@ pub(crate) mod tests {
     }
 
     /// The preflight a caller uses before writing down that a cutover happened has to refuse on exactly what the
-    /// cutover refuses on, or the security event and the reply describe different events.
+    /// cutover refuses on, or the security event and the reply describe different outcomes.
     #[test]
     fn what_may_be_cut_over_and_what_cuts_over_agree() {
         let dir = rotating("possible");

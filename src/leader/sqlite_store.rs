@@ -996,18 +996,19 @@ impl Store {
             .collect()
     }
 
-    /// The withdrawal [`Store::withdraw_enrollment_code_recorded`] makes, without the security event saying who made it.
+    /// The withdrawal [`Store::withdraw_enrollment_code_recorded`] makes, without the security event saying who made
+    /// it.
     #[cfg(test)]
     pub(crate) fn withdraw_enrollment_code(&self, id: &str, now_ms: i64) -> Result<bool, StoreError> {
         let conn = self.conn();
         Ok(conn.execute(WITHDRAW_CODE, (id, now_ms))? > 0)
     }
 
-    /// Withdraw the enrollment code `id` and log the security event saying who withdrew it once that commits; `false` if no
-    /// enrollment code has that id. A spent enrollment code is withdrawn like any other: what it already brought in
-    /// stays enrolled, and what it would have brought in no longer can. The row stays, marked withdrawn: which workers
-    /// it brought in is what an operator acts on next, and deleting it leaves `enrollment_code_uses` rows belonging to
-    /// nothing.
+    /// Withdraw the enrollment code `id` and log the security event saying who withdrew it once that commits; `false`
+    /// if no enrollment code has that id. A spent enrollment code is withdrawn like any other: what it already brought
+    /// in stays enrolled, and what it would have brought in no longer can. The row stays, marked withdrawn: which
+    /// workers it brought in is what an operator acts on next, and deleting it leaves `enrollment_code_uses` rows
+    /// belonging to nothing.
     pub(crate) fn withdraw_enrollment_code_recorded(
         &self,
         id: &str,
@@ -1904,7 +1905,7 @@ impl Store {
     /// Create an enabled local account alongside the accounts already there, holding the roles `roles` names.
     ///
     /// `event` is logged once the account commits, and not if it does not: an account that exists with no record of
-    /// who created it is the one case an audit is for.
+    /// who created it is the one case a security event is for.
     pub fn create_local_user(
         &self,
         user: NewLocalUser<'_>,
@@ -5372,7 +5373,8 @@ mod tests {
         assert_eq!(roles, r#"["kept","administrator"]"#);
     }
 
-    /// Step 20 drops the table of security events that an earlier store kept, and an older build can no longer use the store.
+    /// Step 20 drops the table of security events that an earlier store kept, and an older build can no longer use the
+    /// store.
     #[test]
     fn the_security_events_step_drops_the_table_and_is_breaking() {
         assert!(!super::super::steps::is_additive(STEPS[19]));

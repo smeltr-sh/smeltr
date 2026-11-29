@@ -90,8 +90,8 @@ fn with_lent(what: String, lent: &[String], dials: &[String]) -> String {
     }
 }
 
-/// What a capture-start's security event names: its group, then what its workers were asked to read. A destination, and a
-/// source the group's deployment runs unchanged, are named by id. Any other source is written out whole, its
+/// What a capture-start's security event names: its group, then what its workers were asked to read. A destination, and
+/// a source the group's deployment runs unchanged, are named by id. Any other source is written out whole, its
 /// credentials by name as a bundle names them, so whoever reads the audit sees where it pointed.
 fn captured(data_dir: &std::path::Path, request: &CaptureRequest, deployed: Option<&str>) -> String {
     let group = &request.group;

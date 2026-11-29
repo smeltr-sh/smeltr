@@ -500,8 +500,8 @@ fn dto(code: EnrollmentCodeRecord, minted_by: String, presenting: &Presenting) -
 /// afresh wherever it matters: the enrollment holds the enrollment code to the root this leader signs under, and the
 /// Enrollment codes page reads its standing live. This runs after the files have already moved, so a certificate
 /// replaced between the two, or an enrollment code minted across the gap, leaves one outstanding that this never sees
-/// -- shown as replaced, refused at enrollment, and missing only its security event. Closing that gap means holding one lock
-/// across the files and the store, which is a change to how this leader locks rather than a change here.
+/// -- shown as replaced, refused at enrollment, and missing only its security event. Closing that gap means holding one
+/// lock across the files and the store, which is a change to how this leader locks rather than a change here.
 ///
 /// Called from both places a cutover happens -- the deadline a heartbeat carries past, and the button an operator
 /// presses -- because an enrollment code left standing after either one is the same dead enrollment. One function
