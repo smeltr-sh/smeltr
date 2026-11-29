@@ -4609,7 +4609,7 @@ fn a_parquet_destination_writes_each_routes_own_record() {
         .unwrap()
         .id;
     let n = |route: u32| {
-        let DataType::Struct(fields, _) = &compiled.records[&lake][&Some(route)] else {
+        let DataType::Struct(fields, _) = &compiled.records[&lake][&smeltr::io::RecordOf::Route(route)] else {
             panic!("{:?}", compiled.records[&lake]);
         };
         fields.iter().find(|(name, _)| name == "n").map(|(_, t)| t.clone())
@@ -4660,7 +4660,7 @@ fn a_parquet_tag_column_takes_what_the_pipeline_writes_there_too() {
         .unwrap()
         .id;
     let expected = DataType::Struct(vec![("exception".into(), DataType::Variant)], true);
-    let DataType::Struct(fields, _) = &compiled.records[&lake][&Some(0)] else {
+    let DataType::Struct(fields, _) = &compiled.records[&lake][&smeltr::io::RecordOf::Route(0)] else {
         panic!("{:?}", compiled.records[&lake]);
     };
     assert_eq!(
@@ -4669,20 +4669,28 @@ fn a_parquet_tag_column_takes_what_the_pipeline_writes_there_too() {
     );
 }
 
-/// A row no route takes reaches a Parquet destination through the group's answer as `{_raw: str}`.
+/// A record no route takes reaches a Parquet destination through the group's answer with its source's record type:
+/// `{_raw: str}` for a source of text payloads, the declared fields for a SQL source.
 #[test]
-fn a_parquet_destination_only_the_group_answer_reaches_writes_raw() {
+fn a_parquet_destination_only_the_group_answer_reaches_writes_each_source_s_record_type() {
     use smeltr::core::column::DataType;
-    let json = r#"{"version":1,
-        "sources":[{"id":"s","type":"kafka","brokers":"b:9092","topics":["t"],"groupId":"g"}],
-        "destinations":[{"id":"lake","type":"s3","bucket":"logs","format":"parquet"}],
+    let json = format!(
+        r#"{{"version":1,
+        "sources":[{{"id":"s","type":"kafka","brokers":"b:9092","topics":["t"],"groupId":"g"}},
+                   {{"id":"pg","type":"postgres","host":"db","database":"auth","user":"reader",
+                     "query":{EVENTS:?},"mode":{BY_TIME},
+                     "fields":[{{"name":"event_id","type":"i64"}},{{"name":"occurred_at","type":"datetime"}},
+                               {{"name":"user_name","type":"str"}},{{"name":"tags","type":"array<str>"}}]}}],
+        "destinations":[{{"id":"lake","type":"s3","bucket":"logs","format":"parquet"}}],
         "pipelines":[],
         "routes":[],
-        "exceptions":{"kinds":{"Unmatched":{"deliver":["lake"]}}}}"#;
-    let system = load_str(json).expect("must load");
+        "exceptions":{{"kinds":{{"Unmatched":{{"deliver":["lake"]}}}}}}}}"#
+    );
+    let system = load_str(&json).expect("must load");
     let compiled = system
         .compile_topology()
         .unwrap_or_else(|e| panic!("{}", join_errors(&e)));
+    let id = |name: &str| system.topology.sources.iter().find(|s| s.name == name).unwrap().id;
     let lake = system
         .topology
         .destinations
@@ -4690,9 +4698,19 @@ fn a_parquet_destination_only_the_group_answer_reaches_writes_raw() {
         .find(|d| d.name == "lake")
         .unwrap()
         .id;
+    let of = |name: &str| &compiled.records[&lake][&smeltr::io::RecordOf::Source(id(name))];
+    assert_eq!(*of("s"), DataType::Struct(vec![("_raw".into(), DataType::Str)], false));
     assert_eq!(
-        compiled.records[&lake][&None],
-        DataType::Struct(vec![("_raw".into(), DataType::Str)], false)
+        *of("pg"),
+        DataType::Struct(
+            vec![
+                ("event_id".into(), DataType::I64),
+                ("occurred_at".into(), DataType::DateTime),
+                ("tags".into(), DataType::Array(Box::new(DataType::Str))),
+                ("user_name".into(), DataType::Str),
+            ],
+            false
+        )
     );
 }
 

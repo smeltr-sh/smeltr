@@ -649,7 +649,7 @@ fn run(s3: &str, seed: u64, case: &Case) -> Seen {
         ("client-secret".to_string(), 1, "s3cr3t".to_string()),
     ]);
     let metrics = smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "live");
-    let records = smeltr::io::settings::Records::from([(None, record)]);
+    let records = smeltr::io::settings::Records::from([(smeltr::io::RecordOf::Route(0), record)]);
     let build = || {
         smeltr::io::build_destination(
             &smeltr::io::settings::DestinationConfig {

@@ -788,7 +788,11 @@ struct Output {
 
 impl Output {
     fn push(&mut self, dest: DestId, row: OwnedRecord) {
-        let sent = self.outcomes.sent.entry((dest, row.route)).or_default();
+        let route = match row.record_of {
+            Some(crate::io::RecordOf::Route(r)) => Some(r),
+            _ => None,
+        };
+        let sent = self.outcomes.sent.entry((dest, route)).or_default();
         sent.rows += 1;
         sent.bytes += row.sent_bytes() as u64;
         self.rows.entry(dest).or_default().push(row);

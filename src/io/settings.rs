@@ -780,9 +780,18 @@ pub enum RequestBody {
     Single,
 }
 
-/// The record each route writes to one destination (`plan::dictionary::record_type`), by its index in
-/// `CompiledTopology::routes`. `None` is the record no pipeline ran on, `{_raw: str}`.
-pub type Records = HashMap<Option<u32>, crate::core::column::DataType>;
+/// Whose record type a record has: the route whose pipeline made it, or, for a record no pipeline ran on, the source
+/// that gave it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum RecordOf {
+    /// By its index in `CompiledTopology::routes`.
+    Route(u32),
+    Source(SourceId),
+}
+
+/// The record types one destination writes (`plan::dictionary::record_type` for a route, `source_record_type` for
+/// a source).
+pub type Records = HashMap<RecordOf, crate::core::column::DataType>;
 
 /// Where an object store destination writes, and how. A file stays open across batches, one per prefix (and per
 /// record, for Parquet), named for a random id, until `file_interval` or `max_object_bytes`.

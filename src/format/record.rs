@@ -179,7 +179,7 @@ impl<'a> RecordView<'a> {
     }
 
     /// A record of `fields`, each at its dotted name.
-    pub(crate) fn from_named(fields: impl IntoIterator<Item = (&'a str, &'a Column)>) -> Self {
+    pub fn from_named(fields: impl IntoIterator<Item = (&'a str, &'a Column)>) -> Self {
         Self::from_places(
             fields
                 .into_iter()

@@ -137,7 +137,7 @@ fn live_rows_are_committed_as_snapshots_of_a_table_it_creates() {
         ("key".to_string(), 1, "test".to_string()),
     ]);
     let metrics = smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "live");
-    let records = smeltr::io::settings::Records::from([(None, record)]);
+    let records = smeltr::io::settings::Records::from([(smeltr::io::RecordOf::Route(0), record)]);
     let mut d = smeltr::io::build_destination(
         &smeltr::io::settings::DestinationConfig {
             buffer_bytes: 4 * 1024 * 1024,
@@ -312,7 +312,7 @@ fn live_a_table_made_with_narrower_columns_takes_rows_as_its_types() {
         ("key".to_string(), 1, "test".to_string()),
     ]);
     let metrics = smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "live");
-    let records = smeltr::io::settings::Records::from([(None, record)]);
+    let records = smeltr::io::settings::Records::from([(smeltr::io::RecordOf::Route(0), record)]);
     let mut d = smeltr::io::build_destination(
         &smeltr::io::settings::DestinationConfig {
             buffer_bytes: 4 * 1024 * 1024,

@@ -39,7 +39,24 @@ fn raw_schema() -> Schema {
 
 /// `texts` as the rows of one `{_raw: str}` chunk, each one a record whose value is its text.
 fn rows(schema: &Schema, texts: &[&str]) -> Vec<OwnedRecord> {
-    let chunk = Arc::new(Chunk::raw(schema, texts.iter().copied()));
+    rows_of(schema, "_raw", texts)
+}
+
+/// `texts` as the rows of one chunk of `schema`, whose one field is `field`, each one a record whose value is its text.
+fn rows_of(schema: &Schema, field: &str, texts: &[&str]) -> Vec<OwnedRecord> {
+    use smeltr::core::column::{StrBuilder, VarType};
+    let mut pool = smeltr::core::buffer::BufferPool::new();
+    let mut raw = StrBuilder::new(&mut pool, VarType::Str, texts.len());
+    raw.reserve(&mut pool, texts.iter().map(|t| t.len()).sum());
+    for text in texts {
+        raw.push(text.as_bytes());
+    }
+    let raw = raw.finish();
+    let view = smeltr::format::record::RecordView::from_named([(field, &raw)]);
+    let at: Vec<u32> = (0..texts.len() as u32).collect();
+    let chunk = Arc::new(Chunk::cut(schema, &[(&view, &at)], 0, &mut pool));
+    drop(view);
+    raw.reclaim(&mut pool);
     texts
         .iter()
         .enumerate()
@@ -813,7 +830,7 @@ fn each_part_is_written_on_its_own_schema() {
     ));
     let mut t = table(c, &[]);
     let mut mixed = rows(&raw, &["0-first", "0-second"]);
-    mixed.extend(rows(&text, &["1-first"]));
+    mixed.extend(rows_of(&text, "text", &["1-first"]));
     assert!(t.deliver(1, &mixed).is_empty());
     assert_eq!(t.completed(1), vec![1]);
 
@@ -847,7 +864,7 @@ fn a_row_not_of_its_parts_schema_or_of_a_part_with_no_schema_is_refused_at_deliv
     let mut t = table(c, &[]);
     // Part 1 is of `text`; part 2 has no schema.
     let mut mixed = rows(&raw, &["0-fine", "1-raw", "2-nowhere"]);
-    mixed.extend(rows(&text, &["0-text"]));
+    mixed.extend(rows_of(&text, "text", &["0-text"]));
 
     let mut refused = t.deliver(1, &mixed);
     refused.sort_by_key(|r| r.doc);
