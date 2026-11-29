@@ -171,9 +171,10 @@
           loss or a duplicate fails the run.
         </li>
         <li>
-          The clock starts after a warm-up, so the JVM engines have compiled their hot paths, and
-          then times
-          {fmt(Number(RESULTS.settings.ENGINE_ROWS ?? 2_000_000))} records.
+          The clock starts once the engine has run for 20 seconds and delivered a tenth of the run's
+          records, so the JVM engines have compiled their hot paths. Over Kafka, it starts sooner
+          for an engine fast enough to leave too few records in the topic to time. Each run then
+          times {fmt(Number(RESULTS.settings.ENGINE_ROWS ?? 2_000_000))} records.
         </li>
         <li>
           Each of {RESULTS.settings.ENGINE_ROUNDS ?? 3} rounds runs every engine at every thread count,
