@@ -235,7 +235,7 @@ fn unroll_releases_the_source_array_instead_of_copying_it_into_every_output_row(
     //
     // Measured on one ~400KB record holding 200_000 elements, that asked
     // for ~137GB. An allocation that size aborts the process instead of
-    // unwinding, so `Worker::tick`'s `catch_unwind` cannot contain it and
+    // unwinding, so `Transform::step`'s `catch_unwind` cannot contain it and
     // the batch never commits -- the worker dies and crash-loops on the
     // same record after restart. At a survivable 20_000 elements it was
     // still 5.6GB peak RSS against 2.4GB once the array is released.
