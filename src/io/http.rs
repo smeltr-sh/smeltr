@@ -656,8 +656,8 @@ impl<P: Protocol, T: Transport> Destination for HttpDestination<P, T> {
         Some(self.pool.outstanding())
     }
 
-    fn lend_senders(&mut self, lend: crate::io::Lend) {
-        self.pool.lend_senders(lend);
+    fn lend(&mut self, lender: std::sync::Arc<dyn crate::io::Lender>) {
+        self.pool.lend_senders(lender);
     }
 
     fn poll_completions(&mut self) -> Result<Vec<BatchCompletion>, IoError> {

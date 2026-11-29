@@ -1099,7 +1099,8 @@ pub(crate) fn refuse_variant(ir: &Ir, e: &Expr, syms: &SymbolTable) -> Result<()
             }
             None => format!("this value {}", variant_use(None)),
         },
-    ))
+    )
+    .at(Some(e.span)))
 }
 
 /// The conversion that gives `name`, a variant, a type: `name: type = name;`, or, for a key under a variant, the

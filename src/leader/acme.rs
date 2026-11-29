@@ -34,10 +34,10 @@ use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject;
 
 use super::acme_dns;
-use super::private_file;
 use super::resolver::Resolver;
 use super::store::{Kept, Store, StoreError};
 use super::tls::{self, Described};
+use crate::disk::{self, Readers};
 
 pub const ENABLED_KEY: &str = "acme.enabled";
 /// The authority's directory URL.
@@ -203,10 +203,10 @@ pub fn state(tls_dir: &Path) -> Result<State, String> {
 
 fn write_state(tls_dir: &Path, state: &State) -> Result<(), String> {
     let dir = dir_of(tls_dir);
-    private_file::create_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    disk::create_private_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let path = dir.join(STATE);
     let json = serde_json::to_vec_pretty(state).map_err(|e| e.to_string())?;
-    tls::write_durably(&path, &json).map_err(|e| format!("{}: {e}", path.display()))
+    disk::write_whole(&path, &json, Readers::Anyone).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Whether the renewal task orders now: the certificate an order stored two thirds through its life, whether or not
@@ -577,9 +577,9 @@ impl Directory {
             .await
             .map_err(|e| format!("creating an account at {directory}: {e}"))?;
         let dir = dir_of(&self.tls_dir);
-        private_file::create_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        disk::create_private_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let json = serde_json::to_vec(&SavedAccount { directory, credentials }).map_err(|e| e.to_string())?;
-        private_file::replace(&path, &json).map_err(|e| format!("{}: {e}", path.display()))?;
+        disk::write_whole(&path, &json, Readers::Owner).map_err(|e| format!("{}: {e}", path.display()))?;
         Ok(account)
     }
 }

@@ -283,7 +283,7 @@ fn set_repo_key(repo_path: &Path, key: &str, value: usize) -> Result<(), String>
         .map_err(|e| failed(&e))?;
     let mut bytes = Vec::new();
     config.write_to(&mut bytes).map_err(|e| failed(&e))?;
-    super::private_file::replace(&path, &bytes).map_err(|e| failed(&e))
+    crate::disk::write_whole(&path, &bytes, crate::disk::Readers::Owner).map_err(|e| failed(&e))
 }
 
 #[cfg(test)]

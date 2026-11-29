@@ -52,7 +52,6 @@ pub mod onboard;
 mod outbound;
 mod pkt_line;
 pub mod preview;
-pub(crate) mod private_file;
 mod query;
 pub mod registry;
 pub mod remote;

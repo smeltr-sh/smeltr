@@ -663,11 +663,15 @@ fn check_loaded(draw: &Draw, loaded: &DestinationConfig, named: &[SecretRef]) ->
             wrong.push(format!("{what}: drawn {want}, loaded {got}"));
         }
     };
-    expect("url", s("url").unwrap(), c.url.clone());
+    expect(
+        "url",
+        destination::loaded_url(&s("url").unwrap()),
+        c.address.url.clone(),
+    );
     expect(
         "zoneUrls",
         format!("{:?}", destination::drawn_zones(d)),
-        format!("{:?}", c.zone_urls),
+        format!("{:?}", c.address.zone_urls),
     );
     let token = match &d["token"] {
         Value::String(var) => SecretRef::WorkerLocal(var.clone()),

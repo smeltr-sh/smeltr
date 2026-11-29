@@ -77,33 +77,70 @@ pub fn draw_zones(
     if !rng.chance(3) {
         return None;
     }
+    let (zone, outcome) = draw_zone_urls(rng, d);
+    cov.reach(format!("zoneUrls.{outcome}"));
+    zone
+}
+
+/// The zone of the worker that runs a drawn destination, and the address it must send to there.
+pub struct Taken {
+    pub zone: Option<&'static str>,
+    /// The drawn `url`: where the worker must send, whether [`draw_taken`] left it as `url` or moved it to the
+    /// worker's own zone in `zoneUrls`.
+    pub url: String,
+    /// Which way the worker's zone was drawn: `own`, `other` or `noZone`.
+    pub outcome: &'static str,
+}
+
+impl Taken {
+    /// The address the worker sends to, as a destination loads it.
+    pub fn expected_url(&self) -> String {
+        loaded_url(&self.url)
+    }
+}
+
+/// A drawn address as a destination loads it: parsed, so a bare host ends in `/`.
+pub fn loaded_url(url: &str) -> String {
+    reqwest::Url::parse(url.trim()).map_or_else(|_| url.trim().to_string(), String::from)
+}
+
+/// Draws `zoneUrls` onto `d` as [`draw_zones`] does, except that it always draws them, where `draw_zones` draws
+/// none two times in three, and says what the worker must send to. `None` where `d` has no `url` to draw them from.
+pub fn draw_taken(rng: &mut Rng, d: &mut serde_json::Map<String, serde_json::Value>) -> Option<Taken> {
+    let url = d.get("url")?.as_str()?.to_string();
+    let (zone, outcome) = draw_zone_urls(rng, d);
+    Some(Taken { zone, url, outcome })
+}
+
+/// Draws `zoneUrls` onto `d` and the zone of the worker that runs it, and names which way it drew them.
+fn draw_zone_urls(
+    rng: &mut Rng,
+    d: &mut serde_json::Map<String, serde_json::Value>,
+) -> (Option<&'static str>, &'static str) {
     let own = *rng.pick(ZONES);
     let mut zone_urls = serde_json::Map::new();
     for zone in ZONES.iter().filter(|z| **z != own && rng.chance(2)) {
         zone_urls.insert(zone.to_string(), serde_json::json!(ELSEWHERE));
     }
-    let zone = match rng.below(3) {
+    let drawn = match rng.below(3) {
         0 => {
-            cov.reach("zoneUrls.own");
             zone_urls.insert(own.to_string(), d["url"].clone());
             d.insert("url".into(), serde_json::json!(ELSEWHERE));
-            Some(own)
+            (Some(own), "own")
         }
         1 => {
-            cov.reach("zoneUrls.other");
             zone_urls
                 .entry(ZONES.iter().find(|z| **z != own).unwrap().to_string())
                 .or_insert(serde_json::json!(ELSEWHERE));
-            Some(own)
+            (Some(own), "other")
         }
         _ => {
-            cov.reach("zoneUrls.noZone");
             zone_urls.entry(own.to_string()).or_insert(serde_json::json!(ELSEWHERE));
-            None
+            (None, "noZone")
         }
     };
     d.insert("zoneUrls".into(), serde_json::Value::Object(zone_urls));
-    zone
+    drawn
 }
 
 /// Breaks `d`'s `zoneUrls`: a zone with no address, or an address with no zone. The save refuses it on `zoneUrls`.
@@ -124,7 +161,7 @@ pub fn drawn_zones(d: &serde_json::Map<String, serde_json::Value>) -> std::colle
         .and_then(serde_json::Value::as_object)
         .into_iter()
         .flatten()
-        .map(|(zone, url)| (zone.clone(), url.as_str().unwrap().to_string()))
+        .map(|(zone, url)| (zone.clone(), loaded_url(url.as_str().unwrap())))
         .collect()
 }
 
