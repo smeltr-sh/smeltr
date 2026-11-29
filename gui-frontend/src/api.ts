@@ -275,6 +275,8 @@ export type SourceDto =
         /** The OpenID issuer whose discovery document names the token endpoint. */
         issuer?: string;
         scope?: string;
+        /** As a Kafka source's. */
+        encoding?: string;
       })
   | (ApiSettings & {
       id: string;
@@ -298,6 +300,8 @@ export type SourceDto =
         path?: string;
         /** Token name to the credential holding a token a sender presents as `Authorization: Bearer`. */
         tokens?: Record<string, SecretRef>;
+        /** As a Kafka source's. */
+        encoding?: string;
       })
   | (ReceiverSettings &
       ConnectionLimits & {
@@ -648,6 +652,9 @@ export type DestinationDto = {
       action?: BulkAction;
       /** The row field each document's id is read from. Absent is `__destination.id`. */
       idField?: string;
+      /** Absent is `none`. */
+      compression?: HttpCompression;
+      compressionLevel?: number;
       inFlight?: number;
       maxBulkBytes?: ByteCount;
       bufferBytes?: ByteCount;
@@ -677,6 +684,9 @@ export type DestinationDto = {
        * `bytes`. */
       field?: string;
       acknowledgement?: SplunkAcknowledgement;
+      /** Absent is `none`. */
+      compression?: HttpCompression;
+      compressionLevel?: number;
       inFlight?: number;
       maxRequestBytes?: ByteCount;
       bufferBytes?: ByteCount;

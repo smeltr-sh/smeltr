@@ -5418,6 +5418,30 @@ mod tests {
         assert_eq!(only(&filtered).0, Some("filter"));
     }
 
+    /// A type error underlines the innermost expression that raised it, not the whole text.
+    #[test]
+    fn a_type_error_underlines_the_expression_at_fault() {
+        let at_fault = |p: &PipelineConfig, text: &str| {
+            let errs = compile(p, &SourceMeta::NONE).unwrap_err();
+            assert_eq!(errs.len(), 1, "{errs:?}");
+            let span = errs[0].span.unwrap_or_else(|| panic!("no span: {}", errs[0].message));
+            text[span.start as usize..span.end as usize].to_string()
+        };
+        for (body, fault) in [
+            ("x = 1;\ny = \"a\" - 2;", "\"a\" - 2"),
+            ("y = 1 + nope(2);", "nope(2)"),
+            ("y = [1, 2][\"k\"];", "[1, 2][\"k\"]"),
+            ("for (let v of [1]) { y = v - \"x\"; }", "v - \"x\""),
+            ("function f(a) { return a - \"x\"; }\ny = f(1);", "a - \"x\""),
+        ] {
+            assert_eq!(at_fault(&code_pipeline(body), body), fault, "{body}");
+        }
+        assert_eq!(
+            at_fault(&eval_pipeline(&[("y", "1 + nope(2)")]), "1 + nope(2)"),
+            "nope(2)"
+        );
+    }
+
     /// An error about an assignment's target is the target setting's, not the expression's.
     #[test]
     fn an_error_about_an_eval_target_is_the_targets() {
