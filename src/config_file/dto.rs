@@ -1912,6 +1912,12 @@ impl EncodingLabel {
     pub(crate) fn is_default(&self) -> bool {
         self.0 == Self::DEFAULT
     }
+
+    /// The encoding this label names. Validation refuses an unknown label before a source loads, so the fallback,
+    /// detecting per record, is reached only on the way to a capture.
+    pub(crate) fn encoding(&self) -> crate::format::encoding::Encoding {
+        crate::format::encoding::Encoding::for_label(&self.0).unwrap_or_default()
+    }
 }
 
 impl Default for EncodingLabel {

@@ -310,15 +310,26 @@ impl RecordChunkBuilder {
         headers: Option<Vec<(String, Vec<u8>)>>,
         time: Option<i64>,
     ) {
+        self.put(&[raw], time, (offset, partition, topic, headers));
+    }
+
+    /// A record of `parts` written one after another, read from `topic` at no offset or partition and with no headers,
+    /// so a caller that frames a record need not join the parts in a copy of its own.
+    pub(crate) fn push_parts(&mut self, parts: &[&[u8]], topic: Arc<str>) {
+        self.put(parts, None, (0, 0, topic, None));
+    }
+
+    fn put(&mut self, parts: &[&[u8]], time: Option<i64>, at: ReadAt) {
+        let len: usize = parts.iter().map(|p| p.len()).sum();
         self.time.push(time);
-        if self.raw.fits(raw.len()) {
-            self.raw.push(raw);
+        if self.raw.fits(len) {
+            self.raw.push_parts(parts);
         } else {
             let mut home = self.home.lock();
-            self.raw.push_grow(&mut home.pool, raw);
+            self.raw.push_parts_grow(&mut home.pool, parts);
         }
-        self.size += raw.len() + headers_size(&headers);
-        self.at.push((offset, partition, topic, headers));
+        self.size += len + headers_size(&at.3);
+        self.at.push(at);
     }
 
     pub fn len(&self) -> usize {

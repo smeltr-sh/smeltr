@@ -312,7 +312,7 @@ pub struct DestinationConfig {
 impl DestinationConfig {
     /// Bytes egress may hold for this destination before a reader pushing to it waits: the egress queue's budget,
     /// which a batch holds from acceptance until the destination acknowledges it. So it also bounds what is sent and
-    /// unacknowledged, and so bounds the reader depth in front of it (`worker::reader_depth`).
+    /// unacknowledged, and so bounds the reader depth in front of it (`worker::deploy::reader_depth`).
     ///
     /// For a destination that sends requests that is the whole of `buffer_bytes`: the senders hold the same bytes the
     /// queue counts. A Kafka destination holds a batch twice, once in egress and once in librdkafka's own queue, so its
@@ -442,7 +442,6 @@ impl DestinationKind {
         }
     }
 
-    /// unacknowledged, and the reader depth in front of it (`worker::deploy::reader_depth`).
     /// Whether the destination writes files, and so acknowledges a batch only once the file holding it is
     /// committed: when it holds most of its buffer, or its interval passes.
     pub(crate) fn writes_files(&self) -> bool {
