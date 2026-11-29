@@ -168,6 +168,10 @@
           {
             "text": "After a worker moves to another group, its \"Worker silent\" and \"Worker group not deployed\" warnings name its new group. Before, they could name its old one, so \"Worker group not deployed\" could be raised for the old group, or missed for the new one.",
             "prs": [1098]
+          },
+          {
+            "text": "The leader logs \"an issue began\" and \"an issue cleared\" once for each \"Worker group not deployed\", \"Deployed config does not load\" and \"Not deploying its target\" warning, where it logged each twice. For \"Senders below normal\", it logs those lines once for the warning, and no longer again for each sender the warning names. For \"Test failing\", it logs those lines once for each pipeline, and no longer again for each failing test.",
+            "prs": [1107]
           }
         ]
       },
