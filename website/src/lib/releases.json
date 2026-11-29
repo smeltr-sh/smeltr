@@ -141,6 +141,14 @@
             "prs": [1062]
           },
           {
+            "text": "A destination's `stallAfterSecs` now goes up to 3600, an hour. Before, it stopped at 120.",
+            "prs": [1142]
+          },
+          {
+            "text": "A Kafka source takes `max.poll.interval.ms` in its `properties`. Left unset, it is still 5 minutes. Before, smeltr set it and refused another value.",
+            "prs": [1142]
+          },
+          {
             "text": "Object, SFTP, HTTP API and SQL sources can read a larger record, answer or result when their worker has the memory for it. Each keeps room for a 64 MiB record and borrows above that from the shared memory for sources. Before, a record over 64 MiB, or an answer or result over 256 MiB, was refused.",
             "prs": [1120]
           },
@@ -185,6 +193,10 @@
           {
             "text": "Object sources and receivers decompress with ISA-L: gzip of 275-byte JSON log lines takes about 44% less CPU to decompress. Avro's deflate and Splunk S2S receivers' compressed data decompress with it too.",
             "prs": [1086]
+          },
+          {
+            "text": "Pipelines that rename or delete keys that no field declares use less CPU. Our Suricata reference pipeline, which renames 16 such keys, takes 25% less CPU per record.",
+            "prs": [1139]
           }
         ]
       }
@@ -289,6 +301,10 @@
           {
             "text": "`smeltr_rows_salvaged_total` counts only the records a dead-letter destination took. Before, a record it refused was counted as both salvaged and lost.",
             "prs": [1137]
+          },
+          {
+            "text": "Records that Routes → Exceptions → `Unmatched` or `Unprocessable` sends to a destination are now written with their source's record type. Before, a SQL source's records, or a Kafka source's records read as Avro, went to a Kafka destination writing Avro without their fields, and a Parquet, Avro or CSV file refused them.",
+            "prs": [1145]
           }
         ]
       },

@@ -20,7 +20,7 @@ const kafka = {
   tlsProps: new Set(['ssl.ca.location']),
   reserved: new Map([
     ['group.id', "set from this source's `groupId` field"],
-    ['max.poll.interval.ms', "caps each destination's `stallAfterSecs` field"],
+    ['queue.buffering.max.kbytes', "set from this destination's `bufferBytes` field"],
   ]),
 };
 describe('the security section', () => {
@@ -154,8 +154,8 @@ describe('what a save refuses', () => {
     expect(propertyRefusal('group.id', false, false, kafka)).toBe(
       "smeltr owns this: set from this source's group id field",
     );
-    expect(propertyRefusal('max.poll.interval.ms', false, false, kafka)).toBe(
-      "smeltr owns this: caps each destination's stall after field",
+    expect(propertyRefusal('queue.buffering.max.kbytes', false, false, kafka)).toBe(
+      "smeltr owns this: set from this destination's buffer field",
     );
     expect(propertyRefusal('GROUP.ID', false, false, kafka)).toBeUndefined();
   });

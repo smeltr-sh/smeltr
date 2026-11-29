@@ -1107,7 +1107,7 @@ mod tests {
     use object_store::memory::InMemory;
     use serde_json::{Value, json};
 
-    use crate::io::settings::SecretRef;
+    use crate::io::settings::{RecordOf, SecretRef};
 
     use super::*;
     use crate::io::files::Partition;
@@ -2251,9 +2251,11 @@ mod tests {
     fn one_record_is_written_to_a_table() {
         let a = st(&[("a", DataType::Str)]);
         let b = st(&[("b", DataType::Str)]);
-        let records: Records = [(Some(1), a.clone()), (Some(2), a.clone())].into_iter().collect();
+        let records: Records = [(RecordOf::Route(1), a.clone()), (RecordOf::Route(2), a.clone())]
+            .into_iter()
+            .collect();
         assert_eq!(one_record(Some(&records)), Ok(&a));
-        let records: Records = [(Some(1), a), (Some(2), b)].into_iter().collect();
+        let records: Records = [(RecordOf::Route(1), a), (RecordOf::Route(2), b)].into_iter().collect();
         assert!(one_record(Some(&records)).is_err());
         assert!(one_record(None).is_err());
     }

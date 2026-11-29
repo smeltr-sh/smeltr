@@ -28,7 +28,7 @@ use super::{
     UNMATCHED_MESSAGE, Waiting, block_reason, dest_name, failed_block_reason, idle_capped_pool, slices, undeliverable,
     unmatched_block_reason, unprocessable_block_reason,
 };
-use crate::io::DecodedBatch;
+use crate::io::{DecodedBatch, RecordOf};
 use crate::plan::fields::SOURCE_BYTES;
 
 impl Transform {
@@ -1038,7 +1038,11 @@ impl Transform {
                             route: &self.topology.routes[route_idx],
                             id_fields,
                             dlq_of: &self.topology.dlq_of,
-                            columns: Some(self.columnar.route(Some(route_idx as u32), &self.topology, &fields)),
+                            columns: Some(self.columnar.route(
+                                RecordOf::Route(route_idx as u32),
+                                &self.topology,
+                                &fields,
+                            )),
                             taps: &taps,
                         },
                     )
@@ -1343,7 +1347,7 @@ impl Transform {
                         salvaged: false,
                         salvage_to,
                         kept,
-                        route: Some(route as u32),
+                        record_of: Some(RecordOf::Route(route as u32)),
                         columns: row.columns.clone(),
                         riders: Vec::new(),
                     },
@@ -1555,11 +1559,10 @@ impl Transform {
         lane: &Lane,
         dropped: &'static str,
     ) {
-        let text = arrived.decoded.map(|decoded| decoded.raw(&lane.meta));
-        // The record no pipeline ran on, `{_raw: str}`, as columns: cut once, for every target that reads them. Only a
-        // payload source's record has that type; a typed record gets no columns, so a Parquet target refuses it.
-        let mut raw: Option<Arc<Chunk>> = None;
-        let raw_record = lane.meta.raw_record();
+        // Their record, as columns: cut once, for every target that reads them. A record that decode refused has only
+        // its `__source.bytes` and no columns, so a Parquet target refuses it.
+        let of = RecordOf::Source(lane.source_id);
+        let mut cut: Option<Arc<Chunk>> = None;
         for &to in targets {
             if !self.destinations.iter().any(|d| d.id == to) {
                 out.outcomes.drop_rows(dropped, rows.len() as u64);
@@ -1568,11 +1571,14 @@ impl Transform {
             let payload = self.topology.payload(to);
             let kept = self.kept(to);
             let fields = self.topology.text_fields();
-            let columns = self.columnar.route(None, &self.topology, &fields);
+            let columns = self.columnar.route(of, &self.topology, &fields);
             let chunk = match (columns.reads(&[to], &self.topology.dlq_of).columns, columns.schema) {
-                (true, Some(schema)) if raw_record => text.as_ref().map(|text| {
-                    raw.get_or_insert_with(|| Arc::new(Chunk::raw(schema, rows.iter().map(|&row| text[row]))))
-                        .clone()
+                (true, Some(schema)) => arrived.decoded.map(|decoded| {
+                    cut.get_or_insert_with(|| {
+                        let at: Vec<u32> = rows.iter().map(|&row| row as u32).collect();
+                        Arc::new(decoded.cut(&lane.meta, schema, &at, &mut BufferPool::new()))
+                    })
+                    .clone()
                 }),
                 _ => None,
             };
@@ -1593,6 +1599,7 @@ impl Transform {
                                 Some((p.clone(), arrived.form(p, row, columns.avro.map(|a| &**a)).ok()?.into()))
                             })
                             .collect(),
+                        record_of: Some(of),
                         columns: chunk.clone().map(|chunk| Columns { chunk, row: i as u32 }),
                         ..OwnedRecord::default()
                     },
