@@ -479,37 +479,42 @@ fn expect(what: &str, got: u16, want: u16, body: &Value) -> Result<(), String> {
     }
 }
 
+/// The security events `tap` has heard since it was last read, oldest first, each as its actor, action and subject.
+pub(crate) fn recorded(tap: &smeltr::logs::Tap) -> Vec<(String, String, String)> {
+    let events = tap.drain(1024);
+    let logs = events
+        .iter()
+        .map(|event| serde_json::to_value(smeltr::heartbeat::LogDto::from(event)));
+    let logs = logs.flatten().filter(|log| log["type"] == "recorded");
+    logs.map(|log| {
+        let field = |name: &str| {
+            let fields = log["fields"].as_array().into_iter().flatten();
+            let value = fields
+                .filter(|pair| pair[0] == name)
+                .map(|pair| pair[1]["value"].as_str())
+                .next();
+            value.flatten().unwrap_or_default().to_string()
+        };
+        (field("actor"), field("action"), field("subject"))
+    })
+    .collect()
+}
+
 /// The newest security event is `action` on `target`, by `actor`. It reaches the tap on a thread of its own, so
 /// this waits for it.
 fn audited(leader: &Leader, actor: &str, action: &str, target: &str) -> Result<(), String> {
     let want = (actor.to_string(), action.to_string(), target.to_string());
     let deadline = Instant::now() + std::time::Duration::from_secs(5);
-    loop {
-        let mut newest = leader.newest.borrow_mut();
-        for event in leader.tap.drain(1024) {
-            let log = serde_json::to_value(smeltr::heartbeat::LogDto::from(&event)).unwrap();
-            let field = |name: &str| {
-                let fields = log["fields"].as_array().into_iter().flatten();
-                let value = fields
-                    .filter(|pair| pair[0] == name)
-                    .map(|pair| &pair[1]["value"])
-                    .next();
-                value.and_then(|v| v.as_str()).unwrap_or_default().to_string()
-            };
-            if log["type"] == "recorded" {
-                *newest = Some((field("actor"), field("action"), field("subject")));
-            }
-        }
-        if newest.as_ref() == Some(&want) {
-            return Ok(());
-        }
-        if Instant::now() >= deadline {
-            return Err(format!(
-                "the newest security event is {newest:?}, the model says {want:?}"
-            ));
-        }
-        drop(newest);
+    let mut newest = leader.newest.borrow_mut();
+    while newest.as_ref() != Some(&want) && Instant::now() < deadline {
+        *newest = recorded(&leader.tap).pop().or(newest.take());
         std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    match newest.as_ref() == Some(&want) {
+        true => Ok(()),
+        false => Err(format!(
+            "the newest security event is {newest:?}, the model says {want:?}"
+        )),
     }
 }
 

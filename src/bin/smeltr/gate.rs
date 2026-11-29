@@ -1088,24 +1088,14 @@ mod tests {
             ] {
                 assert_eq!(ask(at, &auth, &person, method, target).await.0, 200, "{target}");
             }
-            // The security events, as a logs source reads them; they reach the tap on a thread of their own.
+            // They reach the tap on a thread of their own.
             let mut rows = Vec::new();
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             while rows.len() < 2 && std::time::Instant::now() < deadline {
-                for event in tap.drain(1024) {
-                    let log = serde_json::to_value(smeltr::heartbeat::LogDto::from(&event)).unwrap();
-                    let field = |name: &str| {
-                        let fields = log["fields"].as_array().into_iter().flatten();
-                        let value = fields
-                            .filter(|pair| pair[0] == name)
-                            .map(|pair| &pair[1]["value"])
-                            .next();
-                        value.and_then(|v| v.as_str()).unwrap_or_default().to_string()
-                    };
-                    if log["type"] == "recorded" && field("actor") == person.id {
-                        rows.push((field("action"), field("subject")));
-                    }
-                }
+                let theirs = crate::accounts_fuzz::recorded(&tap)
+                    .into_iter()
+                    .filter(|(actor, ..)| *actor == person.id);
+                rows.extend(theirs.map(|(_, action, subject)| (action, subject)));
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
             assert_eq!(
