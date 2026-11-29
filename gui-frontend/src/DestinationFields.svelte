@@ -96,6 +96,7 @@
       (d.compression ?? 'none') !== 'none' ||
       d.compressionLevel !== undefined ||
       (d.acks ?? 'all') !== 'all' ||
+      d.idempotent === true ||
       (d.stallAfterSecs ?? LIMITS.stallAfterSecs.default) !== LIMITS.stallAfterSecs.default ||
       byteCount(d.bufferBytes, LIMITS.bufferBytes.default) !== LIMITS.bufferBytes.default
     );
@@ -217,7 +218,8 @@
           already counted as delivered.
         {/snippet}
         <select
-          value={destination.acks ?? 'all'}
+          value={destination.idempotent ? 'all' : (destination.acks ?? 'all')}
+          disabled={destination.idempotent === true}
           onchange={(e) => {
             if (destination.type !== 'kafka') return;
             const v = e.currentTarget.value as Acks;
@@ -229,6 +231,26 @@
             <option value={acks}>{acks}</option>
           {/each}
         </select>
+      </Field>
+      <Field optional field="idempotent" label="idempotent">
+        {#snippet help()}
+          Keeps each partition's records in order, and stops the client's own retries from writing a
+          record twice. Needs acks all, and sends at most five requests at a time to each broker,
+          which slows delivery to a distant broker.
+        {/snippet}
+        <Toggle
+          bind:checked={
+            () => destination.type === 'kafka' && destination.idempotent === true,
+            (on) => {
+              if (destination.type !== 'kafka') return;
+              if (on) {
+                destination.idempotent = true;
+                delete destination.acks;
+              } else delete destination.idempotent;
+            }
+          }
+          ariaLabel="idempotent"
+        />
       </Field>
       <Field optional field="stallAfterSecs" label="stall after (seconds)">
         {#snippet help()}

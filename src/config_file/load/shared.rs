@@ -16,7 +16,7 @@ pub(super) use crate::io::logs::LogsSourceConfig;
 pub(super) use crate::io::settings::{
     AccessKey, Acknowledgement, Address, AfterCommit, AssumedRole, AzureAccess, AzureCredential, BulkAction,
     CatalogSignIn, Cloud, ConnectionLimits, DeltaDestinationConfig, DestinationKind, Endpoint, EntraSignIn, GcsAccess,
-    HttpDestinationConfig, IcebergDestinationConfig, KafkaDestinationConfig, KafkaProps, KafkaService,
+    HttpDestinationConfig, IcebergDestinationConfig, KafkaDelivery, KafkaDestinationConfig, KafkaProps, KafkaService,
     KafkaSourceConfig, ListPlace, ListStart, LogAnalyticsDestinationConfig, Newlines, ObjectFormat, ObjectQueue,
     ObjectSourceConfig, ObjectsDestinationConfig, OktaSignIn, OtlpDestinationConfig, PrometheusDestinationConfig,
     RemoteWriteVersion, RequestBody, S3Access, SftpAccess, SftpCredential, SftpStore, SourceKind,
@@ -306,12 +306,7 @@ pub(crate) const RESERVED_KAFKA_PROPS: &[(&str, &str)] = &[
     ),
     // The same as `fetch.max.bytes`, so one hot partition may fill a fetch.
     ("fetch.message.max.bytes", "set from this source's `fetchBytes` field"),
-    // smeltr runs the producer with it off: an idempotent producer keeps at most five requests in flight, too few for a
-    // far link.
-    (
-        "enable.idempotence",
-        "smeltr keeps it off, because an idempotent producer allows too few requests in flight for a distant broker",
-    ),
+    ("enable.idempotence", "set from this destination's `idempotent` field"),
     (
         "transactional.id",
         "smeltr never begins a transaction, and a transactional producer refuses records sent outside one",
