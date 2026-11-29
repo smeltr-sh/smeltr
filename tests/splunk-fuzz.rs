@@ -378,8 +378,8 @@ fn draw_limits(rng: &mut Rng, cov: &mut Reached, target: Target, d: &mut Map<Str
         d.insert("maxRequestBytes".into(), size(rng, cov, r));
     }
     let request = request.unwrap_or(MIB);
-    // Unset, the buffer is the default or one whole request, whichever is larger.
-    let mut buffer = (64 * MIB).max(request);
+    // Unset, the buffer is the default or one whole request with its 3 copies, whichever is larger.
+    let mut buffer = (256 * MIB).max(4 * request);
     if rng.chance(3) {
         let fits: Vec<u64> = [4 * MIB, 8 * MIB, 64 * MIB, GIB]
             .into_iter()
@@ -389,7 +389,7 @@ fn draw_limits(rng: &mut Rng, cov: &mut Reached, target: Target, d: &mut Map<Str
         cov.reach("bufferBytes");
         d.insert("bufferBytes".into(), size(rng, cov, buffer));
     }
-    let affords = (buffer / request).min(64) as usize;
+    let affords = (buffer / (4 * request)).clamp(1, 64) as usize;
     if rng.chance(2) {
         cov.reach("inFlight");
         d.insert("inFlight".into(), json!(1 + rng.below(affords.min(8))));
@@ -726,10 +726,10 @@ fn check_loaded(draw: &Draw, loaded: &DestinationConfig, named: &[SecretRef]) ->
     );
     let request = d.get("maxRequestBytes").map_or(MIB, bytes_of);
     expect("maxRequestBytes", request.to_string(), c.max_request_bytes.to_string());
-    let buffer = d.get("bufferBytes").map_or((64 * MIB).max(request), bytes_of);
+    let buffer = d.get("bufferBytes").map_or((256 * MIB).max(4 * request), bytes_of);
     expect("bufferBytes", buffer.to_string(), loaded.buffer_bytes.to_string());
     // Unstated, the start is the default or what the buffer affords, whichever is fewer.
-    let affords = (loaded.buffer_bytes / c.max_request_bytes.max(1)).max(1) as u64;
+    let affords = (loaded.buffer_bytes / (4 * c.max_request_bytes).max(1)).max(1) as u64;
     let in_flight = d.get("inFlight").map_or(4.min(affords), |v| v.as_u64().unwrap());
     expect("inFlight", in_flight.to_string(), c.in_flight.to_string());
     let stall = d.get("stallAfterSecs").map_or(30, |v| v.as_u64().unwrap());

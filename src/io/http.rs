@@ -164,7 +164,7 @@ pub fn percent_encode(value: &str) -> String {
 }
 
 /// What a service's requests and answers look like. `Clone` because every pool sender holds its own.
-pub trait Protocol: Clone + Send + 'static {
+pub trait Protocol: Clone + Send + Sync + 'static {
     /// What one row becomes, kept until the service confirms it: a retry is rebuilt from the items that failed.
     type Item: Clone + Send + 'static;
 
@@ -173,10 +173,10 @@ pub trait Protocol: Clone + Send + 'static {
     /// `tests/sender-memory-tests.rs` measures it.
     const COPIES: usize;
 
-    /// What `row` adds to a request at most, read without making its item: the rows are counted before a sender takes
-    /// them.
-    fn held(row: &OwnedRecord) -> usize {
-        row.value.len()
+    /// What `row` adds to a request that holds it alone: the size of its item. A row the service could never take adds
+    /// nothing.
+    fn held(&self, row: &OwnedRecord) -> usize {
+        self.item(row).map_or(0, |item| self.size(&item, None))
     }
 
     /// Names the service in errors and refusals.
@@ -669,8 +669,9 @@ impl<P: Protocol, T: Transport> Destination for HttpDestination<P, T> {
 
     /// The copies a request makes of its rows.
     fn sending_cost(&self) -> Option<crate::io::SendingCost> {
-        Some(Arc::new(|rows: &[OwnedRecord]| {
-            P::COPIES * rows.iter().map(P::held).sum::<usize>()
+        let protocol = self.protocol.clone();
+        Some(Arc::new(move |rows: &[OwnedRecord]| {
+            P::COPIES * rows.iter().map(|row| protocol.held(row)).sum::<usize>()
         }))
     }
 

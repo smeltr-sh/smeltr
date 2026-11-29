@@ -427,9 +427,9 @@ fn draw_limits(rng: &mut Rng, cov: &mut Reached, d: &mut Map<String, Value>) {
         d.insert("bufferBytes".into(), json!(buffer));
         buffer
     } else {
-        (64 * MIB).max(request)
+        (256 * MIB).max(4 * request)
     };
-    let affords = (buffer / request).min(64);
+    let affords = (buffer / (4 * request)).clamp(1, 64);
     if rng.chance(2) {
         cov.reach("inFlight");
         let start = *rng.pick(&[1, 2, 4, 16, 64]);
@@ -591,8 +591,8 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> &'static str 
         }
         "inFlight" => {
             let request = d.get("maxRequestBytes").map_or(DEFAULT_REQUEST, size_of);
-            let buffer = d.get("bufferBytes").map_or((64 * MIB).max(request), size_of);
-            let affords = (buffer / request).min(64);
+            let buffer = d.get("bufferBytes").map_or((256 * MIB).max(4 * request), size_of);
+            let affords = (buffer / (4 * request)).clamp(1, 64);
             // One more than the buffer affords, unless that is the default, which starts at what it affords instead.
             let above = if affords + 1 == 4 { 5 } else { affords + 1 };
             d.insert("inFlight".into(), json!(rng.pick(&[0, 65, above])));
@@ -812,10 +812,10 @@ fn check_loaded(draw: &Draw, loaded: &DestinationConfig, named: &[SecretRef]) ->
     );
     let request = d.get("maxRequestBytes").map_or(DEFAULT_REQUEST, size_of);
     expect("maxRequestBytes", request.to_string(), c.max_request_bytes.to_string());
-    let buffer = d.get("bufferBytes").map_or((64 * MIB).max(request), size_of);
+    let buffer = d.get("bufferBytes").map_or((256 * MIB).max(4 * request), size_of);
     expect("bufferBytes", buffer.to_string(), loaded.buffer_bytes.to_string());
     // Unstated, the start is the default or what the buffer affords, whichever is fewer.
-    let affords = (loaded.buffer_bytes / c.max_request_bytes.max(1)).max(1) as u64;
+    let affords = (loaded.buffer_bytes / (4 * c.max_request_bytes).max(1)).max(1) as u64;
     let in_flight = d
         .get("inFlight")
         .map_or(4.min(affords) as usize, |v| v.as_u64().unwrap() as usize);

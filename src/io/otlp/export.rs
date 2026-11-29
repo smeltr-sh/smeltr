@@ -172,19 +172,10 @@ impl Otlp {
     }
 }
 
-/// A record's key and length in a request, and the same for the part of the request that holds it.
-const FRAMED: usize = 12;
-
 impl Protocol for Otlp {
     type Item = Item;
 
     const COPIES: usize = 4;
-
-    /// A row's payload holds its record, resource, scope and metric once each. A request adds at most their framing,
-    /// and the record's own key and length.
-    fn held(row: &OwnedRecord) -> usize {
-        row.value.len() + 5 * FRAMED
-    }
 
     fn name(&self) -> &'static str {
         "otlp"
@@ -226,6 +217,8 @@ impl Protocol for Otlp {
     /// came under that `previous` did not: a request carries each once, and its records sharing one come together. A
     /// resource, scope or metric a request already carried further back is counted again, which only overcounts.
     fn size(&self, item: &Item, previous: Option<&Item>) -> usize {
+        // A key and a length for the message itself, and for the one that holds it.
+        const FRAMED: usize = 12;
         let s = &item.scoped;
         let same_resource = previous.is_some_and(|p| Arc::ptr_eq(&p.scoped, s) || p.scoped.resource == s.resource);
         let same_scope = same_resource && previous.is_some_and(|p| Arc::ptr_eq(&p.scoped, s) || p.scoped == *s);
@@ -491,21 +484,6 @@ mod tests {
         let body = otlp.body(&items).len();
         assert!(sized >= body, "{sized} counted of a {body}-byte body");
         assert!(sized < body + body / 4, "{sized} counted of a {body}-byte body");
-    }
-
-    /// What a row is counted at before it is made an item is no less than what it adds to a request of its own.
-    #[test]
-    fn a_row_is_counted_at_no_less_than_it_adds_to_a_request() {
-        let otlp = protocol(Signal::Metrics);
-        let json = r#"{"resource":{"service.name":"r"},"scope":{"name":"s"},"name":"m","type":"gauge","value":1}"#;
-        let value = payload(otlp.signal, RowValue::Variant(variant_of(json).get())).unwrap();
-        let row = OwnedRecord {
-            value,
-            payload: Payload::Otlp { signal: otlp.signal },
-            ..OwnedRecord::default()
-        };
-        let alone = otlp.size(&otlp.item(&row).unwrap(), None);
-        assert!(Otlp::held(&row) >= alone, "{} counted of {alone}", Otlp::held(&row));
     }
 
     fn items_of(otlp: &Otlp, rows: &[&str]) -> Vec<Item> {

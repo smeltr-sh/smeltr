@@ -1302,11 +1302,6 @@ impl Protocol for RemoteWrite {
 
     const COPIES: usize = 4;
 
-    /// A point's place among its series' points, and its series' place in the request, are counted beside its bytes.
-    fn held(row: &OwnedRecord) -> usize {
-        Row::decode(row.value.as_slice()).map_or(row.value.len(), |decoded| size(&decoded))
-    }
-
     fn name(&self) -> &'static str {
         "prometheus"
     }
@@ -2353,7 +2348,7 @@ mod tests {
             payload: Payload::RemoteWrite,
             ..OwnedRecord::default()
         };
-        let held = RemoteWrite::held(&row);
+        let held = protocol().held(&row);
         assert_eq!(
             held,
             protocol().size(&protocol().item(&row).unwrap(), None),
