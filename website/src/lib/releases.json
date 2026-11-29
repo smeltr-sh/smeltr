@@ -172,6 +172,10 @@
           {
             "text": "The leader logs \"an issue began\" and \"an issue cleared\" once for each \"Worker group not deployed\", \"Deployed config does not load\" and \"Not deploying its target\" warning, where it logged each twice. For \"Senders below normal\", it logs those lines once for the warning, and no longer again for each sender the warning names. For \"Test failing\", it logs those lines once for each pipeline, and no longer again for each failing test.",
             "prs": [1107]
+          },
+          {
+            "text": "On the Senders tab, a sender's Last 24 hours band is now judged over five minutes, as the band on the sender's own 24-hour chart is. A sender with too few rows to judge over five minutes shows no band on its row, where it showed one judged over 30 minutes or longer.",
+            "prs": [1101]
           }
         ]
       },
@@ -247,15 +251,6 @@
           {
             "text": "The parquet library is updated to 60.2.0 for RUSTSEC-2026-0595, which affects encrypted Parquet files. Smeltr does not write encrypted Parquet files.",
             "prs": [955]
-          }
-        ]
-      },
-      {
-        "title": "Run a fleet",
-        "items": [
-          {
-            "text": "On the Senders tab, a sender's Last 24 hours band is now judged over five minutes, as the band on the sender's own 24-hour chart is. A sender with too few rows to judge over five minutes shows no band on its row, where it showed one judged over 30 minutes or longer.",
-            "prs": [1101]
           }
         ]
       }
