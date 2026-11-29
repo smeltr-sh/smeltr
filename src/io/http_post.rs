@@ -197,7 +197,9 @@ impl Protocol for Post {
                 out.push(b'"');
                 out
             }
-            (Payload::Bytes { .. } | Payload::Otlp { .. } | Payload::RemoteWrite, RequestBody::Lines) => BytesForm::Base64.text(&row.value).into_bytes(),
+            (Payload::Bytes { .. } | Payload::Otlp { .. } | Payload::RemoteWrite, RequestBody::Lines) => {
+                BytesForm::Base64.text(&row.value).into_bytes()
+            }
             (Payload::Text { .. }, RequestBody::JsonArray) => {
                 let mut out = Vec::with_capacity(row.value.len() + 2);
                 push_json_string(&mut out, &String::from_utf8_lossy(&row.value));

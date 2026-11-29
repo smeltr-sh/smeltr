@@ -1212,7 +1212,10 @@ pub(crate) fn no_form(payload: &Payload) -> String {
 
 /// `record` encoded as `payload`, a format with its own fields, or why its destination could never send it. `None`
 /// for a payload of another kind.
-pub(crate) fn encode_fields(payload: &Payload, record: crate::format::row_value::RowValue) -> Option<Result<Vec<u8>, String>> {
+pub(crate) fn encode_fields(
+    payload: &Payload,
+    record: crate::format::row_value::RowValue,
+) -> Option<Result<Vec<u8>, String>> {
     match payload {
         Payload::Otlp { signal } => Some(otlp::export::payload(*signal, record)),
         Payload::RemoteWrite => Some(remote_write::payload(record)),

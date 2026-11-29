@@ -963,7 +963,9 @@ fn row_for(
                     .map(|_| *rng.pick(&[b'a', b'0', b' ', b'\\', b'\r', b'"', 0xe9, 0xff, 0x00, b'%']))
                     .collect()
             }
-            Payload::Otlp { .. } | Payload::RemoteWrite => unreachable!("a Splunk HEC destination writes a record, text or bytes"),
+            Payload::Otlp { .. } | Payload::RemoteWrite => {
+                unreachable!("a Splunk HEC destination writes a record, text or bytes")
+            }
         };
         // The raw endpoint files every row of a request under the destination's index, so a row naming another is
         // refused alone, before it is sent.

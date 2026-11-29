@@ -184,7 +184,8 @@ impl Protocol for Otlp {
     }
 
     fn item(&self, row: &OwnedRecord) -> Result<Item, String> {
-        let part = Part::decode(row.value.as_slice()).map_err(|_| "an OTLP destination's payload is no record it encoded")?;
+        let part =
+            Part::decode(row.value.as_slice()).map_err(|_| "an OTLP destination's payload is no record it encoded")?;
         let mut last = self.last.lock();
         let scoped = Self::shared(
             &mut last.scoped,
@@ -302,7 +303,10 @@ fn grouped<'i, K: ?Sized + Eq + std::hash::Hash>(
     for i in indices {
         let k = key(&items[i]);
         let g = *at.entry(k).or_insert_with(|| {
-            groups.push(Group { key: k, items: Vec::new() });
+            groups.push(Group {
+                key: k,
+                items: Vec::new(),
+            });
             groups.len() - 1
         });
         groups[g].items.push(i);
@@ -324,7 +328,8 @@ fn request(items: &[Item]) -> Vec<u8> {
         })
         .collect();
     let len = |bytes: usize| 1 + encoded_len_varint(bytes as u64) + bytes;
-    let scope_len = |scope: &[u8], records: &[Record]| len(scope.len()) + records.iter().map(|r| len(r.len(items))).sum::<usize>();
+    let scope_len =
+        |scope: &[u8], records: &[Record]| len(scope.len()) + records.iter().map(|r| len(r.len(items))).sum::<usize>();
     let resource_len = |resource: &[u8], scopes: &Scopes| {
         len(resource.len()) + scopes.iter().map(|(s, r)| len(scope_len(s, r))).sum::<usize>()
     };
@@ -383,7 +388,10 @@ impl Record {
             Record::Metric(first, points) => {
                 let family = items[*first].family.as_deref().expect("a point has its metric");
                 let data = Self::data_len(points, items, &family.head);
-                family.metric.len() + encoded_len_varint(u64::from(family.data << 3 | 2)) + encoded_len_varint(data as u64) + data
+                family.metric.len()
+                    + encoded_len_varint(u64::from(family.data << 3 | 2))
+                    + encoded_len_varint(data as u64)
+                    + data
             }
         }
     }
@@ -431,9 +439,9 @@ pub(crate) fn open(
 mod tests {
     use super::*;
     use crate::core::id::DestId;
+    use crate::format::row_value::variant_of;
     use crate::io::otlp::{Cell, Export};
     use crate::io::settings::HttpDestinationConfig;
-    use crate::format::row_value::variant_of;
     use crate::plan::config::Payload;
 
     fn protocol(signal: Signal) -> Otlp {

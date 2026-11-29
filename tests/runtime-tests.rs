@@ -4254,5 +4254,9 @@ fn a_row_reaches_a_prometheus_destination_encoded_and_one_it_cannot_hold_its_dlq
     assert_eq!(saved.len(), 1);
     assert_eq!(saved[0].payload, Payload::Record);
     let row = body(&saved[0].value);
-    assert_eq!((row["value"].as_i64(), row.get("name")), (Some(2), None), "the record: {row}");
+    assert_eq!(
+        (row["value"].as_i64(), row.get("name")),
+        (Some(2), None),
+        "the record: {row}"
+    );
 }

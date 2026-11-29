@@ -6,12 +6,12 @@ use prost::Message as _;
 
 use super::json::{self, Reader, each, enumerated, fields};
 use super::rows;
-use crate::format::row_value::RowValue;
 use super::{
-    Cell, Cursor, Filed, InstrumentationScope, KeyValue, Resource, Row, Shape, id, int, micros, nonzero,
-    pairs, put_pairs, text, variant_of,
+    Cell, Cursor, Filed, InstrumentationScope, KeyValue, Resource, Row, Shape, id, int, micros, nonzero, pairs,
+    put_pairs, text, variant_of,
 };
 use crate::core::variant::{begin_array, begin_object, end, put_datetime, put_i64, put_key, put_str};
+use crate::format::row_value::RowValue;
 
 #[derive(Clone, PartialEq, prost::Message)]
 pub(super) struct ExportTraceServiceRequest {

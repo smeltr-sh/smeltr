@@ -50,7 +50,10 @@ fn any(rng: &mut Rng, items: Vec<Value>) -> Value {
 }
 
 fn row(signal: Signal, document: Vec<u8>) -> OwnedRecord {
-    crate::harness::encoded(&Payload::Otlp { signal }, std::str::from_utf8(&document).expect("a JSON document"))
+    crate::harness::encoded(
+        &Payload::Otlp { signal },
+        std::str::from_utf8(&document).expect("a JSON document"),
+    )
 }
 
 /// Every record of `body`, an export of `signal` as the receiver reads protobuf, or why it reads none.
@@ -406,8 +409,8 @@ fn settle(json: &str, secrets: &HeldSecrets, taken: Option<&Taken>) -> Result<Re
         .with_max_request_bytes(c.http.max_request_bytes)
         .with_stall_after(destination.stall_after)
         .with_senders(vec![service], 1);
-    let refused =
-        deliver(&mut d, vec![row(c.signal, sample(c.signal).to_vec())]).map_err(|e| format!("delivering a row: {e}"))?;
+    let refused = deliver(&mut d, vec![row(c.signal, sample(c.signal).to_vec())])
+        .map_err(|e| format!("delivering a row: {e}"))?;
     if !refused.is_empty() {
         return Err(format!("a row was refused: {}", refused[0].reason));
     }

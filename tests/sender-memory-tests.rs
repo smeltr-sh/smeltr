@@ -240,7 +240,11 @@ fn an_otlp_sender_of_small_records() {
         |u| sized(u, "otlp", r#","compression":"gzip""#),
         |s| {
             let attributes: Vec<String> = (0..10).map(|i| format!(r#""a{i}":"{}""#, noise(2, s))).collect();
-            format!(r#"{{"body":"{}","attributes":{{{}}}}}"#, noise(8, s), attributes.join(","))
+            format!(
+                r#"{{"body":"{}","attributes":{{{}}}}}"#,
+                noise(8, s),
+                attributes.join(",")
+            )
         },
     );
 }

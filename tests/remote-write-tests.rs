@@ -281,7 +281,10 @@ fn a_store_asking_to_wait_gets_the_request_again() {
 #[test]
 fn a_row_that_is_no_sample_is_refused_and_the_rest_are_sent() {
     let (mut d, sent) = scripted(&[204]);
-    let no_value = crate::harness::encoded(&Payload::RemoteWrite, r#"{"time":"2026-10-11T18:00:00.000000Z","name":"x"}"#);
+    let no_value = crate::harness::encoded(
+        &Payload::RemoteWrite,
+        r#"{"time":"2026-10-11T18:00:00.000000Z","name":"x"}"#,
+    );
     let refused = deliver(
         &mut d,
         vec![no_value, sample("x", "a", 2.0, "2026-10-11T18:00:00.000000Z")],

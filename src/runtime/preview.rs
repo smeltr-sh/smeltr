@@ -597,8 +597,11 @@ mod tests {
         let object = serde_json::json!({"id": 7, "name": "a"}).as_object().unwrap().clone();
         let fields = crate::io::SourceFields::new();
         let records = meta.read_table(&pasted_from(&[(&object, &fields)])).unwrap();
-        let form =
-            |payload: Payload| source_form(&payload, &meta, &records[0], "").ok().map(|v| String::from_utf8(v).unwrap());
+        let form = |payload: Payload| {
+            source_form(&payload, &meta, &records[0], "")
+                .ok()
+                .map(|v| String::from_utf8(v).unwrap())
+        };
 
         assert_eq!(form(Payload::Record).as_deref(), Some(r#"{"id":7,"name":"a"}"#));
         assert_eq!(form(Payload::source_bytes()), None);
@@ -611,7 +614,9 @@ mod tests {
 
         let bytes = crate::io::SourceRecord::read(crate::io::RecordChunk::of_bytes(b"line"), 0, &fields);
         let raw = |payload: Payload| {
-            source_form(&payload, &SourceMeta::KAFKA, &bytes, "line").ok().map(|v| String::from_utf8(v).unwrap())
+            source_form(&payload, &SourceMeta::KAFKA, &bytes, "line")
+                .ok()
+                .map(|v| String::from_utf8(v).unwrap())
         };
         assert_eq!(raw(Payload::Record).as_deref(), Some(r#"{"_raw":"line"}"#));
         assert_eq!(raw(Payload::source_bytes()).as_deref(), Some("line"));

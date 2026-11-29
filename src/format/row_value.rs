@@ -149,7 +149,12 @@ impl<'r> RowValue<'r> {
     }
 }
 
-fn read_object<'r>(object: &'r Object<'r>, inherited: Option<Encoded<'r>>, leaves: &'r [Leaf<'r>], row: usize) -> Read<'r> {
+fn read_object<'r>(
+    object: &'r Object<'r>,
+    inherited: Option<Encoded<'r>>,
+    leaves: &'r [Leaf<'r>],
+    row: usize,
+) -> Read<'r> {
     let own = object.unclaimed_at(row, inherited);
     let own_object = own.filter(|v| variant::is_object(*v));
     let mut members: Vec<(Cow<'r, str>, RowValue<'r>)> = Vec::new();
@@ -207,7 +212,14 @@ fn read_cell(col: &Column, row: usize) -> Read<'_> {
         DataType::Array(_) => {
             let list = col.list().expect("an array column");
             let (from, to) = (list.offsets[row] as usize, list.offsets[row + 1] as usize);
-            Read::Array((from..to).map(|i| RowValue::Cell { col: list.child, row: i }).collect())
+            Read::Array(
+                (from..to)
+                    .map(|i| RowValue::Cell {
+                        col: list.child,
+                        row: i,
+                    })
+                    .collect(),
+            )
         }
         DataType::Struct(fields, _) => {
             let unclaimed = col.unclaimed_fields();
@@ -220,8 +232,9 @@ fn read_cell(col: &Column, row: usize) -> Read<'_> {
                     (!value.is_null()).then(|| (Cow::Owned(name.clone()), value))
                 })
                 .collect();
-            if let Some(Value::Object(entries)) =
-                unclaimed.and_then(|u| u.variant().ok()).and_then(|v| v.validity.is_valid(row).then(|| variant::read(v.get(row))))
+            if let Some(Value::Object(entries)) = unclaimed
+                .and_then(|u| u.variant().ok())
+                .and_then(|v| v.validity.is_valid(row).then(|| variant::read(v.get(row))))
             {
                 for (key, value) in entries {
                     if !fields.iter().any(|(name, _)| name == key) && !RowValue::Variant(value).is_null() {
@@ -229,7 +242,11 @@ fn read_cell(col: &Column, row: usize) -> Read<'_> {
                     }
                 }
             }
-            if members.is_empty() { Read::Null } else { Read::Object(members) }
+            if members.is_empty() {
+                Read::Null
+            } else {
+                Read::Object(members)
+            }
         }
         DataType::Variant => {
             let v = col.variant().expect("a variant column");
@@ -253,7 +270,11 @@ fn read_variant(v: Encoded<'_>) -> Read<'_> {
             let members: Vec<_> = (entries.filter(|(_, v)| !RowValue::Variant(*v).is_null()))
                 .map(|(k, v)| (Cow::Borrowed(k), RowValue::Variant(v)))
                 .collect();
-            if members.is_empty() { Read::Null } else { Read::Object(members) }
+            if members.is_empty() {
+                Read::Null
+            } else {
+                Read::Object(members)
+            }
         }
     }
 }

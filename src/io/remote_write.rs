@@ -201,7 +201,6 @@ pub struct Item {
     sent: [u32; 3],
 }
 
-
 /// The finest schema Prometheus takes.
 const FINEST_SCHEMA: i64 = 8;
 
@@ -409,7 +408,13 @@ fn metric_type(fields: &Fields) -> Result<MetricType, String> {
     let cumulative = fields.aggregation_temporality.and_then(whole) == Some(2);
     Ok(match &*kind {
         "gauge" => MetricType::Gauge,
-        "sum" if fields.is_monotonic.is_some_and(|v| matches!(v.read(), Read::Bool(true))) => MetricType::Counter,
+        "sum"
+            if fields
+                .is_monotonic
+                .is_some_and(|v| matches!(v.read(), Read::Bool(true))) =>
+        {
+            MetricType::Counter
+        }
         "sum" => MetricType::Gauge,
         "histogram" | "exponentialHistogram" if cumulative => MetricType::Histogram,
         "histogram" | "exponentialHistogram" => MetricType::GaugeHistogram,
@@ -662,8 +667,8 @@ fn side(value: Option<RowValue<'_>>, field: &str, by: u32) -> Result<(Vec<Bucket
     let (offset, counts) = match value {
         None => return Ok((Vec::new(), Vec::new())),
         Some(side) => {
-            let side =
-                members(side).ok_or_else(|| format!("a histogram's {field} is an object of offset and bucketCounts"))?;
+            let side = members(side)
+                .ok_or_else(|| format!("a histogram's {field} is an object of offset and bucketCounts"))?;
             let offset = match member(&side, "offset") {
                 None => 0,
                 Some(offset) => whole(offset)
@@ -983,8 +988,7 @@ const POINT_HELD: usize = 128;
 /// [`POINT_HELD`] too, so a request of small points holds no more than its bytes say.
 fn size(row: &Row) -> usize {
     let label = |name: &str, value: &str| name.len() + value.len() + 6;
-    let metadata =
-        (row.metadata.as_ref()).map_or(0, |m| m.metric_family_name.len() + m.help.len() + m.unit.len() + 10);
+    let metadata = (row.metadata.as_ref()).map_or(0, |m| m.metric_family_name.len() + m.help.len() + m.unit.len() + 10);
     let points: usize = (row.points.iter())
         .map(|p| {
             let point = match &p.point {
@@ -1305,8 +1309,8 @@ impl Protocol for RemoteWrite {
     }
 
     fn item(&self, row: &OwnedRecord) -> Result<Item, String> {
-        let decoded =
-            Row::decode(row.value.as_slice()).map_err(|_| "a Prometheus destination's payload is no record it encoded")?;
+        let decoded = Row::decode(row.value.as_slice())
+            .map_err(|_| "a Prometheus destination's payload is no record it encoded")?;
         Ok(Item {
             payload: Bytes::copy_from_slice(&row.value),
             size: size(&decoded),
@@ -1396,7 +1400,6 @@ impl Protocol for RemoteWrite {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1473,7 +1476,11 @@ mod tests {
         let label = |name: &str, value: &str| (name.to_string(), value.to_string());
         assert_eq!(
             labels_of(&row.points[0]),
-            [label("__name__", "up"), label("instance", "a:9100"), label("job", "api")]
+            [
+                label("__name__", "up"),
+                label("instance", "a:9100"),
+                label("job", "api")
+            ]
         );
         assert_eq!(row.points.len(), 1);
         assert_eq!(row.points[0].point, Some(Point::Sample(1.0)));
@@ -1505,8 +1512,8 @@ mod tests {
 
     #[test]
     fn labels_sort_by_their_bytes_and_a_time_reads_without_a_fraction() {
-        let item = read(r#"{"time":"2026-10-11T18:00:00Z","name":"x","value":1,"attributes":{"Job":"a","job":"b"}}"#)
-            .unwrap();
+        let item =
+            read(r#"{"time":"2026-10-11T18:00:00Z","name":"x","value":1,"attributes":{"Job":"a","job":"b"}}"#).unwrap();
         let names: Vec<String> = labels_of(&item.points[0]).into_iter().map(|(n, _)| n).collect();
         assert_eq!(names, ["Job", "__name__", "job"]);
         assert_eq!(item.time, 1_791_741_600_000);
@@ -1565,7 +1572,10 @@ mod tests {
                 "__name__",
             ),
             (format!(r#"{{{t},"name":"x","value":1,"attributes":"a"}}"#), "object"),
-            (format!(r#"{{{t},"name":"x","value":1,"attributes":{{"":"a"}}}}"#), "empty"),
+            (
+                format!(r#"{{{t},"name":"x","value":1,"attributes":{{"":"a"}}}}"#),
+                "empty",
+            ),
         ] {
             let refused = item(&json).unwrap_err();
             assert!(refused.contains(why), "{json}: {refused}");
@@ -1784,7 +1794,10 @@ mod tests {
         ))
         .unwrap();
         let point = item.points.into_iter().next().unwrap();
-        assert_eq!(labels_of(&point), [("__name__".into(), "x".into()), ("a".into(), "1".into())]);
+        assert_eq!(
+            labels_of(&point),
+            [("__name__".into(), "x".into()), ("a".into(), "1".into())]
+        );
         let Some(Point::Histogram(h)) = point.point else {
             panic!("no histogram")
         };
@@ -2495,9 +2508,7 @@ mod tests {
     fn a_2_0_destination_remembers_a_bounded_number_of_families() {
         let protocol = protocol_of(RemoteWriteVersion::V2);
         let items: Vec<Item> = (0..=FAMILIES)
-            .map(|i| {
-                item(&format!(r#"{{"name":"f{i}","type":"gauge"}}"#)).unwrap()
-            })
+            .map(|i| item(&format!(r#"{{"name":"f{i}","type":"gauge"}}"#)).unwrap())
             .collect();
         protocol.body(&items);
         let families = protocol.families.lock();

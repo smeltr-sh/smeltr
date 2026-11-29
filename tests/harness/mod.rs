@@ -162,7 +162,12 @@ impl Env {
     }
 
     /// The rows transform hands a destination writing `payload`, a format with its own fields, of what `plan` makes.
-    pub fn run_payloads(&mut self, plan: &Plan, batch: &mut Batch, payload: &plan::config::Payload) -> Vec<io::OwnedRecord> {
+    pub fn run_payloads(
+        &mut self,
+        plan: &Plan,
+        batch: &mut Batch,
+        payload: &plan::config::Payload,
+    ) -> Vec<io::OwnedRecord> {
         let mut ctx = Ctx::new(&mut self.pool, &mut self.errors);
         (smeltr::plan::output::run_to_payloads(plan, batch, &mut ctx, payload).into_iter())
             .map(|encoded| handed(payload, encoded))

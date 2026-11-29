@@ -7,12 +7,12 @@ use prost::Message as _;
 
 use super::json::{self, Reader, each, enumerated, fields, oneof};
 use super::rows;
-use crate::format::row_value::RowValue;
 use super::{
-    Cell, Cursor, Filed, InstrumentationScope, KeyValue, Number, Resource, Row, Shape, id, int, micros,
-    nonzero, pairs, put_pairs, text, variant_of,
+    Cell, Cursor, Filed, InstrumentationScope, KeyValue, Number, Resource, Row, Shape, id, int, micros, nonzero, pairs,
+    put_pairs, text, variant_of,
 };
 use crate::core::variant::{begin_array, begin_object, end, put_datetime, put_f64, put_i64, put_key, put_str};
+use crate::format::row_value::RowValue;
 
 #[derive(Clone, PartialEq, prost::Message)]
 pub(super) struct ExportMetricsServiceRequest {
@@ -746,7 +746,9 @@ impl PointRow {
             "unit" => self.unit = rows::text(v, key)?,
             "type" => self.kind = Some(rows::text(v, key)?),
             "metadata" => self.metadata = rows::attributes(v, key)?,
-            "aggregationTemporality" => self.aggregation_temporality = rows::enumerated(v, "aggregationTemporality", TEMPORALITIES)?,
+            "aggregationTemporality" => {
+                self.aggregation_temporality = rows::enumerated(v, "aggregationTemporality", TEMPORALITIES)?
+            }
             "isMonotonic" => self.is_monotonic = rows::bool(v, key)?,
             "startTime" => self.start_time = rows::time(v, key)?,
             "time" => self.time = rows::time(v, key)?,

@@ -110,7 +110,10 @@ pub(crate) struct EncodedRecord {
 impl EncodedRecord {
     /// The row encoded as `payload`, a format with its own fields, or why that format cannot hold it.
     pub(crate) fn fields_as(&self, payload: &Payload) -> Option<&Result<Vec<u8>, String>> {
-        self.fields.iter().find(|(p, _)| p == payload).map(|(_, encoded)| encoded)
+        self.fields
+            .iter()
+            .find(|(p, _)| p == payload)
+            .map(|(_, encoded)| encoded)
     }
 
     /// The identity `dest` files this row under: the value of its own `id_field` where it names one, the pipeline's
@@ -196,7 +199,9 @@ pub(crate) fn source_form(
         Payload::Record => Some(meta.record_json(record, text)),
         Payload::Text { field } => meta.record_text(record, text, field),
         Payload::Otlp { .. } | Payload::RemoteWrite => {
-            return meta.record_fields(record, text, payload).expect("a format with its own fields");
+            return meta
+                .record_fields(record, text, payload)
+                .expect("a format with its own fields");
         }
     };
     form.ok_or_else(|| crate::io::no_form(payload))

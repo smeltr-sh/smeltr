@@ -301,7 +301,11 @@ mod tests {
         );
         assert_eq!(scalar(Scalar::Duration(1_500)), of(Any::Int(1_500)));
         assert_eq!(scalar(Scalar::Bytes(vec![0, 0xff])), of(Any::Bytes(vec![0, 0xff])));
-        assert_eq!(scalar(Scalar::F64(f64::NAN)), AnyValue { value: None }, "as JSON, which holds no NaN");
+        assert_eq!(
+            scalar(Scalar::F64(f64::NAN)),
+            AnyValue { value: None },
+            "as JSON, which holds no NaN"
+        );
     }
 
     #[test]

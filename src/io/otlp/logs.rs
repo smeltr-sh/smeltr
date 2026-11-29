@@ -6,11 +6,11 @@ use prost::Message as _;
 
 use super::json::{self, Reader, each, fields};
 use super::rows;
-use crate::format::row_value::RowValue;
 use super::{
-    AnyValue, Cell, Cursor, Filed, InstrumentationScope, KeyValue, Resource, Row, Shape, id, int, micros,
-    pairs, put_any, text, variant_of,
+    AnyValue, Cell, Cursor, Filed, InstrumentationScope, KeyValue, Resource, Row, Shape, id, int, micros, pairs,
+    put_any, text, variant_of,
 };
+use crate::format::row_value::RowValue;
 
 #[derive(Clone, PartialEq, prost::Message)]
 pub(super) struct ExportLogsServiceRequest {
