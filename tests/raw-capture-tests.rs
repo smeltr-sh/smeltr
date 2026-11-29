@@ -8,10 +8,11 @@ use std::net::{SocketAddr, TcpStream, UdpSocket};
 use std::sync::Arc;
 use std::time::Duration;
 
+use smeltr::io::framing::Framing;
 use smeltr::io::raw::{RawRead, RawTap};
 use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
-    ApiRecords, HttpReceiverConfig, Receiver, ReceiverConfig, SocketReceiverConfig, SourceKind, Tls, Transport,
+    HttpReceiverConfig, Receiver, ReceiverConfig, SocketReceiverConfig, SourceKind, Tls, Transport,
 };
 use smeltr::io::{Source, build_source};
 
@@ -85,7 +86,7 @@ fn http(listen: SocketAddr) -> ReceiverConfig {
     ReceiverConfig {
         receiver: Receiver::Http(HttpReceiverConfig {
             path: "/ingest".into(),
-            records: ApiRecords::Lines,
+            framing: Framing::Lines,
         }),
         listen,
         tokens: Vec::new(),

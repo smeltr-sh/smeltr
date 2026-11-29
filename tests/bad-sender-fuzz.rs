@@ -19,8 +19,7 @@ use std::time::{Duration, Instant};
 use smeltr::io::SourceRecord;
 use smeltr::io::framing::Framing;
 use smeltr::io::settings::{
-    ApiRecords, ConnectionLimits, HecReceiverConfig, HttpReceiverConfig, Receiver, S2sReceiverConfig,
-    SocketReceiverConfig,
+    ConnectionLimits, HecReceiverConfig, HttpReceiverConfig, Receiver, S2sReceiverConfig, SocketReceiverConfig,
 };
 use smeltr::plan::fields::{Signal, SourceMeta};
 
@@ -57,7 +56,7 @@ impl Kind {
         match self {
             Kind::Http => Receiver::Http(HttpReceiverConfig {
                 path: "/ingest".into(),
-                records: ApiRecords::Lines,
+                framing: Framing::Lines,
             }),
             Kind::Hec => Receiver::Hec(HecReceiverConfig::default()),
             Kind::Otlp => Receiver::Otlp(Signal::Logs),
