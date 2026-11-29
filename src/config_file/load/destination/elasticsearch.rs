@@ -85,9 +85,7 @@ impl DestinationSpec for ElasticsearchDestinationDto {
         check_http_delivery(
             &HttpDelivery {
                 id: &d.id,
-                url: &address.url,
-                url_field: "url",
-                zone_urls: Some(&address.zone_urls),
+                address: Addressed::Zoned(address),
                 request_field: "maxBulkBytes",
                 tls,
                 in_flight: Some(*in_flight),

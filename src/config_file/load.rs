@@ -2936,21 +2936,25 @@ mod tests {
         );
     }
 
-    /// Each kind that takes `zoneUrls`, and the fields it needs besides them.
-    const ZONED: [(&str, &str); 5] = [
+    /// A kind that takes `zoneUrls`, and the fields it needs besides them.
+    type Zoned = (&'static str, &'static str);
+    const SPLUNK_HEC: Zoned = (
+        "splunkHec",
+        r#""url": "https://es:9200", "token": {"secret": "hec", "version": 1}"#,
+    );
+    const OTLP: Zoned = ("otlp", r#""url": "https://es:9200""#);
+    /// Each kind that takes `zoneUrls`.
+    const ZONED: [Zoned; 5] = [
         ("elasticsearch", r#""url": "https://es:9200", "defaultIndex": "rows""#),
-        (
-            "splunkHec",
-            r#""url": "https://es:9200", "token": {"secret": "hec", "version": 1}"#,
-        ),
+        SPLUNK_HEC,
         ("http", r#""url": "https://es:9200""#),
         ("prometheus", r#""url": "https://es:9200""#),
-        ("otlp", r#""url": "https://es:9200""#),
+        OTLP,
     ];
 
     /// The JSON of a destination of `kind` with `fields`, as [`ZONED`] lists them, and then `extra`, as
     /// `{"id": "d", ...}`.
-    fn zoned_destination((kind, fields): (&str, &str), extra: &str) -> String {
+    fn zoned_destination((kind, fields): Zoned, extra: &str) -> String {
         format!(r#"{{"id": "d", "type": "{kind}", {fields}, {extra}}}"#)
     }
 
@@ -2977,7 +2981,7 @@ mod tests {
         for path in ["/v1/logs", "/v1/metrics/", "/v1/traces"] {
             let mut file: FileConfig = serde_json::from_str(example_json()).unwrap();
             let d = zoned_destination(
-                ZONED[4],
+                OTLP,
                 &format!(r#""zoneUrls": {{"us-east-1a": "https://es-a:4318{path}"}}"#),
             );
             file.destinations.push(serde_json::from_str(&d).unwrap());
@@ -3047,7 +3051,7 @@ mod tests {
     fn a_splunk_zone_url_names_no_collector_endpoint() {
         let mut file: FileConfig = serde_json::from_str(example_json()).unwrap();
         let d = zoned_destination(
-            ZONED[1],
+            SPLUNK_HEC,
             r#""zoneUrls": {"us-east-1a": "https://hec-a:8088/services/collector/event"}"#,
         );
         file.destinations.push(serde_json::from_str(&d).unwrap());

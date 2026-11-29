@@ -46,9 +46,10 @@ impl DestinationSpec for LogAnalyticsDestinationDto {
         check_http_delivery(
             &HttpDelivery {
                 id: &d.id,
-                url: endpoint,
-                url_field: "endpoint",
-                zone_urls: None,
+                address: Addressed::One {
+                    field: "endpoint",
+                    url: endpoint,
+                },
                 request_field: "maxRequestBytes",
                 tls,
                 in_flight: Some(*in_flight),

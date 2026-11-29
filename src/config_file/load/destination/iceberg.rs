@@ -96,9 +96,10 @@ impl DestinationSpec for IcebergDestinationDto {
         check_http_delivery(
             &HttpDelivery {
                 id,
-                url: catalog,
-                url_field: "catalog",
-                zone_urls: None,
+                address: Addressed::One {
+                    field: "catalog",
+                    url: catalog,
+                },
                 request_field: "maxObjectBytes",
                 tls,
                 // A file's parts, not requests: checked below.
