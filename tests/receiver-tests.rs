@@ -864,8 +864,7 @@ fn otlp_protobuf(at: SocketAddr, body: &[u8]) -> (u16, Vec<u8>) {
 }
 
 /// An export is held to what it holds once decoded, not to its body: two bytes on the wire are an empty log record of
-/// a hundred and more once decoded. Past what a request decodes within, it is not decoded, and is one record that says
-/// why.
+/// a hundred and more once decoded. Past what a request decodes within, it is refused with 413 before it is taken.
 #[test]
 fn an_otlp_export_is_held_to_what_it_holds_decoded() {
     use otlp_messages::*;
@@ -875,11 +874,10 @@ fn an_otlp_export_is_held_to_what_it_holds_decoded() {
     let mut source = otlp_receiver_reading(at, 64 << 20);
     let empty = export(0, vec![LogRecord::default(); 1_000_000]).encode_to_vec();
     assert!(empty.len() < 3 << 20, "{} bytes on the wire", empty.len());
-    let sent = std::thread::spawn(move || otlp_protobuf(at, &empty).0);
+    let (status, answer) = otlp_protobuf(at, &empty);
+    assert_eq!(status, 413);
+    assert!(String::from_utf8_lossy(&answer).contains("while it is decoded"));
     let meta = smeltr::plan::fields::SourceMeta::OTLP_LOGS;
-    let why = undecoded(&mut source, &meta);
-    assert!(why.contains("while it is decoded"), "{why}");
-    assert_eq!(sent.join().unwrap(), 200);
 
     // Its records share a large resource rather than each holding a copy of it.
     let fits = export(1 << 20, vec![LogRecord::default(); 1000]).encode_to_vec();
@@ -2039,8 +2037,8 @@ fn remote_write_metadata_is_a_record_of_each_metric_family() {
 }
 
 /// A histogram whose buckets do not add up, or is not one, keeps its request from decoding, which is one record that
-/// says why; and one whose spans lie far apart is held at what its buckets hold dense, so a few bytes sent do not
-/// decode as too large rather than made.
+/// says why; and one whose spans lie far apart is held at what its buckets hold dense, so a few bytes sent are refused
+/// 413 as too large rather than made.
 #[test]
 fn a_histogram_that_does_not_add_up_or_does_not_fit_does_not_decode() {
     use remote_write::{Histogram, series, span};
@@ -2178,7 +2176,10 @@ fn a_histogram_that_does_not_add_up_or_does_not_fit_does_not_decode() {
         positive_deltas: vec![1, 0],
         ..Default::default()
     };
-    let answer = send(far_apart);
+    let mut s = series(&[("__name__", "latency")], &[(1.0, 1)]);
+    s.histograms.push(far_apart);
+    let (status, answer) = remote_write_request(at, REMOTE_WRITE, &remote_write::body(vec![s]));
+    assert_eq!(status, 413, "{answer}");
     assert!(answer.contains("decodes within"), "{answer}");
     assert!(
         source

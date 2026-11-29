@@ -1846,7 +1846,7 @@ async fn otlp_export(
         &headers,
         named,
         Incoming::Http(body),
-        |body, _| Ok(payload(body, wire.encoding().content_type())),
+        |body, _| otlp_cut(signal, body, wire),
         |outcome| otlp_answer(&server, outcome, wire),
     )
     .await
@@ -1883,7 +1883,7 @@ async fn otlp_grpc(
         &headers,
         Ok(None),
         Incoming::Grpc(body),
-        |body, _| Ok(payload(body, otlp::Encoding::Protobuf.content_type())),
+        |body, _| otlp_cut(signal, body, Wire::Grpc),
         |outcome| otlp_answer(&server, outcome, Wire::Grpc),
     )
     .await
@@ -1917,9 +1917,9 @@ async fn prometheus_write(
     .await
 }
 
-/// A request decompressed within what an inbox holds, as one payload filed under its content type. The snappy header
-/// says what decompressing holds before it starts, so the read budget takes that first, and the inbox counts the
-/// request as its decompressed body.
+/// A request decompressed within what an inbox holds, as one payload filed under its content type, refused with 413
+/// where it would hold more decoded than a request decodes within. The snappy header says what decompressing holds
+/// before it starts, so the read budget takes that first, and the inbox counts the request as its decompressed body.
 fn prometheus_cut(
     server: &Server,
     body: Vec<u8>,
@@ -1939,8 +1939,27 @@ fn prometheus_cut(
     }
     holding.hold(body.len() + len).map_err(refused)?;
     let body = prometheus::decompress(&body).map_err(|why| refused(Outcome::Unreadable(why)))?;
+    // A request that does not read is taken, and decoding notes why.
+    if let Ok(version) = prometheus::readable(Some(content_type))
+        && let Some(why) = prometheus::too_large(&body, version, INBOX_BYTES)
+    {
+        let why = format!("{why}; lower max_samples_per_send in this remote_write's queue_config");
+        return Err(Box::new(
+            (StatusCode::PAYLOAD_TOO_LARGE, format!("{why}\n")).into_response(),
+        ));
+    }
     holding.counts(body.len());
     Ok(payload(body, content_type))
+}
+
+/// An export as one payload, refused with 413 where it would hold more while it is decoded than a request decodes
+/// within, which its wire form says before it is taken. One that does not read is taken, and decoding notes why.
+fn otlp_cut(signal: Signal, body: Vec<u8>, wire: Wire) -> Result<Cutter, Box<Response>> {
+    if let Some(why) = otlp::too_large(signal, wire.encoding(), &body, INBOX_BYTES) {
+        let why = format!("{why}; send it in smaller exports");
+        return Err(Box::new(otlp_refused(StatusCode::PAYLOAD_TOO_LARGE, &why, wire)));
+    }
+    Ok(payload(body, wire.encoding().content_type()))
 }
 
 /// `body` as one payload, filed under `content_type`, by which transform decodes it.

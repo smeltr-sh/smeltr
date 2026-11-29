@@ -270,6 +270,29 @@ pub(crate) fn decoded_size(signal: Signal, body: &[u8]) -> Result<usize, String>
     Ok(size)
 }
 
+/// What a request of `signal` in `encoding` holds at most while it is decoded, read from its wire form, or why it
+/// does not read.
+fn peak(signal: Signal, encoding: Encoding, body: &[u8]) -> Result<usize, String> {
+    match encoding {
+        Encoding::Protobuf => decoded_size(signal, body),
+        Encoding::Json => Ok(json_peak(signal, body)),
+    }
+}
+
+fn past(peak: usize, limit: usize) -> String {
+    format!("an export holds up to {peak} bytes while it is decoded, and a request decodes within {limit}")
+}
+
+/// Why a request of `signal` in `encoding` holds more while it is decoded than `limit`, read from its wire form
+/// without decoding it, so a receiver refuses it before it takes it. `None` when it decodes within `limit`, and when it
+/// does not read, which decoding notes.
+pub(crate) fn too_large(signal: Signal, encoding: Encoding, body: &[u8], limit: usize) -> Option<String> {
+    peak(signal, encoding, body)
+        .ok()
+        .filter(|&peak| peak > limit)
+        .map(|peak| past(peak, limit))
+}
+
 /// What reading an OTLP JSON body of `signal` holds at once, at most: the body, the text it holds copied out of it,
 /// and the messages it is read into. A string with an escape is read into a buffer that grows by doubling, so text
 /// copied out takes twice the body at most. Every message is an object, so each `{` makes one at most. A vector of n elements
@@ -353,14 +376,9 @@ impl Export {
     /// A request of `signal` in `encoding`, decoded, or why it does not decode within `limit` bytes: what decoding
     /// holds at once is read from its wire form first, and a request that would hold more is not decoded.
     pub fn read(signal: Signal, encoding: Encoding, body: &[u8], limit: usize) -> Result<Export, String> {
-        let peak = match encoding {
-            Encoding::Protobuf => decoded_size(signal, body)?,
-            Encoding::Json => json_peak(signal, body),
-        };
+        let peak = peak(signal, encoding, body)?;
         if peak > limit {
-            return Err(format!(
-                "an export holds up to {peak} bytes while it is decoded, and a request decodes within {limit}"
-            ));
+            return Err(past(peak, limit));
         }
         match encoding {
             Encoding::Protobuf => Export::protobuf(signal, body),
@@ -953,6 +971,30 @@ mod tests {
             json_peak(Signal::Logs, braces.as_bytes()),
             json_peak(Signal::Logs, plain.as_bytes()),
             "what a string holds makes no message"
+        );
+    }
+
+    /// A receiver refuses an export that holds more while it is decoded than its limit before it takes it, in either
+    /// encoding, and takes one that does not read, which decoding notes.
+    #[test]
+    fn too_large_reads_what_an_export_holds_decoded_from_its_wire_form() {
+        let body = br#"{"resourceLogs":[{"scopeLogs":[{"logRecords":[{},{},{}]}]}]}"#;
+        let peak = json_peak(Signal::Logs, body);
+        assert_eq!(too_large(Signal::Logs, Encoding::Json, body, peak), None);
+        let why = too_large(Signal::Logs, Encoding::Json, body, peak - 1).expect("one byte short");
+        assert!(why.contains("while it is decoded"), "{why}");
+        let export = Export::json(Signal::Logs, body).unwrap();
+        let wire = match &export {
+            Export::Logs(logs) => logs.encoded(),
+            _ => unreachable!("a logs export"),
+        };
+        let size = decoded_size(Signal::Logs, &wire).unwrap();
+        assert_eq!(too_large(Signal::Logs, Encoding::Protobuf, &wire, size), None);
+        assert!(too_large(Signal::Logs, Encoding::Protobuf, &wire, size - 1).is_some());
+        assert_eq!(
+            too_large(Signal::Logs, Encoding::Protobuf, &wire[..wire.len() - 1], 0),
+            None,
+            "does not read"
         );
     }
 }
