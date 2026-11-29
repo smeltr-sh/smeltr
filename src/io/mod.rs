@@ -823,14 +823,6 @@ pub struct Rejection {
     pub record: Option<OwnedRecord>,
 }
 
-/// Refusals a destination set to block keeps and sends again on its own, reported so the source can be blocked. The
-/// batch is not finished: its completion follows once the destination takes them.
-#[derive(Clone, Debug, PartialEq)]
-pub struct HeldRefusal {
-    pub batch: BatchId,
-    pub rejections: Vec<Rejection>,
-}
-
 impl std::error::Error for IoError {}
 
 /// A source of records, driven by one reader thread. `Send` so it may be built on one thread and run on another.

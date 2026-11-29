@@ -678,6 +678,7 @@ mod tests {
                 compression: Default::default(),
                 compression_level: None,
                 acks: crate::config_file::dto::AcksDto::All,
+                idempotent: false,
                 stall_after_secs: Default::default(),
                 buffer_bytes: Default::default(),
                 props: Default::default(),
