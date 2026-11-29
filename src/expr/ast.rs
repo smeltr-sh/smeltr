@@ -211,9 +211,7 @@ impl Value {
 /// with a type must have it at every call; one without takes its value's type, as a `let` does.
 #[derive(Clone, Debug)]
 pub(crate) struct Function {
-    /// Each parameter's name, with where it is written.
-    pub(crate) params: Vec<(String, Span)>,
-    pub(crate) param_types: Vec<Option<DataType>>,
+    pub(crate) params: Vec<Parameter>,
     pub(crate) ret: Option<DataType>,
     pub(crate) body: Vec<Stmt>,
 }
@@ -221,8 +219,16 @@ pub(crate) struct Function {
 impl Function {
     /// The parameters' names, in order.
     pub(crate) fn param_names(&self) -> impl Iterator<Item = &String> {
-        self.params.iter().map(|(n, _)| n)
+        self.params.iter().map(|p| &p.name)
     }
+}
+
+/// A function's parameter: its name, where that is written, and its type where one is written.
+#[derive(Clone, Debug)]
+pub(crate) struct Parameter {
+    pub(crate) name: String,
+    pub(crate) span: Span,
+    pub(crate) ty: Option<DataType>,
 }
 
 /// A block a row can leave before its end. A row leaves every region from the innermost out to the one it leaves.
@@ -426,7 +432,7 @@ impl Stmt {
             Stmt::Function {
                 name_span, function, ..
             } => std::iter::once(name_span)
-                .chain(function.params.iter_mut().map(|(_, s)| s))
+                .chain(function.params.iter_mut().map(|p| &mut p.span))
                 .collect(),
             Stmt::Delete { names, span, .. } => std::iter::once(span).chain(names.iter_mut().map(|(_, s)| s)).collect(),
             Stmt::Try { catches, .. } => catches

@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::core::column::DataType;
-use crate::expr::ast::{Expr, ExprKind, Function, Region, Site, Span, Stmt, Value};
+use crate::expr::ast::{Expr, ExprKind, Function, Parameter, Region, Site, Span, Stmt, Value};
 use crate::expr::{parse, unpack};
 use crate::ops::{BinOp, UnOp};
 use crate::plan::{resolve, tree};
@@ -460,7 +460,7 @@ fn reserved_name(stmts: &[Stmt]) -> Option<(String, Span)> {
 
 /// A function's parameters, each with where it is written.
 fn params(f: &Function) -> impl Iterator<Item = (&String, Span)> {
-    f.params.iter().map(|(n, s)| (n, *s))
+    f.params.iter().map(|p| (&p.name, p.span))
 }
 
 /// Refuses a built-in's name for a pipeline's own function, declared or `let`-bound.
@@ -972,7 +972,7 @@ impl Inliner {
         let mut params = Scope::new();
         let mut renames: HashMap<String, String> = HashMap::new();
         let mut key = bound.id.clone();
-        for ((param, ty), arg) in f.param_names().zip(&f.param_types).zip(args) {
+        for (Parameter { name: param, ty, .. }, arg) in f.params.iter().zip(args) {
             if let Some(value) = self.function_argument(name, param, ty.as_ref(), arg)? {
                 key = format!("{key} {}", value.id);
                 params.insert(param.clone(), value);
@@ -1109,12 +1109,9 @@ impl Inliner {
     ) -> Result<Expr, InlineError> {
         let Function {
             params,
-            param_types,
             ret: ret_ty,
             body,
-            ..
         } = (*bound.function).clone();
-        let params: Vec<String> = params.into_iter().map(|(n, _)| n).collect();
         if args.len() != params.len() {
             return Err(InlineError {
                 span,
@@ -1140,14 +1137,15 @@ impl Inliner {
             .map(|i| {
                 tail_calls(&body, name)
                     .iter()
-                    .all(|call_args| matches!(&call_args[i].kind, ExprKind::Field(f) if *f == params[i]))
+                    .all(|call_args| matches!(&call_args[i].kind, ExprKind::Field(f) if *f == params[i].name))
             })
             .collect();
 
-        let locals: Vec<String> = params.iter().map(|p| self.user_local(p, &body)).collect();
+        let locals: Vec<String> = params.iter().map(|p| self.user_local(&p.name, &body)).collect();
         // A function is no value a trip can rebind: it is bound once, so every tail call passes it unchanged.
         let mut functions = Scope::new();
-        for (idx, (((param, local), arg), ty)) in params.iter().zip(&locals).zip(args).zip(&param_types).enumerate() {
+        for (idx, ((Parameter { name: param, ty, .. }, local), arg)) in params.iter().zip(&locals).zip(args).enumerate()
+        {
             if let Some(value) = self.function_argument(name, param, ty.as_ref(), arg)? {
                 if !invariant[idx] {
                     return Err(InlineError {
@@ -1167,8 +1165,8 @@ impl Inliner {
         let renames: HashMap<String, String> = params
             .iter()
             .zip(&locals)
-            .filter(|(p, _)| !functions.contains_key(*p))
-            .map(|(p, l)| (p.clone(), l.clone()))
+            .filter(|(p, _)| !functions.contains_key(&p.name))
+            .map(|(p, l)| (p.name.clone(), l.clone()))
             .collect();
         if let Some(bad) = declared_local(&body, &|n| renames.contains_key(n)) {
             return Err(InlineError {
@@ -1202,11 +1200,11 @@ impl Inliner {
                             continue;
                         }
                         // A tail call's argument meets its parameter as the first call's does.
-                        let site = argument(name, &params[idx]);
+                        let site = argument(name, &params[idx].name);
                         let t = self.tmp("arg");
                         written.push(Stmt::local(
                             t.clone(),
-                            check_optional(param_types[idx].as_ref(), arg.clone(), site),
+                            check_optional(params[idx].ty.as_ref(), arg.clone(), site),
                         ));
                         temps.push(Some(t));
                     }
