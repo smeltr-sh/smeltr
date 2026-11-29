@@ -1215,14 +1215,15 @@ fn note_delivered(metrics: &MetricsHandle, id: DestId, rows: &[OwnedRecord], del
             salvaged += row.rows();
         }
     }
-    for (name, n) in [
-        ("smeltr_rows_delivered_total", count),
-        ("smeltr_bytes_delivered_total", bytes),
-        ("smeltr_rows_salvaged_total", salvaged),
-    ] {
-        if n > 0 {
-            metrics.incr(name, &[("destination", label.as_str())], n);
-        }
+    let labels = [("destination", label.as_str())];
+    if count > 0 {
+        metrics.incr("smeltr_rows_delivered_total", &labels, count);
+    }
+    if bytes > 0 {
+        metrics.incr("smeltr_bytes_delivered_total", &labels, bytes);
+    }
+    if salvaged > 0 {
+        metrics.incr("smeltr_rows_salvaged_total", &labels, salvaged);
     }
 }
 
