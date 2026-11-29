@@ -575,6 +575,14 @@ fn a_zstandard_block_holds_the_window_of_each_frame_before_it_decodes_it() {
         .unwrap();
     assert_eq!(block.count(), values.len());
     assert!(took.borrow().iter().sum::<u64>() >= 1 << 20, "{:?}", took.borrow());
+    // A refused window is the hold's own error, not a block that does not decompress.
+    let mut input = &file[..];
+    let container = container::Container::open(&mut input).unwrap();
+    let refused = container.block(&mut input, 1 << 20, &|bytes| match bytes > 1 << 19 {
+        true => Err("its reader is gone".to_string()),
+        false => Ok(()),
+    });
+    assert_eq!(refused.err(), Some("its reader is gone".to_string()));
 }
 
 #[test]

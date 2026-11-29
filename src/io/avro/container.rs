@@ -21,7 +21,7 @@ use parquet::file::metadata::ParquetMetaData;
 use super::{Parsed, parsed_schema_of, row_of};
 use crate::io::OwnedRecord;
 use crate::io::files::{FileEncoder, FileFormat, FileRow, Partition, admit_columns};
-use crate::io::object_source::{ZSTD_DECODER, zstd_frames};
+use crate::io::object_source::{Unheld, ZSTD_DECODER, zstd_frames};
 use crate::io::parquet::Schema as Columns;
 use crate::io::settings::{Compression, GzipLevel};
 
@@ -165,10 +165,12 @@ fn grown(codec: Codec, mut input: impl Read, max: u64, hold: &Hold) -> Result<Ve
         }
         let spare = out.capacity() - out.len();
         // Read to the capacity reserved and no further, so the buffer never grows past what was held.
-        let read = (&mut input)
-            .take(spare as u64)
-            .read_to_end(&mut out)
-            .map_err(|e| format!("a {} block that does not decompress: {e}", codec.name()))?;
+        let read = (&mut input).take(spare as u64).read_to_end(&mut out).map_err(|e| {
+            match e.get_ref().and_then(|e| e.downcast_ref::<Unheld>()) {
+                Some(Unheld(why)) => why.clone(),
+                None => format!("a {} block that does not decompress: {e}", codec.name()),
+            }
+        })?;
         if read < spare {
             return Ok(out);
         }

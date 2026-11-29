@@ -1414,6 +1414,19 @@ fn decoder_bytes(magic: &[u8]) -> u64 {
     }
 }
 
+/// Why a hold made while reading was refused, carried through [`Read`] as itself, so the caller can tell it from a
+/// stream that does not decompress.
+#[derive(Debug)]
+pub(crate) struct Unheld(pub(crate) String);
+
+impl std::fmt::Display for Unheld {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Unheld {}
+
 /// `raw`, zstd frames one after another, decoded one frame at a time. Before a frame that states a larger window than
 /// any before it is decoded, that window is taken of `hold`.
 pub(crate) fn zstd_frames<R: BufRead>(raw: R, hold: impl Fn(u64) -> Result<(), String>) -> impl Read {
@@ -1495,7 +1508,7 @@ impl<R: BufRead, H: Fn(u64) -> Result<(), String>> ZstdFrames<R, H> {
             false => 0,
         };
         if window > self.window {
-            (self.hold)(window - self.window).map_err(std::io::Error::other)?;
+            (self.hold)(window - self.window).map_err(|why| std::io::Error::other(Unheld(why)))?;
             self.window = window;
         }
         Ok(true)
