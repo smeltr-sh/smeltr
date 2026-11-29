@@ -6,7 +6,7 @@ use std::sync::Arc;
 use super::{RecordChunk, SourceRecord, elastic_receiver, hec, otlp};
 use crate::core::column::DataType;
 use crate::heartbeat::{CaptureColumn, CapturedRow};
-use crate::plan::topology::Entry;
+use crate::plan::fields::Entry;
 
 /// A record as an object: each of its fields by name, as the source read it.
 pub type RecordObject = serde_json::Map<String, serde_json::Value>;

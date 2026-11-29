@@ -19,8 +19,9 @@ use serde_json::{Map, Value, json};
 use smeltr::core::column::{Column, DataType};
 use smeltr::core::variant;
 use smeltr::io::otlp::Encoding;
+use smeltr::io::settings::{ConnectionLimits, Receiver};
 use smeltr::io::{Source, SourceRecord};
-use smeltr::plan::topology::{ConnectionLimits, Receiver, Signal, SourceMeta};
+use smeltr::plan::fields::{Signal, SourceMeta};
 
 use crate::harness::docker::{Container, Hook, Scratch, container_logs, share};
 use crate::harness::fuzz::{self, Coverage, Rng};

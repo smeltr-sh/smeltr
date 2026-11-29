@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::task::AbortHandle;
 
-use crate::plan::topology::ConnectionLimits;
+use crate::io::settings::ConnectionLimits;
 
 /// How long a connection must have been idle before a new one at the cap may take its place. Long enough that a
 /// sender between two messages keeps its connection. The GUI's help and the refusals the receiver logs say "a minute".

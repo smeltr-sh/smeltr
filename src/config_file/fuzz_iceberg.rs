@@ -18,7 +18,7 @@ use super::dto::{BufferBytes, ObjectBytes};
 use super::fuzz_loader::{self, Fuzzed, Pool, Verdict, garbage_value, parse, random_text, random_value};
 use super::test_fixtures::example_json;
 use crate::fuzz::Rng;
-use crate::plan::topology::{CatalogSignIn, DestinationKind, MAX_SENDERS};
+use crate::io::settings::{CatalogSignIn, DestinationKind, MAX_SENDERS};
 
 /// The destination's id in every generated file.
 const TABLE: &str = "table";
@@ -474,9 +474,16 @@ fn known(rng: &mut Rng) -> Case {
         }
     }
 
+    let routed = rng.chance(2);
+    // Once the fields load, a save refuses a buffer under twice what the route's column codecs hold. At the
+    // smallest buffer, the default zstd codecs hold more than fits.
+    let zstd = dest.get("compression").is_none_or(|c| c == "zstd");
+    if routed && zstd && dest.get("bufferBytes") == Some(&json!(4194304)) && refused.is_empty() && !duplicate {
+        refused.insert("bufferBytes");
+    }
     Case {
         dest,
-        routed: rng.chance(2),
+        routed,
         refused: Some(refused),
         duplicate: duplicate && !unreadable,
     }

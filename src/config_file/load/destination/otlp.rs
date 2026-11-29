@@ -9,6 +9,9 @@ pub struct OtlpDestinationDto {
     /// The endpoint, which each request goes to with its signal's path, `/v1/logs`, `/v1/metrics` or
     /// `/v1/traces`, after it.
     url: String,
+    /// Zone -> the address a worker in that zone sends to instead of `url`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    zone_urls: BTreeMap<String, String>,
     /// The signal it sends. Absent is logs.
     #[serde(default, skip_serializing_if = "is_logs")]
     signal: Signal,
@@ -44,6 +47,7 @@ impl DestinationSpec for OtlpDestinationDto {
     fn check(&self, d: &DestinationDto, errors: &mut ItemErrors<'_>) {
         let Self {
             url,
+            zone_urls,
             signal: _,
             compression,
             compression_level,
@@ -61,7 +65,7 @@ impl DestinationSpec for OtlpDestinationDto {
                 id: &d.id,
                 url,
                 url_field: "url",
-                zone_urls: None,
+                zone_urls: Some(zone_urls),
                 request_field: "maxRequestBytes",
                 tls,
                 in_flight: Some(*in_flight),
@@ -78,12 +82,19 @@ impl DestinationSpec for OtlpDestinationDto {
         check_compression_level(&d.id, *compression, *compression_level, Compressor::Smeltr, errors);
         // An exporter's per-signal endpoint, as `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` holds one, names its path.
         let signals = [Signal::Logs, Signal::Metrics, Signal::Traces].map(crate::io::otlp::http_path);
-        if let Some(path) = (signals.into_iter()).find(|path| url.trim().trim_end_matches('/').ends_with(path)) {
-            errors.at("url").push(format!(
-                "destination {:?} has a url ending in {path}; remove {path}, which the destination adds \
+        let addresses = std::iter::once(("url", url, "a url".to_string()))
+            .chain(zone_urls.values().map(|u| ("zoneUrls", u, format!("zoneUrls {u:?}"))));
+        for (field, address, named) in addresses {
+            if let Some(path) = signals
+                .iter()
+                .find(|path| address.trim().trim_end_matches('/').ends_with(*path))
+            {
+                errors.at(field).push(format!(
+                    "destination {:?} has {named} ending in {path}; remove {path}, which the destination adds \
                      itself for its signal",
-                d.id
-            ));
+                    d.id
+                ));
+            }
         }
         check_http_headers(
             &format!("destination {:?}", d.id),
@@ -99,6 +110,7 @@ impl DestinationSpec for OtlpDestinationDto {
         let Self {
             unknown: _,
             url,
+            zone_urls,
             signal,
             compression,
             compression_level,
@@ -115,6 +127,10 @@ impl DestinationSpec for OtlpDestinationDto {
                 compression: compression.to_plan(*compression_level, Compressor::Smeltr),
                 headers: headers.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
                 credentials: credentials.iter().map(|(k, r)| (k.clone(), to_secret_ref(r))).collect(),
+                zone_urls: zone_urls
+                    .iter()
+                    .map(|(zone, url)| (zone.clone(), as_parsed(url)))
+                    .collect(),
                 ..to_http_core(
                     as_parsed(url),
                     to_tls(tls, of, Side::Client),
@@ -129,7 +145,9 @@ impl DestinationSpec for OtlpDestinationDto {
     }
 
     fn urls(&self) -> Vec<(&'static str, &str)> {
-        vec![("url", &self.url)]
+        std::iter::once(("url", self.url.as_str()))
+            .chain(self.zone_urls.values().map(|u| ("zoneUrls", u.as_str())))
+            .collect()
     }
 
     fn secrets(&self) -> Vec<(&'static str, &SecretRefDto)> {

@@ -27,9 +27,11 @@ use rdkafka::producer::{BaseProducer, BaseRecord, DefaultProducerContext, Produc
 use serde_json::{Map, Value, json};
 use smeltr::config_file::load_str;
 use smeltr::io::kafka::KafkaSource;
+use smeltr::io::secrets::HeldSecrets;
+use smeltr::io::settings::{DestinationKind, SourceKind};
 use smeltr::io::{CommitMap, OwnedRecord, Source, SourceRecord, TopicPartition};
 use smeltr::plan::config::Payload;
-use smeltr::plan::topology::{DestinationKind, HeldSecrets, SourceKind, SourceMeta};
+use smeltr::plan::fields::SourceMeta;
 
 use crate::harness::destination::{self, Broken, Reached};
 use crate::harness::fuzz::{self, Coverage, Rng};
@@ -483,9 +485,9 @@ fn bundle(draw: &Draw, service: Service, topics: [&str; 2], group: &str) -> Valu
 
 /// The bundle's Avro source and destination, as loaded.
 type Loaded = (
-    smeltr::plan::topology::KafkaSourceConfig,
+    smeltr::io::settings::KafkaSourceConfig,
     SourceMeta,
-    smeltr::plan::topology::KafkaDestinationConfig,
+    smeltr::io::settings::KafkaDestinationConfig,
 );
 
 fn loaded(json: &str) -> Result<Loaded, String> {

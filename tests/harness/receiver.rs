@@ -11,10 +11,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use smeltr::core::error::ExceptionKind;
+use smeltr::io::secrets::HeldSecrets;
+use smeltr::io::settings::{ConnectionLimits, Receiver, ReceiverConfig, SecretRef, SourceKind};
 use smeltr::io::{CommitMap, Source, SourceRecord, TopicPartition, build_source};
-use smeltr::plan::topology::{
-    ConnectionLimits, HeldSecrets, Receiver, ReceiverConfig, SecretRef, SourceKind, SourceMeta,
-};
+use smeltr::plan::fields::SourceMeta;
 
 use crate::certs::{self, Authority, Issued};
 use crate::harness::fuzz::Rng;
@@ -108,23 +108,23 @@ impl Pki {
     /// What a receiver under `tls` names its senders by. Pinned, the trusted sender by SHA-1 and the receiver's own
     /// certificate, which no sender presents, by SHA-256; named, a host in a domain no sender is issued to and the
     /// trusted sender's host; misnamed, only hosts no sender is issued to.
-    pub fn senders(&self, tls: Tls) -> smeltr::plan::topology::Senders {
+    pub fn senders(&self, tls: Tls) -> smeltr::io::settings::Senders {
         use smeltr::io::senders::{Fingerprint, Hash};
 
         let der = |issued: &Issued| certs::certificates(&issued.certificate).remove(0);
         match tls {
-            Tls::Pinned => smeltr::plan::topology::Senders {
+            Tls::Pinned => smeltr::io::settings::Senders {
                 fingerprints: vec![
                     Fingerprint::of(Hash::Sha1, &der(&self.sender)),
                     Fingerprint::of(Hash::Sha256, &der(&self.server)),
                 ],
                 names: Vec::new(),
             },
-            Tls::Named => smeltr::plan::topology::Senders {
+            Tls::Named => smeltr::io::settings::Senders {
                 fingerprints: Vec::new(),
                 names: vec!["*.example.com".into(), "sender".into()],
             },
-            Tls::Misnamed => smeltr::plan::topology::Senders {
+            Tls::Misnamed => smeltr::io::settings::Senders {
                 fingerprints: Vec::new(),
                 names: vec!["*.example.com".into(), "other".into()],
             },
@@ -371,7 +371,7 @@ pub fn configured(
         value: pki.server.key.clone(),
         chain: Some(pki.server.certificate.clone()),
     }]);
-    let tls = (tls != Tls::None).then(|| smeltr::plan::topology::Tls {
+    let tls = (tls != Tls::None).then(|| smeltr::io::settings::Tls {
         of: "source \"receiver\"".into(),
         certificate: Some("receiver".into()),
         authorities: matches!(tls, Tls::Vouched | Tls::Named | Tls::Misnamed).then(|| pki.authority.pem.clone()),

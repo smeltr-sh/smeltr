@@ -12,8 +12,8 @@ use smeltr::core::id::{DestId, SourceId};
 use smeltr::io::SourceRecord;
 use smeltr::metrics::{MetricValue, Metrics, MetricsHandle};
 use smeltr::plan::config::{Answer, Payload, PipelineConfig, Step};
-use smeltr::plan::topology::{DeliverRule, RouteConfig, compile_topology};
 use smeltr::runtime::{DestinationTarget, Worker};
+use smeltr::topology::{DeliverRule, RouteConfig, compile_topology};
 
 use crate::harness;
 use harness::*;
@@ -67,7 +67,7 @@ fn target(id: DestId, dest: &FakeDestination) -> DestinationTarget {
         name: id.to_string(),
         destination: Box::new(dest.clone()),
         on_reject: Answer::Drop,
-        placement: Some(smeltr::plan::topology::Placement::Topic),
+        placement: Some(smeltr::plan::fields::Placement::Topic),
     }
 }
 
@@ -171,7 +171,7 @@ fn an_ordinary_batch_runs_far_below_the_default_budget() {
     // The largest batch a reader polls; the default has to leave room for
     // every thread to hold one.
     println!("ordinary batch peak: {peak} bytes over 4000 rows of ~1 KB");
-    let default = smeltr::worker::process_memory_budget()
+    let default = smeltr::worker::deploy::process_memory_budget()
         .limit()
         .expect("the default is a real ceiling");
     assert!(
@@ -424,7 +424,7 @@ fn the_largest_realistic_single_record_fits_the_default_budget() {
     assert_eq!(dest.sent().len(), 200_000, "every element was delivered");
     assert_eq!(counter(&registry, "smeltr_rows_dlq_over_budget_total"), 0);
     let peak = budget.peak();
-    let default = smeltr::worker::process_memory_budget()
+    let default = smeltr::worker::deploy::process_memory_budget()
         .limit()
         .expect("the default is a real ceiling");
     println!("one 200k-element record peaked at {peak} bytes against a {default}-byte default");

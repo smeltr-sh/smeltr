@@ -18,8 +18,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
+use smeltr::io::settings::{ConnectionLimits, Receiver};
 use smeltr::io::{Source, SourceRecord};
-use smeltr::plan::topology::{ConnectionLimits, Receiver, SourceMeta};
+use smeltr::plan::fields::SourceMeta;
 
 use crate::harness::docker::{Container, Hook, Scratch, container_logs, share};
 use crate::harness::fuzz::{self, Coverage, Rng};

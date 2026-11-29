@@ -18,7 +18,7 @@ use smeltr::plan::config::{
     PipelineConfig, Step,
 };
 
-use smeltr::plan::topology::SourceMeta;
+use smeltr::plan::fields::SourceMeta;
 
 use crate::harness;
 use harness::*;

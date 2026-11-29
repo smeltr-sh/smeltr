@@ -22,7 +22,8 @@ use super::IoError;
 use super::api::{Answer, Authorize};
 use super::client_credentials::{ClientCredentials, LastSent, Token, granted, read_answer, why_refused};
 use super::http::percent_encode;
-use crate::plan::topology::{EntraSignIn, HeldSecrets};
+use crate::io::secrets::HeldSecrets;
+use crate::io::settings::EntraSignIn;
 
 /// The Azure Instance Metadata Service version a managed identity's token is asked of.
 pub(crate) const IMDS_API_VERSION: &str = "2018-02-01";
@@ -305,7 +306,7 @@ mod tests {
 
     use super::*;
     use crate::io::client_credentials::tests::{serve, serve_keeping};
-    use crate::plan::topology::SecretRef;
+    use crate::io::settings::SecretRef;
 
     fn agent() -> ureq::Agent {
         // The environment's proxy would carry a loopback call away.

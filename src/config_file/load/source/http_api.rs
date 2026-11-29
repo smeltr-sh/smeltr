@@ -22,12 +22,9 @@ pub struct HttpApiSourceDto {
     credentials: BTreeMap<String, SecretRefDto>,
     #[serde(flatten)]
     tls: TlsDto,
-    /// `"body"` (default), `"lines"` or `"array"`.
-    #[serde(default, skip_serializing_if = "ApiRecordsDto::is_default")]
-    pub(crate) records: ApiRecordsDto,
-    /// The JSON pointer to the array `"array"` reads, such as `/data`. Absent is an answer that is the array.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    records_at: Option<String>,
+    /// Where one payload of an answer ends and the next starts. Absent is the whole answer.
+    #[serde(flatten)]
+    pub(crate) framing: FramingSettingsDto,
     /// Whether a poll follows each answer's `Link: rel="next"` to the next page.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     follow_links: bool,
@@ -63,7 +60,16 @@ impl SourceSpec for HttpApiSourceDto {
             errors,
         );
         check_app_sign_in(&what, &self.sign_in, &self.headers, &self.credentials, errors);
-        check_records_at(&what, self.records, &self.records_at, errors);
+        check_framing(
+            FramingCheck {
+                dto: &self.framing,
+                default: FramingDto::Object,
+                id: &s.id,
+                max: crate::io::api::MAX_ANSWER_BYTES as u64,
+                unit: "record",
+            },
+            errors,
+        );
         if self.body.is_some() && self.method != ApiMethodDto::Post {
             errors
                 .at("body")
@@ -109,8 +115,7 @@ impl SourceSpec for HttpApiSourceDto {
             headers,
             credentials,
             tls,
-            records,
-            records_at,
+            framing,
             follow_links,
             since_param,
             since_overlap_secs,
@@ -118,23 +123,19 @@ impl SourceSpec for HttpApiSourceDto {
             start,
             sign_in,
         } = self;
-        SourceKind::Api(crate::plan::topology::ApiSourceConfig {
-            api: crate::plan::topology::Api::HttpApi(crate::plan::topology::HttpApiConfig {
+        SourceKind::Api(crate::io::settings::ApiSourceConfig {
+            api: crate::io::settings::Api::HttpApi(Box::new(crate::io::settings::HttpApiConfig {
                 url: url.trim().to_string(),
                 method: match method {
-                    ApiMethodDto::Get => crate::plan::topology::ApiMethod::Get,
-                    ApiMethodDto::Post => crate::plan::topology::ApiMethod::Post,
+                    ApiMethodDto::Get => crate::io::settings::ApiMethod::Get,
+                    ApiMethodDto::Post => crate::io::settings::ApiMethod::Post,
                 },
                 body: body.as_ref().map(|b| b.to_string()),
                 headers: headers.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
                 credentials: credentials.iter().map(|(k, r)| (k.clone(), to_secret_ref(r))).collect(),
-                records: match records {
-                    ApiRecordsDto::Body => ApiRecords::Body,
-                    ApiRecordsDto::Lines => ApiRecords::Lines,
-                    ApiRecordsDto::Array => ApiRecords::Array(records_at.clone().unwrap_or_default()),
-                },
+                framing: to_framing(framing, FramingDto::Object),
                 follow_links: *follow_links,
-                since: since_param.as_ref().map(|param| crate::plan::topology::Since {
+                since: since_param.as_ref().map(|param| crate::io::settings::Since {
                     param: param.clone(),
                     overlap: Duration::from_secs(*since_overlap_secs),
                     start: match start {
@@ -143,7 +144,7 @@ impl SourceSpec for HttpApiSourceDto {
                     },
                 }),
                 sign_in: to_app_sign_in(sign_in),
-            }),
+            })),
             tls: to_tls(tls, of, Side::Client),
             poll_interval: Duration::from_secs(poll_interval_secs.0),
         })

@@ -19,10 +19,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use smeltr::io::line_breaker::LineBreaker;
+use smeltr::io::secrets::HeldSecrets;
+use smeltr::io::settings::{Receiver, ReceiverConfig, S2sReceiverConfig, SecretRef, SourceKind};
 use smeltr::io::{CommitMap, Source, SourceFields, SourceRecord, TopicPartition, build_source};
-use smeltr::plan::topology::{
-    HeldSecrets, Receiver, ReceiverConfig, S2sReceiverConfig, SecretRef, SourceKind, SourceMeta,
-};
+use smeltr::plan::fields::SourceMeta;
 
 /// The token every group in the fixture's outputs.conf presents.
 const TOKEN: &str = "5b6f0c2e-8a41-4d7e-9c3b-1f2a4e6d8c90";

@@ -13,7 +13,7 @@ Every path a record takes through a worker, from the poll to the commit. Five st
 | refused | by the `Refused` answer, the destination's over the group's: kept and sent again, delivered to its targets, or dropped | the record, in the format each target writes | under block, the destination taking the refused records; under deliver, every target's acknowledgment; under drop, the acknowledgment that carries the refusal |
 | unreachable | retried by egress until it is delivered | the same delivery unit again | holds until it is delivered |
 
-Function names below are the code's own (`runtime/`, `egress.rs`, `commit.rs`).
+Function names below are the code's own (`runtime/`).
 
 ## Success
 

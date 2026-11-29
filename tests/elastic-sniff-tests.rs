@@ -11,7 +11,8 @@ use crate::harness::receiver::free_loopback;
 use smeltr::io::elastic::Elastic;
 use smeltr::io::elastic_nodes::{Nodes, Sniffing};
 use smeltr::io::http::{Protocol, Transport};
-use smeltr::plan::topology::{HeldSecrets, Sniff};
+use smeltr::io::secrets::HeldSecrets;
+use smeltr::io::settings::Sniff;
 
 /// A node that answers each request with `answer(request line)`, and keeps every request line it was sent.
 struct Fake {

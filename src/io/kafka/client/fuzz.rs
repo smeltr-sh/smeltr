@@ -31,7 +31,7 @@ use super::*;
 use crate::config_file::{FetchBytes, LoadError, load_str};
 use crate::format::encoding::Encoding;
 use crate::fuzz::{self, Coverage, Rng};
-use crate::plan::topology::{KafkaService, SourceKind, StopPosition};
+use crate::io::settings::{KafkaService, SourceKind, StopPosition};
 
 // -- the configuration --------------------------------------------------------
 
@@ -344,7 +344,7 @@ fn gen_kafka(rng: &mut Rng, cov: &mut Coverage, id: String) -> Gen {
             deployed_at: 0,
             member: None,
             rack: None,
-            props: crate::plan::topology::KafkaProps {
+            props: crate::io::settings::KafkaProps {
                 literal,
                 credentials: Vec::new(),
             },

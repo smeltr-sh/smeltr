@@ -469,7 +469,7 @@ mod tests {
         };
         let table = sample_table(std::slice::from_ref(&batch));
         assert_eq!(table, batch, "one batch is the table");
-        let meta = crate::plan::topology::SourceMeta::of_columns(&table.columns).unwrap();
+        let meta = crate::plan::fields::SourceMeta::of_columns(&table.columns).unwrap();
         let read = meta.read_table(&table).unwrap();
         assert_eq!(
             meta.record_object(&read[0]),

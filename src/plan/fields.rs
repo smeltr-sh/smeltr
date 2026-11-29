@@ -1,8 +1,9 @@
+//! What a source's records carry, as the fields a pipeline reads, and the `__destination` fields a pipeline sets
+//! for where a row goes. The compiler knows a source only by these.
+
 use crate::core::column::DataType;
 use crate::core::id::Id;
 use crate::format::encoding::Encoding;
-
-use super::*;
 
 /// What a source's records carry, as fields a pipeline or a route condition may read: the record itself, and the
 /// metadata the source attaches to it.
@@ -20,13 +21,13 @@ use super::*;
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct SourceMeta {
     /// What `__source.type` reads.
-    pub(super) kind: &'static str,
-    pub(super) record: RecordFields,
-    pub(super) source: &'static [(&'static str, DataType)],
+    pub(crate) kind: &'static str,
+    pub(crate) record: RecordFields,
+    pub(crate) source: &'static [(&'static str, DataType)],
     /// How a byte source's payload becomes `_raw`'s text (`format::encoding`).
-    pub(super) encoding: Encoding,
+    pub(crate) encoding: Encoding,
     /// How its payloads are decoded into its record.
-    pub(super) format: Format,
+    pub(crate) format: Format,
 }
 
 /// How a source's payloads are laid out, and so how transform decodes them into its record.
@@ -102,7 +103,7 @@ pub const SOURCE_BYTES: &str = "__source.bytes";
 pub(crate) const DOC_ID: &str = "__destination.id";
 
 /// The `__source` fields that read a record's topic, each under the name its kind gives it.
-pub(super) const TOPIC_FIELDS: [&str; 4] = ["__source.topic", "__source.url", "__source.remote", "__source.database"];
+pub(crate) const TOPIC_FIELDS: [&str; 4] = ["__source.topic", "__source.url", "__source.remote", "__source.database"];
 
 /// The record of a source whose client hands over payloads: the payload, decoded with the source's encoding.
 const PAYLOAD_RECORD: RecordFields =
@@ -407,6 +408,23 @@ const SQL_FIELDS: &[(&str, DataType)] = &[
 ];
 
 impl SourceMeta {
+    /// This meta, its payloads decoded as `format`.
+    const fn formatted(mut self, format: Format) -> SourceMeta {
+        self.format = format;
+        self
+    }
+
+    /// A source of `kind` whose payloads are text, in the text encoding it detects.
+    const fn new(kind: &'static str, record: RecordFields, source: &'static [(&'static str, DataType)]) -> SourceMeta {
+        SourceMeta {
+            kind,
+            record,
+            source,
+            encoding: Encoding::Auto,
+            format: Format::Text,
+        }
+    }
+
     /// What a Kafka record carries. Also what a pipeline no route reaches is checked against, so an unrouted pipeline
     /// is never rejected for a field the source a future route names would have supplied.
     pub const KAFKA: SourceMeta = SourceMeta::new("kafka", PAYLOAD_RECORD, KAFKA_FIELDS);
@@ -561,7 +579,7 @@ impl SourceMeta {
 
     /// `declaring`, allowing a field under an internal key where `internal` says so. A field declared as an object is
     /// its leaves, each a field of the record, and the object's unclaimed fields where it is open (Language).
-    pub(super) fn declare(
+    pub(crate) fn declare(
         self,
         record: Vec<(String, DataType)>,
         internal: fn(&str) -> bool,
@@ -675,10 +693,62 @@ impl SourceMeta {
     }
 
     /// The `__source` field at `slot`, if one is there.
-    pub(super) fn source_field_at(&self, slot: crate::core::id::SlotId) -> Option<usize> {
+    pub(crate) fn source_field_at(&self, slot: crate::core::id::SlotId) -> Option<usize> {
         slot.index()
             .checked_sub(self.source_slot(0).index())
             .filter(|i| *i < self.source.len())
+    }
+}
+
+/// The `__destination` field that says where in a destination a row goes, named in that destination's own terms. Each
+/// destination reads one; a row may set several when its route delivers to several kinds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Placement {
+    Topic,
+    Index,
+    Prefix,
+}
+
+impl Placement {
+    pub const ALL: [Placement; 3] = [Placement::Topic, Placement::Index, Placement::Prefix];
+
+    /// Its name under `__destination`.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Placement::Topic => "topic",
+            Placement::Index => "index",
+            Placement::Prefix => "prefix",
+        }
+    }
+
+    /// The field a pipeline binds.
+    pub fn field(self) -> &'static str {
+        match self {
+            Placement::Topic => "__destination.topic",
+            Placement::Index => "__destination.index",
+            Placement::Prefix => "__destination.prefix",
+        }
+    }
+}
+
+/// Which of OpenTelemetry's signals an OTLP receiver takes. Each is records of its own fields.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Signal {
+    #[default]
+    Logs,
+    Metrics,
+    Traces,
+}
+
+impl Signal {
+    /// Its name, as a receiver's `signal` setting names it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Signal::Logs => "logs",
+            Signal::Metrics => "metrics",
+            Signal::Traces => "traces",
+        }
     }
 }
 

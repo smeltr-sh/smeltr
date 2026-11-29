@@ -39,8 +39,9 @@ use self::registry::{Registry, Unread};
 use crate::core::column::DataType;
 use crate::core::variant::{self, Encoded};
 use crate::io::IoError;
+use crate::io::secrets::HeldSecrets;
+use crate::io::settings::{AvroRead, SchemaRegistry, Tls};
 use crate::io::values::{self, Value};
-use crate::plan::topology::{AvroRead, HeldSecrets, SchemaRegistry, Tls};
 
 /// The byte a framed payload starts with.
 const MAGIC: u8 = 0;
@@ -267,7 +268,7 @@ pub(crate) struct Read {
 /// read is a row of nulls with the reason; a value that is not its field's type is null and failed. Its columns come
 /// from `pool`.
 pub(crate) fn decode<'p>(
-    record: &[(crate::plan::topology::Entry, DataType)],
+    record: &[(crate::plan::fields::Entry, DataType)],
     writers: &Writers,
     carried: impl Iterator<Item = (SchemaId, Arc<Parsed>)>,
     payloads: impl ExactSizeIterator<Item = &'p [u8]> + Clone,
