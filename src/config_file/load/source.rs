@@ -45,8 +45,8 @@ pub use self::{
 /// What one kind of source answers about itself. Each kind implements it in its own file, beside its struct.
 pub(super) trait SourceSpec {
     fn check(&self, s: &SourceDto, errors: &mut ItemErrors<'_>);
-    /// What it loads as. `of` names it, as `source "in"`, in the messages the loaded source gives an operator.
-    fn to_kind(&self, of: &str) -> SourceKind;
+    /// The kind's own settings, as the worker reads them.
+    fn to_kind(&self) -> SourceKind;
 
     /// What records from this kind carry, before its read format and encoding are applied (`SourceKindDto::meta`).
     fn declared_meta(&self) -> SourceMeta;
@@ -56,9 +56,10 @@ pub(super) trait SourceSpec {
     fn single_worker(&self) -> bool {
         false
     }
-    /// How this source's record bytes become text, the same answer `io::settings::SourceKind::encoding` gives.
-    /// A label validation would have refused falls back to detection rather than failing here: this is asked of a
-    /// source on its way to a capture, where refusing would lose records over a spelling.
+    /// The text encoding of this source's payloads: what loading sets `io::settings::SourceConfig::encoding` to.
+    /// A label validation would have refused falls back to detection rather than failing here: this is also asked of
+    /// a source on its way to a capture, which nothing has validated, where refusing would lose records over a
+    /// spelling.
     fn encoding(&self) -> Encoding {
         Encoding::Fixed(encoding_rs::UTF_8)
     }
@@ -76,6 +77,11 @@ pub(super) trait SourceSpec {
     }
     /// The TLS this source connects out or serves under. `None` from a kind that speaks none.
     fn tls(&self) -> Option<TlsDto>;
+    /// `tls` as it loads (`SourceConfig::tls`): a client's, for a kind that connects out. `of` names the source, as
+    /// `source "in"`, in the messages its TLS gives an operator.
+    fn loaded_tls(&self, of: &str) -> Option<Tls> {
+        self.tls().and_then(|tls| to_tls(&tls, of, Side::Client))
+    }
     /// The registry a stream's Avro payloads name their schemas in.
     fn schema_registry(&self) -> Option<&SchemaRegistryDto> {
         None
@@ -172,9 +178,9 @@ impl SourceKindDto {
         self.spec().receiver_transport()
     }
 
-    /// What records from this kind carry, the same answer `io::settings::SourceKind::meta` gives once a source is
+    /// What records from this kind carry, the same answer `io::settings::SourceConfig::meta` gives once a source is
     /// loaded. Stated here too because a capture filter compiles against a source the author has only written down:
-    /// nothing has loaded it, so there is no `SourceKind` to ask.
+    /// nothing has loaded it, so there is no `SourceConfig` to ask.
     pub fn meta(&self) -> SourceMeta {
         let declared = self.spec().declared_meta();
         let declared = match self.read() {
@@ -196,9 +202,10 @@ impl SourceKindDto {
         self.spec().single_worker()
     }
 
-    /// How this source's record bytes become text, the same answer `io::settings::SourceKind::encoding` gives.
-    /// A label validation would have refused falls back to detection rather than failing here: this is asked of a
-    /// source on its way to a capture, where refusing would lose records over a spelling.
+    /// The text encoding of this source's payloads: what loading sets `io::settings::SourceConfig::encoding` to.
+    /// A label validation would have refused falls back to detection rather than failing here: this is also asked of
+    /// a source on its way to a capture, which nothing has validated, where refusing would lose records over a
+    /// spelling.
     pub(crate) fn encoding(&self) -> Encoding {
         self.spec().encoding()
     }
@@ -230,5 +237,10 @@ impl SourceDto {
     /// The TLS this source connects out or serves under. `None` from a kind that speaks none.
     pub fn tls(&self) -> Option<TlsDto> {
         self.kind.spec().tls()
+    }
+
+    /// `tls` as the source loads it (`SourceConfig::tls`).
+    pub fn loaded_tls(&self) -> Option<Tls> {
+        self.kind.spec().loaded_tls(&format!("source {:?}", self.id))
     }
 }

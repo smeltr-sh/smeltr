@@ -666,8 +666,8 @@ pub fn route_masks<'a>(
 impl TopologyConfig {
     /// The TLS every connector of this bundle speaks, where it speaks any of its own.
     fn tls(&self) -> impl Iterator<Item = &Tls> {
-        let sources = self.sources.iter().filter_map(|s| s.kind.tls());
-        let destinations = self.destinations.iter().filter_map(|d| d.kind.tls());
+        let sources = self.sources.iter().filter_map(|s| s.tls.as_ref());
+        let destinations = self.destinations.iter().filter_map(|d| d.tls.as_ref());
         sources.chain(destinations)
     }
 

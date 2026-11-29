@@ -23,12 +23,13 @@ use futures_util::StreamExt;
 use object_store::path::Path;
 use object_store::{GetOptions, GetRange, ObjectStore};
 
+use crate::io::avro;
 use crate::io::avro::SchemaId;
 use crate::io::avro::container::Container;
 use crate::io::framing::{Framed, Framer, Framing, unreadable};
 use crate::io::holdings::{Counted, Holdings};
 use crate::io::secrets::HeldSecrets;
-use crate::io::settings::{AfterCommit, ListPlace, ObjectQueue, ObjectSourceConfig};
+use crate::io::settings::{AfterCommit, ListPlace, ObjectQueue, ObjectSourceConfig, Tls};
 use crate::io::{
     ChunkRows, CommitMap, IoError, PartitionLag, Progress, RecordChunk, RecordChunkBuilder, Source, SourceRecord,
     TopicPartition,
@@ -67,14 +68,15 @@ const RECEIVE_WAIT: Duration = Duration::from_secs(20);
 /// they frame and those they queued. A fetch ahead waits for room.
 const ROOM: u64 = AHEAD as u64 * (CHUNK + QUEUED);
 
-/// What gzip's decoder holds, with the buffer it is read through, measured in this build.
-const GZIP_DECODER: u64 = 64 * 1024;
+/// What gzip's decoder holds: igzip's state, the 8 KiB buffer it is read through, and 1 KiB for the readers around that
+/// buffer.
+const GZIP_DECODER: u64 = crate::io::gzip::INFLATE_STATE_BYTES as u64 + 9 * 1024;
 
 /// What snappy's frame decoder holds, with the buffer it is read through, measured in this build.
 const SNAPPY_DECODER: u64 = 160 * 1024;
 
 /// What zstd's decoder holds beyond its window, measured in this build.
-const ZSTD_DECODER: u64 = 512 * 1024;
+pub(crate) const ZSTD_DECODER: u64 = 512 * 1024;
 
 /// The largest window zstd decodes by default.
 const ZSTD_WINDOW: u64 = 1 << 27;
@@ -190,8 +192,8 @@ pub struct ObjectRef {
     pub version: Option<String>,
 }
 
-/// Opens `config` as a live source.
-pub fn open(config: &ObjectSourceConfig, secrets: &HeldSecrets) -> Result<Box<dyn Source>, IoError> {
+/// Opens `config` as a live source, its clients speaking `tls`.
+pub fn open(config: &ObjectSourceConfig, tls: Option<&Tls>, secrets: &HeldSecrets) -> Result<Box<dyn Source>, IoError> {
     let runtime = crate::io::objects::runtime()?;
     let entered = runtime.clone();
     let (queue, stores): (Arc<dyn Queue>, Stores) = match &config.queue {
@@ -202,7 +204,7 @@ pub fn open(config: &ObjectSourceConfig, secrets: &HeldSecrets) -> Result<Box<dy
             access.region = access
                 .region
                 .or_else(|| crate::io::sqs::region(queue_url).map(str::to_string));
-            let aws = crate::io::objects::Aws::new(&access, config.tls.as_ref(), secrets, &runtime)?;
+            let aws = crate::io::objects::Aws::new(&access, tls, secrets, &runtime)?;
             let queue = crate::io::sqs::Sqs::new(queue_url, aws.clone(), runtime.clone())?;
             let stores = move |bucket: &str| {
                 let _entered = entered.enter();
@@ -217,7 +219,6 @@ pub fn open(config: &ObjectSourceConfig, secrets: &HeldSecrets) -> Result<Box<dy
             start,
             after_commit,
         } => {
-            let tls = config.tls.as_ref();
             let (store, bucket) = match place {
                 ListPlace::S3 { bucket, access } => {
                     let aws = crate::io::objects::Aws::new(access, tls, secrets, &runtime)?;
@@ -266,7 +267,7 @@ pub fn open(config: &ObjectSourceConfig, secrets: &HeldSecrets) -> Result<Box<dy
             access,
             max_deliveries,
         } => {
-            let azure = crate::io::objects::Azure::new(access, config.tls.as_ref(), secrets, &runtime)?;
+            let azure = crate::io::objects::Azure::new(access, tls, secrets, &runtime)?;
             let queue = crate::io::storage_queue::StorageQueue::new(
                 queue_url,
                 access,
@@ -285,7 +286,7 @@ pub fn open(config: &ObjectSourceConfig, secrets: &HeldSecrets) -> Result<Box<dy
             endpoint,
             access,
         } => {
-            let gcp = crate::io::objects::Gcp::new(access, config.tls.as_ref(), secrets, &runtime)?;
+            let gcp = crate::io::objects::Gcp::new(access, tls, secrets, &runtime)?;
             let queue =
                 crate::io::pubsub::PubSub::new(subscription, endpoint.as_deref(), gcp.clone(), runtime.clone())?;
             let stores = move |bucket: &str| {
@@ -991,7 +992,7 @@ fn fetch(
         .and_then(|()| open_object(store, runtime.clone(), path, version, hold.clone()))
         .and_then(|mut lines| match cutting {
             Cutting::Frames(framer) => frames(&mut *lines, framer, &send, &shared, &runtime),
-            Cutting::Avro(id, max_record) => values(&mut *lines, id, max_record, &send, &hold),
+            Cutting::Avro(id, max_record) => values(&mut *lines, id, max_record, &send, &shared, &runtime),
         });
     shared.release();
     match cut {
@@ -1037,33 +1038,65 @@ fn frames(
     }
 }
 
-/// Reads `lines` as an Avro container file, each block's values framed with `id` in a chunk that carries the file's
-/// schema, sent once `hold` has room for them. An empty object has none.
+/// Reads `lines` as an Avro container file, its values framed with `id` about [`READ_AHEAD`] bytes of them at a time,
+/// in chunks that carry the file's schema, first taking what each block and its records hold of `shared`'s holdings.
+/// A block whose values outnumber its bytes makes the object unreadable if the surplus values, framed, would take more
+/// than `max_record` bytes. An empty object sends nothing.
 fn values(
     lines: &mut dyn BufRead,
     id: SchemaId,
     max_record: u64,
     send: &impl Fn(Fetch) -> Result<(), String>,
-    hold: &impl Fn(u64) -> Result<(), String>,
+    shared: &Shared,
+    runtime: &tokio::runtime::Runtime,
 ) -> Result<(), String> {
     if lines.fill_buf().map_err(|e| e.to_string())?.is_empty() {
         return Ok(());
     }
     let container = Container::open(lines)?;
-    let nowhere: Arc<str> = Arc::from("");
-    while let Some(values) = container.block(lines, max_record)? {
-        let mut out = RecordChunkBuilder::new();
-        for value in values {
-            out.push(&crate::io::avro::frame(id, &value), 0, 0, nowhere.clone(), None);
+    // Each chunk carries the file's schema, so the schema is held only while the file's records are.
+    let rows = |out: RecordChunkBuilder| {
+        if out.is_empty() {
+            return Ok(());
         }
-        if !out.is_empty() {
-            let size = out.size();
-            hold(size as u64)?;
-            send(Fetch::Rows(
-                out.into_chunk().written_with(id, container.schema.clone()),
-                size,
-            ))?;
+        let size = out.size();
+        send(Fetch::Rows(
+            out.into_chunk().written_with(id, container.schema.clone()),
+            size,
+        ))
+    };
+    let prefix = avro::prefix(id);
+    while let Some(block) = container.block(lines, max_record, &|bytes| shared.hold(bytes, runtime))? {
+        shared.free(block.gone);
+        // A value may take no bytes, so a block's count alone can ask for any number of records. Each value beyond one a
+        // byte frames to a header alone, and those must fit the longest record.
+        let empty = block.count().saturating_sub(block.bytes()) as u64;
+        if empty.saturating_mul(avro::HEADER as u64) > max_record {
+            return Err(format!(
+                "an Avro block of {} values in {} bytes, too many to frame within {max_record} bytes",
+                block.count(),
+                block.bytes()
+            ));
         }
+        // Bytes held for values not yet framed, taken READ_AHEAD at a time so one hold serves many.
+        let mut ahead = 0;
+        let mut records = Framed::default();
+        container.values(&block, |value| {
+            let size = (avro::HEADER + value.len()) as u64;
+            if size > ahead {
+                let more = size.max(READ_AHEAD as u64);
+                shared.hold(more, runtime)?;
+                ahead += more;
+            }
+            ahead -= size;
+            records.push_parts(&[&prefix, value]);
+            match records.size() >= READ_AHEAD {
+                true => rows(std::mem::take(&mut records).into_records()),
+                false => Ok(()),
+            }
+        })?;
+        rows(records.into_records())?;
+        shared.free(ahead + block.held);
     }
     Ok(())
 }
@@ -1126,12 +1159,7 @@ fn open_object(
             crate::io::gzip::Wrap::Gzip,
         )))
     } else if magic.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
-        Box::new(BufReader::new(ZstdFrames {
-            frame: Some(Frame::Between(raw)),
-            header: Vec::new(),
-            window: 0,
-            hold,
-        }))
+        Box::new(BufReader::new(zstd_frames(raw, hold)))
     } else if magic.starts_with(&[0x04, 0x22, 0x4d, 0x18]) || magic.starts_with(&[0x02, 0x21, 0x4c, 0x18]) {
         Box::new(BufReader::new(Lz4Frames(lz4_flex::frame::FrameDecoder::new(raw))))
     } else if magic.starts_with(b"\xff\x06\x00\x00sNaPpY") {
@@ -1348,7 +1376,7 @@ impl Drop for Fetched {
     }
 }
 
-/// What the decoder for an object whose first bytes are `magic` holds. A frame whose header is cut short is taken at
+/// What the decoder for a stream whose first bytes are `magic` holds. A frame whose header is cut short is taken at
 /// its largest.
 fn decoder_bytes(magic: &[u8]) -> u64 {
     if magic.starts_with(&[0x1f, 0x8b]) {
@@ -1365,6 +1393,30 @@ fn decoder_bytes(magic: &[u8]) -> u64 {
         SNAPPY_DECODER
     } else {
         0
+    }
+}
+
+/// Why a hold made while reading was refused, carried through [`Read`] as itself, so the caller can tell it from a
+/// stream that does not decompress.
+#[derive(Debug)]
+pub(crate) struct Unheld(pub(crate) String);
+
+impl std::fmt::Display for Unheld {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Unheld {}
+
+/// `raw`, zstd frames one after another, decoded one frame at a time. Before a frame that states a larger window than
+/// any before it is decoded, that window is taken of `hold`.
+pub(crate) fn zstd_frames<R: BufRead>(raw: R, hold: impl Fn(u64) -> Result<(), String>) -> impl Read {
+    ZstdFrames {
+        frame: Some(Frame::Between(raw)),
+        header: Vec::new(),
+        window: 0,
+        hold,
     }
 }
 
@@ -1438,7 +1490,7 @@ impl<R: BufRead, H: Fn(u64) -> Result<(), String>> ZstdFrames<R, H> {
             false => 0,
         };
         if window > self.window {
-            (self.hold)(window - self.window).map_err(std::io::Error::other)?;
+            (self.hold)(window - self.window).map_err(|why| std::io::Error::other(Unheld(why)))?;
             self.window = window;
         }
         Ok(true)
@@ -1592,6 +1644,7 @@ mod tests {
         let holdings = Arc::new(Holdings::within(ROOM as usize, READING as usize));
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
+            .enable_time()
             .build()
             .unwrap();
         (
@@ -1833,7 +1886,10 @@ mod tests {
         let lz4_frames: Open = |o| Box::new(BufReader::new(Lz4Frames(lz4_flex::frame::FrameDecoder::new(o))));
         let decoders: [(&[u8], Open); 3] = [
             (&gzip, |o| {
-                Box::new(BufReader::new(flate2::bufread::MultiGzDecoder::new(o)))
+                Box::new(BufReader::new(crate::io::gzip::Inflating::new(
+                    o,
+                    crate::io::gzip::Wrap::Gzip,
+                )))
             }),
             (&snappy, |o| Box::new(BufReader::new(snap::read::FrameDecoder::new(o)))),
             (&both, lz4_frames),
@@ -1857,5 +1913,127 @@ mod tests {
                 "a decoder held {most} bytes, said {said}"
             );
         }
+    }
+
+    /// An Avro container file of `schema`, uncompressed, of one block of `count` values in `data`.
+    fn avro_file(schema: &str, count: u64, data: &[u8]) -> Vec<u8> {
+        avro_file_of("null", schema, count, data)
+    }
+
+    /// An Avro container file with `schema` and one block of `count` values, whose `data` is already compressed with
+    /// `codec`.
+    fn avro_file_of(codec: &str, schema: &str, count: u64, data: &[u8]) -> Vec<u8> {
+        /// An Avro long, positive: zig-zag, then base-128 varint.
+        fn long(out: &mut Vec<u8>, n: u64) {
+            let mut z = n << 1;
+            while z >= 0x80 {
+                out.push(z as u8 | 0x80);
+                z >>= 7;
+            }
+            out.push(z as u8);
+        }
+        let sync = [9; 16];
+        let mut file = crate::io::avro::container::header(schema, codec, &[], &sync);
+        long(&mut file, count);
+        long(&mut file, data.len() as u64);
+        file.extend_from_slice(data);
+        file.extend_from_slice(&sync);
+        file
+    }
+
+    /// The size of each batch `values` sends of `file`, each taken off the queue as soon as it is sent. Err says why the
+    /// file is unreadable. Asserts that every batch sent is held, and that nothing is held once the fetch ends.
+    fn avro_values(file: &[u8]) -> Result<Vec<u64>, String> {
+        let (holdings, shared, _, runtime) = fetches();
+        shared.make_current();
+        let sizes = std::cell::RefCell::new(Vec::new());
+        let send = |fetch: Fetch| {
+            if let Fetch::Rows(_, size) = fetch {
+                shared.waiting().bytes += size as u64;
+                assert!(holdings.held() >= size, "a batch of {size} bytes was sent unheld");
+                shared.take_queued(size as u64);
+                sizes.borrow_mut().push(size as u64);
+            }
+            Ok(())
+        };
+        let read = values(
+            &mut &file[..],
+            SchemaId::new(1),
+            MAX_RECORD_BYTES,
+            &send,
+            &shared,
+            &runtime,
+        );
+        shared.release();
+        assert_eq!(holdings.held(), 0, "what it held is given back");
+        read.map(|()| sizes.into_inner())
+    }
+
+    #[test]
+    fn avro_values_are_sent_held_a_bounded_batch_at_a_time() {
+        // A long of 0 is one byte, framed six.
+        let file = avro_file(r#""long""#, 100_000, &[0; 100_000]);
+        let sizes = avro_values(&file).unwrap();
+        assert_eq!(sizes.iter().sum::<u64>(), 600_000);
+        assert!(sizes.iter().all(|&s| s < READ_AHEAD as u64 + 6), "{sizes:?}");
+    }
+
+    #[test]
+    fn an_avro_block_of_too_many_values_that_take_no_bytes_is_unreadable() {
+        // A null takes no bytes, so a block of no bytes may count any number of them.
+        let file = avro_file(r#""null""#, 1 << 60, &[]);
+        assert!(avro_values(&file).unwrap_err().contains("values in 0 bytes"));
+    }
+
+    /// How long a fetch is given to reach a hold it must wait on.
+    const REACH: Duration = Duration::from_secs(10);
+
+    #[test]
+    fn an_avro_fetch_whose_reader_goes_while_it_waits_for_a_zstd_window_ends_without_an_error() {
+        let (holdings, first, second, runtime) = fetches();
+        // Room for the chunk, the block and its decoder, not for the block's 32 MiB window.
+        first.hold(ROOM - 2 * CHUNK, &runtime).unwrap();
+        let mut block = zstd::stream::write::Encoder::new(Vec::new(), 3).unwrap();
+        block.window_log(25).unwrap();
+        block.write_all(&[0; 1000]).unwrap();
+        let file = avro_file_of("zstandard", r#""long""#, 1000, &block.finish().unwrap());
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let path = Path::from("values.avro");
+        runtime
+            .block_on(object_store::ObjectStoreExt::put(&*store, &path, file.into()))
+            .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let fetching = {
+            let (second, runtime) = (second.clone(), runtime.clone());
+            std::thread::spawn(move || {
+                fetch(
+                    store,
+                    runtime,
+                    path,
+                    None,
+                    Cutting::Avro(SchemaId::new(1), MAX_RECORD_BYTES),
+                    &tx,
+                    second,
+                );
+            })
+        };
+        let deadline = Instant::now() + REACH;
+        while second.waiting().counted.total() as u64 <= CHUNK + ZSTD_DECODER {
+            assert!(Instant::now() < deadline, "the fetch never reached the window");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(SETTLE);
+        assert!(!fetching.is_finished(), "the fetch took a window there is no room for");
+        second.forget();
+        fetching.join().unwrap();
+        // The fetch sends nothing: no error, and no end.
+        let sent: Vec<_> = rx.try_iter().collect();
+        assert!(
+            sent.is_empty(),
+            "a fetch whose reader had gone sent {:?}",
+            sent.iter().map(|f| f.as_ref().map(|_| ())).collect::<Vec<_>>()
+        );
+        first.release();
+        assert_eq!(holdings.held(), 0);
     }
 }

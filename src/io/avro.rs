@@ -47,7 +47,7 @@ use crate::io::values::{self, Value};
 const MAGIC: u8 = 0;
 
 /// What a framed payload carries before its value: the magic byte and the schema's id.
-const HEADER: usize = 5;
+pub(crate) const HEADER: usize = 5;
 
 /// A writer's schema, by the id a framed payload names it with: its registry's, or the one its source gave the container
 /// file it came from.
@@ -84,11 +84,13 @@ fn unframe(payload: &[u8]) -> Result<(SchemaId, &[u8]), String> {
 
 /// `value` written with schema `id`, framed.
 pub(crate) fn frame(id: SchemaId, value: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(HEADER + value.len());
-    out.push(MAGIC);
-    out.extend_from_slice(&id.0.to_be_bytes());
-    out.extend_from_slice(value);
-    out
+    [&prefix(id)[..], value].concat()
+}
+
+/// What a payload carries before a value written with schema `id`: the magic byte and the id.
+pub(crate) fn prefix(id: SchemaId) -> [u8; HEADER] {
+    let [a, b, c, d] = id.0.to_be_bytes();
+    [MAGIC, a, b, c, d]
 }
 
 /// A writer's schema: the schema itself and every named schema it references.

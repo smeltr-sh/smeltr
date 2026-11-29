@@ -79,15 +79,13 @@ impl<Kind: ReceiverKindDto> SourceSpec for ReceiverSourceDto<Kind, Kind::Framing
         kind.check(s, &what, listener, framing, errors);
     }
 
-    fn to_kind(&self, of: &str) -> SourceKind {
+    fn to_kind(&self) -> SourceKind {
         receiver_config(
             self.kind.receiver(&self.framing),
             self.kind.answer_after_delivery(),
             &self.listener,
-            &self.tls,
             self.kind.tokens().into_iter(),
             to_connection_limits(&self.connections),
-            of,
         )
     }
 
@@ -105,6 +103,13 @@ impl<Kind: ReceiverKindDto> SourceSpec for ReceiverSourceDto<Kind, Kind::Framing
 
     fn tls(&self) -> Option<TlsDto> {
         Some(self.tls.tls())
+    }
+
+    fn loaded_tls(&self, of: &str) -> Option<Tls> {
+        to_tls(&self.tls.tls(), of, Side::Server).map(|served| Tls {
+            senders: to_senders(&self.tls),
+            ..served
+        })
     }
 
     fn receiver_port(&self) -> Option<u16> {

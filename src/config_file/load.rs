@@ -675,13 +675,12 @@ pub fn fill_default_group_ids(sources: &mut [SourceDto], worker_group: &str) {
 /// for a source that is not an SQL one.
 pub fn sql_connection(source: &SourceDto) -> Option<crate::io::settings::SqlDatabase> {
     let (_, sql) = source.kind.sql()?;
-    Some(sql_database(sql, &format!("source {:?}", source.id)))
+    Some(sql_database(sql))
 }
 
 /// `name` is the DTO's `id`: v1 has no separate display label.
 fn to_source(dto: &SourceDto, id: SourceId) -> SourceConfig {
-    let of = format!("source {:?}", dto.id);
-    let mut kind = dto.kind.spec().to_kind(&of);
+    let mut kind = dto.kind.spec().to_kind();
     if let Some(avro) = to_avro_read(&dto.kind) {
         match &mut kind {
             SourceKind::Kafka(k) => k.avro = Some(avro),
@@ -693,6 +692,8 @@ fn to_source(dto: &SourceDto, id: SourceId) -> SourceConfig {
         id,
         name: dto.id.clone(),
         kind,
+        tls: dto.loaded_tls(),
+        encoding: dto.kind.spec().encoding(),
     }
 }
 
@@ -746,12 +747,15 @@ pub fn check_shared_group_starts(groups: &[(String, &TopologyConfig)]) -> Vec<Va
 /// `dto` with the built-in answer to `Refused`, which the caller lays the group's and its own over.
 fn to_destination(dto: &DestinationDto, id: DestId) -> DestinationConfig {
     let of = format!("destination {:?}", dto.id);
-    let kind = dto.kind.spec().to_kind(&of);
+    let spec = dto.kind.spec();
     DestinationConfig {
         id,
         name: dto.id.clone(),
-        kind,
+        kind: spec.to_kind(),
         on_reject: Answer::Block,
+        tls: spec.loaded_tls(&of),
+        stall_after: spec.stall_after(),
+        buffer_bytes: spec.buffer_bytes(),
     }
 }
 
@@ -2933,23 +2937,31 @@ mod tests {
         );
     }
 
-    /// The JSON of a destination of `kind`, a kind that takes `zoneUrls`, with its `url` and then `extra`, as
+    /// A kind that takes `zoneUrls`, and the fields it needs besides them.
+    type Zoned = (&'static str, &'static str);
+    const SPLUNK_HEC: Zoned = (
+        "splunkHec",
+        r#""url": "https://es:9200", "token": {"secret": "hec", "version": 1}"#,
+    );
+    const OTLP: Zoned = ("otlp", r#""url": "https://es:9200""#);
+    /// Each kind that takes `zoneUrls`.
+    const ZONED: [Zoned; 5] = [
+        ("elasticsearch", r#""url": "https://es:9200", "defaultIndex": "rows""#),
+        SPLUNK_HEC,
+        ("http", r#""url": "https://es:9200""#),
+        ("prometheus", r#""url": "https://es:9200""#),
+        OTLP,
+    ];
+
+    /// The JSON of a destination of `kind` with `fields`, as [`ZONED`] lists them, and then `extra`, as
     /// `{"id": "d", ...}`.
-    fn zoned_destination(kind: &str, extra: &str) -> String {
-        let fields = match kind {
-            "elasticsearch" => r#""url": "https://es:9200", "defaultIndex": "rows""#,
-            "splunkHec" => r#""url": "https://es:9200", "token": {"secret": "hec", "version": 1}"#,
-            "http" | "prometheus" | "otlp" => r#""url": "https://es:9200""#,
-            _ => unreachable!("{kind} takes no zoneUrls"),
-        };
+    fn zoned_destination((kind, fields): Zoned, extra: &str) -> String {
         format!(r#"{{"id": "d", "type": "{kind}", {fields}, {extra}}}"#)
     }
 
-    const ZONED_KINDS: [&str; 5] = ["elasticsearch", "splunkHec", "http", "prometheus", "otlp"];
-
     #[test]
     fn a_zone_url_is_checked_like_the_url() {
-        for kind in ZONED_KINDS {
+        for kind in ZONED {
             for (zone_urls, expect) in [
                 (r#"{" ": "https://es-a:9200"}"#, "names a zone by a blank name"),
                 (r#"{"us-east-1a": " "}"#, "has no URL for the zone"),
@@ -2970,7 +2982,7 @@ mod tests {
         for path in ["/v1/logs", "/v1/metrics/", "/v1/traces"] {
             let mut file: FileConfig = serde_json::from_str(example_json()).unwrap();
             let d = zoned_destination(
-                "otlp",
+                OTLP,
                 &format!(r#""zoneUrls": {{"us-east-1a": "https://es-a:4318{path}"}}"#),
             );
             file.destinations.push(serde_json::from_str(&d).unwrap());
@@ -3035,11 +3047,28 @@ mod tests {
         );
     }
 
+    /// A zone's Splunk HEC address is refused when it names a collector endpoint, as `url` is.
+    #[test]
+    fn a_splunk_zone_url_names_no_collector_endpoint() {
+        let mut file: FileConfig = serde_json::from_str(example_json()).unwrap();
+        let d = zoned_destination(
+            SPLUNK_HEC,
+            r#""zoneUrls": {"us-east-1a": "https://hec-a:8088/services/collector/event"}"#,
+        );
+        file.destinations.push(serde_json::from_str(&d).unwrap());
+        let errors = validation_errors(file);
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("names a collector endpoint") && e.contains("\"https://hec-a:8088\"")),
+            "{d}: {errors:?}"
+        );
+    }
+
     /// A worker sends to its own zone's address, and to `url` when its zone has none or it has no zone.
     #[test]
     fn a_worker_takes_its_own_zones_url() {
-        use crate::io::settings::{DestinationKind as K, OtlpDestinationConfig};
-        for kind in ZONED_KINDS {
+        for kind in ZONED {
             let mut file: FileConfig = serde_json::from_str(example_json()).unwrap();
             let d = zoned_destination(
                 kind,
@@ -3049,24 +3078,17 @@ mod tests {
             let loaded = load_str(&serde_json::to_string(&file).unwrap()).unwrap_or_else(|e| panic!("{d}: {e}"));
             let at = loaded.topology.destinations.iter().find(|d| d.name == "d").unwrap();
             for (zone, expect) in [
-                (Some("us-east-1b"), "https://es-b:9200"),
-                (Some("eu-west-1a"), "https://es:9200"),
-                (None, "https://es:9200"),
+                (Some("us-east-1b"), "https://es-b:9200/"),
+                (Some("eu-west-1a"), "https://es:9200/"),
+                (None, "https://es:9200/"),
             ] {
                 let mut taken = at.kind.clone();
                 taken.take_zone(zone);
-                let (url, zone_urls) = match &taken {
-                    K::Elasticsearch(c) => (&c.url, &c.zone_urls),
-                    K::SplunkHec(c) => (&c.url, &c.zone_urls),
-                    K::Http(c) | K::Otlp(OtlpDestinationConfig { http: c, .. }) => (&c.url, &c.zone_urls),
-                    K::Prometheus(c) => (&c.url, &c.zone_urls),
-                    other => unreachable!("{other:?}"),
-                };
+                let address = taken.address_mut().unwrap_or_else(|| panic!("{d} has no address"));
                 assert_eq!(
-                    // Some kinds load a `url` parsed, which ends a bare host in `/`.
-                    (url.trim_end_matches('/'), zone_urls.len()),
+                    (address.url.as_str(), address.zone_urls.len()),
                     (expect, 0),
-                    "{kind} in {zone:?}"
+                    "{d} in {zone:?}"
                 );
             }
         }
@@ -3082,10 +3104,7 @@ mod tests {
             .topology
             .sources
             .iter()
-            .find_map(|s| match &s.kind {
-                crate::io::settings::SourceKind::Kafka(k) => Some(k),
-                _ => None,
-            })
+            .find(|s| matches!(s.kind, crate::io::settings::SourceKind::Kafka(_)))
             .expect("a kafka source");
         let carried = kafka.tls.as_ref().expect("the TLS it speaks");
         assert_eq!(carried.of, "source \"kafka-main\"");
@@ -3466,14 +3485,17 @@ mod tests {
             panic!("expected a Delta destination, got {:?}", dest.kind);
         };
         assert_eq!(c.location, "s3://lake/tables/web");
-        assert!(c.partition_by.is_empty() && c.tls.is_none());
+        assert!(c.partition_by.is_empty() && dest.tls.is_none());
         assert!(c.storage.region.is_none() && c.storage.endpoint.is_none());
         assert!(c.storage.access_key.is_none() && c.storage.role.is_none());
         assert_eq!(c.compression, crate::io::settings::Compression::Zstd(3));
         assert_eq!(c.in_flight, InFlight::default().0);
         assert_eq!(c.max_object_bytes, ObjectBytes::default().0);
-        assert_eq!(c.buffer_bytes, BufferBytes::OBJECT_DEFAULT);
-        assert_eq!(c.stall_after, std::time::Duration::from_secs(StallAfter::default().0));
+        assert_eq!(dest.buffer_bytes, BufferBytes::OBJECT_DEFAULT);
+        assert_eq!(
+            dest.stall_after,
+            std::time::Duration::from_secs(StallAfter::default().0)
+        );
         assert_eq!(
             c.file_interval,
             std::time::Duration::from_secs(FileInterval::default().0)
@@ -3694,5 +3716,65 @@ mod tests {
         );
         let file: FileConfig = serde_json::from_str(&json).unwrap();
         assert!(validation_errors(file).is_empty());
+    }
+
+    /// A source's record fields, and whether one worker reads it, are answered twice: by its bundle form, for a source
+    /// nothing has validated yet (a capture, Run), and by its loaded form, for one that runs. The two must agree.
+    #[test]
+    fn a_sources_bundle_and_loaded_forms_agree_on_its_record_fields_and_its_reader() {
+        let stored = |name: &str| serde_json::json!({ "secret": name, "version": 1 });
+        let token = serde_json::json!({ "ci": stored("hook") });
+        let host_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAID3o82ivVxzYDbjz/HQTXSvCvoEb7fBpGzXPVbqK+q63";
+        let sql = |kind: &str| {
+            serde_json::json!({ "id": kind, "type": kind, "host": "db.internal", "database": "auth", "user": "reader",
+                "password": stored("db"), "query": "SELECT event_id FROM auth.events",
+                "mode": { "type": "incrementing", "position": ["event_id"] },
+                "fields": [{ "name": "event_id", "type": "i64" }] })
+        };
+        let sources = serde_json::json!([
+            { "id": "kafka", "type": "kafka", "brokers": "b:9092", "topics": ["t"], "groupId": "g" },
+            { "id": "kafka-avro", "type": "kafka", "brokers": "b:9092", "topics": ["avro"], "groupId": "g",
+              "schemaRegistry": { "url": "https://registry.example.com" }, "format": "avro", "fields": [{ "name": "n", "type": "i64" }] },
+            { "id": "event-hubs", "type": "eventHubs", "namespace": "acme", "eventHubs": ["logs"],
+              "consumerGroup": "smeltr", "connectionString": "EVENTHUBS_CONNECTION_STRING" },
+            { "id": "metrics", "type": "metrics", "bucketSeconds": 10 },
+            { "id": "logs", "type": "logs" },
+            { "id": "s3-sqs", "type": "s3Sqs", "queueUrl": "https://sqs.us-east-1.amazonaws.com/123456789012/logs" },
+            { "id": "s3-list", "type": "s3List", "bucket": "acme-logs" },
+            { "id": "s3-list-avro", "type": "s3List", "bucket": "acme-logs",
+              "format": "avro", "fields": [{ "name": "n", "type": "i64" }] },
+            { "id": "gcs-list", "type": "gcsList", "bucket": "acme-logs" },
+            { "id": "azure-list", "type": "azureBlobList", "account": "acme", "container": "logs" },
+            { "id": "sftp", "type": "sftp", "host": "sftp.example.com", "username": "smeltr", "hostKey": host_key,
+              "password": stored("sftp") },
+            { "id": "azure-queue", "type": "azureBlobQueue", "account": "acme",
+              "queueUrl": "https://acme.queue.core.windows.net/blob-events" },
+            { "id": "gcs-pub-sub", "type": "gcsPubSub", "subscription": "projects/acme/subscriptions/gcs-events" },
+            { "id": "http-api", "type": "httpApi", "url": "https://api.example.com/events" },
+            { "id": "okta", "type": "oktaLogs", "org": "https://acme.okta.com", "token": stored("okta") },
+            sql("postgres"),
+            sql("mysql"),
+            { "id": "http", "type": "httpReceiver", "port": 8080, "tokens": token },
+            { "id": "hec", "type": "hecReceiver", "port": 8088, "tokens": { "ci": { "token": stored("hec") } } },
+            { "id": "s2s", "type": "s2sReceiver", "port": 9997, "tokens": token },
+            { "id": "otlp", "type": "otlpReceiver", "port": 4318, "tokens": token },
+            { "id": "prometheus", "type": "prometheusReceiver", "port": 9090, "tokens": token },
+            { "id": "elastic", "type": "elasticReceiver", "port": 9200, "tokens": token },
+            { "id": "socket", "type": "socketReceiver", "framing": "syslog", "port": 1514,
+              "allowFrom": ["10.0.0.0/8"] },
+        ]);
+        let json = serde_json::json!({ "version": 1, "sources": sources }).to_string();
+        let file: FileConfig = serde_json::from_str(&json).unwrap();
+        let system = load_str(&json).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(file.sources.len(), system.topology.sources.len());
+        for (dto, loaded) in file.sources.iter().zip(&system.topology.sources) {
+            assert_eq!(dto.kind.meta(), loaded.meta(), "{}", dto.id);
+            assert_eq!(
+                dto.kind.single_worker(),
+                loaded.kind.single_worker().is_some(),
+                "{}",
+                dto.id
+            );
+        }
     }
 }

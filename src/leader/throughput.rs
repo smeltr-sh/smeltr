@@ -1951,11 +1951,11 @@ mod tests {
             "{reason:?}"
         );
         let subject = serde_json::to_string(&("g", "s")).unwrap();
-        let fact = vec![("source_rows_below".to_string(), subject.clone())];
+        let fact = vec![("sourceRowsBelow".to_string(), subject.clone())];
         stopped.sync_fact_clock(&[], &fact, END - FIVE).unwrap();
         let kept = serde_json::to_string(&reason).unwrap();
         stopped
-            .keep_reasons(&[("source_rows_below".to_string(), subject, kept)])
+            .keep_reasons(&[("sourceRowsBelow".to_string(), subject, kept)])
             .unwrap();
         let past = past(&stopped, SUBJECT, END, &Marks::default()).unwrap();
         assert_eq!(past.warnings[0].reason, Some(reason));
@@ -2139,7 +2139,7 @@ mod tests {
     #[test]
     fn a_sources_warning_said_normal_is_learned_by_its_senders() {
         let (store, dropped) = two_senders_dropped();
-        warned(&store, "source_rows_below", dropped, Some(dropped + HOUR));
+        warned(&store, "sourceRowsBelow", dropped, Some(dropped + HOUR));
         let key = ("g".to_string(), "s".to_string(), fw("fw-07"));
         let stops = |learning: &Marks| {
             Warned::of_senders(&store, [&key], dropped - DAY_MS, learning)
@@ -2578,7 +2578,7 @@ mod tests {
         let r = reading(&store).unwrap();
         assert_eq!(r.judged[0].band.low, 0.0, "learned, the outage sets the low edge");
         assert_eq!(r.outside, None);
-        warned(&store, "source_unreachable", outage, Some(outage + 2 * HOUR));
+        warned(&store, "sourceUnreachable", outage, Some(outage + 2 * HOUR));
         let r = reading(&store).unwrap();
         assert_eq!(r.judged[0].band.low, 70.0);
         assert_eq!(r.outside, Some(Outside::Below));
@@ -2587,7 +2587,7 @@ mod tests {
     #[test]
     fn a_window_that_holds_a_stop_is_not_judged() {
         let (store, _) = outage_and_stop();
-        warned(&store, "source_unreachable", END - 4 * FIVE, Some(END - FIVE));
+        warned(&store, "sourceUnreachable", END - 4 * FIVE, Some(END - FIVE));
         let r = reading(&store).unwrap();
         assert_eq!(windows(&r), [5], "only the five minutes since the stop ended");
         assert_eq!(r.outside, None, "and the three before it held the stop");
@@ -2606,7 +2606,7 @@ mod tests {
         // waits.
         let ended = outage + 2 * HOUR;
         let started = outage + 5 * FIVE;
-        warned(&store, "source_rows_below", started, Some(ended));
+        warned(&store, "sourceRowsBelow", started, Some(ended));
         let first = started - Preset::longest_wait() * FIVE;
         for width in WIDTHS {
             let w = width.ms();
@@ -2637,7 +2637,7 @@ mod tests {
         let high = |store: &RegistryStore| reading(store).unwrap().judged[0].band.high;
         let learned = high(&store);
         assert!(learned > 130.0);
-        warned(&store, "source_rows_above", burst, Some(burst + 2 * HOUR));
+        warned(&store, "sourceRowsAbove", burst, Some(burst + 2 * HOUR));
         assert_eq!(high(&store), learned);
     }
 
@@ -2646,7 +2646,7 @@ mod tests {
         let store = store_with(7, |at| Some(if at >= END - DAY_MS { 0.0 } else { 100.0 }));
         let reset = reset_at(END - DAY_MS);
         assert_eq!(reading_at(&store, END, &reset), None);
-        warned(&store, "source_rows_below", END - DAY_MS + 3 * FIVE, None);
+        warned(&store, "sourceRowsBelow", END - DAY_MS + 3 * FIVE, None);
         let r = reading_at(&store, END, &reset).unwrap();
         assert_eq!(r.outside, Some(Outside::Below));
         assert_eq!(r.shown(), None);
@@ -2656,7 +2656,7 @@ mod tests {
     fn a_held_below_warning_is_judged_against_the_days_learned_before_it() {
         let dropped = END - 6 * DAY_MS;
         let store = store_with(29, |at| Some(if at >= dropped { 30.0 } else { 100.0 }));
-        warned(&store, "source_rows_below", dropped + 4 * FIVE, None);
+        warned(&store, "sourceRowsBelow", dropped + 4 * FIVE, None);
         let r = reading(&store).unwrap();
         assert_eq!(r.outside, Some(Outside::Below));
         assert_eq!(
@@ -2677,7 +2677,7 @@ mod tests {
                 100.0
             })
         });
-        warned(&store, "source_rows_below", dropped + 4 * FIVE, None);
+        warned(&store, "sourceRowsBelow", dropped + 4 * FIVE, None);
         assert_eq!(reading(&store).unwrap().outside, None);
     }
 
@@ -2687,7 +2687,7 @@ mod tests {
     fn a_held_below_warning_marked_normal_teaches_its_level_and_ends() {
         for dropped in [END - 6 * HOUR, END - 6 * DAY_MS] {
             let store = store_with(29, |at| Some(if at >= dropped { 30.0 } else { 100.0 }));
-            warned(&store, "source_rows_below", dropped + 4 * FIVE, None);
+            warned(&store, "sourceRowsBelow", dropped + 4 * FIVE, None);
             let held = past(&store, SUBJECT, END, &Marks::default()).unwrap().warnings[0].clone();
             assert_eq!(
                 (held.from_millis, held.to_millis, held.learned),
@@ -2705,14 +2705,14 @@ mod tests {
     #[test]
     fn a_reset_ends_a_held_below_warning() {
         let store = store_with(7, |at| Some(if at >= END - DAY_MS { 0.0 } else { 100.0 }));
-        warned(&store, "source_rows_below", END - DAY_MS + 3 * FIVE, None);
+        warned(&store, "sourceRowsBelow", END - DAY_MS + 3 * FIVE, None);
         assert_eq!(reading_at(&store, END, &reset_at(END - HOUR)), None);
     }
 
     #[test]
     fn a_below_warning_ends_on_a_reading_inside_the_range() {
         let store = store_with(7, |_| Some(100.0));
-        warned(&store, "source_rows_below", END - HOUR, None);
+        warned(&store, "sourceRowsBelow", END - HOUR, None);
         assert_eq!(reading(&store).unwrap().outside, None);
     }
 
@@ -2725,7 +2725,7 @@ mod tests {
             _ => Some(100.0),
         });
         assert_eq!(reading(&store).unwrap().outside, None, "never raised");
-        warned(&store, "source_rows_below", END - 6 * FIVE, None);
+        warned(&store, "sourceRowsBelow", END - 6 * FIVE, None);
         let r = reading(&store).unwrap();
         assert_eq!(windows(&r), [5]);
         assert_eq!(r.outside, Some(Outside::Below));
@@ -2822,7 +2822,7 @@ mod tests {
     #[test]
     fn a_chart_range_leaves_out_a_stop() {
         let (store, outage) = outage_and_stop();
-        warned(&store, "source_unreachable", outage, Some(outage + 2 * HOUR));
+        warned(&store, "sourceUnreachable", outage, Some(outage + 2 * HOUR));
         for p in expected(&store, END - HOUR, FIVE) {
             assert_eq!(p.low, 70.0 / 300.0, "at {}", p.from_millis);
         }
@@ -3060,9 +3060,9 @@ mod tests {
     #[test]
     fn the_gap_counts_a_quiet_spell_from_a_stops_end() {
         let store = sparse(35, END - 12 * HOUR);
-        warned(&store, "source_unreachable", END - 3 * HOUR, Some(END - HOUR));
+        warned(&store, "sourceUnreachable", END - 3 * HOUR, Some(END - HOUR));
         assert_eq!(reading(&store).unwrap().gap.unwrap().silence_ms, HOUR);
-        warned(&store, "source_blocked", END - HOUR, None);
+        warned(&store, "sourceBlocked", END - HOUR, None);
         assert_eq!(
             reading(&store).and_then(|r| r.gap),
             None,
@@ -3084,12 +3084,7 @@ mod tests {
         let longest =
             |store: &RegistryStore, learning: &Marks| reading_at(store, END, learning).unwrap().gap.unwrap().longest_ms;
         assert_eq!(longest(&store, &Marks::default()), 107 * FIVE);
-        warned(
-            &store,
-            "source_rows_below",
-            long + 3 * HOUR,
-            Some(long + 6 * HOUR + FIVE),
-        );
+        warned(&store, "sourceRowsBelow", long + 3 * HOUR, Some(long + 6 * HOUR + FIVE));
         assert_eq!(longest(&store, &Marks::default()), 35 * FIVE);
         assert_eq!(longest(&store, &said(None, long + 3 * HOUR)), 107 * FIVE);
     }
@@ -3098,7 +3093,7 @@ mod tests {
     fn a_warning_the_gap_raised_ends_at_the_first_row() {
         let silent = END - 12 * HOUR;
         let store = sparse(35, silent);
-        warned(&store, "source_rows_below", END - HOUR, None);
+        warned(&store, "sourceRowsBelow", END - HOUR, None);
         let key = serde_json::to_string(&[("group", "g"), ("source", "s"), ("worker", "w")]).unwrap();
         store.record_delta(ROWS_IN_METRIC, &key, END, 1.0).unwrap();
         let r = reading_at(&store, END + FIVE, &Marks::default()).unwrap();
@@ -3113,7 +3108,7 @@ mod tests {
 
         // Neither a bucket nobody reported nor a stop's end is a row: the warning holds through each.
         let held = |store: &RegistryStore| {
-            warned(store, "source_rows_below", END - HOUR, None);
+            warned(store, "sourceRowsBelow", END - HOUR, None);
             reading_at(store, END, &Marks::default()).unwrap().outside
         };
         let skipped = store_with(35, |at| {
@@ -3121,7 +3116,7 @@ mod tests {
         });
         assert_eq!(held(&skipped), Some(Outside::Below));
         let stopped = sparse(35, silent);
-        warned(&stopped, "source_unreachable", END - 2 * HOUR, Some(END - HOUR));
+        warned(&stopped, "sourceUnreachable", END - 2 * HOUR, Some(END - HOUR));
         assert_eq!(held(&stopped), Some(Outside::Below));
     }
 
@@ -3136,7 +3131,7 @@ mod tests {
                     0.0
                 })
             });
-            warned(&store, "source_rows_below", END - HOUR, None);
+            warned(&store, "sourceRowsBelow", END - HOUR, None);
             let gap = reading_at(&store, END - FIVE, &Marks::default()).unwrap().gap.unwrap();
             assert!(
                 gap.below() && gap.edge_ms > DAY_MS,
@@ -3165,7 +3160,7 @@ mod tests {
     #[test]
     fn a_warning_the_gap_did_not_read_below_holds_through_a_row() {
         let store = sparse(35, END);
-        warned(&store, "source_rows_below", END - 5 * HOUR, None);
+        warned(&store, "sourceRowsBelow", END - 5 * HOUR, None);
         let r = reading(&store).unwrap();
         assert!(!r.gap.unwrap().below());
         assert_eq!(
@@ -3179,8 +3174,8 @@ mod tests {
     fn past_lists_the_warnings_and_the_longest_quiet_spells_with_what_is_learned() {
         let store = sparse(35, END - 12 * HOUR);
         reading(&store);
-        warned(&store, "source_rows_below", END - 9 * DAY_MS, Some(END - 8 * DAY_MS));
-        warned(&store, "source_rows_below", END - HOUR, None);
+        warned(&store, "sourceRowsBelow", END - 9 * DAY_MS, Some(END - 8 * DAY_MS));
+        warned(&store, "sourceRowsBelow", END - HOUR, None);
         let past = past(&store, SUBJECT, END, &Marks::default()).unwrap();
         let span = |from_millis, to_millis| PastSpan {
             from_millis,

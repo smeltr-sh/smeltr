@@ -101,7 +101,7 @@ fn statements(source: SourceDto) -> Result<Shown, String> {
             batch: sql.batch.0,
             place: "".into(),
         },
-        Some(_) => match smeltr::worker::capture::cold::source_kind_of(source)? {
+        Some(_) => match smeltr::worker::capture::cold::source_config_of(source)?.kind {
             SourceKind::Sql(sql) => sql.source,
             _ => unreachable!("an SQL source loads as an SQL one"),
         },

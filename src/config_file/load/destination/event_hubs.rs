@@ -80,7 +80,7 @@ impl DestinationSpec for EventHubsDestinationDto {
         }
     }
 
-    fn to_kind(&self, _of: &str) -> DestinationKind {
+    fn to_kind(&self) -> DestinationKind {
         let Self {
             unknown: _,
             namespace,
@@ -91,21 +91,18 @@ impl DestinationSpec for EventHubsDestinationDto {
             field,
             compression,
             compression_level,
-            stall_after_secs,
-            buffer_bytes,
+            stall_after_secs: _,
+            buffer_bytes: _,
             schema_registry,
         } = self;
         let brokers = event_hubs_brokers(namespace);
         DestinationKind::Kafka(KafkaDestinationConfig {
             payload: to_payload(*format, field),
-            tls: None,
             props: event_hubs_props(&brokers, connection_string.as_ref(), sign_in),
             brokers,
             default_topic: default_event_hub.clone(),
             compression: compression.to_plan(*compression_level, Compressor::Librdkafka),
             acks: crate::io::settings::Acks::All,
-            stall_after: std::time::Duration::from_secs(stall_after_secs.0),
-            buffer_bytes: buffer_bytes.map_or(BufferBytes::DEFAULT, |b| b.0),
             service: KafkaService::EventHubs,
             avro: avro_write(*format, schema_registry),
         })
@@ -153,5 +150,13 @@ impl DestinationSpec for EventHubsDestinationDto {
 
     fn states_buffer(&self) -> bool {
         self.buffer_bytes.is_some()
+    }
+
+    fn stall_after(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.stall_after_secs.0)
+    }
+
+    fn buffer_bytes(&self) -> usize {
+        self.buffer_bytes.map_or(BufferBytes::DEFAULT, |b| b.0)
     }
 }

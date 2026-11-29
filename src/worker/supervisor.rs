@@ -681,7 +681,7 @@ impl Supervisor {
         // start -- so a crash between the two loses git's copy and nothing else, while the other order leaves the
         // restart resolving the old authority and writing it back over the new one.
         let kept = pinned_path(&self.config.state_dir);
-        if let Err(e) = crate::leader::private_file::replace(&kept, &pem) {
+        if let Err(e) = crate::disk::write_whole(&kept, &pem, crate::disk::Readers::Owner) {
             tracing::warn!(
                 name: "authority_not_kept", target: "enrollment",
                 error = %e,
@@ -2989,21 +2989,21 @@ mod tests {
             id: DestId::new(1),
             name: "es".into(),
             kind: DestinationKind::Elasticsearch(ElasticDestinationConfig {
-                url: "http://es:9200".into(),
-                zone_urls: Default::default(),
+                address: crate::io::settings::Address::new("http://es:9200"),
                 sniff: None,
                 default_index: "i".into(),
-                tls: None,
                 auth: None,
                 basic: None,
                 action: BulkAction::default(),
+                gzip: None,
                 in_flight: 4,
                 max_bulk_bytes: 5 * 1024 * 1024,
-                buffer_bytes: 64 * 1024 * 1024,
-                stall_after: Duration::from_secs(30),
                 id_field: None,
             }),
             on_reject: to_kafka(),
+            tls: None,
+            stall_after: Duration::from_secs(30),
+            buffer_bytes: 64 * 1024 * 1024,
         };
         let kafka_dlq = DestinationConfig {
             id: DestId::new(2),
@@ -3012,12 +3012,9 @@ mod tests {
                 payload: crate::plan::config::Payload::Record,
                 compression: crate::io::settings::Compression::None,
                 acks: crate::io::settings::Acks::All,
-                stall_after: Duration::from_secs(30),
                 brokers: "k:9092".into(),
                 default_topic: "dlq".into(),
                 service: crate::io::settings::KafkaService::Kafka,
-                tls: None,
-                buffer_bytes: 16_000_000,
                 props: KafkaProps {
                     literal: Vec::new(),
                     credentials: Vec::new(),
@@ -3025,6 +3022,9 @@ mod tests {
                 avro: None,
             }),
             on_reject: Answer::Block,
+            tls: None,
+            stall_after: Duration::from_secs(30),
+            buffer_bytes: 16_000_000,
         };
         let route = |to: Vec<crate::core::id::DestId>| CompiledRoute {
             id: "r".into(),
@@ -3063,20 +3063,20 @@ mod tests {
         // it for every batch, and its buffer holds four polls, but the flow goes to Elasticsearch and that queue is
         // what sizes the reader.
         assert_eq!(
-            reader_depth(&topology, &destinations, SourceId::new(0), |d| d.kind.queue_bytes()),
+            reader_depth(&topology, &destinations, SourceId::new(0), |d| d.queue_bytes()),
             64 * 1024 * 1024
         );
         // Deliver to it as well and it is a destination like any other: the largest queue rules, so a destination
         // that acknowledges late can fill before the reader stops, and the smaller queue still binds on its own.
         topology.routes = vec![route(vec![DestId::new(1), DestId::new(2)])];
-        assert!(destinations[1].kind.queue_bytes() < 64 * 1024 * 1024);
+        assert!(destinations[1].queue_bytes() < 64 * 1024 * 1024);
         assert_eq!(
-            reader_depth(&topology, &destinations, SourceId::new(0), |d| d.kind.queue_bytes()),
+            reader_depth(&topology, &destinations, SourceId::new(0), |d| d.queue_bytes()),
             64 * 1024 * 1024
         );
         // A source with no routes has no flow to size for: its batch floor alone binds.
         assert_eq!(
-            reader_depth(&topology, &destinations, SourceId::new(5), |d| d.kind.queue_bytes()),
+            reader_depth(&topology, &destinations, SourceId::new(5), |d| d.queue_bytes()),
             0
         );
     }

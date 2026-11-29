@@ -34,9 +34,8 @@ pub use self::{
 /// What one kind of destination answers about itself. Each kind implements it in its own file, beside its struct.
 pub(super) trait DestinationSpec {
     fn check(&self, d: &DestinationDto, errors: &mut ItemErrors<'_>);
-    /// What it loads as. `of` names it, as `destination "out"`, in the messages the loaded destination gives an
-    /// operator.
-    fn to_kind(&self, of: &str) -> DestinationKind;
+    /// The kind's own settings, as the worker reads them.
+    fn to_kind(&self) -> DestinationKind;
     /// Every address this destination reaches over HTTP: the service, and where it obtains credentials when that
     /// is configured apart, by the field naming each. Empty from a kind that is not reached over HTTP.
     fn urls(&self) -> Vec<(&'static str, &str)>;
@@ -47,6 +46,15 @@ pub(super) trait DestinationSpec {
     fn secrets_mut(&mut self) -> Vec<&mut SecretRefDto>;
     /// The TLS this destination connects out under. `None` from a kind that speaks none.
     fn tls(&self) -> Option<TlsDto>;
+    /// `tls` as it loads (`DestinationConfig::tls`). `of` names the destination, as `destination "out"`, in the
+    /// messages its TLS gives an operator.
+    fn loaded_tls(&self, of: &str) -> Option<Tls> {
+        self.tls().and_then(|tls| to_tls(&tls, of, Side::Client))
+    }
+    /// How long one batch may take to deliver before it is a stall (`DestinationConfig::stall_after`).
+    fn stall_after(&self) -> std::time::Duration;
+    /// The `bufferBytes` it loads with: the bundle's, or this kind's own default when it states none.
+    fn buffer_bytes(&self) -> usize;
     /// Whether the bundle states this destination's `bufferBytes`. One it leaves out the worker sizes to its memory.
     fn states_buffer(&self) -> bool;
 }

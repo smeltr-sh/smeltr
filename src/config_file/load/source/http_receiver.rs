@@ -13,6 +13,9 @@ pub struct HttpReceiverDto {
     /// received.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     answer_after_delivery: bool,
+    /// How a record's bytes become text. See [`EncodingLabel`].
+    #[serde(default, skip_serializing_if = "EncodingLabel::is_default")]
+    encoding: EncodingLabel,
     /// The path senders POST to.
     #[serde(default = "root_path", skip_serializing_if = "is_root_path")]
     path: String,
@@ -37,7 +40,8 @@ impl ReceiverKindDto for HttpReceiverDto {
         framing: &FramingSettingsDto,
         errors: &mut ItemErrors<'_>,
     ) {
-        let Self { path, .. } = self;
+        let Self { path, encoding, .. } = self;
+        check_encoding(encoding, &s.id, errors);
         // A body is framed whole, so a payload is at most its largest request.
         check_framing(
             FramingCheck {
@@ -78,6 +82,10 @@ impl ReceiverKindDto for HttpReceiverDto {
 
     fn tokens_mut(&mut self) -> Vec<&mut SecretRefDto> {
         self.tokens.values_mut().collect()
+    }
+
+    fn encoding(&self) -> Encoding {
+        self.encoding.encoding()
     }
 }
 

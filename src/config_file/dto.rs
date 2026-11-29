@@ -58,6 +58,17 @@ impl SecretRefDto {
     }
 }
 
+/// Where a destination sends, as its own fields: `url`, and the address a worker in a listed zone sends to in its
+/// place.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct AddressDto {
+    pub(crate) url: String,
+    /// Zone -> the address a worker in that zone sends to instead of `url`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) zone_urls: BTreeMap<String, String>,
+}
+
 /// The TLS a source or destination connects out under, as its own fields: the certificate it presents, an entry of the
 /// leader's certificate list by name, and the authorities it verifies the far end by. A worker presents the entry's
 /// newest version.
@@ -1798,6 +1809,18 @@ impl CompressionDto {
     }
 }
 
+/// How a destination that POSTs requests compresses each body: `compression`, none (the default) or gzip, and gzip's
+/// `compressionLevel`. Checked and read by the loader (`load::shared`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RequestCompressionDto {
+    #[serde(default, skip_serializing_if = "CompressionDto::is_default")]
+    pub(crate) compression: CompressionDto,
+    /// When absent, gzip's default level (`CompressionDto::levels`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) compression_level: Option<u8>,
+}
+
 /// Whose code compresses a destination's output, which decides the levels its codec takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Compressor {
@@ -1900,6 +1923,12 @@ impl EncodingLabel {
     pub(crate) fn is_default(&self) -> bool {
         self.0 == Self::DEFAULT
     }
+
+    /// The encoding this label names. Validation refuses an unknown label before a source loads, so the fallback,
+    /// detecting per record, is reached only on the way to a capture.
+    pub(crate) fn encoding(&self) -> crate::format::encoding::Encoding {
+        crate::format::encoding::Encoding::for_label(&self.0).unwrap_or_default()
+    }
 }
 
 impl Default for EncodingLabel {
@@ -1958,8 +1987,8 @@ impl Default for StallAfter {
 pub(crate) struct InFlight(pub(crate) usize);
 
 impl InFlight {
-    /// Where the loop starts, not where it stops: a destination climbs from here to what its buffer affords
-    /// (`io::settings::ElasticDestinationConfig::max_in_flight`).
+    /// Where pacing starts, not where it stops: a destination climbs from here to what its buffer affords
+    /// (`io::settings::max_in_flight`).
     pub(crate) const DEFAULT: usize = 4;
 
     pub(crate) fn is_default(&self) -> bool {
