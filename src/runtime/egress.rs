@@ -31,6 +31,7 @@ use crate::io::{BatchId, Destination, Dispatched, IoError, OwnedRecord, Rejectio
 use crate::memory_bank::{MemoryAccount, MemoryBank, MemoryGrant, TooLarge};
 use crate::metrics::MetricsHandle;
 use crate::runtime::handoff::{BlockCause, Ready, Report, Reports, Returned};
+use crate::runtime::refusals::{RefusalRing, report_rejections};
 use crate::worker::capture::session::{Captures, HeldAt};
 use pacing::{Completion, Gate, Pacer};
 
@@ -115,6 +116,8 @@ struct Queue {
     sending: Option<crate::io::SendingCost>,
     /// The captures told this destination is sent to here. See [`Egress::with_captures`].
     captures: OnceLock<Arc<crate::worker::capture::session::Captures>>,
+    /// Where the rows it refuses and keeps are counted. See [`Egress::with_refusals`].
+    refusals: OnceLock<Arc<RefusalRing>>,
     /// The deployment is stopping. See [`Egress::finish`].
     finishing: AtomicBool,
 }
@@ -140,6 +143,7 @@ impl Queue {
             sending,
             finishing: AtomicBool::new(false),
             captures: OnceLock::new(),
+            refusals: OnceLock::new(),
         }
     }
 
@@ -388,6 +392,13 @@ impl Egress {
     pub fn with_captures(self, captures: Arc<crate::worker::capture::session::Captures>) -> Egress {
         captures.send_to(&self.name);
         let _ = self.queue.captures.set(captures);
+        self
+    }
+
+    /// Count the rows it refuses and keeps in `refusals`, shared with the rest of this deployment, in place of a ring
+    /// of its own -- see [`super::reader::Reader::with_refusals`].
+    pub(crate) fn with_refusals(self, refusals: Arc<RefusalRing>) -> Egress {
+        let _ = self.queue.refusals.set(refusals);
         self
     }
 
@@ -764,8 +775,8 @@ fn run(mut destination: Box<dyn Destination>, queue: &Arc<Queue>, metrics: &Metr
 
 /// A delivery unit the destination has answered for. Taken whole, it is reported acknowledged to its reader. Each
 /// refusal gets its record back. A destination set to block keeps the rows it refused and sends them again after a
-/// wait, reporting the delivery unit only once they are acknowledged; any other refusal goes back to transform with the
-/// delivery unit, for transform to answer.
+/// wait: it blocks their source, and reports the delivery unit only once they are acknowledged. Any other refusal goes
+/// back to transform with the delivery unit, for transform to answer.
 fn finish(
     queue: &Queue,
     metrics: &MetricsHandle,
@@ -813,7 +824,7 @@ fn finish(
                 batch: delivery_unit.batch,
             });
         } else {
-            delivery_unit.to.give_back(Returned::Refused {
+            delivery_unit.to.give_back(Returned {
                 batch: delivery_unit.batch,
                 dest: id,
                 rejections: carried,
@@ -822,20 +833,20 @@ fn finish(
         return;
     }
     let mut rows = Vec::with_capacity(kept.len());
-    let mut refusals = Vec::with_capacity(kept.len());
-    let mut why = Vec::with_capacity(kept.len());
+    let mut refused = Vec::with_capacity(kept.len());
     for mut r in kept {
         rows.extend(r.record.take());
-        why.push(r.reason.clone());
-        refusals.push(r);
+        refused.push((r.doc, r.reason));
     }
     // The rest of the batch was delivered; what is kept still counts against the queue until it does too.
     queue.release(&mut delivery_unit, &rows);
-    delivery_unit.to.give_back(Returned::Held {
-        batch: delivery_unit.batch,
-        dest: id,
-        rejections: refusals,
-    });
+    // Counted each time, as each is a refusal.
+    let ring = queue.refusals.get_or_init(Default::default);
+    report_rejections(metrics, ring, delivery_unit.to.source(), id, name, &refused);
+    // On the reader's own channel, so it arrives before the acknowledgment the retry may send.
+    let block = super::block_reason(name, &refused[0].1);
+    delivery_unit.to.send(Report::Block(BlockCause::Refused, block));
+    let why = refused.into_iter().map(|(_, reason)| reason).collect();
     again.push((
         Instant::now() + backoff,
         DeliveryUnit {
@@ -1215,7 +1226,7 @@ mod tests {
             .expect("it fits the account")
             .expect("there is room");
         DeliveryUnit {
-            to: crate::runtime::handoff::reports(Arc::new(Ready::new())).0,
+            to: crate::runtime::handoff::reports(crate::core::id::SourceId::new(0), Arc::new(Ready::new())).0,
             batch: 0,
             rows,
             bytes,

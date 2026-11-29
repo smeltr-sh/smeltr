@@ -738,7 +738,8 @@ mod tests {
             MAX_IN_FLIGHT,
             MetricsHandle::new(registry.clone(), "reader-7"),
         );
-        let (_reports, acks) = crate::runtime::handoff::reports(Arc::new(crate::runtime::handoff::Ready::new()));
+        let (_reports, acks) =
+            crate::runtime::handoff::reports(SourceId::new(0), Arc::new(crate::runtime::handoff::Ready::new()));
         let batches = Handoff::new();
         let step = |reader: &mut Reader| reader.step(&batches, &acks, 10, 1 << 20, Duration::ZERO);
         assert!(step(&mut reader).is_err());
@@ -794,7 +795,8 @@ mod tests {
                     other => panic!("a gauge, not {other:?}"),
                 })
         };
-        let (_reports, acks) = crate::runtime::handoff::reports(Arc::new(crate::runtime::handoff::Ready::new()));
+        let (_reports, acks) =
+            crate::runtime::handoff::reports(SourceId::new(0), Arc::new(crate::runtime::handoff::Ready::new()));
         // Room for one batch: the second is refused and kept.
         let batches = Handoff::watched(Arc::new(crate::runtime::handoff::Ready::new()), size);
         let step = |reader: &mut Reader| reader.step(&batches, &acks, 1, 1 << 20, Duration::ZERO).unwrap();
@@ -851,7 +853,8 @@ mod tests {
             matches!(finished(&registry).value, crate::metrics::MetricValue::Counter(0)),
             "reported before the first message is finished"
         );
-        let (_reports, acks) = crate::runtime::handoff::reports(Arc::new(crate::runtime::handoff::Ready::new()));
+        let (_reports, acks) =
+            crate::runtime::handoff::reports(SourceId::new(0), Arc::new(crate::runtime::handoff::Ready::new()));
         let batches = Handoff::new();
         for _ in 0..2 {
             reader.step(&batches, &acks, 10, 1 << 20, Duration::ZERO).unwrap();

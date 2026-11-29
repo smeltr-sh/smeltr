@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
-use crate::core::id::DestId;
+use crate::core::id::{DestId, SourceId};
 use crate::io::{BatchId, Rejection, SourceRecord};
 
 /// Bytes of raw records one queue may hold before ingest waits, per batch of depth. A lane's depth is how many
@@ -44,22 +44,12 @@ pub enum Report {
     Release,
 }
 
-/// A delivery unit a destination answered with rows refused, given back to transform to answer for.
-pub enum Returned {
-    /// `dest` acknowledged a delivery unit of `batch` and refused `rejections` of it. Transform answers them, then
-    /// reports the unit acknowledged.
-    Refused {
-        batch: BatchId,
-        dest: DestId,
-        rejections: Vec<Rejection>,
-    },
-    /// `dest` refused `rejections` of a delivery unit of `batch` and keeps them to send again, since it is set to
-    /// block. Egress reports the unit acknowledged once they are acknowledged.
-    Held {
-        batch: BatchId,
-        dest: DestId,
-        rejections: Vec<Rejection>,
-    },
+/// A delivery unit of `batch` that `dest` acknowledged with `rejections`, given back to transform to answer for.
+/// Transform answers them, then reports the unit acknowledged.
+pub struct Returned {
+    pub batch: BatchId,
+    pub dest: DestId,
+    pub rejections: Vec<Rejection>,
 }
 
 /// What a source is blocked on, which says what clears it (design doc, Exception taxonomy). Ordered by what outlasts
@@ -268,11 +258,12 @@ impl Handoff {
     }
 }
 
-/// One lane's return address: its reader's report channel, and where egress gives back what transform must answer
-/// for. Cloneable: every transform thread serving the lane, and every delivery unit of it egress holds, reports to the
-/// same reader.
+/// One lane's return address: its source, its reader's report channel, and where egress gives back what transform must
+/// answer for. Cloneable: every transform thread serving the lane, and every delivery unit of it egress holds, reports
+/// to the same reader.
 #[derive(Clone)]
 pub struct Reports {
+    source: SourceId,
     tx: Sender<Report>,
     returned: Arc<ReturnedUnits>,
 }
@@ -288,17 +279,22 @@ struct ReturnedUnits {
 /// The reader's end.
 pub struct Acks(Receiver<Report>);
 
-/// A lane's return address and its reader's end of it. A delivery unit given back wakes `ready`.
-pub fn reports(ready: Arc<Ready>) -> (Reports, Acks) {
+/// `source`'s lane's return address and its reader's end of it. A delivery unit given back wakes `ready`.
+pub fn reports(source: SourceId, ready: Arc<Ready>) -> (Reports, Acks) {
     let (tx, rx) = channel();
     let returned = Arc::new(ReturnedUnits {
         units: Mutex::new(VecDeque::new()),
         ready,
     });
-    (Reports { tx, returned }, Acks(rx))
+    (Reports { source, tx, returned }, Acks(rx))
 }
 
 impl Reports {
+    /// The source whose lane this is.
+    pub(crate) fn source(&self) -> SourceId {
+        self.source
+    }
+
     /// Never blocks. A reader that has gone away is not an error: its uncommitted batches are redelivered.
     pub(crate) fn send(&self, r: Report) {
         let _ = self.tx.send(r);
@@ -456,7 +452,7 @@ mod tests {
     }
 
     fn reports() -> (Reports, Acks) {
-        super::reports(Arc::new(Ready::new()))
+        super::reports(SourceId::new(0), Arc::new(Ready::new()))
     }
 
     #[test]
@@ -475,21 +471,17 @@ mod tests {
     #[test]
     fn a_unit_given_back_wakes_the_pool_and_comes_back_in_order() {
         let ready = Arc::new(Ready::new());
-        let (tx, _rx) = super::reports(ready.clone());
+        let (tx, _rx) = super::reports(SourceId::new(0), ready.clone());
         let seen = ready.seen();
         for batch in [1, 2] {
-            tx.give_back(Returned::Refused {
+            tx.give_back(Returned {
                 batch,
                 dest: DestId::new(0),
                 rejections: Vec::new(),
             });
         }
         assert_ne!(ready.seen(), seen, "the pool was not woken");
-        let order: Vec<BatchId> = std::iter::from_fn(|| tx.take_returned())
-            .map(|r| match r {
-                Returned::Refused { batch, .. } | Returned::Held { batch, .. } => batch,
-            })
-            .collect();
+        let order: Vec<BatchId> = std::iter::from_fn(|| tx.take_returned()).map(|r| r.batch).collect();
         assert_eq!(order, [1, 2]);
     }
 

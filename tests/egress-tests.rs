@@ -6,12 +6,12 @@ use std::time::Duration;
 
 use crate::harness::fake::{AsyncDestination, FakeDestination};
 use smeltr::io::{
-    BatchCompletion, BatchId, Destination, Dispatched, HeldRefusal, IoError, OutgoingRecord, OwnedRecord, SalvageTarget,
+    BatchCompletion, BatchId, Destination, Dispatched, IoError, OutgoingRecord, OwnedRecord, SalvageTarget,
 };
 use smeltr::memory_bank::MemoryBank;
 use smeltr::metrics::{MetricValue, Metrics, MetricsHandle};
 use smeltr::runtime::egress::{Egress, EgressHandle};
-use smeltr::runtime::handoff::{Acks, Ready, Report, Reports, Returned};
+use smeltr::runtime::handoff::{Acks, BlockCause, Ready, Report, Reports, Returned};
 use std::borrow::Cow;
 use std::sync::Arc;
 
@@ -30,20 +30,22 @@ fn timeout() -> Duration {
 const SETTLED: Duration = Duration::from_millis(50);
 
 /// One lane's handle onto an egress thread: what a transform thread hands it, and what comes back to the lane, as
-/// completions and held refusals.
+/// completions and blocks for held refusals.
 struct Handle {
     egress: EgressHandle,
     reports: Reports,
     acks: Acks,
-    /// Held refusals taken off the lane while looking for completions, for `take_held`.
-    held: Vec<HeldRefusal>,
+    /// Why egress blocked the source for rows it refused and keeps, taken off the lane while looking for completions,
+    /// for `take_held`.
+    held: Vec<String>,
     /// Completions taken off the lane while looking for held refusals, for `poll_completions`.
     done: Vec<BatchCompletion>,
 }
 
 impl Handle {
     fn of(egress: &Egress) -> Handle {
-        let (reports, acks) = smeltr::runtime::handoff::reports(Arc::new(Ready::new()));
+        let (reports, acks) =
+            smeltr::runtime::handoff::reports(smeltr::core::id::SourceId::new(0), Arc::new(Ready::new()));
         Handle {
             egress: egress.handle(),
             reports,
@@ -60,17 +62,15 @@ impl Handle {
         self.egress.try_take(rows)
     }
 
-    /// Everything that came back since the last look, sorted into completions and held refusals.
+    /// Everything that came back since the last look, sorted into completions and blocks for held refusals.
     fn gather(&mut self) -> Result<(), IoError> {
-        while let Some(r) = self.reports.take_returned() {
-            match r {
-                Returned::Refused { batch, rejections, .. } => self.done.push(completion(batch, rejections)),
-                Returned::Held { batch, rejections, .. } => self.held.push(HeldRefusal { batch, rejections }),
-            }
+        while let Some(Returned { batch, rejections, .. }) = self.reports.take_returned() {
+            self.done.push(completion(batch, rejections));
         }
         for r in self.acks.drain() {
             match r {
                 Report::Acked { batch } => self.done.push(completion(batch, Vec::new())),
+                Report::Block(BlockCause::Refused, why) => self.held.push(why),
                 Report::Block(_, why) => return Err(IoError::transient(why)),
                 _ => {}
             }
@@ -84,8 +84,8 @@ impl Handle {
         Ok(std::mem::take(&mut self.done))
     }
 
-    /// The refusals the egress thread holds and sends again, reported since the last call.
-    fn take_held(&mut self) -> Vec<HeldRefusal> {
+    /// Why the source was blocked for refusals the egress thread holds and sends again, since the last call.
+    fn take_held(&mut self) -> Vec<String> {
         let _ = self.gather();
         std::mem::take(&mut self.held)
     }
@@ -959,7 +959,7 @@ fn a_unit_with_rows_refused_goes_back_to_transform_not_to_the_reader() {
     })
     .unwrap_or_else(|late| panic!("{late}"));
     assert!(
-        matches!(&returned, Returned::Refused { batch: 6, dest, rejections } if *dest == DestId::new(0) && rejections.len() == 1),
+        matches!(&returned, Returned { batch: 6, dest, rejections } if *dest == DestId::new(0) && rejections.len() == 1),
         "batch 6 comes back from destination 0 with its one refusal"
     );
     std::thread::sleep(SETTLED);
@@ -994,7 +994,7 @@ fn a_blocking_destination_holds_its_refusals_and_sends_them_again() {
     })
     .unwrap_or_default();
     assert_eq!(held.len(), 1);
-    assert_eq!((held[0].batch, held[0].rejections.len()), (3, 1));
+    assert!(held[0].contains("destination d refused a record"), "{}", held[0]);
 
     let done = completions_within(&mut h, timeout());
     assert_eq!(done.len(), 1, "done once the refused row landed");
@@ -1006,6 +1006,48 @@ fn a_blocking_destination_holds_its_refusals_and_sends_them_again() {
         vec![b"taken".to_vec(), b"refused".to_vec()],
         "only the refused row went again"
     );
+}
+
+/// Egress blocks the source for the rows it holds on the reader's own channel, so the block is always ahead of the
+/// acknowledgment that the retry sends: a reader never sees a block for a batch it has already retired. It counts
+/// them too, as refusals of that source's rows.
+#[test]
+fn a_held_refusal_blocks_its_source_before_the_unit_is_acknowledged() {
+    let registry = Arc::new(Metrics::new());
+    let dest = FakeDestination::new();
+    dest.reject_next_sends(1);
+    let egress = Egress::start(
+        DestId::new(0),
+        "d",
+        Box::new(dest.clone()),
+        timeout(),
+        BUDGET,
+        MetricsHandle::new(registry.clone(), "egress-0"),
+    )
+    .holding_refusals();
+    let mut h = Handle::of(&egress);
+    hand(&mut h, 3, &[OutgoingRecord::new(b"refused")]);
+
+    // Nothing reads what goes back to transform, as when transform is busy: the reader's channel alone has the order.
+    let mut seen = Vec::new();
+    wait_until("the held unit to be acknowledged", timeout(), || {
+        seen.extend(h.acks.drain().into_iter().map(|r| match r {
+            Report::Block(cause, why) => {
+                assert!(why.contains("destination d refused a record"), "{why}");
+                format!("block {cause:?}")
+            }
+            Report::Acked { batch } => format!("acked {batch}"),
+            _ => panic!("egress reports only blocks and acknowledgments"),
+        }));
+        seen.last().is_some_and(|r| r.starts_with("acked"))
+    });
+    assert_eq!(seen, ["block Refused", "acked 3"]);
+    let rejected: Vec<_> = (registry.snapshot().into_iter())
+        .filter(|s| s.key.name == "smeltr_rows_rejected_total")
+        .map(|s| (s.key.labels, s.value))
+        .collect();
+    assert_eq!(rejected.len(), 1, "{rejected:?}");
+    assert!(matches!(rejected[0].1, MetricValue::Counter(1)), "{rejected:?}");
 }
 
 /// A destination set to block holds what it refuses, but not a row too large for it: that would be refused every time

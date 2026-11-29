@@ -522,7 +522,7 @@ pub fn lane(
         writers,
     } = of;
     let destinations = topology.destinations_reachable_from(id);
-    let (reports, acks) = crate::runtime::handoff::reports(ready.clone());
+    let (reports, acks) = crate::runtime::handoff::reports(id, ready.clone());
     let lane = Arc::new(Lane::new(
         id,
         name.map(str::to_string),

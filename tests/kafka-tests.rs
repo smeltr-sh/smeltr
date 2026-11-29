@@ -1185,7 +1185,10 @@ fn live_a_reader_at_its_in_flight_limit_still_lets_its_group_rebalance() {
         let limit = if at_limit { 1 } else { usize::MAX };
         let mut reader = Reader::new(SourceId::new(0), Box::new(source), limit, kafka_metrics());
         let handoff = Handoff::new();
-        let (_reports, acks) = reports(Arc::new(smeltr::runtime::handoff::Ready::new()));
+        let (_reports, acks) = reports(
+            smeltr::core::id::SourceId::new(0),
+            Arc::new(smeltr::runtime::handoff::Ready::new()),
+        );
         let step = |reader: &mut Reader| {
             let polled = reader
                 .step(&handoff, &acks, 10, 1 << 20, Duration::from_millis(100))

@@ -520,7 +520,8 @@ pub(crate) fn deploy(
             .map_err(|e| format!("destination {:?} could not be built: {e}", d.name))?;
         let stage = Egress::start(d.id, &d.name, client, d.stall_after, queue_budget(d), handle)
             .with_pool(ready.clone())
-            .with_captures(captures.clone());
+            .with_captures(captures.clone())
+            .with_refusals(refusals.clone());
         let stage = match (&egress_bank, fitted) {
             (Some(bank), Some(f)) => stage
                 .borrowing(bank.open(reserve_of(d, &f)))

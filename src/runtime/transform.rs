@@ -421,15 +421,13 @@ impl Transform {
             }
         }
         for lane in 0..self.lanes.len() {
-            while let Some(returned) = self.lanes[lane].reports.take_returned() {
-                match returned {
-                    Returned::Refused {
-                        batch,
-                        dest,
-                        rejections,
-                    } => self.answer_refusals(lane, batch, dest, rejections),
-                    Returned::Held { dest, rejections, .. } => self.note_held(lane, dest, rejections),
-                }
+            while let Some(Returned {
+                batch,
+                dest,
+                rejections,
+            }) = self.lanes[lane].reports.take_returned()
+            {
+                self.answer_refusals(lane, batch, dest, rejections);
             }
         }
     }
@@ -437,26 +435,6 @@ impl Transform {
     /// Tell the reader one delivery unit of `batch` is acknowledged, its refused rows answered for.
     fn acked(&self, lane: usize, batch: BatchId) {
         self.lanes[lane].reports.send(Report::Acked { batch });
-    }
-
-    /// `dest` refused `rejections` of one of `lane`'s delivery units and keeps them to send again, since it is set to
-    /// block: the source blocks until they are acknowledged. Counted each time, as each is a refusal.
-    fn note_held(&mut self, lane: usize, dest: DestId, rejections: Vec<Rejection>) {
-        let Some(first) = rejections.first() else {
-            return;
-        };
-        let name = dest_name(&self.destinations, dest);
-        let why = block_reason(&name, &first.reason);
-        let rows: Vec<(usize, String)> = rejections.into_iter().map(|r| (r.doc, r.reason)).collect();
-        report_rejections(
-            &self.metrics,
-            &self.refusals,
-            self.lanes[lane].source_id,
-            dest,
-            &name,
-            &rows,
-        );
-        self.lanes[lane].reports.send(Report::Block(BlockCause::Refused, why));
     }
 
     /// One of `dest`'s delivery units of `batch` came back with `rejections`: its answer to `Refused` answers for those
