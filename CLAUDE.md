@@ -132,6 +132,12 @@ person, one journey and one pipeline journey, which make only some of the moves;
 and `just fuzz-pipeline` run enough seeds to reach everything, and `just check-fuzz` runs them after the crate's
 fuzzers.
 
+## Release notes
+
+A release's notes are in `website/src/lib/releases.json`. Each note names, in `prs`, the pull requests that made its
+change, and the release page and the GitHub release link to them. A pull request that adds a note adds its own number
+once it is open.
+
 ## Pull requests
 
 Open one when the feature stands on its own. Watch it for reviews, do not trust the review. Discuss each non-trivial (>3 lines) fix with me before proceeding.
