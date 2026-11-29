@@ -143,6 +143,10 @@
           {
             "text": "Object, SFTP, HTTP API and SQL sources can read a larger record, answer or result when their worker has the memory for it. Each keeps room for a 64 MiB record and borrows above that from the shared memory for sources. Before, a record over 64 MiB, or an answer or result over 256 MiB, was refused.",
             "prs": [1120]
+          },
+          {
+            "text": "A destination that sets `bufferBytes` now has it reserved, and borrows above it from the shared memory for destinations, as one without `bufferBytes` does. Before, it held no more than its `bufferBytes`. When every destination sets `bufferBytes`, transform now shares what the worker has left with them, so on a worker short of memory transform may get less.",
+            "prs": [1135]
           }
         ]
       },
@@ -181,6 +185,10 @@
           {
             "text": "Object sources and receivers decompress with ISA-L: gzip of 275-byte JSON log lines takes about 44% less CPU to decompress. Avro's deflate and Splunk S2S receivers' compressed data decompress with it too.",
             "prs": [1086]
+          },
+          {
+            "text": "Pipelines that rename or delete keys that no field declares use less CPU. Our Suricata reference pipeline, which renames 16 such keys, takes 25% less CPU per record.",
+            "prs": [1139]
           }
         ]
       }

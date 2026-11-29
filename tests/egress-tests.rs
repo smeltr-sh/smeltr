@@ -55,9 +55,9 @@ impl Handle {
 
     fn try_take(
         &self,
-        bytes: usize,
+        rows: &[OwnedRecord],
     ) -> Result<Option<smeltr::memory_bank::MemoryGrant>, smeltr::memory_bank::TooLarge> {
-        self.egress.try_take(bytes)
+        self.egress.try_take(rows)
     }
 
     /// Everything that came back since the last look, sorted into completions and held refusals.
@@ -104,10 +104,7 @@ fn completion(batch: BatchId, rejections: Vec<smeltr::io::Rejection>) -> BatchCo
 /// Returns false while it has none.
 fn offer(h: &mut Handle, batch: u64, rows: &[OutgoingRecord<'_>]) -> bool {
     let rows: Vec<OwnedRecord> = rows.iter().map(OwnedRecord::from).collect();
-    let Some(room) = h
-        .try_take(smeltr::io::held_bytes(&rows))
-        .expect("the destination could hold the rows")
-    else {
+    let Some(room) = h.try_take(&rows).expect("the destination could hold the rows") else {
         return false;
     };
     h.egress.send(batch, rows, room, &h.reports).unwrap();
@@ -119,9 +116,13 @@ fn hand(h: &mut Handle, batch: u64, rows: &[OutgoingRecord<'_>]) {
     assert!(offer(h, batch, rows), "the destination has room");
 }
 
-/// Whether `h` has room for a delivery unit of `bytes` now. The room is given back at once.
+/// Whether `h` has room for a delivery unit of one row of `bytes` now. The room is given back at once.
 fn has_room(h: &Handle, bytes: usize) -> bool {
-    matches!(h.try_take(bytes), Ok(Some(_)))
+    let row = OwnedRecord {
+        value: vec![0; bytes],
+        ..OwnedRecord::default()
+    };
+    matches!(h.try_take(std::slice::from_ref(&row)), Ok(Some(_)))
 }
 
 /// What `h` reports once `n` batches have completed on it, or the first failure it reports. Waits up to
@@ -1252,7 +1253,7 @@ fn a_paced_queue_grows_from_one_batch_while_its_source_presses() {
         lends,
         MetricsHandle::new(registry.clone(), "egress-0"),
     )
-    .borrowing(bank.open(row.len()), 1)
+    .borrowing(bank.open(row.len()))
     .paced(row.len());
     let mut h = Handle::of(&egress);
 
@@ -1297,7 +1298,7 @@ fn paced_queues_on_one_pool_settle_near_an_equal_share_and_a_stall_starves_neith
                 lends,
                 metrics,
             )
-            .borrowing(bank.open(row.len()), 1)
+            .borrowing(bank.open(row.len()))
             .paced(row.len())
         })
         .collect();

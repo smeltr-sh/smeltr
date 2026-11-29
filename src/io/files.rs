@@ -657,6 +657,11 @@ impl Destination for FileDestination {
         Some(self.open_bytes.load(Ordering::Relaxed))
     }
 
+    /// The open files hold as much again as the rows they encode, until the files commit.
+    fn sending_cost(&self) -> Option<crate::io::SendingCost> {
+        Some(Arc::new(|rows: &[OwnedRecord]| crate::io::held_bytes(rows)))
+    }
+
     /// The writer sees it within `MEASURE_EVERY`. A flag rather than a message, so it never waits on a full queue.
     fn finish(&mut self) {
         self.finishing.store(true, Ordering::Relaxed);

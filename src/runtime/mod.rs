@@ -249,6 +249,14 @@ struct Undelivered {
 }
 
 /// What one run of a batch's pipelines made and has not handed over yet.
+impl Undelivered {
+    /// The rows of the part that waits on `w`'s destination.
+    fn waiting_rows(&self, w: &Waiting) -> &[OwnedRecord] {
+        let rows = (self.processed.as_ref()).and_then(|p| p.rows.get(&w.dest));
+        rows.map_or(&[], |rows| &rows[..w.rows.min(rows.len())])
+    }
+}
+
 struct Processed {
     /// The destinations still to be handed their rows, in hand-off order.
     dests: Vec<DestId>,
@@ -262,6 +270,8 @@ struct Processed {
 struct Waiting {
     dest: DestId,
     bytes: usize,
+    /// How many of its rows for `dest` are in the part that waits: the first that many.
+    rows: usize,
     /// Since the first refusal: a re-run that is refused again keeps waiting from then, so a queue that is nearly
     /// full cannot keep a batch from ever counting as stalled.
     since: std::time::Instant,
@@ -351,7 +361,10 @@ impl Lane {
     /// The next parked batch. Taken under the lock, so two threads serving this source cannot run the same batch
     /// twice. `take_room` takes room on the destination an undelivered batch waits on; a batch it has none for stays,
     /// and so does everything behind it. A batch too large for it is taken, to be handed over in parts.
-    fn take_parked(&self, take_room: impl Fn(DestId, usize) -> Result<Option<MemoryGrant>, TooLarge>) -> ParkedTake {
+    fn take_parked(
+        &self,
+        take_room: impl Fn(DestId, &[OwnedRecord]) -> Result<Option<MemoryGrant>, TooLarge>,
+    ) -> ParkedTake {
         let mut parked = self.parked.lock();
         let Some(front) = parked.retry.front() else {
             return ParkedTake::Nothing;
@@ -360,7 +373,7 @@ impl Lane {
             return ParkedTake::Held;
         }
         let room = match front.waiting {
-            Some(w) => match take_room(w.dest, w.bytes) {
+            Some(w) => match take_room(w.dest, front.waiting_rows(&w)) {
                 Ok(None) => return ParkedTake::Waiting(w),
                 Ok(Some(grant)) => Some(Room { bytes: w.bytes, grant }),
                 Err(TooLarge { .. }) => None,
