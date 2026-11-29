@@ -166,6 +166,10 @@
         "title": "Run a fleet",
         "items": [
           {
+            "text": "When the leader cannot read or write its accounts while signing someone in, it logs the failure under the class `accounts`, with its other sign-in lines. Before, it logged it under `enrollment`.",
+            "prs": [1118]
+          },
+          {
             "text": "After a worker moves to another group, its \"Worker silent\" and \"Worker group not deployed\" warnings name its new group. Before, they could name its old one, so \"Worker group not deployed\" could be raised for the old group, or missed for the new one.",
             "prs": [1098]
           },

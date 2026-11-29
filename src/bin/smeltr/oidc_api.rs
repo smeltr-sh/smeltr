@@ -415,7 +415,7 @@ pub async fn start(State(auth): State<Auth>, headers: HeaderMap) -> Response {
         Ok(Some(settings)) => settings,
         Ok(None) => return back_to_gui(&auth, Ended::Unavailable, None),
         Err(e) => {
-            tracing::error!(name: "identity_unavailable", target: "enrollment", error = %e, "the OIDC settings could not be read");
+            tracing::error!(name: "identity_unavailable", target: "accounts", error = %e, "the OIDC settings could not be read");
             return back_to_gui(&auth, Ended::Unavailable, None);
         }
     };
@@ -502,7 +502,7 @@ pub async fn callback(State(auth): State<Auth>, headers: HeaderMap, Query(query)
         Ok(Some(settings)) => settings,
         Ok(None) => return back_to_gui(&auth, Ended::Unavailable, Some(state)),
         Err(e) => {
-            tracing::error!(name: "identity_unavailable", target: "enrollment", error = %e, "the OIDC settings could not be read");
+            tracing::error!(name: "identity_unavailable", target: "accounts", error = %e, "the OIDC settings could not be read");
             return back_to_gui(&auth, Ended::Unavailable, Some(state));
         }
     };
@@ -551,7 +551,7 @@ pub async fn callback(State(auth): State<Auth>, headers: HeaderMap, Query(query)
     let roles = match blocking(move || store.list_roles()).await {
         Ok(roles) => roles,
         Err(e) => {
-            tracing::error!(name: "identity_unavailable", target: "enrollment", error = %e, "the roles could not be read");
+            tracing::error!(name: "identity_unavailable", target: "accounts", error = %e, "the roles could not be read");
             return back_to_gui(&auth, Ended::Unavailable, Some(state));
         }
     };
@@ -594,7 +594,7 @@ pub async fn callback(State(auth): State<Auth>, headers: HeaderMap, Query(query)
     let user = match signed_in {
         Ok(user) => user,
         Err(e) => {
-            tracing::error!(name: "identity_unavailable", target: "enrollment", error = %e, "an OIDC sign-in could not be recorded");
+            tracing::error!(name: "identity_unavailable", target: "accounts", error = %e, "an OIDC sign-in could not be recorded");
             return back_to_gui(&auth, Ended::Unavailable, Some(state));
         }
     };
@@ -646,7 +646,7 @@ pub async fn refresh_due(auth: &Auth, every: Duration) {
         Ok(Some(settings)) => settings,
         Ok(None) => return retry_all(due),
         Err(e) => {
-            tracing::error!(name: "identity_unavailable", target: "enrollment", error = %e, "the OIDC settings could not be read");
+            tracing::error!(name: "identity_unavailable", target: "accounts", error = %e, "the OIDC settings could not be read");
             return retry_all(due);
         }
     };
@@ -664,7 +664,7 @@ pub async fn refresh_due(auth: &Auth, every: Duration) {
     let roles = match blocking(move || store.list_roles()).await {
         Ok(roles) => roles,
         Err(e) => {
-            tracing::error!(name: "identity_unavailable", target: "enrollment", error = %e, "the roles could not be read");
+            tracing::error!(name: "identity_unavailable", target: "accounts", error = %e, "the roles could not be read");
             return retry_all(due);
         }
     };
@@ -748,7 +748,7 @@ async fn refreshed_one(
         Ok(true) => auth.sessions.renewed(&d.key, refreshed.refresh_token, Instant::now()),
         Ok(false) => end_session(auth, &d, "its refreshed ID token names somebody else"),
         Err(e) => {
-            tracing::error!(name: "identity_unavailable", target: "enrollment", error = %e, "a refreshed OIDC sign-in could not be recorded");
+            tracing::error!(name: "identity_unavailable", target: "accounts", error = %e, "a refreshed OIDC sign-in could not be recorded");
             // Renewed rather than retried, so a refresh token the provider rotated is the one spent next time.
             auth.sessions.renewed(&d.key, refreshed.refresh_token, Instant::now());
         }
