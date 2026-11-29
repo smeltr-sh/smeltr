@@ -164,6 +164,73 @@ pub enum Cell {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Row(pub Vec<Option<Cell>>);
 
+/// The records a batch's requests hold, in one chunk.
+pub(crate) struct Decoded {
+    /// Their rows, each filed under its resource and scope where its protocol files records.
+    pub(crate) chunk: crate::io::RecordChunk,
+    /// Each record's request, ascending.
+    pub(crate) payload: Vec<u32>,
+    /// Each record of nulls that stands for a request that did not read, and why.
+    pub(crate) unread: Vec<(u32, String)>,
+}
+
+/// `requests` of `signal`, each a body and the content type it was sent as, decoded into records of `fields`.
+pub(crate) fn decode<'r>(
+    signal: Signal,
+    fields: &[(Entry, DataType)],
+    requests: impl Iterator<Item = (&'r [u8], Option<&'r str>)>,
+    pool: &mut BufferPool,
+) -> Decoded {
+    decode_each(fields, requests, true, pool, |body, content_type, push| {
+        let encoding = Encoding::of(content_type)
+            .ok_or_else(|| format!("an export is not sent as {}", content_type.unwrap_or("nothing")))?;
+        let mut export = Export::read(signal, encoding, body, crate::io::receiver::INBOX_BYTES)?;
+        while let Some((row, under)) = export.next_record() {
+            push(&row, Some(under));
+        }
+        Ok(())
+    })
+}
+
+/// `requests` decoded into records of `fields` by `read`, which pushes each record a body holds, with what it is
+/// filed under where `files`, or says why the body does not read. A body that does not read is one record of nulls.
+/// A request reads within what a receiver's inbox holds, as no request it took is larger.
+pub(crate) fn decode_each<'r>(
+    fields: &[(Entry, DataType)],
+    requests: impl Iterator<Item = (&'r [u8], Option<&'r str>)>,
+    files: bool,
+    pool: &mut BufferPool,
+    mut read: impl FnMut(&[u8], Option<&str>, &mut dyn FnMut(&Row, Option<Arc<Filed>>)) -> Result<(), String>,
+) -> Decoded {
+    // A request's records copy what they share, as a series' labels into each of its samples, so they may hold far
+    // more than the request: they are held to the budget as they are made.
+    let _scratch = crate::core::buffer::Scratch::begin(pool.budget());
+    let mut rows = Columns::new(fields, pool);
+    let (mut filed, mut payload, mut unread) = (Vec::new(), Vec::new(), Vec::new());
+    let unfiled: Arc<Filed> = Arc::default();
+    for (at, (body, content_type)) in requests.enumerate() {
+        let before = rows.rows();
+        let mut push = |row: &Row, under: Option<Arc<Filed>>| {
+            rows.push(row, pool);
+            filed.extend(under);
+            crate::core::buffer::check();
+        };
+        if let Err(why) = read(body, content_type, &mut push) {
+            rows.push_null();
+            unread.push((before as u32, why));
+        }
+        if files {
+            filed.resize(rows.rows(), unfiled.clone());
+        }
+        payload.resize(rows.rows(), at as u32);
+    }
+    let mut chunk = crate::io::RecordChunk::new(rows.finish(pool), Vec::new());
+    if files {
+        chunk = chunk.filed_each(filed);
+    }
+    Decoded { chunk, payload, unread }
+}
+
 /// The columns of a record of `fields`, written a row at a time as each record is made, so no record is held once it
 /// is written.
 pub(crate) struct Columns {
