@@ -22,6 +22,7 @@ use smeltr::io::kafka::{KafkaDestination, KafkaSource};
 use smeltr::io::settings::{DestinationConfig, DestinationKind, KafkaDestinationConfig};
 use smeltr::io::{Destination, OutgoingRecord, OwnedRecord};
 use smeltr::metrics::{MetricValue, Metrics, MetricsHandle};
+use smeltr::runtime::egress::Egress;
 use smeltr::runtime::{DestinationTarget, Worker};
 use std::borrow::Cow;
 
@@ -231,20 +232,29 @@ fn run_bundle(bundle: &str, rows: usize, max_rows: usize, gate: Option<&Gate>) -
     )
     .expect("consumer");
 
-    let destinations = system
+    // Each destination behind an egress queue, as a worker deploys it; kept until the profile ends.
+    let metrics = MetricsHandle::new(Arc::new(Metrics::new()), "profile");
+    let mut egresses: Vec<Egress> = system
         .topology
         .destinations
         .iter()
-        .map(|d| DestinationTarget {
+        .map(|d| {
+            let destination = smeltr::io::build_destination(d, metrics.clone(), &Default::default(), None);
+            Egress::start(
+                d.id,
+                &d.name,
+                destination.expect("destination"),
+                Duration::from_secs(30),
+                1 << 30,
+                metrics.clone(),
+            )
+        })
+        .collect();
+    let destinations = (system.topology.destinations.iter().zip(&mut egresses))
+        .map(|(d, egress)| DestinationTarget {
             id: d.id,
             name: d.name.clone(),
-            destination: smeltr::io::build_destination(
-                d,
-                smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "profile"),
-                &Default::default(),
-                None,
-            )
-            .expect("destination"),
+            destination: Box::new(egress.handle()),
             on_reject: d.on_reject.clone(),
             placement: d.kind.placement(),
         })
