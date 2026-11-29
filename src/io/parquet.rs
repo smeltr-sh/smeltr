@@ -459,13 +459,6 @@ impl Chunk {
         }
     }
 
-    /// The record of `{_raw: str}` for rows no pipeline ran on: each one's text.
-    pub fn raw<'t>(schema: &Schema, texts: impl IntoIterator<Item = &'t str>) -> Chunk {
-        let text: StringArray = texts.into_iter().map(Some).collect();
-        let batch = RecordBatch::try_new(schema.arrow.clone(), vec![Arc::new(text)]).expect("the `{_raw: str}` record");
-        Chunk::new(batch, None, Vec::new())
-    }
-
     /// The chunk's columns, for a reader of one row's values.
     pub(crate) fn batch(&self) -> &RecordBatch {
         &self.batch
@@ -2009,7 +2002,13 @@ mod tests {
     }
 
     fn rows(schema: &Schema, texts: &[&str]) -> Vec<Columns> {
-        let chunk = Arc::new(Chunk::raw(schema, texts.iter().copied()));
+        let mut pool = BufferPool::new();
+        let raw = crate::io::columns::str_column(&mut pool, texts.iter().map(|t| Some(t.as_bytes())));
+        let view = RecordView::from_named([("_raw", &raw)]);
+        let at: Vec<u32> = (0..texts.len() as u32).collect();
+        let chunk = Arc::new(Chunk::cut(schema, &[(&view, &at)], 0, &mut pool));
+        drop(view);
+        raw.reclaim(&mut pool);
         (0..texts.len() as u32)
             .map(|row| Columns {
                 chunk: chunk.clone(),

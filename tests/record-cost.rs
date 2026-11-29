@@ -12,14 +12,13 @@ use smeltr::sync::Mutex;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::harness::tick::TickDriver;
+use crate::harness::tick::{Target, TickDriver};
 use smeltr::core::buffer::MemoryBudget;
 use smeltr::core::column::DataType;
 use smeltr::io::settings::SourceMetas;
 use smeltr::io::{CommitMap, IoError, RecordChunk, RecordObject, Source, SourceRecord};
 use smeltr::metrics::{Metrics, MetricsHandle};
 use smeltr::plan::fields::SourceMeta;
-use smeltr::runtime::DestinationTarget;
 use smeltr::topology::compile_topology_with;
 
 const ROWS: u64 = 400_000;
@@ -114,13 +113,14 @@ fn time(bundle: &str, source: Box<dyn Source>, meta: SourceMeta) -> (f64, refere
     )
     .unwrap_or_else(|e| panic!("compile: {e:?}"));
     let sink = reference::Counter::new(1);
-    let destinations = vec![DestinationTarget {
-        id: system.topology.destinations[0].id,
-        name: system.topology.destinations[0].name.clone(),
-        destination: Box::new(sink.clone()),
-        on_reject: system.topology.destinations[0].on_reject.clone(),
-        placement: Some(smeltr::plan::fields::Placement::Topic),
-    }];
+    let destinations = vec![
+        Target::named(
+            system.topology.destinations[0].id,
+            &system.topology.destinations[0].name,
+            sink.clone(),
+        )
+        .answering(system.topology.destinations[0].on_reject.clone()),
+    ];
     let mut worker = TickDriver::new(
         system.topology.sources[0].id,
         source,
@@ -130,9 +130,10 @@ fn time(bundle: &str, source: Box<dyn Source>, meta: SourceMeta) -> (f64, refere
         MetricsHandle::new(Arc::new(Metrics::new()), "record-cost-0"),
     );
     worker.tick(BATCH, usize::MAX, Duration::ZERO).expect("warm-up tick");
+    worker.settle().expect("the warm-up batch is delivered");
     let before = sink.totals().0;
     let wall = Instant::now();
-    while worker.tick(BATCH, usize::MAX, Duration::ZERO).expect("tick") > 0 {}
+    worker.drain(BATCH, usize::MAX, Duration::ZERO).expect("tick");
     let docs = sink.totals().0 - before;
     (docs as f64 / wall.elapsed().as_secs_f64(), sink)
 }

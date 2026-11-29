@@ -6,8 +6,8 @@
 //! it again after the answer's `Retry-After`; a permanent one is a rejection, since retrying it would stall the
 //! stream.
 //!
-//! `stall_after` bounds total time -- connect, request, every retry -- because it must stay under the Kafka
-//! consumer's `max.poll.interval.ms`.
+//! `stall_after` bounds total time -- connect, request, every retry -- so a service that stops answering is reported
+//! as a stall rather than waited on.
 
 use crate::sync::Mutex;
 use std::borrow::Cow;
@@ -22,7 +22,7 @@ use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{IgzipLevel, Tls};
 use crate::metrics::MetricsHandle;
 
-/// Total time one `flush` may spend, retries included.
+/// Total time one request's round may spend, retries included.
 const DEFAULT_STALL_AFTER: Duration = Duration::from_secs(30);
 
 /// How large a request may get before `send` posts it and starts the next.
@@ -481,9 +481,9 @@ fn deliver<P: Protocol, T: Transport>(
                 .map_err(named)?;
         }
 
-        // A document the service refused is not a flush failure: it would fail identically forever, and failing the
-        // flush would leave the whole batch uncommitted behind it. It comes back as a rejection, for the destination's
-        // answer to `Refused` to decide.
+        // A row the service refused is not a failed request: it would fail identically forever, and failing the
+        // request would leave the whole batch uncommitted behind it. It comes back as a rejection, for the
+        // destination's answer to `Refused` to decide.
         for (i, why) in &outcome.permanent {
             round.rejections.push(Rejection {
                 doc: group.sent_index[*i],
@@ -645,12 +645,6 @@ impl<P: Protocol, T: Transport> Destination for HttpDestination<P, T> {
         }
         self.pool.submit(batch, full)?;
         Ok((Dispatched::InFlight, refused))
-    }
-
-    /// Wait for every batch the pool holds. `flush` cannot return the completions, so the pool holds them for the next
-    /// `poll_completions`.
-    fn flush(&mut self) -> Result<(), IoError> {
-        self.pool.drain()
     }
 
     /// Requests the pool has open.

@@ -42,7 +42,7 @@ use crate::format::row_value::RowValue;
 use crate::io::IoError;
 use crate::io::other_keys::{self, Widening};
 use crate::io::secrets::HeldSecrets;
-use crate::io::settings::{AvroRead, AvroWrite, Records, Tls};
+use crate::io::settings::{AvroRead, AvroWrite, RecordOf, Records, Tls};
 use crate::io::values::{self, Value};
 use crate::plan::config::OtherKeys;
 
@@ -846,24 +846,25 @@ fn type_of(arrow: &Arrow, name: &str, taken: &mut Vec<String>) -> Result<serde_j
     })
 }
 
-/// How a Kafka destination frames the rows transform wrote as Avro (`row`): the registry it registers each route's
-/// schema with, and the id each schema took under each topic. Under `each`, a row arrives as one variant and is
-/// written here, with its route's record widened by its keys (`other_keys::Widening`); each widening is a schema of its
+/// How a Kafka destination frames the rows transform wrote as Avro (`row`): the registry it registers each record
+/// type's schema with, and the id each schema took under each topic. Under `each`, a row arrives as one variant and is
+/// written here, with its record type widened by its keys (`other_keys::Widening`); each widening is a schema of its
 /// own, registered the first time a row of that schema goes to a topic.
 pub(crate) struct AvroWriter {
     registry: Registry,
     /// Each distinct schema's text, as it is registered.
     texts: Vec<String>,
-    /// By route, its record's place in `texts`, or why Avro cannot write it.
-    routes: HashMap<Option<u32>, Result<usize, String>>,
-    /// Under `each`, by route: its record widening, and each of its versions' places in `texts`.
-    widenings: HashMap<Option<u32>, RouteWidening>,
+    /// By whose record type it is: its schema's place in `texts`, or why Avro cannot write it.
+    routes: HashMap<RecordOf, Result<usize, String>>,
+    /// Under `each`, by whose record type it is: its widening, and each of its versions' places in `texts`.
+    widenings: HashMap<RecordOf, RouteWidening>,
     /// By place in `texts` and topic: the id, or why the registry refused it there.
     ids: HashMap<(usize, String), Result<SchemaId, String>>,
 }
 
 impl AvroWriter {
-    /// A writer for the routes' record types (`CompiledTopology::records`), registering with `config`'s registry.
+    /// A writer for the record types the destination writes (`CompiledTopology::records`), registering with `config`'s
+    /// registry.
     pub(crate) fn new(
         config: &AvroWrite,
         tls: Option<&Tls>,
@@ -877,7 +878,7 @@ impl AvroWriter {
             widenings: HashMap::new(),
             ids: HashMap::new(),
         };
-        for (&route, record) in records.into_iter().flatten() {
+        for (&of, record) in records.into_iter().flatten() {
             if config.other_keys == OtherKeys::Each {
                 let widening = Widening::new(record, schema_of_widened);
                 let route_widening = RouteWidening {
@@ -885,34 +886,34 @@ impl AvroWriter {
                     widening,
                     places: HashMap::new(),
                 };
-                writer.widenings.insert(route, route_widening);
+                writer.widenings.insert(of, route_widening);
                 continue;
             }
             let at =
                 row::RowSchema::of(record, &config.other_keys).map(|schema| place(&mut writer.texts, schema.text()));
-            writer.routes.insert(route, at);
+            writer.routes.insert(of, at);
         }
         Ok(writer)
     }
 
-    /// `value`, a row of `route` as transform wrote it: in Avro's binary encoding, or under `each` as one variant.
-    /// Returns the row in Avro's binary encoding and the place of its schema, which under `each` is the route's record
-    /// widened by the row's keys. Err is why the row is refused.
+    /// `value`, a row of the record type `of` as transform wrote it: in Avro's binary encoding, or under `each` as one
+    /// variant. Returns the row in Avro's binary encoding and the place of its schema, which under `each` is the record
+    /// type widened by the row's keys. Err is why the row is refused.
     pub(crate) fn encoded<'v>(
         &mut self,
-        route: Option<u32>,
+        of: Option<RecordOf>,
         value: &'v [u8],
     ) -> Result<(usize, std::borrow::Cow<'v, [u8]>), String> {
         let Some(RouteWidening {
             record,
             widening,
             places,
-        }) = self.widenings.get_mut(&route)
+        }) = of.and_then(|of| self.widenings.get_mut(&of))
         else {
-            return match self.routes.get(&route) {
+            return match of.and_then(|of| self.routes.get(&of)) {
                 Some(Ok(at)) => Ok((*at, std::borrow::Cow::Borrowed(value))),
                 Some(Err(why)) => Err(why.clone()),
-                None => Err("the route's record type cannot be written as Avro".to_string()),
+                None => Err("this row's record type cannot be written as Avro".to_string()),
             };
         };
         let row = Encoded::check(value);

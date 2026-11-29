@@ -4772,7 +4772,7 @@
         "type": "integer",
         "default": 30,
         "examples": [60, 120],
-        "what": "Seconds one call to the store, or one finishing of the files, may take before it counts as stalled. 1 to 120, and at least 15 on SFTP."
+        "what": "Seconds one call to the store, or one finishing of the files, may take before it counts as stalled. 1 to 3600, and at least 15 on SFTP."
       },
       {
         "name": "fileIntervalSecs",
@@ -4966,7 +4966,7 @@
             "type": "integer",
             "default": 30,
             "examples": [60, 120],
-            "what": "Seconds one batch may take to be delivered before it counts as stalled. 1 to 120."
+            "what": "Seconds one batch may take to be delivered before it counts as stalled. 1 to 3600."
           },
           {
             "name": "bufferBytes",
@@ -5217,7 +5217,7 @@
             "type": "integer",
             "default": 30,
             "examples": [60, 120],
-            "what": "Seconds one batch may take to be delivered before it counts as stalled. 1 to 120."
+            "what": "Seconds one batch may take to be delivered before it counts as stalled. 1 to 3600."
           },
           {
             "name": "bufferBytes",
@@ -5421,7 +5421,7 @@
             "type": "integer",
             "default": 30,
             "examples": [60, 120],
-            "what": "Seconds one batch may take to be delivered, every retry included, before it counts as stalled. 1 to 120."
+            "what": "Seconds one batch may take to be delivered, every retry included, before it counts as stalled. 1 to 3600."
           },
           {
             "name": "sniff",
@@ -5676,7 +5676,7 @@
             "type": "integer",
             "default": 30,
             "examples": [60, 120],
-            "what": "Seconds one batch may take to be delivered, its acknowledgement included, before it counts as stalled. 1 to 120."
+            "what": "Seconds one batch may take to be delivered, its acknowledgement included, before it counts as stalled. 1 to 3600."
           }
         ],
         "reads": ["__destination.index"],
@@ -5910,7 +5910,7 @@
             "type": "integer",
             "default": 30,
             "examples": [60, 120],
-            "what": "Seconds one batch may take to be delivered, every retry included, before the destination reports it stalled. 1 to 120."
+            "what": "Seconds one batch may take to be delivered, every retry included, before the destination reports it stalled. 1 to 3600."
           }
         ],
         "reads": [],
@@ -6054,7 +6054,7 @@
             "type": "integer",
             "default": 30,
             "examples": [60, 120],
-            "what": "Seconds one batch may take to be delivered, every retry included, before the destination reports it stalled. 1 to 120."
+            "what": "Seconds one batch may take to be delivered, every retry included, before the destination reports it stalled. 1 to 3600."
           }
         ],
         "reads": [],
@@ -6203,7 +6203,7 @@
             "type": "integer",
             "default": 30,
             "examples": [60, 120],
-            "what": "Seconds one batch may take to be delivered, every retry included, before the destination reports it stalled. 1 to 120."
+            "what": "Seconds one batch may take to be delivered, every retry included, before the destination reports it stalled. 1 to 3600."
           }
         ],
         "reads": [],
@@ -6373,7 +6373,7 @@
             "type": "integer",
             "default": 30,
             "examples": [60, 120],
-            "what": "Seconds one batch may take to be delivered, every retry included, before the destination reports it stalled. 1 to 120."
+            "what": "Seconds one batch may take to be delivered, every retry included, before the destination reports it stalled. 1 to 3600."
           }
         ],
         "reads": [],
@@ -7211,7 +7211,7 @@
             "type": "integer",
             "default": 30,
             "examples": [60, 120],
-            "what": "Seconds one call to the store or the catalog, or one commit, may take before it counts as stalled. 1 to 120."
+            "what": "Seconds one call to the store or the catalog, or one commit, may take before it counts as stalled. 1 to 3600."
           },
           {
             "name": "fileIntervalSecs",
@@ -7491,7 +7491,7 @@
             "type": "integer",
             "default": 30,
             "examples": [60, 120],
-            "what": "Seconds one call to the store, or one commit, may take before it counts as stalled. 1 to 120."
+            "what": "Seconds one call to the store, or one commit, may take before it counts as stalled. 1 to 3600."
           },
           {
             "name": "fileIntervalSecs",

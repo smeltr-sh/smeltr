@@ -426,7 +426,7 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> Option<&'stat
         }
         "stallAfterSecs" => {
             let low = if draw.store == Store::Sftp { 14 } else { 0 };
-            set("stallAfterSecs", json!(rng.pick(&[low, 121])));
+            set("stallAfterSecs", json!(rng.pick(&[low, 3601])));
             Some("stallAfterSecs")
         }
         "fileIntervalSecs" => {
@@ -725,13 +725,18 @@ fn row_prefix(rng: &mut Rng, cov: &mut Reached) -> (Option<String>, bool) {
     }
 }
 
-/// `plan`'s rows over `texts`, as transform writes them for a destination writing `payload`, a row format.
+/// `plan`'s rows over `texts`, as transform writes them for a destination writing `payload`, a row format, each of route 0.
 fn payloads(plan: &smeltr::plan::compile::Plan, texts: &[&str], payload: &Payload) -> Vec<OwnedRecord> {
     let mut env = harness::Env::new();
     let mut batch = harness::raw_batch(plan, texts, &mut env.pool);
     let rows = env.run_payloads(plan, &mut batch, payload);
     batch.reclaim(&mut env.pool);
-    rows
+    (rows.into_iter())
+        .map(|row| OwnedRecord {
+            record_of: Some(smeltr::io::RecordOf::Route(0)),
+            ..row
+        })
+        .collect()
 }
 
 /// A batch of `rows` rows for `c`, numbered from `first`. Parquet, Avro and CSV rows are made by `plan` from their
@@ -800,6 +805,7 @@ fn rows_for(
                         (None, Some(chunk)) => OwnedRecord {
                             payload: Payload::Record,
                             placement: prefix.clone(),
+                            record_of: Some(smeltr::io::RecordOf::Route(0)),
                             columns: Some(smeltr::io::parquet::Columns {
                                 chunk: chunk.clone(),
                                 row: i as u32,
@@ -1175,7 +1181,7 @@ fn check_written(
 /// The plan a Parquet destination's rows come from, and the records it writes.
 fn parquet_plan() -> (smeltr::plan::compile::Plan, Records) {
     let plan = harness::compile_ok(vec![harness::code(0, PARQUET_PIPELINE)]);
-    let records = Records::from([(None, harness::record(&plan))]);
+    let records = Records::from([(smeltr::io::RecordOf::Route(0), harness::record(&plan))]);
     (plan, records)
 }
 

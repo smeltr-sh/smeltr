@@ -55,7 +55,7 @@ use crate::format::json_scan::{Next, Reader};
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{
     AssumedRole, AzureAccess, AzureCredential, AzureStore, Cloud, Compression, DestinationConfig, GcsAccess, GcsStore,
-    ObjectFormat, ObjectsDestinationConfig, Records, S3Access, S3Store, Tls,
+    ObjectFormat, ObjectsDestinationConfig, RecordOf, Records, S3Access, S3Store, Tls,
 };
 use crate::plan::config::OtherKeys;
 
@@ -284,15 +284,15 @@ fn format(
     records: Option<&Records>,
     buffer_bytes: usize,
 ) -> Result<(Arc<dyn FileFormat>, Option<PartOf>), String> {
-    // Routes running one pipeline write one record type, and share its files.
+    // Records of one record type share its files.
     let mut types: Vec<&DataType> = Vec::new();
     let mut part_of = HashMap::new();
-    for (&route, record) in records.into_iter().flatten() {
+    for (&of, record) in records.into_iter().flatten() {
         let at = types.iter().position(|t| *t == record).unwrap_or_else(|| {
             types.push(record);
             types.len() - 1
         });
-        part_of.insert(route, at);
+        part_of.insert(of, at);
     }
     let format: Arc<dyn FileFormat> = match &config.format {
         ObjectFormat::Avro { other_keys } => Arc::new(AvroFormat::new(&types, other_keys, config.compression)?),
@@ -335,17 +335,17 @@ struct ObjectsPartitioner {
     part_of: Option<PartOf>,
 }
 
-/// Each route's record, as its index in the destination's schemas: routes whose record types are equal share files.
-type PartOf = HashMap<Option<u32>, usize>;
+/// Each record type the destination writes, by whose it is, as its index in the destination's schemas: equal record
+/// types share files.
+type PartOf = HashMap<RecordOf, usize>;
 
 impl Partitioner for ObjectsPartitioner {
     fn partition(&self, row: &OwnedRecord) -> Result<Partition, String> {
         let prefix = prefix_of(&self.prefix, row)?;
         let part = match &self.part_of {
             None => 0,
-            Some(part_of) => *part_of
-                .get(&row.route)
-                .ok_or("no route that writes here made it, so it has no columns here")?,
+            Some(part_of) => *(row.record_of.and_then(|of| part_of.get(&of)))
+                .ok_or("this row's record type is not one this destination writes, so it has no columns here")?,
         };
         Ok(Partition {
             part,

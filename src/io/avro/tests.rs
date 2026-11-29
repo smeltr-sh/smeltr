@@ -285,21 +285,21 @@ fn records() -> Records {
         ],
         false,
     );
-    HashMap::from([(Some(0), record)])
+    HashMap::from([(RecordOf::Route(0), record)])
 }
 
 /// `json`, a row of `records`' route, in Avro's binary encoding, as transform writes it.
 fn value(json: &str) -> Vec<u8> {
-    let schema = row::RowSchema::of(&records()[&Some(0)], &OtherKeys::default()).unwrap();
+    let schema = row::RowSchema::of(&records()[&RecordOf::Route(0)], &OtherKeys::default()).unwrap();
     let variant = crate::format::row_value::variant_of(json);
     schema
         .write(crate::format::row_value::RowValue::Variant(variant.get()), 0)
         .unwrap()
 }
 
-/// `value`, a row of `route`, framed for `topic` as the Kafka destination frames it.
-fn framed(writer: &mut AvroWriter, topic: &str, route: Option<u32>, value: &[u8]) -> Result<Vec<u8>, String> {
-    let (at, row) = writer.encoded(route, value)?;
+/// `value`, a row of the record type `of`, framed for `topic` as the Kafka destination frames it.
+fn framed(writer: &mut AvroWriter, topic: &str, of: RecordOf, value: &[u8]) -> Result<Vec<u8>, String> {
+    let (at, row) = writer.encoded(Some(of), value)?;
     let row = row.into_owned();
     writer.register(topic, at).map_err(|e| e.to_string())?;
     writer.framed(topic, at, &row)
@@ -312,7 +312,7 @@ fn a_row_written_reads_back_as_it_was() {
     let mut writer = AvroWriter::new(&written_to(&url), None, &HeldSecrets::default(), Some(&records())).unwrap();
     let payloads: Vec<Vec<u8>> = [r#"{"id":1,"ok":true,"who":{"name":"ann"}}"#, "{}"]
         .iter()
-        .map(|json| framed(&mut writer, "t", Some(0), &value(json)).unwrap())
+        .map(|json| framed(&mut writer, "t", RecordOf::Route(0), &value(json)).unwrap())
         .collect();
     {
         let schemas = fake.schemas();
@@ -352,17 +352,17 @@ fn a_new_key_registers_a_wider_schema_and_one_avro_cannot_name_refuses_its_row()
         ..written_to(&url)
     };
     let open = DataType::Struct(vec![("id".into(), DataType::I64)], true);
-    let records: Records = HashMap::from([(Some(0), open)]);
+    let records: Records = HashMap::from([(RecordOf::Route(0), open)]);
     let mut writer = AvroWriter::new(&config, None, &HeldSecrets::default(), Some(&records)).unwrap();
     let row = |json: &str| crate::format::row_value::variant_of(json).get().bytes().to_vec();
     let payloads: Vec<Vec<u8>> = [r#"{"id":1}"#, r#"{"id":2,"k":5}"#, r#"{"id":3}"#]
         .iter()
-        .map(|json| framed(&mut writer, "t", Some(0), &row(json)).unwrap())
+        .map(|json| framed(&mut writer, "t", RecordOf::Route(0), &row(json)).unwrap())
         .collect();
     assert_eq!(fake.schemas().len(), 2, "the record, then the record widened by k");
-    let why = framed(&mut writer, "t", Some(0), &row(r#"{"id":4,"a b":1}"#)).unwrap_err();
+    let why = framed(&mut writer, "t", RecordOf::Route(0), &row(r#"{"id":4,"a b":1}"#)).unwrap_err();
     assert!(why.contains("a b"), "{why}");
-    assert!(framed(&mut writer, "t", Some(0), &row(r#"{"id":5}"#)).is_ok());
+    assert!(framed(&mut writer, "t", RecordOf::Route(0), &row(r#"{"id":5}"#)).is_ok());
     assert_eq!(fake.schemas().len(), 2, "a refused key widens nothing");
 
     let (mut reader, meta) = reader(&url, &[("id", DataType::I64), ("k", DataType::Str)]);
@@ -386,11 +386,11 @@ fn a_schema_the_subject_refuses_refuses_its_rows_there() {
     let mut writer = AvroWriter::new(&written_to(&url), None, &HeldSecrets::default(), Some(&records())).unwrap();
     let row = value(r#"{"id":1}"#);
     assert!(
-        framed(&mut writer, "no", Some(0), &row)
+        framed(&mut writer, "no", RecordOf::Route(0), &row)
             .unwrap_err()
             .contains("incompatible")
     );
-    assert!(framed(&mut writer, "yes", Some(0), &row).is_ok());
+    assert!(framed(&mut writer, "yes", RecordOf::Route(0), &row).is_ok());
 }
 
 #[test]
@@ -400,7 +400,7 @@ fn a_registry_that_does_not_answer_a_registration_is_asked_again() {
     let url = fake.serve();
     let mut writer = AvroWriter::new(&written_to(&url), None, &HeldSecrets::default(), Some(&records())).unwrap();
     let (at, row) = writer
-        .encoded(Some(0), &value("{}"))
+        .encoded(Some(RecordOf::Route(0)), &value("{}"))
         .map(|(at, row)| (at, row.into_owned()))
         .unwrap();
     assert!(writer.register("t", at).is_err());
@@ -414,16 +414,17 @@ fn routes_of_one_record_share_its_schema_and_one_avro_cannot_write_refuses_its_r
     let fake = Fake::default();
     let url = fake.serve();
     let mut records = records();
-    records.insert(Some(1), records[&Some(0)].clone());
-    records.insert(None, DataType::Struct(vec![("a b".into(), DataType::I64)], false));
+    records.insert(RecordOf::Route(1), records[&RecordOf::Route(0)].clone());
+    let source = RecordOf::Source(crate::core::id::SourceId::new(0));
+    records.insert(source, DataType::Struct(vec![("a b".into(), DataType::I64)], false));
     let mut writer = AvroWriter::new(&written_to(&url), None, &HeldSecrets::default(), Some(&records)).unwrap();
-    for route in [Some(0), Some(1)] {
+    for route in [RecordOf::Route(0), RecordOf::Route(1)] {
         assert!(framed(&mut writer, "t", route, &value("{}")).is_ok());
     }
     assert_eq!(fake.seen().len(), 1, "one schema, registered once");
-    assert!(framed(&mut writer, "t", None, &[]).unwrap_err().contains("`a b`"));
+    assert!(framed(&mut writer, "t", source, &[]).unwrap_err().contains("`a b`"));
     assert!(
-        framed(&mut writer, "t", Some(7), &[])
+        framed(&mut writer, "t", RecordOf::Route(7), &[])
             .unwrap_err()
             .contains("cannot be written as Avro")
     );

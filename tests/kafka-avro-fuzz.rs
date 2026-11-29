@@ -796,12 +796,12 @@ fn seed(
         .enumerate())
     .map(|(i, row)| OwnedRecord {
         placement: draw.placed[i].then(|| topics[1].to_string()),
-        route: Some(0),
+        record_of: Some(smeltr::io::RecordOf::Route(0)),
         ..row
     })
     .collect();
     batch.reclaim(&mut env.pool);
-    let records = std::collections::HashMap::from([(Some(0), harness::record(&plan))]);
+    let records = std::collections::HashMap::from([(smeltr::io::RecordOf::Route(0), harness::record(&plan))]);
     let secrets = secrets();
     let metrics = smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "fuzz");
     let mut d = smeltr::io::build_destination(&destination_config, metrics, &secrets, Some(&records))

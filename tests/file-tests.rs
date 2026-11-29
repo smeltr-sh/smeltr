@@ -39,7 +39,24 @@ fn raw_schema() -> Schema {
 
 /// `texts` as the rows of one `{_raw: str}` chunk, each one a record whose value is its text.
 fn rows(schema: &Schema, texts: &[&str]) -> Vec<OwnedRecord> {
-    let chunk = Arc::new(Chunk::raw(schema, texts.iter().copied()));
+    rows_of(schema, "_raw", texts)
+}
+
+/// `texts` as the rows of one chunk of `schema`, whose one field is `field`, each one a record whose value is its text.
+fn rows_of(schema: &Schema, field: &str, texts: &[&str]) -> Vec<OwnedRecord> {
+    use smeltr::core::column::{StrBuilder, VarType};
+    let mut pool = smeltr::core::buffer::BufferPool::new();
+    let mut raw = StrBuilder::new(&mut pool, VarType::Str, texts.len());
+    raw.reserve(&mut pool, texts.iter().map(|t| t.len()).sum());
+    for text in texts {
+        raw.push(text.as_bytes());
+    }
+    let raw = raw.finish();
+    let view = smeltr::format::record::RecordView::from_named([(field, &raw)]);
+    let at: Vec<u32> = (0..texts.len() as u32).collect();
+    let chunk = Arc::new(Chunk::cut(schema, &[(&view, &at)], 0, &mut pool));
+    drop(view);
+    raw.reclaim(&mut pool);
     texts
         .iter()
         .enumerate()
@@ -328,7 +345,12 @@ impl Table {
 
     /// The batches that complete, waiting up to `DEADLINE` for `n` of them.
     fn completed(&mut self, n: usize) -> Vec<u64> {
-        let deadline = Instant::now() + DEADLINE;
+        self.completed_within(n, DEADLINE)
+    }
+
+    /// The batches that complete, waiting up to `within` for `n` of them.
+    fn completed_within(&mut self, n: usize, within: Duration) -> Vec<u64> {
+        let deadline = Instant::now() + within;
         let mut ids = Vec::new();
         while ids.len() < n && Instant::now() < deadline {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -609,7 +631,7 @@ fn max_file_bytes_closes_a_file_early_even_within_a_batch_and_the_next_commit_ca
     let second = rows(&schema, &["third"]);
     assert!(t.deliver(1, &first).is_empty());
     assert!(t.deliver(2, &second).is_empty());
-    t.d.flush().unwrap();
+    t.d.finish();
     assert_eq!(t.completed(2), vec![1, 2]);
 
     let commits = t.commits();
@@ -731,7 +753,7 @@ fn a_conflict_is_retried_at_once_and_the_commit_carries_every_file() {
 }
 
 #[test]
-fn flush_commits_at_once_and_the_completions_come_from_the_next_poll() {
+fn finishing_commits_what_is_held_at_once() {
     let schema = raw_schema();
     let mut c = config(&schema, Arc::new(Unpartitioned));
     c.commit_interval = LONG;
@@ -741,22 +763,14 @@ fn flush_commits_at_once_and_the_completions_come_from_the_next_poll() {
     assert!(t.deliver(2, &rows).is_empty());
 
     let started = Instant::now();
-    t.d.flush().unwrap();
+    t.d.finish();
+    assert_eq!(t.completed(2), vec![1, 2]);
     assert!(
         started.elapsed() < Duration::from_secs(5),
-        "flush waited for the interval"
+        "finishing waited for the interval"
     );
-    assert_eq!(t.commits().len(), 1, "the barrier committed");
+    assert_eq!(t.commits().len(), 1, "one commit");
     assert_eq!(t.commits()[0].iter().map(|f| f.record_count).sum::<u64>(), 4);
-
-    let mut got: Vec<u64> = t.d.poll_completions().unwrap().into_iter().map(|c| c.batch).collect();
-    got.sort_unstable();
-    assert_eq!(got, vec![1, 2]);
-
-    // A barrier with nothing in flight commits nothing.
-    t.d.flush().unwrap();
-    assert_eq!(t.commits().len(), 1);
-    assert!(t.d.poll_completions().unwrap().is_empty());
 }
 
 #[test]
@@ -779,7 +793,7 @@ fn the_sixty_fifth_partition_closes_the_least_recently_written_file_and_both_are
     let rest = partitioned_rows(&schema, &rest_texts.iter().map(String::as_str).collect::<Vec<_>>());
     assert!(t.deliver(1, &first).is_empty());
     assert!(t.deliver(2, &rest).is_empty());
-    t.d.flush().unwrap();
+    t.d.finish();
     assert_eq!(t.completed(2), vec![1, 2]);
 
     let commits = t.commits();
@@ -813,7 +827,7 @@ fn each_part_is_written_on_its_own_schema() {
     ));
     let mut t = table(c, &[]);
     let mut mixed = rows(&raw, &["0-first", "0-second"]);
-    mixed.extend(rows(&text, &["1-first"]));
+    mixed.extend(rows_of(&text, "text", &["1-first"]));
     assert!(t.deliver(1, &mixed).is_empty());
     assert_eq!(t.completed(1), vec![1]);
 
@@ -847,7 +861,7 @@ fn a_row_not_of_its_parts_schema_or_of_a_part_with_no_schema_is_refused_at_deliv
     let mut t = table(c, &[]);
     // Part 1 is of `text`; part 2 has no schema.
     let mut mixed = rows(&raw, &["0-fine", "1-raw", "2-nowhere"]);
-    mixed.extend(rows(&text, &["0-text"]));
+    mixed.extend(rows_of(&text, "text", &["0-text"]));
 
     let mut refused = t.deliver(1, &mixed);
     refused.sort_by_key(|r| r.doc);
@@ -897,6 +911,9 @@ struct Lines;
 struct SlowLines;
 
 const SLOW_WRITE: Duration = Duration::from_millis(200);
+
+/// How long one encoder takes to write and commit every slow row it is handed, with room to spare.
+const ONE_ENCODER_COMMITS: Duration = Duration::from_secs(60);
 
 /// `Lines`, each file's codec holding this many bytes while it is open.
 struct HeavyCodecLines(usize);
@@ -1035,7 +1052,7 @@ fn a_format_other_than_parquet_writes_its_own_bytes() {
     let mut t = table(c, &[]);
     assert!(t.deliver(1, &rows(&schema, &["one", "two"])).is_empty());
     assert!(t.deliver(2, &rows(&schema, &["three"])).is_empty());
-    t.d.flush().unwrap();
+    t.d.finish();
     assert_eq!(t.completed(2), vec![1, 2]);
 
     let commits = t.commits();
@@ -1066,7 +1083,7 @@ fn an_open_files_codec_filling_the_buffer_closes_it_before_another_partition_is_
     for (batch, text) in [(1, "a-one"), (2, "b-one"), (3, "a-two")] {
         assert!(t.deliver(batch, &partitioned_rows(&schema, &[text])).is_empty());
     }
-    t.d.flush().unwrap();
+    t.d.finish();
     assert_eq!(t.completed(3), vec![1, 2, 3]);
     let commits = t.commits();
     assert_eq!(commits.len(), 1, "one commit: {} commits", commits.len());
@@ -1088,7 +1105,7 @@ fn the_codec_of_the_file_being_written_counts_against_the_buffer() {
     for (batch, text) in (1..).zip(texts) {
         assert!(t.deliver(batch, &partitioned_rows(&schema, &[text])).is_empty());
     }
-    t.d.flush().unwrap();
+    t.d.finish();
     assert_eq!(t.completed(8), (1..=8).collect::<Vec<_>>());
     let commits = t.commits();
     assert!(commits[0].len() > 4, "{} files", commits[0].len());
@@ -1138,8 +1155,11 @@ fn an_encoder_starts_only_while_its_share_holds_a_files_codec() {
         assert!(t.deliver(batch, &rows(&schema, &[&text])).is_empty());
         std::thread::sleep(SLOW_WRITE / 4);
     }
-    t.d.flush().unwrap();
-    assert_eq!(t.completed(batches as usize), (0..batches).collect::<Vec<_>>());
+    t.d.finish();
+    assert_eq!(
+        t.completed_within(batches as usize, ONE_ENCODER_COMMITS),
+        (0..batches).collect::<Vec<_>>()
+    );
     let commits = t.commits();
     assert_eq!(commits[0].len(), 1, "one encoder's file: {:?}", commits[0]);
 }
@@ -1227,7 +1247,7 @@ fn an_encoder_behind_starts_another_and_the_commit_carries_every_file() {
         sent.push(text);
         std::thread::sleep(SLOW_WRITE / 4);
     }
-    t.d.flush().unwrap();
+    t.d.finish();
     assert_eq!(t.completed(batches as usize), (0..batches).collect::<Vec<_>>());
 
     let commits = t.commits();
@@ -1254,9 +1274,9 @@ fn an_encoder_behind_starts_another_and_the_commit_carries_every_file() {
     assert!(landed == sent, "every row lands once");
 }
 
-/// Three files are open at a flush and one file's put goes as `put` says: the commit fails, and the files that landed
-/// beside it are deleted, so the batches sent again are the only copy of their rows. `encoders` hold the three files
-/// one each, or one encoder holds all three, one per partition.
+/// Three files are open at a commit and one file's put goes as `put` says: the commit fails, and the files that were
+/// put beside it are deleted, so the batches sent again are the only copy of their rows. `encoders` hold the three
+/// files one each, or one encoder holds all three, one per partition.
 fn one_put_of_three_goes_wrong(put: Put, encoders: usize) {
     let schema = raw_schema();
     let mut c = config(&schema, Arc::new(ByFirstChar));
@@ -1275,7 +1295,8 @@ fn one_put_of_three_goes_wrong(put: Put, encoders: usize) {
                 .is_empty()
         );
     }
-    assert!(t.d.flush().is_err(), "the commit failed");
+    t.d.finish();
+    assert!(t.error_within(DEADLINE).is_some(), "the commit failed");
     assert!(t.commits().is_empty(), "nothing was committed");
     assert_eq!(t.objects(), Vec::<String>::new(), "the files that landed are deleted");
 }
