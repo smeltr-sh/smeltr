@@ -46,9 +46,10 @@ impl DestinationSpec for LogAnalyticsDestinationDto {
         check_http_delivery(
             &HttpDelivery {
                 id: &d.id,
-                url: endpoint,
-                url_field: "endpoint",
-                zone_urls: None,
+                address: Addressed::One {
+                    field: "endpoint",
+                    url: endpoint,
+                },
                 request_field: "maxRequestBytes",
                 tls,
                 in_flight: Some(*in_flight),
@@ -83,7 +84,7 @@ impl DestinationSpec for LogAnalyticsDestinationDto {
                 body: RequestBody::JsonArray,
                 gzip: Some(crate::io::settings::IgzipLevel::DEFAULT),
                 ..to_http_core(
-                    log_analytics_stream_url(endpoint, rule_id, stream),
+                    Address::new(log_analytics_stream_url(endpoint, rule_id, stream)),
                     in_flight,
                     max_request_bytes.0,
                     *buffer_bytes,

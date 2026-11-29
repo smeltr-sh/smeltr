@@ -12,7 +12,7 @@ use prost::Message;
 use smeltr::io::http::{HttpDestination, HttpDestinationBuilder, Response, Transport, agent_config};
 use smeltr::io::remote_write::{RemoteWrite, transport};
 use smeltr::io::secrets::HeldSecrets;
-use smeltr::io::settings::{PrometheusDestinationConfig, RemoteWriteVersion};
+use smeltr::io::settings::{Address, PrometheusDestinationConfig, RemoteWriteVersion};
 use smeltr::io::{IoError, OwnedRecord, Rejection};
 use smeltr::plan::config::Payload;
 
@@ -148,8 +148,7 @@ mod wire {
 
 fn config(url: &str) -> PrometheusDestinationConfig {
     PrometheusDestinationConfig {
-        url: url.to_string(),
-        zone_urls: Default::default(),
+        address: Address::new(url),
         version: RemoteWriteVersion::V1,
         headers: Vec::new(),
         credentials: Vec::new(),

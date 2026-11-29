@@ -2989,8 +2989,7 @@ mod tests {
             id: DestId::new(1),
             name: "es".into(),
             kind: DestinationKind::Elasticsearch(ElasticDestinationConfig {
-                url: "http://es:9200".into(),
-                zone_urls: Default::default(),
+                address: crate::io::settings::Address::new("http://es:9200"),
                 sniff: None,
                 default_index: "i".into(),
                 auth: None,

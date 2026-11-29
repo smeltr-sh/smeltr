@@ -39,6 +39,10 @@
             "prs": [1073]
           },
           {
+            "text": "Splunk HEC destinations with a `zoneUrls` address that includes `/services/collector`: the configuration no longer loads, so nothing in it runs. Remove the path from the address before you upgrade.",
+            "prs": [1103]
+          },
+          {
             "text": "Rolling a leader back to 1.3: once 1.4.0 has opened the leader's `registry.db`, a 1.3 leader refuses to start with it. Before you upgrade, stop the leader and copy `registry.db` from its data directory. To roll back, put that copy back; what the registry recorded since the upgrade is lost.",
             "prs": [1100]
           },
@@ -60,8 +64,8 @@
         "title": "Build pipelines",
         "items": [
           {
-            "text": "The pipeline editor underlines the part of a step's text that a compile error is about: where a parse error stopped, the name that is refused, or the expression whose types do not fit.",
-            "prs": [1048, 1078, 1106]
+            "text": "The pipeline editor underlines the part of a step's text that a compile error is about: where a parse error stopped, the name that is refused, the condition that is not a `bool`, or the expression whose types do not fit.",
+            "prs": [1048, 1078, 1106, 1113]
           },
           {
             "text": "A collapsed step's card starts with its filter, written as `when <filter>:`. A long filter is cut short and shows whole on hover.",
@@ -205,6 +209,10 @@
           {
             "text": "A Splunk HEC destination with `endpoint` set to `event` sends a record's `_raw` as the event and its other fields as indexed fields, nested ones under dotted names. `_time`, `host`, `source` and `sourcetype` set those as before. It sent the whole record as the event, as JSON, with no indexed fields. A record with no `_raw`, or a blank one, is sent as the event `{}` with its fields.",
             "prs": [1089]
+          },
+          {
+            "text": "A Splunk HEC destination refuses a `zoneUrls` address that includes `/services/collector`, as it refuses such a `url`. A worker in that zone sent every request to a path with `/services/collector` in it twice.",
+            "prs": [1103]
           },
           {
             "text": "A Kafka destination stays within its memory: the `bufferBytes` it sets, or its share of the worker's memory when it sets none. Before, it could hold up to about twice what it counted while its broker had not yet answered. One that sets `bufferBytes` now has fewer records waiting on the broker at a time, so a distant broker may need a larger `bufferBytes` to keep its throughput.",
