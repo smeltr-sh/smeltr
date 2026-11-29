@@ -121,8 +121,8 @@ struct Queue {
     /// What one sender the destination spawns holds, when its account pays for them. See
     /// [`Egress::charging_senders`].
     sender_bytes: OnceLock<usize>,
-    /// What the senders the destination spawned past those it started with hold, of the queue's account, while it
-    /// lives.
+    /// What the senders that the destination spawned beyond those it started with hold of the queue's account. Each
+    /// holds its part for as long as it lives.
     senders: Mutex<Option<MemoryGrant>>,
     /// What the destination holds beyond the rows the queue counts ([`crate::io::Lender`]): the copies of rows it
     /// keeps until they are acknowledged.
@@ -188,7 +188,7 @@ impl Queue {
     /// that says so. `TooLarge` is a delivery unit its account could never hold, in the queue's own bytes.
     fn try_take(&self, bytes: usize) -> Result<Option<MemoryGrant>, TooLarge> {
         let memory = self.memory();
-        // The senders hold theirs for good, so it is never there for a delivery unit.
+        // The senders hold theirs for as long as the queue runs, so that room is never there for a delivery unit.
         let largest = memory.account.largest().saturating_sub(held(&self.senders)) / memory.charge;
         if bytes > largest {
             return Err(TooLarge { bytes, most: largest });
@@ -224,8 +224,8 @@ impl Queue {
         memory.account.most().saturating_sub(self.destination_held()) / memory.charge
     }
 
-    /// What the destination and its senders hold of the queue's account: its copies count only when it does not lend
-    /// from an account of its own.
+    /// What the destination and its senders hold of the queue's account: the destination's copies count only when it
+    /// does not lend from an account of its own.
     fn destination_held(&self) -> usize {
         let copies = match self.lending.get() {
             Some(_) => 0,
@@ -1468,8 +1468,8 @@ mod tests {
         assert_eq!(bank.lent(), 20, "the rest of the bank is the other's");
     }
 
-    /// A queue's share is an equal part of what the bank lends among the queues that borrow. It paces the budget; a
-    /// take is decided by room alone.
+    /// A queue's share is its reserve and an equal part of what the bank lends among the queues that borrow. It paces
+    /// the budget; a take is decided by room alone.
     #[test]
     fn a_queues_share_is_an_equal_part_of_what_the_bank_lends_among_those_that_borrow() {
         let bank = MemoryBank::new(20);
@@ -1617,8 +1617,8 @@ mod tests {
         );
     }
 
-    /// The senders hold theirs for as long as the queue runs, so a unit too large beside them is too large for good,
-    /// and a unit that fits beside them still fits.
+    /// The senders hold theirs for as long as the queue runs, so a delivery unit too large beside them is too large
+    /// for good, and one that fits beside them still fits.
     #[test]
     fn a_unit_larger_than_its_account_holds_beside_its_senders_is_too_large() {
         let bank = MemoryBank::new(4 + 16);

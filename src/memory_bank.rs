@@ -14,15 +14,15 @@
 //! └─ MemoryGrant per payload         its account's reserve first, then the bank
 //! ```
 //!
-//! Its rules:
+//! The rules:
 //!
 //! 1. A reserve is its account's alone, and the bank lends the rest.
 //! 2. A grant takes its account's reserve first, then borrows.
 //! 3. One grant at a time grows into its account's reserve: the reserve's turn. So a payload of up to the reserve
 //!    always finishes, whatever its account's other grants hold.
 //! 4. One grant at a time grows past its account's reserve: the bank's turn. Every other grant that grows waits
-//!    holding at most its reserve, so the grant with the turn can grow as far as its account may hold.
-//! 5. A grant that could never fit, more than its reserve and all the bank lends, is [`TooLarge`].
+//!    holding at most its account's reserve, so the grant with the turn can grow as far as its account may hold.
+//! 5. A grant of more than its account's reserve and all the bank lends could never fit, and is [`TooLarge`].
 //!
 //! A grant taken whole holds no turn. It holds what it took until it is dropped.
 
@@ -75,8 +75,8 @@ impl BankState {
         capacity.saturating_sub(self.reserved)
     }
 
-    /// An equal part of what the bank lends among `account` and the others that borrow.
-    fn share(&self, account: u64, capacity: usize) -> usize {
+    /// What the bank lends, split equally among `account` and the others that borrow.
+    fn equal_part(&self, account: u64, capacity: usize) -> usize {
         let borrowers = (self.accounts.iter())
             .filter(|&(&a, s)| a == account || s.borrowed > 0)
             .count();
@@ -188,11 +188,11 @@ impl MemoryAccount {
         }
     }
 
-    /// Its reserve and an equal part of what the bank lends among the accounts that borrow: what pacing holds a queue
-    /// to, so queues on one bank leave each other room. A hint: no take is held to it.
+    /// Its share: its reserve and an equal part of what the bank lends among the accounts that borrow. Pacing holds a
+    /// queue to it, so queues on one bank leave each other room. A hint: no take is held to it.
     pub(crate) fn most(&self) -> usize {
         let state = self.bank.state.lock();
-        self.reserve + state.share(self.id, self.bank.capacity)
+        self.reserve + state.equal_part(self.id, self.bank.capacity)
     }
 
     /// The most one grant of it could ever hold: its reserve and all the bank lends. Growing past it is
@@ -471,7 +471,7 @@ mod tests {
     }
 
     /// Rule 4: one grant at a time grows past its account's reserve. Every other one waits holding at most its
-    /// reserve, so the grant with the turn grows as far as its account may hold.
+    /// account's reserve, so the grant with the turn grows as far as its account may hold.
     #[test]
     fn one_grant_at_a_time_grows_past_its_accounts_reserve() {
         let bank = MemoryBank::new(120);
@@ -492,7 +492,7 @@ mod tests {
         assert!(second.try_grow(1).unwrap(), "the turn was let go");
     }
 
-    /// Rule 5: a grant that could never fit is too large.
+    /// Rule 5: a grant of more than its account's reserve and all the bank lends could never fit, and is too large.
     #[test]
     fn a_grant_that_could_never_fit_is_too_large() {
         let bank = MemoryBank::new(100);
@@ -513,7 +513,7 @@ mod tests {
         assert!(c.try_take(1).unwrap().is_none(), "so what fits waits for the reserve");
     }
 
-    /// A grant taken whole holds no turn: with room, it never waits on one.
+    /// A grant taken whole holds no turn and waits on none: it takes all it needs at once, or nothing.
     #[test]
     fn a_grant_taken_whole_holds_no_turn() {
         let bank = MemoryBank::new(100);
