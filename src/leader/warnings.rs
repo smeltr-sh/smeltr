@@ -322,12 +322,13 @@ pub(crate) fn as_metrics(warnings: &[Warning]) -> String {
     crate::metrics::exposition::render(samples)
 }
 
-/// What a fact on the clock is: an issue, by its condition, or one sender's reading below normal, which dates that
-/// sender's part in its source's issue and is no issue of its own.
+/// What a fact on the clock is: an issue, by its condition, or a part of one that is no issue of its own and dates
+/// its issue's warning: one sender's reading below normal, or one failing test.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Fact {
     Issue(Condition),
     SenderRowsBelow,
+    TestFailing,
 }
 
 impl From<Condition> for Fact {
@@ -342,13 +343,17 @@ impl Fact {
         match self {
             Fact::Issue(condition) => condition.name(),
             Fact::SenderRowsBelow => "sender_rows_below",
+            Fact::TestFailing => "deploy_fails_tests",
         }
     }
 
     /// The fact the store keeps under `name`, if this build has one.
     pub(crate) fn from_name(name: &str) -> Option<Fact> {
-        if name == Fact::SenderRowsBelow.name() {
-            return Some(Fact::SenderRowsBelow);
+        if let Some(part) = [Fact::SenderRowsBelow, Fact::TestFailing]
+            .into_iter()
+            .find(|f| f.name() == name)
+        {
+            return Some(part);
         }
         Condition::ALL
             .iter()
@@ -1303,7 +1308,7 @@ pub(crate) fn deploy_facts(checks: &Findings, registry: &crate::leader::registry
             .map(|(group, f)| breaks_schemas_key(group, &f.pipeline)),
     );
     if checks.tests_pending() {
-        out.extend(registry.facts_of(Condition::DeployFailsTests));
+        out.extend(registry.facts_of(Fact::TestFailing));
     }
     out
 }
@@ -1319,10 +1324,9 @@ fn breaks_schemas_key(group: &str, pipeline: &str) -> FactKey {
 }
 
 /// Keyed by test alone, so a deploy that leaves it failing carries on the same clock. A pipeline's warning is dated
-/// from its first failing test and is an issue of its own, so the log says when each test began to fail and when
-/// the pipeline did.
+/// from its first failing test.
 fn fails_tests_key(scope: &str, test: &str) -> FactKey {
-    FactKey::new(Condition::DeployFailsTests, scoped_subject(scope, test))
+    FactKey::new(Fact::TestFailing, scoped_subject(scope, test))
 }
 
 /// Every worker whose supervisor has named a commit it is not running, read from that worker's freshest row.
@@ -7185,11 +7189,22 @@ mod tests {
             .iter()
             .copied()
             .map(Fact::Issue)
-            .chain([Fact::SenderRowsBelow]);
+            .chain([Fact::SenderRowsBelow, Fact::TestFailing]);
         for fact in facts {
             assert_eq!(Fact::from_name(fact.name()), Some(fact));
         }
         assert_eq!(Fact::from_name("source_blocked"), None);
+    }
+
+    /// A failing test's clock is its own, apart from the issue of the pipeline it tests, even where the test and a
+    /// pipeline share an id; and the log says only the pipeline's issue.
+    #[test]
+    fn a_failing_tests_clock_is_apart_from_its_pipelines_issue() {
+        let test = fails_tests_key("edge", "orders");
+        let pipeline = FactKey::new(Condition::DeployFailsTests, scoped_subject("edge", "orders"));
+        assert_ne!(test, pipeline);
+        assert!(test.logged().is_none());
+        assert!(pipeline.logged().is_some());
     }
 
     /// One sender's reading below normal is no issue, so the log says nothing of it; its source's issue is said.

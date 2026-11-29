@@ -594,7 +594,6 @@ pub(crate) const STEPS: &[&str] = &[
          ('source_rows_above', 'sourceRowsAbove'),
          ('group_not_deployed', 'groupNotDeployed'),
          ('deploy_does_not_load', 'deployDoesNotLoad'),
-         ('deploy_fails_tests', 'deployFailsTests'),
          ('deploy_breaks_schemas', 'deployBreaksSchemas');
      DELETE FROM fact_clock WHERE EXISTS (
          SELECT 1 FROM renamed r JOIN fact_clock o ON o.entry = r.old
@@ -3174,8 +3173,8 @@ mod tests {
                      ('sender_rows_below', 'x', 3000, NULL);
                  INSERT INTO fact_history (entry, subject, started_ms, ended_ms, reason) VALUES
                      ('destination_refusing', 'd', 100, 200, NULL),
-                     ('deploy_fails_tests', 't', 300, 400, NULL),
-                     ('deployFailsTests', 't', 300, 450, NULL);",
+                     ('deploy_breaks_schemas', 't', 300, 400, NULL),
+                     ('deployBreaksSchemas', 't', 300, 450, NULL);",
             )
             .unwrap();
         }
@@ -3197,7 +3196,7 @@ mod tests {
             spans.iter().map(|s| (s.started_ms, s.ended_ms)).collect::<Vec<_>>()
         };
         assert_eq!(ended("destinationRefusing", "d"), [(100, Some(200))]);
-        assert_eq!(ended("deployFailsTests", "t"), [(300, Some(400))]);
+        assert_eq!(ended("deployBreaksSchemas", "t"), [(300, Some(400))]);
         assert!(!super::super::steps::is_additive(STEPS[18]), "a rename is breaking");
         drop(store);
         cleanup(&path);

@@ -141,7 +141,7 @@ impl FactKey {
     pub(crate) fn logged(&self) -> Option<super::warnings::LoggedIssue<'_>> {
         match self.fact {
             Fact::Issue(condition) => Some(super::warnings::logged_issue(condition, &self.subject)),
-            Fact::SenderRowsBelow => None,
+            Fact::SenderRowsBelow | Fact::TestFailing => None,
         }
     }
 
