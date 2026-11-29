@@ -864,8 +864,8 @@ fn a_read_names_the_schema_its_last_payload_that_read_was_read_with() {
 #[test]
 fn an_avro_codec_counts_once_for_each_encoder() {
     use crate::io::files::FileFormat;
-    let record = crate::io::parquet::Schema::new(&DataType::Struct(vec![("a".into(), DataType::Str)], false)).unwrap();
-    let format = super::container::AvroFormat::new(vec![record], crate::io::settings::Compression::Zstd(3)).unwrap();
+    let record = DataType::Struct(vec![("a".into(), DataType::Str)], false);
+    let format = super::container::AvroFormat::new(&[&record], crate::io::settings::Compression::Zstd(3)).unwrap();
     let codecs = format.codec_bytes();
     assert_eq!(codecs.file, 0);
     assert_eq!(

@@ -457,7 +457,7 @@ fn write_value_or_null(col: &Column, ty: &DataType, row: usize, depth: usize, ou
 }
 
 /// `bytes` as a JSON string: base64 ([`BytesForm`]), quoted. The base64 alphabet needs no escape.
-fn write_base64_string(bytes: &[u8], out: &mut Vec<u8>) {
+pub(crate) fn write_base64_string(bytes: &[u8], out: &mut Vec<u8>) {
     out.push(b'"');
     BytesForm::Base64.write(bytes, out);
     out.push(b'"');

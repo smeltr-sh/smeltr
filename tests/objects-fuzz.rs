@@ -665,7 +665,22 @@ fn row_prefix(rng: &mut Rng, cov: &mut Reached) -> (Option<String>, bool) {
     }
 }
 
-/// A batch of `rows` rows for `c`, numbered from `first`. Parquet rows are cut from `plan` over their records.
+/// `plan`'s rows over `texts`, as transform writes them for a destination writing `payload`, a row format, each of route 0.
+fn payloads(plan: &smeltr::plan::compile::Plan, texts: &[&str], payload: &Payload) -> Vec<OwnedRecord> {
+    let mut env = harness::Env::new();
+    let mut batch = harness::raw_batch(plan, texts, &mut env.pool);
+    let rows = env.run_payloads(plan, &mut batch, payload);
+    batch.reclaim(&mut env.pool);
+    (rows.into_iter())
+        .map(|row| OwnedRecord {
+            record_of: Some(smeltr::io::RecordOf::Route(0)),
+            ..row
+        })
+        .collect()
+}
+
+/// A batch of `rows` rows for `c`, numbered from `first`. Parquet, Avro and CSV rows are made by `plan` from their
+/// records.
 fn rows_for(
     rng: &mut Rng,
     cov: &mut Reached,
@@ -680,20 +695,34 @@ fn rows_for(
             let plan = plan.expect("a plan for Parquet, Avro and CSV");
             let drawn_records: Vec<(String, String, String)> = (0..rows).map(|i| record_text(rng, first + i)).collect();
             let refs: Vec<&str> = drawn_records.iter().map(|(_, body, _)| body.as_str()).collect();
-            let chunk = harness::cut(plan, &refs);
+            // Parquet's rows are their places in a chunk; Avro's and CSV's are each row as transform writes it.
+            let mut written = match format {
+                ObjectFormat::Avro => Some(payloads(plan, &refs, &Payload::Avro)),
+                ObjectFormat::Csv => Some(payloads(plan, &refs, &Payload::Csv)),
+                _ => None,
+            }
+            .map(Vec::into_iter);
+            let chunk = written.is_none().then(|| harness::cut(plan, &refs));
             drawn
                 .drain(..)
                 .enumerate()
                 .map(|(i, (prefix, placed))| Sent {
-                    row: OwnedRecord {
-                        payload: Payload::Record,
-                        placement: prefix.clone(),
-                        record_of: Some(smeltr::io::RecordOf::Route(0)),
-                        columns: Some(smeltr::io::parquet::Columns {
-                            chunk: chunk.clone(),
-                            row: i as u32,
-                        }),
-                        ..OwnedRecord::default()
+                    row: match (&mut written, &chunk) {
+                        (Some(written), _) => OwnedRecord {
+                            placement: prefix.clone(),
+                            ..written.next().expect("a row for each record")
+                        },
+                        (None, Some(chunk)) => OwnedRecord {
+                            payload: Payload::Record,
+                            placement: prefix.clone(),
+                            record_of: Some(smeltr::io::RecordOf::Route(0)),
+                            columns: Some(smeltr::io::parquet::Columns {
+                                chunk: chunk.clone(),
+                                row: i as u32,
+                            }),
+                            ..OwnedRecord::default()
+                        },
+                        (None, None) => unreachable!("a chunk where no row is written"),
                     },
                     prefix,
                     // The columns as the reader prints them, CSV's cells all quoted (`csv_rows`).

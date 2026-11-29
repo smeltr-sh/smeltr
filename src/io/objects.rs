@@ -280,31 +280,29 @@ fn format(
     config: &ObjectsDestinationConfig,
     records: Option<&Records>,
 ) -> Result<(Arc<dyn FileFormat>, Option<PartOf>), String> {
-    Ok(match &config.format {
-        format if format.writes_columns() => {
-            let mut types: Vec<&DataType> = Vec::new();
-            let mut part_of = HashMap::new();
-            for (&of, record) in records.into_iter().flatten() {
-                // Records of one record type share its files.
-                let at = types.iter().position(|t| *t == record).unwrap_or_else(|| {
-                    types.push(record);
-                    types.len() - 1
-                });
-                part_of.insert(of, at);
-            }
+    // Records of one record type share its files.
+    let mut types: Vec<&DataType> = Vec::new();
+    let mut part_of = HashMap::new();
+    for (&of, record) in records.into_iter().flatten() {
+        let at = types.iter().position(|t| *t == record).unwrap_or_else(|| {
+            types.push(record);
+            types.len() - 1
+        });
+        part_of.insert(of, at);
+    }
+    let format: Arc<dyn FileFormat> = match &config.format {
+        ObjectFormat::Avro => Arc::new(AvroFormat::new(&types, config.compression)?),
+        ObjectFormat::Csv => Arc::new(CsvFormat::new(&types, config.compression)?),
+        ObjectFormat::Parquet { native_variants } => {
             let mut schemas = types.into_iter().map(Schema::new).collect::<Result<Vec<_>, _>>()?;
-            if let ObjectFormat::Parquet { native_variants: true } = config.format {
+            if *native_variants {
                 schemas = schemas.into_iter().map(Schema::with_native_variants).collect();
             }
-            let format: Arc<dyn FileFormat> = match config.format {
-                ObjectFormat::Avro => Arc::new(AvroFormat::new(schemas, config.compression)?),
-                ObjectFormat::Csv => Arc::new(CsvFormat::new(schemas, config.compression)),
-                _ => Arc::new(ParquetFormat::new(schemas, config.compression.into())),
-            };
-            (format, Some(part_of))
+            Arc::new(ParquetFormat::new(schemas, config.compression.into()))
         }
-        lines => (Arc::new(LineFormat::new(lines.clone(), config.compression)), None),
-    })
+        lines => return Ok((Arc::new(LineFormat::new(lines.clone(), config.compression)), None)),
+    };
+    Ok((format, Some(part_of)))
 }
 
 /// A row's partition: the prefix its file goes under, and for Parquet, Avro and CSV its record's part.

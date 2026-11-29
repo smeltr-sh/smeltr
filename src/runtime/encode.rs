@@ -10,9 +10,8 @@ use crate::core::error::{ErrorSink, ExceptionKind, Read};
 use crate::core::id::DestId;
 use crate::core::time::DateTime;
 use crate::format::record::RecordView;
-use crate::io::avro::row::RowSchema;
 use crate::io::parquet::{self, Chunk, Columns};
-use crate::io::{RecordOf, SourceRecord};
+use crate::io::{RecordOf, RowSchemas, SourceRecord};
 use crate::metrics::MetricsHandle;
 use crate::plan::compile::Plan;
 use crate::plan::config::{Answer, Payload};
@@ -169,17 +168,17 @@ impl Arrived<'_> {
     }
 
     /// Row `row` in the form `payload` names: the record as it arrived, the document a pipeline with no steps would
-    /// write for it, one of that document's fields, or the record in a format with its own fields. `avro` is the
-    /// schema of the row's record, where `payload` is Avro. `Err` says why there is none: a field the record does not
+    /// write for it, one of that document's fields, or the record in a format with its own fields. `schemas` is the
+    /// route's `RowSchemas`, which Avro and CSV write with. `Err` says why there is none: a field the record does not
     /// have, or a record its format cannot hold.
-    pub(crate) fn form(&self, payload: &Payload, row: usize, avro: Option<&RowSchema>) -> Result<Vec<u8>, String> {
+    pub(crate) fn form(&self, payload: &Payload, row: usize, schemas: Option<&RowSchemas>) -> Result<Vec<u8>, String> {
         let form = match (payload, self.decoded) {
             (Payload::Bytes { field }, _) => self.bytes(row, field),
             (_, None) => None,
             (Payload::Record, Some(decoded)) => Some(decoded.record_json(self.meta, row)),
             (Payload::Text { field }, Some(decoded)) => decoded.record_text(self.meta, row, field),
-            (Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro, Some(decoded)) => {
-                return decoded.record_fields(self.meta, row, payload, avro);
+            (Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro | Payload::Csv, Some(decoded)) => {
+                return decoded.record_fields(self.meta, row, payload, schemas);
             }
         };
         form.ok_or_else(|| crate::io::no_form(payload))
@@ -242,15 +241,15 @@ pub(crate) struct RouteTap {
 }
 
 /// What each destination writes of a row, and each record type (`CompiledTopology::records`): as columns for those
-/// that write Parquet, and as an Avro schema for those that write Avro, which is a row format.
+/// that write Parquet, and as row schemas (`RowSchemas`) for those that write Avro or CSV, which are row formats.
 #[derive(Default)]
 pub(crate) struct Columnar {
     /// The destinations that write columns.
     dests: HashSet<DestId>,
     /// By whose record type it is.
     schemas: HashMap<RecordOf, parquet::Schema>,
-    /// By whose record type it is, for those that reach a destination writing Avro.
-    avro: HashMap<RecordOf, Arc<RowSchema>>,
+    /// By whose record type it is, for those that reach a destination writing Avro or CSV.
+    rows: HashMap<RecordOf, Arc<RowSchemas>>,
 }
 
 /// `Columnar` for one record type.
@@ -259,8 +258,8 @@ pub(crate) struct RouteColumns<'a> {
     dests: &'a HashSet<DestId>,
     /// `None` where no record was made for the route: no destination it reaches writes columns.
     pub(crate) schema: Option<&'a parquet::Schema>,
-    /// The route's record as Avro, where a destination it reaches writes Avro and Avro can write the record.
-    pub(crate) avro: Option<&'a Arc<RowSchema>>,
+    /// The route's row schemas, where a destination it reaches writes Avro or CSV.
+    pub(crate) rows: Option<&'a Arc<RowSchemas>>,
     /// What each destination writes.
     topology: &'a CompiledTopology,
     /// `CompiledTopology::text_fields`: what a row's `texts` hold, in this order.
@@ -270,19 +269,25 @@ pub(crate) struct RouteColumns<'a> {
 impl Columnar {
     pub(crate) fn of(topology: &CompiledTopology) -> Columnar {
         let mut schemas = HashMap::new();
-        let mut avro = HashMap::new();
         let mut records = HashMap::new();
-        let writes_avro = |dest: &DestId| topology.payload(*dest) == Payload::Avro;
-        for (_, routes) in topology.records.iter().filter(|(dest, _)| writes_avro(dest)) {
+        let writes_rows = |dest: &DestId| matches!(topology.payload(*dest), Payload::Avro | Payload::Csv);
+        // By whose record type it is, the record type and each row format a destination writes it in.
+        let mut row_formats: HashMap<RecordOf, (&DataType, Vec<Payload>)> = HashMap::new();
+        for (dest, routes) in topology.records.iter().filter(|(dest, _)| writes_rows(dest)) {
+            let payload = topology.payload(*dest);
             for (&of, record) in routes {
-                // A record Avro cannot write fails the bundle's compile. One built by hand is refused row by row.
-                if let Ok(schema) = RowSchema::of(record) {
-                    avro.entry(of).or_insert_with(|| Arc::new(schema));
+                let (_, payloads) = row_formats.entry(of).or_insert((record, Vec::new()));
+                if !payloads.contains(&payload) {
+                    payloads.push(payload.clone());
                 }
             }
         }
+        // A record Avro or CSV cannot write fails the bundle's compile. One built by hand is refused row by row.
+        let rows = (row_formats.into_iter())
+            .map(|(of, (record, payloads))| (of, Arc::new(RowSchemas::of(record, &payloads))))
+            .collect();
         for (&of, record) in (topology.records.iter())
-            .filter(|(dest, _)| !writes_avro(dest))
+            .filter(|(dest, _)| !writes_rows(dest))
             .flat_map(|(_, routes)| routes)
         {
             // A route has one record type, the pipeline's, and a source one, its own: every destination takes the chunk
@@ -316,9 +321,9 @@ impl Columnar {
             })
             .collect();
         Columnar {
-            dests: topology.records.keys().filter(|d| !writes_avro(d)).copied().collect(),
+            dests: topology.records.keys().filter(|d| !writes_rows(d)).copied().collect(),
             schemas,
-            avro,
+            rows,
         }
     }
 
@@ -333,7 +338,7 @@ impl Columnar {
         RouteColumns {
             dests: &self.dests,
             schema: self.schemas.get(&of),
-            avro: self.avro.get(&of),
+            rows: self.rows.get(&of),
             topology,
             fields,
         }
@@ -349,8 +354,8 @@ pub(crate) struct Reads {
     text: bool,
     /// Each payload of a format with its own fields, once.
     fields: Vec<Payload>,
-    /// The route's record as Avro, which `Payload::Avro` is written with.
-    pub(crate) avro: Option<Arc<RowSchema>>,
+    /// The route's row schemas, which `Payload::Avro` and `Payload::Csv` are written with.
+    pub(crate) rows: Option<Arc<RowSchemas>>,
 }
 
 impl RouteColumns<'_> {
@@ -363,18 +368,19 @@ impl RouteColumns<'_> {
                 Payload::Record => json = true,
                 Payload::Text { .. } => text = true,
                 Payload::Bytes { .. } => {}
-                p @ (Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro) => {
+                p @ (Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro | Payload::Csv) => {
                     if !fields.contains(&p) {
                         fields.push(p);
                     }
                 }
             }
         }
+        let writes_rows = fields.iter().any(|p| matches!(p, Payload::Avro | Payload::Csv));
         Reads {
             json,
             columns,
             text,
-            avro: fields.contains(&Payload::Avro).then(|| self.avro.cloned()).flatten(),
+            rows: writes_rows.then(|| self.rows.cloned()).flatten(),
             fields,
         }
     }
@@ -572,7 +578,7 @@ pub(crate) fn run_and_encode(
         out.fields = (reads.fields.iter())
             .map(|p| {
                 let encoded =
-                    crate::io::encode_fields(p, encoder.row_value(row), reads.avro.as_deref(), now.as_micros());
+                    crate::io::encode_fields(p, encoder.row_value(row), reads.rows.as_deref(), now.as_micros());
                 (p.clone(), encoded.expect("a format with its own fields"))
             })
             .collect();
@@ -772,7 +778,7 @@ impl Placed {
                         columns: false,
                         text: false,
                         fields: Vec::new(),
-                        avro: None,
+                        rows: None,
                     },
                 },
                 // A destination whose `id_field` names nothing this pipeline produces is not an error: the same

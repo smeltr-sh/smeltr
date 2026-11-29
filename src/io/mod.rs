@@ -1188,28 +1188,55 @@ impl OwnedRecord {
 pub(crate) fn no_form(payload: &Payload) -> String {
     match payload {
         Payload::Text { field } => format!("it has no {field} to write as text"),
-        Payload::Record | Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro => {
+        Payload::Record | Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro | Payload::Csv => {
             "it carries no record".to_string()
         }
         Payload::Bytes { field } => format!("it has no {field} to write as bytes"),
     }
 }
 
+/// A route's record type as each row format that writes it needs it: Avro's schema, CSV's cells.
+#[derive(Debug, Default)]
+pub(crate) struct RowSchemas {
+    /// `None` where no destination on the route writes Avro; Err says why Avro cannot write the record.
+    avro: Option<Result<avro::row::RowSchema, String>>,
+    /// `None` where no destination on the route writes CSV; Err says why CSV cannot write the record.
+    csv: Option<Result<csv::CsvSchema, String>>,
+}
+
+impl RowSchemas {
+    /// `record` as each of `payloads` that writes with it needs it.
+    pub(crate) fn of(record: &DataType, payloads: &[Payload]) -> RowSchemas {
+        RowSchemas {
+            avro: payloads
+                .contains(&Payload::Avro)
+                .then(|| avro::row::RowSchema::of(record)),
+            csv: payloads.contains(&Payload::Csv).then(|| csv::CsvSchema::of(record)),
+        }
+    }
+}
+
 /// `record` encoded as `payload`, a format with its own fields, or why its destination could never send it. `None`
-/// for a payload of another kind. `avro` is the record's route's schema, which Avro writes with (`Columnar`); `None`
-/// where Avro cannot write that record. A time read with no year takes it from `now`.
+/// for a payload of another kind. `schemas` is the route's `RowSchemas`, which Avro and CSV write with (`Columnar`). A
+/// time in text with no year takes its year from `now`.
 pub(crate) fn encode_fields(
     payload: &Payload,
     record: crate::format::row_value::RowValue,
-    avro: Option<&avro::row::RowSchema>,
+    schemas: Option<&RowSchemas>,
     now: i64,
 ) -> Option<Result<Vec<u8>, String>> {
     match payload {
         Payload::Otlp { signal } => Some(otlp::export::payload(*signal, record)),
         Payload::RemoteWrite => Some(remote_write::payload(record)),
-        Payload::Avro => Some(match avro {
-            Some(schema) => schema.write(record, now),
+        Payload::Avro => Some(match schemas.and_then(|s| s.avro.as_ref()) {
+            Some(Ok(schema)) => schema.write(record, now),
+            Some(Err(why)) => Err(why.clone()),
             None => Err("this row's record type cannot be written as Avro".to_string()),
+        }),
+        Payload::Csv => Some(match schemas.and_then(|s| s.csv.as_ref()) {
+            Some(Ok(schema)) => schema.write(record, now),
+            Some(Err(why)) => Err(why.clone()),
+            None => Err("this row's record type cannot be written as CSV".to_string()),
         }),
         Payload::Record | Payload::Text { .. } | Payload::Bytes { .. } => None,
     }

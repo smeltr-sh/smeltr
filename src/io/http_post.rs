@@ -161,13 +161,15 @@ fn content_type(config: &HttpDestinationConfig) -> &'static str {
         (RequestBody::JsonArray, _) | (RequestBody::Single, Payload::Record) => "application/json",
         (RequestBody::Lines, Payload::Record) => "application/x-ndjson",
         (_, Payload::Text { .. }) => "text/plain; charset=utf-8",
-        (RequestBody::Single, Payload::Bytes { .. } | Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro) => {
-            "application/octet-stream"
-        }
+        (
+            RequestBody::Single,
+            Payload::Bytes { .. } | Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro | Payload::Csv,
+        ) => "application/octet-stream",
         // Base64 lines.
-        (RequestBody::Lines, Payload::Bytes { .. } | Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro) => {
-            "text/plain"
-        }
+        (
+            RequestBody::Lines,
+            Payload::Bytes { .. } | Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro | Payload::Csv,
+        ) => "text/plain",
     }
 }
 
@@ -193,7 +195,7 @@ impl Protocol for Post {
         let bytes = match (&row.payload, self.shape) {
             (Payload::Record, _) => row.value.trim_ascii().to_vec(),
             (
-                Payload::Bytes { .. } | Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro,
+                Payload::Bytes { .. } | Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro | Payload::Csv,
                 RequestBody::JsonArray,
             ) => {
                 let mut out = Vec::with_capacity(row.value.len() * 4 / 3 + 6);
@@ -203,7 +205,7 @@ impl Protocol for Post {
                 out
             }
             (
-                Payload::Bytes { .. } | Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro,
+                Payload::Bytes { .. } | Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro | Payload::Csv,
                 RequestBody::Lines,
             ) => BytesForm::Base64.text(&row.value).into_bytes(),
             (Payload::Text { .. }, RequestBody::JsonArray) => {
