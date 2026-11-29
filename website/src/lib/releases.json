@@ -14,7 +14,9 @@
           "Alerts and dashboards that match `4294967295` in the `function` label of `smeltr_rows_errored_total`: an exception raised while decoding a payload, before any step runs, now has the label `decode`. Match `decode` instead.",
           "Samples and locked tests saved before 1.4.0: 1.4.0 cannot read them. The Samples page lists each such sample as a file it cannot read, and the Tests page leaves each such test out. Capture each sample and lock each test again after you upgrade.",
           "Object, Delta and Iceberg destinations at zstd 20 to 22 (NDJSON, JSON, text or bytes files), or zstd Parquet with very many columns: at the default `bufferBytes` they are refused, because the buffer must now hold twice what one file's compression uses. Saving such a configuration is refused, and after the upgrade a worker refuses one already saved, so it runs nothing until it is fixed. Raise `bufferBytes` before you upgrade, or use zstd 19 or lower.",
-          "Rolling a leader back to 1.3: once 1.4.0 has opened the leader's `registry.db`, a 1.3 leader refuses to start with it. Before you upgrade, stop the leader and copy `registry.db` from its data directory. To roll back, put that copy back; what the registry recorded since the upgrade is lost."
+          "Rolling a leader back to 1.3: once 1.4.0 has opened the leader's `registry.db`, a 1.3 leader refuses to start with it. Before you upgrade, stop the leader and copy `registry.db` from its data directory. To roll back, put that copy back; what the registry recorded since the upgrade is lost.",
+          "HTTP receivers and HTTP API sources with `records` set to `array`, and Okta sources: a request's body, an answer or an Okta page is now one record, where each element of its array was one. Add a step that reads it with `json` and splits it with `unroll`. `records` and `recordsAt` are removed.",
+          "HTTP receivers and HTTP API sources with `records` set to `lines`: when the config loads, `framing` set to `lines` takes its place, and a blank line is now a record, as in every other source that reads lines. To drop blank lines, add a step `if (_raw == \"\") drop();`."
         ]
       },
       {
@@ -34,7 +36,8 @@
           "A file or HTTP destination writing text one record per line keeps each record on one line, with newlines escaped or refused, as it already did for bytes.",
           "A Prometheus destination sends several requests at once, as many as its starting concurrency to begin with, and adapts from there. Its requests can now arrive out of order, so turn on the store's out-of-order window, or it may refuse a sample older than its series' newest.",
           "An Elasticsearch receiver takes every `index` and `create` document as sent, including one that is not a JSON object, where it refused those.",
-          "OTLP and Prometheus remote_write destinations take `zoneUrls`, an address per zone, as Elasticsearch, Splunk HEC and HTTP destinations do. A worker in a listed zone sends there instead of `url`."
+          "OTLP and Prometheus remote_write destinations take `zoneUrls`, an address per zone, as Elasticsearch, Splunk HEC and HTTP destinations do. A worker in a listed zone sends there instead of `url`.",
+          "The HTTP receiver and HTTP API source take `framing`, like the other sources that read bytes, such as `lines` for one record per line. Without it, a request's body or an answer is one record, which a pipeline reads with `json` and splits with `unroll`."
         ]
       },
       {
