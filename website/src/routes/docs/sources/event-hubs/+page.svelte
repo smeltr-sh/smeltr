@@ -44,7 +44,7 @@
   <ProductScreenshot
     source="event-hubs-source-form"
     height={2100}
-    crop={{ x: 608, y: 379, width: 1664, height: 1344 }}
+    crop={{ x: 608, y: 272, width: 1664, height: 1556 }}
     alt="The Azure Event Hubs form on the Sources page: id entra-logs, namespace acme-logs, event hub insights-logs-signinlogs, consumer group smeltr."
     caption="The same source in the Sources page's add dialog, before you pick a connection string."
   />
