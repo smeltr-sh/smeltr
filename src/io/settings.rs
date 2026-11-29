@@ -315,31 +315,10 @@ pub struct DestinationConfig {
     /// How long one batch may take to deliver, its acknowledgement included, before it is a stall. For a destination
     /// that writes files, how long one store or catalog call may take, and one commit of its files.
     pub stall_after: std::time::Duration,
-    /// The destination's `bufferBytes`: all it holds of what it has not yet delivered, queued and sent but
-    /// unacknowledged. A Kafka destination holds it in two queues ([`DestinationConfig::queue_bytes`]).
+    /// The destination's `bufferBytes`: its egress queue's budget and reserve. A batch holds part of it from its
+    /// acceptance by the queue until the destination acknowledges it, together with what sending it holds. So it also
+    /// bounds what is sent and unacknowledged, and the reader depth in front of it (`worker::deploy::reader_depth`).
     pub buffer_bytes: usize,
-}
-
-impl DestinationConfig {
-    /// Bytes egress may hold for this destination before a reader pushing to it waits: the egress queue's budget,
-    /// which a batch holds from acceptance until the destination acknowledges it. So it also bounds what is sent and
-    /// unacknowledged, and so bounds the reader depth in front of it (`worker::deploy::reader_depth`).
-    ///
-    /// For a destination that sends requests that is the whole of `buffer_bytes`: the senders hold the same bytes the
-    /// queue counts. A Kafka destination holds a batch twice, once in egress and once in librdkafka's own queue, so its
-    /// `buffer_bytes` is split between the two and this is egress's half.
-    pub fn queue_bytes(&self) -> usize {
-        match self.kind {
-            DestinationKind::Kafka(_) => self.buffer_bytes / 2,
-            _ => self.buffer_bytes,
-        }
-    }
-
-    /// A Kafka destination's producer's share of `buffer_bytes`: its queue's bound (`queue.buffering.max.kbytes`),
-    /// and what its batches are sized from at deployment.
-    pub(crate) fn producer_bytes(&self) -> usize {
-        self.buffer_bytes - self.queue_bytes()
-    }
 }
 
 /// The most requests a destination that sends them may have outstanding at once: as many whole requests of
@@ -778,9 +757,18 @@ pub enum RequestBody {
     Single,
 }
 
-/// The record each route writes to one destination (`plan::dictionary::record_type`), by its index in
-/// `CompiledTopology::routes`. `None` is the record no pipeline ran on, `{_raw: str}`.
-pub type Records = HashMap<Option<u32>, crate::core::column::DataType>;
+/// Whose record type a record has: the route whose pipeline made it, or, for a record no pipeline ran on, the source
+/// that gave it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum RecordOf {
+    /// By its index in `CompiledTopology::routes`.
+    Route(u32),
+    Source(SourceId),
+}
+
+/// The record types one destination writes (`plan::dictionary::record_type` for a route, `source_record_type` for
+/// a source).
+pub type Records = HashMap<RecordOf, crate::core::column::DataType>;
 
 /// Where an object store destination writes, and how. A file stays open across batches, one per prefix (and per
 /// record, for Parquet), named for a random id, until `file_interval` or `max_object_bytes`.
@@ -1580,37 +1568,5 @@ mod tests {
             vec![DestId::new(1), DestId::new(2), DestId::new(3)]
         );
         assert_eq!(dlq_chain(&named, DestId::new(2)), Vec::<DestId>::new());
-    }
-
-    /// A Kafka destination holds a batch twice: in the egress queue and in librdkafka's own. Its `bufferBytes` is split
-    /// between the two, so one worker holds no more than the admin set.
-    #[test]
-    fn a_kafka_destinations_two_queues_add_up_to_its_buffer_bytes() {
-        // Odd, so two shares each rounded down fall one byte short.
-        let k = KafkaDestinationConfig {
-            payload: crate::plan::config::Payload::Record,
-            compression: Compression::None,
-            acks: Acks::All,
-            brokers: "k:9092".into(),
-            default_topic: "t".into(),
-            service: crate::io::settings::KafkaService::Kafka,
-            props: KafkaProps {
-                literal: Vec::new(),
-                credentials: Vec::new(),
-            },
-            avro: None,
-        };
-        let d = DestinationConfig {
-            id: DestId::new(0),
-            name: "d".into(),
-            kind: DestinationKind::Kafka(k),
-            on_reject: Answer::Block,
-            tls: None,
-            stall_after: std::time::Duration::from_secs(30),
-            buffer_bytes: 200_000_001,
-        };
-        let (queue, producer) = (d.queue_bytes(), d.producer_bytes());
-        assert_eq!(queue + producer, 200_000_001);
-        assert!(queue > 0 && producer > 0, "queue {queue}, producer {producer}");
     }
 }

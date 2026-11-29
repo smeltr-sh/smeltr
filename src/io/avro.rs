@@ -39,7 +39,7 @@ use crate::core::column::DataType;
 use crate::core::variant::{self, Encoded};
 use crate::io::IoError;
 use crate::io::secrets::HeldSecrets;
-use crate::io::settings::{AvroRead, Records, SchemaRegistry, Tls};
+use crate::io::settings::{AvroRead, RecordOf, Records, SchemaRegistry, Tls};
 use crate::io::values::{self, Value};
 
 /// The byte a framed payload starts with.
@@ -842,20 +842,21 @@ fn type_of(arrow: &Arrow, name: &str, taken: &mut Vec<String>) -> Result<serde_j
     })
 }
 
-/// How a Kafka destination frames the rows transform wrote as Avro (`row`): the registry it registers each route's
-/// schema with, and the id each schema took under each topic.
+/// How a Kafka destination frames the rows transform wrote as Avro (`row`): the registry it registers each record
+/// type's schema with, and the id each schema took under each topic.
 pub(crate) struct AvroWriter {
     registry: Registry,
     /// Each distinct schema's text, as it is registered.
     texts: Vec<String>,
-    /// By route, its record's place in `texts`, or why Avro cannot write it.
-    routes: HashMap<Option<u32>, Result<usize, String>>,
+    /// By whose record type it is: its schema's place in `texts`, or why Avro cannot write it.
+    routes: HashMap<RecordOf, Result<usize, String>>,
     /// By place in `texts` and topic: the id, or why the registry refused it there.
     ids: HashMap<(usize, String), Result<SchemaId, String>>,
 }
 
 impl AvroWriter {
-    /// A writer for the routes' record types (`CompiledTopology::records`), registering with `config`'s registry.
+    /// A writer for the record types the destination writes (`CompiledTopology::records`), registering with `config`'s
+    /// registry.
     pub(crate) fn new(
         config: &SchemaRegistry,
         tls: Option<&Tls>,
@@ -864,15 +865,15 @@ impl AvroWriter {
     ) -> Result<AvroWriter, IoError> {
         let mut texts: Vec<String> = Vec::new();
         let routes = (records.into_iter().flatten())
-            .map(|(&route, record)| {
+            .map(|(&of, record)| {
                 let place = row::RowSchema::of(record).map(|schema| {
-                    // Routes whose record types make one schema share its registration.
+                    // Record types that make one schema share its registration.
                     (texts.iter().position(|t| t == schema.text())).unwrap_or_else(|| {
                         texts.push(schema.text().to_string());
                         texts.len() - 1
                     })
                 });
-                (route, place)
+                (of, place)
             })
             .collect();
         Ok(AvroWriter {
@@ -883,10 +884,10 @@ impl AvroWriter {
         })
     }
 
-    /// Makes sure `route`'s schema is registered for `topic`. Err is a registry that may answer later; a refusal is
-    /// kept, and every row of that schema to that topic is refused for it.
-    pub(crate) fn register(&mut self, topic: &str, route: Option<u32>) -> Result<(), IoError> {
-        let Some(Ok(at)) = self.routes.get(&route) else {
+    /// Makes sure the schema of the record type `of` is registered for `topic`. Err is a registry that may answer
+    /// later; a refusal is kept, and every row of that schema to that topic is refused for it.
+    pub(crate) fn register(&mut self, topic: &str, of: Option<RecordOf>) -> Result<(), IoError> {
+        let Some(Ok(at)) = of.and_then(|of| self.routes.get(&of)) else {
             // A record type Avro cannot write is refused row by row, in `framed`.
             return Ok(());
         };
@@ -904,13 +905,13 @@ impl AvroWriter {
         Ok(())
     }
 
-    /// `value`, a row of `route` in Avro's binary encoding, framed for `topic` once `register` has registered the
-    /// route's schema there. Err is why the row is refused.
-    pub(crate) fn framed(&self, topic: &str, route: Option<u32>, value: &[u8]) -> Result<Vec<u8>, String> {
-        let at = match self.routes.get(&route) {
+    /// `value`, a row of the record type `of` in Avro's binary encoding, framed for `topic` once `register` has
+    /// registered that type's schema there. Err is why the row is refused.
+    pub(crate) fn framed(&self, topic: &str, of: Option<RecordOf>, value: &[u8]) -> Result<Vec<u8>, String> {
+        let at = match of.and_then(|of| self.routes.get(&of)) {
             Some(Ok(at)) => *at,
             Some(Err(why)) => return Err(why.clone()),
-            None => return Err("the route's record type cannot be written as Avro".to_string()),
+            None => return Err("this row's record type cannot be written as Avro".to_string()),
         };
         match self.ids.get(&(at, topic.to_string())) {
             Some(Ok(id)) => Ok(frame(*id, value)),

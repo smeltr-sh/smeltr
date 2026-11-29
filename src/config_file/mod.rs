@@ -45,7 +45,7 @@ use std::sync::Arc;
 use crate::core::column::DataType;
 use crate::core::error::ExceptionKind;
 use crate::core::id::{DestId, FunctionId};
-use crate::io::settings::{Compression, DestinationKind, Records};
+use crate::io::settings::{Compression, DestinationKind, RecordOf, Records};
 use crate::plan::config::{Answer, CompileError, PipelineConfig};
 use crate::topology::{CompiledTopology, TopologyConfig};
 
@@ -474,9 +474,9 @@ impl LoadedSystem {
             })
             .collect();
         let mut records: HashMap<DestId, Records> = HashMap::new();
-        let mut write = |dests: Vec<DestId>, route: Option<u32>, record: &DataType| {
+        let mut write = |dests: Vec<DestId>, of: RecordOf, record: &DataType| {
             for dest in dests.into_iter().filter(|d| parquet.iter().any(|p| p.id == *d)) {
-                records.entry(dest).or_default().insert(route, record.clone());
+                records.entry(dest).or_default().insert(of, record.clone());
             }
         };
         for (r, route) in compiled.routes.iter().enumerate() {
@@ -484,19 +484,23 @@ impl LoadedSystem {
                 continue; // `compile_topology` already reported this
             };
             let record = crate::plan::dictionary::record_type(plan, &route.on_exception.tag_field);
-            write(compiled.written_by(route), Some(r as u32), &record);
+            write(compiled.written_by(route), RecordOf::Route(r as u32), &record);
         }
-        // The group's answers deliver a row no pipeline ran on as `{_raw: str}` (`runtime::encode::Arrived::form`).
-        let unrouted = [ExceptionKind::Unmatched, ExceptionKind::Unprocessable]
+        // The group's answers deliver a record no pipeline ran on with its source's record type
+        // (`runtime::encode::Arrived::form`).
+        let unrouted: Vec<DestId> = [ExceptionKind::Unmatched, ExceptionKind::Unprocessable]
             .iter()
             .flat_map(|k| compiled.on_exception.answer(k).targets())
             .copied()
             .collect();
-        write(
-            compiled.with_dlqs(unrouted),
-            None,
-            &DataType::Struct(vec![("_raw".to_string(), DataType::Str)], false),
-        );
+        for source in &self.topology.sources {
+            let record = crate::plan::dictionary::source_record_type(&source.meta());
+            write(
+                compiled.with_dlqs(unrouted.clone()),
+                RecordOf::Source(source.id),
+                &record,
+            );
+        }
         let errors = parquet
             .iter()
             .flat_map(|d| {

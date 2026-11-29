@@ -502,7 +502,7 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> Broken {
             Broken::Field(Some("url"))
         }
         "stallAfterSecs" => {
-            set("stallAfterSecs", json!(rng.pick(&[0, 121, 3600])));
+            set("stallAfterSecs", json!(rng.pick(&[0, 3601, 86_400])));
             Broken::Field(Some("stallAfterSecs"))
         }
         "maxRequestBytes" => {

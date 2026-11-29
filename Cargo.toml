@@ -306,11 +306,6 @@ path = "tests/connector-speed.rs"
 test = false
 
 [[test]]
-name = "flush-cost"
-path = "tests/flush-cost.rs"
-test = false
-
-[[test]]
 name = "record-cost"
 path = "tests/record-cost.rs"
 test = false

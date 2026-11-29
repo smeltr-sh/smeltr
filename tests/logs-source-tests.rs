@@ -7,15 +7,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::harness::fake::FakeDestination;
-use crate::harness::tick::TickDriver;
+use crate::harness::tick::{Target, TickDriver};
 use smeltr::core::buffer::MemoryBudget;
 use smeltr::core::id::{DestId, FunctionId, SourceId};
 use smeltr::io::logs::{LogsSource, LogsSourceConfig};
 use smeltr::io::settings::SourceMetas;
 use smeltr::metrics::{Metrics, MetricsHandle};
-use smeltr::plan::config::{Answer, FunctionConfig, FunctionKind, PipelineConfig, Step};
+use smeltr::plan::config::{FunctionConfig, FunctionKind, PipelineConfig, Step};
 use smeltr::plan::fields::SourceMeta;
-use smeltr::runtime::DestinationTarget;
 use smeltr::topology::{DeliverRule, RouteConfig, compile_topology_with};
 
 fn code(id: u32, body: &str) -> Step {
@@ -76,13 +75,7 @@ fn a_worker_around_a_logs_source_ships_this_process_s_own_logs_as_json_rows() {
         MetricsHandle::new(registry.clone(), "t0"),
     );
     let dest = FakeDestination::new();
-    w.add_destination(DestinationTarget {
-        id: DestId::new(0),
-        name: "0".to_string(),
-        destination: Box::new(dest.clone()),
-        on_reject: Answer::Block,
-        placement: Some(smeltr::plan::fields::Placement::Topic),
-    });
+    w.add_destination(Target::named(DestId::new(0), "0", dest.clone()));
 
     // The drain thread is what fills the queue, so poll for it rather than race it.
     let began = Instant::now();

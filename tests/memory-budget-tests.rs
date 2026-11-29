@@ -6,14 +6,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::harness::fake::{FakeDestination, FakeSource};
-use crate::harness::tick::TickDriver;
+use crate::harness::tick::{Target, TickDriver};
 use smeltr::core::buffer::MemoryBudget;
 use smeltr::core::error::ExceptionKind;
 use smeltr::core::id::{DestId, SourceId};
 use smeltr::io::SourceRecord;
 use smeltr::metrics::{MetricValue, Metrics, MetricsHandle};
 use smeltr::plan::config::{Answer, Payload, PipelineConfig, Step};
-use smeltr::runtime::DestinationTarget;
 use smeltr::topology::{DeliverRule, RouteConfig, compile_topology};
 
 use crate::harness;
@@ -62,14 +61,8 @@ fn record(raw: &str, offset: i64) -> SourceRecord {
     }
 }
 
-fn target(id: DestId, dest: &FakeDestination) -> DestinationTarget {
-    DestinationTarget {
-        id,
-        name: id.to_string(),
-        destination: Box::new(dest.clone()),
-        on_reject: Answer::Drop,
-        placement: Some(smeltr::plan::fields::Placement::Topic),
-    }
+fn target(id: DestId, dest: &FakeDestination) -> Target {
+    Target::named(id, &id.to_string(), dest.clone()).answering(Answer::Drop)
 }
 
 fn worker(
@@ -121,10 +114,14 @@ fn catch_all(pipeline_id: usize) -> RouteConfig {
     }
 }
 
-/// A poll big enough to hand the whole fixture over in one batch.
+/// A poll big enough to hand the whole fixture over in one batch, then every batch acknowledged and committed, or the
+/// reader blocked.
 fn tick(w: &mut TickDriver) -> usize {
-    w.tick(4000, 256 * 1024 * 1024, Duration::from_millis(50))
-        .expect("the pipeline delivers")
+    let rows = w
+        .tick(4000, 256 * 1024 * 1024, Duration::from_millis(50))
+        .expect("the pipeline delivers");
+    w.settle().expect("the destinations acknowledge");
+    rows
 }
 
 /// One record whose array fans out far enough to exceed a small budget.
@@ -322,6 +319,7 @@ fn a_record_that_will_not_fit_alone_under_block_holds_its_batch() {
 
     for _ in 0..3 {
         let _ = w.tick(4000, 256 * 1024 * 1024, Duration::from_millis(50));
+        w.settle().expect("the destinations acknowledge");
     }
     assert!(src.committed().is_empty(), "nothing commits past a held batch");
     assert!(src.is_blocked(), "and the source says why it stopped");

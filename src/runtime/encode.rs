@@ -11,7 +11,7 @@ use crate::core::id::DestId;
 use crate::core::time::DateTime;
 use crate::format::record::RecordView;
 use crate::io::parquet::{self, Chunk, Columns};
-use crate::io::{RowSchemas, SourceRecord};
+use crate::io::{RecordOf, RowSchemas, SourceRecord};
 use crate::metrics::MetricsHandle;
 use crate::plan::compile::Plan;
 use crate::plan::config::{Answer, Payload};
@@ -240,19 +240,19 @@ pub(crate) struct RouteTap {
     pub(crate) room: usize,
 }
 
-/// What each destination writes of a row, and each route's record (`CompiledTopology::records`): as columns for those
+/// What each destination writes of a row, and each record type (`CompiledTopology::records`): as columns for those
 /// that write Parquet, and as row schemas (`RowSchemas`) for those that write Avro or CSV, which are row formats.
 #[derive(Default)]
 pub(crate) struct Columnar {
     /// The destinations that write columns.
     dests: HashSet<DestId>,
-    /// By route, `None` for the rows no pipeline ran on.
-    schemas: HashMap<Option<u32>, parquet::Schema>,
-    /// By route, for the routes that reach a destination writing Avro or CSV.
-    rows: HashMap<Option<u32>, Arc<RowSchemas>>,
+    /// By whose record type it is.
+    schemas: HashMap<RecordOf, parquet::Schema>,
+    /// By whose record type it is, for those that reach a destination writing Avro or CSV.
+    rows: HashMap<RecordOf, Arc<RowSchemas>>,
 }
 
-/// `Columnar` for one route.
+/// `Columnar` for one record type.
 #[derive(Clone, Copy)]
 pub(crate) struct RouteColumns<'a> {
     dests: &'a HashSet<DestId>,
@@ -271,12 +271,12 @@ impl Columnar {
         let mut schemas = HashMap::new();
         let mut records = HashMap::new();
         let writes_rows = |dest: &DestId| matches!(topology.payload(*dest), Payload::Avro | Payload::Csv);
-        // By route, its record and each row format a destination on it writes.
-        let mut row_formats: HashMap<Option<u32>, (&DataType, Vec<Payload>)> = HashMap::new();
+        // By whose record type it is, the record type and each row format a destination writes it in.
+        let mut row_formats: HashMap<RecordOf, (&DataType, Vec<Payload>)> = HashMap::new();
         for (dest, routes) in topology.records.iter().filter(|(dest, _)| writes_rows(dest)) {
             let payload = topology.payload(*dest);
-            for (&route, record) in routes {
-                let (_, payloads) = row_formats.entry(route).or_insert((record, Vec::new()));
+            for (&of, record) in routes {
+                let (_, payloads) = row_formats.entry(of).or_insert((record, Vec::new()));
                 if !payloads.contains(&payload) {
                     payloads.push(payload.clone());
                 }
@@ -284,35 +284,35 @@ impl Columnar {
         }
         // A record Avro or CSV cannot write fails the bundle's compile. One built by hand is refused row by row.
         let rows = (row_formats.into_iter())
-            .map(|(route, (record, payloads))| (route, Arc::new(RowSchemas::of(record, &payloads))))
+            .map(|(of, (record, payloads))| (of, Arc::new(RowSchemas::of(record, &payloads))))
             .collect();
-        for (&route, record) in (topology.records.iter())
+        for (&of, record) in (topology.records.iter())
             .filter(|(dest, _)| !writes_rows(dest))
             .flat_map(|(_, routes)| routes)
         {
-            // A route has one record, the pipeline's, and every destination on it takes the chunk cut to that record.
-            // A table destination checks each row against a schema built from its own record (`io::files`), which
-            // only holds if the two are one.
+            // A route has one record type, the pipeline's, and a source one, its own: every destination takes the chunk
+            // cut to it. A table destination checks each row against a schema built from its own record (`io::files`),
+            // which holds only if that record and the chunk's are the same.
             debug_assert!(
-                records.insert(route, record).is_none_or(|first| first == record),
-                "route {route:?} writes two records"
+                records.insert(of, record).is_none_or(|first| first == record),
+                "{of:?} has two record types"
             );
             // A record Parquet cannot hold fails the bundle's compile. One built by hand cuts no columns, and its rows
             // are refused where they are delivered.
             if let Ok(schema) = parquet::Schema::new(record) {
-                schemas.entry(route).or_insert(schema);
+                schemas.entry(of).or_insert(schema);
             }
         }
-        // A chunk carries its variants' own bytes only for a route on which a destination may read them.
-        let native: HashSet<Option<u32>> = (topology.records.iter())
+        // A chunk carries its variants' own bytes only for a record type a destination may read them in.
+        let native: HashSet<RecordOf> = (topology.records.iter())
             .filter(|(dest, _)| topology.native_variants.contains(dest))
             .flat_map(|(_, records)| records.keys().copied())
             .collect();
         let schemas = (schemas.into_iter())
-            .map(|(route, s)| {
+            .map(|(of, s)| {
                 (
-                    route,
-                    if native.contains(&route) {
+                    of,
+                    if native.contains(&of) {
                         s
                     } else {
                         s.without_variant_bytes()
@@ -327,17 +327,18 @@ impl Columnar {
         }
     }
 
-    /// For `route`, with what `topology` says each destination writes and `fields`, its `text_fields`.
+    /// `Columnar` for the record type `of`, given what `topology` says each destination writes and `fields`, the
+    /// `text_fields`.
     pub(crate) fn route<'a>(
         &'a self,
-        route: Option<u32>,
+        of: RecordOf,
         topology: &'a CompiledTopology,
         fields: &'a [String],
     ) -> RouteColumns<'a> {
         RouteColumns {
             dests: &self.dests,
-            schema: self.schemas.get(&route),
-            rows: self.rows.get(&route),
+            schema: self.schemas.get(&of),
+            rows: self.rows.get(&of),
             topology,
             fields,
         }
