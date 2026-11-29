@@ -20,6 +20,7 @@ pub mod avro;
 mod batch_wait;
 pub(crate) mod client_credentials;
 mod columns;
+pub(crate) use columns::str_column;
 pub use columns::{DecodedBatch, Noted};
 pub mod connections;
 mod csv;

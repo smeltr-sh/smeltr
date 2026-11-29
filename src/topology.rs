@@ -738,8 +738,10 @@ mod tests {
         let mut pool = BufferPool::new();
         let mut errors = ErrorSink::new();
         let mut batch = Batch::new(&layout, records.len(), 0);
-        let texts = vec![""; records.len()];
-        meta.ingest(&mut batch, records, &texts, None, None, &mut pool);
+        let raw = meta
+            .raw_record()
+            .then(|| crate::io::str_column(&mut pool, records.iter().map(|_| Some(&b""[..]))));
+        meta.ingest(&mut batch, records, raw, None, None, &mut pool);
         let mut live = Column::alloc(&mut pool, &DataType::Bool, records.len());
         bits::fill_valid(live.bool_mut().unwrap().values, records.len());
         batch.put(SLOT_LIVE, live, &mut pool);
