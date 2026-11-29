@@ -398,7 +398,10 @@ impl DestinationKind {
                 (&mut c.url, &mut c.zone_urls)
             }
             DestinationKind::SplunkHec(c) => (&mut c.url, &mut c.zone_urls),
-            DestinationKind::Http(c) => (&mut c.url, &mut c.zone_urls),
+            DestinationKind::Http(c) | DestinationKind::Otlp(OtlpDestinationConfig { http: c, .. }) => {
+                (&mut c.url, &mut c.zone_urls)
+            }
+            DestinationKind::Prometheus(c) => (&mut c.url, &mut c.zone_urls),
             _ => return,
         };
         take_zone(url, zone_urls, zone);
@@ -417,7 +420,7 @@ impl DestinationKind {
                 | ObjectFormat::Parquet { .. }
                 | ObjectFormat::Avro
                 | ObjectFormat::Csv => Payload::Record,
-                ObjectFormat::Text { field } => Payload::Text { field: field.clone() },
+                ObjectFormat::Text { field, .. } => Payload::Text { field: field.clone() },
                 ObjectFormat::Bytes { field, .. } => Payload::Bytes { field: field.clone() },
             },
             DestinationKind::Prometheus(_)
@@ -757,6 +760,8 @@ pub struct HttpDestinationConfig {
     pub body: RequestBody,
     /// What each row is: the record, one field's text, or the source's bytes.
     pub payload: Payload,
+    /// What is done with a text row holding a line break under [`RequestBody::Lines`]: it is escaped or refused.
+    pub newlines: Newlines,
     /// `None` or `Gzip`; load refuses the others.
     pub compression: Compression,
     /// Headers sent on every request, by name, with their committed values.
@@ -823,6 +828,9 @@ pub enum EntraSignIn {
 pub struct PrometheusDestinationConfig {
     /// The whole address each request is POSTed to: a store's remote_write endpoint.
     pub url: String,
+    /// Zone -> the address a worker in that zone sends to instead of `url`. Emptied at deploy, once the worker has
+    /// taken its own zone's (`DestinationKind::take_zone`).
+    pub zone_urls: std::collections::BTreeMap<String, String>,
     /// The version of remote_write each request is sent in.
     pub version: RemoteWriteVersion,
     /// Headers sent on every request, by name, with their committed values.
@@ -1469,7 +1477,10 @@ pub enum ObjectFormat {
     /// One JSON array of the rows.
     Json,
     /// One field's text per line.
-    Text { field: std::sync::Arc<str> },
+    Text {
+        field: std::sync::Arc<str>,
+        newlines: Newlines,
+    },
     /// One Parquet file, its columns the record of the route whose rows it holds (`CompiledTopology::records`). With
     /// `native_variants`, a variant is Parquet's variant rather than JSON text (`parquet::Schema::with_native_variants`).
     Parquet { native_variants: bool },
@@ -1502,7 +1513,7 @@ impl ObjectFormat {
     }
 }
 
-/// What a `Bytes` object does with a row whose bytes hold a line break.
+/// What a row written as one line does when its text or bytes hold a line break.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Newlines {
     /// `\` becomes `\\`, a newline `\n` and a carriage return `\r`. `Framing::EscapedLines` reverses it.

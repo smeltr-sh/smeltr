@@ -142,6 +142,18 @@ describe('the batched and single choices', () => {
     expect(h).toEqual(http({ body: 'jsonArray', format: 'bytes' }));
   });
 
+  it('keeps newlines only while text goes as lines', () => {
+    const lines = () => http({ format: 'text', newlines: 'refuse' });
+    const h = lines();
+    setBatched(h, 'text');
+    expect(h).toEqual(lines());
+    setBatched(h, 'textArray');
+    expect(h).toEqual(http({ body: 'jsonArray', format: 'text' }));
+    const single = lines();
+    setSingle(single, true);
+    expect(single).toEqual(http({ body: 'single', format: 'text' }));
+  });
+
   it('batches bytes as base64 lines or a JSON array, keeping their field', () => {
     const h = http({ format: 'bytes', field: 'payload' });
     setBatched(h, 'bytesArray');
