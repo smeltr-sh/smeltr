@@ -68,9 +68,10 @@ impl DestinationSpec for DeltaDestinationDto {
         check_http_delivery(
             &HttpDelivery {
                 id,
-                url: access.endpoint.as_deref().unwrap_or(S3_ENDPOINT),
-                url_field: "endpoint",
-                zone_urls: None,
+                address: Addressed::One {
+                    field: "endpoint",
+                    url: access.endpoint.as_deref().unwrap_or(S3_ENDPOINT),
+                },
                 request_field: "maxObjectBytes",
                 tls,
                 // A file's parts, not requests: checked below.
@@ -127,20 +128,20 @@ impl DestinationSpec for DeltaDestinationDto {
         check_file_interval(*file_interval_secs, &what, "committed", errors);
     }
 
-    fn to_kind(&self, of: &str) -> DestinationKind {
+    fn to_kind(&self) -> DestinationKind {
         let Self {
             unknown: _,
             location,
             unity_catalog,
             partition_by,
             access,
-            tls,
+            tls: _,
             compression,
             compression_level,
             in_flight,
             max_object_bytes,
-            buffer_bytes,
-            stall_after_secs,
+            buffer_bytes: _,
+            stall_after_secs: _,
             file_interval_secs,
         } = self;
         DestinationKind::Delta(DeltaDestinationConfig {
@@ -155,11 +156,8 @@ impl DestinationSpec for DeltaDestinationDto {
             partition_by: partition_by.clone(),
             storage: to_s3_access(access),
             compression: compression.to_plan(*compression_level, Compressor::Parquet),
-            tls: to_tls(tls, of, Side::Client),
             in_flight: in_flight.0,
             max_object_bytes: max_object_bytes.0,
-            buffer_bytes: buffer_bytes.map_or(BufferBytes::OBJECT_DEFAULT, |b| b.0),
-            stall_after: std::time::Duration::from_secs(stall_after_secs.0),
             file_interval: std::time::Duration::from_secs(file_interval_secs.0),
         })
     }
@@ -195,5 +193,13 @@ impl DestinationSpec for DeltaDestinationDto {
 
     fn states_buffer(&self) -> bool {
         self.buffer_bytes.is_some()
+    }
+
+    fn stall_after(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.stall_after_secs.0)
+    }
+
+    fn buffer_bytes(&self) -> usize {
+        self.buffer_bytes.map_or(BufferBytes::OBJECT_DEFAULT, |b| b.0)
     }
 }

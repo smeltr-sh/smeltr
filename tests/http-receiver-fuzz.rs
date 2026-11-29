@@ -16,11 +16,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
+use smeltr::format::encoding::Encoding;
 use smeltr::io::framing::Framing;
 use smeltr::io::settings::{ConnectionLimits, HttpReceiverConfig, Receiver};
 use smeltr::io::{Source, SourceRecord};
 use smeltr::plan::fields::SourceMeta;
 
+use crate::harness::check_decoded;
 use crate::harness::docker::{Container, Hook, Scratch, container_logs, share};
 use crate::harness::fuzz::{self, Coverage, Rng};
 use crate::harness::receiver::{self, Answer, Pki, Presents, Request, Tls, commit};
@@ -36,6 +38,7 @@ struct Settings {
     /// The path it takes requests at, as saved and as a sender writes it in a request.
     path: (&'static str, &'static str),
     framing: Framing,
+    encoding: Encoding,
 }
 
 /// The limits a receiver is given, by the bound each is below.
@@ -74,10 +77,12 @@ fn random_settings(rng: &mut Rng, ipv6: bool) -> Settings {
         max_request_bytes: receiver::random_limit(rng, 11),
         path: *rng.pick(PATHS),
         framing,
+        encoding: *rng.pick(&[Encoding::Auto, Encoding::None, Encoding::Fixed(encoding_rs::UTF_8)]),
     }
 }
 
-fn open(settings: &Settings, pki: &Pki, limits: ConnectionLimits) -> Box<dyn Source> {
+/// Opens the receiver `settings` describe, and returns it with what its records carry.
+fn open(settings: &Settings, pki: &Pki, limits: ConnectionLimits) -> (Box<dyn Source>, SourceMeta) {
     let http = Receiver::Http(HttpReceiverConfig {
         path: settings.path.0.to_string(),
         framing: settings.framing.clone(),
@@ -92,8 +97,10 @@ fn open(settings: &Settings, pki: &Pki, limits: ConnectionLimits) -> Box<dyn Sou
     {
         let (mut config, secrets) =
             receiver::configured(http, *listen, *tls, tokens, "sender", *max_request_bytes, pki);
-        config.connections = limits;
-        receiver::opened(config, &secrets)
+        receiver::receiver_of(&mut config).connections = limits;
+        config.encoding = settings.encoding;
+        let meta = config.meta();
+        (receiver::opened(config, &secrets), meta)
     }
 }
 
@@ -634,6 +641,7 @@ fn every_setting_answers_random_requests_and_cuts_their_records() {
             .chain(RECEIVER_LIMITS.iter().map(|(_, name)| name.to_string()))
             .chain(PATHS.iter().map(|(_, sent)| format!("path {sent}")))
             .chain(["framing Object", "framing Lines"].map(String::from))
+            .chain(["encoding Auto", "encoding None", "encoding Fixed"].map(String::from))
             .chain(ROUTES.iter().map(|(method, route)| format!("{method} {route}")))
             .chain(
                 (Tls::ALL.into_iter().filter(|tls| tls.checks_sender())).flat_map(|tls| {
@@ -664,6 +672,11 @@ fn every_setting_answers_random_requests_and_cuts_their_records() {
         cov.reach(format!("tls {:?}", settings.tls));
         cov.reach(format!("tokens {}", settings.tokens.len()));
         cov.reach(format!("path {}", settings.path.1));
+        cov.reach(match settings.encoding {
+            Encoding::Auto => "encoding Auto",
+            Encoding::None => "encoding None",
+            Encoding::Fixed(_) => "encoding Fixed",
+        });
         cov.reach(format!("framing {:?}", settings.framing));
         let limit = RECEIVER_LIMITS
             .iter()
@@ -672,7 +685,7 @@ fn every_setting_answers_random_requests_and_cuts_their_records() {
         cov.reach(limit.1);
         let (limits, limited) = receiver::random_connection_limits(&mut rng);
         cov.reach(limited);
-        let mut source = open(&settings, &pki, limits);
+        let (mut source, meta) = open(&settings, &pki, limits);
         let sent: Vec<Sent> = (0..12).map(|_| random_request(&mut rng, &settings)).collect();
         let sending = Arc::new(sent);
         let (connect, tls) = (settings.connect, settings.tls);
@@ -693,11 +706,13 @@ fn every_setting_answers_random_requests_and_cuts_their_records() {
             }
             let batch = source.poll_batch(10_000, 1 << 26, Duration::from_millis(10)).unwrap();
             commit(&mut source, &batch);
+            check_decoded(&batch, &meta, settings.encoding)?;
             records.extend(read_back(&batch, &remote)?);
         }
         let answers = sender.join().unwrap();
         let batch = source.poll_batch(10_000, 1 << 26, Duration::from_millis(50)).unwrap();
         commit(&mut source, &batch);
+        check_decoded(&batch, &meta, settings.encoding)?;
         records.extend(read_back(&batch, &remote)?);
 
         let mut expected_records = Vec::new();
@@ -876,7 +891,7 @@ fn live_fluent_bit_delivers_every_line_once_under_random_configurations() {
             "Fluent Bit under {:?}, listening on {} at {:?} cutting {:?}, told {told:?}",
             settings.tls, settings.listen, settings.path.0, settings.framing
         );
-        let mut source = open(&settings, &pki, ConnectionLimits::default());
+        let (mut source, meta) = open(&settings, &pki, ConnectionLimits::default());
 
         let scratch = Scratch(std::env::temp_dir().join(format!("smeltr-http-fuzz-{}-{seed}", std::process::id())));
         let dir = &scratch.0;
@@ -912,6 +927,7 @@ fn live_fluent_bit_delivers_every_line_once_under_random_configurations() {
         let mut arrived: BTreeMap<String, usize> = BTreeMap::new();
         let deadline = Instant::now() + Duration::from_secs(90);
         let take = |batch: &[SourceRecord]| {
+            check_decoded(batch, &meta, settings.encoding).map_err(|why| format!("{what}: {why}"))?;
             for record in read_back(batch, &remote).map_err(|why| format!("{what}: {why}"))? {
                 for line in lines_of(&record).map_err(|why| format!("{what}: {why}"))? {
                     if !lines.contains(&line) {

@@ -7,6 +7,7 @@ pub mod config_file;
 pub mod core;
 mod cpu_cache;
 pub mod crypto;
+mod disk;
 pub mod embedded;
 pub mod enrollment_code;
 pub mod expr;

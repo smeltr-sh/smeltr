@@ -15,7 +15,7 @@ use aws_lc_rs::hmac;
 use aws_lc_rs::rand::SecureRandom;
 
 use super::auth;
-use super::private_file;
+use crate::disk::{self, Readers, write_whole};
 
 #[derive(Debug)]
 pub struct KeyError(pub String);
@@ -155,7 +155,7 @@ pub fn load(path: &Path) -> Result<Option<EncryptionKey>, KeyError> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(KeyError(format!("{}: {e}", path.display()))),
     };
-    private_file::check(path, "the secrets encryption key").map_err(KeyError)?;
+    disk::check_private(path, "the secrets encryption key").map_err(KeyError)?;
     key_from(material.trim(), path).map(Some)
 }
 
@@ -175,11 +175,11 @@ pub fn load_or_create(path: &Path) -> Result<EncryptionKey, KeyError> {
 /// an operator is looking.
 fn create(path: &Path) -> Result<EncryptionKey, KeyError> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        private_file::create_dir(parent).map_err(|e| KeyError(format!("{}: {e}", parent.display())))?;
+        disk::create_private_dir(parent).map_err(|e| KeyError(format!("{}: {e}", parent.display())))?;
     }
     let material = auth::generate_secret();
     // Renamed into place whole: every store reads the key from disk, and one reading it half written would fail.
-    private_file::replace(path, material.as_bytes()).map_err(|e| KeyError(format!("{}: {e}", path.display())))?;
+    write_whole(path, material.as_bytes(), Readers::Owner).map_err(|e| KeyError(format!("{}: {e}", path.display())))?;
     tracing::info!(
         name: "key_created", target: "secrets",
         path = %path.display(),
@@ -333,7 +333,7 @@ mod tests {
     #[test]
     fn a_file_that_is_not_a_key_refuses() {
         let path = temp_path("not-a-key");
-        private_file::create_dir(path.parent().expect("a parent")).expect("create the directory");
+        disk::create_private_dir(path.parent().expect("a parent")).expect("create the directory");
         fs::write(&path, "not hex").expect("write the file");
         assert!(load(&path).is_err());
     }

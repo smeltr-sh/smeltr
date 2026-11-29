@@ -66,14 +66,13 @@ fn source(url: String, follow_links: bool) -> Box<dyn Source> {
             }),
             sign_in: None,
         })),
-        tls: None,
         poll_interval: Duration::from_secs(3600),
     });
     let mut secrets = HeldSecrets::default();
     secrets.set_stored([("api".to_string(), 1, "k3y".to_string())]);
     let registry = std::sync::Arc::new(smeltr::metrics::Metrics::new());
     let subjects = std::sync::Arc::new(smeltr::metrics::Subjects::default());
-    build_source(&kind, &registry, &subjects, &secrets, None).expect("opens")
+    build_source(&crate::harness::source(kind), &registry, &subjects, &secrets, None).expect("opens")
 }
 
 /// The headers and the credential go on every request; a poll follows the next link, and its records carry the page
@@ -168,14 +167,13 @@ fn okta(org: String) -> Box<dyn Source> {
             }),
             start: ListStart::Everything,
         }),
-        tls: None,
         poll_interval: Duration::from_secs(3600),
     });
     let mut secrets = HeldSecrets::default();
     secrets.set_stored([("okta".to_string(), 1, "00tok".to_string())]);
     let registry = std::sync::Arc::new(smeltr::metrics::Metrics::new());
     let subjects = std::sync::Arc::new(smeltr::metrics::Subjects::default());
-    build_source(&kind, &registry, &subjects, &secrets, None).expect("opens")
+    build_source(&crate::harness::source(kind), &registry, &subjects, &secrets, None).expect("opens")
 }
 
 /// Okta is asked in its own order with the token, its next links are followed until a page holds nothing new, and
@@ -507,14 +505,13 @@ fn an_okta_service_app_signs_in_with_dpop_and_replaces_a_refused_token() {
             },
             start: ListStart::Everything,
         }),
-        tls: None,
         poll_interval: Duration::from_secs(3600),
     });
     let mut secrets = HeldSecrets::default();
     secrets.set_stored([("okta-key".to_string(), 1, pem)]);
     let registry = std::sync::Arc::new(smeltr::metrics::Metrics::new());
     let subjects = std::sync::Arc::new(smeltr::metrics::Subjects::default());
-    let mut s = build_source(&kind, &registry, &subjects, &secrets, None).expect("opens");
+    let mut s = build_source(&crate::harness::source(kind), &registry, &subjects, &secrets, None).expect("opens");
 
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     let mut records = Vec::new();
@@ -567,14 +564,13 @@ fn a_refused_service_app_says_what_to_check_of_its_keys() {
             },
             start: ListStart::Everything,
         }),
-        tls: None,
         poll_interval: Duration::from_secs(3600),
     });
     let mut secrets = HeldSecrets::default();
     secrets.set_stored([("okta-key".to_string(), 1, pem)]);
     let registry = std::sync::Arc::new(smeltr::metrics::Metrics::new());
     let subjects = std::sync::Arc::new(smeltr::metrics::Subjects::default());
-    let mut s = build_source(&kind, &registry, &subjects, &secrets, None).expect("opens");
+    let mut s = build_source(&crate::harness::source(kind), &registry, &subjects, &secrets, None).expect("opens");
     s.poll_batch(100, 1 << 20, Duration::from_millis(200)).unwrap();
     served.join().unwrap();
     let error = s.connection_error().unwrap();
@@ -604,7 +600,6 @@ fn signed_in(
             since: None,
             sign_in: Some(sign_in),
         })),
-        tls: None,
         poll_interval,
     });
     let mut secrets = HeldSecrets::default();
@@ -612,7 +607,7 @@ fn signed_in(
     secrets.set_stored(std::iter::once(secret).chain(pem.map(|pem| ("app-key".to_string(), 1, pem))));
     let registry = std::sync::Arc::new(smeltr::metrics::Metrics::new());
     let subjects = std::sync::Arc::new(smeltr::metrics::Subjects::default());
-    build_source(&kind, &registry, &subjects, &secrets, None).expect("opens")
+    build_source(&crate::harness::source(kind), &registry, &subjects, &secrets, None).expect("opens")
 }
 
 fn app_secret() -> smeltr::io::settings::AppProof {
