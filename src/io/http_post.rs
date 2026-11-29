@@ -21,7 +21,9 @@ use super::lines::{Joiner, one_line};
 use super::{IoError, OwnedRecord, Payload};
 use crate::format::bytes_text::BytesForm;
 use crate::io::secrets::HeldSecrets;
-use crate::io::settings::{DestinationConfig, HttpDestinationConfig, LogAnalyticsDestinationConfig, Newlines, RequestBody};
+use crate::io::settings::{
+    DestinationConfig, HttpDestinationConfig, LogAnalyticsDestinationConfig, Newlines, RequestBody,
+};
 
 /// One row as its request carries it.
 #[derive(Clone, Debug)]
