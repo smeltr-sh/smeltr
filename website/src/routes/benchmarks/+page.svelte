@@ -178,8 +178,8 @@
         </li>
         <li>
           The clock starts once the engine has run for 20 seconds and delivered a tenth of the run's
-          records, so the JVM engines have compiled their hot paths. Over Kafka, it starts sooner
-          for an engine fast enough to leave too few records in the topic to time. Each run then
+          records, so the JVM engines have compiled their hot paths. Over Kafka, the warm-up ends
+          sooner once only enough records for the timed run are left in the topic. Each run then
           times {fmt(Number(RESULTS.settings.ENGINE_ROWS ?? 2_000_000))} records.
         </li>
         <li>
