@@ -698,7 +698,7 @@ mod tests {
                             Some(at) if *at == deployed => "worker-fetch-unmoved",
                             Some(_) => "worker-fetch-moved",
                         });
-                        let fetched = crate::worker::fetch_deployed(&worker, &base, "token", roots())?;
+                        let fetched = crate::worker::fetch::fetch_deployed(&worker, &base, "token", roots())?;
                         if fetched != deployed {
                             return Err(format!("the worker fetched {fetched}, not the deployed {deployed}"));
                         }

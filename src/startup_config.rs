@@ -640,9 +640,9 @@ fn size_setting(name: &str, default: usize) -> usize {
     }
 }
 
-/// The ceiling on columnar memory every reader in a worker shares (`worker::process_memory_budget`).
+/// The ceiling on columnar memory every reader in a worker shares (`worker::deploy::process_memory_budget`).
 pub(crate) fn memory_budget_bytes() -> usize {
-    size_setting("SMELTR_MEMORY_BUDGET_BYTES", crate::worker::MEMORY_BUDGET_BYTES)
+    size_setting("SMELTR_MEMORY_BUDGET_BYTES", crate::worker::deploy::MEMORY_BUDGET_BYTES)
 }
 
 /// Raw bytes a transform thread runs through its pipelines at once (`cpu_cache::slice_bytes`), unless

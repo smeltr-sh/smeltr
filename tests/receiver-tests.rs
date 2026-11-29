@@ -11,12 +11,14 @@ use crate::live;
 use crate::harness::receiver::{decoded, free_loopback, poll_decoded, poll_until, undecoded};
 use crate::harness::{wait_for, wait_until};
 use smeltr::heartbeat::pasted_from;
+use smeltr::io::framing::Framing;
 use smeltr::io::line_breaker::LineBreaker;
-use smeltr::io::{CommitMap, Source, SourceRecord, TopicPartition, build_source};
-use smeltr::plan::topology::{
-    ApiRecords, HecReceiverConfig, HeldSecrets, HttpReceiverConfig, Receiver, ReceiverConfig, SecretRef, Signal,
-    SourceKind, Tls,
+use smeltr::io::secrets::HeldSecrets;
+use smeltr::io::settings::{
+    HecReceiverConfig, HttpReceiverConfig, Receiver, ReceiverConfig, SecretRef, SourceKind, Tls,
 };
+use smeltr::io::{CommitMap, Source, SourceRecord, TopicPartition, build_source};
+use smeltr::plan::fields::Signal;
 
 /// How long a test waits for what it expects.
 const WITHIN: Duration = Duration::from_secs(5);
@@ -44,19 +46,19 @@ fn open(config: ReceiverConfig, secrets: &HeldSecrets) -> Box<dyn Source> {
     build_source(&SourceKind::Receiver(config), &registry, &subjects, secrets, None).expect("opens")
 }
 
-fn receiver(listen: SocketAddr, records: ApiRecords) -> Box<dyn Source> {
-    receiver_answering(listen, records, true)
+fn receiver(listen: SocketAddr, framing: Framing) -> Box<dyn Source> {
+    receiver_answering(listen, framing, true)
 }
 
 /// A receiver that answers after delivery, or as soon as a request is received.
-fn receiver_answering(listen: SocketAddr, records: ApiRecords, answer_after_delivery: bool) -> Box<dyn Source> {
+fn receiver_answering(listen: SocketAddr, framing: Framing, answer_after_delivery: bool) -> Box<dyn Source> {
     let mut secrets = HeldSecrets::default();
     secrets.set_stored([("hook".to_string(), 1, "s3cret".to_string())]);
     open(
         ReceiverConfig {
             receiver: Receiver::Http(HttpReceiverConfig {
                 path: "/ingest".into(),
-                records,
+                framing,
             }),
             listen,
             tokens: vec![("ci".into(), token())],
@@ -119,7 +121,7 @@ fn commit(source: &mut Box<dyn Source>, records: &[SourceRecord]) {
 #[test]
 fn a_request_is_answered_once_its_records_are_committed() {
     let at = free_loopback();
-    let mut source = receiver(at, ApiRecords::Lines);
+    let mut source = receiver(at, Framing::Lines);
     let sent = std::thread::spawn(move || send(at, "/ingest", Some("s3cret"), b"{\"n\":1}\n{\"n\":2}\n"));
 
     let records = poll_until(&mut source, 2);
@@ -138,7 +140,7 @@ fn a_request_is_answered_once_its_records_are_committed() {
 #[test]
 fn a_request_is_answered_once_received_by_default() {
     let at = free_loopback();
-    let mut source = receiver_answering(at, ApiRecords::Lines, false);
+    let mut source = receiver_answering(at, Framing::Lines, false);
     assert_eq!(send(at, "/ingest", Some("s3cret"), b"{\"n\":1}\n").0, 200);
     let records = poll_until(&mut source, 1);
     assert_eq!(records[0].bytes().unwrap(), br#"{"n":1}"#);
@@ -151,7 +153,7 @@ fn a_receiver_on_every_address_takes_ipv4_and_ipv6_senders() {
     let port = free_loopback().port();
     let mut source = receiver(
         SocketAddr::new(std::net::Ipv6Addr::UNSPECIFIED.into(), port),
-        ApiRecords::Lines,
+        Framing::Lines,
     );
     let has_ipv6 = std::net::TcpListener::bind("[::1]:0").is_ok();
     let mut senders = vec![SocketAddr::from(([127, 0, 0, 1], port))];
@@ -175,7 +177,7 @@ fn a_receiver_on_every_address_takes_ipv4_and_ipv6_senders() {
 #[test]
 fn a_request_without_a_listed_token_is_refused_and_nothing_is_taken() {
     let at = free_loopback();
-    let mut source = receiver(at, ApiRecords::Body);
+    let mut source = receiver(at, Framing::Object);
     assert_eq!(send(at, "/ingest", None, b"{}").0, 401);
     assert_eq!(send(at, "/ingest", Some("wrong"), b"{}").0, 401);
     assert!(
@@ -192,7 +194,7 @@ fn a_request_without_a_listed_token_is_refused_and_nothing_is_taken() {
 #[test]
 fn a_request_without_a_token_is_refused_before_its_body_is_read() {
     let at = free_loopback();
-    let _source = receiver(at, ApiRecords::Body);
+    let _source = receiver(at, Framing::Object);
     let mut stream = TcpStream::connect(at).unwrap();
     stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     write!(
@@ -206,11 +208,9 @@ fn a_request_without_a_token_is_refused_before_its_body_is_read() {
 }
 
 #[test]
-fn a_body_it_cannot_read_is_refused_whole() {
+fn a_body_past_its_limit_is_refused_whole() {
     let at = free_loopback();
-    let mut source = receiver(at, ApiRecords::Array("/events".into()));
-    let (status, why) = send(at, "/ingest", Some("s3cret"), b"{\"events\":[1,");
-    assert_eq!(status, 400, "{why}");
+    let mut source = receiver(at, Framing::Object);
     assert_eq!(
         send(at, "/ingest", Some("s3cret"), &[b'x'; 2000]).0,
         413,
@@ -227,7 +227,7 @@ fn a_body_it_cannot_read_is_refused_whole() {
 #[test]
 fn health_answers_while_it_takes_requests_and_not_while_blocked() {
     let at = free_loopback();
-    let mut source = receiver(at, ApiRecords::Body);
+    let mut source = receiver(at, Framing::Object);
     let health = || exchange(TcpStream::connect(at).unwrap(), "GET", "/health", None, b"").0;
     assert_eq!(health(), 200);
     source.block().unwrap();
@@ -245,7 +245,7 @@ fn health_answers_while_it_takes_requests_and_not_while_blocked() {
 #[test]
 fn a_request_held_when_the_receiver_stops_is_answered_busy() {
     let at = free_loopback();
-    let mut source = receiver(at, ApiRecords::Body);
+    let mut source = receiver(at, Framing::Object);
     let sent = std::thread::spawn(move || send(at, "/ingest", Some("s3cret"), b"{}"));
     poll_until(&mut source, 1);
     drop(source);
@@ -327,7 +327,7 @@ fn a_receiver_with_authorities_admits_only_a_sender_they_vouch_for() {
         ReceiverConfig {
             receiver: Receiver::Http(HttpReceiverConfig {
                 path: "/ingest".into(),
-                records: ApiRecords::Body,
+                framing: Framing::Object,
             }),
             listen: at,
             tokens: Vec::new(),
@@ -410,7 +410,7 @@ fn a_hec_request_is_answered_success_once_its_events_are_committed() {
     let records = poll_until(&mut source, 2);
     let raw: Vec<&[u8]> = records.iter().map(|r| r.bytes().unwrap()).collect();
     assert_eq!(raw, [b"one".as_slice(), br#"{"n":2}"#]);
-    let objects = smeltr::plan::topology::SourceMeta::HEC_RECEIVER.objects(&records, Some("hec"));
+    let objects = smeltr::plan::fields::SourceMeta::HEC_RECEIVER.objects(&records, Some("hec"));
     assert_eq!(objects[0]["host"], "web-1");
     assert_eq!(objects[0]["sourcetype"], "access");
     assert_eq!(objects[0]["fields"]["env"], "prod");
@@ -425,11 +425,11 @@ fn a_hec_request_is_answered_success_once_its_events_are_committed() {
     assert_eq!(objects[1]["remote"], "127.0.0.1");
     let none = smeltr::io::RecordObject::new();
     let stored: Vec<_> = objects.iter().map(|o| (&none, o)).collect();
-    let back = smeltr::plan::topology::SourceMeta::HEC_RECEIVER
+    let back = smeltr::plan::fields::SourceMeta::HEC_RECEIVER
         .read_table(&pasted_from(&stored))
         .unwrap();
     assert_eq!(
-        smeltr::plan::topology::SourceMeta::HEC_RECEIVER.objects(&back, Some("hec")),
+        smeltr::plan::fields::SourceMeta::HEC_RECEIVER.objects(&back, Some("hec")),
         objects,
         "a stored record reads back as it was received"
     );
@@ -460,7 +460,7 @@ fn a_hec_raw_request_is_its_lines_filed_under_its_query() {
     let records = poll_until(&mut source, 2);
     let raw: Vec<&[u8]> = records.iter().map(|r| r.bytes().unwrap()).collect();
     assert_eq!(raw, [b"first line".as_slice(), b"second line"]);
-    let objects = smeltr::plan::topology::SourceMeta::HEC_RECEIVER.objects(&records, Some("hec"));
+    let objects = smeltr::plan::fields::SourceMeta::HEC_RECEIVER.objects(&records, Some("hec"));
     assert_eq!(objects[1]["sourcetype"], "syslog");
     std::thread::sleep(ANSWERED);
     assert!(!sent.is_finished(), "nothing is answered before it is delivered");
@@ -708,7 +708,7 @@ fn an_otlp_export_is_answered_once_its_log_records_are_committed() {
     let sent =
         std::thread::spawn(move || request(TcpStream::connect(at).unwrap(), "POST", "/v1/logs", OTLP_JSON, body));
 
-    let meta = smeltr::plan::topology::SourceMeta::OTLP_LOGS;
+    let meta = smeltr::plan::fields::SourceMeta::OTLP_LOGS;
     let records = poll_decoded(&mut source, &meta, 2);
     let rows: Vec<_> = records.iter().map(|r| meta.record_object(r)).collect();
     assert_eq!(rows[0]["body"], "paid");
@@ -793,7 +793,7 @@ fn an_otlp_protobuf_export_is_read_as_its_log_records() {
         answer
     });
 
-    let meta = smeltr::plan::topology::SourceMeta::OTLP_LOGS;
+    let meta = smeltr::plan::fields::SourceMeta::OTLP_LOGS;
     let records = poll_decoded(&mut source, &meta, 1);
     let record = meta.record_object(&records[0]);
     assert_eq!(record["body"], "slow");
@@ -876,7 +876,7 @@ fn an_otlp_export_is_held_to_what_it_holds_decoded() {
     let empty = export(0, vec![LogRecord::default(); 1_000_000]).encode_to_vec();
     assert!(empty.len() < 3 << 20, "{} bytes on the wire", empty.len());
     let sent = std::thread::spawn(move || otlp_protobuf(at, &empty).0);
-    let meta = smeltr::plan::topology::SourceMeta::OTLP_LOGS;
+    let meta = smeltr::plan::fields::SourceMeta::OTLP_LOGS;
     let why = undecoded(&mut source, &meta);
     assert!(why.contains("while it is decoded"), "{why}");
     assert_eq!(sent.join().unwrap(), 200);
@@ -975,7 +975,7 @@ fn a_grpc_export_is_answered_once_its_log_records_are_committed() {
     let body = grpc_frame(true, &gzip.finish().unwrap());
     let sent = std::thread::spawn(move || grpc(at, &[GRPC[0], GRPC[1], ("grpc-encoding", "gzip")], body));
 
-    let meta = smeltr::plan::topology::SourceMeta::OTLP_LOGS;
+    let meta = smeltr::plan::fields::SourceMeta::OTLP_LOGS;
     let records = poll_decoded(&mut source, &meta, 1);
     let record = meta.record_object(&records[0]);
     assert_eq!(record["body"], "slow");
@@ -1062,7 +1062,7 @@ fn otlp_receivers_of_each_signal_share_a_port() {
         "spanId":"eee19b7ec3c1b174","name":"checkout","kind":2,"startTimeUnixNano":"1700000000000000000"}]}]}]}"#;
     let sent = std::thread::spawn(move || post("/v1/traces", span));
     let records = poll_until(&mut traces, 1);
-    let span = smeltr::plan::topology::SourceMeta::OTLP_TRACES.record_object(&records[0]);
+    let span = smeltr::plan::fields::SourceMeta::OTLP_TRACES.record_object(&records[0]);
     assert_eq!(
         (span["name"].as_str(), span["kind"].as_i64()),
         (Some("checkout"), Some(2))
@@ -1173,7 +1173,7 @@ service:
     assert!(started.status.success(), "{}", String::from_utf8_lossy(&started.stderr));
     let collector = Container(name);
 
-    let meta = smeltr::plan::topology::SourceMeta::OTLP_LOGS;
+    let meta = smeltr::plan::fields::SourceMeta::OTLP_LOGS;
     for (wire, source) in [("gRPC", &mut over_grpc), ("HTTP", &mut over_http)] {
         let records = wait_for(&format!("a record over {wire}"), Duration::from_secs(60), || {
             let records = source.poll_batch(100, 1 << 20, Duration::from_millis(200)).unwrap();
@@ -1235,7 +1235,7 @@ fn an_opentelemetry_sdk_exports_every_signal_over_grpc_and_http() {
                 .spawn()
                 .expect("docker runs");
             // It sends its next export once it hears the last one answered, so each is committed as it arrives.
-            let meta = smeltr::plan::topology::SourceMeta::otlp(signal);
+            let meta = smeltr::plan::fields::SourceMeta::otlp(signal);
             let mut records = Vec::new();
             let exited = wait_for(
                 &format!("telemetrygen to finish sending {what}"),
@@ -1468,7 +1468,7 @@ fn a_remote_write_request_decodes_within_the_memory_budget() {
     assert!(body.len() < 1 << 20, "{} bytes on the wire", body.len());
     let sent = std::thread::spawn(move || remote_write_request(at, REMOTE_WRITE, &body).0);
     let payloads = poll_until(&mut source, 1);
-    let meta = smeltr::plan::topology::SourceMeta::prometheus_receiver();
+    let meta = smeltr::plan::fields::SourceMeta::prometheus_receiver();
     let mut pool = BufferPool::with_budget(MemoryBudget::new(16 << 20));
     let decoded = catch_over_budget(|| meta.decode(&payloads, None::<&[&str]>, None, None, &mut pool));
     if let Ok(decoded) = decoded {
@@ -1504,7 +1504,7 @@ fn a_remote_write_request_is_answered_once_its_samples_are_committed() {
     ]);
     let sent = std::thread::spawn(move || remote_write_request(at, REMOTE_WRITE, &body));
 
-    let meta = smeltr::plan::topology::SourceMeta::prometheus_receiver();
+    let meta = smeltr::plan::fields::SourceMeta::prometheus_receiver();
     let records = poll_decoded(&mut source, &meta, 3);
     let rows: Vec<_> = records.iter().map(|r| meta.record_object(r)).collect();
     assert_eq!(rows[0]["name"], "up");
@@ -1697,7 +1697,7 @@ fn a_remote_write_2_request_is_read_as_1_0_is_and_answered_202() {
         .unwrap();
     let sent = std::thread::spawn(move || remote_write_v2(at, &body));
 
-    let meta = smeltr::plan::topology::SourceMeta::prometheus_receiver();
+    let meta = smeltr::plan::fields::SourceMeta::prometheus_receiver();
     let records = poll_decoded(&mut source, &meta, 3);
     let rows: Vec<_> = records.iter().map(|r| meta.record_object(r)).collect();
     assert_eq!(
@@ -1765,7 +1765,7 @@ fn a_remote_write_2_request_naming_a_string_past_its_table_does_not_decode() {
         .compress_vec(&request.encode_to_vec())
         .unwrap();
     let sent = std::thread::spawn(move || remote_write_v2(at, &body));
-    let why = undecoded(&mut source, &smeltr::plan::topology::SourceMeta::prometheus_receiver());
+    let why = undecoded(&mut source, &smeltr::plan::fields::SourceMeta::prometheus_receiver());
     assert!(why.contains("past the request's 2 strings"), "{why}");
     let answer = sent.join().unwrap();
     assert!(answer.starts_with("http/1.1 202"), "{answer}");
@@ -1827,7 +1827,7 @@ fn a_remote_write_histogram_is_a_record_typed_as_an_otlp_histogram_point() {
     let body = remote_write::body(vec![latency]);
     let sent = std::thread::spawn(move || remote_write_request(at, REMOTE_WRITE, &body));
 
-    let meta = smeltr::plan::topology::SourceMeta::prometheus_receiver();
+    let meta = smeltr::plan::fields::SourceMeta::prometheus_receiver();
     let records = poll_decoded(&mut source, &meta, 5);
     let rows: Vec<_> = records.iter().map(|r| meta.record_object(r)).collect();
     assert_eq!(rows[0]["value"], 0.5);
@@ -1921,7 +1921,7 @@ fn remote_write_exemplars_are_shaped_as_otlp_exemplars_on_a_series_last_record()
     let body = remote_write::body(vec![requests, latency, alone]);
     let sent = std::thread::spawn(move || remote_write_request(at, REMOTE_WRITE, &body));
 
-    let meta = smeltr::plan::topology::SourceMeta::prometheus_receiver();
+    let meta = smeltr::plan::fields::SourceMeta::prometheus_receiver();
     let records = poll_decoded(&mut source, &meta, 6);
     let rows: Vec<_> = records.iter().map(|r| meta.record_object(r)).collect();
     let with: Vec<_> = rows.iter().map(|r| r.get("exemplars").is_some()).collect();
@@ -2000,7 +2000,7 @@ fn remote_write_metadata_is_a_record_of_each_metric_family() {
     );
     let sent = std::thread::spawn(move || remote_write_request(at, REMOTE_WRITE, &body));
 
-    let meta = smeltr::plan::topology::SourceMeta::prometheus_receiver();
+    let meta = smeltr::plan::fields::SourceMeta::prometheus_receiver();
     let records = poll_decoded(&mut source, &meta, 3);
     let rows: Vec<_> = records.iter().map(|r| meta.record_object(r)).collect();
     assert_eq!(rows[0]["value"], 3.0);
@@ -2047,7 +2047,7 @@ fn a_histogram_that_does_not_add_up_or_does_not_fit_does_not_decode() {
 
     let at = free_loopback();
     let mut source = prometheus_receiver(at);
-    let meta = smeltr::plan::topology::SourceMeta::prometheus_receiver();
+    let meta = smeltr::plan::fields::SourceMeta::prometheus_receiver();
     let mut send = |h: Histogram| {
         let mut s = series(&[("__name__", "latency")], &[(1.0, 1)]);
         s.histograms.push(h);
@@ -2222,7 +2222,7 @@ fn a_histogram_counts_what_its_buckets_hold() {
     let body = remote_write::body(vec![latency]);
     let sent = std::thread::spawn(move || remote_write_request(at, REMOTE_WRITE, &body));
 
-    let meta = smeltr::plan::topology::SourceMeta::prometheus_receiver();
+    let meta = smeltr::plan::fields::SourceMeta::prometheus_receiver();
     let records = poll_decoded(&mut source, &meta, 3);
     let rows: Vec<_> = records.iter().map(|r| meta.record_object(r)).collect();
     assert_eq!(rows[0]["count"], 3.0);
@@ -2272,7 +2272,7 @@ remote_write:
     assert!(started.status.success(), "{}", String::from_utf8_lossy(&started.stderr));
     let prometheus = Container(name);
 
-    let meta = smeltr::plan::topology::SourceMeta::prometheus_receiver();
+    let meta = smeltr::plan::fields::SourceMeta::prometheus_receiver();
     let up = wait_for("an `up` sample", Duration::from_secs(60), || {
         let records = source.poll_batch(1000, 16 << 20, Duration::from_millis(200)).unwrap();
         let rows: Vec<_> = decoded(&meta, &records).iter().map(|r| meta.record_object(r)).collect();
@@ -2391,7 +2391,7 @@ fn a_bulk_request_is_answered_per_action_once_its_documents_are_committed() {
             br#""not an object""#
         ]
     );
-    let meta = smeltr::plan::topology::SourceMeta::ELASTIC_RECEIVER;
+    let meta = smeltr::plan::fields::SourceMeta::ELASTIC_RECEIVER;
     let objects = meta.objects(&records, Some("es"));
     assert_eq!(objects[0]["index"], "logs");
     assert_eq!(objects[0]["id"], "a1");
@@ -2525,7 +2525,7 @@ fn shipper(name: &str, image: &str, dir: &std::path::Path, args: &[&str]) -> Con
 /// The documents `source` takes until one holds `line` at `field`, each committed as it arrives, and that one. `shipper`
 /// is the container sending them, whose logs say why none did.
 fn shipped(source: &mut Box<dyn Source>, shipper: &Container, field: &str, line: &str) -> serde_json::Value {
-    let meta = smeltr::plan::topology::SourceMeta::ELASTIC_RECEIVER;
+    let meta = smeltr::plan::fields::SourceMeta::ELASTIC_RECEIVER;
     wait_for(&format!("a document holding {line:?}"), Duration::from_secs(90), || {
         let records = source.poll_batch(100, 1 << 20, Duration::from_millis(200)).unwrap();
         commit(source, &records);

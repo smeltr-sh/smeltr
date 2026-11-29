@@ -23,7 +23,7 @@ pub struct SplunkHecDestinationDto {
     source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     host: Option<String>,
-    /// `"event"` (default) or `"raw"`; see `plan::topology::Endpoint`.
+    /// `"event"` (default) or `"raw"`; see `io::settings::Endpoint`.
     #[serde(default, skip_serializing_if = "EndpointDto::is_default")]
     pub(crate) endpoint: EndpointDto,
     /// `"json"` (default) or `"text"`; the raw endpoint also takes `"bytes"`.
@@ -32,7 +32,7 @@ pub struct SplunkHecDestinationDto {
     /// The field `"text"` or `"bytes"` writes. Absent is `_raw` for `"text"`, `__source.bytes` for `"bytes"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     field: Option<String>,
-    /// `"indexer"` (default) or `"receipt"`; see `plan::topology::Acknowledgement`.
+    /// `"indexer"` (default) or `"receipt"`; see `io::settings::Acknowledgement`.
     #[serde(default, skip_serializing_if = "AcknowledgementDto::is_default")]
     pub(crate) acknowledgement: AcknowledgementDto,
     #[serde(flatten)]

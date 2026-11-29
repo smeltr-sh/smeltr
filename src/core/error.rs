@@ -135,13 +135,13 @@ impl ExceptionKind {
     }
 }
 
-/// The `function` label of `smeltr_rows_errored_total` for an exception from ingest, which no step raised.
-pub(crate) const INGEST_LABEL: &str = "ingest";
+/// The `function` label of `smeltr_rows_errored_total` for an exception raised while decoding, before any step runs.
+pub(crate) const DECODE_LABEL: &str = "decode";
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct Exception {
     pub row: u32,
-    /// The step that raised it. `None` when ingest did: decoding a record happens before any step runs.
+    /// The step that raised it. `None` when the exception came from decoding, before any step runs.
     pub(crate) function: Option<FunctionId>,
     /// The slot it is about, where it is about one.
     pub field: Option<SlotId>,

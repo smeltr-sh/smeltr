@@ -1,11 +1,13 @@
+//! The settings of every kind of source and destination, as they are loaded from the config file.
+
 use std::collections::HashMap;
 
 use crate::core::id::{DestId, SourceId};
 use crate::format::encoding::Encoding;
+use crate::io::framing::Framing;
 use crate::metrics::MetricsSourceConfig;
 use crate::plan::config::{Answer, Payload};
-
-use super::*;
+use crate::plan::fields::{DOC_ID, Placement, Signal, SourceMeta};
 
 #[derive(Clone, Debug)]
 pub struct SourceConfig {
@@ -172,7 +174,7 @@ pub type SourceMetas = HashMap<SourceId, SourceMeta>;
 
 /// An unlisted source declares nothing. A default kind would compile clean against a source that is not that kind;
 /// declaring nothing can only refuse a name, never mislay one.
-pub(super) fn meta_of(metas: &SourceMetas, source: SourceId) -> SourceMeta {
+pub(crate) fn meta_of(metas: &SourceMetas, source: SourceId) -> SourceMeta {
     metas.get(&source).cloned().unwrap_or(SourceMeta::NONE)
 }
 
@@ -335,37 +337,6 @@ pub struct DestinationConfig {
     pub on_reject: Answer,
 }
 
-/// The `__destination` field that says where in a destination a row goes, named in that destination's own terms. Each
-/// destination reads one; a row may set several when its route delivers to several kinds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Placement {
-    Topic,
-    Index,
-    Prefix,
-}
-
-impl Placement {
-    pub const ALL: [Placement; 3] = [Placement::Topic, Placement::Index, Placement::Prefix];
-
-    /// Its name under `__destination`.
-    pub(crate) fn name(self) -> &'static str {
-        match self {
-            Placement::Topic => "topic",
-            Placement::Index => "index",
-            Placement::Prefix => "prefix",
-        }
-    }
-
-    /// The field a pipeline binds.
-    pub fn field(self) -> &'static str {
-        match self {
-            Placement::Topic => "__destination.topic",
-            Placement::Index => "__destination.index",
-            Placement::Prefix => "__destination.prefix",
-        }
-    }
-}
-
 /// Every DLQ a refusal at `dest` can reach, given each destination's own list: its DLQs, theirs, and so on, each once,
 /// nearest first. Load refuses a chain that leads back to where it started; this ends regardless.
 pub(crate) fn dlq_chain(named: &HashMap<DestId, Vec<DestId>>, dest: DestId) -> Vec<DestId> {
@@ -438,7 +409,10 @@ impl DestinationKind {
                 (&mut c.url, &mut c.zone_urls)
             }
             DestinationKind::SplunkHec(c) => (&mut c.url, &mut c.zone_urls),
-            DestinationKind::Http(c) => (&mut c.url, &mut c.zone_urls),
+            DestinationKind::Http(c) | DestinationKind::Otlp(OtlpDestinationConfig { http: c, .. }) => {
+                (&mut c.url, &mut c.zone_urls)
+            }
+            DestinationKind::Prometheus(c) => (&mut c.url, &mut c.zone_urls),
             _ => return,
         };
         take_zone(url, zone_urls, zone);
@@ -457,7 +431,7 @@ impl DestinationKind {
                 | ObjectFormat::Parquet { .. }
                 | ObjectFormat::Avro
                 | ObjectFormat::Csv => Payload::Record,
-                ObjectFormat::Text { field } => Payload::Text { field: field.clone() },
+                ObjectFormat::Text { field, .. } => Payload::Text { field: field.clone() },
                 ObjectFormat::Bytes { field, .. } => Payload::Bytes { field: field.clone() },
             },
             DestinationKind::Prometheus(_)
@@ -501,7 +475,7 @@ impl DestinationKind {
 
     /// Bytes egress may hold for this destination before a reader pushing to it waits: the egress queue's budget,
     /// which a batch holds from acceptance until the destination acknowledges it. So it also bounds what is sent and
-    /// unacknowledged, and the reader depth in front of it (`worker::reader_depth`).
+    /// unacknowledged, and the reader depth in front of it (`worker::deploy::reader_depth`).
     ///
     /// What the egress queue in front of this destination may hold. For an HTTP destination that is the whole of the
     /// destination's `bufferBytes`: the senders hold the same bytes the queue counts. A Kafka destination holds a
@@ -609,8 +583,8 @@ pub struct ElasticDestinationConfig {
     pub action: BulkAction,
     /// How many bulk requests this destination starts with outstanding, each on its own connection.
     ///
-    /// Where it begins, not where it stays: see `max_in_flight` for where it stops, and `egress::pacing` for what
-    /// moves it.
+    /// Where it begins, not where it stays: see `max_in_flight` for where it stops, and `runtime::egress::pacing` for
+    /// what moves it.
     ///
     /// Concurrency is what buys throughput here, because a bulk round trip costs about the same whatever the batch
     /// carries -- so a worker with one request outstanding cannot go faster than `1/round-trip` no matter what else is
@@ -797,6 +771,8 @@ pub struct HttpDestinationConfig {
     pub body: RequestBody,
     /// What each row is: the record, one field's text, or the source's bytes.
     pub payload: Payload,
+    /// What is done with a text row holding a line break under [`RequestBody::Lines`]: it is escaped or refused.
+    pub newlines: Newlines,
     /// `None` or `Gzip`; load refuses the others.
     pub compression: Compression,
     /// Headers sent on every request, by name, with their committed values.
@@ -863,6 +839,9 @@ pub enum EntraSignIn {
 pub struct PrometheusDestinationConfig {
     /// The whole address each request is POSTed to: a store's remote_write endpoint.
     pub url: String,
+    /// Zone -> the address a worker in that zone sends to instead of `url`. Emptied at deploy, once the worker has
+    /// taken its own zone's (`DestinationKind::take_zone`).
+    pub zone_urls: std::collections::BTreeMap<String, String>,
     /// The version of remote_write each request is sent in.
     pub version: RemoteWriteVersion,
     /// Headers sent on every request, by name, with their committed values.
@@ -1090,27 +1069,6 @@ pub struct SocketReceiverConfig {
     pub framing: Framing,
 }
 
-/// Which of OpenTelemetry's signals an OTLP receiver takes. Each is records of its own fields.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum Signal {
-    #[default]
-    Logs,
-    Metrics,
-    Traces,
-}
-
-impl Signal {
-    /// Its name, as a receiver's `signal` setting names it.
-    pub fn name(self) -> &'static str {
-        match self {
-            Signal::Logs => "logs",
-            Signal::Metrics => "metrics",
-            Signal::Traces => "traces",
-        }
-    }
-}
-
 /// How an S2S receiver breaks what its forwarders send into events.
 #[derive(Clone, Debug, Default)]
 pub struct S2sReceiverConfig {
@@ -1128,11 +1086,12 @@ pub struct HecReceiverConfig {
     pub sourcetypes: std::collections::BTreeMap<String, crate::io::line_breaker::LineBreaker>,
 }
 
-/// A POST to `path`. Its body is one record, a record per line, or a record per element of a JSON array.
+/// A POST to `path`, its body framed into payloads.
 #[derive(Clone, Debug)]
 pub struct HttpReceiverConfig {
     pub path: String,
-    pub records: ApiRecords,
+    /// How its bodies are framed into payloads.
+    pub framing: crate::io::framing::Framing,
 }
 
 /// An SQL source: a query run against one database every poll, its rows read as the record its fields declare.
@@ -1197,7 +1156,7 @@ pub struct ApiSourceConfig {
 #[derive(Clone, Debug)]
 pub enum Api {
     /// Any address that answers a GET with JSON or lines of text.
-    HttpApi(HttpApiConfig),
+    HttpApi(Box<HttpApiConfig>),
     /// An Okta org's System Log.
     OktaLogs(OktaLogsConfig),
 }
@@ -1251,7 +1210,8 @@ pub struct HttpApiConfig {
     pub headers: Vec<(String, String)>,
     /// Headers whose values are credentials: the header's name, and where its value lives.
     pub credentials: Vec<(String, SecretRef)>,
-    pub records: ApiRecords,
+    /// How its bodies are framed into payloads.
+    pub framing: crate::io::framing::Framing,
     /// Whether a poll follows the answer's `Link: rel="next"` to the next page.
     pub follow_links: bool,
     /// The query parameter that asks for what is new. `None` reads everything every poll.
@@ -1300,17 +1260,6 @@ pub enum ApiMethod {
     Get,
     /// A POST of the source's body, for an API that is asked by what it is sent.
     Post,
-}
-
-/// Where an answer's records are.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ApiRecords {
-    /// The whole answer is one record.
-    Body,
-    /// One record per line.
-    Lines,
-    /// One record per element of the array at this JSON pointer. Empty is an answer that is the array.
-    Array(String),
 }
 
 /// A query parameter that asks for what happened since a time.
@@ -1409,8 +1358,6 @@ pub enum AfterCommit {
     /// Copies it under `prefix`, in place of the source's own prefix, then deletes it. As `Delete`, no ledger.
     Move { prefix: String },
 }
-
-pub use crate::io::framing::Framing;
 
 /// A Google Cloud Storage bucket. Objects take the bucket's default encryption.
 #[derive(Clone, Debug)]
@@ -1532,7 +1479,10 @@ pub enum ObjectFormat {
     /// One JSON array of the rows.
     Json,
     /// One field's text per line.
-    Text { field: std::sync::Arc<str> },
+    Text {
+        field: std::sync::Arc<str>,
+        newlines: Newlines,
+    },
     /// One Parquet file, its columns the record of the route whose rows it holds (`CompiledTopology::records`). With
     /// `native_variants`, a variant is Parquet's variant rather than JSON text (`parquet::Schema::with_native_variants`).
     Parquet { native_variants: bool },
@@ -1565,7 +1515,7 @@ impl ObjectFormat {
     }
 }
 
-/// What a `Bytes` object does with a row whose bytes hold a line break.
+/// What a row written as one line does when its text or bytes hold a line break.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Newlines {
     /// `\` becomes `\\`, a newline `\n` and a carriage return `\r`. `Framing::EscapedLines` reverses it.
@@ -1683,8 +1633,8 @@ impl Acks {
 /// Which HEC endpoint a destination sends to.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Endpoint {
-    /// `/services/collector/event`: each document in an envelope, its time, host, source and sourcetype read from the
-    /// document itself.
+    /// `/services/collector/event`: each document in an envelope, where its `_raw` is the event, its time, host, source
+    /// and sourcetype are read from the document, and every other member is an indexed field.
     #[default]
     Event,
     /// `/services/collector/raw`: each document as one line of text, which Splunk breaks and timestamps by its
@@ -1810,7 +1760,7 @@ mod tests {
             stall_after: std::time::Duration::from_secs(30),
             brokers: "k:9092".into(),
             default_topic: "t".into(),
-            service: crate::plan::topology::KafkaService::Kafka,
+            service: crate::io::settings::KafkaService::Kafka,
             tls: None,
             buffer_bytes: 200_000_001,
             props: KafkaProps {

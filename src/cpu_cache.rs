@@ -20,7 +20,7 @@ pub(crate) fn slice_bytes() -> usize {
 
 fn slice_for(l2_per_thread: Option<usize>) -> usize {
     l2_per_thread.map_or(UNKNOWN_SLICE_BYTES, |l2| {
-        (l2 / 2).clamp(LEAST_SLICE_BYTES, crate::worker::TICK_MAX_BYTES)
+        (l2 / 2).clamp(LEAST_SLICE_BYTES, crate::worker::deploy::TICK_MAX_BYTES)
     })
 }
 
@@ -163,7 +163,7 @@ mod tests {
     fn a_slice_is_half_the_l2_within_its_bounds() {
         assert_eq!(slice_for(Some(2 << 20)), 1 << 20);
         assert_eq!(slice_for(Some(256 << 10)), LEAST_SLICE_BYTES);
-        assert_eq!(slice_for(Some(64 << 20)), crate::worker::TICK_MAX_BYTES);
+        assert_eq!(slice_for(Some(64 << 20)), crate::worker::deploy::TICK_MAX_BYTES);
         assert_eq!(slice_for(None), UNKNOWN_SLICE_BYTES);
     }
 

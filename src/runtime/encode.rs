@@ -16,12 +16,14 @@ use crate::metrics::MetricsHandle;
 use crate::plan::compile::Plan;
 use crate::plan::config::{Answer, Payload};
 use crate::plan::exec;
+use crate::plan::fields::{Placement, SourceMeta};
 use crate::plan::output::{RaisedIn, answer_rows, tag_column, tag_or_not};
-use crate::plan::topology::{CompiledRoute, CompiledTopology, Placement, SourceMeta};
+use crate::topology::{CompiledRoute, CompiledTopology};
 
 use super::DECLINED_MESSAGE;
 use super::capture_copy::{copy_for_captures, read_text};
-use crate::plan::topology::{DecodedBatch, SOURCE_BYTES};
+use crate::io::DecodedBatch;
+use crate::plan::fields::SOURCE_BYTES;
 
 /// One route's output: its rows, and the distinct destination sets they go to. A row names its set by index, so the
 /// common route -- one rule, one destination -- costs every row a copy of one integer and the table one entry.
@@ -126,7 +128,7 @@ pub(crate) struct Ingest<'a> {
     /// What `now()` reads for every row and every route of these records. See [`Ctx::now`].
     pub(crate) now: DateTime,
     /// Where each Parser tallies the fields it produces, for the one batch an interval describes to the leader
-    /// (`streams::Streams::due`). `None` for every other batch.
+    /// (`runtime::streams::Streams::due`). `None` for every other batch.
     pub(crate) tally: Option<&'a mut crate::core::tally::FieldTally>,
     /// Where the rows the route delivers count their senders, and in which fields. `None` where nobody counts.
     pub(crate) senders: Option<Senders<'a>>,
@@ -135,8 +137,8 @@ pub(crate) struct Ingest<'a> {
 /// One route's sender count: the batch's tally, the fields to count, and where the attempt's records begin in the
 /// batch, since a record is counted once by its place there.
 pub(crate) struct Senders<'a> {
-    pub(crate) tally: &'a mut crate::streams::SenderTally,
-    pub(crate) fields: &'a [crate::streams::Counted],
+    pub(crate) tally: &'a mut crate::runtime::streams::SenderTally,
+    pub(crate) fields: &'a [crate::runtime::streams::Counted],
     pub(crate) first: usize,
 }
 

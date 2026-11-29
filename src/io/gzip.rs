@@ -1,9 +1,10 @@
-//! Gzip and raw deflate, through ISA-L's igzip. igzip compresses at levels 0 to 3, the range the loader gives gzip
-//! wherever smeltr compresses itself (`CompressionDto::levels`).
+//! Gzip, raw deflate and zlib, through ISA-L's igzip, both ways. igzip compresses at levels 0 to 3, the range the
+//! loader gives gzip wherever smeltr compresses itself (`CompressionDto::levels`); [`Inflater`] inflates what any
+//! sender compressed.
 
 use isal_sys::igzip_lib as isal;
 
-use crate::plan::topology::IgzipLevel;
+use crate::io::settings::IgzipLevel;
 
 /// `data` gzipped whole at `level`.
 pub(crate) fn gzip(data: &[u8], level: IgzipLevel) -> Vec<u8> {
@@ -126,11 +127,14 @@ const COMP_OK: i32 = isal::COMP_OK as i32;
 /// `IGZIP_GZIP` is 1.
 const GZIP: u16 = isal::IGZIP_GZIP as u16;
 const RAW: u16 = isal::IGZIP_DEFLATE as u16;
+const ZLIB: u16 = isal::IGZIP_ZLIB as u16;
 
-#[derive(Clone, Copy)]
-enum Wrap {
+/// How a deflate stream is wrapped: gzip's header and trailer, none, or zlib's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Wrap {
     Gzip,
     Raw,
+    Zlib,
 }
 
 #[derive(Clone, Copy)]
@@ -199,6 +203,7 @@ impl Deflater {
         stream.gzip_flag = match wrap {
             Wrap::Gzip => GZIP,
             Wrap::Raw => RAW,
+            Wrap::Zlib => ZLIB,
         };
     }
 
@@ -233,6 +238,250 @@ impl Deflater {
         }
         stream.next_in = std::ptr::null_mut();
         stream.next_out = std::ptr::null_mut();
+    }
+}
+
+/// An inflate of one stream, fed as its bytes arrive. A gzip stream may be several members, one after another, as a
+/// gzip file appended to is; a byte after the last member must begin another.
+pub(crate) struct Inflater {
+    // Boxed: the state holds igzip's 64 KiB output window. Given back to [`SPARE`] when the inflater is dropped.
+    state: std::mem::ManuallyDrop<Box<isal::inflate_state>>,
+    wrap: Wrap,
+    /// Whether the stream, or for gzip the member, has ended.
+    ended: bool,
+    /// Why the stream did not inflate; every later call answers the same.
+    failed: Option<Corrupt>,
+    total_in: u64,
+}
+
+// SAFETY: the state points into the caller's buffers only for the length of one call, and otherwise into nothing.
+unsafe impl Send for Inflater {}
+
+/// Why a stream does not inflate, as igzip finds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Corrupt {
+    InvalidBlock,
+    InvalidCode,
+    LookbackPastStart,
+    NotGzipHeader,
+    NotDeflate,
+    ChecksumMismatch,
+    NeedsDictionary,
+    /// A status igzip returns only for what smeltr does not ask of it.
+    Other(i32),
+}
+
+impl Corrupt {
+    fn of(status: i32) -> Corrupt {
+        match status {
+            isal::ISAL_INVALID_BLOCK => Corrupt::InvalidBlock,
+            isal::ISAL_INVALID_SYMBOL => Corrupt::InvalidCode,
+            isal::ISAL_INVALID_LOOKBACK => Corrupt::LookbackPastStart,
+            // Only a gzip header gets it: igzip refuses a zlib header only for its method, as `NotDeflate`.
+            isal::ISAL_INVALID_WRAPPER => Corrupt::NotGzipHeader,
+            isal::ISAL_UNSUPPORTED_METHOD => Corrupt::NotDeflate,
+            isal::ISAL_INCORRECT_CHECKSUM => Corrupt::ChecksumMismatch,
+            NEED_DICT => Corrupt::NeedsDictionary,
+            other => Corrupt::Other(other),
+        }
+    }
+}
+
+impl std::fmt::Display for Corrupt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Corrupt::InvalidBlock => "a deflate block is invalid",
+            Corrupt::InvalidCode => "a deflate block holds an invalid code",
+            Corrupt::LookbackPastStart => "a deflate block refers back past its start",
+            Corrupt::NotGzipHeader => "its header is not a gzip header",
+            Corrupt::NotDeflate => "its header names a method other than deflate",
+            Corrupt::ChecksumMismatch => "its checksum does not match",
+            Corrupt::NeedsDictionary => "it needs a preset dictionary",
+            Corrupt::Other(_) => "it is corrupt",
+        })
+    }
+}
+
+impl std::error::Error for Corrupt {}
+
+/// igzip's `ISAL_NEED_DICT`, which the bindings give as a `u32` and its calls return as an `int`.
+const NEED_DICT: i32 = isal::ISAL_NEED_DICT as i32;
+
+/// The memory an [`Inflater`] holds while it lives, whatever it is fed: igzip's state, window included. A thread keeps
+/// one more as its spare.
+pub(crate) const INFLATE_STATE_BYTES: usize = std::mem::size_of::<isal::inflate_state>();
+
+std::thread_local! {
+    /// An inflate state a stream on this thread finished with, kept for the next: zeroing a new one costs more than
+    /// inflating a small body, and a receiver or an Avro reader starts a stream for each.
+    static SPARE: std::cell::RefCell<Option<Box<isal::inflate_state>>> = const { std::cell::RefCell::new(None) };
+}
+
+impl Inflater {
+    pub(crate) fn new(wrap: Wrap) -> Inflater {
+        let mut state = SPARE.with_borrow_mut(Option::take).unwrap_or_else(|| {
+            // SAFETY: an `inflate_state` is integers, pointers and arrays of them, and all zeroes is a value of each;
+            // `isal_inflate_init` sets the ones igzip reads.
+            unsafe { Box::<isal::inflate_state>::new_zeroed().assume_init() }
+        });
+        // SAFETY: `state` is a whole, writable `inflate_state`.
+        unsafe { isal::isal_inflate_init(&mut *state) };
+        state.crc_flag = Self::crc_flag(wrap);
+        Inflater {
+            state: std::mem::ManuallyDrop::new(state),
+            wrap,
+            ended: false,
+            failed: None,
+            total_in: 0,
+        }
+    }
+
+    fn crc_flag(wrap: Wrap) -> u32 {
+        match wrap {
+            Wrap::Gzip => isal::ISAL_GZIP,
+            Wrap::Raw => isal::ISAL_DEFLATE,
+            Wrap::Zlib => isal::ISAL_ZLIB,
+        }
+    }
+
+    /// Inflates from `input` into `out`, and says how many bytes of `input` it read and how many of `out` it wrote. It
+    /// stops when `input` is spent or `out` is full, so a caller bounds what a small input inflates to by the room it
+    /// gives. Called with no input, it writes what it inflated before and had no room for. Once a raw or zlib stream
+    /// has ended it reads nothing more; a gzip stream's next byte begins another member.
+    pub(crate) fn inflate(&mut self, input: &[u8], out: &mut [u8]) -> Result<(usize, usize), Corrupt> {
+        if let Some(failed) = self.failed {
+            return Err(failed);
+        }
+        if self.ended {
+            if input.is_empty() || self.wrap != Wrap::Gzip {
+                return Ok((0, 0));
+            }
+            let state: &mut isal::inflate_state = &mut self.state;
+            // SAFETY: `state` was initialized by `isal_inflate_init`.
+            unsafe { isal::isal_inflate_reset(state) };
+            state.crc_flag = Self::crc_flag(self.wrap);
+            self.ended = false;
+        }
+        let state: &mut isal::inflate_state = &mut self.state;
+        // Capped, so a longer slice is read or written in more than one call.
+        let (avail_in, avail_out) = (input.len().min(u32::MAX as usize), out.len().min(u32::MAX as usize));
+        state.next_in = input.as_ptr().cast_mut();
+        state.avail_in = avail_in as u32;
+        state.next_out = out.as_mut_ptr();
+        state.avail_out = avail_out as u32;
+        // SAFETY: `state` was initialized by `isal_inflate_init`, `next_in` reads at most `avail_in` bytes of `input`,
+        // and `next_out` writes at most `avail_out` bytes of `out`.
+        let status = unsafe { isal::isal_inflate(state) };
+        state.next_in = std::ptr::null_mut();
+        state.next_out = std::ptr::null_mut();
+        if status != 0 {
+            // A failed call may leave `avail_in` counting igzip's own buffer, so `avail_in` cannot be trusted and the
+            // stream is treated as spent. `total_in` stays where this call's input began.
+            let failed = Corrupt::of(status);
+            self.failed = Some(failed);
+            return Err(failed);
+        }
+        let mut read = avail_in - state.avail_in as usize;
+        let wrote = avail_out - state.avail_out as usize;
+        self.ended = state.block_state == isal::isal_block_state_ISAL_BLOCK_FINISH;
+        if self.ended {
+            // igzip reads ahead a word at a time, and at a raw or zlib stream's end holds bytes after it that it has
+            // read but not used. They are given back, so a caller sees them as input after the end.
+            let ahead = usize::try_from(state.read_in_length / 8).unwrap_or(0).min(read);
+            read -= ahead;
+            state.read_in = 0;
+            state.read_in_length = 0;
+        }
+        self.total_in += read as u64;
+        Ok((read, wrote))
+    }
+
+    /// Whether what it has read so far is a whole stream: for gzip, one or more whole members.
+    pub(crate) fn ended(&self) -> bool {
+        self.ended
+    }
+
+    /// The bytes of input it has read.
+    pub(crate) fn total_in(&self) -> u64 {
+        self.total_in
+    }
+
+    /// Inflates all of `input`, a piece of `piece`'s size at a time, and gives each piece to `take`. With no input, it
+    /// gives what it inflated before and had no room for. A caller limits how much it takes in by refusing in `take`.
+    pub(crate) fn inflate_all<E: From<Corrupt>>(
+        &mut self,
+        mut input: &[u8],
+        piece: &mut [u8],
+        mut take: impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        loop {
+            let (read, wrote) = self.inflate(input, piece)?;
+            input = &input[read..];
+            take(&piece[..wrote])?;
+            // Reading nothing and writing nothing with input left means a raw or zlib stream ended before that input.
+            if wrote == 0 && (input.is_empty() || read == 0) {
+                return Ok(());
+            }
+        }
+    }
+}
+
+impl Drop for Inflater {
+    fn drop(&mut self) {
+        // SAFETY: `state` is not used again; this is the only place it is taken.
+        let state = unsafe { std::mem::ManuallyDrop::take(&mut self.state) };
+        // Kept unless the thread holds a spare already, or is being torn down and keeps nothing.
+        let _ = SPARE.try_with(|spare| {
+            spare.borrow_mut().get_or_insert(state);
+        });
+    }
+}
+
+/// `inner`'s bytes, inflated as they are read. A stream that stops short of its end is an error.
+pub(crate) struct Inflating<R> {
+    inner: R,
+    inflater: Inflater,
+}
+
+impl<R: std::io::BufRead> Inflating<R> {
+    pub(crate) fn new(inner: R, wrap: Wrap) -> Inflating<R> {
+        Inflating {
+            inner,
+            inflater: Inflater::new(wrap),
+        }
+    }
+}
+
+impl<R: std::io::BufRead> std::io::Read for Inflating<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            let input = self.inner.fill_buf()?;
+            let spent = input.is_empty();
+            let (read, wrote) = self.inflater.inflate(input, buf).map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("the compressed stream does not decompress: {e}"),
+                )
+            })?;
+            self.inner.consume(read);
+            if wrote > 0 {
+                return Ok(wrote);
+            }
+            if spent && !self.inflater.ended() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "the compressed stream stops short of its end",
+                ));
+            }
+            // The stream is spent at an end, or when a raw or zlib stream ended and bytes follow it, which are not its
+            // own.
+            if spent || read == 0 {
+                return Ok(0);
+            }
+        }
     }
 }
 
@@ -312,5 +561,158 @@ mod tests {
             file.extend(stream.finish());
             assert_eq!(gunzip(&file), data);
         }
+    }
+
+    /// Why [`inflated`] refused a stream.
+    #[derive(Debug, PartialEq)]
+    enum Refused {
+        Corrupt(Corrupt),
+        StopsShort,
+    }
+
+    /// `compressed` inflated through an [`Inflater`] fed `step` bytes at a time into room of `room` bytes.
+    fn inflated(compressed: &[u8], wrap: Wrap, step: usize, room: usize) -> Result<Vec<u8>, Refused> {
+        let mut inflater = Inflater::new(wrap);
+        let mut out = Vec::new();
+        let mut piece = vec![0; room];
+        for input in compressed.chunks(step).chain([&[][..]]) {
+            inflater
+                .inflate_all(input, &mut piece, |bytes| {
+                    out.extend_from_slice(bytes);
+                    Ok::<_, Corrupt>(())
+                })
+                .map_err(Refused::Corrupt)?;
+        }
+        if !inflater.ended() {
+            return Err(Refused::StopsShort);
+        }
+        Ok(out)
+    }
+
+    fn zlib(data: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        z.write_all(data).unwrap();
+        z.finish().unwrap()
+    }
+
+    #[test]
+    fn what_any_sender_compressed_inflates_however_it_arrives() {
+        for data in [lines(), noise(), Vec::new()] {
+            let members = [gzip(&data, at(1)), gzip(&data[..data.len() / 2], at(3))].concat();
+            let both = [data.clone(), data[..data.len() / 2].to_vec()].concat();
+            for (step, room) in [(1, 7), (4096, 1), (1 << 20, 16 << 10)] {
+                assert_eq!(inflated(&gzip(&data, at(0)), Wrap::Gzip, step, room).unwrap(), data);
+                assert_eq!(inflated(&members, Wrap::Gzip, step, room).unwrap(), both, "two members");
+                assert_eq!(inflated(&deflate(&data, at(2)), Wrap::Raw, step, room).unwrap(), data);
+                assert_eq!(inflated(&zlib(&data), Wrap::Zlib, step, room).unwrap(), data);
+            }
+        }
+    }
+
+    #[test]
+    fn a_stream_cut_short_or_followed_by_what_is_not_gzip_is_refused() {
+        let data = lines();
+        let whole = gzip(&data, at(1));
+        assert_eq!(
+            inflated(&whole[..whole.len() - 3], Wrap::Gzip, 4096, 4096),
+            Err(Refused::StopsShort)
+        );
+        assert_eq!(inflated(&[], Wrap::Gzip, 4096, 4096), Err(Refused::StopsShort));
+        // 4 bytes are too short to be a header; 19 are long enough to be one, and are not.
+        let junk = [&whole[..], b"junk"].concat();
+        assert_eq!(inflated(&junk, Wrap::Gzip, 4096, 4096), Err(Refused::StopsShort));
+        let junk = [&whole[..], b"junk after a member"].concat();
+        assert_eq!(
+            inflated(&junk, Wrap::Gzip, 4096, 4096),
+            Err(Refused::Corrupt(Corrupt::NotGzipHeader))
+        );
+        let mut flipped = whole.clone();
+        let at_crc = flipped.len() - 8;
+        flipped[at_crc] ^= 1;
+        assert_eq!(
+            inflated(&flipped, Wrap::Gzip, 4096, 4096),
+            Err(Refused::Corrupt(Corrupt::ChecksumMismatch))
+        );
+    }
+
+    #[test]
+    fn bytes_after_a_zlib_stream_are_left_unread() {
+        let data = lines();
+        let z = zlib(&data);
+        let mut inflater = Inflater::new(Wrap::Zlib);
+        let input = [&z[..], b"after"].concat();
+        let mut out = vec![0; data.len() + 1];
+        let (mut read, mut wrote) = (0, 0);
+        while !inflater.ended() {
+            let (r, w) = inflater.inflate(&input[read..], &mut out[wrote..]).unwrap();
+            (read, wrote) = (read + r, wrote + w);
+        }
+        assert_eq!((read, &out[..wrote]), (z.len(), &data[..]));
+        assert_eq!(inflater.total_in(), z.len() as u64);
+        assert_eq!(inflater.inflate(&input[read..], &mut out).unwrap(), (0, 0));
+    }
+
+    #[test]
+    fn a_reader_inflates_a_file_and_refuses_one_cut_short() {
+        let data = lines();
+        let file = [gzip(&data, at(1)), gzip(&data, at(1))].concat();
+        let mut plain = Vec::new();
+        Inflating::new(std::io::BufReader::with_capacity(100, &file[..]), Wrap::Gzip)
+            .read_to_end(&mut plain)
+            .unwrap();
+        assert_eq!(plain, [&data[..], &data[..]].concat());
+        let cut = Inflating::new(&file[..file.len() - 1], Wrap::Gzip).read_to_end(&mut Vec::new());
+        assert_eq!(cut.unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn a_stream_starts_afresh_on_the_state_one_dropped_mid_stream_leaves() {
+        let data = lines();
+        let whole = gzip(&data, at(1));
+        let mut cut = Inflater::new(Wrap::Gzip);
+        cut.inflate(&whole[..whole.len() / 2], &mut vec![0; 4096]).unwrap();
+        drop(cut);
+        assert_eq!(inflated(&whole, Wrap::Gzip, 4096, 4096).unwrap(), data);
+        assert_eq!(inflated(&zlib(&data), Wrap::Zlib, 4096, 4096).unwrap(), data);
+    }
+
+    #[test]
+    fn bytes_after_a_zlib_stream_fed_a_byte_at_a_time_are_left_unread() {
+        let data = lines();
+        let z = zlib(&data);
+        let input = [&z[..], b"after"].concat();
+        for room in [7, 4096] {
+            let mut inflater = Inflater::new(Wrap::Zlib);
+            let (mut read, mut out) = (0, Vec::new());
+            let mut piece = vec![0; room];
+            while !inflater.ended() {
+                let end = (read + 1).min(input.len());
+                let (r, w) = inflater.inflate(&input[read..end], &mut piece).unwrap();
+                read += r;
+                out.extend_from_slice(&piece[..w]);
+            }
+            assert_eq!((read, out.len()), (z.len(), data.len()), "room {room}");
+        }
+    }
+
+    #[test]
+    fn a_raw_block_that_ends_early_and_a_zlib_header_it_cannot_take_are_refused() {
+        let data = lines();
+        let raw = deflate(&data, at(1));
+        let cut = Inflating::new(&raw[..raw.len() / 2], Wrap::Raw).read_to_end(&mut Vec::new());
+        assert_eq!(cut.unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
+        assert_eq!(
+            inflated(&gzip(&data, at(1)), Wrap::Zlib, 4096, 4096),
+            Err(Refused::Corrupt(Corrupt::NotDeflate))
+        );
+        // A zlib header with FDICT set and its check bits (FCHECK) chosen so the header is otherwise valid.
+        let mut header = [0x78, 0x20];
+        header[1] += 31 - (u16::from_be_bytes(header) % 31) as u8;
+        let dict = [&header[..], &[0, 0, 0, 1], &raw].concat();
+        assert_eq!(
+            inflated(&dict, Wrap::Zlib, 4096, 4096),
+            Err(Refused::Corrupt(Corrupt::NeedsDictionary))
+        );
     }
 }

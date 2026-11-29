@@ -156,7 +156,7 @@ export function shownRecords(status: CaptureStatus, only: string | null): HeldRe
   return only === null ? status.records : status.records.filter((r) => r.worker === only);
 }
 
-/** Where a record a block holds says why it blocked (`worker::capture::EXCEPTION_MESSAGE`). It is not a field of
+/** Where a record a block holds says why it blocked (`worker::capture::rows::EXCEPTION_MESSAGE`). It is not a field of
  * the record. */
 export const EXCEPTION_MESSAGE = ['__exception', 'message'];
 

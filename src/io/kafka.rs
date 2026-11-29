@@ -20,12 +20,13 @@ use rdkafka::statistics::Statistics;
 use rdkafka::topic_partition_list::{Offset, TopicPartitionList};
 
 use crate::core::id::DestId;
+use crate::io::secrets::HeldSecrets;
+use crate::io::settings::{KafkaDestinationConfig, KafkaProps, KafkaSourceConfig, StopPosition, Tls};
 use crate::io::{
     BatchCompletion, BatchId, CommitMap, Destination, Dispatched, IoError, OutgoingRecord, OwnedRecord, PartitionLag,
     Rejection, Source, SourceRecord, TopicPartition, Undelivered,
 };
 use crate::metrics::MetricsHandle;
-use crate::plan::topology::{HeldSecrets, KafkaDestinationConfig, KafkaProps, KafkaSourceConfig, StopPosition, Tls};
 
 mod client;
 mod entra;
@@ -1383,8 +1384,8 @@ impl KafkaDestination {
             metrics,
             destination: id.to_string(),
             reach: Arc::default(),
-            gzip_to_event_hubs: config.service == crate::plan::topology::KafkaService::EventHubs
-                && matches!(config.compression, crate::plan::topology::Compression::Gzip(_)),
+            gzip_to_event_hubs: config.service == crate::io::settings::KafkaService::EventHubs
+                && matches!(config.compression, crate::io::settings::Compression::Gzip(_)),
             held: Arc::default(),
         };
         let held = tracker.held.clone();
@@ -1652,7 +1653,7 @@ impl Destination for KafkaDestination {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plan::topology::StartPosition;
+    use crate::io::settings::StartPosition;
     use rdkafka::consumer::ConsumerContext;
 
     /// The reason a save gives for refusing `max.poll.interval.ms` names this interval in minutes; it is text, so
@@ -1918,7 +1919,7 @@ mod tests {
         mock.broker_down(1).unwrap();
 
         let config = KafkaSourceConfig {
-            service: crate::plan::topology::KafkaService::Kafka,
+            service: crate::io::settings::KafkaService::Kafka,
             encoding: crate::format::encoding::Encoding::Auto,
             fetch_bytes: 64 * 1024 * 1024,
             brokers: mock.bootstrap_servers(),
@@ -2286,7 +2287,7 @@ mod tests {
         group: &str,
     ) -> KafkaSourceConfig {
         KafkaSourceConfig {
-            service: crate::plan::topology::KafkaService::Kafka,
+            service: crate::io::settings::KafkaService::Kafka,
             encoding: crate::format::encoding::Encoding::Auto,
             fetch_bytes: 64 * 1024 * 1024,
             brokers: mock.bootstrap_servers(),
@@ -2368,6 +2369,121 @@ mod tests {
         producer.flush(Duration::from_secs(10)).unwrap();
     }
 
+    /// How long a source is watched to see that it takes nothing more.
+    const QUIET: Duration = Duration::from_millis(500);
+
+    /// The size of each record `fill_to_cap` produces.
+    const FILL_RECORD_BYTES: usize = 10_000;
+
+    /// Produces `n` records to each of `partitions` partitions of `topic`, then starts a source on them whose reader
+    /// takes nothing, and waits until its inbox is full. Batches fill an inbox to the record that crosses its cap and
+    /// no further: the inbox holds less than the cap plus two records. Returns the mock cluster and the source, which
+    /// reads from it.
+    fn fill_to_cap(
+        topic: &str,
+        partitions: i32,
+        n: usize,
+    ) -> (
+        rdkafka::mocking::MockCluster<'static, rdkafka::producer::DefaultProducerContext>,
+        KafkaSource,
+    ) {
+        let mock = rdkafka::mocking::MockCluster::new(1).unwrap();
+        mock.create_topic(topic, partitions, 1).unwrap();
+        let value = vec![b'x'; FILL_RECORD_BYTES];
+        let producer: BaseProducer = ClientConfig::new()
+            .set("bootstrap.servers", mock.bootstrap_servers())
+            .create()
+            .unwrap();
+        for _ in 0..n {
+            for p in 0..partitions {
+                producer
+                    .send(BaseRecord::<(), [u8]>::to(topic).partition(p).payload(&value))
+                    .unwrap();
+            }
+        }
+        producer.flush(Duration::from_secs(10)).unwrap();
+
+        let mut config = range_config(&mock, &[topic], topic);
+        config.stop = None;
+        // An inbox of about a hundred records, fewer than a batch takes (`FETCH_BATCH`), so the inbox is what ends a
+        // batch.
+        config.fetch_bytes = 2 * 1024 * 1024;
+        let source = KafkaSource::new(&config, &Default::default()).unwrap();
+        let cap = source.slot.cap;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while source.slot.held() + FILL_RECORD_BYTES <= cap {
+            assert!(Instant::now() < deadline, "the inbox never filled");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(QUIET);
+        let held = source.slot.held();
+        assert!(
+            held < cap + 2 * FILL_RECORD_BYTES,
+            "the inbox holds {held} bytes, past its cap of {cap} by more than the record that crossed it"
+        );
+        (mock, source)
+    }
+
+    /// Reads everything `fill_to_cap` produced, and checks that the reader read every record of every partition once,
+    /// in its partition's order; that holds because the rest of each batch past the cap was fetched again.
+    fn read_each_record_once(source: &mut KafkaSource, topic: &str, partitions: i32, n: usize) {
+        let total = n * partitions as usize;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut read = Vec::new();
+        while read.len() < total {
+            assert!(Instant::now() < deadline, "read {} of {total}", read.len());
+            read.extend(source.poll_batch(100, 1 << 20, Duration::from_millis(100)).unwrap());
+        }
+        read.extend(source.poll_batch(100, 1 << 20, QUIET).unwrap());
+        let want: Vec<i64> = (0..n as i64).collect();
+        for p in 0..partitions {
+            assert_eq!(
+                offsets_of(&read, topic, p),
+                want,
+                "partition {p}: every record once, in order"
+            );
+        }
+    }
+
+    /// A batch stops filling an inbox at the record that fills it, and the paused partition's lag is still measured.
+    /// The rest of the batch is fetched again.
+    #[test]
+    fn a_batch_fills_an_inbox_to_its_cap_and_its_rest_is_fetched_again() {
+        let topic = "batch-cap";
+        // 4 MB, under the 5 MB of a partition's newest records that the mock broker keeps.
+        let n = 400;
+        let (_mock, mut source) = fill_to_cap(topic, 1, n);
+
+        // Paused and sought back, the partition has no position in librdkafka, and its lag counts from the record after
+        // the one that filled the inbox.
+        let next = source.slot.lock().inbox.back().expect("a full inbox").offset + 1;
+        let deadline = Instant::now() + 2 * LAG_SAMPLE_INTERVAL + Duration::from_secs(5);
+        let lag = loop {
+            assert!(
+                Instant::now() < deadline,
+                "the paused partition's lag was never measured"
+            );
+            if let Some(l) = source.lag().into_iter().find(|l| l.partition.partition == 0) {
+                break l.lag;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        assert_eq!(lag, n as i64 - next, "lag from the record after the inbox's last");
+
+        read_each_record_once(&mut source, topic, 1, n);
+    }
+
+    /// Across partitions, a batch stops filling an inbox at the record that fills it, and the rest of each partition is
+    /// fetched again.
+    #[test]
+    fn a_batch_across_partitions_stops_at_the_cap_and_each_partition_is_fetched_again() {
+        let topic = "batch-cap-partitions";
+        // 1.3 MB a partition, under the 5 MB of a partition's newest records that the mock broker keeps.
+        let n = 130;
+        let (_mock, mut source) = fill_to_cap(topic, 3, n);
+        read_each_record_once(&mut source, topic, 3, n);
+    }
+
     /// The producer's half: a destination whose only broker goes down says so within seconds, not once a record's
     /// `message.timeout.ms` runs out, and says it is reachable again once the broker is back. Nothing is sent, so
     /// the recovery is the statistics callback's, the only one an idle destination has.
@@ -2377,12 +2493,12 @@ mod tests {
         let mut dest = KafkaDestination::new(
             &KafkaDestinationConfig {
                 payload: crate::plan::config::Payload::Record,
-                compression: crate::plan::topology::Compression::None,
-                acks: crate::plan::topology::Acks::All,
+                compression: crate::io::settings::Compression::None,
+                acks: crate::io::settings::Acks::All,
                 stall_after: Duration::from_secs(30),
                 brokers: mock.bootstrap_servers(),
                 default_topic: "down-topic".to_string(),
-                service: crate::plan::topology::KafkaService::Kafka,
+                service: crate::io::settings::KafkaService::Kafka,
                 tls: None,
                 buffer_bytes: 64 * 1024 * 1024,
                 props: Default::default(),
@@ -2463,17 +2579,17 @@ mod tests {
         let mut dest = KafkaDestination::new(
             &KafkaDestinationConfig {
                 payload: crate::plan::config::Payload::Record,
-                compression: crate::plan::topology::Compression::None,
-                acks: crate::plan::topology::Acks::All,
+                compression: crate::io::settings::Compression::None,
+                acks: crate::io::settings::Acks::All,
                 stall_after: Duration::from_secs(10),
                 brokers: mock.bootstrap_servers(),
                 default_topic: "failing-topic".to_string(),
-                service: crate::plan::topology::KafkaService::Kafka,
+                service: crate::io::settings::KafkaService::Kafka,
                 tls: None,
                 buffer_bytes: 64 * 1024 * 1024,
                 // The two records of a batch go in one request, which the injected error answers, however late the
                 // second is queued: `flush` sends them.
-                props: crate::plan::topology::KafkaProps {
+                props: crate::io::settings::KafkaProps {
                     literal: vec![("linger.ms".to_string(), "1000".to_string())],
                     ..Default::default()
                 },
@@ -2523,12 +2639,12 @@ mod tests {
         let mut dest = KafkaDestination::new(
             &KafkaDestinationConfig {
                 payload: crate::plan::config::Payload::Record,
-                compression: crate::plan::topology::Compression::None,
-                acks: crate::plan::topology::Acks::All,
+                compression: crate::io::settings::Compression::None,
+                acks: crate::io::settings::Acks::All,
                 stall_after: Duration::from_secs(1),
                 brokers: mock.bootstrap_servers(),
                 default_topic: "full-topic".to_string(),
-                service: crate::plan::topology::KafkaService::Kafka,
+                service: crate::io::settings::KafkaService::Kafka,
                 tls: None,
                 buffer_bytes: 2 * fits * held_bytes(value.len(), 0),
                 props: Default::default(),
@@ -2579,7 +2695,7 @@ mod tests {
         produce_n(&mock, topic, 3);
 
         let config = KafkaSourceConfig {
-            service: crate::plan::topology::KafkaService::Kafka,
+            service: crate::io::settings::KafkaService::Kafka,
             encoding: crate::format::encoding::Encoding::Auto,
             fetch_bytes: 64 * 1024 * 1024,
             brokers: mock.bootstrap_servers(),
@@ -2638,7 +2754,7 @@ mod tests {
     fn dropping_a_source_joins_its_lag_sampler() {
         let mock = mock_cluster_with_topic("drop-topic");
         let config = KafkaSourceConfig {
-            service: crate::plan::topology::KafkaService::Kafka,
+            service: crate::io::settings::KafkaService::Kafka,
             encoding: crate::format::encoding::Encoding::Auto,
             fetch_bytes: 64 * 1024 * 1024,
             brokers: mock.bootstrap_servers(),
@@ -2678,7 +2794,7 @@ mod tests {
         let mock = mock_cluster_with_topic("idle-topic");
 
         let config = KafkaSourceConfig {
-            service: crate::plan::topology::KafkaService::Kafka,
+            service: crate::io::settings::KafkaService::Kafka,
             encoding: crate::format::encoding::Encoding::Auto,
             fetch_bytes: 64 * 1024 * 1024,
             brokers: mock.bootstrap_servers(),
@@ -2718,12 +2834,12 @@ mod tests {
         let mut dest = KafkaDestination::new(
             &KafkaDestinationConfig {
                 payload: crate::plan::config::Payload::Record,
-                compression: crate::plan::topology::Compression::None,
-                acks: crate::plan::topology::Acks::All,
+                compression: crate::io::settings::Compression::None,
+                acks: crate::io::settings::Acks::All,
                 stall_after: Duration::from_secs(30),
                 brokers: mock.bootstrap_servers(),
                 default_topic: "stats-topic".to_string(),
-                service: crate::plan::topology::KafkaService::Kafka,
+                service: crate::io::settings::KafkaService::Kafka,
                 tls: None,
                 buffer_bytes: 64 * 1024 * 1024,
                 props: Default::default(),
@@ -2772,7 +2888,7 @@ mod tests {
     fn a_commit_is_answered_from_poll_and_read_by_the_next_commit() {
         let mock = mock_cluster_with_topic("commit-topic");
         let config = KafkaSourceConfig {
-            service: crate::plan::topology::KafkaService::Kafka,
+            service: crate::io::settings::KafkaService::Kafka,
             encoding: crate::format::encoding::Encoding::Auto,
             fetch_bytes: 64 * 1024 * 1024,
             brokers: mock.bootstrap_servers(),
@@ -2883,7 +2999,7 @@ mod tests {
     #[test]
     fn poll_batch_against_a_broker_that_does_not_resolve_reports_the_reason() {
         let config = KafkaSourceConfig {
-            service: crate::plan::topology::KafkaService::Kafka,
+            service: crate::io::settings::KafkaService::Kafka,
             encoding: crate::format::encoding::Encoding::Auto,
             fetch_bytes: 64 * 1024 * 1024,
             brokers: "kafka-nowhere.invalid:9092".to_string(),

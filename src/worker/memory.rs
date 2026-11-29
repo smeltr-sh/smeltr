@@ -16,10 +16,11 @@ use std::time::Instant;
 
 use crate::config_file::{BufferBytes, FetchBytes};
 use crate::core::id::{DestId, SourceId};
-use crate::plan::topology::{
+use crate::io::settings::{
     DestinationConfig, DestinationKind, KafkaSourceConfig, LogAnalyticsDestinationConfig, OtlpDestinationConfig,
-    SourceConfig, SourceKind, StartPosition, TopologyConfig,
+    SourceConfig, SourceKind, StartPosition,
 };
+use crate::topology::TopologyConfig;
 
 /// One thing a deployment holds memory for, and the most it may hold.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,16 +115,12 @@ fn source_part(source: &SourceConfig) -> Option<Part> {
         SourceKind::Receiver(_) => Some(Part::source(source, "requests", crate::io::receiver::INBOX_BYTES)),
         SourceKind::Objects(_) => Some(Part::source(
             source,
-            "record",
-            crate::io::object_source::MAX_RECORD_BYTES as usize,
+            "fetches",
+            crate::io::object_source::HELD_BYTES as usize,
         )),
         // The whole answer is held while it is cut into records, and a record as large as the answer is copied once
         // more as it is handed out.
-        SourceKind::Api(_) => Some(Part::source(
-            source,
-            "answer",
-            2 * crate::io::api::MAX_ANSWER_BYTES as usize,
-        )),
+        SourceKind::Api(_) => Some(Part::source(source, "answer", 2 * crate::io::api::MAX_ANSWER_BYTES)),
         SourceKind::Sql(_) => Some(Part::source(source, "result", crate::io::sql_source::MAX_RESULT_BYTES)),
         SourceKind::Metrics(_) | SourceKind::Logs(_) => None,
     }
@@ -148,7 +145,7 @@ pub(super) fn senders_bytes(kind: &DestinationKind) -> usize {
 }
 
 /// What the senders a destination starts with hold. A destination sized to the worker's memory holds these whatever
-/// the traffic; each it spawns past them borrows its own from the pool (`egress::Egress::charging_senders`).
+/// the traffic; each it spawns past them borrows its own from the pool (`runtime::egress::Egress::charging_senders`).
 pub(super) fn starting_senders_bytes(kind: &DestinationKind) -> usize {
     senders(kind).map_or(0, |s| s.start) * SENDER_BYTES
 }
@@ -195,8 +192,7 @@ pub(super) fn destination_parts(destination: &DestinationConfig) -> Vec<Part> {
         _ => None,
     };
     if let Some(in_flight) = in_flight {
-        // An open file's take, codec and upload are held within its buffer, except the codec of the file each
-        // encoder is writing (`io::files`).
+        // An open file's take, codec and upload are held within the destination's buffer (`io::files::CodecBytes::fit`).
         parts.push(Part::destination(
             destination,
             "open files",
@@ -218,11 +214,11 @@ pub const COLUMNAR_BYTES_PER_THREAD: usize = 128 * 1024 * 1024;
 
 /// What [`fit`] gives a deployment to run under.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Fit {
+pub(crate) struct Fit {
     /// The columnar budget.
     pub(crate) columnar: usize,
     /// What the destination queues the bundle leaves unset may borrow above their reserves, together
-    /// (`egress::QueuePool`). 0 when there are none.
+    /// (`runtime::egress::QueuePool`). 0 when there are none.
     pub(crate) pool: usize,
     /// The most raw bytes one batch holds. A lane holds its batches, and a destination queue left unset reserves one.
     pub(crate) batch_bytes: usize,
@@ -252,9 +248,9 @@ pub const LEAST_BATCH_BYTES: usize = 512 * 1024;
 /// another's; a receiver weighs as one default queue. A claim held at a bound gives the rest what its share would have
 /// exceeded.
 ///
-/// The queue of a destination left out holds what raises its throughput (`egress::pacing`), borrowing from the pool
-/// as far as its share of it, so a busy one takes what idle ones leave and a slow one holds little. A receiver grows
-/// as far as its share of the receivers' pool. Only `delivered` destinations are sized: the rest are never built.
+/// The queue of a destination left out holds what raises its throughput (`runtime::egress::pacing`), borrowing from the
+/// pool as far as its share of it, so a busy one takes what idle ones leave and a slow one holds little. A receiver
+/// grows as far as its share of the receivers' pool. Only `delivered` destinations are sized: the rest are never built.
 ///
 /// Lookup tables are left out: they are mapped files, whose pages the kernel drops under pressure.
 pub(super) fn fit(
@@ -277,7 +273,7 @@ pub(super) fn fit(
     let pooled = || destinations.iter().map(|&i| &topology.destinations[i].kind);
     let batches = lane_batches + pooled().map(queue_charge).sum::<usize>();
     let batch_bytes = (memory.saturating_sub(2 * BASELINE_BYTES) / 2 / batches.max(1))
-        .clamp(LEAST_BATCH_BYTES, crate::worker::TICK_MAX_BYTES)
+        .clamp(LEAST_BATCH_BYTES, crate::worker::deploy::TICK_MAX_BYTES)
         / LEAST_BATCH_BYTES
         * LEAST_BATCH_BYTES;
     let reserves: Vec<usize> = topology
@@ -877,7 +873,7 @@ mod tests {
                 false => format!(
                     r#"{{ "id": "in{i}", "type": "kafka", "brokers": "b1:9092,b2:9092,b3:9092", "topics": ["t{i}"], "groupId": "g" }}"#
                 ),
-                true => format!(r#"{{ "id": "in{i}", "type": "httpReceiver", "port": {}, "records": "lines", "tokens": {{ "t": "T" }} }}"#, 20000 + i),
+                true => format!(r#"{{ "id": "in{i}", "type": "httpReceiver", "port": {}, "framing": "lines", "tokens": {{ "t": "T" }} }}"#, 20000 + i),
             })
             .collect();
         let destinations: Vec<String> = (0..destinations)
@@ -939,7 +935,7 @@ mod tests {
                     let memory = gib * 1024 * MIB;
                     let mut topology = mix(sources, destinations, receiving);
                     let delivered = every(&topology);
-                    let lane_batches = sources * super::super::lane_depth(threads, sources);
+                    let lane_batches = sources * super::super::deploy::lane_depth(threads, sources);
                     let fitted = fit(&mut topology, &delivered, lane_batches, memory, threads, None);
                     let fixed = 2 * BASELINE_BYTES as u64 + (lane_batches * fitted.batch_bytes) as u64;
                     let reserves: u64 = topology

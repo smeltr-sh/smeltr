@@ -25,7 +25,7 @@ use super::IoError;
 use super::api::{Answer, Authorize};
 use super::client_credentials::{ClientCredentials, LastSent, TokenAuth};
 use super::oauth::{AppKey, SignIn};
-use crate::plan::topology::TokenAt;
+use crate::io::settings::TokenAt;
 
 /// An app's sign-in, before and after its token endpoint is known.
 pub(crate) struct AppSignIn {

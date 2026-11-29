@@ -89,7 +89,7 @@
     rollout,
   } from './workers';
   import { isOver, workerMemory, type MemoryPart } from './memoryParts';
-  import { formatFunction, formatSample, sampleKey } from './metrics';
+  import { formatSample, sampleKey } from './metrics';
   import { FLOW_METRICS, denseAnswer, furthestFromNormal, lastClosedBucket } from './flow';
   import { DEFAULT_VIEW, seriesQuery } from './metricsView';
   import { clockTime, count, shortCommit } from './time';
@@ -199,7 +199,7 @@
   let sortedExceptionRows = $derived(
     exceptionSort.apply(exceptionRows, {
       pipeline: (r) => r.pipeline,
-      function: (r) => formatFunction(r.function),
+      function: (r) => r.function,
       kind: (r) => r.kind,
       rows: (r) => r.total,
     }),
@@ -1415,9 +1415,9 @@
               >
               <tbody
                 >{#each sortedExceptionRows as r (`${r.pipeline} ${r.function} ${r.kind}`)}<tr
-                    ><td>{r.pipeline}</td><td><code>{formatFunction(r.function)}</code></td><td
-                      >{r.kind}</td
-                    ><td class="num">{r.total.toLocaleString()}</td></tr
+                    ><td>{r.pipeline}</td><td><code>{r.function}</code></td><td>{r.kind}</td><td
+                      class="num">{r.total.toLocaleString()}</td
+                    ></tr
                   >{/each}</tbody
               >
             </table>

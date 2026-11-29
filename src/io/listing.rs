@@ -25,8 +25,8 @@ use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
 
 use crate::heartbeat::LedgerEntry;
 use crate::io::object_source::{Message, ObjectRef, Queue};
+use crate::io::settings::{AfterCommit, ListStart};
 use crate::io::{IoError, Progress};
-use crate::plan::topology::{AfterCommit, ListStart};
 
 /// How long one page of a listing may take before the listing fails.
 const PAGE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -670,9 +670,9 @@ mod tests {
     use object_store::memory::InMemory;
 
     use super::*;
+    use crate::io::framing::Framing;
     use crate::io::object_source::{MAX_RECORD_BYTES, ObjectSource};
     use crate::io::{CommitMap, Source, TopicPartition};
-    use crate::plan::topology::Framing;
 
     const HOUR: Duration = Duration::from_secs(3600);
 

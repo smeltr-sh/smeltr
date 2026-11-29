@@ -1,12 +1,12 @@
 //! A schema of one OpenTelemetry signal's records, as an OTLP receiver gives them and an OTLP destination reads them
-//! (`plan::topology::SourceMeta::otlp`, `io::otlp::export`): a log record, a metric's data point or a span, with the
+//! (`plan::fields::SourceMeta::otlp`, `io::otlp::export`): a log record, a metric's data point or a span, with the
 //! `resource` and `scope` it came under. A struct is an object row with its fields as rows of their own under it. A
 //! field is required where the destination refuses a record without it, and optional otherwise, as OTLP leaves
 //! every other field unset at will.
 
 use crate::config_file::{Requirement, SchemaFieldDto};
 use crate::core::column::DataType;
-use crate::plan::topology::{Signal, SourceMeta};
+use crate::plan::fields::{Signal, SourceMeta};
 
 /// The fields of `signal`'s records.
 pub(crate) fn read(signal: Signal) -> Vec<SchemaFieldDto> {

@@ -17,8 +17,9 @@ use std::time::Duration;
 
 use smeltr::format::encoding::Encoding;
 use smeltr::io::kafka::{KafkaDestination, KafkaSource, total_partitions};
+use smeltr::io::secrets::HeldSecrets;
+use smeltr::io::settings::{KafkaDestinationConfig, KafkaProps, KafkaSourceConfig, StartPosition, Tls};
 use smeltr::io::{Destination, OutgoingRecord, OwnedRecord};
-use smeltr::plan::topology::{HeldSecrets, KafkaDestinationConfig, KafkaProps, KafkaSourceConfig, StartPosition, Tls};
 use std::borrow::Cow;
 
 use rdkafka::config::ClientConfig;
@@ -83,7 +84,7 @@ fn tls_props() -> KafkaProps {
 
 fn source(brokers: &str, tls: Option<Tls>) -> KafkaSourceConfig {
     KafkaSourceConfig {
-        service: smeltr::plan::topology::KafkaService::Kafka,
+        service: smeltr::io::settings::KafkaService::Kafka,
         encoding: Encoding::Auto,
         fetch_bytes: smeltr::config_file::FetchBytes::MIN,
         brokers: brokers.to_string(),
@@ -138,9 +139,9 @@ fn a_destination_under_a_certificate_delivers_to_a_broker_that_demands_one() {
         brokers,
         props: tls_props(),
         default_topic: topic(),
-        service: smeltr::plan::topology::KafkaService::Kafka,
-        compression: smeltr::plan::topology::Compression::None,
-        acks: smeltr::plan::topology::Acks::All,
+        service: smeltr::io::settings::KafkaService::Kafka,
+        compression: smeltr::io::settings::Compression::None,
+        acks: smeltr::io::settings::Acks::All,
         // `flush` fails once a record sits undelivered this long. Short, so a refused handshake fails fast.
         stall_after: Duration::from_secs(10),
         buffer_bytes: 16 * 1024 * 1024,

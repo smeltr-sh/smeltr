@@ -34,9 +34,9 @@ use smeltr::plan::config::{
     CsvConfig, DeclaredField, FunctionConfig, FunctionKind, GrokConfig, KvConfig, LookupOutput, LookupSource,
     MatchKind, Multiplicity, ParserKind, PipelineConfig, Step,
 };
+use smeltr::plan::fields::SourceMeta;
 use smeltr::plan::output::run_to_json;
 use smeltr::plan::resolve::{binop_result, unop_result};
-use smeltr::plan::topology::SourceMeta;
 
 use crate::harness::fuzz::{self, Coverage, Rng};
 use crate::harness::{code, pipeline, raw_batch};

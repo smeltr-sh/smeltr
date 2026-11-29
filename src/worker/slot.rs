@@ -51,7 +51,7 @@ impl Vacant {
         spec: child::StartSpec,
         inbox: &Arc<RuntimeInbox>,
         sockets: &crate::io::receiver::Sockets,
-        listens: &[crate::plan::topology::Listen],
+        listens: &[crate::io::settings::Listen],
     ) -> Result<RuntimeHandle, (Vacant, std::io::Error)> {
         RuntimeHandle::start(spec, inbox, sockets, listens).map_err(|e| (self, e))
     }

@@ -33,7 +33,7 @@ fn deliver(
     let rows: Vec<OwnedRecord> = rows.iter().map(OwnedRecord::from).collect();
     Ok(d.send(0, Cow::Owned(rows))?.1)
 }
-use smeltr::plan::topology::BulkAction;
+use smeltr::io::settings::BulkAction;
 
 fn unique(prefix: &str) -> String {
     format!(
@@ -367,7 +367,7 @@ fn bulks_by_node(url: &str) -> std::collections::BTreeMap<String, u64> {
 fn sniffing_spreads_requests_across_a_real_clusters_nodes() {
     use smeltr::io::elastic_nodes::{Nodes, Sniffing};
     use smeltr::io::http::{Protocol, Transport};
-    use smeltr::plan::topology::Sniff;
+    use smeltr::io::settings::Sniff;
 
     let Some(url) = live::elastic("sniffing_spreads_requests_across_a_real_clusters_nodes") else {
         return;

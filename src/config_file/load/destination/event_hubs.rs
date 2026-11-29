@@ -103,7 +103,7 @@ impl DestinationSpec for EventHubsDestinationDto {
             brokers,
             default_topic: default_event_hub.clone(),
             compression: compression.to_plan(*compression_level, Compressor::Librdkafka),
-            acks: crate::plan::topology::Acks::All,
+            acks: crate::io::settings::Acks::All,
             stall_after: std::time::Duration::from_secs(stall_after_secs.0),
             buffer_bytes: buffer_bytes.map_or(BufferBytes::DEFAULT, |b| b.0),
             service: KafkaService::EventHubs,

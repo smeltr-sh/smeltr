@@ -15,7 +15,7 @@ use crate::live;
 
 use smeltr::format::encoding::Encoding;
 use smeltr::io::kafka::{KafkaSource, total_partitions};
-use smeltr::plan::topology::{KafkaProps, KafkaSourceConfig, StartPosition};
+use smeltr::io::settings::{KafkaProps, KafkaSourceConfig, StartPosition};
 
 use rdkafka::config::ClientConfig;
 use rdkafka::consumer::{BaseConsumer, Consumer, DefaultConsumerContext};
@@ -59,7 +59,7 @@ fn a_gssapi_source_authenticates_through_the_paths_deploy_uses() {
     };
 
     let config = KafkaSourceConfig {
-        service: smeltr::plan::topology::KafkaService::Kafka,
+        service: smeltr::io::settings::KafkaService::Kafka,
         encoding: Encoding::Auto,
         // The least a config may ask for. A fetch is half of it, and librdkafka refuses a fetch cap below its
         // message cap.

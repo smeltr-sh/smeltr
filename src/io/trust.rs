@@ -19,7 +19,8 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
 use super::IoError;
-use crate::plan::topology::{HeldSecrets, Tls};
+use crate::io::secrets::HeldSecrets;
+use crate::io::settings::Tls;
 
 /// Mozilla's roots and the host's, read once per process. A host store that will not read, wholly or in part, is
 /// logged and left out, so the public roots still verify what Mozilla's alone would.

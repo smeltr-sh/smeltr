@@ -1,6 +1,6 @@
 use super::super::shared::*;
 use super::SourceSpec;
-use crate::plan::topology::Receiver;
+use crate::io::settings::Receiver;
 use serde::{Deserialize, Serialize};
 
 /// A source that listens for senders as `Kind` says, on the port, connection limits and TLS every receiver has, and

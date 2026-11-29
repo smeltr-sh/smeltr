@@ -122,7 +122,7 @@ mod tests {
             grok_patterns: Default::default(),
             produces,
         };
-        compile(&p, &crate::plan::topology::SourceMeta::KAFKA).unwrap_or_else(|e| {
+        compile(&p, &crate::plan::fields::SourceMeta::KAFKA).unwrap_or_else(|e| {
             panic!(
                 "compile failed: {}",
                 e.iter().map(|x| x.to_string()).collect::<Vec<_>>().join("; ")

@@ -6,7 +6,7 @@ use crate::core::column::DataType;
 use crate::ops::{BinOp, UnOp};
 
 /// Byte offsets into the source text.
-#[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
+#[derive(Copy, Clone, PartialEq, Eq, Debug, Default, serde::Serialize)]
 pub struct Span {
     pub(crate) start: u32,
     pub(crate) end: u32,
@@ -211,10 +211,18 @@ impl Value {
 /// with a type must have it at every call; one without takes its value's type, as a `let` does.
 #[derive(Clone, Debug)]
 pub(crate) struct Function {
-    pub(crate) params: Vec<String>,
+    /// Each parameter's name, with where it is written.
+    pub(crate) params: Vec<(String, Span)>,
     pub(crate) param_types: Vec<Option<DataType>>,
     pub(crate) ret: Option<DataType>,
     pub(crate) body: Vec<Stmt>,
+}
+
+impl Function {
+    /// The parameters' names, in order.
+    pub(crate) fn param_names(&self) -> impl Iterator<Item = &String> {
+        self.params.iter().map(|(n, _)| n)
+    }
 }
 
 /// A block a row can leave before its end. A row leaves every region from the innermost out to the one it leaves.
@@ -232,28 +240,32 @@ pub enum Region {
     Try { catches: bool },
 }
 
-/// A `catch`: its name, the kinds it takes by position in `ExceptionKind::KINDS` (none for every kind a `try`
-/// catches), and its body.
-pub(crate) type Catch = (Option<String>, Vec<usize>, Vec<Stmt>);
+/// A `catch`: its name and where it is written, the kinds it takes as positions in `ExceptionKind::KINDS` (none: it
+/// takes every kind), and its body.
+pub(crate) type Catch = (Option<(String, Span)>, Vec<usize>, Vec<Stmt>);
 
 /// A statement in a `Code` block. Structural restrictions (where `return`, `break` and `target[index] = v` may appear)
-/// are checked by `expr::inline` and `plan::compile`, not by the parser.
+/// are checked by `expr::inline` and `plan::compile`, not by the parser. A statement that names something carries
+/// where that name is written, so an error about the name points at it.
 #[derive(Clone, Debug)]
 pub(crate) enum Stmt {
     /// `typed` for `name: type = value`, the one write that changes a bound name's type.
     Assign {
         target: String,
+        target_span: Span,
         value: Expr,
         typed: bool,
     },
     /// A block-scoped local, never a field.
     Let {
         name: String,
+        name_span: Span,
         value: Expr,
     },
     /// `name: type;`: the field is declared, and coerces to `ty` where it meets the record.
     Declare {
         name: String,
+        name_span: Span,
         ty: DataType,
     },
     Expr(Expr),
@@ -266,6 +278,7 @@ pub(crate) enum Stmt {
     /// `for (let var of iterable) { body }`: unrolled for a literal array, a loop over a real `Array` field otherwise.
     For {
         var: String,
+        var_span: Span,
         iterable: Expr,
         body: Vec<Stmt>,
     },
@@ -289,12 +302,14 @@ pub(crate) enum Stmt {
     /// struct-build shape.
     IndexAssign {
         target: String,
+        target_span: Span,
         index: Expr,
         value: Expr,
     },
     /// `function name(...) { ... }`: a function bound to `name`, hoisted.
     Function {
         name: String,
+        name_span: Span,
         function: Function,
     },
     Return(Expr),
@@ -302,7 +317,8 @@ pub(crate) enum Stmt {
     /// `move`'s or a Remove's, which clears a bound name on the rows an `if` selects where a written `delete` is
     /// refused.
     Delete {
-        names: Vec<String>,
+        /// Each name, with where it is written.
+        names: Vec<(String, Span)>,
         clears: bool,
         span: Span,
     },
@@ -328,6 +344,27 @@ pub(crate) enum Stmt {
 }
 
 impl Stmt {
+    /// `let name = value;` as a rewrite writes it. The statement has no text of its own, so `name` takes the span of
+    /// `value`, and an error about `name` points at `value`.
+    pub(crate) fn local(name: String, value: Expr) -> Stmt {
+        Stmt::Let {
+            name,
+            name_span: value.span,
+            value,
+        }
+    }
+
+    /// `target = value;` as a rewrite writes it. The statement has no text of its own, so `target` takes the span of
+    /// `value`.
+    pub(crate) fn write(target: String, value: Expr) -> Stmt {
+        Stmt::Assign {
+            target,
+            target_span: value.span,
+            value,
+            typed: false,
+        }
+    }
+
     /// The expressions this statement holds itself, outside its blocks, in source order.
     pub(crate) fn exprs(&self) -> Vec<&Expr> {
         match self {
@@ -371,6 +408,34 @@ impl Stmt {
             | Stmt::Drop(_)
             | Stmt::Unroll { .. }
             | Stmt::Try { .. } => Vec::new(),
+        }
+    }
+
+    /// The spans this statement carries itself, outside its expressions and its blocks: where its names are written,
+    /// and where a `delete`, `drop`, `unroll`, `break`, `continue` or inlined `return` is.
+    pub(crate) fn spans_mut(&mut self) -> Vec<&mut Span> {
+        match self {
+            Stmt::Assign { target_span: s, .. }
+            | Stmt::IndexAssign { target_span: s, .. }
+            | Stmt::Let { name_span: s, .. }
+            | Stmt::Declare { name_span: s, .. }
+            | Stmt::For { var_span: s, .. }
+            | Stmt::Leave { span: s, .. }
+            | Stmt::Unroll { span: s, .. }
+            | Stmt::Drop(s) => vec![s],
+            Stmt::Function {
+                name_span, function, ..
+            } => std::iter::once(name_span)
+                .chain(function.params.iter_mut().map(|(_, s)| s))
+                .collect(),
+            Stmt::Delete { names, span, .. } => std::iter::once(span).chain(names.iter_mut().map(|(_, s)| s)).collect(),
+            Stmt::Try { catches, .. } => catches
+                .iter_mut()
+                .filter_map(|c| c.0.as_mut().map(|(_, s)| s))
+                .collect(),
+            Stmt::Expr(_) | Stmt::If { .. } | Stmt::While { .. } | Stmt::Body(_) | Stmt::Return(_) | Stmt::Throw(_) => {
+                Vec::new()
+            }
         }
     }
 

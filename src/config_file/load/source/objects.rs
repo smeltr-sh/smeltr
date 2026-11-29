@@ -43,7 +43,16 @@ impl<Store, Access: AccessDto, Queue: QueueDto<Store, Access>> SourceSpec for Ob
         check_tls_reaches(&self.tls, &s.urls(), &what, errors);
         self.access.check(&what, errors);
         check_encoding(&self.encoding, &s.id, errors);
-        check_framing(&self.framing, &s.id, MAX_RECORD_BYTES, "record", errors);
+        check_framing(
+            FramingCheck {
+                dto: &self.framing,
+                default: FramingDto::Lines,
+                id: &s.id,
+                max: MAX_RECORD_BYTES,
+                unit: "record",
+            },
+            errors,
+        );
         self.queue.check(&self.store, &what, errors);
     }
 
@@ -51,7 +60,7 @@ impl<Store, Access: AccessDto, Queue: QueueDto<Store, Access>> SourceSpec for Ob
         SourceKind::Objects(ObjectSourceConfig {
             queue: self.queue.queue(&self.store, &self.access),
             tls: to_tls(&self.tls, of, Side::Client),
-            framing: to_framing(&self.framing),
+            framing: to_framing(&self.framing, FramingDto::Lines),
             encoding: self.encoding(),
             avro: None,
             visibility: Duration::from_secs(self.queue.visibility().0),

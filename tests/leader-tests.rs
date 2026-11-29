@@ -640,7 +640,7 @@ fn two_workers_in_one_group_can_report_different_policies() {
 }
 
 /// Fetch what the running leader deploys into `dest` exactly as a worker does every heartbeat
-/// (`worker::fetch_deployed`), cloning first if `dest` holds nothing, and answer the commit it names.
+/// (`worker::fetch::fetch_deployed`), cloning first if `dest` holds nothing, and answer the commit it names.
 fn fetch_deployed(base: &str, token: &str, dest: &std::path::Path) -> Result<String, String> {
     static ROOTS: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
     let roots = ROOTS.get_or_init(|| {
@@ -650,7 +650,7 @@ fn fetch_deployed(base: &str, token: &str, dest: &std::path::Path) -> Result<Str
         smeltr::io::trust::write_pem_file(smeltr::io::trust::public(), &path).unwrap();
         path
     });
-    smeltr::worker::fetch_deployed(dest, base, token, roots)
+    smeltr::worker::fetch::fetch_deployed(dest, base, token, roots)
 }
 
 /// Deploying a commit is moving the pointer workers fetch: nothing names it to a worker, and fetching is how the

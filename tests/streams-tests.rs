@@ -7,14 +7,14 @@ use std::time::Duration;
 use crate::harness::fake::AsyncDestination;
 use smeltr::core::buffer::MemoryBudget;
 use smeltr::core::id::{DestId, FunctionId, SourceId};
-use smeltr::handoff::{Handed, Handoff, Ready, reports};
 use smeltr::heartbeat::SenderFields;
 use smeltr::io::SourceRecord;
 use smeltr::metrics::{Metrics, MetricsHandle};
 use smeltr::plan::config::{Answer, FunctionConfig, FunctionKind, OnException, PipelineConfig, Step};
-use smeltr::plan::topology::{DeliverRule, RouteConfig, compile_topology};
+use smeltr::runtime::handoff::{Handed, Handoff, Ready, reports};
+use smeltr::runtime::streams::{SenderEdits, Streams};
 use smeltr::runtime::{DestinationTarget, Lane, Transform};
-use smeltr::streams::{SenderEdits, Streams};
+use smeltr::topology::{DeliverRule, RouteConfig, compile_topology};
 
 fn code(id: u32, body: &str) -> Step {
     let id = FunctionId::new(id);
@@ -85,7 +85,7 @@ fn transform_with(
         name: "es".to_string(),
         destination: Box::new(dest.clone()),
         on_reject: Answer::Drop,
-        placement: Some(smeltr::plan::topology::Placement::Topic),
+        placement: Some(smeltr::plan::fields::Placement::Topic),
     };
     let transform = Transform::new(
         vec![lane.clone()],
