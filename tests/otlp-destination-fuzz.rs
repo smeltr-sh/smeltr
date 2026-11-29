@@ -36,6 +36,7 @@ use smeltr::plan::fields::{Signal, SourceMeta};
 use crate::certs;
 use crate::harness::destination::{self, Taken, send_and_wait};
 use crate::harness::docker::{Container, Scratch, container_logs, share};
+use crate::harness::fake;
 use crate::harness::fuzz::{self, Coverage, Rng};
 use crate::harness::receiver::{commit, free_loopback};
 use crate::otlp_destination_tests::{carried, documents, post, receiver};
@@ -648,7 +649,7 @@ fn taken(source: &mut Box<dyn Source>, signal: Signal, answered: impl Fn() -> bo
     let mut records = Vec::new();
     loop {
         let answered = answered();
-        let batch = source.poll_batch(10_000, 1 << 26, Duration::from_millis(5)).unwrap();
+        let batch = fake::poll(source.as_mut(), 10_000, 1 << 26, Duration::from_millis(5)).unwrap();
         commit(source, &batch);
         let none = batch.is_empty();
         records.extend(crate::harness::receiver::decoded(&SourceMeta::otlp(signal), &batch));
@@ -1250,7 +1251,7 @@ fn live_a_collector_passes_on_what_the_fuzzed_destination_sends() {
         let mut arrived = Vec::new();
         let mut requests = 0;
         let mut poll = |arrived: &mut Vec<Vec<u8>>| {
-            let batch = second.poll_batch(10_000, 1 << 26, Duration::from_millis(20)).unwrap();
+            let batch = fake::poll(second.as_mut(), 10_000, 1 << 26, Duration::from_millis(20)).unwrap();
             commit(&mut second, &batch);
             if !batch.is_empty() {
                 requests += 1;

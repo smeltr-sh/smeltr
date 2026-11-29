@@ -381,7 +381,9 @@ fn drain_at_least(source: &mut KafkaSource, want: usize, overall_budget: Duratio
     let mut out = Vec::new();
     while out.len() < want && Instant::now() < deadline {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        let mut batch = source.poll_batch(want - out.len(), 10_000_000, remaining).unwrap();
+        let mut batch = source
+            .poll_batch(smeltr::io::next_batch_id(), want - out.len(), 10_000_000, remaining)
+            .unwrap();
         out.append(&mut batch);
     }
     out

@@ -54,6 +54,7 @@ pub mod otlp;
 mod pacer;
 pub mod parquet;
 mod parquet_variant;
+pub mod pending;
 pub mod pipelined;
 pub mod postgres;
 pub mod prometheus;
@@ -841,18 +842,24 @@ pub trait Source: Send {
     /// `max_bytes` still comes back alone, since refusing it would stall the partition forever. Returns what it has
     /// once no more is ready, without waiting to fill the batch; with nothing, gives up after `timeout`.
     ///
+    /// What it returns is `batch`: the source keeps what that batch read under this id until the batch is done and
+    /// comes back through [`commit`](Self::commit). A poll that returns nothing makes no batch.
+    ///
     /// Bytes are the real cap. `max_rows` is a backstop: per-row overhead is fixed and independent of payload, so a
     /// batch of many tiny records blows past a byte budget in column and tracking memory while still measuring small.
     fn poll_batch(
         &mut self,
+        batch: BatchId,
         max_rows: usize,
         max_bytes: usize,
         timeout: Duration,
     ) -> Result<Vec<SourceRecord>, IoError>;
 
-    /// Record `offsets` as durable progress. Called only once every destination a batch reached has acknowledged it.
-    /// A source may answer before the offsets are durable and report the refusal on a later call.
-    fn commit(&mut self, offsets: &CommitMap) -> Result<(), IoError>;
+    /// The batches in `done` are done: transform has finished with each, and every delivery unit of it is
+    /// acknowledged. The source commits what they read by its own rule (`io::pending`): in order, each on its own, or
+    /// not at all. A source may answer before
+    /// what it commits is durable and report the refusal on a later call.
+    fn commit(&mut self, done: &[BatchId]) -> Result<(), IoError>;
 
     /// Stop supplying without leaving the group: the reader keeps calling `poll_batch` and gets nothing. Pausing the
     /// partitions rather than stopping the poll is the point -- a consumer that stops polling is evicted after
@@ -919,13 +926,6 @@ pub trait Source: Send {
     /// Whether to fill `SourceRecord::headers` from now on. Copying them costs an allocation per header, so a source
     /// leaves them out until a reader asks. A source whose records have no headers does nothing.
     fn keep_headers(&mut self, _keep: bool) {}
-
-    /// Partitions the source has lost since the last call: its group moved them to another member. A batch read from
-    /// one of them before the move must not commit there. The default is none: a source with no membership keeps what
-    /// it has.
-    fn take_revoked(&mut self) -> Vec<TopicPartition> {
-        Vec::new()
-    }
 
     /// Take nothing, and serve for up to `timeout` what the source's protocol asks of a member: called in place of
     /// `poll_batch` while the reader can take no more work, so a source with group membership neither holds up its
@@ -1264,8 +1264,16 @@ pub fn held_bytes(rows: &[OwnedRecord]) -> usize {
         + kept.values().sum::<usize>()
 }
 
-/// Names one batch handed to a destination, so its acknowledgment can be recognized when it arrives.
+/// Names one batch: what a source read in one poll, and every delivery unit made of it, so each report and
+/// acknowledgment is recognized when it arrives. A source keeps what the batch read under it.
 pub type BatchId = u64;
+
+/// A batch id no batch of any reader has had. Unique across the process rather than per reader: a report carries only
+/// the id, and a transform thread draining more than one reader has to tell whose batch it is.
+pub fn next_batch_id() -> BatchId {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
 
 /// One batch a destination has finished with, and what it refused. The rejections travel with the completion because
 /// their indices are into that batch's records.

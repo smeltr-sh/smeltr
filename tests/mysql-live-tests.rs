@@ -8,6 +8,7 @@
 //! Point it at `MYSQL_TEST_HOST` and `MARIADB_TEST_HOST`. Under `SMELTR_LIVE_TESTS=required` a missing one fails
 //! rather than skips.
 
+use crate::harness::fake::{self, Batches};
 use crate::live;
 
 use std::sync::Arc;
@@ -21,7 +22,7 @@ use smeltr::io::settings::SecretRef;
 use smeltr::io::sql::{Dialect, Poll, Query, ReadFrom, Statement};
 use smeltr::io::sql_source::{Driver, Encrypted, Mode, Position, SqlSource, SqlSourceConfig, Start, Verdict};
 use smeltr::io::values::Value;
-use smeltr::io::{CommitMap, Progress, RecordObject, Source, SourceRecord, TopicPartition};
+use smeltr::io::{Progress, RecordObject, Source, SourceRecord};
 use smeltr::plan::fields::SourceMeta;
 
 const OWNER: &str = "smeltr";
@@ -150,12 +151,10 @@ fn source(server: &Server, config: SqlSourceConfig) -> SqlSource<MySqlDriver> {
 }
 
 /// Polls until records come, failing on a poll that errs or on none within the deadline.
-fn records(source: &mut SqlSource<MySqlDriver>) -> Vec<SourceRecord> {
+fn records(source: &mut SqlSource<MySqlDriver>) -> Batches {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        let got = source
-            .poll_batch(10_000, usize::MAX, Duration::from_millis(50))
-            .expect("a poll");
+        let got = fake::poll(source, 10_000, usize::MAX, Duration::from_millis(50)).expect("a poll");
         if let Some(e) = source.connection_error() {
             panic!("the poll failed: {e}");
         }
@@ -171,7 +170,12 @@ fn failure(source: &mut SqlSource<MySqlDriver>, what: &str) -> String {
     let deadline = Instant::now() + Duration::from_secs(30);
     while source.connection_error().is_none() {
         let got = source
-            .poll_batch(10_000, usize::MAX, Duration::from_millis(50))
+            .poll_batch(
+                smeltr::io::next_batch_id(),
+                10_000,
+                usize::MAX,
+                Duration::from_millis(50),
+            )
             .expect("a poll");
         assert!(got.is_empty(), "{what} sends no record");
         assert!(Instant::now() < deadline, "the poll never failed");
@@ -179,16 +183,9 @@ fn failure(source: &mut SqlSource<MySqlDriver>, what: &str) -> String {
     source.connection_error().unwrap().to_string()
 }
 
-/// Commits every record of `records`.
-fn commit(source: &mut SqlSource<MySqlDriver>, records: &[SourceRecord]) {
-    let mut offsets = CommitMap::new();
-    for r in records {
-        let at = offsets
-            .entry(TopicPartition::new(r.topic.clone(), r.partition))
-            .or_insert(r.offset);
-        *at = (*at).max(r.offset);
-    }
-    source.commit(&offsets).expect("committed");
+/// Marks every batch of `read` done.
+fn commit(source: &mut SqlSource<MySqlDriver>, read: &Batches) {
+    source.commit(&read.ids).expect("committed");
 }
 
 /// Each record's object, as a pipeline with no steps would see it.
@@ -469,7 +466,12 @@ fn comparing_values_sends_what_changed_and_records_what_went() {
         let deadline = Instant::now() + Duration::from_secs(30);
         let removed = loop {
             let got = s
-                .poll_batch(10_000, usize::MAX, Duration::from_millis(50))
+                .poll_batch(
+                    smeltr::io::next_batch_id(),
+                    10_000,
+                    usize::MAX,
+                    Duration::from_millis(50),
+                )
                 .expect("a poll");
             assert!(got.is_empty(), "a deletion sends no record");
             if let Some(Progress { removed, .. }) = s.take_progress() {
@@ -859,9 +861,7 @@ fn a_mysql_source_from_a_bundle_reads_its_record_and_resumes() {
         let read = |source: &mut Box<dyn Source>| {
             let deadline = Instant::now() + Duration::from_secs(30);
             loop {
-                let got = source
-                    .poll_batch(10_000, usize::MAX, Duration::from_millis(50))
-                    .expect("a poll");
+                let got = fake::poll(source.as_mut(), 10_000, usize::MAX, Duration::from_millis(50)).expect("a poll");
                 if let Some(e) = source.connection_error() {
                     panic!("{}: the poll failed: {e}", server.name);
                 }
@@ -882,14 +882,7 @@ fn a_mysql_source_from_a_bundle_reads_its_record_and_resumes() {
             "__source.database"
         );
 
-        let mut offsets = CommitMap::new();
-        for r in &got {
-            let at = offsets
-                .entry(TopicPartition::new(r.topic.clone(), r.partition))
-                .or_insert(r.offset);
-            *at = (*at).max(r.offset);
-        }
-        first.commit(&offsets).expect("committed");
+        first.commit(&got.ids).expect("committed");
         let progress: Progress = first.take_progress().expect("progress");
         drop(first);
 

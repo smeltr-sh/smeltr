@@ -70,7 +70,13 @@ fn eval() -> serde_json::Value {
 struct Rows(Arc<Mutex<(Vec<Arc<RecordChunk>>, u64)>>);
 
 impl Source for Rows {
-    fn poll_batch(&mut self, max_rows: usize, _max_bytes: usize, _t: Duration) -> Result<Vec<SourceRecord>, IoError> {
+    fn poll_batch(
+        &mut self,
+        _batch: BatchId,
+        max_rows: usize,
+        _max_bytes: usize,
+        _t: Duration,
+    ) -> Result<Vec<SourceRecord>, IoError> {
         let mut g = self.0.lock();
         let (chunks, next) = &mut *g;
         if *next >= ROWS {
@@ -92,7 +98,7 @@ impl Source for Rows {
         Ok(out)
     }
 
-    fn commit(&mut self, _offsets: &CommitMap) -> Result<(), IoError> {
+    fn commit(&mut self, _offsets: &[BatchId]) -> Result<(), IoError> {
         Ok(())
     }
 

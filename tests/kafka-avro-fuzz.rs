@@ -28,11 +28,12 @@ use smeltr::config_file::load_str;
 use smeltr::io::kafka::KafkaSource;
 use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{DestinationKind, SourceKind};
-use smeltr::io::{CommitMap, OwnedRecord, Source, SourceRecord, TopicPartition};
+use smeltr::io::{OwnedRecord, Source, SourceRecord};
 use smeltr::plan::config::Payload;
 use smeltr::plan::fields::SourceMeta;
 
 use crate::harness::destination::{self, Broken, Reached};
+use crate::harness::fake;
 use crate::harness::fuzz::{self, Coverage, Rng};
 use crate::harness::registry::Registry;
 use crate::{harness, live};
@@ -772,7 +773,7 @@ fn seed(
         registry.unwrap().fail(1);
     }
     let mut read: Vec<SourceRecord> = Vec::new();
-    let mut commit = CommitMap::new();
+    let mut done = Vec::new();
     let mut failed_poll = None;
     let deadline = Instant::now() + Duration::from_secs(60);
     while read.len() < want.len() + unread.len() {
@@ -783,11 +784,11 @@ fn seed(
                 want.len() + unread.len()
             )));
         }
-        match source.poll_batch(100, 1 << 20, Duration::from_millis(100)) {
+        match fake::poll(&mut source, 100, 1 << 20, Duration::from_millis(100)) {
             Ok(records) => {
                 let rows = decoded(&meta, &writers, &records);
+                done.extend_from_slice(&records.ids);
                 for (r, (row, why)) in records.into_iter().zip(rows) {
-                    commit.insert(TopicPartition::new(Arc::clone(&r.topic), r.partition), r.offset);
                     if let Service::EventHubs(_) = service
                         && (why.is_some() || !row["id"].as_i64().is_some_and(mine))
                     {
@@ -826,7 +827,7 @@ fn seed(
     if got != want {
         return Err(fail(format!("read\n  {got:?}\nnot\n  {want:?}")));
     }
-    source.commit(&commit).map_err(|e| fail(format!("committing: {e}")))?;
+    source.commit(&done).map_err(|e| fail(format!("committing: {e}")))?;
     // Each says why in its own words, and the default topic may have several partitions, so in any order.
     for (_, why) in &unread {
         if !unread_got.iter().any(|got| got.contains(why)) {

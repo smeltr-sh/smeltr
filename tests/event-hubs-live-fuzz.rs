@@ -9,6 +9,7 @@
 //!
 //! Point it at `EVENT_HUBS_TEST_BROKERS`. Under `SMELTR_LIVE_TESTS=required` a missing one fails rather than skips.
 
+use crate::harness::fake;
 use crate::harness::fuzz::{self, Coverage, Rng};
 use crate::live;
 
@@ -21,7 +22,7 @@ use serde_json::json;
 use smeltr::io::kafka::KafkaSource;
 use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{Compression, DestinationKind, KafkaService, SourceKind};
-use smeltr::io::{CommitMap, Destination, Dispatched, OutgoingRecord, OwnedRecord, Source, TopicPartition};
+use smeltr::io::{Destination, Dispatched, OutgoingRecord, OwnedRecord, Source};
 
 /// The emulator's published connection string, the same on every install.
 const CONNECTION_STRING: &str = "Endpoint=sb://localhost;SharedAccessKeyName=RootManageSharedAccessKey;\
@@ -119,34 +120,27 @@ fn reader(namespace: &str, secrets: &HeldSecrets) -> KafkaSource {
 fn read_back(source: &mut KafkaSource, marker: &str, expected: usize) -> Result<Vec<(String, Vec<u8>)>, String> {
     let deadline = Instant::now() + Duration::from_secs(60);
     let mut seen = Vec::new();
-    let mut commit = CommitMap::new();
-    while seen.len() < expected {
-        if Instant::now() > deadline {
+    let mut read = fake::Batches::default();
+    loop {
+        // Late copies would come within a poll or two of the rest, so it polls once more after the last.
+        let late = seen.len() >= expected;
+        if !late && Instant::now() > deadline {
             return Err(format!("read {} of {expected} rows", seen.len()));
         }
-        let batch = source
-            .poll_batch(500, 64 * 1024 * 1024, Duration::from_secs(2))
-            .map_err(|e| format!("reading the hubs: {e}"))?;
-        for r in batch {
+        let wait = Duration::from_secs(if late { 1 } else { 2 });
+        let batch = fake::poll(source, 500, 64 * 1024 * 1024, wait).map_err(|e| format!("reading the hubs: {e}"))?;
+        for r in batch.iter() {
             let bytes = r.bytes().unwrap_or_default().to_vec();
             if bytes.starts_with(marker.as_bytes()) {
                 seen.push((r.topic.to_string(), bytes));
             }
-            commit.insert(TopicPartition::new(Arc::clone(&r.topic), r.partition), r.offset);
+        }
+        read.extend(batch);
+        if late {
+            break;
         }
     }
-    // Late copies would come within a poll or two of the rest.
-    for r in source
-        .poll_batch(500, 64 * 1024 * 1024, Duration::from_secs(1))
-        .map_err(|e| format!("reading the hubs: {e}"))?
-    {
-        let bytes = r.bytes().unwrap_or_default().to_vec();
-        if bytes.starts_with(marker.as_bytes()) {
-            seen.push((r.topic.to_string(), bytes));
-        }
-        commit.insert(TopicPartition::new(Arc::clone(&r.topic), r.partition), r.offset);
-    }
-    source.commit(&commit).map_err(|e| format!("committing: {e}"))?;
+    source.commit(&read.ids).map_err(|e| format!("committing: {e}"))?;
     Ok(seen)
 }
 

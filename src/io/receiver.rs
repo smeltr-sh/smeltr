@@ -11,7 +11,7 @@
 //! ```text
 //!   sender ── POST ──► server ── records ──► inbox ──► poll_batch ──► pipelines, destinations
 //!     ▲                                                                        │
-//!     └──────────── 200 ◄── commit: the watermark passed the request's last record
+//!     └──────────── 200 ◄── commit: every batch holding the request's records is done
 //! ```
 //!
 //! The server runs on the process's receiver runtime and only fills the inbox and waits; the reader drains it on its own thread.
@@ -49,11 +49,12 @@ use super::framing::{Framed, Framing, frame_whole};
 use super::hec;
 use super::line_breaker::LineBreaker;
 use super::otlp;
+use super::pending::Pending;
 use super::prometheus;
 use super::raw::{RawRead, RawTap, Tapped, Tapping, offer_closed};
 use super::s2s_receiver;
 use super::socket_receiver;
-use super::{ChunkRows, CommitMap, IoError, RecordChunk, Source, SourceRecord};
+use super::{BatchId, ChunkRows, IoError, RecordChunk, Source, SourceRecord};
 use crate::format::json::write_json_string;
 use crate::format::json_scan::{Next, Reader};
 use crate::io::secrets::HeldSecrets;
@@ -792,11 +793,12 @@ impl Drop for ReceiverSource {
 impl Source for ReceiverSource {
     fn poll_batch(
         &mut self,
+        batch: BatchId,
         max_rows: usize,
         max_bytes: usize,
         timeout: Duration,
     ) -> Result<Vec<SourceRecord>, IoError> {
-        let taken = self.shared.take(max_rows, max_bytes, timeout);
+        let taken = self.shared.take(batch, max_rows, max_bytes, timeout);
         let records = taken.into_iter().map(|q| SourceRecord {
             chunk: q.chunk,
             row: q.row,
@@ -836,13 +838,10 @@ impl Source for ReceiverSource {
             .collect()
     }
 
-    /// Every request whose last record is at or before the watermark is answered. The commit tracker retires a
-    /// prefix in poll order, so the highest offset it names covers every record polled before it, whichever sender
-    /// it came from.
-    fn commit(&mut self, offsets: &CommitMap) -> Result<(), IoError> {
-        if let Some(&watermark) = offsets.values().max() {
-            self.shared.answer_through(watermark);
-        }
+    /// Each request a sender waits on is answered once every batch holding its records is done, whatever the others
+    /// do (`io::pending`, each on its own). One nobody waits on was answered on receipt, so it has nothing to commit.
+    fn commit(&mut self, done: &[BatchId]) -> Result<(), IoError> {
+        self.shared.answer_done(done);
         Ok(())
     }
 
@@ -912,10 +911,12 @@ struct Inbox {
     queued_bytes: usize,
     /// When the reader hands `queued` over.
     wait: BatchWait,
-    /// The offset the next record takes. One sequence per receiver, so the watermark is one number.
+    /// The offset the next record takes, one sequence per receiver.
     next_offset: i64,
-    /// Each request whose records are all taken, by the offset of its last record.
-    answers: BTreeMap<i64, Answer>,
+    /// The key the next request queued takes.
+    next_request: u64,
+    /// Each request a sender waits on, until it is answered: it carries its answer once its records are all taken.
+    answers: Pending<u64, Answer>,
     /// The `ackId`s a HEC receiver has given.
     acks: hec::Acks,
     blocked: bool,
@@ -930,7 +931,12 @@ impl Inbox {
     }
 
     /// Queues a request. Whether a reader waiting on `arrived` needs waking ([`BatchWait::arrived`]).
-    fn queue(&mut self, request: Request) -> bool {
+    fn queue(&mut self, mut request: Request) -> bool {
+        request.key = self.next_request;
+        self.next_request += 1;
+        if request.answer.is_some() {
+            self.answers.open(request.key);
+        }
         let first = self.queued.is_empty();
         let before = self.queued_bytes;
         self.queued_bytes += request.bytes.bytes();
@@ -943,7 +949,10 @@ struct Request {
     records: Rest,
     bytes: MemoryGrant,
     remote: Arc<str>,
-    answer: Answer,
+    /// Who waits for it to be delivered. `None`: nobody does, since it was answered on receipt.
+    answer: Option<Answer>,
+    /// Its key among the answers, set when it is queued.
+    key: u64,
 }
 
 /// Who hears that a request is delivered.
@@ -1046,7 +1055,7 @@ struct Queued {
 
 /// What became of a request offered to the inbox.
 enum Admitted {
-    /// It held no records, so there is nothing to wait for.
+    /// Nothing waits for it to be delivered: it held no records, or its sender is answered on receipt.
     Now,
     /// Answered once its last record is committed. A sender dropped without a send is a receiver stopping.
     Later(oneshot::Receiver<()>),
@@ -1086,16 +1095,20 @@ impl Shared {
         answer
     }
 
-    /// Offers a request whose body, of `bytes`, `records` cuts. One on a `channel` is given an `ackId` there rather
-    /// than held. `charge` is what the caller already took of the account for it, which passes to the inbox: the rest
-    /// is taken here, and what it took beyond `bytes`, or beyond what its records hold once cut where that is more,
-    /// or all of it when the request is not queued, is given back.
+    /// Offers a request of `bytes`, whose body the `records` cutter cuts into records. One on a `channel` is given an
+    /// `ackId` and not held. One without a channel is held only if its sender `waits` for it to be delivered;
+    /// otherwise it is answered on receipt.
+    ///
+    /// `charge` is what the caller already took of the account for the request. It passes to the inbox, resized here
+    /// to the larger of `bytes` and what the request's records hold once cut. A request that is not queued gives all
+    /// of it back.
     fn admit(
         &self,
         records: Cutter,
         bytes: usize,
         remote: Arc<str>,
         channel: Option<&Arc<str>>,
+        waits: bool,
         mut charge: MemoryGrant,
     ) -> Admitted {
         let records = Rest::of(records);
@@ -1119,12 +1132,13 @@ impl Shared {
             return Admitted::Busy;
         }
         let (answer, admitted) = match channel {
+            None if !waits => (None, Admitted::Now),
             None => {
                 let (answer, rx) = oneshot::channel();
-                (Answer::Held(answer), Admitted::Later(rx))
+                (Some(Answer::Held(answer)), Admitted::Later(rx))
             }
             Some(channel) => match inbox.acks.give(channel, Instant::now()) {
-                Some(id) => (Answer::Acked(channel.clone(), id), Admitted::Acked(id)),
+                Some(id) => (Some(Answer::Acked(channel.clone(), id)), Admitted::Acked(id)),
                 None => return Admitted::Busy,
             },
         };
@@ -1133,6 +1147,7 @@ impl Shared {
             bytes: self.finished(charge),
             remote,
             answer,
+            key: 0,
         });
         drop(inbox);
         if wake {
@@ -1142,7 +1157,8 @@ impl Shared {
     }
 
     /// Offers a request held for its answer, whose `bytes` its connection already took, and waits while the source is
-    /// blocked. What it returns fires once the request's last record is committed, as [`Admitted::Later`]'s does.
+    /// blocked. What it returns fires once every batch holding the request's records is done, as [`Admitted::Later`]'s
+    /// does.
     async fn admit_waiting(
         &self,
         records: Cutter,
@@ -1159,7 +1175,8 @@ impl Shared {
             records,
             bytes,
             remote,
-            answer: Answer::Held(answer),
+            answer: Some(Answer::Held(answer)),
+            key: 0,
         };
         loop {
             // Enabled before the inbox is looked at, so room made between the look and the wait still wakes it.
@@ -1186,7 +1203,7 @@ impl Shared {
     /// Up to `max_rows` records and `max_bytes` of them, the first whatever its size, waiting up to `timeout` for
     /// the first to arrive, and then as [`BatchWait`] says for a batch's worth. Nothing while blocked: a blocked source
     /// stops supplying.
-    fn take(&self, max_rows: usize, max_bytes: usize, timeout: Duration) -> Vec<Queued> {
+    fn take(&self, batch: BatchId, max_rows: usize, max_bytes: usize, timeout: Duration) -> Vec<Queued> {
         let deadline = Instant::now() + timeout;
         let mut inbox = self.state.lock();
         while inbox.queued.is_empty() || inbox.blocked {
@@ -1218,6 +1235,9 @@ impl Shared {
             }
             bytes += size;
             let (chunk, row, filed, last) = front.records.take();
+            if front.answer.is_some() {
+                inbox.answers.hold(batch, front.key);
+            }
             let offset = inbox.next_offset;
             inbox.next_offset += 1;
             taken.push(Queued {
@@ -1230,7 +1250,9 @@ impl Shared {
             if last {
                 let done = inbox.queued.pop_front().expect("the front was there");
                 inbox.queued_bytes -= done.bytes.bytes();
-                inbox.answers.insert(offset, done.answer);
+                if let Some(answer) = done.answer {
+                    inbox.answers.end(done.key, answer);
+                }
                 freed = true;
             }
         }
@@ -1240,12 +1262,14 @@ impl Shared {
         taken
     }
 
-    fn answer_through(&self, watermark: i64) {
+    /// Answers each request no batch in flight holds a record of once `done` are done.
+    fn answer_done(&self, done: &[BatchId]) {
         let mut inbox = self.state.lock();
-        let later = inbox.answers.split_off(&(watermark.saturating_add(1)));
-        let done = std::mem::replace(&mut inbox.answers, later);
+        for &batch in done {
+            inbox.answers.done(batch);
+        }
         let mut held = Vec::new();
-        for (_, answer) in done {
+        for (_, answer) in inbox.answers.take_each() {
             match answer {
                 Answer::Held(answer) => held.push(answer),
                 Answer::Acked(channel, id) => inbox.acks.deliver(&channel, id),
@@ -1272,7 +1296,7 @@ impl Shared {
         inbox.closed = true;
         inbox.queued.clear();
         inbox.queued_bytes = 0;
-        inbox.answers.clear();
+        inbox.answers = Pending::default();
         inbox.acks = hec::Acks::default();
         drop(inbox);
         self.arrived.notify_all();
@@ -2302,12 +2326,14 @@ async fn answer_request(
     let remote = Arc::from(peer.ip().to_canonical().to_string());
     // What the body took passes to the inbox with its records, so it is never counted twice.
     let Holding { reading, bytes, .. } = holding;
-    let admitted = server.shared.admit(records, bytes, remote, channel.as_ref(), reading);
+    // In the inbox is as far as the answer waits, unless the source answers after delivery: a stop hands what the inbox
+    // holds over before it ends.
+    let waits = server.answer_after_delivery || forwarded;
+    let admitted = server
+        .shared
+        .admit(records, bytes, remote, channel.as_ref(), waits, reading);
     answer(match admitted {
         Admitted::Now => Outcome::Delivered,
-        // In the inbox is as far as the answer waits, unless the source answers after delivery: a stop hands what
-        // the inbox holds over before it ends.
-        Admitted::Later(_) if !server.answer_after_delivery && !forwarded => Outcome::Delivered,
         Admitted::Later(answer) => match answer.await {
             Ok(()) => Outcome::Delivered,
             Err(_) => Outcome::Busy,
@@ -2789,7 +2815,7 @@ impl Shared {
         // Nothing waits on delivery: there is no one to tell.
         let charge = self.account.grant();
         let remote = Arc::from(peer.to_string());
-        if let Admitted::Busy = self.admit(records, length + DATAGRAM_COST, remote, None, charge) {
+        if let Admitted::Busy = self.admit(records, length + DATAGRAM_COST, remote, None, false, charge) {
             self.dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
@@ -3273,6 +3299,9 @@ impl Sockets {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The batch every take in these tests is, unless a test names its own.
+    const BATCH: BatchId = 1;
     use crate::io::batch_wait::SMALL_BATCH_WAIT;
 
     #[test]
@@ -3305,7 +3334,7 @@ mod tests {
     }
 
     fn admit(shared: &Shared, (records, bytes): (Cutter, usize)) -> Admitted {
-        shared.admit(records, bytes, remote(), None, shared.account.grant())
+        shared.admit(records, bytes, remote(), None, true, shared.account.grant())
     }
 
     /// `bytes` taken of `shared`'s account, as a connection takes them before it admits a request.
@@ -3344,24 +3373,19 @@ mod tests {
             }
             admitting += t.elapsed();
             let t = Instant::now();
+            let mut polls = Vec::new();
             loop {
-                let polled = source.poll_batch(4000, 4 << 20, Duration::ZERO).unwrap();
+                let batch = crate::io::next_batch_id();
+                let polled = source.poll_batch(batch, 4000, 4 << 20, Duration::ZERO).unwrap();
                 if polled.is_empty() {
                     break;
                 }
-                let mut tokens = crate::io::CommitMap::new();
-                for run in polled.chunk_by(|a, b| a.partition == b.partition && Arc::ptr_eq(&a.topic, &b.topic)) {
-                    let offset = run.iter().map(|r| r.offset).max().unwrap();
-                    tokens
-                        .entry(crate::io::TopicPartition::new(run[0].topic.clone(), run[0].partition))
-                        .and_modify(|o| *o = (*o).max(offset))
-                        .or_insert(offset);
-                }
+                polls.push(batch);
                 rows += polled.len();
-                std::hint::black_box((polled, tokens));
+                std::hint::black_box(polled);
             }
+            source.commit(&polls).unwrap();
             reading += t.elapsed();
-            shared.answer_through(i64::MAX - 1);
         }
         let per_sec = |d: Duration| rows as f64 / d.as_secs_f64();
         println!(
@@ -3371,8 +3395,9 @@ mod tests {
         );
     }
 
+    /// A request is answered once every batch holding its records is done, whatever the batches before it do.
     #[test]
-    fn a_request_is_answered_once_the_watermark_passes_its_last_record() {
+    fn a_request_is_answered_once_every_batch_holding_its_records_is_done() {
         let shared = Shared::default();
         let Admitted::Later(mut first) = admit(&shared, records(2)) else {
             panic!()
@@ -3380,16 +3405,35 @@ mod tests {
         let Admitted::Later(mut second) = admit(&shared, records(1)) else {
             panic!()
         };
-        let taken = shared.take(10, 1 << 20, Duration::ZERO);
-        assert_eq!(taken.iter().map(|q| q.offset).collect::<Vec<_>>(), [0, 1, 2]);
+        let Admitted::Later(mut third) = admit(&shared, records(1)) else {
+            panic!()
+        };
+        let taken = shared.take(1, 1, 1 << 20, Duration::ZERO);
+        assert_eq!(taken.iter().map(|q| q.offset).collect::<Vec<_>>(), [0]);
+        assert_eq!(shared.take(2, 2, 1 << 20, Duration::ZERO).len(), 2);
+        assert_eq!(shared.take(3, 10, 1 << 20, Duration::ZERO).len(), 1);
 
-        shared.answer_through(0);
-        assert!(!answered(&mut first), "its second record is not yet delivered");
-        shared.answer_through(1);
-        assert!(answered(&mut first));
+        shared.answer_done(&[3]);
+        assert!(answered(&mut third), "answered whatever the requests before it do");
         assert!(!answered(&mut second));
-        shared.answer_through(2);
+        shared.answer_done(&[1]);
+        assert!(!answered(&mut first), "its second record's batch is not yet done");
+        shared.answer_done(&[2]);
+        assert!(answered(&mut first));
         assert!(answered(&mut second));
+    }
+
+    /// A request nobody waits on was answered on receipt, so it holds nothing to answer.
+    #[test]
+    fn a_request_answered_on_receipt_holds_no_answer() {
+        let shared = Shared::default();
+        let (records, bytes) = records(2);
+        assert!(matches!(
+            shared.admit(records, bytes, remote(), None, false, shared.account.grant()),
+            Admitted::Now
+        ));
+        assert_eq!(shared.take(BATCH, 10, 1 << 20, Duration::ZERO).len(), 2);
+        assert!(shared.state.lock().answers.is_empty());
     }
 
     /// A lone small request waits for more before it is handed over, so small requests make batches of many rows.
@@ -3400,7 +3444,7 @@ mod tests {
         for _ in 0..2 {
             let sent = Instant::now();
             admit(&shared, records(1));
-            assert_eq!(shared.take(10, 1 << 20, Duration::ZERO).len(), 1);
+            assert_eq!(shared.take(BATCH, 10, 1 << 20, Duration::ZERO).len(), 1);
             let waited = sent.elapsed();
             assert!(waited >= SMALL_BATCH_WAIT, "handed over after {waited:?}");
         }
@@ -3415,9 +3459,9 @@ mod tests {
         };
         assert!(shared.stop_taking(), "it still holds a request");
         assert!(matches!(admit(&shared, records(1)), Admitted::Busy));
-        assert_eq!(shared.take(10, 1 << 20, Duration::ZERO).len(), 2);
+        assert_eq!(shared.take(BATCH, 10, 1 << 20, Duration::ZERO).len(), 2);
         assert!(!shared.stop_taking(), "it has handed everything over");
-        shared.answer_through(1);
+        shared.answer_done(&[BATCH]);
         assert!(answered(&mut held));
     }
 
@@ -3429,18 +3473,18 @@ mod tests {
         let Admitted::Later(mut held) = admit(&shared, records(3)) else {
             panic!()
         };
-        assert_eq!(shared.take(2, 1 << 20, Duration::ZERO).len(), 2);
+        assert_eq!(shared.take(1, 2, 1 << 20, Duration::ZERO).len(), 2);
         assert_eq!(
             shared.state.lock().queued_bytes,
             9,
             "its body is held until its last record is taken"
         );
-        shared.answer_through(1);
+        shared.answer_done(&[1]);
         assert!(!answered(&mut held));
-        let last = shared.take(10, 1 << 20, Duration::ZERO);
+        let last = shared.take(2, 10, 1 << 20, Duration::ZERO);
         assert_eq!(last.iter().map(|q| q.offset).collect::<Vec<_>>(), [2]);
         assert_eq!(shared.state.lock().queued_bytes, 0);
-        shared.answer_through(2);
+        shared.answer_done(&[2]);
         assert!(answered(&mut held));
     }
 
@@ -3456,11 +3500,12 @@ mod tests {
                 6,
                 remote(),
                 None,
+                true,
                 shared.account.grant()
             ),
             Admitted::Later(_)
         ));
-        assert_eq!(shared.take(10, 2000, Duration::ZERO).len(), 1);
+        assert_eq!(shared.take(BATCH, 10, 2000, Duration::ZERO).len(), 1);
     }
 
     /// The lines of one request share what its query files them under, so the inbox holds it once.
@@ -3471,7 +3516,7 @@ mod tests {
         let lines = frame_whole(Framing::Lines, INBOX_BYTES, b"a\nb\nc\n".to_vec()).unwrap();
         let charge = shared.account.grant();
         assert!(matches!(
-            shared.admit(Cutter::Filed(lines, Arc::new(filed)), 6, remote(), None, charge),
+            shared.admit(Cutter::Filed(lines, Arc::new(filed)), 6, remote(), None, true, charge),
             Admitted::Later(_)
         ));
         assert!(shared.state.lock().queued_bytes < 1100);
@@ -3490,7 +3535,7 @@ mod tests {
         assert!(matches!(admit(&shared, records(1)), Admitted::Busy));
         assert!(!shared.ready());
         assert_eq!(
-            shared.take(10, 1, Duration::ZERO).len(),
+            shared.take(BATCH, 10, 1, Duration::ZERO).len(),
             1,
             "one record comes back whatever its size"
         );
@@ -3592,10 +3637,10 @@ mod tests {
         let shared = Shared::default();
         assert!(matches!(admit(&shared, records(1)), Admitted::Later(_)));
         shared.state.lock().blocked = true;
-        assert!(shared.take(10, 1 << 20, Duration::ZERO).is_empty());
+        assert!(shared.take(BATCH, 10, 1 << 20, Duration::ZERO).is_empty());
         assert!(matches!(admit(&shared, records(1)), Admitted::Busy));
         shared.state.lock().blocked = false;
-        assert_eq!(shared.take(10, 1 << 20, Duration::ZERO).len(), 1);
+        assert_eq!(shared.take(BATCH, 10, 1 << 20, Duration::ZERO).len(), 1);
     }
 
     #[test]
@@ -3613,13 +3658,13 @@ mod tests {
     fn a_poll_stops_at_its_row_and_byte_bounds() {
         let shared = Shared::default();
         assert!(matches!(admit(&shared, records(5)), Admitted::Later(_)));
-        assert_eq!(shared.take(2, 1 << 20, Duration::ZERO).len(), 2);
+        assert_eq!(shared.take(BATCH, 2, 1 << 20, Duration::ZERO).len(), 2);
         assert_eq!(
-            shared.take(10, 4, Duration::ZERO).len(),
+            shared.take(BATCH, 10, 4, Duration::ZERO).len(),
             2,
             "two records of two bytes each"
         );
-        assert_eq!(shared.take(10, 1 << 20, Duration::ZERO).len(), 1);
+        assert_eq!(shared.take(BATCH, 10, 1 << 20, Duration::ZERO).len(), 1);
         assert_eq!(shared.state.lock().queued_bytes, 0);
     }
 
@@ -3814,7 +3859,7 @@ mod tests {
             let mut taken = Vec::new();
             let deadline = Instant::now() + Duration::from_secs(10);
             while taken.len() < n && Instant::now() < deadline {
-                taken.extend(shared.take(n - taken.len(), 1 << 20, Duration::from_millis(50)));
+                taken.extend(shared.take(BATCH, n - taken.len(), 1 << 20, Duration::from_millis(50)));
             }
             taken
         })
@@ -3896,7 +3941,7 @@ mod tests {
             "a connection waiting on its delivery is not idle"
         );
 
-        shared.answer_through(1);
+        shared.answer_done(&[BATCH]);
         assert!(
             closed(&mut held, Duration::from_secs(5)).await,
             "a connection idle 1 second is closed"
@@ -3975,7 +4020,7 @@ mod tests {
         let mut answer = [0; 2];
         let early = tokio::time::timeout(Duration::from_millis(100), sender.read_exact(&mut answer)).await;
         assert!(early.is_err(), "nothing is answered before it is committed");
-        shared.answer_through(1);
+        shared.answer_done(&[BATCH]);
         sender.read_exact(&mut answer).await.unwrap();
         assert_eq!(&answer, b"ok");
     }
@@ -4098,7 +4143,7 @@ mod tests {
         });
         let taken = take_all(&shared, 1).await;
         assert_eq!(taken[0].bytes(), b"over tls");
-        shared.answer_through(0);
+        shared.answer_done(&[BATCH]);
         assert_eq!(
             &tokio::task::spawn_blocking(move || sent.join().unwrap()).await.unwrap(),
             b"ok"

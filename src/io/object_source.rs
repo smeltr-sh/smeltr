@@ -8,8 +8,9 @@
 //! ```
 //!
 //! Each read of an object is its own partition, numbered by this source, and a record's offset is its place in the
-//! object, so the reader's watermark per partition says how far each read is committed. The cloud is the [`Queue`]'s
-//! business and the bucket's store's; everything here holds for every cloud.
+//! object. An object is finished once it is read to the end and every batch holding its records is done, whatever the
+//! others do (`io::pending`, each on its own). The cloud is the [`Queue`]'s business and the bucket's store's;
+//! everything here holds for every cloud.
 
 use crate::sync::{Condvar, Mutex, MutexGuard};
 use std::collections::{HashMap, VecDeque};
@@ -27,10 +28,11 @@ use crate::io::avro;
 use crate::io::avro::SchemaId;
 use crate::io::avro::container::Container;
 use crate::io::framing::{Framed, Framer, Framing, unreadable};
+use crate::io::pending::Pending;
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{AfterCommit, ListPlace, ObjectQueue, ObjectSourceConfig, Tls};
 use crate::io::{
-    ChunkRows, CommitMap, IoError, PAYLOAD_RESERVE, PartitionLag, Progress, RecordChunk, RecordChunkBuilder, Source,
+    BatchId, ChunkRows, IoError, PAYLOAD_RESERVE, PartitionLag, Progress, RecordChunk, RecordChunkBuilder, Source,
     SourceRecord, TopicPartition,
 };
 use crate::logs::Relog;
@@ -327,15 +329,12 @@ struct Held {
     open: usize,
 }
 
-/// One read of one object, until it is read to the end and committed.
+/// One read of one object, until it is finished.
 struct ReadOf {
     message: u64,
     topic: Arc<str>,
     /// Records handed out so far.
     records: i64,
-    /// Read to the end: `records` is all there is.
-    ended: bool,
-    committed: i64,
 }
 
 /// The object being read now.
@@ -400,6 +399,9 @@ pub struct ObjectSource {
     ahead_target: usize,
     current: Option<Current>,
     reads: HashMap<i32, ReadOf>,
+    /// Each object being read, by its partition, finished once read to the end and every batch holding its records is
+    /// done, whatever the others do: it carries its message.
+    pending: Pending<i32, u64>,
     next_partition: i32,
     /// Handles of finished messages a delete has not yet taken.
     finished: Vec<String>,
@@ -463,6 +465,7 @@ impl ObjectSource {
             ahead_target: 1,
             current: None,
             reads: HashMap::new(),
+            pending: Pending::default(),
             next_partition: 0,
             finished: Vec::new(),
             blocked: false,
@@ -629,10 +632,9 @@ impl ObjectSource {
                     message,
                     topic: Arc::from(format!("{}/{}", object.bucket, object.key)),
                     records: 0,
-                    ended: false,
-                    committed: -1,
                 },
             );
+            self.pending.open(partition);
             self.current = Some(Current {
                 partition,
                 fetched,
@@ -696,29 +698,26 @@ impl ObjectSource {
         self.held.lock().remove(&message);
     }
 
-    /// Ends `current`: read to the end, so done once committed up to its last record.
+    /// Ends `current`: read to the end, so finished once every batch holding its records is done.
     fn end_current(&mut self) {
         let partition = self.current.take().expect("a current object").partition;
-        if let Some(read) = self.reads.get_mut(&partition) {
-            read.ended = true;
+        if let Some(read) = self.reads.get(&partition) {
+            self.pending.end(partition, read.message);
         }
-        self.settle(partition);
+        self.settle();
     }
 
-    /// Drops the read on `partition` if it is done, and finishes its message if that was its last open object.
-    fn settle(&mut self, partition: i32) {
-        let Some(read) = self.reads.get(&partition) else { return };
-        if !read.ended || read.committed < read.records - 1 {
-            return;
-        }
-        let message = read.message;
-        self.reads.remove(&partition);
-        let mut held = self.held.lock();
-        if let Some(h) = held.get_mut(&message) {
-            h.open -= 1;
-            if h.open == 0 {
-                let h = held.remove(&message).expect("held");
-                self.finished.push(h.handle);
+    /// Drops each finished object's read, and finishes its message if that was its last open object.
+    fn settle(&mut self) {
+        for (partition, message) in self.pending.take_each() {
+            self.reads.remove(&partition);
+            let mut held = self.held.lock();
+            if let Some(h) = held.get_mut(&message) {
+                h.open -= 1;
+                if h.open == 0 {
+                    let h = held.remove(&message).expect("held");
+                    self.finished.push(h.handle);
+                }
             }
         }
     }
@@ -828,6 +827,7 @@ fn sample_lag(queue: &dyn Queue, lag: &Mutex<Vec<PartitionLag>>, stop: &Receiver
 impl Source for ObjectSource {
     fn poll_batch(
         &mut self,
+        batch: BatchId,
         max_rows: usize,
         max_bytes: usize,
         timeout: Duration,
@@ -866,6 +866,7 @@ impl Source for ObjectSource {
                         .get_mut(&current.partition)
                         .expect("a read per current object");
                     let (chunk, row) = rows.take();
+                    self.pending.hold(batch, current.partition);
                     records.push(SourceRecord {
                         chunk,
                         row,
@@ -881,6 +882,7 @@ impl Source for ObjectSource {
                 Err(why) => {
                     let partition = self.current.take().expect("current").partition;
                     let read = self.reads.remove(&partition).expect("a read per current object");
+                    self.pending.forget(partition);
                     let (bucket, key) = read.topic.split_once('/').unwrap_or((&read.topic, ""));
                     let (bucket, key) = (bucket.to_string(), key.to_string());
                     self.give_up(read.message, &bucket, &key, &why);
@@ -890,15 +892,11 @@ impl Source for ObjectSource {
         Ok(records)
     }
 
-    fn commit(&mut self, offsets: &CommitMap) -> Result<(), IoError> {
-        for (at, &offset) in offsets {
-            if let Some(read) = self.reads.get_mut(&at.partition)
-                && read.topic == at.topic
-            {
-                read.committed = read.committed.max(offset);
-                self.settle(at.partition);
-            }
+    fn commit(&mut self, done: &[BatchId]) -> Result<(), IoError> {
+        for &batch in done {
+            self.pending.done(batch);
         }
+        self.settle();
         self.tend();
         Ok(())
     }

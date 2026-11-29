@@ -10,9 +10,7 @@ use smeltr::core::error::ExceptionKind;
 use smeltr::core::id::{DestId, FunctionId, SourceId};
 use smeltr::format::encoding::Encoding;
 use smeltr::io::settings::SourceMetas;
-use smeltr::io::{
-    BatchId, CommitMap, Destination, IoError, PartitionLag, Rejection, Source, SourceRecord, TopicPartition,
-};
+use smeltr::io::{BatchId, Destination, IoError, PartitionLag, Rejection, Source, SourceRecord, TopicPartition};
 use smeltr::metrics::{MetricValue, Metrics, MetricsHandle};
 use smeltr::plan::compile::compile;
 use smeltr::plan::config::{Answer, OnException, Payload, PipelineConfig, Step};
@@ -405,15 +403,16 @@ struct LagFakeSource {
 impl Source for LagFakeSource {
     fn poll_batch(
         &mut self,
+        batch: BatchId,
         max_rows: usize,
         max_bytes: usize,
         timeout: Duration,
     ) -> Result<Vec<SourceRecord>, IoError> {
-        self.inner.poll_batch(max_rows, max_bytes, timeout)
+        self.inner.poll_batch(batch, max_rows, max_bytes, timeout)
     }
 
-    fn commit(&mut self, offsets: &CommitMap) -> Result<(), IoError> {
-        self.inner.commit(offsets)
+    fn commit(&mut self, done: &[BatchId]) -> Result<(), IoError> {
+        self.inner.commit(done)
     }
 
     fn lag(&mut self) -> Vec<PartitionLag> {

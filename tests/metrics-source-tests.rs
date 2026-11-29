@@ -100,7 +100,7 @@ fn a_worker_around_a_metrics_source_ships_real_counters_as_ordinary_json_rows() 
 
     let mut second = MetricsSource::new(metrics.clone(), MetricsSourceConfig { bucket: Duration::ZERO });
     let read: Vec<serde_json::Value> = second
-        .poll_batch(100, 1 << 20, Duration::ZERO)
+        .poll_batch(smeltr::io::next_batch_id(), 100, 1 << 20, Duration::ZERO)
         .unwrap()
         .iter()
         .map(|r| serde_json::from_slice::<serde_json::Value>(r.bytes().unwrap()).unwrap())

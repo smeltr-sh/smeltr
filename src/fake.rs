@@ -4,6 +4,7 @@
 //! own `fake`. The module that holds it must have `io`, `plan` and `sync` as its own items, as the crate root does and
 //! `tests/harness` does by importing them from `smeltr`.
 
+use super::io::kafka::Offsets;
 use super::io::parquet::Columns;
 use super::io::{
     BatchCompletion, BatchId, CommitMap, Destination, Dispatched, IoError, OwnedRecord, Rejection, RejectionKind,
@@ -25,12 +26,13 @@ struct SourceState {
     fail_commits: usize,
     /// `keep_membership` calls so far.
     membership_kept: usize,
-    /// Partitions `revoke` took, until `take_revoked` hands them over.
-    revoked: Vec<TopicPartition>,
+    /// What it handed out and has not committed, kept as a Kafka source keeps it.
+    offsets: Offsets,
 }
 
-/// Replays a fixed queue of records, never blocking, and records `commit` calls. `Arc`-backed so a test keeps a
-/// handle after boxing a clone into a worker.
+/// Replays a fixed queue of records, never blocking, and records what each `commit` call committed. Commits each
+/// partition in order, as a Kafka source does. `Arc`-backed so a test keeps a handle after boxing a clone into a
+/// worker.
 #[derive(Clone, Default)]
 pub struct FakeSource(Arc<Mutex<SourceState>>);
 
@@ -42,11 +44,11 @@ impl FakeSource {
             blocked: false,
             fail_commits: 0,
             membership_kept: 0,
-            revoked: Vec::new(),
+            offsets: Offsets::default(),
         })))
     }
 
-    /// Every `commit` call so far, in order.
+    /// What each `commit` call that committed something committed, in order: each partition's last offset.
     pub fn committed(&self) -> Vec<CommitMap> {
         self.0.lock().committed.clone()
     }
@@ -55,9 +57,9 @@ impl FakeSource {
         self.0.lock().blocked
     }
 
-    /// Move `partition` to another member of the group, as a rebalance does.
+    /// Move `partition` to another member of the group, as a rebalance does: what was read from it never commits.
     pub fn revoke(&self, partition: TopicPartition) {
-        self.0.lock().revoked.push(partition);
+        self.0.lock().offsets.lose(&partition);
     }
 
     /// How many times the reader kept this source's membership in place of polling it.
@@ -79,6 +81,7 @@ impl FakeSource {
 impl Source for FakeSource {
     fn poll_batch(
         &mut self,
+        batch: BatchId,
         max_rows: usize,
         max_bytes: usize,
         _timeout: Duration,
@@ -100,6 +103,7 @@ impl Source for FakeSource {
             bytes += r.size();
             out.push(s.pending.pop_front().unwrap());
         }
+        s.offsets.read(batch, &out, &[]);
         Ok(out)
     }
 
@@ -113,24 +117,68 @@ impl Source for FakeSource {
         Ok(())
     }
 
-    fn take_revoked(&mut self) -> Vec<TopicPartition> {
-        std::mem::take(&mut self.0.lock().revoked)
-    }
-
     fn release(&mut self) -> Result<(), IoError> {
         self.0.lock().blocked = false;
         Ok(())
     }
 
-    fn commit(&mut self, offsets: &CommitMap) -> Result<(), IoError> {
+    fn commit(&mut self, done: &[BatchId]) -> Result<(), IoError> {
         let mut s = self.0.lock();
+        let committed = s.offsets.done(done);
         if s.fail_commits > 0 {
             s.fail_commits -= 1;
             return Err(IoError::transient("commit refused".to_string()));
         }
-        s.committed.push(offsets.clone());
+        if !committed.is_empty() {
+            s.committed.push(committed);
+        }
         Ok(())
     }
+}
+
+/// What polls of a source returned, and the batches they made: commit them by `ids`.
+#[derive(Debug, Default)]
+pub struct Batches {
+    pub ids: Vec<BatchId>,
+    pub records: Vec<SourceRecord>,
+}
+
+impl Batches {
+    /// Adds what a later poll returned.
+    pub fn extend(&mut self, later: Batches) {
+        self.ids.extend(later.ids);
+        self.records.extend(later.records);
+    }
+}
+
+impl std::ops::Deref for Batches {
+    type Target = Vec<SourceRecord>;
+
+    fn deref(&self) -> &Vec<SourceRecord> {
+        &self.records
+    }
+}
+
+impl IntoIterator for Batches {
+    type Item = SourceRecord;
+    type IntoIter = std::vec::IntoIter<SourceRecord>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.records.into_iter()
+    }
+}
+
+/// Polls `source` once, as a batch of its own. A poll that returns nothing makes no batch.
+pub fn poll(
+    source: &mut (impl Source + ?Sized),
+    max_rows: usize,
+    max_bytes: usize,
+    timeout: Duration,
+) -> Result<Batches, IoError> {
+    let batch = super::io::next_batch_id();
+    let records = source.poll_batch(batch, max_rows, max_bytes, timeout)?;
+    let ids = if records.is_empty() { Vec::new() } else { vec![batch] };
+    Ok(Batches { ids, records })
 }
 
 #[derive(Clone, Debug, PartialEq)]

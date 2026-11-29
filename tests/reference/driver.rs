@@ -12,7 +12,7 @@ use crate::harness::tick::{Target, TickDriver};
 use smeltr::config_file::{BundleAt, DeclaredAt};
 use smeltr::core::buffer::MemoryBudget;
 use smeltr::io::{
-    BatchCompletion, BatchId, CommitMap, Destination, Dispatched, IoError, OwnedRecord, Rejection, Source, SourceRecord,
+    BatchCompletion, BatchId, Destination, Dispatched, IoError, OwnedRecord, Rejection, Source, SourceRecord,
 };
 use smeltr::metrics::{MetricValue, Metrics, MetricsHandle};
 
@@ -183,7 +183,13 @@ impl Generator {
 }
 
 impl Source for Generator {
-    fn poll_batch(&mut self, max_rows: usize, max_bytes: usize, _t: Duration) -> Result<Vec<SourceRecord>, IoError> {
+    fn poll_batch(
+        &mut self,
+        _batch: BatchId,
+        max_rows: usize,
+        max_bytes: usize,
+        _t: Duration,
+    ) -> Result<Vec<SourceRecord>, IoError> {
         let mut g = self.0.lock();
         let mut out = smeltr::io::RecordChunkBuilder::new();
         let mut bytes = 0usize;
@@ -202,7 +208,7 @@ impl Source for Generator {
         Ok(out.finish())
     }
 
-    fn commit(&mut self, _offsets: &CommitMap) -> Result<(), IoError> {
+    fn commit(&mut self, _offsets: &[BatchId]) -> Result<(), IoError> {
         Ok(())
     }
 

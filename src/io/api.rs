@@ -20,7 +20,7 @@ use std::time::{Duration, Instant, SystemTime};
 use super::framing::Body;
 use super::pacer::Pacer;
 use super::reads::Reads;
-use super::{CommitMap, IoError, PAYLOAD_RESERVE, Progress, ReadAt, Source, SourceRecord};
+use super::{BatchId, IoError, PAYLOAD_RESERVE, Progress, ReadAt, Source, SourceRecord};
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::ApiSourceConfig;
 use crate::memory_bank::{MemoryAccount, MemoryBank, MemoryGrant};
@@ -506,13 +506,13 @@ impl<A: Api, F: Fetch> Poller<A, F> {
         });
     }
 
-    /// The current page's next record, with its offset, partition and topic, or `None` once it has no more, which ends
-    /// the page.
-    fn next_record(&mut self) -> Option<(Vec<u8>, ReadAt)> {
+    /// The current page's next record, handed out in `batch`, with its offset, partition and topic, or `None` once it
+    /// has no more, which ends the page.
+    fn next_record(&mut self, batch: BatchId) -> Option<(Vec<u8>, ReadAt)> {
         let current = self.current.as_mut()?;
         match current.held_back.take().or_else(|| current.records.next_payload()) {
             Some(raw) => {
-                let (offset, partition, topic) = self.reads.hand_out();
+                let (offset, partition, topic) = self.reads.hand_out(batch);
                 Some((raw, (offset, partition, topic, None)))
             }
             None => {
@@ -549,9 +549,9 @@ impl<A: Api, F: Fetch> Poller<A, F> {
             .or_else(|| self.api.wait(answer, now).map(|w| w.min(MAX_RETRY_AFTER)))
     }
 
-    /// Retires the oldest pages whose every record is committed, and takes the cursor the last of them carried.
+    /// Takes the oldest pages that are finished, and keeps the cursor the last of them carried.
     fn settle(&mut self) {
-        for cursor in self.reads.settle() {
+        for cursor in self.reads.take() {
             if cursor.is_some() {
                 self.progress = cursor;
             }
@@ -566,6 +566,7 @@ impl<A: Api, F: Fetch> Source for Poller<A, F> {
 
     fn poll_batch(
         &mut self,
+        batch: BatchId,
         max_rows: usize,
         max_bytes: usize,
         timeout: Duration,
@@ -585,7 +586,7 @@ impl<A: Api, F: Fetch> Source for Poller<A, F> {
                 self.step(deadline);
                 continue;
             }
-            let Some((raw, (offset, partition, topic, headers))) = self.next_record() else {
+            let Some((raw, (offset, partition, topic, headers))) = self.next_record(batch) else {
                 continue;
             };
             if !out.is_empty() && bytes + raw.len() > max_bytes {
@@ -599,8 +600,8 @@ impl<A: Api, F: Fetch> Source for Poller<A, F> {
         Ok(out.finish())
     }
 
-    fn commit(&mut self, offsets: &CommitMap) -> Result<(), IoError> {
-        self.reads.commit(offsets);
+    fn commit(&mut self, done: &[BatchId]) -> Result<(), IoError> {
+        self.reads.commit(done);
         self.settle();
         Ok(())
     }
@@ -730,7 +731,7 @@ fn links(header: &str) -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::io::TopicPartition;
+    use crate::fake::Batches;
     use crate::sync::Mutex;
     use std::collections::VecDeque;
 
@@ -808,21 +809,12 @@ mod tests {
 
     /// A poll whose deadline passes before its first step returns empty, so a deadline a busy machine can overrun
     /// in one preemption would make a page arrive a poll late.
-    fn poll<A: Api>(p: &mut Poller<A, Scripted>) -> Vec<SourceRecord> {
-        p.poll_batch(100, 1 << 20, Duration::from_millis(200)).unwrap()
+    fn poll<A: Api>(p: &mut Poller<A, Scripted>) -> Batches {
+        crate::fake::poll(p, 100, 1 << 20, Duration::from_millis(200)).unwrap()
     }
 
-    fn commit<A: Api>(p: &mut Poller<A, Scripted>, records: &[SourceRecord]) {
-        let mut map = CommitMap::new();
-        for r in records {
-            let at = TopicPartition {
-                topic: r.topic.clone(),
-                partition: r.partition,
-            };
-            let o = map.entry(at).or_insert(r.offset);
-            *o = (*o).max(r.offset);
-        }
-        p.commit(&map).unwrap();
+    fn commit<A: Api>(p: &mut Poller<A, Scripted>, polled: &Batches) {
+        p.commit(&polled.ids).unwrap();
     }
 
     /// A page's answer is held twice over until its last record is handed over to the reader, and then given back.
@@ -859,10 +851,8 @@ mod tests {
         assert_eq!(second[0].bytes().unwrap(), b"c");
         assert_eq!(*asked.lock(), ["http://api/first?from=start", "http://api/2"]);
 
-        // The second page commits first: nothing moves until the first does.
+        // The second page's batch is done first: nothing moves until the first's is.
         commit(&mut p, &second);
-        assert_eq!(p.take_progress(), None);
-        commit(&mut p, &first[..1]);
         assert_eq!(p.take_progress(), None);
         commit(&mut p, &first);
         assert_eq!(
@@ -992,14 +982,19 @@ mod tests {
     #[test]
     fn an_empty_page_ends_a_poll_that_links_onward() {
         let (mut p, asked) = onward(vec![ok("a"), ok(""), ok("never")]);
-        assert_eq!(p.poll_batch(100, 1 << 20, Duration::from_millis(10)).unwrap().len(), 1);
+        assert_eq!(
+            p.poll_batch(crate::io::next_batch_id(), 100, 1 << 20, Duration::from_millis(10))
+                .unwrap()
+                .len(),
+            1
+        );
         assert!(
-            p.poll_batch(100, 1 << 20, Duration::from_millis(10))
+            p.poll_batch(crate::io::next_batch_id(), 100, 1 << 20, Duration::from_millis(10))
                 .unwrap()
                 .is_empty()
         );
         assert!(
-            p.poll_batch(100, 1 << 20, Duration::from_millis(10))
+            p.poll_batch(crate::io::next_batch_id(), 100, 1 << 20, Duration::from_millis(10))
                 .unwrap()
                 .is_empty()
         );
@@ -1010,7 +1005,8 @@ mod tests {
     fn a_start_fixed_before_reading_is_progress_at_once() {
         let (mut p, _) = onward(Vec::new());
         p.fetch.answers.push_back(Err(IoError::transient("down")));
-        p.poll_batch(100, 1 << 20, Duration::from_millis(10)).unwrap();
+        p.poll_batch(crate::io::next_batch_id(), 100, 1 << 20, Duration::from_millis(10))
+            .unwrap();
         assert_eq!(p.take_progress().and_then(|p| p.cursor).as_deref(), Some("T0"));
     }
 
@@ -1073,9 +1069,13 @@ mod tests {
     #[test]
     fn a_batch_keeps_to_its_limits() {
         let (mut p, _) = poller(vec![Ok(ok("aaaa\nbbbb\ncccc"))]);
-        let batch = p.poll_batch(100, 6, Duration::from_millis(10)).unwrap();
+        let batch = p
+            .poll_batch(crate::io::next_batch_id(), 100, 6, Duration::from_millis(10))
+            .unwrap();
         assert_eq!(batch.len(), 1);
-        let batch = p.poll_batch(1, 1 << 20, Duration::from_millis(10)).unwrap();
+        let batch = p
+            .poll_batch(crate::io::next_batch_id(), 1, 1 << 20, Duration::from_millis(10))
+            .unwrap();
         assert_eq!(batch.len(), 1);
         assert_eq!(poll(&mut p).len(), 1);
     }
@@ -1084,7 +1084,8 @@ mod tests {
     fn a_poller_holds_the_page_until_its_last_record_goes() {
         let (mut p, _) = poller(vec![Ok(ok("aaaa\nbbbb\ncccc"))]);
         assert_eq!(p.held_bytes(), Some(0));
-        p.poll_batch(100, 6, Duration::from_millis(10)).unwrap();
+        p.poll_batch(crate::io::next_batch_id(), 100, 6, Duration::from_millis(10))
+            .unwrap();
         // `Lines` ends every line it keeps.
         let page = "aaaa\nbbbb\ncccc\n".len() as u64;
         assert_eq!(
@@ -1092,7 +1093,8 @@ mod tests {
             Some(page + "bbbb".len() as u64),
             "the page, and the record it held back"
         );
-        p.poll_batch(100, 1 << 20, Duration::from_millis(10)).unwrap();
+        p.poll_batch(crate::io::next_batch_id(), 100, 1 << 20, Duration::from_millis(10))
+            .unwrap();
         assert_eq!(p.held_bytes(), Some(0));
     }
 

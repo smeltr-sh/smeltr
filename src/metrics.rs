@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::format::json::write_json_string;
-use crate::io::{CommitMap, IoError, Source, SourceRecord};
+use crate::io::{BatchId, IoError, Source, SourceRecord};
 
 /// A metric name plus its label set. Labels are structural -- pipeline, function, route, source, destination, thread --
 /// never row data, so the key count is bounded by the topology.
@@ -488,6 +488,7 @@ impl Source for MetricsSource {
     /// straight back a turn it has no wait of its own to take, and spin a core for the life of the deployment.
     fn poll_batch(
         &mut self,
+        _batch: BatchId,
         max_rows: usize,
         max_bytes: usize,
         timeout: Duration,
@@ -553,7 +554,7 @@ impl Source for MetricsSource {
     }
 
     /// Nothing upstream to acknowledge.
-    fn commit(&mut self, _offsets: &CommitMap) -> Result<(), IoError> {
+    fn commit(&mut self, _done: &[BatchId]) -> Result<(), IoError> {
         Ok(())
     }
 
@@ -724,7 +725,9 @@ mod tests {
         }
         m.incr("rows_in", &[("source", "moved")], 5);
         let mut source = MetricsSource::new(m, MetricsSourceConfig { bucket: Duration::ZERO });
-        let rows = source.poll_batch(1, 1 << 20, Duration::ZERO).unwrap();
+        let rows = source
+            .poll_batch(crate::io::next_batch_id(), 1, 1 << 20, Duration::ZERO)
+            .unwrap();
         let row: serde_json::Value = serde_json::from_slice(rows[0].bytes().unwrap()).unwrap();
         assert_eq!(
             (row["source"].as_str(), row["value"].as_u64()),
@@ -746,7 +749,9 @@ mod tests {
         );
         let mut read = Vec::new();
         for _ in 0..2 {
-            let rows = source.poll_batch(1, 1 << 20, Duration::ZERO).unwrap();
+            let rows = source
+                .poll_batch(crate::io::next_batch_id(), 1, 1 << 20, Duration::ZERO)
+                .unwrap();
             assert_eq!(
                 rows.len(),
                 1,
@@ -761,7 +766,10 @@ mod tests {
         read.sort();
         assert_eq!(read, [("a".to_string(), 5), ("b".to_string(), 7)]);
         assert!(
-            source.poll_batch(1, 1 << 20, Duration::ZERO).unwrap().is_empty(),
+            source
+                .poll_batch(crate::io::next_batch_id(), 1, 1 << 20, Duration::ZERO)
+                .unwrap()
+                .is_empty(),
             "nothing is owed, so the bucket paces the next poll again"
         );
     }
@@ -777,15 +785,22 @@ mod tests {
                 bucket: Duration::from_secs(3600),
             },
         );
-        source.poll_batch(100, 1 << 20, Duration::ZERO).unwrap();
+        source
+            .poll_batch(crate::io::next_batch_id(), 100, 1 << 20, Duration::ZERO)
+            .unwrap();
         m.incr("rows_in", &[("source", "a")], 5);
         assert!(
-            source.poll_batch(100, 1 << 20, Duration::ZERO).unwrap().is_empty(),
+            source
+                .poll_batch(crate::io::next_batch_id(), 100, 1 << 20, Duration::ZERO)
+                .unwrap()
+                .is_empty(),
             "inside its bucket"
         );
 
         assert!(source.stop_taking(), "it holds the count");
-        let rows = source.poll_batch(100, 1 << 20, Duration::ZERO).unwrap();
+        let rows = source
+            .poll_batch(crate::io::next_batch_id(), 100, 1 << 20, Duration::ZERO)
+            .unwrap();
         let row: serde_json::Value = serde_json::from_slice(rows[0].bytes().unwrap()).unwrap();
         assert_eq!(row["value"].as_u64(), Some(5));
         assert!(!source.stop_taking(), "the poll carried it");
@@ -841,7 +856,7 @@ mod tests {
         let mut src = MetricsSource::new(m.clone(), MetricsSourceConfig { bucket: Duration::ZERO });
         let read = |src: &mut MetricsSource| -> Vec<serde_json::Value> {
             let mut rows: Vec<serde_json::Value> = src
-                .poll_batch(100, 1 << 20, Duration::ZERO)
+                .poll_batch(crate::io::next_batch_id(), 100, 1 << 20, Duration::ZERO)
                 .unwrap()
                 .iter()
                 .map(|r| serde_json::from_slice(r.bytes().unwrap()).unwrap())
@@ -869,9 +884,13 @@ mod tests {
                 bucket: Duration::from_secs(3600),
             },
         );
-        let first = src.poll_batch(100, 1 << 20, Duration::ZERO).unwrap();
+        let first = src
+            .poll_batch(crate::io::next_batch_id(), 100, 1 << 20, Duration::ZERO)
+            .unwrap();
         assert_eq!(first.len(), 1, "first poll always drains immediately");
-        let second = src.poll_batch(100, 1 << 20, Duration::ZERO).unwrap();
+        let second = src
+            .poll_batch(crate::io::next_batch_id(), 100, 1 << 20, Duration::ZERO)
+            .unwrap();
         assert!(second.is_empty(), "bucket hasn't elapsed yet");
     }
 
@@ -880,7 +899,9 @@ mod tests {
         let m = std::sync::Arc::new(Metrics::new());
         m.incr("smeltr_rows_polled_total", &[("source", "0")], 12);
         let mut src = MetricsSource::new(m, MetricsSourceConfig { bucket: Duration::ZERO });
-        let records = src.poll_batch(100, 1 << 20, Duration::ZERO).unwrap();
+        let records = src
+            .poll_batch(crate::io::next_batch_id(), 100, 1 << 20, Duration::ZERO)
+            .unwrap();
         assert_eq!(records.len(), 1);
         let parsed: serde_json::Value = serde_json::from_slice(records[0].bytes().unwrap()).unwrap();
         assert_eq!(parsed["metric"], "smeltr_rows_polled_total");
@@ -914,7 +935,9 @@ mod tests {
         };
         let mut src = MetricsSource::new(m, MetricsSourceConfig { bucket: Duration::ZERO })
             .with_subjects(std::sync::Arc::new(subjects));
-        let records = src.poll_batch(100, 1 << 20, Duration::ZERO).unwrap();
+        let records = src
+            .poll_batch(crate::io::next_batch_id(), 100, 1 << 20, Duration::ZERO)
+            .unwrap();
         let rows: Vec<serde_json::Value> = records
             .iter()
             .map(|r| serde_json::from_slice(r.bytes().unwrap()).unwrap())
@@ -953,7 +976,9 @@ mod tests {
             MetricsSource::new(m.clone(), MetricsSourceConfig { bucket: Duration::ZERO }),
         ];
         let value_read = |source: &mut MetricsSource| {
-            let records = source.poll_batch(100, 1 << 20, Duration::ZERO).unwrap();
+            let records = source
+                .poll_batch(crate::io::next_batch_id(), 100, 1 << 20, Duration::ZERO)
+                .unwrap();
             assert_eq!(records.len(), 1, "one counter moved: {records:?}");
             let parsed: serde_json::Value = serde_json::from_slice(records[0].bytes().unwrap()).unwrap();
             parsed["value"].clone()
@@ -974,7 +999,9 @@ mod tests {
         m.incr("a", &[], 1);
         m.incr("b", &[], 1);
         let mut src = MetricsSource::new(m, MetricsSourceConfig { bucket: Duration::ZERO });
-        let records = src.poll_batch(100, 1 << 20, Duration::ZERO).unwrap();
+        let records = src
+            .poll_batch(crate::io::next_batch_id(), 100, 1 << 20, Duration::ZERO)
+            .unwrap();
         assert_eq!(records.len(), 2);
         assert_ne!(records[0].offset, records[1].offset);
     }
@@ -1054,11 +1081,15 @@ mod tests {
         );
 
         // The first poll is due immediately: it drains and starts the bucket.
-        source.poll_batch(1024, 1 << 20, Duration::from_millis(50)).unwrap();
+        source
+            .poll_batch(crate::io::next_batch_id(), 1024, 1 << 20, Duration::from_millis(50))
+            .unwrap();
 
         let timeout = Duration::from_millis(120);
         let began = Instant::now();
-        let idle = source.poll_batch(1024, 1 << 20, timeout).unwrap();
+        let idle = source
+            .poll_batch(crate::io::next_batch_id(), 1024, 1 << 20, timeout)
+            .unwrap();
         let spent = began.elapsed();
 
         assert!(idle.is_empty(), "the bucket has 60s left to run");
@@ -1079,11 +1110,15 @@ mod tests {
                 bucket: Duration::from_millis(40),
             },
         );
-        source.poll_batch(1024, 1 << 20, Duration::from_millis(10)).unwrap();
+        source
+            .poll_batch(crate::io::next_batch_id(), 1024, 1 << 20, Duration::from_millis(10))
+            .unwrap();
         registry.incr("smeltr_rows_in_total", &[("thread", "reader-0")], 5);
 
         let began = Instant::now();
-        let out = source.poll_batch(1024, 1 << 20, Duration::from_secs(30)).unwrap();
+        let out = source
+            .poll_batch(crate::io::next_batch_id(), 1024, 1 << 20, Duration::from_secs(30))
+            .unwrap();
         let spent = began.elapsed();
 
         assert_eq!(out.len(), 1, "the bucket elapsed and drained what had accumulated");

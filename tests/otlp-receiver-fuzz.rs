@@ -24,6 +24,7 @@ use smeltr::io::{Source, SourceRecord};
 use smeltr::plan::fields::{Signal, SourceMeta};
 
 use crate::harness::docker::{Container, Hook, Scratch, container_logs, share};
+use crate::harness::fake;
 use crate::harness::fuzz::{self, Coverage, Rng};
 use crate::harness::receiver::{self, Pki, Presents, Tls, commit};
 
@@ -3074,7 +3075,7 @@ fn every_setting_answers_random_otlp_exports_as_otlp_does() {
         let mut took: Vec<(Signal, Vec<Got>)> = sources.iter().map(|(signal, _)| (*signal, Vec::new())).collect();
         let mut poll = |sources: &mut Vec<(Signal, Box<dyn Source>)>, wait: u64| {
             for ((signal, source), (_, took)) in sources.iter_mut().zip(&mut took) {
-                let batch = source.poll_batch(10_000, 1 << 26, Duration::from_millis(wait)).unwrap();
+                let batch = fake::poll(source.as_mut(), 10_000, 1 << 26, Duration::from_millis(wait)).unwrap();
                 commit(source, &batch);
                 took.extend(read_back(*signal, &batch));
             }
@@ -3361,7 +3362,7 @@ fn live_collectors_deliver_random_exports_under_random_configurations() {
         let mut took: Vec<(Signal, Vec<Got>)> = sources.iter().map(|(signal, _)| (*signal, Vec::new())).collect();
         let mut poll = |sources: &mut Vec<(Signal, Box<dyn Source>)>| {
             for ((signal, source), (_, took)) in sources.iter_mut().zip(&mut took) {
-                let batch = source.poll_batch(10_000, 1 << 26, Duration::from_millis(20)).unwrap();
+                let batch = fake::poll(source.as_mut(), 10_000, 1 << 26, Duration::from_millis(20)).unwrap();
                 commit(source, &batch);
                 took.extend(read_back(*signal, &batch));
             }

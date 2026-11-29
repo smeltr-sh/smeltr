@@ -17,7 +17,7 @@ Function names below are the code's own (`runtime/`).
 
 ## Success
 
-The tracker records a batch when it is polled, waiting on every destination the source can reach. It commits the oldest run of batches every one of them has acknowledged, so a batch that finishes early waits for its elders.
+The tracker records a batch by its id when it is polled, and the source keeps what the batch read under the same id. Once transform has finished with the batch and every delivery unit of it is acknowledged, the batch is done, and the tracker hands its id back to the source. The source commits what that batch read by its own rule: in order, so a batch that finishes early waits for its elders; each object or request on its own, once every batch holding its records is done; or not at all.
 
 ```mermaid
 sequenceDiagram
@@ -31,7 +31,7 @@ sequenceDiagram
   participant D as Destination
   R->>S: poll_batch
   S-->>R: records
-  R->>R: track the batch id and offsets, waiting on every reachable destination
+  R->>R: track the batch id
   R->>H: push the batch
   H->>T: take the batch
   T->>T: decode: each payload into its record
@@ -44,16 +44,16 @@ sequenceDiagram
   D-->>E: acknowledged
   E-->>T: Done for the batch, with any refusals
   T-->>R: Acked for the batch and the destination
-  R->>R: every destination acked? retire the oldest run
-  R->>S: commit the watermark
+  R->>R: transform finished and every delivery unit acknowledged? the batch is done
+  R->>S: commit the done batch
 ```
 
 - A destination the batch has nothing for answers at once from `deliver` and is acknowledged in the same turn.
 - Nothing leaves before the turn ends clean. A block, a memory refusal or a panic drops the turn's records with the turn, and the batch is held or run again whole.
 - The handoff queue is bounded in bytes, and one batch larger than the bound goes in alone; each egress queue is bounded in bytes too. A destination's queue holds as much as its pacing asks, and a Kafka destination's counts what its producer holds of each row with the row. Transform takes room on the queue before it hands a delivery unit over; a full queue has none, at once, and the batch waits on its lane (Unreachable, below). A delivery unit larger than its queue could ever hold goes in parts that fit.
-- Egress keeps each unit until it is acknowledged. The reader holds offsets, and at most one polled batch the handoff queue had no room for.
-- A partition the group moves to another member commits nothing from the batches read before the move, however they finish: the source reports it revoked and the tracker forgets it. The new owner reads from the last committed offset and may already be past them, so a late commit would move it back. A record the source held from that partition is dropped.
-- A commit the source refuses is counted as `smeltr_commits_dropped_total` and reading goes on: the batches are already retired, the next watermark for the same partition covers their offsets, and if none lands before the worker stops they replay from the last commit that did.
+- Egress keeps each unit until it is acknowledged. The reader holds batch ids, and at most one polled batch the handoff queue had no room for.
+- A partition the group moves to another member commits nothing from the batches read before the move, however they finish: the Kafka source drops what they read there once it loses the partition. The new owner reads from the last committed offset and may already be past them, so a late commit would move it back. A record the source held from that partition is dropped.
+- A commit the source refuses is counted as `smeltr_commits_dropped_total` and reading goes on: the batches are already done, the source's next commit for the same partition covers their offsets, and if none lands before the worker stops they replay from the last commit that did.
 
 ## Unmatched
 

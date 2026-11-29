@@ -671,9 +671,9 @@ mod tests {
 
     use super::*;
     use crate::io::PAYLOAD_RESERVE;
+    use crate::io::Source;
     use crate::io::framing::Framing;
     use crate::io::object_source::ObjectSource;
-    use crate::io::{CommitMap, Source, TopicPartition};
     use crate::memory_bank::MemoryBank;
 
     const HOUR: Duration = Duration::from_secs(3600);
@@ -1233,21 +1233,17 @@ mod tests {
     fn read_lines(source: &mut ObjectSource) -> Vec<String> {
         let mut lines = Vec::new();
         for _ in 0..20 {
-            let records = source.poll_batch(1000, 1 << 20, Duration::from_millis(50)).unwrap();
+            let batch = crate::io::next_batch_id();
+            let records = source
+                .poll_batch(batch, 1000, 1 << 20, Duration::from_millis(50))
+                .unwrap();
             if records.is_empty() {
                 if lines.is_empty() {
                     continue;
                 }
                 break;
             }
-            let mut offsets = CommitMap::new();
-            for r in &records {
-                let at = offsets
-                    .entry(TopicPartition::new(r.topic.clone(), r.partition))
-                    .or_insert(r.offset);
-                *at = (*at).max(r.offset);
-            }
-            source.commit(&offsets).unwrap();
+            source.commit(&[batch]).unwrap();
             lines.extend(
                 records
                     .into_iter()
