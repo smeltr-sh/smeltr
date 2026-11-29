@@ -60,7 +60,7 @@
         "title": "Build pipelines",
         "items": [
           {
-            "text": "The pipeline editor underlines the part of a step's text that a compile error is about: where a parse error stopped, the name that is refused, the condition that is not a bool, or the expression whose types do not fit.",
+            "text": "The pipeline editor underlines the part of a step's text that a compile error is about: where a parse error stopped, the name that is refused, the condition that is not a `bool`, or the expression whose types do not fit.",
             "prs": [1048, 1078, 1106, 1113]
           },
           {
