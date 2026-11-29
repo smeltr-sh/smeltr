@@ -55,7 +55,8 @@ export interface Results {
 // say a field may be null.
 export const RESULTS = results as unknown as Results;
 
-/** A row's runs at one thread count: its rounds, and the median round by records a second. */
+/** A row's runs at one thread count: its rounds, and the median round by records a second, the slower of the middle
+ * two when the rounds are even, so a point never shows the faster of two. */
 export interface Point {
   threads: number;
   rounds: Round[];
@@ -69,7 +70,7 @@ export function points(row: Row): Point[] {
     const rounds = row.runs.filter((r) => r.threads === threads);
     if (rounds.some((r) => r.failed !== null)) return [];
     const sorted = [...rounds].sort((a, b) => a.records_per_sec! - b.records_per_sec!);
-    return [{ threads, rounds, median: sorted[Math.floor(sorted.length / 2)] }];
+    return [{ threads, rounds, median: sorted[Math.floor((sorted.length - 1) / 2)] }];
   });
 }
 
@@ -101,7 +102,7 @@ export const MEASURES: Record<string, Measure> = {
     of: (r, row) => (r.records_per_sec! * recordBytes(row)) / 2 ** 20,
     spread: true,
   },
-  threadsUsed: { label: 'threads used', group: 'Resources', of: (r) => r.threads_used! },
+  threadsUsed: { label: 'threads used (mean)', group: 'Resources', of: (r) => r.threads_used! },
   memory: { label: 'peak memory (MiB)', group: 'Resources', of: (r) => r.peak_bytes! / 2 ** 20 },
   service: { label: 'broker cores used', group: 'Harness', of: (r) => r.service_cores! },
   busy: { label: 'harness busy (%)', group: 'Harness', of: (r) => r.harness_busy! * 100 },
@@ -165,7 +166,7 @@ export const HARNESS_BOUND = 0.7;
 /** Whether a point ran so near the harness's ceiling that the harness may have set its speed. */
 export function harnessBound(row: Row, p: Point): boolean {
   const c = ceiling(row);
-  return c !== undefined && p.median.records_per_sec! >= HARNESS_BOUND * c;
+  return c !== undefined && p.median.records_per_sec! > HARNESS_BOUND * c;
 }
 
 /** An engine as the page names it: its name and the version its image carries, or smeltr's commit. */
@@ -327,8 +328,12 @@ export function rerun(l: Pick<Line, 'engine' | 'pipeline' | 'transport'>, thread
     ENGINE_TRANSPORTS: l.transport,
     ENGINE_THREADS: String(threads),
   };
-  // The engine host's address was the run's own; a reader names theirs.
-  if (settings.ENGINE_DOCKER_HOST) settings.ENGINE_DOCKER_HOST = 'ssh://<engine host>';
+  // The engine host's address was the run's own; a reader names theirs, on the same scheme and port.
+  if (settings.ENGINE_DOCKER_HOST)
+    settings.ENGINE_DOCKER_HOST = settings.ENGINE_DOCKER_HOST.replace(
+      /^(\w+:\/\/)[^:/]+/,
+      '$1<engine host>',
+    );
   const vars = Object.entries(settings).map(([k, v]) => `${k}=${v}`);
   return `git checkout ${RESULTS.commit}\n${vars.join(' \\\n')} \\\njust engine-speed`;
 }

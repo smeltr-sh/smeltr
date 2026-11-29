@@ -170,7 +170,8 @@
     {/if}
   {:else}
     <div class="paste">
-      <span>On the harness host, with the engine host reachable over SSH</span>
+      <span>On the harness host, with the engine host's Docker reachable at ENGINE_DOCKER_HOST</span
+      >
       <button onclick={() => copy('rerun', rerun(line, threads))}
         >{copied === 'rerun' ? 'Copied' : 'Copy'}</button
       >

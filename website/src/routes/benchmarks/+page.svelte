@@ -135,7 +135,8 @@
           <b>Engine host</b>
           <p>{host(RESULTS.engine_host)}</p>
           <p>
-            One engine at a time, in a container given whole physical cores and
+            One engine at a time, in a container given whole physical cores, both hardware threads
+            of each, and
             {RESULTS.settings.ENGINE_MEMORY_GB ?? 4} GiB of memory.
           </p>
         </div>
@@ -174,8 +175,8 @@
           none missing, none extra, none different.
         </li>
         <li>
-          After it is timed, the records it delivered are counted against the records it took. A
-          loss or a duplicate fails the run.
+          After it is timed, the engine must have delivered exactly what it makes of every input
+          record it took. Any other count fails the run.
         </li>
         <li>
           The clock starts once 20 seconds have passed since the engine started and it has delivered
@@ -187,8 +188,9 @@
           {fmt(rows)} input records.
         </li>
         <li>
-          Each of {RESULTS.settings.ENGINE_ROUNDS ?? 3} rounds runs every engine at every thread count,
-          each round in a different order, so a host that slows as it warms costs every engine alike.
+          Each of {RESULTS.settings.ENGINE_ROUNDS ?? 3} rounds runs every engine at every thread count.
+          Each round starts with a different engine and runs the thread counts in the reverse of the round
+          before's order, so a host that slows as it warms costs every engine alike.
         </li>
         <li>
           Each engine is set up for throughput with its own documented settings. Its configuration

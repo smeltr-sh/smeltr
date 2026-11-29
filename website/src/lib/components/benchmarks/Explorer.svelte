@@ -248,9 +248,10 @@
       {/each}
     </svg>
     <p class="hint">
-      Each point is the median of its rounds, and a whisker spans the slowest round to the fastest.
-      A hollow point ran at more than 70% of the harness's ceiling, so the harness may have set its
-      speed. Click a point to open its run.
+      Each point is the median of its rounds, or with an even number of rounds the slower of the
+      middle two, and a whisker spans the slowest round to the fastest. A hollow point ran at more
+      than 70% of the harness's ceiling, so the harness may have set its speed. Click a point to
+      open its run.
     </p>
 
     <table>
