@@ -2613,10 +2613,10 @@ impl Holding<'_> {
 
 /// `body` whole and decoded as its `encoding` says, with the read budget its bytes took. Refused past
 /// `max_request_bytes` read or decoded, past `BODY_READ_SECS`, or when the budget has no room for a chunk.
-async fn read_body<'a>(
+async fn read_body(
     body: axum::body::Body,
     encoding: Option<&str>,
-    server: &'a Server,
+    server: &Server,
 ) -> Result<(Vec<u8>, MemoryGrant), Outcome> {
     let gzip = match encoding.map(str::trim) {
         None | Some("") => false,
@@ -2634,10 +2634,10 @@ async fn read_body<'a>(
 
 /// A gRPC request's one message, inflated where its prefix marks it compressed and its `grpc-encoding` is gzip, and
 /// held as [`read_body`] holds a body.
-async fn read_grpc<'a>(
+async fn read_grpc(
     body: axum::body::Body,
     headers: &HeaderMap,
-    server: &'a Server,
+    server: &Server,
 ) -> Result<(Vec<u8>, MemoryGrant), Outcome> {
     let named = headers
         .get("grpc-encoding")
@@ -2701,13 +2701,13 @@ async fn next_chunk(
 
 /// `first`, then the rest of `chunks`, held as [`Taken`] holds them and inflated where `gzip`. With `exactly`, they
 /// are one gRPC message of that many bytes.
-async fn read_into<'a>(
+async fn read_into(
     mut chunks: axum::body::BodyDataStream,
     first: Bytes,
     gzip: bool,
     exactly: Option<usize>,
     deadline: tokio::time::Instant,
-    server: &'a Server,
+    server: &Server,
 ) -> Result<(Vec<u8>, MemoryGrant), Outcome> {
     let mut taken = Taken {
         body: Vec::new(),

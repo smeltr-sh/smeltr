@@ -21,7 +21,8 @@ use smeltr::plan::fields::SourceMeta;
 use smeltr::runtime::egress::Egress;
 use smeltr::runtime::handoff::{BlockCause, Handoff, reports};
 use smeltr::runtime::{
-    DROPPED_REJECTED, DROPPED_UNPROCESSABLE, DestinationTarget, MAX_IN_FLIGHT, Polled, Reader, TRACKED_BYTES, Worker,
+    DROPPED_REJECTED, DROPPED_UNPROCESSABLE, DeliveryQueue, DestinationTarget, MAX_IN_FLIGHT, Polled, Reader,
+    TRACKED_BYTES, Worker,
 };
 use smeltr::topology::{CompiledTopology, DeliverRule, RouteConfig, compile_topology, compile_topology_with};
 
@@ -257,11 +258,11 @@ fn tick(w: &mut Worker) -> Result<usize, IoError> {
     w.tick(100, 1 << 20, Duration::from_millis(1))
 }
 
-fn target(id: DestId, dest: impl Destination + 'static) -> DestinationTarget {
+fn target(id: DestId, dest: impl DeliveryQueue + 'static) -> DestinationTarget {
     target_with(id, dest, Answer::Block)
 }
 
-fn target_with(id: DestId, dest: impl Destination + 'static, on_reject: Answer) -> DestinationTarget {
+fn target_with(id: DestId, dest: impl DeliveryQueue + 'static, on_reject: Answer) -> DestinationTarget {
     DestinationTarget {
         id,
         name: format!("dest-{id}"),
@@ -3873,13 +3874,13 @@ fn a_blocking_destination_blocks_the_source_until_its_refused_row_lands() {
 fn a_batch_waiting_for_room_is_handed_over_without_running_again() {
     let dest = AsyncDestination::new();
     let src = FakeSource::new([record("a", 10, 0), record("b", 11, 0)]);
-    // One byte: the first batch goes in alone, and the second finds no room until it is acknowledged.
+    // One delivery unit: the first batch fills it, and the second finds no room until it is acknowledged.
     let mut stage = Egress::start(
         DestId::new(0),
         "d",
         Box::new(dest.clone()),
         Duration::from_secs(5),
-        1,
+        unit_bytes(&["a"]),
         MetricsHandle::new(Arc::new(Metrics::new()), "test"),
     );
     let mut w = worker(plain_route(), vec![pipeline(0, vec![])], &src);
@@ -3913,85 +3914,126 @@ fn a_batch_waiting_for_room_is_handed_over_without_running_again() {
     );
 }
 
-/// A destination whose `has_room` always says yes, so `send` meets a full queue, as when another transform takes the
-/// room between the two.
-struct RoomTakenBetween(Box<dyn Destination>);
-
-impl Destination for RoomTakenBetween {
-    fn send(
-        &mut self,
-        batch: BatchId,
-        rows: std::borrow::Cow<'_, [OwnedRecord]>,
-    ) -> Result<(smeltr::io::Dispatched, Vec<Rejection>), IoError> {
-        self.0.send(batch, rows)
-    }
-
-    fn flush(&mut self) -> Result<(), IoError> {
-        self.0.flush()
-    }
-
-    fn poll_completions(&mut self) -> Result<Vec<smeltr::io::BatchCompletion>, IoError> {
-        self.0.poll_completions()
-    }
-
-    fn take_held(&mut self) -> Vec<smeltr::io::HeldRefusal> {
-        self.0.take_held()
-    }
-
-    fn stall_after(&self) -> Duration {
-        self.0.stall_after()
-    }
-
-    fn has_room(&self, _bytes: usize) -> bool {
-        true
-    }
+/// The bytes the one delivery unit a batch of `raws` makes through a plain route holds: what a queue that holds exactly
+/// one is sized to.
+fn unit_bytes(raws: &[&str]) -> usize {
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let records: Vec<SourceRecord> = raws.iter().enumerate().map(|(i, r)| record(r, i as i64, 0)).collect();
+    let src = FakeSource::new(records);
+    let mut w = worker(plain_route(), vec![pipeline(0, vec![])], &src);
+    let dest = FakeDestination::new();
+    w.add_destination(target(
+        DestId::new(0),
+        harness::sizing::Sizing::new(dest, asked.clone()),
+    ));
+    tick(&mut w).unwrap();
+    let asked = asked.lock().unwrap();
+    assert_eq!(asked.len(), 1, "one delivery unit: {asked:?}");
+    asked[0]
 }
 
-/// A batch whose `send` finds no room after `has_room` said there was keeps the rows its pipelines made, and is handed
-/// them once there is room without running again.
+/// A delivery unit larger than its destination could ever hold goes in parts that fit, each waiting for room like any
+/// delivery unit, and its batch commits only once every part is acknowledged.
 #[test]
-fn a_batch_refused_for_room_after_asking_is_handed_over_without_running_again() {
+fn a_delivery_unit_too_large_to_hold_whole_goes_in_parts_and_commits_once_all_land() {
     let dest = AsyncDestination::new();
-    let src = FakeSource::new([record("a", 10, 0), record("b", 11, 0)]);
-    // A one-byte queue: the first batch goes in alone, and the second is refused until the first is acknowledged.
+    let src = FakeSource::new([record("a", 10, 0), record("b", 11, 0), record("c", 12, 0)]);
+    // Room for one of the batch's rows at a time.
     let mut stage = Egress::start(
         DestId::new(0),
         "d",
         Box::new(dest.clone()),
         Duration::from_secs(5),
-        1,
+        unit_bytes(&["a"]),
         MetricsHandle::new(Arc::new(Metrics::new()), "test"),
     );
     let mut w = worker(plain_route(), vec![pipeline(0, vec![])], &src);
-    w.add_destination(target(DestId::new(0), RoomTakenBetween(Box::new(stage.handle()))));
-    let one = |w: &mut Worker| w.tick(1, 1 << 20, Duration::from_millis(1));
+    w.add_destination(target(DestId::new(0), stage.handle()));
 
-    one(&mut w).unwrap();
-    wait_until("the batch to reach the destination", Duration::from_secs(5), || {
-        !dest.outstanding().is_empty()
+    tick(&mut w).unwrap();
+    for part in 0..3 {
+        let sent = wait_for(
+            &format!("part {part} to reach the destination"),
+            Duration::from_secs(5),
+            || {
+                let _ = tick(&mut w);
+                dest.outstanding().first().copied()
+            },
+        )
+        .unwrap_or_else(|late| panic!("{late}"));
+        assert!(
+            src.committed().is_empty(),
+            "part {part} is out: nothing commits before every part lands"
+        );
+        dest.complete(sent);
+    }
+    wait_until("the batch to be committed", Duration::from_secs(5), || {
+        let _ = tick(&mut w);
+        src.committed().len() == 1
     });
-    let first = dest.outstanding()[0];
-    one(&mut w).unwrap();
-    assert_eq!(
-        counter(&w, "smeltr_batches_waiting_for_room_total", &[("source", "0")]),
-        Some(1),
-        "the second batch was refused and waits for room"
-    );
-    one(&mut w).unwrap();
-
-    dest.complete(first);
-    wait_until("both batches to be committed", Duration::from_secs(5), || {
-        let _ = one(&mut w);
-        if let Some(&second) = dest.outstanding().first() {
-            dest.complete(second);
-        }
-        src.committed().len() == 2
-    });
+    assert_eq!(dest.sent(), 3, "one part a row, each sent once");
     assert_eq!(
         counter(&w, "smeltr_tick_batches_total", &[("source", "0")]),
-        Some(2),
-        "each batch ran its pipelines once"
+        Some(1),
+        "its pipelines ran once"
     );
+}
+
+/// A row larger alone than its destination could ever hold meets the `Unprocessable` answer, alone: the rows beside it
+/// are delivered, and the batch commits.
+#[test]
+fn a_row_too_large_for_its_destination_alone_meets_the_unprocessable_answer() {
+    let big = "x".repeat(64 * 1024);
+    for (label, answer) in [("drop", Answer::Drop), ("deliver", deliver(&[DestId::new(1)]))] {
+        let dest = FakeDestination::new();
+        let dlq = FakeDestination::new();
+        let src = FakeSource::new([record("a", 10, 0), record(&big, 11, 0), record("c", 12, 0)]);
+        let mut stage = Egress::start(
+            DestId::new(0),
+            "d",
+            Box::new(dest.clone()),
+            Duration::from_secs(5),
+            2 * unit_bytes(&["a"]),
+            MetricsHandle::new(Arc::new(Metrics::new()), "test"),
+        );
+        let mut w = worker(plain_route(), vec![pipeline(0, vec![])], &src);
+        w.add_destination(target(DestId::new(0), stage.handle()));
+        w.add_destination(target(DestId::new(1), dlq.clone()));
+        set_unprocessable(&mut w, answer);
+
+        wait_until(
+            &format!("{label}: the batch to be committed"),
+            Duration::from_secs(5),
+            || {
+                let _ = tick(&mut w);
+                src.committed().len() == 1
+            },
+        );
+        let sent: Vec<Vec<u8>> = dest.sent().into_iter().map(|r| r.value).collect();
+        assert_eq!(sent.len(), 2, "{label}: the rows beside it are delivered");
+        assert!(
+            sent.iter().all(|v| v.len() < big.len()),
+            "{label}: the large row is not"
+        );
+        let (dropped, salvaged) = match label {
+            "drop" => (Some(1), 0),
+            _ => (None, 1),
+        };
+        assert_eq!(
+            counter(
+                &w,
+                "smeltr_rows_dropped_total",
+                &[("source", "0"), ("reason", DROPPED_UNPROCESSABLE)]
+            ),
+            dropped,
+            "{label}"
+        );
+        assert_eq!(
+            dlq.sent().len(),
+            salvaged,
+            "{label}: the large row goes where the answer sends it"
+        );
+    }
 }
 
 /// A worker over `routes` whose topology knows each destination's DLQs, as a deployed one does: the serializer reads a

@@ -113,11 +113,7 @@ fn source_part(source: &SourceConfig) -> Option<Part> {
         // as half a fetch, can take it to a whole one.
         SourceKind::Kafka(k) => Some(Part::source(source, "inbox", k.fetch_bytes)),
         // The objects fetched ahead of the one being read, in a bank of their own.
-        SourceKind::Objects(_) => Some(Part::source(
-            source,
-            "fetches",
-            crate::io::object_source::ROOM as usize,
-        )),
+        SourceKind::Objects(_) => Some(Part::source(source, "fetches", crate::io::object_source::ROOM as usize)),
         // What the rest hold is their memory account: its reserve here, and what it borrows of the sources' bank.
         SourceKind::Receiver(_) | SourceKind::Api(_) | SourceKind::Sql(_) => None,
         SourceKind::Metrics(_) | SourceKind::Logs(_) => None,
@@ -130,9 +126,7 @@ pub(super) fn source_reserve(kind: &SourceKind) -> Option<usize> {
     match kind {
         SourceKind::Receiver(r) => Some(crate::io::receiver::reserve(r)),
         // A reserve fits in `usize` wherever a record of it could be held.
-        SourceKind::Objects(_) => {
-            usize::try_from(crate::io::object_source::reading(crate::io::PAYLOAD_RESERVE)).ok()
-        }
+        SourceKind::Objects(_) => usize::try_from(crate::io::object_source::reading(crate::io::PAYLOAD_RESERVE)).ok(),
         // The whole answer is held while it is framed into records, and a record as large as the answer is copied once
         // more as it is handed out.
         SourceKind::Api(_) => usize::try_from(crate::io::api::RESERVE).ok(),
@@ -151,7 +145,7 @@ pub(super) fn senders_bytes(kind: &DestinationKind) -> usize {
 }
 
 /// What the senders a destination starts with hold. A destination sized to the worker's memory holds these whatever
-/// the traffic; each it spawns past them borrows its own from the pool (`runtime::egress::Egress::charging_senders`).
+/// the traffic; each it spawns past them takes its own from its queue's account (`runtime::egress::Egress::charging_senders`).
 pub(super) fn starting_senders_bytes(kind: &DestinationKind) -> usize {
     senders(kind).map_or(0, |s| s.start) * SENDER_BYTES
 }
@@ -223,9 +217,9 @@ pub const COLUMNAR_BYTES_PER_THREAD: usize = 128 * 1024 * 1024;
 pub(crate) struct Fit {
     /// The columnar budget.
     pub(crate) columnar: usize,
-    /// What the destination queues the bundle leaves unset may borrow above their reserves, together
-    /// (`runtime::egress::QueuePool`). 0 when there are none.
-    pub(crate) pool: usize,
+    /// What the egress bank lends above the reserves of the destination queues the bundle leaves unset, together. 0
+    /// when there are none.
+    pub(crate) egress: usize,
     /// The most raw bytes one batch holds. A lane holds its batches, and a destination queue left unset reserves one.
     pub(crate) batch_bytes: usize,
     /// What the sources' memory bank lends above their reserves, together. 0 when no source holds an account.
@@ -248,15 +242,15 @@ pub const LEAST_BATCH_BYTES: usize = 512 * 1024;
 /// Those grow with the count of sources and destinations, so the batch is cut when memory is short: 4 MiB, cut down
 /// to 512 KiB when the lanes and reserves would otherwise take more than half the memory.
 ///
-/// The rest is shared: the columnar budget, the fetch queues the bundle leaves out, the pool those destination queues
-/// borrow from above their reserves, and the sources' memory bank, which their accounts borrow from above theirs. The columnar budget takes
+/// The rest is shared: the columnar budget, the fetch queues the bundle leaves out, the egress bank those destination
+/// queues borrow from above their reserves, and the sources' memory bank, which their accounts borrow from above theirs. The columnar budget takes
 /// half, unless `stated_columnar` fixes it, and below 128 MiB for each of its `threads` transform threads. A queue's
 /// share follows its default, so an object store's buffer, which sets how large its files grow, weighs four times
 /// another's; a source's account weighs as one default queue. A claim held at a bound gives the rest what its share would have
 /// exceeded.
 ///
 /// The queue of a destination left out holds what raises its throughput (`runtime::egress::pacing`), borrowing from the
-/// pool as far as its share of it, so a busy one takes what idle ones leave and a slow one holds little. A source's
+/// egress bank as far as its share of it, so a busy one takes what idle ones leave and a slow one holds little. A source's
 /// account grows as far as its share of the sources' bank. Only `delivered` destinations are sized: the rest are never built.
 ///
 /// Lookup tables are left out: they are mapped files, whose pages the kernel drops under pressure.
@@ -369,7 +363,7 @@ pub(super) fn fit(
     };
     Fit {
         columnar: stated_columnar.unwrap_or_else(|| sizes.next().expect("the columnar budget's size")),
-        pool,
+        egress: pool,
         batch_bytes,
         sources,
     }
@@ -667,7 +661,7 @@ mod tests {
         let left = 4096 * MIB - fixed() - RESERVES;
         let fitted = fit(&mut topology, &delivered, 0, 4096 * MIB, 32, None);
         assert_eq!(fitted.columnar, left / 2);
-        assert_eq!(fitted.pool, left / 2);
+        assert_eq!(fitted.egress, left / 2);
         assert_eq!(
             buffer(&topology, "es"),
             BufferBytes::DEFAULT,
@@ -684,7 +678,7 @@ mod tests {
         let fitted = fit(&mut topology, &delivered, 0, 4096 * MIB, 2, None);
         assert_eq!(fitted.columnar, 256 * MIB);
         assert_eq!(
-            fitted.pool,
+            fitted.egress,
             left - 256 * MIB,
             "a queue grows as far as its throughput asks"
         );
@@ -696,7 +690,7 @@ mod tests {
         let delivered = every(&topology);
         let fitted = fit(&mut topology, &delivered, 0, 1024 * MIB, 8, Some(256 * MIB));
         assert_eq!(fitted.columnar, 256 * MIB);
-        assert_eq!(fitted.pool, 1024 * MIB - fixed() - RESERVES - 256 * MIB);
+        assert_eq!(fitted.egress, 1024 * MIB - fixed() - RESERVES - 256 * MIB);
     }
 
     #[test]
@@ -727,7 +721,7 @@ mod tests {
         // client asks of each broker; the pool once; the columnar budget as much as both together.
         assert_eq!(fitted.columnar, left / 2);
         assert_eq!(k.fetch_bytes, left / 6);
-        assert_eq!(fitted.pool, left / 6);
+        assert_eq!(fitted.egress, left / 6);
     }
 
     /// Kafka sources that share a client hold it once, each with an inbox of its own; one in another group holds a
@@ -794,7 +788,7 @@ mod tests {
             .collect();
         let fitted = fit(&mut topology, &delivered, 0, 4096 * MIB, 8, None);
         assert_eq!(fitted.columnar, 8 * COLUMNAR_BYTES_PER_THREAD);
-        assert_eq!(fitted.pool, 0);
+        assert_eq!(fitted.egress, 0);
         assert_eq!(
             buffer(&topology, "es"),
             BufferBytes::DEFAULT,
@@ -808,7 +802,7 @@ mod tests {
         let delivered = every(&topology);
         let fitted = fit(&mut topology, &delivered, 0, 256 * MIB, 8, None);
         assert_eq!(fitted.columnar, LEAST_COLUMNAR_BYTES);
-        assert_eq!(fitted.pool, 0, "each queue still holds its reserve");
+        assert_eq!(fitted.egress, 0, "each queue still holds its reserve");
     }
 
     fn part(name: &str, bytes: u64) -> Part {
@@ -911,10 +905,15 @@ mod tests {
                 .iter()
                 .filter_map(|s| source_reserve(&s.kind))
                 .sum::<usize>() as u64
-            + source_parts(topology.sources.iter().filter(|s| !topology.fitted.sources.contains(&s.id)))
-                .iter()
-                .map(|p| p.bytes)
-                .sum::<u64>()
+            + source_parts(
+                topology
+                    .sources
+                    .iter()
+                    .filter(|s| !topology.fitted.sources.contains(&s.id)),
+            )
+            .iter()
+            .map(|p| p.bytes)
+            .sum::<u64>()
             + fitted.sources as u64
             + (lane_batches * fitted.batch_bytes) as u64
             + topology
@@ -922,7 +921,7 @@ mod tests {
                 .iter()
                 .map(|d| (fitted.batch_bytes * queue_charge(&d.kind) + starting_senders_bytes(&d.kind)) as u64)
                 .sum::<u64>()
-            + fitted.pool as u64
+            + fitted.egress as u64
             + fitted.columnar as u64
     }
 
@@ -982,7 +981,7 @@ mod tests {
                             SourceKind::Kafka(k) => k.fetch_bytes / MIB,
                             _ => 0,
                         },
-                        fitted.pool / MIB,
+                        fitted.egress / MIB,
                         fitted.sources / MIB,
                         total / MIB as u64,
                         total <= memory as u64,

@@ -130,10 +130,6 @@ impl MemoryBank {
         })
     }
 
-    pub(crate) fn capacity(&self) -> usize {
-        self.capacity
-    }
-
     /// Bytes lent above the accounts' reserves now.
     pub(crate) fn lent(&self) -> usize {
         self.state.lock().lent
@@ -161,7 +157,7 @@ impl Drop for MemoryAccount {
 
 /// The bytes can never be held: more than the account's reserve and everything its bank lends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct TooLarge {
+pub struct TooLarge {
     pub(crate) bytes: usize,
     pub(crate) most: usize,
 }
@@ -188,7 +184,7 @@ impl MemoryAccount {
     }
 
     /// A grant of `bytes`, taken whole, or `None` while there is no room.
-    pub(crate) fn try_take(self: &Arc<Self>, bytes: usize) -> Result<Option<MemoryGrant>, TooLarge> {
+    pub fn try_take(self: &Arc<Self>, bytes: usize) -> Result<Option<MemoryGrant>, TooLarge> {
         let mut grant = self.grant();
         Ok(match grant.try_grow(bytes)? {
             true => {
@@ -241,6 +237,14 @@ pub struct MemoryGrant {
 }
 
 impl MemoryGrant {
+    /// A grant of nothing, on a bank of its own that nothing else takes from: for a taker that holds no memory of its
+    /// own, such as a destination sent to without a queue.
+    pub(crate) fn nothing() -> MemoryGrant {
+        static NOWHERE: std::sync::LazyLock<Arc<MemoryAccount>> =
+            std::sync::LazyLock::new(|| MemoryBank::new(0).open(0));
+        NOWHERE.grant()
+    }
+
     pub(crate) fn bytes(&self) -> usize {
         self.of_reserve + self.borrowed
     }
@@ -456,7 +460,7 @@ mod tests {
     fn more_than_the_reserve_and_the_bank_is_too_large() {
         let bank = MemoryBank::new(100);
         let account = bank.open(20);
-        let refused = account.try_take(101).err().expect("too large");
+        let refused = account.try_take(101).expect_err("too large");
         assert_eq!(refused, TooLarge { bytes: 101, most: 100 });
         assert!(
             account.try_take(100).unwrap().is_some(),

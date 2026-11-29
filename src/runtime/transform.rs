@@ -12,6 +12,7 @@ use crate::core::id::{ById, DestId, Id};
 use crate::core::time::DateTime;
 use crate::io::parquet::{Chunk, Columns};
 use crate::io::{BatchId, Dispatched, HeldRefusal, IoError, OwnedRecord, Rejection, SalvageTarget, SourceRecord};
+use crate::memory_bank::{MemoryGrant, TooLarge};
 use crate::metrics::MetricsHandle;
 use crate::plan::config::{Answer, Payload};
 use crate::plan::fields::SourceMeta;
@@ -105,14 +106,12 @@ impl Transform {
             let i = self.next_lane;
             self.next_lane = (self.next_lane + 1) % self.lanes.len();
             let destinations = &self.destinations;
-            let has_room = |dest: DestId, bytes: usize| {
-                destinations
-                    .iter()
-                    .find(|d| d.id == dest)
-                    .is_none_or(|d| d.destination.has_room(bytes))
+            let take_room = |dest: DestId, bytes: usize| match destinations.iter().find(|d| d.id == dest) {
+                Some(d) => d.destination.try_take(bytes),
+                None => Ok(Some(MemoryGrant::nothing())),
             };
-            match self.lanes[i].take_parked(has_room) {
-                ParkedTake::Batch(u) => {
+            match self.lanes[i].take_parked(take_room) {
+                ParkedTake::Batch(u, room) => {
                     return Some(Turn {
                         lane: i,
                         batch: u.batch,
@@ -120,6 +119,7 @@ impl Transform {
                         unprocessable: u.unprocessable,
                         waiting_since: u.waiting.map(|w| w.since),
                         processed: u.processed,
+                        room,
                     });
                 }
                 ParkedTake::Waiting(w) => {
@@ -155,6 +155,7 @@ impl Transform {
                     unprocessable: false,
                     waiting_since: None,
                     processed: None,
+                    room: None,
                 });
             }
         }
@@ -329,6 +330,7 @@ impl Transform {
             unprocessable,
             waiting_since,
             processed: _,
+            mut room,
         } = turn;
         let Processed {
             dests,
@@ -345,31 +347,71 @@ impl Transform {
                     "destination {dest_id} is reachable from this source but this thread has no handle for it"
                 )));
             };
-            let these = rows.remove(&dest_id).unwrap_or_default();
-            let count = these.len() as u64;
-            let bytes = crate::io::held_bytes(&these);
-            let destination = &self.destinations[i].destination;
-            let waiting = Waiting {
-                dest: dest_id,
-                bytes,
-                since: waiting_since.unwrap_or_else(std::time::Instant::now),
-                stall_after: destination.stall_after(),
-                hold_reported: false,
-            };
-            // `has_room` is asked before `send`, so rows with no room wait for it without the pipelines running again.
-            // Every pool thread is woken when room frees, so a batch that ran its pipelines again on each wake would
-            // run them once per thread. An unprocessable batch keeps no rows: its answer is made again cheaply.
-            let (kept, bytes) = if !these.is_empty() && !destination.has_room(bytes) {
-                (these, bytes)
-            } else {
-                match self.destinations[i].destination.send(id, Cow::Owned(these)) {
-                    // `send` finds the room taken since `has_room` was asked and gives the rows back: they wait for room
-                    // the same way.
-                    Ok((Dispatched::NoRoom { bytes, rows }, _)) => (rows, bytes),
-                    Ok((dispatched, refused)) => {
-                        self.handed(lane, id, dest_id, dispatched, refused);
+            let mut these = rows.remove(&dest_id).unwrap_or_default();
+            let stall_after = self.destinations[i].destination.stall_after();
+            // The room the batch waited on was taken on its first destination, for these rows.
+            let mut taken = room
+                .take()
+                .filter(|r| at == 0 && r.bytes == crate::io::held_bytes(&these))
+                .map(|r| r.grant);
+            // The rows past the part handed over now, where they go in parts.
+            let mut rest: Vec<OwnedRecord> = Vec::new();
+            loop {
+                let bytes = crate::io::held_bytes(&these);
+                // A batch with nothing for a destination is still handed over, so that it completes there.
+                let room = match taken.take() {
+                    Some(grant) => Ok(Some(grant)),
+                    None if these.is_empty() => Ok(Some(MemoryGrant::nothing())),
+                    None => self.destinations[i].destination.try_take(bytes),
+                };
+                let grant = match room {
+                    Ok(Some(grant)) => grant,
+                    // Room is taken before `send`, so rows with no room wait for it without the pipelines running
+                    // again. Every pool thread is woken when room frees, so a batch that ran its pipelines again on
+                    // each wake would run them once per thread. An unprocessable batch keeps no rows: its answer is
+                    // made again cheaply.
+                    Ok(None) => {
+                        these.append(&mut rest);
+                        let waiting = Waiting {
+                            dest: dest_id,
+                            bytes: crate::io::held_bytes(&these),
+                            since: waiting_since.unwrap_or_else(std::time::Instant::now),
+                            stall_after,
+                            hold_reported: false,
+                        };
+                        rows.insert(dest_id, these);
+                        let processed = (!unprocessable).then(|| Processed {
+                            dests: dests[at..].to_vec(),
+                            rows,
+                            outcomes,
+                        });
+                        self.lanes[lane].park_waiting(id, records, waiting, unprocessable, processed);
+                        return Ok(HandOff::Parked);
+                    }
+                    // More than the destination could ever hold at once: handed over in parts that fit, each
+                    // waiting for room like any delivery unit. A row too large on its own meets the `Unprocessable`
+                    // answer, alone.
+                    Err(too_large) => {
+                        let holding = self.owes(id, dest_id);
+                        self.lanes[lane].in_parts(id, dest_id, holding);
+                        let fits = fitting(&these, too_large.most);
+                        let mut tail = these.split_off(fits.max(1));
+                        tail.append(&mut rest);
+                        rest = tail;
+                        if fits == 0 {
+                            let row = these.pop().expect("a delivery unit too large holds a row");
+                            self.answer_too_large(lane, id, dest_id, row, too_large);
+                            these = std::mem::take(&mut rest);
+                            if these.is_empty() {
+                                break;
+                            }
+                        }
                         continue;
                     }
+                };
+                let count = these.len() as u64;
+                match self.destinations[i].destination.send(id, these, grant) {
+                    Ok((dispatched, refused)) => self.handed(lane, id, dest_id, dispatched, refused),
                     Err(e) => {
                         let dest_label = dest_id.to_string();
                         self.metrics.incr(
@@ -384,16 +426,15 @@ impl Transform {
                         return Err(e);
                     }
                 }
-            };
-            rows.insert(dest_id, kept);
-            let processed = (!unprocessable).then(|| Processed {
-                dests: dests[at..].to_vec(),
-                rows,
-                outcomes,
-            });
-            let waiting = Waiting { bytes, ..waiting };
-            self.lanes[lane].park_waiting(id, records, waiting, unprocessable, processed);
-            return Ok(HandOff::Parked);
+                if rest.is_empty() {
+                    break;
+                }
+                these = std::mem::take(&mut rest);
+            }
+            // Every part is handed over: the destination is done with the batch once they are.
+            if self.lanes[lane].handed_parts(id, dest_id) {
+                self.acked(lane, id, dest_id);
+            }
         }
         Ok(HandOff::Delivered(outcomes))
     }
@@ -462,7 +503,16 @@ impl Transform {
             lane,
             outstanding: HashMap::new(),
         });
-        *owed.outstanding.entry(dest).or_insert(0) += 1;
+        let n = owed.outstanding.entry(dest).or_insert(0);
+        *n += 1;
+        if *n == 1 {
+            self.lanes[lane].hold_part(batch, dest);
+        }
+    }
+
+    /// Whether this thread has a delivery unit of `batch` outstanding at `dest`.
+    fn owes(&self, batch: BatchId, dest: DestId) -> bool {
+        self.owed.get(&batch).is_some_and(|o| o.outstanding.contains_key(&dest))
     }
 
     /// One of `dest`'s delivery units of `batch` is answered for. The last tells the reader `dest` is done with the
@@ -483,6 +533,13 @@ impl Transform {
         if owed.outstanding.is_empty() {
             self.owed.remove(&batch);
         }
+        if self.lanes[lane].let_go_part(batch, dest) {
+            self.acked(lane, batch, dest);
+        }
+    }
+
+    /// Tell the reader `dest` is done with `batch`.
+    fn acked(&self, lane: usize, batch: BatchId, dest: DestId) {
         self.lanes[lane].reports.send(Report::Acked {
             batch,
             by: WaitsOn::Destination(dest),
@@ -520,7 +577,6 @@ impl Transform {
             self.settle(batch, dest);
             return;
         }
-        let reports = self.lanes[lane].reports.clone();
         let rows: Vec<(usize, String)> = rejections.iter().map(|r| (r.doc, r.reason.clone())).collect();
         let name = dest_name(&self.destinations, dest);
         report_rejections(
@@ -531,18 +587,57 @@ impl Transform {
             &name,
             &rows,
         );
-        let own = rejections;
-        let policy = self
+        let answer = self
             .destinations
             .iter()
             .find(|d| d.id == dest)
             .map_or(Answer::Block, |d| d.on_reject.clone());
-        match policy {
+        self.answer_undelivered(lane, batch, dest, rejections, answer, Answering::Refused);
+    }
+
+    /// A row of `batch` for `dest` that is larger alone than `dest` could ever hold: answered as `Unprocessable` is,
+    /// as one delivery unit of its own.
+    fn answer_too_large(&mut self, lane: usize, batch: BatchId, dest: DestId, row: OwnedRecord, why: TooLarge) {
+        let name = dest_name(&self.destinations, dest);
+        tracing::error!(
+            name: "record_too_large", target: "pipelines",
+            subject = %self.lanes[lane].source_id,
+            destination = name,
+            %why,
+            "a record is larger than its destination can hold, so it meets the Unprocessable answer rather than waiting forever"
+        );
+        self.owe(lane, batch, dest);
+        let answer = self.topology.on_exception.answer(&ExceptionKind::Unprocessable).clone();
+        let rejection = Rejection {
+            doc: 0,
+            reason: format!("destination {name} cannot hold it: {why}"),
+            record: Some(row),
+        };
+        self.answer_undelivered(lane, batch, dest, vec![rejection], answer, Answering::TooLarge);
+    }
+
+    /// Answer `own`, rows of one of `dest`'s delivery units of `batch` that were not delivered, as `answer` says, and
+    /// settle the delivery unit once they are answered for.
+    fn answer_undelivered(
+        &mut self,
+        lane: usize,
+        batch: BatchId,
+        dest: DestId,
+        own: Vec<Rejection>,
+        answer: Answer,
+        why: Answering,
+    ) {
+        let reports = self.lanes[lane].reports.clone();
+        match answer {
             Answer::Drop => {
                 let source_label = self.lanes[lane].source_id.to_string();
+                let reason = match why {
+                    Answering::Refused => DROPPED_REJECTED,
+                    Answering::TooLarge => DROPPED_UNPROCESSABLE,
+                };
                 self.metrics.incr(
                     "smeltr_rows_dropped_total",
-                    &[("source", source_label.as_str()), ("reason", DROPPED_REJECTED)],
+                    &[("source", source_label.as_str()), ("reason", reason)],
                     own.iter().map(Rejection::rows).sum(),
                 );
                 // A row a DLQ drops had been refused once already: it is lost, not just refused.
@@ -598,10 +693,15 @@ impl Transform {
             // again, so the delivery unit is never settled and the source stays blocked until a redeploy. Load refuses
             // ignore and tag: no destination is left to carry the row.
             Answer::Block | Answer::Ignore | Answer::Tag => {
-                reports.send(Report::Block(
-                    BlockCause::Refused,
-                    block_reason(&dest_name(&self.destinations, dest), &own[0].reason),
-                ));
+                reports.send(match why {
+                    Answering::Refused => Report::Block(
+                        BlockCause::Refused,
+                        block_reason(&dest_name(&self.destinations, dest), &own[0].reason),
+                    ),
+                    Answering::TooLarge => {
+                        Report::Block(BlockCause::Held, unprocessable_block_reason(own.len(), &own[0].reason))
+                    }
+                });
             }
         }
     }
@@ -652,12 +752,26 @@ impl Transform {
                 continue;
             };
             let handle = &mut self.destinations[slot].destination;
-            if !handle.has_room(bytes) {
-                still.push(dlq);
-                continue;
-            }
-            match handle.send(s.batch, Cow::Owned(rows)) {
-                Ok((dispatched @ (Dispatched::InFlight | Dispatched::Complete), refused)) => {
+            let grant = match handle.try_take(bytes) {
+                Ok(Some(grant)) => grant,
+                Ok(None) => {
+                    still.push(dlq);
+                    continue;
+                }
+                // Refused rows larger together than the DLQ could ever hold: they would wait for room forever.
+                Err(too_large) => {
+                    tracing::error!(
+                        name: "salvage_too_large", target: "pipelines",
+                        subject = %dlq,
+                        %too_large,
+                        "refused records are larger than their dead-letter destination can hold, so they are lost"
+                    );
+                    self.note_lost(dlq, offered);
+                    continue;
+                }
+            };
+            match handle.send(s.batch, rows, grant) {
+                Ok((dispatched, refused)) => {
                     reports.send(Report::Owes {
                         batch: s.batch,
                         dest: dlq,
@@ -666,7 +780,7 @@ impl Transform {
                     self.note_salvaged(dlq, offered - refused_rows);
                     self.handed(s.lane, s.batch, dlq, dispatched, refused);
                 }
-                Ok((Dispatched::NoRoom { .. }, _)) | Err(_) => still.push(dlq),
+                Err(_) => still.push(dlq),
             }
         }
         if still.is_empty() {
@@ -1530,4 +1644,24 @@ impl Transform {
             self.metrics.incr("smeltr_bytes_sent_total", &labels, sent.bytes);
         }
     }
+}
+
+/// What rows of a delivery unit that were not delivered are answered for.
+#[derive(Clone, Copy)]
+enum Answering {
+    /// The destination refused them: its `Refused` answer takes them.
+    Refused,
+    /// A row larger alone than its destination could ever hold: the group's `Unprocessable` answer takes it.
+    TooLarge,
+}
+
+/// How many of `rows`, from the first, hold no more than `most` bytes together.
+fn fitting(rows: &[OwnedRecord], most: usize) -> usize {
+    let mut held = 0usize;
+    rows.iter()
+        .take_while(|r| {
+            held = held.saturating_add(crate::io::held_bytes(std::slice::from_ref(*r)));
+            held <= most
+        })
+        .count()
 }

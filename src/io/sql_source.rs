@@ -397,10 +397,13 @@ struct Reached {
     removed: Vec<String>,
 }
 
+/// What a statement answers: its rows and the memory they hold, or why it failed.
+type Answer = Result<(Rows, MemoryGrant), String>;
+
 pub struct SqlSource<D: Driver> {
     /// `None` while a statement runs; it comes back with the answer.
     driver: Option<D>,
-    running: Option<Receiver<(D, Result<(Rows, MemoryGrant), String>)>>,
+    running: Option<Receiver<(D, Answer)>>,
     /// What its results hold: its reserve, and what it borrows of the sources' bank.
     account: Arc<MemoryAccount>,
     config: SqlSourceConfig,

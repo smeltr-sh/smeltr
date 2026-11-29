@@ -14,7 +14,11 @@ use std::time::Duration;
 use crate::core::buffer::{self, BufferPool, MemoryBudget};
 use crate::core::id::{DestId, SourceId};
 use crate::core::time::DateTime;
-use crate::io::{BatchId, Destination, IoError, OwnedRecord, Source, SourceRecord};
+use crate::io::{
+    BatchCompletion, BatchId, Destination, Dispatched, HeldRefusal, IoError, OwnedRecord, Rejection, Source,
+    SourceRecord,
+};
+use crate::memory_bank::{MemoryGrant, TooLarge};
 use crate::metrics::MetricsHandle;
 use crate::plan::config::Answer;
 use crate::plan::fields::{Placement, SourceMeta};
@@ -131,6 +135,68 @@ pub const MAX_IN_FLIGHT: usize = 4;
 /// fills must see the reader reach that much.
 pub const TRACKED_BYTES: usize = 1024;
 
+/// Where transform hands one destination a batch's delivery unit: room for it is taken first, and the delivery unit
+/// goes with it. In a worker, the destination's egress queue ([`egress::EgressHandle`]); any [`Destination`] is one
+/// too, sent to directly and holding nothing.
+pub trait DeliveryQueue: Send {
+    /// Room for a delivery unit of `bytes`, taken now, or `None` while there is none: the rows wait for room and are
+    /// asked for again once room is given back. `TooLarge` is a delivery unit that could never fit: the caller hands
+    /// it over in parts that do.
+    fn try_take(&self, bytes: usize) -> Result<Option<MemoryGrant>, TooLarge>;
+
+    /// Hand over `batch`'s rows with the room taken for them. As [`Destination::send`].
+    fn send(
+        &mut self,
+        batch: BatchId,
+        rows: Vec<OwnedRecord>,
+        room: MemoryGrant,
+    ) -> Result<(Dispatched, Vec<Rejection>), IoError>;
+
+    /// As [`Destination::poll_completions`].
+    fn poll_completions(&mut self) -> Result<Vec<BatchCompletion>, IoError>;
+
+    /// As [`Destination::take_held`].
+    fn take_held(&mut self) -> Vec<HeldRefusal>;
+
+    /// As [`Destination::flush`].
+    fn flush(&mut self) -> Result<(), IoError>;
+
+    /// How long a batch may wait for room before the wait is a stall, reported as a block. Asked only of a delivery
+    /// queue that had no room.
+    fn stall_after(&self) -> std::time::Duration;
+}
+
+impl<D: Destination> DeliveryQueue for D {
+    fn try_take(&self, _bytes: usize) -> Result<Option<MemoryGrant>, TooLarge> {
+        Ok(Some(MemoryGrant::nothing()))
+    }
+
+    fn send(
+        &mut self,
+        batch: BatchId,
+        rows: Vec<OwnedRecord>,
+        _room: MemoryGrant,
+    ) -> Result<(Dispatched, Vec<Rejection>), IoError> {
+        Destination::send(self, batch, std::borrow::Cow::Owned(rows))
+    }
+
+    fn poll_completions(&mut self) -> Result<Vec<BatchCompletion>, IoError> {
+        Destination::poll_completions(self)
+    }
+
+    fn take_held(&mut self) -> Vec<HeldRefusal> {
+        Destination::take_held(self)
+    }
+
+    fn flush(&mut self) -> Result<(), IoError> {
+        Destination::flush(self)
+    }
+
+    fn stall_after(&self) -> std::time::Duration {
+        std::time::Duration::MAX
+    }
+}
+
 /// A destination a route's `deliver` rules (bit `id` of a row's mask) can send rows to. Carries the per-destination
 /// config `place_rows` needs, because it has the target in hand and not the topology.
 pub struct DestinationTarget {
@@ -138,7 +204,7 @@ pub struct DestinationTarget {
     /// The author's name for it. Free text such as a block reason is never resolved to names on its way to the
     /// leader, so this is what the runtime writes there.
     pub name: String,
-    pub destination: Box<dyn Destination>,
+    pub destination: Box<dyn DeliveryQueue>,
     /// `DestinationConfig::on_reject`.
     pub on_reject: Answer,
     /// The `__destination` field that places a row in it, if it reads one.
@@ -277,8 +343,9 @@ struct Waiting {
 
 /// What a lane had for the pool.
 enum ParkedTake {
-    /// A batch to run, or to hand over again. Boxed: it carries its rows, and the other answers are small.
-    Batch(Box<Undelivered>),
+    /// A batch to run, or to hand over again, with the room taken for the rows it waited on. Boxed: it carries its
+    /// rows, and the other answers are small.
+    Batch(Box<Undelivered>, Option<Room>),
     /// The oldest parked batch waits on a queue with no room, so nothing on this lane may run: it is older than
     /// everything behind it, and a batch behind it would meet the same queue.
     Waiting(Waiting),
@@ -334,6 +401,17 @@ pub struct Lane {
     /// Where a batch's outcome goes: this source's reader, and no other.
     reports: Reports,
     parked: Mutex<Parked>,
+    /// The rows handed to a destination in parts, being too large for it to hold at once, by batch and destination.
+    /// Here, not on a thread: the parts may go from any thread that serves the lane.
+    parts: Mutex<HashMap<(BatchId, DestId), Parts>>,
+}
+
+/// Who holds a destination's acknowledgment of a batch whose rows go to it in parts.
+struct Parts {
+    /// Rows not handed over yet.
+    rest: bool,
+    /// The transform threads with a delivery unit of them outstanding.
+    holders: usize,
 }
 
 impl Lane {
@@ -355,7 +433,60 @@ impl Lane {
             destinations: Mutex::new(destinations),
             reports,
             parked: Mutex::new(Parked::default()),
+            parts: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// `dest`'s rows of `batch` go in parts from here: the rest not yet handed over holds its acknowledgment, and so
+    /// does the caller when `holding` a delivery unit of them.
+    fn in_parts(&self, batch: BatchId, dest: DestId, holding: bool) {
+        self.parts
+            .lock()
+            .entry((batch, dest))
+            .or_insert(Parts {
+                rest: true,
+                holders: usize::from(holding),
+            })
+            .rest = true;
+    }
+
+    /// A thread has a delivery unit of `dest`'s rows of `batch` outstanding, where they go in parts.
+    fn hold_part(&self, batch: BatchId, dest: DestId) {
+        if let Some(p) = self.parts.lock().get_mut(&(batch, dest)) {
+            p.holders += 1;
+        }
+    }
+
+    /// A thread has no delivery unit of `dest`'s rows of `batch` outstanding any more. Whether `dest` is done with the
+    /// batch: they went whole, or no part of them is left anywhere.
+    fn let_go_part(&self, batch: BatchId, dest: DestId) -> bool {
+        let mut parts = self.parts.lock();
+        let Some(p) = parts.get_mut(&(batch, dest)) else {
+            return true;
+        };
+        // Saturating: a thread that held a delivery unit of the batch before a re-run split it was not counted, and
+        // the re-run hands over every row it had again.
+        p.holders = p.holders.saturating_sub(1);
+        if p.rest || p.holders > 0 {
+            return false;
+        }
+        parts.remove(&(batch, dest));
+        true
+    }
+
+    /// Every part of `dest`'s rows of `batch` is handed over. Whether that makes `dest` done with the batch: they went in
+    /// parts, and every one is acknowledged.
+    fn handed_parts(&self, batch: BatchId, dest: DestId) -> bool {
+        let mut parts = self.parts.lock();
+        let Some(p) = parts.get_mut(&(batch, dest)) else {
+            return false;
+        };
+        p.rest = false;
+        if p.holders > 0 {
+            return false;
+        }
+        parts.remove(&(batch, dest));
+        true
     }
 
     /// Every destination a batch of this source's records is dispatched to.
@@ -368,9 +499,9 @@ impl Lane {
     }
 
     /// The next parked batch. Taken under the lock, so two threads serving this source cannot run the same batch
-    /// twice. `has_room` answers for the destination an undelivered batch waits on; a batch it says no to stays, and
-    /// so does everything behind it.
-    fn take_parked(&self, has_room: impl Fn(DestId, usize) -> bool) -> ParkedTake {
+    /// twice. `take_room` takes room on the destination an undelivered batch waits on; a batch it has none for stays,
+    /// and so does everything behind it. A batch too large for it is taken, to be handed over in parts.
+    fn take_parked(&self, take_room: impl Fn(DestId, usize) -> Result<Option<MemoryGrant>, TooLarge>) -> ParkedTake {
         let mut parked = self.parked.lock();
         let Some(front) = parked.retry.front() else {
             return ParkedTake::Nothing;
@@ -378,12 +509,15 @@ impl Lane {
         if front.held {
             return ParkedTake::Held;
         }
-        if let Some(w) = front.waiting
-            && !has_room(w.dest, w.bytes)
-        {
-            return ParkedTake::Waiting(w);
-        }
-        ParkedTake::Batch(Box::new(parked.retry.pop_front().expect("front was just seen")))
+        let room = match front.waiting {
+            Some(w) => match take_room(w.dest, w.bytes) {
+                Ok(None) => return ParkedTake::Waiting(w),
+                Ok(Some(grant)) => Some(Room { bytes: w.bytes, grant }),
+                Err(TooLarge { .. }) => None,
+            },
+            None => None,
+        };
+        ParkedTake::Batch(Box::new(parked.retry.pop_front().expect("front was just seen")), room)
     }
 
     /// Record that the reader has been told, if the oldest parked batch is still the one waiting on `dest` since
@@ -564,6 +698,14 @@ struct Turn {
     waiting_since: Option<std::time::Instant>,
     /// What its pipelines made, when they already ran and the rows waited only for room.
     processed: Option<Processed>,
+    /// The room taken for the rows it waited on, for its first destination.
+    room: Option<Room>,
+}
+
+/// Room taken on a destination for a delivery unit of `bytes`.
+struct Room {
+    bytes: usize,
+    grant: MemoryGrant,
 }
 
 /// One range of a batch's records and the route it resumes at. Routes before `resume_from` have their rows in the

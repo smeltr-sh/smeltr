@@ -109,9 +109,9 @@ pub(crate) struct Deployment {
     /// That this deployment's memory ceilings add up to more than the worker's limit, logged again while it runs
     /// ([`Deployment::relog_memory_warning`]). `None` when they fit.
     memory_warning: Option<memory::Overcommit>,
-    /// The pools sized to the worker's memory, the destination queues' and the receivers', and where what they have
+    /// The banks sized to the worker's memory, the destination queues' and the sources', and where what they have
     /// lent is reported ([`Deployment::note_pools`]).
-    pools: (Option<Arc<crate::runtime::egress::QueuePool>>, Option<Arc<MemoryBank>>),
+    pools: (Option<Arc<MemoryBank>>, Option<Arc<MemoryBank>>),
     registry: Arc<Metrics>,
 }
 
@@ -492,16 +492,32 @@ pub(crate) fn deploy(
     // is never connected.
     let mut egress = Vec::new();
     let wanted = delivered(system, &topology);
-    // The destinations sized to the worker's memory borrow from one pool above their reserves (`memory::fit`).
-    let queue_pool = fitted.map(|f| crate::runtime::egress::QueuePool::new(f.pool));
+    // The destinations sized to the worker's memory share a bank, which holds their reserves, one batch each, and lends
+    // the rest (`memory::fit`).
+    let fitted_ids = &system.topology.fitted.destinations;
+    let egress_reserves: usize = fitted.map_or(0, |f| {
+        system
+            .topology
+            .destinations
+            .iter()
+            .filter(|d| wanted.contains(&d.id) && fitted_ids.contains(&d.id))
+            .map(|d| f.batch_bytes * memory::queue_charge(&d.kind))
+            .sum()
+    });
+    let queue_pool = fitted.map(|f| MemoryBank::new(egress_reserves.saturating_add(f.egress)));
     // The sources share a bank of their own, which holds their reserves and lends the rest.
-    let reserves: usize = system.topology.sources.iter().filter_map(|s| memory::source_reserve(&s.kind)).sum();
+    let reserves: usize = system
+        .topology
+        .sources
+        .iter()
+        .filter_map(|s| memory::source_reserve(&s.kind))
+        .sum();
     let receiver_pool = fitted.map(|f| MemoryBank::new(reserves.saturating_add(f.sources)));
     // A destination sized to the worker's memory may borrow up to the whole pool, so the pool is the most it may hold
     // and what a reader may have outstanding toward it; its pacing holds it to what its throughput asks.
     let fitted_destinations = fitted.map(|_| &system.topology.fitted.destinations);
     let queue_budget = |d: &crate::io::settings::DestinationConfig| match (fitted, fitted_destinations) {
-        (Some(f), Some(fitted)) if fitted.contains(&d.id) => f.pool.max(f.batch_bytes),
+        (Some(f), Some(fitted)) if fitted.contains(&d.id) => f.egress.max(f.batch_bytes),
         _ => d.kind.queue_bytes(),
     };
     let batch_bytes = fitted.map_or(TICK_MAX_BYTES, |f| f.batch_bytes);
@@ -543,9 +559,12 @@ pub(crate) fn deploy(
             .with_pool(ready.clone())
             .with_captures(captures.clone());
         let stage = match borrows(d) {
-            Some(pool) => stage
-                .borrowing(pool.clone(), batch_bytes, memory::queue_charge(&d.kind))
-                .charging_senders(memory::SENDER_BYTES),
+            Some(bank) => {
+                let charge = memory::queue_charge(&d.kind);
+                stage
+                    .borrowing(bank.open(batch_bytes * charge), charge)
+                    .charging_senders(memory::SENDER_BYTES)
+            }
             None => stage,
         };
         // Every destination but one that writes files is paced: up to its share of the pool when sized to the
@@ -750,21 +769,20 @@ pub(crate) fn deploy(
             None => ceilings.extend(memory::destination_parts(d)),
         }
     }
-    if let Some(pool) = queue_pool.as_ref().filter(|p| p.limit() > 0) {
+    // The reserves are counted above, each its destination's.
+    if let Some(lends) = fitted.map(|f| f.egress).filter(|&lends| lends > 0) {
         ceilings.push(memory::Part::worker(
             "destination queue pool",
             "destination pool",
-            pool.limit(),
+            lends,
         ));
     }
     // The reserves are counted above, each its source's.
     if let Some(lends) = fitted.map(|f| f.sources).filter(|&lends| lends > 0) {
         ceilings.push(memory::Part::worker("receiver pool", "receiver pool", lends));
     }
-    if let Some(pool) = &queue_pool {
-        registry_gauge(&registry, "smeltr_destination_pool_budget_bytes", pool.limit() as f64);
-    }
     if let Some(f) = fitted {
+        registry_gauge(&registry, "smeltr_destination_pool_budget_bytes", f.egress as f64);
         registry_gauge(&registry, "smeltr_receiver_pool_budget_bytes", f.sources as f64);
     }
     // Only the transform threads spend the columnar budget, and a deployment with no source starts none.

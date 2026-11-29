@@ -1248,11 +1248,6 @@ pub enum Dispatched {
     /// Handed to the transport. The batch's id comes back from [`Destination::poll_completions`] once it is
     /// acknowledged.
     InFlight,
-    /// Not taken: the destination's queue has no room for a batch of `bytes`. Nothing was sent and `rows` come
-    /// back, so the caller keeps them and hands them over again once [`Destination::has_room`] says so, without
-    /// running the pipelines again. A batch kept waiting longer than [`Destination::stall_after`] is a stall,
-    /// reported as a block.
-    NoRoom { bytes: usize, rows: Vec<OwnedRecord> },
 }
 
 /// A destination for payloads, driven by one egress thread. `Send` so it may be built on one thread and run
@@ -1328,19 +1323,6 @@ pub trait Destination: Send {
     /// kind that learns it only from a send. Asked by the egress thread on every pass.
     fn connection_error(&self) -> Option<String> {
         None
-    }
-
-    /// Whether a batch of `bytes` would be taken now. Asked before handing rows over, so rows a full queue would
-    /// refuse wait for room instead, and again before handing over the rows an earlier `send` answered with
-    /// [`Dispatched::NoRoom`]. A transport that never answers `NoRoom` always has room.
-    fn has_room(&self, _bytes: usize) -> bool {
-        true
-    }
-
-    /// How long a batch may wait for room before the wait is a stall, reported as a block. Asked only of a
-    /// destination that had no room.
-    fn stall_after(&self) -> std::time::Duration {
-        std::time::Duration::MAX
     }
 }
 
