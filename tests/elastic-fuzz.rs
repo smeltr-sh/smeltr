@@ -636,11 +636,15 @@ fn check_loaded(draw: &Draw, loaded: &DestinationConfig, named: &[SecretRef]) ->
         }
     };
     let s = |key: &str| d.get(key).and_then(Value::as_str).map(str::to_string);
-    expect("url", s("url").unwrap(), c.url.clone());
+    expect(
+        "url",
+        destination::loaded_url(&s("url").unwrap()),
+        c.address.url.clone(),
+    );
     expect(
         "zoneUrls",
         format!("{:?}", destination::drawn_zones(d)),
-        format!("{:?}", c.zone_urls),
+        format!("{:?}", c.address.zone_urls),
     );
     let sniff = d.get("sniff").is_some().then(|| smeltr::io::settings::Sniff {
         zone_attribute: s("zoneAttribute").unwrap_or(smeltr::io::settings::Sniff::DEFAULT_ZONE_ATTRIBUTE.to_string()),
@@ -1443,10 +1447,13 @@ fn offline_seed(seed: u64, reached: &mut Reached, pki: &Pki) -> Result<(), Strin
                 path: if draw.sniff == Some(true) {
                     BULK_PATH.to_string()
                 } else {
-                    bulk_path(&c.url)
+                    bulk_path(&c.address.url)
                 },
-                or_path: (draw.sniff == Some(true)).then(|| bulk_path(&c.url)),
-                nodes: draw.sniff.filter(|listed| *listed).map(|_| node_list(&c.url, port)),
+                or_path: (draw.sniff == Some(true)).then(|| bulk_path(&c.address.url)),
+                nodes: draw
+                    .sniff
+                    .filter(|listed| *listed)
+                    .map(|_| node_list(&c.address.url, port)),
                 auth: draw.auth.clone(),
                 action: action(c.action),
                 max_bulk: c.max_bulk_bytes,

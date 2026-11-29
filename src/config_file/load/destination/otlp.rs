@@ -7,11 +7,9 @@ use std::collections::BTreeMap;
 #[serde(rename_all = "camelCase")]
 pub struct OtlpDestinationDto {
     /// The endpoint, which each request goes to with its signal's path, `/v1/logs`, `/v1/metrics` or
-    /// `/v1/traces`, after it.
-    url: String,
-    /// Zone -> the address a worker in that zone sends to instead of `url`.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    zone_urls: BTreeMap<String, String>,
+    /// `/v1/traces`, after it; and each zone's.
+    #[serde(flatten)]
+    address: AddressDto,
     /// The signal it sends. Absent is logs.
     #[serde(default, skip_serializing_if = "is_logs")]
     signal: Signal,
@@ -46,8 +44,7 @@ pub struct OtlpDestinationDto {
 impl DestinationSpec for OtlpDestinationDto {
     fn check(&self, d: &DestinationDto, errors: &mut ItemErrors<'_>) {
         let Self {
-            url,
-            zone_urls,
+            address,
             signal: _,
             compression,
             compression_level,
@@ -63,9 +60,9 @@ impl DestinationSpec for OtlpDestinationDto {
         check_http_delivery(
             &HttpDelivery {
                 id: &d.id,
-                url,
+                url: &address.url,
                 url_field: "url",
-                zone_urls: Some(zone_urls),
+                zone_urls: Some(&address.zone_urls),
                 request_field: "maxRequestBytes",
                 tls,
                 in_flight: Some(*in_flight),
@@ -82,13 +79,15 @@ impl DestinationSpec for OtlpDestinationDto {
         check_compression_level(&d.id, *compression, *compression_level, Compressor::Smeltr, errors);
         // An exporter's per-signal endpoint, as `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` holds one, names its path.
         let signals = [Signal::Logs, Signal::Metrics, Signal::Traces].map(crate::io::otlp::http_path);
-        let addresses = std::iter::once(("url", url, "a url".to_string()))
-            .chain(zone_urls.values().map(|u| ("zoneUrls", u, format!("zoneUrls {u:?}"))));
-        for (field, address, named) in addresses {
+        for (field, url) in address.urls() {
             if let Some(path) = signals
                 .iter()
-                .find(|path| address.trim().trim_end_matches('/').ends_with(*path))
+                .find(|path| url.trim().trim_end_matches('/').ends_with(*path))
             {
+                let named = match field {
+                    "url" => "a url".to_string(),
+                    _ => format!("{field} {url:?}"),
+                };
                 errors.at(field).push(format!(
                     "destination {:?} has {named} ending in {path}; remove {path}, which the destination adds \
                      itself for its signal",
@@ -109,8 +108,7 @@ impl DestinationSpec for OtlpDestinationDto {
     fn to_kind(&self) -> DestinationKind {
         let Self {
             unknown: _,
-            url,
-            zone_urls,
+            address,
             signal,
             compression,
             compression_level,
@@ -127,20 +125,14 @@ impl DestinationSpec for OtlpDestinationDto {
                 compression: compression.to_plan(*compression_level, Compressor::Smeltr),
                 headers: headers.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
                 credentials: credentials.iter().map(|(k, r)| (k.clone(), to_secret_ref(r))).collect(),
-                zone_urls: zone_urls
-                    .iter()
-                    .map(|(zone, url)| (zone.clone(), as_parsed(url)))
-                    .collect(),
-                ..to_http_core(as_parsed(url), in_flight, max_request_bytes.0, *buffer_bytes)
+                ..to_http_core(address.to_address(), in_flight, max_request_bytes.0, *buffer_bytes)
             },
             signal: *signal,
         })
     }
 
     fn urls(&self) -> Vec<(&'static str, &str)> {
-        std::iter::once(("url", self.url.as_str()))
-            .chain(self.zone_urls.values().map(|u| ("zoneUrls", u.as_str())))
-            .collect()
+        self.address.urls().collect()
     }
 
     fn secrets(&self) -> Vec<(&'static str, &SecretRefDto)> {

@@ -1,15 +1,13 @@
 use super::super::shared::*;
 use super::DestinationSpec;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ElasticsearchDestinationDto {
-    url: String,
-    /// Zone -> the address a worker in that zone sends to instead of `url`.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    zone_urls: BTreeMap<String, String>,
+    /// The cluster's base address, and each zone's.
+    #[serde(flatten)]
+    address: AddressDto,
     default_index: String,
     #[serde(flatten)]
     tls: TlsDto,
@@ -52,8 +50,7 @@ pub struct ElasticsearchDestinationDto {
 impl DestinationSpec for ElasticsearchDestinationDto {
     fn check(&self, d: &DestinationDto, errors: &mut ItemErrors<'_>) {
         let Self {
-            url,
-            zone_urls,
+            address,
             default_index,
             tls,
             in_flight,
@@ -88,9 +85,9 @@ impl DestinationSpec for ElasticsearchDestinationDto {
         check_http_delivery(
             &HttpDelivery {
                 id: &d.id,
-                url,
+                url: &address.url,
                 url_field: "url",
-                zone_urls: Some(zone_urls),
+                zone_urls: Some(&address.zone_urls),
                 request_field: "maxBulkBytes",
                 tls,
                 in_flight: Some(*in_flight),
@@ -114,8 +111,7 @@ impl DestinationSpec for ElasticsearchDestinationDto {
     fn to_kind(&self) -> DestinationKind {
         let Self {
             unknown: _,
-            url,
-            zone_urls,
+            address,
             default_index,
             tls: _,
             auth,
@@ -139,8 +135,7 @@ impl DestinationSpec for ElasticsearchDestinationDto {
                     .to_string(),
                 zone: None,
             }),
-            url: url.clone(),
-            zone_urls: zone_urls.clone(),
+            address: address.to_address(),
             default_index: default_index.clone(),
             auth: auth.as_ref().map(to_secret_ref),
             // Validation refused a username without a password, and a password without a username.
@@ -156,9 +151,7 @@ impl DestinationSpec for ElasticsearchDestinationDto {
     }
 
     fn urls(&self) -> Vec<(&'static str, &str)> {
-        std::iter::once(("url", self.url.as_str()))
-            .chain(self.zone_urls.values().map(|u| ("zoneUrls", u.as_str())))
-            .collect()
+        self.address.urls().collect()
     }
 
     fn secrets(&self) -> Vec<(&'static str, &SecretRefDto)> {

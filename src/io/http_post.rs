@@ -49,7 +49,7 @@ pub struct Post {
 
 impl Post {
     pub fn new(config: &HttpDestinationConfig) -> Post {
-        let url = config.url.as_str();
+        let url = config.address.url.as_str();
         Post {
             name: "http",
             shape: config.body,
@@ -88,7 +88,7 @@ pub(crate) fn open_log_analytics(
     secrets: &HeldSecrets,
 ) -> Result<Box<dyn super::Destination>, IoError> {
     let what = "Log Analytics destination";
-    let resource = super::entra::monitor_resource(&c.http.url);
+    let resource = super::entra::monitor_resource(&c.http.address.url);
     let sign_in: super::http::SharedSignIn = Arc::new(crate::sync::Mutex::new(Box::new(super::entra::Entra::new(
         &c.sign_in, resource, secrets, what,
     )?)));
@@ -152,7 +152,7 @@ pub fn transport_as(
     }
     // A redirect would land nothing: see `HttpTransport::without_redirects`. It would also carry the credential
     // headers to wherever it points.
-    HttpTransport::new(&config.url, content_type, headers, agent).without_redirects()
+    HttpTransport::new(&config.address.url, content_type, headers, agent).without_redirects()
 }
 
 fn content_type(config: &HttpDestinationConfig) -> &'static str {

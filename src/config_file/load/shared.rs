@@ -14,8 +14,8 @@ pub(super) use crate::io::line_breaker::{LineBreaker, PER_LINE};
 pub(super) use crate::io::logs::LogsSourceConfig;
 pub(super) use crate::io::object_source::MAX_RECORD_BYTES;
 pub(super) use crate::io::settings::{
-    AccessKey, Acknowledgement, AfterCommit, AssumedRole, AzureAccess, AzureCredential, BulkAction, CatalogSignIn,
-    Cloud, ConnectionLimits, DeltaDestinationConfig, DestinationKind, Endpoint, EntraSignIn, GcsAccess,
+    AccessKey, Acknowledgement, Address, AfterCommit, AssumedRole, AzureAccess, AzureCredential, BulkAction,
+    CatalogSignIn, Cloud, ConnectionLimits, DeltaDestinationConfig, DestinationKind, Endpoint, EntraSignIn, GcsAccess,
     HttpDestinationConfig, IcebergDestinationConfig, KafkaDestinationConfig, KafkaProps, KafkaService,
     KafkaSourceConfig, ListPlace, ListStart, LogAnalyticsDestinationConfig, Newlines, ObjectFormat, ObjectQueue,
     ObjectSourceConfig, ObjectsDestinationConfig, OktaSignIn, OtlpDestinationConfig, PrometheusDestinationConfig,
@@ -2039,6 +2039,23 @@ pub(super) fn as_parsed(url: &str) -> String {
     reqwest::Url::parse(url.trim()).map_or_else(|_| url.trim().to_string(), String::from)
 }
 
+impl AddressDto {
+    /// The addresses a worker may send to, each as parsed ([`as_parsed`]).
+    pub(super) fn to_address(&self) -> Address {
+        Address {
+            url: as_parsed(&self.url),
+            zone_urls: (self.zone_urls.iter())
+                .map(|(zone, url)| (zone.clone(), as_parsed(url)))
+                .collect(),
+        }
+    }
+
+    /// `url` and each zone's address, by the field naming it.
+    pub(super) fn urls(&self) -> impl Iterator<Item = (&'static str, &str)> {
+        std::iter::once(("url", self.url.as_str())).chain(self.zone_urls.values().map(|u| ("zoneUrls", u.as_str())))
+    }
+}
+
 /// The delivery settings every destination over `io::http` shares, and the words its own limits are stated in.
 pub(super) struct HttpDelivery<'a> {
     pub(super) id: &'a str,
@@ -2858,18 +2875,17 @@ pub(super) fn is_token_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
 }
 
-/// A destination over the HTTP core, sending to `url` with no headers, at most `max_request_bytes` to a request, and
+/// A destination over the HTTP core, sending to `address` with no headers, at most `max_request_bytes` to a request, and
 /// starting with as many requests outstanding as `in_flight` asks for and `buffer_bytes` holds. Each kind sets what it
 /// sends on top of it.
 pub(super) fn to_http_core(
-    url: String,
+    address: Address,
     in_flight: &InFlight,
     max_request_bytes: usize,
     buffer_bytes: Option<BufferBytes>,
 ) -> HttpDestinationConfig {
     HttpDestinationConfig {
-        url,
-        zone_urls: BTreeMap::new(),
+        address,
         body: RequestBody::default(),
         payload: Payload::Record,
         compression: crate::io::settings::Compression::None,

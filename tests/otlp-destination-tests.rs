@@ -14,7 +14,7 @@ use smeltr::io::otlp::Encoding;
 use smeltr::io::otlp::export::Otlp;
 use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
-    Compression, DestinationKind, OtlpDestinationConfig, Receiver, ReceiverConfig, SecretRef, SourceKind,
+    Address, Compression, DestinationKind, OtlpDestinationConfig, Receiver, ReceiverConfig, SecretRef, SourceKind,
 };
 use smeltr::io::settings::{GzipLevel, IgzipLevel};
 use smeltr::io::{Destination, OwnedRecord, Source, SourceRecord, build_source, http_post};
@@ -131,8 +131,7 @@ pub fn carried(signal: Signal, records: &[SourceRecord]) -> Vec<OwnedRecord> {
 fn destination(to: SocketAddr, signal: Signal, compression: Compression) -> OtlpDestinationConfig {
     OtlpDestinationConfig {
         http: smeltr::io::settings::HttpDestinationConfig {
-            url: format!("http://{to}"),
-            zone_urls: Default::default(),
+            address: Address::new(format!("http://{to}")),
             body: Default::default(),
             payload: Payload::Record,
             compression,
@@ -371,7 +370,7 @@ fn an_otlp_destination_loads_from_a_bundle() {
         c.http.compression,
         Compression::Gzip(GzipLevel::Igzip(IgzipLevel::DEFAULT))
     );
-    assert_eq!(c.http.url, "https://collector.example.com:4318/");
+    assert_eq!(c.http.address.url, "https://collector.example.com:4318/");
     assert_eq!(c.http.headers, vec![("X-Tenant".to_string(), "a".to_string())]);
 }
 

@@ -83,7 +83,7 @@ impl DestinationSpec for LogAnalyticsDestinationDto {
                 body: RequestBody::JsonArray,
                 compression: CompressionDto::Gzip.to_plan(None, Compressor::Smeltr),
                 ..to_http_core(
-                    log_analytics_stream_url(endpoint, rule_id, stream),
+                    Address::new(log_analytics_stream_url(endpoint, rule_id, stream)),
                     in_flight,
                     max_request_bytes.0,
                     *buffer_bytes,
