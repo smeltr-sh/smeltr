@@ -13,10 +13,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use smeltr::core::error::ExceptionKind;
 use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{ConnectionLimits, Receiver, ReceiverConfig, SecretRef, SourceConfig, SourceKind};
-use smeltr::io::{CommitMap, Source, SourceRecord, TopicPartition, build_source};
+use smeltr::io::{Source, SourceRecord, build_source};
 use smeltr::plan::fields::SourceMeta;
 
 use crate::certs::{self, Authority, Issued};
+use crate::harness::fake::{Batches, poll};
 use crate::harness::fuzz::Rng;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -425,30 +426,37 @@ pub fn opened(config: SourceConfig, secrets: &HeldSecrets) -> Box<dyn Source> {
 }
 
 /// At least `n` records polled from `source`, waiting up to ten seconds for them.
-pub fn poll_until(source: &mut Box<dyn Source>, n: usize) -> Vec<SourceRecord> {
-    let mut records = Vec::new();
+pub fn poll_until(source: &mut Box<dyn Source>, n: usize) -> Batches {
+    poll_rows(source, n, 100)
+}
+
+/// At least `n` records polled from `source`, at most `max_rows` a batch, waiting up to ten seconds for them.
+pub fn poll_rows(source: &mut Box<dyn Source>, n: usize, max_rows: usize) -> Batches {
+    let mut polled = Batches::default();
     let deadline = Instant::now() + Duration::from_secs(10);
     // Each poll waits for records itself, so nothing waits between two.
-    while records.len() < n {
-        assert!(Instant::now() < deadline, "only {} records arrived", records.len());
-        records.extend(source.poll_batch(100, 1 << 20, Duration::from_millis(100)).unwrap());
+    while polled.len() < n {
+        assert!(Instant::now() < deadline, "only {} records arrived", polled.len());
+        polled.extend(poll(source.as_mut(), max_rows, 1 << 20, Duration::from_millis(100)).unwrap());
     }
-    records
+    polled
 }
 
 /// At least `n` records of `meta`'s receiver, decoded on transform from the requests polled from `source`, waiting up
-/// to ten seconds for them. Each carries its request's offset, so committing it commits the request.
-pub fn poll_decoded(source: &mut Box<dyn Source>, meta: &SourceMeta, n: usize) -> Vec<SourceRecord> {
-    let mut records = Vec::new();
+/// to ten seconds for them, with the batches that hold their requests.
+pub fn poll_decoded(source: &mut Box<dyn Source>, meta: &SourceMeta, n: usize) -> Batches {
+    let mut polled = Batches::default();
     let deadline = Instant::now() + Duration::from_secs(10);
-    while records.len() < n {
-        assert!(Instant::now() < deadline, "only {} records arrived", records.len());
-        records.extend(decoded(
-            meta,
-            &source.poll_batch(100, 1 << 20, Duration::from_millis(100)).unwrap(),
-        ));
+    while polled.len() < n {
+        assert!(Instant::now() < deadline, "only {} records arrived", polled.len());
+        let requests = poll(source.as_mut(), 100, 1 << 20, Duration::from_millis(100)).unwrap();
+        let records = decoded(meta, &requests);
+        polled.extend(Batches {
+            ids: requests.ids,
+            records,
+        });
     }
-    records
+    polled
 }
 
 /// The records `payloads`, requests of `meta`'s receiver, decode into on transform.
@@ -470,15 +478,9 @@ pub fn undecoded(source: &mut Box<dyn Source>, meta: &SourceMeta) -> String {
     why.flatten().expect("a request that does not decode")
 }
 
-/// Commits every record of `records`, as far as each partition's last.
-pub fn commit(source: &mut Box<dyn Source>, records: &[SourceRecord]) {
-    let mut done = CommitMap::new();
-    for r in records {
-        let at = TopicPartition::new(r.topic.clone(), r.partition);
-        let o = done.entry(at).or_insert(r.offset);
-        *o = (*o).max(r.offset);
-    }
-    source.commit(&done).unwrap();
+/// Commits every batch of `polled`.
+pub fn commit(source: &mut Box<dyn Source>, polled: &Batches) {
+    source.commit(&polled.ids).unwrap();
 }
 
 /// Polls `source`, waiting up to `wait` each time, and commits each batch once `take` has read it. `take` answers
@@ -493,7 +495,7 @@ pub fn drain(
 ) -> Result<bool, String> {
     let mut since: Option<Instant> = None;
     loop {
-        let batch = source.poll_batch(10_000, 1 << 26, wait).unwrap();
+        let batch = poll(source.as_mut(), 10_000, 1 << 26, wait).unwrap();
         let done = take(&batch)?;
         commit(source, &batch);
         since = match done {

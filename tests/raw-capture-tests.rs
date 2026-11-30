@@ -258,8 +258,7 @@ fn a_capture_listener_offers_what_arrives_and_answers_nothing() {
         "the sender was answered: {answered:?}"
     );
     assert!(
-        source
-            .poll_batch(100, 1 << 20, Duration::from_millis(50))
+        crate::harness::fake::poll(source.as_mut(), 100, 1 << 20, Duration::from_millis(50))
             .unwrap()
             .is_empty(),
         "it made records"

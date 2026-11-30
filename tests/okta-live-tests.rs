@@ -77,7 +77,7 @@ fn read_pages(org: &str, mut source: Box<dyn Source>) {
     let deadline = Instant::now() + Duration::from_secs(60);
     let mut pages: Vec<(String, Vec<serde_json::Value>)> = Vec::new();
     while pages.len() < 3 && Instant::now() < deadline {
-        for record in source.poll_batch(10, 1 << 20, Duration::from_secs(1)).unwrap() {
+        for record in crate::harness::fake::poll(source.as_mut(), 10, 1 << 20, Duration::from_secs(1)).unwrap() {
             let event: serde_json::Value = serde_json::from_slice(record.bytes().expect("raw")).expect("JSON");
             assert!(event["uuid"].is_string() && event["eventType"].is_string(), "{event}");
             match pages.last_mut() {

@@ -10,7 +10,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::io::{CommitMap, IoError, Source, SourceRecord};
+use crate::io::{BatchId, IoError, Source, SourceRecord};
 use crate::logs::{Event, Tap, Value};
 
 /// The `__source.topic` every logs record carries, so a route can select them like any other source's.
@@ -63,6 +63,7 @@ impl LogsSource {
 impl Source for LogsSource {
     fn poll_batch(
         &mut self,
+        _batch: BatchId,
         max_rows: usize,
         max_bytes: usize,
         timeout: Duration,
@@ -106,7 +107,7 @@ impl Source for LogsSource {
     }
 
     /// Nothing upstream to acknowledge.
-    fn commit(&mut self, _offsets: &CommitMap) -> Result<(), IoError> {
+    fn commit(&mut self, _done: &[BatchId]) -> Result<(), IoError> {
         Ok(())
     }
 }
@@ -289,7 +290,7 @@ mod tests {
             seq: 0,
         }]);
         for source in [&mut first, &mut second] {
-            let got = source.poll_batch(64, 1 << 20, Duration::ZERO).expect("a poll");
+            let got = crate::fake::poll(source, 64, 1 << 20, Duration::ZERO).expect("a poll");
             assert!(
                 got.iter()
                     .any(|r| String::from_utf8_lossy(r.bytes().unwrap()).contains("two_sources_test")),

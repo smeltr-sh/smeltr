@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use crate::heartbeat::{Hold, LedgerEntry, MAX_CURSOR, MAX_LEDGER_ENTRY, MAX_LEDGER_ITEM, SourceKey, SourceProgress};
-use crate::io::{CommitMap, IoError, PartitionLag, Progress, Source, SourceRecord, TopicPartition};
+use crate::io::{BatchId, IoError, PartitionLag, Progress, Source, SourceRecord};
 
 /// One hold as the supervisor hands it to its runtime: what the leader said, and where the supervisor wrote the
 /// ledger it fetched for it. With no file, the source is only kept reading where it already is, never granted:
@@ -108,8 +108,6 @@ impl Held {
             inner: None,
             seen: 0,
             resume_from: None,
-            touched: BTreeSet::new(),
-            revoked: Vec::new(),
             keep_headers: false,
             name: None,
             blocked: false,
@@ -422,11 +420,6 @@ pub(crate) struct HeldSource {
     seen: u64,
     /// A grant not yet opened.
     resume_from: Option<Progress>,
-    /// Every partition the open source has handed a record from.
-    touched: BTreeSet<TopicPartition>,
-    /// Partitions of a source dropped since the reader last asked. Their batches must never commit, here or in the
-    /// source a regrant opens.
-    revoked: Vec<TopicPartition>,
     keep_headers: bool,
     blocked: bool,
     /// The id the author gave the source, handed to each source a grant opens.
@@ -444,15 +437,14 @@ impl HeldSource {
         self.seen = grant.generation;
         self.resume_from = grant.from.clone();
         drop(grant);
-        if self.inner.take().is_some() {
-            self.revoked.extend(std::mem::take(&mut self.touched));
-        }
+        // Its batches still in flight never commit: the source a regrant opens did not read them, so it knows none of
+        // their ids.
+        self.inner = None;
     }
 
-    /// Open a grant, once the reader has taken what the last source revoked: a batch the reader still tracks from
-    /// it must not commit against a partition the new one reads.
+    /// Open a grant.
     fn open_granted(&mut self) -> Result<(), IoError> {
-        if self.inner.is_some() || !self.revoked.is_empty() {
+        if self.inner.is_some() {
             return Ok(());
         }
         let Some(from) = self.resume_from.clone() else {
@@ -490,6 +482,7 @@ impl HeldSource {
 impl Source for HeldSource {
     fn poll_batch(
         &mut self,
+        batch: BatchId,
         max_rows: usize,
         max_bytes: usize,
         timeout: Duration,
@@ -507,17 +500,14 @@ impl Source for HeldSource {
                 .wait_timeout_while(grant, timeout, |g| g.generation == seen);
             return Ok(Vec::new());
         };
-        let records = inner.poll_batch(max_rows, max_bytes, timeout)?;
+        let records = inner.poll_batch(batch, max_rows, max_bytes, timeout)?;
         // A poll can make progress with nothing to commit: a listing's first, which marks where a start from new
         // begins, must reach the leader before a failover can lose it.
         self.hand_over_progress();
-        for r in &records {
-            self.touched.insert(TopicPartition::new(r.topic.clone(), r.partition));
-        }
         Ok(records)
     }
 
-    fn commit(&mut self, offsets: &CommitMap) -> Result<(), IoError> {
+    fn commit(&mut self, done: &[BatchId]) -> Result<(), IoError> {
         // Read from a source since dropped: whoever holds it now reads these again.
         if self.slot.generation() != self.seen {
             return Ok(());
@@ -525,7 +515,7 @@ impl Source for HeldSource {
         let Some(inner) = self.inner.as_mut() else {
             return Ok(());
         };
-        inner.commit(offsets)?;
+        inner.commit(done)?;
         self.hand_over_progress();
         Ok(())
     }
@@ -552,6 +542,10 @@ impl Source for HeldSource {
         self.inner.as_ref().is_some_and(|s| s.counts_messages())
     }
 
+    fn waiting(&self) -> usize {
+        self.inner.as_ref().map_or(0, |s| s.waiting())
+    }
+
     /// None of it while this worker does not hold the source.
     fn held_bytes(&self) -> Option<u64> {
         Some(self.inner.as_ref().and_then(|s| s.held_bytes()).unwrap_or(0))
@@ -573,15 +567,6 @@ impl Source for HeldSource {
         if let Some(s) = self.inner.as_mut() {
             s.keep_headers(keep);
         }
-    }
-
-    fn take_revoked(&mut self) -> Vec<TopicPartition> {
-        self.follow();
-        let mut revoked = std::mem::take(&mut self.revoked);
-        if let Some(s) = self.inner.as_mut() {
-            revoked.extend(s.take_revoked());
-        }
-        revoked
     }
 
     fn keep_membership(&mut self, timeout: Duration) -> Result<(), IoError> {
@@ -615,12 +600,18 @@ mod tests {
     }
 
     impl Source for Ledgered {
-        fn poll_batch(&mut self, rows: usize, bytes: usize, timeout: Duration) -> Result<Vec<SourceRecord>, IoError> {
-            self.records.poll_batch(rows, bytes, timeout)
+        fn poll_batch(
+            &mut self,
+            batch: BatchId,
+            rows: usize,
+            bytes: usize,
+            timeout: Duration,
+        ) -> Result<Vec<SourceRecord>, IoError> {
+            self.records.poll_batch(batch, rows, bytes, timeout)
         }
 
-        fn commit(&mut self, offsets: &CommitMap) -> Result<(), IoError> {
-            self.records.commit(offsets)
+        fn commit(&mut self, done: &[BatchId]) -> Result<(), IoError> {
+            self.records.commit(done)
         }
 
         fn take_progress(&mut self) -> Option<Progress> {
@@ -696,17 +687,20 @@ mod tests {
         (source, opened)
     }
 
+    /// The batch id each poll in these tests is handed, so a test can commit what it polled.
+    const BATCH: BatchId = 1;
+
     fn poll(source: &mut HeldSource) -> Vec<i64> {
+        poll_as(source, BATCH)
+    }
+
+    fn poll_as(source: &mut HeldSource, batch: BatchId) -> Vec<i64> {
         source
-            .poll_batch(10, 1 << 20, Duration::from_millis(5))
+            .poll_batch(batch, 10, 1 << 20, Duration::from_millis(5))
             .expect("a poll")
             .iter()
             .map(|r| r.offset)
             .collect()
-    }
-
-    fn offsets(offset: i64) -> CommitMap {
-        CommitMap::from([(TopicPartition::new(Arc::from("listing"), 0), offset)])
     }
 
     #[test]
@@ -714,10 +708,16 @@ mod tests {
         /// A source whose first poll makes progress and reads nothing, as a listing's first does.
         struct Marks(bool);
         impl Source for Marks {
-            fn poll_batch(&mut self, _: usize, _: usize, _: Duration) -> Result<Vec<SourceRecord>, IoError> {
+            fn poll_batch(
+                &mut self,
+                _batch: BatchId,
+                _: usize,
+                _: usize,
+                _: Duration,
+            ) -> Result<Vec<SourceRecord>, IoError> {
                 Ok(Vec::new())
             }
-            fn commit(&mut self, _: &CommitMap) -> Result<(), IoError> {
+            fn commit(&mut self, _: &[BatchId]) -> Result<(), IoError> {
                 Ok(())
             }
             fn take_progress(&mut self) -> Option<Progress> {
@@ -750,7 +750,7 @@ mod tests {
         let (mut source, opened) = held_over(&held, &fake);
 
         assert!(poll(&mut source).is_empty(), "an unheld source was read");
-        source.commit(&offsets(1)).expect("an ignored commit");
+        source.commit(&[BATCH]).expect("an ignored commit");
         assert_eq!(*opened.lock(), 0, "an unheld source was opened");
         assert!(fake.records.committed().is_empty());
         assert_eq!(
@@ -813,7 +813,7 @@ mod tests {
         held.apply(1, vec![hold(None)]);
         assert_eq!(poll(&mut source), vec![1]);
 
-        source.commit(&offsets(1)).expect("a commit");
+        source.commit(&[BATCH]).expect("a commit");
         let sent = held.take_progress(usize::MAX, usize::MAX);
         assert_eq!(sent.len(), 1, "{sent:?}");
         assert_eq!(sent[0].key, key());
@@ -824,8 +824,8 @@ mod tests {
         );
     }
 
-    /// A revoke drops the source with a batch in flight. That batch never commits -- whoever holds the source now
-    /// reads it again -- and the reader is told its partitions are gone.
+    /// A revoke drops the source with a batch in flight. That batch never commits: whoever holds the source now reads
+    /// it again.
     #[test]
     fn a_revoke_stops_the_read_and_ignores_what_was_in_flight() {
         let held = Held::default();
@@ -838,23 +838,17 @@ mod tests {
         assert_eq!(poll(&mut source), vec![1, 2]);
 
         held.apply(1, vec![]);
-        source.commit(&offsets(2)).expect("an ignored commit");
+        source.commit(&[BATCH]).expect("an ignored commit");
         assert!(
             fake.records.committed().is_empty(),
             "a batch read before the revoke committed"
-        );
-        assert_eq!(
-            source.take_revoked(),
-            vec![TopicPartition::new(Arc::from("listing"), 0)],
-            "the reader was not told to forget what it still tracks"
         );
         fake.records.requeue([record(3)]);
         assert!(poll(&mut source).is_empty(), "a revoked source was still read");
         assert!(held.take_progress(usize::MAX, usize::MAX).is_empty());
     }
 
-    /// Held again, the source is opened afresh from the new grant -- but only once the reader has forgotten the
-    /// batches of the one it replaces, which read the same partitions.
+    /// Held again, the source is opened afresh from the new grant.
     #[test]
     fn a_regrant_reopens_from_the_new_grant() {
         let held = Held::default();
@@ -869,12 +863,7 @@ mod tests {
         held.apply(1, vec![]);
         held.apply(1, vec![hold(Some("second"))]);
         fake.records.requeue([record(2)]);
-        assert!(
-            poll(&mut source).is_empty(),
-            "a regrant opened before the reader forgot the dropped source's batches"
-        );
-        assert_eq!(source.take_revoked().len(), 1);
-        assert_eq!(poll(&mut source), vec![2]);
+        assert_eq!(poll_as(&mut source, 2), vec![2]);
         assert_eq!(*opened.lock(), 2);
         let cursors: Vec<Option<String>> = fake.resumed.lock().iter().map(|p| p.cursor.clone()).collect();
         assert_eq!(cursors, [Some("first".to_string()), Some("second".to_string())]);
@@ -1116,7 +1105,7 @@ mod tests {
         fake.records.requeue([record(2)]);
         assert!(poll(&mut source).is_empty(), "a full backlog still read");
         assert!(held.paused());
-        source.commit(&offsets(1)).expect("a commit");
+        source.commit(&[BATCH]).expect("a commit");
         assert_eq!(fake.records.committed().len(), 1, "a full backlog stopped a commit");
 
         // Taken down to between the marks: still paused, so a backlog at the bound does not flap.

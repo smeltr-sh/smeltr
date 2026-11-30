@@ -22,6 +22,7 @@ use smeltr::plan::config::Payload;
 use smeltr::plan::fields::{Signal, SourceMeta};
 
 use crate::harness::destination::send_and_wait;
+use crate::harness::fake;
 use crate::harness::receiver::free_loopback;
 use crate::harness::{Env, code, compile_ok_for};
 
@@ -87,7 +88,7 @@ fn take(source: &mut Box<dyn Source>, signal: Signal, n: usize) -> Vec<SourceRec
             "only {} of {n} records arrived",
             records.len()
         );
-        let batch = source.poll_batch(1000, 1 << 24, Duration::from_millis(100)).unwrap();
+        let batch = fake::poll(source.as_mut(), 1000, 1 << 24, Duration::from_millis(100)).unwrap();
         crate::harness::receiver::commit(source, &batch);
         records.extend(crate::harness::receiver::decoded(&SourceMeta::otlp(signal), &batch));
     }

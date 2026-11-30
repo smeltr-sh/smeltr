@@ -37,8 +37,9 @@ use rdkafka::util::Timeout;
 use smeltr::format::encoding::Encoding;
 use smeltr::io::kafka::{Clients, KafkaSource};
 use smeltr::io::settings::{KafkaService, KafkaSourceConfig, SourceConfig, SourceKind, StartPosition, StopPosition};
-use smeltr::io::{CommitMap, Source, SourceRecord, TopicPartition};
+use smeltr::io::{BatchId, Source, SourceRecord};
 
+use crate::harness::fake;
 use crate::harness::fuzz::{self, Coverage, Rng};
 use crate::live;
 
@@ -559,6 +560,9 @@ fn watermark(producer: &BaseProducer, topic: &str, p: i32) -> Result<i64, String
 
 // -- reading -------------------------------------------------------------------
 
+/// The last offset a batch read of each partition.
+type Through = HashMap<(String, i32), i64>;
+
 /// One source and what it has read.
 struct Reader {
     source: KafkaSource,
@@ -566,9 +570,9 @@ struct Reader {
     ever_kept: bool,
     /// The offset each partition must give next, once one has been read.
     next: HashMap<(String, i32), i64>,
-    /// Partitions revoked since their last record: the next may start over, where the group last committed.
-    revoked: HashSet<(String, i32)>,
-    /// Every offset handed to `commit`, per partition.
+    /// Batches not yet done, with the last offset each read of each partition.
+    held: Vec<(BatchId, Through)>,
+    /// Every offset a done batch read through, per partition: a partition revoked may start over at the next.
     committed: HashMap<(String, i32), Vec<i64>>,
     /// Records read per topic.
     read: BTreeMap<String, usize>,
@@ -594,19 +598,17 @@ impl Reader {
         bytes: usize,
         wait: Duration,
     ) -> Result<usize, String> {
-        let got = self
-            .source
-            .poll_batch(rows, bytes, wait)
+        let got = fake::poll(&mut self.source, rows, bytes, wait)
             .map_err(|e| format!("source {me}: poll_batch({rows}, {bytes}, {wait:?}) failed: {e}"))?;
         if got.len() > rows {
             return Err(format!("source {me}: asked for {rows} records, got {}", got.len()));
         }
-        for r in &got {
+        let mut through = HashMap::new();
+        for r in got.iter() {
             self.check(me, plan, written, r)?;
+            through.insert((r.topic.to_string(), r.partition), r.offset);
         }
-        for tp in self.source.take_revoked() {
-            self.revoked.insert((tp.topic.to_string(), tp.partition));
-        }
+        self.held.extend(got.ids.first().map(|&id| (id, through)));
         Ok(got.len())
     }
 
@@ -647,18 +649,15 @@ impl Reader {
         }
         let key = (r.topic.to_string(), r.partition);
         let start = plan.start(me);
-        if self.revoked.remove(&key) {
+        let want = self.next.get(&key).copied().unwrap_or(start);
+        if r.offset != want {
+            // Only a revoke starts a partition over, at its start or past a commit.
             let mut allowed: Vec<i64> = vec![start];
             allowed.extend(self.committed.get(&key).into_iter().flatten().map(|c| c + 1));
             if !allowed.contains(&r.offset) {
                 return Err(format!(
-                    "{at}: after a revoke it starts over at its start or a commit, one of {allowed:?}"
+                    "{at}: the next record there is {want}, or after a revoke one of {allowed:?}"
                 ));
-            }
-        } else {
-            let want = self.next.get(&key).copied().unwrap_or(start);
-            if r.offset != want {
-                return Err(format!("{at}: the next record there is {want}"));
             }
         }
         self.next.insert(key, r.offset + 1);
@@ -667,23 +666,14 @@ impl Reader {
         Ok(())
     }
 
-    /// Commits the last offset read of each partition it owns.
+    /// Marks every batch it holds done.
     fn commit(&mut self, me: usize) -> Result<(), String> {
-        let owned: HashSet<(String, i32)> = self.source.assigned_partitions().into_iter().collect();
-        let mut offsets = CommitMap::new();
-        for (key, next) in &self.next {
-            if owned.contains(key) && !self.revoked.contains(key) {
-                offsets.insert(TopicPartition::new(Arc::from(key.0.as_str()), key.1), next - 1);
-            }
+        let held = std::mem::take(&mut self.held);
+        let done: Vec<BatchId> = held.iter().map(|(id, _)| *id).collect();
+        for (key, offset) in held.into_iter().flat_map(|(_, through)| through) {
+            self.committed.entry(key).or_default().push(offset);
         }
-        let answer = self.source.commit(&offsets);
-        for (tp, offset) in &offsets {
-            self.committed
-                .entry((tp.topic.to_string(), tp.partition))
-                .or_default()
-                .push(*offset);
-        }
-        answer.map_err(|e| format!("source {me}: commit of {offsets:?} failed: {e}"))
+        (self.source.commit(&done)).map_err(|e| format!("source {me}: commit of batches {done:?} failed: {e}"))
     }
 }
 
@@ -771,7 +761,7 @@ fn execute(plan: &Plan, brokers: &str) -> Result<BTreeSet<&'static str>, String>
                 keep: false,
                 ever_kept: false,
                 next: HashMap::new(),
-                revoked: HashSet::new(),
+                held: Vec::new(),
                 committed: HashMap::new(),
                 read: BTreeMap::new(),
                 bytes: 0,
@@ -1372,6 +1362,7 @@ fn hub_execute(plan: &HubPlan, namespace: &str) -> Result<BTreeSet<&'static str>
         sent: plan.counts.clone(),
         headers_read: false,
         headers_dropped_then_read: false,
+        held: Vec::new(),
     };
     // Joining the group takes the emulator seconds; the steps are for a source that reads.
     let deadline = Instant::now() + HUB_DRAIN;
@@ -1564,6 +1555,8 @@ struct HubReader {
     sent: Vec<usize>,
     headers_read: bool,
     headers_dropped_then_read: bool,
+    /// Batches not yet done.
+    held: Vec<BatchId>,
 }
 
 impl HubReader {
@@ -1576,22 +1569,23 @@ impl HubReader {
         bytes: usize,
         wait: Duration,
     ) -> Result<usize, String> {
-        let got = self
-            .source
-            .poll_batch(rows, bytes, wait)
+        let owned: HashSet<(String, i32)> = self.source.assigned_partitions().into_iter().collect();
+        let got = fake::poll(&mut self.source, rows, bytes, wait)
             .map_err(|e| format!("poll_batch({rows}, {bytes}, {wait:?}) failed: {e}"))?;
         if got.len() > rows {
             return Err(format!("asked for {rows} records, got {}", got.len()));
         }
-        for r in &got {
+        for r in got.iter() {
             self.check(plan, first, stop, r)?;
         }
-        let revoked = self.source.take_revoked();
+        let kept: HashSet<(String, i32)> = self.source.assigned_partitions().into_iter().collect();
+        let revoked: Vec<_> = owned.difference(&kept).collect();
         if !revoked.is_empty() {
             return Err(format!(
                 "the only member of its group had {revoked:?} revoked: another reader shares the group"
             ));
         }
+        self.held.extend_from_slice(&got.ids);
         Ok(got.len())
     }
 
@@ -1644,18 +1638,10 @@ impl HubReader {
         Ok(())
     }
 
-    /// Commits the last offset read of each partition it owns. Answers whether there was anything to commit.
+    /// Marks every batch it holds done. Answers whether there was anything to commit.
     fn commit(&mut self) -> Result<bool, String> {
-        let owned: HashSet<(String, i32)> = self.source.assigned_partitions().into_iter().collect();
-        let mut offsets = CommitMap::new();
-        for (&p, next) in &self.next {
-            if owned.contains(&(HUB.to_string(), p)) {
-                offsets.insert(TopicPartition::new(Arc::from(HUB), p), next - 1);
-            }
-        }
-        self.source
-            .commit(&offsets)
-            .map_err(|e| format!("commit of {offsets:?} failed: {e}"))?;
-        Ok(!offsets.is_empty())
+        let done = std::mem::take(&mut self.held);
+        (self.source.commit(&done)).map_err(|e| format!("commit of batches {done:?} failed: {e}"))?;
+        Ok(!done.is_empty())
     }
 }

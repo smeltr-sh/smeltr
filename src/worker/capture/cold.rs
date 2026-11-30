@@ -199,7 +199,9 @@ fn drive<S: crate::io::Source + ?Sized>(
 
     // A deployment that starts reading the source serves the session from then on.
     while cold.open() && !cold.served() {
+        // A capture never commits what it samples, and the source is dropped after it, so its polls share one id.
         let records = match source.poll_batch(
+            0,
             crate::worker::deploy::TICK_MAX_ROWS,
             crate::worker::deploy::TICK_MAX_BYTES,
             POLL_TIMEOUT,

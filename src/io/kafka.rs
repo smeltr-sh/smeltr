@@ -19,6 +19,7 @@ use rdkafka::producer::{BaseProducer, BaseRecord, DeliveryResult, Producer, Prod
 use rdkafka::statistics::Statistics;
 use rdkafka::topic_partition_list::{Offset, TopicPartitionList};
 
+use crate::io::pending::Pending;
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{
     DestinationConfig, DestinationKind, KafkaDelivery, KafkaProps, KafkaSourceConfig, StopPosition, Tls,
@@ -530,11 +531,8 @@ pub struct KafkaSource {
     /// What this source and the client thread share: its inbox, its partitions, and what the group did to them.
     slot: Arc<client::Slot>,
     topic: String,
-    /// Partitions the group took since `take_revoked` last reported, for the reader.
-    revoked: Vec<TopicPartition>,
-    /// The last offset of what was handed over from each partition, until a commit covers it or the partition is
-    /// revoked.
-    uncommitted: CommitMap,
+    /// What it handed over and has not committed.
+    offsets: Offsets,
     /// Where each partition ends, before the record there. `None` never ends.
     stop: Option<StopPosition>,
     /// When `place_held` may next ask the broker.
@@ -566,19 +564,62 @@ fn headers_of(msg: &impl Message, keep: bool) -> Option<Vec<(String, Vec<u8>)>> 
     })
 }
 
-/// The part of `offsets` whose partitions are in `owned`, and how many were left out. A cooperative rebalance moves
-/// a partition away while batches read from it are still in flight, and the broker takes a commit for any partition
-/// from a current member: committing one this consumer no longer owns would move its new owner's offset back. The
-/// reader forgets a revoked partition once `take_revoked` reports it; this covers a revoke it has not heard of yet.
-fn owned_only(offsets: &CommitMap, owned: &HashSet<(String, i32)>) -> (Vec<(TopicPartition, i64)>, usize) {
-    let mut kept = Vec::with_capacity(offsets.len());
-    for (tp, &offset) in offsets {
-        if owned.contains(&(tp.topic.to_string(), tp.partition)) {
-            kept.push((tp.clone(), offset));
+/// What a Kafka source has handed over and not yet committed: each partition's batches in flight, keyed by the last
+/// offset each read there. A partition commits through an offset once every batch holding its records up to it is
+/// done (`io::pending`, in order), under the assignment they were read in: a partition the group moves away drops its
+/// batches, since a commit there would move its new owner's offset back.
+#[derive(Default)]
+pub struct Offsets {
+    partitions: HashMap<TopicPartition, Pending<i64, ()>>,
+}
+
+impl Offsets {
+    /// `batch` holds `records`, each partition's in order. Those of a partition in `lost`, which the group moved away
+    /// while they were polled, are handed out but never commit.
+    pub fn read(&mut self, batch: BatchId, records: &[SourceRecord], lost: &[TopicPartition]) {
+        for run in records.chunk_by(|a, b| a.partition == b.partition && Arc::ptr_eq(&a.topic, &b.topic)) {
+            let tp = TopicPartition::new(Arc::clone(&run[0].topic), run[0].partition);
+            if lost.contains(&tp) {
+                continue;
+            }
+            let last = run.iter().map(|r| r.offset).max().expect("a run holds a record");
+            let pending = self.partitions.entry(tp.clone()).or_default();
+            pending.open(last, ());
+            pending.hold(batch, last);
+            pending.end(last);
         }
     }
-    let dropped = offsets.len() - kept.len();
-    (kept, dropped)
+
+    /// The group moved `tp` away: nothing read from it before now commits.
+    pub fn lose(&mut self, tp: &TopicPartition) {
+        self.partitions.remove(tp);
+    }
+
+    /// The batches in `done` are done: the offset each partition now commits through, where it moved.
+    pub fn done(&mut self, done: &[BatchId]) -> CommitMap {
+        let mut through = CommitMap::new();
+        for (tp, pending) in &mut self.partitions {
+            for &batch in done {
+                pending.done(batch);
+            }
+            if let Some((last, ())) = pending.take_in_order().pop() {
+                through.insert(tp.clone(), last);
+            }
+        }
+        self.partitions.retain(|_, pending| !pending.is_empty());
+        through
+    }
+
+    /// Whether every batch handed over is committed or lost.
+    pub fn is_empty(&self) -> bool {
+        self.partitions.is_empty()
+    }
+
+    /// How many done batches read something that waits to commit behind an earlier batch of its partition.
+    pub fn waiting(&self) -> usize {
+        let batches: HashSet<BatchId> = self.partitions.values().flat_map(Pending::waiting).collect();
+        batches.len()
+    }
 }
 
 impl KafkaSource {
@@ -606,8 +647,7 @@ impl KafkaSource {
             client,
             slot,
             topic: config.topics[0].clone(),
-            revoked: Vec::new(),
-            uncommitted: CommitMap::new(),
+            offsets: Offsets::default(),
             stop: config.stop,
             place_retry_at: Instant::now(),
             place_failing: crate::logs::Relog::new(),
@@ -625,7 +665,7 @@ impl KafkaSource {
     /// Settles this source for its client's resize once a commit covers everything it handed over, and rebuilds the
     /// client once every source on it has settled (`Client::resize_if_settled`).
     fn settle_if_due(&mut self) -> Result<(), IoError> {
-        if !self.uncommitted.is_empty() {
+        if !self.offsets.is_empty() {
             return Ok(());
         }
         {
@@ -650,14 +690,16 @@ impl KafkaSource {
         }
     }
 
-    /// Take the partitions the group revoked since the last call, and answer whether there were any.
-    fn note_rebalance(&mut self, state: &mut client::SlotState) -> Result<bool, IoError> {
-        let revoked = std::mem::take(&mut state.revoked);
-        for (topic, partition) in &revoked {
-            self.revoked
-                .push(TopicPartition::new(self.slot_topic(topic), *partition));
+    /// Lose the partitions the group revoked since the last call, and return them.
+    fn note_rebalance(&mut self, state: &mut client::SlotState) -> Vec<TopicPartition> {
+        let revoked: Vec<TopicPartition> = std::mem::take(&mut state.revoked)
+            .into_iter()
+            .map(|(topic, partition)| TopicPartition::new(self.slot_topic(&topic), partition))
+            .collect();
+        for tp in &revoked {
+            self.offsets.lose(tp);
         }
-        Ok(!revoked.is_empty())
+        revoked
     }
 
     /// This source's name for `topic`, interned.
@@ -844,8 +886,8 @@ impl KafkaSource {
                 Ok(())
             }
             // Dropped, not failed: the group moved on and these partitions are no longer this consumer's. Failing would
-            // pause the source over an ordinary rebalance, and `CommitTracker::retire` has already taken the tokens, so
-            // the commit is gone either way.
+            // pause the source over an ordinary rebalance and gain nothing: these batches are already gone from the
+            // source's books, so the commit cannot be tried again.
             Err(e) if is_stale_commit(&e) => {
                 self.note_stale_commits(1, &e.to_string());
                 Ok(())
@@ -874,6 +916,10 @@ impl Source for KafkaSource {
         state.inbox.is_empty() && !state.owned.is_empty() && state.owned.iter().all(|k| state.exhausted.contains(k))
     }
 
+    fn waiting(&self) -> usize {
+        self.offsets.waiting()
+    }
+
     /// Its inbox: what the client routed here and the reader has not taken.
     fn held_bytes(&self) -> Option<u64> {
         Some(self.slot.held() as u64)
@@ -886,6 +932,7 @@ impl Source for KafkaSource {
 
     fn poll_batch(
         &mut self,
+        batch: BatchId,
         max_rows: usize,
         max_bytes: usize,
         timeout: Duration,
@@ -910,13 +957,15 @@ impl Source for KafkaSource {
         let slot = Arc::clone(&self.slot);
         let consumer = self.consumer();
         let mut state = slot.lock();
+        let mut lost: Vec<TopicPartition>;
         'poll: loop {
             if let Some(e) = state.fatal.clone() {
                 return Err(e.into());
             }
             // A revoke ends the batch: what was read before it is forgotten with the partition, and what is read
             // after it may be under a new assignment of the same partition, which must commit.
-            if self.note_rebalance(&mut state)? {
+            lost = self.note_rebalance(&mut state);
+            if !lost.is_empty() {
                 break;
             }
             if taken.is_empty() && !state.inbox.is_empty() {
@@ -972,12 +1021,7 @@ impl Source for KafkaSource {
             state = slot.arrived.wait_timeout(state, remaining).0;
         }
         drop(state);
-        // Each partition's records are in order, so the last of each run is the last handed over from it.
-        for (i, r) in taken.iter().enumerate() {
-            if (taken.get(i + 1)).is_none_or(|n| n.partition != r.partition || !Arc::ptr_eq(&n.topic, &r.topic)) {
-                (self.uncommitted).insert(TopicPartition::new(Arc::clone(&r.topic), r.partition), r.offset);
-            }
-        }
+        self.offsets.read(batch, &taken, &lost);
         Ok(taken)
     }
 
@@ -1025,25 +1069,6 @@ impl Source for KafkaSource {
         Ok(())
     }
 
-    fn take_revoked(&mut self) -> Vec<TopicPartition> {
-        let slot = Arc::clone(&self.slot);
-        let mut state = slot.lock();
-        let revoked = std::mem::take(&mut state.revoked);
-        drop(state);
-        for (topic, partition) in revoked {
-            self.revoked
-                .push(TopicPartition::new(self.slot_topic(&topic), partition));
-        }
-        // Cleared here, when the reader takes the revokes, not as each revoke arrives: a batch under way can hold
-        // records of a partition revoked meanwhile, and hands them over with the batch. Cleared sooner, the batch would
-        // add their offsets to `uncommitted` again for a partition the source no longer owns, which never commits, so a
-        // resize would wait forever.
-        for tp in &self.revoked {
-            self.uncommitted.remove(tp);
-        }
-        std::mem::take(&mut self.revoked)
-    }
-
     /// What the client's sampler measured of this source since the last call. Never a broker round trip on this
     /// thread.
     fn lag(&mut self) -> Vec<PartitionLag> {
@@ -1056,12 +1081,13 @@ impl Source for KafkaSource {
     /// coordinator change an older one may land after a newer one, so the committed offset can step back until the
     /// next lands. A commit unanswered when the client closes is read by nobody: closing waits for it to land, and one
     /// that does not is a dropped commit like any other, its records redelivered from the commit before it.
-    fn commit(&mut self, offsets: &CommitMap) -> Result<(), IoError> {
-        let (answers, owned, tags) = {
-            let mut state = self.slot.lock();
-            let answers = std::mem::take(&mut state.commit_results);
-            let owned = (!offsets.is_empty()).then(|| (state.owned.is_empty(), owned_only(offsets, &state.owned)));
-            (answers, owned, state.tags.clone())
+    fn commit(&mut self, done: &[BatchId]) -> Result<(), IoError> {
+        let (answers, tags) = {
+            let slot = Arc::clone(&self.slot);
+            let mut state = slot.lock();
+            // Before anything commits: a partition the group moved away since the last poll commits nothing it read.
+            self.note_rebalance(&mut state);
+            (std::mem::take(&mut state.commit_results), state.tags.clone())
         };
         // A refusal among this call's answers is this call's even when a later answer landed, so every refused
         // commit is reported once; the verdict keeps the latest word for the calls after.
@@ -1071,20 +1097,12 @@ impl Source for KafkaSource {
                 refused = Some(e);
             }
         }
-        if let Some((owns_none, (kept, dropped))) = owned {
-            // Every partition in `offsets` was owned at poll time, so owning none now means ownership was lost
-            // between poll and commit: an error, not nothing to do.
-            if owns_none {
-                return Err(IoError::transient(
-                    "commit: consumer has no current partition assignment".to_string(),
-                ));
-            }
-            if dropped > 0 {
-                self.note_stale_commits(dropped as u64, "partitions no longer assigned to this consumer");
-            }
+        let through = self.offsets.done(done);
+        // Nothing to commit sends nothing: an empty list is an error to the client.
+        if !through.is_empty() {
             let mut tpl = TopicPartitionList::new();
-            for (tp, offset) in &kept {
-                // Kafka commits the next offset to read; `CommitMap` holds the last processed one.
+            for (tp, offset) in &through {
+                // Kafka commits the next offset to read; `through` holds the last processed one.
                 tpl.add_partition_offset(&tp.topic, tp.partition, Offset::Offset(offset + 1))?;
                 // The tag travels with every commit: the next owner reads from it which `start` the offset descends
                 // from, and under which deployed commit.
@@ -1094,24 +1112,12 @@ impl Source for KafkaSource {
                     e.set_metadata(tag.clone());
                 }
             }
-            // `Ok` here means handed over, not landed; only the callback's answer counts as landed. Nothing left to
-            // commit sends nothing: an empty list is an error to the client.
-            if !kept.is_empty() {
-                match self.commit_async(&tpl) {
-                    // The client's close waits for a commit in flight, so a resize may follow this one.
-                    Ok(()) => {
-                        for (tp, offset) in &kept {
-                            if self.uncommitted.get(tp).is_some_and(|last| last <= offset) {
-                                self.uncommitted.remove(tp);
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        if let Some(e) = self.settle_commit(Err(e)) {
-                            refused = Some(e);
-                        }
-                    }
-                }
+            // `Ok` here means handed to the client, not committed; only the callback's answer counts as committed.
+            // The client's close waits for a commit in flight, so a resize may follow this one.
+            if let Err(e) = self.commit_async(&tpl)
+                && let Some(e) = self.settle_commit(Err(e))
+            {
+                refused = Some(e);
             }
         }
         self.settle_if_due()?;
@@ -1888,20 +1894,62 @@ mod tests {
         }
     }
 
-    /// A commit names only the partitions this consumer still owns. One the group moved away is left out, and
-    /// counted: the broker would take it from any current member, and it would move the new owner's offset back.
-    #[test]
-    fn a_commit_leaves_out_the_partitions_this_consumer_no_longer_owns() {
-        let tp = |topic: &str, partition: i32| TopicPartition::new(Arc::from(topic), partition);
-        let offsets: CommitMap = [(tp("a", 0), 10), (tp("a", 1), 20), (tp("b", 0), 30)]
-            .into_iter()
-            .collect();
-        let owned: HashSet<(String, i32)> = [("a".to_string(), 1), ("b".to_string(), 0)].into_iter().collect();
+    fn at(topic: &Arc<str>, partition: i32, offset: i64) -> SourceRecord {
+        SourceRecord {
+            chunk: crate::io::RecordChunk::of_bytes(b"x"),
+            row: 0,
+            offset,
+            partition,
+            topic: Arc::clone(topic),
+            headers: None,
+        }
+    }
 
-        let (mut kept, dropped) = owned_only(&offsets, &owned);
-        kept.sort_by(|x, y| (x.0.topic.as_ref(), x.0.partition).cmp(&(y.0.topic.as_ref(), y.0.partition)));
-        assert_eq!(kept, vec![(tp("a", 1), 20), (tp("b", 0), 30)]);
-        assert_eq!(dropped, 1, "a/0 moved away");
+    /// A partition commits through an offset once every batch holding its records up to it is done, whatever the
+    /// other partitions' batches do.
+    #[test]
+    fn a_partition_commits_through_every_done_batch_before_its_first_outstanding_one() {
+        let topic: Arc<str> = Arc::from("t");
+        let mut offsets = Offsets::default();
+        offsets.read(1, &[at(&topic, 0, 10), at(&topic, 1, 5)], &[]);
+        offsets.read(2, &[at(&topic, 0, 11), at(&topic, 1, 6)], &[]);
+        offsets.read(3, &[at(&topic, 1, 7)], &[]);
+        let tp = |partition| TopicPartition::new(Arc::clone(&topic), partition);
+
+        assert_eq!(
+            offsets.done(&[2, 3]),
+            CommitMap::new(),
+            "batch 1 holds both partitions back"
+        );
+        assert_eq!(
+            offsets.waiting(),
+            2,
+            "batches 2 and 3 wait on batch 1, batch 2 once for both its partitions"
+        );
+        assert_eq!(offsets.done(&[1]), CommitMap::from([(tp(0), 11), (tp(1), 7)]));
+        assert!(offsets.is_empty());
+        assert_eq!(offsets.waiting(), 0);
+        offsets.read(4, &[at(&topic, 0, 12)], &[]);
+        offsets.read(5, &[at(&topic, 1, 8)], &[]);
+        assert_eq!(
+            offsets.done(&[5]),
+            CommitMap::from([(tp(1), 8)]),
+            "partition 1 waits on nothing of partition 0"
+        );
+    }
+
+    /// A partition the group moves away commits nothing read under the assignment it had, done or not, and nothing
+    /// polled while it moved.
+    #[test]
+    fn a_lost_partition_commits_nothing_read_before_it_moved() {
+        let topic: Arc<str> = Arc::from("t");
+        let tp = |partition| TopicPartition::new(Arc::clone(&topic), partition);
+        let mut offsets = Offsets::default();
+        offsets.read(1, &[at(&topic, 0, 10), at(&topic, 1, 5)], &[]);
+        offsets.read(2, &[at(&topic, 0, 11)], &[tp(0)]);
+        offsets.lose(&tp(0));
+        assert_eq!(offsets.done(&[1, 2]), CommitMap::from([(tp(1), 5)]));
+        assert!(offsets.is_empty(), "nothing waits on the lost partition");
     }
 
     /// A record may be as large as the broker takes, and a batch is librdkafka's own unless the broker takes less. A
@@ -2405,7 +2453,7 @@ mod tests {
     fn poll_until_connection_error(source: &mut KafkaSource, want_present: bool, budget: Duration) -> Option<String> {
         let deadline = Instant::now() + budget;
         loop {
-            let _ = source.poll_batch(10, 1_000_000, Duration::from_millis(300));
+            let _ = crate::fake::poll(source, 10, 1_000_000, Duration::from_millis(300));
             let current = source.connection_error();
             if current.is_some() == want_present || Instant::now() >= deadline {
                 return current;
@@ -2525,14 +2573,12 @@ mod tests {
         while first.assigned_partitions().len() != 1 || second.assigned_partitions().len() != 1 {
             assert!(Instant::now() < deadline, "the group never shared its two partitions");
             assert!(
-                first
-                    .poll_batch(10, 1 << 20, Duration::from_millis(100))
+                crate::fake::poll(&mut first, 10, 1 << 20, Duration::from_millis(100))
                     .unwrap()
                     .is_empty()
             );
             assert!(
-                second
-                    .poll_batch(10, 1 << 20, Duration::from_millis(100))
+                crate::fake::poll(&mut second, 10, 1 << 20, Duration::from_millis(100))
                     .unwrap()
                     .is_empty()
             );
@@ -2604,13 +2650,11 @@ mod tests {
         let mut read = Vec::new();
         while read.len() < n {
             assert!(Instant::now() < deadline, "read {} of {n}", read.len());
-            let batch = source.poll_batch(100, 1 << 20, Duration::from_millis(100)).unwrap();
-            let mut commit = CommitMap::new();
-            for r in &batch {
-                commit.insert(TopicPartition::new(Arc::from(topic), r.partition), r.offset);
-            }
-            if !commit.is_empty() {
-                source.commit(&commit).unwrap();
+            let id = crate::io::next_batch_id();
+            let batch = source.poll_batch(id, 100, 1 << 20, Duration::from_millis(100)).unwrap();
+            assert!(batch.iter().all(|r| r.topic.as_ref() == topic));
+            if !batch.is_empty() {
+                source.commit(&[id]).unwrap();
             }
             read.extend(batch);
         }
@@ -2622,7 +2666,7 @@ mod tests {
         let deadline = Instant::now() + how_long;
         let mut read = Vec::new();
         while Instant::now() < deadline {
-            read.extend(source.poll_batch(100, 1 << 20, Duration::from_millis(100)).unwrap());
+            read.extend(crate::fake::poll(source, 100, 1 << 20, Duration::from_millis(100)).unwrap());
         }
         read
     }
@@ -2718,7 +2762,7 @@ mod tests {
         let latest = "smeltr-start=latest;at=400";
         while committed_of(&mock, group, topic, 2) != both(latest, [8, 5]) {
             assert!(Instant::now() < deadline, "{:?}", committed_of(&mock, group, topic, 2));
-            let _ = source.poll_batch(100, 1 << 20, Duration::from_millis(100)).unwrap();
+            let _ = crate::fake::poll(&mut source, 100, 1 << 20, Duration::from_millis(100)).unwrap();
         }
         produce_to(&mock, topic, 1, 1);
         let read = read_and_commit(&mut source, topic, 1);
@@ -2773,10 +2817,12 @@ mod tests {
         while read_b.len() < 3 {
             assert!(Instant::now() < deadline, "b never read its topic");
             assert!(
-                a.poll_batch(10, 1 << 20, Duration::from_millis(50)).unwrap().is_empty(),
+                crate::fake::poll(&mut a, 10, 1 << 20, Duration::from_millis(50))
+                    .unwrap()
+                    .is_empty(),
                 "a blocked source reads nothing"
             );
-            read_b.extend(b.poll_batch(10, 1 << 20, Duration::from_millis(100)).unwrap());
+            read_b.extend(crate::fake::poll(&mut b, 10, 1 << 20, Duration::from_millis(100)).unwrap());
         }
         assert!(read_b.iter().all(|r| r.topic.as_ref() == "shared-b"));
 
@@ -2784,7 +2830,7 @@ mod tests {
         let mut read_a = Vec::new();
         while read_a.len() < 3 {
             assert!(Instant::now() < deadline, "a never read its topic once released");
-            read_a.extend(a.poll_batch(10, 1 << 20, Duration::from_millis(100)).unwrap());
+            read_a.extend(crate::fake::poll(&mut a, 10, 1 << 20, Duration::from_millis(100)).unwrap());
         }
         assert_eq!(offsets_of(&read_a, "shared-a", 0), vec![0, 1, 2]);
     }
@@ -2817,7 +2863,7 @@ mod tests {
         while !sources.iter().all(|s| s.is_exhausted()) {
             assert!(Instant::now() < deadline, "the range never ended");
             for source in sources.iter_mut() {
-                read.extend(source.poll_batch(10, 1 << 20, Duration::from_millis(100)).unwrap());
+                read.extend(crate::fake::poll(*source, 10, 1 << 20, Duration::from_millis(100)).unwrap());
             }
         }
     }
@@ -2939,9 +2985,9 @@ mod tests {
         let mut read = Vec::new();
         while read.len() < total {
             assert!(Instant::now() < deadline, "read {} of {total}", read.len());
-            read.extend(source.poll_batch(100, 1 << 20, Duration::from_millis(100)).unwrap());
+            read.extend(crate::fake::poll(source, 100, 1 << 20, Duration::from_millis(100)).unwrap());
         }
-        read.extend(source.poll_batch(100, 1 << 20, QUIET).unwrap());
+        read.extend(crate::fake::poll(source, 100, 1 << 20, QUIET).unwrap());
         let want: Vec<i64> = (0..n as i64).collect();
         for p in 0..partitions {
             assert_eq!(
@@ -3344,17 +3390,20 @@ mod tests {
         // Read the first three, commit only the first, then block: everything produced from here on is unread, and the
         // two read but not committed are not lag.
         let deadline = Instant::now() + Duration::from_secs(20);
-        let mut got = 0;
-        while got < 3 && Instant::now() < deadline {
+        let (first, mut got) = (crate::io::next_batch_id(), 0);
+        while got < 1 && Instant::now() < deadline {
             got += source
-                .poll_batch(10, 1_000_000, Duration::from_millis(300))
+                .poll_batch(first, 1, 1_000_000, Duration::from_millis(300))
+                .unwrap()
+                .len();
+        }
+        while got < 3 && Instant::now() < deadline {
+            got += crate::fake::poll(&mut source, 10, 1_000_000, Duration::from_millis(300))
                 .unwrap()
                 .len();
         }
         assert_eq!(got, 3, "the three produced records never arrived");
-        let mut commit = CommitMap::new();
-        commit.insert(TopicPartition::new(Arc::from(topic), 0), 0);
-        source.commit(&commit).unwrap();
+        source.commit(&[first]).unwrap();
         source.block().unwrap();
         produce_n(&mock, topic, 5);
 
@@ -3362,7 +3411,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(30);
         let mut seen = Vec::new();
         while Instant::now() < deadline {
-            let batch = source.poll_batch(10, 1_000_000, Duration::from_millis(200)).unwrap();
+            let batch = crate::fake::poll(&mut source, 10, 1_000_000, Duration::from_millis(200)).unwrap();
             assert!(batch.is_empty(), "a blocked source must not consume");
             seen.extend(source.lag());
             if seen.iter().any(|l| l.lag == 5) {
@@ -3397,7 +3446,7 @@ mod tests {
             avro: None,
         };
         let mut source = KafkaSource::new(&config, None, &Default::default()).unwrap();
-        let _ = source.poll_batch(10, 1_000_000, Duration::from_millis(300));
+        let _ = crate::fake::poll(&mut source, 10, 1_000_000, Duration::from_millis(300));
         let consumer = Arc::downgrade(&source.client.consumer());
 
         let started = Instant::now();
@@ -3437,7 +3486,7 @@ mod tests {
         let mut source = KafkaSource::new(&config, None, &Default::default()).unwrap();
 
         for _ in 0..10 {
-            let batch = source.poll_batch(10, 1_000_000, Duration::from_millis(300)).unwrap();
+            let batch = crate::fake::poll(&mut source, 10, 1_000_000, Duration::from_millis(300)).unwrap();
             assert!(batch.is_empty(), "nothing was ever produced to this topic");
             assert_eq!(
                 source.connection_error(),
@@ -3525,19 +3574,24 @@ mod tests {
         };
         let mut source = KafkaSource::new(&config, None, &Default::default()).unwrap();
 
-        // Joining the group is what makes the partition this consumer's to commit.
+        // Joining the group is what makes the partition this consumer's to commit, and what it read is what it commits.
+        produce_n(&mock, "commit-topic", 5);
         let deadline = Instant::now() + Duration::from_secs(20);
-        while source.assigned_partitions().is_empty() {
-            assert!(Instant::now() < deadline, "never assigned");
-            let _ = source.poll_batch(10, 1_000_000, Duration::from_millis(200));
+        let (mut batches, mut read) = (Vec::new(), 0);
+        while read < 5 {
+            assert!(Instant::now() < deadline, "never read");
+            let batch = crate::io::next_batch_id();
+            read += source
+                .poll_batch(batch, 10, 1_000_000, Duration::from_millis(200))
+                .unwrap()
+                .len();
+            batches.push(batch);
         }
-        let mut offsets = CommitMap::new();
-        offsets.insert(TopicPartition::new(Arc::from("commit-topic"), 0), 4);
-        source.commit(&offsets).expect("handed to the client");
+        source.commit(&batches).expect("handed to the client");
 
         // The answer is an event the client handles inside `poll`, and it must not end the poll early.
         let polled = Instant::now();
-        let _ = source.poll_batch(10, 1_000_000, Duration::from_millis(300));
+        let _ = crate::fake::poll(&mut source, 10, 1_000_000, Duration::from_millis(300));
         assert!(
             polled.elapsed() >= Duration::from_millis(290),
             "a commit's answer cut the poll short: {:?}",
@@ -3546,7 +3600,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(20);
         while source.slot.lock().commit_results.is_empty() {
             assert!(Instant::now() < deadline, "the broker never answered");
-            let _ = source.poll_batch(10, 1_000_000, Duration::from_millis(200));
+            let _ = crate::fake::poll(&mut source, 10, 1_000_000, Duration::from_millis(200));
         }
         assert_eq!(source.slot.lock().commit_results, vec![Ok(())]);
         let consumer = source.client.consumer();
@@ -3564,9 +3618,7 @@ mod tests {
             &empty_tpl(),
         );
         // An empty map sends nothing, so no real answer can land between the injected ones.
-        source
-            .commit(&CommitMap::new())
-            .expect("a stale commit is dropped, not failed");
+        source.commit(&[]).expect("a stale commit is dropped, not failed");
         assert_eq!(source.stale_commits, 1);
         assert!(source.stale_commit_logged);
 
@@ -3575,16 +3627,14 @@ mod tests {
             &empty_tpl(),
         );
         let err = source
-            .commit(&CommitMap::new())
+            .commit(&[])
             .expect_err("the refusal before this call is this call's answer");
         assert!(err.to_string().contains("authorization"), "{err}");
-        source
-            .commit(&CommitMap::new())
-            .expect_err("no answer since, so the refusal stands");
+        source.commit(&[]).expect_err("no answer since, so the refusal stands");
 
         source.client.routes.commit_callback(Ok(()), &empty_tpl());
         source
-            .commit(&CommitMap::new())
+            .commit(&[])
             .expect("nothing to commit, and the last answer landed");
         assert!(!source.stale_commit_logged, "a landed commit ends the stale burst");
 
@@ -3594,19 +3644,13 @@ mod tests {
         source.client.routes.commit_callback(refusal(), &empty_tpl());
         source.client.routes.commit_callback(Ok(()), &empty_tpl());
         source
-            .commit(&CommitMap::new())
+            .commit(&[])
             .expect_err("a refusal read beside a landing is still reported");
-        source
-            .commit(&CommitMap::new())
-            .expect("and the landing is the word after it");
+        source.commit(&[]).expect("and the landing is the word after it");
         source.client.routes.commit_callback(Ok(()), &empty_tpl());
         source.client.routes.commit_callback(refusal(), &empty_tpl());
-        source
-            .commit(&CommitMap::new())
-            .expect_err("a refusal after a landing is the answer");
-        source
-            .commit(&CommitMap::new())
-            .expect_err("and stands until a commit lands");
+        source.commit(&[]).expect_err("a refusal after a landing is the answer");
+        source.commit(&[]).expect_err("and stands until a commit lands");
     }
 
     /// The defect this whole mechanism exists to fix (E4), reproduced without a live broker: `kafka-nowhere.invalid` is
@@ -3642,7 +3686,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(30);
         let mut reason = None;
         while reason.is_none() && Instant::now() < deadline {
-            source.poll_batch(10, 1_000_000, Duration::from_millis(500)).unwrap();
+            crate::fake::poll(&mut source, 10, 1_000_000, Duration::from_millis(500)).unwrap();
             reason = source.connection_error();
         }
         let reason = reason.expect("polling an unresolvable broker for 30s never reported a connection error");

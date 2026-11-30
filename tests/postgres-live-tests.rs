@@ -7,6 +7,7 @@
 //!
 //! Point it at `POSTGRES_TEST_HOST`. Under `SMELTR_LIVE_TESTS=required` a missing one fails rather than skips.
 
+use crate::harness::fake::{self, Batches};
 use crate::live;
 
 use std::sync::Arc;
@@ -21,7 +22,7 @@ use smeltr::io::sql_source::Encrypted;
 use smeltr::io::sql_source::{Driver, Mode, Position, SqlSource, SqlSourceConfig, Start, Verdict};
 use smeltr::io::trust::Side;
 use smeltr::io::values::Value;
-use smeltr::io::{CommitMap, Progress, RecordObject, Source, SourceRecord, TopicPartition};
+use smeltr::io::{Progress, RecordObject, Source, SourceRecord};
 use smeltr::plan::fields::SourceMeta;
 
 const OWNER: &str = "smeltr";
@@ -145,12 +146,10 @@ fn source(host: &str, port: u16, config: SqlSourceConfig) -> SqlSource<PostgresD
 }
 
 /// Polls until records come, failing on a poll that errs or on none within the deadline.
-fn records(source: &mut SqlSource<PostgresDriver>) -> Vec<SourceRecord> {
+fn records(source: &mut SqlSource<PostgresDriver>) -> Batches {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        let got = source
-            .poll_batch(10_000, usize::MAX, Duration::from_millis(50))
-            .expect("a poll");
+        let got = fake::poll(source, 10_000, usize::MAX, Duration::from_millis(50)).expect("a poll");
         if let Some(e) = source.connection_error() {
             panic!("the poll failed: {e}");
         }
@@ -161,16 +160,9 @@ fn records(source: &mut SqlSource<PostgresDriver>) -> Vec<SourceRecord> {
     }
 }
 
-/// Commits every record of `records`.
-fn commit(source: &mut SqlSource<PostgresDriver>, records: &[SourceRecord]) {
-    let mut offsets = CommitMap::new();
-    for r in records {
-        let at = offsets
-            .entry(TopicPartition::new(r.topic.clone(), r.partition))
-            .or_insert(r.offset);
-        *at = (*at).max(r.offset);
-    }
-    source.commit(&offsets).expect("committed");
+/// Marks every batch of `read` done.
+fn commit(source: &mut SqlSource<PostgresDriver>, read: &Batches) {
+    source.commit(&read.ids).expect("committed");
 }
 
 /// Each record's object, as a pipeline with no steps would see it.
@@ -406,9 +398,7 @@ fn comparing_values_sends_what_changed_and_records_what_went() {
     owner.run(&format!("DELETE FROM {table} WHERE id = 3;"));
     let deadline = Instant::now() + Duration::from_secs(30);
     let removed = loop {
-        let got = s
-            .poll_batch(10_000, usize::MAX, Duration::from_millis(50))
-            .expect("a poll");
+        let got = fake::poll(&mut s, 10_000, usize::MAX, Duration::from_millis(50)).expect("a poll");
         assert!(got.is_empty(), "a deletion sends no record");
         if let Some(Progress { removed, .. }) = s.take_progress() {
             break removed;
@@ -479,9 +469,7 @@ fn a_write_inside_the_query_is_refused_and_writes_nothing() {
     let mut s = source(&host, port, config(&query, Mode::EveryPoll, &fields));
     let deadline = Instant::now() + Duration::from_secs(30);
     while s.connection_error().is_none() {
-        let got = s
-            .poll_batch(10_000, usize::MAX, Duration::from_millis(50))
-            .expect("a poll");
+        let got = fake::poll(&mut s, 10_000, usize::MAX, Duration::from_millis(50)).expect("a poll");
         assert!(got.is_empty(), "a write sends no record");
         assert!(Instant::now() < deadline, "the poll never failed");
     }
@@ -660,9 +648,7 @@ fn a_column_smeltr_cannot_read_arrives_as_its_text() {
     let mut s = source(&host, port, config(&query, mode, &fields));
     let deadline = Instant::now() + Duration::from_secs(30);
     while s.connection_error().is_none() {
-        let got = s
-            .poll_batch(10_000, usize::MAX, Duration::from_millis(50))
-            .expect("a poll");
+        let got = fake::poll(&mut s, 10_000, usize::MAX, Duration::from_millis(50)).expect("a poll");
         assert!(got.is_empty(), "a position read only as text sends nothing");
         assert!(Instant::now() < deadline, "the poll never failed");
     }
@@ -702,9 +688,7 @@ fn an_array_of_two_dimensions_arrives_nested_and_a_far_date_fails_the_poll() {
     let mut s = source(&host, port, config(&query, Mode::EveryPoll, &fields));
     let deadline = Instant::now() + Duration::from_secs(30);
     while s.connection_error().is_none() {
-        let got = s
-            .poll_batch(10_000, usize::MAX, Duration::from_millis(50))
-            .expect("a poll");
+        let got = fake::poll(&mut s, 10_000, usize::MAX, Duration::from_millis(50)).expect("a poll");
         assert!(got.is_empty(), "a date smeltr cannot hold sends nothing");
         assert!(Instant::now() < deadline, "the poll never failed");
     }
@@ -775,9 +759,7 @@ fn a_postgres_source_from_a_bundle_reads_its_record_and_resumes() {
     let read = |source: &mut Box<dyn Source>| {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
-            let got = source
-                .poll_batch(10_000, usize::MAX, Duration::from_millis(50))
-                .expect("a poll");
+            let got = fake::poll(source.as_mut(), 10_000, usize::MAX, Duration::from_millis(50)).expect("a poll");
             if let Some(e) = source.connection_error() {
                 panic!("the poll failed: {e}");
             }
@@ -794,14 +776,7 @@ fn a_postgres_source_from_a_bundle_reads_its_record_and_resumes() {
     assert_eq!(rows.iter().map(|o| o["who"].clone()).collect::<Vec<_>>(), ["ana", "li"]);
     assert_eq!(&*got[0].topic, format!("{host}:{port}/{DATABASE}"), "__source.database");
 
-    let mut offsets = CommitMap::new();
-    for r in &got {
-        let at = offsets
-            .entry(TopicPartition::new(r.topic.clone(), r.partition))
-            .or_insert(r.offset);
-        *at = (*at).max(r.offset);
-    }
-    first.commit(&offsets).expect("committed");
+    first.commit(&got.ids).expect("committed");
     let progress = first.take_progress().expect("progress");
     drop(first);
 
