@@ -10,7 +10,7 @@ use crate::live;
 
 use crate::harness::fake;
 use crate::harness::receiver::commit;
-use crate::harness::receiver::{decoded, free_loopback, poll_decoded, poll_until, undecoded};
+use crate::harness::receiver::{decoded, free_loopback, poll_decoded, poll_until, port_lock, undecoded};
 use crate::harness::{wait_for, wait_until};
 use smeltr::heartbeat::pasted_from;
 use smeltr::io::framing::Framing;
@@ -2710,4 +2710,12 @@ fn a_requests_records_are_counted_polled_as_unmatched_counts_them() {
     );
     assert_eq!(counted("smeltr_rows_polled_total"), 3, "one request, three records");
     assert_eq!(sent.join().unwrap(), 202);
+}
+
+/// A port a test picks stays locked to its process, so a test in another process cannot pick it before it is bound.
+#[test]
+fn a_picked_port_is_locked_against_other_test_processes() {
+    let port = free_loopback().port();
+    let other = std::fs::File::open(port_lock(port)).expect("the port's lock file");
+    assert!(other.try_lock().is_err(), "port {port} is not locked");
 }
