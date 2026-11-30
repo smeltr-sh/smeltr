@@ -30,67 +30,6 @@ pub(crate) struct Object<'a> {
     hide_internal: bool,
     /// The fields' keys, made at the first `claims`.
     keys: std::cell::OnceCell<Keys<String, ()>>,
-    /// The rows on which anything under this object can be written, made at the first `present` and cleared by `put`.
-    present: std::cell::OnceCell<Present>,
-}
-
-/// The rows of a batch on which something can be written. A row outside them writes nothing; a row inside them may
-/// write nothing too, since a valid object can be empty.
-#[derive(Clone)]
-pub(crate) enum Present {
-    /// No row.
-    Nothing,
-    /// The rows this bitmap sets.
-    Rows(Vec<u64>),
-    /// Every row.
-    Every,
-}
-
-impl Present {
-    /// Adds to these rows the rows a column can write, which are its valid rows. A column with no bitmap of its own (a
-    /// constant, a struct) can write on every row, and an unbound column on none.
-    fn or_column(self, col: &Column) -> Present {
-        if col.is_unbound() {
-            return self;
-        }
-        self.or_validity(col.validity())
-    }
-
-    fn or_validity(self, validity: Option<&Validity>) -> Present {
-        match validity {
-            Some(v) if v.has_nulls() => self.or_bits(v.bits()),
-            _ => Present::Every,
-        }
-    }
-
-    /// The rows that `self` or `other` holds. Both are of one batch, so their bitmaps are one length.
-    fn or(self, other: &Present) -> Present {
-        match other {
-            Present::Nothing => self,
-            Present::Rows(bits) => self.or_bits(bits),
-            Present::Every => Present::Every,
-        }
-    }
-
-    fn or_bits(self, bits: &[u64]) -> Present {
-        match self {
-            Present::Nothing => Present::Rows(bits.to_vec()),
-            Present::Rows(mut a) => {
-                a.iter_mut().zip(bits).for_each(|(x, y)| *x |= y);
-                Present::Rows(a)
-            }
-            Present::Every => Present::Every,
-        }
-    }
-
-    /// Whether `row` is one of them.
-    pub(crate) fn holds(&self, row: usize) -> bool {
-        match self {
-            Present::Nothing => false,
-            Present::Rows(bits) => crate::core::bits::get_row(bits, row),
-            Present::Every => true,
-        }
-    }
 }
 
 pub(crate) enum Field<'a> {
@@ -119,7 +58,8 @@ pub(crate) struct Leaf<'a> {
 /// A column's rows, resolved when the tree is built. The two common scalar shapes are written from here; anything else
 /// goes through `write_value`, which resolves per cell.
 pub(crate) enum View<'a> {
-    Str(VarLen<'a>),
+    /// A string column and whether no row of it holds a byte JSON escapes.
+    Str(VarLen<'a>, bool),
     I64(Fixed<'a, i64>),
     Other,
 }
@@ -131,7 +71,13 @@ impl<'a> Leaf<'a> {
             View::Other
         } else {
             match ty {
-                DataType::Str => col.var().map(View::Str).unwrap_or(View::Other),
+                DataType::Str => col
+                    .var()
+                    .map(|v| {
+                        let plain = crate::format::json::needs_no_escape(&v);
+                        View::Str(v, plain)
+                    })
+                    .unwrap_or(View::Other),
                 DataType::I64 => col.i64().map(View::I64).unwrap_or(View::Other),
                 _ => View::Other,
             }
@@ -148,36 +94,30 @@ impl<'a> Object<'a> {
             removed: Vec::new(),
             hide_internal: false,
             keys: std::cell::OnceCell::new(),
-            present: std::cell::OnceCell::new(),
         }
     }
 
-    /// The rows on which anything under this object can be written: those of its unclaimed fields, its leaves and the
-    /// objects under it. `inherited` is the rows on which the parent's unclaimed fields can be written; an object that
-    /// inherits its unclaimed fields takes them. The first call makes the rows of this object and of every object under
-    /// it, from `inherited`; a later call returns them and ignores its `inherited`.
-    pub(crate) fn present(&self, inherited: &Present) -> &Present {
-        self.present.get_or_init(|| {
-            let own = match &self.unclaimed {
-                Unclaimed::None => Present::Nothing,
-                Unclaimed::Slot(v) => Present::Nothing.or_validity(Some(v.validity)),
-                Unclaimed::Inherit => inherited.clone(),
-            };
-            let mut rows = own.clone();
-            for (_, field) in &self.fields {
-                rows = match field {
-                    Field::Leaf(col, _) => rows.or_column(col),
-                    Field::Object(child) => rows.or(child.present(&own)),
-                };
-            }
-            rows
-        })
+    /// Whether this object's unclaimed fields can hold a value on `row`. `inherited` says whether its parent's can; an
+    /// object that inherits its unclaimed fields takes that answer.
+    pub(crate) fn may_hold_unclaimed(&self, row: usize, inherited: bool) -> bool {
+        match &self.unclaimed {
+            Unclaimed::None => false,
+            Unclaimed::Slot(v) => v.validity.is_valid(row),
+            Unclaimed::Inherit => inherited,
+        }
     }
 
-    /// Whether anything under this object can be written on `row`. The rows are made by the first `present` on this
-    /// object or on its parent; until then every row can be.
-    pub(crate) fn can_write(&self, row: usize) -> bool {
-        self.present.get().is_none_or(|p| p.holds(row))
+    /// The rows on which this object's own unclaimed fields hold a value; `None` if it has none of its own.
+    /// Whether this object's unclaimed fields are what its parent's hold at its key.
+    pub(crate) fn inherits(&self) -> bool {
+        matches!(self.unclaimed, Unclaimed::Inherit)
+    }
+
+    pub(crate) fn unclaimed_validity(&self) -> Option<&Validity> {
+        match &self.unclaimed {
+            Unclaimed::Slot(v) => Some(v.validity),
+            Unclaimed::None | Unclaimed::Inherit => None,
+        }
     }
 
     pub(crate) fn field(&self, key: &str) -> Option<&Field<'a>> {
@@ -218,7 +158,6 @@ impl<'a> Object<'a> {
         let (last, path) = segs.split_last().expect("a name has a segment");
         let o = self.object_at(path, first);
         o.keys = std::cell::OnceCell::new();
-        o.present = std::cell::OnceCell::new();
         leaves.push(Leaf::of(col));
         let leaf = Field::Leaf(col, leaves.len() - 1);
         match o.fields.iter().position(|(k, _)| k.raw == *last) {
@@ -237,7 +176,6 @@ impl<'a> Object<'a> {
             return self;
         };
         self.keys = std::cell::OnceCell::new();
-        self.present = std::cell::OnceCell::new();
         let at = match self.fields.iter().position(|(k, _)| k.raw == *head) {
             Some(i) => i,
             None => {

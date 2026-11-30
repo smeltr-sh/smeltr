@@ -1663,7 +1663,7 @@ impl Cut<'_> {
                 // An object where the record holds a variant: its JSON text.
                 (Some(record::Field::Object(child)), _) => {
                     json_text(self.rows.iter().zip(below()), |(&row, below), doc| {
-                        json::write_object(child, below, &view.leaves, row as usize, 1, doc)
+                        json::write_object(child, below, &view.leaves, row as usize, doc)
                     })
                 }
                 // A field only this record names: what the row's unclaimed fields hold at its key, if anything.
