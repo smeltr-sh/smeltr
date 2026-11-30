@@ -209,6 +209,10 @@
           {
             "text": "Pipelines that rename or delete keys that no field declares use less CPU. Our Suricata reference pipeline, which renames 16 such keys, takes 25% less CPU per record.",
             "prs": [1139]
+          },
+          {
+            "text": "Parsing records with `json()` takes fewer CPU instructions when their keys come in the same order each time. On our fortigate reference pipeline a whole run takes 8.5% fewer per record, and on suricata 1.9% fewer.",
+            "prs": [1168]
           }
         ]
       }
