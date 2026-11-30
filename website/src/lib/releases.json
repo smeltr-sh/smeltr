@@ -217,6 +217,10 @@
           {
             "text": "Parsing records with `json()` takes fewer CPU instructions when their keys come in the same order each time. On our fortigate reference pipeline a whole run takes 8.5% fewer per record, and on suricata 1.9% fewer.",
             "prs": [1168]
+          },
+          {
+            "text": "A Kafka destination keeps more of its batches in flight. On our Suricata pipeline from Kafka to Kafka, with smeltr given 16 hardware threads, it delivers 34% more records a second than before.",
+            "prs": [1157]
           }
         ]
       }

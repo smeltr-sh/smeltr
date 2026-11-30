@@ -227,7 +227,8 @@ struct RateSample {
 /// window read back as bytes truncates to whole ones.
 #[derive(Debug)]
 struct Pacing {
-    /// C.SMSS and C.send_quantum: one batch.
+    /// C.SMSS and C.send_quantum: the largest batch given so far, in the bytes its grant holds, and never less than one
+    /// batch of rows.
     smss: f64,
     /// The receiver's window: the destination's share of the pool, or its stated buffer.
     ceiling: f64,
@@ -313,7 +314,8 @@ struct Pacing {
 }
 
 impl Pacing {
-    /// A flow whose send quantum is a batch of `batch` bytes, held to `ceiling`: OnInit.
+    /// A flow whose send quantum begins at one batch of `batch` bytes and whose window is held to `ceiling`: the
+    /// BBR draft's OnInit.
     fn new(batch: usize, ceiling: usize, now: Instant) -> Pacing {
         Pacing::seeded(batch, ceiling, now, RandomState::new().build_hasher().finish())
     }
@@ -420,6 +422,9 @@ impl Pacing {
     /// Whether a batch of `bytes` may go now: cwnd and the receiver's window must have room for it, unless nothing is
     /// in flight, and the pacing rate must have it due.
     fn gate(&mut self, bytes: usize, now: Instant) -> Gate {
+        // The send quantum is the largest batch the destination is given: a window of quanta then holds whole batches.
+        self.smss = self.smss.max(bytes as f64);
+        self.ceiling = self.ceiling.max(self.smss);
         // OnTransmit, before the batch goes: a flow restarting from idle paces it at the restarted rate.
         self.handle_restart_from_idle(now);
         if self.inflight > 0 && (self.inflight + bytes as u64) as f64 > self.window() {
@@ -1168,7 +1173,7 @@ pub(super) struct Pacer {
 }
 
 impl Pacer {
-    /// Starts a flow whose send quantum is a batch of `batch` bytes, and sets the queue's budget to its window.
+    /// Starts a flow whose send quantum begins at one batch of `batch` bytes, and sets the queue's budget to its window.
     pub(super) fn new(batch: usize, queue: &Queue, metrics: &MetricsHandle, id: DestId) -> Pacer {
         let model = Pacing::new(batch, queue.share(), Instant::now());
         queue.set_budget(model.queue_bytes());
@@ -1545,6 +1550,19 @@ mod tests {
             "idle drained the queue: no ProbeRTT {:?}",
             &s.states[before..]
         );
+    }
+
+    /// A batch larger than the flow's send quantum grows it to that size, so the least window, and the one batch the
+    /// queue keeps ready behind it, are whole batches of the size sent.
+    #[test]
+    fn the_send_quantum_grows_to_the_largest_batch_given() {
+        let now = Instant::now();
+        let mut p = Pacing::seeded(BATCH, 1024 * MIB, now, 1);
+        let _ = p.gate(6 * BATCH, now);
+        assert_eq!(p.smss, 6.0 * BATCH as f64);
+        let _ = p.gate(BATCH, now);
+        assert_eq!(p.smss, 6.0 * BATCH as f64, "a smaller batch leaves it");
+        assert!(p.queue_bytes() as f64 >= p.window() + 6.0 * BATCH as f64);
     }
 
     #[test]

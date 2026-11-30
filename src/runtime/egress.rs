@@ -49,7 +49,6 @@ struct DeliveryUnit {
     to: Reports,
     batch: BatchId,
     rows: Vec<OwnedRecord>,
-    bytes: usize,
     /// The memory its rows hold until the destination acknowledges them.
     grant: MemoryGrant,
     /// Set on the rows of a batch this destination refused and keeps, being sent again. Boxed: a delivery unit is
@@ -81,9 +80,6 @@ const HELD_RETRY_MAX: Duration = Duration::from_secs(60);
 #[derive(Default)]
 struct QueueState {
     delivery_units: VecDeque<DeliveryUnit>,
-    /// Queued plus sent-but-unacknowledged. Taking a delivery unit off the queue does not free it; acknowledging the
-    /// batch does.
-    bytes: usize,
     closed: bool,
 }
 
@@ -217,7 +213,7 @@ impl Queue {
     /// What this destination is holding against [`Queue::budget`]: queued, plus sent and not yet acknowledged. The
     /// number room is decided against, which is what makes it the one worth reporting.
     fn held(&self) -> usize {
-        self.state.lock().bytes
+        self.units_held()
     }
 
     /// Queue `delivery_unit`, whose room was taken. Never waits: the caller holds a transform thread.
@@ -226,7 +222,6 @@ impl Queue {
         if st.closed {
             return Err(Refused::Closed);
         }
-        st.bytes += delivery_unit.bytes;
         st.delivery_units.push_back(delivery_unit);
         drop(st);
         self.work.notify_one();
@@ -270,14 +265,8 @@ impl Queue {
     /// Every waiting pool thread is woken, since more than one lane may be parked on this queue and each has to look
     /// for itself, and a lane parked on another queue of the same bank may be waiting on these bytes too.
     fn release(&self, delivery_unit: &mut DeliveryUnit, keep: &[OwnedRecord]) {
-        let bytes = crate::io::held_bytes(keep);
-        let freed = delivery_unit.bytes.saturating_sub(bytes);
         let kept = self.charged(keep).min(delivery_unit.grant.bytes());
         drop(delivery_unit.grant.split(delivery_unit.grant.bytes() - kept));
-        delivery_unit.bytes = bytes;
-        let mut st = self.state.lock();
-        st.bytes = st.bytes.saturating_sub(freed);
-        drop(st);
         if let Some(pool) = self.pool.lock().as_ref() {
             pool.signal_all();
         }
@@ -558,7 +547,7 @@ fn run(mut destination: Box<dyn Destination>, queue: &Arc<Queue>, metrics: &Metr
         };
         // A batch goes only while the window has room for it and the pacing rate has it due.
         let next = match (next, pacer.as_mut()) {
-            (Some(delivery_unit), Some(p)) => match p.gate(delivery_unit.bytes) {
+            (Some(delivery_unit), Some(p)) => match p.gate(delivery_unit.grant.bytes()) {
                 Gate::Send => Some(delivery_unit),
                 Gate::Wait(due) => {
                     gated = Some(delivery_unit);
@@ -586,7 +575,7 @@ fn run(mut destination: Box<dyn Destination>, queue: &Arc<Queue>, metrics: &Metr
                 batch = delivery_unit.batch,
                 sent_as = local,
                 rows = delivery_unit.rows.len(),
-                bytes = delivery_unit.bytes,
+                bytes = delivery_unit.grant.bytes(),
                 outcome = match &delivered {
                     Err(_) => "failed",
                     Ok((Dispatched::Complete, _)) => "complete",
@@ -603,7 +592,7 @@ fn run(mut destination: Box<dyn Destination>, queue: &Arc<Queue>, metrics: &Metr
             let paced = pacer
                 .as_mut()
                 .filter(|_| in_flight)
-                .map(|p| p.dispatched(delivery_unit.bytes, began));
+                .map(|p| p.dispatched(delivery_unit.grant.bytes(), began));
             match delivered {
                 Err(e) => {
                     note_stall(metrics, id, name, &e, &mut stalled);
@@ -687,7 +676,7 @@ fn run(mut destination: Box<dyn Destination>, queue: &Arc<Queue>, metrics: &Metr
                             // A batch whose rows went in several requests may have a throttle among them under
                             // another failure: the batch was throttled all the same.
                             let throttled = throttled.is_some() || c.throttled;
-                            p.abandoned(queue, paced, paced.bytes.saturating_sub(rest.bytes), throttled);
+                            p.abandoned(queue, paced, paced.bytes.saturating_sub(rest.grant.bytes()), throttled);
                         }
                         // The pacing model answers a throttle, so it takes no backoff of its own: the rows go again
                         // once the wait the service asked for is over.
@@ -853,7 +842,6 @@ fn finish(
             to: delivery_unit.to,
             batch: delivery_unit.batch,
             rows,
-            bytes: delivery_unit.bytes,
             grant: delivery_unit.grant,
             held: Some(Box::new(Held { backoff, why, shown })),
             carried,
@@ -1177,7 +1165,6 @@ impl EgressHandle {
         let delivery_unit = DeliveryUnit {
             to: to.clone(),
             batch,
-            bytes: crate::io::held_bytes(&rows),
             grant: room,
             rows,
             held: None,
@@ -1229,7 +1216,6 @@ mod tests {
             to: crate::runtime::handoff::reports(crate::core::id::SourceId::new(0), Arc::new(Ready::new())).0,
             batch: 0,
             rows,
-            bytes,
             grant,
             held: None,
             carried: Vec::new(),
@@ -1408,6 +1394,28 @@ mod tests {
             room(&queue, 2),
             "acknowledged, its sending's room came back with its rows'"
         );
+    }
+
+    /// The budget is counted in what the delivery units hold of the account, as the pacing model is told: their rows
+    /// and their sending. What the queue reports holding is that same count.
+    #[test]
+    fn a_paced_budget_counts_what_the_delivery_units_hold_with_their_sending() {
+        let mut queue = Queue::new(100, None);
+        queue.sending = Some(Arc::new(|rows: &[OwnedRecord]| 3 * crate::io::held_bytes(rows)));
+        let _ = queue.paced.set(8);
+        queue.set_budget(8);
+        queued(&queue, 2);
+        assert_eq!(
+            queue.held(),
+            8,
+            "the budget counts its 2 bytes of rows and the 6 their sending holds"
+        );
+        assert!(
+            !room(&queue, 1),
+            "2 bytes of rows and their sending fill the budget of 8"
+        );
+        acknowledge(&queue);
+        assert_eq!(queue.held(), 0);
     }
 
     #[test]
