@@ -1009,38 +1009,50 @@ impl Broker {
             .block_on(admin.delete_topics(&[topic], &rdkafka::admin::AdminOptions::new()));
     }
 
-    /// Writes records `0..rows` of `records` to `topic`.
+    /// Writes records `0..rows` of `records` to `topic`, on one thread for each hardware thread, since making the
+    /// records is most of the work. Each thread writes whole partitions, so a partition holds its records in the order
+    /// of their numbers.
     fn seed(&self, topic: &str, rows: u64, records: Records) {
         use rdkafka::producer::{BaseProducer, BaseRecord, Producer};
-        let producer: BaseProducer = rdkafka::ClientConfig::new()
-            .set("bootstrap.servers", &self.brokers)
-            .set("linger.ms", "20")
-            .set("queue.buffering.max.messages", "1000000")
-            .set("compression.type", "zstd")
-            .set("compression.level", ZSTD_LEVEL.to_string())
-            .create()
-            .expect("a Kafka producer");
         let partitions = partitions();
-        for i in 0..rows {
-            let line = (records.line)(i);
-            // Spread evenly, so no partition is left to drain alone at the end.
-            let mut record = BaseRecord::<(), String>::to(topic)
-                .payload(&line)
-                .partition((i % partitions as u64) as i32);
-            loop {
-                match producer.send(record) {
-                    Ok(()) => break,
-                    Err((_, r)) => {
-                        producer.poll(Duration::from_millis(50));
-                        record = r;
+        let writers = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(partitions as usize);
+        std::thread::scope(|scope| {
+            for writer in 0..writers {
+                scope.spawn(move || {
+                    let producer: BaseProducer = rdkafka::ClientConfig::new()
+                        .set("bootstrap.servers", &self.brokers)
+                        .set("linger.ms", "20")
+                        .set("queue.buffering.max.messages", "1000000")
+                        .set("compression.type", "zstd")
+                        .set("compression.level", ZSTD_LEVEL.to_string())
+                        .create()
+                        .expect("a Kafka producer");
+                    // Spread evenly, so no partition is left to drain alone at the end.
+                    let partition_of = |i: u64| (i % partitions as u64) as i32;
+                    for i in (0..rows).filter(|&i| partition_of(i) as usize % writers == writer) {
+                        let line = (records.line)(i);
+                        let mut record = BaseRecord::<(), String>::to(topic)
+                            .payload(&line)
+                            .partition(partition_of(i));
+                        loop {
+                            match producer.send(record) {
+                                Ok(()) => break,
+                                Err((_, r)) => {
+                                    producer.poll(Duration::from_millis(50));
+                                    record = r;
+                                }
+                            }
+                        }
+                        producer.poll(Duration::ZERO);
                     }
-                }
+                    producer
+                        .flush(Duration::from_secs(120))
+                        .expect("the corpus reaches the broker");
+                });
             }
-            producer.poll(Duration::ZERO);
-        }
-        producer
-            .flush(Duration::from_secs(120))
-            .expect("the corpus reaches the broker");
+        });
     }
 
     fn consumer(&self) -> rdkafka::consumer::BaseConsumer {
