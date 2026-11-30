@@ -1,5 +1,5 @@
 //! The metrics source's offline fuzzer. Threads count, start and set series in one registry, the worker's other
-//! process mirrors its own, some writes go through a handle the writer resolved and holds, the heartbeat reads and commits under its named cursor, orphaned threads retire, and
+//! process mirrors its own, the heartbeat reads and commits under its named cursor, orphaned threads retire, and
 //! sources open beside each other and poll with random rows, bytes, buckets and waits. However it goes, each poll that
 //! reads carries what the source owes: each counter's increase since it last read, every gauge's current value,
 //! samples that moved before idle counters, as JSON that reads back as the sample under its author's names, within
@@ -209,8 +209,6 @@ fn every_poll_carries_what_its_source_owes_moved_samples_first_within_its_batch(
             "a counter",
             "a counter of seconds",
             "a counter started",
-            "a counter written through its handle",
-            "a counter of seconds written through its handle",
             "an increase of 0",
             "a gauge",
             "a counter on a gauge's name",
@@ -262,9 +260,6 @@ fn every_poll_carries_what_its_source_owes_moved_samples_first_within_its_batch(
         let mut mirrored: HashMap<MetricKey, MetricValue> = HashMap::new();
         let mut heartbeat = Cursor::new();
         let mut retired: Vec<MetricKey> = Vec::new();
-        // The handles writers hold, as a transform thread holds its plan's.
-        let mut counters: HashMap<MetricKey, Counter> = HashMap::new();
-        let mut float_counters: HashMap<MetricKey, FloatCounter> = HashMap::new();
         let mut readers: Vec<Reader> = Vec::new();
         for round in 0..1 + rng.below(10) {
             if readers.is_empty() || (readers.len() < 3 && rng.chance(4)) {
@@ -320,20 +315,9 @@ fn every_poll_carries_what_its_source_owes_moved_samples_first_within_its_batch(
                             true => 0.0,
                             false => (1 + rng.next_u64() % 1_000_000) as f64 / 1e6,
                         };
-                        if rng.chance(2) {
-                            cov.reach("a counter of seconds written through its handle");
-                            let resolve = || match &handle {
-                                Some(handle) => handle.float_counter(name, &borrowed),
-                                None => registry.float_counter(name, &borrowed),
-                            };
-                            float_counters.entry(key.clone()).or_insert_with(resolve).add(seconds);
-                            // Resolving a handle starts its series.
-                            values.entry(key.clone()).or_insert(MetricValue::FloatCounter(0.0));
-                        } else {
-                            match &handle {
-                                Some(handle) => handle.incr_seconds(name, &borrowed, seconds),
-                                None => registry.incr_seconds(name, &borrowed, seconds),
-                            }
+                        match &handle {
+                            Some(handle) => handle.incr_seconds(name, &borrowed, seconds),
+                            None => registry.incr_seconds(name, &borrowed, seconds),
                         }
                         if seconds == 0.0 {
                             cov.reach("an increase of 0");
@@ -356,19 +340,9 @@ fn every_poll_carries_what_its_source_owes_moved_samples_first_within_its_batch(
                             true => 0,
                             false => 1 + rng.next_u64() % 1000,
                         };
-                        if rng.chance(2) {
-                            cov.reach("a counter written through its handle");
-                            let resolve = || match &handle {
-                                Some(handle) => handle.counter(name, &borrowed),
-                                None => registry.counter(name, &borrowed),
-                            };
-                            counters.entry(key.clone()).or_insert_with(resolve).add(delta);
-                            values.entry(key.clone()).or_insert(MetricValue::Counter(0));
-                        } else {
-                            match &handle {
-                                Some(handle) => handle.incr(name, &borrowed, delta),
-                                None => registry.incr(name, &borrowed, delta),
-                            }
+                        match &handle {
+                            Some(handle) => handle.incr(name, &borrowed, delta),
+                            None => registry.incr(name, &borrowed, delta),
                         }
                         if delta == 0 {
                             cov.reach("an increase of 0");
@@ -501,9 +475,6 @@ fn every_poll_carries_what_its_source_owes_moved_samples_first_within_its_batch(
                 }
                 // The named cursors forget them too; a source's cursor is its own.
                 heartbeat.retain(|k, _| !orphan(k));
-                // A retired thread is gone, and its handles with it.
-                counters.retain(|k, _| !orphan(k));
-                float_counters.retain(|k, _| !orphan(k));
                 for key in gone {
                     values.remove(&key);
                     retired.push(key);

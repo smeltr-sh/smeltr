@@ -18,7 +18,6 @@ use crate::io::{BatchId, OwnedRecord, Source, SourceRecord};
 use crate::memory_bank::{MemoryGrant, TooLarge};
 use crate::metrics::MetricsHandle;
 use crate::plan::config::Answer;
-use crate::plan::exec::PlanMetrics;
 use crate::plan::fields::{Placement, SourceMeta};
 use crate::runtime::commit::CommitTracker;
 use crate::runtime::handoff::{Acks, BlockCause, Handed, Handoff, Ready, Reports};
@@ -565,8 +564,6 @@ pub struct Transform {
     salvage: Vec<Salvage>,
     pub metrics: MetricsHandle,
     pub topology: Arc<CompiledTopology>,
-    /// What this thread records for each plan of `topology` it has run, by source and pipeline.
-    plan_metrics: HashMap<(SourceId, usize), PlanMetrics>,
     /// `topology`'s records as Parquet columns.
     columnar: Columnar,
     destinations: Vec<DestinationTarget>,

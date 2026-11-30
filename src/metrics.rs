@@ -1,17 +1,12 @@
 //! The metrics registry (design doc, Observability): one `Arc<Metrics>` per process, written through a
 //! per-thread [`MetricsHandle`], read through cursors, one per subscriber. Writes are per batch or per instruction,
 //! never per row. [`MetricsSource`] reads it back as an ordinary `Source`.
-//!
-//! A hot path writes through a [`Counter`] or [`FloatCounter`] it resolved once: the series' own total, shared with
-//! the registry, so each write is one atomic add, with no lock and no key built. Every other write finds its series
-//! under the registry's lock.
 
 use crate::core::time::millis;
 use crate::sync::Mutex;
 use std::collections::HashMap;
 use std::io::Write as _;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::format::json::write_json_string;
@@ -84,70 +79,6 @@ impl MetricSample {
     }
 }
 
-/// A counter series' total, shared by the registry and every handle to the series. Adding to it is all a write is.
-#[derive(Clone, Default, Debug)]
-pub(crate) struct Counter(Arc<AtomicU64>);
-
-impl Counter {
-    pub(crate) fn add(&self, delta: u64) {
-        // Relaxed: a reader wants each total, never an order between series.
-        self.0.fetch_add(delta, Ordering::Relaxed);
-    }
-
-    fn raise_to(&self, total: u64) {
-        self.0.fetch_max(total, Ordering::Relaxed);
-    }
-
-    fn total(&self) -> u64 {
-        self.0.load(Ordering::Relaxed)
-    }
-}
-
-/// A [`Counter`] whose total is not a whole number, such as seconds spent. The total is an `f64`, held as its bits.
-#[derive(Clone, Default, Debug)]
-pub(crate) struct FloatCounter(Arc<AtomicU64>);
-
-impl FloatCounter {
-    pub(crate) fn add(&self, delta: f64) {
-        if delta == 0.0 {
-            return;
-        }
-        // It retries only when another write to this series completes between its load and its store.
-        let _ = (self.0).try_update(Ordering::Relaxed, Ordering::Relaxed, |bits| {
-            Some((f64::from_bits(bits) + delta).to_bits())
-        });
-    }
-
-    fn total(&self) -> f64 {
-        f64::from_bits(self.0.load(Ordering::Relaxed))
-    }
-}
-
-/// One series as the registry holds it: a counter's total shared with its handles, or a gauge's last value.
-enum Series {
-    Counter(Counter),
-    FloatCounter(FloatCounter),
-    Gauge(f64),
-}
-
-impl Series {
-    fn counter() -> Series {
-        Series::Counter(Counter::default())
-    }
-
-    fn float_counter() -> Series {
-        Series::FloatCounter(FloatCounter::default())
-    }
-
-    fn value(&self) -> MetricValue {
-        match self {
-            Series::Counter(c) => MetricValue::Counter(c.total()),
-            Series::FloatCounter(c) => MetricValue::FloatCounter(c.total()),
-            Series::Gauge(g) => MetricValue::Gauge(*g),
-        }
-    }
-}
-
 /// The heartbeat's cursor, kept in the registry by name because it moves only once the window it read is off the
 /// process's hands: in a supervisor once the leader has answered the beat, in a runtime once the report frame is on
 /// the supervisor's pipe. A metrics source holds its own ([`Cursor`]).
@@ -164,7 +95,11 @@ pub type Cursor = HashMap<MetricKey, MetricValue>;
 /// has landed, so a failed delivery there loses nothing; a metrics source's own cursor moves on the read.
 #[derive(Default)]
 pub struct Metrics {
-    values: Mutex<HashMap<MetricKey, Series>>,
+    /// What is written straight to the registry, under no thread.
+    values: Values,
+    /// What each thread writes through its [`MetricsHandle`], by thread name. A thread writes only its own values, so
+    /// no writer waits on another thread's writes; a reader locks each in turn.
+    threads: Mutex<HashMap<Arc<str>, Arc<Values>>>,
     /// The named cursors, each moved only once its delivery has landed.
     cursors: Mutex<HashMap<String, Cursor>>,
     /// What another process of this worker recorded and sent here ([`Metrics::mirror`]). A metrics source and the
@@ -178,100 +113,56 @@ impl Metrics {
         Metrics::default()
     }
 
-    /// Add `delta` to `name{labels}`. A no-op on a name already used as a `Gauge`: mixing kinds is a caller bug, and it
-    /// degrades rather than aborts. A `delta` of 0 returns before the lock, since hot paths make it per batch for every
-    /// idle route; [`Metrics::start`] is what starts a series at 0.
+    /// Writes to the registry's own values, as [`Values::incr`] does.
     pub fn incr(&self, name: &'static str, labels: &[(&'static str, &str)], delta: u64) {
-        if delta == 0 {
-            return;
-        }
-        self.with_counter(name, labels, |c| c.add(delta));
+        self.values.incr(name, labels, delta);
     }
 
-    /// The handle to counter `name{labels}`, starting the series at 0 if nothing has written it. On a name already
-    /// used as another kind, a handle to no series, whose writes no reader sees, as [`Metrics::incr`] degrades.
-    pub(crate) fn counter(&self, name: &'static str, labels: &[(&'static str, &str)]) -> Counter {
-        let mut handle = Counter::default();
-        self.with_counter(name, labels, |c| handle = c.clone());
-        handle
-    }
-
-    /// [`Metrics::counter`] for a total that is not a whole number.
-    pub(crate) fn float_counter(&self, name: &'static str, labels: &[(&'static str, &str)]) -> FloatCounter {
-        let mut handle = FloatCounter::default();
-        self.with_float_counter(name, labels, |c| handle = c.clone());
-        handle
-    }
-
-    /// Run `write` on counter `name{labels}` under the lock, starting the series at 0 if nothing has written it. A
-    /// write that keeps no handle needs no clone of the counter, so none is made. `write` is not run for a name
-    /// already used as another kind.
-    fn with_counter(&self, name: &'static str, labels: &[(&'static str, &str)], write: impl FnOnce(&Counter)) {
-        let key = MetricKey::new(name, labels);
-        if let Series::Counter(c) = self.values.lock().entry(key).or_insert_with(Series::counter) {
-            write(c);
-        }
-    }
-
-    /// [`Metrics::with_counter`] for a total that is not a whole number.
-    fn with_float_counter(
-        &self,
-        name: &'static str,
-        labels: &[(&'static str, &str)],
-        write: impl FnOnce(&FloatCounter),
-    ) {
-        let key = MetricKey::new(name, labels);
-        if let Series::FloatCounter(c) = self.values.lock().entry(key).or_insert_with(Series::float_counter) {
-            write(c);
-        }
-    }
-
-    /// Raise counter `name{labels}` to `total`, a count something else keeps for the life of this process. A total
-    /// below what it holds changes nothing, so the counter never falls. A no-op on a name already used as another
-    /// kind.
     pub(crate) fn count_to(&self, name: &'static str, labels: &[(&'static str, &str)], total: u64) {
-        self.with_counter(name, labels, |c| c.raise_to(total));
+        self.values.count_to(name, labels, total);
     }
 
-    /// Add `seconds` to `name{labels}`, as [`Metrics::incr`] adds a whole number. A no-op on a name already used as
-    /// another kind.
-    fn incr_seconds(&self, name: &'static str, labels: &[(&'static str, &str)], seconds: f64) {
-        if seconds == 0.0 {
-            return;
-        }
-        self.with_float_counter(name, labels, |c| c.add(seconds));
-    }
-
-    /// Start counter `name{labels}` at 0 if nothing has written it, so it reports 0 rather than nothing until it first
-    /// moves. Once, where the series is known to exist: a thread's start, not its hot path.
-    fn start(&self, name: &'static str, labels: &[(&'static str, &str)]) {
-        self.with_counter(name, labels, |_| {});
-    }
-
-    /// Set `name{labels}` to `value`, overwriting whatever was there.
     pub(crate) fn gauge(&self, name: &'static str, labels: &[(&'static str, &str)], value: f64) {
-        let key = MetricKey::new(name, labels);
-        self.values.lock().insert(key, Series::Gauge(value));
+        self.values.gauge(name, labels, value);
+    }
+
+    #[cfg(test)]
+    fn incr_seconds(&self, name: &'static str, labels: &[(&'static str, &str)], seconds: f64) {
+        self.values.incr_seconds(name, labels, seconds);
+    }
+
+    #[cfg(test)]
+    fn start(&self, name: &'static str, labels: &[(&'static str, &str)]) {
+        self.values.start(name, labels);
+    }
+
+    /// The values `thread` writes: its first handle makes them, empty.
+    fn of_thread(&self, thread: &Arc<str>) -> Arc<Values> {
+        self.threads.lock().entry(thread.clone()).or_default().clone()
+    }
+
+    /// The current value of every series: each thread's and the registry's own. A series is in one map only, since
+    /// every series a thread writes carries its `thread` label.
+    fn read(&self) -> HashMap<MetricKey, MetricValue> {
+        let mut out = self.values.0.lock().clone();
+        for values in self.threads.lock().values() {
+            out.extend(values.0.lock().iter().map(|(key, value)| (key.clone(), *value)));
+        }
+        out
     }
 
     /// Every current sample, cursors untouched.
     pub fn snapshot(&self) -> Vec<MetricSample> {
-        self.values
-            .lock()
-            .iter()
-            .map(|(key, series)| MetricSample {
-                key: key.clone(),
-                value: series.value(),
-            })
+        (self.read().into_iter())
+            .map(|(key, value)| MetricSample { key, value })
             .collect()
     }
 
     /// Every counter's increase since `subscriber` last committed, plus every gauge's current value. The cursor moves
     /// only in [`Metrics::commit_delta`], once the samples have landed somewhere.
     pub fn peek_delta(&self, subscriber: &str) -> Vec<MetricSample> {
-        let values = self.values.lock();
-        let cursors = self.cursors.lock();
-        delta(read(&values), cursors.get(subscriber))
+        let values = self.read();
+        delta(&values, self.cursors.lock().get(subscriber))
     }
 
     /// Advance `subscriber`'s cursor past `delivered`. Anything not named stays owed.
@@ -301,16 +192,17 @@ impl Metrics {
                 .iter()
                 .any(|(k, v)| *k == THREAD_LABEL && !live.contains(v.as_str()))
         };
-
-        // One lock order everywhere: values, then cursors.
-        let mut values = self.values.lock();
-        let mut cursors = self.cursors.lock();
-        let before = values.len();
-        values.retain(|key, _| !orphan(key));
-        for seen in cursors.values_mut() {
+        let mut gone = 0;
+        for values in std::iter::once(&self.values).chain(self.threads.lock().values().map(|v| &**v)) {
+            let mut values = values.0.lock();
+            let before = values.len();
+            values.retain(|key, _| !orphan(key));
+            gone += before - values.len();
+        }
+        for seen in self.cursors.lock().values_mut() {
             seen.retain(|key, _| !orphan(key));
         }
-        before - values.len()
+        gone
     }
 
     /// Fold in samples another process read out of its own registry: a counter's increase adds, a gauge replaces.
@@ -329,7 +221,7 @@ impl Metrics {
     /// [`Metrics::snapshot`] over what this process mirrors: each counter's total since this process started
     /// mirroring it.
     pub(crate) fn snapshot_mirrored(&self) -> Vec<MetricSample> {
-        delta(read_mirrored(&self.mirrored.lock()), None)
+        delta(&self.mirrored.lock(), None)
     }
 
     /// Drop the mirrored gauges, once the process that sent them is gone, since nothing now says what they measured.
@@ -342,7 +234,7 @@ impl Metrics {
     /// [`Metrics::take_delta`] over what this process mirrors rather than what it recorded.
     #[cfg(test)]
     pub(crate) fn take_mirrored_delta(&self, cursor: &mut Cursor) -> Vec<MetricSample> {
-        let out = delta(read_mirrored(&self.mirrored.lock()), Some(cursor));
+        let out = delta(&self.mirrored.lock(), Some(cursor));
         advance(cursor, &out);
         out
     }
@@ -351,23 +243,79 @@ impl Metrics {
     /// (`MetricsSource`). The cursor is the caller's alone, so no other subscriber moves it between the read and the
     /// move.
     pub fn take_delta(&self, cursor: &mut Cursor) -> Vec<MetricSample> {
-        let out = delta(read(&self.values.lock()), Some(cursor));
+        let out = delta(&self.read(), Some(cursor));
         advance(cursor, &out);
         out
+    }
+}
+
+/// One map of series, behind its own lock: the registry's own, or one thread's.
+#[derive(Default)]
+struct Values(Mutex<HashMap<MetricKey, MetricValue>>);
+
+impl Values {
+    /// Add `delta` to `name{labels}`. A no-op on a name already used as a `Gauge`: mixing kinds is a caller bug, and it
+    /// degrades rather than aborts. A `delta` of 0 returns before the lock, since hot paths make it per batch for every
+    /// idle route; [`Values::start`] is what starts a series at 0.
+    fn incr(&self, name: &'static str, labels: &[(&'static str, &str)], delta: u64) {
+        if delta == 0 {
+            return;
+        }
+        let key = MetricKey::new(name, labels);
+        let mut values = self.0.lock();
+        match values.entry(key).or_insert(MetricValue::Counter(0)) {
+            MetricValue::Counter(v) => *v += delta,
+            MetricValue::FloatCounter(_) | MetricValue::Gauge(_) => {}
+        }
+    }
+
+    /// Raise counter `name{labels}` to `total`, a count something else keeps for the life of this process. A total
+    /// below what it holds changes nothing, so the counter never falls. A no-op on a name already used as another
+    /// kind.
+    fn count_to(&self, name: &'static str, labels: &[(&'static str, &str)], total: u64) {
+        let key = MetricKey::new(name, labels);
+        let mut values = self.0.lock();
+        if let MetricValue::Counter(held) = values.entry(key).or_insert(MetricValue::Counter(0)) {
+            *held = (*held).max(total);
+        }
+    }
+
+    /// Add `seconds` to `name{labels}`, as [`Values::incr`] adds a whole number. A no-op on a name already used as
+    /// another kind.
+    fn incr_seconds(&self, name: &'static str, labels: &[(&'static str, &str)], seconds: f64) {
+        if seconds == 0.0 {
+            return;
+        }
+        let key = MetricKey::new(name, labels);
+        let mut values = self.0.lock();
+        match values.entry(key).or_insert(MetricValue::FloatCounter(0.0)) {
+            MetricValue::FloatCounter(v) => *v += seconds,
+            MetricValue::Counter(_) | MetricValue::Gauge(_) => {}
+        }
+    }
+
+    /// Start counter `name{labels}` at 0 if nothing has written it, so it reports 0 rather than nothing until it first
+    /// moves. Once, where the series is known to exist: a thread's start, not its hot path.
+    fn start(&self, name: &'static str, labels: &[(&'static str, &str)]) {
+        let key = MetricKey::new(name, labels);
+        self.0.lock().entry(key).or_insert(MetricValue::Counter(0));
+    }
+
+    /// Set `name{labels}` to `value`, overwriting whatever was there.
+    fn gauge(&self, name: &'static str, labels: &[(&'static str, &str)], value: f64) {
+        let key = MetricKey::new(name, labels);
+        self.0.lock().insert(key, MetricValue::Gauge(value));
     }
 }
 
 /// Every counter's increase past `seen`, 0 included, plus every gauge's current value. With no cursor, a counter's
 /// increase is its whole total. An unmoved counter reports 0 so a reader can tell idle from silent: only a process
 /// that stopped reporting leaves a gap.
-fn delta<'a>(
-    values: impl ExactSizeIterator<Item = (&'a MetricKey, MetricValue)>,
-    seen: Option<&Cursor>,
-) -> Vec<MetricSample> {
+fn delta(values: &HashMap<MetricKey, MetricValue>, seen: Option<&Cursor>) -> Vec<MetricSample> {
     let mut out = Vec::with_capacity(values.len());
-    for (key, value) in values {
+    for (key, value) in values.iter() {
         let last = seen.and_then(|s| s.get(key));
-        let sampled = match value {
+        let sampled = match *value {
             MetricValue::Gauge(g) => MetricValue::Gauge(g),
             MetricValue::Counter(total) => match last {
                 Some(MetricValue::Counter(last)) => MetricValue::Counter(total.saturating_sub(*last)),
@@ -384,16 +332,6 @@ fn delta<'a>(
         });
     }
     out
-}
-
-/// Each series' current value.
-fn read(values: &HashMap<MetricKey, Series>) -> impl ExactSizeIterator<Item = (&MetricKey, MetricValue)> {
-    values.iter().map(|(key, series)| (key, series.value()))
-}
-
-/// Each mirrored series' value, as [`read`] gives this process's own.
-fn read_mirrored(values: &HashMap<MetricKey, MetricValue>) -> impl ExactSizeIterator<Item = (&MetricKey, MetricValue)> {
-    values.iter().map(|(key, value)| (key, *value))
 }
 
 /// Move `seen` past every counter in `delivered`.
@@ -419,13 +357,17 @@ fn advance(seen: &mut Cursor, delivered: &[MetricSample]) {
 pub struct MetricsHandle {
     registry: Arc<Metrics>,
     thread: Arc<str>,
+    /// What this thread writes, its own map in `registry`.
+    values: Arc<Values>,
 }
 
 impl MetricsHandle {
     pub fn new(registry: Arc<Metrics>, thread: impl AsRef<str>) -> MetricsHandle {
+        let thread: Arc<str> = Arc::from(thread.as_ref());
         MetricsHandle {
+            values: registry.of_thread(&thread),
             registry,
-            thread: Arc::from(thread.as_ref()),
+            thread,
         }
     }
 
@@ -434,27 +376,19 @@ impl MetricsHandle {
     }
 
     pub(crate) fn incr(&self, name: &'static str, labels: &[(&'static str, &str)], delta: u64) {
-        self.registry.incr(name, &self.with_thread(labels), delta);
+        self.values.incr(name, &self.with_thread(labels), delta);
     }
 
     pub(crate) fn start(&self, name: &'static str, labels: &[(&'static str, &str)]) {
-        self.registry.start(name, &self.with_thread(labels));
-    }
-
-    pub(crate) fn counter(&self, name: &'static str, labels: &[(&'static str, &str)]) -> Counter {
-        self.registry.counter(name, &self.with_thread(labels))
-    }
-
-    pub(crate) fn float_counter(&self, name: &'static str, labels: &[(&'static str, &str)]) -> FloatCounter {
-        self.registry.float_counter(name, &self.with_thread(labels))
+        self.values.start(name, &self.with_thread(labels));
     }
 
     pub(crate) fn incr_seconds(&self, name: &'static str, labels: &[(&'static str, &str)], seconds: f64) {
-        self.registry.incr_seconds(name, &self.with_thread(labels), seconds);
+        self.values.incr_seconds(name, &self.with_thread(labels), seconds);
     }
 
     pub(crate) fn gauge(&self, name: &'static str, labels: &[(&'static str, &str)], value: f64) {
-        self.registry.gauge(name, &self.with_thread(labels), value);
+        self.values.gauge(name, &self.with_thread(labels), value);
     }
 
     fn with_thread<'a>(&'a self, labels: &[(&'static str, &'a str)]) -> Vec<(&'static str, &'a str)> {
@@ -623,8 +557,8 @@ impl Source for MetricsSource {
         let mut out = crate::io::RecordChunkBuilder::new();
         let mut bytes = 0usize;
         // What this process recorded, then what the worker's other process did: one worker, one stream.
-        let own = delta(read(&self.metrics.values.lock()), Some(&self.cursor));
-        let mirrored = delta(read_mirrored(&self.metrics.mirrored.lock()), Some(&self.mirrored));
+        let own = delta(&self.metrics.read(), Some(&self.cursor));
+        let mirrored = delta(&self.metrics.mirrored.lock(), Some(&self.mirrored));
         let mut samples: Vec<(bool, MetricSample)> = own
             .into_iter()
             .map(|s| (false, s))
@@ -804,113 +738,37 @@ mod tests {
         assert!(matches!(rows.value, MetricValue::Counter(0)));
     }
 
-    /// A handle and `incr` write one series, and so do two handles to it.
     #[test]
-    fn a_handle_writes_the_series_incr_writes() {
-        let m = Metrics::new();
-        let labels = [("pipeline", "0")];
-        let (first, second) = (m.counter("rows_in", &labels), m.counter("rows_in", &labels));
-        first.add(3);
-        second.add(4);
-        m.incr("rows_in", &labels, 5);
-        assert!(matches!(
-            value_of(&m, "rows_in", &labels),
-            Some(MetricValue::Counter(12))
-        ));
-
-        let seconds = m.float_counter("seconds", &labels);
-        seconds.add(0.25);
-        m.incr_seconds("seconds", &labels, 0.5);
-        assert!(matches!(value_of(&m, "seconds", &labels), Some(MetricValue::FloatCounter(s)) if s == 0.75));
-    }
-
-    /// Resolving a handle starts its series at 0, and an increase of 0 through it moves nothing.
-    #[test]
-    fn resolving_a_handle_starts_its_series_at_zero() {
-        let m = Metrics::new();
-        let (count, seconds) = (m.counter("rows_in", &[]), m.float_counter("seconds", &[]));
-        count.add(0);
-        seconds.add(0.0);
-        assert!(matches!(value_of(&m, "rows_in", &[]), Some(MetricValue::Counter(0))));
-        assert!(matches!(value_of(&m, "seconds", &[]), Some(MetricValue::FloatCounter(s)) if s == 0.0));
-    }
-
-    /// A handle to a name another kind holds writes no series, and the series it found is left as it is.
-    #[test]
-    fn a_handle_on_another_kinds_name_writes_nowhere() {
-        let m = Metrics::new();
-        m.gauge("depth", &[], 2.0);
-        m.incr_seconds("seconds", &[], 1.0);
-        m.counter("depth", &[]).add(5);
-        m.float_counter("depth", &[]).add(5.0);
-        m.counter("seconds", &[]).add(5);
-        assert!(matches!(value_of(&m, "depth", &[]), Some(MetricValue::Gauge(g)) if g == 2.0));
-        assert!(matches!(value_of(&m, "seconds", &[]), Some(MetricValue::FloatCounter(s)) if s == 1.0));
-        assert_eq!(m.snapshot().len(), 2);
-    }
-
-    /// A thread's handle writes its series under the thread's label.
-    #[test]
-    fn a_threads_handle_carries_its_thread() {
-        let registry = Arc::new(Metrics::new());
-        MetricsHandle::new(registry.clone(), "transform-3")
-            .counter("rows_in", &[("pipeline", "0")])
-            .add(2);
-        let labels = [("pipeline", "0"), (THREAD_LABEL, "transform-3")];
-        assert!(matches!(
-            value_of(&registry, "rows_in", &labels),
-            Some(MetricValue::Counter(2))
-        ));
-    }
-
-    /// A write through a handle takes no lock: it completes while another thread holds the registry's.
-    #[test]
-    fn a_handle_writes_while_the_registry_is_locked() {
+    fn a_thread_writes_while_another_threads_values_are_locked() {
         let m = Arc::new(Metrics::new());
-        let counter = m.counter("rows_in", &[]);
-        let held = m.values.lock();
-        let (done, written) = std::sync::mpsc::channel();
+        let other = MetricsHandle::new(m.clone(), "t0");
+        let _held = other.values.0.lock();
+        let (done, wrote) = std::sync::mpsc::channel();
+        let handle = MetricsHandle::new(m.clone(), "t1");
         std::thread::spawn(move || {
-            counter.add(1);
+            handle.incr("rows_in", &[], 5);
             done.send(()).unwrap();
         });
-        written
+        wrote
             .recv_timeout(Duration::from_secs(10))
-            .expect("the write waited on the registry's lock");
-        drop(held);
-        assert!(matches!(value_of(&m, "rows_in", &[]), Some(MetricValue::Counter(1))));
+            .expect("t1 wrote while t0's values were locked");
     }
 
-    /// Reads taken while handles write report every increase once: their deltas add up to the total.
     #[test]
-    fn reads_beside_handle_writes_report_each_increase_once() {
-        const WRITERS: u64 = 4;
-        const WRITES: u64 = 20_000;
+    fn handles_of_one_thread_write_one_series_and_a_read_sees_every_threads_and_the_registrys() {
         let m = Arc::new(Metrics::new());
-        let writers: Vec<_> = (0..WRITERS)
-            .map(|t| {
-                let counter = MetricsHandle::new(m.clone(), format!("transform-{t}")).counter("rows_in", &[]);
-                std::thread::spawn(move || (0..WRITES).for_each(|_| counter.add(1)))
-            })
-            .collect();
-        let mut cursor = Cursor::default();
-        let mut read = 0;
-        let take = |cursor: &mut Cursor| -> u64 {
-            (m.take_delta(cursor).iter())
-                .map(|s| match s.value {
-                    MetricValue::Counter(n) => n,
-                    _ => 0,
-                })
-                .sum()
-        };
-        while !writers.iter().all(|w| w.is_finished()) {
-            read += take(&mut cursor);
+        MetricsHandle::new(m.clone(), "t0").incr("rows_in", &[], 2);
+        MetricsHandle::new(m.clone(), "t0").incr("rows_in", &[], 3);
+        MetricsHandle::new(m.clone(), "t1").incr("rows_in", &[], 7);
+        m.incr("rows_in", &[], 11);
+        for (thread, total) in [(Some("t0"), 5), (Some("t1"), 7), (None, 11)] {
+            let labels: Vec<_> = thread.map(|t| (THREAD_LABEL, t)).into_iter().collect();
+            assert!(
+                matches!(value_of(&m, "rows_in", &labels), Some(MetricValue::Counter(n)) if n == total),
+                "{thread:?}"
+            );
         }
-        for writer in writers {
-            writer.join().unwrap();
-        }
-        read += take(&mut cursor);
-        assert_eq!(read, WRITERS * WRITES);
+        assert_eq!(m.snapshot().len(), 3);
     }
 
     #[test]

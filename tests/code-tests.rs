@@ -14,7 +14,7 @@ use smeltr::core::id::FunctionId;
 use smeltr::metrics::{MetricValue, Metrics, MetricsHandle};
 use smeltr::plan::compile::{Op, Plan, compile};
 use smeltr::plan::config::{DeclaredField, FunctionKind, ParserKind, PipelineConfig, Step, TimeSource};
-use smeltr::plan::exec::{DEFAULT_LOOP_BUDGET, PlanMetrics, run_scoped};
+use smeltr::plan::exec::{DEFAULT_LOOP_BUDGET, run_scoped};
 use smeltr::plan::output::run_to_json_marked;
 use std::time::Instant;
 
@@ -175,8 +175,7 @@ fn run_scoped_on(plan: &Plan, docs: &[&str], metrics: Option<&MetricsHandle>) ->
     bits::fill_valid(live.bool_mut().unwrap().values, docs.len());
     {
         let mut ctx = Ctx::new(&mut pool, &mut errors);
-        let metrics = metrics.map(|m| PlanMetrics::of(plan, m));
-        run_scoped(plan, &mut batch, live, &mut ctx, metrics.as_ref());
+        run_scoped(plan, &mut batch, live, &mut ctx, metrics);
     }
     batch.reclaim(&mut pool);
     errors
