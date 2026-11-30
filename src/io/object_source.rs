@@ -7,9 +7,9 @@
 //!                  └──── extended while held ◄──── deleted once every object is committed ◄─┘
 //! ```
 //!
-//! Each read of an object is its own partition, numbered by this source, and a record's offset is its place in the
-//! object. An object is finished once it is read to the end and every batch holding its records is done, whatever the
-//! others do (`io::pending`, each on its own). The cloud is the [`Queue`]'s business and the bucket's store's;
+//! Each read of an object is its own partition, and a record's offset is its place in the object (`io::reads`). An
+//! object is finished once it is read to the end and every batch holding its records is done, whatever the others do
+//! (each on its own). The cloud is the [`Queue`]'s business and the bucket's store's;
 //! everything here holds for every cloud.
 
 use crate::sync::{Condvar, Mutex, MutexGuard};
@@ -28,7 +28,7 @@ use crate::io::avro;
 use crate::io::avro::SchemaId;
 use crate::io::avro::container::Container;
 use crate::io::framing::{Framed, Framer, Framing, unreadable};
-use crate::io::pending::Pending;
+use crate::io::reads::Reads;
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{AfterCommit, ListPlace, ObjectQueue, ObjectSourceConfig, Tls};
 use crate::io::{
@@ -329,17 +329,8 @@ struct Held {
     open: usize,
 }
 
-/// One read of one object, until it is finished.
-struct ReadOf {
-    message: u64,
-    topic: Arc<str>,
-    /// Records handed out so far.
-    records: i64,
-}
-
 /// The object being read now.
 struct Current {
-    partition: i32,
     fetched: Fetched,
     /// The rows of the chunk its fetch sent last.
     rows: Option<ChunkRows>,
@@ -398,10 +389,9 @@ pub struct ObjectSource {
     /// nothing ready for the reader, and falls by one if its fetch had to wait for the reader.
     ahead_target: usize,
     current: Option<Current>,
-    /// Each object being read, by its partition, finished once read to the end and every batch holding its records is
-    /// done, whatever the others do.
-    pending: Pending<i32, ReadOf>,
-    next_partition: i32,
+    /// Each object being read, finished once read to the end and every batch holding its records is done, whatever
+    /// the others do. It carries its message.
+    reads: Reads<u64>,
     /// Handles of finished messages a delete has not yet taken.
     finished: Vec<String>,
     blocked: bool,
@@ -463,8 +453,7 @@ impl ObjectSource {
             account: sources.open(usize::try_from(reading(reserved_record)).unwrap_or(usize::MAX)),
             ahead_target: 1,
             current: None,
-            pending: Pending::default(),
-            next_partition: 0,
+            reads: Reads::each_on_its_own(),
             finished: Vec::new(),
             blocked: false,
             unreadable: 0,
@@ -623,26 +612,14 @@ impl ObjectSource {
                 continue;
             }
             fetched.shared.make_current();
-            let partition = fetched.partition;
-            self.pending.open(
-                partition,
-                ReadOf {
-                    message,
-                    topic: Arc::from(format!("{}/{}", object.bucket, object.key)),
-                    records: 0,
-                },
-            );
-            self.current = Some(Current {
-                partition,
-                fetched,
-                rows: None,
-            });
+            (self.reads).open(Arc::from(format!("{}/{}", object.bucket, object.key)), message);
+            self.current = Some(Current { fetched, rows: None });
             return true;
         }
         false
     }
 
-    /// Starts fetching `object` on a thread of its own, which also cuts it into records, as the next partition.
+    /// Starts fetching `object` on a thread of its own, which also cuts it into records.
     fn start_fetch(&mut self, object: &ObjectRef) -> Result<Fetched, String> {
         let store = match self.built.get(&object.bucket) {
             Some(store) => store.clone(),
@@ -653,8 +630,6 @@ impl ObjectSource {
             }
         };
         let path = Path::parse(&object.key).map_err(|e| format!("the key is no path the store can read: {e}"))?;
-        let partition = self.next_partition;
-        self.next_partition = self.next_partition.wrapping_add(1);
         let longest = longest_record(self.account.largest() as u64);
         let cutting = match &mut self.avro {
             Some(next) => {
@@ -674,11 +649,7 @@ impl ObjectSource {
             .name("object-source-fetch".to_string())
             .spawn(move || fetch(store, runtime, path, version, cutting, &tx, counted))
             .map_err(|e| format!("could not start its fetch: {e}"))?;
-        Ok(Fetched {
-            blocks,
-            shared,
-            partition,
-        })
+        Ok(Fetched { blocks, shared })
     }
 
     /// Reports `bucket/key` unreadable and lets its message go back to the queue: no longer extended, never deleted.
@@ -697,14 +668,14 @@ impl ObjectSource {
 
     /// Ends `current`: read to the end, so finished once every batch holding its records is done.
     fn end_current(&mut self) {
-        let partition = self.current.take().expect("a current object").partition;
-        self.pending.end(partition);
+        self.current = None;
+        self.reads.end();
         self.settle();
     }
 
     /// Drops each finished object's read, and finishes its message if that was its last open object.
     fn settle(&mut self) {
-        for (_, ReadOf { message, .. }) in self.pending.take_each() {
+        for message in self.reads.take() {
             let mut held = self.held.lock();
             if let Some(h) = held.get_mut(&message) {
                 h.open -= 1;
@@ -855,29 +826,24 @@ impl Source for ObjectSource {
                     if !records.is_empty() && bytes + size > max_bytes {
                         break;
                     }
-                    self.pending.hold(batch, current.partition);
-                    let read = (self.pending)
-                        .get_mut(current.partition)
-                        .expect("a read per current object");
+                    let (offset, partition, topic) = self.reads.hand_out(batch);
                     let (chunk, row) = rows.take();
                     records.push(SourceRecord {
                         chunk,
                         row,
-                        offset: read.records,
-                        partition: current.partition,
-                        topic: read.topic.clone(),
+                        offset,
+                        partition,
+                        topic,
                         headers: None,
                     });
-                    read.records += 1;
                     bytes += size;
                 }
                 Ok(false) => self.end_current(),
                 Err(why) => {
-                    let partition = self.current.take().expect("current").partition;
-                    let read = self.pending.remove(partition).expect("a read per current object");
-                    let (bucket, key) = read.topic.split_once('/').unwrap_or((&read.topic, ""));
-                    let (bucket, key) = (bucket.to_string(), key.to_string());
-                    self.give_up(read.message, &bucket, &key, &why);
+                    self.current = None;
+                    let (topic, message) = self.reads.remove_newest();
+                    let (bucket, key) = topic.split_once('/').unwrap_or((&topic, ""));
+                    self.give_up(message, bucket, key, &why);
                 }
             }
         }
@@ -885,9 +851,7 @@ impl Source for ObjectSource {
     }
 
     fn commit(&mut self, done: &[BatchId]) -> Result<(), IoError> {
-        for &batch in done {
-            self.pending.done(batch);
-        }
+        self.reads.commit(done);
         self.settle();
         self.tend();
         Ok(())
@@ -1440,8 +1404,6 @@ impl Shared {
 struct Fetched {
     blocks: Receiver<Result<Fetch, String>>,
     shared: Arc<Shared>,
-    /// The partition its records are read as.
-    partition: i32,
 }
 
 impl Fetched {

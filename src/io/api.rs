@@ -407,7 +407,7 @@ impl<A: Api, F: Fetch> Poller<A, F> {
             poll_end: None,
             pacer: Pacer::new("API"),
             current: None,
-            reads: Reads::default(),
+            reads: Reads::in_order(),
             cursor: None,
             progress: None,
             blocked: false,

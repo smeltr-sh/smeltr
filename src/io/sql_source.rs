@@ -459,7 +459,7 @@ impl<D: Driver + 'static> SqlSource<D> {
             finding_from: false,
             ledger: HashMap::new(),
             pending: None,
-            reads: Reads::default(),
+            reads: Reads::in_order(),
             progress: None,
             next_poll: Instant::now(),
             blocked: false,
