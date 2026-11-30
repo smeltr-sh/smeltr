@@ -207,7 +207,7 @@
             "prs": [1139]
           },
           {
-            "text": "A Kafka destination keeps more of its batches in flight and collects their delivery reports together. On our Suricata pipeline from Kafka to Kafka, on two c8i.4xlarge machines (16 hardware threads each), it delivers 502,000 records a second.",
+            "text": "A Kafka destination keeps more of its batches in flight. On our Suricata pipeline from Kafka to Kafka, with smeltr given 16 hardware threads, it delivers 34% more records a second than before.",
             "prs": [1157]
           }
         ]
