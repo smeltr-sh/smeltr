@@ -638,8 +638,8 @@ fn rows() -> u64 {
 /// hot paths as they run.
 const WARM_SECS: u64 = 20;
 
-/// The zstd level of every Kafka producer: the seeded input, the ceiling and each engine's Kafka destination. 3 is
-/// the Java clients' own level, which Logstash's and NiFi's Kafka outputs cannot change.
+/// The zstd level of every Kafka producer: the seeded input, the ceiling and each engine's Kafka destination. 3 is the
+/// Kafka Java client's default, and Logstash's Kafka output has no setting that changes it.
 const ZSTD_LEVEL: u8 = 3;
 
 /// Seconds an engine keeps adding to an object before it writes it: smeltr's file interval, Vector's batch timeout.
