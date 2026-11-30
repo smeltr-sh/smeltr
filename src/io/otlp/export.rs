@@ -432,7 +432,8 @@ pub(crate) fn open(
     use crate::io::{http, http_post};
     let credentials = http::credential_headers("otlp destination", &c.http.credentials, secrets)?;
     let config = http::agent_config(d.tls.as_ref(), secrets)?;
-    let make = || http_post::transport_as(&c.http, super::Encoding::Protobuf.content_type(), &credentials, &config);
+    let made = c.http.clone();
+    let make = move || http_post::transport_as(&made, super::Encoding::Protobuf.content_type(), &credentials, &config);
     let protocol = Otlp::new(c).with_unwritten(Unwritten::new(metrics.clone(), d.id, &d.name));
     Ok(Box::new(http_post::destination_of(protocol, &c.http, d, make, metrics)))
 }

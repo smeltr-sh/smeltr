@@ -473,3 +473,20 @@ fn a_batch_waiting_on_one_sender_completes_once_after_its_last_request() {
     assert_eq!(done[0].rejections.iter().map(|r| r.doc).collect::<Vec<_>>(), vec![0, 2]);
     assert!(pool.poll().unwrap().is_empty());
 }
+
+/// A sender is made when it is first spawned, so a pool that never needs more than it starts with makes no more.
+#[test]
+fn a_sender_is_made_only_when_it_is_spawned() {
+    let made = Arc::new(AtomicUsize::new(0));
+    let counted = made.clone();
+    let pool = Pool::made(
+        64,
+        move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Failing(false)
+        },
+        2,
+    );
+    assert_eq!(made.load(Ordering::SeqCst), 2, "the two it starts with");
+    assert_eq!(pool.spawned(), 2);
+}

@@ -463,8 +463,9 @@ fn settle(json: &str, secrets: &HeldSecrets, taken: Option<&Taken>) -> Result<Re
     // Built as a worker builds it, though never asked to connect: the bundle's host is no store.
     let _ = transport(c, &credentials, &agent);
     let sent = Sent::default();
-    let store = || Lands {
-        sent: Arc::clone(&sent),
+    let landed = Arc::clone(&sent);
+    let store = move || Lands {
+        sent: Arc::clone(&landed),
     };
     let mut d = HttpDestinationBuilder::new(RemoteWrite::new(c))
         .with_max_request_bytes(c.max_request_bytes)

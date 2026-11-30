@@ -320,26 +320,51 @@ impl<P: Protocol> HttpDestinationBuilder<P> {
         self
     }
 
-    /// [`HttpDestinationBuilder::with_senders`] with `io::settings::MAX_SENDERS` senders, each `make()`'s.
-    pub fn with_senders_from<T: Transport>(self, make: impl Fn() -> T, start: usize) -> HttpDestination<P, T> {
-        self.with_senders((0..crate::io::settings::MAX_SENDERS).map(|_| make()).collect(), start)
+    /// The destination, delivering through up to `io::settings::MAX_SENDERS` senders, each over a transport `make`
+    /// makes when the sender is first spawned. `start` is where the loop begins.
+    pub fn with_senders_from<T: Transport + 'static>(
+        self,
+        make: impl FnMut() -> T + Send + 'static,
+        start: usize,
+    ) -> HttpDestination<P, T> {
+        self.with_senders_made(crate::io::settings::MAX_SENDERS, make, start)
     }
 
     /// The destination, delivering through `senders`, at least one. One connection per sender, so `senders.len()`
     /// is the most that can ever be outstanding; `start` is where the loop begins.
-    pub fn with_senders<T: Transport>(self, senders: Vec<T>, start: usize) -> HttpDestination<P, T> {
-        let pool = Pool::new(
-            senders
-                .into_iter()
-                .map(|transport| HttpSender {
-                    protocol: self.protocol.clone(),
-                    transport,
-                    stall_after: self.stall_after,
-                    throttle: self.throttle.clone(),
-                    subject: self.subject.clone(),
-                    said: self.said.clone(),
-                })
-                .collect(),
+    pub fn with_senders<T: Transport + 'static>(self, senders: Vec<T>, start: usize) -> HttpDestination<P, T> {
+        let most = senders.len();
+        let mut senders = senders.into_iter();
+        self.with_senders_made(
+            most,
+            move || senders.next().expect("no more are made than there are senders"),
+            start,
+        )
+    }
+
+    fn with_senders_made<T: Transport + 'static>(
+        self,
+        most: usize,
+        mut make: impl FnMut() -> T + Send + 'static,
+        start: usize,
+    ) -> HttpDestination<P, T> {
+        let (protocol, stall_after, throttle, subject, said) = (
+            self.protocol.clone(),
+            self.stall_after,
+            self.throttle.clone(),
+            self.subject.clone(),
+            self.said.clone(),
+        );
+        let pool = Pool::made(
+            most,
+            move || HttpSender {
+                protocol: protocol.clone(),
+                transport: make(),
+                stall_after,
+                throttle: throttle.clone(),
+                subject: subject.clone(),
+                said: said.clone(),
+            },
             start,
         );
         HttpDestination {

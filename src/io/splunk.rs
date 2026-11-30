@@ -100,7 +100,8 @@ pub(crate) fn open(
     let config = super::http::agent_config(d.tls.as_ref(), secrets)?;
     // One transport per sender, as Elasticsearch's, and each with its own channel: Splunk tracks
     // acknowledgements per channel.
-    let make = || transport(c, &token, &config);
+    let made = c.clone();
+    let make = move || transport(&made, &token, &config);
     Ok(Box::new(
         super::http::HttpDestinationBuilder::new(Hec::new(c))
             .with_subject(&d.name)

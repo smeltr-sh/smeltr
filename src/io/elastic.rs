@@ -278,7 +278,7 @@ impl Elastic {
 impl Protocol for Elastic {
     type Item = PendingDoc;
 
-    const COPIES: usize = 4;
+    const COPIES: usize = 3;
 
     fn name(&self) -> &'static str {
         "elasticsearch"
@@ -404,11 +404,12 @@ pub(crate) fn open(
     let protocol = Elastic::new(c.default_index.clone())
         .with_action(c.action)
         .with_unwritten(Unwritten::new(metrics.clone(), d.id, name));
-    let make = || transport(&c.address.url, auth.clone(), &config).compressing(c.gzip);
+    let (url, gzip, made_auth, made_config) = (c.address.url.clone(), c.gzip, auth.clone(), config.clone());
+    let make = move || transport(&url, made_auth.clone(), &made_config).compressing(gzip);
     Ok(match &c.sniff {
         Some(sniff) => {
             let nodes = Nodes::new(&c.address.url, sniff, auth.clone(), &config, name.to_string());
-            sending(|| Sniffing::new(nodes.clone(), make()), protocol, c, d, metrics)
+            sending(move || Sniffing::new(nodes.clone(), make()), protocol, c, d, metrics)
         }
         None => sending(make, protocol, c, d, metrics),
     })
@@ -416,10 +417,9 @@ pub(crate) fn open(
 
 /// The destination speaking `protocol` over the transports `make` makes, each with its own connection: one for the
 /// requests it posts on its own thread, and one for each sender, up to `io::settings::MAX_SENDERS`. Delivery starts
-/// with `in_flight` senders; the rest are parked until it earns them. Building one does no I/O, so an unearned sender
-/// costs no thread and no connection.
+/// with `in_flight` senders; each other is made only when delivery earns it, so an unearned sender holds nothing.
 fn sending<T: Transport + 'static>(
-    make: impl Fn() -> T,
+    make: impl FnMut() -> T + Send + 'static,
     protocol: Elastic,
     c: &ElasticDestinationConfig,
     d: &DestinationConfig,
