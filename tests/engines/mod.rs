@@ -608,6 +608,11 @@ fn threads_per_core() -> usize {
 
 /// The online CPUs of each physical core, its hyperthreads together. A row gives an engine whole cores, so every
 /// engine has the same hyperthreads, and none shares a core with the harness.
+/// Every online hardware thread. The harness's setup runs on all of them, since no engine is running during setup.
+fn every_cpu() -> Vec<usize> {
+    cpu_list(&std::fs::read_to_string("/sys/devices/system/cpu/online").expect("online CPUs"))
+}
+
 fn cores_by_cpu() -> Vec<Vec<usize>> {
     let online = cpu_list(&std::fs::read_to_string("/sys/devices/system/cpu/online").expect("online CPUs"));
     let mut cores: Vec<Vec<usize>> = Vec::new();
@@ -1015,12 +1020,13 @@ impl Broker {
     fn seed(&self, topic: &str, rows: u64, records: Records) {
         use rdkafka::producer::{BaseProducer, BaseRecord, Producer};
         let partitions = partitions();
-        let writers = std::thread::available_parallelism()
-            .map_or(1, |n| n.get())
-            .min(partitions as usize);
+        let cpus = every_cpu();
+        let writers = cpus.len().min(partitions as usize);
         std::thread::scope(|scope| {
             for writer in 0..writers {
+                let cpus = &cpus;
                 scope.spawn(move || {
+                    set_affinity(0, cpus);
                     let producer: BaseProducer = rdkafka::ClientConfig::new()
                         .set("bootstrap.servers", &self.brokers)
                         .set("linger.ms", "20")
@@ -1844,14 +1850,16 @@ fn check(
 /// How many of records `from..from + n` the pipeline of `w` keeps, counted on one thread for each hardware thread,
 /// since making each record and running the pipeline on it is most of the work.
 fn kept(w: &Workload, from: u64, n: u64) -> u64 {
-    let threads = std::thread::available_parallelism().map_or(1, |t| t.get()) as u64;
-    let each = n.div_ceil(threads).max(1);
+    let cpus = every_cpu();
+    let each = n.div_ceil(cpus.len() as u64).max(1);
     std::thread::scope(|scope| {
         let counts: Vec<_> = (from..from + n)
             .step_by(usize::try_from(each).expect("a part of the corpus fits a usize"))
             .map(|start| {
                 let end = (start + each).min(from + n);
+                let cpus = &cpus;
                 scope.spawn(move || {
+                    set_affinity(0, cpus);
                     (start..end)
                         .filter(|&i| (w.expect)(&(w.records.line)(i)).is_some())
                         .count() as u64
@@ -2916,11 +2924,13 @@ mod announced {
             }
             // On one thread for each hardware thread, since making and compressing the records is most of the work.
             let files = (FINITE * rows()).div_ceil(FILE_ROWS);
-            let writers = std::thread::available_parallelism().map_or(1, |n| n.get()) as u64;
+            let cpus = every_cpu();
+            let writers = cpus.len() as u64;
             std::thread::scope(|scope| {
                 for writer in 0..writers {
-                    let objects = &objects;
+                    let (objects, cpus) = (&objects, &cpus);
                     scope.spawn(move || {
+                        set_affinity(0, cpus);
                         for f in (writer..files).step_by(usize::try_from(writers).expect("a count of threads fits")) {
                             let lines: String = (f * FILE_ROWS..(f + 1) * FILE_ROWS)
                                 .map(|i| (records.line)(i) + "\n")
