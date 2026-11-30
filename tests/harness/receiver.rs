@@ -4,6 +4,7 @@
 //!
 //! Each fuzzer keeps its settings beyond these, its requests, its checks and its live half.
 
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -202,9 +203,13 @@ pub fn random_addresses(rng: &mut Rng, ipv6: bool) -> (IpAddr, IpAddr) {
     }
 }
 
-/// The lock files of the ports this process picked, held until it exits. A poisoned lock still holds its files, so
-/// it is taken as it is.
-static PICKED: Mutex<Vec<std::fs::File>> = Mutex::new(Vec::new());
+/// How many of its latest ports a process keeps locked. A test binds a port right after it picks it, long before it
+/// picks this many more, and a bound port is refused to others by the bind itself.
+pub const HELD_PORTS: usize = 64;
+
+/// The lock files of the latest [`HELD_PORTS`] ports this process picked, oldest first. A poisoned lock still holds
+/// its files, so it is taken as it is.
+static PICKED: Mutex<VecDeque<std::fs::File>> = Mutex::new(VecDeque::new());
 
 /// The file whose lock claims `port` for one test process.
 pub fn port_lock(port: u16) -> std::path::PathBuf {
@@ -221,7 +226,11 @@ fn claim(port: u16) -> bool {
     if file.try_lock().is_err() {
         return false;
     }
-    PICKED.lock().unwrap_or_else(PoisonError::into_inner).push(file);
+    let mut picked = PICKED.lock().unwrap_or_else(PoisonError::into_inner);
+    if picked.len() == HELD_PORTS {
+        picked.pop_front();
+    }
+    picked.push_back(file);
     true
 }
 

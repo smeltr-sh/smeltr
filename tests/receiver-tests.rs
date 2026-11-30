@@ -10,7 +10,7 @@ use crate::live;
 
 use crate::harness::fake;
 use crate::harness::receiver::commit;
-use crate::harness::receiver::{decoded, free_loopback, poll_decoded, poll_until, port_lock, undecoded};
+use crate::harness::receiver::{HELD_PORTS, decoded, free_loopback, poll_decoded, poll_until, port_lock, undecoded};
 use crate::harness::{wait_for, wait_until};
 use smeltr::heartbeat::pasted_from;
 use smeltr::io::framing::Framing;
@@ -2718,4 +2718,20 @@ fn a_picked_port_is_locked_against_other_test_processes() {
     let port = free_loopback().port();
     let other = std::fs::File::open(port_lock(port)).expect("the port's lock file");
     assert!(other.try_lock().is_err(), "port {port} is not locked");
+}
+
+/// A process keeps only its latest ports locked, so a long fuzzer neither runs out of files nor of ports.
+#[test]
+fn a_process_lets_go_of_its_oldest_port_once_it_holds_enough() {
+    let first = free_loopback().port();
+    let latest: Vec<u16> = (0..HELD_PORTS).map(|_| free_loopback().port()).collect();
+    let lock = |port: u16| {
+        std::fs::File::open(port_lock(port))
+            .expect("the port's lock file")
+            .try_lock()
+    };
+    assert!(lock(first).is_ok(), "port {first} is still locked");
+    for port in latest {
+        assert!(lock(port).is_err(), "port {port} is not locked");
+    }
 }
