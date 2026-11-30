@@ -540,7 +540,7 @@ fn check_loaded(draw: &Draw, loaded: &DestinationConfig, named: &[SecretRef]) ->
     let size = |key: &str, default: usize| d.get(key).map_or(default, |v| v.as_u64().unwrap() as usize);
     let request = size("maxRequestBytes", MIB);
     expect("maxRequestBytes", request.to_string(), h.max_request_bytes.to_string());
-    let buffer = size("bufferBytes", 256 * MIB);
+    let buffer = size("bufferBytes", 64 * MIB);
     expect("bufferBytes", buffer.to_string(), loaded.buffer_bytes.to_string());
     expect("inFlight", size("inFlight", 4).to_string(), h.in_flight.to_string());
     expect(

@@ -182,6 +182,6 @@ impl DestinationSpec for ElasticsearchDestinationDto {
     }
 
     fn buffer_bytes(&self) -> usize {
-        effective_buffer_bytes(self.buffer_bytes)
+        effective_buffer_bytes(self.buffer_bytes, self.max_bulk_bytes.0)
     }
 }

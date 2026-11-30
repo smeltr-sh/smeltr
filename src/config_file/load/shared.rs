@@ -3010,9 +3010,13 @@ impl RequestCompressionDto {
     }
 }
 
-/// What egress may hold for a destination that sends requests: its stated `bufferBytes`, or the default.
-pub(super) fn effective_buffer_bytes(stated: Option<BufferBytes>) -> usize {
-    stated.map_or(BufferBytes::REQUESTS_DEFAULT, |b| b.0)
+/// What egress may hold for an HTTP destination. Unset takes the default, or one whole request if that is larger:
+/// raising the request size alone must never leave a destination unable to hand a request over.
+pub(super) fn effective_buffer_bytes(stated: Option<BufferBytes>, request_bytes: usize) -> usize {
+    match stated {
+        Some(b) => b.0,
+        None => BufferBytes::DEFAULT.max(request_bytes),
+    }
 }
 
 /// What `newlines` names, where absent is `escape`.

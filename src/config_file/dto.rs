@@ -1885,8 +1885,6 @@ pub struct BufferBytes(#[serde(with = "super::bytes")] pub usize);
 
 impl BufferBytes {
     pub(crate) const DEFAULT: usize = 64 * 1024 * 1024;
-    /// A destination that sends requests: room for 12 requests of 5 MiB with the 3 copies each makes of its rows.
-    pub(crate) const REQUESTS_DEFAULT: usize = 256 * 1024 * 1024;
     /// One tick's worth of source bytes (`worker::deploy::TICK_MAX_BYTES`); below it an ordinary batch reports a stall.
     pub(crate) const MIN: usize = 4 * 1024 * 1024;
     /// librdkafka's own default.

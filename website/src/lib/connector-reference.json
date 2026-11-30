@@ -5407,7 +5407,7 @@
             "name": "inFlight",
             "type": "integer",
             "default": 4,
-            "examples": [3, 1, 2],
+            "examples": [8, 1, 16],
             "what": "How many bulk requests it sends at once to start with. 1 to 64."
           },
           {
@@ -5420,8 +5420,8 @@
           {
             "name": "bufferBytes",
             "type": "size",
-            "absent": "256 MiB",
-            "examples": ["256 MiB", "512 MiB", "1 GiB"],
+            "absent": "64 MiB, or one bulk request if that is larger",
+            "examples": ["256 MiB", "128 MiB", "1 GiB"],
             "what": "Recommended: auto. The max in-flight bytes each worker holds for this destination. With auto, the worker gives it a share of its available memory, holding up to what the connection can carry. If set too small, it limits throughput. 4 MiB to 1 GiB, and at least one bulk request."
           },
           {
@@ -5662,7 +5662,7 @@
             "name": "inFlight",
             "type": "integer",
             "default": 4,
-            "examples": [3, 1, 2],
+            "examples": [8, 1, 16],
             "what": "How many requests it sends at once to start with. 1 to 64."
           },
           {
@@ -5675,8 +5675,8 @@
           {
             "name": "bufferBytes",
             "type": "size",
-            "absent": "256 MiB",
-            "examples": ["256 MiB", "512 MiB", "1 GiB"],
+            "absent": "64 MiB, or one request if that is larger",
+            "examples": ["256 MiB", "64 MiB", "1 GiB"],
             "what": "Recommended: auto. The max in-flight bytes each worker holds for this destination. With auto, the worker gives it a share of its available memory, holding up to what the connection can carry. If set too small, it limits throughput. 4 MiB to 1 GiB, and at least one request."
           },
           {
@@ -5896,7 +5896,7 @@
             "name": "inFlight",
             "type": "integer",
             "default": 4,
-            "examples": [3, 1, 2],
+            "examples": [8, 1, 16],
             "what": "How many requests it sends at once to start with. 1 to 64."
           },
           {
@@ -5909,8 +5909,8 @@
           {
             "name": "bufferBytes",
             "type": "size",
-            "absent": "256 MiB",
-            "examples": ["256 MiB", "512 MiB", "1 GiB"],
+            "absent": "64 MiB, or one request if that is larger",
+            "examples": ["256 MiB", "64 MiB", "1 GiB"],
             "what": "Recommended: auto. The max in-flight bytes each worker holds for this destination. With auto, the worker gives it a share of its available memory, holding up to what the connection can carry. If set too small, it limits throughput. 4 MiB to 1 GiB, and at least one request."
           },
           {
@@ -6040,7 +6040,7 @@
             "name": "inFlight",
             "type": "integer",
             "default": 4,
-            "examples": [3, 1, 2],
+            "examples": [8, 1, 16],
             "what": "How many requests it sends at once to start with. 1 to 64."
           },
           {
@@ -6053,8 +6053,8 @@
           {
             "name": "bufferBytes",
             "type": "size",
-            "absent": "256 MiB",
-            "examples": ["256 MiB", "512 MiB", "1 GiB"],
+            "absent": "64 MiB, or one request if that is larger",
+            "examples": ["256 MiB", "64 MiB", "1 GiB"],
             "what": "Recommended: auto. The max in-flight bytes each worker holds for this destination. With auto, the worker gives it a share of its available memory, holding up to what the connection can carry. If set too small, it limits throughput. 4 MiB to 1 GiB, and at least one request."
           },
           {
@@ -6189,7 +6189,7 @@
             "name": "inFlight",
             "type": "integer",
             "default": 4,
-            "examples": [3, 1, 2],
+            "examples": [8, 1, 16],
             "what": "How many requests it sends at once to start with. 1 to 64."
           },
           {
@@ -6202,8 +6202,8 @@
           {
             "name": "bufferBytes",
             "type": "size",
-            "absent": "256 MiB",
-            "examples": ["256 MiB", "512 MiB", "1 GiB"],
+            "absent": "64 MiB, or one request if that is larger",
+            "examples": ["256 MiB", "64 MiB", "1 GiB"],
             "what": "Recommended: auto. The max in-flight bytes each worker holds for this destination. With auto, the worker gives it a share of its available memory, holding up to what the connection can carry. If set too small, it limits throughput. 4 MiB to 1 GiB, and at least one request."
           },
           {
@@ -6359,7 +6359,7 @@
             "name": "inFlight",
             "type": "integer",
             "default": 4,
-            "examples": [3, 1, 2],
+            "examples": [8, 1, 16],
             "what": "How many requests it sends at once to start with. 1 to 64."
           },
           {
@@ -6372,8 +6372,8 @@
           {
             "name": "bufferBytes",
             "type": "size",
-            "absent": "256 MiB",
-            "examples": ["256 MiB", "512 MiB", "1 GiB"],
+            "absent": "64 MiB, or one request if that is larger",
+            "examples": ["256 MiB", "64 MiB", "1 GiB"],
             "what": "Recommended: auto. The max in-flight bytes each worker holds for this destination. With auto, the worker gives it a share of its available memory, holding up to what the connection can carry. If set too small, it limits throughput. 4 MiB to 1 GiB, and at least one request."
           },
           {

@@ -159,6 +159,6 @@ impl DestinationSpec for HttpDestinationDto {
     }
 
     fn buffer_bytes(&self) -> usize {
-        effective_buffer_bytes(self.buffer_bytes)
+        effective_buffer_bytes(self.buffer_bytes, self.max_request_bytes.0)
     }
 }

@@ -679,7 +679,7 @@ fn check_loaded(draw: &Draw, loaded: &DestinationConfig, named: &[SecretRef]) ->
     expect("idField", format!("{:?}", s("idField")), format!("{:?}", c.id_field));
     let bulk = drawn_bytes(d, "maxBulkBytes").unwrap_or(5 * MIB);
     expect("maxBulkBytes", bulk.to_string(), c.max_bulk_bytes.to_string());
-    let buffer = drawn_bytes(d, "bufferBytes").unwrap_or(256 * MIB);
+    let buffer = drawn_bytes(d, "bufferBytes").unwrap_or((64 * MIB).max(bulk));
     expect("bufferBytes", buffer.to_string(), loaded.buffer_bytes.to_string());
     let in_flight = d.get("inFlight").map_or(4, |v| v.as_u64().unwrap());
     expect("inFlight", in_flight.to_string(), c.in_flight.to_string());

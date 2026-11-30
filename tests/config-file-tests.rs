@@ -2011,7 +2011,7 @@ fn a_destination_that_states_no_buffer_takes_the_default() {
     let loaded = load_str(json).expect("loads");
     assert_eq!(
         loaded.topology.destinations[0].buffer_bytes,
-        256 * 1024 * 1024,
+        64 * 1024 * 1024,
         "one request in flight does not shrink the buffer"
     );
 }
@@ -2406,7 +2406,7 @@ fn a_minimal_splunk_hec_destination_loads_with_the_defaults() {
     assert_eq!(h.endpoint, smeltr::io::settings::Endpoint::Event);
     assert_eq!(h.index.as_deref(), None);
     assert_eq!(h.max_request_bytes, 1024 * 1024);
-    assert_eq!(system.topology.destinations[0].buffer_bytes, 256 * 1024 * 1024);
+    assert_eq!(system.topology.destinations[0].buffer_bytes, 64 * 1024 * 1024);
     assert_eq!(h.in_flight, 4);
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
 }

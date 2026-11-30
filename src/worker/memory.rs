@@ -669,7 +669,7 @@ mod tests {
         assert_eq!(fitted.egress, left / 2);
         assert_eq!(
             buffer(&topology, "es"),
-            BufferBytes::REQUESTS_DEFAULT,
+            BufferBytes::DEFAULT,
             "a buffer left out keeps its default, and so its senders"
         );
         assert_eq!(buffer(&topology, "out"), 8 * MIB, "a stated buffer is kept");
@@ -802,7 +802,7 @@ mod tests {
         );
         assert_eq!(
             buffer(&topology, "es"),
-            BufferBytes::REQUESTS_DEFAULT,
+            BufferBytes::DEFAULT,
             "an undelivered destination is not sized"
         );
     }
