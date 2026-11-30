@@ -1971,8 +1971,8 @@ fn an_http_destination_url_loads_encoded() {
     }
 }
 
-/// `inFlight` is where pacing starts, from 1 to the most senders one destination may own, whatever the buffer and the
-/// request size: what the requests hold is its memory account's to bound, as they are sent.
+/// `inFlight` is where pacing starts, from 1 to the most senders one destination may own, whatever the buffer or the
+/// request size. The destination's memory account bounds what its requests hold, as they are sent.
 #[test]
 fn a_start_loads_whatever_the_buffer_and_the_request_size() {
     let mib = 1024 * 1024;

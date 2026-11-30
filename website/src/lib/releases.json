@@ -279,7 +279,7 @@
             "prs": [1120]
           },
           {
-            "text": "HTTP, Log Analytics, Elasticsearch, Splunk HEC, OTLP and Prometheus remote_write destinations count the memory each request holds on its way out. That is the copies it makes of its rows, each at the rows' own size: four for OTLP, Prometheus remote_write and Elasticsearch, and three for the others. Before, they counted a fixed 6 MiB, so large requests could take a worker past its memory limit. A destination that sends little now holds little. One without `bufferBytes` now holds up to 256 MiB, up from 64 MiB. How many requests each sends at once is no longer `bufferBytes` divided by the request size: it starts at `inFlight` and grows to 64 while the destination's memory holds them, so an `inFlight` above what `bufferBytes` divided out now loads.",
+            "text": "HTTP, Log Analytics, Elasticsearch, Splunk HEC, OTLP and Prometheus remote_write destinations count the memory each request holds on its way out. That is the copies it makes of its rows, each at the rows' own size: four for OTLP, Prometheus remote_write and Elasticsearch, and three for the others. Before, they counted a fixed 6 MiB, so large requests could take a worker past its memory limit. A destination that sends little now holds little. One without `bufferBytes` now holds up to 256 MiB, up from 64 MiB. Each starts with `inFlight` requests at once and grows to 64 while its memory holds them. Before, each sent no more requests at once than `bufferBytes` divided by the request size, and an `inFlight` above that did not load.",
             "prs": [1124, 1147]
           },
           {

@@ -248,7 +248,7 @@ fn draw(rng: &mut Rng, cov: &mut Reached, target: Target, stored: &mut String) -
     draw
 }
 
-/// Request size, buffer and senders.
+/// Request size, buffer and senders are drawn together.
 fn draw_limits(rng: &mut Rng, cov: &mut Reached, d: &mut Map<String, Value>) {
     if rng.chance(2) {
         cov.reach("maxRequestBytes");

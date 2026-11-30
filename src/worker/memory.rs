@@ -149,8 +149,8 @@ pub fn sender_bytes(destination: &DestinationConfig) -> usize {
     starting_senders(&destination.kind).map_or(0, |_| SENDER_BYTES)
 }
 
-/// What the senders a destination starts with hold, whatever the traffic. Each it spawns past them takes its own from
-/// its queue's account (`runtime::egress::Egress::charging_senders`).
+/// What the senders a destination starts with hold, whatever the traffic. Each it spawns past them takes its own share
+/// of its queue's account (`runtime::egress::Egress::charging_senders`).
 pub(super) fn starting_senders_bytes(destination: &DestinationConfig) -> usize {
     starting_senders(&destination.kind).map_or(0, |start| start * SENDER_BYTES)
 }

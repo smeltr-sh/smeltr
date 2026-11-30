@@ -1495,9 +1495,9 @@ pub enum Acknowledgement {
 /// The most senders one destination may own.
 ///
 /// What its requests hold is bounded by its memory account: each delivery unit's grant holds its rows and their
-/// copies, and each sender past those it starts with takes its own share. Each sender is a thread holding its own
-/// client, so the process needs a bound on threads of its own; the service's is its own 429s, which is what pacing
-/// reads.
+/// copies, and each sender past those it starts with takes its own share. Each sender spawned is a thread holding its
+/// own client, so the process needs a bound on threads of its own; the service's bound is its own 429s, which is what
+/// pacing reads.
 pub const MAX_SENDERS: usize = 64;
 
 /// The bulk action an Elasticsearch destination writes each document with, named as Elasticsearch names it. A

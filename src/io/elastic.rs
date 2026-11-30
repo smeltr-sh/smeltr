@@ -35,8 +35,8 @@ pub fn bulk_body(docs: &[PendingDoc], action: BulkAction) -> Vec<u8> {
         BulkAction::Create => br#"{"create":{"_index":"#,
         BulkAction::Index => br#"{"index":{"_index":"#,
     };
-    // Sized once: grown by doubling, each step holds the old buffer and one twice its size at once. Exact unless an
-    // index or id needs escaping.
+    // Sized once, not grown by doubling, which at each step holds the old buffer and one twice its size. The size is
+    // exact unless an index or id needs escaping.
     let id = br#","_id":"#.len() + 2;
     let mut out = Vec::with_capacity(docs.iter().map(|d| line(action, d, id) + d.body.len() + 1).sum());
     for d in docs {
@@ -53,8 +53,8 @@ pub fn bulk_body(docs: &[PendingDoc], action: BulkAction) -> Vec<u8> {
     out
 }
 
-/// The length of `d`'s action line, its newline included, when its index and id need no escaping. `id` is what an id
-/// adds besides its own bytes.
+/// The length of `d`'s action line, its newline included, when its index and id need no escaping. `id` is the bytes an
+/// id adds around its own.
 fn line(action: &[u8], d: &PendingDoc, id: usize) -> usize {
     action.len() + d.index.len() + 2 + d.id.as_ref().map_or(0, |i| id + i.len()) + 3
 }

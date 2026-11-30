@@ -509,7 +509,7 @@ pub(crate) fn deploy(
         };
         let client = crate::io::build_destination(&built, handle.clone(), secrets, topology.records.get(&d.id))
             .map_err(|e| format!("destination {:?} could not be built: {e}", d.name))?;
-        // Each sender a destination spawns past those it starts with takes its own from its queue's account.
+        // Each sender a destination spawns past those it starts with takes its own share of its queue's account.
         let stage = Egress::start(d.id, &d.name, client, d.stall_after, queue_budget(d), handle)
             .with_pool(ready.clone())
             .with_captures(captures.clone())
