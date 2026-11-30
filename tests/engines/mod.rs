@@ -1734,9 +1734,7 @@ fn made(
     transport: Transport,
     services: &Services,
 ) -> Vec<Value> {
-    let want = (0..CHECK_ROWS)
-        .filter(|&i| (w.expect)(&(w.records.line)(i)).is_some())
-        .count() as u64;
+    let want = kept(w, 0, CHECK_ROWS);
     let sink = Sink::keeping();
     let ends = Ends::new(transport, run, &sink, services, (Corpus::Check, w.records), rest);
     let delivered = Delivered::new(&ends.give, &sink, services.broker.as_ref());
@@ -1841,6 +1839,27 @@ fn check(
         );
     }
     publish(engine, w, run, transport, &made);
+}
+
+/// How many of records `from..from + n` the pipeline of `w` keeps, counted on one thread for each hardware thread,
+/// since making each record and running the pipeline on it is most of the work.
+fn kept(w: &Workload, from: u64, n: u64) -> u64 {
+    let threads = std::thread::available_parallelism().map_or(1, |t| t.get()) as u64;
+    let each = n.div_ceil(threads).max(1);
+    std::thread::scope(|scope| {
+        let counts: Vec<_> = (from..from + n)
+            .step_by(usize::try_from(each).expect("a part of the corpus fits a usize"))
+            .map(|start| {
+                let end = (start + each).min(from + n);
+                scope.spawn(move || {
+                    (start..end)
+                        .filter(|&i| (w.expect)(&(w.records.line)(i)).is_some())
+                        .count() as u64
+                })
+            })
+            .collect();
+        counts.into_iter().map(|c| c.join().expect("a counting thread")).sum()
+    })
 }
 
 /// The document a row of `w` must make of record `i` sent `from`, or none when the pipeline drops the record.
@@ -2031,11 +2050,7 @@ fn time(
     let broker = services.broker.as_ref();
     let rows = rows();
     // Under HTTP the sender cycles through its bodies; under Kafka the engine reads the seeded topic.
-    let kept_of = |from: u64, n: u64| {
-        (from..from + n)
-            .filter(|&i| (w.expect)(&(w.records.line)(i)).is_some())
-            .count() as u64
-    };
+    let kept_of = |from: u64, n: u64| kept(w, from, n);
     let keeps = |n: u64| kept_of(0, n) as f64 / n as f64;
     let sink = Sink::start();
     let ends = Ends::new(transport, run, &sink, services, (Corpus::Input, w.records), rest);
@@ -2043,7 +2058,8 @@ fn time(
     // A stream of lines, like a topic, is as long as a topic is seeded.
     let (kept, most) = match ends.take {
         Take::Listen { from: In::Syslog, .. } | Take::Kafka { .. } | Take::Queue { .. } => {
-            (keeps(FINITE * rows), kept_of(0, FINITE * rows))
+            let kept = kept_of(0, FINITE * rows);
+            (kept as f64 / (FINITE * rows) as f64, kept)
         }
         Take::Listen { .. } => (keeps(bodies_count() * per_request()), u64::MAX),
     };
@@ -2898,15 +2914,25 @@ mod announced {
                 assert!(Instant::now() < deadline, "LocalStack never made its bucket");
                 std::thread::sleep(Duration::from_millis(500));
             }
-            for f in 0..(FINITE * rows()).div_ceil(FILE_ROWS) {
-                let lines: String = (f * FILE_ROWS..(f + 1) * FILE_ROWS)
-                    .map(|i| (records.line)(i) + "\n")
-                    .collect();
-                let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-                std::io::Write::write_all(&mut gz, lines.as_bytes()).unwrap();
-                let url = format!("{}/{BUCKET}/{}", objects.url, key(f));
-                stores::fetch("PUT", &url, &[], gz.finish().unwrap()).expect("LocalStack takes the corpus");
-            }
+            // On one thread for each hardware thread, since making and compressing the records is most of the work.
+            let files = (FINITE * rows()).div_ceil(FILE_ROWS);
+            let writers = std::thread::available_parallelism().map_or(1, |n| n.get()) as u64;
+            std::thread::scope(|scope| {
+                for writer in 0..writers {
+                    let objects = &objects;
+                    scope.spawn(move || {
+                        for f in (writer..files).step_by(usize::try_from(writers).expect("a count of threads fits")) {
+                            let lines: String = (f * FILE_ROWS..(f + 1) * FILE_ROWS)
+                                .map(|i| (records.line)(i) + "\n")
+                                .collect();
+                            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+                            std::io::Write::write_all(&mut gz, lines.as_bytes()).unwrap();
+                            let url = format!("{}/{BUCKET}/{}", objects.url, key(f));
+                            stores::fetch("PUT", &url, &[], gz.finish().unwrap()).expect("LocalStack takes the corpus");
+                        }
+                    });
+                }
+            });
             objects
         }
 
@@ -3246,6 +3272,25 @@ mod stores {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Counted on many threads, the records a pipeline keeps are those one thread counts, over a range that starts
+    /// past 0 and splits unevenly.
+    #[test]
+    fn the_kept_records_counted_on_many_threads_are_those_one_thread_counts() {
+        let w = WORKLOADS
+            .iter()
+            .find(|w| w.name == "suricata")
+            .expect("the suricata workload");
+        let (from, n) = (7, 10_003);
+        let one = (from..from + n)
+            .filter(|&i| (w.expect)(&(w.records.line)(i)).is_some())
+            .count() as u64;
+        assert!(
+            one > 0,
+            "the pipeline keeps some records, so the comparison counts something"
+        );
+        assert_eq!(kept(w, from, n), one);
+    }
 
     #[test]
     fn a_run_removes_the_containers_of_dead_harnesses_on_its_host_only() {
