@@ -1280,8 +1280,8 @@ pub fn held_bytes(rows: &[OwnedRecord]) -> usize {
     let mut chunks: Vec<&Arc<parquet::Chunk>> = Vec::new();
     // By address: most rows keep forms of their own, so a delivery unit can hold as many as it has rows.
     let mut kept: HashMap<*const u8, usize> = HashMap::new();
-    let rows: Vec<&OwnedRecord> = rows.iter().flat_map(|r| std::iter::once(r).chain(&r.riders)).collect();
-    for r in &rows {
+    let rows = || rows.iter().flat_map(|r| std::iter::once(r).chain(&r.riders));
+    for r in rows() {
         if let Some(c) = &r.columns
             && !chunks.iter().any(|held| Arc::ptr_eq(held, &c.chunk))
         {
@@ -1291,7 +1291,7 @@ pub fn held_bytes(rows: &[OwnedRecord]) -> usize {
             kept.insert(form.as_ptr(), form.len());
         }
     }
-    rows.iter().map(|r| r.bytes()).sum::<usize>()
+    rows().map(OwnedRecord::bytes).sum::<usize>()
         + chunks.iter().map(|c| c.bytes()).sum::<usize>()
         + kept.values().sum::<usize>()
 }

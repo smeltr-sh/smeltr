@@ -148,8 +148,8 @@ impl Queue {
     }
 
     /// What `rows` hold of the queue's account: their bytes, and what sending them holds beside them.
-    fn charged(&self, rows: &[OwnedRecord]) -> usize {
-        crate::io::held_bytes(rows) + self.sending.as_ref().map_or(0, |cost| cost(rows))
+    fn charged(&self, rows: &[OwnedRecord], bytes: usize) -> usize {
+        bytes + self.sending.as_ref().map_or(0, |cost| cost(rows))
     }
 
     /// Room for a delivery unit of `rows`, taken now in one grant with what sending them holds, or `None` while there
@@ -160,7 +160,7 @@ impl Queue {
     fn try_take(&self, rows: &[OwnedRecord]) -> Result<Option<MemoryGrant>, TooLarge> {
         let account = self.account();
         let bytes = crate::io::held_bytes(rows);
-        let charged = self.charged(rows);
+        let charged = self.charged(rows, bytes);
         // The most bytes of rows like these that `of` bytes of the account can hold: no more than `of`, since rows
         // charge at least their bytes.
         let in_rows = |of: usize| (of as u128 * bytes as u128 / charged.max(1) as u128) as usize;
@@ -265,7 +265,7 @@ impl Queue {
     /// Every waiting pool thread is woken, since more than one lane may be parked on this queue and each has to look
     /// for itself, and a lane parked on another queue of the same bank may be waiting on these bytes too.
     fn release(&self, delivery_unit: &mut DeliveryUnit, keep: &[OwnedRecord]) {
-        let kept = self.charged(keep).min(delivery_unit.grant.bytes());
+        let kept = self.charged(keep, crate::io::held_bytes(keep)).min(delivery_unit.grant.bytes());
         drop(delivery_unit.grant.split(delivery_unit.grant.bytes() - kept));
         if let Some(pool) = self.pool.lock().as_ref() {
             pool.signal_all();
