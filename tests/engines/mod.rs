@@ -3291,6 +3291,44 @@ mod tests {
     }
 
     #[test]
+    fn a_seeded_partition_holds_its_records_in_the_order_of_their_numbers() {
+        use rdkafka::Message;
+        use rdkafka::consumer::Consumer;
+        const ROWS: u64 = 5_000;
+        let records = Records {
+            name: "seed-order",
+            line: |i| i.to_string(),
+        };
+        let cpus: Vec<usize> = cores_by_cpu().concat();
+        let broker = Broker::start(&format!("es-test-seed-{}", std::process::id()), &cpus);
+        let topic = "es-test-seed-order";
+        broker.create(topic);
+        broker.seed(topic, ROWS, records);
+        let consumer = broker.consumer();
+        let mut assignment = rdkafka::TopicPartitionList::new();
+        for p in 0..partitions() {
+            assignment
+                .add_partition_offset(topic, p, rdkafka::Offset::Beginning)
+                .unwrap();
+        }
+        consumer.assign(&assignment).unwrap();
+        let mut read: Vec<Vec<u64>> = vec![Vec::new(); partitions() as usize];
+        let mut total = 0;
+        crate::harness::wait_until("every seeded record read back", Duration::from_secs(60), || {
+            while let Some(Ok(m)) = consumer.poll(Duration::from_millis(100)) {
+                let i = std::str::from_utf8(m.payload().unwrap()).unwrap().parse().unwrap();
+                read[m.partition() as usize].push(i);
+                total += 1;
+            }
+            total >= ROWS
+        });
+        for (p, got) in read.iter().enumerate() {
+            let want: Vec<u64> = (0..ROWS).filter(|i| i % partitions() as u64 == p as u64).collect();
+            assert_eq!(got, &want, "partition {p}");
+        }
+    }
+
+    #[test]
     fn a_record_is_expected_as_sent_when_forwarded_and_as_none_when_dropped() {
         let forwards = WORKLOADS.iter().find(|w| w.forwards).unwrap();
         assert_eq!(
