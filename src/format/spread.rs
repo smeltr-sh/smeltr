@@ -82,6 +82,10 @@ impl SchemaKeys {
 #[derive(Default)]
 struct Node {
     children: Keys<String, usize>,
+    /// Indexed by the last key entered (0 for none, `i + 1` for the child at `i`): the position among `children` of
+    /// the key that came next that last time. It is checked first: when records hold their keys in one order, it finds
+    /// each with one comparison.
+    follows: Vec<usize>,
     /// The declared field at this name.
     leaf: Option<usize>,
     /// The object at this name that takes the keys under it no node names.
@@ -102,6 +106,8 @@ struct Frame {
     tally_only: bool,
     /// The name in `Spread::schema` the walk is at, where it names one.
     schema: Option<usize>,
+    /// The position among its node's children of the last key entered under it, plus one; 0 before any.
+    last: usize,
 }
 
 /// An object the parse lays keys into.
@@ -289,6 +295,25 @@ impl<'d> Spread<'d> {
         self.nodes[n].children.get(key).copied()
     }
 
+    /// The child of `n` at `key`, and its position. The key that followed the child `last` names (`Frame::last`) the
+    /// last time is tried first.
+    fn child_after(&mut self, n: usize, last: usize, key: &str) -> Option<(usize, usize)> {
+        let node = &mut self.nodes[n];
+        let predicted = node.follows.get(last).copied().unwrap_or(usize::MAX);
+        let at = match node.children.at(predicted) {
+            Some((k, _)) if k == key => predicted,
+            _ => {
+                let at = node.children.find(key)?;
+                if node.follows.len() <= last {
+                    node.follows.resize(last + 1, usize::MAX);
+                }
+                node.follows[last] = at;
+                at
+            }
+        };
+        node.children.at(at).map(|&(_, c)| (c, at))
+    }
+
     /// The walk at the root, with no key entered.
     fn reset(&mut self) {
         self.keys.clear();
@@ -301,6 +326,7 @@ impl<'d> Spread<'d> {
             home_depth: 0,
             tally_only: false,
             schema: self.schema.as_ref().map(|_| 0),
+            last: 0,
         });
     }
 
@@ -348,10 +374,14 @@ impl<'d> Spread<'d> {
         let parent = *self.frames.last().expect("the root's frame");
         let depth = self.keys.len();
         // Past the nesting bound the rest of a name is one key, which no node names.
-        let node = match depth + 1 < MAX_NESTING {
-            true => parent.node.and_then(|n| self.child(n, &key)),
+        let found = match depth + 1 < MAX_NESTING {
+            true => parent.node.and_then(|n| self.child_after(n, parent.last, &key)),
             false => None,
         };
+        if let Some((_, at)) = found {
+            self.frames.last_mut().expect("the root's frame").last = at + 1;
+        }
+        let node = found.map(|(c, _)| c);
         let (home, home_depth) = match node.and_then(|n| self.nodes[n].object) {
             Some(o) => (Some(o), depth + 1),
             None => (parent.home, parent.home_depth),
@@ -366,6 +396,7 @@ impl<'d> Spread<'d> {
             home_depth,
             tally_only: parent.tally_only,
             schema,
+            last: 0,
         });
         self.keys.push(key);
         check();
