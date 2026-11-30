@@ -1552,3 +1552,70 @@ fn a_null_write_in_an_if_keeps_an_undeclared_key_on_the_rows_it_skips() {
     assert_eq!(rows[0]["addr"], "10.0.0.1");
     assert_eq!(rows[1].get("addr"), None);
 }
+
+/// Each of `documents` run through `plan`, as the JSON of the record it makes.
+fn records_of(plan: &smeltr::plan::compile::Plan, documents: &[&str]) -> Vec<serde_json::Value> {
+    let mut env = Env::new();
+    let mut b = Batch::new(&plan.slot_layout, documents.len(), 0);
+    seed_raw(&mut env, &mut b, documents);
+    let records = env.run(plan, &mut b).iter().map(|r| parsed(r)).collect();
+    assert!(env.errors.is_empty());
+    b.reclaim(&mut env.pool);
+    records
+}
+
+/// `document` as a record: its own keys, `_raw`, and the fields in `extra`, which the pipeline adds.
+fn record_of(document: &str, extra: serde_json::Value) -> serde_json::Value {
+    let mut record = parsed(document.as_bytes());
+    let fields = record.as_object_mut().expect("an object");
+    fields.insert("_raw".into(), document.into());
+    fields.extend(extra.as_object().expect("an object").clone());
+    record
+}
+
+#[test]
+fn declared_keys_are_found_whatever_order_each_row_holds_them_in() {
+    let plan = compile_ok(vec![
+        code(0, &json("a: i64; b: str; c.d: i64;")),
+        code(1, "sum = a + c.d; got = b;"),
+    ]);
+    let documents = [
+        r#"{"a":1,"b":"p","c":{"d":10}}"#,
+        r#"{"a":2,"b":"q","c":{"d":20}}"#,
+        r#"{"c":{"d":30},"b":"r","a":3}"#,
+        r#"{"a":4,"u":0,"b":"s","v":{"d":1},"c":{"e":5,"d":40}}"#,
+        r#"{"b":"t","a":5,"c":{"d":50}}"#,
+        r#"{"a":6,"b":"u","c":{"d":60}}"#,
+    ];
+    let records = records_of(&plan, &documents);
+    let sums = [11, 22, 33, 44, 55, 66];
+    let bs = ["p", "q", "r", "s", "t", "u"];
+    for (i, document) in documents.iter().enumerate() {
+        let expected = record_of(document, serde_json::json!({ "sum": sums[i], "got": bs[i] }));
+        assert_eq!(records[i], expected, "row {i}");
+    }
+}
+
+/// An object with more declared keys than a scan reads through, so each is found by its hash.
+#[test]
+fn declared_keys_of_a_wide_object_are_found_in_any_order_and_with_one_missing() {
+    let fields = (0..40).map(|i| format!("f{i}: i64;")).collect::<String>();
+    let plan = compile_ok(vec![code(0, &json(&fields)), code(1, "sum = f0 + f39;")]);
+    let member = |i: usize| format!(r#""f{i}":{i}"#);
+    let object = |keys: Vec<usize>| format!("{{{}}}", keys.into_iter().map(member).collect::<Vec<_>>().join(","));
+    let documents = [
+        object((0..40).collect()),
+        object((0..40).rev().collect()),
+        object((0..40).filter(|&i| i != 7).collect()),
+        object((0..40).collect()),
+    ];
+    let documents: Vec<&str> = documents.iter().map(String::as_str).collect();
+    let records = records_of(&plan, &documents);
+    for (i, document) in documents.iter().enumerate() {
+        assert_eq!(
+            records[i],
+            record_of(document, serde_json::json!({ "sum": 39 })),
+            "row {i}"
+        );
+    }
+}
