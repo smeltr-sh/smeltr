@@ -5420,7 +5420,7 @@
           {
             "name": "bufferBytes",
             "type": "size",
-            "absent": "256 MiB, or one bulk request and its copies, whichever is larger",
+            "absent": "256 MiB",
             "examples": ["256 MiB", "512 MiB", "1 GiB"],
             "what": "Recommended: auto. The max in-flight bytes each worker holds for this destination. With auto, the worker gives it a share of its available memory, holding up to what the connection can carry. If set too small, it limits throughput. 4 MiB to 1 GiB, and at least one bulk request."
           },
@@ -5675,7 +5675,7 @@
           {
             "name": "bufferBytes",
             "type": "size",
-            "absent": "256 MiB, or one request and its copies, whichever is larger",
+            "absent": "256 MiB",
             "examples": ["256 MiB", "512 MiB", "1 GiB"],
             "what": "Recommended: auto. The max in-flight bytes each worker holds for this destination. With auto, the worker gives it a share of its available memory, holding up to what the connection can carry. If set too small, it limits throughput. 4 MiB to 1 GiB, and at least one request."
           },
@@ -5909,7 +5909,7 @@
           {
             "name": "bufferBytes",
             "type": "size",
-            "absent": "256 MiB, or one request and its copies, whichever is larger",
+            "absent": "256 MiB",
             "examples": ["256 MiB", "512 MiB", "1 GiB"],
             "what": "Recommended: auto. The max in-flight bytes each worker holds for this destination. With auto, the worker gives it a share of its available memory, holding up to what the connection can carry. If set too small, it limits throughput. 4 MiB to 1 GiB, and at least one request."
           },
@@ -6053,7 +6053,7 @@
           {
             "name": "bufferBytes",
             "type": "size",
-            "absent": "256 MiB, or one request and its copies, whichever is larger",
+            "absent": "256 MiB",
             "examples": ["256 MiB", "512 MiB", "1 GiB"],
             "what": "Recommended: auto. The max in-flight bytes each worker holds for this destination. With auto, the worker gives it a share of its available memory, holding up to what the connection can carry. If set too small, it limits throughput. 4 MiB to 1 GiB, and at least one request."
           },
@@ -6202,7 +6202,7 @@
           {
             "name": "bufferBytes",
             "type": "size",
-            "absent": "256 MiB, or one request and its copies, whichever is larger",
+            "absent": "256 MiB",
             "examples": ["256 MiB", "512 MiB", "1 GiB"],
             "what": "Recommended: auto. The max in-flight bytes each worker holds for this destination. With auto, the worker gives it a share of its available memory, holding up to what the connection can carry. If set too small, it limits throughput. 4 MiB to 1 GiB, and at least one request."
           },
@@ -6372,7 +6372,7 @@
           {
             "name": "bufferBytes",
             "type": "size",
-            "absent": "256 MiB, or one request and its copies, whichever is larger",
+            "absent": "256 MiB",
             "examples": ["256 MiB", "512 MiB", "1 GiB"],
             "what": "Recommended: auto. The max in-flight bytes each worker holds for this destination. With auto, the worker gives it a share of its available memory, holding up to what the connection can carry. If set too small, it limits throughput. 4 MiB to 1 GiB, and at least one request."
           },

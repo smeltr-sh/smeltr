@@ -303,7 +303,7 @@
             "prs": [1124, 1147]
           },
           {
-            "text": "Elasticsearch and Prometheus remote_write destinations build each request in one buffer of its size. With four requests of 16 MiB in flight, each Elasticsearch sender held 38.4 MiB, down from 66.5 MiB, and each Prometheus remote_write sender held at most 50.9 MiB, down from 65.2 MiB.",
+            "text": "Elasticsearch and Prometheus remote_write destinations hold less memory for each request. With four requests of 16 MiB in flight, each Elasticsearch sender held 38.4 MiB, down from 66.5 MiB, and each Prometheus remote_write sender held at most 50.9 MiB, down from 65.2 MiB.",
             "prs": [1147]
           },
           {
