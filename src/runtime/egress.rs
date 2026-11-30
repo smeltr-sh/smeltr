@@ -87,8 +87,43 @@ struct QueueState {
     closed: bool,
 }
 
+/// Room taken on a queue for a delivery unit: its grant of the queue's account, and the bytes of its rows, which count
+/// against the queue's budget from when the room is taken until it is dropped. Dropped unqueued, it gives both back.
+pub struct Room {
+    grant: MemoryGrant,
+    bytes: usize,
+    /// The queue's count of bytes of rows in room taken and not yet given back; none for room no queue counts.
+    taken: Option<Arc<AtomicUsize>>,
+}
+
+impl Room {
+    /// Room for rows of `bytes` that no queue counts: it takes nothing from any account.
+    pub(crate) fn unqueued(bytes: usize) -> Room {
+        Room {
+            grant: MemoryGrant::nothing(),
+            bytes,
+            taken: None,
+        }
+    }
+
+    /// The bytes of the rows it was taken for.
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+impl Drop for Room {
+    fn drop(&mut self) {
+        if let Some(taken) = &self.taken {
+            taken.fetch_sub(self.bytes, Ordering::Relaxed);
+        }
+    }
+}
+
 struct Queue {
     state: Mutex<QueueState>,
+    /// The bytes of rows in room taken and not yet queued or dropped. See [`Room`].
+    taken: Arc<AtomicUsize>,
     /// Bytes this destination may hold (queued, and sent but unacknowledged) before room for more is refused.
     /// Shared across readers. The pacing model's target and one batch ready behind it once the queue is paced
     /// ([`Egress::paced`], `Pacing::queue_bytes`). The memory itself is its account's to give.
@@ -131,6 +166,7 @@ impl Queue {
     fn new(budget: usize, sending: Option<crate::io::SendingCost>) -> Self {
         Queue {
             state: Mutex::new(QueueState::default()),
+            taken: Arc::new(AtomicUsize::new(0)),
             budget: AtomicUsize::new(budget),
             paced: OnceLock::new(),
             work: Condvar::new(),
@@ -157,11 +193,12 @@ impl Queue {
     }
 
     /// Room for a delivery unit of `rows`, taken now in one grant with what sending them holds, or `None` while there
-    /// is none: the pacing budget is full, or the account has no room. An empty queue passes the budget: a delivery
-    /// unit larger than it goes in alone, and the budget stops a second joining it. A closed queue needs no room: it
-    /// gives an empty grant, so the offer reaches the refusal that says so. `TooLarge` is a delivery unit its account
-    /// could never hold, in the bytes of its rows.
-    fn try_take(&self, rows: &[OwnedRecord]) -> Result<Option<MemoryGrant>, TooLarge> {
+    /// is none: the pacing budget is full, or the account has no room. The budget counts the bytes of rows, as the
+    /// pacing model does: those queued, those sent and not yet acknowledged, and those in room taken. An empty queue
+    /// passes the budget: a delivery unit larger than it goes in alone, and the budget stops a second joining it. A
+    /// closed queue needs no room: it gives an empty grant, so the offer reaches the refusal that says so. `TooLarge`
+    /// is a delivery unit its account could never hold, in the bytes of its rows.
+    fn try_take(&self, rows: &[OwnedRecord]) -> Result<Option<Room>, TooLarge> {
         let account = self.account();
         let bytes = crate::io::held_bytes(rows);
         let charged = self.charged(rows);
@@ -176,26 +213,31 @@ impl Queue {
                 most: in_rows(largest),
             });
         }
-        // The lock is held while it looks and takes, so threads taking at once each see what the others took. What the
-        // delivery units hold is measured off the account: room taken and not yet queued counts, and gives itself back
-        // when dropped.
+        // The lock is held while it looks and takes, so threads taking at once each see what the others took.
         let st = self.state.lock();
         if st.closed {
-            return Ok(Some(account.grant()));
+            return Ok(Some(Room {
+                grant: account.grant(),
+                bytes,
+                taken: None,
+            }));
         }
-        let held = self.units_held();
-        if held > 0 && held + charged > self.budget() {
+        let held = st.bytes + self.taken.load(Ordering::Relaxed);
+        if held > 0 && held + bytes > self.budget() {
             return Ok(None);
         }
-        account.try_take(charged).map_err(|e| TooLarge {
+        let grant = account.try_take(charged).map_err(|e| TooLarge {
             bytes,
             most: in_rows(e.most),
-        })
-    }
-
-    /// What the delivery units hold of the queue's account: all its grants hold, less what the senders hold of it.
-    fn units_held(&self) -> usize {
-        self.account().held().saturating_sub(held(&self.senders))
+        })?;
+        Ok(grant.map(|grant| {
+            self.taken.fetch_add(bytes, Ordering::Relaxed);
+            Room {
+                grant,
+                bytes,
+                taken: Some(self.taken.clone()),
+            }
+        }))
     }
 
     /// The most a paced budget may be: what its account may hold now, less what its senders hold. A hint: only a take
@@ -1161,7 +1203,7 @@ impl EgressHandle {
     /// Room for a delivery unit of `rows`, with what sending them holds, taken now, or `None` while there is none: the
     /// rows wait for room, which is asked for again once it is given back. `TooLarge` is a delivery unit that could
     /// never fit: the caller hands it over in parts that do.
-    pub fn try_take(&self, rows: &[OwnedRecord]) -> Result<Option<MemoryGrant>, TooLarge> {
+    pub fn try_take(&self, rows: &[OwnedRecord]) -> Result<Option<Room>, TooLarge> {
         self.queue.try_take(rows)
     }
 
@@ -1171,20 +1213,23 @@ impl EgressHandle {
         &mut self,
         batch: BatchId,
         rows: Vec<OwnedRecord>,
-        room: MemoryGrant,
+        mut room: Room,
         to: &Reports,
     ) -> Result<(), IoError> {
         let delivery_unit = DeliveryUnit {
             to: to.clone(),
             batch,
             bytes: crate::io::held_bytes(&rows),
-            grant: room,
+            grant: std::mem::replace(&mut room.grant, MemoryGrant::nothing()),
             rows,
             held: None,
             carried: Vec::new(),
             retry: None,
         };
-        (self.queue.offer(delivery_unit)).map_err(|Refused::Closed| IoError::transient("destination is shutting down"))
+        // The room is given back once its rows are queued, so the budget never misses them in between.
+        let offered = self.queue.offer(delivery_unit);
+        drop(room);
+        offered.map_err(|Refused::Closed| IoError::transient("destination is shutting down"))
     }
 
     /// How long a batch may wait for room before the wait is a stall, reported as a block.
@@ -1221,10 +1266,11 @@ mod tests {
     /// A delivery unit of `bytes` on `queue`, with the room taken for it.
     fn delivery_unit(queue: &Queue, bytes: usize) -> DeliveryUnit {
         let rows = rows(bytes);
-        let grant = queue
+        let mut room = queue
             .try_take(&rows)
             .expect("it fits the account")
             .expect("there is room");
+        let grant = std::mem::replace(&mut room.grant, MemoryGrant::nothing());
         DeliveryUnit {
             to: crate::runtime::handoff::reports(crate::core::id::SourceId::new(0), Arc::new(Ready::new())).0,
             batch: 0,
@@ -1323,6 +1369,21 @@ mod tests {
         assert!(!room(&queue, 1), "8 held is still above it");
         acknowledge(&queue);
         assert!(room(&queue, 4));
+    }
+
+    #[test]
+    fn the_budget_counts_the_bytes_of_rows_and_not_what_sending_them_holds() {
+        let sending: crate::io::SendingCost = Arc::new(|rows: &[OwnedRecord]| 3 * crate::io::held_bytes(rows));
+        let queue = Queue::new(100, Some(sending));
+        let _ = queue.paced.set(4);
+        queue.set_budget(8);
+        queued(&queue, 4);
+        assert!(
+            room(&queue, 4),
+            "a budget of 8 takes 4 bytes of rows beside 4 held, though together they charge 32"
+        );
+        queued(&queue, 4);
+        assert!(!room(&queue, 1), "8 bytes of rows held fill a budget of 8");
     }
 
     /// Room taken counts against the budget before it is queued, so threads taking at once cannot each pass it; room

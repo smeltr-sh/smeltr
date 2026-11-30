@@ -58,7 +58,7 @@ impl Handle {
     fn try_take(
         &self,
         rows: &[OwnedRecord],
-    ) -> Result<Option<smeltr::memory_bank::MemoryGrant>, smeltr::memory_bank::TooLarge> {
+    ) -> Result<Option<smeltr::runtime::egress::Room>, smeltr::memory_bank::TooLarge> {
         self.egress.try_take(rows)
     }
 

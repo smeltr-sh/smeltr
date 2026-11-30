@@ -11,9 +11,10 @@ use crate::core::id::{ById, DestId, Id};
 use crate::core::time::DateTime;
 use crate::io::parquet::{Chunk, Columns};
 use crate::io::{BatchId, IoError, OwnedRecord, Rejection, RejectionKind, SalvageTarget, SourceRecord};
-use crate::memory_bank::{MemoryGrant, TooLarge};
+use crate::memory_bank::TooLarge;
 use crate::metrics::MetricsHandle;
 use crate::plan::config::{Answer, Payload};
+use crate::runtime::egress::Room;
 use crate::runtime::handoff::{BlockCause, Ready, Report, Returned, Taken};
 use crate::topology::{CompiledTopology, route_masks};
 
@@ -104,7 +105,7 @@ impl Transform {
             let destinations = &self.destinations;
             let take_room = |dest: DestId, rows: &[OwnedRecord]| match destinations.iter().find(|d| d.id == dest) {
                 Some(d) => d.destination.try_take(rows),
-                None => Ok(Some(MemoryGrant::nothing())),
+                None => Ok(Some(Room::unqueued(crate::io::held_bytes(rows)))),
             };
             match self.lanes[i].take_parked(take_room) {
                 ParkedTake::Batch(u, room) => {
@@ -331,12 +332,12 @@ impl Transform {
             }
             loop {
                 let bytes = crate::io::held_bytes(&these);
-                let room = match taken.take_if(|r| r.bytes == bytes) {
-                    Some(r) => Ok(Some(r.grant)),
+                let room = match taken.take_if(|r| r.bytes() == bytes) {
+                    Some(r) => Ok(Some(r)),
                     None => self.destinations[i].destination.try_take(&these),
                 };
-                let grant = match room {
-                    Ok(Some(grant)) => grant,
+                let room = match room {
+                    Ok(Some(room)) => room,
                     // Room is taken before `send`, so rows with no room wait for it without the pipelines running
                     // again. Every pool thread is woken when room frees, so a batch that ran its pipelines again on
                     // each wake would run them once per thread. The rows are kept even for an unprocessable batch,
@@ -348,7 +349,6 @@ impl Transform {
                         // holds, and the wait would end at once.
                         let waiting = Waiting {
                             dest: dest_id,
-                            bytes,
                             rows: part,
                             since: waiting_since.unwrap_or_else(std::time::Instant::now),
                             stall_after,
@@ -385,7 +385,7 @@ impl Transform {
                 let count = these.len() as u64;
                 let reports = &self.lanes[lane].reports;
                 reports.send(Report::Unit { batch: id });
-                match self.destinations[i].destination.send(id, these, grant, reports) {
+                match self.destinations[i].destination.send(id, these, room, reports) {
                     Ok(()) => {}
                     Err(e) => {
                         // Never handed over, so nothing will acknowledge it: its report is taken back.
@@ -627,8 +627,8 @@ impl Transform {
                 continue;
             };
             let handle = &mut self.destinations[slot].destination;
-            let grant = match handle.try_take(&rows) {
-                Ok(Some(grant)) => grant,
+            let room = match handle.try_take(&rows) {
+                Ok(Some(room)) => room,
                 Ok(None) => {
                     still.push(dlq);
                     continue;
@@ -646,7 +646,7 @@ impl Transform {
                 }
             };
             reports.send(Report::Unit { batch: s.batch });
-            if handle.send(s.batch, rows, grant, &reports).is_err() {
+            if handle.send(s.batch, rows, room, &reports).is_err() {
                 // Never handed over, so nothing will acknowledge it: its report is taken back.
                 reports.send(Report::Acked { batch: s.batch });
                 still.push(dlq);

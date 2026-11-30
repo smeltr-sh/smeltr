@@ -15,11 +15,12 @@ use crate::core::buffer::{self, BufferPool, MemoryBudget};
 use crate::core::id::{DestId, SourceId};
 use crate::core::time::DateTime;
 use crate::io::{BatchId, OwnedRecord, Source, SourceRecord};
-use crate::memory_bank::{MemoryGrant, TooLarge};
+use crate::memory_bank::TooLarge;
 use crate::metrics::MetricsHandle;
 use crate::plan::config::Answer;
 use crate::plan::fields::{Placement, SourceMeta};
 use crate::runtime::commit::CommitTracker;
+use crate::runtime::egress::Room;
 use crate::runtime::handoff::{Acks, BlockCause, Handed, Handoff, Ready, Reports};
 use crate::topology::CompiledTopology;
 
@@ -265,11 +266,10 @@ struct Processed {
 }
 
 /// A batch waiting for room on one destination's queue. The lane is skipped by the pool until the queue has room for
-/// `bytes`, so no thread runs a pipeline whose rows have nowhere to go.
+/// the part that waits, so no thread runs a pipeline whose rows have nowhere to go.
 #[derive(Clone, Copy)]
 struct Waiting {
     dest: DestId,
-    bytes: usize,
     /// How many of its rows for `dest` are in the part that waits: the first that many.
     rows: usize,
     /// Since the first refusal: a re-run that is refused again keeps waiting from then, so a queue that is nearly
@@ -361,10 +361,7 @@ impl Lane {
     /// The next parked batch. Taken under the lock, so two threads serving this source cannot run the same batch
     /// twice. `take_room` takes room on the destination an undelivered batch waits on; a batch it has none for stays,
     /// and so does everything behind it. A batch too large for it is taken, to be handed over in parts.
-    fn take_parked(
-        &self,
-        take_room: impl Fn(DestId, &[OwnedRecord]) -> Result<Option<MemoryGrant>, TooLarge>,
-    ) -> ParkedTake {
+    fn take_parked(&self, take_room: impl Fn(DestId, &[OwnedRecord]) -> Result<Option<Room>, TooLarge>) -> ParkedTake {
         let mut parked = self.parked.lock();
         let Some(front) = parked.retry.front() else {
             return ParkedTake::Nothing;
@@ -375,7 +372,7 @@ impl Lane {
         let room = match front.waiting {
             Some(w) => match take_room(w.dest, front.waiting_rows(&w)) {
                 Ok(None) => return ParkedTake::Waiting(w),
-                Ok(Some(grant)) => Some(Room { bytes: w.bytes, grant }),
+                Ok(Some(room)) => Some(room),
                 Err(TooLarge { .. }) => None,
             },
             None => None,
@@ -605,12 +602,6 @@ struct Turn {
     processed: Option<Processed>,
     /// The room taken for the rows it waited on, for its first destination.
     room: Option<Room>,
-}
-
-/// Room taken on a destination for a delivery unit of `bytes`.
-struct Room {
-    bytes: usize,
-    grant: MemoryGrant,
 }
 
 /// One range of a batch's records and the route it resumes at. Routes before `resume_from` have their rows in the
