@@ -519,17 +519,17 @@ impl DecodedBatch {
         serde_json::from_slice(&self.record_json(meta, row)).expect("a serialized row is a JSON object")
     }
 
-    /// Row `row` encoded as `payload`, a format with its own fields, or why the format cannot hold it. `avro` is the
-    /// record's schema, where `payload` is Avro.
+    /// Row `row` encoded as `payload`, a format with its own fields, or why the format cannot hold it. `schemas` is
+    /// the route's `RowSchemas`, which Avro and CSV write with (`Columnar`).
     pub(crate) fn record_fields(
         &self,
         meta: &SourceMeta,
         row: usize,
         payload: &crate::plan::config::Payload,
-        avro: Option<&crate::io::avro::row::RowSchema>,
+        schemas: Option<&crate::io::RowSchemas>,
     ) -> Result<Vec<u8>, String> {
         let view = self.record(meta);
-        crate::io::encode_fields(payload, view.row_value(row), avro, 0).expect("a format with its own fields")
+        crate::io::encode_fields(payload, view.row_value(row), schemas, 0).expect("a format with its own fields")
     }
 
     /// The text of row `row`'s field `field`, as a destination writing one field's text takes it. `None` for a

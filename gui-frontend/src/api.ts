@@ -613,11 +613,13 @@ export type DestinationDto = {
       compressionLevel?: number;
       /** Absent is `all`. */
       acks?: Acks;
+      idempotent?: boolean;
       stallAfterSecs?: number;
       bufferBytes?: ByteCount;
       /** Where `format` is `avro`: the registry each route's record is registered with. */
       schemaRegistry?: SchemaRegistry;
-    } & KafkaProps)
+    } & OtherKeys &
+      KafkaProps)
   | (EventHubsSignIn & {
       id: string;
       type: 'eventHubs';
@@ -636,7 +638,7 @@ export type DestinationDto = {
       stallAfterSecs?: number;
       bufferBytes?: ByteCount;
       schemaRegistry?: SchemaRegistry;
-    })
+    } & OtherKeys)
   | (TlsDto & {
       id: string;
       type: 'elasticsearch';
@@ -813,7 +815,7 @@ export type DestinationDto = {
         stallAfterSecs?: number;
         /** Seconds files stay open before they are committed. Within `LIMITS.fileIntervalSecs`. */
         fileIntervalSecs?: number;
-      })
+      } & OtherKeys)
   | (TlsDto &
       S3Access & {
         id: string;
@@ -836,8 +838,16 @@ export type DestinationDto = {
         stallAfterSecs?: number;
         /** Seconds files stay open before they are committed. Within `LIMITS.fileIntervalSecs`. */
         fileIntervalSecs?: number;
-      })
+      } & OtherKeys)
 );
+
+/** What a destination that writes the route's record type writes of an object's other keys, the keys an open
+ * struct holds that none of its fields declares. Absent `otherKeys` is `column`: all of them in one column, named
+ * by `otherKeysColumn`, or `rest` when that is absent. `each` writes each key in a column of its own. */
+export interface OtherKeys {
+  otherKeys?: 'column' | 'drop' | 'each';
+  otherKeysColumn?: string;
+}
 
 /** A Databricks Unity Catalog table, signed in to as a service principal with OAuth client credentials. */
 export interface UnityCatalog {
@@ -1051,7 +1061,7 @@ export type ObjectStore = CloudStore | 'sftp';
 export type CloudStore = 's3' | 'gcs' | 'azureBlob';
 
 /** What every object store destination writes, and how much at once. */
-export interface ObjectSettings {
+export interface ObjectSettings extends OtherKeys {
   /** What every object key starts with, for a row with no `__destination.prefix`. `%Y %m %d %H %M` are the
    * write time, UTC. Absent is `OBJECT_PREFIX`. */
   prefix?: string;

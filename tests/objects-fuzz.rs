@@ -28,7 +28,7 @@ use smeltr::io::settings::{
     SftpCredential,
 };
 use smeltr::io::{OwnedRecord, Rejection};
-use smeltr::plan::config::Payload;
+use smeltr::plan::config::{OtherKeys, Payload};
 
 use crate::harness::destination;
 use crate::harness::fuzz::Rng;
@@ -93,6 +93,11 @@ const OPTIONS: &[&str] = &[
     "newlines.refuse",
     "variant.json",
     "variant.native",
+    "otherKeys.column",
+    "otherKeys.drop",
+    "otherKeys.each",
+    "otherKeysColumn",
+    "row.otherKeyColumn",
     "compression.none",
     "compression.gzip",
     "compression.snappy",
@@ -251,6 +256,23 @@ fn draw_objects(rng: &mut Rng, cov: &mut Reached, store: Store, d: &mut Map<Stri
         }
         _ => {}
     }
+    if matches!(format, "parquet" | "avro" | "csv") && rng.chance(2) {
+        let other_keys = *rng.pick(&["column", "drop", "each"]);
+        cov.reach(format!("otherKeys.{other_keys}"));
+        d.insert("otherKeys".into(), json!(other_keys));
+    }
+    let named = !matches!(text(d, "otherKeys").as_deref(), Some("drop" | "each"));
+    if matches!(format, "parquet" | "avro" | "csv") && named && rng.chance(2) {
+        cov.reach("otherKeysColumn");
+        d.insert(
+            "otherKeysColumn".into(),
+            // Avro names a field with letters, digits and `_` alone.
+            json!(match format {
+                "avro" => *rng.pick(&["rest", "extra"]),
+                _ => *rng.pick(&["rest", "extra", "other keys"]),
+            }),
+        );
+    }
     // Avro has no lz4 codec: drawn there, it is a break.
     let compression = match format {
         "avro" => *rng.pick(&["none", "gzip", "snappy", "zstd"]),
@@ -319,6 +341,10 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> Option<&'stat
     if format != "parquet" {
         breaks.push("variant");
     }
+    breaks.push(match format.as_str() {
+        "parquet" | "avro" | "csv" => "otherKeysColumn",
+        _ => "otherKeys",
+    });
     if format == "avro" {
         breaks.push("compression");
     }
@@ -351,6 +377,23 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> Option<&'stat
         "variant" => {
             set("variant", json!(rng.pick(&["json", "native"])));
             Some("variant")
+        }
+        "otherKeys" => {
+            set("otherKeys", json!(rng.pick(&["column", "drop", "each"])));
+            Some("otherKeys")
+        }
+        // A name that is blank or starts with `__`, which is never written, or a column named when the keys are
+        // dropped or each written in a column of its own.
+        "otherKeysColumn" => {
+            match rng.below(3) {
+                0 => set("otherKeysColumn", json!(" ")),
+                1 => set("otherKeysColumn", json!("__rest")),
+                _ => {
+                    set("otherKeys", json!(rng.pick(&["drop", "each"])));
+                    set("otherKeysColumn", json!("rest"));
+                }
+            }
+            Some("otherKeysColumn")
         }
         "compression" => {
             d.remove("compressionLevel");
@@ -501,6 +544,16 @@ fn check_save(draw: &Draw, json: &str, reached: &mut Reached) -> Result<Option<D
     Ok(config.map(|(d, _)| d))
 }
 
+/// What a drawn destination's `otherKeys` and `otherKeysColumn` name.
+fn other_keys(d: &Map<String, Value>) -> OtherKeys {
+    match (text(d, "otherKeys").as_deref(), text(d, "otherKeysColumn")) {
+        (Some("drop"), _) => OtherKeys::Drop,
+        (Some("each"), _) => OtherKeys::Each,
+        (_, Some(column)) => OtherKeys::Column(column.into()),
+        _ => OtherKeys::default(),
+    }
+}
+
 /// What `draw` says, against what it loaded as.
 fn check_loaded(draw: &Draw, loaded: &DestinationConfig, named: &[SecretRef]) -> Result<(), String> {
     let c = objects(loaded);
@@ -534,9 +587,14 @@ fn check_loaded(draw: &Draw, loaded: &DestinationConfig, named: &[SecretRef]) ->
         "json" => ObjectFormat::Json,
         "parquet" => ObjectFormat::Parquet {
             native_variants: text(d, "variant").as_deref() == Some("native"),
+            other_keys: other_keys(d),
         },
-        "avro" => ObjectFormat::Avro,
-        "csv" => ObjectFormat::Csv,
+        "avro" => ObjectFormat::Avro {
+            other_keys: other_keys(d),
+        },
+        "csv" => ObjectFormat::Csv {
+            other_keys: other_keys(d),
+        },
         "text" => ObjectFormat::Text {
             field: field.unwrap_or("_raw".to_string()).into(),
             newlines,
@@ -594,6 +652,8 @@ struct Sent {
     /// The prefix its object's key starts with: the row's own, literal, or `None` for the destination's.
     prefix: Option<String>,
     line: Option<Vec<u8>>,
+    /// What the row's printed columns also hold, apart from `line`: its key's own column when `otherKeys` is `each`.
+    also: Option<String>,
 }
 
 /// A JSON record, maybe padded with what the line formats trim.
@@ -665,7 +725,22 @@ fn row_prefix(rng: &mut Rng, cov: &mut Reached) -> (Option<String>, bool) {
     }
 }
 
-/// A batch of `rows` rows for `c`, numbered from `first`. Parquet rows are cut from `plan` over their records.
+/// `plan`'s rows over `texts`, as transform writes them for a destination writing `payload`, a row format, each of route 0.
+fn payloads(plan: &smeltr::plan::compile::Plan, texts: &[&str], payload: &Payload) -> Vec<OwnedRecord> {
+    let mut env = harness::Env::new();
+    let mut batch = harness::raw_batch(plan, texts, &mut env.pool);
+    let rows = env.run_payloads(plan, &mut batch, payload);
+    batch.reclaim(&mut env.pool);
+    (rows.into_iter())
+        .map(|row| OwnedRecord {
+            record_of: Some(smeltr::io::RecordOf::Route(0)),
+            ..row
+        })
+        .collect()
+}
+
+/// A batch of `rows` rows for `c`, numbered from `first`. Parquet, Avro and CSV rows are made by `plan` from their
+/// records.
 fn rows_for(
     rng: &mut Rng,
     cov: &mut Reached,
@@ -679,27 +754,75 @@ fn rows_for(
         format if format.writes_columns() => {
             let plan = plan.expect("a plan for Parquet, Avro and CSV");
             let drawn_records: Vec<(String, String, String)> = (0..rows).map(|i| record_text(rng, first + i)).collect();
-            let refs: Vec<&str> = drawn_records.iter().map(|(_, body, _)| body.as_str()).collect();
-            let chunk = harness::cut(plan, &refs);
+            // Some records hold a key no field declares, which `each` writes in a column of its own.
+            let keyed: Vec<bool> = (0..rows).map(|_| rng.chance(3)).collect();
+            let bodies: Vec<String> = (drawn_records.iter().zip(&keyed))
+                .enumerate()
+                .map(|(i, ((_, body, msg), &keyed))| match keyed {
+                    true => serde_json::to_string(&json!({"n": first + i, "msg": msg, "k": first + i})).unwrap(),
+                    false => body.clone(),
+                })
+                .collect();
+            let refs: Vec<&str> = bodies.iter().map(String::as_str).collect();
+            // A key's column as the reader prints it, where the format writes its variant as JSON text.
+            let each = match format {
+                ObjectFormat::Parquet {
+                    native_variants,
+                    other_keys,
+                } => *other_keys == OtherKeys::Each && !native_variants,
+                ObjectFormat::Avro { other_keys } | ObjectFormat::Csv { other_keys } => *other_keys == OtherKeys::Each,
+                _ => false,
+            };
+            // Parquet's rows are their places in a chunk; Avro's and CSV's are each row as transform writes it.
+            let mut written = match format {
+                ObjectFormat::Avro { other_keys } => Some(payloads(
+                    plan,
+                    &refs,
+                    &Payload::Avro {
+                        other_keys: other_keys.clone(),
+                    },
+                )),
+                ObjectFormat::Csv { other_keys } => Some(payloads(
+                    plan,
+                    &refs,
+                    &Payload::Csv {
+                        other_keys: other_keys.clone(),
+                    },
+                )),
+                _ => None,
+            }
+            .map(Vec::into_iter);
+            let chunk = written.is_none().then(|| harness::cut(plan, &refs));
             drawn
                 .drain(..)
                 .enumerate()
                 .map(|(i, (prefix, placed))| Sent {
-                    row: OwnedRecord {
-                        payload: Payload::Record,
-                        placement: prefix.clone(),
-                        record_of: Some(smeltr::io::RecordOf::Route(0)),
-                        columns: Some(smeltr::io::parquet::Columns {
-                            chunk: chunk.clone(),
-                            row: i as u32,
-                        }),
-                        ..OwnedRecord::default()
+                    row: match (&mut written, &chunk) {
+                        (Some(written), _) => OwnedRecord {
+                            placement: prefix.clone(),
+                            ..written.next().expect("a row for each record")
+                        },
+                        (None, Some(chunk)) => OwnedRecord {
+                            payload: Payload::Record,
+                            placement: prefix.clone(),
+                            record_of: Some(smeltr::io::RecordOf::Route(0)),
+                            columns: Some(smeltr::io::parquet::Columns {
+                                chunk: chunk.clone(),
+                                row: i as u32,
+                            }),
+                            ..OwnedRecord::default()
+                        },
+                        (None, None) => unreachable!("a chunk where no row is written"),
                     },
                     prefix,
+                    also: (each && keyed[i] && placed).then(|| {
+                        cov.reach("row.otherKeyColumn");
+                        format!("k: \"{}\"", first + i)
+                    }),
                     // The columns as the reader prints them, CSV's cells all quoted (`csv_rows`).
                     line: placed.then(|| {
                         let n = first + i;
-                        let n = if c.format == ObjectFormat::Csv {
+                        let n = if matches!(c.format, ObjectFormat::Csv { .. }) {
                             format!("\"{n}\"")
                         } else {
                             n.to_string()
@@ -728,7 +851,9 @@ fn rows_for(
                         let line = one_line(&bytes, *newlines, cov);
                         (bytes, Payload::Bytes { field: field.clone() }, line)
                     }
-                    ObjectFormat::Parquet { .. } | ObjectFormat::Avro | ObjectFormat::Csv => unreachable!(),
+                    ObjectFormat::Parquet { .. } | ObjectFormat::Avro { .. } | ObjectFormat::Csv { .. } => {
+                        unreachable!()
+                    }
                 };
                 Sent {
                     row: OwnedRecord {
@@ -739,6 +864,7 @@ fn rows_for(
                     },
                     prefix,
                     line: if placed { line } else { None },
+                    also: None,
                 }
             })
             .collect(),
@@ -813,9 +939,9 @@ fn extension(c: &ObjectsDestinationConfig) -> String {
     let stem = match c.format {
         ObjectFormat::Ndjson => "ndjson",
         ObjectFormat::Json => "json",
-        ObjectFormat::Csv => "csv",
+        ObjectFormat::Csv { .. } => "csv",
         ObjectFormat::Parquet { .. } => return ".parquet".to_string(),
-        ObjectFormat::Avro => return ".avro".to_string(),
+        ObjectFormat::Avro { .. } => return ".avro".to_string(),
         ObjectFormat::Text { .. } => "txt",
         ObjectFormat::Bytes { .. } => "raw",
     };
@@ -832,7 +958,7 @@ fn extension(c: &ObjectsDestinationConfig) -> String {
 /// The lines of one object: its rows, one per line, or a JSON array's elements, or a Parquet, Avro or CSV file's rows
 /// as the reader prints them.
 fn lines_of(c: &ObjectsDestinationConfig, body: &[u8]) -> Result<Vec<Vec<u8>>, String> {
-    if c.format == ObjectFormat::Avro {
+    if matches!(c.format, ObjectFormat::Avro { .. }) {
         return avro_rows(body);
     }
     if matches!(c.format, ObjectFormat::Parquet { .. }) {
@@ -858,8 +984,8 @@ fn lines_of(c: &ObjectsDestinationConfig, body: &[u8]) -> Result<Vec<Vec<u8>>, S
             String::from_utf8_lossy(&plain)
         ));
     };
-    if c.format == ObjectFormat::Csv {
-        return csv_rows(text);
+    if let ObjectFormat::Csv { other_keys } = &c.format {
+        return csv_rows(text, other_keys);
     }
     if c.format == ObjectFormat::Json {
         let array: Vec<Value> = serde_json::from_slice(text).map_err(|e| format!("not one JSON array: {e}"))?;
@@ -895,11 +1021,12 @@ fn avro_rows(body: &[u8]) -> Result<Vec<Vec<u8>>, String> {
 }
 
 /// The leaves of `PARQUET_PIPELINE`'s record, as a CSV file's header names them.
-const CSV_HEADER: &str = "_raw,msg,n,smeltr.exception.route,smeltr.exception.routeName,smeltr.exception.pipeline,smeltr.exception.exceptions,rest";
+/// The record's leaves, before its other keys' column.
+const CSV_HEADER: &str = "_raw,msg,n,smeltr.exception.route,smeltr.exception.routeName,smeltr.exception.pipeline,smeltr.exception.exceptions";
 
 /// A CSV file's rows after its header, each split by smeltr's own CSV reader (`csv_scan`) and printed as Avro's are
 /// (`avro_rows`) but every cell quoted: `name: "value", ` for a cell, `name: null, ` for an empty one.
-fn csv_rows(text: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+fn csv_rows(text: &[u8], other_keys: &OtherKeys) -> Result<Vec<Vec<u8>>, String> {
     // A record ends at a line break outside quotes; a doubled quote inside a cell toggles twice.
     let mut records: Vec<&[u8]> = Vec::new();
     let (mut start, mut quoted) = (0, false);
@@ -927,8 +1054,14 @@ fn csv_rows(text: &[u8]) -> Result<Vec<Vec<u8>>, String> {
         .into_iter()
         .flatten()
         .collect();
-    if header.join(",") != CSV_HEADER {
-        return Err(format!("the header is {header:?}, not {CSV_HEADER}"));
+    let expected = match other_keys {
+        OtherKeys::Column(column) => vec![format!("{CSV_HEADER},{column}")],
+        OtherKeys::Drop => vec![CSV_HEADER.to_string()],
+        // A file opened before the key arrived has no column for it; one opened after has.
+        OtherKeys::Each => vec![CSV_HEADER.to_string(), format!("{CSV_HEADER},k")],
+    };
+    if !expected.contains(&header.join(",")) {
+        return Err(format!("the header is {header:?}, not one of {expected:?}"));
     }
     records
         .map(|record| {
@@ -951,6 +1084,9 @@ fn csv_rows(text: &[u8]) -> Result<Vec<Vec<u8>>, String> {
         .collect()
 }
 
+/// A row's line and what its printed columns also hold (`Sent::also`).
+type Wanted = (Vec<u8>, Option<String>);
+
 /// Checks that `objects` hold exactly the rows of `sent` not refused, each once, under its prefix, and that what was
 /// refused is what had to be.
 fn check_written(
@@ -963,10 +1099,12 @@ fn check_written(
     destination::check_refused(sent, refused, |s| s.line.is_none())?;
     let ext = extension(c);
     // Each written row, by the prefix it was placed under, in the form the object reads back as.
-    let mut want: BTreeMap<Option<String>, Vec<Vec<u8>>> = BTreeMap::new();
+    let mut want: BTreeMap<Option<String>, Vec<Wanted>> = BTreeMap::new();
     for s in sent.iter().flatten() {
         if let Some(line) = &s.line {
-            want.entry(s.prefix.clone()).or_default().push(line.clone());
+            want.entry(s.prefix.clone())
+                .or_default()
+                .push((line.clone(), s.also.clone()));
         }
     }
     let mut got: BTreeMap<Option<String>, Vec<Vec<u8>>> = BTreeMap::new();
@@ -996,14 +1134,25 @@ fn check_written(
         let found = got.remove(prefix).unwrap_or_default();
         if c.format.writes_columns() {
             // A Parquet, Avro or CSV row prints every column; the row is the one holding its columns.
-            for line in lines.iter() {
+            for (line, also) in lines.iter() {
                 let n = String::from_utf8_lossy(line);
-                let holding = found
-                    .iter()
-                    .filter(|f| String::from_utf8_lossy(f).contains(&*n))
-                    .count();
-                if holding != 1 {
-                    return Err(format!("under {prefix:?}, {holding} rows hold `{n}`: {found:?}"));
+                let holding: Vec<String> = (found.iter())
+                    .map(|f| String::from_utf8_lossy(f).into_owned())
+                    .filter(|f| f.contains(&*n))
+                    .collect();
+                if holding.len() != 1 {
+                    return Err(format!(
+                        "under {prefix:?}, {} rows hold `{n}`: {found:?}",
+                        holding.len()
+                    ));
+                }
+                if let Some(also) = also
+                    && !holding[0].contains(also.as_str())
+                {
+                    return Err(format!(
+                        "under {prefix:?}, the row holding `{n}` has no `{also}`: {}",
+                        holding[0]
+                    ));
                 }
             }
             if found.len() != lines.len() {
@@ -1013,8 +1162,9 @@ fn check_written(
         }
         let mut found = found;
         found.sort();
+        let mut lines: Vec<Vec<u8>> = lines.drain(..).map(|(line, _)| line).collect();
         lines.sort();
-        if found != *lines {
+        if found != lines {
             return Err(format!(
                 "under {prefix:?}:\n  wrote {:?}\n  found {:?}",
                 lines.iter().map(|l| String::from_utf8_lossy(l)).collect::<Vec<_>>(),

@@ -8,6 +8,7 @@
   import Advanced from './Advanced.svelte';
   import TableDelivery from './TableDelivery.svelte';
   import Field from './Field.svelte';
+  import OtherKeysField from './OtherKeysField.svelte';
   import Nested from './Nested.svelte';
   import UrlField from './UrlField.svelte';
   import TlsFields from './TlsFields.svelte';
@@ -158,6 +159,7 @@
     {/if}
   </Nested>
 {/if}
+<OtherKeysField value={d} />
 <TlsFields value={d} farEnd="destination" />
 <Advanced label="Catalog and storage" modified={catalogStorageModified(d)} bind:open={storageOpen}>
   <Field optional field="warehouse" label="warehouse">

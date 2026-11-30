@@ -2933,6 +2933,26 @@ fn an_iceberg_destination_with_bad_settings_is_refused() {
         ),
         (r#","signingName":" ""#.to_string(), "signingName", "empty signingName"),
         (
+            r#","otherKeysColumn":" ""#.to_string(),
+            "otherKeysColumn",
+            "empty otherKeysColumn",
+        ),
+        (
+            r#","otherKeysColumn":"__rest""#.to_string(),
+            "otherKeysColumn",
+            "starts with __ is never written",
+        ),
+        (
+            r#","otherKeys":"drop","otherKeysColumn":"rest""#.to_string(),
+            "otherKeysColumn",
+            "and drops them",
+        ),
+        (
+            r#","otherKeys":"each","otherKeysColumn":"rest""#.to_string(),
+            "otherKeysColumn",
+            "writes a column for each",
+        ),
+        (
             r#","signingName":"Glue""#.to_string(),
             "signingName",
             "glue or s3tables",
@@ -6931,5 +6951,66 @@ fn a_receiver_takes_connection_limits() {
             r#"{S2S_TOKEN},"maxConnectionsPerSender":4"#
         ))),
         ""
+    );
+}
+
+/// A destination that writes the record type loads its other keys setting: one column named `rest` where none is
+/// set, the column it names, or none. One that writes each row as egress made it refuses the setting.
+#[test]
+fn a_destinations_other_keys_load_as_set_and_only_where_the_record_type_is_written() {
+    use smeltr::io::settings::{DestinationKind, ObjectFormat};
+    use smeltr::plan::config::OtherKeys;
+    let objects = |extra: &str| {
+        let system = load_str(&s3_config(extra)).unwrap_or_else(|e| panic!("{extra}: {e}"));
+        let DestinationKind::Objects(o) = &system.topology.destinations[0].kind else {
+            panic!("an object destination")
+        };
+        o.format.clone()
+    };
+    assert!(matches!(
+        objects(r#","format":"parquet""#),
+        ObjectFormat::Parquet { other_keys, .. } if other_keys == OtherKeys::default()
+    ));
+    assert!(matches!(
+        objects(r#","format":"avro","otherKeysColumn":"extra""#),
+        ObjectFormat::Avro { other_keys } if other_keys == OtherKeys::Column("extra".into())
+    ));
+    assert!(matches!(
+        objects(r#","format":"csv","otherKeys":"drop""#),
+        ObjectFormat::Csv { other_keys } if other_keys == OtherKeys::Drop
+    ));
+    assert!(matches!(
+        objects(r#","format":"parquet","otherKeys":"each""#),
+        ObjectFormat::Parquet { other_keys, .. } if other_keys == OtherKeys::Each
+    ));
+    assert!(refused_at(
+        &s3_config(r#","otherKeys":"drop""#),
+        "otherKeys",
+        "only a format that writes the record type reads"
+    ));
+    let system = load_str(&iceberg_config(r#","otherKeys":"drop""#)).expect("must load");
+    assert_eq!(iceberg(&system).other_keys, OtherKeys::Drop);
+    let system = load_str(&iceberg_config(r#","otherKeys":"each""#)).expect("must load");
+    assert_eq!(iceberg(&system).other_keys, OtherKeys::Each);
+}
+
+/// A column for the other keys cannot be written under the name of a field the pipeline declares: the bundle does not
+/// compile.
+#[test]
+fn an_other_keys_column_a_declared_field_takes_does_not_compile() {
+    let declares = r#"{"id":"p","name":"p","steps":[
+        {"type":"code","id":"c","body":"extra: str; Object.assign($, json(_raw));"}]}"#;
+    let json = cfg(
+        r#"{"id":"lake","type":"s3","bucket":"logs","format":"parquet","otherKeysColumn":"extra"}"#,
+        declares,
+        r#"{"id":"r","source":"s","pipeline":"p","deliver":[{"to":["lake"]}]}"#,
+    );
+    let errors = load_str(&json)
+        .expect("loads")
+        .compile_topology()
+        .expect_err("must not compile");
+    assert!(
+        format!("{errors:?}").contains("extra is a field of an open struct, whose other keys the column extra holds"),
+        "{errors:?}"
     );
 }

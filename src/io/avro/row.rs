@@ -3,15 +3,11 @@
 //! written as the table in `io::avro` says. A value of another type than the record's is converted by the declared-type
 //! table (`format::typed::encode_as`), as a Parquet column converts it.
 
-use std::borrow::Cow;
-
 use super::container::{put_bytes, put_long};
 use crate::core::column::DataType;
-use crate::core::variant::{self, Value};
-use crate::format::json::write_json_string;
-use crate::format::row_value::{Read, RowValue};
-use crate::format::tag::Tag;
+use crate::format::row_value::{LeafValue, Read, RowValue};
 use crate::io::parquet::at;
+use crate::plan::config::OtherKeys;
 
 /// A route's record as an Avro schema: its text, as it is registered, and how a row is written with it.
 #[derive(Debug)]
@@ -24,28 +20,24 @@ pub(crate) struct RowSchema {
 #[derive(Debug)]
 enum Node {
     Null,
-    Bool,
-    /// An `i64`, or a duration's microseconds.
-    Long(DataType),
-    Double,
-    /// Microseconds since the epoch.
-    Time,
-    Str,
-    Bytes,
+    /// A bool, a long (an `i64`, a duration's microseconds or a datetime's microseconds since the epoch), a double, a
+    /// string or bytes.
+    Leaf(DataType),
     /// A variant, as its JSON text.
     Json,
     Array(Box<Node>),
-    /// Its fields, and whether it is open: its unclaimed fields are its `rest`, a JSON object.
+    /// Its fields, and whether it writes its other keys after them, as a JSON object.
     Record(Vec<(String, Node)>, bool),
 }
 
 impl RowSchema {
-    /// Err where Avro cannot write the record: a name it does not allow, or a record Parquet's columns cannot hold.
-    pub(crate) fn of(record: &DataType) -> Result<RowSchema, String> {
-        let text = super::schema_of(crate::io::parquet::Schema::new(record)?.arrow())?;
+    /// The record, its other keys written as `other_keys` says. Err where Avro cannot write the record: a name it does
+    /// not allow, or a record Parquet's columns cannot hold.
+    pub(crate) fn of(record: &DataType, other_keys: &OtherKeys) -> Result<RowSchema, String> {
+        let written = crate::io::parquet::Schema::route(record)?.with_other_keys(other_keys)?;
         Ok(RowSchema {
-            text,
-            root: node(record),
+            text: super::schema_of(written.named())?,
+            root: node(record, matches!(other_keys, OtherKeys::Column(_))),
         })
     }
 
@@ -66,20 +58,19 @@ impl RowSchema {
     }
 }
 
-fn node(ty: &DataType) -> Node {
+/// `ty` as Avro writes it, each open struct writing its other keys when `other_keys` is true.
+fn node(ty: &DataType, other_keys: bool) -> Node {
     match ty {
         DataType::Null => Node::Null,
-        DataType::Bool => Node::Bool,
-        DataType::I64 | DataType::Duration => Node::Long(ty.clone()),
-        DataType::F64 => Node::Double,
-        DataType::DateTime => Node::Time,
-        DataType::Str => Node::Str,
-        DataType::Bytes => Node::Bytes,
         DataType::Variant => Node::Json,
-        DataType::Array(item) => Node::Array(Box::new(node(item))),
-        DataType::Struct(fields, open) => {
-            Node::Record(fields.iter().map(|(name, t)| (name.clone(), node(t))).collect(), *open)
-        }
+        DataType::Array(item) => Node::Array(Box::new(node(item, other_keys))),
+        DataType::Struct(fields, open) => Node::Record(
+            (fields.iter())
+                .map(|(name, t)| (name.clone(), node(t, other_keys)))
+                .collect(),
+            *open && other_keys,
+        ),
+        _ => Node::Leaf(ty.clone()),
     }
 }
 
@@ -106,37 +97,17 @@ fn record(
     now: i64,
     out: &mut Vec<u8>,
 ) -> Result<(), String> {
-    let members = match value.read() {
-        Read::Object(members) => members,
-        Read::Null => Vec::new(),
-        _ => return Err(no(value, path, "struct")),
-    };
-    let member = |name: &str| members.iter().find(|(key, _)| key == name).map(|(_, v)| *v);
+    let members = value.members(path)?;
     for (name, node) in fields {
-        field(node, member(name), &at(path, name), now, out)?;
+        field(node, members.get(name), &at(path, name), now, out)?;
     }
     if open {
-        let mut rest = vec![b'{'];
-        for (key, v) in members
-            .iter()
-            .filter(|(key, _)| !fields.iter().any(|(name, _)| name == key))
-        {
-            let before = rest.len();
-            if rest.len() > 1 {
-                rest.push(b',');
+        match members.rest(fields) {
+            None => put_long(out, 0),
+            Some(rest) => {
+                put_long(out, 1);
+                put_bytes(out, &rest);
             }
-            write_json_string(key.as_bytes(), &mut rest);
-            rest.push(b':');
-            if !v.write_json(&mut rest) {
-                rest.truncate(before);
-            }
-        }
-        if rest.len() == 1 {
-            put_long(out, 0);
-        } else {
-            rest.push(b'}');
-            put_long(out, 1);
-            put_bytes(out, &rest);
         }
     }
     Ok(())
@@ -159,83 +130,17 @@ fn put(node: &Node, value: RowValue, path: &str, now: i64, out: &mut Vec<u8>) ->
             }
             put_long(out, 0);
         }
-        (Node::Bool, Read::Bool(b)) => out.push(u8::from(b)),
-        (Node::Long(_), Read::I64(n) | Read::Duration(n)) | (Node::Time, Read::DateTime(n)) => {
-            put_long(out, n);
-        }
-        (Node::Double, Read::F64(f)) => out.extend_from_slice(&f.to_le_bytes()),
-        (Node::Str, Read::Str(s)) => put_bytes(out, s.as_bytes()),
-        (Node::Bytes, Read::Bytes(b)) => put_bytes(out, b),
-        (Node::Long(ty), read) => match converted(&read, ty, now) {
-            Some(Converted::I64(n)) => put_long(out, n),
-            _ => return Err(no(value, path, &ty.to_string())),
+        (Node::Leaf(ty), _) => match value.leaf(ty, path, now)? {
+            LeafValue::Bool(b) => out.push(u8::from(b)),
+            LeafValue::I64(n) | LeafValue::Duration(n) | LeafValue::DateTime(n) => put_long(out, n),
+            LeafValue::F64(f) => out.extend_from_slice(&f.to_le_bytes()),
+            LeafValue::Str(s) => put_bytes(out, s.as_bytes()),
+            LeafValue::Bytes(b) => put_bytes(out, b),
         },
-        (Node::Double, read) => match converted(&read, &DataType::F64, now) {
-            Some(Converted::F64(f)) => out.extend_from_slice(&f.to_le_bytes()),
-            _ => return Err(no(value, path, "f64")),
-        },
-        (Node::Time, read) => match converted(&read, &DataType::DateTime, now) {
-            Some(Converted::DateTime(t)) => put_long(out, t),
-            _ => return Err(no(value, path, "datetime")),
-        },
-        (Node::Bool, read) => match converted(&read, &DataType::Bool, now) {
-            Some(Converted::Bool(b)) => out.push(u8::from(b)),
-            _ => return Err(no(value, path, "bool")),
-        },
-        (Node::Str, read) => match converted(&read, &DataType::Str, now) {
-            Some(Converted::Str(s)) => put_bytes(out, s.as_bytes()),
-            _ => return Err(no(value, path, "str")),
-        },
-        (Node::Array(_), _) => return Err(no(value, path, "array")),
-        (Node::Bytes, _) => return Err(no(value, path, "bytes")),
+        (Node::Array(_), _) => return Err(value.refused(path, "array")),
         (Node::Null, _) => {}
     }
     Ok(())
-}
-
-/// A value converted to the record's type.
-enum Converted {
-    Bool(bool),
-    I64(i64),
-    F64(f64),
-    DateTime(i64),
-    Str(String),
-}
-
-/// `read`, a value of another type, as `ty` by the declared-type table. `None` where it does not fit.
-fn converted(read: &Read, ty: &DataType, now: i64) -> Option<Converted> {
-    let tag = match read {
-        Read::Bool(b) => Tag::Bool(*b),
-        Read::I64(n) => Tag::I64(*n),
-        Read::F64(f) => Tag::F64(*f),
-        Read::Str(s) => Tag::Str(Cow::Borrowed(s)),
-        Read::DateTime(t) => Tag::DateTime(*t),
-        Read::Duration(d) => Tag::Duration(*d),
-        Read::Bytes(_) | Read::Array(_) | Read::Object(_) | Read::Null => return None,
-    };
-    let mut encoded = Vec::new();
-    if !crate::format::typed::encode_as(&tag, ty, &mut 0, now, &mut encoded) {
-        return None;
-    }
-    Some(match variant::read(variant::Encoded::check(&encoded)) {
-        Value::Bool(b) => Converted::Bool(b),
-        Value::I64(n) => Converted::I64(n),
-        Value::F64(f) => Converted::F64(f),
-        Value::DateTime(t) => Converted::DateTime(t),
-        Value::Str(s) => Converted::Str(s.to_string()),
-        _ => return None,
-    })
-}
-
-/// Why `value` at `path` is refused: it does not convert to `ty`.
-fn no(value: RowValue, path: &str, ty: &str) -> String {
-    let mut text = Vec::new();
-    value.write_json(&mut text);
-    let what = if path.is_empty() { "the record" } else { path };
-    format!(
-        "{what} is {}, which does not convert to {ty}",
-        String::from_utf8_lossy(&text)
-    )
 }
 
 #[cfg(test)]
@@ -247,7 +152,12 @@ mod tests {
 
     /// `json` written as a row of `record`, read back with the schema's text.
     fn written(record: &DataType, json: &str) -> Result<Avro, String> {
-        let schema = RowSchema::of(record)?;
+        written_with(record, &OtherKeys::default(), json)
+    }
+
+    /// `json` written as a row of `record` with its other keys as `other_keys` says, read back with the schema's text.
+    fn written_with(record: &DataType, other_keys: &OtherKeys, json: &str) -> Result<Avro, String> {
+        let schema = RowSchema::of(record, other_keys)?;
         let variant = variant_of(json);
         let bytes = schema.write(RowValue::Variant(variant.get()), 0)?;
         let parsed = apache_avro::Schema::parse_str(schema.text()).unwrap();
@@ -343,6 +253,47 @@ mod tests {
     #[test]
     fn a_name_avro_does_not_allow_is_refused() {
         let ty = of(vec![("a b", DataType::I64)], false);
-        assert!(RowSchema::of(&ty).unwrap_err().contains("`a b`"));
+        assert!(RowSchema::of(&ty, &OtherKeys::default()).unwrap_err().contains("`a b`"));
+    }
+
+    /// An open struct's other keys are written under the column the setting names, or not at all.
+    #[test]
+    fn other_keys_are_written_as_their_setting_says() {
+        let ty = of(vec![("a", DataType::Str), ("o", of(vec![], true))], true);
+        let json = r#"{"a":"b","x":{"y":"z"},"o":{"k":1}}"#;
+        assert_eq!(
+            written_with(&ty, &OtherKeys::Column("extra".into()), json).unwrap(),
+            record(vec![
+                ("a", some(Avro::String("b".into()))),
+                (
+                    "o",
+                    some(record(vec![("extra", some(Avro::String(r#"{"k":1}"#.into())))]))
+                ),
+                ("extra", some(Avro::String(r#"{"x":{"y":"z"}}"#.into()))),
+            ])
+        );
+        let named = of(vec![("a", DataType::Str), ("extra", DataType::Str)], true);
+        assert_eq!(
+            RowSchema::of(&named, &OtherKeys::Column("extra".into())).unwrap_err(),
+            "extra is a field of an open struct, whose other keys the column extra holds"
+        );
+        // With the column named `rest`, the declared field `extra` does not share its name, so the record is written.
+        RowSchema::of(&named, &OtherKeys::Column("rest".into())).unwrap();
+
+        let ty = of(
+            vec![("a", DataType::Str), ("o", of(vec![("k", DataType::I64)], true))],
+            true,
+        );
+        assert_eq!(
+            written_with(&ty, &OtherKeys::Drop, json).unwrap(),
+            record(vec![
+                ("a", some(Avro::String("b".into()))),
+                ("o", some(record(vec![("k", some(Avro::Long(1)))]))),
+            ])
+        );
+        assert_eq!(
+            RowSchema::of(&of(vec![("o", of(vec![], true))], false), &OtherKeys::Drop).unwrap_err(),
+            "o is an open struct with no fields, and with its other keys dropped it writes nothing"
+        );
     }
 }

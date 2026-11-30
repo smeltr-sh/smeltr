@@ -35,6 +35,14 @@ const NOT_DEFINED_HERE: &[(&str, &str)] = &[
         "librdkafka's most bytes of a record's own fields",
     ),
     ("rd_segment_t", "librdkafka's piece of a request buffer"),
+    (
+        "RD_KAFKA_IDEMP_MAX_INFLIGHT",
+        "librdkafka's most requests in flight for an idempotent producer",
+    ),
+    (
+        "rd_kafka_conf_finalize",
+        "librdkafka's check of a client's properties against each other",
+    ),
     ("WITH_SASL_CYRUS", "librdkafka build flag"),
     ("_WIN32", "the C preprocessor's, which librdkafka tests for SSPI"),
     (

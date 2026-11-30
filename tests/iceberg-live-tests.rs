@@ -110,6 +110,7 @@ fn live_rows_are_committed_as_snapshots_of_a_table_it_creates() {
     )]);
     let record = harness::record(&plan);
     let config = IcebergDestinationConfig {
+        other_keys: Default::default(),
         catalog: catalog.clone(),
         warehouse: None,
         sign_in: CatalogSignIn::None,
@@ -285,6 +286,7 @@ fn live_a_table_made_with_narrower_columns_takes_rows_as_its_types() {
     )]);
     let record = harness::record(&plan);
     let config = IcebergDestinationConfig {
+        other_keys: Default::default(),
         catalog: catalog.clone(),
         warehouse: None,
         sign_in: CatalogSignIn::None,

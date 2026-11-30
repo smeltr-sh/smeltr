@@ -258,6 +258,7 @@ const FIELD_LABELS = new Map([
   ['start', 'start at'],
   ['compression', 'compression'],
   ['acks', 'acks'],
+  ['idempotent', 'idempotent'],
   ['fetchBytes', 'fetch buffer'],
   ['bufferBytes', 'buffer'],
 ]);

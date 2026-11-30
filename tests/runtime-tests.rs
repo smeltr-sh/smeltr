@@ -1955,7 +1955,7 @@ fn a_delivered_row_reaches_its_target_and_not_the_deliver_rules() {
             Payload::Bytes { .. } | Payload::Text { .. } => {
                 assert_eq!(failed[0].value, br#"{"status": 0}"#, "verbatim")
             }
-            Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro => {
+            Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro { .. } | Payload::Csv { .. } => {
                 unreachable!("the test delivers no such form")
             }
         }
@@ -4422,7 +4422,12 @@ fn an_unmatched_record_of_declared_fields_is_written_with_its_source_s_record_ty
     for dest in [DestId::new(0), DestId::new(1)] {
         topology.records.insert(dest, [(of, record.clone())].into());
     }
-    topology.payloads.insert(DestId::new(1), Payload::Avro);
+    topology.payloads.insert(
+        DestId::new(1),
+        Payload::Avro {
+            other_keys: smeltr::plan::config::OtherKeys::default(),
+        },
+    );
 
     let fields: Vec<(Entry, DataType)> = (declared.iter())
         .map(|(name, ty)| (Entry::Field(name.clone().into()), ty.clone()))

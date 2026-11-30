@@ -20,7 +20,9 @@ use rdkafka::statistics::Statistics;
 use rdkafka::topic_partition_list::{Offset, TopicPartitionList};
 
 use crate::io::secrets::HeldSecrets;
-use crate::io::settings::{DestinationConfig, DestinationKind, KafkaProps, KafkaSourceConfig, StopPosition, Tls};
+use crate::io::settings::{
+    DestinationConfig, DestinationKind, KafkaDelivery, KafkaProps, KafkaSourceConfig, StopPosition, Tls,
+};
 use crate::io::{
     BatchCompletion, BatchId, CommitMap, Destination, Dispatched, IoError, OutgoingRecord, OwnedRecord, PartitionLag,
     Rejection, Source, SourceRecord, TopicPartition, Undelivered,
@@ -317,6 +319,72 @@ pub(crate) fn validate_literal_props(props: &KafkaProps, what: &str, errors: &mu
             "{what} sets SASL GSSAPI (Kerberos), which this build does not carry"
         ));
     }
+}
+
+/// A producer property librdkafka holds to idempotence: it refuses to build a producer whose value breaks the rule
+/// (`rd_kafka_conf_finalize`), so a save refuses it first.
+struct IdempotenceRule {
+    /// The property's name, then its alias.
+    names: &'static [&'static str],
+    /// Whether `value`, as librdkafka reads it back, may stand on a producer that is idempotent or one that is not.
+    allowed: fn(idempotent: bool, value: &str) -> bool,
+    /// What the value must be, for a refusal to say.
+    needs: &'static str,
+}
+
+/// librdkafka's own limit on requests in flight to one broker for an idempotent producer (`RD_KAFKA_IDEMP_MAX_INFLIGHT`).
+const IDEMPOTENT_MAX_IN_FLIGHT: u32 = 5;
+
+const IDEMPOTENCE_RULES: &[IdempotenceRule] = &[
+    IdempotenceRule {
+        names: &["max.in.flight.requests.per.connection", "max.in.flight"],
+        allowed: |on, v| !on || v.parse::<u32>().is_ok_and(|n| n <= IDEMPOTENT_MAX_IN_FLIGHT),
+        needs: "at most 5 on an idempotent destination",
+    },
+    IdempotenceRule {
+        names: &["message.send.max.retries", "retries"],
+        allowed: |on, v| !on || v != "0",
+        needs: "at least 1 on an idempotent destination",
+    },
+    IdempotenceRule {
+        names: &["queue.buffering.backpressure.threshold"],
+        allowed: |on, v| !on || v == "1",
+        needs: "1 on an idempotent destination",
+    },
+    IdempotenceRule {
+        names: &["queuing.strategy"],
+        allowed: |on, v| !on || v == "fifo",
+        needs: "fifo on an idempotent destination",
+    },
+    IdempotenceRule {
+        names: &["enable.gapless.guarantee"],
+        allowed: |on, v| on || v == "false",
+        needs: "false unless the destination is idempotent",
+    },
+];
+
+/// For each property in `props` that librdkafka refuses on a producer with this `idempotent` setting, a sentence naming
+/// the property and the value it needs. A value librdkafka cannot read at all is left to [`validate_literal_props`].
+pub(crate) fn idempotence_refusals(props: &KafkaProps, idempotent: bool, what: &str) -> Vec<String> {
+    let mut refused = Vec::new();
+    for (key, value) in &props.literal {
+        let Some(rule) = IDEMPOTENCE_RULES.iter().find(|r| r.names.contains(&key.as_str())) else {
+            continue;
+        };
+        // Read back under the property's own name, so an alias and every spelling librdkafka takes are judged alike.
+        let mut probe = ClientConfig::new();
+        probe.set(key, value);
+        let Ok(read) = probe.create_native_config().and_then(|c| c.get(rule.names[0])) else {
+            continue;
+        };
+        if !(rule.allowed)(idempotent, &read) {
+            refused.push(format!(
+                "{what} sets {key:?} to {value:?}, which must be {}",
+                rule.needs
+            ));
+        }
+    }
+    refused
 }
 
 /// The SASL mechanisms this build can select, in the order a form offers them. Every librdkafka build carries the
@@ -1539,11 +1607,15 @@ impl KafkaDestination {
         let mut producer_config = ClientConfig::new();
         producer_config
             .set("bootstrap.servers", &config.brokers)
-            // Not idempotent: an idempotent producer keeps at most five requests in flight and, at librdkafka 2.12
-            // to 2.16, sends about one batch a round trip while its broker thread spins a core, so a link 200ms away
-            // carries a fifth of what it can. Without it a retried produce may duplicate a record, as a batch
-            // smeltr sends again already may (at-least-once), or reorder it against its neighbors.
-            .set("acks", config.acks.as_property())
+            // Idempotent only when asked: an idempotent producer keeps at most five requests in flight and, at
+            // librdkafka 2.12 to 2.16, sends about one batch a round trip while its broker thread spins a core, so a
+            // link 200ms away carries a fifth of what it can. Without it a retried produce may duplicate a record, as
+            // a batch smeltr sends again already may (at-least-once), or reorder it against its neighbors.
+            .set(
+                "enable.idempotence",
+                (config.delivery == KafkaDelivery::Idempotent).to_string(),
+            )
+            .set("acks", config.delivery.acks().as_property())
             // The egress queue in front of this one takes what librdkafka holds of each record with its row
             // (`sending_cost`), so it keeps this queue within `bufferBytes`, or within the most the egress queue may
             // hold when the worker sizes this destination. `queue.buffering.max.kbytes` only stops librdkafka's own 1 GB
@@ -1705,15 +1777,19 @@ fn avro_values(
     rows: &[OwnedRecord],
 ) -> Result<Vec<Result<Vec<u8>, String>>, IoError> {
     let topic = |row: &OwnedRecord| row.placement.as_deref().unwrap_or(default_topic).to_string();
-    for row in rows.iter().filter(|r| r.unfit.is_none()) {
-        avro.register(&topic(row), row.record_of)?;
-    }
-    Ok(rows
-        .iter()
+    let encoded: Vec<_> = (rows.iter())
         .map(|row| match &row.unfit {
             Some(why) => Err(why.clone()),
-            None => avro.framed(&topic(row), row.record_of, &row.value),
+            None => avro.encoded(row.record_of, &row.value),
         })
+        .collect();
+    for (row, encoded) in rows.iter().zip(&encoded) {
+        if let Ok((at, _)) = encoded {
+            avro.register(&topic(row), *at)?;
+        }
+    }
+    Ok((rows.iter().zip(encoded))
+        .map(|(row, encoded)| encoded.and_then(|(at, value)| avro.framed(&topic(row), at, &value)))
         .collect())
 }
 
@@ -1796,7 +1872,7 @@ impl Destination for KafkaDestination {
 mod tests {
     use super::*;
     use crate::core::id::DestId;
-    use crate::io::settings::{KafkaDestinationConfig, StartPosition};
+    use crate::io::settings::{Acks, KafkaDestinationConfig, StartPosition};
     use rdkafka::consumer::ConsumerContext;
 
     /// `config` as destination 7, with no TLS, a 30-second stall and a 64 MiB buffer.
@@ -2915,6 +2991,93 @@ mod tests {
         read_each_record_once(&mut source, topic, 3, n);
     }
 
+    /// Each idempotence rule refuses exactly what librdkafka refuses: a value it allows builds a producer, and one it
+    /// breaks does not, under both of a property's names. Every rule is tried.
+    #[test]
+    fn the_idempotence_rules_refuse_what_librdkafka_refuses() {
+        // (property, a value the rule allows, one it refuses, whether the producer is idempotent)
+        const CASES: &[(&str, &str, &str, bool)] = &[
+            ("max.in.flight.requests.per.connection", "5", "6", true),
+            ("max.in.flight", "1", "1000000", true),
+            ("message.send.max.retries", "3", "0", true),
+            ("retries", "1", "0", true),
+            ("queue.buffering.backpressure.threshold", "1", "2", true),
+            ("queuing.strategy", "fifo", "lifo", true),
+            ("enable.gapless.guarantee", "false", "true", false),
+        ];
+        for rule in IDEMPOTENCE_RULES {
+            for name in rule.names {
+                assert!(CASES.iter().any(|(key, ..)| key == name), "{name} is never tried");
+            }
+        }
+        for &(key, allowed, refused, idempotent) in CASES {
+            for (value, ok) in [(allowed, true), (refused, false)] {
+                let props = KafkaProps {
+                    literal: vec![(key.into(), value.into())],
+                    credentials: Vec::new(),
+                };
+                let refusals = idempotence_refusals(&props, idempotent, "destination \"d\"");
+                let built = ClientConfig::new()
+                    .set("bootstrap.servers", "localhost:9")
+                    .set("enable.idempotence", idempotent.to_string())
+                    .set("acks", "all")
+                    .set(key, value)
+                    .create::<BaseProducer>();
+                assert_eq!(
+                    built.is_ok(),
+                    ok,
+                    "librdkafka on {key}={value}, idempotent {idempotent}"
+                );
+                assert_eq!(
+                    refusals.is_empty(),
+                    ok,
+                    "{key}={value}, idempotent {idempotent}: {refusals:?}"
+                );
+                if !ok {
+                    assert!(refusals[0].contains(&format!("{key:?}")), "{refusals:?}");
+                }
+            }
+        }
+        // librdkafka's gap-less delivery needs an idempotent producer, and takes one.
+        let gapless = KafkaProps {
+            literal: vec![("enable.gapless.guarantee".into(), "true".into())],
+            credentials: Vec::new(),
+        };
+        assert!(idempotence_refusals(&gapless, true, "d").is_empty());
+    }
+
+    /// An idempotent destination's producer is idempotent: librdkafka refuses six requests in flight for it, though it
+    /// builds a producer that is not idempotent with them.
+    #[test]
+    fn an_idempotent_destination_builds_an_idempotent_producer() {
+        let mock = mock_cluster_with_topic("idempotent-topic");
+        let build = |delivery| {
+            KafkaDestination::new(
+                &destination(KafkaDestinationConfig {
+                    payload: crate::plan::config::Payload::Record,
+                    compression: crate::io::settings::Compression::None,
+                    delivery,
+                    brokers: mock.bootstrap_servers(),
+                    default_topic: "idempotent-topic".to_string(),
+                    service: crate::io::settings::KafkaService::Kafka,
+                    props: KafkaProps {
+                        literal: vec![("max.in.flight".into(), "6".into())],
+                        credentials: Vec::new(),
+                    },
+                    avro: None,
+                }),
+                MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "egress-7"),
+                &Default::default(),
+                None,
+            )
+        };
+        let Err(refused) = build(KafkaDelivery::Idempotent) else {
+            panic!("an idempotent producer took six requests in flight")
+        };
+        assert!(refused.message.contains("enable.idempotence"), "{refused:?}");
+        build(KafkaDelivery::Acks(Acks::All)).expect("a producer that is not idempotent takes six in flight");
+    }
+
     /// The producer's half: a destination whose only broker goes down says so within seconds, not once a record's
     /// `message.timeout.ms` runs out, and says it is reachable again once the broker is back. Nothing is sent, so
     /// the recovery is the statistics callback's, the only one an idle destination has.
@@ -2925,7 +3088,7 @@ mod tests {
             &destination(KafkaDestinationConfig {
                 payload: crate::plan::config::Payload::Record,
                 compression: crate::io::settings::Compression::None,
-                acks: crate::io::settings::Acks::All,
+                delivery: crate::io::settings::KafkaDelivery::Acks(crate::io::settings::Acks::All),
                 brokers: mock.bootstrap_servers(),
                 default_topic: "down-topic".to_string(),
                 service: crate::io::settings::KafkaService::Kafka,
@@ -3010,7 +3173,7 @@ mod tests {
                 ..destination(KafkaDestinationConfig {
                     payload: crate::plan::config::Payload::Record,
                     compression: crate::io::settings::Compression::None,
-                    acks: crate::io::settings::Acks::All,
+                    delivery: crate::io::settings::KafkaDelivery::Acks(crate::io::settings::Acks::All),
                     brokers: mock.bootstrap_servers(),
                     default_topic: "failing-topic".to_string(),
                     service: crate::io::settings::KafkaService::Kafka,
@@ -3069,7 +3232,7 @@ mod tests {
                 ..destination(KafkaDestinationConfig {
                     payload: crate::plan::config::Payload::Record,
                     compression: crate::io::settings::Compression::None,
-                    acks: crate::io::settings::Acks::All,
+                    delivery: crate::io::settings::KafkaDelivery::Acks(crate::io::settings::Acks::All),
                     brokers: mock.bootstrap_servers(),
                     default_topic: "full-topic".to_string(),
                     service: crate::io::settings::KafkaService::Kafka,
@@ -3107,7 +3270,7 @@ mod tests {
             &destination(KafkaDestinationConfig {
                 payload: crate::plan::config::Payload::Record,
                 compression: crate::io::settings::Compression::None,
-                acks: crate::io::settings::Acks::All,
+                delivery: KafkaDelivery::Acks(crate::io::settings::Acks::All),
                 brokers: mock.bootstrap_servers(),
                 default_topic: topics[0].clone(),
                 service: crate::io::settings::KafkaService::Kafka,
@@ -3297,7 +3460,7 @@ mod tests {
             &destination(KafkaDestinationConfig {
                 payload: crate::plan::config::Payload::Record,
                 compression: crate::io::settings::Compression::None,
-                acks: crate::io::settings::Acks::All,
+                delivery: crate::io::settings::KafkaDelivery::Acks(crate::io::settings::Acks::All),
                 brokers: mock.bootstrap_servers(),
                 default_topic: "stats-topic".to_string(),
                 service: crate::io::settings::KafkaService::Kafka,

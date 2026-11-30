@@ -18,11 +18,13 @@ use crate::io::files::{Partition, Partitioner};
 use arrow_schema::{DataType as Arrow, Schema as ArrowSchema};
 
 use super::schema::{primitive_arrow, write_default};
+use crate::core::column::DataType;
 use crate::io::iceberg::metadata::{Literal, NestedField, PartitionSpec, Primitive, Schema, Transform, Type};
 use crate::io::table::{
-    Kind, column_at, date_days, iso_date, parse_date, parse_timestamp, read, signed_parts, url_encode,
+    Kind, column_at, date_days, in_chunk, iso_date, parse_date, parse_timestamp, read, signed_parts, url_encode,
 };
 use crate::ops::civil::{MICROS_PER_DAY, civil_from_days};
+use crate::plan::config::OtherKeys;
 
 const MICROS_PER_HOUR: i64 = 3_600_000_000;
 
@@ -354,6 +356,17 @@ struct SpecField {
 }
 
 impl TablePartitioner {
+    /// This partitioner, reading the column each partition value comes from in rows of `record`, its other keys
+    /// written as `other_keys` says (`table::in_chunk`).
+    pub(crate) fn reading(mut self, record: &DataType, other_keys: &OtherKeys) -> TablePartitioner {
+        for field in &mut self.fields {
+            if let Some((names, _, _)) = &mut field.source {
+                *names = in_chunk(record, other_keys, names);
+            }
+        }
+        self
+    }
+
     /// Err when a spec field's source is not a primitive column of `schema` outside any list, or its transform cannot
     /// be applied to it.
     pub(crate) fn new(spec: &PartitionSpec, schema: &Schema) -> Result<TablePartitioner, String> {

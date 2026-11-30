@@ -21,6 +21,7 @@ use smeltr::io::settings::{
 use smeltr::io::settings::{GzipLevel, IgzipLevel};
 use smeltr::io::{BatchId, Destination, Dispatched, OwnedRecord};
 use smeltr::plan::compile::Plan;
+use smeltr::plan::config::{OtherKeys, Payload};
 
 /// The destination is the same for every cloud; S3 stands in for them all.
 fn config(format: ObjectFormat, compression: Compression) -> ObjectsDestinationConfig {
@@ -333,7 +334,13 @@ fn every_line_format_and_codec_names_types_and_reads_back() {
 /// An object takes the configured storage class; with none, it names none and takes the bucket's default.
 #[test]
 fn an_object_takes_its_storage_class() {
-    for format in [ObjectFormat::Ndjson, ObjectFormat::Parquet { native_variants: false }] {
+    for format in [
+        ObjectFormat::Ndjson,
+        ObjectFormat::Parquet {
+            native_variants: false,
+            other_keys: OtherKeys::default(),
+        },
+    ] {
         for class in [None, Some("GLACIER")] {
             let mut c = config(format.clone(), Compression::None);
             c.storage_class = class.map(str::to_string);
@@ -601,6 +608,20 @@ fn cut_row(chunk: &Arc<Chunk>, at: u32, route: u32) -> OwnedRecord {
     }
 }
 
+/// `plan`'s rows over `texts` as transform writes them for a destination writing `payload`, a row format, each of route 0.
+fn written(plan: &Plan, texts: &[&str], payload: &Payload) -> Vec<OwnedRecord> {
+    let mut env = harness::Env::new();
+    let mut batch = harness::raw_batch(plan, texts, &mut env.pool);
+    let rows = env.run_payloads(plan, &mut batch, payload);
+    batch.reclaim(&mut env.pool);
+    (rows.into_iter())
+        .map(|row| OwnedRecord {
+            record_of: Some(smeltr::io::RecordOf::Route(0)),
+            ..row
+        })
+        .collect()
+}
+
 /// `declarations`, then the JSON parse: a pipeline whose record a Parquet destination writes.
 fn parsing(declarations: &str) -> Plan {
     harness::compile_ok(vec![harness::code(
@@ -619,7 +640,10 @@ fn a_parquet_object_holds_the_records_columns() {
     let record = harness::record(&plan);
     let mut f = writing(
         &config(
-            ObjectFormat::Parquet { native_variants: false },
+            ObjectFormat::Parquet {
+                native_variants: false,
+                other_keys: OtherKeys::default(),
+            },
             Compression::Gzip(GzipLevel::Zlib(6)),
         ),
         &record,
@@ -685,7 +709,13 @@ fn a_parquet_object_holds_native_variants_where_the_destination_asks() {
     );
     let record = harness::record(&plan);
     let mut f = writing(
-        &config(ObjectFormat::Parquet { native_variants: true }, Compression::None),
+        &config(
+            ObjectFormat::Parquet {
+                native_variants: true,
+                other_keys: OtherKeys::default(),
+            },
+            Compression::None,
+        ),
         &record,
     );
     assert!(
@@ -790,22 +820,27 @@ fn variant_text(v: &parquet_variant::Variant<'_, '_>) -> String {
 #[test]
 fn a_csv_object_holds_the_records_leaves() {
     let plan = parsing("n: i64; msg: str; f: f64; v: variant; tags: array<str>; o: {a: i64, ...};");
-    let chunk = harness::cut(
+    let rows = written(
         &plan,
         &[
             r#"{"n":1,"msg":"a, \"b\"","f":2,"v":{"x":1},"tags":["p","q"],"o":{"a":5,"z":"y"},"extra":true}"#,
             r#"{"n":2,"msg":""}"#,
         ],
+        &Payload::Csv {
+            other_keys: OtherKeys::default(),
+        },
     );
     let record = harness::record(&plan);
     let mut f = writing(
         &config(
-            ObjectFormat::Csv,
+            ObjectFormat::Csv {
+                other_keys: OtherKeys::default(),
+            },
             Compression::Gzip(GzipLevel::Igzip(IgzipLevel::DEFAULT)),
         ),
         &record,
     );
-    let refused = f.hand_over(0, (0..2).map(|at| cut_row(&chunk, at, 0)).collect());
+    let refused = f.hand_over(0, rows);
     assert!(refused.is_empty(), "{refused:?}");
     assert_eq!(f.finish(), [0]);
     let objects = f.objects();
@@ -860,7 +895,13 @@ fn each_routes_rows_make_objects_of_their_own() {
         (smeltr::io::RecordOf::Route(1), harness::record(&float)),
     ]);
     let mut f = parquet(
-        &config(ObjectFormat::Parquet { native_variants: false }, Compression::None),
+        &config(
+            ObjectFormat::Parquet {
+                native_variants: false,
+                other_keys: OtherKeys::default(),
+            },
+            Compression::None,
+        ),
         &records,
     );
     let (ints, floats) = (
@@ -887,7 +928,13 @@ fn batches_within_the_interval_share_one_parquet_object() {
     let plan = parsing("n: i64;");
     let chunk = harness::cut(&plan, &[r#"{"n":1}"#, r#"{"n":2}"#, r#"{"n":3}"#]);
     let mut f = writing(
-        &config(ObjectFormat::Parquet { native_variants: false }, Compression::None),
+        &config(
+            ObjectFormat::Parquet {
+                native_variants: false,
+                other_keys: OtherKeys::default(),
+            },
+            Compression::None,
+        ),
         &harness::record(&plan),
     );
     assert!(f.hand_over(1, vec![cut_row(&chunk, 0, 0)]).is_empty());
@@ -924,7 +971,13 @@ fn batches_within_the_interval_share_one_parquet_object() {
 fn a_parquet_object_is_finished_at_its_interval() {
     let plan = parsing("n: i64;");
     let chunk = harness::cut(&plan, &[r#"{"n":1}"#]);
-    let mut c = config(ObjectFormat::Parquet { native_variants: false }, Compression::None);
+    let mut c = config(
+        ObjectFormat::Parquet {
+            native_variants: false,
+            other_keys: OtherKeys::default(),
+        },
+        Compression::None,
+    );
     c.file_interval = Duration::from_millis(200);
     let mut f = writing(&c, &harness::record(&plan));
     assert!(f.hand_over(4, vec![cut_row(&chunk, 0, 0)]).is_empty());
@@ -943,7 +996,13 @@ fn parquet_rows_land_under_their_own_prefix() {
         &[r#"{"n":1}"#, r#"{"n":2}"#, r#"{"n":3}"#, r#"{"n":4}"#, r#"{"n":5}"#],
     );
     let mut f = writing(
-        &config(ObjectFormat::Parquet { native_variants: false }, Compression::None),
+        &config(
+            ObjectFormat::Parquet {
+                native_variants: false,
+                other_keys: OtherKeys::default(),
+            },
+            Compression::None,
+        ),
         &harness::record(&plan),
     );
     let placed = |at: u32, prefix: Option<&str>| OwnedRecord {
