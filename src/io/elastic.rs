@@ -417,7 +417,7 @@ pub(crate) fn open(
 
 /// The destination speaking `protocol` over the transports `make` makes, each with its own connection: one for the
 /// requests it posts on its own thread, and one for each sender, up to `io::settings::MAX_SENDERS`. Delivery starts
-/// with `in_flight` senders; each other is made only when delivery earns it, so an unearned sender holds nothing.
+/// with `in_flight` senders; every other sender is made only when delivery earns it, so an unearned sender holds nothing.
 fn sending<T: Transport + 'static>(
     make: impl FnMut() -> T + Send + 'static,
     protocol: Elastic,

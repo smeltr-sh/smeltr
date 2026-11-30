@@ -299,8 +299,12 @@
             "prs": [1120]
           },
           {
-            "text": "HTTP, Log Analytics, Elasticsearch, Splunk HEC, OTLP and Prometheus remote_write destinations count the memory each request holds on its way out. That is the copies it makes of its rows, each at the rows' own size: four for OTLP, Prometheus remote_write and Elasticsearch, and three for the others. Before, they counted a fixed 6 MiB, so large requests could take a worker past its memory limit. A destination that sends little now holds little. One without `bufferBytes` now holds up to 256 MiB, up from 64 MiB. Each starts with `inFlight` requests at once and grows to 64 while its memory holds them. Before, each sent no more requests at once than `bufferBytes` divided by the request size, and an `inFlight` above that did not load.",
+            "text": "HTTP, Log Analytics, Elasticsearch, Splunk HEC, OTLP and Prometheus remote_write destinations count the memory each request holds on its way out. That is the copies it makes of its rows, each at the rows' own size: four for OTLP and Prometheus remote_write, and three for the others. Before, they counted a fixed 6 MiB, so large requests could take a worker past its memory limit. A destination that sends little now holds little. Each starts with `inFlight` requests at once and grows to 64 while its memory holds them. Before, each sent no more requests at once than `bufferBytes` divided by the request size, and an `inFlight` above that did not load.",
             "prs": [1124, 1147]
+          },
+          {
+            "text": "Elasticsearch and Prometheus remote_write destinations build each request in one buffer of its size. With four requests of 16 MiB in flight, each Elasticsearch sender held 38.4 MiB, down from 66.5 MiB, and each Prometheus remote_write sender held at most 50.9 MiB, down from 65.2 MiB.",
+            "prs": [1147]
           },
           {
             "text": "OTLP and Prometheus remote_write destinations hold a fraction of the memory they did. Before, they could hold a request's records in up to 17 times the request's size.",

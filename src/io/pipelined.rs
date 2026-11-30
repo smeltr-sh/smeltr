@@ -102,10 +102,10 @@ pub struct Pool<S: Sender> {
     handles: Vec<JoinHandle<()>>,
     /// Makes each sender as it is spawned, so one never spawned holds nothing.
     make: Box<dyn FnMut() -> S + Send>,
-    /// Senders not yet made: none has been busy enough to need them.
+    /// Senders not yet made: the senders spawned have not all been busy at once.
     unspawned: usize,
-    /// Asked before a sender past those spawned at the start is made; a refusal leaves it unspawned, and a batch waits
-    /// for a spawned sender to come free. `None` spawns freely.
+    /// What the pool asks before it makes a sender past those spawned at the start. A refusal leaves that sender
+    /// unspawned, and a batch waits for a spawned sender to come free. `None` spawns freely.
     lend: Option<std::sync::Arc<dyn crate::io::Lender>>,
     /// Senders spawned at the start, which nothing is asked for.
     started: usize,

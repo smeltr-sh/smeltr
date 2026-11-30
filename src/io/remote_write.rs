@@ -1125,8 +1125,9 @@ fn runs(mut entries: Vec<Entry>) -> Vec<TimeSeries> {
 }
 
 impl RemoteWrite {
-    /// `gathered` as a 1.0 `WriteRequest`, written into `request`: each run of each series a `TimeSeries`, its labels as
-    /// its payload holds them, and each family's metadata once, a record's of metadata alone over a point's.
+    /// `gathered` as a 1.0 `WriteRequest`, written into `request`. Each run of a series is a `TimeSeries`, its labels as
+    /// its payload holds them. Each family's metadata goes once, and a record of metadata alone supplies it before a
+    /// point does.
     fn v1(&self, gathered: Gathered, mut request: Vec<u8>) -> Vec<u8> {
         for (labels, entries) in gathered.series {
             for run in runs(entries) {
@@ -1152,8 +1153,8 @@ impl RemoteWrite {
         request
     }
 
-    /// `gathered` as a 2.0 request, written into `request`, its strings each once in its table, and each series
-    /// carrying its family's metadata where this destination knows it, the request's own the latest.
+    /// `gathered` as a 2.0 request, written into `request`, its strings each once in its table. Each series carries its
+    /// family's metadata where this destination knows it, and metadata the request holds wins over what it remembers.
     fn v2(&self, gathered: Gathered, mut request: Vec<u8>) -> Vec<u8> {
         let mut families = self.families.lock();
         // The request's own metadata goes whatever the remembered families' bounds evict.
