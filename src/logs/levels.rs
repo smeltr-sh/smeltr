@@ -226,6 +226,7 @@ mod tests {
             "pacer",
             "parquet",
             "parquet_variant",
+            "pending",
             "pipelined",
             "reads",
             "secrets",
