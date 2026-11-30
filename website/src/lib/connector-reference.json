@@ -4683,6 +4683,34 @@
         ]
       },
       {
+        "name": "otherKeys",
+        "type": "string",
+        "absent": "`column`",
+        "examples": ["drop"],
+        "what": "What is written of the keys an object holds that no field declares. Only with format `parquet`, `avro` or `csv`.",
+        "values": [
+          {
+            "value": "column",
+            "what": "Writes them as JSON text, in the column `otherKeysColumn` names."
+          },
+          {
+            "value": "each",
+            "what": "Gives each key a column of its own, named for the key and added the first time the key arrives."
+          },
+          {
+            "value": "drop",
+            "what": "Leaves them out."
+          }
+        ]
+      },
+      {
+        "name": "otherKeysColumn",
+        "type": "string",
+        "absent": "`rest`",
+        "examples": ["extra"],
+        "what": "The column the other keys are written in, when `otherKeys` is `column`. It cannot be a field the record type declares, or start with `__`. Only with format `parquet`, `avro` or `csv`."
+      },
+      {
         "name": "compression",
         "type": "string",
         "default": "gzip",
@@ -4744,7 +4772,7 @@
         "type": "integer",
         "default": 30,
         "examples": [60, 120],
-        "what": "Seconds one call to the store, or one finishing of the files, may take before it counts as stalled. 1 to 120, and at least 15 on SFTP."
+        "what": "Seconds one call to the store, or one finishing of the files, may take before it counts as stalled. 1 to 3600, and at least 15 on SFTP."
       },
       {
         "name": "fileIntervalSecs",
@@ -4817,6 +4845,34 @@
               }
             ],
             "what": "The schema registry the Avro schema is registered in. Set `url`. If the registry needs a sign-in, also set `username` and `password`. Needed for format `avro`."
+          },
+          {
+            "name": "otherKeys",
+            "type": "string",
+            "absent": "`column`",
+            "examples": ["drop"],
+            "what": "What is written of the keys an object holds that no field declares. Only with format `avro`.",
+            "values": [
+              {
+                "value": "column",
+                "what": "Writes them as JSON text, in the column `otherKeysColumn` names."
+              },
+              {
+                "value": "each",
+                "what": "Gives each key a column of its own, named for the key and added the first time the key arrives."
+              },
+              {
+                "value": "drop",
+                "what": "Leaves them out."
+              }
+            ]
+          },
+          {
+            "name": "otherKeysColumn",
+            "type": "string",
+            "absent": "`rest`",
+            "examples": ["extra"],
+            "what": "The column the other keys are written in, when `otherKeys` is `column`. It cannot be a field the record type declares, or start with `__`. Only with format `avro`."
           },
           {
             "name": "field",
@@ -4906,11 +4962,18 @@
             ]
           },
           {
+            "name": "idempotent",
+            "type": "bool",
+            "default": false,
+            "examples": [true],
+            "what": "Keeps each partition's records in order, and stops the client's own retries from writing a record twice. Needs acks all, and sends at most five requests at a time to each broker, which slows delivery to a distant broker."
+          },
+          {
             "name": "stallAfterSecs",
             "type": "integer",
             "default": 30,
             "examples": [60, 120],
-            "what": "Seconds one batch may take to be delivered before it counts as stalled. 1 to 120."
+            "what": "Seconds one batch may take to be delivered before it counts as stalled. 1 to 3600."
           },
           {
             "name": "bufferBytes",
@@ -4958,6 +5021,8 @@
               "defaultTopic",
               "format",
               "schemaRegistry",
+              "otherKeys",
+              "otherKeysColumn",
               "field",
               "certificate",
               "trustedAuthorities",
@@ -4970,6 +5035,7 @@
               "compression",
               "compressionLevel",
               "acks",
+              "idempotent",
               "stallAfterSecs",
               "bufferBytes",
               "properties",
@@ -5096,6 +5162,34 @@
             "what": "The schema registry the Avro schema is registered in. Set `url`. If the registry needs a sign-in, also set `username` and `password`. Needed for format `avro`."
           },
           {
+            "name": "otherKeys",
+            "type": "string",
+            "absent": "`column`",
+            "examples": ["drop"],
+            "what": "What is written of the keys an object holds that no field declares. Only with format `avro`.",
+            "values": [
+              {
+                "value": "column",
+                "what": "Writes them as JSON text, in the column `otherKeysColumn` names."
+              },
+              {
+                "value": "each",
+                "what": "Gives each key a column of its own, named for the key and added the first time the key arrives."
+              },
+              {
+                "value": "drop",
+                "what": "Leaves them out."
+              }
+            ]
+          },
+          {
+            "name": "otherKeysColumn",
+            "type": "string",
+            "absent": "`rest`",
+            "examples": ["extra"],
+            "what": "The column the other keys are written in, when `otherKeys` is `column`. It cannot be a field the record type declares, or start with `__`. Only with format `avro`."
+          },
+          {
             "name": "field",
             "type": "string",
             "absent": "`_raw` for `text`, `__source.bytes` for `bytes`",
@@ -5131,7 +5225,7 @@
             "type": "integer",
             "default": 30,
             "examples": [60, 120],
-            "what": "Seconds one batch may take to be delivered before it counts as stalled. 1 to 120."
+            "what": "Seconds one batch may take to be delivered before it counts as stalled. 1 to 3600."
           },
           {
             "name": "bufferBytes",
@@ -5154,6 +5248,8 @@
               "managedIdentityClientId",
               "format",
               "schemaRegistry",
+              "otherKeys",
+              "otherKeysColumn",
               "field"
             ]
           },
@@ -5333,7 +5429,7 @@
             "type": "integer",
             "default": 30,
             "examples": [60, 120],
-            "what": "Seconds one batch may take to be delivered, every retry included, before it counts as stalled. 1 to 120."
+            "what": "Seconds one batch may take to be delivered, every retry included, before it counts as stalled. 1 to 3600."
           },
           {
             "name": "sniff",
@@ -5588,7 +5684,7 @@
             "type": "integer",
             "default": 30,
             "examples": [60, 120],
-            "what": "Seconds one batch may take to be delivered, its acknowledgement included, before it counts as stalled. 1 to 120."
+            "what": "Seconds one batch may take to be delivered, its acknowledgement included, before it counts as stalled. 1 to 3600."
           }
         ],
         "reads": ["__destination.index"],
@@ -5822,7 +5918,7 @@
             "type": "integer",
             "default": 30,
             "examples": [60, 120],
-            "what": "Seconds one batch may take to be delivered, every retry included, before the destination reports it stalled. 1 to 120."
+            "what": "Seconds one batch may take to be delivered, every retry included, before the destination reports it stalled. 1 to 3600."
           }
         ],
         "reads": [],
@@ -5966,7 +6062,7 @@
             "type": "integer",
             "default": 30,
             "examples": [60, 120],
-            "what": "Seconds one batch may take to be delivered, every retry included, before the destination reports it stalled. 1 to 120."
+            "what": "Seconds one batch may take to be delivered, every retry included, before the destination reports it stalled. 1 to 3600."
           }
         ],
         "reads": [],
@@ -6115,7 +6211,7 @@
             "type": "integer",
             "default": 30,
             "examples": [60, 120],
-            "what": "Seconds one batch may take to be delivered, every retry included, before the destination reports it stalled. 1 to 120."
+            "what": "Seconds one batch may take to be delivered, every retry included, before the destination reports it stalled. 1 to 3600."
           }
         ],
         "reads": [],
@@ -6285,7 +6381,7 @@
             "type": "integer",
             "default": 30,
             "examples": [60, 120],
-            "what": "Seconds one batch may take to be delivered, every retry included, before the destination reports it stalled. 1 to 120."
+            "what": "Seconds one batch may take to be delivered, every retry included, before the destination reports it stalled. 1 to 3600."
           }
         ],
         "reads": [],
@@ -6443,6 +6539,8 @@
               "field",
               "newlines",
               "variant",
+              "otherKeys",
+              "otherKeysColumn",
               "certificate",
               "trustedAuthorities",
               "trustPublic"
@@ -6544,6 +6642,8 @@
               "field",
               "newlines",
               "variant",
+              "otherKeys",
+              "otherKeysColumn",
               "certificate",
               "trustedAuthorities",
               "trustPublic"
@@ -6710,6 +6810,8 @@
               "field",
               "newlines",
               "variant",
+              "otherKeys",
+              "otherKeysColumn",
               "certificate",
               "trustedAuthorities",
               "trustPublic"
@@ -6817,7 +6919,9 @@
               "format",
               "field",
               "newlines",
-              "variant"
+              "variant",
+              "otherKeys",
+              "otherKeysColumn"
             ]
           },
           {
@@ -6880,6 +6984,34 @@
               ["truncate(4, name)", "hour(ts)"]
             ],
             "what": "How a table it creates is partitioned: a column, or `year`, `month`, `day` or `hour` of one, or `bucket(n, column)` or `truncate(width, column)`. A table that exists keeps its own."
+          },
+          {
+            "name": "otherKeys",
+            "type": "string",
+            "absent": "`column`",
+            "examples": ["drop"],
+            "what": "What is written of the keys an object holds that no field declares.",
+            "values": [
+              {
+                "value": "column",
+                "what": "Writes them as JSON text, in the column `otherKeysColumn` names."
+              },
+              {
+                "value": "each",
+                "what": "Gives each key a column of its own, named for the key and added the first time the key arrives."
+              },
+              {
+                "value": "drop",
+                "what": "Leaves them out."
+              }
+            ]
+          },
+          {
+            "name": "otherKeysColumn",
+            "type": "string",
+            "absent": "`rest`",
+            "examples": ["extra"],
+            "what": "The column the other keys are written in, when `otherKeys` is `column`. It cannot be a field the record type declares, or start with `__`."
           },
           {
             "name": "token",
@@ -7087,7 +7219,7 @@
             "type": "integer",
             "default": 30,
             "examples": [60, 120],
-            "what": "Seconds one call to the store or the catalog, or one commit, may take before it counts as stalled. 1 to 120."
+            "what": "Seconds one call to the store or the catalog, or one commit, may take before it counts as stalled. 1 to 3600."
           },
           {
             "name": "fileIntervalSecs",
@@ -7109,6 +7241,8 @@
               "clientId",
               "clientSecret",
               "signingName",
+              "otherKeys",
+              "otherKeysColumn",
               "certificate",
               "trustedAuthorities",
               "trustPublic"
@@ -7184,6 +7318,34 @@
             "absent": "none, an unpartitioned table",
             "examples": [["host"], ["dt", "host"]],
             "what": "The top-level columns a table it creates is partitioned by. A table that exists keeps its own."
+          },
+          {
+            "name": "otherKeys",
+            "type": "string",
+            "absent": "`column`",
+            "examples": ["drop"],
+            "what": "What is written of the keys an object holds that no field declares.",
+            "values": [
+              {
+                "value": "column",
+                "what": "Writes them as JSON text, in the column `otherKeysColumn` names."
+              },
+              {
+                "value": "each",
+                "what": "Gives each key a column of its own, named for the key and added the first time the key arrives."
+              },
+              {
+                "value": "drop",
+                "what": "Leaves them out."
+              }
+            ]
+          },
+          {
+            "name": "otherKeysColumn",
+            "type": "string",
+            "absent": "`rest`",
+            "examples": ["extra"],
+            "what": "The column the other keys are written in, when `otherKeys` is `column`. It cannot be a field the record type declares, or start with `__`."
           },
           {
             "name": "accessKeyId",
@@ -7337,7 +7499,7 @@
             "type": "integer",
             "default": 30,
             "examples": [60, 120],
-            "what": "Seconds one call to the store, or one commit, may take before it counts as stalled. 1 to 120."
+            "what": "Seconds one call to the store, or one commit, may take before it counts as stalled. 1 to 3600."
           },
           {
             "name": "fileIntervalSecs",
@@ -7356,6 +7518,8 @@
               "partitionBy",
               "accessKeyId",
               "secretAccessKey",
+              "otherKeys",
+              "otherKeysColumn",
               "certificate",
               "trustedAuthorities",
               "trustPublic"

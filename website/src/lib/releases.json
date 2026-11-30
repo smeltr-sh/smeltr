@@ -141,12 +141,28 @@
             "prs": [1062]
           },
           {
+            "text": "A destination's `stallAfterSecs` now goes up to 3600, an hour. Before, it stopped at 120.",
+            "prs": [1142]
+          },
+          {
+            "text": "A Kafka source takes `max.poll.interval.ms` in its `properties`. Left unset, it is still 5 minutes. Before, smeltr set it and refused another value.",
+            "prs": [1142]
+          },
+          {
             "text": "Object, SFTP, HTTP API and SQL sources can read a larger record, answer or result when their worker has the memory for it. Each keeps room for a 64 MiB record and borrows above that from the shared memory for sources. Before, a record over 64 MiB, or an answer or result over 256 MiB, was refused.",
             "prs": [1120]
           },
           {
+            "text": "Object and SFTP destinations writing Parquet, Avro or CSV, Kafka and Event Hubs destinations writing Avro, and Iceberg and Delta destinations take `otherKeys`, for the keys an object holds that no field declares. With `otherKeys` set to `column`, the default, they are written as JSON text in a column named `rest`, or the name `otherKeysColumn` gives. With it set to `each`, every such key gets a column of its own, named for the key and added the first time the key arrives. With it set to `drop`, they are left out.",
+            "prs": [1132]
+          },
+          {
             "text": "A destination that sets `bufferBytes` now has it reserved, and borrows above it from the shared memory for destinations, as one without `bufferBytes` does. Before, it held no more than its `bufferBytes`. When every destination sets `bufferBytes`, transform now shares what the worker has left with them, so on a worker short of memory transform may get less.",
             "prs": [1135]
+          },
+          {
+            "text": "A Kafka destination can be idempotent, so the client's own retries write each record once and keep each partition's records in order. Turn on `idempotent`. It needs `acks` set to `all`, and sends at most five requests at a time to each broker, which slows delivery to a distant broker.",
+            "prs": [1146]
           }
         ]
       },
@@ -223,6 +239,10 @@
         "title": "Sources and destinations",
         "items": [
           {
+            "text": "A Kafka destination whose properties set `enable.gapless.guarantee` is refused when saved, unless `idempotent` is on. Before, the save took it, and the destination failed to start.",
+            "prs": [1146]
+          },
+          {
             "text": "A Kafka source keeps to its worker's memory limit with many brokers and lz4 or other compressed records. Its client asks each broker for a share of `fetchBytes` and bounds its queue by records as well as bytes, so 10 brokers no longer run a 4 GB worker out of memory.",
             "prs": [1040]
           },
@@ -293,6 +313,10 @@
           {
             "text": "`smeltr_rows_salvaged_total` counts only the records a dead-letter destination took. Before, a record it refused was counted as both salvaged and lost.",
             "prs": [1137]
+          },
+          {
+            "text": "Records that Routes → Exceptions → `Unmatched` or `Unprocessable` sends to a destination are now written with their source's record type. Before, a SQL source's records, or a Kafka source's records read as Avro, went to a Kafka destination writing Avro without their fields, and a Parquet, Avro or CSV file refused them.",
+            "prs": [1145]
           }
         ]
       },

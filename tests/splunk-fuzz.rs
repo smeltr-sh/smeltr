@@ -497,7 +497,7 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> Broken {
             Broken::Field(Some("url"))
         }
         "stallAfterSecs" => {
-            set("stallAfterSecs", json!(rng.pick(&[0, 121, 3600])));
+            set("stallAfterSecs", json!(rng.pick(&[0, 3601, 86_400])));
             Broken::Field(Some("stallAfterSecs"))
         }
         "maxRequestBytes" => {
@@ -948,7 +948,7 @@ fn row_for(
                     .map(|_| *rng.pick(&[b'a', b'0', b' ', b'\\', b'\r', b'"', 0xe9, 0xff, 0x00, b'%']))
                     .collect()
             }
-            Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro => {
+            Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro { .. } | Payload::Csv { .. } => {
                 unreachable!("a Splunk HEC destination writes a record, text or bytes")
             }
         };

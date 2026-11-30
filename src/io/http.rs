@@ -6,8 +6,8 @@
 //! it again after the answer's `Retry-After`; a permanent one is a rejection, since retrying it would stall the
 //! stream.
 //!
-//! `stall_after` bounds total time -- connect, request, every retry -- because it must stay under the Kafka
-//! consumer's `max.poll.interval.ms`.
+//! `stall_after` bounds total time -- connect, request, every retry -- so a service that stops answering is reported
+//! as a stall rather than waited on.
 
 use crate::sync::Mutex;
 use std::borrow::Cow;

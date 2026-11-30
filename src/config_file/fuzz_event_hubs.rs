@@ -122,7 +122,14 @@ const BUFFER_BYTES: Pool = &[
     (r#""2 GiB""#, true),
 ];
 
-const STALL_AFTERS: Pool = &[("1", false), ("30", false), ("120", false), ("0", true), ("121", true)];
+const STALL_AFTERS: Pool = &[
+    ("1", false),
+    ("30", false),
+    ("120", false),
+    ("3600", false),
+    ("0", true),
+    ("3601", true),
+];
 
 /// One generated destination, and what the loader must make of it.
 struct Case {

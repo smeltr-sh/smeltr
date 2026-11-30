@@ -8,9 +8,10 @@ use std::collections::HashMap;
 use std::fmt;
 
 use self::parquet::Columns;
+pub use self::settings::RecordOf;
 use crate::core::column::DataType;
 use crate::core::id::DestId;
-use crate::plan::config::Payload;
+use crate::plan::config::{OtherKeys, Payload};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -49,6 +50,7 @@ mod oauth;
 pub mod object_source;
 pub mod objects;
 mod okta;
+pub(crate) mod other_keys;
 pub mod otlp;
 mod pacer;
 pub mod parquet;
@@ -822,14 +824,6 @@ pub struct Rejection {
     pub record: Option<OwnedRecord>,
 }
 
-/// Refusals a destination set to block keeps and sends again on its own, reported so the source can be blocked. The
-/// batch is not finished: its completion follows once the destination takes them.
-#[derive(Clone, Debug, PartialEq)]
-pub struct HeldRefusal {
-    pub batch: BatchId,
-    pub rejections: Vec<Rejection>,
-}
-
 impl std::error::Error for IoError {}
 
 /// A source of records, driven by one reader thread. `Send` so it may be built on one thread and run on another.
@@ -1012,9 +1006,9 @@ pub struct OutgoingRecord<'a> {
     salvage_to: Option<&'a [SalvageTarget]>,
     /// The row in the forms the DLQs down its destination's chain write, but its own.
     kept: &'a [(Payload, Arc<[u8]>)],
-    /// The route whose pipeline made this record, by its index in `CompiledTopology::routes`. `None` for a record no
-    /// pipeline ran on. A destination that writes a schema writes each route's records under that route's record.
-    route: Option<u32>,
+    /// Whose record type this record has. A destination that writes a schema writes the record against it. `None`
+    /// for a record built by hand, which such a destination refuses.
+    record_of: Option<RecordOf>,
     /// The record as Parquet columns, for a destination that writes them (`io::parquet`). Cut at egress for a row
     /// whose destinations, or the DLQs down their chains, write columns.
     columns: Option<&'a Columns>,
@@ -1042,7 +1036,7 @@ impl<'a> OutgoingRecord<'a> {
             salvaged: false,
             salvage_to: None,
             kept: &[],
-            route: None,
+            record_of: None,
             columns: None,
         }
     }
@@ -1104,7 +1098,7 @@ pub struct OwnedRecord {
     pub salvaged: bool,
     pub salvage_to: Option<Vec<SalvageTarget>>,
     pub kept: Vec<(Payload, Arc<[u8]>)>,
-    pub route: Option<u32>,
+    pub record_of: Option<RecordOf>,
     pub columns: Option<Columns>,
     /// The other rows of this record's source record, sent to a DLQ that writes source bytes as this one copy. They
     /// hold no value of their own: refused, each takes this one's back and goes on as itself.
@@ -1128,7 +1122,7 @@ impl OwnedRecord {
             salvaged: r.salvaged,
             salvage_to: r.salvage_to.map(<[_]>::to_vec),
             kept: r.kept.to_vec(),
-            route: r.route,
+            record_of: r.record_of,
             columns: r.columns.cloned(),
             riders: Vec::new(),
         }
@@ -1145,7 +1139,7 @@ impl OwnedRecord {
             salvaged: self.salvaged,
             salvage_to: self.salvage_to.as_deref(),
             kept: &self.kept,
-            route: self.route,
+            record_of: self.record_of,
             columns: self.columns.as_ref(),
         }
     }
@@ -1175,7 +1169,7 @@ impl OwnedRecord {
             salvaged: true,
             salvage_to: self.salvage_to.as_deref(),
             kept: &self.kept,
-            route: self.route,
+            record_of: self.record_of,
             columns: self.columns.as_ref(),
         })
     }
@@ -1195,28 +1189,80 @@ impl OwnedRecord {
 pub(crate) fn no_form(payload: &Payload) -> String {
     match payload {
         Payload::Text { field } => format!("it has no {field} to write as text"),
-        Payload::Record | Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro => {
+        Payload::Record | Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro { .. } | Payload::Csv { .. } => {
             "it carries no record".to_string()
         }
         Payload::Bytes { field } => format!("it has no {field} to write as bytes"),
     }
 }
 
+/// A route's record type as each row format that writes it needs it, for each other keys setting a destination on the
+/// route writes it with: Avro's schema, CSV's cells. Err says why the format cannot write the record that way.
+#[derive(Debug, Default)]
+pub(crate) struct RowSchemas {
+    avro: HashMap<OtherKeys, Result<avro::row::RowSchema, String>>,
+    csv: HashMap<OtherKeys, Result<csv::CsvSchema, String>>,
+}
+
+impl RowSchemas {
+    /// `record` as each of `payloads` that writes with it needs it.
+    pub(crate) fn of(record: &DataType, payloads: &[Payload]) -> RowSchemas {
+        let mut schemas = RowSchemas::default();
+        for payload in payloads {
+            match payload {
+                // Written as one variant on transform, and as the destination's widened record where it is delivered.
+                Payload::Avro {
+                    other_keys: OtherKeys::Each,
+                }
+                | Payload::Csv {
+                    other_keys: OtherKeys::Each,
+                } => {}
+                Payload::Avro { other_keys } => {
+                    (schemas.avro.entry(other_keys.clone()))
+                        .or_insert_with(|| avro::row::RowSchema::of(record, other_keys));
+                }
+                Payload::Csv { other_keys } => {
+                    (schemas.csv.entry(other_keys.clone())).or_insert_with(|| csv::CsvSchema::of(record, other_keys));
+                }
+                _ => {}
+            }
+        }
+        schemas
+    }
+}
+
 /// `record` encoded as `payload`, a format with its own fields, or why its destination could never send it. `None`
-/// for a payload of another kind. `avro` is the record's route's schema, which Avro writes with (`Columnar`); `None`
-/// where Avro cannot write that record. A time read with no year takes it from `now`.
+/// for a payload of another kind. `schemas` is the route's `RowSchemas`, which Avro and CSV write with (`Columnar`). A
+/// time in text with no year takes its year from `now`.
 pub(crate) fn encode_fields(
     payload: &Payload,
     record: crate::format::row_value::RowValue,
-    avro: Option<&avro::row::RowSchema>,
+    schemas: Option<&RowSchemas>,
     now: i64,
 ) -> Option<Result<Vec<u8>, String>> {
     match payload {
         Payload::Otlp { signal } => Some(otlp::export::payload(*signal, record)),
         Payload::RemoteWrite => Some(remote_write::payload(record)),
-        Payload::Avro => Some(match avro {
-            Some(schema) => schema.write(record, now),
-            None => Err("the route's record type cannot be written as Avro".to_string()),
+        // Its keys are written where it is delivered, each a column of the destination's (`other_keys::RowParts`).
+        Payload::Avro {
+            other_keys: OtherKeys::Each,
+        }
+        | Payload::Csv {
+            other_keys: OtherKeys::Each,
+        } => {
+            let mut out = Vec::new();
+            record.write_variant(&mut out);
+            Some(Ok(out))
+        }
+        Payload::Avro { other_keys } => Some(match schemas.and_then(|s| s.avro.get(other_keys)) {
+            Some(Ok(schema)) => schema.write(record, now),
+            Some(Err(why)) => Err(why.clone()),
+            None => Err("this row's record type cannot be written as Avro".to_string()),
+        }),
+        Payload::Csv { other_keys } => Some(match schemas.and_then(|s| s.csv.get(other_keys)) {
+            Some(Ok(schema)) => schema.write(record, now),
+            Some(Err(why)) => Err(why.clone()),
+            None => Err("this row's record type cannot be written as CSV".to_string()),
         }),
         Payload::Record | Payload::Text { .. } | Payload::Bytes { .. } => None,
     }

@@ -26,8 +26,9 @@ use parquet::basic::LogicalType;
 
 use super::metadata::{ListType, NestedField, Primitive, Schema, StructTag, StructType, Type, VARIANT_VERSION};
 use crate::core::column::DataType;
-use crate::io::parquet::{WriteDefault, at, columns, narrows, variant_group};
+use crate::io::parquet::{WriteDefault, at, columns, narrows, variant_group, written_type};
 use crate::io::table::{Kind, parse_date, parse_timestamp, unhex};
+use crate::plan::config::OtherKeys;
 
 /// The table's schema for a record, and whether it differs from the table's current one.
 #[derive(Clone, Debug, PartialEq)]
@@ -39,24 +40,30 @@ pub(crate) struct Evolution {
     pub(crate) changed: bool,
 }
 
-/// The schema a table of format `version` must have for `record` to be written to it. With no `current` schema the
-/// table is new and ids start at 1; otherwise new columns take ids above `last_column_id`, the table's own. A variant
-/// is a new `variant` column where the version has the type, else a `string` holding its JSON text.
+/// The schema a table of format `version` must have for `record` to be written to it, its other keys as `other_keys`
+/// says. With no `current` schema the table is new and ids start at 1; otherwise new columns take ids above
+/// `last_column_id`, the table's own. A variant is a new `variant` column where the version has the type, else a
+/// `string` holding its JSON text.
 ///
 /// Err names the field when the record is no struct, a column holds a type other than the record's, or a required
 /// column is one the record does not write.
 pub(crate) fn table_schema(
     record: &DataType,
+    other_keys: &OtherKeys,
     current: Option<&Schema>,
     last_column_id: i32,
     version: u8,
 ) -> Result<Evolution, String> {
-    let DataType::Struct(fields, open) = record else {
+    let DataType::Struct(..) = record else {
         return Err(format!(
             "the record is of type {record}, and a table's schema is a struct"
         ));
     };
-    let columns = columns(fields, *open);
+    let record = written_type(record, other_keys)?;
+    let DataType::Struct(fields, _) = &record else {
+        unreachable!("`written_type` keeps a struct a struct")
+    };
+    let columns = columns(fields);
     match current {
         None => {
             let mut ids = Ids { last: 0, version };
@@ -501,8 +508,8 @@ impl Ids {
                     element: Box::new(self.fresh_type(element)),
                 })
             }
-            DataType::Struct(fields, open) => Type::Struct(StructType {
-                fields: self.fresh_fields(&columns(fields, *open)),
+            DataType::Struct(fields, _) => Type::Struct(StructType {
+                fields: self.fresh_fields(&columns(fields)),
             }),
             DataType::Variant if self.version >= VARIANT_VERSION => Type::Primitive(Primitive::Other("variant".into())),
             t => Type::Primitive(primitive(t)),
@@ -560,8 +567,8 @@ impl Ids {
 
     fn evolve_type(&mut self, table: &Type, record: &DataType, path: &str) -> Result<Type, String> {
         match (table, record) {
-            (Type::Struct(s), DataType::Struct(fields, open)) => Ok(Type::Struct(StructType {
-                fields: self.evolve_fields(&s.fields, &columns(fields, *open), path)?,
+            (Type::Struct(s), DataType::Struct(fields, _)) => Ok(Type::Struct(StructType {
+                fields: self.evolve_fields(&s.fields, &columns(fields), path)?,
             })),
             (Type::List(l), DataType::Array(_)) if l.element_required => Err(format!(
                 "the table's list {path} requires its elements, and the record may leave one null"
@@ -599,7 +606,6 @@ fn written(t: &DataType) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::io::parquet::REST;
 
     fn st(fields: &[(&str, DataType)], open: bool) -> DataType {
         DataType::Struct(fields.iter().map(|(n, t)| (n.to_string(), t.clone())).collect(), open)
@@ -607,6 +613,41 @@ mod tests {
 
     fn arr(t: DataType) -> DataType {
         DataType::Array(Box::new(t))
+    }
+
+    /// The names of a schema's fields, a struct's after its own as `parent.child`.
+    fn names(fields: &[NestedField]) -> Vec<String> {
+        let mut out = Vec::new();
+        for f in fields {
+            out.push(f.name.clone());
+            if let Type::Struct(s) = &f.field_type {
+                out.extend(s.fields.iter().map(|c| format!("{}.{}", f.name, c.name)));
+            }
+        }
+        out
+    }
+
+    /// A table holds an open struct's other keys as a string column of the setting's name, or holds none.
+    #[test]
+    fn a_table_holds_the_other_keys_as_their_setting_says() {
+        let record = st(&[("a", DataType::I64), ("o", st(&[("k", DataType::I64)], true))], true);
+        for (other_keys, expected) in [
+            (OtherKeys::default(), vec!["a", "o", "o.k", "o.rest", "rest"]),
+            (
+                OtherKeys::Column("extra".into()),
+                vec!["a", "o", "o.k", "o.extra", "extra"],
+            ),
+            (OtherKeys::Drop, vec!["a", "o", "o.k"]),
+        ] {
+            let e = table_schema(&record, &other_keys, None, 0, 2).unwrap();
+            assert_eq!(names(&e.schema.fields), expected, "{other_keys:?}");
+        }
+        let named = st(&[("extra", DataType::Str)], true);
+        assert!(
+            table_schema(&named, &OtherKeys::Column("extra".into()), None, 0, 2)
+                .unwrap_err()
+                .contains("whose other keys the column extra holds")
+        );
     }
 
     fn field(id: i32, name: &str, field_type: Type) -> NestedField {
@@ -655,7 +696,7 @@ mod tests {
 
     #[test]
     fn a_new_table_takes_the_record_with_ids_a_level_at_a_time() {
-        let e = table_schema(&record(), None, 0, 2).unwrap();
+        let e = table_schema(&record(), &OtherKeys::default(), None, 0, 2).unwrap();
         assert!(e.changed);
         assert_eq!(e.schema.schema_id, 0);
         assert_eq!(e.last_column_id, 11);
@@ -678,7 +719,7 @@ mod tests {
                         9,
                         strukt(vec![
                             field(10, "k", prim(Primitive::String)),
-                            field(11, REST, prim(Primitive::String)),
+                            field(11, OtherKeys::COLUMN, prim(Primitive::String)),
                         ])
                     )
                 ),
@@ -690,8 +731,15 @@ mod tests {
 
     #[test]
     fn the_same_record_changes_nothing() {
-        let first = table_schema(&record(), None, 0, 2).unwrap();
-        let again = table_schema(&record(), Some(&first.schema), first.last_column_id, 2).unwrap();
+        let first = table_schema(&record(), &OtherKeys::default(), None, 0, 2).unwrap();
+        let again = table_schema(
+            &record(),
+            &OtherKeys::default(),
+            Some(&first.schema),
+            first.last_column_id,
+            2,
+        )
+        .unwrap();
         assert!(!again.changed);
         assert_eq!(again.last_column_id, first.last_column_id);
         assert_eq!(again.schema, first.schema);
@@ -699,7 +747,9 @@ mod tests {
 
     #[test]
     fn a_new_nested_field_is_added_with_a_new_id_and_a_column_not_written_is_kept() {
-        let mut table = table_schema(&record(), None, 0, 2).unwrap().schema;
+        let mut table = table_schema(&record(), &OtherKeys::default(), None, 0, 2)
+            .unwrap()
+            .schema;
         table.schema_id = 3;
         table.fields.push(field(20, "gone", prim(Primitive::Int)));
         let grown = st(
@@ -722,7 +772,7 @@ mod tests {
             ],
             false,
         );
-        let e = table_schema(&grown, Some(&table), 20, 2).unwrap();
+        let e = table_schema(&grown, &OtherKeys::default(), Some(&table), 20, 2).unwrap();
         assert!(e.changed);
         assert_eq!(e.schema.schema_id, 4);
         assert_eq!(e.last_column_id, 23);
@@ -740,7 +790,7 @@ mod tests {
             *tags.element,
             strukt(vec![
                 field(10, "k", prim(Primitive::String)),
-                field(11, REST, prim(Primitive::String)),
+                field(11, OtherKeys::COLUMN, prim(Primitive::String)),
                 field(23, "n", prim(Primitive::Double)),
             ])
         );
@@ -751,9 +801,9 @@ mod tests {
     fn a_variant_is_a_new_variant_column_where_the_format_has_the_type_and_text_before() {
         let variant = || prim(Primitive::Other("variant".into()));
         let record = st(&[("a", DataType::I64), ("v", DataType::Variant)], false);
-        let old = table_schema(&record, None, 0, 2).unwrap().schema;
+        let old = table_schema(&record, &OtherKeys::default(), None, 0, 2).unwrap().schema;
         assert_eq!(old.fields[1], field(2, "v", prim(Primitive::String)));
-        let new = table_schema(&record, None, 0, 3).unwrap().schema;
+        let new = table_schema(&record, &OtherKeys::default(), None, 0, 3).unwrap().schema;
         assert_eq!(new.fields[1], field(2, "v", variant()));
 
         // A table upgraded to version 3 keeps its text column, and a column added after takes the type.
@@ -761,16 +811,20 @@ mod tests {
             &[("a", DataType::I64), ("v", DataType::Variant), ("w", DataType::Variant)],
             false,
         );
-        let e = table_schema(&grown, Some(&old), 2, 3).unwrap();
+        let e = table_schema(&grown, &OtherKeys::default(), Some(&old), 2, 3).unwrap();
         assert_eq!(
             e.schema.fields[1..],
             [field(2, "v", prim(Primitive::String)), field(3, "w", variant())]
         );
-        assert!(!table_schema(&grown, Some(&e.schema), 3, 3).unwrap().changed);
+        assert!(
+            !table_schema(&grown, &OtherKeys::default(), Some(&e.schema), 3, 3)
+                .unwrap()
+                .changed
+        );
 
         let text = st(&[("a", DataType::I64), ("v", DataType::Str)], false);
         assert!(
-            table_schema(&text, Some(&new), 2, 3).is_err(),
+            table_schema(&text, &OtherKeys::default(), Some(&new), 2, 3).is_err(),
             "a variant column holds no text"
         );
     }
@@ -799,13 +853,13 @@ mod tests {
             ],
             false,
         );
-        let evolved = table_schema(&narrow, Some(&table), 4, 2).unwrap();
+        let evolved = table_schema(&narrow, &OtherKeys::default(), Some(&table), 4, 2).unwrap();
         assert_eq!(
             (evolved.schema.fields.clone(), evolved.changed),
             (table.fields.clone(), false)
         );
         let file = crate::io::parquet::Schema::new(&narrow).unwrap();
-        let types: Vec<_> = (with_field_ids(file.arrow(), &evolved.schema).unwrap().0.fields().iter())
+        let types: Vec<_> = (with_field_ids(file.named(), &evolved.schema).unwrap().0.fields().iter())
             .map(|f| f.data_type().clone())
             .collect();
         assert_eq!(
@@ -818,15 +872,23 @@ mod tests {
             ]
         );
         assert!(
-            table_schema(&st(&[("i", DataType::Duration)], false), Some(&table), 4, 2)
-                .unwrap_err()
-                .starts_with("i is int in the table")
+            table_schema(
+                &st(&[("i", DataType::Duration)], false),
+                &OtherKeys::default(),
+                Some(&table),
+                4,
+                2
+            )
+            .unwrap_err()
+            .starts_with("i is int in the table")
         );
     }
 
     #[test]
     fn a_type_the_table_holds_otherwise_is_refused() {
-        let table = table_schema(&record(), None, 0, 2).unwrap().schema;
+        let table = table_schema(&record(), &OtherKeys::default(), None, 0, 2)
+            .unwrap()
+            .schema;
         let changed = st(
             &[
                 ("http", st(&[("status", DataType::Str)], false)),
@@ -835,7 +897,7 @@ mod tests {
             false,
         );
         assert_eq!(
-            table_schema(&changed, Some(&table), 11, 2).unwrap_err(),
+            table_schema(&changed, &OtherKeys::default(), Some(&table), 11, 2).unwrap_err(),
             "http.status is long in the table, and the record writes str there as string; rename the field in the \
              pipeline or the column in the table"
         );
@@ -845,13 +907,13 @@ mod tests {
             .push(field(12, "n", prim(Primitive::Other("decimal(10, 2)".into()))));
         let wide = st(&[("n", DataType::I64)], false);
         assert!(
-            table_schema(&wide, Some(&other), 12, 2)
+            table_schema(&wide, &OtherKeys::default(), Some(&other), 12, 2)
                 .unwrap_err()
                 .starts_with("n is decimal(10, 2) in the table")
         );
         let flat = st(&[("http", DataType::Str)], false);
         assert!(
-            table_schema(&flat, Some(&table), 11, 2)
+            table_schema(&flat, &OtherKeys::default(), Some(&table), 11, 2)
                 .unwrap_err()
                 .starts_with("http is struct in the table")
         );
@@ -859,21 +921,25 @@ mod tests {
 
     #[test]
     fn a_column_the_record_lacks_of_a_type_no_file_here_holds_is_refused() {
-        let mut table = table_schema(&record(), None, 0, 2).unwrap().schema;
+        let mut table = table_schema(&record(), &OtherKeys::default(), None, 0, 2)
+            .unwrap()
+            .schema;
         let Type::Struct(http) = &mut table.fields[1].field_type else {
             panic!("http is a struct")
         };
         http.fields.push(field(12, "v", prim(Primitive::Other("file".into()))));
         let parquet = crate::io::parquet::Schema::new(&record()).unwrap();
         assert_eq!(
-            with_field_ids(parquet.arrow(), &table).unwrap_err(),
+            with_field_ids(parquet.named(), &table).unwrap_err(),
             "the table's column http.v is a file, a type this writer cannot write"
         );
     }
 
     #[test]
     fn a_column_with_a_write_default_keeps_it_and_one_required_the_record_does_not_write_is_written() {
-        let mut table = table_schema(&record(), None, 0, 2).unwrap().schema;
+        let mut table = table_schema(&record(), &OtherKeys::default(), None, 0, 2)
+            .unwrap()
+            .schema;
         let Type::Struct(http) = &mut table.fields[1].field_type else {
             panic!("http is a struct")
         };
@@ -883,7 +949,9 @@ mod tests {
         http.fields[0]
             .other
             .insert("initial-default".into(), serde_json::json!(0));
-        let evolved = table_schema(&record(), Some(&table), 11, 2).unwrap().schema;
+        let evolved = table_schema(&record(), &OtherKeys::default(), Some(&table), 11, 2)
+            .unwrap()
+            .schema;
         let Type::Struct(http) = &evolved.fields[1].field_type else {
             panic!("http is a struct")
         };
@@ -899,30 +967,36 @@ mod tests {
         };
         http.fields[0].required = true;
         let without = st(&[("http", st(&[("hdrs", arr(DataType::Str))], false))], false);
-        let evolved = table_schema(&without, Some(&table), 11, 2).unwrap().schema;
+        let evolved = table_schema(&without, &OtherKeys::default(), Some(&table), 11, 2)
+            .unwrap()
+            .schema;
         assert_eq!(evolved.fields, table.fields);
     }
 
     #[test]
     fn a_required_column_the_record_does_not_write_is_refused() {
-        let mut table = table_schema(&record(), None, 0, 2).unwrap().schema;
+        let mut table = table_schema(&record(), &OtherKeys::default(), None, 0, 2)
+            .unwrap()
+            .schema;
         let Type::Struct(http) = &mut table.fields[1].field_type else {
             panic!("http is a struct")
         };
         http.fields[0].required = true;
         let without = st(&[("http", st(&[("hdrs", arr(DataType::Str))], false))], false);
         assert_eq!(
-            table_schema(&without, Some(&table), 11, 2).unwrap_err(),
+            table_schema(&without, &OtherKeys::default(), Some(&table), 11, 2).unwrap_err(),
             "the table's column http.status is required, and the record does not write it"
         );
     }
 
     #[test]
     fn a_required_column_the_record_writes_is_refused() {
-        let mut table = table_schema(&record(), None, 0, 2).unwrap().schema;
+        let mut table = table_schema(&record(), &OtherKeys::default(), None, 0, 2)
+            .unwrap()
+            .schema;
         table.fields[0].required = true;
         assert_eq!(
-            table_schema(&record(), Some(&table), 11, 2).unwrap_err(),
+            table_schema(&record(), &OtherKeys::default(), Some(&table), 11, 2).unwrap_err(),
             "the table's column ts is required, and the record may leave it null"
         );
     }
@@ -938,14 +1012,14 @@ mod tests {
             ],
             false,
         );
-        let schema = table_schema(&empty, None, 0, 2).unwrap().schema;
+        let schema = table_schema(&empty, &OtherKeys::default(), None, 0, 2).unwrap().schema;
         let names: Vec<&str> = schema.fields.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(names, ["a"]);
     }
 
     #[test]
     fn a_map_column_the_record_does_not_write_is_kept() {
-        let mut table = table_schema(&st(&[("a", DataType::I64)], false), None, 0, 2)
+        let mut table = table_schema(&st(&[("a", DataType::I64)], false), &OtherKeys::default(), None, 0, 2)
             .unwrap()
             .schema;
         let map = Type::Map(
@@ -953,7 +1027,14 @@ mod tests {
             "value": "string", "value-required": false}),
         );
         table.fields.push(field(2, "m", map.clone()));
-        let e = table_schema(&st(&[("a", DataType::I64)], false), Some(&table), 4, 2).unwrap();
+        let e = table_schema(
+            &st(&[("a", DataType::I64)], false),
+            &OtherKeys::default(),
+            Some(&table),
+            4,
+            2,
+        )
+        .unwrap();
         assert!(!e.changed);
         assert_eq!(e.schema.fields[1].field_type, map);
     }
@@ -962,9 +1043,9 @@ mod tests {
     fn the_arrow_schema_carries_each_fields_id() {
         let record = record();
         let parquet = crate::io::parquet::Schema::new(&record).unwrap();
-        let table = table_schema(&record, None, 0, 2).unwrap().schema;
-        let labelled = with_field_ids(parquet.arrow(), &table).unwrap().0;
-        assert!(labelled.contains(parquet.arrow()));
+        let table = table_schema(&record, &OtherKeys::default(), None, 0, 2).unwrap().schema;
+        let labelled = with_field_ids(parquet.named(), &table).unwrap().0;
+        assert!(labelled.contains(parquet.named()));
         let id = |f: &Field| {
             f.metadata()
                 .get(PARQUET_FIELD_ID_META_KEY)

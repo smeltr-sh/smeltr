@@ -103,7 +103,7 @@ fn writing(config: ObjectsDestinationConfig, record: Option<&DataType>) -> Box<d
         ("sftp-ed25519".to_string(), 1, SFTP_ED25519.to_string()),
     ]);
     let metrics = smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "live");
-    let records = record.map(|r| smeltr::io::settings::Records::from([(None, r.clone())]));
+    let records = record.map(|r| smeltr::io::settings::Records::from([(smeltr::io::RecordOf::Route(0), r.clone())]));
     let destination = DestinationConfig {
         buffer_bytes: 4 * 1024 * 1024,
         stall_after: Duration::from_secs(60),
@@ -219,7 +219,10 @@ fn live_a_parquet_object_lands() {
     let record = harness::record(&plan);
     let mut d = writing(
         ObjectsDestinationConfig {
-            format: ObjectFormat::Parquet { native_variants: false },
+            format: ObjectFormat::Parquet {
+                native_variants: false,
+                other_keys: smeltr::plan::config::OtherKeys::default(),
+            },
             ..config(&endpoint, &bucket)
         },
         Some(&record),
@@ -282,7 +285,9 @@ fn live_an_avro_object_lands_and_is_read_back() {
     let mut d = writing(
         ObjectsDestinationConfig {
             prefix: "in/".to_string(),
-            format: ObjectFormat::Avro,
+            format: ObjectFormat::Avro {
+                other_keys: smeltr::plan::config::OtherKeys::default(),
+            },
             compression: Compression::Zstd(3),
             ..config(&endpoint, &bucket)
         },
@@ -1435,7 +1440,10 @@ fn live_an_sftp_parquet_file_lands_whole() {
     let record = harness::record(&plan);
     let mut d = writing(
         ObjectsDestinationConfig {
-            format: ObjectFormat::Parquet { native_variants: false },
+            format: ObjectFormat::Parquet {
+                native_variants: false,
+                other_keys: smeltr::plan::config::OtherKeys::default(),
+            },
             ..on(Cloud::Sftp(store.clone()))
         },
         Some(&record),

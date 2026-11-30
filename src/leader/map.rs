@@ -727,6 +727,8 @@ mod tests {
             kind: DestinationKindDto::Kafka(KafkaDestinationDto {
                 unknown: Default::default(),
                 schema_registry: None,
+                other_keys: None,
+                other_keys_column: None,
                 brokers: "kafka:9092".to_string(),
                 default_topic: "out".to_string(),
                 tls: Default::default(),
@@ -735,6 +737,7 @@ mod tests {
                 compression: Default::default(),
                 compression_level: None,
                 acks: Default::default(),
+                idempotent: false,
                 stall_after_secs: Default::default(),
                 buffer_bytes: Default::default(),
                 props: Default::default(),

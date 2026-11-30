@@ -606,7 +606,7 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> &'static str 
             "bufferBytes"
         }
         "stallAfterSecs" => {
-            d.insert("stallAfterSecs".into(), json!(rng.pick(&[0, 121, 3600])));
+            d.insert("stallAfterSecs".into(), json!(rng.pick(&[0, 3601, 86_400])));
             "stallAfterSecs"
         }
         other => unreachable!("{other}"),
@@ -868,7 +868,7 @@ fn item(c: &HttpDestinationConfig, row: &OwnedRecord) -> Vec<u8> {
         (Payload::Bytes { .. }, RequestBody::Lines) => b64(&row.value).into_bytes(),
         (Payload::Bytes { .. }, RequestBody::JsonArray) => format!("\"{}\"", b64(&row.value)).into_bytes(),
         (_, RequestBody::Single) => row.value.clone(),
-        (Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro, _) => {
+        (Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro { .. } | Payload::Csv { .. }, _) => {
             unreachable!("an HTTP destination writes a record, text or bytes")
         }
     }
@@ -925,7 +925,7 @@ fn row(
             }
             (v, Payload::Bytes { field: field.clone() })
         }
-        Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro => {
+        Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro { .. } | Payload::Csv { .. } => {
             unreachable!("an HTTP destination writes a record, text or bytes")
         }
     };
@@ -1145,7 +1145,7 @@ fn content_type(c: &HttpDestinationConfig) -> &'static str {
         (_, Payload::Text { .. }) => "text/plain; charset=utf-8",
         (RequestBody::Single, Payload::Bytes { .. }) => "application/octet-stream",
         (RequestBody::Lines, Payload::Bytes { .. }) => "text/plain",
-        (_, Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro) => {
+        (_, Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro { .. } | Payload::Csv { .. }) => {
             unreachable!("an HTTP destination writes a record, text or bytes")
         }
     }

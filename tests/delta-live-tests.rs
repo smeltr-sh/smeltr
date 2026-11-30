@@ -113,6 +113,7 @@ fn live_rows_are_committed_to_a_delta_log_it_creates() {
     )]);
     let record = harness::record(&plan);
     let config = DeltaDestinationConfig {
+        other_keys: Default::default(),
         location: format!("s3://{BUCKET}/{root}"),
         unity_catalog: None,
         partition_by: vec!["host".to_string()],
@@ -137,7 +138,7 @@ fn live_rows_are_committed_to_a_delta_log_it_creates() {
         ("key".to_string(), 1, "test".to_string()),
     ]);
     let metrics = smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "live");
-    let records = smeltr::io::settings::Records::from([(None, record)]);
+    let records = smeltr::io::settings::Records::from([(smeltr::io::RecordOf::Route(0), record)]);
     let build = || {
         smeltr::io::build_destination(
             &smeltr::io::settings::DestinationConfig {
@@ -305,6 +306,7 @@ fn live_a_unity_catalog_table_is_written_with_the_credentials_it_vends() {
     )]);
     let record = harness::record(&plan);
     let config = DeltaDestinationConfig {
+        other_keys: Default::default(),
         location: String::new(),
         unity_catalog: Some(smeltr::io::settings::UnityCatalogTable {
             workspace: workspace(format!("s3://{BUCKET}/{root}")),
@@ -328,7 +330,7 @@ fn live_a_unity_catalog_table_is_written_with_the_credentials_it_vends() {
     let mut secrets = HeldSecrets::default();
     secrets.set_stored([("client-secret".to_string(), 1, "s3cr3t".to_string())]);
     let metrics = smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "live");
-    let records = smeltr::io::settings::Records::from([(None, record)]);
+    let records = smeltr::io::settings::Records::from([(smeltr::io::RecordOf::Route(0), record)]);
     let mut d = smeltr::io::build_destination(
         &smeltr::io::settings::DestinationConfig {
             buffer_bytes: 4 * 1024 * 1024,

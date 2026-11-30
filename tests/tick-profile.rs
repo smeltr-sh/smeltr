@@ -84,7 +84,7 @@ fn produce_with(brokers: &str, topic: &str, n: usize, row: impl Fn(usize) -> Vec
     let config = KafkaDestinationConfig {
         payload: smeltr::plan::config::Payload::Record,
         compression: smeltr::io::settings::Compression::None,
-        acks: smeltr::io::settings::Acks::All,
+        delivery: smeltr::io::settings::KafkaDelivery::Acks(smeltr::io::settings::Acks::All),
         brokers: brokers.to_string(),
         default_topic: topic.to_string(),
         service: smeltr::io::settings::KafkaService::Kafka,

@@ -4,7 +4,7 @@
 
 use std::borrow::Cow;
 
-use crate::core::column::{Column, DataType, Fixed, VarLen, VariantRows};
+use crate::core::column::{Column, DataType, Fixed, Validity, VarLen, VariantRows};
 use crate::core::id::SlotId;
 use crate::core::keys::Keys;
 use crate::core::variant;
@@ -30,6 +30,67 @@ pub(crate) struct Object<'a> {
     hide_internal: bool,
     /// The fields' keys, made at the first `claims`.
     keys: std::cell::OnceCell<Keys<String, ()>>,
+    /// The rows on which anything under this object can be written, made at the first `present` and cleared by `put`.
+    present: std::cell::OnceCell<Present>,
+}
+
+/// The rows of a batch on which something can be written. A row outside them writes nothing; a row inside them may
+/// write nothing too, since a valid object can be empty.
+#[derive(Clone)]
+pub(crate) enum Present {
+    /// No row.
+    Nothing,
+    /// The rows this bitmap sets.
+    Rows(Vec<u64>),
+    /// Every row.
+    Every,
+}
+
+impl Present {
+    /// Adds to these rows the rows a column can write, which are its valid rows. A column with no bitmap of its own (a
+    /// constant, a struct) can write on every row, and an unbound column on none.
+    fn or_column(self, col: &Column) -> Present {
+        if col.is_unbound() {
+            return self;
+        }
+        self.or_validity(col.validity())
+    }
+
+    fn or_validity(self, validity: Option<&Validity>) -> Present {
+        match validity {
+            Some(v) if v.has_nulls() => self.or_bits(v.bits()),
+            _ => Present::Every,
+        }
+    }
+
+    /// The rows that `self` or `other` holds. Both are of one batch, so their bitmaps are one length.
+    fn or(self, other: &Present) -> Present {
+        match other {
+            Present::Nothing => self,
+            Present::Rows(bits) => self.or_bits(bits),
+            Present::Every => Present::Every,
+        }
+    }
+
+    fn or_bits(self, bits: &[u64]) -> Present {
+        match self {
+            Present::Nothing => Present::Rows(bits.to_vec()),
+            Present::Rows(mut a) => {
+                a.iter_mut().zip(bits).for_each(|(x, y)| *x |= y);
+                Present::Rows(a)
+            }
+            Present::Every => Present::Every,
+        }
+    }
+
+    /// Whether `row` is one of them.
+    pub(crate) fn holds(&self, row: usize) -> bool {
+        match self {
+            Present::Nothing => false,
+            Present::Rows(bits) => crate::core::bits::get_row(bits, row),
+            Present::Every => true,
+        }
+    }
 }
 
 pub(crate) enum Field<'a> {
@@ -87,7 +148,36 @@ impl<'a> Object<'a> {
             removed: Vec::new(),
             hide_internal: false,
             keys: std::cell::OnceCell::new(),
+            present: std::cell::OnceCell::new(),
         }
+    }
+
+    /// The rows on which anything under this object can be written: those of its unclaimed fields, its leaves and the
+    /// objects under it. `inherited` is the rows on which the parent's unclaimed fields can be written; an object that
+    /// inherits its unclaimed fields takes them. The first call makes the rows of this object and of every object under
+    /// it, from `inherited`; a later call returns them and ignores its `inherited`.
+    pub(crate) fn present(&self, inherited: &Present) -> &Present {
+        self.present.get_or_init(|| {
+            let own = match &self.unclaimed {
+                Unclaimed::None => Present::Nothing,
+                Unclaimed::Slot(v) => Present::Nothing.or_validity(Some(v.validity)),
+                Unclaimed::Inherit => inherited.clone(),
+            };
+            let mut rows = own.clone();
+            for (_, field) in &self.fields {
+                rows = match field {
+                    Field::Leaf(col, _) => rows.or_column(col),
+                    Field::Object(child) => rows.or(child.present(&own)),
+                };
+            }
+            rows
+        })
+    }
+
+    /// Whether anything under this object can be written on `row`. The rows are made by the first `present` on this
+    /// object or on its parent; until then every row can be.
+    pub(crate) fn can_write(&self, row: usize) -> bool {
+        self.present.get().is_none_or(|p| p.holds(row))
     }
 
     pub(crate) fn field(&self, key: &str) -> Option<&Field<'a>> {
@@ -128,6 +218,7 @@ impl<'a> Object<'a> {
         let (last, path) = segs.split_last().expect("a name has a segment");
         let o = self.object_at(path, first);
         o.keys = std::cell::OnceCell::new();
+        o.present = std::cell::OnceCell::new();
         leaves.push(Leaf::of(col));
         let leaf = Field::Leaf(col, leaves.len() - 1);
         match o.fields.iter().position(|(k, _)| k.raw == *last) {
@@ -146,6 +237,7 @@ impl<'a> Object<'a> {
             return self;
         };
         self.keys = std::cell::OnceCell::new();
+        self.present = std::cell::OnceCell::new();
         let at = match self.fields.iter().position(|(k, _)| k.raw == *head) {
             Some(i) => i,
             None => {
@@ -179,7 +271,7 @@ impl<'a> RecordView<'a> {
     }
 
     /// A record of `fields`, each at its dotted name.
-    pub(crate) fn from_named(fields: impl IntoIterator<Item = (&'a str, &'a Column)>) -> Self {
+    pub fn from_named(fields: impl IntoIterator<Item = (&'a str, &'a Column)>) -> Self {
         Self::from_places(
             fields
                 .into_iter()

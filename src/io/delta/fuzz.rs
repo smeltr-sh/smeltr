@@ -42,7 +42,8 @@ use crate::core::column::Column;
 use crate::format::record::RecordView;
 use crate::fuzz::{self, Coverage, Rng};
 use crate::io::delta::log::{FileAction, Name, file_key};
-use crate::io::parquet::{Chunk, Columns, REST};
+use crate::io::parquet::{Chunk, Columns};
+use crate::plan::config::OtherKeys;
 
 /// The seeds a run takes.
 const SEEDS: std::ops::Range<u64> = 1..1201;
@@ -327,21 +328,44 @@ fn record(rng: &mut Rng) -> DataType {
     DataType::Struct(fields(rng, 5, 0), open)
 }
 
-/// The record's top-level columns and their types, `rest` last when it is open.
-fn top_level(record: &DataType) -> Vec<(String, DataType)> {
+/// The record's top-level columns and their types, its other keys' column last when it is open and writes them.
+fn top_level(record: &DataType, other_keys: &OtherKeys) -> Vec<(String, DataType)> {
     let DataType::Struct(fields, open) = record else {
         return Vec::new();
     };
     let mut columns = fields.clone();
-    if *open {
-        columns.push((REST.to_string(), DataType::Str));
+    if let (true, OtherKeys::Column(name)) = (*open, other_keys) {
+        columns.push((name.to_string(), DataType::Str));
     }
     columns
 }
 
+/// What a seed's writer writes of an object's other keys.
+fn other_keys(rng: &mut Rng) -> OtherKeys {
+    match rng.below(3) {
+        0 => {
+            reach("other keys in rest");
+            OtherKeys::default()
+        }
+        1 => {
+            reach("other keys named");
+            OtherKeys::Column("extra".into())
+        }
+        // Neither writes a column of the keys, so the seeds draw the same partitioning either way.
+        _ if rng.chance(2) => {
+            reach("other keys each");
+            OtherKeys::Each
+        }
+        _ => {
+            reach("other keys dropped");
+            OtherKeys::Drop
+        }
+    }
+}
+
 /// Up to three distinct names of the record's columns, sometimes one it does not have.
-fn partition_by(rng: &mut Rng, record: &DataType) -> Vec<String> {
-    let columns = top_level(record);
+fn partition_by(rng: &mut Rng, record: &DataType, other_keys: &OtherKeys) -> Vec<String> {
+    let columns = top_level(record, other_keys);
     let mut by: Vec<String> = Vec::new();
     if columns.is_empty() {
         return by;
@@ -360,8 +384,8 @@ fn partition_by(rng: &mut Rng, record: &DataType) -> Vec<String> {
 
 /// Whether the writer must refuse to partition `record` by `by`: a name that is no top-level column, or one of a
 /// type no partition value is written of.
-fn partitioning_refused(record: &DataType, by: &[String]) -> bool {
-    let columns = top_level(record);
+fn partitioning_refused(record: &DataType, other_keys: &OtherKeys, by: &[String]) -> bool {
+    let columns = top_level(record, other_keys);
     by.iter().any(|name| {
         !columns.iter().any(|(n, t)| {
             n == name
@@ -442,7 +466,13 @@ fn protocol(rng: &mut Rng) -> (Value, bool) {
 
 /// Random table properties, and whether the writer must refuse them. An `iceberg` table is IcebergCompatV2, and
 /// mostly maps its columns as one must.
-fn configuration(rng: &mut Rng, metadata: &mut Value, record: &DataType, iceberg: bool) -> bool {
+fn configuration(
+    rng: &mut Rng,
+    metadata: &mut Value,
+    record: &DataType,
+    other_keys: &OtherKeys,
+    iceberg: bool,
+) -> bool {
     let mut refused = false;
     let set = |metadata: &mut Value, key: &str, value: &str| {
         metadata["configuration"][key] = json!(value);
@@ -459,6 +489,7 @@ fn configuration(rng: &mut Rng, metadata: &mut Value, record: &DataType, iceberg
         1 | 2 => {
             let mapped = schema::table_schema(
                 record,
+                other_keys,
                 None,
                 Mapping::Name {
                     max_column_id: 0,
@@ -716,12 +747,12 @@ fn narrow_text(kind: &Kind, text: &str) -> bool {
 /// Err when a column `committer`'s table holds narrower is not written as that type.
 /// Makes a long column of `metadata`'s that the record writes an identity column, or adds one it does not write, as an
 /// engine that generates their values made it. Gives whether the writer must refuse the table.
-fn identity_column(rng: &mut Rng, metadata: &mut Value, record: &DataType) -> bool {
+fn identity_column(rng: &mut Rng, metadata: &mut Value, record: &DataType, other_keys: &OtherKeys) -> bool {
     let Some(mut schema) = (metadata["schemaString"].as_str()).and_then(|s| serde_json::from_str::<Value>(s).ok())
     else {
         return false;
     };
-    let longs: Vec<String> = (top_level(record).into_iter())
+    let longs: Vec<String> = (top_level(record, other_keys).into_iter())
         .filter(|(_, t)| *t == DataType::I64)
         .map(|(n, _)| n)
         .collect();
@@ -978,13 +1009,18 @@ impl Defaulting {
 
 /// Adds a column of `metadata`'s that the record does not write, with a default: a literal of its type, or one the
 /// writer cannot read. Gives the column where the writer must write its default, and whether it must refuse the table.
-fn default_column(rng: &mut Rng, metadata: &mut Value, record: &DataType) -> (Option<Defaulting>, bool) {
+fn default_column(
+    rng: &mut Rng,
+    metadata: &mut Value,
+    record: &DataType,
+    other_keys: &OtherKeys,
+) -> (Option<Defaulting>, bool) {
     const NAME: &str = "dflt";
     let Some(mut schema) = (metadata["schemaString"].as_str()).and_then(|s| serde_json::from_str::<Value>(s).ok())
     else {
         return (None, false);
     };
-    if top_level(record).iter().any(|(n, _)| n == NAME) {
+    if top_level(record, other_keys).iter().any(|(n, _)| n == NAME) {
         return (None, false);
     }
     let delta = *rng.pick(&[
@@ -1443,6 +1479,7 @@ struct Run {
     table: Table,
     log: Log,
     record: DataType,
+    other_keys: OtherKeys,
     partition_by: Vec<String>,
     committer: Option<DeltaCommitter>,
     /// Every commit the bucket has held, by version, as first read.
@@ -1474,7 +1511,9 @@ struct Run {
 fn run(seed: u64) -> Result<(), String> {
     let mut rng = Rng::seeded(seed);
     let record = record(&mut rng);
-    let partition_by = partition_by(&mut rng, &record);
+    // Drawn apart, so the seeds reach what they reached before the setting existed.
+    let other_keys = other_keys(&mut Rng::seeded(!seed));
+    let partition_by = partition_by(&mut rng, &record, &other_keys);
     let table = Table::new();
     let log = table.log();
     let mut run = Run {
@@ -1482,6 +1521,7 @@ fn run(seed: u64) -> Result<(), String> {
         log,
         table,
         record,
+        other_keys,
         partition_by,
         committer: None,
         history: BTreeMap::new(),
@@ -1525,7 +1565,7 @@ fn run(seed: u64) -> Result<(), String> {
 impl Run {
     /// Whether the writer must refuse to make a table of its partitioning.
     fn partitioning_refused(&self) -> bool {
-        let refused = partitioning_refused(&self.record, &self.partition_by);
+        let refused = partitioning_refused(&self.record, &self.other_keys, &self.partition_by);
         match refused {
             true => reach("partitioning refused"),
             false if !self.partition_by.is_empty() => reach("partitioned"),
@@ -1542,8 +1582,8 @@ impl Run {
             return Ok(self.partitioning_refused());
         }
         let earlier = earlier(rng, &self.record);
-        let by = partition_by(rng, &earlier);
-        let Ok(body) = create(&earlier, &by) else {
+        let by = partition_by(rng, &earlier, &self.other_keys);
+        let Ok(body) = create(&earlier, &self.other_keys, &by) else {
             reach("new table");
             return Ok(self.partitioning_refused());
         };
@@ -1565,7 +1605,7 @@ impl Run {
                 refused |= refuses;
             }
             if let Some(m) = action.get_mut("metaData") {
-                refused |= configuration(rng, m, &earlier, iceberg);
+                refused |= configuration(rng, m, &earlier, &self.other_keys, iceberg);
             }
         }
         // A table of writer features knows type widening and identity columns more often than the protocol draw alone
@@ -1595,13 +1635,13 @@ impl Run {
             .find_map(|a| a.get_mut("metaData"))
             .expect("a create holds metaData");
         if (writer == 6 || features.contains(&json!("identityColumns"))) && self.rng.chance(2) {
-            refused |= identity_column(&mut self.rng, metadata, &self.record);
+            refused |= identity_column(&mut self.rng, metadata, &self.record, &self.other_keys);
         }
         if self.rng.chance(8) {
             refused |= unhonoured(&mut self.rng, metadata);
         }
         if self.rng.chance(4) {
-            let (default, refuses) = default_column(&mut self.rng, metadata, &self.record);
+            let (default, refuses) = default_column(&mut self.rng, metadata, &self.record, &self.other_keys);
             if default.is_some() && features.contains(&json!("allowColumnDefaults")) {
                 reach("writer allowColumnDefaults");
             }
@@ -1722,7 +1762,7 @@ impl Run {
                 && s.metadata.property("delta.columnMapping.maxColumnId").is_none()
         });
         let by: Vec<&str> = self.partition_by.iter().map(String::as_str).collect();
-        let opened = self.table.open(&self.record, &by);
+        let opened = self.table.open_with(&self.record, &by, &self.other_keys);
         self.harvest()?;
         match opened {
             Ok(_) if no_max && self.latest() != before => {
@@ -1828,12 +1868,15 @@ impl Run {
     fn files(&mut self) -> Result<Vec<DataFile>, String> {
         let committer = self.committer.as_ref().expect("a writer is open");
         let rows = 1 + self.rng.below(3);
-        let columns = top_level(&self.record);
+        let columns = top_level(&self.record, &self.other_keys);
         let mut pool = BufferPool::new();
         let mut built: Vec<(String, Column)> = Vec::new();
         let mut types: Vec<(String, DataType)> = Vec::new();
         for partition in &committer.partitions {
-            let Some((name, t)) = columns.iter().find(|(n, _)| *n == partition.name && n != REST) else {
+            let Some((name, t)) = columns
+                .iter()
+                .find(|(n, _)| *n == partition.name && self.other_keys != OtherKeys::Column(n.as_str().into()))
+            else {
                 continue;
             };
             if built.iter().any(|(n, _)| n == name) {
@@ -2494,7 +2537,9 @@ impl Run {
     /// row's, and this writer's files hold one for each column the record does not write. This writer's commits never
     /// lower a mark.
     fn check_identity(&self) -> Result<(), String> {
-        let written: Vec<String> = top_level(&self.record).into_iter().map(|(n, _)| n).collect();
+        let written: Vec<String> = (top_level(&self.record, &self.other_keys).into_iter())
+            .map(|(n, _)| n)
+            .collect();
         let mut seen: BTreeMap<String, BTreeSet<i64>> = BTreeMap::new();
         let mut schema = StructType { fields: Vec::new() };
         for (version, bytes) in &self.history {
