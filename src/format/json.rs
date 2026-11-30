@@ -9,8 +9,10 @@
 //! object, and an object all of whose fields are null disappears too. Array elements are the exception: a null element
 //! is written as `null`, since omitting it would shift every later index.
 //!
-//! An object none of whose leaves or unclaimed fields is valid on a row is skipped on that row, without being visited
-//! (`record::Present`).
+//! A row is written by a program of steps: fixed text, a leaf's value, an object's unclaimed fields. The program
+//! follows from the row's pattern, which says which leaves and which unclaimed fields hold a value, so it holds no
+//! null field and no object with nothing under it. A `Writer` makes each pattern's program once per batch and every
+//! row of that pattern runs it.
 //!
 //! A variant writes each row's value as it is.
 //!
@@ -18,13 +20,14 @@
 //! `Duration` writes as an integer count of microseconds, the unit it is held in.
 //! `Bytes` writes as a base64 string ([`BytesForm`]).
 
+use std::collections::HashMap;
 use std::io::Write as _;
 
 use crate::core::bits;
-use crate::core::column::{Column, DataType, Scalar};
+use crate::core::column::{Column, DataType, Fixed, Scalar, Validity, VarLen};
 use crate::core::variant::{self, Encoded, Value};
 use crate::format::bytes_text::BytesForm;
-use crate::format::record::{At, Field, Leaf, Object, Present, RecordView, View};
+use crate::format::record::{At, Field, Key, Leaf, Object, RecordView, View};
 
 /// How deep a key sits in a document before a dotted name stops nesting, counted from the row's own object: the
 /// objects the data nests and the objects a dotted name makes count alike. A name reaching this level keeps its
@@ -43,10 +46,10 @@ impl RecordView<'_> {
         }
     }
 
-    /// Write `row`'s JSON document into `out`, clearing it first.
+    /// Writes `row`'s JSON document into `out`, clearing it first. A batch's rows are written by a `Writer`.
     pub(crate) fn write_row(&self, row: usize, out: &mut Vec<u8>) {
         out.clear();
-        if !write_object(&self.root, None, &self.leaves, row, 1, out) {
+        if !write_object(&self.root, None, &self.leaves, row, out) {
             out.extend_from_slice(b"{}");
         }
     }
@@ -57,82 +60,356 @@ impl RecordView<'_> {
         out
     }
 }
-/// Write `o` for `row`: its fields, then its unclaimed fields' keys no field claims. Returns whether anything was
-/// written; `false` means every field under here was null, and the caller omits it. Where nothing is written and the
+
+/// Writes a batch's rows as JSON documents, a program per pattern (see the module doc). The patterns are made when
+/// the writer is made, a column at a time; each program at the first row of its pattern.
+pub(crate) struct Writer<'r> {
+    view: &'r RecordView<'r>,
+    /// Each row's pattern, `words` words per row: a bit per validity `pattern_columns` names, set when it holds a value.
+    patterns: Vec<u64>,
+    words: usize,
+    programs: HashMap<Box<[u64]>, Program<'r>>,
+    stack: Vec<Frame<'r>>,
+}
+
+impl<'r> Writer<'r> {
+    /// A writer of the first `rows` rows of `view`.
+    pub(crate) fn new(view: &'r RecordView<'r>, rows: usize) -> Writer<'r> {
+        let mut columns = Vec::new();
+        pattern_columns(&view.root, &mut columns);
+        let words = columns.len().div_ceil(64).max(1);
+        let mut patterns = vec![0u64; rows * words];
+        for (n, validity) in columns.iter().enumerate() {
+            let (word, bit) = (n / 64, 1u64 << (n % 64));
+            for (i, mut valid) in validity.bits().iter().copied().enumerate() {
+                while valid != 0 {
+                    let row = i * 64 + valid.trailing_zeros() as usize;
+                    valid &= valid - 1;
+                    if row < rows {
+                        patterns[row * words + word] |= bit;
+                    }
+                }
+            }
+        }
+        Writer {
+            view,
+            patterns,
+            words,
+            programs: HashMap::new(),
+            stack: Vec::new(),
+        }
+    }
+
+    /// Writes `row`'s JSON document into `out`, clearing it first.
+    pub(crate) fn write_row(&mut self, row: usize, out: &mut Vec<u8>) {
+        out.clear();
+        let pattern = &self.patterns[row * self.words..(row + 1) * self.words];
+        let view = self.view;
+        let program = match self.programs.get(pattern) {
+            Some(program) => program,
+            None => {
+                let mut program = Program::new();
+                compile(&view.root, None, false, &view.leaves, row, 1, &mut program);
+                self.programs.entry(pattern.into()).or_insert(program)
+            }
+        };
+        run(program, None, row, &mut self.stack, out);
+        // The comma that follows the object, or `{}` when it wrote nothing.
+        if out.pop().is_none() {
+            out.extend_from_slice(b"{}");
+        }
+    }
+}
+
+/// The validities that tell one row's pattern from another's: the validities of each leaf and of each object's
+/// unclaimed fields that hold a null on some row. Any other holds a value on every row or on none, the same for every
+/// pattern.
+fn pattern_columns<'v>(o: &'v Object, out: &mut Vec<&'v Validity>) {
+    out.extend(o.unclaimed_validity().filter(|v| v.has_nulls()));
+    for (_, field) in &o.fields {
+        match field {
+            Field::Leaf(col, _) => out.extend(col.validity().filter(|v| v.has_nulls())),
+            Field::Object(child) => pattern_columns(child, out),
+        }
+    }
+}
+
+/// A pattern's program: its steps, and the fixed text they write.
+pub(crate) struct Program<'r> {
+    steps: Vec<Step<'r>>,
+    text: Vec<u8>,
+}
+
+/// One step of a program. Every member it writes ends in a comma, so the text between two values is fixed; the end
+/// of an object takes the last comma back.
+enum Step<'r> {
+    /// Fixed text: keys, braces, quotes and commas.
+    Text(std::ops::Range<usize>),
+    /// A string leaf's characters, escaped unless no row of its column holds a byte JSON escapes.
+    Str {
+        rows: &'r VarLen<'r>,
+        plain: bool,
+    },
+    I64 {
+        rows: &'r Fixed<'r, i64>,
+    },
+    /// A leaf of another type that always writes a value.
+    Value {
+        col: &'r Column,
+        ty: &'r DataType,
+        depth: usize,
+    },
+    /// A leaf that can write nothing: a float JSON cannot hold, an empty struct, a null variant. Its key, its value
+    /// and a comma, or nothing.
+    Maybe {
+        key: &'r [u8],
+        col: &'r Column,
+        ty: &'r DataType,
+        depth: usize,
+    },
+    /// An object that can write nothing, or holds unclaimed fields: its key, unless it is the program's own object,
+    /// then `{`. Its unclaimed fields are read here.
+    Open {
+        key: Option<&'r Key>,
+        object: &'r Object<'r>,
+        unclaimed: bool,
+    },
+    /// The object that the latest unclosed `Open` opened: its unclaimed fields' keys, then `}`.
+    Close,
+    /// The end of an object whose last member can write nothing.
+    End,
+}
+
+/// An object `run` has opened.
+struct Frame<'r> {
+    object: &'r Object<'r>,
+    /// What its unclaimed fields hold on the row.
+    own: Option<Encoded<'r>>,
+    /// Where its key starts, and where its `{` is.
+    before: usize,
+    brace: usize,
+}
+
+impl<'r> Program<'r> {
+    fn new() -> Program<'r> {
+        Program {
+            steps: Vec::new(),
+            text: Vec::new(),
+        }
+    }
+
+    fn text(&mut self, text: &[u8]) {
+        let start = self.text.len();
+        self.text.extend_from_slice(text);
+        match self.steps.last_mut() {
+            Some(Step::Text(range)) if range.end == start => range.end = self.text.len(),
+            _ => self.steps.push(Step::Text(start..self.text.len())),
+        }
+    }
+
+    /// `}` after an object's last member, in place of its comma when the program knows it wrote one.
+    fn end(&mut self) {
+        match self.steps.last_mut() {
+            Some(Step::Text(range)) if self.text[range.end - 1] == b',' => {
+                self.text.truncate(range.end - 1);
+                range.end -= 1;
+                self.text(b"},");
+            }
+            _ => self.steps.push(Step::End),
+        }
+    }
+}
+
+/// Whether `col` always writes a value when it holds one.
+fn always_writes(col: &Column, ty: &DataType) -> bool {
+    match col.constant_value() {
+        Some(Scalar::F64(_) | Scalar::Variant(_)) => false,
+        Some(_) => true,
+        None => !matches!(
+            ty,
+            DataType::Null | DataType::F64 | DataType::Struct(..) | DataType::Variant
+        ),
+    }
+}
+
+/// Whether `o` writes a member on `row` whatever its values are.
+fn certain(o: &Object, leaves: &[Leaf], row: usize) -> bool {
+    o.fields.iter().any(|(_, field)| match field {
+        Field::Leaf(col, idx) => match &leaves[*idx].view {
+            View::Str(rows, _) => rows.validity.is_valid(row),
+            View::I64(rows) => rows.validity.is_valid(row),
+            View::Other => !col.is_unbound() && col.is_valid(row) && always_writes(col, &leaves[*idx].ty),
+        },
+        Field::Object(child) => certain(child, leaves, row),
+    })
+}
+
+/// The steps that write `o` on `row`, and on every row of its pattern, followed by a comma. Nothing if `o` can
+/// write nothing on it. `key` is `o`'s key, `None` for the program's own object. `inherits` says whether `o`'s
+/// parent's unclaimed fields can hold a value on the row. `depth` is the level of `o`'s keys, 1 at the row's own
+/// object.
+fn compile<'r>(
+    o: &'r Object<'r>,
+    key: Option<&'r Key>,
+    inherits: bool,
+    leaves: &'r [Leaf<'r>],
+    row: usize,
+    depth: usize,
+    p: &mut Program<'r>,
+) {
+    let unclaimed = o.may_hold_unclaimed(row, inherits);
+    // An object that may write nothing, or holds unclaimed fields, is settled as it runs; any other is fixed text.
+    let open = unclaimed || !certain(o, leaves, row);
+    let start = p.steps.len();
+    if open {
+        p.steps.push(Step::Open {
+            key,
+            object: o,
+            unclaimed,
+        });
+    } else {
+        p.text(key.map_or(&b""[..], |k| &k.quoted));
+        p.text(b"{");
+    }
+    for (key, field) in &o.fields {
+        let k = key.quoted.as_slice();
+        match field {
+            Field::Leaf(col, idx) => match &leaves[*idx].view {
+                View::Str(rows, plain) if rows.validity.is_valid(row) => {
+                    p.text(k);
+                    p.text(b"\"");
+                    p.steps.push(Step::Str {
+                        rows,
+                        plain: *plain.get_or_init(|| needs_no_escape(rows)),
+                    });
+                    p.text(b"\",");
+                }
+                View::I64(rows) if rows.validity.is_valid(row) => {
+                    p.text(k);
+                    p.steps.push(Step::I64 { rows });
+                    p.text(b",");
+                }
+                View::Other if !col.is_unbound() && col.is_valid(row) => {
+                    let ty = &leaves[*idx].ty;
+                    if always_writes(col, ty) {
+                        p.text(k);
+                        p.steps.push(Step::Value { col, ty, depth });
+                        p.text(b",");
+                    } else {
+                        p.steps.push(Step::Maybe { key: k, col, ty, depth });
+                    }
+                }
+                View::Str(..) | View::I64(_) | View::Other => {}
+            },
+            Field::Object(child) => compile(child, Some(key), unclaimed, leaves, row, depth + 1, p),
+        }
+    }
+    match open {
+        true if p.steps.len() == start + 1 && !unclaimed => p.steps.truncate(start),
+        true => p.steps.push(Step::Close),
+        false => p.end(),
+    }
+}
+
+/// Runs `p` on `row`, writing its object followed by a comma. `inherited` is what the unclaimed fields of that
+/// object's parent hold at its key.
+fn run<'r>(p: &Program<'r>, inherited: Option<Encoded<'r>>, row: usize, stack: &mut Vec<Frame<'r>>, out: &mut Vec<u8>) {
+    stack.clear();
+    for step in &p.steps {
+        match step {
+            Step::Text(range) => out.extend_from_slice(&p.text[range.clone()]),
+            Step::Str { rows, plain: true } => out.extend_from_slice(rows.get(row)),
+            Step::Str { rows, plain: false } => write_json_chars(rows.get(row), out),
+            Step::I64 { rows } => out.extend_from_slice(itoa::Buffer::new().format(rows.values[row]).as_bytes()),
+            Step::Value { col, ty, depth } => {
+                write_value_at(col, ty, row, *depth, out);
+            }
+            Step::Maybe { key, col, ty, depth } => {
+                let before = out.len();
+                out.extend_from_slice(key);
+                if write_value_at(col, ty, row, *depth, out) {
+                    out.push(b',');
+                } else {
+                    out.truncate(before);
+                }
+            }
+            Step::Open { key, object, unclaimed } => {
+                let before = out.len();
+                let inherited = match (key, stack.last()) {
+                    // Only an object that inherits reads what its parent's unclaimed fields hold at its key.
+                    (Some(_), Some(_)) if !*unclaimed || !object.inherits() => None,
+                    (Some(key), Some(parent)) => {
+                        let own = parent.own.filter(|v| variant::is_object(*v));
+                        parent.object.member(own, &key.raw)
+                    }
+                    _ => inherited,
+                };
+                if let Some(key) = key {
+                    out.extend_from_slice(&key.quoted);
+                }
+                let brace = out.len();
+                out.push(b'{');
+                stack.push(Frame {
+                    object,
+                    own: if *unclaimed {
+                        object.unclaimed_at(row, inherited)
+                    } else {
+                        None
+                    },
+                    before,
+                    brace,
+                });
+            }
+            Step::Close => {
+                let f = stack.pop().expect("an object is open");
+                if out.last() == Some(&b',') {
+                    out.pop();
+                }
+                let mut wrote = out.len() > f.brace + 1;
+                if let Some(Value::Object(entries)) = f.own.filter(|v| variant::is_object(*v)).map(variant::read) {
+                    wrote = write_members(entries, |key| f.object.claims(key), wrote, out);
+                }
+                if wrote {
+                    out.extend_from_slice(b"},");
+                    continue;
+                }
+                // When nothing is written and the unclaimed fields hold a value that is no object, that value is
+                // written instead.
+                out.truncate(f.brace);
+                if f.own.is_some_and(|v| !variant::is_object(v) && write_variant(v, out)) {
+                    out.push(b',');
+                } else {
+                    out.truncate(f.before);
+                }
+            }
+            Step::End => {
+                if out.last() == Some(&b',') {
+                    out.pop();
+                }
+                out.extend_from_slice(b"},");
+            }
+        }
+    }
+}
+
+/// Writes `o` for `row`: its fields, then its unclaimed fields' keys no field claims. Returns whether anything was
+/// written; `false` means every field under it was null, and the caller omits it. When nothing is written and the
 /// unclaimed fields hold a value that is no object, that value is written instead. `inherited` is what the parent's
-/// unclaimed fields hold at this object's key. `depth` is the level of this object's keys, 1 at the row's own object.
+/// unclaimed fields hold at this object's key.
 pub(crate) fn write_object(
     o: &Object,
     inherited: Option<Encoded>,
     leaves: &[Leaf],
     row: usize,
-    depth: usize,
     out: &mut Vec<u8>,
 ) -> bool {
-    let own = o.unclaimed_at(row, inherited);
-    let own_object = own.filter(|v| variant::is_object(*v));
-    // Each object under `o` takes its rows from `o`, so they are made here only when a write starts at `o`. In that
-    // case `Every` stands in for `o`'s parent: there is none to say where `o`'s inherited unclaimed fields can be.
-    o.present(&Present::Every);
+    let mut p = Program::new();
+    compile(o, None, inherited.is_some(), leaves, row, 1, &mut p);
     let start = out.len();
-    out.push(b'{');
-    let mut wrote_any = false;
-    for (key, field) in &o.fields {
-        // An object with nothing on this row is skipped without a visit. On the Suricata reference 23 of 38 object visits
-        // per row wrote nothing.
-        if let Field::Object(child) = field
-            && !child.can_write(row)
-        {
-            continue;
-        }
-        let before = out.len();
-        if wrote_any {
-            out.push(b',');
-        }
-        out.extend_from_slice(&key.quoted);
-        let wrote = match field {
-            Field::Leaf(col, idx) => write_leaf(col, &leaves[*idx], row, depth, out),
-            Field::Object(child) => {
-                let below = o.member(own_object, &key.raw);
-                write_object(child, below, leaves, row, depth + 1, out)
-            }
-        };
-        if wrote {
-            wrote_any = true;
-        } else {
-            out.truncate(before);
-        }
-    }
-    if let Some(Value::Object(entries)) = own_object.map(variant::read) {
-        wrote_any = write_members(entries, |key| o.claims(key), wrote_any, out);
-    }
-    if wrote_any {
-        out.push(b'}');
-        return true;
-    }
-    out.truncate(start);
-    own.is_some_and(|v| !variant::is_object(v) && write_variant(v, out))
-}
-
-#[inline(always)]
-fn write_leaf(col: &Column, leaf: &Leaf, row: usize, depth: usize, out: &mut Vec<u8>) -> bool {
-    match &leaf.view {
-        View::Str(v) => {
-            if !v.validity.is_valid(row) {
-                return false;
-            }
-            write_json_string(v.get(row), out);
-            true
-        }
-        View::I64(f) => {
-            if !f.validity.is_valid(row) {
-                return false;
-            }
-            out.extend_from_slice(itoa::Buffer::new().format(f.values[row]).as_bytes());
-            true
-        }
-        View::Other => write_value_at(col, &leaf.ty, row, depth, out),
-    }
+    run(&p, inherited, row, &mut Vec::new(), out);
+    // The comma that follows the object.
+    out.pop();
+    out.len() > start
 }
 
 /// One variant as JSON, as it arrived. `false`, writing nothing, where there is nothing to write: a null, a
@@ -148,14 +425,7 @@ pub(crate) fn write_variant(v: Encoded, out: &mut Vec<u8>) -> bool {
             out.extend_from_slice(itoa::Buffer::new().format(v).as_bytes());
             true
         }
-        // As an `F64` column writes it, so a float stays a float.
-        Value::F64(v) => {
-            if !v.is_finite() {
-                return false;
-            }
-            write!(out, "{v:?}").unwrap();
-            true
-        }
+        Value::F64(v) => write_f64(v, out),
         Value::Str(s) => {
             write_json_string(s.as_bytes(), out);
             true
@@ -316,16 +586,7 @@ fn write_value_at(col: &Column, ty: &DataType, row: usize, depth: usize, out: &m
             if !f.validity.is_valid(row) {
                 return false;
             }
-            let v = f.values[row];
-            // JSON has no NaN/Infinity; a dropped field beats invalid output.
-            if !v.is_finite() {
-                return false;
-            }
-            // `{v:?}`, not `{v}`: an F64 always carries a decimal point or an exponent, so `6.0` cannot be read back as
-            // an integer -- which decides an Elasticsearch mapping on the first document it sees. It is also the
-            // shortest round-tripping form, where Display spells `1e300` as three hundred digits.
-            write!(out, "{v:?}").unwrap();
-            true
+            write_f64(f.values[row], out)
         }
         DataType::DateTime => {
             let f = col.datetime().unwrap();
@@ -396,12 +657,7 @@ pub(crate) fn write_scalar(value: &Scalar, out: &mut Vec<u8>) -> bool {
     match value {
         Scalar::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
         Scalar::I64(x) => out.extend_from_slice(itoa::Buffer::new().format(*x).as_bytes()),
-        Scalar::F64(x) => {
-            if !x.is_finite() {
-                return false;
-            }
-            write!(out, "{x:?}").unwrap();
-        }
+        Scalar::F64(x) => return write_f64(*x, out),
         Scalar::DateTime(x) => write_iso8601_micros(*x, out),
         Scalar::Duration(x) => crate::ops::datetime::write_duration_micros_bare(*x, out),
         Scalar::Str(s) => write_json_string(s.as_bytes(), out),
@@ -469,6 +725,18 @@ fn write_value_or_null(col: &Column, ty: &DataType, row: usize, depth: usize, ou
     }
 }
 
+/// A float as the shortest text that reads back as the same float, always with a decimal point or an exponent, so
+/// `6.0` is not read back as an integer, which would make the first document it appears in set an Elasticsearch
+/// field's type to integer. Returns `false`, having written nothing, for NaN and the infinities, which JSON cannot
+/// hold: a dropped field beats invalid output.
+fn write_f64(v: f64, out: &mut Vec<u8>) -> bool {
+    if !v.is_finite() {
+        return false;
+    }
+    out.extend_from_slice(zmij::Buffer::new().format_finite(v).as_bytes());
+    true
+}
+
 /// `bytes` as a JSON string: base64 ([`BytesForm`]), quoted. The base64 alphabet needs no escape.
 pub(crate) fn write_base64_string(bytes: &[u8], out: &mut Vec<u8>) {
     out.push(b'"');
@@ -479,6 +747,12 @@ pub(crate) fn write_base64_string(bytes: &[u8], out: &mut Vec<u8>) {
 /// `s` must be valid UTF-8. `pub(crate)` so `metrics` shares one escaper.
 pub(crate) fn write_json_string(s: &[u8], out: &mut Vec<u8>) {
     out.push(b'"');
+    write_json_chars(s, out);
+    out.push(b'"');
+}
+
+/// `s`'s characters as a JSON string holds them, escaped, without the quotes.
+fn write_json_chars(s: &[u8], out: &mut Vec<u8>) {
     let mut clean = 0; // start of the run of bytes that need no escape
     let mut i = 0;
     while i < s.len() {
@@ -518,7 +792,6 @@ pub(crate) fn write_json_string(s: &[u8], out: &mut Vec<u8>) {
         clean = i;
     }
     out.extend_from_slice(&s[clean..]);
-    out.push(b'"');
 }
 
 /// Whether any byte of `word` is `"`, `\` or below 0x20. The classic word-at-a-time test: a byte equal to `x` is
@@ -530,6 +803,17 @@ pub(crate) fn write_json_string(s: &[u8], out: &mut Vec<u8>) {
 /// path. It is never no where it should be yes: a byte needing an escape sets its own high bit in the mask, and the
 /// below-0x20 test holds for any constant up to 0x80.
 #[inline(always)]
+/// Whether no row of `v` holds a byte JSON escapes.
+pub(crate) fn needs_no_escape(v: &VarLen) -> bool {
+    let (Some(first), Some(last)) = (v.offsets.first(), v.offsets.last()) else {
+        return true;
+    };
+    let bytes = &v.data[*first as usize..*last as usize];
+    let (words, rest) = bytes.as_chunks::<8>();
+    let clean = words.iter().all(|w| !has_byte_needing_escape(u64::from_le_bytes(*w)));
+    clean && rest.iter().all(|&b| b >= 0x20 && b != b'"' && b != b'\\')
+}
+
 fn has_byte_needing_escape(word: u64) -> bool {
     const ONES: u64 = 0x0101_0101_0101_0101;
     const HIGHS: u64 = 0x8080_8080_8080_8080;
@@ -799,9 +1083,9 @@ mod tests {
             (1.5, "1.5"),
             (-0.0, "-0.0"),
             (0.1 + 0.2, "0.30000000000000004"),
-            // Display spells this one with three hundred digits.
-            (1e300, "1e300"),
+            (1e300, "1e+300"),
             (1e-7, "1e-7"),
+            (1e-5, "0.00001"),
         ];
         let mut c = Column::alloc(&mut pool, &DataType::F64, cases.len());
         for (i, (v, _)) in cases.iter().enumerate() {
@@ -812,6 +1096,27 @@ mod tests {
             assert_eq!(s.row(row), format!(r#"{{"v":{want}}}"#).as_bytes(), "{v}");
         }
         c.reclaim(&mut pool);
+    }
+
+    #[test]
+    fn a_variant_float_writes_as_an_f64_column_does() {
+        let mut pool = BufferPool::new();
+        let floats = [6.0, 1e300, 1e-5, f64::NAN, f64::INFINITY];
+        let values: Vec<Option<Tag<'_>>> = floats.iter().map(|v| Some(Tag::F64(*v))).collect();
+        let variants = crate::format::tag::encode_column(&values, &mut pool);
+        let mut column = Column::alloc(&mut pool, &DataType::F64, floats.len());
+        column.f64_mut().unwrap().values.copy_from_slice(&floats);
+        let (a, b) = (
+            RecordView::from_named([("v", &variants)]),
+            RecordView::from_named([("v", &column)]),
+        );
+        let written: Vec<Vec<u8>> = (0..floats.len()).map(|row| a.row(row)).collect();
+        assert_eq!(written, (0..floats.len()).map(|row| b.row(row)).collect::<Vec<_>>());
+        assert_eq!(written[2], br#"{"v":0.00001}"#);
+        assert_eq!(written[3], b"{}", "NaN is dropped");
+        assert_eq!(written[4], b"{}", "infinity is dropped");
+        variants.reclaim(&mut pool);
+        column.reclaim(&mut pool);
     }
 
     /// A constant column writes as its rows would, without building them.
@@ -945,14 +1250,6 @@ mod tests {
         record.reclaim(&mut pool);
     }
 
-    /// The object that the record's root holds at `key`.
-    fn object_at<'s, 'a>(s: &'s RecordView<'a>, key: &str) -> &'s Object<'a> {
-        match s.root.field(key) {
-            Some(Field::Object(o)) => o,
-            _ => panic!("no object at {key}"),
-        }
-    }
-
     /// An object is skipped on a row where all its leaves are null; a leaf with no bitmap, such as a constant, is valid
     /// on every row.
     #[test]
@@ -963,10 +1260,6 @@ mod tests {
         let s = over_tree(&[("o.a", &a), ("p.b", &b)], None, false);
         assert_eq!(s.row(0), br#"{"o":{"a":1},"p":{"b":2}}"#);
         assert_eq!(s.row(1), br#"{"p":{"b":2}}"#);
-        let (o, p) = (object_at(&s, "o"), object_at(&s, "p"));
-        assert!(o.can_write(0));
-        assert!(!o.can_write(1));
-        assert!(p.can_write(1));
         a.reclaim(&mut pool);
         b.reclaim(&mut pool);
     }
@@ -984,11 +1277,121 @@ mod tests {
         ]);
         assert_eq!(s.row(0), br#"{"o":{"k":1}}"#);
         assert_eq!(s.row(1), b"{}");
-        let o = object_at(&s, "o");
-        assert!(o.can_write(0));
-        assert!(!o.can_write(1));
         b.reclaim(&mut pool);
         rest.reclaim(&mut pool);
+    }
+
+    /// A writer makes one program for each pattern, on the first row it meets of that pattern, and every row of the
+    /// pattern runs it.
+    #[test]
+    fn a_writer_makes_one_program_per_pattern() {
+        let mut pool = BufferPool::new();
+        let a = i64_col(&mut pool, &[Some(1), None, Some(3), None]);
+        let b = str_col(&mut pool, &[Some("x"), Some("y"), Some("z"), None]);
+        let inner = Tag::Object(vec![("k".into(), Tag::I64(7))]);
+        let rest = crate::format::tag::encode_column(
+            &[
+                None,
+                Some(Tag::Object(vec![("o".into(), inner)])),
+                None,
+                Some(Tag::Str("bare".into())),
+            ],
+            &mut pool,
+        );
+        let s = RecordView::from_places([
+            (tree::Place::Unclaimed(String::new()), &rest),
+            (tree::Place::Leaf("a".into()), &a),
+            (tree::Place::Leaf("o.b".into()), &b),
+        ]);
+        let mut writer = Writer::new(&s, 4);
+        let mut out = Vec::new();
+        for row in 0..4 {
+            writer.write_row(row, &mut out);
+        }
+        assert_eq!(writer.programs.len(), 3, "rows 0 and 2 share a pattern");
+        assert_eq!(
+            written(&s, 4),
+            [
+                br#"{"a":1,"o":{"b":"x"}}"#.to_vec(),
+                br#"{"o":{"b":"y","k":7}}"#.to_vec(),
+                br#"{"a":3,"o":{"b":"z"}}"#.to_vec(),
+                br#""bare""#.to_vec(),
+            ]
+        );
+        a.reclaim(&mut pool);
+        b.reclaim(&mut pool);
+        rest.reclaim(&mut pool);
+    }
+
+    /// Each row as a batch's writer writes it, checked against the row written alone.
+    fn written(s: &RecordView, rows: usize) -> Vec<Vec<u8>> {
+        let mut writer = Writer::new(s, rows);
+        let mut out = Vec::new();
+        (0..rows)
+            .map(|row| {
+                writer.write_row(row, &mut out);
+                assert_eq!(
+                    out,
+                    s.row(row),
+                    "row {row} writes alone as the batch's writer writes it"
+                );
+                out.clone()
+            })
+            .collect()
+    }
+
+    /// A string column none of whose rows holds a byte JSON escapes is copied as it is; a column where any row holds
+    /// one is escaped on every row, wherever in the 8 bytes the escaper reads at once the byte falls.
+    #[test]
+    fn a_string_column_is_escaped_where_any_row_needs_it() {
+        let mut pool = BufferPool::new();
+        let plain = str_col(&mut pool, &[Some("abc"), None, Some("defghijkl")]);
+        let tail = str_col(&mut pool, &[Some("abcdefgh"), None, Some("x\"y")]);
+        let word = str_col(&mut pool, &[Some("a\nbcdefghij"), None, Some("k")]);
+        assert!(needs_no_escape(&plain.var().unwrap()));
+        assert!(!needs_no_escape(&tail.var().unwrap()));
+        assert!(!needs_no_escape(&word.var().unwrap()));
+        let s = RecordView::from_named([("p", &plain), ("t", &tail), ("w", &word)]);
+        assert_eq!(
+            written(&s, 3),
+            [
+                br#"{"p":"abc","t":"abcdefgh","w":"a\nbcdefghij"}"#.to_vec(),
+                b"{}".to_vec(),
+                br#"{"p":"defghijkl","t":"x\"y","w":"k"}"#.to_vec(),
+            ]
+        );
+        for c in [plain, tail, word] {
+            c.reclaim(&mut pool);
+        }
+    }
+
+    /// A member that can write nothing, here a float JSON cannot hold, is left out with its comma wherever it falls:
+    /// first, between two members, last, or alone in an object, which is then left out too.
+    #[test]
+    fn a_member_that_writes_nothing_leaves_the_commas_around_it_right() {
+        let mut pool = BufferPool::new();
+        let floats = |pool: &mut BufferPool, v: &[f64]| {
+            let mut c = Column::alloc(pool, &DataType::F64, v.len());
+            c.f64_mut().unwrap().values.copy_from_slice(v);
+            c
+        };
+        let a = i64_col(&mut pool, &[Some(1), Some(1), None]);
+        let f = floats(&mut pool, &[f64::NAN, 2.5, f64::NAN]);
+        let b = str_col(&mut pool, &[Some("x"), Some("y"), Some("z")]);
+        let of = floats(&mut pool, &[f64::NAN, 2.5, f64::INFINITY]);
+        let pf = floats(&mut pool, &[f64::NAN, 3.5, f64::NAN]);
+        let s = RecordView::from_named([("a", &a), ("f", &f), ("b", &b), ("o.a", &a), ("o.f", &of), ("p.f", &pf)]);
+        assert_eq!(
+            written(&s, 3),
+            [
+                br#"{"a":1,"b":"x","o":{"a":1}}"#.to_vec(),
+                br#"{"a":1,"f":2.5,"b":"y","o":{"a":1,"f":2.5},"p":{"f":3.5}}"#.to_vec(),
+                br#"{"b":"z"}"#.to_vec(),
+            ]
+        );
+        for c in [a, f, b, of, pf] {
+            c.reclaim(&mut pool);
+        }
     }
 
     /// A field put after a write makes its object present on the field's own rows, as `with_field` puts the exception

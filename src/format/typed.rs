@@ -931,7 +931,7 @@ mod tests {
         assert_eq!((d.counts().ints, d.counts().floats, d.counts().strings), (1, 1, 1));
         let (col, failed) = d.finish(3, &mut pool);
         let f = col.i64().unwrap();
-        assert_eq!(failed, vec![(1, Some("1e300".into()))]);
+        assert_eq!(failed, vec![(1, Some("1e+300".into()))]);
         assert_eq!(f.values[0], 42);
         assert!(!f.validity.is_valid(1));
         assert_eq!(f.values[2], 9);

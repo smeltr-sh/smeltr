@@ -165,7 +165,7 @@ impl<'r> RowValue<'r> {
                 inherited,
                 leaves,
                 row,
-            } => json::write_object(object, inherited, leaves, row, 1, out),
+            } => json::write_object(object, inherited, leaves, row, out),
             RowValue::Cell { col, row } => json::write_value(col, &col.data_type(), row, out),
             RowValue::Variant(v) => json::write_variant(v, out),
             RowValue::Scalar(s) => json::write_scalar(s, out),

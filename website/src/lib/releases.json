@@ -7,6 +7,10 @@
         "title": "Before you upgrade",
         "items": [
           {
+            "text": "Floats in JSON, in document ids and in conversion errors: smeltr writes some differently. A positive exponent carries its sign, as in `1e+16`. A float from 0.00001 to below 0.0001 is written in full, as in `0.00001`. A few floats end in a different last digit. Each still reads back as the same number. A document id made from such a float changes, so a record sent again after the upgrade can be stored twice. To keep ids stable, make them from a field that is not a float.",
+            "prs": [1162]
+          },
+          {
             "text": "File and HTTP destinations writing text as lines now write a backslash as `\\\\`, a newline as `\\n` and a carriage return as `\\r`, so a record's text no longer spans lines and an HTTP destination's backslashes are doubled. With newlines refused, a record holding a line break is refused instead. A source reads these lines back with framing `escapedLines`.",
             "prs": [1061]
           },
@@ -205,6 +209,14 @@
           {
             "text": "Pipelines that rename or delete keys that no field declares use less CPU. Our Suricata reference pipeline, which renames 16 such keys, takes 25% less CPU per record.",
             "prs": [1139]
+          },
+          {
+            "text": "On seven of our reference pipelines, writing records as JSON takes 35% to 57% fewer CPU instructions per record, and whole pipelines take 3% to 12% fewer.",
+            "prs": [1167]
+          },
+          {
+            "text": "Parsing records with `json()` takes fewer CPU instructions when their keys come in the same order each time. On our fortigate reference pipeline a whole run takes 8.5% fewer per record, and on suricata 1.9% fewer.",
+            "prs": [1168]
           },
           {
             "text": "A Kafka destination keeps more of its batches in flight. On our Suricata pipeline from Kafka to Kafka, with smeltr given 16 hardware threads, it delivers 34% more records a second than before.",

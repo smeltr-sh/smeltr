@@ -41,9 +41,9 @@ impl<K: Borrow<str> + Hash + Eq + Clone, V> Keys<K, V> {
         self.find(key).and_then(|i| self.at(i)).map(|(_, v)| v)
     }
 
-    /// The entry at `i`, `None` at a hole.
+    /// The entry at `i`, `None` at a hole or past the end.
     pub(crate) fn at(&self, i: usize) -> Option<&(K, V)> {
-        self.entries[i].as_ref()
+        self.entries.get(i)?.as_ref()
     }
 
     pub(crate) fn at_mut(&mut self, i: usize) -> Option<&mut (K, V)> {
