@@ -9,6 +9,7 @@ use crate::core::ctx::Ctx;
 use crate::core::error::{ErrorSink, ExceptionKind, Read};
 use crate::core::id::DestId;
 use crate::core::time::DateTime;
+use crate::format::json::Writer;
 use crate::format::record::RecordView;
 use crate::io::parquet::{self, Chunk, Columns};
 use crate::io::{RecordOf, RowSchemas, SourceRecord};
@@ -526,6 +527,8 @@ pub(crate) fn run_and_encode(
     // the batch, so the growth series is paid once. The copies live on in `Encoded`, so each is sized to the row
     // it holds; a buffer sized from a neighbor would make every row carry the largest row's size.
     let mut doc: Vec<u8> = Vec::new();
+    let mut plain_writer = Writer::new(&plain, rows);
+    let mut tagged_writer = None;
     for row in 0..rows {
         if !is_live(row) || answers[row] == Answer::Drop {
             continue;
@@ -574,7 +577,11 @@ pub(crate) fn run_and_encode(
                 .collect();
         }
         if reads.json {
-            encoder.write_row(row, &mut doc);
+            match marked.contains_key(&(row as u32)) {
+                true => tagged_writer.get_or_insert_with(|| Writer::new(&tagged, rows)),
+                false => &mut plain_writer,
+            }
+            .write_row(row, &mut doc);
             out.bytes = doc.as_slice().to_vec();
         }
         if reads.text {
