@@ -142,7 +142,6 @@ const OPTIONS: &[&str] = &[
     "broken.bufferBytes.range",
     "broken.bufferBytes.belowRequest",
     "broken.inFlight.range",
-    "broken.inFlight.affords",
     "broken.endpoint",
     "broken.acknowledgement",
     "broken.format",
@@ -378,21 +377,18 @@ fn draw_limits(rng: &mut Rng, cov: &mut Reached, target: Target, d: &mut Map<Str
         d.insert("maxRequestBytes".into(), size(rng, cov, r));
     }
     let request = request.unwrap_or(MIB);
-    // Unset, the buffer is the default or one whole request with its 3 copies, whichever is larger.
-    let mut buffer = (256 * MIB).max(4 * request);
     if rng.chance(3) {
         let fits: Vec<u64> = [4 * MIB, 8 * MIB, 64 * MIB, GIB]
             .into_iter()
             .filter(|b| *b >= request)
             .collect();
-        buffer = *rng.pick(&fits);
+        let buffer = *rng.pick(&fits);
         cov.reach("bufferBytes");
         d.insert("bufferBytes".into(), size(rng, cov, buffer));
     }
-    let affords = (buffer / (4 * request)).clamp(1, 64) as usize;
     if rng.chance(2) {
         cov.reach("inFlight");
-        d.insert("inFlight".into(), json!(1 + rng.below(affords.min(8))));
+        d.insert("inFlight".into(), json!(rng.pick(&[1, 2, 3, 8, 64])));
     }
     if rng.chance(3) {
         cov.reach("stallAfterSecs");
@@ -426,7 +422,6 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> Broken {
         "bufferBytes.range",
         "bufferBytes.belowRequest",
         "inFlight.range",
-        "inFlight.affords",
         "endpoint",
         "acknowledgement",
         "format",
@@ -523,14 +518,6 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> Broken {
         }
         "inFlight.range" => {
             set("inFlight", json!(rng.pick(&[0, 65, 1000])));
-            Broken::Field(Some("inFlight"))
-        }
-        "inFlight.affords" => {
-            // A buffer of 128 MiB holds two requests of 64 MiB.
-            set("maxRequestBytes", json!("64 MiB"));
-            set("bufferBytes", json!(128 * MIB));
-            // Not 4: the default starts at what the buffer affords instead.
-            set("inFlight", json!(rng.pick(&[3, 5, 6])));
             Broken::Field(Some("inFlight"))
         }
         "endpoint" => {
@@ -726,11 +713,9 @@ fn check_loaded(draw: &Draw, loaded: &DestinationConfig, named: &[SecretRef]) ->
     );
     let request = d.get("maxRequestBytes").map_or(MIB, bytes_of);
     expect("maxRequestBytes", request.to_string(), c.max_request_bytes.to_string());
-    let buffer = d.get("bufferBytes").map_or((256 * MIB).max(4 * request), bytes_of);
+    let buffer = d.get("bufferBytes").map_or(256 * MIB, bytes_of);
     expect("bufferBytes", buffer.to_string(), loaded.buffer_bytes.to_string());
-    // Unstated, the start is the default or what the buffer affords, whichever is fewer.
-    let affords = (loaded.buffer_bytes / (4 * c.max_request_bytes).max(1)).max(1) as u64;
-    let in_flight = d.get("inFlight").map_or(4.min(affords), |v| v.as_u64().unwrap());
+    let in_flight = d.get("inFlight").map_or(4, |v| v.as_u64().unwrap());
     expect("inFlight", in_flight.to_string(), c.in_flight.to_string());
     let stall = d.get("stallAfterSecs").map_or(30, |v| v.as_u64().unwrap());
     expect(

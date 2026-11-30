@@ -107,11 +107,7 @@ pub(crate) fn open(
             .with_metrics(metrics, d.id)
             .with_max_request_bytes(c.max_request_bytes)
             .with_stall_after(d.stall_after)
-            .with_senders_from(
-                make,
-                crate::io::settings::max_in_flight(d.buffer_bytes, c.max_request_bytes, Hec::COPIES),
-                c.in_flight,
-            ),
+            .with_senders_from(make, c.in_flight),
     ))
 }
 

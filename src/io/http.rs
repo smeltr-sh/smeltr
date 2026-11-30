@@ -320,14 +320,9 @@ impl<P: Protocol> HttpDestinationBuilder<P> {
         self
     }
 
-    /// [`HttpDestinationBuilder::with_senders`] with `n` senders, each `make()`'s.
-    pub fn with_senders_from<T: Transport>(
-        self,
-        make: impl Fn() -> T,
-        n: usize,
-        start: usize,
-    ) -> HttpDestination<P, T> {
-        self.with_senders((0..n).map(|_| make()).collect(), start)
+    /// [`HttpDestinationBuilder::with_senders`] with `io::settings::MAX_SENDERS` senders, each `make()`'s.
+    pub fn with_senders_from<T: Transport>(self, make: impl Fn() -> T, start: usize) -> HttpDestination<P, T> {
+        self.with_senders((0..crate::io::settings::MAX_SENDERS).map(|_| make()).collect(), start)
     }
 
     /// The destination, delivering through `senders`, at least one. One connection per sender, so `senders.len()`

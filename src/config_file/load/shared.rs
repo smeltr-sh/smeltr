@@ -1812,7 +1812,6 @@ pub(super) fn check_objects(id: &str, o: &ObjectSettingsDto, url: &str, tls: &Tl
             // A file's parts, not requests: checked below.
             in_flight: None,
             request_bytes: o.max_object_bytes.0,
-            copies: 0,
             request_limits: (ObjectBytes::MIN, ObjectBytes::MAX),
             request_what: "an object size",
             limit_why: "a file is finished early at this size",
@@ -2106,8 +2105,6 @@ pub(super) struct HttpDelivery<'a> {
     /// Requests the destination starts with outstanding; `None` checks none.
     pub(super) in_flight: Option<InFlight>,
     pub(super) request_bytes: usize,
-    /// The copies a request makes of its rows, which its buffer holds with them (`io::http::Protocol::COPIES`).
-    pub(super) copies: usize,
     pub(super) request_limits: (usize, usize),
     pub(super) request_what: &'a str,
     pub(super) limit_why: &'a str,
@@ -2165,7 +2162,6 @@ pub(super) fn check_http_delivery(d: &HttpDelivery<'_>, errors: &mut ItemErrors<
     let Some(in_flight) = d.in_flight else {
         return;
     };
-    let affords = affords(d.buffer_bytes, d.request_bytes, d.copies);
     if in_flight.0 == 0 || in_flight.0 > crate::io::settings::MAX_SENDERS {
         errors.at("inFlight").push(format!(
             "destination {id:?} starts at {} concurrent requests; it must be between 1 and \
@@ -2173,13 +2169,6 @@ pub(super) fn check_http_delivery(d: &HttpDelivery<'_>, errors: &mut ItemErrors<
              one thread per destination, so this is what one worker shows the service",
             in_flight.0,
             crate::io::settings::MAX_SENDERS
-        ));
-    } else if in_flight.start(affords) > affords {
-        errors.at("inFlight").push(format!(
-            "destination {id:?} starts at {} concurrent requests but its buffer affords {}. \
-             The buffer holds a request from acceptance until the service answers for it, \
-             so a start above what it affords can never be reached",
-            in_flight.0, affords
         ));
     }
 }
@@ -2905,15 +2894,8 @@ pub(super) fn is_token_byte(b: u8) -> bool {
 }
 
 /// A destination over the HTTP core, sending to `address` with no headers, at most `max_request_bytes` to a request, and
-/// starting with as many requests outstanding as `in_flight` asks for and `buffer_bytes` holds. Each kind sets what it
-/// sends on top of it.
-pub(super) fn to_http_core(
-    address: Address,
-    in_flight: &InFlight,
-    max_request_bytes: usize,
-    buffer_bytes: Option<BufferBytes>,
-    copies: usize,
-) -> HttpDestinationConfig {
+/// starting with `in_flight` requests outstanding. Each kind sets what it sends on top of it.
+pub(super) fn to_http_core(address: Address, in_flight: &InFlight, max_request_bytes: usize) -> HttpDestinationConfig {
     HttpDestinationConfig {
         address,
         body: RequestBody::default(),
@@ -2922,7 +2904,7 @@ pub(super) fn to_http_core(
         gzip: None,
         headers: Vec::new(),
         credentials: Vec::new(),
-        in_flight: in_flight.start(affords(buffer_bytes, max_request_bytes, copies)),
+        in_flight: in_flight.0,
         max_request_bytes,
     }
 }
@@ -2977,23 +2959,9 @@ impl RequestCompressionDto {
     }
 }
 
-/// How many requests of `request_bytes`, each with the `copies` it makes of its rows, the buffer holds at once: one
-/// at least, since a destination always has a sender.
-pub(super) fn affords(buffer_bytes: Option<BufferBytes>, request_bytes: usize, copies: usize) -> usize {
-    crate::io::settings::max_in_flight(
-        effective_buffer_bytes(buffer_bytes, request_bytes, copies),
-        request_bytes,
-        copies,
-    )
-}
-
-/// What egress may hold for an HTTP destination. Unset takes the default, or one whole request with its copies if that
-/// is larger: raising the request size alone must never leave a destination unable to send a request.
-pub(super) fn effective_buffer_bytes(stated: Option<BufferBytes>, request_bytes: usize, copies: usize) -> usize {
-    match stated {
-        Some(b) => b.0,
-        None => BufferBytes::REQUESTS_DEFAULT.max(crate::io::settings::request_held(request_bytes, copies)),
-    }
+/// What egress may hold for a destination that sends requests: its stated `bufferBytes`, or the default.
+pub(super) fn effective_buffer_bytes(stated: Option<BufferBytes>) -> usize {
+    stated.map_or(BufferBytes::REQUESTS_DEFAULT, |b| b.0)
 }
 
 /// What `newlines` names, where absent is `escape`.

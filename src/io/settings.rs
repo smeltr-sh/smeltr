@@ -321,19 +321,6 @@ pub struct DestinationConfig {
     pub buffer_bytes: usize,
 }
 
-/// The most requests a destination that sends them may have outstanding at once: as many whole requests of
-/// `request_bytes`, each with the `copies` it makes of its rows, as its `buffer_bytes` holds, and never more senders
-/// than one destination may own. Its `in_flight` is where pacing starts; this is where it stops.
-pub fn max_in_flight(buffer_bytes: usize, request_bytes: usize, copies: usize) -> usize {
-    (buffer_bytes / request_held(request_bytes, copies).max(1)).clamp(1, MAX_SENDERS)
-}
-
-/// What a request of `request_bytes` holds in its destination's buffer while it is in flight: its rows, and the
-/// `copies` it makes of them.
-pub fn request_held(request_bytes: usize, copies: usize) -> usize {
-    request_bytes.saturating_mul(1 + copies)
-}
-
 /// Every DLQ a refusal at `dest` can reach, given each destination's own list: its DLQs, theirs, and so on, each once,
 /// nearest first. Load refuses a chain that leads back to where it started; this ends regardless.
 pub(crate) fn dlq_chain(named: &HashMap<DestId, Vec<DestId>>, dest: DestId) -> Vec<DestId> {
@@ -523,7 +510,7 @@ pub struct ElasticDestinationConfig {
     pub gzip: Option<IgzipLevel>,
     /// How many bulk requests this destination starts with outstanding, each on its own connection.
     ///
-    /// Where it begins, not where it stays: see `max_in_flight` for where it stops, and `runtime::egress::pacing` for
+    /// Where it begins, not where it stays: see [`MAX_SENDERS`] for where it stops, and `runtime::egress::pacing` for
     /// what moves it.
     ///
     /// Concurrency is what buys throughput here, because a bulk round trip costs about the same whatever the batch
@@ -1507,9 +1494,10 @@ pub enum Acknowledgement {
 
 /// The most senders one destination may own.
 ///
-/// Concurrency is bounded by the buffer, and a buffer divided by a small enough bulk size runs to thousands. Each
-/// sender is a parked thread holding its own client, so the process needs a bound of its own; the cluster's is its
-/// own 429s, which is what the loop reads.
+/// What its requests hold is bounded by its memory account: each delivery unit's grant holds its rows and their
+/// copies, and each sender past those it starts with takes its own share. Each sender is a thread holding its own
+/// client, so the process needs a bound on threads of its own; the service's is its own 429s, which is what pacing
+/// reads.
 pub const MAX_SENDERS: usize = 64;
 
 /// The bulk action an Elasticsearch destination writes each document with, named as Elasticsearch names it. A

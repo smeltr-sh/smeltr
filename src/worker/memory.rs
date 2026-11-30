@@ -18,7 +18,7 @@ use crate::config_file::{BufferBytes, FetchBytes};
 use crate::core::id::{DestId, SourceId};
 use crate::io::settings::{
     DestinationConfig, DestinationKind, KafkaSourceConfig, LogAnalyticsDestinationConfig, OtlpDestinationConfig,
-    SourceConfig, SourceKind, StartPosition, max_in_flight,
+    SourceConfig, SourceKind, StartPosition,
 };
 use crate::topology::TopologyConfig;
 
@@ -146,52 +146,24 @@ pub const SENDER_BYTES: usize = 6 * 1024 * 1024;
 /// What one sender of `destination` holds: [`SENDER_BYTES`]. Its request's copies of its rows are counted with the rows,
 /// in their delivery unit's grant (`io::Destination::sending_cost`). 0 for a destination with no senders.
 pub fn sender_bytes(destination: &DestinationConfig) -> usize {
-    senders(destination).map_or(0, |_| SENDER_BYTES)
+    starting_senders(&destination.kind).map_or(0, |_| SENDER_BYTES)
 }
 
-/// What the senders of a destination hold: one per request it may have outstanding. 0 for a destination with none.
-pub(super) fn senders_bytes(destination: &DestinationConfig) -> usize {
-    senders(destination).map_or(0, |s| s.most * SENDER_BYTES)
-}
-
-/// What the senders a destination starts with hold. A destination sized to the worker's memory holds these whatever
-/// the traffic; each it spawns past them takes its own from its queue's account (`runtime::egress::Egress::charging_senders`).
+/// What the senders a destination starts with hold, whatever the traffic. Each it spawns past them takes its own from
+/// its queue's account (`runtime::egress::Egress::charging_senders`).
 pub(super) fn starting_senders_bytes(destination: &DestinationConfig) -> usize {
-    senders(destination).map_or(0, |s| s.start * SENDER_BYTES)
+    starting_senders(&destination.kind).map_or(0, |start| start * SENDER_BYTES)
 }
 
-/// The senders of a destination that sends requests: the most it may have outstanding and the count it starts with.
-/// `None` for a destination with none.
-struct Senders {
-    most: usize,
-    start: usize,
-}
-
-fn senders(destination: &DestinationConfig) -> Option<Senders> {
-    let (request_bytes, copies, start) = requests(&destination.kind)?;
-    let most = max_in_flight(destination.buffer_bytes, request_bytes, copies);
-    Some(Senders {
-        most,
-        start: start.clamp(1, most),
-    })
-}
-
-/// A destination of `kind`'s request size, the copies a request makes of its rows, and the senders it starts with.
-/// `None` for a destination that sends no requests.
-fn requests(kind: &DestinationKind) -> Option<(usize, usize, usize)> {
-    use crate::io::http::Protocol;
-    use crate::io::{elastic::Elastic, http_post::Post, otlp::export::Otlp, remote_write::RemoteWrite, splunk::Hec};
+/// The senders a destination of `kind` starts with. `None` for a destination that sends no requests.
+fn starting_senders(kind: &DestinationKind) -> Option<usize> {
     Some(match kind {
-        DestinationKind::Elasticsearch(e) => (e.max_bulk_bytes, Elastic::COPIES, e.in_flight),
-        DestinationKind::SplunkHec(s) => (s.max_request_bytes, Hec::COPIES, s.in_flight),
-        DestinationKind::Http(h) => (h.max_request_bytes, Post::COPIES, h.in_flight),
-        DestinationKind::LogAnalytics(LogAnalyticsDestinationConfig { http, .. }) => {
-            (http.max_request_bytes, Post::COPIES, http.in_flight)
-        }
-        DestinationKind::Prometheus(p) => (p.max_request_bytes, RemoteWrite::COPIES, p.in_flight),
-        DestinationKind::Otlp(OtlpDestinationConfig { http, .. }) => {
-            (http.max_request_bytes, Otlp::COPIES, http.in_flight)
-        }
+        DestinationKind::Elasticsearch(e) => e.in_flight,
+        DestinationKind::SplunkHec(s) => s.in_flight,
+        DestinationKind::Http(h) => h.in_flight,
+        DestinationKind::LogAnalytics(LogAnalyticsDestinationConfig { http, .. }) => http.in_flight,
+        DestinationKind::Prometheus(p) => p.in_flight,
+        DestinationKind::Otlp(OtlpDestinationConfig { http, .. }) => http.in_flight,
         DestinationKind::Kafka(_)
         | DestinationKind::Objects(_)
         | DestinationKind::Iceberg(_)
@@ -204,7 +176,7 @@ fn requests(kind: &DestinationKind) -> Option<(usize, usize, usize)> {
 pub(super) fn destination_parts(destination: &DestinationConfig) -> Vec<Part> {
     let buffer = destination.buffer_bytes;
     let mut parts = vec![Part::destination(destination, "buffer", buffer)];
-    let senders = senders_bytes(destination);
+    let senders = starting_senders_bytes(destination);
     if senders > 0 {
         parts.push(Part::destination(destination, "senders", senders));
     }
@@ -648,7 +620,7 @@ mod tests {
     }
 
     #[test]
-    fn a_prometheus_destination_holds_its_senders() {
+    fn a_prometheus_destination_holds_the_senders_it_starts_with() {
         let topology = crate::config_file::load_str(
             r#"{ "version": 1, "destinations": [
                  { "id": "prom", "type": "prometheus", "url": "http://prom:9090/api/v1/write" } ] }"#,
@@ -663,7 +635,8 @@ mod tests {
         let senders = parts.iter().find(|p| p.part == "senders").expect("senders").bytes;
         assert_eq!(
             senders,
-            (max_in_flight(d.buffer_bytes, p.max_request_bytes, 4) * SENDER_BYTES) as u64
+            (p.in_flight * SENDER_BYTES) as u64,
+            "the senders it starts with"
         );
     }
 

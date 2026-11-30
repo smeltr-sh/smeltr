@@ -77,7 +77,6 @@ impl DestinationSpec for DeltaDestinationDto {
                 // A file's parts, not requests: checked below.
                 in_flight: None,
                 request_bytes: max_object_bytes.0,
-                copies: 0,
                 request_limits: (ObjectBytes::MIN, ObjectBytes::MAX),
                 request_what: "a data file size",
                 limit_why: "a file is finished early at this size",

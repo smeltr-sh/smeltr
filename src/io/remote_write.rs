@@ -278,11 +278,7 @@ pub(crate) fn open(
             .with_metrics(metrics, d.id)
             .with_max_request_bytes(c.max_request_bytes)
             .with_stall_after(d.stall_after)
-            .with_senders_from(
-                make,
-                crate::io::settings::max_in_flight(d.buffer_bytes, c.max_request_bytes, RemoteWrite::COPIES),
-                c.in_flight,
-            ),
+            .with_senders_from(make, c.in_flight),
     ))
 }
 
@@ -2361,7 +2357,7 @@ mod tests {
         );
         let config = ureq::Agent::config_builder().proxy(None).build();
         let make = || HttpTransport::new("http://unused.invalid", "application/x-protobuf", Vec::new(), &config);
-        let d = crate::io::http::HttpDestinationBuilder::new(protocol()).with_senders_from(make, 1, 1);
+        let d = crate::io::http::HttpDestinationBuilder::new(protocol()).with_senders(vec![make()], 1);
         let cost = crate::io::Destination::sending_cost(&d).expect("a destination that sends requests");
         assert_eq!(cost(&[row.clone(), row]), 2 * RemoteWrite::COPIES * held);
     }

@@ -1971,76 +1971,30 @@ fn an_http_destination_url_loads_encoded() {
     }
 }
 
-/// Raising the request size alone loads: the default start comes down to what the buffer affords, while a stated
-/// start above it is refused.
+/// `inFlight` is where pacing starts, from 1 to the most senders one destination may own, whatever the buffer and the
+/// request size: what the requests hold is its memory account's to bound, as they are sent.
 #[test]
-fn the_default_start_fits_the_buffer_a_larger_request_leaves() {
+fn a_start_loads_whatever_the_buffer_and_the_request_size() {
     let mib = 1024 * 1024;
-    let json = |in_flight: &str| {
+    let json = |in_flight: usize| {
         format!(
             r#"{{"version":1,
                 "destinations":[{{"id":"h","type":"http","url":"https://intake.example.test",
-                  "maxRequestBytes":{}{in_flight}}}]}}"#,
+                  "maxRequestBytes":{},"bufferBytes":{},"inFlight":{in_flight}}}]}}"#,
+            32 * mib,
             32 * mib
         )
     };
-    let unstated = json("");
-    assert!(refusal(&unstated).is_empty(), "{}", refusal(&unstated));
-    let loaded = load_str(&unstated).expect("loads");
+    let most = smeltr::io::settings::MAX_SENDERS;
+    let loaded = load_str(&json(most)).expect("the most senders one destination may own loads");
     match &loaded.topology.destinations[0].kind {
-        smeltr::io::settings::DestinationKind::Http(h) => assert_eq!(h.in_flight, 2),
+        smeltr::io::settings::DestinationKind::Http(h) => assert_eq!(h.in_flight, most, "the start is as stated"),
         _ => panic!("http"),
     }
-    let stated = json(r#","inFlight":3"#);
     assert!(
-        refused_at(
-            &stated,
-            "inFlight",
-            "starts at 3 concurrent requests but its buffer affords 2"
-        ),
+        refused_at(&json(most + 1), "inFlight", "it must be between 1 and 64"),
         "{}",
-        refusal(&stated)
-    );
-}
-
-/// `inFlight` is where the loop starts; what the buffer affords is where it stops. An operator who wants more
-/// concurrency raises the buffer, and never tunes a request count.
-#[test]
-fn the_buffer_decides_how_many_requests_divide_it() {
-    let mib = 1024 * 1024;
-    let ceiling = |buffer: usize, bulk: usize| {
-        let json = format!(
-            r#"{{"version":1,
-                "sources":[{{"id":"in","type":"kafka","brokers":"b:9092","topics":["t"],"groupId":"g"}}],
-                "destinations":[
-                  {{"id":"e","type":"elasticsearch","url":"http://es:9200","defaultIndex":"i","inFlight":1,
-                    "maxBulkBytes":{bulk},"bufferBytes":{buffer}}}],
-                "pipelines":[{{"id":"p","name":"P","steps":[]}}],
-                "routes":[{{"id":"r","source":"in","pipeline":"p","deliver":[{{"to":["e"]}}]}}]}}"#
-        );
-        let loaded = load_str(&json).expect("loads");
-        let d = &loaded.topology.destinations[0];
-        match &d.kind {
-            smeltr::io::settings::DestinationKind::Elasticsearch(e) => {
-                let copies = <smeltr::io::elastic::Elastic as smeltr::io::http::Protocol>::COPIES;
-                smeltr::io::settings::max_in_flight(d.buffer_bytes, e.max_bulk_bytes, copies)
-            }
-            _ => panic!("elasticsearch"),
-        }
-    };
-
-    // A bulk request holds its rows and 4 copies of them, 25 MiB in all.
-    assert_eq!(ceiling(256 * mib, 5 * mib), 10, "whole requests with their copies only");
-    assert_eq!(ceiling(128 * mib, 5 * mib), 5, "a smaller buffer affords fewer");
-    assert_eq!(
-        ceiling(64 * mib, 64 * mib),
-        1,
-        "a buffer holding one request affords one"
-    );
-    assert_eq!(
-        ceiling(1024 * mib, 64 * 1024),
-        smeltr::io::settings::MAX_SENDERS,
-        "a buffer divided by a small enough request is capped by the senders one destination may own"
+        refusal(&json(most + 1))
     );
 }
 

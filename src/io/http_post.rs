@@ -124,11 +124,7 @@ pub(crate) fn destination_of<P: Protocol>(
         .with_metrics(metrics, d.id)
         .with_max_request_bytes(config.max_request_bytes)
         .with_stall_after(d.stall_after)
-        .with_senders_from(
-            make,
-            crate::io::settings::max_in_flight(d.buffer_bytes, config.max_request_bytes, P::COPIES),
-            config.in_flight,
-        )
+        .with_senders_from(make, config.in_flight)
 }
 
 /// A transport to `config.url`, carrying its committed headers and `credentials`, each a header's name and its

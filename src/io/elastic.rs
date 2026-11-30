@@ -10,7 +10,7 @@ use super::{Destination, IoError, OwnedRecord};
 
 use crate::format::json_scan::{Malformed, Next, Reader};
 use crate::io::secrets::HeldSecrets;
-use crate::io::settings::{BulkAction, DestinationConfig, ElasticDestinationConfig, max_in_flight};
+use crate::io::settings::{BulkAction, DestinationConfig, ElasticDestinationConfig};
 use crate::metrics::MetricsHandle;
 
 /// One document waiting to be indexed, kept until the cluster confirms it. The bulk body is rebuilt from these on every
@@ -35,7 +35,10 @@ pub fn bulk_body(docs: &[PendingDoc], action: BulkAction) -> Vec<u8> {
         BulkAction::Create => br#"{"create":{"_index":"#,
         BulkAction::Index => br#"{"index":{"_index":"#,
     };
-    let mut out = Vec::new();
+    // Sized once: grown by doubling, each step holds the old buffer and one twice its size at once. Exact unless an
+    // index or id needs escaping.
+    let id = br#","_id":"#.len() + 2;
+    let mut out = Vec::with_capacity(docs.iter().map(|d| line(action, d, id) + d.body.len() + 1).sum());
     for d in docs {
         out.extend_from_slice(action);
         push_json_string(&mut out, &d.index);
@@ -48,6 +51,12 @@ pub fn bulk_body(docs: &[PendingDoc], action: BulkAction) -> Vec<u8> {
         out.push(b'\n');
     }
     out
+}
+
+/// The length of `d`'s action line, its newline included, when its index and id need no escaping. `id` is what an id
+/// adds besides its own bytes.
+fn line(action: &[u8], d: &PendingDoc, id: usize) -> usize {
+    action.len() + d.index.len() + 2 + d.id.as_ref().map_or(0, |i| id + i.len()) + 3
 }
 
 /// Reads one bulk response body and says what to do with each document. An item that cannot be found or parsed is
@@ -406,9 +415,9 @@ pub(crate) fn open(
 }
 
 /// The destination speaking `protocol` over the transports `make` makes, each with its own connection: one for the
-/// requests it posts on its own thread, and one for each sender, as many as the buffer affords requests in flight.
-/// Delivery starts with `in_flight` senders; the rest are parked until it earns them. Building one does no I/O, so an
-/// unearned sender costs a thread and no connection.
+/// requests it posts on its own thread, and one for each sender, up to `io::settings::MAX_SENDERS`. Delivery starts
+/// with `in_flight` senders; the rest are parked until it earns them. Building one does no I/O, so an unearned sender
+/// costs no thread and no connection.
 fn sending<T: Transport + 'static>(
     make: impl Fn() -> T,
     protocol: Elastic,
@@ -422,11 +431,7 @@ fn sending<T: Transport + 'static>(
             .with_metrics(metrics, d.id)
             .with_max_request_bytes(c.max_bulk_bytes)
             .with_stall_after(d.stall_after)
-            .with_senders_from(
-                make,
-                max_in_flight(d.buffer_bytes, c.max_bulk_bytes, Elastic::COPIES),
-                c.in_flight,
-            ),
+            .with_senders_from(make, c.in_flight),
     )
 }
 

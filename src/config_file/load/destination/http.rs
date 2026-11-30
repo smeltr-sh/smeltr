@@ -1,7 +1,5 @@
 use super::super::shared::*;
 use super::DestinationSpec;
-use crate::io::http::Protocol as _;
-use crate::io::http_post::Post;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -72,7 +70,6 @@ impl DestinationSpec for HttpDestinationDto {
                 tls,
                 in_flight: Some(*in_flight),
                 request_bytes: max_request_bytes.0,
-                copies: Post::COPIES,
                 request_limits: (RequestBytes::MIN, RequestBytes::MAX),
                 request_what: "a request size",
                 limit_why: "a request is held whole in memory until the service answers it",
@@ -119,7 +116,7 @@ impl DestinationSpec for HttpDestinationDto {
             tls: _,
             in_flight,
             max_request_bytes,
-            buffer_bytes,
+            buffer_bytes: _,
             stall_after_secs: _,
         } = self;
         DestinationKind::Http(HttpDestinationConfig {
@@ -133,13 +130,7 @@ impl DestinationSpec for HttpDestinationDto {
             gzip: compression.gzip(),
             headers: headers.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
             credentials: credentials.iter().map(|(k, r)| (k.clone(), to_secret_ref(r))).collect(),
-            ..to_http_core(
-                address.to_address(),
-                in_flight,
-                max_request_bytes.0,
-                *buffer_bytes,
-                Post::COPIES,
-            )
+            ..to_http_core(address.to_address(), in_flight, max_request_bytes.0)
         })
     }
 
@@ -168,6 +159,6 @@ impl DestinationSpec for HttpDestinationDto {
     }
 
     fn buffer_bytes(&self) -> usize {
-        effective_buffer_bytes(self.buffer_bytes, self.max_request_bytes.0, Post::COPIES)
+        effective_buffer_bytes(self.buffer_bytes)
     }
 }

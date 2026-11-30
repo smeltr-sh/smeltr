@@ -248,29 +248,22 @@ fn draw(rng: &mut Rng, cov: &mut Reached, target: Target, stored: &mut String) -
     draw
 }
 
-/// Request size, buffer and senders, together, so the senders the buffer affords are never fewer than the start.
+/// Request size, buffer and senders.
 fn draw_limits(rng: &mut Rng, cov: &mut Reached, d: &mut Map<String, Value>) {
-    let request = if rng.chance(2) {
+    if rng.chance(2) {
         cov.reach("maxRequestBytes");
-        let request = *rng.pick(&[4 * KIB, 16 * KIB, 256 * KIB, MIB]);
-        d.insert("maxRequestBytes".into(), json!(request));
-        request
-    } else {
-        MIB
-    };
-    let buffer = if rng.chance(2) {
+        d.insert(
+            "maxRequestBytes".into(),
+            json!(rng.pick(&[4 * KIB, 16 * KIB, 256 * KIB, MIB])),
+        );
+    }
+    if rng.chance(2) {
         cov.reach("bufferBytes");
-        let buffer = *rng.pick(&[4 * MIB, 16 * MIB, 64 * MIB]);
-        d.insert("bufferBytes".into(), json!(buffer));
-        buffer
-    } else {
-        256 * MIB
-    };
-    let affords = (buffer / (4 * request)).clamp(1, 64);
+        d.insert("bufferBytes".into(), json!(rng.pick(&[4 * MIB, 16 * MIB, 64 * MIB])));
+    }
     if rng.chance(2) {
         cov.reach("inFlight");
-        let start = *rng.pick(&[1, 2, 4, 16]);
-        d.insert("inFlight".into(), json!(start.min(affords)));
+        d.insert("inFlight".into(), json!(rng.pick(&[1, 2, 4, 16, 64])));
     }
 }
 
@@ -549,12 +542,7 @@ fn check_loaded(draw: &Draw, loaded: &DestinationConfig, named: &[SecretRef]) ->
     expect("maxRequestBytes", request.to_string(), h.max_request_bytes.to_string());
     let buffer = size("bufferBytes", 256 * MIB);
     expect("bufferBytes", buffer.to_string(), loaded.buffer_bytes.to_string());
-    let affords = (buffer / (4 * request)).max(1);
-    expect(
-        "inFlight",
-        size("inFlight", 4.min(affords)).to_string(),
-        h.in_flight.to_string(),
-    );
+    expect("inFlight", size("inFlight", 4).to_string(), h.in_flight.to_string());
     expect(
         "stallAfterSecs",
         size("stallAfterSecs", 30).to_string(),

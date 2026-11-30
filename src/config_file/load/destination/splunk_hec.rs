@@ -1,7 +1,5 @@
 use super::super::shared::*;
 use super::DestinationSpec;
-use crate::io::http::Protocol as _;
-use crate::io::splunk::Hec;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -94,7 +92,6 @@ impl DestinationSpec for SplunkHecDestinationDto {
                 tls,
                 in_flight: Some(*in_flight),
                 request_bytes: max_request_bytes.0,
-                copies: Hec::COPIES,
                 request_limits: (RequestBytes::MIN, RequestBytes::MAX),
                 request_what: "a request size",
                 limit_why: "Splunk refuses a body over its own max_content_length, and Splunk Cloud over \
@@ -149,7 +146,7 @@ impl DestinationSpec for SplunkHecDestinationDto {
             compression,
             in_flight,
             max_request_bytes,
-            buffer_bytes,
+            buffer_bytes: _,
             stall_after_secs: _,
         } = self;
         DestinationKind::SplunkHec(SplunkHecDestinationConfig {
@@ -169,7 +166,7 @@ impl DestinationSpec for SplunkHecDestinationDto {
                 AcknowledgementDto::Receipt => Acknowledgement::Receipt,
             },
             gzip: compression.gzip(),
-            in_flight: in_flight.start(affords(*buffer_bytes, max_request_bytes.0, Hec::COPIES)),
+            in_flight: in_flight.0,
             max_request_bytes: max_request_bytes.0,
         })
     }
@@ -199,6 +196,6 @@ impl DestinationSpec for SplunkHecDestinationDto {
     }
 
     fn buffer_bytes(&self) -> usize {
-        effective_buffer_bytes(self.buffer_bytes, self.max_request_bytes.0, Hec::COPIES)
+        effective_buffer_bytes(self.buffer_bytes)
     }
 }
