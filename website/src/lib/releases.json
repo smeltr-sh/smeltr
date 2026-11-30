@@ -209,6 +209,10 @@
           {
             "text": "Pipelines that rename or delete keys that no field declares use less CPU. Our Suricata reference pipeline, which renames 16 such keys, takes 25% less CPU per record.",
             "prs": [1139]
+          },
+          {
+            "text": "On our reference pipelines, writing records as JSON takes 18% to 65% fewer CPU instructions per record, and whole pipelines take 2.5% to 10% fewer.",
+            "prs": [1167]
           }
         ]
       }
