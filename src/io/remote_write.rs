@@ -1152,8 +1152,8 @@ impl RemoteWrite {
         request
     }
 
-    /// `gathered` as a 2.0 request, written into `request`, its strings each once in its table, and each series carrying its family's
-    /// metadata where this destination knows it, the request's own the latest.
+    /// `gathered` as a 2.0 request, written into `request`, its strings each once in its table, and each series
+    /// carrying its family's metadata where this destination knows it, the request's own the latest.
     fn v2(&self, gathered: Gathered, mut request: Vec<u8>) -> Vec<u8> {
         let mut families = self.families.lock();
         // The request's own metadata goes whatever the remembered families' bounds evict.
