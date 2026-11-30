@@ -1125,9 +1125,9 @@ fn runs(mut entries: Vec<Entry>) -> Vec<TimeSeries> {
 }
 
 impl RemoteWrite {
-    /// `gathered` as a 1.0 `WriteRequest`, written into `request`. Each run of a series is a `TimeSeries`, its labels as
-    /// its payload holds them. Each family's metadata goes once, and a record of metadata alone supplies it before a
-    /// point does.
+    /// `gathered` as a 1.0 `WriteRequest`, written into `request`. Each run of a series is a `TimeSeries`, its labels
+    /// as its payload holds them. Each family's metadata is written once, and a record of metadata alone supplies it
+    /// before a point does.
     fn v1(&self, gathered: Gathered, mut request: Vec<u8>) -> Vec<u8> {
         for (labels, entries) in gathered.series {
             for run in runs(entries) {
