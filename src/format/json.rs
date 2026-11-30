@@ -805,7 +805,6 @@ mod tests {
         c.reclaim(&mut pool);
     }
 
-    /// A constant column writes as its rows would, without building them.
     #[test]
     fn a_variant_float_writes_as_an_f64_column_does() {
         let mut pool = BufferPool::new();
@@ -827,6 +826,7 @@ mod tests {
         column.reclaim(&mut pool);
     }
 
+    /// A constant column writes as its rows would, without building them.
     #[test]
     fn a_constant_column_writes_its_value() {
         let mut pool = BufferPool::new();
