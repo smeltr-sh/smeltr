@@ -211,7 +211,7 @@
             "prs": [1139]
           },
           {
-            "text": "On our reference pipelines, writing records as JSON takes 18% to 65% fewer CPU instructions per record, and whole pipelines take 2.5% to 10% fewer.",
+            "text": "On our reference pipelines, writing records as JSON takes 35% to 57% fewer CPU instructions per record, and whole pipelines take 3% to 12% fewer.",
             "prs": [1167]
           }
         ]
