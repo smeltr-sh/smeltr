@@ -16,6 +16,7 @@ use smeltr::io::settings::{
 use smeltr::io::{Source, SourceRecord, build_source};
 
 use crate::certs::{Authority, Issued};
+use crate::harness::fake;
 use crate::harness::receiver::{self, commit, free_loopback};
 use crate::live;
 
@@ -81,11 +82,11 @@ fn datagram_sender(to: SocketAddr) -> UdpSocket {
 fn poll_until(source: &mut Box<dyn Source>, n: usize) -> Vec<SourceRecord> {
     let records = receiver::poll_until(source, n);
     commit(source, &records);
-    records
+    records.records
 }
 
 fn nothing_arrives(source: &mut Box<dyn Source>) {
-    let polled = source.poll_batch(100, 1 << 20, Duration::from_millis(300)).unwrap();
+    let polled = fake::poll(source.as_mut(), 100, 1 << 20, Duration::from_millis(300)).unwrap();
     assert!(polled.is_empty(), "{} records arrived", polled.len());
 }
 

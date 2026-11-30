@@ -2316,7 +2316,6 @@ mod fuzz;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::io::CommitMap;
     use crate::io::kafka::FETCH_EXPANSION;
     use rdkafka::error::RDKafkaErrorCode;
 
@@ -3188,8 +3187,11 @@ mod tests {
         let clients = Arc::new(Clients::default());
         let mut source = super::super::KafkaSource::open(&config, None, &Default::default(), &clients).unwrap();
         let client = Arc::clone(&source.client);
-        let poll = |source: &mut super::super::KafkaSource| {
-            crate::io::Source::poll_batch(source, 100, 1 << 20, Duration::from_millis(100)).unwrap()
+        let mut polled = Vec::new();
+        let poll = |source: &mut super::super::KafkaSource, polled: &mut Vec<crate::io::BatchId>| {
+            let batch = crate::io::next_batch_id();
+            polled.push(batch);
+            crate::io::Source::poll_batch(source, batch, 100, 1 << 20, Duration::from_millis(100)).unwrap()
         };
         // A consumer built again joins the group anew, which takes the mock broker a while.
         let deadline = Instant::now() + Duration::from_secs(90);
@@ -3198,13 +3200,13 @@ mod tests {
         while handed.is_empty() {
             assert!(Instant::now() < deadline, "never read");
             produce_to(&mock, topic, 0, 1);
-            handed.extend(poll(&mut source).into_iter().map(|r| r.offset));
+            handed.extend(poll(&mut source, &mut polled).into_iter().map(|r| r.offset));
         }
         let first = handed[0];
         produce_to(&mock, topic, 0, 4);
         while handed.len() < 5 {
             assert!(Instant::now() < deadline, "handed over {} of 5", handed.len());
-            handed.extend(poll(&mut source).into_iter().map(|r| r.offset));
+            handed.extend(poll(&mut source, &mut polled).into_iter().map(|r| r.offset));
         }
 
         let old = Arc::downgrade(&client.consumer());
@@ -3212,14 +3214,17 @@ mod tests {
         client.routes.settle_if_due(&old.upgrade().unwrap());
         produce_to(&mock, topic, 0, 5);
         produce_to(&mock, topic, 1, 3);
-        assert!(poll(&mut source).is_empty(), "a settling source hands nothing over");
+        assert!(
+            poll(&mut source, &mut polled).is_empty(),
+            "a settling source hands nothing over"
+        );
         assert!(
             old.upgrade().is_some(),
             "the consumer stays while what was handed over is uncommitted"
         );
 
-        let tp = TopicPartition::new(Arc::from(topic), 0);
-        crate::io::Source::commit(&mut source, &CommitMap::from([(tp, *handed.last().unwrap())])).unwrap();
+        let read: Vec<crate::io::BatchId> = std::mem::take(&mut polled);
+        crate::io::Source::commit(&mut source, &read).unwrap();
         assert!(
             old.upgrade().is_none(),
             "the consumer closed once a commit covered what was handed over"
@@ -3235,7 +3240,7 @@ mod tests {
                 Instant::now() < deadline,
                 "handed over {handed:?} to {high}, and {other:?}"
             );
-            for r in poll(&mut source) {
+            for r in poll(&mut source, &mut polled) {
                 match r.partition {
                     0 => handed.push(r.offset),
                     _ => other.push(r.offset),
@@ -3259,10 +3264,9 @@ mod tests {
         );
     }
 
-    /// A revoke the batch under way already noted, with the batch's records handed over after it, leaves nothing
-    /// uncommitted once the reader takes the revokes.
+    /// A revoke leaves nothing of the partition uncommitted, so a resize does not wait on it.
     #[test]
-    fn a_revoke_during_a_batch_leaves_nothing_for_a_resize_to_wait_on() {
+    fn a_revoke_leaves_nothing_for_a_resize_to_wait_on() {
         let mut source = super::super::KafkaSource::open(
             &resizing_config(),
             None,
@@ -3270,11 +3274,18 @@ mod tests {
             &Arc::new(Clients::default()),
         )
         .unwrap();
-        let tp = TopicPartition::new(Arc::from("a-topic"), 0);
-        source.revoked.push(tp.clone());
-        source.uncommitted.insert(tp, 4);
-        assert_eq!(crate::io::Source::take_revoked(&mut source).len(), 1);
-        assert!(source.uncommitted.is_empty());
+        let record = SourceRecord {
+            chunk: crate::io::RecordChunk::of_bytes(b"x"),
+            row: 0,
+            offset: 4,
+            partition: 0,
+            topic: Arc::from("a-topic"),
+            headers: None,
+        };
+        source.offsets.read(1, &[record], &[]);
+        source.slot.lock().revoked.push(("a-topic".to_string(), 0));
+        crate::io::Source::commit(&mut source, &[]).unwrap();
+        assert!(source.offsets.is_empty());
     }
 
     #[test]
@@ -3289,8 +3300,8 @@ mod tests {
         client.routes.0.resize.store(25, Ordering::Relaxed);
         client.routes.settle_if_due(&client.consumer());
 
-        let _ = crate::io::Source::poll_batch(&mut second, 10, 1_000_000, Duration::ZERO);
-        crate::io::Source::poll_batch(&mut first, 10, 1_000_000, Duration::ZERO).unwrap();
+        let _ = crate::io::Source::poll_batch(&mut second, 1, 10, 1_000_000, Duration::ZERO);
+        crate::io::Source::poll_batch(&mut first, 2, 10, 1_000_000, Duration::ZERO).unwrap();
         assert_eq!(client.routes.resize_due(), None, "resized once both settled");
         assert!(first.slot.lock().refused.is_none());
         assert!(

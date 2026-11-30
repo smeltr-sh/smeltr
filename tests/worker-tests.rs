@@ -12,7 +12,7 @@ use smeltr::io::kafka::KafkaSource;
 use smeltr::io::settings::{
     DestinationConfig, DestinationKind, KafkaDestinationConfig, KafkaSourceConfig, StartPosition,
 };
-use smeltr::io::{Destination, OutgoingRecord, OwnedRecord, Source};
+use smeltr::io::{Destination, OutgoingRecord, OwnedRecord};
 use smeltr::leader::registry::Registry;
 use smeltr::leader::store::Store;
 use smeltr::leader::{AppState, router};
@@ -381,8 +381,8 @@ fn drain_at_least(source: &mut KafkaSource, want: usize, overall_budget: Duratio
     let mut out = Vec::new();
     while out.len() < want && Instant::now() < deadline {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        let mut batch = source.poll_batch(want - out.len(), 10_000_000, remaining).unwrap();
-        out.append(&mut batch);
+        let batch = crate::harness::fake::poll(source, want - out.len(), 10_000_000, remaining).unwrap();
+        out.extend(batch);
     }
     out
 }

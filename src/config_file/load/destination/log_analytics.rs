@@ -76,7 +76,7 @@ impl DestinationSpec for LogAnalyticsDestinationDto {
             tls: _,
             in_flight,
             max_request_bytes,
-            buffer_bytes,
+            buffer_bytes: _,
             stall_after_secs: _,
         } = self;
         DestinationKind::LogAnalytics(LogAnalyticsDestinationConfig {
@@ -87,7 +87,6 @@ impl DestinationSpec for LogAnalyticsDestinationDto {
                     Address::new(log_analytics_stream_url(endpoint, rule_id, stream)),
                     in_flight,
                     max_request_bytes.0,
-                    *buffer_bytes,
                 )
             },
             sign_in: to_entra_sign_in(sign_in),

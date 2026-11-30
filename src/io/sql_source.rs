@@ -28,7 +28,7 @@ use super::pacer::Pacer;
 use super::reads::Reads;
 use super::sql::{Bind, Dialect, Poll, Query, ReadFrom, Statement};
 use super::values::{Value, column, spell, stored, unbuilt};
-use super::{CommitMap, IoError, Progress, RecordChunk, Source, SourceRecord};
+use super::{BatchId, IoError, Progress, RecordChunk, Source, SourceRecord};
 use crate::core::column::DataType;
 use crate::core::variant;
 use crate::heartbeat::{LedgerEntry, MAX_CURSOR, MAX_LEDGER_ENTRY, MAX_LEDGER_ITEM};
@@ -459,7 +459,7 @@ impl<D: Driver + 'static> SqlSource<D> {
             finding_from: false,
             ledger: HashMap::new(),
             pending: None,
-            reads: Reads::default(),
+            reads: Reads::in_order(),
             progress: None,
             next_poll: Instant::now(),
             blocked: false,
@@ -824,8 +824,8 @@ impl<D: Driver + 'static> SqlSource<D> {
         Ok(found)
     }
 
-    /// Hands out up to `max_rows` pending rows as one read.
-    fn hand_out(&mut self, max_rows: usize, max_bytes: usize) -> Vec<SourceRecord> {
+    /// Hands out up to `max_rows` pending rows as one read, in `batch`.
+    fn hand_out(&mut self, batch: BatchId, max_rows: usize, max_bytes: usize) -> Vec<SourceRecord> {
         let Some(pending) = self.pending.as_mut() else {
             return Vec::new();
         };
@@ -856,7 +856,7 @@ impl<D: Driver + 'static> SqlSource<D> {
         let reached = Reached { cursor, added, removed };
         let partition = self
             .reads
-            .open_whole(self.config.place.clone(), rows.len() as i64, reached);
+            .open_whole(batch, self.config.place.clone(), rows.len() as i64, reached);
         (0..rows.len())
             .map(|row| SourceRecord {
                 chunk: chunk.clone(),
@@ -869,9 +869,9 @@ impl<D: Driver + 'static> SqlSource<D> {
             .collect()
     }
 
-    /// Retires the oldest reads that are done, and takes what they reached as progress.
+    /// Takes the oldest reads that are finished, and keeps what they reached as progress.
     fn settle(&mut self) {
-        for reached in self.reads.settle() {
+        for reached in self.reads.take() {
             if reached.cursor.is_none() && reached.added.is_empty() && reached.removed.is_empty() {
                 continue;
             }
@@ -899,6 +899,7 @@ impl<D: Driver + 'static> Source for SqlSource<D> {
 
     fn poll_batch(
         &mut self,
+        batch: BatchId,
         max_rows: usize,
         max_bytes: usize,
         timeout: Duration,
@@ -946,11 +947,11 @@ impl<D: Driver + 'static> Source for SqlSource<D> {
                 }
             }
         }
-        Ok(self.hand_out(max_rows, max_bytes))
+        Ok(self.hand_out(batch, max_rows, max_bytes))
     }
 
-    fn commit(&mut self, offsets: &CommitMap) -> Result<(), IoError> {
-        self.reads.commit(offsets);
+    fn commit(&mut self, done: &[BatchId]) -> Result<(), IoError> {
+        self.reads.commit(done);
         self.settle();
         Ok(())
     }
@@ -967,6 +968,10 @@ impl<D: Driver + 'static> Source for SqlSource<D> {
 
     fn connection_error(&self) -> Option<String> {
         self.pacer.error().map(str::to_string)
+    }
+
+    fn waiting(&self) -> usize {
+        self.reads.waiting()
     }
 
     fn held_bytes(&self) -> Option<u64> {
@@ -1100,7 +1105,7 @@ mod fuzz;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::io::TopicPartition;
+    use crate::fake::Batches;
     use crate::sync::Mutex;
 
     /// `v` as a driver reads a JSON column.
@@ -1220,26 +1225,17 @@ mod tests {
     }
 
     /// One poll, waiting out the statement it starts.
-    fn poll(s: &mut SqlSource<Scripted>, max_rows: usize) -> Vec<SourceRecord> {
+    fn poll(s: &mut SqlSource<Scripted>, max_rows: usize) -> Batches {
         loop {
-            let got = s.poll_batch(max_rows, usize::MAX, Duration::ZERO).unwrap();
+            let got = crate::fake::poll(s, max_rows, usize::MAX, Duration::ZERO).unwrap();
             if s.running.is_none() {
                 return got;
             }
         }
     }
 
-    fn commit(s: &mut SqlSource<Scripted>, records: &[SourceRecord]) {
-        let mut offsets = CommitMap::new();
-        for r in records {
-            let at = TopicPartition {
-                topic: r.topic.clone(),
-                partition: r.partition,
-            };
-            let o = offsets.entry(at).or_insert(r.offset);
-            *o = (*o).max(r.offset);
-        }
-        s.commit(&offsets).unwrap();
+    fn commit(s: &mut SqlSource<Scripted>, polled: &Batches) {
+        s.commit(&polled.ids).unwrap();
     }
 
     fn ids(records: &[SourceRecord]) -> Vec<i64> {
@@ -1420,11 +1416,11 @@ mod tests {
         let big = "x".repeat(100);
         driver.answer(COLUMNS, vec![row(1, "a"), row(2, "b"), row(3, &big), row(4, "c")]);
         let mut s = source(&driver, by_id(), 100);
-        let first = s.poll_batch(10, 20, Duration::from_secs(5)).unwrap();
+        let first = crate::fake::poll(&mut s, 10, 20, Duration::from_secs(5)).unwrap();
         assert_eq!(ids(&first), [1, 2], "each row is eight bytes and one");
-        let second = s.poll_batch(10, 20, Duration::ZERO).unwrap();
+        let second = crate::fake::poll(&mut s, 10, 20, Duration::ZERO).unwrap();
         assert_eq!(ids(&second), [3], "a row over the limit goes alone");
-        assert_eq!(ids(&s.poll_batch(10, 20, Duration::ZERO).unwrap()), [4]);
+        assert_eq!(ids(&crate::fake::poll(&mut s, 10, 20, Duration::ZERO).unwrap()), [4]);
     }
 
     #[test]
@@ -1436,7 +1432,7 @@ mod tests {
         let mut s = source(&driver, by_id(), 100);
         let started = Instant::now();
         assert!(
-            s.poll_batch(10, usize::MAX, Duration::from_millis(50))
+            crate::fake::poll(&mut s, 10, usize::MAX, Duration::from_millis(50))
                 .unwrap()
                 .is_empty()
         );
@@ -1444,9 +1440,13 @@ mod tests {
             started.elapsed() < Duration::from_secs(5),
             "the poll waited out the statement"
         );
-        assert!(s.poll_batch(10, usize::MAX, Duration::ZERO).unwrap().is_empty());
+        assert!(
+            crate::fake::poll(&mut s, 10, usize::MAX, Duration::ZERO)
+                .unwrap()
+                .is_empty()
+        );
         go.send(()).unwrap();
-        let got = s.poll_batch(10, usize::MAX, Duration::from_secs(5)).unwrap();
+        let got = crate::fake::poll(&mut s, 10, usize::MAX, Duration::from_secs(5)).unwrap();
         assert_eq!(ids(&got), [1]);
         assert_eq!(driver.asked.lock().len(), 1, "one statement ran");
     }

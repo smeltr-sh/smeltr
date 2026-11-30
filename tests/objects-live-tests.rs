@@ -343,9 +343,7 @@ fn live_an_avro_object_lands_and_is_read_back() {
     while records.len() < 2 {
         assert!(Instant::now() < deadline, "only {} records", records.len());
         records.extend(
-            source
-                .poll_batch(100, 1 << 20, Duration::from_millis(500))
-                .expect("polled"),
+            crate::harness::fake::poll(source.as_mut(), 100, 1 << 20, Duration::from_millis(500)).expect("polled"),
         );
     }
     let meta = loaded.meta();
@@ -583,27 +581,19 @@ fn live_an_announced_object_is_read_and_its_message_deleted() {
         "the message waits"
     );
 
-    let mut records = Vec::new();
+    let mut records = harness::fake::Batches::default();
     let deadline = Instant::now() + Duration::from_secs(30);
     while records.len() < 3 {
-        assert!(Instant::now() < deadline, "only {records:?}");
+        assert!(Instant::now() < deadline, "only {:?}", records.records);
         records.extend(
-            source
-                .poll_batch(100, 1 << 20, Duration::from_millis(500))
-                .expect("polled"),
+            crate::harness::fake::poll(source.as_mut(), 100, 1 << 20, Duration::from_millis(500)).expect("polled"),
         );
     }
     let lines: Vec<&[u8]> = records.iter().map(|r| r.bytes().unwrap()).collect();
     assert_eq!(lines, [&b"one"[..], b"two", b"three"]);
     assert_eq!(&*records[0].topic, format!("{bucket}/{key}"));
 
-    let last = records.last().unwrap();
-    let offsets: smeltr::io::CommitMap = std::iter::once((
-        smeltr::io::TopicPartition::new(last.topic.clone(), last.partition),
-        last.offset,
-    ))
-    .collect();
-    source.commit(&offsets).expect("committed");
+    source.commit(&records.ids).expect("committed");
     // Received and not deleted, it would still count, hidden.
     let attributes = sqs(
         &endpoint,
@@ -682,27 +672,19 @@ fn live_a_listed_object_is_read_and_deleted_once_committed() {
     .expect("built");
     source.resume(smeltr::io::Progress::default()).expect("resumed");
 
-    let mut records = Vec::new();
+    let mut records = harness::fake::Batches::default();
     let deadline = Instant::now() + Duration::from_secs(30);
     while records.len() < 2 {
-        assert!(Instant::now() < deadline, "only {records:?}");
+        assert!(Instant::now() < deadline, "only {:?}", records.records);
         records.extend(
-            source
-                .poll_batch(100, 1 << 20, Duration::from_millis(500))
-                .expect("polled"),
+            crate::harness::fake::poll(source.as_mut(), 100, 1 << 20, Duration::from_millis(500)).expect("polled"),
         );
     }
     let lines: Vec<&[u8]> = records.iter().map(|r| r.bytes().unwrap()).collect();
     assert_eq!(lines, [&b"one"[..], b"two"]);
     assert_eq!(&*records[0].topic, format!("{bucket}/in/2024-01.log"));
 
-    let last = records.last().unwrap();
-    let offsets: smeltr::io::CommitMap = std::iter::once((
-        smeltr::io::TopicPartition::new(last.topic.clone(), last.partition),
-        last.offset,
-    ))
-    .collect();
-    source.commit(&offsets).expect("committed");
+    source.commit(&records.ids).expect("committed");
     assert_eq!(source.take_progress(), None, "a deleting listing keeps no ledger");
     let listing = ureq::get(format!("{endpoint}/{bucket}?list-type=2"))
         .call()
@@ -840,27 +822,19 @@ fn live_an_announced_blob_is_read_and_its_message_deleted() {
         (name.to_string(), 0, 1),
         "the message waits"
     );
-    let mut records = Vec::new();
+    let mut records = harness::fake::Batches::default();
     let deadline = Instant::now() + Duration::from_secs(30);
     while records.len() < 3 {
-        assert!(Instant::now() < deadline, "only {records:?}");
+        assert!(Instant::now() < deadline, "only {:?}", records.records);
         records.extend(
-            source
-                .poll_batch(100, 1 << 20, Duration::from_millis(500))
-                .expect("polled"),
+            crate::harness::fake::poll(source.as_mut(), 100, 1 << 20, Duration::from_millis(500)).expect("polled"),
         );
     }
     let lines: Vec<&[u8]> = records.iter().map(|r| r.bytes().unwrap()).collect();
     assert_eq!(lines, [&b"one"[..], b"two", b"three"]);
     assert_eq!(&*records[0].topic, format!("{container}/in/a b.log"));
 
-    let last = records.last().unwrap();
-    let offsets: smeltr::io::CommitMap = std::iter::once((
-        smeltr::io::TopicPartition::new(last.topic.clone(), last.partition),
-        last.offset,
-    ))
-    .collect();
-    source.commit(&offsets).expect("committed");
+    source.commit(&records.ids).expect("committed");
     // Received and not deleted, it would still count, hidden.
     assert_eq!(azure_count(&queue), Some(0), "the message was deleted");
 }
@@ -882,9 +856,8 @@ fn live_a_message_received_too_often_is_moved_to_the_poison_queue() {
     let deadline = Instant::now() + Duration::from_secs(30);
     while azure_count(&poison) != Some(1) {
         assert!(Instant::now() < deadline, "the message was never moved to {poison}");
-        let records = source
-            .poll_batch(100, 1 << 20, Duration::from_millis(500))
-            .expect("polled");
+        let records =
+            crate::harness::fake::poll(source.as_mut(), 100, 1 << 20, Duration::from_millis(500)).expect("polled");
         assert!(records.is_empty(), "{records:?}");
     }
     assert_eq!(azure_count(&queue), Some(0), "the message left its queue");
@@ -991,27 +964,19 @@ fn live_an_announced_gcs_object_is_read_at_its_generation_and_acknowledged() {
     )
     .expect("built");
 
-    let mut records = Vec::new();
+    let mut records = harness::fake::Batches::default();
     let deadline = Instant::now() + Duration::from_secs(30);
     while records.len() < 3 {
-        assert!(Instant::now() < deadline, "only {records:?}");
+        assert!(Instant::now() < deadline, "only {:?}", records.records);
         records.extend(
-            source
-                .poll_batch(100, 1 << 20, Duration::from_millis(500))
-                .expect("polled"),
+            crate::harness::fake::poll(source.as_mut(), 100, 1 << 20, Duration::from_millis(500)).expect("polled"),
         );
     }
     let lines: Vec<&[u8]> = records.iter().map(|r| r.bytes().unwrap()).collect();
     assert_eq!(lines, [&b"one"[..], b"two", b"three"]);
     assert_eq!(&*records[0].topic, format!("{bucket}/{key}"));
 
-    let last = records.last().unwrap();
-    let offsets: smeltr::io::CommitMap = std::iter::once((
-        smeltr::io::TopicPartition::new(last.topic.clone(), last.partition),
-        last.offset,
-    ))
-    .collect();
-    source.commit(&offsets).expect("committed");
+    source.commit(&records.ids).expect("committed");
     drop(source);
     // A message pulled and not acknowledged comes back once its deadline lapses.
     std::thread::sleep(visibility * 2);
@@ -1069,27 +1034,17 @@ fn listing_source(
 
 /// Reads `source` until it gives exactly `want` lines, checks they came from `topic`, and commits the last.
 fn read_and_commit(source: &mut dyn smeltr::io::Source, topic: &str, want: &[&[u8]]) {
-    let mut records = Vec::new();
+    let mut records = harness::fake::Batches::default();
     let deadline = Instant::now() + Duration::from_secs(30);
     while records.len() < want.len() {
-        assert!(Instant::now() < deadline, "only {records:?}");
-        records.extend(
-            source
-                .poll_batch(100, 1 << 20, Duration::from_millis(500))
-                .expect("polled"),
-        );
+        assert!(Instant::now() < deadline, "only {:?}", records.records);
+        records.extend(crate::harness::fake::poll(source, 100, 1 << 20, Duration::from_millis(500)).expect("polled"));
     }
     let lines: Vec<&[u8]> = records.iter().map(|r| r.bytes().unwrap()).collect();
     assert_eq!(lines, want);
     assert!(records.iter().all(|r| &*r.topic == topic), "{records:?}");
 
-    let last = records.last().unwrap();
-    let offsets: smeltr::io::CommitMap = std::iter::once((
-        smeltr::io::TopicPartition::new(last.topic.clone(), last.partition),
-        last.offset,
-    ))
-    .collect();
-    source.commit(&offsets).expect("committed");
+    source.commit(&records.ids).expect("committed");
 }
 
 /// Every key in `store`.
@@ -1515,7 +1470,7 @@ fn live_an_sftp_server_with_another_host_key_is_refused() {
     let deadline = Instant::now() + Duration::from_secs(30);
     let error = loop {
         assert!(Instant::now() < deadline, "no error");
-        match source.poll_batch(100, 1 << 20, Duration::from_millis(500)) {
+        match crate::harness::fake::poll(source.as_mut(), 100, 1 << 20, Duration::from_millis(500)) {
             Ok(records) => assert!(records.is_empty(), "read through a wrong host key: {records:?}"),
             Err(e) => break e.to_string(),
         }

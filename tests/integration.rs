@@ -145,6 +145,8 @@ mod objects_tests;
 mod okta_live_tests;
 #[path = "ops.rs"]
 mod ops;
+#[path = "other-keys-tests.rs"]
+mod other_keys_tests;
 #[path = "otlp-destination-fuzz.rs"]
 mod otlp_destination_fuzz;
 #[path = "otlp-destination-tests.rs"]

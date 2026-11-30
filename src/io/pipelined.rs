@@ -100,10 +100,12 @@ pub struct Pool<S: Sender> {
     /// have all stopped.
     done_tx: Option<SyncSender<(BatchId, Delivered)>>,
     handles: Vec<JoinHandle<()>>,
-    /// Senders not yet given a thread: none has been busy enough to need them.
-    parked: Vec<S>,
-    /// Asked before a sender past those spawned at the start gets its thread; a refusal leaves it parked, and a batch
-    /// waits for a spawned sender to come free. `None` spawns freely.
+    /// Makes each sender as it is spawned, so one never spawned holds nothing.
+    make: Box<dyn FnMut() -> S + Send>,
+    /// Senders not yet made: the senders spawned have not all been busy at once.
+    unspawned: usize,
+    /// What the pool asks before it makes a sender past those spawned at the start. A refusal leaves that sender
+    /// unspawned, and a batch waits for a spawned sender to come free. `None` spawns freely.
     lend: Option<std::sync::Arc<dyn crate::io::Lender>>,
     /// Senders spawned at the start, which nothing is asked for.
     started: usize,
@@ -120,22 +122,35 @@ impl<S: Sender> Pool<S> {
     /// then on. A sender idle for longer than `IDLE` hands back the pages its last request freed.
     ///
     /// `start` senders are spawned now, clamped into the pool.
-    pub fn new(senders: Vec<S>, start: usize) -> Pool<S> {
-        assert!(!senders.is_empty(), "a pool needs at least one sender");
+    pub fn new(senders: Vec<S>, start: usize) -> Pool<S>
+    where
+        S: 'static,
+    {
+        let most = senders.len();
+        let mut senders = senders.into_iter();
+        Pool::made(
+            most,
+            move || senders.next().expect("no more are made than there are senders"),
+            start,
+        )
+    }
+
+    /// A pool of up to `most` senders, at least one, each made by `make` when it is first spawned. `start` senders are
+    /// spawned now, clamped into the pool.
+    pub fn made(most: usize, make: impl FnMut() -> S + Send + 'static, start: usize) -> Pool<S> {
+        assert!(most > 0, "a pool needs at least one sender");
         let jobs = Arc::new(Jobs {
             waiting: Mutex::new((VecDeque::new(), false)),
             arrived: Condvar::new(),
         });
-        let (done_tx, done_rx) = sync_channel(senders.len() * 4);
-        let mut parked = senders;
-        // Spawned last first: the first sender is the first spawned.
-        parked.reverse();
+        let (done_tx, done_rx) = sync_channel(most * 4);
         let mut pool = Pool {
             jobs,
             done: done_rx,
             done_tx: Some(done_tx),
             handles: Vec::new(),
-            parked,
+            make: Box::new(make),
+            unspawned: most,
             lend: None,
             started: 0,
             outstanding: 0,
@@ -154,14 +169,17 @@ impl<S: Sender> Pool<S> {
         self.lend = Some(lend);
     }
 
-    /// Give one more sender its thread, if one is parked and, past those spawned at the start, `lend` allows it.
+    /// Make one more sender and give it its thread, if the pool has room for one and, past those spawned at the start,
+    /// `lend` allows it.
     fn spawn_one(&mut self) {
-        if self.parked.is_empty()
+        if self.unspawned == 0
             || (self.handles.len() >= self.started && self.lend.as_ref().is_some_and(|lend| !lend.take_sender()))
         {
             return;
         }
-        if let (Some(mut s), Some(done_tx)) = (self.parked.pop(), self.done_tx.clone()) {
+        if let Some(done_tx) = self.done_tx.clone() {
+            self.unspawned -= 1;
+            let mut s = (self.make)();
             let jobs = self.jobs.clone();
             self.handles.push(
                 crate::sync::spawn("smeltr-destination-sender", move || {
@@ -175,7 +193,7 @@ impl<S: Sender> Pool<S> {
                 .expect("spawn destination sender"),
             );
         }
-        if self.parked.is_empty() {
+        if self.unspawned == 0 {
             self.done_tx = None;
         }
     }

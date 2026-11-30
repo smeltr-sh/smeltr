@@ -134,7 +134,11 @@ fn holds_what_it_is_counted_at(destination: impl Fn(&str) -> String, row: impl F
         std::thread::sleep(Duration::from_millis(50));
     }
     let each = (kib("VmHWM:").saturating_sub(before) << 10) / SENDERS;
-    let counted = smeltr::worker::sender_bytes(destination);
+    // Each sender's own bytes, and its request's share of the copies that its rows' delivery unit takes with them.
+    let copies = d
+        .sending_cost()
+        .expect("a destination that sends requests counts their copies")(&rows);
+    let counted = smeltr::worker::sender_bytes(destination) + copies / SENDERS;
     println!("each sender held {} MiB, counted at {} MiB", each >> 20, counted >> 20);
     assert!(
         each <= counted,

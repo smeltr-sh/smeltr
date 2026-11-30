@@ -302,23 +302,28 @@ impl TickDriver {
     /// One turn of each half on this thread. Returns the number of records transform ran; `0` is an idle turn or a
     /// poison retry.
     pub fn tick(&mut self, max_rows: usize, max_bytes: usize, timeout: Duration) -> Result<usize, IoError> {
+        self.turn(max_rows, max_bytes, timeout).map(|(_, rows)| rows)
+    }
+
+    /// One turn of each half on this thread: what the reader's poll came to, and the number of records transform ran.
+    fn turn(&mut self, max_rows: usize, max_bytes: usize, timeout: Duration) -> Result<(Polled, usize), IoError> {
         let Built {
             reader,
             transform,
             acks,
             ..
         } = self.built();
-        reader.step(&transform.lanes[0].batches, acks, max_rows, max_bytes, timeout)?;
+        let polled = reader.step(&transform.lanes[0].batches, acks, max_rows, max_bytes, timeout)?;
         let stepped = transform.step(Duration::ZERO);
         // Even on failure: a block transform reported on its way out is the reason the source must stop.
         reader.apply(acks.drain());
         let rows = stepped?;
         reader.retire_and_commit()?;
-        Ok(rows)
+        Ok((polled, rows))
     }
 
-    /// Turns until a turn reads nothing with no batch outstanding: the source is drained and everything it read is
-    /// committed. Errs once [`SETTLE_WITHIN`] passes with no turn running a record. Returns the records transform ran.
+    /// Turns until a turn's poll reads nothing and no batch is outstanding: the source is drained and everything it read
+    /// is committed. A turn that runs no record proves nothing, since one that only waits on acknowledgments runs none. Errs once [`SETTLE_WITHIN`] passes with no turn running a record. Returns the records transform ran.
     pub fn drain(&mut self, max_rows: usize, max_bytes: usize, timeout: Duration) -> Result<usize, IoError> {
         let mut rows = 0;
         let mut failed = None;
@@ -328,9 +333,10 @@ impl TickDriver {
                 crate::harness::wait_for(
                     "a record to run or every batch to be committed",
                     SETTLE_WITHIN,
-                    || match self.tick(max_rows, max_bytes, timeout) {
-                        Ok(0) if !self.reader().commits.is_empty() => None,
-                        Ok(ran) => Some(ran),
+                    || match self.turn(max_rows, max_bytes, timeout) {
+                        Ok((Polled::Idle, 0)) if self.reader().commits.is_empty() => Some(0),
+                        Ok((_, 0)) => None,
+                        Ok((_, ran)) => Some(ran),
                         Err(e) => {
                             failed = Some(e);
                             Some(0)

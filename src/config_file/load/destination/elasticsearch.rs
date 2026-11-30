@@ -124,7 +124,7 @@ impl DestinationSpec for ElasticsearchDestinationDto {
             compression,
             in_flight,
             max_bulk_bytes,
-            buffer_bytes,
+            buffer_bytes: _,
             stall_after_secs: _,
             sniff,
             zone_attribute,
@@ -149,7 +149,7 @@ impl DestinationSpec for ElasticsearchDestinationDto {
                 BulkActionDto::Index => BulkAction::Index,
             },
             id_field: id_field.clone(),
-            in_flight: in_flight.start(affords(*buffer_bytes, max_bulk_bytes.0)),
+            in_flight: in_flight.0,
             max_bulk_bytes: max_bulk_bytes.0,
         })
     }

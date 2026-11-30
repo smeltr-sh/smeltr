@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use crate::core::id::SourceId;
 use crate::heartbeat::MAX_TEXT_LEN;
-use crate::io::{CommitMap, IoError, Source, SourceRecord, TopicPartition};
+use crate::io::{IoError, Source, SourceRecord};
 use crate::metrics::MetricsHandle;
 use crate::runtime::commit::CommitTracker;
 use crate::runtime::handoff::{Acks, BlockCause, Handed, Handoff, Report};
@@ -71,9 +71,11 @@ impl Reader {
     }
 
     /// Whether the outstanding batches stop the reader: past `max_in_flight` of them, and past the byte budget in what
-    /// they read or in what tracking them costs ([`TRACKED_BYTES`]).
+    /// they read or in what tracking them costs ([`TRACKED_BYTES`]). The done batches whose reads the source still
+    /// holds, waiting to commit behind an earlier one, count as outstanding. Otherwise, behind a batch that never
+    /// finishes, what the source holds would grow without bound.
     pub fn over_depth(&self) -> bool {
-        let depth = self.commits.depth();
+        let depth = self.commits.depth() + self.source.waiting();
         let budget = self.byte_budget;
         depth > self.max_in_flight && (self.commits.bytes() >= budget || depth * TRACKED_BYTES >= budget)
     }
@@ -260,7 +262,9 @@ impl Reader {
         self.full_since = None;
         let t = std::time::Instant::now();
         self.source.keep_headers((self.wants_headers)());
-        let records = match self.source.poll_batch(max_rows, max_bytes, timeout) {
+        // Claimed before the poll: the source keeps what this batch read under it.
+        let id = self.commits.next_id();
+        let records = match self.source.poll_batch(id, max_rows, max_bytes, timeout) {
             Ok(records) => {
                 self.poll_landed();
                 records
@@ -284,27 +288,15 @@ impl Reader {
             tracing::trace!(name: "polled", target: "pipelines", rows = 0, "a source polled and found nothing new");
             return Ok(Polled::Idle);
         }
-        // Tracked at poll time, in poll order: what makes the tracker's prefix rule a watermark.
-        let id = self.commits.next_id();
-        let mut tokens = CommitMap::new();
-        // Hashed once per run of records from one partition, not once per record.
-        for run in records.chunk_by(|a, b| a.partition == b.partition && Arc::ptr_eq(&a.topic, &b.topic)) {
-            let offset = run.iter().map(|r| r.offset).max().expect("a run holds a record");
-            tokens
-                .entry(TopicPartition::new(run[0].topic.clone(), run[0].partition))
-                .and_modify(|o| *o = (*o).max(offset))
-                .or_insert(offset);
-        }
         let bytes = records.iter().map(|r| r.read_size()).sum();
         tracing::trace!(
             name: "polled", target: "pipelines",
             batch = id,
             rows = records.len(),
             bytes,
-            partitions = tokens.len(),
             "a source polled a batch"
         );
-        self.commits.track(id, tokens, bytes);
+        self.commits.track(id, bytes);
         self.metrics.incr(
             "smeltr_rows_polled_total",
             &[("source", source_label.as_str())],
@@ -330,29 +322,25 @@ impl Reader {
         }
     }
 
-    /// Commit the longest run of batches, from the oldest, that every destination has finished with.
+    /// Hand every done batch back to its source, which commits what they read by its own rule.
     ///
     /// A refused commit is reported, never propagated: propagating it reaches the destination-block path, which answers
-    /// for the wrong side of the worker, and the tokens are already gone from the tracker. Safe because a commit is a
-    /// watermark and the next one covers what this one would have; a dead broker surfaces through `poll_batch`.
+    /// for the wrong side of the worker, and the batches are already gone from the tracker. Safe because a source that
+    /// can refuse commits in order, so its next commit covers what this one would have; a dead broker surfaces through
+    /// `poll_batch`.
     pub fn retire_and_commit(&mut self) -> Result<(), IoError> {
-        // Before anything retires, whoever calls: a batch read from a partition the group has since moved must not
-        // commit there, even if the partition has come back.
-        for revoked in self.source.take_revoked() {
-            self.commits.forget(&revoked);
-        }
-        let Some(retired) = self.commits.retire() else {
+        let done = self.commits.retire();
+        if done.is_empty() {
             return Ok(());
-        };
+        }
         let source_label = self.source_id.to_string();
         tracing::trace!(
             name: "committing", target: "pipelines",
             source = %self.subject,
-            batches = retired.batches,
-            partitions = retired.tokens.len(),
+            batches = done.len(),
             "every destination is done with these batches, so the source commits them"
         );
-        if let Err(e) = self.source.commit(&retired.tokens) {
+        if let Err(e) = self.source.commit(&done) {
             self.metrics
                 .incr("smeltr_commits_dropped_total", &[("source", source_label.as_str())], 1);
             if !self.commit_failing {
@@ -518,7 +506,7 @@ mod tests {
 
     use crate::core::id::SourceId;
     use crate::heartbeat::MAX_TEXT_LEN;
-    use crate::io::{CommitMap, IoError, Source, SourceRecord};
+    use crate::io::{BatchId, IoError, Source, SourceRecord};
     use crate::metrics::MetricsHandle;
     use crate::runtime::handoff::{BlockCause, Handoff, Report};
 
@@ -527,16 +515,53 @@ mod tests {
     /// A source that never has anything: enough of `Source` to build a bare `Reader`.
     struct NullSource;
     impl Source for NullSource {
-        fn poll_batch(&mut self, _: usize, _: usize, _: Duration) -> Result<Vec<SourceRecord>, IoError> {
+        fn poll_batch(
+            &mut self,
+            _batch: BatchId,
+            _: usize,
+            _: usize,
+            _: Duration,
+        ) -> Result<Vec<SourceRecord>, IoError> {
             Ok(Vec::new())
         }
-        fn commit(&mut self, _: &CommitMap) -> Result<(), IoError> {
+        fn commit(&mut self, _: &[BatchId]) -> Result<(), IoError> {
             Ok(())
         }
     }
 
     fn bare_reader(metrics: MetricsHandle) -> Reader {
         Reader::new(SourceId::new(7), Box::new(NullSource), MAX_IN_FLIGHT, metrics)
+    }
+
+    /// A test source that reads nothing and holds what `.0` done batches read, each waiting on an earlier one.
+    struct WaitingSource(usize);
+    impl Source for WaitingSource {
+        fn poll_batch(
+            &mut self,
+            _batch: BatchId,
+            _: usize,
+            _: usize,
+            _: Duration,
+        ) -> Result<Vec<SourceRecord>, IoError> {
+            Ok(Vec::new())
+        }
+        fn commit(&mut self, _: &[BatchId]) -> Result<(), IoError> {
+            Ok(())
+        }
+        fn waiting(&self) -> usize {
+            self.0
+        }
+    }
+
+    /// What a source still holds of done batches counts as outstanding: a batch that never finishes stops the reader
+    /// once the batches behind it pass the reader's depth, though the tracker holds none of them.
+    #[test]
+    fn what_a_source_holds_of_done_batches_counts_toward_the_readers_depth() {
+        let metrics = || MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "reader-7");
+        let reader =
+            |waiting| Reader::new(SourceId::new(7), Box::new(WaitingSource(waiting)), 2, metrics()).with_byte_budget(0);
+        assert!(!reader(2).over_depth(), "at its depth");
+        assert!(reader(3).over_depth(), "past its depth");
     }
 
     /// A source whose `connection_error` is fixed at construction (E4), to exercise `Reader::connection_error_fact`
@@ -546,10 +571,16 @@ mod tests {
         error: Option<String>,
     }
     impl Source for FlakySource {
-        fn poll_batch(&mut self, _: usize, _: usize, _: Duration) -> Result<Vec<SourceRecord>, IoError> {
+        fn poll_batch(
+            &mut self,
+            _batch: BatchId,
+            _: usize,
+            _: usize,
+            _: Duration,
+        ) -> Result<Vec<SourceRecord>, IoError> {
             Ok(Vec::new())
         }
-        fn commit(&mut self, _: &CommitMap) -> Result<(), IoError> {
+        fn commit(&mut self, _: &[BatchId]) -> Result<(), IoError> {
             Ok(())
         }
         fn connection_error(&self) -> Option<String> {
@@ -717,13 +748,19 @@ mod tests {
         down: bool,
     }
     impl Source for DownSource {
-        fn poll_batch(&mut self, _: usize, _: usize, _: Duration) -> Result<Vec<SourceRecord>, IoError> {
+        fn poll_batch(
+            &mut self,
+            _batch: BatchId,
+            _: usize,
+            _: usize,
+            _: Duration,
+        ) -> Result<Vec<SourceRecord>, IoError> {
             if self.down {
                 return Err(IoError::transient("broker unreachable"));
             }
             Ok(Vec::new())
         }
-        fn commit(&mut self, _: &CommitMap) -> Result<(), IoError> {
+        fn commit(&mut self, _: &[BatchId]) -> Result<(), IoError> {
             Ok(())
         }
     }
@@ -819,10 +856,16 @@ mod tests {
     /// A source that finishes three messages on every step, and reads nothing.
     struct FinishingSource;
     impl Source for FinishingSource {
-        fn poll_batch(&mut self, _: usize, _: usize, _: Duration) -> Result<Vec<SourceRecord>, IoError> {
+        fn poll_batch(
+            &mut self,
+            _batch: BatchId,
+            _: usize,
+            _: usize,
+            _: Duration,
+        ) -> Result<Vec<SourceRecord>, IoError> {
             Ok(Vec::new())
         }
-        fn commit(&mut self, _: &CommitMap) -> Result<(), IoError> {
+        fn commit(&mut self, _: &[BatchId]) -> Result<(), IoError> {
             Ok(())
         }
         fn counts_messages(&self) -> bool {

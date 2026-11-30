@@ -79,8 +79,8 @@ each commit, and whichever worker holds it next resumes from there.
 
 A receiver answers a request once it is in the inbox, so a sender never waits
 on a destination; a stop delivers what the inbox holds, and a crash loses
-it. Set to answer after delivery, it answers once commit has retired the
-request's last record, and a protocol whose answer is its acknowledgement
+it. Set to answer after delivery, it answers once every batch holding the
+request's records is done, and a protocol whose answer is its acknowledgement
 always does. A receiver counts everything it holds against one ceiling.
 
 ## Reader
@@ -96,11 +96,14 @@ of each delivery unit before handing it to egress, and egress tells the
 reader once it is acknowledged, on the same channel, so the reader never
 reads an acknowledgment before the delivery unit it answers. A delivery unit
 with records refused goes back to transform, which answers for them first.
-The tracker keeps batches in the order they were read and retires a prefix,
-so a batch that finishes early waits for its elders. A source commits by a
-watermark, by acknowledging each record, or not at all. With no commit, a
-record the worker holds is the only copy, so at-least-once ends at the
-source's edge.
+A done batch goes back to its source by its id, and the source commits what
+the batch read by its own rule. Kafka, API and SQL sources commit in order,
+so a batch that finishes early waits for its elders. An object source and a
+receiver that answers after delivery settle each object or request on its
+own, once every batch holding its records is done. Smeltr's own logs and
+metrics, and a receiver that answers on receipt, commit nothing. With no
+commit, a record the worker holds is the only copy, so at-least-once ends at
+the source's edge.
 
 ## Transform
 

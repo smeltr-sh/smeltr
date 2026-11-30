@@ -271,18 +271,15 @@ pub(crate) fn open(
     let credentials = super::http::credential_headers("prometheus destination", &c.credentials, secrets)?;
     let config = super::http::agent_config(d.tls.as_ref(), secrets)?;
     let protocol = RemoteWrite::new(c).with_unwritten(Unwritten::new(metrics.clone(), d.id, &d.name));
-    let make = || transport(c, &credentials, &config);
+    let made = c.clone();
+    let make = move || transport(&made, &credentials, &config);
     Ok(Box::new(
         super::http::HttpDestinationBuilder::new(protocol)
             .with_subject(&d.name)
             .with_metrics(metrics, d.id)
             .with_max_request_bytes(c.max_request_bytes)
             .with_stall_after(d.stall_after)
-            .with_senders_from(
-                make,
-                crate::io::settings::max_in_flight(d.buffer_bytes, c.max_request_bytes),
-                c.in_flight,
-            ),
+            .with_senders_from(make, c.in_flight),
     ))
 }
 
@@ -1128,10 +1125,10 @@ fn runs(mut entries: Vec<Entry>) -> Vec<TimeSeries> {
 }
 
 impl RemoteWrite {
-    /// `gathered` as a 1.0 `WriteRequest`: each run of each series a `TimeSeries`, its labels as its payload holds
-    /// them, and each family's metadata once, a record's of metadata alone over a point's.
-    fn v1(&self, gathered: Gathered) -> Vec<u8> {
-        let mut request = Vec::new();
+    /// `gathered` as a 1.0 `WriteRequest`, written into `request`. Each run of a series is a `TimeSeries`, its labels
+    /// as its payload holds them. Each family's metadata is written once, and a record of metadata alone supplies it
+    /// before a point does.
+    fn v1(&self, gathered: Gathered, mut request: Vec<u8>) -> Vec<u8> {
         for (labels, entries) in gathered.series {
             for run in runs(entries) {
                 // A message's fields may come in any order and in parts, so its labels go ahead of the rest.
@@ -1156,9 +1153,9 @@ impl RemoteWrite {
         request
     }
 
-    /// `gathered` as a 2.0 request, its strings each once in its table, and each series carrying its family's
-    /// metadata where this destination knows it, the request's own the latest.
-    fn v2(&self, gathered: Gathered) -> Vec<u8> {
+    /// `gathered` as a 2.0 request, written into `request`, its strings each once in its table. Each series carries its
+    /// family's metadata where this destination knows it, and metadata the request holds wins over what it remembers.
+    fn v2(&self, gathered: Gathered, mut request: Vec<u8>) -> Vec<u8> {
         let mut families = self.families.lock();
         // The request's own metadata goes whatever the remembered families' bounds evict.
         let mut own: HashMap<&str, &MetricMetadata> = HashMap::new();
@@ -1168,7 +1165,6 @@ impl RemoteWrite {
         }
         let known = |family: &str| own.get(family).copied().or_else(|| families.by_name.get(family));
         let mut symbols = Symbols::default();
-        let mut request = Vec::new();
         for (labels, entries) in gathered.series {
             let labels = Labels::decode(labels).expect("labels this destination encoded").labels;
             let metadata = (labels.iter())
@@ -1300,6 +1296,8 @@ impl Symbols {
 impl Protocol for RemoteWrite {
     type Item = Item;
 
+    const COPIES: usize = 4;
+
     fn name(&self) -> &'static str {
         "prometheus"
     }
@@ -1324,9 +1322,11 @@ impl Protocol for RemoteWrite {
 
     fn body(&self, items: &[Item]) -> Vec<u8> {
         let gathered = self.gather(items);
+        // Sized once, not grown by doubling, which at each step holds the old buffer and one twice its size.
+        let request = Vec::with_capacity(items.iter().map(|item| item.size).sum());
         let request = match self.version {
-            RemoteWriteVersion::V1 => self.v1(gathered),
-            RemoteWriteVersion::V2 => self.v2(gathered),
+            RemoteWriteVersion::V1 => self.v1(gathered, request),
+            RemoteWriteVersion::V2 => self.v2(gathered, request),
         };
         snap::raw::Encoder::new()
             .compress_vec(&request)
@@ -2334,6 +2334,34 @@ mod tests {
             .collect();
         assert_eq!(families, [("x", "first"), ("y", "")]);
         assert_eq!(request.timeseries.len(), 1);
+    }
+
+    /// A delivery unit takes its requests' copies with its rows: each point's place beside its bytes, once per copy.
+    #[test]
+    fn a_delivery_unit_takes_its_requests_copies_of_each_point() {
+        let row = OwnedRecord {
+            value: read(&format!(r#"{{{T},"name":"m","value":1,"attributes":{{"l":"v"}}}}"#))
+                .unwrap()
+                .encode_to_vec(),
+            payload: Payload::RemoteWrite,
+            ..OwnedRecord::default()
+        };
+        let held = protocol().held(&row);
+        assert_eq!(
+            held,
+            protocol().size(&protocol().item(&row).unwrap(), None),
+            "what it adds to a request"
+        );
+        assert!(
+            held > 4 * row.value.len(),
+            "a small sample holds more than its {} bytes",
+            row.value.len()
+        );
+        let config = ureq::Agent::config_builder().proxy(None).build();
+        let make = || HttpTransport::new("http://unused.invalid", "application/x-protobuf", Vec::new(), &config);
+        let d = crate::io::http::HttpDestinationBuilder::new(protocol()).with_senders(vec![make()], 1);
+        let cost = crate::io::Destination::sending_cost(&d).expect("a destination that sends requests");
+        assert_eq!(cost(&[row.clone(), row]), 2 * RemoteWrite::COPIES * held);
     }
 
     #[test]

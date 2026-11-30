@@ -78,7 +78,8 @@ pub(crate) fn open(
 ) -> Result<Box<dyn super::Destination>, IoError> {
     let credentials = super::http::credential_headers("http destination", &c.credentials, secrets)?;
     let config = super::http::agent_config(d.tls.as_ref(), secrets)?;
-    let make = || transport(c, &credentials, &config);
+    let made = c.clone();
+    let make = move || transport(&made, &credentials, &config);
     Ok(Box::new(destination(c, d, make, "http", metrics)))
 }
 
@@ -95,7 +96,8 @@ pub(crate) fn open_log_analytics(
         &c.sign_in, resource, secrets, what,
     )?)));
     let config = super::http::agent_config(d.tls.as_ref(), secrets)?;
-    let make = || transport(&c.http, &[], &config).signed_in(sign_in.clone());
+    let made = c.http.clone();
+    let make = move || transport(&made, &[], &config).signed_in(sign_in.clone());
     Ok(Box::new(destination(&c.http, d, make, "logAnalytics", metrics)))
 }
 
@@ -104,7 +106,7 @@ pub(crate) fn open_log_analytics(
 fn destination(
     config: &HttpDestinationConfig,
     d: &DestinationConfig,
-    make: impl Fn() -> HttpTransport,
+    make: impl FnMut() -> HttpTransport + Send + 'static,
     name: &'static str,
     metrics: crate::metrics::MetricsHandle,
 ) -> HttpDestination<Post, HttpTransport> {
@@ -116,7 +118,7 @@ pub(crate) fn destination_of<P: Protocol>(
     protocol: P,
     config: &HttpDestinationConfig,
     d: &DestinationConfig,
-    make: impl Fn() -> HttpTransport,
+    make: impl FnMut() -> HttpTransport + Send + 'static,
     metrics: crate::metrics::MetricsHandle,
 ) -> HttpDestination<P, HttpTransport> {
     HttpDestinationBuilder::new(protocol)
@@ -124,11 +126,7 @@ pub(crate) fn destination_of<P: Protocol>(
         .with_metrics(metrics, d.id)
         .with_max_request_bytes(config.max_request_bytes)
         .with_stall_after(d.stall_after)
-        .with_senders_from(
-            make,
-            crate::io::settings::max_in_flight(d.buffer_bytes, config.max_request_bytes),
-            config.in_flight,
-        )
+        .with_senders_from(make, config.in_flight)
 }
 
 /// A transport to `config.url`, carrying its committed headers and `credentials`, each a header's name and its
@@ -183,6 +181,8 @@ fn content_type(config: &HttpDestinationConfig) -> &'static str {
 
 impl Protocol for Post {
     type Item = Item;
+
+    const COPIES: usize = 3;
 
     fn name(&self) -> &'static str {
         self.name

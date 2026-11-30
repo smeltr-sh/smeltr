@@ -108,7 +108,7 @@ impl DestinationSpec for OtlpDestinationDto {
             tls: _,
             in_flight,
             max_request_bytes,
-            buffer_bytes,
+            buffer_bytes: _,
             stall_after_secs: _,
         } = self;
         DestinationKind::Otlp(OtlpDestinationConfig {
@@ -116,7 +116,7 @@ impl DestinationSpec for OtlpDestinationDto {
                 gzip: compression.gzip(),
                 headers: headers.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
                 credentials: credentials.iter().map(|(k, r)| (k.clone(), to_secret_ref(r))).collect(),
-                ..to_http_core(address.to_address(), in_flight, max_request_bytes.0, *buffer_bytes)
+                ..to_http_core(address.to_address(), in_flight, max_request_bytes.0)
             },
             signal: *signal,
         })

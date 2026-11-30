@@ -13,6 +13,7 @@
 //! Point it at `POSTGRES_TEST_HOST`, `MYSQL_TEST_HOST` and `MARIADB_TEST_HOST`. Under `SMELTR_LIVE_TESTS=required` a
 //! missing one fails rather than skips.
 
+use crate::harness::fake;
 use crate::harness::fuzz::{self, Coverage, Rng};
 use crate::live;
 
@@ -29,7 +30,7 @@ use smeltr::io::settings::SecretRef;
 use smeltr::io::sql::{Dialect, Query};
 use smeltr::io::sql_source::{Encrypted, Mode, Position, SqlSource, SqlSourceConfig, Start};
 use smeltr::io::values::Value;
-use smeltr::io::{CommitMap, Progress, Source, SourceRecord, TopicPartition};
+use smeltr::io::{BatchId, Progress, Source};
 use smeltr::plan::fields::SourceMeta;
 
 const OWNER: &str = "smeltr";
@@ -318,7 +319,8 @@ struct Run<'a> {
     latest: i64,
     /// Row versions written with each value of the position's first column, by one statement or many.
     sharing: HashMap<String, usize>,
-    handed: Vec<SourceRecord>,
+    /// Batches handed out and not yet done, oldest first.
+    handed: Vec<BatchId>,
     delivered: Vec<(i64, i64)>,
     kept: Progress,
     restarted: bool,
@@ -395,46 +397,44 @@ impl Run<'_> {
     }
 
     fn poll(&mut self, max_rows: usize) -> Result<usize, String> {
-        let records = self
-            .source
-            .poll_batch(
-                max_rows,
-                usize::MAX,
-                match self.blocked {
-                    true => Duration::from_millis(1),
-                    false => Duration::from_secs(5),
-                },
-            )
-            .map_err(|e| format!("a poll: {e:?}"))?;
+        let records = fake::poll(
+            self.source.as_mut(),
+            max_rows,
+            usize::MAX,
+            match self.blocked {
+                true => Duration::from_millis(1),
+                false => Duration::from_secs(5),
+            },
+        )
+        .map_err(|e| format!("a poll: {e:?}"))?;
         if let Some(why) = self.source.connection_error() {
             return Err(format!("a poll failed: {why}"));
         }
         if records.len() > max_rows {
             return Err(format!("{} records past max_rows {max_rows}", records.len()));
         }
-        for r in &records {
+        for r in records.iter() {
             let object = self.meta.record_object(r);
             let at = |f: &str| object[f].as_i64().unwrap_or_else(|| panic!("{f} in {object:?}"));
             self.delivered.push((at("id"), at("ver")));
         }
         let n = records.len();
-        self.handed.extend(records);
+        self.handed.extend(records.ids);
         // The leader takes progress with every heartbeat, so it sees where a source starting now began.
         self.keep();
         Ok(n)
     }
 
-    fn commit_where(&mut self, done: impl Fn(&SourceRecord) -> bool) {
-        let mut offsets = CommitMap::new();
-        for r in self.handed.iter().filter(|r| done(r)) {
-            let at = offsets
-                .entry(TopicPartition::new(r.topic.clone(), r.partition))
-                .or_insert(r.offset);
-            *at = (*at).max(r.offset);
-        }
-        self.handed.retain(|r| !done(r));
-        self.source.commit(&offsets).expect("committed");
+    /// Marks `done` done.
+    fn commit_batches(&mut self, done: &[BatchId]) {
+        self.source.commit(done).expect("committed");
         self.keep();
+    }
+
+    /// Marks every batch handed out done.
+    fn commit_all(&mut self) {
+        let done = std::mem::take(&mut self.handed);
+        self.commit_batches(&done);
     }
 
     /// Folds what the source kept into what the leader holds, as the leader does.
@@ -485,7 +485,7 @@ impl Run<'_> {
         let mut quiet = 0;
         for _ in 0..10_000 {
             let n = self.poll(100_000)?;
-            self.commit_where(|_| true);
+            self.commit_all();
             quiet = if n == 0 { quiet + 1 } else { 0 };
             if quiet == 3 {
                 return Ok(());
@@ -562,11 +562,11 @@ fn seed(server: &mut dyn Server, seed: u64, coverage: &mut Coverage) -> Result<(
                 let Some(pick) = run.rng.index(run.handed.len()) else {
                     continue;
                 };
-                let (partition, offset) = (run.handed[pick].partition, run.handed[pick].offset);
-                if run.handed.iter().any(|r| r.partition == partition && r.offset > offset) {
-                    run.coverage.reach("a hand-out committed in part");
+                if pick > 0 {
+                    run.coverage.reach("a batch done before one handed out earlier");
                 }
-                run.commit_where(|r| r.partition == partition && r.offset <= offset);
+                let done = run.handed.remove(pick);
+                run.commit_batches(&[done]);
             }
             9 => {
                 run.coverage.reach("block");
@@ -608,7 +608,7 @@ fn check(run: &mut Run<'_>) -> Result<(), String> {
                 Err(why) if table.len() > batch && why.contains("reads at most") => return Ok(()),
                 Err(why) => return Err(why),
             }
-            run.commit_where(|_| true);
+            run.commit_all();
             last = run.delivered[from..].to_vec();
         }
         last.sort();
@@ -681,7 +681,7 @@ fn options() -> Coverage {
         ":last filter",
         "a row deleted",
         "a row updated",
-        "a hand-out committed in part",
+        "a batch done before one handed out earlier",
         "a deletion kept",
         "block",
         "restart",

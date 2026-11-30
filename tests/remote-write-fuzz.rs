@@ -24,7 +24,7 @@ use smeltr::io::otlp::Cell;
 use smeltr::io::prometheus::{self, Samples, Version};
 use smeltr::io::remote_write::{RemoteWrite, transport};
 use smeltr::io::secrets::HeldSecrets;
-use smeltr::io::settings::{Address, DestinationKind, PrometheusDestinationConfig, RemoteWriteVersion, max_in_flight};
+use smeltr::io::settings::{Address, DestinationKind, PrometheusDestinationConfig, RemoteWriteVersion};
 use smeltr::io::{IoError, OwnedRecord, Rejection};
 use smeltr::plan::config::Payload;
 
@@ -463,17 +463,14 @@ fn settle(json: &str, secrets: &HeldSecrets, taken: Option<&Taken>) -> Result<Re
     // Built as a worker builds it, though never asked to connect: the bundle's host is no store.
     let _ = transport(c, &credentials, &agent);
     let sent = Sent::default();
-    let store = || Lands {
-        sent: Arc::clone(&sent),
+    let landed = Arc::clone(&sent);
+    let store = move || Lands {
+        sent: Arc::clone(&landed),
     };
     let mut d = HttpDestinationBuilder::new(RemoteWrite::new(c))
         .with_max_request_bytes(c.max_request_bytes)
         .with_stall_after(destination.stall_after)
-        .with_senders_from(
-            store,
-            max_in_flight(destination.buffer_bytes, c.max_request_bytes),
-            c.in_flight,
-        );
+        .with_senders_from(store, c.in_flight);
     let sample = br#"{"time":"2026-10-11T18:00:00Z","name":"up","value":1,"attributes":{"job":"api"}}"#;
     let refused = deliver(&mut d, vec![row(sample.to_vec())]).map_err(|e| format!("delivering a sample: {e}"))?;
     if !refused.is_empty() {

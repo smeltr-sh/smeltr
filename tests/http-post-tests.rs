@@ -500,3 +500,26 @@ fn a_credential_holding_a_line_break_is_refused_when_built() {
     );
     assert!(!e.message.contains("k-123"), "{}", e.message);
 }
+
+/// A delivery unit takes its requests' copies of each row at what the row adds to a request: text in a JSON array is
+/// escaped, so a row of control characters adds six times its bytes and three more.
+#[test]
+fn a_delivery_unit_takes_each_rows_copies_at_what_it_adds_to_a_request() {
+    let mut c = config("http://unused", RequestBody::JsonArray);
+    c.payload = Payload::Text {
+        field: "message".into(),
+    };
+    let (t, _) = scripted(&[]);
+    let d = HttpDestinationBuilder::new(Post::new(&c)).with_senders(vec![t], 1);
+    let text = OwnedRecord {
+        value: vec![1; 10],
+        payload: c.payload.clone(),
+        ..OwnedRecord::default()
+    };
+    let cost = d
+        .sending_cost()
+        .expect("a destination that sends requests counts their copies");
+    // Each byte as `\u0001`, the quotes around them, and the separator.
+    let adds = 6 * 10 + 2 + 1;
+    assert_eq!(cost(&[text]), <Post as smeltr::io::http::Protocol>::COPIES * adds);
+}

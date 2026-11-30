@@ -164,9 +164,20 @@ pub fn percent_encode(value: &str) -> String {
 }
 
 /// What a service's requests and answers look like. `Clone` because every pool sender holds its own.
-pub trait Protocol: Clone + Send + 'static {
+pub trait Protocol: Clone + Send + Sync + 'static {
     /// What one row becomes, kept until the service confirms it: a retry is rebuilt from the items that failed.
     type Item: Clone + Send + 'static;
+
+    /// How many copies of its rows a request holds while it is in flight, each up to what the rows add to it: the
+    /// items a retry is built from, the body made of them, and what the body becomes on the way, compressed or framed.
+    /// `tests/sender-memory-tests.rs` measures it.
+    const COPIES: usize;
+
+    /// What `row` adds to a request that holds it alone: the size of its item. A row the service could never take adds
+    /// nothing.
+    fn held(&self, row: &OwnedRecord) -> usize {
+        self.item(row).map_or(0, |item| self.size(&item, None))
+    }
 
     /// Names the service in errors and refusals.
     fn name(&self) -> &'static str;
@@ -309,31 +320,51 @@ impl<P: Protocol> HttpDestinationBuilder<P> {
         self
     }
 
-    /// [`HttpDestinationBuilder::with_senders`] with `n` senders, each `make()`'s.
-    pub fn with_senders_from<T: Transport>(
+    /// The destination, delivering through up to `io::settings::MAX_SENDERS` senders, each over a transport `make`
+    /// makes when the sender is first spawned. `start` is where the loop begins.
+    pub fn with_senders_from<T: Transport + 'static>(
         self,
-        make: impl Fn() -> T,
-        n: usize,
+        make: impl FnMut() -> T + Send + 'static,
         start: usize,
     ) -> HttpDestination<P, T> {
-        self.with_senders((0..n).map(|_| make()).collect(), start)
+        self.with_senders_made(crate::io::settings::MAX_SENDERS, make, start)
     }
 
     /// The destination, delivering through `senders`, at least one. One connection per sender, so `senders.len()`
     /// is the most that can ever be outstanding; `start` is where the loop begins.
-    pub fn with_senders<T: Transport>(self, senders: Vec<T>, start: usize) -> HttpDestination<P, T> {
-        let pool = Pool::new(
-            senders
-                .into_iter()
-                .map(|transport| HttpSender {
-                    protocol: self.protocol.clone(),
-                    transport,
-                    stall_after: self.stall_after,
-                    throttle: self.throttle.clone(),
-                    subject: self.subject.clone(),
-                    said: self.said.clone(),
-                })
-                .collect(),
+    pub fn with_senders<T: Transport + 'static>(self, senders: Vec<T>, start: usize) -> HttpDestination<P, T> {
+        let most = senders.len();
+        let mut senders = senders.into_iter();
+        self.with_senders_made(
+            most,
+            move || senders.next().expect("no more are made than there are senders"),
+            start,
+        )
+    }
+
+    fn with_senders_made<T: Transport + 'static>(
+        self,
+        most: usize,
+        mut make: impl FnMut() -> T + Send + 'static,
+        start: usize,
+    ) -> HttpDestination<P, T> {
+        let (protocol, stall_after, throttle, subject, said) = (
+            self.protocol.clone(),
+            self.stall_after,
+            self.throttle.clone(),
+            self.subject.clone(),
+            self.said.clone(),
+        );
+        let pool = Pool::made(
+            most,
+            move || HttpSender {
+                protocol: protocol.clone(),
+                transport: make(),
+                stall_after,
+                throttle: throttle.clone(),
+                subject: subject.clone(),
+                said: said.clone(),
+            },
             start,
         );
         HttpDestination {
@@ -654,6 +685,14 @@ impl<P: Protocol, T: Transport> Destination for HttpDestination<P, T> {
 
     fn lend(&mut self, lender: std::sync::Arc<dyn crate::io::Lender>) {
         self.pool.lend_senders(lender);
+    }
+
+    /// The copies a request makes of its rows.
+    fn sending_cost(&self) -> Option<crate::io::SendingCost> {
+        let protocol = self.protocol.clone();
+        Some(Arc::new(move |rows: &[OwnedRecord]| {
+            P::COPIES * rows.iter().map(|row| protocol.held(row)).sum::<usize>()
+        }))
     }
 
     fn poll_completions(&mut self) -> Result<Vec<BatchCompletion>, IoError> {

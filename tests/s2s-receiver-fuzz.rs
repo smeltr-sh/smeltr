@@ -25,6 +25,7 @@ use smeltr::io::{Source, SourceFields, SourceRecord};
 use smeltr::plan::fields::SourceMeta;
 
 use crate::harness::docker::{Container, Hook, Scratch, share};
+use crate::harness::fake;
 use crate::harness::fuzz::{self, Coverage, Rng};
 use crate::harness::receiver::{self, Pki, Presents, Tls, commit};
 use crate::harness::sender::{self, Speaks};
@@ -2670,7 +2671,7 @@ fn live_universal_forwarders_send_random_outputs_as_an_indexer_breaks_them() {
     let mut received: Vec<Vec<(Vec<u8>, SourceFields)>> = plans.iter().map(|_| Vec::new()).collect();
     let mut take_all = |received: &mut Vec<Vec<(Vec<u8>, SourceFields)>>| {
         for (source, received) in receivers.iter_mut().zip(received.iter_mut()) {
-            let batch = source.poll_batch(10_000, 1 << 26, Duration::from_millis(10)).unwrap();
+            let batch = fake::poll(source.as_mut(), 10_000, 1 << 26, Duration::from_millis(10)).unwrap();
             commit(source, &batch);
             let fields = SourceMeta::S2S_RECEIVER.objects(&batch, Some("s2s"));
             received.extend(batch.iter().map(|r| r.bytes().unwrap().to_vec()).zip(fields));

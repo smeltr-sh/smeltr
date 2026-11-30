@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::format::json::write_json_string;
-use crate::io::{CommitMap, IoError, Source, SourceRecord};
+use crate::io::{BatchId, IoError, Source, SourceRecord};
 
 /// A metric name plus its label set. Labels are structural -- pipeline, function, route, source, destination, thread --
 /// never row data, so the key count is bounded by the topology.
@@ -95,7 +95,11 @@ pub type Cursor = HashMap<MetricKey, MetricValue>;
 /// has landed, so a failed delivery there loses nothing; a metrics source's own cursor moves on the read.
 #[derive(Default)]
 pub struct Metrics {
-    values: Mutex<HashMap<MetricKey, MetricValue>>,
+    /// What is written straight to the registry, under no thread.
+    values: Values,
+    /// What each thread writes through its [`MetricsHandle`], by thread name. A thread writes only its own values, so
+    /// no writer waits on another thread's writes; a reader locks each in turn.
+    threads: Mutex<HashMap<Arc<str>, Arc<Values>>>,
     /// The named cursors, each moved only once its delivery has landed.
     cursors: Mutex<HashMap<String, Cursor>>,
     /// What another process of this worker recorded and sent here ([`Metrics::mirror`]). A metrics source and the
@@ -109,77 +113,56 @@ impl Metrics {
         Metrics::default()
     }
 
-    /// Add `delta` to `name{labels}`. A no-op on a name already used as a `Gauge`: mixing kinds is a caller bug, and it
-    /// degrades rather than aborts. A `delta` of 0 returns before the lock, since hot paths make it per batch for every
-    /// idle route; [`Metrics::start`] is what starts a series at 0.
+    /// Writes to the registry's own values, as [`Values::incr`] does.
     pub fn incr(&self, name: &'static str, labels: &[(&'static str, &str)], delta: u64) {
-        if delta == 0 {
-            return;
-        }
-        let key = MetricKey::new(name, labels);
-        let mut values = self.values.lock();
-        match values.entry(key).or_insert(MetricValue::Counter(0)) {
-            MetricValue::Counter(v) => *v += delta,
-            MetricValue::FloatCounter(_) | MetricValue::Gauge(_) => {}
-        }
+        self.values.incr(name, labels, delta);
     }
 
-    /// Raise counter `name{labels}` to `total`, a count something else keeps for the life of this process. A total
-    /// below what it holds changes nothing, so the counter never falls. A no-op on a name already used as another
-    /// kind.
     pub(crate) fn count_to(&self, name: &'static str, labels: &[(&'static str, &str)], total: u64) {
-        let key = MetricKey::new(name, labels);
-        let mut values = self.values.lock();
-        if let MetricValue::Counter(held) = values.entry(key).or_insert(MetricValue::Counter(0)) {
-            *held = (*held).max(total);
-        }
+        self.values.count_to(name, labels, total);
     }
 
-    /// Add `seconds` to `name{labels}`, as [`Metrics::incr`] adds a whole number. A no-op on a name already used as
-    /// another kind.
-    fn incr_seconds(&self, name: &'static str, labels: &[(&'static str, &str)], seconds: f64) {
-        if seconds == 0.0 {
-            return;
-        }
-        let key = MetricKey::new(name, labels);
-        let mut values = self.values.lock();
-        match values.entry(key).or_insert(MetricValue::FloatCounter(0.0)) {
-            MetricValue::FloatCounter(v) => *v += seconds,
-            MetricValue::Counter(_) | MetricValue::Gauge(_) => {}
-        }
-    }
-
-    /// Start counter `name{labels}` at 0 if nothing has written it, so it reports 0 rather than nothing until it first
-    /// moves. Once, where the series is known to exist: a thread's start, not its hot path.
-    fn start(&self, name: &'static str, labels: &[(&'static str, &str)]) {
-        let key = MetricKey::new(name, labels);
-        self.values.lock().entry(key).or_insert(MetricValue::Counter(0));
-    }
-
-    /// Set `name{labels}` to `value`, overwriting whatever was there.
     pub(crate) fn gauge(&self, name: &'static str, labels: &[(&'static str, &str)], value: f64) {
-        let key = MetricKey::new(name, labels);
-        self.values.lock().insert(key, MetricValue::Gauge(value));
+        self.values.gauge(name, labels, value);
+    }
+
+    #[cfg(test)]
+    fn incr_seconds(&self, name: &'static str, labels: &[(&'static str, &str)], seconds: f64) {
+        self.values.incr_seconds(name, labels, seconds);
+    }
+
+    #[cfg(test)]
+    fn start(&self, name: &'static str, labels: &[(&'static str, &str)]) {
+        self.values.start(name, labels);
+    }
+
+    /// The values `thread` writes: its first handle makes them, empty.
+    fn of_thread(&self, thread: &Arc<str>) -> Arc<Values> {
+        self.threads.lock().entry(thread.clone()).or_default().clone()
+    }
+
+    /// The current value of every series: each thread's and the registry's own. A series is in one map only, since
+    /// every series a thread writes carries its `thread` label.
+    fn read(&self) -> HashMap<MetricKey, MetricValue> {
+        let mut out = self.values.0.lock().clone();
+        for values in self.threads.lock().values() {
+            out.extend(values.0.lock().iter().map(|(key, value)| (key.clone(), *value)));
+        }
+        out
     }
 
     /// Every current sample, cursors untouched.
     pub fn snapshot(&self) -> Vec<MetricSample> {
-        self.values
-            .lock()
-            .iter()
-            .map(|(key, value)| MetricSample {
-                key: key.clone(),
-                value: *value,
-            })
+        (self.read().into_iter())
+            .map(|(key, value)| MetricSample { key, value })
             .collect()
     }
 
     /// Every counter's increase since `subscriber` last committed, plus every gauge's current value. The cursor moves
     /// only in [`Metrics::commit_delta`], once the samples have landed somewhere.
     pub fn peek_delta(&self, subscriber: &str) -> Vec<MetricSample> {
-        let values = self.values.lock();
-        let cursors = self.cursors.lock();
-        delta(&values, cursors.get(subscriber))
+        let values = self.read();
+        delta(&values, self.cursors.lock().get(subscriber))
     }
 
     /// Advance `subscriber`'s cursor past `delivered`. Anything not named stays owed.
@@ -209,16 +192,17 @@ impl Metrics {
                 .iter()
                 .any(|(k, v)| *k == THREAD_LABEL && !live.contains(v.as_str()))
         };
-
-        // One lock order everywhere: values, then cursors.
-        let mut values = self.values.lock();
-        let mut cursors = self.cursors.lock();
-        let before = values.len();
-        values.retain(|key, _| !orphan(key));
-        for seen in cursors.values_mut() {
+        let mut gone = 0;
+        for values in std::iter::once(&self.values).chain(self.threads.lock().values().map(|v| &**v)) {
+            let mut values = values.0.lock();
+            let before = values.len();
+            values.retain(|key, _| !orphan(key));
+            gone += before - values.len();
+        }
+        for seen in self.cursors.lock().values_mut() {
             seen.retain(|key, _| !orphan(key));
         }
-        before - values.len()
+        gone
     }
 
     /// Fold in samples another process read out of its own registry: a counter's increase adds, a gauge replaces.
@@ -259,9 +243,68 @@ impl Metrics {
     /// (`MetricsSource`). The cursor is the caller's alone, so no other subscriber moves it between the read and the
     /// move.
     pub fn take_delta(&self, cursor: &mut Cursor) -> Vec<MetricSample> {
-        let out = delta(&self.values.lock(), Some(cursor));
+        let out = delta(&self.read(), Some(cursor));
         advance(cursor, &out);
         out
+    }
+}
+
+/// One map of series, behind its own lock: the registry's own, or one thread's.
+#[derive(Default)]
+struct Values(Mutex<HashMap<MetricKey, MetricValue>>);
+
+impl Values {
+    /// Add `delta` to `name{labels}`. A no-op on a name already used as a `Gauge`: mixing kinds is a caller bug, and it
+    /// degrades rather than aborts. A `delta` of 0 returns before the lock, since hot paths make it per batch for every
+    /// idle route; [`Values::start`] is what starts a series at 0.
+    fn incr(&self, name: &'static str, labels: &[(&'static str, &str)], delta: u64) {
+        if delta == 0 {
+            return;
+        }
+        let key = MetricKey::new(name, labels);
+        let mut values = self.0.lock();
+        match values.entry(key).or_insert(MetricValue::Counter(0)) {
+            MetricValue::Counter(v) => *v += delta,
+            MetricValue::FloatCounter(_) | MetricValue::Gauge(_) => {}
+        }
+    }
+
+    /// Raise counter `name{labels}` to `total`, a count something else keeps for the life of this process. A total
+    /// below what it holds changes nothing, so the counter never falls. A no-op on a name already used as another
+    /// kind.
+    fn count_to(&self, name: &'static str, labels: &[(&'static str, &str)], total: u64) {
+        let key = MetricKey::new(name, labels);
+        let mut values = self.0.lock();
+        if let MetricValue::Counter(held) = values.entry(key).or_insert(MetricValue::Counter(0)) {
+            *held = (*held).max(total);
+        }
+    }
+
+    /// Add `seconds` to `name{labels}`, as [`Values::incr`] adds a whole number. A no-op on a name already used as
+    /// another kind.
+    fn incr_seconds(&self, name: &'static str, labels: &[(&'static str, &str)], seconds: f64) {
+        if seconds == 0.0 {
+            return;
+        }
+        let key = MetricKey::new(name, labels);
+        let mut values = self.0.lock();
+        match values.entry(key).or_insert(MetricValue::FloatCounter(0.0)) {
+            MetricValue::FloatCounter(v) => *v += seconds,
+            MetricValue::Counter(_) | MetricValue::Gauge(_) => {}
+        }
+    }
+
+    /// Start counter `name{labels}` at 0 if nothing has written it, so it reports 0 rather than nothing until it first
+    /// moves. Once, where the series is known to exist: a thread's start, not its hot path.
+    fn start(&self, name: &'static str, labels: &[(&'static str, &str)]) {
+        let key = MetricKey::new(name, labels);
+        self.0.lock().entry(key).or_insert(MetricValue::Counter(0));
+    }
+
+    /// Set `name{labels}` to `value`, overwriting whatever was there.
+    fn gauge(&self, name: &'static str, labels: &[(&'static str, &str)], value: f64) {
+        let key = MetricKey::new(name, labels);
+        self.0.lock().insert(key, MetricValue::Gauge(value));
     }
 }
 
@@ -314,13 +357,17 @@ fn advance(seen: &mut Cursor, delivered: &[MetricSample]) {
 pub struct MetricsHandle {
     registry: Arc<Metrics>,
     thread: Arc<str>,
+    /// What this thread writes, its own map in `registry`.
+    values: Arc<Values>,
 }
 
 impl MetricsHandle {
     pub fn new(registry: Arc<Metrics>, thread: impl AsRef<str>) -> MetricsHandle {
+        let thread: Arc<str> = Arc::from(thread.as_ref());
         MetricsHandle {
+            values: registry.of_thread(&thread),
             registry,
-            thread: Arc::from(thread.as_ref()),
+            thread,
         }
     }
 
@@ -329,19 +376,19 @@ impl MetricsHandle {
     }
 
     pub(crate) fn incr(&self, name: &'static str, labels: &[(&'static str, &str)], delta: u64) {
-        self.registry.incr(name, &self.with_thread(labels), delta);
+        self.values.incr(name, &self.with_thread(labels), delta);
     }
 
     pub(crate) fn start(&self, name: &'static str, labels: &[(&'static str, &str)]) {
-        self.registry.start(name, &self.with_thread(labels));
+        self.values.start(name, &self.with_thread(labels));
     }
 
     pub(crate) fn incr_seconds(&self, name: &'static str, labels: &[(&'static str, &str)], seconds: f64) {
-        self.registry.incr_seconds(name, &self.with_thread(labels), seconds);
+        self.values.incr_seconds(name, &self.with_thread(labels), seconds);
     }
 
     pub(crate) fn gauge(&self, name: &'static str, labels: &[(&'static str, &str)], value: f64) {
-        self.registry.gauge(name, &self.with_thread(labels), value);
+        self.values.gauge(name, &self.with_thread(labels), value);
     }
 
     fn with_thread<'a>(&'a self, labels: &[(&'static str, &'a str)]) -> Vec<(&'static str, &'a str)> {
@@ -488,6 +535,7 @@ impl Source for MetricsSource {
     /// straight back a turn it has no wait of its own to take, and spin a core for the life of the deployment.
     fn poll_batch(
         &mut self,
+        _batch: BatchId,
         max_rows: usize,
         max_bytes: usize,
         timeout: Duration,
@@ -510,7 +558,7 @@ impl Source for MetricsSource {
         let mut out = crate::io::RecordChunkBuilder::new();
         let mut bytes = 0usize;
         // What this process recorded, then what the worker's other process did: one worker, one stream.
-        let own = delta(&self.metrics.values.lock(), Some(&self.cursor));
+        let own = delta(&self.metrics.read(), Some(&self.cursor));
         let mirrored = delta(&self.metrics.mirrored.lock(), Some(&self.mirrored));
         let mut samples: Vec<(bool, MetricSample)> = own
             .into_iter()
@@ -553,7 +601,7 @@ impl Source for MetricsSource {
     }
 
     /// Nothing upstream to acknowledge.
-    fn commit(&mut self, _offsets: &CommitMap) -> Result<(), IoError> {
+    fn commit(&mut self, _done: &[BatchId]) -> Result<(), IoError> {
         Ok(())
     }
 
@@ -692,6 +740,39 @@ mod tests {
     }
 
     #[test]
+    fn a_thread_writes_while_another_threads_values_are_locked() {
+        let m = Arc::new(Metrics::new());
+        let other = MetricsHandle::new(m.clone(), "t0");
+        let _held = other.values.0.lock();
+        let (done, wrote) = std::sync::mpsc::channel();
+        let handle = MetricsHandle::new(m.clone(), "t1");
+        std::thread::spawn(move || {
+            handle.incr("rows_in", &[], 5);
+            done.send(()).unwrap();
+        });
+        wrote
+            .recv_timeout(Duration::from_secs(10))
+            .expect("t1 wrote while t0's values were locked");
+    }
+
+    #[test]
+    fn handles_of_one_thread_write_one_series_and_a_read_sees_every_threads_and_the_registrys() {
+        let m = Arc::new(Metrics::new());
+        MetricsHandle::new(m.clone(), "t0").incr("rows_in", &[], 2);
+        MetricsHandle::new(m.clone(), "t0").incr("rows_in", &[], 3);
+        MetricsHandle::new(m.clone(), "t1").incr("rows_in", &[], 7);
+        m.incr("rows_in", &[], 11);
+        for (thread, total) in [(Some("t0"), 5), (Some("t1"), 7), (None, 11)] {
+            let labels: Vec<_> = thread.map(|t| (THREAD_LABEL, t)).into_iter().collect();
+            assert!(
+                matches!(value_of(&m, "rows_in", &labels), Some(MetricValue::Counter(n)) if n == total),
+                "{thread:?}"
+            );
+        }
+        assert_eq!(m.snapshot().len(), 3);
+    }
+
+    #[test]
     fn a_zero_delta_is_a_no_op_and_start_begins_a_series_at_zero() {
         let m = Metrics::new();
         m.incr("rows_in", &[("source", "a")], 0);
@@ -724,7 +805,7 @@ mod tests {
         }
         m.incr("rows_in", &[("source", "moved")], 5);
         let mut source = MetricsSource::new(m, MetricsSourceConfig { bucket: Duration::ZERO });
-        let rows = source.poll_batch(1, 1 << 20, Duration::ZERO).unwrap();
+        let rows = crate::fake::poll(&mut source, 1, 1 << 20, Duration::ZERO).unwrap();
         let row: serde_json::Value = serde_json::from_slice(rows[0].bytes().unwrap()).unwrap();
         assert_eq!(
             (row["source"].as_str(), row["value"].as_u64()),
@@ -746,7 +827,7 @@ mod tests {
         );
         let mut read = Vec::new();
         for _ in 0..2 {
-            let rows = source.poll_batch(1, 1 << 20, Duration::ZERO).unwrap();
+            let rows = crate::fake::poll(&mut source, 1, 1 << 20, Duration::ZERO).unwrap();
             assert_eq!(
                 rows.len(),
                 1,
@@ -761,7 +842,9 @@ mod tests {
         read.sort();
         assert_eq!(read, [("a".to_string(), 5), ("b".to_string(), 7)]);
         assert!(
-            source.poll_batch(1, 1 << 20, Duration::ZERO).unwrap().is_empty(),
+            crate::fake::poll(&mut source, 1, 1 << 20, Duration::ZERO)
+                .unwrap()
+                .is_empty(),
             "nothing is owed, so the bucket paces the next poll again"
         );
     }
@@ -777,15 +860,17 @@ mod tests {
                 bucket: Duration::from_secs(3600),
             },
         );
-        source.poll_batch(100, 1 << 20, Duration::ZERO).unwrap();
+        crate::fake::poll(&mut source, 100, 1 << 20, Duration::ZERO).unwrap();
         m.incr("rows_in", &[("source", "a")], 5);
         assert!(
-            source.poll_batch(100, 1 << 20, Duration::ZERO).unwrap().is_empty(),
+            crate::fake::poll(&mut source, 100, 1 << 20, Duration::ZERO)
+                .unwrap()
+                .is_empty(),
             "inside its bucket"
         );
 
         assert!(source.stop_taking(), "it holds the count");
-        let rows = source.poll_batch(100, 1 << 20, Duration::ZERO).unwrap();
+        let rows = crate::fake::poll(&mut source, 100, 1 << 20, Duration::ZERO).unwrap();
         let row: serde_json::Value = serde_json::from_slice(rows[0].bytes().unwrap()).unwrap();
         assert_eq!(row["value"].as_u64(), Some(5));
         assert!(!source.stop_taking(), "the poll carried it");
@@ -840,8 +925,7 @@ mod tests {
         ]);
         let mut src = MetricsSource::new(m.clone(), MetricsSourceConfig { bucket: Duration::ZERO });
         let read = |src: &mut MetricsSource| -> Vec<serde_json::Value> {
-            let mut rows: Vec<serde_json::Value> = src
-                .poll_batch(100, 1 << 20, Duration::ZERO)
+            let mut rows: Vec<serde_json::Value> = crate::fake::poll(src, 100, 1 << 20, Duration::ZERO)
                 .unwrap()
                 .iter()
                 .map(|r| serde_json::from_slice(r.bytes().unwrap()).unwrap())
@@ -869,9 +953,9 @@ mod tests {
                 bucket: Duration::from_secs(3600),
             },
         );
-        let first = src.poll_batch(100, 1 << 20, Duration::ZERO).unwrap();
+        let first = crate::fake::poll(&mut src, 100, 1 << 20, Duration::ZERO).unwrap();
         assert_eq!(first.len(), 1, "first poll always drains immediately");
-        let second = src.poll_batch(100, 1 << 20, Duration::ZERO).unwrap();
+        let second = crate::fake::poll(&mut src, 100, 1 << 20, Duration::ZERO).unwrap();
         assert!(second.is_empty(), "bucket hasn't elapsed yet");
     }
 
@@ -880,7 +964,7 @@ mod tests {
         let m = std::sync::Arc::new(Metrics::new());
         m.incr("smeltr_rows_polled_total", &[("source", "0")], 12);
         let mut src = MetricsSource::new(m, MetricsSourceConfig { bucket: Duration::ZERO });
-        let records = src.poll_batch(100, 1 << 20, Duration::ZERO).unwrap();
+        let records = crate::fake::poll(&mut src, 100, 1 << 20, Duration::ZERO).unwrap();
         assert_eq!(records.len(), 1);
         let parsed: serde_json::Value = serde_json::from_slice(records[0].bytes().unwrap()).unwrap();
         assert_eq!(parsed["metric"], "smeltr_rows_polled_total");
@@ -914,7 +998,7 @@ mod tests {
         };
         let mut src = MetricsSource::new(m, MetricsSourceConfig { bucket: Duration::ZERO })
             .with_subjects(std::sync::Arc::new(subjects));
-        let records = src.poll_batch(100, 1 << 20, Duration::ZERO).unwrap();
+        let records = crate::fake::poll(&mut src, 100, 1 << 20, Duration::ZERO).unwrap();
         let rows: Vec<serde_json::Value> = records
             .iter()
             .map(|r| serde_json::from_slice(r.bytes().unwrap()).unwrap())
@@ -953,7 +1037,7 @@ mod tests {
             MetricsSource::new(m.clone(), MetricsSourceConfig { bucket: Duration::ZERO }),
         ];
         let value_read = |source: &mut MetricsSource| {
-            let records = source.poll_batch(100, 1 << 20, Duration::ZERO).unwrap();
+            let records = crate::fake::poll(source, 100, 1 << 20, Duration::ZERO).unwrap();
             assert_eq!(records.len(), 1, "one counter moved: {records:?}");
             let parsed: serde_json::Value = serde_json::from_slice(records[0].bytes().unwrap()).unwrap();
             parsed["value"].clone()
@@ -974,7 +1058,7 @@ mod tests {
         m.incr("a", &[], 1);
         m.incr("b", &[], 1);
         let mut src = MetricsSource::new(m, MetricsSourceConfig { bucket: Duration::ZERO });
-        let records = src.poll_batch(100, 1 << 20, Duration::ZERO).unwrap();
+        let records = crate::fake::poll(&mut src, 100, 1 << 20, Duration::ZERO).unwrap();
         assert_eq!(records.len(), 2);
         assert_ne!(records[0].offset, records[1].offset);
     }
@@ -1054,11 +1138,11 @@ mod tests {
         );
 
         // The first poll is due immediately: it drains and starts the bucket.
-        source.poll_batch(1024, 1 << 20, Duration::from_millis(50)).unwrap();
+        crate::fake::poll(&mut source, 1024, 1 << 20, Duration::from_millis(50)).unwrap();
 
         let timeout = Duration::from_millis(120);
         let began = Instant::now();
-        let idle = source.poll_batch(1024, 1 << 20, timeout).unwrap();
+        let idle = crate::fake::poll(&mut source, 1024, 1 << 20, timeout).unwrap();
         let spent = began.elapsed();
 
         assert!(idle.is_empty(), "the bucket has 60s left to run");
@@ -1079,11 +1163,11 @@ mod tests {
                 bucket: Duration::from_millis(40),
             },
         );
-        source.poll_batch(1024, 1 << 20, Duration::from_millis(10)).unwrap();
+        crate::fake::poll(&mut source, 1024, 1 << 20, Duration::from_millis(10)).unwrap();
         registry.incr("smeltr_rows_in_total", &[("thread", "reader-0")], 5);
 
         let began = Instant::now();
-        let out = source.poll_batch(1024, 1 << 20, Duration::from_secs(30)).unwrap();
+        let out = crate::fake::poll(&mut source, 1024, 1 << 20, Duration::from_secs(30)).unwrap();
         let spent = began.elapsed();
 
         assert_eq!(out.len(), 1, "the bucket elapsed and drained what had accumulated");
