@@ -4058,6 +4058,31 @@ fn drain_sends_a_batch_parked_for_room() {
     );
 }
 
+/// `drain` stops only on a turn that reads nothing: a turn that only waits on acknowledgments runs no record, and the
+/// acknowledgments landing during it leave nothing outstanding, though the source has more to read.
+#[test]
+fn drain_reads_on_past_a_turn_that_only_waits_on_acknowledgments() {
+    const RECORDS: i64 = 2000;
+    let src = FakeSource::new((0..RECORDS).map(|i| record("a", i, 0)));
+    let mut w = worker(plain_route(), vec![pipeline(0, vec![])], &src);
+    let dest = FakeDestination::new();
+    let stage = Egress::start(
+        DestId::new(0),
+        "d",
+        Box::new(dest.clone()),
+        Duration::from_secs(5),
+        1 << 20,
+        MetricsHandle::new(Arc::new(Metrics::new()), "egress-0"),
+    );
+    w.add_destination(Target::of(DestId::new(0), stage));
+    w.reader().byte_budget = 0;
+
+    let ran = w.drain(1, usize::MAX, Duration::ZERO).expect("the source drains");
+
+    assert_eq!(ran, RECORDS as usize, "every record ran");
+    assert_eq!(dest.sent().len(), RECORDS as usize);
+}
+
 /// A delivery unit larger than its destination could ever hold goes in parts that fit, each waiting for room like any
 /// delivery unit, and its batch commits only once every part is acknowledged.
 #[test]
