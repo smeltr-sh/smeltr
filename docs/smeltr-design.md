@@ -126,5 +126,7 @@ ISO 8601 and micros.
 Learning a schema is the leader's, never a worker's: a worker reports what a
 batch contained and forgets it (Observability, Streams), and the leader
 accumulates. What it proposes from that -- declarations, drift, a new
-stream's pipeline -- is authoring, reviewed before it runs anywhere. No
-worker adapts how it parses to what it has seen.
+stream's pipeline -- is authoring, reviewed before it runs anywhere. What a
+worker makes of a record depends on that record and its pipeline alone. A
+parser may remember the order keys came in, to find the next key sooner; that
+changes how fast it parses, never what it makes.

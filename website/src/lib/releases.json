@@ -213,6 +213,10 @@
           {
             "text": "On seven of our reference pipelines, writing records as JSON takes 35% to 57% fewer CPU instructions per record, and whole pipelines take 3% to 12% fewer.",
             "prs": [1167]
+          },
+          {
+            "text": "Parsing records with `json()` takes fewer CPU instructions when their keys come in the same order each time. On our fortigate reference pipeline a whole run takes 8.5% fewer per record, and on suricata 1.9% fewer.",
+            "prs": [1168]
           }
         ]
       }
