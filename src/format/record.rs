@@ -58,8 +58,8 @@ pub(crate) struct Leaf<'a> {
 /// A column's rows, resolved when the tree is built. The two common scalar shapes are written from here; anything else
 /// goes through `write_value`, which resolves per cell.
 pub(crate) enum View<'a> {
-    /// A string column and whether no row of it holds a byte JSON escapes.
-    Str(VarLen<'a>, bool),
+    /// A string column and whether no row of it holds a byte JSON escapes, found the first time a program writes it.
+    Str(VarLen<'a>, std::cell::OnceCell<bool>),
     I64(Fixed<'a, i64>),
     Other,
 }
@@ -73,10 +73,7 @@ impl<'a> Leaf<'a> {
             match ty {
                 DataType::Str => col
                     .var()
-                    .map(|v| {
-                        let plain = crate::format::json::needs_no_escape(&v);
-                        View::Str(v, plain)
-                    })
+                    .map(|v| View::Str(v, std::cell::OnceCell::new()))
                     .unwrap_or(View::Other),
                 DataType::I64 => col.i64().map(View::I64).unwrap_or(View::Other),
                 _ => View::Other,

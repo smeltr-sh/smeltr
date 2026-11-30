@@ -278,7 +278,10 @@ fn compile<'r>(
                 View::Str(rows, plain) if rows.validity.is_valid(row) => {
                     p.text(k);
                     p.text(b"\"");
-                    p.steps.push(Step::Str { rows, plain: *plain });
+                    p.steps.push(Step::Str {
+                        rows,
+                        plain: *plain.get_or_init(|| needs_no_escape(rows)),
+                    });
                     p.text(b"\",");
                 }
                 View::I64(rows) if rows.validity.is_valid(row) => {
