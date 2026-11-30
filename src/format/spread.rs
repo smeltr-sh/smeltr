@@ -278,7 +278,7 @@ impl<'d> Spread<'d> {
             return n;
         }
         for key in tree::segments(name) {
-            n = match self.child(n, &key) {
+            n = match self.nodes[n].children.get(&key).copied() {
                 Some(c) => c,
                 None => {
                     let c = self.nodes.len();
@@ -289,10 +289,6 @@ impl<'d> Spread<'d> {
             };
         }
         n
-    }
-
-    fn child(&self, n: usize, key: &str) -> Option<usize> {
-        self.nodes[n].children.get(key).copied()
     }
 
     /// The child of `n` at `key`, and its position. The key that followed the child `last` names (`Frame::last`) the
