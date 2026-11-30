@@ -148,14 +148,7 @@ pub(crate) fn write_variant(v: Encoded, out: &mut Vec<u8>) -> bool {
             out.extend_from_slice(itoa::Buffer::new().format(v).as_bytes());
             true
         }
-        // As an `F64` column writes it, so a float stays a float.
-        Value::F64(v) => {
-            if !v.is_finite() {
-                return false;
-            }
-            write!(out, "{v:?}").unwrap();
-            true
-        }
+        Value::F64(v) => write_f64(v, out),
         Value::Str(s) => {
             write_json_string(s.as_bytes(), out);
             true
@@ -316,16 +309,7 @@ fn write_value_at(col: &Column, ty: &DataType, row: usize, depth: usize, out: &m
             if !f.validity.is_valid(row) {
                 return false;
             }
-            let v = f.values[row];
-            // JSON has no NaN/Infinity; a dropped field beats invalid output.
-            if !v.is_finite() {
-                return false;
-            }
-            // `{v:?}`, not `{v}`: an F64 always carries a decimal point or an exponent, so `6.0` cannot be read back as
-            // an integer -- which decides an Elasticsearch mapping on the first document it sees. It is also the
-            // shortest round-tripping form, where Display spells `1e300` as three hundred digits.
-            write!(out, "{v:?}").unwrap();
-            true
+            write_f64(f.values[row], out)
         }
         DataType::DateTime => {
             let f = col.datetime().unwrap();
@@ -396,12 +380,7 @@ pub(crate) fn write_scalar(value: &Scalar, out: &mut Vec<u8>) -> bool {
     match value {
         Scalar::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
         Scalar::I64(x) => out.extend_from_slice(itoa::Buffer::new().format(*x).as_bytes()),
-        Scalar::F64(x) => {
-            if !x.is_finite() {
-                return false;
-            }
-            write!(out, "{x:?}").unwrap();
-        }
+        Scalar::F64(x) => return write_f64(*x, out),
         Scalar::DateTime(x) => write_iso8601_micros(*x, out),
         Scalar::Duration(x) => crate::ops::datetime::write_duration_micros_bare(*x, out),
         Scalar::Str(s) => write_json_string(s.as_bytes(), out),
@@ -467,6 +446,18 @@ fn write_value_or_null(col: &Column, ty: &DataType, row: usize, depth: usize, ou
     if !write_value_at(col, ty, row, depth, out) {
         out.extend_from_slice(b"null");
     }
+}
+
+/// A float as the shortest text that reads back as the same float, always with a decimal point or an exponent, so
+/// `6.0` is not read back as an integer, which would make the first document it appears in set an Elasticsearch
+/// field's type to integer. Returns `false`, having written nothing, for NaN and the infinities, which JSON cannot
+/// hold: a dropped field beats invalid output.
+fn write_f64(v: f64, out: &mut Vec<u8>) -> bool {
+    if !v.is_finite() {
+        return false;
+    }
+    out.extend_from_slice(zmij::Buffer::new().format_finite(v).as_bytes());
+    true
 }
 
 /// `bytes` as a JSON string: base64 ([`BytesForm`]), quoted. The base64 alphabet needs no escape.
@@ -799,9 +790,9 @@ mod tests {
             (1.5, "1.5"),
             (-0.0, "-0.0"),
             (0.1 + 0.2, "0.30000000000000004"),
-            // Display spells this one with three hundred digits.
-            (1e300, "1e300"),
+            (1e300, "1e+300"),
             (1e-7, "1e-7"),
+            (1e-5, "0.00001"),
         ];
         let mut c = Column::alloc(&mut pool, &DataType::F64, cases.len());
         for (i, (v, _)) in cases.iter().enumerate() {
@@ -815,6 +806,27 @@ mod tests {
     }
 
     /// A constant column writes as its rows would, without building them.
+    #[test]
+    fn a_variant_float_writes_as_an_f64_column_does() {
+        let mut pool = BufferPool::new();
+        let floats = [6.0, 1e300, 1e-5, f64::NAN, f64::INFINITY];
+        let values: Vec<Option<Tag<'_>>> = floats.iter().map(|v| Some(Tag::F64(*v))).collect();
+        let variants = crate::format::tag::encode_column(&values, &mut pool);
+        let mut column = Column::alloc(&mut pool, &DataType::F64, floats.len());
+        column.f64_mut().unwrap().values.copy_from_slice(&floats);
+        let (a, b) = (
+            RecordView::from_named([("v", &variants)]),
+            RecordView::from_named([("v", &column)]),
+        );
+        let written: Vec<Vec<u8>> = (0..floats.len()).map(|row| a.row(row)).collect();
+        assert_eq!(written, (0..floats.len()).map(|row| b.row(row)).collect::<Vec<_>>());
+        assert_eq!(written[2], br#"{"v":0.00001}"#);
+        assert_eq!(written[3], b"{}", "NaN is dropped");
+        assert_eq!(written[4], b"{}", "infinity is dropped");
+        variants.reclaim(&mut pool);
+        column.reclaim(&mut pool);
+    }
+
     #[test]
     fn a_constant_column_writes_its_value() {
         let mut pool = BufferPool::new();
