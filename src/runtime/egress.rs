@@ -240,10 +240,19 @@ impl Queue {
         }))
     }
 
-    /// The most a paced budget may be: what its account may hold now, less what its senders hold. A hint: only a take
-    /// decides.
+    /// The most a paced budget may be, counted in bytes of rows as the budget counts them: what its account may hold
+    /// now, less what its senders hold, divided by what the delivery units it holds charge the account for each byte
+    /// of their rows. It is a hint: only a take decides.
     fn share(&self) -> usize {
-        self.account().most().saturating_sub(held(&self.senders))
+        let share = self.account().most().saturating_sub(held(&self.senders));
+        let rows = self.state.lock().bytes + self.taken.load(Ordering::Relaxed);
+        let charged = self.account().held().saturating_sub(held(&self.senders));
+        // With no delivery unit held there is no charge to measure, so a byte of rows is taken to charge one byte: rows
+        // charge at least their bytes.
+        if rows == 0 || charged <= rows {
+            return share;
+        }
+        (share as u128 * rows as u128 / charged as u128) as usize
     }
 
     /// Bytes this queue may hold now.
@@ -1369,6 +1378,23 @@ mod tests {
         assert!(!room(&queue, 1), "8 held is still above it");
         acknowledge(&queue);
         assert!(room(&queue, 4));
+    }
+
+    #[test]
+    fn the_share_is_in_the_bytes_of_rows_at_what_the_rows_held_charge() {
+        let sending: crate::io::SendingCost = Arc::new(|rows: &[OwnedRecord]| 3 * crate::io::held_bytes(rows));
+        let queue = Queue::new(100, Some(sending));
+        assert_eq!(
+            queue.share(),
+            100,
+            "with nothing held the share is the account's room at one byte per byte of rows"
+        );
+        queued(&queue, 4);
+        assert_eq!(
+            queue.share(),
+            25,
+            "4 bytes of rows charge 16, so the account's 100 hold 25 bytes of such rows"
+        );
     }
 
     #[test]
