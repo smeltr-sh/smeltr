@@ -2004,23 +2004,12 @@ impl Default for StallAfter {
 pub(crate) struct InFlight(pub(crate) usize);
 
 impl InFlight {
-    /// Where pacing starts, not where it stops: a destination climbs from here to what its buffer affords
-    /// (`io::settings::max_in_flight`).
+    /// Where pacing starts, not where it stops: a destination climbs from here to what its memory account holds, at
+    /// most `io::settings::MAX_SENDERS`.
     pub(crate) const DEFAULT: usize = 4;
 
     pub(crate) fn is_default(&self) -> bool {
         self.0 == Self::DEFAULT
-    }
-
-    /// Where a destination whose buffer affords `affords` requests starts. The default starts no higher than that, so
-    /// raising the request size alone never leaves the start out of reach; any other start above it is refused. A
-    /// bundle cannot tell a stated default from an absent one, so a stated default is lowered too.
-    pub(crate) fn start(&self, affords: usize) -> usize {
-        if self.is_default() {
-            self.0.min(affords).max(1)
-        } else {
-            self.0
-        }
     }
 }
 

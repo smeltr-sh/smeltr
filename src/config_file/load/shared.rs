@@ -2213,7 +2213,6 @@ pub(super) fn check_http_delivery(d: &HttpDelivery<'_>, errors: &mut ItemErrors<
     let Some(in_flight) = d.in_flight else {
         return;
     };
-    let affords = affords(d.buffer_bytes, d.request_bytes);
     if in_flight.0 == 0 || in_flight.0 > crate::io::settings::MAX_SENDERS {
         errors.at("inFlight").push(format!(
             "destination {id:?} starts at {} concurrent requests; it must be between 1 and \
@@ -2221,13 +2220,6 @@ pub(super) fn check_http_delivery(d: &HttpDelivery<'_>, errors: &mut ItemErrors<
              one thread per destination, so this is what one worker shows the service",
             in_flight.0,
             crate::io::settings::MAX_SENDERS
-        ));
-    } else if in_flight.start(affords) > affords {
-        errors.at("inFlight").push(format!(
-            "destination {id:?} starts at {} concurrent requests but its buffer affords {}. \
-             The buffer holds a request from acceptance until the service answers for it, \
-             so a start above what it affords can never be reached",
-            in_flight.0, affords
         ));
     }
 }
@@ -2953,14 +2945,8 @@ pub(super) fn is_token_byte(b: u8) -> bool {
 }
 
 /// A destination over the HTTP core, sending to `address` with no headers, at most `max_request_bytes` to a request, and
-/// starting with as many requests outstanding as `in_flight` asks for and `buffer_bytes` holds. Each kind sets what it
-/// sends on top of it.
-pub(super) fn to_http_core(
-    address: Address,
-    in_flight: &InFlight,
-    max_request_bytes: usize,
-    buffer_bytes: Option<BufferBytes>,
-) -> HttpDestinationConfig {
+/// starting with `in_flight` requests outstanding. Each kind sets what it sends on top of it.
+pub(super) fn to_http_core(address: Address, in_flight: &InFlight, max_request_bytes: usize) -> HttpDestinationConfig {
     HttpDestinationConfig {
         address,
         body: RequestBody::default(),
@@ -2969,7 +2955,7 @@ pub(super) fn to_http_core(
         gzip: None,
         headers: Vec::new(),
         credentials: Vec::new(),
-        in_flight: in_flight.start(affords(buffer_bytes, max_request_bytes)),
+        in_flight: in_flight.0,
         max_request_bytes,
     }
 }
@@ -3022,11 +3008,6 @@ impl RequestCompressionDto {
             other => unreachable!("check refused a request compressed with {other:?}"),
         }
     }
-}
-
-/// How many requests of `request_bytes` the buffer holds at once.
-pub(super) fn affords(buffer_bytes: Option<BufferBytes>, request_bytes: usize) -> usize {
-    effective_buffer_bytes(buffer_bytes, request_bytes) / request_bytes.max(1)
 }
 
 /// What egress may hold for an HTTP destination. Unset takes the default, or one whole request if that is larger:

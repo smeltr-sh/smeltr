@@ -498,9 +498,6 @@ pub(crate) fn deploy(
         let handle = MetricsHandle::new(registry.clone(), format!("egress-{}", d.id));
         // A paced Kafka producer is sized at build for the most its queue may hold, since librdkafka fixes its
         // queue's bound then; the egress queue holds it to the target from the first send.
-        //
-        // A paced HTTP destination is built with as many senders as its target could use, each spawned when every
-        // one it has is busy and taken from its queue's account.
         let built = match &d.kind {
             crate::io::settings::DestinationKind::Kafka(_) if egress_bank.is_some() => {
                 std::borrow::Cow::Owned(crate::io::settings::DestinationConfig {
@@ -508,24 +505,18 @@ pub(crate) fn deploy(
                     ..d.clone()
                 })
             }
-            _ if egress_bank.is_some() && memory::senders_bytes(d) > 0 => {
-                std::borrow::Cow::Owned(crate::io::settings::DestinationConfig {
-                    buffer_bytes: queue_budget(d).max(d.buffer_bytes),
-                    ..d.clone()
-                })
-            }
             _ => std::borrow::Cow::Borrowed(d),
         };
         let client = crate::io::build_destination(&built, handle.clone(), secrets, topology.records.get(&d.id))
             .map_err(|e| format!("destination {:?} could not be built: {e}", d.name))?;
+        // Each sender a destination spawns past those it starts with takes its own share of its queue's account.
         let stage = Egress::start(d.id, &d.name, client, d.stall_after, queue_budget(d), handle)
             .with_pool(ready.clone())
             .with_captures(captures.clone())
-            .with_refusals(refusals.clone());
+            .with_refusals(refusals.clone())
+            .charging_senders(memory::sender_bytes(d));
         let stage = match (&egress_bank, fitted) {
-            (Some(bank), Some(f)) => stage
-                .borrowing(bank.open(reserve_of(d, &f)))
-                .charging_senders(memory::sender_bytes(d)),
+            (Some(bank), Some(f)) => stage.borrowing(bank.open(reserve_of(d, &f))),
             _ => stage,
         };
         // Every destination but one that writes files is paced: up to its share of the egress bank on a worker that

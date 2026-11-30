@@ -1352,6 +1352,17 @@ mod tests {
         assert_eq!(queue.share(), 100, "its stated buffer, or its kind's default");
     }
 
+    /// A worker that does not know its memory gives each queue an account of its own, and the senders pay from it too.
+    #[test]
+    fn a_spawned_sender_takes_from_a_queues_own_account() {
+        let queue = Queue::new(20, None);
+        let _ = queue.sender_bytes.set(6);
+        assert!(queue.take_sender());
+        assert!(queue.take_sender());
+        queued(&queue, 8);
+        assert!(!queue.take_sender(), "the account has no room for a third");
+    }
+
     #[test]
     fn a_spawned_sender_takes_from_the_account_and_narrows_the_share() {
         let bank = MemoryBank::new(4 + 16);
