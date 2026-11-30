@@ -1416,20 +1416,11 @@ mod tests {
         let big = "x".repeat(100);
         driver.answer(COLUMNS, vec![row(1, "a"), row(2, "b"), row(3, &big), row(4, "c")]);
         let mut s = source(&driver, by_id(), 100);
-        let first = s
-            .poll_batch(crate::io::next_batch_id(), 10, 20, Duration::from_secs(5))
-            .unwrap();
+        let first = crate::fake::poll(&mut s, 10, 20, Duration::from_secs(5)).unwrap();
         assert_eq!(ids(&first), [1, 2], "each row is eight bytes and one");
-        let second = s
-            .poll_batch(crate::io::next_batch_id(), 10, 20, Duration::ZERO)
-            .unwrap();
+        let second = crate::fake::poll(&mut s, 10, 20, Duration::ZERO).unwrap();
         assert_eq!(ids(&second), [3], "a row over the limit goes alone");
-        assert_eq!(
-            ids(&s
-                .poll_batch(crate::io::next_batch_id(), 10, 20, Duration::ZERO)
-                .unwrap()),
-            [4]
-        );
+        assert_eq!(ids(&crate::fake::poll(&mut s, 10, 20, Duration::ZERO).unwrap()), [4]);
     }
 
     #[test]
@@ -1441,7 +1432,7 @@ mod tests {
         let mut s = source(&driver, by_id(), 100);
         let started = Instant::now();
         assert!(
-            s.poll_batch(crate::io::next_batch_id(), 10, usize::MAX, Duration::from_millis(50))
+            crate::fake::poll(&mut s, 10, usize::MAX, Duration::from_millis(50))
                 .unwrap()
                 .is_empty()
         );
@@ -1450,14 +1441,12 @@ mod tests {
             "the poll waited out the statement"
         );
         assert!(
-            s.poll_batch(crate::io::next_batch_id(), 10, usize::MAX, Duration::ZERO)
+            crate::fake::poll(&mut s, 10, usize::MAX, Duration::ZERO)
                 .unwrap()
                 .is_empty()
         );
         go.send(()).unwrap();
-        let got = s
-            .poll_batch(crate::io::next_batch_id(), 10, usize::MAX, Duration::from_secs(5))
-            .unwrap();
+        let got = crate::fake::poll(&mut s, 10, usize::MAX, Duration::from_secs(5)).unwrap();
         assert_eq!(ids(&got), [1]);
         assert_eq!(driver.asked.lock().len(), 1, "one statement ran");
     }

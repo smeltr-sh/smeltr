@@ -169,14 +169,7 @@ fn records(source: &mut SqlSource<MySqlDriver>) -> Batches {
 fn failure(source: &mut SqlSource<MySqlDriver>, what: &str) -> String {
     let deadline = Instant::now() + Duration::from_secs(30);
     while source.connection_error().is_none() {
-        let got = source
-            .poll_batch(
-                smeltr::io::next_batch_id(),
-                10_000,
-                usize::MAX,
-                Duration::from_millis(50),
-            )
-            .expect("a poll");
+        let got = fake::poll(source, 10_000, usize::MAX, Duration::from_millis(50)).expect("a poll");
         assert!(got.is_empty(), "{what} sends no record");
         assert!(Instant::now() < deadline, "the poll never failed");
     }
@@ -465,14 +458,7 @@ fn comparing_values_sends_what_changed_and_records_what_went() {
         owner.run(&format!("DELETE FROM {table} WHERE id = 3"));
         let deadline = Instant::now() + Duration::from_secs(30);
         let removed = loop {
-            let got = s
-                .poll_batch(
-                    smeltr::io::next_batch_id(),
-                    10_000,
-                    usize::MAX,
-                    Duration::from_millis(50),
-                )
-                .expect("a poll");
+            let got = fake::poll(&mut s, 10_000, usize::MAX, Duration::from_millis(50)).expect("a poll");
             assert!(got.is_empty(), "a deletion sends no record");
             if let Some(Progress { removed, .. }) = s.take_progress() {
                 break removed;

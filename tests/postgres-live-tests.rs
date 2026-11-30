@@ -398,14 +398,7 @@ fn comparing_values_sends_what_changed_and_records_what_went() {
     owner.run(&format!("DELETE FROM {table} WHERE id = 3;"));
     let deadline = Instant::now() + Duration::from_secs(30);
     let removed = loop {
-        let got = s
-            .poll_batch(
-                smeltr::io::next_batch_id(),
-                10_000,
-                usize::MAX,
-                Duration::from_millis(50),
-            )
-            .expect("a poll");
+        let got = fake::poll(&mut s, 10_000, usize::MAX, Duration::from_millis(50)).expect("a poll");
         assert!(got.is_empty(), "a deletion sends no record");
         if let Some(Progress { removed, .. }) = s.take_progress() {
             break removed;
@@ -476,14 +469,7 @@ fn a_write_inside_the_query_is_refused_and_writes_nothing() {
     let mut s = source(&host, port, config(&query, Mode::EveryPoll, &fields));
     let deadline = Instant::now() + Duration::from_secs(30);
     while s.connection_error().is_none() {
-        let got = s
-            .poll_batch(
-                smeltr::io::next_batch_id(),
-                10_000,
-                usize::MAX,
-                Duration::from_millis(50),
-            )
-            .expect("a poll");
+        let got = fake::poll(&mut s, 10_000, usize::MAX, Duration::from_millis(50)).expect("a poll");
         assert!(got.is_empty(), "a write sends no record");
         assert!(Instant::now() < deadline, "the poll never failed");
     }
@@ -662,14 +648,7 @@ fn a_column_smeltr_cannot_read_arrives_as_its_text() {
     let mut s = source(&host, port, config(&query, mode, &fields));
     let deadline = Instant::now() + Duration::from_secs(30);
     while s.connection_error().is_none() {
-        let got = s
-            .poll_batch(
-                smeltr::io::next_batch_id(),
-                10_000,
-                usize::MAX,
-                Duration::from_millis(50),
-            )
-            .expect("a poll");
+        let got = fake::poll(&mut s, 10_000, usize::MAX, Duration::from_millis(50)).expect("a poll");
         assert!(got.is_empty(), "a position read only as text sends nothing");
         assert!(Instant::now() < deadline, "the poll never failed");
     }
@@ -709,14 +688,7 @@ fn an_array_of_two_dimensions_arrives_nested_and_a_far_date_fails_the_poll() {
     let mut s = source(&host, port, config(&query, Mode::EveryPoll, &fields));
     let deadline = Instant::now() + Duration::from_secs(30);
     while s.connection_error().is_none() {
-        let got = s
-            .poll_batch(
-                smeltr::io::next_batch_id(),
-                10_000,
-                usize::MAX,
-                Duration::from_millis(50),
-            )
-            .expect("a poll");
+        let got = fake::poll(&mut s, 10_000, usize::MAX, Duration::from_millis(50)).expect("a poll");
         assert!(got.is_empty(), "a date smeltr cannot hold sends nothing");
         assert!(Instant::now() < deadline, "the poll never failed");
     }

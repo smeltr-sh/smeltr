@@ -327,8 +327,7 @@ fn poll_batch_against_an_unreachable_broker_times_out_empty_not_hung() {
 
     let budget = Duration::from_millis(500);
     let start = Instant::now();
-    let batch = source
-        .poll_batch(smeltr::io::next_batch_id(), 10, 1_000_000, budget)
+    let batch = fake::poll(&mut source, 10, 1_000_000, budget)
         .expect("a transient connection error is not an error at this layer");
     let elapsed = start.elapsed();
 
@@ -378,9 +377,7 @@ fn poll_batch_max_rows_zero_returns_empty_immediately() {
     let mut source = KafkaSource::new(&config, None, &Default::default()).unwrap();
 
     let start = Instant::now();
-    let batch = source
-        .poll_batch(smeltr::io::next_batch_id(), 0, 1_000_000, Duration::from_secs(30))
-        .unwrap();
+    let batch = fake::poll(&mut source, 0, 1_000_000, Duration::from_secs(30)).unwrap();
     assert!(batch.is_empty());
     assert!(
         start.elapsed() < Duration::from_millis(500),
@@ -441,9 +438,7 @@ fn live_a_partial_batch_returns_without_waiting_out_the_timeout() {
     let deadline = Instant::now() + Duration::from_secs(30);
     let (batch, took) = loop {
         let start = Instant::now();
-        let batch = source
-            .poll_batch(smeltr::io::next_batch_id(), 1_000, 1_000_000, timeout)
-            .unwrap();
+        let batch = fake::poll(&mut source, 1_000, 1_000_000, timeout).unwrap();
         if !batch.is_empty() || Instant::now() > deadline {
             break (batch, start.elapsed());
         }
@@ -492,14 +487,7 @@ fn live_a_reader_waiting_for_records_takes_a_whole_fetch_as_one_batch() {
     .unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
     let batch = loop {
-        let batch = source
-            .poll_batch(
-                smeltr::io::next_batch_id(),
-                4_000,
-                64 * 1024 * 1024,
-                Duration::from_secs(20),
-            )
-            .unwrap();
+        let batch = fake::poll(&mut source, 4_000, 64 * 1024 * 1024, Duration::from_secs(20)).unwrap();
         if !batch.is_empty() || Instant::now() > deadline {
             break batch;
         }
@@ -553,9 +541,7 @@ fn live_a_static_member_that_comes_back_takes_back_its_partition_without_a_rebal
         source
     };
     let owned = |source: &mut KafkaSource| {
-        source
-            .poll_batch(smeltr::io::next_batch_id(), 10, 1 << 20, Duration::from_millis(100))
-            .unwrap();
+        fake::poll(source, 10, 1 << 20, Duration::from_millis(100)).unwrap();
         source.assigned_partitions()
     };
 
@@ -883,9 +869,7 @@ fn live_timestamp_backfill_reads_exactly_the_bounded_window() {
     // left to give), and the source should now report itself exhausted --
     // the signal a one-shot backfill job uses to know when to stop asking
     // and exit, rather than a normal streaming source's "poll forever."
-    let extra = source
-        .poll_batch(smeltr::io::next_batch_id(), 10, 1_000_000, Duration::from_secs(2))
-        .unwrap();
+    let extra = fake::poll(&mut source, 10, 1_000_000, Duration::from_secs(2)).unwrap();
     assert!(extra.is_empty(), "expected nothing past the stop boundary");
     assert!(
         source.is_exhausted(),
@@ -992,9 +976,7 @@ fn live_a_range_restarted_at_its_stop_is_exhausted_once_assigned() {
         let deadline = Instant::now() + Duration::from_secs(30);
         while !source.is_exhausted() {
             assert!(Instant::now() < deadline, "a range restarted at its stop never ended");
-            let read = source
-                .poll_batch(smeltr::io::next_batch_id(), 10, 1_000_000, Duration::from_millis(200))
-                .unwrap();
+            let read = fake::poll(&mut source, 10, 1_000_000, Duration::from_millis(200)).unwrap();
             assert!(read.is_empty(), "a range restarted at its stop reads nothing");
         }
     }
@@ -1227,9 +1209,7 @@ fn live_a_reader_at_its_in_flight_limit_still_lets_its_group_rebalance() {
         let deadline = started + Duration::from_secs(30);
         let joined = loop {
             step(&mut reader);
-            second
-                .poll_batch(smeltr::io::next_batch_id(), 10, 1 << 20, Duration::from_millis(100))
-                .unwrap();
+            fake::poll(&mut second, 10, 1 << 20, Duration::from_millis(100)).unwrap();
             if !second.assigned_partitions().is_empty() {
                 break true;
             }
@@ -1280,9 +1260,7 @@ fn live_a_partition_assigned_while_blocked_supplies_nothing() {
         // A topic just created is assigned once its partition has a leader.
         let deadline = Instant::now() + Duration::from_secs(30);
         while probe.assigned_partitions().is_empty() {
-            probe
-                .poll_batch(smeltr::io::next_batch_id(), 1, 1 << 20, Duration::from_millis(100))
-                .unwrap();
+            fake::poll(&mut probe, 1, 1 << 20, Duration::from_millis(100)).unwrap();
             assert!(Instant::now() < deadline, "{topic} was never assigned");
         }
     }
@@ -1304,12 +1282,8 @@ fn live_a_partition_assigned_while_blocked_supplies_nothing() {
     let mut second = KafkaSource::new(&config, None, &Default::default()).unwrap();
     let deadline = Instant::now() + Duration::from_secs(60);
     while first.assigned_partitions().len() != 1 || second.assigned_partitions().len() != 1 {
-        first
-            .poll_batch(smeltr::io::next_batch_id(), 10, 1 << 20, Duration::from_millis(100))
-            .unwrap();
-        second
-            .poll_batch(smeltr::io::next_batch_id(), 10, 1 << 20, Duration::from_millis(100))
-            .unwrap();
+        fake::poll(&mut first, 10, 1 << 20, Duration::from_millis(100)).unwrap();
+        fake::poll(&mut second, 10, 1 << 20, Duration::from_millis(100)).unwrap();
         assert!(Instant::now() < deadline, "the two members never split the partitions");
     }
 
@@ -1326,8 +1300,7 @@ fn live_a_partition_assigned_while_blocked_supplies_nothing() {
     let deadline = Instant::now() + Duration::from_secs(60);
     let mut supplied = 0;
     while first.assigned_partitions().len() != 2 {
-        supplied += first
-            .poll_batch(smeltr::io::next_batch_id(), 10, 1 << 20, Duration::from_millis(100))
+        supplied += fake::poll(&mut first, 10, 1 << 20, Duration::from_millis(100))
             .unwrap()
             .len();
         assert!(
@@ -1338,8 +1311,7 @@ fn live_a_partition_assigned_while_blocked_supplies_nothing() {
     // Long enough for an unpaused partition to fetch.
     let settle = Instant::now() + Duration::from_secs(5);
     while Instant::now() < settle {
-        supplied += first
-            .poll_batch(smeltr::io::next_batch_id(), 10, 1 << 20, Duration::from_millis(100))
+        supplied += fake::poll(&mut first, 10, 1 << 20, Duration::from_millis(100))
             .unwrap()
             .len();
     }
@@ -1349,8 +1321,7 @@ fn live_a_partition_assigned_while_blocked_supplies_nothing() {
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut after = 0;
     while after < 40 {
-        after += first
-            .poll_batch(smeltr::io::next_batch_id(), 100, 1 << 20, Duration::from_millis(100))
+        after += fake::poll(&mut first, 100, 1 << 20, Duration::from_millis(100))
             .unwrap()
             .len();
         assert!(Instant::now() < deadline, "released, it read {after} of 40");
@@ -1548,15 +1519,14 @@ fn read_exactly(source: &mut KafkaSource, want: usize, batch: usize) -> Vec<smel
     let mut out = Vec::new();
     while out.len() < want {
         assert!(Instant::now() < deadline, "read {} of {want} records", out.len());
-        let mut got = source
-            .poll_batch(
-                smeltr::io::next_batch_id(),
-                batch.min(want - out.len()),
-                usize::MAX,
-                Duration::from_millis(500),
-            )
-            .unwrap();
-        out.append(&mut got);
+        let got = fake::poll(
+            source,
+            batch.min(want - out.len()),
+            usize::MAX,
+            Duration::from_millis(500),
+        )
+        .unwrap();
+        out.extend(got);
     }
     out
 }
@@ -1622,8 +1592,7 @@ fn live_headers_asked_for_mid_read_reach_every_record_not_read_yet() {
         assert_read(&after, topic, split, 300, true);
     }
     assert!(
-        source
-            .poll_batch(smeltr::io::next_batch_id(), 10, usize::MAX, Duration::from_secs(1))
+        fake::poll(&mut source, 10, usize::MAX, Duration::from_secs(1))
             .unwrap()
             .is_empty(),
         "nothing is read twice"
@@ -1838,8 +1807,7 @@ fn live_a_topic_pattern_reads_every_matching_topic_and_those_created_later() {
     assert_read(&second, &later, 0, 50, false);
     assert_read(&second, &other, 0, 50, false);
     assert!(
-        source
-            .poll_batch(smeltr::io::next_batch_id(), 10, usize::MAX, Duration::from_secs(2))
+        fake::poll(&mut source, 10, usize::MAX, Duration::from_secs(2))
             .unwrap()
             .is_empty(),
         "nothing more: a topic the pattern does not match whole is not read"
@@ -1911,8 +1879,7 @@ fn live_overlapping_topic_patterns_on_a_shared_client_leave_a_shared_topic_to_on
     assert_read(&from_first, &both, 0, 50, false);
     assert_read(&from_second, &b, 0, 50, false);
     assert!(
-        second
-            .poll_batch(smeltr::io::next_batch_id(), 100, usize::MAX, Duration::from_secs(2))
+        fake::poll(&mut second, 100, usize::MAX, Duration::from_secs(2))
             .unwrap()
             .is_empty(),
         "the topic the first source reads is not read again by the second"
@@ -2283,10 +2250,7 @@ fn live_an_event_hubs_start_moved_to_a_time_skips_what_came_before() {
     let mut seen = Vec::new();
     while !placed(&asker) {
         assert!(Instant::now() < deadline, "the move was never committed");
-        for r in source
-            .poll_batch(smeltr::io::next_batch_id(), 100, 10_000_000, Duration::from_millis(500))
-            .unwrap()
-        {
+        for r in fake::poll(&mut source, 100, 10_000_000, Duration::from_millis(500)).unwrap() {
             seen.push(String::from_utf8_lossy(r.bytes().unwrap()).into_owned());
         }
     }

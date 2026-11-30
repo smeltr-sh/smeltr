@@ -173,12 +173,7 @@ impl IntoIterator for Batches {
 }
 
 /// Polls `source` once, as a batch of its own. A poll that returns nothing makes no batch.
-pub fn poll(
-    source: &mut (impl Source + ?Sized),
-    max_rows: usize,
-    max_bytes: usize,
-    timeout: Duration,
-) -> Result<Batches, IoError> {
+pub fn poll(source: &mut dyn Source, max_rows: usize, max_bytes: usize, timeout: Duration) -> Result<Batches, IoError> {
     let batch = super::io::next_batch_id();
     let records = source.poll_batch(batch, max_rows, max_bytes, timeout)?;
     let ids = if records.is_empty() { Vec::new() } else { vec![batch] };

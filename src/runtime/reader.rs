@@ -71,9 +71,9 @@ impl Reader {
     }
 
     /// Whether the outstanding batches stop the reader: past `max_in_flight` of them, and past the byte budget in what
-    /// they read or in what tracking them costs ([`TRACKED_BYTES`]). What the source still holds of done batches, waiting
-    /// on an earlier one to commit, counts as outstanding; otherwise, behind a batch that never finishes, what the
-    /// source holds would grow without bound.
+    /// they read or in what tracking them costs ([`TRACKED_BYTES`]). The done batches whose reads the source still
+    /// holds, waiting to commit behind an earlier one, count as outstanding. Otherwise, behind a batch that never
+    /// finishes, what the source holds would grow without bound.
     pub fn over_depth(&self) -> bool {
         let depth = self.commits.depth() + self.source.waiting();
         let budget = self.byte_budget;
@@ -533,7 +533,7 @@ mod tests {
         Reader::new(SourceId::new(7), Box::new(NullSource), MAX_IN_FLIGHT, metrics)
     }
 
-    /// A test source that reads nothing and holds `.0` pieces of done batches, each waiting on an earlier one.
+    /// A test source that reads nothing and holds what `.0` done batches read, each waiting on an earlier one.
     struct WaitingSource(usize);
     impl Source for WaitingSource {
         fn poll_batch(

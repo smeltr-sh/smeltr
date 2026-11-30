@@ -523,10 +523,8 @@ fn every_poll_carries_what_its_source_owes_moved_samples_first_within_its_batch(
                         continue;
                     }
                     let from = millis(SystemTime::now());
-                    let batch = (reader
-                        .source
-                        .poll_batch(crate::io::next_batch_id(), max_rows, max_bytes, timeout))
-                    .map_err(|e| format!("{what}: {e}"))?;
+                    let batch = crate::fake::poll(&mut reader.source, max_rows, max_bytes, timeout)
+                        .map_err(|e| format!("{what}: {e}"))?;
                     let to = millis(SystemTime::now());
                     // A poll held up past its bucket's end may have read it, and did if it took anything.
                     let held_up = reader.last_drain.is_some_and(|at| at.elapsed() >= reader.bucket);
@@ -594,7 +592,7 @@ fn every_poll_carries_what_its_source_owes_moved_samples_first_within_its_batch(
                         .collect();
                     let mut seen_idle = false;
                     let mut size = 0;
-                    for record in &batch {
+                    for record in batch.iter() {
                         let raw = record.bytes().unwrap();
                         let at = owed.iter().position(|o| {
                             read(raw, o.labels.len(), from, to).is_ok_and(|read| {

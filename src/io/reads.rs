@@ -4,7 +4,6 @@
 //! ledger's movement, becomes progress only once it is taken. Progress moves only past reads that are delivered whole
 //! and in order, so a failover repeats records and never loses one.
 
-use std::collections::VecDeque;
 use std::sync::Arc;
 
 use super::BatchId;
@@ -12,7 +11,6 @@ use super::pending::Pending;
 
 /// One read, until it is taken.
 struct Read<C> {
-    seq: u64,
     partition: i32,
     topic: Arc<str>,
     /// Records handed out so far.
@@ -20,11 +18,10 @@ struct Read<C> {
     carries: C,
 }
 
-/// Reads not yet taken, oldest first. The newest is the one being handed out, and the methods on it hold only while
-/// one is open.
+/// Reads not yet taken, in the order they were opened, oldest first. The newest is the one being handed out, and the
+/// methods on it hold only while it is open.
 pub(crate) struct Reads<C> {
-    open: VecDeque<Read<C>>,
-    pending: Pending<u64, ()>,
+    pending: Pending<u64, Read<C>>,
     next_seq: u64,
     next_partition: i32,
 }
@@ -32,7 +29,6 @@ pub(crate) struct Reads<C> {
 impl<C> Default for Reads<C> {
     fn default() -> Self {
         Reads {
-            open: VecDeque::new(),
             pending: Pending::default(),
             next_seq: 0,
             next_partition: 0,
@@ -53,45 +49,40 @@ impl<C> Reads<C> {
     /// Opens a read of `handed` records handed out whole in `batch`, at offsets from 0, and returns its partition.
     pub(crate) fn open_whole(&mut self, batch: BatchId, topic: Arc<str>, handed: i64, carries: C) -> i32 {
         let partition = self.open(topic, carries);
-        let read = self.open.back_mut().expect("just opened");
-        read.handed = handed;
-        let seq = read.seq;
-        self.pending.hold(batch, seq);
-        self.pending.end(seq, ());
+        self.newest().handed = handed;
+        self.pending.hold(batch, self.next_seq - 1);
+        self.end();
         partition
     }
 
     /// Queues what a read of nothing carries: done at once, it is taken as soon as every read before it is done. It
     /// takes no partition, so the reads that hand out records are numbered without a gap.
     pub(crate) fn carry(&mut self, carries: C) {
-        let seq = self.push(-1, Arc::from(""), carries);
-        self.pending.end(seq, ());
+        self.push(-1, Arc::from(""), carries);
+        self.end();
     }
 
-    fn push(&mut self, partition: i32, topic: Arc<str>, carries: C) -> u64 {
-        let seq = self.next_seq;
-        self.next_seq += 1;
-        self.pending.open(seq);
-        self.open.push_back(Read {
-            seq,
+    fn push(&mut self, partition: i32, topic: Arc<str>, carries: C) {
+        let read = Read {
             partition,
             topic,
             handed: 0,
             carries,
-        });
-        seq
+        };
+        self.pending.open(self.next_seq, read);
+        self.next_seq += 1;
     }
 
     fn newest(&mut self) -> &mut Read<C> {
-        self.open.back_mut().expect("a read is open")
+        self.pending.get_mut(self.next_seq - 1).expect("a read is open")
     }
 
     /// Hands out the newest read's next record in `batch`: its offset, partition and topic.
     pub(crate) fn hand_out(&mut self, batch: BatchId) -> (i64, i32, Arc<str>) {
         let read = self.newest();
         read.handed += 1;
-        let (seq, at) = (read.seq, (read.handed - 1, read.partition, read.topic.clone()));
-        self.pending.hold(batch, seq);
+        let at = (read.handed - 1, read.partition, read.topic.clone());
+        self.pending.hold(batch, self.next_seq - 1);
         at
     }
 
@@ -108,8 +99,7 @@ impl<C> Reads<C> {
 
     /// Ends the newest read: every record of it is handed out, so it is done once every batch holding them is.
     pub(crate) fn end(&mut self) {
-        let seq = self.newest().seq;
-        self.pending.end(seq, ());
+        self.pending.end(self.next_seq - 1);
     }
 
     /// What the newest read carries, to change before it is taken.
@@ -124,21 +114,18 @@ impl<C> Reads<C> {
         }
     }
 
-    /// Reads finished and waiting on an older one.
+    /// How many done batches held part of a finished read that waits on an older one.
     pub(crate) fn waiting(&self) -> usize {
-        self.pending.waiting()
+        self.pending.waiting().count()
     }
 
     /// Takes the oldest reads that are finished, yielding what each carried, oldest first.
     pub(crate) fn take(&mut self) -> Vec<C> {
-        let taken = self.pending.take_in_order();
-        let mut carried = Vec::with_capacity(taken.len());
-        for (seq, ()) in taken {
-            let read = self.open.pop_front().expect("a read per piece");
-            debug_assert_eq!(read.seq, seq, "reads are taken in the order they were opened");
-            carried.push(read.carries);
-        }
-        carried
+        self.pending
+            .take_in_order()
+            .into_iter()
+            .map(|(_, read)| read.carries)
+            .collect()
     }
 }
 

@@ -129,7 +129,7 @@ fn a_refusing_api_is_shown() {
     let (url, served) = service(vec![("401 Unauthorized\r\n", "invalid key".to_string())]);
     let mut s = source(url, false);
     assert!(
-        s.poll_batch(smeltr::io::next_batch_id(), 100, 1 << 20, Duration::from_millis(200))
+        fake::poll(s.as_mut(), 100, 1 << 20, Duration::from_millis(200))
             .unwrap()
             .is_empty()
     );
@@ -147,7 +147,7 @@ fn a_redirect_is_not_followed() {
     )]);
     let mut s = source(url, false);
     assert!(
-        s.poll_batch(smeltr::io::next_batch_id(), 100, 1 << 20, Duration::from_millis(200))
+        fake::poll(s.as_mut(), 100, 1 << 20, Duration::from_millis(200))
             .unwrap()
             .is_empty()
     );
@@ -238,7 +238,7 @@ fn okta_waits_out_its_rate_limit() {
     let mut s = okta(url);
     for _ in 0..3 {
         assert!(
-            s.poll_batch(smeltr::io::next_batch_id(), 100, 1 << 20, Duration::from_millis(200))
+            fake::poll(s.as_mut(), 100, 1 << 20, Duration::from_millis(200))
                 .unwrap()
                 .is_empty()
         );
@@ -537,8 +537,7 @@ fn okta_refusing_the_caller_names_the_role_it_needs() {
             .to_string(),
     )]);
     let mut s = okta(url);
-    s.poll_batch(smeltr::io::next_batch_id(), 100, 1 << 20, Duration::from_millis(200))
-        .unwrap();
+    fake::poll(s.as_mut(), 100, 1 << 20, Duration::from_millis(200)).unwrap();
     served.join().unwrap();
     let error = s.connection_error().unwrap();
     assert!(error.contains("Read-only Administrator"), "{error}");
@@ -582,8 +581,7 @@ fn a_refused_service_app_says_what_to_check_of_its_keys() {
         &smeltr::memory_bank::MemoryBank::new(0),
     )
     .expect("opens");
-    s.poll_batch(smeltr::io::next_batch_id(), 100, 1 << 20, Duration::from_millis(200))
-        .unwrap();
+    fake::poll(s.as_mut(), 100, 1 << 20, Duration::from_millis(200)).unwrap();
     served.join().unwrap();
     let error = s.connection_error().unwrap();
     assert!(
@@ -772,8 +770,7 @@ fn a_new_token_refused_is_shown_and_the_next_poll_signs_in_again() {
         None,
         Duration::from_millis(10),
     );
-    s.poll_batch(smeltr::io::next_batch_id(), 100, 1 << 20, Duration::from_millis(200))
-        .unwrap();
+    fake::poll(s.as_mut(), 100, 1 << 20, Duration::from_millis(200)).unwrap();
     let error = s.connection_error().expect("an error");
     assert!(error.contains("(401): no"), "{error}");
     drain(&mut s, served);

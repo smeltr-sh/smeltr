@@ -915,7 +915,7 @@ struct Inbox {
     next_offset: i64,
     /// The key the next request queued takes.
     next_request: u64,
-    /// Each request a sender waits on, until it is answered: it carries its answer once its records are all taken.
+    /// Each request a sender waits on, until it is answered, carrying its answer.
     answers: Pending<u64, Answer>,
     /// The `ackId`s a HEC receiver has given.
     acks: hec::Acks,
@@ -930,12 +930,13 @@ impl Inbox {
         !self.closed && !self.blocked && !self.stopping
     }
 
-    /// Queues a request. Whether a reader waiting on `arrived` needs waking ([`BatchWait::arrived`]).
-    fn queue(&mut self, mut request: Request) -> bool {
+    /// Queues a request. `answer` hears when it is delivered, if anyone waits for it. Returns whether a reader waiting
+    /// on `arrived` needs waking ([`BatchWait::arrived`]).
+    fn queue(&mut self, mut request: Request, answer: Option<Answer>) -> bool {
         request.key = self.next_request;
         self.next_request += 1;
-        if request.answer.is_some() {
-            self.answers.open(request.key);
+        if let Some(answer) = answer {
+            self.answers.open(request.key, answer);
         }
         let first = self.queued.is_empty();
         let before = self.queued_bytes;
@@ -949,8 +950,6 @@ struct Request {
     records: Rest,
     bytes: MemoryGrant,
     remote: Arc<str>,
-    /// Who waits for it to be delivered. `None`: nobody does, since it was answered on receipt.
-    answer: Option<Answer>,
     /// Its key among the answers, set when it is queued.
     key: u64,
 }
@@ -1142,13 +1141,15 @@ impl Shared {
                 None => return Admitted::Busy,
             },
         };
-        let wake = inbox.queue(Request {
-            records,
-            bytes: self.finished(charge),
-            remote,
+        let wake = inbox.queue(
+            Request {
+                records,
+                bytes: self.finished(charge),
+                remote,
+                key: 0,
+            },
             answer,
-            key: 0,
-        });
+        );
         drop(inbox);
         if wake {
             self.arrived.notify_all();
@@ -1175,7 +1176,6 @@ impl Shared {
             records,
             bytes,
             remote,
-            answer: Some(Answer::Held(answer)),
             key: 0,
         };
         loop {
@@ -1188,7 +1188,7 @@ impl Shared {
                     return Err(Closed);
                 }
                 if inbox.open() {
-                    let wake = inbox.queue(request);
+                    let wake = inbox.queue(request, Some(Answer::Held(answer)));
                     drop(inbox);
                     if wake {
                         self.arrived.notify_all();
@@ -1235,9 +1235,7 @@ impl Shared {
             }
             bytes += size;
             let (chunk, row, filed, last) = front.records.take();
-            if front.answer.is_some() {
-                inbox.answers.hold(batch, front.key);
-            }
+            inbox.answers.hold(batch, front.key);
             let offset = inbox.next_offset;
             inbox.next_offset += 1;
             taken.push(Queued {
@@ -1250,9 +1248,7 @@ impl Shared {
             if last {
                 let done = inbox.queued.pop_front().expect("the front was there");
                 inbox.queued_bytes -= done.bytes.bytes();
-                if let Some(answer) = done.answer {
-                    inbox.answers.end(done.key, answer);
-                }
+                inbox.answers.end(done.key);
                 freed = true;
             }
         }

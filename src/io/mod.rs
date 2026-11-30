@@ -894,8 +894,8 @@ pub trait Source: Send {
         0
     }
 
-    /// How many pieces of what done batches read the source still holds, each finished and waiting to commit on
-    /// something read before it (`io::pending`). The reader counts them as outstanding. The default is none.
+    /// How many done batches read something the source still holds, finished and waiting to commit behind something
+    /// read before it (`io::pending`). The reader counts these batches as outstanding. The default is none.
     fn waiting(&self) -> usize {
         0
     }

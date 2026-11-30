@@ -398,10 +398,9 @@ pub struct ObjectSource {
     /// nothing ready for the reader, and falls by one if its fetch had to wait for the reader.
     ahead_target: usize,
     current: Option<Current>,
-    reads: HashMap<i32, ReadOf>,
     /// Each object being read, by its partition, finished once read to the end and every batch holding its records is
-    /// done, whatever the others do: it carries its message.
-    pending: Pending<i32, u64>,
+    /// done, whatever the others do.
+    pending: Pending<i32, ReadOf>,
     next_partition: i32,
     /// Handles of finished messages a delete has not yet taken.
     finished: Vec<String>,
@@ -464,7 +463,6 @@ impl ObjectSource {
             account: sources.open(usize::try_from(reading(reserved_record)).unwrap_or(usize::MAX)),
             ahead_target: 1,
             current: None,
-            reads: HashMap::new(),
             pending: Pending::default(),
             next_partition: 0,
             finished: Vec::new(),
@@ -626,7 +624,7 @@ impl ObjectSource {
             }
             fetched.shared.make_current();
             let partition = fetched.partition;
-            self.reads.insert(
+            self.pending.open(
                 partition,
                 ReadOf {
                     message,
@@ -634,7 +632,6 @@ impl ObjectSource {
                     records: 0,
                 },
             );
-            self.pending.open(partition);
             self.current = Some(Current {
                 partition,
                 fetched,
@@ -701,16 +698,13 @@ impl ObjectSource {
     /// Ends `current`: read to the end, so finished once every batch holding its records is done.
     fn end_current(&mut self) {
         let partition = self.current.take().expect("a current object").partition;
-        if let Some(read) = self.reads.get(&partition) {
-            self.pending.end(partition, read.message);
-        }
+        self.pending.end(partition);
         self.settle();
     }
 
     /// Drops each finished object's read, and finishes its message if that was its last open object.
     fn settle(&mut self) {
-        for (partition, message) in self.pending.take_each() {
-            self.reads.remove(&partition);
+        for (_, ReadOf { message, .. }) in self.pending.take_each() {
             let mut held = self.held.lock();
             if let Some(h) = held.get_mut(&message) {
                 h.open -= 1;
@@ -861,12 +855,11 @@ impl Source for ObjectSource {
                     if !records.is_empty() && bytes + size > max_bytes {
                         break;
                     }
-                    let read = self
-                        .reads
-                        .get_mut(&current.partition)
+                    self.pending.hold(batch, current.partition);
+                    let read = (self.pending)
+                        .get_mut(current.partition)
                         .expect("a read per current object");
                     let (chunk, row) = rows.take();
-                    self.pending.hold(batch, current.partition);
                     records.push(SourceRecord {
                         chunk,
                         row,
@@ -881,8 +874,7 @@ impl Source for ObjectSource {
                 Ok(false) => self.end_current(),
                 Err(why) => {
                     let partition = self.current.take().expect("current").partition;
-                    let read = self.reads.remove(&partition).expect("a read per current object");
-                    self.pending.forget(partition);
+                    let read = self.pending.remove(partition).expect("a read per current object");
                     let (bucket, key) = read.topic.split_once('/').unwrap_or((&read.topic, ""));
                     let (bucket, key) = (bucket.to_string(), key.to_string());
                     self.give_up(read.message, &bucket, &key, &why);

@@ -290,9 +290,7 @@ mod tests {
             seq: 0,
         }]);
         for source in [&mut first, &mut second] {
-            let got = source
-                .poll_batch(crate::io::next_batch_id(), 64, 1 << 20, Duration::ZERO)
-                .expect("a poll");
+            let got = crate::fake::poll(source, 64, 1 << 20, Duration::ZERO).expect("a poll");
             assert!(
                 got.iter()
                     .any(|r| String::from_utf8_lossy(r.bytes().unwrap()).contains("two_sources_test")),

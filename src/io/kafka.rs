@@ -571,8 +571,6 @@ fn headers_of(msg: &impl Message, keep: bool) -> Option<Vec<(String, Vec<u8>)>> 
 #[derive(Default)]
 pub struct Offsets {
     partitions: HashMap<TopicPartition, Pending<i64, ()>>,
-    /// The partitions each batch in flight read.
-    read: HashMap<BatchId, Vec<TopicPartition>>,
 }
 
 impl Offsets {
@@ -586,13 +584,9 @@ impl Offsets {
             }
             let last = run.iter().map(|r| r.offset).max().expect("a run holds a record");
             let pending = self.partitions.entry(tp.clone()).or_default();
-            pending.open(last);
+            pending.open(last, ());
             pending.hold(batch, last);
-            pending.end(last, ());
-            let read = self.read.entry(batch).or_default();
-            if !read.contains(&tp) {
-                read.push(tp);
-            }
+            pending.end(last);
         }
     }
 
@@ -604,20 +598,15 @@ impl Offsets {
     /// The batches in `done` are done: the offset each partition now commits through, where it moved.
     pub fn done(&mut self, done: &[BatchId]) -> CommitMap {
         let mut through = CommitMap::new();
-        for batch in done {
-            for tp in self.read.remove(batch).unwrap_or_default() {
-                let Some(pending) = self.partitions.get_mut(&tp) else {
-                    continue;
-                };
-                pending.done(*batch);
-                if let Some((last, ())) = pending.take_in_order().pop() {
-                    through.insert(tp.clone(), last);
-                }
-                if pending.is_empty() {
-                    self.partitions.remove(&tp);
-                }
+        for (tp, pending) in &mut self.partitions {
+            for &batch in done {
+                pending.done(batch);
+            }
+            if let Some((last, ())) = pending.take_in_order().pop() {
+                through.insert(tp.clone(), last);
             }
         }
+        self.partitions.retain(|_, pending| !pending.is_empty());
         through
     }
 
@@ -626,9 +615,10 @@ impl Offsets {
         self.partitions.is_empty()
     }
 
-    /// What done batches read that waits on an earlier batch of its partition to commit.
+    /// How many done batches read something that waits to commit behind an earlier batch of its partition.
     pub fn waiting(&self) -> usize {
-        self.partitions.values().map(Pending::waiting).sum()
+        let batches: HashSet<BatchId> = self.partitions.values().flat_map(Pending::waiting).collect();
+        batches.len()
     }
 }
 
@@ -1918,8 +1908,8 @@ mod tests {
         let topic: Arc<str> = Arc::from("t");
         let mut offsets = Offsets::default();
         offsets.read(1, &[at(&topic, 0, 10), at(&topic, 1, 5)], &[]);
-        offsets.read(2, &[at(&topic, 0, 11)], &[]);
-        offsets.read(3, &[at(&topic, 1, 6)], &[]);
+        offsets.read(2, &[at(&topic, 0, 11), at(&topic, 1, 6)], &[]);
+        offsets.read(3, &[at(&topic, 1, 7)], &[]);
         let tp = |partition| TopicPartition::new(Arc::clone(&topic), partition);
 
         assert_eq!(
@@ -1927,14 +1917,19 @@ mod tests {
             CommitMap::new(),
             "batch 1 holds both partitions back"
         );
-        assert_eq!(offsets.waiting(), 2, "batches 2 and 3 wait on batch 1");
-        assert_eq!(offsets.done(&[1]), CommitMap::from([(tp(0), 11), (tp(1), 6)]));
+        assert_eq!(
+            offsets.waiting(),
+            2,
+            "batches 2 and 3 wait on batch 1, batch 2 once for both its partitions"
+        );
+        assert_eq!(offsets.done(&[1]), CommitMap::from([(tp(0), 11), (tp(1), 7)]));
         assert!(offsets.is_empty());
+        assert_eq!(offsets.waiting(), 0);
         offsets.read(4, &[at(&topic, 0, 12)], &[]);
-        offsets.read(5, &[at(&topic, 1, 7)], &[]);
+        offsets.read(5, &[at(&topic, 1, 8)], &[]);
         assert_eq!(
             offsets.done(&[5]),
-            CommitMap::from([(tp(1), 7)]),
+            CommitMap::from([(tp(1), 8)]),
             "partition 1 waits on nothing of partition 0"
         );
     }
@@ -2454,7 +2449,7 @@ mod tests {
     fn poll_until_connection_error(source: &mut KafkaSource, want_present: bool, budget: Duration) -> Option<String> {
         let deadline = Instant::now() + budget;
         loop {
-            let _ = source.poll_batch(crate::io::next_batch_id(), 10, 1_000_000, Duration::from_millis(300));
+            let _ = crate::fake::poll(source, 10, 1_000_000, Duration::from_millis(300));
             let current = source.connection_error();
             if current.is_some() == want_present || Instant::now() >= deadline {
                 return current;
@@ -2574,14 +2569,12 @@ mod tests {
         while first.assigned_partitions().len() != 1 || second.assigned_partitions().len() != 1 {
             assert!(Instant::now() < deadline, "the group never shared its two partitions");
             assert!(
-                first
-                    .poll_batch(crate::io::next_batch_id(), 10, 1 << 20, Duration::from_millis(100))
+                crate::fake::poll(&mut first, 10, 1 << 20, Duration::from_millis(100))
                     .unwrap()
                     .is_empty()
             );
             assert!(
-                second
-                    .poll_batch(crate::io::next_batch_id(), 10, 1 << 20, Duration::from_millis(100))
+                crate::fake::poll(&mut second, 10, 1 << 20, Duration::from_millis(100))
                     .unwrap()
                     .is_empty()
             );
@@ -2669,11 +2662,7 @@ mod tests {
         let deadline = Instant::now() + how_long;
         let mut read = Vec::new();
         while Instant::now() < deadline {
-            read.extend(
-                source
-                    .poll_batch(crate::io::next_batch_id(), 100, 1 << 20, Duration::from_millis(100))
-                    .unwrap(),
-            );
+            read.extend(crate::fake::poll(source, 100, 1 << 20, Duration::from_millis(100)).unwrap());
         }
         read
     }
@@ -2769,9 +2758,7 @@ mod tests {
         let latest = "smeltr-start=latest;at=400";
         while committed_of(&mock, group, topic, 2) != both(latest, [8, 5]) {
             assert!(Instant::now() < deadline, "{:?}", committed_of(&mock, group, topic, 2));
-            let _ = source
-                .poll_batch(crate::io::next_batch_id(), 100, 1 << 20, Duration::from_millis(100))
-                .unwrap();
+            let _ = crate::fake::poll(&mut source, 100, 1 << 20, Duration::from_millis(100)).unwrap();
         }
         produce_to(&mock, topic, 1, 1);
         let read = read_and_commit(&mut source, topic, 1);
@@ -2826,15 +2813,12 @@ mod tests {
         while read_b.len() < 3 {
             assert!(Instant::now() < deadline, "b never read its topic");
             assert!(
-                a.poll_batch(crate::io::next_batch_id(), 10, 1 << 20, Duration::from_millis(50))
+                crate::fake::poll(&mut a, 10, 1 << 20, Duration::from_millis(50))
                     .unwrap()
                     .is_empty(),
                 "a blocked source reads nothing"
             );
-            read_b.extend(
-                b.poll_batch(crate::io::next_batch_id(), 10, 1 << 20, Duration::from_millis(100))
-                    .unwrap(),
-            );
+            read_b.extend(crate::fake::poll(&mut b, 10, 1 << 20, Duration::from_millis(100)).unwrap());
         }
         assert!(read_b.iter().all(|r| r.topic.as_ref() == "shared-b"));
 
@@ -2842,10 +2826,7 @@ mod tests {
         let mut read_a = Vec::new();
         while read_a.len() < 3 {
             assert!(Instant::now() < deadline, "a never read its topic once released");
-            read_a.extend(
-                a.poll_batch(crate::io::next_batch_id(), 10, 1 << 20, Duration::from_millis(100))
-                    .unwrap(),
-            );
+            read_a.extend(crate::fake::poll(&mut a, 10, 1 << 20, Duration::from_millis(100)).unwrap());
         }
         assert_eq!(offsets_of(&read_a, "shared-a", 0), vec![0, 1, 2]);
     }
@@ -2878,11 +2859,7 @@ mod tests {
         while !sources.iter().all(|s| s.is_exhausted()) {
             assert!(Instant::now() < deadline, "the range never ended");
             for source in sources.iter_mut() {
-                read.extend(
-                    source
-                        .poll_batch(crate::io::next_batch_id(), 10, 1 << 20, Duration::from_millis(100))
-                        .unwrap(),
-                );
+                read.extend(crate::fake::poll(*source, 10, 1 << 20, Duration::from_millis(100)).unwrap());
             }
         }
     }
@@ -3004,17 +2981,9 @@ mod tests {
         let mut read = Vec::new();
         while read.len() < total {
             assert!(Instant::now() < deadline, "read {} of {total}", read.len());
-            read.extend(
-                source
-                    .poll_batch(crate::io::next_batch_id(), 100, 1 << 20, Duration::from_millis(100))
-                    .unwrap(),
-            );
+            read.extend(crate::fake::poll(source, 100, 1 << 20, Duration::from_millis(100)).unwrap());
         }
-        read.extend(
-            source
-                .poll_batch(crate::io::next_batch_id(), 100, 1 << 20, QUIET)
-                .unwrap(),
-        );
+        read.extend(crate::fake::poll(source, 100, 1 << 20, QUIET).unwrap());
         let want: Vec<i64> = (0..n as i64).collect();
         for p in 0..partitions {
             assert_eq!(
@@ -3425,8 +3394,7 @@ mod tests {
                 .len();
         }
         while got < 3 && Instant::now() < deadline {
-            got += source
-                .poll_batch(crate::io::next_batch_id(), 10, 1_000_000, Duration::from_millis(300))
+            got += crate::fake::poll(&mut source, 10, 1_000_000, Duration::from_millis(300))
                 .unwrap()
                 .len();
         }
@@ -3439,9 +3407,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(30);
         let mut seen = Vec::new();
         while Instant::now() < deadline {
-            let batch = source
-                .poll_batch(crate::io::next_batch_id(), 10, 1_000_000, Duration::from_millis(200))
-                .unwrap();
+            let batch = crate::fake::poll(&mut source, 10, 1_000_000, Duration::from_millis(200)).unwrap();
             assert!(batch.is_empty(), "a blocked source must not consume");
             seen.extend(source.lag());
             if seen.iter().any(|l| l.lag == 5) {
@@ -3476,7 +3442,7 @@ mod tests {
             avro: None,
         };
         let mut source = KafkaSource::new(&config, None, &Default::default()).unwrap();
-        let _ = source.poll_batch(crate::io::next_batch_id(), 10, 1_000_000, Duration::from_millis(300));
+        let _ = crate::fake::poll(&mut source, 10, 1_000_000, Duration::from_millis(300));
         let consumer = Arc::downgrade(&source.client.consumer());
 
         let started = Instant::now();
@@ -3516,9 +3482,7 @@ mod tests {
         let mut source = KafkaSource::new(&config, None, &Default::default()).unwrap();
 
         for _ in 0..10 {
-            let batch = source
-                .poll_batch(crate::io::next_batch_id(), 10, 1_000_000, Duration::from_millis(300))
-                .unwrap();
+            let batch = crate::fake::poll(&mut source, 10, 1_000_000, Duration::from_millis(300)).unwrap();
             assert!(batch.is_empty(), "nothing was ever produced to this topic");
             assert_eq!(
                 source.connection_error(),
@@ -3623,7 +3587,7 @@ mod tests {
 
         // The answer is an event the client handles inside `poll`, and it must not end the poll early.
         let polled = Instant::now();
-        let _ = source.poll_batch(crate::io::next_batch_id(), 10, 1_000_000, Duration::from_millis(300));
+        let _ = crate::fake::poll(&mut source, 10, 1_000_000, Duration::from_millis(300));
         assert!(
             polled.elapsed() >= Duration::from_millis(290),
             "a commit's answer cut the poll short: {:?}",
@@ -3632,7 +3596,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(20);
         while source.slot.lock().commit_results.is_empty() {
             assert!(Instant::now() < deadline, "the broker never answered");
-            let _ = source.poll_batch(crate::io::next_batch_id(), 10, 1_000_000, Duration::from_millis(200));
+            let _ = crate::fake::poll(&mut source, 10, 1_000_000, Duration::from_millis(200));
         }
         assert_eq!(source.slot.lock().commit_results, vec![Ok(())]);
         let consumer = source.client.consumer();
@@ -3718,9 +3682,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(30);
         let mut reason = None;
         while reason.is_none() && Instant::now() < deadline {
-            source
-                .poll_batch(crate::io::next_batch_id(), 10, 1_000_000, Duration::from_millis(500))
-                .unwrap();
+            crate::fake::poll(&mut source, 10, 1_000_000, Duration::from_millis(500)).unwrap();
             reason = source.connection_error();
         }
         let reason = reason.expect("polling an unresolvable broker for 30s never reported a connection error");

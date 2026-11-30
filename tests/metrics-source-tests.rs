@@ -8,7 +8,7 @@ use crate::harness::fake::FakeDestination;
 use crate::harness::tick::{Target, TickDriver};
 use smeltr::core::buffer::MemoryBudget;
 use smeltr::core::id::{DestId, FunctionId, SourceId};
-use smeltr::io::Source;
+
 use smeltr::io::settings::SourceMetas;
 use smeltr::metrics::{Metrics, MetricsHandle, MetricsSource, MetricsSourceConfig};
 use smeltr::plan::config::{FunctionConfig, FunctionKind, PipelineConfig, Step};
@@ -99,8 +99,7 @@ fn a_worker_around_a_metrics_source_ships_real_counters_as_ordinary_json_rows() 
     assert_eq!(total, 42, "the same increment was reported twice: {source_0:?}");
 
     let mut second = MetricsSource::new(metrics.clone(), MetricsSourceConfig { bucket: Duration::ZERO });
-    let read: Vec<serde_json::Value> = second
-        .poll_batch(smeltr::io::next_batch_id(), 100, 1 << 20, Duration::ZERO)
+    let read: Vec<serde_json::Value> = crate::harness::fake::poll(&mut second, 100, 1 << 20, Duration::ZERO)
         .unwrap()
         .iter()
         .map(|r| serde_json::from_slice::<serde_json::Value>(r.bytes().unwrap()).unwrap())

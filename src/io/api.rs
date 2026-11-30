@@ -987,18 +987,18 @@ mod tests {
     fn an_empty_page_ends_a_poll_that_links_onward() {
         let (mut p, asked) = onward(vec![ok("a"), ok(""), ok("never")]);
         assert_eq!(
-            p.poll_batch(crate::io::next_batch_id(), 100, 1 << 20, Duration::from_millis(10))
+            crate::fake::poll(&mut p, 100, 1 << 20, Duration::from_millis(10))
                 .unwrap()
                 .len(),
             1
         );
         assert!(
-            p.poll_batch(crate::io::next_batch_id(), 100, 1 << 20, Duration::from_millis(10))
+            crate::fake::poll(&mut p, 100, 1 << 20, Duration::from_millis(10))
                 .unwrap()
                 .is_empty()
         );
         assert!(
-            p.poll_batch(crate::io::next_batch_id(), 100, 1 << 20, Duration::from_millis(10))
+            crate::fake::poll(&mut p, 100, 1 << 20, Duration::from_millis(10))
                 .unwrap()
                 .is_empty()
         );
@@ -1009,8 +1009,7 @@ mod tests {
     fn a_start_fixed_before_reading_is_progress_at_once() {
         let (mut p, _) = onward(Vec::new());
         p.fetch.answers.push_back(Err(IoError::transient("down")));
-        p.poll_batch(crate::io::next_batch_id(), 100, 1 << 20, Duration::from_millis(10))
-            .unwrap();
+        crate::fake::poll(&mut p, 100, 1 << 20, Duration::from_millis(10)).unwrap();
         assert_eq!(p.take_progress().and_then(|p| p.cursor).as_deref(), Some("T0"));
     }
 
@@ -1073,13 +1072,9 @@ mod tests {
     #[test]
     fn a_batch_keeps_to_its_limits() {
         let (mut p, _) = poller(vec![Ok(ok("aaaa\nbbbb\ncccc"))]);
-        let batch = p
-            .poll_batch(crate::io::next_batch_id(), 100, 6, Duration::from_millis(10))
-            .unwrap();
+        let batch = crate::fake::poll(&mut p, 100, 6, Duration::from_millis(10)).unwrap();
         assert_eq!(batch.len(), 1);
-        let batch = p
-            .poll_batch(crate::io::next_batch_id(), 1, 1 << 20, Duration::from_millis(10))
-            .unwrap();
+        let batch = crate::fake::poll(&mut p, 1, 1 << 20, Duration::from_millis(10)).unwrap();
         assert_eq!(batch.len(), 1);
         assert_eq!(poll(&mut p).len(), 1);
     }
@@ -1088,8 +1083,7 @@ mod tests {
     fn a_poller_holds_the_page_until_its_last_record_goes() {
         let (mut p, _) = poller(vec![Ok(ok("aaaa\nbbbb\ncccc"))]);
         assert_eq!(p.held_bytes(), Some(0));
-        p.poll_batch(crate::io::next_batch_id(), 100, 6, Duration::from_millis(10))
-            .unwrap();
+        crate::fake::poll(&mut p, 100, 6, Duration::from_millis(10)).unwrap();
         // `Lines` ends every line it keeps.
         let page = "aaaa\nbbbb\ncccc\n".len() as u64;
         assert_eq!(
@@ -1097,8 +1091,7 @@ mod tests {
             Some(page + "bbbb".len() as u64),
             "the page, and the record it held back"
         );
-        p.poll_batch(crate::io::next_batch_id(), 100, 1 << 20, Duration::from_millis(10))
-            .unwrap();
+        crate::fake::poll(&mut p, 100, 1 << 20, Duration::from_millis(10)).unwrap();
         assert_eq!(p.held_bytes(), Some(0));
     }
 

@@ -338,9 +338,7 @@ fn live_an_avro_object_lands_and_is_read_back() {
     while records.len() < 2 {
         assert!(Instant::now() < deadline, "only {} records", records.len());
         records.extend(
-            source
-                .poll_batch(smeltr::io::next_batch_id(), 100, 1 << 20, Duration::from_millis(500))
-                .expect("polled"),
+            crate::harness::fake::poll(source.as_mut(), 100, 1 << 20, Duration::from_millis(500)).expect("polled"),
         );
     }
     let meta = loaded.meta();
@@ -582,7 +580,9 @@ fn live_an_announced_object_is_read_and_its_message_deleted() {
     let deadline = Instant::now() + Duration::from_secs(30);
     while records.len() < 3 {
         assert!(Instant::now() < deadline, "only {:?}", records.records);
-        records.extend(harness::fake::poll(source.as_mut(), 100, 1 << 20, Duration::from_millis(500)).expect("polled"));
+        records.extend(
+            crate::harness::fake::poll(source.as_mut(), 100, 1 << 20, Duration::from_millis(500)).expect("polled"),
+        );
     }
     let lines: Vec<&[u8]> = records.iter().map(|r| r.bytes().unwrap()).collect();
     assert_eq!(lines, [&b"one"[..], b"two", b"three"]);
@@ -671,7 +671,9 @@ fn live_a_listed_object_is_read_and_deleted_once_committed() {
     let deadline = Instant::now() + Duration::from_secs(30);
     while records.len() < 2 {
         assert!(Instant::now() < deadline, "only {:?}", records.records);
-        records.extend(harness::fake::poll(source.as_mut(), 100, 1 << 20, Duration::from_millis(500)).expect("polled"));
+        records.extend(
+            crate::harness::fake::poll(source.as_mut(), 100, 1 << 20, Duration::from_millis(500)).expect("polled"),
+        );
     }
     let lines: Vec<&[u8]> = records.iter().map(|r| r.bytes().unwrap()).collect();
     assert_eq!(lines, [&b"one"[..], b"two"]);
@@ -819,7 +821,9 @@ fn live_an_announced_blob_is_read_and_its_message_deleted() {
     let deadline = Instant::now() + Duration::from_secs(30);
     while records.len() < 3 {
         assert!(Instant::now() < deadline, "only {:?}", records.records);
-        records.extend(harness::fake::poll(source.as_mut(), 100, 1 << 20, Duration::from_millis(500)).expect("polled"));
+        records.extend(
+            crate::harness::fake::poll(source.as_mut(), 100, 1 << 20, Duration::from_millis(500)).expect("polled"),
+        );
     }
     let lines: Vec<&[u8]> = records.iter().map(|r| r.bytes().unwrap()).collect();
     assert_eq!(lines, [&b"one"[..], b"two", b"three"]);
@@ -847,9 +851,8 @@ fn live_a_message_received_too_often_is_moved_to_the_poison_queue() {
     let deadline = Instant::now() + Duration::from_secs(30);
     while azure_count(&poison) != Some(1) {
         assert!(Instant::now() < deadline, "the message was never moved to {poison}");
-        let records = source
-            .poll_batch(smeltr::io::next_batch_id(), 100, 1 << 20, Duration::from_millis(500))
-            .expect("polled");
+        let records =
+            crate::harness::fake::poll(source.as_mut(), 100, 1 << 20, Duration::from_millis(500)).expect("polled");
         assert!(records.is_empty(), "{records:?}");
     }
     assert_eq!(azure_count(&queue), Some(0), "the message left its queue");
@@ -960,7 +963,9 @@ fn live_an_announced_gcs_object_is_read_at_its_generation_and_acknowledged() {
     let deadline = Instant::now() + Duration::from_secs(30);
     while records.len() < 3 {
         assert!(Instant::now() < deadline, "only {:?}", records.records);
-        records.extend(harness::fake::poll(source.as_mut(), 100, 1 << 20, Duration::from_millis(500)).expect("polled"));
+        records.extend(
+            crate::harness::fake::poll(source.as_mut(), 100, 1 << 20, Duration::from_millis(500)).expect("polled"),
+        );
     }
     let lines: Vec<&[u8]> = records.iter().map(|r| r.bytes().unwrap()).collect();
     assert_eq!(lines, [&b"one"[..], b"two", b"three"]);
@@ -1028,7 +1033,7 @@ fn read_and_commit(source: &mut dyn smeltr::io::Source, topic: &str, want: &[&[u
     let deadline = Instant::now() + Duration::from_secs(30);
     while records.len() < want.len() {
         assert!(Instant::now() < deadline, "only {:?}", records.records);
-        records.extend(harness::fake::poll(source, 100, 1 << 20, Duration::from_millis(500)).expect("polled"));
+        records.extend(crate::harness::fake::poll(source, 100, 1 << 20, Duration::from_millis(500)).expect("polled"));
     }
     let lines: Vec<&[u8]> = records.iter().map(|r| r.bytes().unwrap()).collect();
     assert_eq!(lines, want);
@@ -1457,7 +1462,7 @@ fn live_an_sftp_server_with_another_host_key_is_refused() {
     let deadline = Instant::now() + Duration::from_secs(30);
     let error = loop {
         assert!(Instant::now() < deadline, "no error");
-        match source.poll_batch(smeltr::io::next_batch_id(), 100, 1 << 20, Duration::from_millis(500)) {
+        match crate::harness::fake::poll(source.as_mut(), 100, 1 << 20, Duration::from_millis(500)) {
             Ok(records) => assert!(records.is_empty(), "read through a wrong host key: {records:?}"),
             Err(e) => break e.to_string(),
         }
