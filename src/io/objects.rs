@@ -57,6 +57,7 @@ use crate::io::settings::{
     AssumedRole, AzureAccess, AzureCredential, AzureStore, Cloud, Compression, DestinationConfig, GcsAccess, GcsStore,
     ObjectFormat, ObjectsDestinationConfig, RecordOf, Records, S3Access, S3Store, Tls,
 };
+use crate::plan::config::OtherKeys;
 
 /// The placeholders a configured prefix may hold, each filled from the write time.
 const PLACEHOLDERS: [char; 5] = ['Y', 'm', 'd', 'H', 'M'];
@@ -171,9 +172,9 @@ fn attributes(content_type: &'static str, storage_class: Option<&str>) -> Attrib
 fn extension(format: &ObjectFormat, compression: Compression) -> String {
     let format = match format {
         ObjectFormat::Parquet { .. } => return "parquet".into(),
-        ObjectFormat::Avro => return "avro".into(),
+        ObjectFormat::Avro { .. } => return "avro".into(),
         ObjectFormat::Ndjson => "ndjson",
-        ObjectFormat::Csv => "csv",
+        ObjectFormat::Csv { .. } => "csv",
         ObjectFormat::Json => "json",
         ObjectFormat::Text { .. } => "txt",
         ObjectFormat::Bytes { .. } => "raw",
@@ -191,14 +192,14 @@ fn extension(format: &ObjectFormat, compression: Compression) -> String {
 fn content_type(format: &ObjectFormat, compression: Compression) -> &'static str {
     match (format, compression) {
         (ObjectFormat::Parquet { .. }, _) => "application/vnd.apache.parquet",
-        (ObjectFormat::Avro, _) => "application/avro",
+        (ObjectFormat::Avro { .. }, _) => "application/avro",
         (_, Compression::Gzip(_)) => "application/gzip",
         (_, Compression::Snappy) => "application/x-snappy-framed",
         (_, Compression::Lz4(_)) => "application/x-lz4",
         (_, Compression::Zstd(_)) => "application/zstd",
         (ObjectFormat::Ndjson, Compression::None) => "application/x-ndjson",
         (ObjectFormat::Json, Compression::None) => "application/json",
-        (ObjectFormat::Csv, Compression::None) => "text/csv; charset=utf-8",
+        (ObjectFormat::Csv { .. }, Compression::None) => "text/csv; charset=utf-8",
         (ObjectFormat::Text { .. }, Compression::None) => "text/plain; charset=utf-8",
         (ObjectFormat::Bytes { .. }, Compression::None) => "application/octet-stream",
     }
@@ -236,7 +237,7 @@ pub fn destination(
     store: Arc<dyn ObjectStore>,
     runtime: Arc<tokio::runtime::Runtime>,
 ) -> Result<FileDestination, String> {
-    let (format, part_of) = format(config, records)?;
+    let (format, part_of) = format(config, records, d.buffer_bytes)?;
     let files = FileConfig {
         format,
         partitioner: Arc::new(ObjectsPartitioner {
@@ -271,14 +272,17 @@ pub fn destination(
 /// The bytes the codecs of `config`'s files hold. The leader checks the destination's buffer against them before it
 /// deploys.
 pub fn codec_bytes(config: &ObjectsDestinationConfig, records: Option<&Records>) -> Result<CodecBytes, String> {
-    Ok(format(config, records)?.0.codec_bytes())
+    // The leader checks the buffer against the record as it starts; a widening is checked when it arrives.
+    Ok(format(config, records, usize::MAX)?.0.codec_bytes())
 }
 
 /// The format `config`'s files are written in, and for Parquet, Avro and CSV each route's record as its index in the
-/// format's schemas (`ObjectsPartitioner::part_of`).
+/// format's schemas (`ObjectsPartitioner::part_of`). A Parquet file under `each` widens only as far as its columns'
+/// codecs fit `buffer_bytes`.
 fn format(
     config: &ObjectsDestinationConfig,
     records: Option<&Records>,
+    buffer_bytes: usize,
 ) -> Result<(Arc<dyn FileFormat>, Option<PartOf>), String> {
     // Records of one record type share its files.
     let mut types: Vec<&DataType> = Vec::new();
@@ -291,10 +295,28 @@ fn format(
         part_of.insert(of, at);
     }
     let format: Arc<dyn FileFormat> = match &config.format {
-        ObjectFormat::Avro => Arc::new(AvroFormat::new(&types, config.compression)?),
-        ObjectFormat::Csv => Arc::new(CsvFormat::new(&types, config.compression)?),
-        ObjectFormat::Parquet { native_variants } => {
-            let mut schemas = types.into_iter().map(Schema::new).collect::<Result<Vec<_>, _>>()?;
+        ObjectFormat::Avro { other_keys } => Arc::new(AvroFormat::new(&types, other_keys, config.compression)?),
+        ObjectFormat::Csv { other_keys } => Arc::new(CsvFormat::new(&types, other_keys, config.compression)?),
+        ObjectFormat::Parquet {
+            native_variants,
+            other_keys: OtherKeys::Each,
+        } => {
+            let routes: Vec<DataType> = types.iter().map(|&t| t.clone()).collect();
+            let native = *native_variants;
+            let widen = move |i: usize, widened: &DataType| {
+                let schema = Schema::route(&routes[i])?.with_keys(widened)?;
+                Ok(if native { schema.with_native_variants() } else { schema })
+            };
+            let options = config.compression.into();
+            Arc::new(ParquetFormat::widening(&types, Box::new(widen), options, buffer_bytes))
+        }
+        ObjectFormat::Parquet {
+            native_variants,
+            other_keys,
+        } => {
+            let mut schemas = (types.into_iter())
+                .map(|t| Schema::route(t)?.with_other_keys(other_keys))
+                .collect::<Result<Vec<_>, _>>()?;
             if *native_variants {
                 schemas = schemas.into_iter().map(Schema::with_native_variants).collect();
             }

@@ -172,6 +172,36 @@ impl<'r> RowValue<'r> {
         }
     }
 
+    /// Writes it as one variant (`core::variant`), each value of its own type, as `read` reads it: a value that reads as
+    /// no value is null.
+    pub(crate) fn write_variant(self, out: &mut Vec<u8>) {
+        match self.read() {
+            Read::Null => variant::put_null(out),
+            Read::Bool(b) => variant::put_bool(out, b),
+            Read::I64(n) => variant::put_i64(out, n),
+            Read::F64(f) => variant::put_f64(out, f),
+            Read::Str(text) => variant::put_str(out, &text),
+            Read::Bytes(bytes) => variant::put_bytes(out, bytes),
+            Read::DateTime(micros) => variant::put_datetime(out, micros),
+            Read::Duration(micros) => variant::put_duration(out, micros),
+            Read::Array(items) => {
+                let open = variant::begin_array(out);
+                for item in &items {
+                    item.write_variant(out);
+                }
+                variant::end(out, open, items.len());
+            }
+            Read::Object(members) => {
+                let open = variant::begin_object(out);
+                for (key, value) in &members {
+                    variant::put_key(out, key);
+                    value.write_variant(out);
+                }
+                variant::end(out, open, members.len());
+            }
+        }
+    }
+
     /// Why this value, at `path` (empty for the record itself), is refused: it does not convert to `ty`.
     pub(crate) fn refused(self, path: &str, ty: &str) -> String {
         let mut text = Vec::new();

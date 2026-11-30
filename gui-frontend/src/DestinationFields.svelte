@@ -33,6 +33,7 @@
   import TlsFields from './TlsFields.svelte';
   import IcebergFields from './IcebergFields.svelte';
   import DeltaFields from './DeltaFields.svelte';
+  import OtherKeysField from './OtherKeysField.svelte';
   import SchemaRegistryFields from './SchemaRegistryFields.svelte';
   import {
     LIMITS,
@@ -41,6 +42,7 @@
     type BulkAction,
     type Compression,
     type SchemaRegistry,
+    type OtherKeys,
     type OtlpSignal,
     type Acks,
     type KafkaFacts,
@@ -134,9 +136,10 @@
   }
 
   /** What the shared format select edits: a destination's `format`, the `field` only `text` and `bytes` write,
-   * the `newlines` only `text` and `bytes` read, the `variant` only `parquet` reads, the `compressionLevel` whose range `parquet` changes, the `schemaRegistry` only a stream's `avro` registers in, and the
-   * `compression` an Avro file has no `lz4` of. */
-  type Formatted = {
+   * the `newlines` only `text` and `bytes` read, the `variant` only `parquet` reads, the other keys only `parquet`,
+   * `avro` and `csv` write, the `compressionLevel` whose range `parquet` changes, the `schemaRegistry` only a
+   * stream's `avro` registers in, and the `compression` an Avro file has no `lz4` of. */
+  type Formatted = OtherKeys & {
     format?: string;
     field?: string;
     newlines?: Newlines;
@@ -862,6 +865,7 @@
             <option value="native">native</option>
           </select>
         </Field>
+        <OtherKeysField value={o} />
       </Nested>
     {/if}
     {#if isCloud(o)}
@@ -1047,6 +1051,11 @@
         if (v !== 'text' && v !== 'bytes') delete d.newlines;
         // Only parquet reads variant.
         if (v !== 'parquet') delete d.variant;
+        // Only a format that writes the record type writes other keys.
+        if (v !== 'parquet' && v !== 'avro' && v !== 'csv') {
+          delete d.otherKeys;
+          delete d.otherKeysColumn;
+        }
         // The parquet writer compresses a parquet file, and its levels are not smeltr's.
         if ((v === 'parquet') !== (was === 'parquet')) delete d.compressionLevel;
         // Only a stream's Avro registers in a schema registry, and an Avro file has no lz4.
@@ -1061,6 +1070,11 @@
   {#if d.format === 'avro' && d.schemaRegistry}
     <Nested>
       <SchemaRegistryFields registry={d.schemaRegistry} {secrets} />
+      <OtherKeysField value={d} />
+    </Nested>
+  {:else if d.format === 'avro' || d.format === 'csv'}
+    <Nested>
+      <OtherKeysField value={d} />
     </Nested>
   {/if}
   {#if d.format === 'text' || d.format === 'bytes'}

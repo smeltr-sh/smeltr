@@ -29,7 +29,7 @@ use smeltr::io::kafka::KafkaSource;
 use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{DestinationKind, SourceKind};
 use smeltr::io::{OwnedRecord, Source, SourceRecord};
-use smeltr::plan::config::Payload;
+use smeltr::plan::config::{OtherKeys, Payload};
 use smeltr::plan::fields::SourceMeta;
 
 use crate::harness::destination::{self, Broken, Reached};
@@ -101,6 +101,10 @@ const OPTIONS: &[&str] = &[
     "field.unclaimed",
     "topic.default",
     "topic.placed",
+    "otherKeys.column",
+    "otherKeys.drop",
+    "otherKeys.each",
+    "otherKeysColumn",
     "registry.trailingSlash",
     "registry.signsIn",
     "registry.refusesSubject",
@@ -184,13 +188,16 @@ impl Kind {
         }
     }
 
-    /// As the source declares it: a variant is written as its JSON text, and an open struct's unclaimed fields as
-    /// the JSON text of `rest`.
-    fn read(self) -> &'static str {
-        match self {
-            Kind::Variant => "str",
-            Kind::Open => "{name: str, rest: str}",
-            other => other.written(),
+    /// As the source declares it: a variant is written as its JSON text, and an open struct's other keys as the JSON
+    /// text of the column the destination writes them in, or of each key's own column, where it writes them.
+    fn read(self, other_keys: &OtherKeys) -> String {
+        match (self, other_keys) {
+            (Kind::Variant, _) => "str".into(),
+            (Kind::Open, OtherKeys::Column(column)) => format!("{{name: str, {column}: str}}"),
+            (Kind::Open, OtherKeys::Drop) => "{name: str}".into(),
+            // The one other key a row's open struct holds, in a column of its own.
+            (Kind::Open, OtherKeys::Each) => "{name: str, more: str}".into(),
+            (other, _) => other.written().into(),
         }
     }
 
@@ -254,6 +261,9 @@ struct Draw {
     signs_in: bool,
     source_registry: Value,
     destination_registry: Value,
+    /// The destination's `otherKeys` and `otherKeysColumn`, where it names them.
+    other_keys: Option<&'static str>,
+    other_keys_column: Option<&'static str>,
     broken: Option<&'static str>,
     /// Whether the break is the source's rather than the destination's.
     broken_at_source: bool,
@@ -287,6 +297,20 @@ fn draw(rng: &mut Rng, cov: &mut Reached, url: &str, live: bool) -> Draw {
         cov.reach(if *p { "topic.placed" } else { "topic.default" });
     }
 
+    let other_keys = rng.chance(2).then(|| *rng.pick(&["column", "drop"]));
+    // Drawn apart, so the seeds reach what they reached before the setting had `each`.
+    let other_keys = match other_keys {
+        Some("drop") if Rng::seeded(!rng.0).chance(2) => Some("each"),
+        o => o,
+    };
+    if let Some(o) = other_keys {
+        cov.reach(format!("otherKeys.{o}"));
+    }
+    let other_keys_column = (!matches!(other_keys, Some("drop" | "each")) && rng.chance(2)).then(|| {
+        cov.reach("otherKeysColumn");
+        *rng.pick(&["rest", "extra"])
+    });
+    let written_keys = self::other_keys_of(other_keys, other_keys_column);
     let mut declared = Vec::new();
     for (i, (name, kind)) in columns.iter().enumerate() {
         match kind {
@@ -309,7 +333,7 @@ fn draw(rng: &mut Rng, cov: &mut Reached, url: &str, live: bool) -> Draw {
             // The id identifies the row it was read from.
             _ if i == 0 || !rng.chance(5) => declared.push(Declared {
                 name: name.clone(),
-                ty: kind.read().into(),
+                ty: kind.read(&written_keys),
                 reads: Reads::Column(i),
             }),
             _ => cov.reach("field.unclaimed"),
@@ -352,6 +376,8 @@ fn draw(rng: &mut Rng, cov: &mut Reached, url: &str, live: bool) -> Draw {
         signs_in,
         source_registry,
         destination_registry,
+        other_keys,
+        other_keys_column,
         broken: None,
         broken_at_source: false,
         uncompiled: false,
@@ -371,7 +397,7 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> &'static str 
     } else {
         &mut draw.destination_registry
     };
-    match *rng.pick(&[0, 1, 2, 3, 5, 6, 7, 8]) {
+    match *rng.pick(&[0, 1, 2, 3, 5, 6, 7, 8, 9]) {
         0 => {
             cov.reach("break.registry.url");
             registry["url"] = json!(" ");
@@ -399,6 +425,12 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> &'static str 
             cov.reach("break.registry.unused");
             "schemaRegistry"
         }
+        9 => {
+            cov.reach("break.otherKeysColumn");
+            draw.other_keys_column = Some("__rest");
+            draw.broken_at_source = false;
+            "otherKeysColumn"
+        }
         3 => {
             cov.reach("break.encoding");
             "encoding"
@@ -422,6 +454,21 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> &'static str 
             draw.uncompiled = true;
             ""
         }
+    }
+}
+
+/// What the drawn destination writes of an object's other keys.
+fn other_keys(draw: &Draw) -> OtherKeys {
+    other_keys_of(draw.other_keys, draw.other_keys_column)
+}
+
+/// What a destination's `otherKeys` and `otherKeysColumn` name.
+fn other_keys_of(other_keys: Option<&str>, column: Option<&str>) -> OtherKeys {
+    match (other_keys, column) {
+        (Some("drop"), _) => OtherKeys::Drop,
+        (Some("each"), _) => OtherKeys::Each,
+        (_, Some(column)) => OtherKeys::Column(column.into()),
+        _ => OtherKeys::default(),
     }
 }
 
@@ -449,6 +496,12 @@ fn bundle(draw: &Draw, service: Service, topics: [&str; 2], group: &str) -> Valu
     let mut destination = service.destination("out", topics[0]);
     destination["format"] = json!("avro");
     destination["schemaRegistry"] = draw.destination_registry.clone();
+    if let Some(o) = draw.other_keys {
+        destination["otherKeys"] = json!(o);
+    }
+    if let Some(c) = draw.other_keys_column {
+        destination["otherKeysColumn"] = json!(c);
+    }
     for o in [&mut source, &mut destination] {
         if o["schemaRegistry"].is_null() {
             o.as_object_mut().unwrap().remove("schemaRegistry");
@@ -545,9 +598,16 @@ fn decoded(
 fn expected(draw: &Draw, row: &[Value], text: &str) -> Value {
     let mut out = Map::new();
     let claimed = |name: &str| (draw.declared.iter()).any(|d| d.name.split('.').next() == Some(name));
+    // Dropped, an open struct's other keys read as nothing.
+    let dropped =
+        |i: usize| draw.columns[i].1 == Kind::Open && other_keys(draw) == OtherKeys::Drop && !row[i].is_null();
     for (i, (name, _)) in draw.columns.iter().enumerate() {
         if !claimed(name) {
-            out.insert(name.clone(), row[i].clone());
+            let value = match dropped(i) {
+                true => json!({ "name": row[i]["name"] }),
+                false => row[i].clone(),
+            };
+            out.insert(name.clone(), value);
         }
     }
     if !claimed("_raw") {
@@ -555,6 +615,7 @@ fn expected(draw: &Draw, row: &[Value], text: &str) -> Value {
     }
     for d in &draw.declared {
         let (name, value) = match d.reads {
+            Reads::Column(i) if dropped(i) => (draw.columns[i].0.clone(), json!({ "name": row[i]["name"] })),
             Reads::Column(i) => (draw.columns[i].0.clone(), row[i].clone()),
             Reads::Nested(i) if row[i].is_null() => continue,
             Reads::Nested(i) => (draw.columns[i].0.clone(), json!({ "name": row[i]["name"] })),
@@ -565,7 +626,7 @@ fn expected(draw: &Draw, row: &[Value], text: &str) -> Value {
     unnulled(Value::Object(out))
 }
 
-/// `read` as `expected` writes it: a variant's text and an open struct's `rest` read as the JSON they hold.
+/// `read` as `expected` writes it: a variant's text and an open struct's other keys read as the JSON they hold.
 fn normal(draw: &Draw, read: Value) -> Value {
     let Value::Object(mut read) = read else {
         return read;
@@ -578,8 +639,18 @@ fn normal(draw: &Draw, read: Value) -> Value {
                     *v = serde_json::from_str(text).unwrap_or(json!({ "unparsed": text }));
                 }
             }
+            Kind::Open if other_keys(draw) == OtherKeys::Each => {
+                if let Some(more) = v.get_mut("more")
+                    && let Some(text) = more.as_str()
+                {
+                    *more = serde_json::from_str(text).unwrap_or(json!({ "unparsed": text }));
+                }
+            }
             Kind::Open => {
-                if let Some(rest) = v.as_object_mut().and_then(|o| o.remove("rest"))
+                let OtherKeys::Column(column) = other_keys(draw) else {
+                    continue;
+                };
+                if let Some(rest) = v.as_object_mut().and_then(|o| o.remove(&*column))
                     && let Some(text) = rest.as_str()
                     && let Ok(Value::Object(unclaimed)) = serde_json::from_str::<Value>(text)
                 {
@@ -677,6 +748,13 @@ fn seed(
     else {
         return Ok(());
     };
+    let DestinationKind::Kafka(k) = &destination_config.kind else {
+        unreachable!("`loaded` checked its kind")
+    };
+    let loaded_keys = k.avro.as_ref().map(|a| &a.other_keys);
+    if loaded_keys != Some(&other_keys(&draw)) {
+        return Err(fail(format!("loaded its other keys as {loaded_keys:?}")));
+    }
     let faults = match registry {
         Some(r) => {
             if draw.signs_in {
@@ -708,7 +786,13 @@ fn seed(
         &mut env.pool,
     );
     let rows: Vec<OwnedRecord> = (env
-        .run_payloads(&plan, &mut batch, &Payload::Avro)
+        .run_payloads(
+            &plan,
+            &mut batch,
+            &Payload::Avro {
+                other_keys: other_keys(&draw),
+            },
+        )
         .into_iter()
         .enumerate())
     .map(|(i, row)| OwnedRecord {

@@ -21,8 +21,9 @@ use serde_json::{Map, Value, json};
 use super::default::{self, CURRENT_DEFAULT};
 use super::log::uuid;
 use crate::core::column::DataType;
-use crate::io::parquet::{at, columns, narrows, variant_group};
+use crate::io::parquet::{at, columns, narrows, variant_group, written_type};
 use crate::io::table::Kind;
+use crate::plan::config::OtherKeys;
 
 const PHYSICAL_NAME: &str = "delta.columnMapping.physicalName";
 const COLUMN_ID: &str = "delta.columnMapping.id";
@@ -264,29 +265,34 @@ pub(crate) enum Variants {
     Native,
 }
 
-/// The schema a table must have for `record` to be written to it. With no `current` schema the table is new, and the
-/// caller passes `Mapping::None`, or `Mapping::name(0)` to map it. Under `Name` each new column,
-/// nested ones too, takes the next id above `max_column_id` and a fresh physical name; under `None` it takes no
-/// metadata. When the table lets its columns widen, `widen` names its partition columns, and every other column it
-/// holds narrower than the record types is widened to the record's type where the protocol allows, the change
-/// recorded under `delta.typeChanges`. A partition column keeps its type: its values are text in the log, which a
-/// reader of the wider type may not read. A new column of a variant is written as `variants` says.
+/// The schema a table must have for `record` to be written to it, its other keys as `other_keys` says. With no
+/// `current` schema the table is new, and the caller passes `Mapping::None`, or `Mapping::name(0)` to map it. Under
+/// `Name` each new column, nested ones too, takes the next id above `max_column_id` and a fresh physical name; under
+/// `None` it takes no metadata. When the table lets its columns widen, `widen` names its partition columns, and every
+/// other column it holds narrower than the record types is widened to the record's type where the protocol allows,
+/// the change recorded under `delta.typeChanges`. A partition column keeps its type: its values are text in the log,
+/// which a reader of the wider type may not read. A new column of a variant is written as `variants` says.
 ///
 /// Err names the field when the record is no struct, a column holds a type other than the record's, a column is not
 /// nullable, or a new column's name differs only in case from another's.
 pub(crate) fn table_schema(
     record: &DataType,
+    other_keys: &OtherKeys,
     current: Option<&StructType>,
     mapping: Mapping,
     widen: Option<&[String]>,
     variants: Variants,
 ) -> Result<Evolution, String> {
-    let DataType::Struct(fields, open) = record else {
+    let DataType::Struct(..) = record else {
         return Err(format!(
             "the record is of type {record}, and a table's schema is a struct"
         ));
     };
-    let columns = columns(fields, *open);
+    let record = written_type(record, other_keys)?;
+    let DataType::Struct(fields, _) = &record else {
+        unreachable!("`written_type` keeps a struct a struct")
+    };
+    let columns = columns(fields);
     let mut ids = Ids {
         mapping,
         widen: widen.map(<[String]>::to_vec),
@@ -779,8 +785,8 @@ impl Ids {
                 element: Box::new(self.fresh_type(element, &format!("{path}[]"))?),
                 contains_null: true,
             },
-            DataType::Struct(fields, open) => Type::Struct(StructType {
-                fields: self.fresh_fields(&columns(fields, *open), path)?,
+            DataType::Struct(fields, _) => Type::Struct(StructType {
+                fields: self.fresh_fields(&columns(fields), path)?,
             }),
             DataType::Variant if self.variants == Variants::Native => Type::Primitive(VARIANT.to_string()),
             t => Type::Primitive(primitive(t).to_string()),
@@ -871,8 +877,8 @@ impl Ids {
                 }
             }
             (Type::Primitive(_), _) => self.kept(table, record, path),
-            (Type::Struct(s), DataType::Struct(fields, open)) => Ok(Type::Struct(StructType {
-                fields: self.evolve_fields(&s.fields, &columns(fields, *open), path)?,
+            (Type::Struct(s), DataType::Struct(fields, _)) => Ok(Type::Struct(StructType {
+                fields: self.evolve_fields(&s.fields, &columns(fields), path)?,
             })),
             (
                 Type::Array {
@@ -938,7 +944,6 @@ fn unique(fields: &[StructField], path: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::io::parquet::REST;
 
     fn st(fields: &[(&str, DataType)], open: bool) -> DataType {
         DataType::Struct(fields.iter().map(|(n, t)| (n.to_string(), t.clone())).collect(), open)
@@ -946,6 +951,30 @@ mod tests {
 
     fn arr(t: DataType) -> DataType {
         DataType::Array(Box::new(t))
+    }
+
+    /// A table holds an open struct's other keys as a string column of the setting's name, or holds none.
+    #[test]
+    fn a_table_holds_the_other_keys_as_their_setting_says() {
+        let record = st(&[("a", DataType::I64), ("o", st(&[("k", DataType::I64)], true))], true);
+        for (other_keys, expected) in [
+            (OtherKeys::default(), vec!["a", "o", "o.k", "o.rest", "rest"]),
+            (
+                OtherKeys::Column("extra".into()),
+                vec!["a", "o", "o.k", "o.extra", "extra"],
+            ),
+            (OtherKeys::Drop, vec!["a", "o", "o.k"]),
+        ] {
+            let e = table_schema(&record, &other_keys, None, Mapping::None, None, Variants::Json).unwrap();
+            let mut names = Vec::new();
+            for f in &e.schema.fields {
+                names.push(f.name.clone());
+                if let Type::Struct(s) = &f.data_type {
+                    names.extend(s.fields.iter().map(|c| format!("{}.{}", f.name, c.name)));
+                }
+            }
+            assert_eq!(names, expected, "{other_keys:?}");
+        }
     }
 
     fn prim(p: &str) -> Type {
@@ -1058,7 +1087,15 @@ mod tests {
 
     #[test]
     fn a_new_table_takes_the_record_with_ids_a_level_at_a_time() {
-        let e = table_schema(&record(), None, Mapping::name(0), None, Variants::Json).unwrap();
+        let e = table_schema(
+            &record(),
+            &OtherKeys::default(),
+            None,
+            Mapping::name(0),
+            None,
+            Variants::Json,
+        )
+        .unwrap();
         assert!(e.changed);
         assert_eq!(e.mapping, Mapping::name(9));
         let mut got = Vec::new();
@@ -1126,13 +1163,27 @@ mod tests {
     #[test]
     fn a_variant_is_a_new_variant_column_where_the_table_has_the_feature_and_text_otherwise() {
         let record = st(&[("a", DataType::I64), ("v", DataType::Variant)], false);
-        let text = table_schema(&record, None, Mapping::None, None, Variants::Json)
-            .unwrap()
-            .schema;
+        let text = table_schema(
+            &record,
+            &OtherKeys::default(),
+            None,
+            Mapping::None,
+            None,
+            Variants::Json,
+        )
+        .unwrap()
+        .schema;
         assert_eq!(field(&text, "v").data_type, prim("string"));
-        let native = table_schema(&record, None, Mapping::None, None, Variants::Native)
-            .unwrap()
-            .schema;
+        let native = table_schema(
+            &record,
+            &OtherKeys::default(),
+            None,
+            Mapping::None,
+            None,
+            Variants::Native,
+        )
+        .unwrap()
+        .schema;
         assert_eq!(field(&native, "v").data_type, prim("variant"));
         assert_eq!(StructType::parse(&native.to_json()).unwrap(), native);
 
@@ -1141,18 +1192,33 @@ mod tests {
             &[("a", DataType::I64), ("v", DataType::Variant), ("w", DataType::Variant)],
             false,
         );
-        let e = table_schema(&grown, Some(&text), Mapping::None, None, Variants::Native).unwrap();
+        let e = table_schema(
+            &grown,
+            &OtherKeys::default(),
+            Some(&text),
+            Mapping::None,
+            None,
+            Variants::Native,
+        )
+        .unwrap();
         assert_eq!(field(&e.schema, "v").data_type, prim("string"));
         assert_eq!(field(&e.schema, "w").data_type, prim("variant"));
         assert!(
-            !table_schema(&grown, Some(&e.schema), Mapping::None, None, Variants::Native)
-                .unwrap()
-                .changed
+            !table_schema(
+                &grown,
+                &OtherKeys::default(),
+                Some(&e.schema),
+                Mapping::None,
+                None,
+                Variants::Native
+            )
+            .unwrap()
+            .changed
         );
 
         // Its files hold the variant column as Parquet's variant group.
         let arrow = crate::io::parquet::Schema::new(&grown).unwrap();
-        let written = physical(arrow.arrow(), &e.schema);
+        let written = physical(arrow.named(), &e.schema);
         assert_eq!(*written.field(1).data_type(), Arrow::Utf8);
         let Arrow::Struct(group) = written.field(2).data_type() else {
             panic!("a variant column is a group")
@@ -1167,15 +1233,39 @@ mod tests {
             false,
         );
         assert!(
-            table_schema(&as_text, Some(&e.schema), Mapping::None, None, Variants::Native).is_err(),
+            table_schema(
+                &as_text,
+                &OtherKeys::default(),
+                Some(&e.schema),
+                Mapping::None,
+                None,
+                Variants::Native
+            )
+            .is_err(),
             "a variant column holds no text"
         );
     }
 
     #[test]
     fn the_same_record_changes_nothing() {
-        let first = table_schema(&record(), None, Mapping::name(0), None, Variants::Json).unwrap();
-        let again = table_schema(&record(), Some(&first.schema), first.mapping, None, Variants::Json).unwrap();
+        let first = table_schema(
+            &record(),
+            &OtherKeys::default(),
+            None,
+            Mapping::name(0),
+            None,
+            Variants::Json,
+        )
+        .unwrap();
+        let again = table_schema(
+            &record(),
+            &OtherKeys::default(),
+            Some(&first.schema),
+            first.mapping,
+            None,
+            Variants::Json,
+        )
+        .unwrap();
         assert!(!again.changed);
         assert_eq!(again.mapping, first.mapping);
         assert_eq!(again.schema, first.schema);
@@ -1206,9 +1296,16 @@ mod tests {
 
     #[test]
     fn a_new_nested_field_is_added_with_a_new_id_and_a_column_not_written_is_kept() {
-        let mut table = table_schema(&record(), None, Mapping::name(0), None, Variants::Json)
-            .unwrap()
-            .schema;
+        let mut table = table_schema(
+            &record(),
+            &OtherKeys::default(),
+            None,
+            Mapping::name(0),
+            None,
+            Variants::Json,
+        )
+        .unwrap()
+        .schema;
         table.fields.push(StructField {
             metadata: json!({COLUMN_ID: 20, PHYSICAL_NAME: "col-gone"})
                 .as_object()
@@ -1216,7 +1313,15 @@ mod tests {
                 .clone(),
             ..plain("gone", prim("integer"))
         });
-        let e = table_schema(&grown(), Some(&table), Mapping::name(20), None, Variants::Json).unwrap();
+        let e = table_schema(
+            &grown(),
+            &OtherKeys::default(),
+            Some(&table),
+            Mapping::name(20),
+            None,
+            Variants::Json,
+        )
+        .unwrap();
         assert!(e.changed);
         assert_eq!(e.mapping, Mapping::name(23));
         let http = inner(&field(&e.schema, "http").data_type);
@@ -1226,7 +1331,7 @@ mod tests {
         assert_eq!(field(inner(&peer.data_type), "ip").column_id(), Some(22));
         let tags = inner(&field(&e.schema, "tags").data_type);
         let names: Vec<&str> = tags.fields.iter().map(|f| f.name.as_str()).collect();
-        assert_eq!(names, ["k", REST, "n"]);
+        assert_eq!(names, ["k", OtherKeys::COLUMN, "n"]);
         assert_eq!(field(tags, "n").column_id(), Some(23));
         assert_eq!(field(tags, "n").data_type, prim("double"));
         assert_eq!(e.schema.fields[5], table.fields[5]);
@@ -1235,10 +1340,25 @@ mod tests {
 
     #[test]
     fn without_mapping_a_new_field_takes_no_metadata() {
-        let table = table_schema(&record(), None, Mapping::None, None, Variants::Json)
-            .unwrap()
-            .schema;
-        let e = table_schema(&grown(), Some(&table), Mapping::None, None, Variants::Json).unwrap();
+        let table = table_schema(
+            &record(),
+            &OtherKeys::default(),
+            None,
+            Mapping::None,
+            None,
+            Variants::Json,
+        )
+        .unwrap()
+        .schema;
+        let e = table_schema(
+            &grown(),
+            &OtherKeys::default(),
+            Some(&table),
+            Mapping::None,
+            None,
+            Variants::Json,
+        )
+        .unwrap();
         assert!(e.changed);
         assert_eq!(e.mapping, Mapping::None);
         let http = inner(&field(&e.schema, "http").data_type);
@@ -1254,32 +1374,62 @@ mod tests {
 
     #[test]
     fn a_type_the_table_holds_otherwise_is_refused() {
-        let table = table_schema(&record(), None, Mapping::None, None, Variants::Json)
-            .unwrap()
-            .schema;
+        let table = table_schema(
+            &record(),
+            &OtherKeys::default(),
+            None,
+            Mapping::None,
+            None,
+            Variants::Json,
+        )
+        .unwrap()
+        .schema;
         let changed = st(&[("http", st(&[("status", DataType::Str)], false))], false);
         assert_eq!(
-            table_schema(&changed, Some(&table), Mapping::None, None, Variants::Json).unwrap_err(),
+            table_schema(
+                &changed,
+                &OtherKeys::default(),
+                Some(&table),
+                Mapping::None,
+                None,
+                Variants::Json
+            )
+            .unwrap_err(),
             "http.status is long in the table, and the record writes str there as string; rename the field in the \
              pipeline or the column in the table"
         );
         let deep = st(&[("tags", arr(st(&[("k", DataType::I64)], true)))], false);
         assert!(
-            table_schema(&deep, Some(&table), Mapping::None, None, Variants::Json)
-                .unwrap_err()
-                .starts_with("tags[].k is string in the table")
+            table_schema(
+                &deep,
+                &OtherKeys::default(),
+                Some(&table),
+                Mapping::None,
+                None,
+                Variants::Json
+            )
+            .unwrap_err()
+            .starts_with("tags[].k is string in the table")
         );
         let flat = st(&[("http", DataType::Str)], false);
         assert!(
-            table_schema(&flat, Some(&table), Mapping::None, None, Variants::Json)
-                .unwrap_err()
-                .starts_with("http is struct in the table")
+            table_schema(
+                &flat,
+                &OtherKeys::default(),
+                Some(&table),
+                Mapping::None,
+                None,
+                Variants::Json
+            )
+            .unwrap_err()
+            .starts_with("http is struct in the table")
         );
         let mut decimal = table.clone();
         decimal.fields.push(plain("n", prim("decimal(10,2)")));
         assert!(
             table_schema(
                 &st(&[("n", DataType::I64)], false),
+                &OtherKeys::default(),
                 Some(&decimal),
                 Mapping::None,
                 None,
@@ -1317,9 +1467,25 @@ mod tests {
             false,
         );
 
-        let kept = table_schema(&record, Some(&table), Mapping::None, None, Variants::Json).unwrap();
+        let kept = table_schema(
+            &record,
+            &OtherKeys::default(),
+            Some(&table),
+            Mapping::None,
+            None,
+            Variants::Json,
+        )
+        .unwrap();
         assert!(!kept.changed, "a table that does not widen keeps its own types");
-        let widened = table_schema(&record, Some(&table), Mapping::None, Some(&[]), Variants::Json).unwrap();
+        let widened = table_schema(
+            &record,
+            &OtherKeys::default(),
+            Some(&table),
+            Mapping::None,
+            Some(&[]),
+            Variants::Json,
+        )
+        .unwrap();
         assert!(widened.changed);
         let fields = &widened.schema.fields;
         let types: Vec<&Type> = fields.iter().map(|f| &f.data_type).collect();
@@ -1348,10 +1514,19 @@ mod tests {
                 Some(&json!([{"fromType": "integer", "toType": "long", "fieldPath": "element"}])),
             ]
         );
-        let again = table_schema(&record, Some(&widened.schema), Mapping::None, Some(&[]), Variants::Json).unwrap();
+        let again = table_schema(
+            &record,
+            &OtherKeys::default(),
+            Some(&widened.schema),
+            Mapping::None,
+            Some(&[]),
+            Variants::Json,
+        )
+        .unwrap();
         assert!(!again.changed, "a widened column widens no further");
         let partitioned = table_schema(
             &record,
+            &OtherKeys::default(),
             Some(&table),
             Mapping::None,
             Some(&["f".into()]),
@@ -1369,9 +1544,16 @@ mod tests {
     /// written; one of another type is still refused.
     #[test]
     fn a_column_the_table_holds_narrower_is_written_as_its_type() {
-        let mut table = table_schema(&record(), None, Mapping::None, None, Variants::Json)
-            .unwrap()
-            .schema;
+        let mut table = table_schema(
+            &record(),
+            &OtherKeys::default(),
+            None,
+            Mapping::None,
+            None,
+            Variants::Json,
+        )
+        .unwrap()
+        .schema;
         for (name, p) in [
             ("b", "byte"),
             ("s", "short"),
@@ -1393,10 +1575,18 @@ mod tests {
             ],
             false,
         );
-        let evolved = table_schema(&narrow, Some(&table), Mapping::None, None, Variants::Json).unwrap();
+        let evolved = table_schema(
+            &narrow,
+            &OtherKeys::default(),
+            Some(&table),
+            Mapping::None,
+            None,
+            Variants::Json,
+        )
+        .unwrap();
         assert!(!evolved.changed, "the table keeps its own types");
         let file = crate::io::parquet::Schema::new(&narrow).unwrap();
-        let physical = physical(file.arrow(), &evolved.schema);
+        let physical = physical(file.named(), &evolved.schema);
         let types: Vec<_> = physical.fields().iter().map(|f| f.data_type().clone()).collect();
         assert_eq!(
             types,
@@ -1412,6 +1602,7 @@ mod tests {
         assert!(
             table_schema(
                 &st(&[("i", DataType::Duration)], false),
+                &OtherKeys::default(),
                 Some(&table),
                 Mapping::None,
                 None,
@@ -1425,38 +1616,82 @@ mod tests {
 
     #[test]
     fn a_column_that_is_not_nullable_is_refused_written_or_not() {
-        let mut table = table_schema(&record(), None, Mapping::None, None, Variants::Json)
-            .unwrap()
-            .schema;
+        let mut table = table_schema(
+            &record(),
+            &OtherKeys::default(),
+            None,
+            Mapping::None,
+            None,
+            Variants::Json,
+        )
+        .unwrap()
+        .schema;
         table.fields[0].nullable = false;
         assert_eq!(
-            table_schema(&record(), Some(&table), Mapping::None, None, Variants::Json).unwrap_err(),
+            table_schema(
+                &record(),
+                &OtherKeys::default(),
+                Some(&table),
+                Mapping::None,
+                None,
+                Variants::Json
+            )
+            .unwrap_err(),
             "the table's column ts is not nullable, and the record may leave it null"
         );
-        let mut table = table_schema(&record(), None, Mapping::None, None, Variants::Json)
-            .unwrap()
-            .schema;
+        let mut table = table_schema(
+            &record(),
+            &OtherKeys::default(),
+            None,
+            Mapping::None,
+            None,
+            Variants::Json,
+        )
+        .unwrap()
+        .schema;
         let Type::Struct(http) = &mut table.fields[1].data_type else {
             panic!("http is a struct")
         };
         http.fields[0].nullable = false;
         let without = st(&[("http", st(&[("hdrs", arr(DataType::Str))], false))], false);
         assert_eq!(
-            table_schema(&without, Some(&table), Mapping::None, None, Variants::Json).unwrap_err(),
+            table_schema(
+                &without,
+                &OtherKeys::default(),
+                Some(&table),
+                Mapping::None,
+                None,
+                Variants::Json
+            )
+            .unwrap_err(),
             "the table's column http.status is not nullable, and the record may leave it null"
         );
     }
 
     #[test]
     fn a_name_differing_only_in_case_is_refused() {
-        let table = table_schema(&record(), None, Mapping::None, None, Variants::Json)
-            .unwrap()
-            .schema;
+        let table = table_schema(
+            &record(),
+            &OtherKeys::default(),
+            None,
+            Mapping::None,
+            None,
+            Variants::Json,
+        )
+        .unwrap()
+        .schema;
         let upper = st(&[("TS", DataType::DateTime)], false);
         assert!(
-            table_schema(&upper, Some(&table), Mapping::None, None, Variants::Json)
-                .unwrap_err()
-                .starts_with("ts and TS differ only in case")
+            table_schema(
+                &upper,
+                &OtherKeys::default(),
+                Some(&table),
+                Mapping::None,
+                None,
+                Variants::Json
+            )
+            .unwrap_err()
+            .starts_with("ts and TS differ only in case")
         );
     }
 
@@ -1471,9 +1706,16 @@ mod tests {
             ],
             false,
         );
-        let schema = table_schema(&empty, None, Mapping::name(0), None, Variants::Json)
-            .unwrap()
-            .schema;
+        let schema = table_schema(
+            &empty,
+            &OtherKeys::default(),
+            None,
+            Mapping::name(0),
+            None,
+            Variants::Json,
+        )
+        .unwrap()
+        .schema;
         let names: Vec<&str> = schema.fields.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(names, ["a"]);
     }
@@ -1481,7 +1723,7 @@ mod tests {
     #[test]
     fn an_iceberg_table_gives_each_arrays_element_an_id_and_its_files_carry_it() {
         let iceberg = Mapping::iceberg(0);
-        let e = table_schema(&record(), None, iceberg, None, Variants::Json).unwrap();
+        let e = table_schema(&record(), &OtherKeys::default(), None, iceberg, None, Variants::Json).unwrap();
         assert_eq!(e.mapping, Mapping::iceberg(11));
         let http = field(&e.schema, "http");
         assert!(
@@ -1501,7 +1743,7 @@ mod tests {
         assert_eq!(max_nested_id(&e.schema), 11);
         assert_eq!(not_iceberg(&e.schema), None);
 
-        let arrow = physical(crate::io::parquet::Schema::new(&record()).unwrap().arrow(), &e.schema);
+        let arrow = physical(crate::io::parquet::Schema::new(&record()).unwrap().named(), &e.schema);
         let element_id = |f: &Field| match f.data_type() {
             Arrow::List(element) => element.metadata().get(PARQUET_FIELD_ID_META_KEY).cloned(),
             other => panic!("{other} is no list"),
@@ -1541,7 +1783,7 @@ mod tests {
             "{why}"
         );
         let grown = st(&[("tags", arr(arr(DataType::I64)))], false);
-        let e = table_schema(&grown, None, iceberg, None, Variants::Json).unwrap();
+        let e = table_schema(&grown, &OtherKeys::default(), None, iceberg, None, Variants::Json).unwrap();
         let tags = field(&e.schema, "tags");
         let key = |k: &str| format!("{}{k}", tags.physical_name());
         assert_eq!(
@@ -1557,16 +1799,40 @@ mod tests {
         };
         let iceberg = Mapping::iceberg(0);
         let int = st(&[("i", DataType::I64)], false);
-        let widened = table_schema(&int, Some(&table), iceberg, Some(&[]), Variants::Json).unwrap();
+        let widened = table_schema(
+            &int,
+            &OtherKeys::default(),
+            Some(&table),
+            iceberg,
+            Some(&[]),
+            Variants::Json,
+        )
+        .unwrap();
         assert_eq!(field(&widened.schema, "i").data_type, prim("long"));
         assert_eq!(not_iceberg(&widened.schema), None);
         let date = st(&[("d", DataType::DateTime)], false);
         let mapped = Mapping::name(0);
-        let ntz = table_schema(&date, Some(&table), mapped, Some(&[]), Variants::Json).unwrap();
+        let ntz = table_schema(
+            &date,
+            &OtherKeys::default(),
+            Some(&table),
+            mapped,
+            Some(&[]),
+            Variants::Json,
+        )
+        .unwrap();
         assert_eq!(field(&ntz.schema, "d").data_type, prim("timestamp_ntz"));
         let why = not_iceberg(&ntz.schema).unwrap();
         assert!(why.contains("its column d changed type"), "{why}");
-        let kept = table_schema(&date, Some(&table), iceberg, Some(&[]), Variants::Json).unwrap();
+        let kept = table_schema(
+            &date,
+            &OtherKeys::default(),
+            Some(&table),
+            iceberg,
+            Some(&[]),
+            Variants::Json,
+        )
+        .unwrap();
         assert!(
             !kept.changed,
             "an Iceberg table keeps its date column, written as a date"
@@ -1590,10 +1856,17 @@ mod tests {
     fn the_arrow_schema_names_each_field_physically_with_its_id() {
         let record = record();
         let parquet = crate::io::parquet::Schema::new(&record).unwrap();
-        let table = table_schema(&record, None, Mapping::name(0), None, Variants::Json)
-            .unwrap()
-            .schema;
-        let arrow = physical(parquet.arrow(), &table);
+        let table = table_schema(
+            &record,
+            &OtherKeys::default(),
+            None,
+            Mapping::name(0),
+            None,
+            Variants::Json,
+        )
+        .unwrap()
+        .schema;
+        let arrow = physical(parquet.named(), &table);
         let id = |f: &Field| {
             f.metadata()
                 .get(PARQUET_FIELD_ID_META_KEY)
@@ -1632,21 +1905,35 @@ mod tests {
         );
         assert_eq!((id(tags), id(&tag[0]), id(&tag[1])), (Some(3), Some(8), Some(9)));
 
-        let unmapped = physical(parquet.arrow(), &StructType { fields: vec![] });
-        assert_eq!(unmapped.as_ref(), parquet.arrow().as_ref());
-        let plain_table = table_schema(&record, None, Mapping::None, None, Variants::Json)
-            .unwrap()
-            .schema;
-        let same_names = physical(parquet.arrow(), &plain_table);
+        let unmapped = physical(parquet.named(), &StructType { fields: vec![] });
+        assert_eq!(unmapped.as_ref(), parquet.named().as_ref());
+        let plain_table = table_schema(
+            &record,
+            &OtherKeys::default(),
+            None,
+            Mapping::None,
+            None,
+            Variants::Json,
+        )
+        .unwrap()
+        .schema;
+        let same_names = physical(parquet.named(), &plain_table);
         assert_eq!(same_names.field(0).name(), "ts");
         assert_eq!(id(same_names.field(0)), None);
     }
 
     #[test]
     fn a_partition_column_is_a_top_level_primitive() {
-        let mut schema = table_schema(&record(), None, Mapping::name(0), None, Variants::Json)
-            .unwrap()
-            .schema;
+        let mut schema = table_schema(
+            &record(),
+            &OtherKeys::default(),
+            None,
+            Mapping::name(0),
+            None,
+            Variants::Json,
+        )
+        .unwrap()
+        .schema;
         schema.fields.push(plain("day", prim("date")));
         schema.fields.push(plain("d", prim("decimal(10,2)")));
         schema.fields.push(plain("i", prim("short")));
@@ -1674,9 +1961,16 @@ mod tests {
 
     #[test]
     fn a_column_this_writer_cannot_honour_is_named() {
-        let mut schema = table_schema(&record(), None, Mapping::None, None, Variants::Json)
-            .unwrap()
-            .schema;
+        let mut schema = table_schema(
+            &record(),
+            &OtherKeys::default(),
+            None,
+            Mapping::None,
+            None,
+            Variants::Json,
+        )
+        .unwrap()
+        .schema;
         assert_eq!(refused_column(&schema), None);
         let Type::Array { element, .. } = &mut schema.fields[2].data_type else {
             panic!("tags is an array")
@@ -1732,9 +2026,16 @@ mod tests {
 
     #[test]
     fn a_column_the_record_does_not_write_takes_its_default_as_the_files_carry_it() {
-        let mut table = table_schema(&record(), None, Mapping::name(0), None, Variants::Json)
-            .unwrap()
-            .schema;
+        let mut table = table_schema(
+            &record(),
+            &OtherKeys::default(),
+            None,
+            Mapping::name(0),
+            None,
+            Variants::Json,
+        )
+        .unwrap()
+        .schema;
         let mut n = plain("n", prim("short"));
         n.nullable = false;
         n.metadata.insert(CURRENT_DEFAULT.into(), json!("7S"));
@@ -1747,8 +2048,16 @@ mod tests {
             .insert(CURRENT_DEFAULT.into(), json!("TIMESTAMP '2024-01-01 00:00:00Z'"));
 
         // Not nullable, but every row takes a value.
-        table_schema(&record(), Some(&table), Mapping::name(99), None, Variants::Json).unwrap();
-        let arrow = crate::io::parquet::Schema::new(&record()).unwrap().arrow().clone();
+        table_schema(
+            &record(),
+            &OtherKeys::default(),
+            Some(&table),
+            Mapping::name(99),
+            None,
+            Variants::Json,
+        )
+        .unwrap();
+        let arrow = crate::io::parquet::Schema::new(&record()).unwrap().named().clone();
         let defaulted = defaulted(&arrow, &table);
         assert_eq!(defaulted.len(), 1);
         let n = &defaulted[0];
@@ -1763,7 +2072,15 @@ mod tests {
             .metadata
             .insert(CURRENT_DEFAULT.into(), json!("NULL"));
         assert_eq!(
-            table_schema(&record(), Some(&table), Mapping::name(99), None, Variants::Json).unwrap_err(),
+            table_schema(
+                &record(),
+                &OtherKeys::default(),
+                Some(&table),
+                Mapping::name(99),
+                None,
+                Variants::Json
+            )
+            .unwrap_err(),
             "the table's column n is not nullable, and the record may leave it null"
         );
     }

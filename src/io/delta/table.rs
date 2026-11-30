@@ -41,11 +41,12 @@ use crate::io::files::{
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{DeltaDestinationConfig, DestinationConfig, Records, UnityCatalogTable};
 use crate::io::table::{
-    Kind, Literal, ROW_GROUP_BYTES, column_at, column_stats, iso_date, one_record, read, url_encode,
+    Kind, Literal, ROW_GROUP_BYTES, column_at, column_stats, in_chunk, iso_date, one_record, read, url_encode,
 };
 use crate::io::vended::Vended;
 use crate::io::{IoError, OwnedRecord, objects, parquet};
 use crate::ops::civil::MICROS_PER_DAY;
+use crate::plan::config::OtherKeys;
 
 /// The writer features of a table this writer can write. A table needing any other is refused.
 const WRITER_FEATURES: [&str; 19] = [
@@ -126,14 +127,25 @@ pub(crate) fn destination(
         &runtime,
     )?;
     let log = Log::new(store.clone(), runtime.clone(), d.stall_after, &root.key).named(&d.name);
-    let committer = DeltaCommitter::open(log, root, &config.partition_by, record).map_err(refused)?;
+    let committer =
+        DeltaCommitter::open(log, root, &config.partition_by, record, &config.other_keys).map_err(refused)?;
     let partitioner = committer.partitioner().map_err(refused)?;
-    let file_schema = committer.file_schema().map_err(refused)?;
-    let format = ParquetFormat::new(vec![file_schema], config.compression.into());
     // The protocol names no codec and no row group's size; a table names its files' size.
     let file_bytes = (committer.snapshot.metadata.property("delta.targetFileSize"))
         .and_then(size_bytes)
         .unwrap_or(config.max_object_bytes);
+    let committer = Arc::new(Mutex::new(committer));
+    let format = match config.other_keys {
+        OtherKeys::Each => {
+            let table = committer.clone();
+            let widen = move |_: usize, widened: &DataType| table.lock().widen(widened);
+            ParquetFormat::widening(&[record], Box::new(widen), config.compression.into(), d.buffer_bytes)
+        }
+        _ => {
+            let file_schema = committer.lock().file_schema().map_err(refused)?;
+            ParquetFormat::new(vec![file_schema], config.compression.into())
+        }
+    };
     let files = FileConfig {
         format: Arc::new(format),
         partitioner: Arc::new(partitioner),
@@ -244,8 +256,11 @@ struct DeltaCommitter {
     /// The table's identity columns when the destination started, and the ones of them its files generate.
     identities: Vec<Identity>,
     sequences: Arc<Sequences>,
-    /// The route's record, and the schema the Parquet writer writes it with.
+    /// The route's record, the record its files write (under `each`, widened by the keys seen), what they hold of an
+    /// object's other keys, and the schema the Parquet writer writes it with (`parquet::Schema::named`).
     record: DataType,
+    widened: DataType,
+    other_keys: OtherKeys,
     arrow: Arc<ArrowSchema>,
     /// `arrow` as the data files carry it, under the table's physical names, then `defaulted`.
     written: Arc<ArrowSchema>,
@@ -392,7 +407,7 @@ impl DeltaCommitter {
     /// The schema the record's files are written with: under the table's physical names, each column the record does
     /// not write taking its default or its identity values, and the partition columns holding their partition's.
     fn file_schema(&self) -> Result<parquet::Schema, String> {
-        Ok(parquet::Schema::new(&self.record)?
+        Ok(written(&self.record, &self.widened, &self.other_keys)?
             .with_written(self.written.clone())
             .with_defaults(self.defaults())
             .with_computed(self.sequences.computed(&self.schema))
@@ -401,8 +416,12 @@ impl DeltaCommitter {
 
     /// The partitioner of the record's rows, by the table's partition columns.
     fn partitioner(&self) -> Result<DeltaPartitioner, String> {
+        let in_chunk = (self.partitions.iter())
+            .map(|p| in_chunk(&self.record, &self.other_keys, std::slice::from_ref(&p.name)).remove(0))
+            .collect();
         Ok(DeltaPartitioner {
             columns: self.partitions.clone(),
+            in_chunk,
             defaults: self.partition_defaults()?,
             unpartitioned_key_bytes: self.root.key(&format!("{}.parquet", "0".repeat(32))).len(),
         })
@@ -431,10 +450,17 @@ impl DeltaCommitter {
     }
 
     /// The committer of the table whose log is `log`, created from `record` and partitioned by `partition_by` when
-    /// missing, the record's new columns added. Err when the table cannot be written.
-    fn open(log: Log, root: Root, partition_by: &[String], record: &DataType) -> Result<DeltaCommitter, String> {
+    /// missing, the record's new columns added, its other keys as `other_keys` says. Err when the table cannot be
+    /// written.
+    fn open(
+        log: Log,
+        root: Root,
+        partition_by: &[String],
+        record: &DataType,
+        other_keys: &OtherKeys,
+    ) -> Result<DeltaCommitter, String> {
         // Before anything is written for it: a record Parquet cannot hold must leave the log as it was.
-        let arrow = parquet::Schema::new(record)?.arrow().clone();
+        let arrow = written(record, record, other_keys)?.named().clone();
         let app_id = uuid();
         let mut snapshot = None;
         let mut failed = None;
@@ -444,7 +470,7 @@ impl DeltaCommitter {
                 break;
             }
             // Taken or lost, the table is read again: whoever made it, it is there.
-            match log.create(&commit_name(0), create(record, partition_by)?.into_bytes()) {
+            match log.create(&commit_name(0), create(record, other_keys, partition_by)?.into_bytes()) {
                 Ok(true) => {
                     tracing::info!(name: "table_created", target: "destinations", subject = log.subject(), partition_by = partition_by.len(), "a Delta table was created with the pipeline's record as its schema")
                 }
@@ -454,66 +480,12 @@ impl DeltaCommitter {
         }
         let mut snapshot = snapshot
             .ok_or_else(|| format!("the table could not be created: {}", failed.clone().unwrap_or_default()))?;
-        let mut checkpoint_due = false;
-        let mut tries = 0;
-        let (schema, identities, generated) = loop {
-            fits(&snapshot)?;
-            let current = StructType::parse(&snapshot.metadata.schema_string)?;
-            // Before the record's columns are committed: a table this writer refuses keeps its log as it was.
-            let identities = identity::columns(&current)?;
-            let generated = generated(&identities, &arrow, &snapshot.metadata.partition_columns)?;
-            let mapping = mapping(&snapshot.metadata)?;
-            let evolution =
-                schema::table_schema(record, Some(&current), mapping, widens(&snapshot), variants(&snapshot))?;
-            if evolution.mapping != mapping && snapshot.metadata.property("delta.columnMapping.maxColumnId").is_none() {
-                // An id above the schema's may still be in the files of a column another writer dropped.
-                return Err(
-                    "the table maps columns and has no delta.columnMapping.maxColumnId, so the record's new columns \
-                     can take no id"
-                        .to_string(),
-                );
-            }
-            if let Some(why) = schema::refused_column(&evolution.schema) {
-                return Err(why);
-            }
-            if !evolution.changed {
-                break (current, identities, generated);
-            }
-            if tries > MAX_CONFLICT_RETRIES {
-                return Err(format!(
-                    "the record's new or wider columns could not be committed: {}",
-                    failed.unwrap_or_default()
-                ));
-            }
-            tries += 1;
-            let mut metadata = snapshot.metadata.clone();
-            metadata.schema_string = evolution.schema.to_json();
-            if let Mapping::Name { max_column_id, .. } = evolution.mapping {
-                (metadata.configuration).insert("delta.columnMapping.maxColumnId".into(), max_column_id.to_string());
-            }
-            let version = snapshot.version + 1;
-            // Named as Delta names its own: a commit that both widens and adds is named for the widening.
-            let operation = if evolution.widened {
-                "CHANGE COLUMN"
-            } else {
-                "ADD COLUMNS"
-            };
-            let info = line("commitInfo", &snapshot.commit_info(now_ms(), operation));
-            let committed = Action::parse(&info)?;
-            let body = [info, line("metaData", &metadata)].join("\n");
-            // Taken or lost, the log is read again, and the columns are added or widened if they still need it.
-            match log.create(&commit_name(version), body.into_bytes()) {
-                Ok(true) => {
-                    tracing::info!(name: "schema_evolved", target: "destinations", subject = log.subject(), operation, version, "a Delta table's schema gained the pipeline's new columns");
-                    snapshot.committed(vec![committed, Action::Metadata(Box::new(metadata))]);
-                    checkpoint_due = checkpoint::due(&snapshot.metadata, version);
-                }
-                taken_or_lost => {
-                    failed = taken_or_lost.err();
-                    snapshot.advance(&log)?;
-                }
-            }
-        };
+        let Evolved {
+            schema,
+            identities,
+            generated,
+            checkpoint_due,
+        } = evolved(&log, &mut snapshot, record, other_keys, &arrow, failed)?;
         let partitions = partition_columns(&snapshot.metadata, &schema)?;
         let defaulted = schema::defaulted(&arrow, &schema);
         let written = files(&arrow, &schema, &defaulted);
@@ -526,6 +498,8 @@ impl DeltaCommitter {
             table_id: snapshot.metadata.id.clone(),
             snapshot,
             record: record.clone(),
+            widened: record.clone(),
+            other_keys: other_keys.clone(),
             arrow,
             written,
             defaulted,
@@ -563,7 +537,8 @@ impl DeltaCommitter {
             return Err("another writer changed the table's identity columns".to_string());
         }
         let evolution = schema::table_schema(
-            &self.record,
+            &self.widened,
+            &self.other_keys,
             Some(&schema),
             mapping(metadata)?,
             None,
@@ -588,6 +563,33 @@ impl DeltaCommitter {
             self.schema = schema;
         }
         Ok(())
+    }
+
+    /// The schema that files of the record widened by its keys (`OtherKeys::Each`) are written with, once the table
+    /// holds a column for each key. Err when the table no longer fits the files, or cannot take a key's column.
+    fn widen(&mut self, widened: &DataType) -> Result<parquet::Schema, String> {
+        let arrow = written(&self.record, widened, &self.other_keys)?.named().clone();
+        self.advance()?;
+        if let Some(why) = &self.unfit {
+            return Err(why.clone());
+        }
+        let evolved = evolved(&self.log, &mut self.snapshot, widened, &self.other_keys, &arrow, None)?;
+        if evolved.identities != self.identities {
+            return Err("another writer changed the table's identity columns".to_string());
+        }
+        let generating = generated(&self.identities, &self.arrow, &self.snapshot.metadata.partition_columns)?;
+        if evolved.generated != generating {
+            return Err(
+                "a key has the name of an identity column, which the table generates: rename the key".to_string(),
+            );
+        }
+        self.defaulted = schema::defaulted(&arrow, &evolved.schema);
+        self.written = files(&arrow, &evolved.schema, &self.defaulted);
+        self.arrow = arrow;
+        self.schema = evolved.schema;
+        self.widened = widened.clone();
+        self.checkpoint_due |= evolved.checkpoint_due;
+        self.file_schema()
     }
 
     /// Checkpoints the table at this version, on the newest checkpoint before it, unless another writer has one at it
@@ -642,6 +644,114 @@ impl DeltaCommitter {
     }
 }
 
+/// Commits `record`'s new or wider columns to the table, and returns the table's columns once it holds them. The
+/// record's files are written with the Arrow schema `arrow`. The table is taken as `snapshot` last read it, and
+/// `snapshot` takes each commit.
+/// `failed` is why an earlier write of the log failed, which the refusal names when the columns cannot be committed.
+fn evolved(
+    log: &Log,
+    snapshot: &mut Snapshot,
+    record: &DataType,
+    other_keys: &OtherKeys,
+    arrow: &ArrowSchema,
+    mut failed: Option<String>,
+) -> Result<Evolved, String> {
+    let mut checkpoint_due = false;
+    let mut tries = 0;
+    let (schema, identities, generated) = loop {
+        fits(snapshot)?;
+        let current = StructType::parse(&snapshot.metadata.schema_string)?;
+        // Before the record's columns are committed: a table this writer refuses keeps its log as it was.
+        let identities = identity::columns(&current)?;
+        let generated = generated(&identities, arrow, &snapshot.metadata.partition_columns)?;
+        let mapping = mapping(&snapshot.metadata)?;
+        let evolution = schema::table_schema(
+            record,
+            other_keys,
+            Some(&current),
+            mapping,
+            widens(snapshot),
+            variants(snapshot),
+        )?;
+        if evolution.mapping != mapping && snapshot.metadata.property("delta.columnMapping.maxColumnId").is_none() {
+            // An id above the schema's may still be in the files of a column another writer dropped.
+            return Err(
+                "the table maps columns and has no delta.columnMapping.maxColumnId, so the record's new columns \
+                 can take no id"
+                    .to_string(),
+            );
+        }
+        if let Some(why) = schema::refused_column(&evolution.schema) {
+            return Err(why);
+        }
+        if !evolution.changed {
+            break (current, identities, generated);
+        }
+        if tries > MAX_CONFLICT_RETRIES {
+            return Err(format!(
+                "the record's new or wider columns could not be committed: {}",
+                failed.unwrap_or_default()
+            ));
+        }
+        tries += 1;
+        let mut metadata = snapshot.metadata.clone();
+        metadata.schema_string = evolution.schema.to_json();
+        if let Mapping::Name { max_column_id, .. } = evolution.mapping {
+            (metadata.configuration).insert("delta.columnMapping.maxColumnId".into(), max_column_id.to_string());
+        }
+        let version = snapshot.version + 1;
+        // Named as Delta names its own: a commit that both widens and adds is named for the widening.
+        let operation = if evolution.widened {
+            "CHANGE COLUMN"
+        } else {
+            "ADD COLUMNS"
+        };
+        let info = line("commitInfo", &snapshot.commit_info(now_ms(), operation));
+        let committed = Action::parse(&info)?;
+        let body = [info, line("metaData", &metadata)].join("\n");
+        // Whether another writer took this version or the answer was lost, the log is read again, and the columns are
+        // added or widened if they still need it.
+        match log.create(&commit_name(version), body.into_bytes()) {
+            Ok(true) => {
+                tracing::info!(name: "schema_evolved", target: "destinations", subject = log.subject(), operation, version, "a Delta table's schema gained the pipeline's new columns");
+                snapshot.committed(vec![committed, Action::Metadata(Box::new(metadata))]);
+                checkpoint_due = checkpoint::due(&snapshot.metadata, version);
+            }
+            taken_or_lost => {
+                failed = taken_or_lost.err();
+                snapshot.advance(log)?;
+            }
+        }
+    };
+    Ok(Evolved {
+        schema,
+        identities,
+        generated,
+        checkpoint_due,
+    })
+}
+
+/// A table's columns once a record's are committed (`evolved`).
+struct Evolved {
+    /// The table's schema.
+    schema: StructType,
+    /// The table's identity columns, and the ones of them the record's files generate.
+    identities: Vec<Identity>,
+    generated: Vec<Identity>,
+    /// Whether the commit that added the columns asks a checkpoint.
+    checkpoint_due: bool,
+}
+
+/// The schema that files of `record` are written with, before the table names their columns: under `each`,
+/// `widened` by the keys seen.
+fn written(record: &DataType, widened: &DataType, other_keys: &OtherKeys) -> Result<parquet::Schema, String> {
+    let route = parquet::Schema::route(record)?;
+    match other_keys {
+        OtherKeys::Each => route.with_keys(widened),
+        _ => route.with_other_keys(other_keys),
+    }
+}
+
 /// The identity columns of `identities` whose values this writer generates: the ones the record, of `arrow`, does not
 /// write. Err when the record writes one the table lets no writer set, or one it generates partitions the table.
 fn generated(
@@ -683,10 +793,10 @@ fn files(arrow: &ArrowSchema, schema: &StructType, defaulted: &[Defaulted]) -> A
     Arc::new(ArrowSchema::new_with_metadata(fields, physical.metadata().clone()))
 }
 
-/// Commit 0 of a table of `record`, partitioned by `partition_by`: a plain table, which every Delta reader opens. Its
-/// files name their columns as the record does.
-fn create(record: &DataType, partition_by: &[String]) -> Result<String, String> {
-    let evolution = schema::table_schema(record, None, Mapping::None, None, Variants::Json)?;
+/// Commit 0 of a table of `record`, its other keys as `other_keys` says, partitioned by `partition_by`: a plain table,
+/// which every Delta reader opens. Its files name their columns as the record does.
+fn create(record: &DataType, other_keys: &OtherKeys, partition_by: &[String]) -> Result<String, String> {
+    let evolution = schema::table_schema(record, other_keys, None, Mapping::None, None, Variants::Json)?;
     for name in partition_by {
         written_partition_column(&evolution.schema, name)?;
     }
@@ -694,7 +804,7 @@ fn create(record: &DataType, partition_by: &[String]) -> Result<String, String> 
     if let Some(why) = schema::refused_column(&evolution.schema) {
         return Err(why);
     }
-    parquet::Schema::new(record)?;
+    parquet::Schema::route(record)?.with_other_keys(other_keys)?;
     let protocol = Protocol {
         min_reader_version: 1,
         min_writer_version: 2,
@@ -874,6 +984,8 @@ fn uri_path(path: &str) -> String {
 /// it, an empty string for null.
 struct DeltaPartitioner {
     columns: Vec<PartitionColumn>,
+    /// The name each of `columns` has in a row's chunk (`table::in_chunk`).
+    in_chunk: Vec<String>,
     /// The value each of `columns` takes in a row that does not write it.
     defaults: Vec<Option<Literal>>,
     /// The length of a data file's key with no partition directories.
@@ -897,8 +1009,8 @@ impl Partitioner for DeltaPartitioner {
         let at = columns.row as usize;
         let mut path = Vec::with_capacity(self.columns.len());
         let mut values = Vec::with_capacity(self.columns.len());
-        for (column, default) in self.columns.iter().zip(&self.defaults) {
-            let names = [column.name.clone()];
+        for ((column, default), in_chunk) in self.columns.iter().zip(&self.defaults).zip(&self.in_chunk) {
+            let names = [in_chunk.clone()];
             let value = match column_at(batch, &names, at)? {
                 Some(c) => read(&c, at, &column.kind, &names)?,
                 None => default.clone(),
@@ -1331,12 +1443,22 @@ mod tests {
         }
 
         pub(super) fn open(&self, record: &DataType, partition_by: &[&str]) -> Result<DeltaCommitter, String> {
+            self.open_with(record, partition_by, &OtherKeys::default())
+        }
+
+        /// The table opened for `record`, its other keys as `other_keys` says.
+        pub(super) fn open_with(
+            &self,
+            record: &DataType,
+            partition_by: &[&str],
+            other_keys: &OtherKeys,
+        ) -> Result<DeltaCommitter, String> {
             let root = Root {
                 bucket: "b".into(),
                 key: "tbl".into(),
             };
             let partition_by: Vec<String> = partition_by.iter().map(|p| p.to_string()).collect();
-            DeltaCommitter::open(self.log(), root, &partition_by, record)
+            DeltaCommitter::open(self.log(), root, &partition_by, record, other_keys)
         }
 
         fn refused(&self, record: &DataType, partition_by: &[&str]) -> String {
@@ -1465,9 +1587,16 @@ mod tests {
     }
 
     fn new_schema(record: &DataType) -> StructType {
-        schema::table_schema(record, None, Mapping::name(0), None, Variants::Json)
-            .unwrap()
-            .schema
+        schema::table_schema(
+            record,
+            &OtherKeys::default(),
+            None,
+            Mapping::name(0),
+            None,
+            Variants::Json,
+        )
+        .unwrap()
+        .schema
     }
 
     #[test]
@@ -1500,6 +1629,56 @@ mod tests {
         assert_eq!(committer.partitions.len(), 1);
         assert_eq!(committer.partitions[0].physical, "host");
         assert_eq!(committer.written, committer.arrow);
+        assert!(table.commit(1).is_none());
+    }
+
+    /// A record with a field named like the default other keys column (`rest`) can still create its table when its
+    /// other keys are written under another name, or dropped.
+    #[test]
+    fn a_record_declaring_rest_creates_its_table_when_its_other_keys_go_elsewhere() {
+        let record = DataType::Struct(vec![("rest".into(), DataType::Str)], true);
+        for other_keys in [OtherKeys::Drop, OtherKeys::Column("extra".into())] {
+            let table = Table::new();
+            table.open_with(&record, &[], &other_keys).unwrap();
+            assert!(table.commit(0).is_some(), "{other_keys:?}");
+        }
+    }
+
+    #[test]
+    fn a_key_written_in_a_column_of_its_own_adds_the_column_in_a_metadata_commit_as_it_arrives() {
+        let table = Table::new();
+        let route = DataType::Struct(vec![("a".into(), DataType::Str)], true);
+        let mut committer = table.open_with(&route, &[], &OtherKeys::Each).unwrap();
+        assert_eq!(committer.schema.fields.len(), 1, "no key has arrived");
+
+        let widened = DataType::Struct(vec![("a".into(), DataType::Str), ("k".into(), DataType::Variant)], true);
+        let schema = committer.widen(&widened).unwrap();
+        let actions = table.commit(1).unwrap();
+        assert_eq!(action(&actions, "commitInfo")["operation"], "ADD COLUMNS");
+        let meta = action(&actions, "metaData");
+        let held = StructType::parse(meta["schemaString"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            held.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(),
+            ["a", "k"]
+        );
+        assert_eq!(committer.schema, held);
+        assert!(schema.written().field_with_name("k").is_ok());
+        // Widened again by the same key, the table already holds its column and nothing is committed.
+        committer.widen(&widened).unwrap();
+        assert!(table.commit(2).is_none());
+    }
+
+    #[test]
+    fn a_key_whose_column_the_table_holds_as_another_type_is_refused() {
+        let table = Table::new();
+        table
+            .open(&st(&[("a", DataType::Str), ("k", DataType::I64)]), &[])
+            .unwrap();
+        let route = DataType::Struct(vec![("a".into(), DataType::Str)], true);
+        let mut committer = table.open_with(&route, &[], &OtherKeys::Each).unwrap();
+        let widened = DataType::Struct(vec![("a".into(), DataType::Str), ("k".into(), DataType::Variant)], true);
+        let why = committer.widen(&widened).unwrap_err();
+        assert!(why.contains('k'), "{why}");
         assert!(table.commit(1).is_none());
     }
 
@@ -1540,7 +1719,7 @@ mod tests {
     fn table_with(record: &DataType, partition_by: &[&str], change: impl Fn(&mut Value)) -> Table {
         let table = Table::new();
         let partition_by: Vec<String> = partition_by.iter().map(|p| p.to_string()).collect();
-        let mut actions: Vec<Value> = create(record, &partition_by)
+        let mut actions: Vec<Value> = create(record, &OtherKeys::default(), &partition_by)
             .unwrap()
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
@@ -1677,7 +1856,7 @@ mod tests {
     /// A row-tracking table whose rows are given up to id 9, and that sets `configuration`.
     fn row_tracking_table(record: &DataType, configuration: Value) -> Table {
         let table = Table::new();
-        let mut actions: Vec<Value> = (create(record, &[]).unwrap().lines())
+        let mut actions: Vec<Value> = (create(record, &OtherKeys::default(), &[]).unwrap().lines())
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
         for action in &mut actions {
@@ -1734,7 +1913,7 @@ mod tests {
     /// partitioned by `partition_by`.
     fn identity_table(record: &DataType, partition_by: &[&str], nullable: bool, metadata: Value) -> Table {
         let table = Table::new();
-        let mut actions: Vec<Value> = (create(record, &[]).unwrap().lines())
+        let mut actions: Vec<Value> = (create(record, &OtherKeys::default(), &[]).unwrap().lines())
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
         for action in &mut actions {
@@ -1942,7 +2121,7 @@ mod tests {
     /// `partition_by`.
     fn defaults_table(record: &DataType, partition_by: &[&str], columns: &[Value]) -> Table {
         let table = Table::new();
-        let mut actions: Vec<Value> = (create(record, &[]).unwrap().lines())
+        let mut actions: Vec<Value> = (create(record, &OtherKeys::default(), &[]).unwrap().lines())
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
         for action in &mut actions {
@@ -2067,9 +2246,16 @@ mod tests {
     #[test]
     fn a_table_that_maps_its_columns_by_name_or_id_has_them_written_under_their_physical_names_and_ids() {
         let record = st(&[("host", DataType::Str), ("n", DataType::I64)]);
-        let mapped = schema::table_schema(&record, None, Mapping::name(0), None, Variants::Json)
-            .unwrap()
-            .schema;
+        let mapped = schema::table_schema(
+            &record,
+            &OtherKeys::default(),
+            None,
+            Mapping::name(0),
+            None,
+            Variants::Json,
+        )
+        .unwrap()
+        .schema;
         for mode in ["name", "id"] {
             let table = table_with(&record, &["host"], |a| {
                 if let Some(p) = a.get_mut("protocol") {
@@ -2098,9 +2284,16 @@ mod tests {
     #[test]
     fn a_mapped_table_without_its_highest_id_takes_a_record_that_adds_no_column() {
         let record = st(&[("host", DataType::Str), ("n", DataType::I64)]);
-        let mapped = schema::table_schema(&record, None, Mapping::name(0), None, Variants::Json)
-            .unwrap()
-            .schema;
+        let mapped = schema::table_schema(
+            &record,
+            &OtherKeys::default(),
+            None,
+            Mapping::name(0),
+            None,
+            Variants::Json,
+        )
+        .unwrap()
+        .schema;
         let table = table_with(&record, &["host"], |a| {
             if let Some(p) = a.get_mut("protocol") {
                 *p = json!({"minReaderVersion": 2, "minWriterVersion": 5});
@@ -2140,7 +2333,7 @@ mod tests {
         let xs = DataType::Array(Box::new(DataType::I64));
         let record = st(&[("host", DataType::Str), ("xs", xs.clone())]);
         let iceberg = Mapping::iceberg(0);
-        let mapped = schema::table_schema(&record, None, iceberg, None, Variants::Json)
+        let mapped = schema::table_schema(&record, &OtherKeys::default(), None, iceberg, None, Variants::Json)
             .unwrap()
             .schema;
         let table = |schema: &StructType, configuration: Value| {
@@ -2460,6 +2653,7 @@ mod tests {
         let columns = partition_columns(&metadata(&schema, &[], &by), &schema).unwrap();
         let partitioner = DeltaPartitioner {
             defaults: vec![None; columns.len()],
+            in_chunk: columns.iter().map(|c| c.name.clone()).collect(),
             columns: columns.clone(),
             unpartitioned_key_bytes: 0,
         };
@@ -2528,6 +2722,7 @@ mod tests {
 
         let near_full = DeltaPartitioner {
             defaults: vec![None; columns.len()],
+            in_chunk: columns.iter().map(|c| c.name.clone()).collect(),
             columns,
             unpartitioned_key_bytes: 1000,
         };
@@ -2536,6 +2731,7 @@ mod tests {
 
         let unpartitioned = DeltaPartitioner {
             columns: Vec::new(),
+            in_chunk: Vec::new(),
             defaults: Vec::new(),
             unpartitioned_key_bytes: 0,
         }

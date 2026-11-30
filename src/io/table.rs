@@ -14,8 +14,10 @@ use std::cmp::Ordering;
 use std::fmt;
 
 use crate::core::column::DataType;
+use crate::io::parquet::OTHER_KEYS;
 use crate::io::settings::Records;
 use crate::ops::civil::{MICROS_PER_DAY, civil_from_days, valid_date_days};
+use crate::plan::config::OtherKeys;
 
 /// A row group's size where a table sets none: Iceberg's default, and Spark's for Delta.
 pub(crate) const ROW_GROUP_BYTES: usize = 128 * 1024 * 1024;
@@ -103,6 +105,33 @@ pub(crate) fn one_record(records: Option<&Records>) -> Result<&DataType, String>
         }
     }
     found.ok_or_else(|| "no route writes here, so there is no record to write".into())
+}
+
+/// `names`, a path of the table's columns, as the chunk of `record` names it: where the table's column holds an open
+/// struct's other keys, the chunk's is `OTHER_KEYS` (`OtherKeys::Column`).
+pub(crate) fn in_chunk(record: &DataType, other_keys: &OtherKeys, names: &[String]) -> Vec<String> {
+    let mut ty = Some(record);
+    (names.iter())
+        .map(|name| match ty {
+            Some(DataType::Struct(fields, open)) => match fields.iter().find(|(n, _)| n == name) {
+                Some((_, t)) => {
+                    ty = Some(t);
+                    name.clone()
+                }
+                None => {
+                    ty = None;
+                    match other_keys {
+                        OtherKeys::Column(column) if *open && **column == **name => OTHER_KEYS.to_string(),
+                        _ => name.clone(),
+                    }
+                }
+            },
+            _ => {
+                ty = None;
+                name.clone()
+            }
+        })
+        .collect()
 }
 
 /// The column at `names` in `batch`, or None when the record does not write it, or a struct on the way to it is null
@@ -395,6 +424,22 @@ mod tests {
     use parquet::file::properties::WriterProperties;
 
     use super::*;
+
+    /// A partition on the name of the other keys' column is read from the chunk's `OTHER_KEYS` at that open struct;
+    /// every other name is read as it is.
+    #[test]
+    fn the_other_keys_column_is_read_from_the_chunk_s_own() {
+        let names = |path: &[&str]| path.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let o = DataType::Struct(vec![("k".into(), DataType::I64)], true);
+        let record = DataType::Struct(vec![("o".into(), o), ("a".into(), DataType::Str)], true);
+        let column = OtherKeys::Column("extra".into());
+        assert_eq!(in_chunk(&record, &column, &names(&["extra"])), [OTHER_KEYS]);
+        assert_eq!(in_chunk(&record, &column, &names(&["o", "extra"])), ["o", OTHER_KEYS]);
+        assert_eq!(in_chunk(&record, &column, &names(&["o", "k"])), ["o", "k"]);
+        assert_eq!(in_chunk(&record, &OtherKeys::Drop, &names(&["extra"])), ["extra"]);
+        let closed = DataType::Struct(vec![("a".into(), DataType::Str)], false);
+        assert_eq!(in_chunk(&closed, &column, &names(&["extra"])), ["extra"]);
+    }
 
     #[test]
     fn bounds_across_row_groups_put_negative_zero_below_zero() {

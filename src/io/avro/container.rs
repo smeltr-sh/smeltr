@@ -19,11 +19,14 @@ use parquet::file::metadata::ParquetMetaData;
 use super::Parsed;
 use super::row::RowSchema;
 use crate::core::column::DataType;
+use crate::core::time::DateTime;
+use crate::format::row_value::RowValue;
 use crate::io::OwnedRecord;
-use crate::io::files::{FileEncoder, FileFormat, FileRow, Partition, admit_line};
+use crate::io::files::{FileEncoder, FileFormat, FileRow, Partition};
 use crate::io::object_source::{Stop, ZSTD_DECODER, zstd_frames};
+use crate::io::other_keys::RowParts;
 use crate::io::settings::{Compression, GzipLevel};
-use crate::plan::config::Payload;
+use crate::plan::config::{OtherKeys, Payload};
 
 /// What every container file starts with.
 const MAGIC: &[u8; 4] = b"Obj\x01";
@@ -388,11 +391,12 @@ pub(crate) fn header(schema: &str, codec: &str, metadata: &[(&str, &[u8])], sync
     out
 }
 
-/// Container files, one record type per part: each row is its Avro value as transform wrote it with its route's record
-/// type (`avro::row`), and the file's schema is that record type's.
+/// Container files, one schema per part: each row is its Avro value as transform wrote it with its route's record
+/// type (`avro::row`), and the file's schema is that record type's. Under `each`, a row is written here, with its record
+/// type widened by its keys (`other_keys::RowParts`).
 pub(crate) struct AvroFormat {
-    /// Each part's schema, as text.
-    schemas: Vec<Arc<str>>,
+    /// Each part's schema.
+    parts: RowParts<RowSchema>,
     codec: Codec,
     /// The destination's compression, which `codec` writes.
     compression: Compression,
@@ -401,13 +405,18 @@ pub(crate) struct AvroFormat {
 }
 
 impl AvroFormat {
-    /// One part for each of `records`. Err names a record Avro cannot write, or a compression it has no codec for.
-    pub(crate) fn new(records: &[&DataType], compression: Compression) -> Result<AvroFormat, String> {
-        let schemas = (records.iter())
-            .map(|r| RowSchema::of(r).map(|s| Arc::from(s.text())))
-            .collect::<Result<_, String>>()?;
+    /// One part for each of `records`, each written with its other keys as `other_keys` says. Err names a record Avro
+    /// cannot write, or a compression it has no codec for.
+    pub(crate) fn new(
+        records: &[&DataType],
+        other_keys: &OtherKeys,
+        compression: Compression,
+    ) -> Result<AvroFormat, String> {
+        let payload = Payload::Avro {
+            other_keys: other_keys.clone(),
+        };
         Ok(AvroFormat {
-            schemas,
+            parts: RowParts::new(records, other_keys, payload, RowSchema::of)?,
             codec: Codec::of(compression)?,
             compression,
             codec_bytes: match compression {
@@ -421,16 +430,19 @@ impl AvroFormat {
 }
 
 impl FileFormat for AvroFormat {
-    fn admit(&self, row: &OwnedRecord, partition: &Partition) -> Result<FileRow, String> {
-        admit_line(row, partition, Payload::Avro, self.schemas.len())
+    fn admit(&self, row: &OwnedRecord, partition: &mut Partition) -> Result<FileRow, String> {
+        let build = |widened: &DataType| RowSchema::of(widened, &OtherKeys::Each);
+        let write = |schema: &RowSchema, value: RowValue<'_>| schema.write(value, DateTime::now().as_micros());
+        self.parts.admit(row, partition, build, write)
     }
 
     fn open(&self, partition: &Partition) -> Box<dyn FileEncoder> {
-        let schema = self.schemas[partition.part].clone();
+        let schema = self.parts.schema(partition.part);
+        let schema = schema.text();
         // Any 16 bytes no value is likely to hold, so a reader can find a block's end.
         let mut sync = [0; 16];
         aws_lc_rs::rand::fill(&mut sync).expect("the system's random source answers");
-        let header = header(&schema, self.codec.name(), &[], &sync);
+        let header = header(schema, self.codec.name(), &[], &sync);
         Box::new(AvroEncoder {
             codec: self.codec,
             compression: self.compression,
