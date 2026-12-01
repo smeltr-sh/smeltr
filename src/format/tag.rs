@@ -272,9 +272,10 @@ pub(crate) fn decode_column(col: &Column, ty: &DataType, now: i64, pool: &mut Bu
         Some(Scalar::Variant(value)) => Some(value.get()),
         _ => None,
     };
-    let values = (0..rows).map(|row| match (one, col.variant()) {
+    let each = col.variant().ok();
+    let values = (0..rows).map(|row| match (one, &each) {
         (Some(value), _) => Some(Cell::Variant(value)),
-        (None, Ok(v)) if v.validity.is_valid(row) => Some(Cell::Variant(v.get(row))),
+        (None, Some(v)) if v.validity.is_valid(row) => Some(Cell::Variant(v.get(row))),
         _ => None,
     });
     crate::format::typed::build(values, rows, ty, now, pool)
@@ -568,13 +569,14 @@ mod tests {
             Some(Tag::I64(1)),
             Some(Tag::Str("40".into())),
             Some(Tag::Str("nope".into())),
+            None,
         ];
         let col = encode_column(&values, &mut pool);
         let (out, failed) = decode_column(&col, &DataType::I64, 0, &mut pool);
-        assert_eq!(failed, vec![(2, Some("\"nope\"".into()))]);
+        assert_eq!(failed, vec![(2, Some("\"nope\"".into()))], "a null row is null, not a failure");
         let f = out.i64().unwrap();
         assert_eq!(&f.values[..2], &[1, 40]);
-        assert!(!f.validity.is_valid(2));
+        assert!(!f.validity.is_valid(2) && !f.validity.is_valid(3));
         out.reclaim(&mut pool);
         col.reclaim(&mut pool);
     }
