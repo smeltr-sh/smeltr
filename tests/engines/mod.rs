@@ -608,6 +608,11 @@ fn threads_per_core() -> usize {
 
 /// The online CPUs of each physical core, its hyperthreads together. A row gives an engine whole cores, so every
 /// engine has the same hyperthreads, and none shares a core with the harness.
+/// Every online hardware thread. The harness's setup runs on all of them, since no engine is running during setup.
+fn every_cpu() -> Vec<usize> {
+    cpu_list(&std::fs::read_to_string("/sys/devices/system/cpu/online").expect("online CPUs"))
+}
+
 fn cores_by_cpu() -> Vec<Vec<usize>> {
     let online = cpu_list(&std::fs::read_to_string("/sys/devices/system/cpu/online").expect("online CPUs"));
     let mut cores: Vec<Vec<usize>> = Vec::new();
@@ -1009,38 +1014,51 @@ impl Broker {
             .block_on(admin.delete_topics(&[topic], &rdkafka::admin::AdminOptions::new()));
     }
 
-    /// Writes records `0..rows` of `records` to `topic`.
+    /// Writes records `0..rows` of `records` to `topic`, on one thread for each hardware thread, since making the
+    /// records is most of the work. Each thread writes whole partitions, so a partition holds its records in the order
+    /// of their numbers.
     fn seed(&self, topic: &str, rows: u64, records: Records) {
         use rdkafka::producer::{BaseProducer, BaseRecord, Producer};
-        let producer: BaseProducer = rdkafka::ClientConfig::new()
-            .set("bootstrap.servers", &self.brokers)
-            .set("linger.ms", "20")
-            .set("queue.buffering.max.messages", "1000000")
-            .set("compression.type", "zstd")
-            .set("compression.level", ZSTD_LEVEL.to_string())
-            .create()
-            .expect("a Kafka producer");
         let partitions = partitions();
-        for i in 0..rows {
-            let line = (records.line)(i);
-            // Spread evenly, so no partition is left to drain alone at the end.
-            let mut record = BaseRecord::<(), String>::to(topic)
-                .payload(&line)
-                .partition((i % partitions as u64) as i32);
-            loop {
-                match producer.send(record) {
-                    Ok(()) => break,
-                    Err((_, r)) => {
-                        producer.poll(Duration::from_millis(50));
-                        record = r;
+        let cpus = every_cpu();
+        let writers = cpus.len().min(partitions as usize);
+        std::thread::scope(|scope| {
+            for writer in 0..writers {
+                let cpus = &cpus;
+                scope.spawn(move || {
+                    set_affinity(0, cpus);
+                    let producer: BaseProducer = rdkafka::ClientConfig::new()
+                        .set("bootstrap.servers", &self.brokers)
+                        .set("linger.ms", "20")
+                        .set("queue.buffering.max.messages", "1000000")
+                        .set("compression.type", "zstd")
+                        .set("compression.level", ZSTD_LEVEL.to_string())
+                        .create()
+                        .expect("a Kafka producer");
+                    // Spread evenly, so no partition is left to drain alone at the end.
+                    let partition_of = |i: u64| (i % partitions as u64) as i32;
+                    for i in (0..rows).filter(|&i| partition_of(i) as usize % writers == writer) {
+                        let line = (records.line)(i);
+                        let mut record = BaseRecord::<(), String>::to(topic)
+                            .payload(&line)
+                            .partition(partition_of(i));
+                        loop {
+                            match producer.send(record) {
+                                Ok(()) => break,
+                                Err((_, r)) => {
+                                    producer.poll(Duration::from_millis(50));
+                                    record = r;
+                                }
+                            }
+                        }
+                        producer.poll(Duration::ZERO);
                     }
-                }
+                    producer
+                        .flush(Duration::from_secs(120))
+                        .expect("the corpus reaches the broker");
+                });
             }
-            producer.poll(Duration::ZERO);
-        }
-        producer
-            .flush(Duration::from_secs(120))
-            .expect("the corpus reaches the broker");
+        });
     }
 
     fn consumer(&self) -> rdkafka::consumer::BaseConsumer {
@@ -1722,9 +1740,7 @@ fn made(
     transport: Transport,
     services: &Services,
 ) -> Vec<Value> {
-    let want = (0..CHECK_ROWS)
-        .filter(|&i| (w.expect)(&(w.records.line)(i)).is_some())
-        .count() as u64;
+    let want = kept(w, 0, CHECK_ROWS);
     let sink = Sink::keeping();
     let ends = Ends::new(transport, run, &sink, services, (Corpus::Check, w.records), rest);
     let delivered = Delivered::new(&ends.give, &sink, services.broker.as_ref());
@@ -1829,6 +1845,29 @@ fn check(
         );
     }
     publish(engine, w, run, transport, &made);
+}
+
+/// How many of records `from..from + n` the pipeline of `w` keeps, counted on one thread for each hardware thread,
+/// since making each record and running the pipeline on it is most of the work.
+fn kept(w: &Workload, from: u64, n: u64) -> u64 {
+    let cpus = every_cpu();
+    let each = n.div_ceil(cpus.len() as u64).max(1);
+    std::thread::scope(|scope| {
+        let counts: Vec<_> = (from..from + n)
+            .step_by(usize::try_from(each).expect("a part of the corpus fits a usize"))
+            .map(|start| {
+                let end = (start + each).min(from + n);
+                let cpus = &cpus;
+                scope.spawn(move || {
+                    set_affinity(0, cpus);
+                    (start..end)
+                        .filter(|&i| (w.expect)(&(w.records.line)(i)).is_some())
+                        .count() as u64
+                })
+            })
+            .collect();
+        counts.into_iter().map(|c| c.join().expect("a counting thread")).sum()
+    })
 }
 
 /// The document a row of `w` must make of record `i` sent `from`, or none when the pipeline drops the record.
@@ -2019,11 +2058,7 @@ fn time(
     let broker = services.broker.as_ref();
     let rows = rows();
     // Under HTTP the sender cycles through its bodies; under Kafka the engine reads the seeded topic.
-    let kept_of = |from: u64, n: u64| {
-        (from..from + n)
-            .filter(|&i| (w.expect)(&(w.records.line)(i)).is_some())
-            .count() as u64
-    };
+    let kept_of = |from: u64, n: u64| kept(w, from, n);
     let keeps = |n: u64| kept_of(0, n) as f64 / n as f64;
     let sink = Sink::start();
     let ends = Ends::new(transport, run, &sink, services, (Corpus::Input, w.records), rest);
@@ -2031,7 +2066,8 @@ fn time(
     // A stream of lines, like a topic, is as long as a topic is seeded.
     let (kept, most) = match ends.take {
         Take::Listen { from: In::Syslog, .. } | Take::Kafka { .. } | Take::Queue { .. } => {
-            (keeps(FINITE * rows), kept_of(0, FINITE * rows))
+            let kept = kept_of(0, FINITE * rows);
+            (kept as f64 / (FINITE * rows) as f64, kept)
         }
         Take::Listen { .. } => (keeps(bodies_count() * per_request()), u64::MAX),
     };
@@ -2886,15 +2922,27 @@ mod announced {
                 assert!(Instant::now() < deadline, "LocalStack never made its bucket");
                 std::thread::sleep(Duration::from_millis(500));
             }
-            for f in 0..(FINITE * rows()).div_ceil(FILE_ROWS) {
-                let lines: String = (f * FILE_ROWS..(f + 1) * FILE_ROWS)
-                    .map(|i| (records.line)(i) + "\n")
-                    .collect();
-                let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-                std::io::Write::write_all(&mut gz, lines.as_bytes()).unwrap();
-                let url = format!("{}/{BUCKET}/{}", objects.url, key(f));
-                stores::fetch("PUT", &url, &[], gz.finish().unwrap()).expect("LocalStack takes the corpus");
-            }
+            // On one thread for each hardware thread, since making and compressing the records is most of the work.
+            let files = (FINITE * rows()).div_ceil(FILE_ROWS);
+            let cpus = every_cpu();
+            let writers = cpus.len() as u64;
+            std::thread::scope(|scope| {
+                for writer in 0..writers {
+                    let (objects, cpus) = (&objects, &cpus);
+                    scope.spawn(move || {
+                        set_affinity(0, cpus);
+                        for f in (writer..files).step_by(usize::try_from(writers).expect("a count of threads fits")) {
+                            let lines: String = (f * FILE_ROWS..(f + 1) * FILE_ROWS)
+                                .map(|i| (records.line)(i) + "\n")
+                                .collect();
+                            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+                            std::io::Write::write_all(&mut gz, lines.as_bytes()).unwrap();
+                            let url = format!("{}/{BUCKET}/{}", objects.url, key(f));
+                            stores::fetch("PUT", &url, &[], gz.finish().unwrap()).expect("LocalStack takes the corpus");
+                        }
+                    });
+                }
+            });
             objects
         }
 
@@ -3235,6 +3283,25 @@ mod stores {
 mod tests {
     use super::*;
 
+    /// Counted on many threads, the records a pipeline keeps are those one thread counts, over a range that starts
+    /// past 0 and splits unevenly.
+    #[test]
+    fn the_kept_records_counted_on_many_threads_are_those_one_thread_counts() {
+        let w = WORKLOADS
+            .iter()
+            .find(|w| w.name == "suricata")
+            .expect("the suricata workload");
+        let (from, n) = (7, 10_003);
+        let one = (from..from + n)
+            .filter(|&i| (w.expect)(&(w.records.line)(i)).is_some())
+            .count() as u64;
+        assert!(
+            one > 0,
+            "the pipeline keeps some records, so the comparison counts something"
+        );
+        assert_eq!(kept(w, from, n), one);
+    }
+
     #[test]
     fn a_run_removes_the_containers_of_dead_harnesses_on_its_host_only() {
         let mut gone = Command::new("true").spawn().unwrap();
@@ -3276,6 +3343,44 @@ mod tests {
             exists(&elsewhere_name),
             "a container of a harness on another host was removed"
         );
+    }
+
+    #[test]
+    fn a_seeded_partition_holds_its_records_in_the_order_of_their_numbers() {
+        use rdkafka::Message;
+        use rdkafka::consumer::Consumer;
+        const ROWS: u64 = 5_000;
+        let records = Records {
+            name: "seed-order",
+            line: |i| i.to_string(),
+        };
+        let cpus: Vec<usize> = cores_by_cpu().concat();
+        let broker = Broker::start(&format!("es-test-seed-{}", std::process::id()), &cpus);
+        let topic = "es-test-seed-order";
+        broker.create(topic);
+        broker.seed(topic, ROWS, records);
+        let consumer = broker.consumer();
+        let mut assignment = rdkafka::TopicPartitionList::new();
+        for p in 0..partitions() {
+            assignment
+                .add_partition_offset(topic, p, rdkafka::Offset::Beginning)
+                .unwrap();
+        }
+        consumer.assign(&assignment).unwrap();
+        let mut read: Vec<Vec<u64>> = vec![Vec::new(); partitions() as usize];
+        let mut total = 0;
+        crate::harness::wait_until("every seeded record read back", Duration::from_secs(60), || {
+            while let Some(Ok(m)) = consumer.poll(Duration::from_millis(100)) {
+                let i = std::str::from_utf8(m.payload().unwrap()).unwrap().parse().unwrap();
+                read[m.partition() as usize].push(i);
+                total += 1;
+            }
+            total >= ROWS
+        });
+        for (p, got) in read.iter().enumerate() {
+            let want: Vec<u64> = (0..ROWS).filter(|i| i % partitions() as u64 == p as u64).collect();
+            assert_eq!(got, &want, "partition {p}");
+        }
     }
 
     #[test]

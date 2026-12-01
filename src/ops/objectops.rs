@@ -6,7 +6,7 @@
 
 use std::borrow::Cow;
 
-use crate::core::column::{Column, DataType, StrBuilder, VarType};
+use crate::core::column::{Column, DataType, Scalar, StrBuilder, VarType};
 use crate::core::ctx::Ctx;
 use crate::core::variant;
 use crate::format::tag::{self, Tag};
@@ -180,10 +180,19 @@ pub(crate) fn get(ctx: &mut Ctx, objects: &Column, key: &Column) -> Column {
     let mut b = StrBuilder::new(ctx.pool, VarType::Variant, rows);
     // A variant's member is read in place, with no copy of its object.
     if let Ok(v) = objects.variant() {
+        // A key named in the step is one text on every row, read once.
+        let one = match key.constant_value() {
+            Some(Scalar::Str(k)) => Some(k.as_str()),
+            _ => None,
+        };
         for row in 0..rows {
-            let member = match tag::row_tag(key, row) {
-                Some(Tag::Str(key)) if v.validity.is_valid(row) => variant::member(v.get(row), &key),
-                _ => None,
+            let member = match (one, v.validity.is_valid(row)) {
+                (_, false) => None,
+                (Some(k), true) => variant::member(v.get(row), k),
+                (None, true) => match tag::row_tag(key, row) {
+                    Some(Tag::Str(key)) => variant::member(v.get(row), &key),
+                    _ => None,
+                },
             };
             match member {
                 Some(m) => b.push_encoded(ctx.pool, m),
@@ -252,4 +261,37 @@ fn valid_where(ctx: &mut Ctx, rows: usize, valid: impl Fn(usize) -> bool) -> cra
         v.set_valid(row, true);
     }
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::buffer::BufferPool;
+    use crate::core::error::ErrorSink;
+
+    /// A key named in the step reads the same members as the same key given as a value on every row, and a null
+    /// object or a missing key is null.
+    #[test]
+    fn a_constant_key_reads_what_a_key_per_row_reads() {
+        let mut pool = BufferPool::new();
+        let mut errors = ErrorSink::new();
+        let object = |k: &'static str, v: i64| Some(Tag::Object(vec![(Cow::Borrowed(k), Tag::I64(v))]));
+        let objects = tag::encode_column(&[object("a", 1), None, object("b", 2)], &mut pool);
+        let one = Column::constant(Scalar::Str("a".into()), 3);
+        let mut each = StrBuilder::new(&mut pool, VarType::Str, 3);
+        each.reserve(&mut pool, 3);
+        for _ in 0..3 {
+            each.push(b"a");
+        }
+        let each = each.finish();
+        let mut ctx = Ctx::new(&mut pool, &mut errors);
+        let (by_one, by_each) = (get(&mut ctx, &objects, &one), get(&mut ctx, &objects, &each));
+        for got in [&by_one, &by_each] {
+            let rows: Vec<Option<Tag<'_>>> = (0..3).map(|row| tag::row_tag(got, row)).collect();
+            assert_eq!(rows, [Some(Tag::I64(1)), None, None]);
+        }
+        for c in [objects, one, each, by_one, by_each] {
+            c.reclaim(ctx.pool);
+        }
+    }
 }

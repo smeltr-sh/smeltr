@@ -48,7 +48,9 @@ fn take_digits(text: &[u8], pos: &mut usize, min_digits: usize, max_digits: usiz
     if end - start < min_digits {
         return None;
     }
-    let v = std::str::from_utf8(&text[start..end]).ok()?.parse().ok()?;
+    let v = text[start..end]
+        .iter()
+        .try_fold(0i64, |v, d| v.checked_mul(10)?.checked_add(i64::from(d - b'0')))?;
     *pos = end;
     Some(v)
 }
@@ -665,6 +667,21 @@ pub fn parse_auto(text: &str) -> Option<i64> {
 mod tests {
     use super::*;
     use crate::ops::civil::days_from_civil;
+
+    /// A run of digits reads as its number, at most `max` of them; fewer than `min` reads nothing, and so does a run
+    /// too large for an i64.
+    #[test]
+    fn a_run_of_digits_reads_as_its_number() {
+        let read = |text: &str, min, max| {
+            let mut pos = 0;
+            take_digits(text.as_bytes(), &mut pos, min, max).map(|v| (v, pos))
+        };
+        assert_eq!(read("2026-", 4, 4), Some((2026, 4)));
+        assert_eq!(read("0712", 2, 2), Some((7, 2)));
+        assert_eq!(read("7x", 2, 2), None);
+        assert_eq!(read("9223372036854775807", 1, 19), Some((i64::MAX, 19)));
+        assert_eq!(read("9999999999999999999", 1, 19), None);
+    }
 
     /// A yearless stamp read against the last instant the type holds, or the first, takes its year by the same rule
     /// as any other. It reads as nothing only when that year's date falls off the calendar.
