@@ -1546,12 +1546,17 @@ impl ClientSizing {
         (self.fetch_bytes / 4 / FETCHED_RECORD_BYTES).clamp(1, 10_000_000)
     }
 
-    /// The most the client holds: its queue, at half of `fetchBytes` with the records and buffers behind it, and the
-    /// fetch in flight to each broker, at `expansion` times the fetch's wire bytes. Only the queue's bounds stop
-    /// a fetch, so both halves can be full at once. It is `fetchBytes`, unless the least request is more than each
-    /// broker's share of `fetchBytes`.
-    pub(crate) fn ceiling(self) -> usize {
-        self.fetch_bytes / 2 + self.brokers * self.request() * self.expansion
+    /// The most the client holds for one of its sources: that source's queue, at half of `fetchBytes` with the
+    /// records and buffers behind it. Only the queue's bounds stop a fetch, so every queue and the fetches in flight
+    /// can be full at once.
+    pub(crate) fn queue(self) -> usize {
+        self.fetch_bytes / 2
+    }
+
+    /// The most the client holds in fetches, whatever its sources: the fetch in flight to each broker, at `expansion`
+    /// times the fetch's wire bytes.
+    pub(crate) fn in_flight(self) -> usize {
+        self.brokers * self.request() * self.expansion
     }
 
     /// The most [`ClientSizing::ceiling`] can exceed `fetchBytes` by, whatever `fetchBytes` is: the least request in
@@ -2301,17 +2306,19 @@ mod tests {
             least: DEFAULT_BATCH_BYTES,
             expansion: FETCH_EXPANSION,
         };
+        // What a client with one source holds: `fetchBytes`, unless the least request is more than each broker's share.
+        let ceiling = |s: ClientSizing| s.queue() + s.in_flight();
         assert_eq!(sized(fetch, 1).request(), 10 << 20);
         assert_eq!(sized(fetch, 5).request(), 2 << 20);
-        assert_eq!(sized(fetch, 1).ceiling(), fetch);
-        assert_eq!(sized(fetch, 5).ceiling(), fetch);
+        assert_eq!(ceiling(sized(fetch, 1)), fetch);
+        assert_eq!(ceiling(sized(fetch, 5)), fetch);
         assert_eq!(
             sized(fetch, 100).request(),
             DEFAULT_BATCH_BYTES,
             "librdkafka takes no request below a message"
         );
-        assert_eq!(sized(fetch, 100).ceiling(), fetch / 2 + sized(fetch, 100).floor());
-        assert!(sized(4 << 20, 1).ceiling() <= (4 << 20) + sized(4 << 20, 1).floor());
+        assert_eq!(ceiling(sized(fetch, 100)), fetch / 2 + sized(fetch, 100).floor());
+        assert!(ceiling(sized(4 << 20, 1)) <= (4 << 20) + sized(4 << 20, 1).floor());
         let queue = sized(fetch, 1).queue_payload_bytes() * DECOMPRESS_SLACK_QUARTERS / 4
             + sized(fetch, 1).queue_records() * FETCHED_RECORD_BYTES;
         assert!(

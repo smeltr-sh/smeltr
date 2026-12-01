@@ -72,22 +72,20 @@ impl Part {
     }
 }
 
-/// What `sources` hold beyond their lanes, at most: each source's own part, and each Kafka client once, however many
-/// of the sources share it (`io::kafka::Clients`).
+/// What `sources` hold beyond their lanes, at most: each source's own part, each Kafka source's queue in its client,
+/// and each Kafka client's fetches in flight once, however many sources share that client (`io::kafka::Clients`).
 pub(super) fn source_parts<'a>(sources: impl IntoIterator<Item = &'a SourceConfig>) -> Vec<Part> {
     let mut parts = Vec::new();
     let mut clients: Vec<&SourceConfig> = Vec::new();
     for source in sources {
         parts.extend(source_part(source));
-        if let SourceKind::Kafka(k) = &source.kind
-            && !clients.iter().any(|c| one_client(c, source))
-        {
-            clients.push(source);
-            parts.push(Part::source(
-                source,
-                "kafka client",
-                crate::io::kafka::ClientSizing::of(k).ceiling(),
-            ));
+        if let SourceKind::Kafka(k) = &source.kind {
+            let sizing = crate::io::kafka::ClientSizing::of(k);
+            parts.push(Part::source(source, "kafka queue", sizing.queue()));
+            if !clients.iter().any(|c| one_client(c, source)) {
+                clients.push(source);
+                parts.push(Part::source(source, "kafka client", sizing.in_flight()));
+            }
         }
     }
     parts
@@ -112,8 +110,8 @@ fn one_client(a: &SourceConfig, b: &SourceConfig) -> bool {
 /// of its own: what it reads goes straight to its lane.
 fn source_part(source: &SourceConfig) -> Option<Part> {
     match &source.kind {
-        // Its inbox, which pauses its partitions once it passes half a fetch, so the record that crosses it, as large
-        // as half a fetch, can take it to a whole one.
+        // Its inbox, full once it passes half a fetch, so the batch that crosses it, as large as half a fetch, can
+        // take it to a whole fetch.
         SourceKind::Kafka(k) => Some(Part::source(source, "inbox", k.fetch_bytes)),
         // The objects fetched ahead of the one being read, in a bank of their own.
         SourceKind::Objects(_) => Some(Part::source(source, "fetches", crate::io::object_source::ROOM as usize)),
@@ -393,9 +391,9 @@ struct FetchClaims {
     floor: u64,
 }
 
-/// Each Kafka source's claim on its `fetchBytes`. A source holds all of it in its inbox; the first source of each
-/// client holds that client too: its `fetchBytes` once more, beyond the client's floor. Equal weights get equal sizes,
-/// so the sources of one client are sized alike and still share it.
+/// Each Kafka source's claim on its `fetchBytes`. A source holds all of it in its inbox and half of it in its queue;
+/// the first source of each client holds that client's fetches in flight too: half of its `fetchBytes` more, beyond
+/// the client's floor. Equal weights get equal sizes, so the sources of one client are sized alike and still share it.
 fn fetch_claims<'a>(sources: impl IntoIterator<Item = &'a SourceConfig>) -> FetchClaims {
     let mut clients: Vec<&SourceConfig> = Vec::new();
     let mut floor = 0;
@@ -406,13 +404,13 @@ fn fetch_claims<'a>(sources: impl IntoIterator<Item = &'a SourceConfig>) -> Fetc
                 SourceKind::Kafka(k) if !clients.iter().any(|c| one_client(c, source)) => {
                     clients.push(source);
                     floor += crate::io::kafka::ClientSizing::of(k).floor() as u64;
-                    2
+                    1
                 }
                 _ => 0,
             };
             Claim {
                 weight: 2,
-                halves: 2 + client,
+                halves: 3 + client,
                 least: FetchBytes::MIN,
                 most: FetchBytes::MAX,
             }
@@ -598,7 +596,8 @@ mod tests {
         let SourceKind::Kafka(k) = &bundle().sources[0].kind else {
             panic!("a Kafka source")
         };
-        2 * BASELINE_BYTES + 64 * MIB + crate::io::kafka::ClientSizing::of(k).ceiling() + 8 * MIB
+        let client = crate::io::kafka::ClientSizing::of(k);
+        2 * BASELINE_BYTES + 64 * MIB + client.queue() + client.in_flight() + 8 * MIB
     }
 
     #[test]
@@ -722,15 +721,17 @@ mod tests {
         let SourceKind::Kafka(k) = &topology.sources[0].kind else {
             panic!("a Kafka source")
         };
-        // `fetchBytes` is held twice: once in the source's inbox and once in its client, beyond the least request the
-        // client asks of each broker; the egress bank once; the columnar budget as much as both together.
+        // `fetchBytes` is held twice: once in the source's inbox and once in its client's queue and fetches in flight,
+        // beyond the least request the client asks of each broker; the egress bank once; the columnar budget as much
+        // as both together.
         assert_eq!(fitted.columnar, left / 2);
         assert_eq!(k.fetch_bytes, left / 6);
         assert_eq!(fitted.egress, left / 6);
     }
 
-    /// Kafka sources that share a client hold it once, each with an inbox of its own; one in another group holds a
-    /// client of its own. Sized to memory, the sources of one client are sized alike, so they still share it.
+    /// Kafka sources that share a client hold its fetches in flight once, each with an inbox and a queue of its own; one
+    /// in another group holds a client of its own. Sized to memory, the sources of one client are sized alike, so they
+    /// still share it.
     #[test]
     fn sources_sharing_a_kafka_client_hold_it_once() {
         let mut topology = crate::config_file::load_str(
@@ -753,9 +754,12 @@ mod tests {
             names,
             [
                 "source \"a\" inbox",
+                "source \"a\" kafka queue",
                 "source \"a\" kafka client",
                 "source \"b\" inbox",
+                "source \"b\" kafka queue",
                 "source \"c\" inbox",
+                "source \"c\" kafka queue",
                 "source \"c\" kafka client",
             ]
         );
