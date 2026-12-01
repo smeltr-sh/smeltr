@@ -206,12 +206,7 @@ impl StrBuilder {
 
     /// Grow, as `push_grow` does, so one more row of `len` bytes fits.
     fn room_for(&mut self, pool: &mut BufferPool, len: usize) {
-        if self.growing && self.row == self.len {
-            let len = (self.len * 2).max(64);
-            self.offsets.grow(pool, (len + 1) * 4);
-            self.validity.grow(pool, len);
-            self.len = len;
-        }
+        self.room_for_rows(pool, 1);
         debug_assert!(self.row < self.len, "pushed more rows than the column holds");
         let need = self.pos as usize + len;
         if need > self.cap {
@@ -236,10 +231,32 @@ impl StrBuilder {
         self.offsets.as_mut_slice::<u32>()[self.row] = self.pos;
     }
 
-    /// `push_null` for a `growing` builder.
+    /// Pushes a null into a `growing` builder.
     pub(crate) fn push_null_grow(&mut self, pool: &mut BufferPool) {
         self.room_for(pool, 0);
         self.push_null();
+    }
+
+    /// Grows a `growing` builder, doubling, so that `rows` more rows fit.
+    fn room_for_rows(&mut self, pool: &mut BufferPool, rows: usize) {
+        if self.growing && self.len - self.row < rows {
+            let len = (self.len * 2).max(64).max(self.row + rows);
+            self.offsets.grow(pool, (len + 1) * 4);
+            self.validity.grow(pool, len);
+            self.len = len;
+        }
+    }
+
+    /// Pushes `rows` nulls into a `growing` builder.
+    pub(crate) fn push_nulls_grow(&mut self, pool: &mut BufferPool, rows: usize) {
+        self.room_for_rows(pool, rows);
+        let end = self.row + rows;
+        debug_assert!(end <= self.len, "pushed more rows than the column holds");
+        self.offsets.as_mut_slice::<u32>()[self.row + 1..=end].fill(self.pos);
+        for row in self.row..end {
+            self.validity.set_valid(row, false);
+        }
+        self.row = end;
     }
 
     /// The bytes of the row last pushed.
@@ -335,5 +352,28 @@ impl StrBuilder {
                 ascii,
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Null rows pushed at once are null and empty, however far the builder grows for them, and the rows on either
+    /// side keep their text.
+    #[test]
+    fn null_rows_pushed_at_once_grow_the_builder_and_hold_nothing() {
+        let mut pool = BufferPool::new();
+        let mut b = StrBuilder::growing(&mut pool, VarType::Str);
+        b.push_grow(&mut pool, b"a");
+        b.push_nulls_grow(&mut pool, 200);
+        b.push_grow(&mut pool, b"b");
+        let col = b.finish_growing();
+        assert_eq!(col.len(), 202);
+        let v = col.str().unwrap();
+        assert_eq!((v.get(0), v.get(201)), ("a", "b"));
+        assert!((1..=200).all(|row| !col.is_valid(row) && v.get(row).is_empty()));
+        assert_eq!(col.validity().map(Validity::valid_count), Some(2));
+        col.reclaim(&mut pool);
     }
 }
