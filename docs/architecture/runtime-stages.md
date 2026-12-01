@@ -63,13 +63,13 @@ input among workers is one of three things:
 
 | kind | who divides the input | when it has no room |
 |---|---|---|
-| shared | the source's own protocol, among a group's members | pauses its shards and keeps its membership |
+| shared | the source's own protocol, among a group's members | stops fetching its shards and keeps its membership |
 | single-worker | the leader, which holds the source for one worker ([control plane](control-plane.md#holds)) | stops reading |
 | receiver | the senders, or a balancer in front of the group | answers busy at once, or stops reading a streaming connection |
 
 Sources of one group and connection share one client, so a worker pays for
-one membership however many sources read through it, and a full source pauses
-only its own shards. A shared client sizes what it fetches at once
+one membership however many sources read through it, and a full source stops
+fetching only its own shards, keeping what it fetched. A shared client sizes what it fetches at once
 to the memory its records were measured to take for each byte fetched. When
 they take more than it was sized for, it stops fetching until every batch its
 sources handed over has committed, then closes and is built again for what
