@@ -265,7 +265,9 @@ impl Queue {
     /// Every waiting pool thread is woken, since more than one lane may be parked on this queue and each has to look
     /// for itself, and a lane parked on another queue of the same bank may be waiting on these bytes too.
     fn release(&self, delivery_unit: &mut DeliveryUnit, keep: &[OwnedRecord]) {
-        let kept = self.charged(keep, crate::io::held_bytes(keep)).min(delivery_unit.grant.bytes());
+        let kept = self
+            .charged(keep, crate::io::held_bytes(keep))
+            .min(delivery_unit.grant.bytes());
         drop(delivery_unit.grant.split(delivery_unit.grant.bytes() - kept));
         if let Some(pool) = self.pool.lock().as_ref() {
             pool.signal_all();
