@@ -573,7 +573,11 @@ mod tests {
         ];
         let col = encode_column(&values, &mut pool);
         let (out, failed) = decode_column(&col, &DataType::I64, 0, &mut pool);
-        assert_eq!(failed, vec![(2, Some("\"nope\"".into()))], "a null row is null, not a failure");
+        assert_eq!(
+            failed,
+            vec![(2, Some("\"nope\"".into()))],
+            "a null row is null, not a failure"
+        );
         let f = out.i64().unwrap();
         assert_eq!(&f.values[..2], &[1, 40]);
         assert!(!f.validity.is_valid(2) && !f.validity.is_valid(3));
