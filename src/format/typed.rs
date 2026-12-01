@@ -190,7 +190,7 @@ impl TypedBuilder {
     /// Write nothing at `row`: no kind, no count.
     fn set_null(&mut self, row: usize, pool: &mut BufferPool) {
         self.open_row(row, pool);
-        self.push_null(pool);
+        self.pad(row + 1, pool);
         self.last_kind = None;
     }
 
@@ -314,29 +314,25 @@ impl TypedBuilder {
         }
     }
 
-    /// Append a null row.
-    fn push_null(&mut self, pool: &mut BufferPool) {
-        match &mut self.store {
-            Store::Bool(v) => v.push(None),
-            Store::I64(v) | Store::Duration(v) | Store::DateTime { values: v, .. } => v.push(None),
-            Store::F64(v) => v.push(None),
-            Store::Str(t) | Store::Bytes(t) | Store::Variant(t) => t.push_null_grow(pool),
-            Store::List { offsets, valid, child } => {
-                offsets.push(child.filled as u32);
-                valid.push(false);
-            }
-            // A field not written on a row is null there, so the fields are padded when they are next written.
-            Store::Struct { unclaimed, .. } => unclaimed.push_null_grow(pool),
-            Store::Refused(_) => {}
-        }
-        self.filled += 1;
-    }
-
     /// Null rows up to `rows`.
     fn pad(&mut self, rows: usize, pool: &mut BufferPool) {
-        while self.filled < rows {
-            self.push_null(pool);
+        let Some(n) = rows.checked_sub(self.filled).filter(|n| *n > 0) else {
+            return;
+        };
+        match &mut self.store {
+            Store::Bool(v) => v.resize(rows, None),
+            Store::I64(v) | Store::Duration(v) | Store::DateTime { values: v, .. } => v.resize(rows, None),
+            Store::F64(v) => v.resize(rows, None),
+            Store::Str(t) | Store::Bytes(t) | Store::Variant(t) => t.push_nulls_grow(pool, n),
+            Store::List { offsets, valid, child } => {
+                offsets.resize(rows + 1, child.filled as u32);
+                valid.resize(rows, false);
+            }
+            // A field not written on a row is null there, so the fields are padded when they are next written.
+            Store::Struct { unclaimed, .. } => unclaimed.push_nulls_grow(pool, n),
+            Store::Refused(_) => {}
         }
+        self.filled = rows;
     }
 
     /// Undo the write at `row`, the row last written, so the next write replaces it.
