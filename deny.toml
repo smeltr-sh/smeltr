@@ -30,7 +30,7 @@ ignore = [
 # a reproduced notice; SSLeay's clause 3 asks that an acknowledgment
 # accompany any advertising of the features it provides.
 allow = [
-    "0BSD", "Apache-2.0", "BSD-3-Clause", "BSL-1.0", "CC0-1.0", "CDLA-Permissive-2.0",
+    "0BSD", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "BSL-1.0", "CC0-1.0", "CDLA-Permissive-2.0",
     "ISC", "MIT", "MPL-2.0", "OpenSSL", "Unicode-3.0", "Unlicense", "Zlib",
 ]
 confidence-threshold = 0.9
@@ -57,10 +57,9 @@ skip = [
     { crate = "getrandom@0.3.4", reason = "ahash, through arrow" },
     { crate = "hashbrown@0.14.5", reason = "dashmap, through gix-tempfile" },
     { crate = "hashbrown@0.16.1", reason = "clru through gix-pack, and rsqlite-vfs through rusqlite" },
-    { crate = "itertools@0.13.0", reason = "prost-derive" },
     { crate = "heck@0.4.1", reason = "ouroboros_macro, through apache-avro" },
-    { crate = "zstd@0.13.4", reason = "apache-avro's zstandard, in the tests" },
-    { crate = "zstd-safe@7.4.0", reason = "zstd 0.13, through apache-avro in the tests" },
+    { crate = "zstd@0.13.5", reason = "apache-avro's zstandard, in the tests" },
+    { crate = "zstd-safe@7.4.1", reason = "zstd 0.13, through apache-avro in the tests" },
     { crate = "synstructure@0.13.2", reason = "asn1-rs-derive, through x509-parser" },
     { crate = "syn@2.0.119", reason = "gix-macros, tracing-attributes and other proc macros not yet on syn 3" },
     { crate = "num-bigint@0.4.8", reason = "der-parser, through x509-parser" },
