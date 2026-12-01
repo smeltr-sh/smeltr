@@ -245,7 +245,7 @@ impl Columns {
     pub(crate) fn new(fields: &[(Entry, DataType)], pool: &mut BufferPool) -> Columns {
         Columns {
             builders: (fields.iter())
-                .map(|(_, ty)| (TypedBuilder::new(ty, None, 0, pool), *ty == DataType::DateTime))
+                .map(|(_, ty)| (TypedBuilder::new(ty, None, 0, 0, pool), *ty == DataType::DateTime))
                 .collect(),
             rows: 0,
         }

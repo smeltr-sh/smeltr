@@ -685,7 +685,7 @@ fn a_str_column_with_a_row_never_pushed_is_refused() {
 #[test]
 fn a_growing_str_column_keeps_its_nulls_as_it_grows_and_is_truncated() {
     let mut p = BufferPool::new();
-    let mut b = StrBuilder::growing(&mut p, VarType::Str);
+    let mut b = StrBuilder::growing_with(&mut p, VarType::Str, 0, 0);
     for row in 0..150 {
         match row % 3 {
             0 => b.push_null_grow(&mut p),
