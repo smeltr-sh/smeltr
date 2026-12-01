@@ -250,6 +250,11 @@ impl StrBuilder {
     /// Pushes `rows` nulls into a `growing` builder.
     pub(crate) fn push_nulls_grow(&mut self, pool: &mut BufferPool, rows: usize) {
         self.room_for_rows(pool, rows);
+        self.push_nulls(rows);
+    }
+
+    /// Pushes `rows` nulls; the builder must already have room for them.
+    pub(crate) fn push_nulls(&mut self, rows: usize) {
         let end = self.row + rows;
         debug_assert!(end <= self.len, "pushed more rows than the column holds");
         self.offsets.as_mut_slice::<u32>()[self.row + 1..=end].fill(self.pos);

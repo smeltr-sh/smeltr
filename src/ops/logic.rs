@@ -316,9 +316,15 @@ fn take_varlen(ctx: &mut Ctx, ins: &[&Column], takes: &[&[u64]], ty: &DataType, 
                 .map_or(0, |r| take[w] & r.validity().map_or(!0, |v| v.bits()[w]));
             any |= *h;
         }
-        for bit in 0..(len - w * 64).min(64) {
-            if any >> bit & 1 == 0 {
-                b.push_null();
+        let end = (len - w * 64).min(64);
+        let mut bit = 0;
+        while bit < end {
+            // The run of rows that no source holds a value for, up to the next row some source does, is pushed as nulls at
+            // once.
+            let nulls = ((any >> bit).trailing_zeros() as usize).min(end - bit);
+            if nulls > 0 {
+                b.push_nulls(nulls);
+                bit += nulls;
                 continue;
             }
             let k = held
@@ -330,6 +336,7 @@ fn take_varlen(ctx: &mut Ctx, ins: &[&Column], takes: &[&[u64]], ty: &DataType, 
                 Side::One(Constant::Text(s)) => b.push_text(s),
                 Side::One(Constant::Bytes(s)) => b.push(s),
             }
+            bit += 1;
         }
     }
     b.finish()
@@ -451,4 +458,48 @@ pub fn is_null(ctx: &mut Ctx, ins: &[&Column]) -> Column {
         o.validity.set_all_valid();
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::error::ErrorSink;
+
+    /// `??` over text keeps each row's first non-null value, and a row where no operand holds one is null and empty,
+    /// wherever the null rows start and end against the 64-row words.
+    #[test]
+    fn text_rows_no_operand_holds_are_null_across_words() {
+        const ROWS: usize = 150;
+        let mut pool = BufferPool::new();
+        let mut errors = ErrorSink::new();
+        let text = |pool: &mut BufferPool, held: &[usize]| {
+            let mut b = StrBuilder::new(pool, VarType::Str, ROWS);
+            b.reserve(pool, ROWS * 4);
+            for row in 0..ROWS {
+                if held.contains(&row) {
+                    b.push(row.to_string().as_bytes())
+                } else {
+                    b.push_null()
+                }
+            }
+            b.finish()
+        };
+        let a = text(&mut pool, &[0, 63, 64, 100]);
+        let b = text(&mut pool, &[64, 130, 149]);
+        let mut ctx = Ctx::new(&mut pool, &mut errors);
+        let out = coalesce_n(&mut ctx, &[&a, &b]);
+        let v = out.str().unwrap();
+        for row in 0..ROWS {
+            let held = [0, 63, 64, 100, 130, 149].contains(&row);
+            assert_eq!(out.is_valid(row), held, "row {row}");
+            assert_eq!(
+                v.get(row),
+                if held { row.to_string() } else { String::new() },
+                "row {row}"
+            );
+        }
+        for c in [a, b, out] {
+            c.reclaim(ctx.pool);
+        }
+    }
 }
