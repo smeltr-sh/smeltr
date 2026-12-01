@@ -245,11 +245,34 @@ struct AsyncState {
     fail_next_poll: Option<String>,
     fail_next_deliver: Option<String>,
     connection_error: Option<String>,
+    /// Whether any thread may send through it ([`AsyncDestination::shared`]).
+    shared: bool,
+    /// The thread each batch was sent on, in order.
+    threads: Vec<Option<String>>,
+    /// Whether each batch is answered as it is sent ([`AsyncDestination::complete_on_send`]).
+    complete_on_send: bool,
 }
 
 impl AsyncDestination {
     pub fn new() -> Self {
         AsyncDestination::default()
+    }
+
+    /// One whose `send` any thread may run, as Kafka's ([`Destination::shared_send`]).
+    pub fn shared() -> Self {
+        let d = AsyncDestination::default();
+        d.0.lock().shared = true;
+        d
+    }
+
+    /// Answer each batch delivered as it is sent, so its answer can come before its send returns.
+    pub fn complete_on_send(&self) {
+        self.0.lock().complete_on_send = true;
+    }
+
+    /// The name of the thread each batch was sent on, in order.
+    pub fn threads(&self) -> Vec<Option<String>> {
+        self.0.lock().threads.clone()
     }
 
     /// Batches handed over and not yet acknowledged.
@@ -354,17 +377,41 @@ impl AsyncDestination {
     }
 }
 
-impl Destination for AsyncDestination {
-    fn send(&mut self, batch: BatchId, rows: Cow<'_, [OwnedRecord]>) -> Result<(Dispatched, Vec<Rejection>), IoError> {
+impl super::io::SharedSend for AsyncDestination {
+    fn send(&self, batch: BatchId, rows: &[OwnedRecord]) -> Result<Vec<Rejection>, IoError> {
         let mut st = self.0.lock();
         st.sent += rows.len();
         if let Some(msg) = st.fail_next_deliver.take() {
             return Err(IoError::transient(msg));
         }
+        st.threads.push(std::thread::current().name().map(str::to_string));
         st.units.push((batch, rows.iter().map(|r| r.value.clone()).collect()));
-        st.records.push((batch, rows.into_owned()));
-        st.dispatched.push(batch);
-        Ok((Dispatched::InFlight, Vec::new()))
+        st.records.push((batch, rows.to_vec()));
+        if st.complete_on_send {
+            st.ready.push(BatchCompletion {
+                batch,
+                rejections: Vec::new(),
+                throttled: false,
+                undelivered: None,
+            });
+        } else {
+            st.dispatched.push(batch);
+        }
+        Ok(Vec::new())
+    }
+}
+
+impl Destination for AsyncDestination {
+    fn send(&mut self, batch: BatchId, rows: Cow<'_, [OwnedRecord]>) -> Result<(Dispatched, Vec<Rejection>), IoError> {
+        let rejections = super::io::SharedSend::send(self, batch, &rows)?;
+        Ok((Dispatched::InFlight, rejections))
+    }
+
+    fn shared_send(&self) -> Option<Arc<dyn super::io::SharedSend>> {
+        self.0
+            .lock()
+            .shared
+            .then(|| Arc::new(self.clone()) as Arc<dyn super::io::SharedSend>)
     }
 
     /// As a file destination does: what it holds is acknowledged without waiting for `complete`.

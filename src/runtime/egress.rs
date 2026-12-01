@@ -27,7 +27,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::core::id::DestId;
-use crate::io::{BatchId, Destination, Dispatched, IoError, OwnedRecord, Rejection};
+use crate::io::{BatchCompletion, BatchId, Destination, Dispatched, IoError, OwnedRecord, Rejection, SharedSend};
 use crate::memory_bank::{MemoryAccount, MemoryBank, MemoryGrant, TooLarge};
 use crate::metrics::MetricsHandle;
 use crate::runtime::handoff::{BlockCause, Ready, Report, Reports, Returned};
@@ -77,6 +77,58 @@ struct Held {
 const HELD_RETRY_MIN: Duration = Duration::from_secs(1);
 const HELD_RETRY_MAX: Duration = Duration::from_secs(60);
 
+/// What a destination has sent and has not had answered, and the pacing model that decides what is sent next. Behind
+/// one lock, so a transform thread that sends and the egress thread that polls each see what the other did.
+#[derive(Default)]
+struct Ledger {
+    /// Sent and not yet answered, by the destination's own batch id.
+    owed: HashMap<BatchId, Owed>,
+    /// Sent through [`Destination::shared_send`] by a thread whose send has not returned: what the pacing model is told
+    /// of each when it is answered, and its answer when that came first.
+    sending: HashMap<BatchId, (Option<Completion>, Option<BatchCompletion>)>,
+    /// The destination's next batch id.
+    next: BatchId,
+    /// The pacing model, once the queue is paced: BBR, whose window is the queue's budget, and so what is in flight.
+    pacer: Option<Pacer>,
+    /// Answers that came while their send had not returned, for the egress thread to take on its next pass.
+    early: Vec<BatchCompletion>,
+    /// Delivery units a transform thread's send failed, with why, for the egress thread to send again.
+    failed: Vec<(DeliveryUnit, IoError)>,
+}
+
+impl Ledger {
+    /// A new batch id for a delivery unit of `bytes` about to go through the shared send, told to the pacing model now:
+    /// it is in flight from the start of its hand-over, so a thread asking the gate meanwhile counts it.
+    fn begin(&mut self, bytes: usize) -> BatchId {
+        let local = self.next;
+        self.next += 1;
+        let paced = self.pacer.as_mut().map(|p| p.dispatched(bytes, Instant::now()));
+        self.sending.insert(local, (paced, None));
+        local
+    }
+
+    /// The shared send of `local` returned with `rejections`: it is owed an answer, which may be here already.
+    fn sent(&mut self, local: BatchId, delivery_unit: DeliveryUnit, rejections: Vec<Rejection>) {
+        let (paced, answer) = self.sending.remove(&local).unwrap_or_default();
+        self.owed.insert(
+            local,
+            Owed {
+                rejections,
+                delivery_unit,
+                paced,
+            },
+        );
+        self.early.extend(answer);
+    }
+
+    /// The shared send of `local` failed: nothing of it is in flight.
+    fn unsent(&mut self, queue: &Queue, local: BatchId) {
+        if let (Some((Some(paced), _)), Some(p)) = (self.sending.remove(&local), self.pacer.as_mut()) {
+            p.abandoned(queue, paced, 0, false);
+        }
+    }
+}
+
 #[derive(Default)]
 struct QueueState {
     delivery_units: VecDeque<DeliveryUnit>,
@@ -85,6 +137,10 @@ struct QueueState {
 
 struct Queue {
     state: Mutex<QueueState>,
+    /// Taken before `state` wherever both are held.
+    ledger: Mutex<Ledger>,
+    /// The destination's send that transform threads run, when it has one ([`Destination::shared_send`]).
+    shared: Option<Arc<dyn SharedSend>>,
     /// Bytes this destination may hold (queued, and sent but unacknowledged) before room for more is refused.
     /// Shared across readers. The pacing model's target and one batch ready behind it once the queue is paced
     /// ([`Egress::paced`], `Pacing::queue_bytes`). The memory itself is its account's to give.
@@ -124,9 +180,11 @@ enum Refused {
 }
 
 impl Queue {
-    fn new(budget: usize, sending: Option<crate::io::SendingCost>) -> Self {
+    fn new(budget: usize, sending: Option<crate::io::SendingCost>, shared: Option<Arc<dyn SharedSend>>) -> Self {
         Queue {
             state: Mutex::new(QueueState::default()),
+            ledger: Mutex::new(Ledger::default()),
+            shared,
             budget: AtomicUsize::new(budget),
             paced: OnceLock::new(),
             work: Condvar::new(),
@@ -353,7 +411,11 @@ impl Egress {
         queue_bytes: usize,
         metrics: MetricsHandle,
     ) -> Egress {
-        let queue = Arc::new(Queue::new(queue_bytes, destination.sending_cost()));
+        let queue = Arc::new(Queue::new(
+            queue_bytes,
+            destination.sending_cost(),
+            destination.shared_send(),
+        ));
         // Here rather than on the thread: the bound is known before anything is spawned, so a destination whose
         // thread has not been scheduled yet still states what it may hold.
         note_queue_budget(&metrics, id, &queue);
@@ -480,9 +542,6 @@ fn run(mut destination: Box<dyn Destination>, queue: &Arc<Queue>, metrics: &Metr
     // Lends the destination to every line this thread says while it is kept at trace. It opens once, so a line at
     // trace names its destination itself too, for when trace is turned on after the thread started.
     let _span = tracing::trace_span!(target: "destinations", "an egress thread", subject = name).entered();
-    // The destination's own batch ids, mapped back to the reader's.
-    let mut owner: HashMap<BatchId, Owed> = HashMap::new();
-    let mut next_local: BatchId = 0;
     // Delivery units to send again, each with when: ones that were not delivered, and refused rows kept.
     let mut again: Vec<(Instant, DeliveryUnit)> = Vec::new();
     let mut backoff = RETRY_MIN;
@@ -501,8 +560,6 @@ fn run(mut destination: Box<dyn Destination>, queue: &Arc<Queue>, metrics: &Metr
     let mut open_reported: Option<usize> = None;
     // Held while any are kept, so a capture at this destination waits to be shown them.
     let mut holding: Option<crate::worker::capture::session::Holding> = None;
-    // The pacing model, once the queue is paced: BBR, whose window is the queue's budget, and so what is in flight.
-    let mut pacer: Option<Pacer> = None;
     // A delivery unit the pacing model held back: it goes before anything else once the model lets it.
     let mut gated: Option<DeliveryUnit> = None;
     let mut finishing = false;
@@ -512,18 +569,34 @@ fn run(mut destination: Box<dyn Destination>, queue: &Arc<Queue>, metrics: &Metr
             finishing = true;
             destination.finish();
         }
-        if pacer.is_none()
-            && let Some(&floor) = queue.paced.get()
-        {
-            if queue.borrowed.get().is_some() {
-                destination.lend(queue.clone());
+        let failed_sends = {
+            let mut ledger = queue.ledger.lock();
+            if ledger.pacer.is_none()
+                && let Some(&floor) = queue.paced.get()
+            {
+                if queue.borrowed.get().is_some() {
+                    destination.lend(queue.clone());
+                }
+                ledger.pacer = Some(Pacer::new(floor, queue, metrics, id));
             }
-            pacer = Some(Pacer::new(floor, queue, metrics, id));
-        }
+            std::mem::take(&mut ledger.failed)
+        };
         // Here, not only where the queue is polled: a delivery unit that keeps failing is re-sent forever without
         // asking for new work.
         if queue.is_closed() {
+            again.extend(failed_sends.into_iter().map(|(u, _)| (Instant::now(), u)));
             break;
+        }
+        // A transform thread's send that failed is this thread's to answer for, as one of its own would be.
+        if !failed_sends.is_empty() {
+            for (delivery_unit, e) in failed_sends {
+                note_stall(metrics, id, name, &e, &mut stalled);
+                again.push(failed(delivery_unit));
+            }
+            cut_off = false;
+            queue.sleep_unless_closed(backoff);
+            backoff = (backoff * 2).min(RETRY_MAX);
+            continue;
         }
 
         // At the top, so the passes that `continue` on a delivery failure report it too. Those are the passes a full
@@ -538,7 +611,7 @@ fn run(mut destination: Box<dyn Destination>, queue: &Arc<Queue>, metrics: &Metr
                 None => match queue.pop(POLL_INTERVAL) {
                     Popped::Closed => break,
                     Popped::Idle => {
-                        if let Some(p) = pacer.as_mut().filter(|_| again.is_empty()) {
+                        if let Some(p) = queue.ledger.lock().pacer.as_mut().filter(|_| again.is_empty()) {
                             p.check_app_limited(true);
                         }
                         None
@@ -548,29 +621,36 @@ fn run(mut destination: Box<dyn Destination>, queue: &Arc<Queue>, metrics: &Metr
             },
         };
         // A batch goes only while the window has room for it and the pacing rate has it due.
-        let next = match (next, pacer.as_mut()) {
-            (Some(delivery_unit), Some(p)) => match p.gate(delivery_unit.grant.bytes()) {
-                Gate::Send => Some(delivery_unit),
-                Gate::Wait(due) => {
-                    gated = Some(delivery_unit);
-                    queue.sleep_unless_closed(due.min(POLL_INTERVAL));
-                    None
-                }
-                Gate::Full => {
-                    gated = Some(delivery_unit);
-                    queue.sleep_unless_closed(POLL_INTERVAL);
-                    None
-                }
-            },
-            (next, _) => next,
-        };
+        let next = next.and_then(|delivery_unit| {
+            let gate = (queue.ledger.lock().pacer.as_mut()).map(|p| p.gate(delivery_unit.grant.bytes()));
+            let wait = match gate {
+                None | Some(Gate::Send) => return Some(delivery_unit),
+                Some(Gate::Wait(due)) => due.min(POLL_INTERVAL),
+                Some(Gate::Full) => POLL_INTERVAL,
+            };
+            gated = Some(delivery_unit);
+            queue.sleep_unless_closed(wait);
+            None
+        });
 
         if let Some(delivery_unit) = next {
-            let local = next_local;
-            next_local += 1;
             // Borrowed: the delivery unit is kept until acknowledged, to send again or to hand a refused row back.
             let began = Instant::now();
-            let delivered = destination.send(local, Cow::Borrowed(&delivery_unit.rows));
+            let (local, delivered) = match &queue.shared {
+                Some(shared) => {
+                    let local = queue.ledger.lock().begin(delivery_unit.grant.bytes());
+                    let delivered = shared.send(local, &delivery_unit.rows);
+                    (local, delivered.map(|rejections| (Dispatched::InFlight, rejections)))
+                }
+                None => {
+                    let local = {
+                        let mut ledger = queue.ledger.lock();
+                        ledger.next += 1;
+                        ledger.next - 1
+                    };
+                    (local, destination.send(local, Cow::Borrowed(&delivery_unit.rows)))
+                }
+            };
             tracing::trace!(
                 name: "delivered", target: "destinations",
                 subject = name,
@@ -590,13 +670,11 @@ fn run(mut destination: Box<dyn Destination>, queue: &Arc<Queue>, metrics: &Metr
             // batch answered inside `send` was sent and answered within the call, so egress sees no round trip of
             // it; its destination holds one batch at a time, under BBR's least window, and waits out its own
             // throttles, so the model is not told of it.
-            let in_flight = matches!(delivered, Ok((Dispatched::InFlight, _)));
-            let paced = pacer
-                .as_mut()
-                .filter(|_| in_flight)
-                .map(|p| p.dispatched(delivery_unit.grant.bytes(), began));
             match delivered {
                 Err(e) => {
+                    if queue.shared.is_some() {
+                        queue.ledger.lock().unsent(queue, local);
+                    }
                     note_stall(metrics, id, name, &e, &mut stalled);
                     cut_off = false;
                     // This delivery unit alone: the ones in flight are answered for by `poll_completions`.
@@ -609,7 +687,7 @@ fn run(mut destination: Box<dyn Destination>, queue: &Arc<Queue>, metrics: &Metr
                 Ok((Dispatched::Complete, rejections)) => {
                     metrics.incr("smeltr_flushes_total", &[("destination", id.to_string().as_str())], 1);
                     // The destination is up, if not yet for every delivery unit.
-                    if failing(&owner, &again) {
+                    if failing(&queue.ledger.lock().owed, &again) {
                         backoff = RETRY_MIN;
                     } else {
                         clear_stall(metrics, id, name, &mut stalled, &mut backoff);
@@ -621,31 +699,51 @@ fn run(mut destination: Box<dyn Destination>, queue: &Arc<Queue>, metrics: &Metr
                 // healthy is not reported here. A transport that will not talk to its destination at all still hands
                 // every batch off this way -- `poll_completions` is what tells the two apart, once the batch either
                 // is delivered or times out.
+                //
+                // Through the shared send, the pacing model counted it from the start of its hand-over. Through the
+                // destination's own, from when the destination took it: a Kafka producer at its bound holds `send`
+                // until it has room, and that wait is this side's, not the link's round trip. A batch it did not take
+                // was never in flight. A batch answered inside `send` was sent and answered within the call, so
+                // egress sees no round trip of it; its destination holds one batch at a time, under BBR's least
+                // window, and waits out its own throttles, so the model is not told of it.
                 Ok((Dispatched::InFlight, rejections)) => {
-                    owner.insert(
-                        local,
-                        Owed {
-                            rejections,
-                            delivery_unit,
-                            paced,
-                        },
-                    );
+                    let mut ledger = queue.ledger.lock();
+                    if queue.shared.is_some() {
+                        ledger.sent(local, delivery_unit, rejections);
+                    } else {
+                        let paced = (ledger.pacer.as_mut()).map(|p| p.dispatched(delivery_unit.grant.bytes(), began));
+                        ledger.owed.insert(
+                            local,
+                            Owed {
+                                rejections,
+                                delivery_unit,
+                                paced,
+                            },
+                        );
+                    }
                 }
             }
         }
 
         // Every pass, idle or not -- see `POLL_INTERVAL`.
         match destination.poll_completions() {
-            Ok(done) => {
+            Ok(mut done) => {
                 // A batch that was delivered beside one that failed does not clear the stall, nor does it wait on the
                 // failed one: that waits its own `retry`. The destination recovers once every delivery unit that failed
                 // is delivered.
                 let (mut failures, mut any_delivered) = (false, false);
-                if let Some(p) = pacer.as_mut().filter(|_| !done.is_empty()) {
-                    p.check_app_limited(gated.is_none() && again.is_empty() && queue.is_empty());
+                let mut ledger = queue.ledger.lock();
+                done.append(&mut ledger.early);
+                let nothing_to_send = gated.is_none() && again.is_empty() && queue.is_empty();
+                if let Some(p) = ledger.pacer.as_mut().filter(|_| !done.is_empty()) {
+                    p.check_app_limited(nothing_to_send);
                 }
                 for c in done {
-                    let Some(mut owed) = owner.remove(&c.batch) else {
+                    let Some(mut owed) = ledger.owed.remove(&c.batch) else {
+                        // Its send has not returned: the answer waits for it.
+                        if let Some((_, answer)) = ledger.sending.get_mut(&c.batch) {
+                            *answer = Some(c);
+                        }
                         continue;
                     };
                     tracing::trace!(
@@ -674,7 +772,7 @@ fn run(mut destination: Box<dyn Destination>, queue: &Arc<Queue>, metrics: &Metr
                             owed.rejections,
                             &undelivered.rows,
                         );
-                        if let (Some(p), Some(paced)) = (&mut pacer, owed.paced) {
+                        if let (Some(p), Some(paced)) = (&mut ledger.pacer, owed.paced) {
                             // A batch whose rows went in several requests may have a throttle among them under
                             // another failure: the batch was throttled all the same.
                             let throttled = throttled.is_some() || c.throttled;
@@ -689,7 +787,7 @@ fn run(mut destination: Box<dyn Destination>, queue: &Arc<Queue>, metrics: &Metr
                         continue;
                     }
                     any_delivered = true;
-                    if let (Some(p), Some(paced)) = (&mut pacer, owed.paced) {
+                    if let (Some(p), Some(paced)) = (&mut ledger.pacer, owed.paced) {
                         p.completed(queue, paced, c.throttled);
                     }
                     finish(
@@ -704,9 +802,11 @@ fn run(mut destination: Box<dyn Destination>, queue: &Arc<Queue>, metrics: &Metr
                 if failures {
                     cut_off = false;
                 }
+                let failing = failing(&ledger.owed, &again);
+                drop(ledger);
                 if any_delivered {
                     // The destination is up, if not yet for every delivery unit.
-                    if failures || failing(&owner, &again) {
+                    if failures || failing {
                         backoff = RETRY_MIN;
                     } else {
                         clear_stall(metrics, id, name, &mut stalled, &mut backoff);
@@ -720,7 +820,7 @@ fn run(mut destination: Box<dyn Destination>, queue: &Arc<Queue>, metrics: &Metr
             Err(e) => {
                 note_stall(metrics, id, name, &e, &mut stalled);
                 cut_off = false;
-                take_back_all(queue, &mut owner, &mut again, &mut pacer);
+                take_back_all(queue, &mut queue.ledger.lock(), &mut again);
                 queue.sleep_unless_closed(backoff);
                 backoff = (backoff * 2).min(RETRY_MAX);
             }
@@ -737,8 +837,9 @@ fn run(mut destination: Box<dyn Destination>, queue: &Arc<Queue>, metrics: &Metr
         );
         note_concurrency(metrics, id, destination.concurrency(), &mut reported);
         note_open(metrics, id, destination.open_bytes(), &mut open_reported);
+        let mut ledger = queue.ledger.lock();
         if queue.holds_refusals.load(Ordering::Relaxed) {
-            note_kept(metrics, id, &owner, &again, gated.as_ref(), &mut kept_reported);
+            note_kept(metrics, id, &ledger, &again, gated.as_ref(), &mut kept_reported);
         }
         if let Some(captures) = queue.captures.get() {
             let keeps = kept_reported.is_some_and(|kept| kept > 0);
@@ -750,7 +851,7 @@ fn run(mut destination: Box<dyn Destination>, queue: &Arc<Queue>, metrics: &Metr
                 let delivery_units = again
                     .iter_mut()
                     .map(|(_, u)| u)
-                    .chain(owner.values_mut().map(|o| &mut o.delivery_unit))
+                    .chain(ledger.owed.values_mut().map(|o| &mut o.delivery_unit))
                     .chain(gated.as_mut());
                 show_held(captures, name, delivery_units);
             } else {
@@ -760,8 +861,10 @@ fn run(mut destination: Box<dyn Destination>, queue: &Arc<Queue>, metrics: &Metr
     }
 
     // Rows nobody will deliver. None of it was committed, so it is redelivered when the deployment comes back.
-    again.extend(gated.map(|delivery_unit| (Instant::now(), delivery_unit)));
-    abandon(&owner, &again);
+    let mut ledger = queue.ledger.lock();
+    let left = (gated.into_iter()).chain(ledger.failed.drain(..).map(|(u, _)| u));
+    again.extend(left.map(|delivery_unit| (Instant::now(), delivery_unit)));
+    abandon(&ledger.owed, &again);
 }
 
 /// A delivery unit the destination has answered for. Taken whole, it is reported acknowledged to its reader. Each
@@ -914,13 +1017,9 @@ fn failing(owner: &HashMap<BatchId, Owed>, again: &[(Instant, DeliveryUnit)]) ->
 
 /// Take every sent-but-unacknowledged batch back to be sent again. The pacing model is told of each, so it no longer
 /// counts it in flight; a destination that failed whole says nothing of the path, so none is lost.
-fn take_back_all(
-    queue: &Queue,
-    owner: &mut HashMap<BatchId, Owed>,
-    again: &mut Vec<(Instant, DeliveryUnit)>,
-    pacer: &mut Option<Pacer>,
-) {
-    for (_, o) in owner.drain() {
+fn take_back_all(queue: &Queue, ledger: &mut Ledger, again: &mut Vec<(Instant, DeliveryUnit)>) {
+    let Ledger { owed, pacer, .. } = ledger;
+    for (_, o) in owed.drain() {
         if let (Some(p), Some(paced)) = (pacer.as_mut(), o.paced) {
             p.abandoned(queue, paced, 0, false);
         }
@@ -1027,7 +1126,7 @@ fn note_open(metrics: &MetricsHandle, id: DestId, now: Option<usize>, reported: 
 fn note_kept(
     metrics: &MetricsHandle,
     id: DestId,
-    owner: &HashMap<BatchId, Owed>,
+    ledger: &Ledger,
     again: &[(Instant, DeliveryUnit)],
     gated: Option<&DeliveryUnit>,
     reported: &mut Option<u64>,
@@ -1040,7 +1139,7 @@ fn note_kept(
     let kept = again
         .iter()
         .map(|(_, u)| u)
-        .chain(owner.values().map(|o| &o.delivery_unit))
+        .chain(ledger.owed.values().map(|o| &o.delivery_unit))
         .chain(gated)
         .map(held)
         .sum::<u64>();
@@ -1173,7 +1272,27 @@ impl EgressHandle {
             carried: Vec::new(),
             retry: None,
         };
-        (self.queue.offer(delivery_unit)).map_err(|Refused::Closed| IoError::transient("destination is shutting down"))
+        let Some(shared) = self.queue.shared.as_ref() else {
+            return (self.queue.offer(delivery_unit))
+                .map_err(|Refused::Closed| IoError::transient("destination is shutting down"));
+        };
+        // The grant is the only gate: the budget is what the pacing model lets this destination have in flight.
+        if self.queue.is_closed() {
+            return Err(IoError::transient("destination is shutting down"));
+        }
+        let local = self.queue.ledger.lock().begin(delivery_unit.grant.bytes());
+        let sent = shared.send(local, &delivery_unit.rows);
+        let mut ledger = self.queue.ledger.lock();
+        match sent {
+            Ok(rejections) => ledger.sent(local, delivery_unit, rejections),
+            Err(e) => {
+                ledger.unsent(&self.queue, local);
+                ledger.failed.push((delivery_unit, e));
+                drop(ledger);
+                self.queue.work.notify_one();
+            }
+        }
+        Ok(())
     }
 
     /// How long a batch may wait for room before the wait is a stall, reported as a block.
@@ -1225,6 +1344,37 @@ mod tests {
         }
     }
 
+    /// An answer that comes while its send has not returned waits for the send, and is taken once the send records
+    /// its delivery unit as owed.
+    #[test]
+    fn an_answer_before_its_send_returns_waits_for_the_send() {
+        let queue = Queue::new(100, None, None);
+        let mut ledger = Ledger::default();
+        let local = ledger.begin(10);
+        let answer = BatchCompletion {
+            batch: local,
+            rejections: Vec::new(),
+            throttled: false,
+            undelivered: None,
+        };
+        ledger.sending.get_mut(&local).expect("its send has begun").1 = Some(answer);
+        assert!(ledger.early.is_empty());
+        ledger.sent(local, delivery_unit(&queue, 10), Vec::new());
+        assert!(ledger.owed.contains_key(&local));
+        assert_eq!(ledger.early.iter().map(|c| c.batch).collect::<Vec<_>>(), [local]);
+    }
+
+    /// A shared send that failed leaves nothing of it owed or in flight.
+    #[test]
+    fn a_failed_shared_send_leaves_nothing_owed() {
+        let queue = Queue::new(100, None, None);
+        let mut ledger = Ledger::default();
+        let local = ledger.begin(10);
+        ledger.unsent(&queue, local);
+        assert!(ledger.sending.is_empty() && ledger.owed.is_empty());
+        assert_ne!(ledger.begin(10), local, "each send has an id of its own");
+    }
+
     /// Takes room for a delivery unit of `bytes` and queues it.
     fn queued(queue: &Queue, bytes: usize) {
         assert!(queue.offer(delivery_unit(queue, bytes)).is_ok());
@@ -1239,7 +1389,7 @@ mod tests {
     }
 
     fn borrowing(budget: usize, bank: &Arc<MemoryBank>, reserve: usize) -> Queue {
-        let queue = Queue::new(budget, None);
+        let queue = Queue::new(budget, None, None);
         let _ = queue.borrowed.set(bank.open(reserve));
         queue
     }
@@ -1298,7 +1448,7 @@ mod tests {
 
     #[test]
     fn a_paced_queue_holds_what_its_budget_says_and_moves_with_it() {
-        let queue = Queue::new(100, None);
+        let queue = Queue::new(100, None, None);
         let _ = queue.paced.set(4);
         queue.set_budget(4);
         queued(&queue, 4);
@@ -1317,7 +1467,7 @@ mod tests {
     /// dropped unqueued gives itself back.
     #[test]
     fn room_taken_and_not_yet_queued_counts_against_the_budget() {
-        let queue = Queue::new(100, None);
+        let queue = Queue::new(100, None, None);
         let _ = queue.paced.set(4);
         queue.set_budget(4);
         let first = queue.try_take(&rows(4)).unwrap().expect("an empty queue has room");
@@ -1334,7 +1484,7 @@ mod tests {
 
     #[test]
     fn a_queue_on_an_account_of_its_own_grows_up_to_the_budget_it_started_with() {
-        let queue = Queue::new(100, None);
+        let queue = Queue::new(100, None, None);
         let _ = queue.paced.set(4);
         queue.set_budget(4);
         assert_eq!(queue.share(), 100, "its stated buffer, or its kind's default");
@@ -1343,7 +1493,7 @@ mod tests {
     /// A worker that does not know its memory gives each queue an account of its own, and the senders pay from it too.
     #[test]
     fn a_spawned_sender_takes_from_a_queues_own_account() {
-        let queue = Queue::new(20, None);
+        let queue = Queue::new(20, None, None);
         let _ = queue.sender_bytes.set(6);
         assert!(queue.take_sender());
         assert!(queue.take_sender());
@@ -1402,7 +1552,7 @@ mod tests {
     /// and their sending. What the queue reports holding is that same count.
     #[test]
     fn a_paced_budget_counts_what_the_delivery_units_hold_with_their_sending() {
-        let mut queue = Queue::new(100, None);
+        let mut queue = Queue::new(100, None, None);
         queue.sending = Some(Arc::new(|rows: &[OwnedRecord]| 3 * crate::io::held_bytes(rows)));
         let _ = queue.paced.set(8);
         queue.set_budget(8);

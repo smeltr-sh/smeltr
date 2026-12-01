@@ -1718,3 +1718,136 @@ fn a_destination_where_nothing_lands_backs_off_as_a_whole() {
     dest.complete(dest.units()[4].0);
     assert_eq!(completions_within(&mut h, timeout()).len(), 1);
 }
+
+/// Hands `n` one-row batches to `h` on a thread named `name`, as a transform thread does, each row its batch's number.
+fn hand_on(name: &str, mut h: Handle, n: u64) -> Handle {
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            for batch in 0..n {
+                hand(&mut h, batch, &[OutgoingRecord::new(batch.to_string().as_bytes())]);
+            }
+            h
+        })
+        .unwrap()
+        .join()
+        .unwrap()
+}
+
+/// A destination any thread may send to is sent to on the transform thread that hands it a delivery unit, and the
+/// egress thread answers for it.
+#[test]
+fn a_destination_any_thread_may_send_to_is_sent_on_the_transform_thread() {
+    let dest = AsyncDestination::shared();
+    let egress = Egress::start(
+        DestId::new(0),
+        "d",
+        Box::new(dest.clone()),
+        timeout(),
+        BUDGET,
+        metrics(),
+    );
+    let mut h = hand_on("transform-t", Handle::of(&egress), 1);
+
+    assert_eq!(dest.threads(), [Some("transform-t".to_string())]);
+    let outstanding = dest.outstanding();
+    assert_eq!(outstanding.len(), 1);
+    dest.complete(outstanding[0]);
+    let done = completions(&mut h, 1).unwrap();
+    assert_eq!(done.iter().map(|c| c.batch).collect::<Vec<_>>(), [0]);
+}
+
+/// Through a paced destination any thread may send to, the budget is the only gate: every delivery unit that gets room
+/// is sent at once on its transform thread, and one that gets none waits on its lane until an answer frees room.
+#[test]
+fn a_destination_any_thread_may_send_to_is_held_to_its_budget_alone() {
+    let row = vec![b'x'; 64 * 1024];
+    let dest = AsyncDestination::shared();
+    let egress = Egress::start(
+        DestId::new(0),
+        "d",
+        Box::new(dest.clone()),
+        timeout(),
+        BUDGET,
+        metrics(),
+    )
+    .paced(row.len());
+    let h = Handle::of(&egress);
+    let (mut h, handed) = std::thread::Builder::new()
+        .name("transform-t".into())
+        .spawn(move || {
+            let mut h = h;
+            let mut batch = 0;
+            while offer(&mut h, batch, &[OutgoingRecord::new(&row)]) {
+                batch += 1;
+            }
+            (h, batch)
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    assert!(handed >= 1);
+    assert_eq!(dest.sent() as u64, handed, "every unit that got room was sent at once");
+    assert!(dest.threads().iter().all(|t| t.as_deref() == Some("transform-t")));
+    assert!(!has_room(&h, 64 * 1024), "the budget is full");
+
+    for batch in dest.outstanding() {
+        dest.complete(batch);
+    }
+    assert_eq!(completions(&mut h, handed as usize).unwrap().len() as u64, handed);
+    wait_until("answers to free room", timeout(), || has_room(&h, 64 * 1024));
+}
+
+/// A send that fails on a transform thread is the egress thread's to send again, and its reader hears of it once,
+/// when it lands.
+#[test]
+fn a_send_that_fails_on_a_transform_thread_is_sent_again_by_the_egress_thread() {
+    let dest = AsyncDestination::shared();
+    dest.fail_next_deliver("the producer's queue is full");
+    let egress = Egress::start(
+        DestId::new(0),
+        "d",
+        Box::new(dest.clone()),
+        timeout(),
+        BUDGET,
+        metrics(),
+    );
+    let mut h = hand_on("transform-t", Handle::of(&egress), 1);
+
+    let outstanding = wait_for("the egress thread to send it again", timeout(), || {
+        Some(dest.outstanding()).filter(|o| !o.is_empty())
+    })
+    .unwrap();
+    let threads = dest.threads();
+    assert_eq!(threads.len(), 1);
+    assert!(
+        threads[0].as_deref().is_some_and(|t| t.starts_with("egress")),
+        "{threads:?}"
+    );
+    dest.complete(outstanding[0]);
+    assert_eq!(completions(&mut h, 1).unwrap().len(), 1);
+    assert!(completions_within(&mut h, SETTLED).is_empty(), "answered once");
+}
+
+/// A delivery unit answered before its send returns is answered once, whichever of the two comes first.
+#[test]
+fn a_unit_answered_before_its_send_returns_is_answered_once() {
+    let dest = AsyncDestination::shared();
+    dest.complete_on_send();
+    let egress = Egress::start(
+        DestId::new(0),
+        "d",
+        Box::new(dest.clone()),
+        timeout(),
+        BUDGET,
+        metrics(),
+    );
+    let n = 200;
+    let mut h = hand_on("transform-t", Handle::of(&egress), n);
+
+    let done = completions(&mut h, n as usize).unwrap();
+    let mut batches: Vec<u64> = done.iter().map(|c| c.batch).collect();
+    batches.sort_unstable();
+    assert_eq!(batches, (0..n).collect::<Vec<_>>());
+    assert!(completions_within(&mut h, SETTLED).is_empty(), "each answered once");
+}
