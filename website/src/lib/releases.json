@@ -264,7 +264,7 @@
           },
           {
             "text": "A Kafka source whose records take more memory than it expected, such as small records that compress well, no longer risks running past the worker's memory: it pauses, then reads on, fetching less at a time, without skipping a record.",
-            "prs": [1079]
+            "prs": [1079, 1179]
           },
           {
             "text": "An object source reading Avro container files stays within its worker's memory. Before, a 64 MiB block of one-byte values could take about 1.4 GiB. A block of nulls or other values that take no bytes is now unreadable when it claims more than about 13 million of them.",
