@@ -343,8 +343,9 @@ pub(super) struct Client {
     /// when resized.
     client_config: ClientConfig,
     clients: Weak<Clients>,
-    /// The threads serving the consumer. Declared before `consumer`, so they stop before it closes.
-    engine: Mutex<Engine>,
+    /// The threads serving the consumer. Declared before `consumer`, so they stop before it closes. `None` while the
+    /// consumer is rebuilt, and if the rebuilt consumer's threads could not be started.
+    engine: Mutex<Option<Engine>>,
     consumer: Mutex<Arc<BaseConsumer<Routes>>>,
     /// The Kerberos ticket the consumer signs in with, renewed while this lives. Last, so it outlives the consumer.
     _ticket: Option<super::kerberos::Held>,
@@ -383,16 +384,6 @@ impl Engine {
         engine.thread = Some(thread);
         Ok(engine)
     }
-
-    /// Serves nothing: what stands in while the consumer is built again.
-    fn stopped(routes: &Routes) -> Engine {
-        Engine {
-            stop: Arc::new(AtomicBool::new(true)),
-            thread: None,
-            sampler: None,
-            routes: routes.clone(),
-        }
-    }
 }
 
 impl Drop for Engine {
@@ -429,7 +420,7 @@ impl Client {
             routes,
             client_config,
             clients,
-            engine: Mutex::new(engine),
+            engine: Mutex::new(Some(engine)),
             consumer: Mutex::new(consumer),
             _ticket: ticket,
         }))
@@ -459,7 +450,7 @@ impl Client {
         // Taken up once the old consumer's queues are released, so the old consumer's rebalances never forward to them.
         let queues = self.routes.open_queues(&mut consumer);
         let consumer = Arc::new(consumer);
-        drop(std::mem::replace(&mut *engine, Engine::stopped(&self.routes)));
+        drop(engine.take());
         let mut old = std::mem::replace(&mut *self.consumer.lock(), Arc::clone(&consumer));
         // Closing waits for the commits in flight, and the group's revoke takes back every partition the old one
         // owned. A source holds the consumer only for one call to it.
@@ -472,8 +463,10 @@ impl Client {
         }
         self.routes.resized(sizing);
         // With no thread to serve the consumer, every source on it says why on each poll.
-        *engine = Engine::start(&consumer, queues, &self.routes, &self.clients)
-            .inspect_err(|e| self.routes.fail(KafkaError::ClientCreation(e.to_string())))?;
+        *engine = Some(
+            Engine::start(&consumer, queues, &self.routes, &self.clients)
+                .inspect_err(|e| self.routes.fail(KafkaError::ClientCreation(e.to_string())))?,
+        );
         Ok(())
     }
 
@@ -3230,6 +3223,10 @@ mod tests {
             "the consumer closed once a commit covered what was handed over"
         );
         assert_eq!(client.routes.sizing().expansion, 25);
+        assert!(
+            client.routes.0.queues.lock().is_some(),
+            "the new consumer's partitions deliver to the client's own queue"
+        );
         let (_, high) = client
             .consumer()
             .fetch_watermarks(topic, 0, Duration::from_secs(10))
