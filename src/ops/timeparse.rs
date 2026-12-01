@@ -668,8 +668,6 @@ mod tests {
     use super::*;
     use crate::ops::civil::days_from_civil;
 
-    /// A yearless stamp read against the last instant the type holds, or the first, takes its year by the same rule
-    /// as any other. It reads as nothing only when that year's date falls off the calendar.
     /// A run of digits reads as its number, at most `max` of them; fewer than `min` reads nothing, and so does a run
     /// too large for an i64.
     #[test]
@@ -685,6 +683,8 @@ mod tests {
         assert_eq!(read("9999999999999999999", 1, 19), None);
     }
 
+    /// A yearless stamp read against the last instant the type holds, or the first, takes its year by the same rule
+    /// as any other. It reads as nothing only when that year's date falls off the calendar.
     #[test]
     fn a_reference_at_either_end_of_the_calendar_reads_without_overflow() {
         let read = |text, reference| parse_with_format_at(text, "%b %d", Some(reference));
