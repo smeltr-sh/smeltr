@@ -680,7 +680,9 @@ impl<'d> Spread<'d> {
             if o.seeded && o.stage.keys.len() > 0 {
                 self.out.clear();
                 if o.stage.write(&self.arena, &mut self.out) > 0 {
-                    o.builder.push_grow(pool, &self.out);
+                    // SAFETY: every string and key a stage holds was written from a `&str`, or from an `Encoded`.
+                    let written = unsafe { Encoded::unchecked(&self.out) };
+                    o.builder.push_encoded(pool, written);
                 } else {
                     o.builder.push_null();
                 }
