@@ -1619,3 +1619,30 @@ fn declared_keys_of_a_wide_object_are_found_in_any_order_and_with_one_missing() 
         );
     }
 }
+
+/// Keys no field declares are written as the parser decodes them: from UTF-8, `\u` escapes, a surrogate without its
+/// partner, and nginx's `\xHH` bytes.
+#[test]
+fn undeclared_keys_are_written_as_the_parser_decodes_them() {
+    let plan = compile_ok(vec![code(0, &json("a: i64;"))]);
+    let documents = [
+        r#"{"a":1,"é":"ü","k":{"ñ":"日本"}}"#,
+        r#"{"a":2,"é":"😀","k":{"x":"\ud83d"}}"#,
+        r#"{"a":3,"n":"\xC3\xA9","m":"\xFF"}"#,
+    ];
+    let mut env = Env::new();
+    let mut b = Batch::new(&plan.slot_layout, documents.len(), 0);
+    seed_raw(&mut env, &mut b, &documents);
+    let records: Vec<_> = env.run(&plan, &mut b).iter().map(|r| parsed(r)).collect();
+    b.reclaim(&mut env.pool);
+    let expected = [
+        serde_json::json!({ "a": 1, "é": "ü", "k": { "ñ": "日本" } }),
+        serde_json::json!({ "a": 2, "é": "😀", "k": { "x": "\u{FFFD}" } }),
+        serde_json::json!({ "a": 3, "n": "é", "m": "\u{FFFD}" }),
+    ];
+    for (i, document) in documents.iter().enumerate() {
+        let mut want = expected[i].clone();
+        want["_raw"] = (*document).into();
+        assert_eq!(records[i], want, "row {i}");
+    }
+}
