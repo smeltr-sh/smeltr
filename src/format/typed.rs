@@ -314,7 +314,6 @@ impl TypedBuilder {
         }
     }
 
-    /// Append a null row.
     /// Null rows up to `rows`.
     fn pad(&mut self, rows: usize, pool: &mut BufferPool) {
         let Some(n) = rows.checked_sub(self.filled).filter(|n| *n > 0) else {
