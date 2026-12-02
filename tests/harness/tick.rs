@@ -252,7 +252,6 @@ impl TickDriver {
             let mut transform = Transform::new(
                 vec![lane],
                 ready,
-                0,
                 Arc::new(plan.topology),
                 plan.destinations,
                 plan.memory,
@@ -376,7 +375,10 @@ impl TickDriver {
             if done(reader) {
                 return Some(());
             }
-            transform.answer_returned();
+            if let Err(e) = transform.step(Duration::ZERO) {
+                failed = Some(e);
+                return Some(());
+            }
             reader.apply(acks.drain());
             match reader.retire_and_commit() {
                 Ok(()) => done(reader).then_some(()),

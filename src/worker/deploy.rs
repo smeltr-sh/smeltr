@@ -648,7 +648,6 @@ pub(crate) fn deploy(
             let transform = Transform::new(
                 lanes.clone(),
                 ready.clone(),
-                i,
                 topology.clone(),
                 destinations,
                 memory.clone(),

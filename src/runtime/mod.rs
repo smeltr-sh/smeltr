@@ -20,7 +20,7 @@ use crate::metrics::MetricsHandle;
 use crate::plan::config::Answer;
 use crate::plan::fields::{Placement, SourceMeta};
 use crate::runtime::commit::CommitTracker;
-use crate::runtime::handoff::{Acks, BlockCause, Handed, Handoff, Ready, Reports};
+use crate::runtime::handoff::{Acks, BlockCause, Handed, Handoff, LaneId, Ready, Reports};
 use crate::topology::CompiledTopology;
 
 mod capture_copy;
@@ -350,8 +350,7 @@ struct Filling {
 }
 
 impl Lane {
-    /// A lane fed through `batches`. Its parked batches are announced on the same `Ready` as its arrivals, which every
-    /// lane one transform thread drains shares.
+    /// A lane fed through `batches`, whose wake its parked batches use too.
     fn new(
         source_id: SourceId,
         source_name: Option<String>,
@@ -426,7 +425,7 @@ impl Lane {
             processed: None,
             _hold: None,
         });
-        self.batches.ready().signal();
+        self.batches.wake().wake();
     }
 
     /// Show the records the held batch blocked on to each capture of `name` that has not been shown them. Under the
@@ -476,8 +475,8 @@ impl Lane {
         });
     }
 
-    /// Kept until `waiting.dest` has room, with what its pipelines made if they ran clean. No signal: the queue wakes
-    /// the pool when it frees room, and waking it now would only have it find the same full queue.
+    /// Kept until `waiting.dest` has room, with what its pipelines made if they ran clean. The lane waits for room: the
+    /// queue wakes it when it frees room, and waking it now would only have it find the same full queue.
     fn park_waiting(
         &self,
         batch: BatchId,
@@ -498,6 +497,7 @@ impl Lane {
             processed,
             _hold: None,
         });
+        self.batches.wake().wait_for_room();
     }
 }
 
@@ -538,15 +538,16 @@ pub fn lane(
         writers,
     } = of;
     let destinations = topology.destinations_reachable_from(id);
-    let (reports, acks) = crate::runtime::handoff::reports(id, ready.clone());
+    let wake = ready.lane();
+    let (reports, acks) = crate::runtime::handoff::reports(id, wake.clone());
     let max_in_flight = depth.lane + MAX_IN_FLIGHT;
     let byte_budget = depth.lane * depth.batch_bytes + depth.ack;
     let fill = source.filler().map(|fill| {
-        let wake = ready.clone();
-        fill.wake_with(Box::new(move || wake.signal()));
+        let arrived = wake.clone();
+        fill.wake_with(Box::new(move || arrived.wake()));
         Filling {
             fill,
-            gate: Arc::new(gate::Gate::new(max_in_flight, byte_budget, ready.clone())),
+            gate: Arc::new(gate::Gate::new(max_in_flight, byte_budget, wake.clone())),
             max_rows: crate::worker::deploy::TICK_MAX_ROWS,
             max_bytes: depth.batch_bytes,
         }
@@ -559,7 +560,7 @@ pub fn lane(
             name.map(str::to_string),
             topology.meta_for(id),
             writers,
-            Handoff::watched(ready, depth.lane * depth.batch_bytes),
+            Handoff::watched(wake, depth.lane * depth.batch_bytes),
             destinations.clone(),
             reports,
         )
@@ -590,10 +591,10 @@ pub struct Transform {
     /// Every source this thread serves. A batch is taken from whichever has one; the pool is these threads over these
     /// lanes.
     pub lanes: Vec<Arc<Lane>>,
-    /// Where the next scan starts, so one busy lane does not always win.
-    next_lane: usize,
-    /// Signaled by every lane above. What this thread waits on when none of them had work.
+    /// Which of the lanes above have work. What this thread waits on.
     ready: Arc<Ready>,
+    /// Each lane's index in `lanes`, by its id in `ready`.
+    lane_of: HashMap<LaneId, usize>,
     /// Refused rows a DLQ's queue had no room for yet. The refusing destination's acknowledgment waits with them.
     salvage: Vec<Salvage>,
     pub metrics: MetricsHandle,

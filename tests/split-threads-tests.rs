@@ -121,7 +121,6 @@ fn two_lanes_to(
     let transform = Transform::new(
         lanes.clone(),
         ready,
-        0,
         topology,
         dests.iter_mut().map(Target::handle).collect(),
         MemoryBudget::unlimited(),
@@ -368,7 +367,7 @@ fn spawn(w: TickDriver) -> Running {
                 }
             }
             while !reader_done.load(Ordering::Relaxed) {
-                transform.answer_returned();
+                let _ = transform.step(Duration::ZERO);
                 std::thread::sleep(Duration::from_millis(2));
             }
             drop(egress);
@@ -746,7 +745,6 @@ fn capturing_routes(
     let transform = Transform::new(
         vec![lane.clone()],
         ready,
-        0,
         topology,
         vec![target.handle()],
         MemoryBudget::unlimited(),

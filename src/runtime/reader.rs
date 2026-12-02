@@ -842,7 +842,7 @@ mod tests {
             MetricsHandle::new(registry.clone(), "reader-7"),
         );
         let (_reports, acks) =
-            crate::runtime::handoff::reports(SourceId::new(0), Arc::new(crate::runtime::handoff::Ready::new()));
+            crate::runtime::handoff::reports(SourceId::new(0), Arc::new(crate::runtime::handoff::Ready::new()).lane());
         let batches = Handoff::new();
         let step = |reader: &mut Reader| reader.step(&batches, &acks, 10, 1 << 20, Duration::ZERO);
         assert!(step(&mut reader).is_err());
@@ -899,9 +899,9 @@ mod tests {
                 })
         };
         let (_reports, acks) =
-            crate::runtime::handoff::reports(SourceId::new(0), Arc::new(crate::runtime::handoff::Ready::new()));
+            crate::runtime::handoff::reports(SourceId::new(0), Arc::new(crate::runtime::handoff::Ready::new()).lane());
         // Room for one batch: the second is refused and kept.
-        let batches = Handoff::watched(Arc::new(crate::runtime::handoff::Ready::new()), size);
+        let batches = Handoff::watched(Arc::new(crate::runtime::handoff::Ready::new()).lane(), size);
         let step = |reader: &mut Reader| reader.step(&batches, &acks, 1, 1 << 20, Duration::ZERO).unwrap();
         step(&mut reader);
         assert_eq!(
@@ -963,7 +963,7 @@ mod tests {
             "reported before the first message is finished"
         );
         let (_reports, acks) =
-            crate::runtime::handoff::reports(SourceId::new(0), Arc::new(crate::runtime::handoff::Ready::new()));
+            crate::runtime::handoff::reports(SourceId::new(0), Arc::new(crate::runtime::handoff::Ready::new()).lane());
         let batches = Handoff::new();
         for _ in 0..2 {
             reader.step(&batches, &acks, 10, 1 << 20, Duration::ZERO).unwrap();
@@ -977,7 +977,7 @@ mod tests {
     #[test]
     fn a_filled_batch_is_tracked_and_its_retire_gives_its_room_back() {
         let registry = Arc::new(crate::metrics::Metrics::new());
-        let gate = Arc::new(Gate::new(0, 0, Arc::new(crate::runtime::handoff::Ready::new())));
+        let gate = Arc::new(Gate::new(0, 0, Arc::new(crate::runtime::handoff::Ready::new()).lane()));
         let mut reader = bare_reader(MetricsHandle::new(registry.clone(), "reader-7")).with_gate(gate.clone());
         assert!(gate.take());
         gate.filled(10);
@@ -1004,7 +1004,7 @@ mod tests {
     /// Once its deployment stops, no transform thread fills from the source.
     #[test]
     fn a_stopping_reader_closes_its_gate() {
-        let gate = Arc::new(Gate::new(10, 0, Arc::new(crate::runtime::handoff::Ready::new())));
+        let gate = Arc::new(Gate::new(10, 0, Arc::new(crate::runtime::handoff::Ready::new()).lane()));
         let metrics = MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "reader-7");
         let mut reader = bare_reader(metrics).with_gate(gate.clone());
         assert!(!reader.stop_taking(), "the source holds nothing to hand over");

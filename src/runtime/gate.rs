@@ -6,14 +6,13 @@
 //! 2. A take is refused while the batches counted, and the done batches the source holds behind an earlier one, are
 //!    over the reader's depth ([`over_depth`]).
 //! 3. A take whose fill read nothing is given back at once.
-//! 4. A retire gives its batches and their bytes back, and wakes the pool once for each batch.
+//! 4. A retire gives its batches and their bytes back, and wakes the lane.
 //! 5. Once its deployment stops, every take is refused.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use super::TRACKED_BYTES;
-use super::handoff::Ready;
+use super::handoff::Wake;
 
 /// Whether `depth` outstanding batches that read `bytes` stop a source from reading another: past `max_in_flight` of
 /// them, and past `budget` in what they read or in what tracking them costs ([`TRACKED_BYTES`]). The one rule for a
@@ -33,12 +32,12 @@ pub struct Gate {
     closed: AtomicBool,
     max_in_flight: usize,
     byte_budget: usize,
-    /// What a retire wakes: the transform threads serving the lane.
-    ready: Arc<Ready>,
+    /// What a retire wakes: the lane, for the transform threads serving it.
+    wake: Wake,
 }
 
 impl Gate {
-    pub(crate) fn new(max_in_flight: usize, byte_budget: usize, ready: Arc<Ready>) -> Gate {
+    pub(crate) fn new(max_in_flight: usize, byte_budget: usize, wake: Wake) -> Gate {
         Gate {
             batches: AtomicUsize::new(0),
             bytes: AtomicUsize::new(0),
@@ -46,7 +45,7 @@ impl Gate {
             closed: AtomicBool::new(false),
             max_in_flight,
             byte_budget,
-            ready,
+            wake,
         }
     }
 
@@ -84,9 +83,7 @@ impl Gate {
     pub(crate) fn retire(&self, batches: usize, bytes: usize) {
         self.bytes.fetch_sub(bytes, Ordering::AcqRel);
         self.batches.fetch_sub(batches, Ordering::AcqRel);
-        for _ in 0..batches {
-            self.ready.signal();
-        }
+        self.wake.wake();
     }
 
     /// Refuses every take from now on (rule 5).
@@ -103,10 +100,16 @@ impl Gate {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::handoff::Ready;
+    use std::sync::Arc;
+    use std::time::Duration;
 
     fn gate(max_in_flight: usize, budget: usize) -> (Gate, Arc<Ready>) {
         let ready = Arc::new(Ready::new());
-        (Gate::new(max_in_flight, budget, ready.clone()), ready)
+        let gate = Gate::new(max_in_flight, budget, ready.lane());
+        // A new lane starts in the queue.
+        assert!(ready.next(Duration::ZERO).is_some());
+        (gate, ready)
     }
 
     /// Rules 1 and 2: takes pass the depth by one batch, as a reader polls one more past it, and no further.
@@ -150,16 +153,16 @@ mod tests {
         assert!(g.take());
     }
 
-    /// Rule 4: a retire frees room and wakes the pool.
+    /// Rule 4: a retire frees room and wakes the lane.
     #[test]
-    fn a_retire_gives_room_back_and_wakes_the_pool() {
+    fn a_retire_gives_room_back_and_wakes_the_lane() {
         let (g, ready) = gate(0, 0);
         assert!(g.take());
         g.filled(100);
         assert!(!g.take());
-        let seen = ready.seen();
+        assert_eq!(ready.next(Duration::ZERO), None);
         g.retire(1, 100);
-        assert_ne!(ready.seen(), seen, "the pool is woken");
+        assert!(ready.next(Duration::ZERO).is_some(), "the lane is woken");
         assert!(g.take());
     }
 

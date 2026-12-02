@@ -45,7 +45,7 @@ struct Handle {
 impl Handle {
     fn of(egress: &Egress) -> Handle {
         let (reports, acks) =
-            smeltr::runtime::handoff::reports(smeltr::core::id::SourceId::new(0), Arc::new(Ready::new()));
+            smeltr::runtime::handoff::reports(smeltr::core::id::SourceId::new(0), Arc::new(Ready::new()).lane());
         Handle {
             egress: egress.handle(),
             reports,
@@ -357,12 +357,22 @@ fn freed_room_wakes_the_pool() {
     let bytes = 1;
     assert!(!has_room(&h, bytes));
 
-    let seen = pool.seen();
+    let parked = pool.lane();
+    assert_eq!(
+        pool.next(Duration::ZERO),
+        Some(parked.lane()),
+        "a new lane starts in the queue"
+    );
+    parked.wait_for_room();
     for b in dest.outstanding() {
         dest.complete(b);
     }
     let started = std::time::Instant::now();
-    pool.wait_past(seen, Duration::from_secs(5));
+    assert_eq!(
+        pool.next(Duration::from_secs(5)),
+        Some(parked.lane()),
+        "the lane waiting for room is woken"
+    );
     assert!(
         started.elapsed() < Duration::from_secs(1),
         "woken by the release, not the timeout"

@@ -1174,7 +1174,7 @@ fn live_a_reader_at_its_in_flight_limit_still_lets_its_group_rebalance() {
         let handoff = Handoff::new();
         let (_reports, acks) = reports(
             smeltr::core::id::SourceId::new(0),
-            Arc::new(smeltr::runtime::handoff::Ready::new()),
+            Arc::new(smeltr::runtime::handoff::Ready::new()).lane(),
         );
         let step = |reader: &mut Reader| {
             let polled = reader
