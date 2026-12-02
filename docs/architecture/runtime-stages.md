@@ -27,7 +27,7 @@ flowchart LR
 
 | stage | threads | does | scales by |
 |---|---|---|---|
-| source | its own, as many as its connections need | receives a stream, decompresses and frames it into payloads, hands them over in batches | connections |
+| source | its own, as many as its connections need, and transform threads that have no batch | receives a stream, decompresses and frames it into payloads, hands them over in batches | connections, and hardware threads for a shared source |
 | reader | one per source | tracks each batch for commit, queues it for transform, stops the source while the queue is full | nothing: one thread |
 | transform | one pool, sized by hardware threads | decodes payloads into records, routes, runs pipelines, encodes records into payloads | hardware threads |
 | egress | one per destination | paces what is sent, hands each delivery unit to its destination, hands over again what was not delivered, reports what was | nothing: one thread |
@@ -69,7 +69,13 @@ input among workers is one of three things:
 
 Sources of one group and connection share one client, so a worker pays for
 one membership however many sources read through it, and a full source stops
-fetching only its own shards, keeping what it fetched. A shared client sizes what it fetches at once
+fetching only its own shards, keeping what it fetched. The client's thread
+serves only the group: rebalances, commits, pauses and wake-ups. Each shard
+a source owns keeps what it fetched on a queue of its own, and the threads
+that take it into the source's inbox are the source's reader and any
+transform thread with no batch to run. One thread at a time takes from a
+shard, so its records reach the inbox in order, and threads taking from
+different shards never wait on each other. A shared client sizes what it fetches at once
 to the memory its records were measured to take for each byte fetched. When
 they take more than it was sized for, it stops fetching until every batch its
 sources handed over has committed, then closes and is built again for what

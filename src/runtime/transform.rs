@@ -44,6 +44,7 @@ impl Transform {
     ) -> Transform {
         Transform {
             next_lane: if lanes.is_empty() { 0 } else { start_at % lanes.len() },
+            next_fill: if lanes.is_empty() { 0 } else { start_at % lanes.len() },
             lanes,
             ready,
             salvage: Vec::new(),
@@ -93,8 +94,9 @@ impl Transform {
 impl Transform {
     /// The next batch to run and the lane it came from: a parked batch before anything queued, since its offsets are
     /// older. A lane whose parked batch waits on a full queue is passed over whole, and its reader is told once the
-    /// wait has become a stall. Scans every lane once, then waits up to `pop_timeout` for any of them to have work,
-    /// or for a queue to free room.
+    /// wait has become a stall. Scans every lane once. With no batch, fills the next source that received something
+    /// ([`crate::io::Fill`]), or else waits up to `pop_timeout` for any lane to have work, or for a queue to
+    /// free room.
     fn take_next(&mut self, pop_timeout: Duration) -> Option<Turn> {
         // Read before the scan: a batch that arrives while it runs must not be waited past.
         let seen = self.ready.seen();
@@ -153,6 +155,15 @@ impl Transform {
                     processed: None,
                     room: None,
                 });
+            }
+        }
+        // No batch anywhere: fill a source's inbox, for its reader to hand over as a batch. One fill a turn, so this
+        // thread looks for batches again between them.
+        for _ in 0..self.lanes.len() {
+            let i = self.next_fill;
+            self.next_fill = (self.next_fill + 1) % self.lanes.len();
+            if self.lanes[i].fill.as_ref().is_some_and(|fill| fill.fill()) {
+                return None;
             }
         }
         self.ready.wait_past(seen, pop_timeout);

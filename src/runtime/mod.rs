@@ -332,6 +332,8 @@ pub struct Lane {
     /// Where a batch's outcome goes: this source's reader, and no other.
     reports: Reports,
     parked: Mutex<Parked>,
+    /// What a transform thread with no batch fills this source's inbox with ([`crate::io::Source::filler`]).
+    fill: Option<Arc<dyn crate::io::Fill>>,
 }
 
 impl Lane {
@@ -355,6 +357,7 @@ impl Lane {
             destinations,
             reports,
             parked: Mutex::new(Parked::default()),
+            fill: None,
         }
     }
 
@@ -523,15 +526,23 @@ pub fn lane(
     } = of;
     let destinations = topology.destinations_reachable_from(id);
     let (reports, acks) = crate::runtime::handoff::reports(id, ready.clone());
-    let lane = Arc::new(Lane::new(
-        id,
-        name.map(str::to_string),
-        topology.meta_for(id),
-        writers,
-        Handoff::watched(ready, depth.lane * depth.batch_bytes),
-        destinations.clone(),
-        reports,
-    ));
+    let fill = source.filler();
+    if let Some(fill) = &fill {
+        let ready = ready.clone();
+        fill.wake_with(Box::new(move || ready.signal()));
+    }
+    let lane = Arc::new(Lane {
+        fill,
+        ..Lane::new(
+            id,
+            name.map(str::to_string),
+            topology.meta_for(id),
+            writers,
+            Handoff::watched(ready, depth.lane * depth.batch_bytes),
+            destinations.clone(),
+            reports,
+        )
+    });
     let mut reader = Reader::new(id, source, depth.lane + MAX_IN_FLIGHT, metrics)
         .with_byte_budget(depth.lane * depth.batch_bytes + depth.ack);
     if let Some(name) = name {
@@ -558,6 +569,8 @@ pub struct Transform {
     pub lanes: Vec<Arc<Lane>>,
     /// Where the next scan starts, so one busy lane does not always win.
     next_lane: usize,
+    /// Which lane's source this thread fills next when it has no batch, so every source is filled in turn.
+    next_fill: usize,
     /// Signaled by every lane above. What this thread waits on when none of them had work.
     ready: Arc<Ready>,
     /// Refused rows a DLQ's queue had no room for yet. The refusing destination's acknowledgment waits with them.

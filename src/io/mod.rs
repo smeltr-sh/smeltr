@@ -986,6 +986,22 @@ pub trait Source: Send {
     /// The name the bundle gives this source, for the lines it logs itself. The default keeps none: a source that
     /// logs nothing of its own has no use for it.
     fn named(&mut self, _name: &str) {}
+
+    /// What threads other than its reader can do to fill the source's inbox. Asked once, before the first
+    /// `poll_batch`. The default is nothing: its reader does all the filling.
+    fn filler(&self) -> Option<std::sync::Arc<dyn Fill>> {
+        None
+    }
+}
+
+/// Fills a source's inbox with what it received, on threads other than its reader: transform threads with nothing to
+/// transform.
+pub trait Fill: Send + Sync {
+    /// Fills the source's inbox with some of what it received, without waiting. Answers whether it filled any.
+    fn fill(&self) -> bool;
+
+    /// Has the source call `wake` when it has something to fill its inbox with.
+    fn wake_with(&self, wake: Box<dyn Fn() + Send + Sync>);
 }
 
 /// One record on its way out. `key` and `doc_id` are separate channels: a partition key changes how every record on a

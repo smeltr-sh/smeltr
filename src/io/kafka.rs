@@ -952,10 +952,9 @@ impl Source for KafkaSource {
         self.place_held()?;
 
         let deadline = Instant::now() + timeout;
-        // The client thread built each record into a chunk already, so the reader only moves them out.
+        // A fill built each record as it took it, so the reader only moves them out.
         let (mut taken, mut taken_bytes): (Vec<SourceRecord>, usize) = (Vec::new(), 0);
         let slot = Arc::clone(&self.slot);
-        let consumer = self.consumer();
         let mut state = slot.lock();
         let mut lost: Vec<TopicPartition>;
         'poll: loop {
@@ -967,6 +966,14 @@ impl Source for KafkaSource {
             lost = self.note_rebalance(&mut state);
             if !lost.is_empty() {
                 break;
+            }
+            // The reader fills its inbox with everything librdkafka holds before it takes, so a batch is a fetch's
+            // records together rather than its first few, and a source no transform thread has time for still reads.
+            drop(state);
+            let filled = self.client.routes.fill(&slot);
+            state = slot.lock();
+            if filled {
+                continue;
             }
             if taken.is_empty() && !state.inbox.is_empty() {
                 let left = state.wait_left();
@@ -993,7 +1000,7 @@ impl Source for KafkaSource {
                 if !state.unplaced.is_empty() && state.unplaced.contains(&(topic.to_string(), partition))
                     || self.past_stop(&mut state, &topic, partition, timestamp)?
                 {
-                    slot.take(&consumer, &mut state);
+                    slot.take(&mut state);
                     continue;
                 }
                 // The registry is asked before the record leaves the inbox, so a registry that does not answer
@@ -1010,7 +1017,7 @@ impl Source for KafkaSource {
                         Err(e) => return Err(e),
                     }
                 }
-                taken.push(slot.take(&consumer, &mut state).expect("a front"));
+                taken.push(slot.take(&mut state).expect("a front"));
                 taken_bytes += len;
             }
             // Records in hand go out: the inbox held a batch's worth, or its oldest waited its time.
@@ -1023,6 +1030,13 @@ impl Source for KafkaSource {
         drop(state);
         self.offsets.read(batch, &taken, &lost);
         Ok(taken)
+    }
+
+    fn filler(&self) -> Option<Arc<dyn crate::io::Fill>> {
+        Some(Arc::new(client::Filler {
+            routes: self.client.routes.clone(),
+            slot: Arc::downgrade(&self.slot),
+        }))
     }
 
     /// Pauses every partition this source owns, and each one the group assigns while blocked. The client keeps
@@ -2936,7 +2950,7 @@ mod tests {
     const FILL_RECORD_BYTES: usize = 10_000;
 
     /// Produces `n` records to each of `partitions` partitions of `topic`, then starts a source on them whose reader
-    /// takes nothing, and waits until its inbox is full. The batch that fills an inbox goes into it whole, so the inbox
+    /// takes nothing, and fills it as a transform thread would until its inbox is full. The batch that fills an inbox goes into it whole, so the inbox
     /// holds less than its cap plus a batch. Returns the mock cluster and the source, which reads from it.
     fn fill_to_cap(
         topic: &str,
@@ -2972,9 +2986,12 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(30);
         while source.slot.held() + FILL_RECORD_BYTES <= cap {
             assert!(Instant::now() < deadline, "the inbox never filled");
-            std::thread::sleep(Duration::from_millis(10));
+            if !source.client.routes.fill(&source.slot) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
         }
         std::thread::sleep(QUIET);
+        assert!(!source.client.routes.fill(&source.slot), "a full inbox takes nothing more");
         let held = source.slot.held();
         assert!(
             held < cap + client::FETCH_BATCH * FILL_RECORD_BYTES,
