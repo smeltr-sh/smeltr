@@ -278,7 +278,15 @@ impl Elastic {
 impl Protocol for Elastic {
     type Item = PendingDoc;
 
-    const COPIES: usize = 3;
+    const COPIES: usize = 2;
+
+    fn item_heap(&self, doc: &PendingDoc) -> usize {
+        let id = doc
+            .id
+            .as_ref()
+            .map_or(0, |id| crate::core::buffer::allocated(id.capacity()));
+        crate::core::buffer::allocated(doc.index.capacity()) + id + crate::core::buffer::allocated(doc.body.capacity())
+    }
 
     fn name(&self) -> &'static str {
         "elasticsearch"

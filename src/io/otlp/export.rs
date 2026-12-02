@@ -175,7 +175,13 @@ impl Otlp {
 impl Protocol for Otlp {
     type Item = Item;
 
-    const COPIES: usize = 4;
+    const COPIES: usize = 3;
+
+    /// A decoded part holds about what it adds to a request, and shares its resource, scope and family with the
+    /// items before it.
+    fn item_heap(&self, item: &Item) -> usize {
+        self.size(item, None)
+    }
 
     fn name(&self) -> &'static str {
         "otlp"
