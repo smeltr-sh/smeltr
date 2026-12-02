@@ -3880,6 +3880,14 @@ impl Compiler<'_> {
                 .chain(syms.hidden_field_slots())
                 .collect(),
         };
+        // What is under a top-level name is a field or a local whole, so the name leaves or stays whole. The record's
+        // own unclaimed fields stay open, emptied: a key a row does not hold reads null.
+        let leaving: HashSet<String> = places
+            .iter()
+            .filter(|(p, _)| !kept(p))
+            .map(|(p, _)| tree::head(p.name()).to_string())
+            .filter(|head| !head.is_empty())
+            .collect();
         let kept: Vec<Place> = places.iter().filter(|(p, _)| kept(p)).map(|(p, _)| p.clone()).collect();
         // A name the unroll keeps takes a slot of its own where it shares one the unroll empties: the array
         // it consumes, or a parent field it clears.
@@ -3914,7 +3922,10 @@ impl Compiler<'_> {
             element_ty,
             id,
         );
-        // `field` is rebound to the element.
+        // Every other field leaves the record, the object `field` is under among them; `field` is bound afresh.
+        for name in &leaving {
+            self.syms.unbind(name);
+        }
         let write = vec![(Place::Leaf(field.to_string()), Resolved::Slot(out_slot))];
         self.bind_writes(field, write, false, Here { guard: None, ..here });
     }

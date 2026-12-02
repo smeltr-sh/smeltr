@@ -6756,6 +6756,28 @@ fn an_unroll_releases_a_field_a_let_hides() {
     assert_eq!(cols(&rows, &["a", "y", "z"]), rows![[1, null, null], [2, null, null]]);
 }
 
+/// An unroll that keeps no parent field takes each one out of the record, the object over the unrolled field too: a
+/// later step may bind the name at another type and cannot read it.
+#[test]
+fn an_unroll_without_parent_fields_unbinds_them() {
+    let made = code(0, r#"region = "us"; o = {arr: [1, 2], b: 1};"#);
+    let plan = ok(vec![
+        made.clone(),
+        code(1, "unroll(o.arr, false);"),
+        code(2, "region = 5; n = o.arr;"),
+    ]);
+    assert_eq!(cols(&run(&plan, &["{}"]), &["region", "n"]), rows![[5, 1], [5, 2]]);
+    for read in ["r = region;", "r = o.b;"] {
+        let e = err(vec![made.clone(), code(1, "unroll(o.arr, false);"), code(2, read)]);
+        assert!(e.contains("not a field"), "{read}: {e}");
+    }
+    ok(vec![
+        made,
+        code(1, "unroll(o.arr, true);"),
+        code(2, "r: str = region; b: i64 = o.b;"),
+    ]);
+}
+
 /// A local named for one of smeltr's own fields is the step's own: an unroll and a `drop()` act on the record's field,
 /// which the unroll keeps.
 #[test]
