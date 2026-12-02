@@ -958,6 +958,12 @@ impl Source for KafkaSource {
         let mut state = slot.lock();
         let mut lost: Vec<TopicPartition>;
         'poll: loop {
+            // The reader fills its inbox with everything librdkafka holds before it takes, so a batch is a fetch's
+            // records together rather than its first few, and a source no transform thread has time for still reads.
+            // Filled before the rebalances below, which a fill elsewhere may have met while this one held no lock.
+            drop(state);
+            let filled = self.client.routes.fill(&slot);
+            state = slot.lock();
             if let Some(e) = state.fatal.clone() {
                 return Err(e.into());
             }
@@ -967,11 +973,6 @@ impl Source for KafkaSource {
             if !lost.is_empty() {
                 break;
             }
-            // The reader fills its inbox with everything librdkafka holds before it takes, so a batch is a fetch's
-            // records together rather than its first few, and a source no transform thread has time for still reads.
-            drop(state);
-            let filled = self.client.routes.fill(&slot);
-            state = slot.lock();
             if filled {
                 continue;
             }
@@ -2991,7 +2992,10 @@ mod tests {
             }
         }
         std::thread::sleep(QUIET);
-        assert!(!source.client.routes.fill(&source.slot), "a full inbox takes nothing more");
+        assert!(
+            !source.client.routes.fill(&source.slot),
+            "a full inbox takes nothing more"
+        );
         let held = source.slot.held();
         assert!(
             held < cap + client::FETCH_BATCH * FILL_RECORD_BYTES,

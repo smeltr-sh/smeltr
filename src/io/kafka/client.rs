@@ -580,8 +580,8 @@ impl PartitionQueue {
         // them there. The callback's
         // `slot` outlives the callback: `close` turns it off before the slot can go (`Slot::partitions`).
         unsafe {
-            let queue = NonNull::new(bindings::rd_kafka_queue_get_partition(rk, name.as_ptr(), partition))
-                .map(QueueHandle)?;
+            let queue =
+                NonNull::new(bindings::rd_kafka_queue_get_partition(rk, name.as_ptr(), partition)).map(QueueHandle)?;
             bindings::rd_kafka_queue_forward(queue.0.as_ptr(), std::ptr::null_mut());
             let slot = Arc::as_ptr(slot).cast_mut().cast::<c_void>();
             bindings::rd_kafka_queue_cb_event_enable(queue.0.as_ptr(), Some(wake_fillers), slot);
@@ -902,7 +902,12 @@ impl<'r> Drain<'r> {
             return None;
         }
         let mut drain = Drain::new(routes);
-        drain.topics = slot.topics.iter().chain(&state.matched).map(|t| (Arc::clone(t), Some(0))).collect();
+        drain.topics = slot
+            .topics
+            .iter()
+            .chain(&state.matched)
+            .map(|t| (Arc::clone(t), Some(0)))
+            .collect();
         drain.sources.push(Drained {
             slot: Arc::clone(slot),
             keep_headers: state.keep_headers,
@@ -1242,7 +1247,10 @@ impl Slot {
     fn close_partition(&self, topic: &str, partition: i32) {
         let gone = {
             let mut partitions = self.partitions.lock();
-            let (gone, kept) = partitions.iter().cloned().partition::<Vec<_>, _>(|p| p.is(topic, partition));
+            let (gone, kept) = partitions
+                .iter()
+                .cloned()
+                .partition::<Vec<_>, _>(|p| p.is(topic, partition));
             *partitions = Arc::new(kept);
             gone
         };
@@ -3430,14 +3438,21 @@ mod tests {
     /// A fill in progress on one source holds up no fill of another on the same client.
     #[test]
     fn a_fill_of_one_source_holds_up_no_other() {
-        let (one, other) = (Arc::new(Slot::new(&config(&["a"]), 0)), Arc::new(Slot::new(&config(&["b"]), 1)));
+        let (one, other) = (
+            Arc::new(Slot::new(&config(&["a"]), 0)),
+            Arc::new(Slot::new(&config(&["b"]), 1)),
+        );
         let (_mock, routes, _consumer) = client_on(&["a", "b"], 3, 1, &[Arc::clone(&one), Arc::clone(&other)]);
 
         let partitions = one.partitions();
         let filling = partitions[0].queue.lock();
         let deadline = Instant::now() + Duration::from_secs(30);
         while other.lock().inbox.len() < 3 {
-            assert!(Instant::now() < deadline, "the other source read {} of 3", other.lock().inbox.len());
+            assert!(
+                Instant::now() < deadline,
+                "the other source read {} of 3",
+                other.lock().inbox.len()
+            );
             fill(&routes, &other, Duration::from_millis(100));
         }
         assert!(!routes.fill(&one), "a partition being filled is passed over");
