@@ -344,6 +344,10 @@
         "title": "Build pipelines",
         "items": [
           {
+            "text": "When a change and main both edited the same pipeline or schema, Bring current asks which version to keep. Before, it could merge the two edits and put main's edit into the change's copy of the step, without asking.",
+            "prs": [1187]
+          },
+          {
             "text": "The sample chip shows its failing-test count while a test is open.",
             "prs": [945]
           },
