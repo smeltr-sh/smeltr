@@ -186,7 +186,7 @@ impl Ready {
         }
     }
 
-    /// Every lane goes in the queue, without waking anyone: a thread that found no lane looks at all of them itself.
+    /// Puts every lane in the queue without waking anyone, so a thread that found no lane can look at all of them.
     pub(crate) fn every(&self) {
         let mut lanes = self.lanes.lock();
         for lane in 0..lanes.queued.len() {
@@ -225,7 +225,8 @@ impl Wake {
         }
     }
 
-    /// The lane's oldest batch waits for a destination's room: the lane is woken once room frees ([`Ready::room`]).
+    /// Records that the lane's oldest batch waits for a destination's room. The lane is woken once room frees
+    /// ([`Ready::room`]).
     pub fn wait_for_room(&self) {
         let mut lanes = self.ready.lanes.lock();
         if !lanes.waiting_for_room.contains(&self.lane) {

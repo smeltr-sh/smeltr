@@ -350,7 +350,7 @@ struct Filling {
 }
 
 impl Lane {
-    /// A lane fed through `batches`, whose wake its parked batches use too.
+    /// A lane fed through `batches`. Its parked batches wake the lane as its arrivals do.
     fn new(
         source_id: SourceId,
         source_name: Option<String>,

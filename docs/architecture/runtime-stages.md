@@ -131,10 +131,12 @@ the source's edge.
 ## Transform
 
 Transform is stateless per batch. It is the only stage running user-authored
-logic, so panic isolation lives here. One batch fans out to delivery units
-for each destination it touched, encoded once. A capture taps a batch at
-both ends of transform: as its records arrive, and as each route's pipeline
-finishes its records.
+logic, so panic isolation lives here. Each source's batches reach transform on
+a lane. Whatever gives a lane work wakes it, and a transform thread takes the
+lane woken first, so a thread does not look at every lane.
+One batch fans out to delivery units for each destination it touched, encoded
+once. A capture taps a batch at both ends of transform: as its records
+arrive, and as each route's pipeline finishes its records.
 
 A batch runs through transform in slices sized to the L2 cache one hardware
 thread has to itself, since a pipeline runs each step over all its input
@@ -173,10 +175,10 @@ TCP hears a loss. A destination that delivers a batch in order waits a throttle
 out itself, since its rows cannot go back behind those after them.
 
 A full queue refuses a batch at once and never holds the thread that offered
-it. The refused batch waits and transform passes over that source until the
-queue has room. Once the wait outlasts the destination's stall threshold, the
-source's reader is told, which stops the source. So a stalled destination stops every source
-feeding it and nothing else.
+it. The refused batch waits, and its lane waits for room. Once the wait
+outlasts the destination's stall threshold, the source's reader is told, which
+stops the source. So a stalled destination stops every source feeding it and
+nothing else.
 
 ## Destination
 

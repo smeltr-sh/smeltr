@@ -117,7 +117,7 @@ impl Transform {
     }
 
     /// Lane `i`'s next batch: a parked batch before anything queued, since its offsets are older, and a queued one
-    /// before one this thread fills from the lane's source ([`crate::io::Fill`]). A lane whose parked batch waits on a
+    /// before one this thread fills from the lane's source ([`crate::io::Fill`]). A lane whose parked batch meets a
     /// full queue waits for room, and its reader is told once the wait has become a stall.
     fn take_from(&mut self, i: usize) -> Option<Turn> {
         let destinations = &self.destinations;

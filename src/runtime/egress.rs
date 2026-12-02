@@ -5,8 +5,8 @@
 //! failure; a reader carries offsets and nothing else, and feels an outage only through the queue filling.
 //!
 //! A full queue never holds the thread offering to it. The offer is refused at once, the batch stays parked on its
-//! lane, and the transform pool goes on serving every other lane; the queue wakes the pool when room returns. A
-//! destination that stops draining therefore stops the sources feeding it and nothing else.
+//! lane, and the transform pool goes on serving every other lane; the queue wakes the lanes waiting for room when room
+//! returns. A destination that stops draining therefore stops the sources feeding it and nothing else.
 //!
 //! This thread keeps its own id space for the client it owns and maps each completion back to the delivery unit it
 //! came from. Each delivery unit carries its lane's return address: a delivery unit the destination takes whole is
@@ -93,8 +93,8 @@ struct Queue {
     paced: OnceLock<usize>,
     /// Signaled when a delivery unit arrives, or on close.
     work: Condvar,
-    /// The transform pool's lanes, told when bytes are freed: a lane parked on this queue is the pool's to run again,
-    /// and nothing else tells it room came back.
+    /// The transform pool's lanes, told when bytes are freed: a lane waiting for room on this queue is the pool's to
+    /// run again, and nothing else tells it room came back.
     pool: Mutex<Option<Arc<Ready>>>,
     /// The destination is set to block: it keeps what it refuses. See [`Egress::holding_refusals`].
     holds_refusals: AtomicBool,
@@ -393,7 +393,8 @@ impl Egress {
         self
     }
 
-    /// Tell `pool` whenever this queue frees room, so a lane parked on it is run again without polling.
+    /// Tell `pool` whenever this queue frees room, so a lane waiting for room on this queue is run again without
+    /// polling.
     pub fn with_pool(self, pool: Arc<Ready>) -> Egress {
         *self.queue.pool.lock() = Some(pool);
         self
