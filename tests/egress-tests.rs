@@ -1728,6 +1728,7 @@ fn a_destination_any_thread_may_send_to_is_sent_on_the_transform_thread() {
 /// is sent at once on its transform thread, and one that gets none waits on its lane until an answer frees room.
 #[test]
 fn a_destination_any_thread_may_send_to_is_held_to_its_budget_alone() {
+    let registry = Arc::new(Metrics::new());
     let row = vec![b'x'; 64 * 1024];
     let dest = AsyncDestination::new();
     let egress = Egress::start(
@@ -1736,9 +1737,14 @@ fn a_destination_any_thread_may_send_to_is_held_to_its_budget_alone() {
         Box::new(dest.clone()),
         timeout(),
         BUDGET,
-        metrics(),
+        MetricsHandle::new(registry.clone(), "egress-0"),
     )
     .paced(row.len());
+    // Until the pacing model starts, the budget is one batch.
+    wait_for("the pacing model to set the budget", timeout(), || {
+        budget(&registry, 0).filter(|&b| b < BUDGET)
+    })
+    .unwrap();
     let h = Handle::of(&egress);
     let (mut h, handed) = std::thread::Builder::new()
         .name("transform-t".into())
