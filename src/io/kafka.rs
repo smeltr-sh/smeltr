@@ -3,7 +3,7 @@
 
 use crate::sync::Mutex;
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
@@ -1469,10 +1469,13 @@ fn spreads(partitioner: Option<&str>) -> bool {
 #[derive(Default)]
 struct Partitions {
     counts: HashMap<Arc<str>, u32>,
-    /// Topics a hand-over sent to without knowing their count.
-    unknown: HashSet<Arc<str>>,
-    /// When the counts were last asked for.
-    asked: Option<Instant>,
+    /// The topics to ask about, one each poll: a topic a hand-over sent to without knowing its count, and every topic
+    /// once the counts are [`PARTITIONS_REFRESH`] old.
+    due: VecDeque<Arc<str>>,
+    /// When every topic's count was last asked for.
+    refreshed: Option<Instant>,
+    /// The earliest time of the next ask; a failed ask sets it [`PARTITIONS_RETRY`] ahead.
+    next_ask: Option<Instant>,
 }
 
 /// How often a Kafka destination asks again how many partitions its topics have, so partitions added since are used,
@@ -1809,48 +1812,49 @@ impl KafkaDestination {
     fn partition(&self, seq: Seq, topic: &str) -> Option<i32> {
         let mut partitions = self.partitions.as_ref()?.lock();
         match partitions.counts.get(topic) {
-            Some(&n) => i32::try_from(seq % n).ok(),
+            // The partition follows a hash of the hand-over's number, so a topic that gets every other hand-over still
+            // reaches all its partitions. The high 32 bits of the hash's u64 fit a u32.
+            Some(&n) => i32::try_from((u64::from(seq).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as u32 % n).ok(),
             None => {
-                partitions.unknown.insert(Arc::from(topic));
+                if !partitions.due.iter().any(|t| **t == *topic) {
+                    partitions.due.push_back(Arc::from(topic));
+                }
                 None
             }
         }
     }
 
-    /// Asks how many partitions a topic has: for a topic a hand-over sent to without knowing its count, and for every
-    /// topic once the counts are [`PARTITIONS_REFRESH`] old. Run on the egress thread, since an ask waits on the
-    /// network.
+    /// Asks how many partitions one topic has, the next that is due ([`Partitions::due`]). Runs on the egress thread,
+    /// since an ask waits on the network, and asks one topic a poll, so a poll waits on at most one ask.
     fn learn_partitions(&self) {
         let Some(partitions) = &self.partitions else { return };
-        let topics: Vec<Arc<str>> = {
-            let p = partitions.lock();
-            let since = p.asked.map(|at| at.elapsed());
-            let due = if p.unknown.is_empty() {
-                !p.counts.is_empty() && since.is_none_or(|s| s >= PARTITIONS_REFRESH)
-            } else {
-                since.is_none_or(|s| s >= PARTITIONS_RETRY)
-            };
-            if !due {
+        let topic = {
+            let mut p = partitions.lock();
+            if p.due.is_empty() && p.refreshed.is_none_or(|at| at.elapsed() >= PARTITIONS_REFRESH) {
+                let known: Vec<Arc<str>> = p.counts.keys().cloned().collect();
+                p.due.extend(known);
+                p.refreshed = Some(Instant::now());
+            }
+            if p.next_ask.is_some_and(|at| Instant::now() < at) {
                 return;
             }
-            p.counts.keys().chain(&p.unknown).cloned().collect()
+            let Some(topic) = p.due.pop_front() else { return };
+            topic
         };
-        let learned: Vec<(Arc<str>, u32)> = (topics.into_iter())
-            .filter_map(|topic| {
-                let metadata = self
-                    .producer
-                    .client()
-                    .fetch_metadata(Some(&topic), PARTITIONS_TIMEOUT)
-                    .ok()?;
-                let n = u32::try_from(metadata.topics().first()?.partitions().len()).ok()?;
-                (n > 0).then_some((topic, n))
-            })
-            .collect();
+        let metadata = self.producer.client().fetch_metadata(Some(&topic), PARTITIONS_TIMEOUT);
+        let count = (metadata.ok())
+            .and_then(|m| u32::try_from(m.topics().first()?.partitions().len()).ok())
+            .filter(|&n| n > 0);
         let mut p = partitions.lock();
-        p.asked = Some(Instant::now());
-        for (topic, n) in learned {
-            p.unknown.remove(&topic);
-            p.counts.insert(topic, n);
+        match count {
+            Some(n) => {
+                p.counts.insert(topic, n);
+                p.next_ask = None;
+            }
+            None => {
+                p.due.push_back(topic);
+                p.next_ask = Some(Instant::now() + PARTITIONS_RETRY);
+            }
         }
     }
 
@@ -3638,9 +3642,9 @@ mod tests {
     }
 
     /// Once a topic's partitions are known, the records without a key of one hand-over all go to one partition, and
-    /// each hand-over after it to the next.
+    /// the hand-overs reach every partition.
     #[test]
-    fn records_without_a_key_go_to_one_partition_for_each_hand_over_in_turn() {
+    fn records_without_a_key_go_to_one_partition_for_each_hand_over() {
         let topic = "spread-topic";
         let mock = rdkafka::mocking::MockCluster::new(1).unwrap();
         mock.create_topic(topic, 4, 1).unwrap();
@@ -3649,11 +3653,51 @@ mod tests {
         learn_partitions_of(&dest, topic);
 
         let before = partition_sizes(&mock, topic, 4);
-        hand_over_all(&dest, 1..5, 5, None);
+        hand_over_all(&dest, 1..41, 5, None);
         let added: Vec<i64> = (partition_sizes(&mock, topic, 4).iter().zip(&before))
             .map(|(a, b)| a - b)
             .collect();
-        assert_eq!(added, vec![5; 4], "each hand-over whole on a partition of its own");
+        assert!(
+            added.iter().all(|&n| n > 0 && n % 5 == 0),
+            "each hand-over whole on one partition: {added:?}"
+        );
+    }
+
+    /// A topic that gets every other hand-over still reaches every one of its partitions.
+    #[test]
+    fn topics_taking_turns_each_reach_all_their_partitions() {
+        let topics = ["turn-a", "turn-b"];
+        let mock = rdkafka::mocking::MockCluster::new(1).unwrap();
+        for topic in topics {
+            mock.create_topic(topic, 2, 1).unwrap();
+        }
+        let dest = spreading_destination(&mock, topics[0], &[]);
+        let hand_over = |delivery_unit: BatchId, topic: &str| {
+            let rows = vec![OwnedRecord::from(
+                &OutgoingRecord::new(b"x").with_placement(Some(topic)),
+            )];
+            assert!(dest.send(delivery_unit, &rows).unwrap().is_empty());
+        };
+        for (delivery_unit, topic) in topics.iter().enumerate() {
+            hand_over(delivery_unit as BatchId, topic);
+        }
+        crate::fake::answered(&dest, 2).unwrap();
+        for topic in topics {
+            learn_partitions_of(&dest, topic);
+        }
+
+        let before: Vec<Vec<i64>> = topics.iter().map(|t| partition_sizes(&mock, t, 2)).collect();
+        for delivery_unit in 2..42 {
+            hand_over(delivery_unit, topics[delivery_unit as usize % 2]);
+        }
+        crate::fake::answered(&dest, 40).unwrap();
+        for (topic, before) in topics.iter().zip(&before) {
+            let after = partition_sizes(&mock, topic, 2);
+            assert!(
+                after.iter().zip(before).all(|(a, b)| a > b),
+                "{topic}: {before:?} -> {after:?}"
+            );
+        }
     }
 
     /// Records with a key stay where librdkafka's partitioner puts them: one key, one partition.
