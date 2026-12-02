@@ -704,7 +704,7 @@ fn classic(fields: &Fields) -> Result<(Vec<ClassicSample>, Vec<f64>), String> {
             .ok_or("a histogram's explicitBounds are numbers")?,
         _ => return Err("a histogram's bounds are an array in the field explicitBounds".into()),
     };
-    if bounds.windows(2).any(|pair| pair[0] >= pair[1]) {
+    if bounds.iter().any(|b| b.is_nan()) || bounds.windows(2).any(|pair| pair[0] >= pair[1]) {
         return Err("a histogram's explicitBounds increase, each past the one before".into());
     }
     let counts = counts(fields.bucket_counts, "bucketCounts")?;
@@ -1618,6 +1618,39 @@ mod tests {
             };
             assert_eq!(sent.to_bits(), value.to_bits());
         }
+    }
+
+    /// A NaN bound is refused, as bounds that do not increase are: no bucket is below or above it.
+    #[test]
+    fn a_nan_bound_is_refused() {
+        use crate::core::variant::{Encoded, begin_array, begin_object, end, put_datetime, put_f64, put_key, put_str};
+        let mut record = Vec::new();
+        let open = begin_object(&mut record);
+        put_key(&mut record, "name");
+        put_str(&mut record, "x");
+        put_key(&mut record, "type");
+        put_str(&mut record, "histogram");
+        put_key(&mut record, "time");
+        put_datetime(&mut record, 1_000);
+        for (key, value) in [("count", 1.0), ("sum", 1.0)] {
+            put_key(&mut record, key);
+            put_f64(&mut record, value);
+        }
+        put_key(&mut record, "explicitBounds");
+        let bounds = begin_array(&mut record);
+        for bound in [2.0, f64::NAN, 1.0] {
+            put_f64(&mut record, bound);
+        }
+        end(&mut record, bounds, 3);
+        put_key(&mut record, "bucketCounts");
+        let counts = begin_array(&mut record);
+        for count in [0.0, 0.0, 0.0, 1.0] {
+            put_f64(&mut record, count);
+        }
+        end(&mut record, counts, 4);
+        end(&mut record, open, 7);
+        let refused = super::row(RowValue::Variant(Encoded::check(&record))).unwrap_err();
+        assert!(refused.contains("explicitBounds increase"), "{refused}");
     }
 
     fn histogram(json: &str) -> Histogram {

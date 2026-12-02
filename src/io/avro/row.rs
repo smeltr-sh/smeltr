@@ -118,7 +118,10 @@ fn put(node: &Node, value: RowValue, path: &str, now: i64, out: &mut Vec<u8>) ->
         (Node::Record(fields, open), _) => record(fields, *open, value, path, now, out)?,
         (Node::Json, _) => {
             let mut text = Vec::new();
-            value.write_json(&mut text);
+            // NaN and the infinities, which JSON cannot hold, are null.
+            if !value.write_json(&mut text) {
+                text.extend_from_slice(b"null");
+            }
             put_bytes(out, &text);
         }
         (Node::Array(item), Read::Array(items)) => {
@@ -181,6 +184,31 @@ mod tests {
 
     fn of(fields: Vec<(&str, DataType)>, open: bool) -> DataType {
         DataType::Struct(fields.into_iter().map(|(k, t)| (k.to_string(), t)).collect(), open)
+    }
+
+    /// A NaN is written as a double, and as null in a JSON field, which cannot hold it.
+    #[test]
+    fn a_nan_is_a_double_and_null_in_json() {
+        use crate::core::variant::{Encoded, begin_object, end, put_f64, put_key};
+        let ty = of(vec![("f", DataType::F64), ("v", DataType::Variant)], false);
+        let mut row = Vec::new();
+        let open = begin_object(&mut row);
+        for key in ["f", "v"] {
+            put_key(&mut row, key);
+            put_f64(&mut row, f64::NAN);
+        }
+        end(&mut row, open, 2);
+        let schema = RowSchema::of(&ty, &OtherKeys::default()).unwrap();
+        let bytes = schema.write(RowValue::Variant(Encoded::check(&row)), 0).unwrap();
+        let parsed = apache_avro::Schema::parse_str(schema.text()).unwrap();
+        let reader = apache_avro::reader::datum::GenericDatumReader::builder(&parsed)
+            .build()
+            .unwrap();
+        let Avro::Record(fields) = reader.read_value(&mut bytes.as_slice()).unwrap() else {
+            panic!("a record")
+        };
+        assert!(matches!(&fields[0].1, Avro::Union(1, f) if matches!(**f, Avro::Double(d) if d.is_nan())));
+        assert_eq!(fields[1].1, some(Avro::String("null".into())));
     }
 
     #[test]
