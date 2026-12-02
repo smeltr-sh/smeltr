@@ -5,7 +5,7 @@ use crate::sync::Mutex;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use rdkafka::ClientContext;
@@ -1157,8 +1157,6 @@ struct Completion {
     abandoned: HashSet<Seq>,
     /// Sealed and wholly reported, waiting to be returned.
     done: Vec<BatchCompletion>,
-    /// Every record reported so far, so `poll` can tell whether a poll ran a report.
-    reports: u64,
 }
 
 /// What a sequence's records that did not land said.
@@ -1179,10 +1177,9 @@ enum Failure {
 }
 
 impl Completion {
-    /// Row `row` of sequence `seq` was reported: landed, or `failure`.
-    fn reported(&mut self, seq: Seq, row: usize, failure: Option<Failure>) {
-        self.reports += 1;
-        if let Some(failure) = failure.filter(|_| !self.abandoned.contains(&seq)) {
+    /// Row `row` of sequence `seq` was not delivered, for `failure`. It counts as reported once `reported` takes it.
+    fn failed(&mut self, seq: Seq, row: usize, failure: Failure) {
+        if !self.abandoned.contains(&seq) {
             let failed = self.failed.entry(seq).or_default();
             match failure {
                 Failure::Undelivered(why) => failed
@@ -1201,8 +1198,12 @@ impl Completion {
                 }),
             }
         }
+    }
+
+    /// `records` of sequence `seq` were reported, delivered or `failed`.
+    fn reported(&mut self, seq: Seq, records: u64) {
         if let Some(n) = self.outstanding.get_mut(&seq) {
-            *n = n.saturating_sub(1);
+            *n = n.saturating_sub(records);
         }
         self.settle(seq);
     }
@@ -1302,8 +1303,28 @@ fn publish_stats(stats: &Statistics, destination: &str, metrics: &MetricsHandle)
     }
 }
 
+/// A `DeliveryTracker`'s own id, never reused, so a tally a thread kept for one producer is never applied to another.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TrackerId(u64);
+
+impl TrackerId {
+    fn next() -> TrackerId {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        TrackerId(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+thread_local! {
+    /// The records this thread's poll reported, by producer and sequence, until the poll applies them to the
+    /// producer's `Completion` under one lock: librdkafka reports each record on its own, and a lock for each would
+    /// have every thread that polls wait on the others.
+    static REPORTED: std::cell::RefCell<Vec<(TrackerId, Seq, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 #[derive(Clone)]
 struct DeliveryTracker {
+    /// Which producer's reports a thread's tally holds ([`REPORTED`]).
+    id: TrackerId,
     state: Arc<Mutex<Completion>>,
     metrics: MetricsHandle,
     /// This destination's own label, as every `smeltr_destination_*` series carries it.
@@ -1426,7 +1447,13 @@ impl ProducerContext for DeliveryTracker {
                 Failure::Undelivered(why)
             }
         });
-        self.state.lock().reported(seq, row, failure);
+        if let Some(failure) = failure {
+            self.state.lock().failed(seq, row, failure);
+        }
+        REPORTED.with_borrow_mut(|tally| match tally.last_mut() {
+            Some((id, at, n)) if *id == self.id && *at == seq => *n += 1,
+            _ => tally.push((self.id, seq, 1)),
+        });
     }
 }
 
@@ -1796,6 +1823,7 @@ impl KafkaDestination {
             .transpose()?;
         let cost = RecordCost::of(&producer_config, config.compression);
         let tracker = DeliveryTracker {
+            id: TrackerId::next(),
             state: Arc::new(Mutex::new(Completion::default())),
             metrics,
             destination: id.to_string(),
@@ -1911,14 +1939,37 @@ impl KafkaDestination {
     /// `BaseProducer::poll` runs at most one event once `timeout` is spent, so this polls again without waiting, for as
     /// long as a poll runs a report.
     fn poll(&self, timeout: Duration) {
-        self.producer.poll(timeout);
+        self.poll_once(timeout);
         for _ in 0..REPORT_EVENTS_A_POLL {
-            let before = self.state.lock().reports;
-            self.producer.poll(Duration::ZERO);
-            if self.state.lock().reports == before {
+            if self.poll_once(Duration::ZERO) == 0 {
                 return;
             }
         }
+    }
+
+    /// Polls for up to `timeout`, runs at most one report event, and applies what it reported under one lock. Returns
+    /// how many records it reported.
+    fn poll_once(&self, timeout: Duration) -> u64 {
+        self.producer.poll(timeout);
+        let id = self.producer.context().id;
+        // Another producer's reports are ones its drop ran, after its last poll: nothing will apply them.
+        let mine: Vec<(Seq, u64)> = REPORTED.with_borrow_mut(|tally| {
+            tally
+                .drain(..)
+                .filter(|(of, ..)| *of == id)
+                .map(|(_, seq, n)| (seq, n))
+                .collect()
+        });
+        if mine.is_empty() {
+            return 0;
+        }
+        let mut state = self.state.lock();
+        mine.iter()
+            .map(|&(seq, n)| {
+                state.reported(seq, n);
+                n
+            })
+            .sum()
     }
 
     /// Where hand-over `seq` sends its records for `topic`: the topic's handle, made on its first record, and the
@@ -2307,6 +2358,7 @@ mod tests {
     fn per_message_overhead() {
         const RECORDS: usize = 500_000;
         let tracker = DeliveryTracker {
+            id: TrackerId::next(),
             state: Arc::default(),
             metrics: MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "test"),
             destination: "test".into(),
@@ -3543,9 +3595,11 @@ mod tests {
     fn a_completion_names_the_rows_that_did_not_land() {
         let mut state = Completion::default();
         state.outstanding.insert(0, 3);
-        state.reported(0, 0, None);
-        state.reported(0, 1, Some(Failure::Undelivered("timed out".into())));
-        state.reported(0, 2, Some(Failure::Refused("too large".into())));
+        state.reported(0, 1);
+        state.failed(0, 1, Failure::Undelivered("timed out".into()));
+        state.reported(0, 1);
+        state.failed(0, 2, Failure::Refused("too large".into()));
+        state.reported(0, 1);
         assert!(state.done.is_empty(), "not before it is sealed");
         state.sealed.insert(0, 7);
         state.settle(0);
@@ -3558,12 +3612,13 @@ mod tests {
         assert!(undelivered.error.message.contains("timed out"), "{}", undelivered.error);
 
         state.outstanding.insert(1, 2);
-        state.reported(1, 0, Some(Failure::Undelivered("timed out".into())));
+        state.failed(1, 0, Failure::Undelivered("timed out".into()));
+        state.reported(1, 1);
         state.abandon(1);
-        state.reported(1, 1, None);
+        state.reported(1, 1);
         state.outstanding.insert(2, 1);
         state.sealed.insert(2, 8);
-        state.reported(2, 0, None);
+        state.reported(2, 1);
         let done = std::mem::take(&mut state.done);
         assert_eq!(done.iter().map(|c| c.batch).collect::<Vec<_>>(), vec![8]);
         assert!(
@@ -3629,6 +3684,27 @@ mod tests {
             "one that never will refuses them"
         );
         assert_eq!(answer(3, None), (None, vec![]), "and the next batch lands");
+    }
+
+    /// A poll applies only its own producer's reports: what another producer left in this thread's tally is not
+    /// applied here, and is discarded after the poll.
+    #[test]
+    fn a_poll_applies_only_its_own_producers_reports() {
+        let mock = mock_cluster_with_topic("tally-topic");
+        let dest = spreading_destination(&mock, "tally-topic", &[]);
+        mock.broker_down(1).unwrap();
+        let rows = vec![OwnedRecord::from(&OutgoingRecord::new(b"x"))];
+        assert!(dest.send(1, &rows).unwrap().is_empty());
+        let seq = dest.seq.load(Ordering::Relaxed) - 1;
+        REPORTED.with_borrow_mut(|tally| tally.push((TrackerId::next(), seq, 1)));
+
+        assert!(
+            dest.poll_completions().unwrap().is_empty(),
+            "another producer's report completed a batch"
+        );
+        assert!(REPORTED.with_borrow(Vec::is_empty));
+        mock.broker_up(1).unwrap();
+        assert_eq!(crate::fake::answered(&dest, 1).unwrap()[0].batch, 1);
     }
 
     /// A producer whose broker is gone queues records only while librdkafka's queue, bounded by `bufferBytes`, has
