@@ -1353,15 +1353,9 @@ fn paced_queues_on_one_pool_settle_near_an_equal_share_and_a_stall_starves_neith
         let started = std::time::Instant::now();
         let (mut held, mut samples, mut delivered) = ([0usize; 2], 0, [0usize; 2]);
         while started.elapsed() < Duration::from_secs(secs) {
-            // Each in turn, one batch at a time, as lanes on a pool's threads take room.
-            let mut more = true;
-            while more {
-                more = false;
-                for &i in pressing {
-                    if offer(&mut handles[i], next[i], &[OutgoingRecord::new(&row)]) {
-                        next[i] += 1;
-                        more = true;
-                    }
+            for &i in pressing {
+                while offer(&mut handles[i], next[i], &[OutgoingRecord::new(&row)]) {
+                    next[i] += 1;
                 }
             }
             std::thread::sleep(Duration::from_millis(1));
