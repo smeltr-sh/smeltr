@@ -73,7 +73,9 @@ pub use load::{
     load_str, load_str_at, refuse_outside_lookups, sql_connection, to_byte, validation_errors, validation_errors_at,
 };
 pub(crate) use load::{RESERVED_KAFKA_PROPS, TLS_KAFKA_PROPS, line_breaker_refusal, plain_off_this_host, web_url};
-pub(crate) use merge::{SectionMerge, Side, is_section_file, merge_section, text_merge_keeps_each_side};
+pub(crate) use merge::{
+    SectionMerge, Side, is_object_file, is_section_file, merge_section, text_merge_keeps_each_side,
+};
 pub use moving::{MoveRow, Moving};
 pub(crate) use sample::{MAX_SAMPLE_BYTES, put_path};
 pub use sample::{
