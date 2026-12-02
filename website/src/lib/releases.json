@@ -337,6 +337,22 @@
           {
             "text": "Records that Routes → Exceptions → `Unmatched` or `Unprocessable` sends to a destination are now written with their source's record type. Before, a SQL source's records, or a Kafka source's records read as Avro, went to a Kafka destination writing Avro without their fields, and a Parquet, Avro or CSV file refused them.",
             "prs": [1145]
+          },
+          {
+            "text": "OTLP and Prometheus remote_write destinations send a NaN or an infinite value as it is, so a Prometheus staleness marker or a summary's NaN quantile arrives as it was received. Before, the OTLP destination sent a NaN quantile or summary sum as 0, and a NaN gauge or sum point with no value. The Prometheus remote_write destination refused the record.",
+            "prs": [1186]
+          },
+          {
+            "text": "A Prometheus remote_write destination refuses a delta sum, as it already refuses a delta histogram. Routes → Exceptions → `Refused` decides what happens to it. Before, it sent each interval's change as the series' value.",
+            "prs": [1186]
+          },
+          {
+            "text": "A Prometheus remote_write destination refuses a histogram with no time. Routes → Exceptions → `Refused` decides what happens to it. Before, it sent only the histogram's metadata and dropped its counts.",
+            "prs": [1186]
+          },
+          {
+            "text": "A Prometheus receiver refuses a request holding a float histogram whose count or zero count is negative or NaN, as it refuses one whose bucket counts are. Before, it received the request. The OTLP and Prometheus remote_write destinations then refused a histogram whose count was negative.",
+            "prs": [1186]
           }
         ]
       },
