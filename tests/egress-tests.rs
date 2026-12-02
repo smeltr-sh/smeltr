@@ -1831,7 +1831,7 @@ fn a_send_that_fails_on_a_transform_thread_is_sent_again_by_the_egress_thread() 
 
 /// A delivery unit answered before its send returns is answered once, whichever of the two comes first.
 #[test]
-fn a_unit_answered_before_its_send_returns_is_answered_once() {
+fn a_delivery_unit_answered_before_its_send_returns_is_answered_once() {
     let dest = AsyncDestination::shared();
     dest.complete_on_send();
     let egress = Egress::start(

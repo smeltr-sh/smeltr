@@ -265,7 +265,7 @@ impl AsyncDestination {
         d
     }
 
-    /// Answer each batch delivered as it is sent, so its answer can come before its send returns.
+    /// Answers each batch delivered as it is sent, so its answer can come before its send returns.
     pub fn complete_on_send(&self) {
         self.0.lock().complete_on_send = true;
     }

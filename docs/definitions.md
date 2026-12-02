@@ -54,7 +54,7 @@ The five stages a batch passes through, as [runtime stages](architecture/runtime
 | receiver | A source that senders connect to and send to, such as an HTTP endpoint. |
 | reader | One per source. Tracks each batch until it commits, queues it for transform, and stops the source while the queue is full. Never touches a record. |
 | transform | A pool of threads that decodes, routes, runs pipelines and encodes. The only stage that reads what is inside a payload, and the only one that touches a record. |
-| egress | One per destination. Queues each delivery unit, paces it, hands it to the destination whole, retries it, and reports what was acknowledged. Never touches a record. |
+| egress | One per destination. Queues each delivery unit, paces it, hands it to the destination whole, retries it, and reports what was acknowledged. A destination whose client takes delivery units from many threads at once is handed each one by the transform thread that made it, and egress answers for it. Never touches a record. |
 | destination | Takes a delivery unit, frames its payloads into what its outside system takes, compresses where its setting asks, and sends. A file destination also encodes Parquet itself. Its own threads. Its work is per connection, so it scales by connections. |
 
 ## Parts of a batch
@@ -104,7 +104,7 @@ Each of these has been used for something above. The name on the right is the on
 1. A source decompresses and frames what it receives into payloads and hands them over in batches. A batch arrives with only its source fields, the payload column among them. A source whose system already gives typed values, as a database query does, hands over a batch that has its records' columns instead.
 2. A reader queues each batch for transform and tracks it until it commits.
 3. Transform decodes the batch, routes its records, runs their pipelines and encodes the result into payloads, in delivery units for each destination.
-4. Egress queues each delivery unit and hands it whole to its destination, whose own threads frame, compress and send its payloads. Egress retries until the destination acknowledges it.
+4. Egress queues each delivery unit and hands it whole to its destination, whose own threads frame, compress and send its payloads. A destination whose client takes delivery units from many threads at once is handed each one by the transform thread that made it instead of by egress. Egress retries until the destination acknowledges it.
 5. Egress tells the reader each delivery unit a destination acknowledges. Once transform has finished with a batch and every delivery unit of it is acknowledged, the reader commits the batch to its source.
 
 Commit and hold act on a whole batch, and retry on a delivery unit. Nothing outside transform touches a record.

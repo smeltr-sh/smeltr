@@ -1454,7 +1454,7 @@ struct KafkaSend {
     state: Arc<Mutex<Completion>>,
     /// The next hand-over's send-sequence. Each hand-over takes its own, so every record of one batch shares one tag.
     seq: AtomicU32,
-    /// How its rows are written, where they are written as Avro. One hand-over at a time encodes: the writer keeps the
+    /// How its rows are written, if they are written as Avro. One hand-over at a time encodes: the writer keeps the
     /// schemas it registered.
     avro: Option<Mutex<crate::io::avro::AvroWriter>>,
     /// The Kerberos ticket the producer signs in with, renewed while this lives. Last, so it outlives the producer.
@@ -1830,7 +1830,7 @@ impl crate::io::SharedSend for KafkaSend {
         let mut unsent = to_send;
         for (i, row) in rows.iter().enumerate() {
             if let Some(why) = &row.unfit {
-                rejections.push(Rejection::of(&rows, i, why.clone()));
+                rejections.push(Rejection::of(rows, i, why.clone()));
                 continue;
             }
             let mut out = row.as_outgoing();

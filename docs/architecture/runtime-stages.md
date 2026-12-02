@@ -30,7 +30,7 @@ flowchart LR
 | source | its own, as many as its connections need | receives a stream, decompresses and frames it into payloads, hands them over in batches | connections |
 | reader | one per source | tracks each batch for commit, queues it for transform, stops the source while the queue is full | nothing: one thread |
 | transform | one pool, sized by hardware threads | decodes payloads into records, routes, runs pipelines, encodes records into payloads | hardware threads |
-| egress | one per destination | paces what is sent, hands each delivery unit to its destination, hands over again what was not delivered, reports what was | nothing: one thread |
+| egress | one per destination | paces what is sent, hands each delivery unit to its destination or has the transform thread that made it hand it over, hands over again what was not delivered, reports what was | nothing: one thread |
 | destination | its own, as many as its connections need | frames payloads into what its system takes, compresses, sends | connections |
 
 Every path a record takes through these stages, and what each one commits,
@@ -51,7 +51,9 @@ is drawn in [`data-paths.md`](../data-paths.md).
   columns of many batches.
 - A source and a destination work one stream at a time, so they scale by
   connections. Transform scales by hardware threads. A reader and an egress
-  do not scale: each is one thread.
+  do not scale: each is one thread. A destination whose client takes delivery
+  units from many threads at once, as Kafka's does, is handed each one on the
+  transform thread that made it, so its hand-overs scale with transform.
 
 ## Source
 
@@ -148,6 +150,24 @@ egress as soon as it is answered and go again after the wait the destination
 asked for, so the model hears a throttle within the round trip that drew it, as
 TCP hears a loss. A destination that delivers a batch in order waits a throttle
 out itself, since its rows cannot go back behind those after them.
+
+A destination whose client takes delivery units from many threads at once, as
+Kafka's does, is handed each one by the transform thread that made it, as soon
+as the queue's budget has room for it. The budget is its only gate. The destination's
+egress thread answers for what was handed over: it polls the destination, gives the
+pacing model each round trip, gives the memory back, reports to the reader, and
+hands over again what was not delivered. A round trip starts when its hand-over
+starts, on whichever thread runs it, so an answer that comes before the
+hand-over returns still measures one.
+
+```mermaid
+flowchart LR
+  T[transform thread] -->|budget has room| D[destination]
+  D -.->|answers| E[egress thread]
+  E -.->|acknowledged| R[reader]
+  E -.->|refused| T
+  E -->|not delivered: wait, hand over again| D
+```
 
 A full queue refuses a batch at once and never holds the thread that offered
 it. The refused batch waits and transform passes over that source until the

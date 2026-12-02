@@ -15,6 +15,11 @@
 //! A destination set to block keeps what it refuses here too, and sends it again on a clock of its own: the fix for a
 //! refusal is usually on the destination's side, which tells nobody when it is done. Each refusal goes back with its
 //! record, so a reader whose destination sends refusals to a DLQ has what to send.
+//!
+//! A destination whose client takes delivery units from many threads at once ([`Destination::shared_send`]) is handed
+//! each one by the transform thread that made it, once the queue's budget has room: the budget is its only gate. The
+//! egress thread answers for it as for any other, and hands over again what was not delivered. Every hand-over enters
+//! the [`Ledger`] before it starts, so its round trip starts with it, whichever thread runs it.
 
 mod pacing;
 
@@ -77,20 +82,20 @@ struct Held {
 const HELD_RETRY_MIN: Duration = Duration::from_secs(1);
 const HELD_RETRY_MAX: Duration = Duration::from_secs(60);
 
-/// What a destination has sent and has not had answered, and the pacing model that decides what is sent next. Behind
-/// one lock, so a transform thread that sends and the egress thread that polls each see what the other did.
+/// What a destination has sent and has not had answered, and the pacing model those answers drive. Behind one lock, so
+/// a transform thread that sends and the egress thread that polls each see what the other did.
 #[derive(Default)]
 struct Ledger {
     /// Sent and not yet answered, by the destination's own batch id.
     owed: HashMap<BatchId, Owed>,
-    /// Sent through [`Destination::shared_send`] by a thread whose send has not returned: what the pacing model is told
-    /// of each when it is answered, and its answer when that came first.
+    /// Delivery units whose shared send ([`Destination::shared_send`]) has not returned: what the pacing model is told
+    /// of each when it is answered, and the answer if it came first.
     sending: HashMap<BatchId, (Option<Completion>, Option<BatchCompletion>)>,
     /// The destination's next batch id.
     next: BatchId,
     /// The pacing model, once the queue is paced: BBR, whose window is the queue's budget, and so what is in flight.
     pacer: Option<Pacer>,
-    /// Answers that came while their send had not returned, for the egress thread to take on its next pass.
+    /// Answers that came before their send returned, for the egress thread to take on its next pass.
     early: Vec<BatchCompletion>,
     /// Delivery units a transform thread's send failed, with why, for the egress thread to send again.
     failed: Vec<(DeliveryUnit, IoError)>,
@@ -98,7 +103,7 @@ struct Ledger {
 
 impl Ledger {
     /// A new batch id for a delivery unit of `bytes` about to go through the shared send, told to the pacing model now:
-    /// it is in flight from the start of its hand-over, so a thread asking the gate meanwhile counts it.
+    /// its round trip starts with its hand-over, on whichever thread runs it.
     fn begin(&mut self, bytes: usize) -> BatchId {
         let local = self.next;
         self.next += 1;
@@ -107,7 +112,8 @@ impl Ledger {
         local
     }
 
-    /// The shared send of `local` returned with `rejections`: it is owed an answer, which may be here already.
+    /// The shared send of `local` returned with `rejections`: its delivery unit is now owed an answer, which may
+    /// already be here.
     fn sent(&mut self, local: BatchId, delivery_unit: DeliveryUnit, rejections: Vec<Rejection>) {
         let (paced, answer) = self.sending.remove(&local).unwrap_or_default();
         self.owed.insert(
@@ -137,7 +143,7 @@ struct QueueState {
 
 struct Queue {
     state: Mutex<QueueState>,
-    /// Taken before `state` wherever both are held.
+    /// Locked before `state` wherever both are held.
     ledger: Mutex<Ledger>,
     /// The destination's send that transform threads run, when it has one ([`Destination::shared_send`]).
     shared: Option<Arc<dyn SharedSend>>,
@@ -665,11 +671,6 @@ fn run(mut destination: Box<dyn Destination>, queue: &Arc<Queue>, metrics: &Metr
                 },
                 "a destination was handed a batch"
             );
-            // Once the destination has taken it: a Kafka producer at its bound holds `send` until it has room,
-            // and that wait is this side's, not the link's round trip. A batch it did not take was never in flight. A
-            // batch answered inside `send` was sent and answered within the call, so egress sees no round trip of
-            // it; its destination holds one batch at a time, under BBR's least window, and waits out its own
-            // throttles, so the model is not told of it.
             match delivered {
                 Err(e) => {
                     if queue.shared.is_some() {
@@ -701,11 +702,13 @@ fn run(mut destination: Box<dyn Destination>, queue: &Arc<Queue>, metrics: &Metr
                 // is delivered or times out.
                 //
                 // Through the shared send, the pacing model counted it from the start of its hand-over. Through the
-                // destination's own, from when the destination took it: a Kafka producer at its bound holds `send`
-                // until it has room, and that wait is this side's, not the link's round trip. A batch it did not take
-                // was never in flight. A batch answered inside `send` was sent and answered within the call, so
-                // egress sees no round trip of it; its destination holds one batch at a time, under BBR's least
-                // window, and waits out its own throttles, so the model is not told of it.
+                // destination's own, from when the destination took it.
+                //
+                // A Kafka producer at its bound holds `send` until it has room, and that wait is this side's, not the
+                // link's round trip. A batch the destination did not take was never in flight. A batch answered
+                // inside `send` was sent and answered within the call, so egress sees no round trip of it; its
+                // destination holds one batch at a time, under BBR's least window, and waits out its own throttles,
+                // so the model is not told of it.
                 Ok((Dispatched::InFlight, rejections)) => {
                     let mut ledger = queue.ledger.lock();
                     if queue.shared.is_some() {

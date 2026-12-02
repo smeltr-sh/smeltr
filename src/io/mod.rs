@@ -1411,14 +1411,14 @@ pub trait Destination: Send {
         None
     }
 
-    /// Its `send`, for any thread to run, from a destination whose client takes records from many threads at once.
-    /// `None` from one that sends only from its egress thread.
+    /// Returns the destination's `send` for any thread to run, if its client takes delivery units from many threads at
+    /// once; `None` if it sends only from its egress thread.
     fn shared_send(&self) -> Option<std::sync::Arc<dyn SharedSend>> {
         None
     }
 }
 
-/// A destination's [`Destination::send`] that any thread may run, beside its egress thread's. Every batch it takes is
+/// A destination's [`Destination::send`] that any thread may run, not only its egress thread. Every batch it takes is
 /// in flight: the destination's `poll_completions` answers for it under its `batch`.
 pub trait SharedSend: Send + Sync {
     /// As [`Destination::send`] under `Dispatched::InFlight`, with the refusals known now.
