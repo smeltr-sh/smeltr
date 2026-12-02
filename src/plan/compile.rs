@@ -3779,27 +3779,22 @@ impl Compiler<'_> {
     }
 
     /// `slot`, a call's output, written for `name` under `here`'s guard, over `prior` on the rows it holds null:
-    /// `slot ?? prior`. The call leaves a row the guard masks null, so over a prior the blend keeps the prior there
-    /// already and the guard is not needed. `false` means an error was recorded.
+    /// `slot ?? prior`. A row the call fails on inside a `try` may still hold a value from the call, and the guard no
+    /// longer takes that row, so the write stays under the guard whether or not there is a prior. `false` means an
+    /// error was recorded.
     fn write_over(&mut self, name: &str, slot: SlotId, prior: Option<Ir>, here: Here) -> bool {
-        let Here { guard, .. } = here;
         let blends = prior.is_some();
-        let (value, guard) = match prior {
-            None => (Resolved::Slot(slot), guard),
+        let value = match prior {
+            None => Resolved::Slot(slot),
             Some(prior) => {
                 let raw = Ir::new(self.syms.type_of(slot).clone(), prior.span, IrKind::Field(slot));
                 let Some(ir) = self.blended(blend(None, raw, prior)) else {
                     return false;
                 };
-                (Resolved::Ir(ir), None)
+                Resolved::Ir(ir)
             }
         };
-        self.bind_writes(
-            name,
-            vec![(Place::Leaf(name.to_string()), value)],
-            false,
-            Here { guard, ..here },
-        );
+        self.bind_writes(name, vec![(Place::Leaf(name.to_string()), value)], false, here);
         if blends {
             self.syms.blends.extend(self.syms.lookup(name));
         }
