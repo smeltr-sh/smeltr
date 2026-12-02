@@ -22,8 +22,7 @@ use std::time::Duration;
 
 use smeltr::io::elastic::{self, Elastic};
 use smeltr::io::http::{HttpDestination, HttpDestinationBuilder, HttpTransport};
-use smeltr::io::{Destination, IoError, OutgoingRecord, OwnedRecord, Rejection};
-use std::borrow::Cow;
+use smeltr::io::{IoError, OutgoingRecord, OwnedRecord, Rejection};
 
 /// Hand `rows` over as one batch, posted and answered before this returns.
 fn deliver(
@@ -31,7 +30,7 @@ fn deliver(
     rows: &[OutgoingRecord<'_>],
 ) -> Result<Vec<Rejection>, IoError> {
     let rows: Vec<OwnedRecord> = rows.iter().map(OwnedRecord::from).collect();
-    Ok(d.send(0, Cow::Owned(rows))?.1)
+    crate::harness::fake::hand_over(d, 0, &rows)
 }
 use smeltr::io::settings::BulkAction;
 

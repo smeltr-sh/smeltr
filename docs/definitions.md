@@ -62,7 +62,7 @@ The five stages a batch passes through, as [runtime stages](architecture/runtime
 | name | what it is |
 |---|---|
 | slice | A run of a batch's records that transform works on at one time, sized to fit a thread's cache. Only transform knows of slices. |
-| delivery unit | Payloads of one batch for one destination, handed to egress at once. What egress queues, retries and acknowledges. A batch makes one or more for each destination it reaches. |
+| delivery unit | Payloads of one batch for one destination, handed to egress at once. What egress hands over, retries and acknowledges. A batch makes one or more for each destination it reaches. |
 
 ## Memory
 

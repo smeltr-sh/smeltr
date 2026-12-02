@@ -13,14 +13,12 @@ use crate::live;
 
 use std::time::Duration;
 
-use std::borrow::Cow;
-
 use smeltr::format::bytes_text::BytesForm;
 use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
     Acknowledgement, Address, DestinationKind, Endpoint, SecretRef, SplunkHecDestinationConfig,
 };
-use smeltr::io::{Destination, Dispatched, IoError, OwnedRecord, Rejection};
+use smeltr::io::{Destination, IoError, OwnedRecord, Rejection};
 
 /// A marker no earlier run wrote, so a search sees this test's events alone.
 fn unique(prefix: &str) -> String {
@@ -76,10 +74,7 @@ fn open(config: SplunkHecDestinationConfig, token: &str) -> Box<dyn Destination>
 
 /// Hands `rows` over as one batch and waits for its outcome.
 fn deliver(d: &mut dyn Destination, rows: Vec<OwnedRecord>) -> Result<Vec<Rejection>, IoError> {
-    let (dispatched, mut refused) = d.send(1, Cow::Owned(rows))?;
-    if dispatched == Dispatched::Complete {
-        return Ok(refused);
-    }
+    let mut refused = crate::harness::fake::hand_over(d, 1, &rows)?;
     let done = wait_for("the batch to finish", Duration::from_secs(90), || {
         match d.poll_completions() {
             Ok(done) => done.into_iter().find(|c| c.batch == 1).map(Ok),
