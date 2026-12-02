@@ -10,12 +10,16 @@ between them, does all the work on records. A
 reader for each source and an egress for each destination keep the books: what
 is in flight, what to send again, what to commit. Acknowledgments flow back
 the same way: destination, egress, reader, then the commit to the source.
-Bounded queues join the stages, and a full queue is the only backpressure.
+Bounded queues join the stages, and a full queue is the only backpressure. A
+shared source's batches take no queue: transform threads fill them from the
+source once its reader's gate has room, and the reader keeps only their books.
 
 ```mermaid
 flowchart LR
   S[source] -->|batches| R[reader]
   R -->|bounded queue| T[transform]
+  S -->|filled batches, shared source| T
+  T -.->|filled| R
   T -->|bounded queue| E[egress]
   E --> D[destination]
   D -.->|acknowledged| E
@@ -27,8 +31,8 @@ flowchart LR
 
 | stage | threads | does | scales by |
 |---|---|---|---|
-| source | its own, as many as its connections need, and transform threads that have no batch | receives a stream, decompresses and frames it into payloads, hands them over in batches | connections, and hardware threads for a shared source |
-| reader | one per source | tracks each batch for commit, queues it for transform, stops the source while the queue is full | nothing: one thread |
+| source | its own, as many as its connections need, and transform threads for a shared source | receives a stream, decompresses and frames it into payloads, hands them over in batches | connections, and hardware threads for a shared source |
+| reader | one per source | tracks each batch for commit, queues it for transform, stops the source while the queue is full; for a shared source, gives transform room to fill and serves the source | nothing: one thread |
 | transform | one pool, sized by hardware threads | decodes payloads into records, routes, runs pipelines, encodes records into payloads | hardware threads |
 | egress | one per destination | paces what is sent, hands each delivery unit to its destination, hands over again what was not delivered, reports what was | nothing: one thread |
 | destination | its own, as many as its connections need | frames payloads into what its system takes, compresses, sends | connections |
@@ -55,10 +59,10 @@ is drawn in [`data-paths.md`](../data-paths.md).
 
 ## Source
 
-A source hands over a batch and, when told, commits it. It holds what it has
-received in an inbox until its reader takes it, and hands over a batch once
-it holds a batch's worth or its oldest record has waited a moment, so records
-arriving a few at a time still make whole batches. What divides a source's
+A source hands over a batch and, when told, commits it. A source whose reader
+polls it holds what it has received in an inbox until its reader takes it, and
+hands over a batch once it holds a batch's worth or its oldest record has
+waited a moment, so records arriving a few at a time still make whole batches. What divides a source's
 input among workers is one of three things:
 
 | kind | who divides the input | when it has no room |
@@ -68,14 +72,19 @@ input among workers is one of three things:
 | receiver | the senders, or a balancer in front of the group | answers busy at once, or stops reading a streaming connection |
 
 Sources of one group and connection share one client, so a worker pays for
-one membership however many sources read through it, and a full source stops
-fetching only its own shards, keeping what it fetched. The client's thread
-serves only the group: rebalances, commits, pauses and wake-ups. Each shard
-a source owns keeps what it fetched on a queue of its own, and the threads
-that take it into the source's inbox are the source's reader and any
-transform thread with no batch to run. One thread at a time takes from a
-shard, so its records reach the inbox in order, and threads taking from
-different shards never wait on each other. A shared client sizes what it fetches at once
+one membership however many sources read through it. The client's thread
+serves only the group: rebalances, commits, pauses and wake-ups. A source has
+a fill queue for each transform thread, and each shard it is assigned forwards
+what it fetched to one fill queue, always the same one. A transform thread
+fills a batch from the fill queues: one thread at a time takes from a fill
+queue. A fill records what each shard read under the batch's id before it lets
+the fill queue go. So a shard's batches commit in order, and threads filling
+from different fill queues never wait on each other. A source nobody fills
+stops fetching once its fill queues are full, keeping what it fetched. A fill
+drops a record of a shard not yet placed, and one past its shard's stop. A fill
+stops at a record naming an Avro schema the source has not asked its registry
+for. The reader asks on its next turn, as it pauses a shard at its stop.
+A shared client sizes what it fetches at once
 to the memory its records were measured to take for each byte fetched. When
 they take more than it was sized for, it stops fetching until every batch its
 sources handed over has committed, then closes and is built again for what
@@ -94,6 +103,14 @@ always does. A receiver counts everything it holds against one ceiling.
 A reader blocks when its queue is full: it stops its source, stays connected,
 and keeps whatever membership the source's protocol requires. A stalled
 destination never costs a source its membership.
+
+A shared source's reader polls nothing. A transform thread takes room at the
+source's gate before it fills a batch, and tells the reader of the batch
+before any of its delivery units. The gate refuses past the depth that stops
+a reader's polls, and each batch the reader retires gives its room back. On
+each turn the reader serves the source: what only the thread that holds the
+source may do, such as placing a partition or asking a registry for a
+schema.
 
 The reader runs the source's commit tracker, the only component that knows
 the at-least-once rule: a batch is committed once transform has finished with

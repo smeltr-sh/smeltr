@@ -44,7 +44,6 @@ impl Transform {
     ) -> Transform {
         Transform {
             next_lane: if lanes.is_empty() { 0 } else { start_at % lanes.len() },
-            next_fill: if lanes.is_empty() { 0 } else { start_at % lanes.len() },
             lanes,
             ready,
             salvage: Vec::new(),
@@ -93,10 +92,10 @@ impl Transform {
 
 impl Transform {
     /// The next batch to run and the lane it came from: a parked batch before anything queued, since its offsets are
-    /// older. A lane whose parked batch waits on a full queue is passed over whole, and its reader is told once the
-    /// wait has become a stall. Scans every lane once. With no batch, fills the next source that received something
-    /// ([`crate::io::Fill`]), or else waits up to `pop_timeout` for any lane to have work, or for a queue to
-    /// free room.
+    /// older, and a queued one before one this thread fills from the lane's source ([`crate::io::Fill`]). A lane whose
+    /// parked batch waits on a full queue is passed over whole, and its reader is told once the wait has become a
+    /// stall. Scans every lane once, then waits up to `pop_timeout` for any lane to have work, or for a queue to free
+    /// room.
     fn take_next(&mut self, pop_timeout: Duration) -> Option<Turn> {
         // Read before the scan: a batch that arrives while it runs must not be waited past.
         let seen = self.ready.seen();
@@ -156,18 +155,47 @@ impl Transform {
                     room: None,
                 });
             }
-        }
-        // No batch anywhere: fill a source's inbox, for its reader to hand over as a batch. One fill a turn, so this
-        // thread looks for batches again between them.
-        for _ in 0..self.lanes.len() {
-            let i = self.next_fill;
-            self.next_fill = (self.next_fill + 1) % self.lanes.len();
-            if self.lanes[i].fill.as_ref().is_some_and(|fill| fill.fill()) {
-                return None;
+            if let Some(turn) = self.fill(i) {
+                return Some(turn);
             }
         }
         self.ready.wait_past(seen, pop_timeout);
         None
+    }
+
+    /// A batch filled from lane `i`'s source, when transform threads fill its batches and its gate has room. The
+    /// reader hears of it before any of its units.
+    fn fill(&self, i: usize) -> Option<Turn> {
+        let lane = &self.lanes[i];
+        let filling = lane.fill.as_ref()?;
+        if !filling.gate.take() {
+            return None;
+        }
+        let batch = crate::io::next_batch_id();
+        let filled = filling.fill.fill(batch, filling.max_rows, filling.max_bytes);
+        if filled.serve {
+            lane.reports.send(Report::Serve);
+        }
+        if filled.records.is_empty() {
+            filling.gate.give_back();
+            return None;
+        }
+        let bytes = filled.records.iter().map(SourceRecord::read_size).sum();
+        filling.gate.filled(bytes);
+        lane.reports.send(Report::Filled {
+            batch,
+            rows: filled.records.len(),
+            bytes,
+        });
+        Some(Turn {
+            lane: i,
+            batch,
+            records: filled.records,
+            unprocessable: false,
+            waiting_since: None,
+            processed: None,
+            room: None,
+        })
     }
 
     /// One turn: take a batch -- an undelivered one, or the next off some lane's queue -- run it, hand the rows on,

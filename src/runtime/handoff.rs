@@ -31,6 +31,11 @@ pub struct Handed {
 
 /// What transform and egress tell the reader about a batch it polled.
 pub enum Report {
+    /// A transform thread filled `batch` from the source itself (`io::Fill`): the batch owes transform from now on, as
+    /// a polled one does. Sent before any of its units, from the thread that runs it.
+    Filled { batch: BatchId, rows: usize, bytes: usize },
+    /// The source needs its reader's turn (`io::Source::serve`) before it can fill on.
+    Serve,
     /// Transform is about to hand a delivery unit of `batch` to egress; the batch then owes its acknowledgment. Sent
     /// before the hand-over, so the acknowledgment can never be read first.
     Unit { batch: BatchId },

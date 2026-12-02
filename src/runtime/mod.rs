@@ -27,6 +27,7 @@ mod capture_copy;
 mod commit;
 pub mod egress;
 pub(crate) mod encode;
+mod gate;
 pub mod handoff;
 pub mod preview;
 mod reader;
@@ -215,6 +216,9 @@ pub struct Reader {
     /// Asked before each poll: whether the source should copy its records' headers. Never, until
     /// [`Reader::with_headers`] says otherwise.
     wants_headers: Box<dyn Fn() -> bool + Send>,
+    /// Where transform threads take room to fill this source's batches, when they fill them ([`Reader::with_gate`]).
+    /// The reader then polls nothing: it keeps the books and serves the source.
+    gate: Option<Arc<gate::Gate>>,
 }
 
 /// Batches parked for a re-run, ahead of anything the handoff holds: their offsets are older than anything queued.
@@ -332,8 +336,17 @@ pub struct Lane {
     /// Where a batch's outcome goes: this source's reader, and no other.
     reports: Reports,
     parked: Mutex<Parked>,
-    /// What a transform thread with no batch fills this source's inbox with ([`crate::io::Source::filler`]).
-    fill: Option<Arc<dyn crate::io::Fill>>,
+    /// How transform threads fill this source's batches, when they do ([`crate::io::Source::filler`]).
+    fill: Option<Filling>,
+}
+
+/// A source's batches as transform threads fill them: the fill, and the room it takes first.
+struct Filling {
+    fill: Arc<dyn crate::io::Fill>,
+    gate: Arc<gate::Gate>,
+    /// A filled batch's most rows and bytes, as a reader polls them.
+    max_rows: usize,
+    max_bytes: usize,
 }
 
 impl Lane {
@@ -526,11 +539,19 @@ pub fn lane(
     } = of;
     let destinations = topology.destinations_reachable_from(id);
     let (reports, acks) = crate::runtime::handoff::reports(id, ready.clone());
-    let fill = source.filler();
-    if let Some(fill) = &fill {
-        let ready = ready.clone();
-        fill.wake_with(Box::new(move || ready.signal()));
-    }
+    let max_in_flight = depth.lane + MAX_IN_FLIGHT;
+    let byte_budget = depth.lane * depth.batch_bytes + depth.ack;
+    let fill = source.filler().map(|fill| {
+        let wake = ready.clone();
+        fill.wake_with(Box::new(move || wake.signal()));
+        Filling {
+            fill,
+            gate: Arc::new(gate::Gate::new(max_in_flight, byte_budget, ready.clone())),
+            max_rows: crate::worker::deploy::TICK_MAX_ROWS,
+            max_bytes: depth.batch_bytes,
+        }
+    });
+    let gate = fill.as_ref().map(|f| f.gate.clone());
     let lane = Arc::new(Lane {
         fill,
         ..Lane::new(
@@ -543,8 +564,10 @@ pub fn lane(
             reports,
         )
     });
-    let mut reader = Reader::new(id, source, depth.lane + MAX_IN_FLIGHT, metrics)
-        .with_byte_budget(depth.lane * depth.batch_bytes + depth.ack);
+    let mut reader = Reader::new(id, source, max_in_flight, metrics).with_byte_budget(byte_budget);
+    if let Some(gate) = gate {
+        reader = reader.with_gate(gate);
+    }
     if let Some(name) = name {
         reader = reader.named(name);
     }
@@ -569,8 +592,6 @@ pub struct Transform {
     pub lanes: Vec<Arc<Lane>>,
     /// Where the next scan starts, so one busy lane does not always win.
     next_lane: usize,
-    /// Which lane's source this thread fills next when it has no batch, so every source is filled in turn.
-    next_fill: usize,
     /// Signaled by every lane above. What this thread waits on when none of them had work.
     ready: Arc<Ready>,
     /// Refused rows a DLQ's queue had no room for yet. The refusing destination's acknowledgment waits with them.

@@ -257,7 +257,7 @@ fn run_reader_loop(
     let deadline = stop.drain_by().unwrap_or_else(Instant::now);
     let mut handing = true;
     while Instant::now() < deadline {
-        handing = handing && reader.source.stop_taking();
+        handing = handing && reader.stop_taking();
         if handing {
             let _ = reader.step(&lane.batches, &acks, TICK_MAX_ROWS, batch_bytes, TICK_TIMEOUT);
         }
@@ -581,7 +581,8 @@ pub(crate) fn deploy(
         sources: source_bank
             .clone()
             .unwrap_or_else(|| MemoryBank::new(reserves + crate::io::receiver::INBOX_BYTES)),
-        kafka: Arc::default(),
+        // Each Kafka source has a fill queue for each transform thread that fills its batches.
+        kafka: Arc::new(crate::io::kafka::Clients::with_fill_queues(thread_limit)),
     };
     let depth = lane_depth(thread_limit, system.topology.sources.len());
     let mut readers = Vec::new();

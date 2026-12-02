@@ -451,6 +451,90 @@ fn a_batch_in_flight_at_shutdown_is_still_committed() {
     );
 }
 
+/// A source whose batches transform fills is polled by nobody: its reader serves it, transform fills and runs each
+/// batch, and the reader commits it once the destination acknowledges it.
+#[test]
+fn a_filled_batch_runs_on_transform_and_commits_after_the_destination_acknowledges() {
+    let src = FakeSource::filling((0..4).map(record));
+    let dest = AsyncDestination::new();
+    let mut w = worker(&src, &dest);
+    let short = Duration::from_millis(10);
+
+    assert!(
+        matches!(w.poll(100, usize::MAX, short).unwrap(), Polled::Idle),
+        "the reader polls nothing"
+    );
+    assert_eq!(src.serves(), 1, "the reader serves the source");
+    let mut ran = 0;
+    for _ in 0..4 {
+        ran += w.transform().step(Duration::ZERO).unwrap();
+    }
+    assert_eq!(ran, 4, "transform fills every record");
+    until("the batches to reach the destination", || {
+        dest.sent() == 4 && dest.outstanding().len() == 4
+    });
+    w.apply_reports();
+    assert_eq!(w.reader().commits.depth(), 4, "the reader tracks each filled batch");
+    assert!(
+        src.committed().is_empty(),
+        "nothing commits before the destination answers"
+    );
+
+    for batch in dest.outstanding() {
+        dest.complete(batch);
+    }
+    w.settle().unwrap();
+    let tp = TopicPartition::new("t".into(), 0);
+    assert_eq!(src.committed().last().map(|m| m[&tp]), Some(3));
+}
+
+/// Transform fills no more than the reader's depth allows, and each batch the reader retires gives one more fill its
+/// room.
+#[test]
+fn fills_stop_at_the_readers_depth_until_a_batch_retires() {
+    let src = FakeSource::filling((0..8).map(record));
+    let dest = AsyncDestination::new();
+    let mut w = worker(&src, &dest);
+
+    // The driver's batches hold one record, and its reader takes `MAX_IN_FLIGHT` batches and one more past it.
+    for _ in 0..=smeltr::runtime::MAX_IN_FLIGHT {
+        assert_eq!(w.transform().step(Duration::ZERO).unwrap(), 1);
+    }
+    assert_eq!(
+        w.transform().step(Duration::ZERO).unwrap(),
+        0,
+        "the depth stops the next fill"
+    );
+
+    until("the batches to reach the destination", || {
+        dest.outstanding().len() == smeltr::runtime::MAX_IN_FLIGHT + 1
+    });
+    dest.complete(dest.outstanding()[0]);
+    w.settle_until("the first batch to retire", |r| {
+        r.commits.depth() == smeltr::runtime::MAX_IN_FLIGHT
+    })
+    .unwrap();
+    assert_eq!(
+        w.transform().step(Duration::ZERO).unwrap(),
+        1,
+        "a retired batch frees one fill"
+    );
+    assert_eq!(w.transform().step(Duration::ZERO).unwrap(), 0);
+}
+
+/// A serve that fails is a failed poll: the step says so, and the next serves again.
+#[test]
+fn a_failed_serve_fails_the_readers_step() {
+    let src = FakeSource::filling((0..1).map(record));
+    let dest = AsyncDestination::new();
+    let mut w = worker(&src, &dest);
+    src.fail_serves(1);
+    let short = Duration::from_millis(10);
+    assert!(w.poll(100, usize::MAX, short).is_err());
+    assert!(matches!(w.poll(100, usize::MAX, short).unwrap(), Polled::Idle));
+    assert_eq!(src.serves(), 2);
+}
+
 /// A record big enough that two do not fit in the handoff together.
 fn big_record(offset: i64) -> SourceRecord {
     let mut raw = br#"{"a":""#.to_vec();

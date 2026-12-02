@@ -8,8 +8,9 @@ use crate::metrics::MetricsHandle;
 use crate::runtime::commit::CommitTracker;
 use crate::runtime::handoff::{Acks, BlockCause, Handed, Handoff, Report};
 
+use super::gate::Gate;
 use super::refusals::{RefusalRing, truncate};
-use super::{MEMBERSHIP_AFTER, Polled, Reader, TRACKED_BYTES};
+use super::{MEMBERSHIP_AFTER, Polled, Reader};
 
 impl Reader {
     /// The reader for one source, which polls it, tracks each batch and commits what is done.
@@ -47,7 +48,24 @@ impl Reader {
             subject: source_label,
             refusals: Arc::new(RefusalRing::default()),
             wants_headers: Box::new(|| false),
+            gate: None,
         }
+    }
+
+    /// Transform threads fill this source's batches, each after taking room at `gate`: the reader polls nothing, and
+    /// gives the gate back the room of each batch it retires.
+    pub(crate) fn with_gate(mut self, gate: Arc<Gate>) -> Reader {
+        self.gate = Some(gate);
+        self
+    }
+
+    /// Its deployment is stopping: the source takes nothing more from outside, and no transform thread fills from it.
+    /// Answers whether the source still holds what it took and must hand over (`Source::stop_taking`).
+    pub(crate) fn stop_taking(&mut self) -> bool {
+        if let Some(gate) = &self.gate {
+            gate.close();
+        }
+        self.source.stop_taking()
     }
 
     /// Share `refusals` with the rest of this deployment, in place of the private ring `new` gave it -- one
@@ -70,14 +88,12 @@ impl Reader {
         self
     }
 
-    /// Whether the outstanding batches stop the reader: past `max_in_flight` of them, and past the byte budget in what
-    /// they read or in what tracking them costs ([`TRACKED_BYTES`]). The done batches whose reads the source still
-    /// holds, waiting to commit behind an earlier one, count as outstanding. Otherwise, behind a batch that never
-    /// finishes, what the source holds would grow without bound.
+    /// Whether the outstanding batches stop the reader ([`super::gate::over_depth`]). The done batches whose reads the
+    /// source still holds, waiting to commit behind an earlier one, count as outstanding. Otherwise, behind a batch
+    /// that never finishes, what the source holds would grow without bound.
     pub fn over_depth(&self) -> bool {
         let depth = self.commits.depth() + self.source.waiting();
-        let budget = self.byte_budget;
-        depth > self.max_in_flight && (self.commits.bytes() >= budget || depth * TRACKED_BYTES >= budget)
+        super::gate::over_depth(depth, self.commits.bytes(), self.max_in_flight, self.byte_budget)
     }
 
     /// Have the source copy its records' headers while `wants` answers true: something reads them, or a capture
@@ -239,6 +255,9 @@ impl Reader {
         self.retire_and_commit()?;
         // Before the wait below, so a reader parked at its depth reports the depth it is parked at.
         self.report_in_flight();
+        if self.gate.is_some() {
+            return self.serve(acks, timeout);
+        }
         if self.over_depth() {
             self.apply(acks.wait(timeout));
             self.retire_and_commit()?;
@@ -322,6 +341,22 @@ impl Reader {
         }
     }
 
+    /// The turn of a reader whose source transform threads fill: serve the source (`Source::serve`), then wait up to
+    /// `timeout` for a report and act on it.
+    fn serve(&mut self, acks: &Acks, timeout: Duration) -> Result<Polled, IoError> {
+        self.source.keep_headers((self.wants_headers)());
+        match self.source.serve() {
+            Ok(()) => self.poll_landed(),
+            Err(e) => {
+                self.poll_failed(&e);
+                return Err(e);
+            }
+        }
+        self.apply(acks.wait(timeout));
+        self.retire_and_commit()?;
+        Ok(Polled::Idle)
+    }
+
     /// Hand every done batch back to its source, which commits what they read by its own rule.
     ///
     /// A refused commit is reported, never propagated: propagating it reaches the destination-block path, which answers
@@ -329,7 +364,19 @@ impl Reader {
     /// can refuse commits in order, so its next commit covers what this one would have; a dead broker surfaces through
     /// `poll_batch`.
     pub fn retire_and_commit(&mut self) -> Result<(), IoError> {
+        let before = self.commits.bytes();
         let done = self.commits.retire();
+        if let Some(gate) = &self.gate {
+            gate.retire(done.len(), before - self.commits.bytes());
+        }
+        let result = self.commit(&done);
+        if let Some(gate) = &self.gate {
+            gate.set_waiting(self.source.waiting());
+        }
+        result
+    }
+
+    fn commit(&mut self, done: &[crate::io::BatchId]) -> Result<(), IoError> {
         if done.is_empty() {
             return Ok(());
         }
@@ -340,7 +387,7 @@ impl Reader {
             batches = done.len(),
             "every destination is done with these batches, so the source commits them"
         );
-        if let Err(e) = self.source.commit(&done) {
+        if let Err(e) = self.source.commit(done) {
             self.metrics
                 .incr("smeltr_commits_dropped_total", &[("source", source_label.as_str())], 1);
             if !self.commit_failing {
@@ -428,6 +475,9 @@ impl Reader {
     pub fn apply(&mut self, reports: Vec<Report>) {
         for r in reports {
             match r {
+                Report::Filled { batch, rows, bytes } => self.filled(batch, rows, bytes),
+                // The wake was the point: the reader serves its source on every turn.
+                Report::Serve => {}
                 Report::Unit { batch } => self.commits.unit(batch),
                 Report::Acked { batch } => self.commits.acknowledge(batch),
                 Report::Finished { batch } => self.commits.finish(batch),
@@ -437,6 +487,22 @@ impl Reader {
                 Report::Release => self.release_if_idle(),
             }
         }
+    }
+
+    /// A transform thread filled `batch` from the source: tracked and counted as a poll of it is.
+    fn filled(&mut self, batch: crate::io::BatchId, rows: usize, bytes: usize) {
+        self.commits.track(batch, bytes);
+        let source_label = self.source_id.to_string();
+        self.metrics.incr(
+            "smeltr_rows_polled_total",
+            &[("source", source_label.as_str())],
+            rows as u64,
+        );
+        self.metrics.incr(
+            "smeltr_bytes_polled_total",
+            &[("source", source_label.as_str())],
+            bytes as u64,
+        );
     }
 
     /// Block the source and say so, once per transition. `why` names the cause and the fix, and is kept as
@@ -905,5 +971,43 @@ mod tests {
         let finished = finished(&registry);
         assert!(matches!(finished.value, crate::metrics::MetricValue::Counter(6)));
         assert!(finished.key.labels.iter().any(|(k, v)| &**k == "source" && &**v == "7"));
+    }
+
+    /// A filled batch is tracked and counted as a polled one is, and retiring it gives its room back at the gate.
+    #[test]
+    fn a_filled_batch_is_tracked_and_its_retire_gives_its_room_back() {
+        let registry = Arc::new(crate::metrics::Metrics::new());
+        let gate = Arc::new(Gate::new(0, 0, Arc::new(crate::runtime::handoff::Ready::new())));
+        let mut reader = bare_reader(MetricsHandle::new(registry.clone(), "reader-7")).with_gate(gate.clone());
+        assert!(gate.take());
+        gate.filled(10);
+        reader.apply(vec![Report::Filled {
+            batch: 1,
+            rows: 2,
+            bytes: 10,
+        }]);
+        assert_eq!((reader.commits.depth(), reader.commits.bytes()), (1, 10));
+        let polled = registry
+            .snapshot()
+            .into_iter()
+            .find(|s| s.key.name == "smeltr_rows_polled_total")
+            .expect("rows polled");
+        assert!(matches!(polled.value, crate::metrics::MetricValue::Counter(2)));
+        assert!(!gate.take(), "the batch holds the gate's only room");
+
+        reader.apply(vec![Report::Finished { batch: 1 }]);
+        reader.retire_and_commit().unwrap();
+        assert!(reader.commits.is_empty());
+        assert!(gate.take(), "the retire gave the room back");
+    }
+
+    /// Once its deployment stops, no transform thread fills from the source.
+    #[test]
+    fn a_stopping_reader_closes_its_gate() {
+        let gate = Arc::new(Gate::new(10, 0, Arc::new(crate::runtime::handoff::Ready::new())));
+        let metrics = MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "reader-7");
+        let mut reader = bare_reader(metrics).with_gate(gate.clone());
+        assert!(!reader.stop_taking(), "the source holds nothing to hand over");
+        assert!(!gate.take());
     }
 }

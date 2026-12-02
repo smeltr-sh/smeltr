@@ -110,14 +110,12 @@ fn one_client(a: &SourceConfig, b: &SourceConfig) -> bool {
 /// of its own: what it reads goes straight to its lane.
 fn source_part(source: &SourceConfig) -> Option<Part> {
     match &source.kind {
-        // Its inbox, full once it passes half a fetch, so the batch that crosses it, as large as half a fetch, can
-        // take it to a whole fetch.
-        SourceKind::Kafka(k) => Some(Part::source(source, "inbox", k.fetch_bytes)),
         // The objects fetched ahead of the one being read, in a bank of their own.
         SourceKind::Objects(_) => Some(Part::source(source, "fetches", crate::io::object_source::ROOM as usize)),
         // What the rest hold is their memory account: its reserve here, and what it borrows of the sources' bank.
         SourceKind::Receiver(_) | SourceKind::Api(_) | SourceKind::Sql(_) => None,
-        SourceKind::Metrics(_) | SourceKind::Logs(_) => None,
+        // What a Kafka source holds is its queue in its client (`source_parts`).
+        SourceKind::Kafka(_) | SourceKind::Metrics(_) | SourceKind::Logs(_) => None,
     }
 }
 
@@ -391,9 +389,9 @@ struct FetchClaims {
     floor: u64,
 }
 
-/// Each Kafka source's claim on its `fetchBytes`. A source holds all of it in its inbox and half of it in its queue;
-/// the first source of each client holds that client's fetches in flight too: half of its `fetchBytes` more, beyond
-/// the client's floor. Equal weights get equal sizes, so the sources of one client are sized alike and still share it.
+/// Each Kafka source's claim on its `fetchBytes`. A source holds half of it in its queue; the first source of each
+/// client holds that client's fetches in flight too: half of its `fetchBytes` more, beyond the client's floor. Equal
+/// weights get equal sizes, so the sources of one client are sized alike and still share it.
 fn fetch_claims<'a>(sources: impl IntoIterator<Item = &'a SourceConfig>) -> FetchClaims {
     let mut clients: Vec<&SourceConfig> = Vec::new();
     let mut floor = 0;
@@ -410,7 +408,7 @@ fn fetch_claims<'a>(sources: impl IntoIterator<Item = &'a SourceConfig>) -> Fetc
             };
             Claim {
                 weight: 2,
-                halves: 3 + client,
+                halves: 1 + client,
                 least: FetchBytes::MIN,
                 most: FetchBytes::MAX,
             }
@@ -591,13 +589,13 @@ mod tests {
         topology.destinations.iter().map(|d| d.id).collect()
     }
 
-    /// What the bundle fixes: the process, the source's client and inbox, and the stated buffer.
+    /// What the bundle fixes: the process, the source's client, and the stated buffer.
     fn fixed() -> usize {
         let SourceKind::Kafka(k) = &bundle().sources[0].kind else {
             panic!("a Kafka source")
         };
         let client = crate::io::kafka::ClientSizing::of(k);
-        2 * BASELINE_BYTES + 64 * MIB + client.queue() + client.in_flight() + 8 * MIB
+        2 * BASELINE_BYTES + client.queue() + client.in_flight() + 8 * MIB
     }
 
     #[test]
@@ -698,7 +696,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unset_fetch_queue_takes_a_share_held_in_its_inbox_and_its_client() {
+    fn an_unset_fetch_queue_takes_a_share_held_in_its_client() {
         let mut topology = crate::config_file::load_str(
             r#"{
               "version": 1,
@@ -721,15 +719,14 @@ mod tests {
         let SourceKind::Kafka(k) = &topology.sources[0].kind else {
             panic!("a Kafka source")
         };
-        // `fetchBytes` is held twice: once in the source's inbox and once in its client's queue and fetches in flight,
-        // beyond the least request the client asks of each broker; the egress bank once; the columnar budget as much
-        // as both together.
+        // `fetchBytes` is held once, in its client's queue and fetches in flight, beyond the least request the client
+        // asks of each broker; the egress bank once; the columnar budget as much as both together.
         assert_eq!(fitted.columnar, left / 2);
-        assert_eq!(k.fetch_bytes, left / 6);
-        assert_eq!(fitted.egress, left / 6);
+        assert_eq!(k.fetch_bytes, left / 4);
+        assert_eq!(fitted.egress, left / 4);
     }
 
-    /// Kafka sources that share a client hold its fetches in flight once, each with an inbox and a queue of its own; one
+    /// Kafka sources that share a client hold its fetches in flight once, each with a queue of its own; one
     /// in another group holds a client of its own. Sized to memory, the sources of one client are sized alike, so they
     /// still share it.
     #[test]
@@ -753,12 +750,9 @@ mod tests {
         assert_eq!(
             names,
             [
-                "source \"a\" inbox",
                 "source \"a\" kafka queue",
                 "source \"a\" kafka client",
-                "source \"b\" inbox",
                 "source \"b\" kafka queue",
-                "source \"c\" inbox",
                 "source \"c\" kafka queue",
                 "source \"c\" kafka client",
             ]

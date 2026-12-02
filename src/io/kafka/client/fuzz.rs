@@ -488,8 +488,8 @@ fn check_config(seed: u64, cov: &mut Coverage) -> Result<(), String> {
                 fetch_bytes,
                 ..g.expect.clone()
             };
-            let _ = client_config(&config, None, &Default::default());
-            let _ = Slot::new(&config, 0);
+            let _ = client_config(&config, None, &Default::default(), 1);
+            let _ = Slot::new(&config, 0, 1);
         }
     }
 
@@ -565,7 +565,7 @@ fn check_config(seed: u64, cov: &mut Coverage) -> Result<(), String> {
             return Err(format!("{:?} loads as\n{k:?}\nnot\n{e:?}\n{}", g.id, shown()));
         }
         if k.service == KafkaService::Kafka
-            && let Err(e) = client_config(k, loaded.tls.as_ref(), &Default::default())
+            && let Err(e) = client_config(k, loaded.tls.as_ref(), &Default::default(), 1)
         {
             return Err(format!("{:?} loads and its client cannot be configured: {e}", g.id));
         }
@@ -829,7 +829,7 @@ impl World {
                 }
             },
             None => {
-                let slot = Arc::new(Slot::new(&config, self.seq));
+                let slot = Arc::new(Slot::new(&config, self.seq, 1));
                 self.seq += 1;
                 routes.attach(&slot);
                 slot
@@ -864,7 +864,7 @@ impl World {
 
     /// `attach` for a configuration that loaded, on bare routes.
     fn attach_bare(&mut self, n: usize, config: &KafkaSourceConfig) -> Result<(), String> {
-        let slot = Arc::new(Slot::new(config, self.seq));
+        let slot = Arc::new(Slot::new(config, self.seq, 1));
         self.seq += 1;
         self.nodes[n].routes.attach(&slot);
         self.sources.push(Source {
