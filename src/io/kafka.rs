@@ -960,7 +960,8 @@ impl Source for KafkaSource {
         'poll: loop {
             // The reader fills its inbox with everything librdkafka holds before it takes, so a batch is a fetch's
             // records together rather than its first few, and a source no transform thread has time for still reads.
-            // Filled before the rebalances below, which a fill elsewhere may have met while this one held no lock.
+            // Rebalances are checked after the reader's own fill: another thread's fill may meet a revoke while the
+            // reader holds no lock, and the reader must see it before taking records.
             drop(state);
             let filled = self.client.routes.fill(&slot);
             state = slot.lock();
