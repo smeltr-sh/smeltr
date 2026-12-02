@@ -890,7 +890,6 @@ mod tests {
                 source: LookupSourceDto::Csv {
                     path: "lookups/geo.csv".to_string(),
                     delimiter: delimiter.to_string(),
-                    headers: vec![],
                 },
             }],
             ..empty_file_config()
@@ -992,7 +991,6 @@ mod tests {
                 source: LookupSourceDto::Csv {
                     path: "lookups/geo.csv".to_string(),
                     delimiter: ",".to_string(),
-                    headers: vec![],
                 },
             }],
             ..empty_file_config()

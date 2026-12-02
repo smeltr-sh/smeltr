@@ -693,9 +693,6 @@ struct Upload {
     /// The path a lookup table should name, relative to the bundle it is declared in.
     #[serde(skip_serializing_if = "Option::is_none")]
     path: Option<String>,
-    /// The header row of a CSV; `None` for an MMDB.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    headers: Option<Vec<String>>,
     /// The commit the file landed in, so the editor saving a table that names it works from the same base.
     #[serde(skip_serializing_if = "Option::is_none")]
     commit: Option<String>,
@@ -763,8 +760,8 @@ async fn upload_lookup(
     saved
 }
 
-/// Name an upload in the store and commit its pointer into the lookup directory `writing` names. A CSV's headers are
-/// read with `delimiter`. Blocking.
+/// Name an upload in the store and commit its pointer into the lookup directory `writing` names. A CSV is read with
+/// `delimiter`. Blocking.
 fn save_lookup_file(
     writing: &config_api::Writing,
     filename: &str,
@@ -790,7 +787,6 @@ fn save_lookup_file(
     ) {
         Ok(commit) => Envelope::ok(Upload {
             path: Some(stored.path),
-            headers: stored.headers,
             commit: Some(commit),
         }),
         Err(e) => {
@@ -2264,6 +2260,7 @@ async fn run_leader() {
         .route("/api/preview/format", post(format))
         .route("/api/areas/:area/lookups/file", get(config_api::get_lookup_file))
         .route("/api/areas/:area/lookups/mmdb", get(config_api::get_lookup_mmdb))
+        .route("/api/areas/:area/lookups/columns", get(config_api::get_lookup_columns))
         // GET/POST `/api/worker-groups` and PUT `/api/worker-groups/:id/hue` are on `stateful_routes` instead:
         // both need `State<AppState>`, which only that router carries.
         .route(
@@ -3274,12 +3271,7 @@ mod tests {
         let data = std::env::temp_dir().join(format!("smeltr-upload-pointer-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
         let first = upload(&data, b"ip,host\n10.0.0.1,web\n", b',');
-        assert_eq!(
-            first.headers,
-            Some(vec!["ip".to_string(), "host".to_string()]),
-            "{:?}",
-            first.errors
-        );
+        assert!(first.errors.is_empty(), "{:?}", first.errors);
         let path = first.path.clone().unwrap();
         assert_eq!(
             upload(&data, b"ip,host\n10.0.0.1,web\n", b',').path.as_ref(),
@@ -3302,15 +3294,6 @@ mod tests {
         };
         assert!(file.pointer().unwrap().is_some(), "the commit holds a pointer");
         assert_eq!(&file.map().unwrap()[..], b"ip,host\n10.0.0.1,web\n");
-        std::fs::remove_dir_all(&data).ok();
-    }
-
-    #[test]
-    fn an_upload_reads_its_headers_with_the_delimiter_it_names() {
-        let data = std::env::temp_dir().join(format!("smeltr-upload-delimiter-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&data);
-        let r = upload(&data, b"ip;host\n10.0.0.1;web\n", b';');
-        assert_eq!(r.body.headers.expect("headers"), ["ip", "host"]);
         std::fs::remove_dir_all(&data).ok();
     }
 
@@ -3405,7 +3388,6 @@ mod tests {
                 source: LookupSourceDto::Csv {
                     path: "lookups/geo.csv".to_string(),
                     delimiter: ",".to_string(),
-                    headers: vec![],
                 },
             }],
             pipelines: vec![PipelineDto {

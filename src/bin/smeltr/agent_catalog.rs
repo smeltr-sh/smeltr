@@ -113,7 +113,7 @@ pub const CATALOG: &[Route] = &[
         method: "PUT",
         path: "/api/areas/:area/lookups",
         what: "Replace the area's lookup tables on a branch; a CSV table may carry its file's new text. Query: branch.",
-        body: "({ id, type: 'csv', path, delimiter, headers? } | { id, type: 'inline', headers, rows } | { id, type: 'mmdb', path }) & { contents?: string }[]",
+        body: "({ id, type: 'csv', path, delimiter } | { id, type: 'inline', headers, rows } | { id, type: 'mmdb', path }) & { contents?: string }[]",
     },
     Route {
         method: "PUT",
@@ -398,6 +398,12 @@ pub const CATALOG: &[Route] = &[
         method: "GET",
         path: "/api/areas/:area/lookups/mmdb",
         what: "What an MMDB lookup file says about itself, and the record for ip when given. Query: branch, path, ip, at.",
+        body: "",
+    },
+    Route {
+        method: "GET",
+        path: "/api/areas/:area/lookups/columns",
+        what: "The columns a lookup step can read from a lookup file: a CSV's header row, or the paths an MMDB file's records give a value at. Query: branch, path, type (csv | mmdb), delimiter (csv, default ','), at.",
         body: "",
     },
     // -- tests --

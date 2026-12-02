@@ -79,7 +79,12 @@
   import StepGlyph from './StepGlyph.svelte';
   import StateMark from './StateMark.svelte';
   import Ticked from './Ticked.svelte';
-  import type { GrokPatternDto, LookupTableDto, PreviewResult } from './api';
+  import {
+    getLookupColumns,
+    type GrokPatternDto,
+    type LookupTableDto,
+    type PreviewResult,
+  } from './api';
   import { sharedGrokSuggestions } from './grokPatterns';
   import { unfinishedRows } from './unfinished.svelte';
   import { editable } from './access';
@@ -219,14 +224,29 @@
 
   // -- lookup: column pickers ----------------------------------------------
   //
-  // A step picks a shared table by id. A csv/inline table's `headers` feed
-  // the column pickers; an mmdb table, or an unknown one, gets free text.
+  // A step picks a shared table by id. An inline table's headers are its
+  // columns; a file's are read from the file once the step names it. Until
+  // they are read, and for an unknown table, a column is typed.
   function tableOf(tableId: string): LookupTableDto | undefined {
     return lookupTables.find((t) => t.id === tableId);
   }
+
+  /** The columns read from a table's file, and the table they were read for: null where they could not be. */
+  let fileColumns: { table: LookupTableDto; columns: string[] | null } | null = $state(null);
+  $effect(() => {
+    if (step.type !== 'lookup') return;
+    const t = tableOf(step.table);
+    if (!t || t.type === 'inline' || !t.path || fileColumns?.table === t) return;
+    getLookupColumns(t).then(
+      (r) => (fileColumns = { table: t, columns: r.ok ? (r.columns ?? []) : null }),
+      () => (fileColumns = { table: t, columns: null }),
+    );
+  });
+
   function knownColumns(tableId: string): string[] | null {
     const t = tableOf(tableId);
-    return t && t.type !== 'mmdb' ? t.headers : null;
+    if (t?.type === 'inline') return t.headers;
+    return t && fileColumns?.table === t ? fileColumns.columns : null;
   }
 
   /** The table's columns with the key column first, so its row can be told apart. */
@@ -1368,7 +1388,7 @@
               {/if}
             {/if}
 
-            {#if columns}
+            {#if columns && !isMmdb}
               <div class="rows">
                 <div class="rows-label">
                   <span class="field-name"
@@ -1449,12 +1469,29 @@
                 </div>
                 {#each step.outputs as o, i}
                   <div class="row-pair">
-                    <input
-                      disabled={readOnly}
-                      type="text"
-                      placeholder={isMmdb ? 'country.iso_code' : 'column name'}
-                      bind:value={step.outputs[i].source}
-                    />
+                    {#if columns}
+                      <select
+                        disabled={readOnly}
+                        aria-label="path"
+                        class:field-error={o.source !== '' && !columns.includes(o.source)}
+                        bind:value={step.outputs[i].source}
+                      >
+                        <option value="">(choose a path)</option>
+                        {#if o.source !== '' && !columns.includes(o.source)}
+                          <option value={o.source}>{o.source} (not in this file!)</option>
+                        {/if}
+                        {#each columns as p (p)}
+                          <option value={p}>{p}</option>
+                        {/each}
+                      </select>
+                    {:else}
+                      <input
+                        disabled={readOnly}
+                        type="text"
+                        placeholder={isMmdb ? 'country.iso_code' : 'column name'}
+                        bind:value={step.outputs[i].source}
+                      />
+                    {/if}
                     <span class="eq">→︎</span>
                     <Locked>
                       <ValidatedField

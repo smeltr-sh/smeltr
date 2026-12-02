@@ -2374,9 +2374,6 @@ pub enum LookupSourceDto {
         path: String,
         /// One ASCII character, as a 1-character string.
         delimiter: String,
-        /// The file's column names, a GUI hint. The compiler reads the file.
-        #[serde(default)]
-        headers: Vec<String>,
     },
     Inline {
         headers: Vec<String>,

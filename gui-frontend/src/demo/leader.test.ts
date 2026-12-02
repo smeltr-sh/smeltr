@@ -214,6 +214,28 @@ describe('DemoLeader', () => {
     expect((none.body as { tests: unknown[] }).tests).toEqual([]);
   });
 
+  it("reads a CSV table's columns from the header row of the file the recording read", async () => {
+    const r = recording();
+    r.answers['/api/areas/network/lookups/file?branch=main&path=lookups%2Fsites.csv'] = config({
+      text: 'cidr;site\n10.0.0.0/8;hq\n',
+    });
+    const leader = demoLeader(r, () => RECORDED);
+    const read = await leader.answer(
+      'GET',
+      at(
+        '/api/areas/network/lookups/columns?branch=mine&path=lookups%2Fsites.csv&type=csv&delimiter=%3B',
+      ),
+      null,
+    );
+    expect((read.body as { columns: string[] }).columns).toEqual(['cidr', 'site']);
+    const missing = await leader.answer(
+      'GET',
+      at('/api/areas/network/lookups/columns?branch=main&path=lookups%2Fnone.csv&type=csv'),
+      null,
+    );
+    expect((missing.body as { ok: boolean }).ok).toBe(false);
+  });
+
   it('asks the service for the schema releases it carries', async () => {
     const asked: string[] = [];
     vi.stubGlobal('fetch', async (url: string) => {

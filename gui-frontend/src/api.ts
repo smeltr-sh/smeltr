@@ -1152,9 +1152,8 @@ export interface PipelineDto {
   produces?: string[];
 }
 
-/** A shared lookup table, referenced by id from any `lookup` step. `headers`
- * on `csv` is a GUI-only hint for the column pickers; the compiler reads
- * the file itself.
+/** A shared lookup table, referenced by id from any `lookup` step. A file's
+ * columns are read from the file itself (`getLookupColumns`).
  *
  * `path` is relative to the bundle declaring the table (`lookups/<name>`,
  * which is what the upload hands back), so the same commit resolves on the
@@ -1166,9 +1165,8 @@ export type LookupTableDto =
       type: 'csv';
       path: string;
       delimiter: string;
-      headers: string[];
-      /** Edited rows, as the file's whole text: Save writes it as a new file and sets `path` and
-       * `headers` from it. Sent only for a table whose rows were edited. */
+      /** Edited rows, as the file's whole text: Save writes it as a new file and sets `path` to
+       * it. Sent only for a table whose rows were edited. */
       contents?: string;
     }
   | { id: string; type: 'inline'; headers: string[]; rows: string[][] }
@@ -1799,12 +1797,10 @@ export interface UploadLookupResult {
   errors: ApiError[];
   /** The path a lookup table should name, relative to its bundle. */
   path?: string;
-  /** The header row of a CSV; absent for an MMDB. */
-  headers?: string[];
   commit?: string;
 }
 
-/** `delimiter` is a CSV table's own, which the leader splits the header row on. `base` is the
+/** `delimiter` is a CSV table's own, which the leader reads the file with. `base` is the
  * commit the caller read, as `putLookupTables` takes it. */
 export function uploadLookupFile(
   file: File,
@@ -1851,6 +1847,23 @@ export interface LookupMmdbResult {
   networks: number;
   record?: unknown;
   commit?: string;
+}
+
+export interface LookupColumnsResult {
+  ok: boolean;
+  errors: ApiError[];
+  columns?: string[];
+  commit?: string;
+}
+
+/** The columns a lookup step can read from a table's file: a CSV's header row, or every path an
+ * MMDB file's records give a value at. */
+export function getLookupColumns(
+  table: Extract<LookupTableDto, { type: 'csv' | 'mmdb' }>,
+): Promise<LookupColumnsResult> {
+  const q = new URLSearchParams({ path: table.path, type: table.type });
+  if (table.type === 'csv') q.set('delimiter', table.delimiter);
+  return configJson(inArea(`/lookups/columns?${q}`), undefined, { adopt: false, weight: 'quiet' });
 }
 
 export function getLookupMmdb(path: string, ip?: string): Promise<LookupMmdbResult> {

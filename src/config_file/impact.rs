@@ -537,7 +537,6 @@ mod tests {
             source: LookupSourceDto::Csv {
                 path: "lookups/geo.csv".to_string(),
                 delimiter: delimiter.to_string(),
-                headers: vec![],
             },
         };
         let with = |steps: Vec<StepDto>, delimiter: &str| FileConfig {
@@ -731,7 +730,6 @@ mod tests {
             source: LookupSourceDto::Csv {
                 path: "lookups/geo.csv".to_string(),
                 delimiter: delimiter.to_string(),
-                headers: vec![],
             },
         };
         let with = |t: LookupTableDto| FileConfig {

@@ -19,6 +19,7 @@ import type {
   SampleRecordDto,
 } from '../api';
 import { heldTable } from '../capture';
+import { parseCsv } from '../lookups';
 import { CHANGED_EVENT } from './guide';
 import { bareError } from '../errors.svelte';
 import { SERIES_PART } from './parts';
@@ -695,6 +696,22 @@ export class DemoLeader {
     return ok({ findings });
   }
 
+  /** A CSV table's columns, as the leader reads them: the header row of the file the recording read. */
+  private async csvColumns(url: URL): Promise<Answer> {
+    const file = new URL(url);
+    file.pathname = file.pathname.replace(/\/columns$/, '/file');
+    file.search = '';
+    for (const key of ['branch', 'path']) {
+      const value = url.searchParams.get(key);
+      if (value !== null) file.searchParams.set(key, value);
+    }
+    const read = await this.nearest(file);
+    const text = (read.body as { text?: unknown }).text;
+    if (typeof text !== 'string') return read;
+    const [columns = []] = parseCsv(text, url.searchParams.get('delimiter') ?? ',');
+    return ok({ columns });
+  }
+
   /** The leader's answer to `method url`, with `body` as sent. */
   async answer(method: string, url: URL, body: string | null): Promise<Answer> {
     const path = url.pathname;
@@ -775,6 +792,7 @@ export class DemoLeader {
           body: { ...(missing.body as object), sample: null, commit: branch.commit },
         };
       }
+      if (within === '/lookups/columns' && q.get('type') === 'csv') return this.csvColumns(url);
       if (path === '/api/branches') return this.branches();
       if (path === '/api/preview/schema-standards') return this.ask('/schemas/standards', {});
       if (within === '/tests' && branch) return this.tests(branch, scope, []);

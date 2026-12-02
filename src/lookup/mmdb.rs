@@ -4,12 +4,12 @@
 //! inherent here rather than something this engine has to do), with a record structure that's arbitrarily nested and
 //! varies by vendor/edition (GeoLite2-City, GeoLite2-ASN, a commercial ISP database, ...).
 //!
-//! Rather than try to enumerate a database's schema up front — which would mean probing sample records, and still
-//! guessing at a database this codebase has never seen — an output's `source` is a dot-separated path a pipeline author
-//! types by hand (`"country.iso_code"`, `"city.names.en"`), the same shape MaxMind's own `mmdbinspect` tooling already
-//! prints a record as.
+//! An output's `source` is a dot-separated path into the record (`"country.iso_code"`, `"city.names.en"`), the same
+//! shape MaxMind's own `mmdbinspect` tooling prints a record as. `MmdbTable::survey` lists every path some record in
+//! the file holds a readable value at, which is what the GUI offers an author to pick from.
 
 use std::cell::RefCell;
+use std::collections::{BTreeSet, HashSet};
 use std::fmt;
 use std::net::IpAddr;
 use std::rc::Rc;
@@ -57,12 +57,117 @@ impl MmdbTable {
         self.reader.metadata()
     }
 
-    /// How many networks carry a record. An IPv4 network reachable under several IPv6 aliases counts once. This
-    /// walks the whole trie, which is seconds on a full-size database.
-    pub fn count_networks(&self) -> Result<u64, LookupError> {
+    /// How many networks carry a record, and every path a read can give a value at in some record. An IPv4 network
+    /// reachable under several IPv6 aliases counts once. This walks the whole trie and decodes each distinct record
+    /// once.
+    pub fn survey(&self) -> Result<Survey, LookupError> {
         let failed = |e: maxminddb::MaxMindDbError| LookupError(format!("couldn't walk the MMDB file: {e}"));
-        let mut networks = self.reader.networks(Default::default()).map_err(failed)?;
-        networks.try_fold(0, |count, network| network.map(|_| count + 1).map_err(failed))
+        let mut networks = 0;
+        let mut decoded = HashSet::new();
+        let mut paths = BTreeSet::new();
+        for network in self.reader.networks(Default::default()).map_err(failed)? {
+            let network = network.map_err(failed)?;
+            networks += 1;
+            if !network.offset().is_some_and(|at| decoded.insert(at)) {
+                continue;
+            }
+            // A record the decoder rejects is a miss for every output of every read, so it holds no path.
+            if let Ok(Some(LeafPaths(found))) = network.decode::<LeafPaths>() {
+                paths.extend(found.into_iter().filter(|p| !p.is_empty()));
+            }
+        }
+        Ok(Survey {
+            networks,
+            paths: paths.into_iter().collect(),
+        })
+    }
+}
+
+/// What `MmdbTable::survey` finds in a whole file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Survey {
+    pub networks: u64,
+    /// Every path `Paths::read` gives a value at in at least one record, sorted.
+    pub paths: Vec<String>,
+}
+
+/// The paths to every value in one record that `Paths::read` gives text for, relative to the record. A scalar is the
+/// empty path, itself. A list or bytes holds none, since a path cannot index a list; neither does a key with a `.` in
+/// it, which no path can name.
+struct LeafPaths(Vec<String>);
+
+impl<'de> Deserialize<'de> for LeafPaths {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<LeafPaths, D::Error> {
+        deserializer.deserialize_any(LeafPathsVisitor)
+    }
+}
+
+struct LeafPathsVisitor;
+
+impl LeafPathsVisitor {
+    fn leaf<E>(readable: bool) -> Result<LeafPaths, E> {
+        Ok(LeafPaths(if readable { vec![String::new()] } else { Vec::new() }))
+    }
+}
+
+impl<'de> Visitor<'de> for LeafPathsVisitor {
+    type Value = LeafPaths;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("an MMDB value")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<LeafPaths, A::Error> {
+        let mut paths = Vec::new();
+        while let Some(key) = map.next_key::<String>()? {
+            let LeafPaths(below) = map.next_value()?;
+            if key.contains('.') {
+                continue;
+            }
+            paths.extend(below.into_iter().map(|p| {
+                if p.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{key}.{p}")
+                }
+            }));
+        }
+        Ok(LeafPaths(paths))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<LeafPaths, A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Self::leaf(false)
+    }
+
+    fn visit_bool<E>(self, _v: bool) -> Result<LeafPaths, E> {
+        Self::leaf(true)
+    }
+
+    fn visit_i64<E>(self, _v: i64) -> Result<LeafPaths, E> {
+        Self::leaf(true)
+    }
+
+    fn visit_u64<E>(self, _v: u64) -> Result<LeafPaths, E> {
+        Self::leaf(true)
+    }
+
+    /// `NodeVisitor` gives text only for what fits a `u64`.
+    fn visit_u128<E>(self, v: u128) -> Result<LeafPaths, E> {
+        Self::leaf(u64::try_from(v).is_ok())
+    }
+
+    /// `NodeVisitor` gives text only for a finite number.
+    fn visit_f64<E>(self, v: f64) -> Result<LeafPaths, E> {
+        Self::leaf(v.is_finite())
+    }
+
+    fn visit_str<E>(self, _v: &str) -> Result<LeafPaths, E> {
+        Self::leaf(true)
+    }
+
+    fn visit_bytes<E>(self, _v: &[u8]) -> Result<LeafPaths, E> {
+        Self::leaf(false)
     }
 }
 
@@ -437,6 +542,79 @@ mod tests {
             with_latitude += usize::from(expected[4].is_some());
         }
         assert!(with_latitude > 0, "no address had a latitude, so no float was compared");
+    }
+
+    fn fixture(name: &str) -> MmdbTable {
+        MmdbTable::open(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("src/lookup/test-data")
+                .join(name),
+        )
+        .unwrap()
+    }
+
+    /// The paths a survey finds are exactly those a read gives a value at for some network's record.
+    #[test]
+    fn a_survey_finds_every_path_some_record_gives_a_value_at() {
+        let table = fixture("test-city.mmdb");
+        let survey = table.survey().unwrap();
+        let mut records = Vec::new();
+        for network in table.reader.networks(Default::default()).unwrap() {
+            records.push(network.unwrap());
+        }
+        assert_eq!(survey.networks, u64::try_from(records.len()).unwrap());
+        let read = Paths::new(survey.paths.iter().map(String::as_str));
+        let mut found = vec![false; survey.paths.len()];
+        let mut wanted = BTreeSet::new();
+        for record in &records {
+            for (i, value) in read.read(record).into_iter().enumerate() {
+                found[i] |= value.is_some();
+            }
+            let whole = record.decode::<serde_json::Value>().unwrap().unwrap();
+            scalar_paths(&whole, String::new(), &mut wanted);
+        }
+        assert!(found.iter().all(|f| *f), "a surveyed path no record gives a value at");
+        assert_eq!(survey.paths, wanted.into_iter().collect::<Vec<_>>());
+        assert!(survey.paths.contains(&"country.iso_code".to_string()));
+    }
+
+    /// Every path to a value `path_value` gives text for, in a whole record.
+    fn scalar_paths(value: &serde_json::Value, at: String, out: &mut BTreeSet<String>) {
+        match value {
+            serde_json::Value::Object(map) => {
+                for (key, below) in map {
+                    let path = if at.is_empty() {
+                        key.clone()
+                    } else {
+                        format!("{at}.{key}")
+                    };
+                    scalar_paths(below, path, out);
+                }
+            }
+            serde_json::Value::String(_) | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {
+                out.insert(at);
+            }
+            serde_json::Value::Null | serde_json::Value::Array(_) => {}
+        }
+    }
+
+    /// Of every value type the format has, a survey lists the paths a read gives text at, and no list, bytes, number
+    /// past 64 bits or number that is not finite.
+    #[test]
+    fn a_survey_lists_only_the_values_a_read_gives_text_for() {
+        let survey = fixture("every-type.mmdb").survey().unwrap();
+        let want = [
+            "bf", "bt", "e", "f32", "f64", "i", "ip", "m.k", "m.n.d", "s", "u128s", "u16", "u32", "u64", "whole",
+        ];
+        assert_eq!(survey.paths, want);
+    }
+
+    /// A record the decoder rejects holds no path, and the walk goes on past it.
+    #[test]
+    fn a_survey_skips_a_record_the_decoder_rejects() {
+        let survey = fixture("bad-double.mmdb").survey().unwrap();
+        assert!(survey.networks > 0);
+        assert_eq!(survey.paths, Vec::<String>::new());
     }
 
     #[test]

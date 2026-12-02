@@ -34,6 +34,7 @@ use smeltr::leader::envelope::{ApiError, Envelope, Refusal};
 use smeltr::leader::store::Actor;
 use smeltr::leader::tree::TreeFiles;
 use smeltr::leader::{blocking, blocking_answer, git};
+use smeltr::lookup::mmdb::{MmdbTable, Survey};
 use smeltr::plan::config::LookupFile;
 use smeltr::startup_config::leader_data_dir;
 
@@ -1509,12 +1510,7 @@ fn with_contents(
     text: String,
     naming: Naming,
 ) -> Result<git::FileEdit, Refusal> {
-    let LookupSourceDto::Csv {
-        path,
-        delimiter,
-        headers,
-    } = &mut table.source
-    else {
+    let LookupSourceDto::Csv { path, delimiter } = &mut table.source else {
         return Err(Refusal::invalid("only a csv table carries `contents`"));
     };
     let delimiter = config_file::to_byte(delimiter, "delimiter").map_err(Refusal::invalid)?;
@@ -1523,7 +1519,6 @@ fn with_contents(
     std::io::Write::write_all(&mut incoming, text.as_bytes()).map_err(stored_error)?;
     let stored = store_lookup_file(repo, prefix, &format!("{}.csv", table.id), incoming, delimiter, naming)?;
     *path = stored.path;
-    *headers = stored.headers.unwrap_or_default();
     Ok(stored.edit)
 }
 
@@ -1533,8 +1528,6 @@ pub struct StoredLookup {
     pub path: String,
     /// The pointer to commit at `path`.
     pub edit: git::FileEdit,
-    /// A CSV's header row; `None` for an MMDB.
-    pub headers: Option<Vec<String>>,
 }
 
 /// How a stored lookup file's pointer is named in the bundle.
@@ -1545,8 +1538,8 @@ pub enum Naming {
     ByContent,
 }
 
-/// Names `incoming` in `repo`'s store as the file `filename` of the bundle at `prefix`, reading a CSV's headers with
-/// `delimiter`. Blocking.
+/// Names `incoming` in `repo`'s store as the file `filename` of the bundle at `prefix`, reading a CSV with `delimiter`.
+/// Blocking.
 pub fn store_lookup_file(
     repo: &Path,
     prefix: &str,
@@ -1568,15 +1561,14 @@ pub fn store_lookup_file(
         Naming::ByContent => format!("{}-{}", &pointer.oid[..16], sanitize_filename(filename)),
     };
 
-    let headers = if unique_name.to_ascii_lowercase().ends_with(".mmdb") {
-        None
-    } else {
+    // A CSV is read whole here, so a file a table could not load is refused before anything names it.
+    if !unique_name.to_ascii_lowercase().ends_with(".mmdb") {
         let stored = smeltr::lookup::store::path_of(repo, &pointer.oid);
-        let read = smeltr::lookup::store::map(&stored)
+        smeltr::lookup::store::map(&stored)
             .map_err(|e| smeltr::lookup::LookupError(e.to_string()))
-            .and_then(|map| smeltr::lookup::csv_headers(&unique_name, &map, delimiter));
-        Some(read.map_err(|e| Refusal::invalid(format!("couldn't read it as a lookup table: {e}")))?)
-    };
+            .and_then(|map| smeltr::lookup::csv_headers(&unique_name, &map, delimiter))
+            .map_err(|e| Refusal::invalid(format!("couldn't read it as a lookup table: {e}")))?;
+    }
 
     // Relative to the bundle that will name it: the same commit is checked out at a different absolute path on the
     // leader and on every worker, so an absolute path here would resolve nowhere on a worker.
@@ -1585,7 +1577,7 @@ pub fn store_lookup_file(
         path: path.clone(),
         content: Some(pointer.text().into_bytes()),
     };
-    Ok(StoredLookup { path, edit, headers })
+    Ok(StoredLookup { path, edit })
 }
 
 /// Only characters safe in a filename everywhere; the rest become `_`.
@@ -1677,10 +1669,29 @@ pub async fn get_lookup_mmdb(
     lookup_read(area, q, mmdb_info_in).await
 }
 
-/// Network counts by the stored file's hash. A count is a walk of the whole trie, so each file is walked once per
-/// process.
-static NETWORK_COUNTS: std::sync::LazyLock<smeltr::sync::Mutex<std::collections::HashMap<String, u64>>> =
+/// Surveys by the stored file's hash. A survey walks the whole trie, so each file is walked once per process.
+static SURVEYS: std::sync::LazyLock<smeltr::sync::Mutex<std::collections::HashMap<String, Survey>>> =
     std::sync::LazyLock::new(Default::default);
+
+/// The MMDB file `q` names, opened, and its survey.
+fn surveyed_mmdb(data_dir: &Path, area: &str, q: &LookupFileQuery) -> Result<(MmdbTable, Survey), Refusal> {
+    let (file, _) = read_lookup_file_in(data_dir, area, q)?;
+    let internal = |e: String| Refusal::internal(e);
+    let oid = file
+        .pointer()
+        .map_err(|e| internal(e.to_string()))?
+        .map(|p| p.oid)
+        .unwrap_or_default();
+    let map = file.map().map_err(|e| internal(e.to_string()))?;
+    let table = MmdbTable::from_map(&q.path, map).map_err(|e| Refusal::invalid(e.to_string()))?;
+    let cached = SURVEYS.lock().get(&oid).cloned();
+    let survey = match cached {
+        Some(survey) => survey,
+        None => table.survey().map_err(|e| internal(e.to_string()))?,
+    };
+    SURVEYS.lock().insert(oid, survey.clone());
+    Ok((table, survey))
+}
 
 fn mmdb_info_in(data_dir: &Path, area: &str, q: &LookupFileQuery) -> Result<serde_json::Value, Refusal> {
     let ip: Option<std::net::IpAddr> = (q.ip.as_deref())
@@ -1690,20 +1701,8 @@ fn mmdb_info_in(data_dir: &Path, area: &str, q: &LookupFileQuery) -> Result<serd
                 .map_err(|_| Refusal::invalid(format!("{ip:?} is not an IP address")))
         })
         .transpose()?;
-    let (file, _) = read_lookup_file_in(data_dir, area, q)?;
-    let internal = |e: String| Refusal::internal(e);
-    let oid = file
-        .pointer()
-        .map_err(|e| internal(e.to_string()))?
-        .map(|p| p.oid)
-        .unwrap_or_default();
-    let map = file.map().map_err(|e| internal(e.to_string()))?;
-    let table = smeltr::lookup::mmdb::MmdbTable::from_map(&q.path, map).map_err(|e| Refusal::invalid(e.to_string()))?;
-    let cached = NETWORK_COUNTS.lock().get(&oid).copied();
-    let networks = cached
-        .map_or_else(|| table.count_networks(), Ok)
-        .map_err(|e| internal(e.to_string()))?;
-    NETWORK_COUNTS.lock().insert(oid, networks);
+    let (table, survey) = surveyed_mmdb(data_dir, area, q)?;
+    let networks = survey.networks;
     let meta = table.metadata();
     let mut info = serde_json::json!({
         "databaseType": meta.database_type,
@@ -1722,6 +1721,47 @@ fn mmdb_info_in(data_dir: &Path, area: &str, q: &LookupFileQuery) -> Result<serd
         info["record"] = record.unwrap_or_default();
     }
     Ok(info)
+}
+
+/// What a file-backed lookup table is read as.
+#[derive(serde::Deserialize, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+pub enum LookupFileKind {
+    Csv,
+    Mmdb,
+}
+
+#[derive(serde::Deserialize)]
+pub struct LookupColumnsQuery {
+    #[serde(flatten)]
+    file: LookupFileQuery,
+    #[serde(rename = "type")]
+    kind: LookupFileKind,
+    /// A CSV's delimiter, one character; a comma when absent.
+    delimiter: Option<String>,
+}
+
+/// The columns a lookup step can read from a lookup file: a CSV's header row, or every path an MMDB file's records
+/// give a value at.
+pub async fn get_lookup_columns(
+    AxPath(area): AxPath<String>,
+    Query(q): Query<LookupColumnsQuery>,
+) -> Envelope<serde_json::Value> {
+    blocking_answer(move || columns_in(&leader_data_dir(), &area, &q).into()).await
+}
+
+fn columns_in(data_dir: &Path, area: &str, q: &LookupColumnsQuery) -> Result<serde_json::Value, Refusal> {
+    let columns = match q.kind {
+        LookupFileKind::Mmdb => surveyed_mmdb(data_dir, area, &q.file)?.1.paths,
+        LookupFileKind::Csv => {
+            let delimiter =
+                config_file::to_byte(q.delimiter.as_deref().unwrap_or(","), "delimiter").map_err(Refusal::invalid)?;
+            let (file, _) = read_lookup_file_in(data_dir, area, &q.file)?;
+            let map = file.map().map_err(|e| Refusal::internal(e.to_string()))?;
+            smeltr::lookup::csv_headers(&q.file.path, &map, delimiter).map_err(|e| Refusal::invalid(e.to_string()))?
+        }
+    };
+    Ok(serde_json::json!({ "columns": columns }))
 }
 
 // -- pipelines --------------------------------------------------------------
@@ -4307,6 +4347,47 @@ mod tests {
         std::fs::remove_dir_all(&data).ok();
     }
 
+    /// A CSV's columns are its header row, read with the table's delimiter; an MMDB's are the paths its survey
+    /// finds. A file that is neither is refused with its reason.
+    #[test]
+    fn a_lookup_files_columns_are_read_from_the_file() {
+        let data = a_repo_holding(
+            "lookup-columns",
+            &[
+                ("lookups/hosts.csv", b"ip;host\n10.0.0.1;web\n"),
+                (
+                    "lookups/city.mmdb",
+                    include_bytes!("../../lookup/test-data/test-city.mmdb"),
+                ),
+            ],
+        );
+        let columns = |path: &str, kind, delimiter: Option<&str>| {
+            columns_in(
+                &data,
+                config_file::SHARED_DIR,
+                &LookupColumnsQuery {
+                    file: query(path, None),
+                    kind,
+                    delimiter: delimiter.map(str::to_string),
+                },
+            )
+        };
+        let csv = columns("lookups/hosts.csv", LookupFileKind::Csv, Some(";")).unwrap();
+        assert_eq!(csv["columns"], serde_json::json!(["ip", "host"]));
+        let comma = columns("lookups/hosts.csv", LookupFileKind::Csv, None).unwrap();
+        assert_eq!(
+            comma["columns"],
+            serde_json::json!(["ip;host"]),
+            "a comma when none is named"
+        );
+        let mmdb = columns("lookups/city.mmdb", LookupFileKind::Mmdb, None).unwrap();
+        let paths = mmdb["columns"].as_array().unwrap();
+        assert!(paths.contains(&"country.iso_code".into()), "{paths:?}");
+        assert!(columns("lookups/hosts.csv", LookupFileKind::Mmdb, None).is_err());
+        assert!(columns("lookups/nosuch.csv", LookupFileKind::Csv, None).is_err());
+        std::fs::remove_dir_all(&data).ok();
+    }
+
     fn save_hosts(data: &Path, contents: &str) -> Envelope<Save> {
         let edit =
             serde_json::json!({ "id": "hosts", "type": "csv", "path": "", "delimiter": ";", "contents": contents });
@@ -4363,10 +4444,9 @@ mod tests {
         let log = git::log(&git::repo_path(&data), "work", 10).unwrap();
         assert_eq!(log.len(), 3, "main's first commit, the seed, and this save");
         let raw = Reading::open_in(&data, "work", "shared").unwrap().raw();
-        let LookupSourceDto::Csv { path, headers, .. } = &raw.file.lookup_tables[0].source else {
+        let LookupSourceDto::Csv { path, .. } = &raw.file.lookup_tables[0].source else {
             panic!()
         };
-        assert_eq!(headers, &["ip", "host"]);
         assert_eq!(path, "lookups/hosts.csv");
         for file in [
             "shared/lookup-tables.json",
