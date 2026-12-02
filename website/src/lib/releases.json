@@ -117,7 +117,7 @@
           },
           {
             "text": "A lookup step on an MMDB table lets you pick each output's path from a list of the paths the file holds. Before, you typed it.",
-            "prs": []
+            "prs": [1182]
           }
         ]
       },
