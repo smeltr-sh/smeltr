@@ -77,14 +77,6 @@ fn reserved_names() -> impl Iterator<Item = (&'static str, DataType)> {
     prefix_names().take(crate::core::batch::RESERVED_SLOTS)
 }
 
-/// Why a reserved name cannot leave the record.
-fn reserved_stays(name: &str, held: &DataType) -> String {
-    format!(
-        "`{name}` is smeltr's own and must stay {} to the end of the pipeline",
-        held.spell()
-    )
-}
-
 #[derive(Clone, Debug)]
 pub struct Instr {
     pub op: Op,
@@ -3327,7 +3319,11 @@ impl Compiler<'_> {
         if let Some((_, held)) = reserved_names().find(|(n, _)| *n == name)
             && !self.syms.is_local(name)
         {
-            return self.err(Some(id), reserved_stays(name, &held));
+            let held = held.spell();
+            return self.err(
+                Some(id),
+                format!("`{name}` is smeltr's own and must stay {held} to the end of the pipeline"),
+            );
         }
         let bound = self.syms.node(name).is_some();
         let held = bound || self.record_key(name, Span::default()).is_some();
