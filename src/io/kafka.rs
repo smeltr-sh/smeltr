@@ -2128,8 +2128,11 @@ impl Destination for KafkaDestination {
                 partition: if out.key.is_some() { None } else { place.partition },
                 ..place
             };
-            let same = |g: &&mut Group| g.at.topic == at.topic && g.at.partition == at.partition;
-            match groups.iter_mut().find(same) {
+            // A record joins only its topic's latest group: records with and without a key can share a partition,
+            // and groups are queued one after another, so joining an earlier group would put the record ahead of
+            // records handed over before it.
+            let latest = groups.iter_mut().rev().find(|g| g.at.topic == at.topic);
+            match latest.filter(|g| g.at.partition == at.partition) {
                 Some(group) => group.push(seq, i, out),
                 None => {
                     let mut group = Group::new(at);
@@ -3788,6 +3791,27 @@ mod tests {
         assert_eq!(placed(false).0.len(), 1);
         assert_eq!(placed(true), (placed(true).0, vec![1, 3, 5, 7, 9]));
         assert_eq!(placed(true).0.len(), 1);
+    }
+
+    /// On a topic of one partition, records with and without a key in one hand-over arrive in the order handed over.
+    #[test]
+    fn records_with_and_without_a_key_on_one_partition_keep_their_order() {
+        let topic = "one-partition-topic";
+        let mock = mock_cluster_with_topic(topic);
+        let dest = spreading_destination(&mock, topic, &[]);
+        hand_over_all(&dest, 0..1, 1, None);
+        learn_partitions_of(&dest, topic);
+
+        let rows: Vec<OwnedRecord> = (0..6u8)
+            .map(|i| OwnedRecord::from(&OutgoingRecord::new(&[i]).with_key((i % 2 == 1).then_some(b"k".as_slice()))))
+            .collect();
+        assert!(dest.send(1, &rows).unwrap().is_empty());
+        assert_eq!(crate::fake::answered(&dest, 1).unwrap().len(), 1);
+        let values: Vec<u8> = (read_all(&mock, topic, 1, 7).into_iter())
+            .map(|(_, _, v)| v[0])
+            .filter(|&v| v != b'x')
+            .collect();
+        assert_eq!(values, vec![0, 1, 2, 3, 4, 5]);
     }
 
     /// A record larger than the producer takes is refused, and the rest of its hand-over is delivered.
