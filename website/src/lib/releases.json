@@ -77,6 +77,10 @@
           {
             "text": "Alerts and dashboards that use the receiver or destination pool metrics: they are renamed. `smeltr_receiver_pool_bytes` is now `smeltr_source_shared_memory_bytes`, `smeltr_receiver_pool_budget_bytes` is now `smeltr_source_shared_memory_budget_bytes`, `smeltr_destination_pool_bytes` is now `smeltr_destination_shared_memory_bytes`, and `smeltr_destination_pool_budget_bytes` is now `smeltr_destination_shared_memory_budget_bytes`. In `smeltr_memory_part_bytes`, the part `destination pool` is now `destination shared memory`, and `receiver pool` is now `source shared memory`. The two source metrics now count what every source borrows, not only receivers. Rename them in each alert and dashboard.",
             "prs": [1120]
+          },
+          {
+            "text": "An Unroll step with `keepParentFields` off: a later step that reads one of the parent's fields no longer compiles, because the field has left the record. Before, it read null. Turn `keepParentFields` on, or remove the read.",
+            "prs": [1192]
           }
         ]
       },
@@ -354,6 +358,10 @@
           {
             "text": "On the Map, Escape in an open dialog closes only the dialog.",
             "prs": [1060]
+          },
+          {
+            "text": "After an Unroll step with `keepParentFields` off, a later step can use a parent field's name again, at any type.",
+            "prs": [1192]
           }
         ]
       },
