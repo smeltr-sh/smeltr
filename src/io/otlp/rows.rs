@@ -223,11 +223,10 @@ fn whole(n: f64, name: &str) -> Result<u64, String> {
     Ok(n as u64)
 }
 
-/// A list of numbers. A null is NaN: the record's JSON shows a number JSON cannot hold as null.
+/// A list of numbers.
 pub(super) fn doubles(v: RowValue, name: &str) -> Result<Vec<f64>, String> {
-    each(v, name, |v| match v.is_null() {
-        true => Ok(f64::NAN),
-        false => double(v, name).map_err(|_| format!("`{name}` is not a list of numbers")),
+    each(v, name, |v| {
+        double(v, name).map_err(|_| format!("`{name}` is not a list of numbers"))
     })
 }
 
@@ -291,7 +290,7 @@ mod tests {
     }
 
     /// A datetime is its ISO 8601 text and a duration its microseconds, as the record's JSON shows them; bytes
-    /// stay bytes.
+    /// stay bytes, and NaN stays NaN.
     #[test]
     fn a_value_of_the_batch_keeps_its_type() {
         let scalar = |s: Scalar| any(RowValue::Scalar(&s), "v").unwrap();
@@ -301,11 +300,15 @@ mod tests {
         );
         assert_eq!(scalar(Scalar::Duration(1_500)), of(Any::Int(1_500)));
         assert_eq!(scalar(Scalar::Bytes(vec![0, 0xff])), of(Any::Bytes(vec![0, 0xff])));
-        assert_eq!(
-            scalar(Scalar::F64(f64::NAN)),
-            AnyValue { value: None },
-            "as JSON, which holds no NaN"
-        );
+        let nan = f64::from_bits(0x7ff0_0000_0000_0002);
+        assert!(matches!(
+            scalar(Scalar::F64(nan)).value,
+            Some(Any::Double(d)) if d.to_bits() == nan.to_bits()
+        ));
+        assert!(matches!(
+            scalar(Scalar::F64(f64::NEG_INFINITY)).value,
+            Some(Any::Double(d)) if d == f64::NEG_INFINITY
+        ));
     }
 
     #[test]

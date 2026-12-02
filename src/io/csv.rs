@@ -287,8 +287,11 @@ fn write_json(
             }
             out.push(b'}');
         }
+        // NaN and the infinities, which JSON cannot hold, are null.
         _ => {
-            value.leaf(ty, path, now)?.write_json(out);
+            if !value.leaf(ty, path, now)?.write_json(out) {
+                out.extend_from_slice(b"null");
+            }
         }
     }
     Ok(())
@@ -372,6 +375,31 @@ mod tests {
             r#"b,1,"{""j"":2}","{""x"":{""y"":""z""}}""#
         );
         assert_eq!(line_with(&record, &OtherKeys::Drop, json).unwrap(), "b,1");
+    }
+
+    /// A NaN or an infinity, which JSON cannot hold, is an empty cell in CSV, and null inside a cell's JSON.
+    #[test]
+    fn a_nan_is_an_empty_cell_and_null_in_json() {
+        use crate::core::variant::{Encoded, begin_array, begin_object, end, put_f64, put_key};
+        let record = of(
+            vec![("f", DataType::F64), ("a", DataType::Array(Box::new(DataType::F64)))],
+            false,
+        );
+        let mut json = Vec::new();
+        let open = begin_object(&mut json);
+        put_key(&mut json, "f");
+        put_f64(&mut json, f64::NAN);
+        put_key(&mut json, "a");
+        let list = begin_array(&mut json);
+        put_f64(&mut json, 1.5);
+        put_f64(&mut json, f64::INFINITY);
+        end(&mut json, list, 2);
+        end(&mut json, open, 2);
+        let written = CsvSchema::of(&record, &OtherKeys::default())
+            .unwrap()
+            .write(RowValue::Variant(Encoded::check(&json)), 0)
+            .unwrap();
+        assert_eq!(String::from_utf8(written).unwrap(), r#","[1.5,null]""#);
     }
 
     #[test]
