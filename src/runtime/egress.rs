@@ -653,6 +653,7 @@ fn run(queue: &Arc<Queue>, metrics: &MetricsHandle, id: DestId, name: &str) {
                         continue;
                     }
                     any_delivered = true;
+                    metrics.incr("smeltr_flushes_total", &[("destination", id.to_string().as_str())], 1);
                     if let (Some(p), Some(paced)) = (&mut ledger.pacer, owed.paced) {
                         p.completed(queue, paced, c.throttled);
                     }
