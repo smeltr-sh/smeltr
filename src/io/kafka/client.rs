@@ -1185,15 +1185,20 @@ fn fill_from(
                 continue;
             }
             let payload = msg.payload().unwrap_or(&[]);
+            let headers = headers_of(msg, view.keep_headers);
+            // Headers kept are copied into the batch, so they count toward its bytes as the payload does.
+            let size = payload.len() + crate::io::headers_size(&headers);
             // The first always goes in, however large, as a fresh batch would; the rest only while they fit.
-            if out.rows >= max_rows || out.rows > 0 && out.bytes + payload.len() > max_bytes {
+            if out.rows >= max_rows || out.rows > 0 && out.bytes + size > max_bytes {
                 out.more = true;
                 return read;
             }
             let (topic, partition) = (msg.topic(), msg.partition());
             let key = || (topic.to_string(), partition);
-            // Asked of every record, and the key is a fresh string: skipped while no partition is in any.
-            if !view.unplaced.is_empty() && view.unplaced.contains(&key())
+            // Asked of every record, and the key is a fresh string: skipped while no partition is in any. The reader
+            // may have placed a partition since the view was read, and what it fetches since is read: so the source's
+            // own state, not the view, decides that a record goes unread.
+            if !view.unplaced.is_empty() && view.unplaced.contains(&key()) && slot.lock().unplaced.contains(&key())
                 || !view.exhausted.is_empty() && view.exhausted.contains(&key())
                 || !out.exhausted.is_empty() && out.exhausted.contains(&key())
             {
@@ -1225,11 +1230,11 @@ fn fill_from(
                 msg.offset(),
                 partition,
                 Arc::clone(&name),
-                headers_of(msg, view.keep_headers),
+                headers,
                 timestamp.and_then(|millis| millis.checked_mul(1000)),
             );
             out.rows += 1;
-            out.bytes += payload.len();
+            out.bytes += size;
             match read
                 .iter_mut()
                 .find(|(tp, _)| tp.partition == partition && tp.topic == name)
@@ -3306,6 +3311,41 @@ mod tests {
         routes.close_queues();
     }
 
+    /// A partition the reader places while a fill runs is read: the source's state, not the fill's view, decides that a
+    /// record goes unread.
+    #[test]
+    fn a_partition_placed_while_a_fill_runs_is_read() {
+        let slot = Arc::new(Slot::new(&config(&["a"]), 0, 1));
+        slot.lock().unplaced.insert(("a".to_string(), 0));
+        let (_mock, _routes, _consumer) = client_on(&["a"], 3, 1, std::slice::from_ref(&slot));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while queued(&slot) < 3 {
+            assert!(Instant::now() < deadline, "librdkafka fetched {} of 3", queued(&slot));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let view = slot.view().expect("a view");
+        slot.lock().unplaced.clear();
+        let mut out = Batch {
+            records: crate::io::RecordChunkBuilder::new(),
+            rows: 0,
+            bytes: 0,
+            more: false,
+            ask: None,
+            exhausted: Vec::new(),
+            taken: 0,
+        };
+        let read = fill_from(
+            &mut slot.fill_queues()[0].queue.lock(),
+            &slot,
+            &view,
+            &mut out,
+            10,
+            usize::MAX,
+        );
+        assert_eq!(out.rows, 3);
+        assert_eq!(read, [(TopicPartition::new(Arc::from("a"), 0), 2)]);
+    }
+
     /// A record stamped at or past the source's stop ends its partition: it and those after it are dropped, the
     /// partition is marked at its stop, once, and the reader is asked to pause it.
     #[test]
@@ -3378,6 +3418,21 @@ mod tests {
         let second = fill_n(&routes, &slot, 2, 1);
         assert_eq!(second[0].headers, Some(vec![("h".to_string(), b"v".to_vec())]));
         routes.close_queues();
+    }
+
+    /// Headers a fill copies count toward its batch's bytes as the payload does.
+    #[test]
+    fn headers_kept_count_toward_a_batchs_bytes() {
+        let slot = Arc::new(Slot::new(&config(&["a"]), 0, 1));
+        slot.lock().keep_headers = true;
+        let (_mock, routes, _consumer) = client_on(&["a"], 3, 1, std::slice::from_ref(&slot));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while queued(&slot) < 3 {
+            assert!(Instant::now() < deadline, "librdkafka fetched {} of 3", queued(&slot));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Each record is a 1-byte payload and a 2-byte header: the second would take the batch to 6 bytes.
+        assert_eq!(routes.fill(&slot, 1, 10, 5).records.len(), 1);
     }
 
     /// A partition always forwards to the same fill queue, one of a source's own.

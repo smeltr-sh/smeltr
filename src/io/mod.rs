@@ -229,7 +229,7 @@ pub(crate) fn own_rows(records: &mut [SourceRecord]) {
 }
 
 /// The bytes `headers` hold, as `SourceRecord::size` counts them.
-fn headers_size(headers: &Option<Vec<(String, Vec<u8>)>>) -> usize {
+pub(crate) fn headers_size(headers: &Option<Vec<(String, Vec<u8>)>>) -> usize {
     headers.iter().flatten().map(|(k, v)| k.len() + v.len()).sum()
 }
 
