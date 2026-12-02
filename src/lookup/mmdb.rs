@@ -9,7 +9,7 @@
 //! the file holds a readable value at, which is what the GUI offers an author to pick from.
 
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 use std::fmt;
 use std::net::IpAddr;
 use std::rc::Rc;
@@ -64,22 +64,24 @@ impl MmdbTable {
         let failed = |e: maxminddb::MaxMindDbError| LookupError(format!("couldn't walk the MMDB file: {e}"));
         let mut networks = 0;
         let mut decoded = HashSet::new();
-        let mut paths = BTreeSet::new();
+        SURVEYED.with(|s| *s.borrow_mut() = Surveyed::default());
         for network in self.reader.networks(Default::default()).map_err(failed)? {
             let network = network.map_err(failed)?;
             networks += 1;
             if !network.offset().is_some_and(|at| decoded.insert(at)) {
                 continue;
             }
-            // A record the decoder rejects is a miss for every output of every read, so it holds no path.
-            if let Ok(Some(LeafPaths(found))) = network.decode::<LeafPaths>() {
-                paths.extend(found.into_iter().filter(|p| !p.is_empty()));
+            // A record the decoder rejects is a miss for every output of every read, so the paths found in it before
+            // the value it rejects are dropped.
+            let before = SURVEYED.with(|s| s.borrow().paths.len());
+            if network.decode::<LeafPaths>().is_err() {
+                SURVEYED.with(|s| s.borrow_mut().forget_after(before));
             }
         }
-        Ok(Survey {
-            networks,
-            paths: paths.into_iter().collect(),
-        })
+        let paths = SURVEYED.with(|s| std::mem::take(&mut *s.borrow_mut()).paths);
+        let mut paths: Vec<String> = paths;
+        paths.sort_unstable();
+        Ok(Survey { networks, paths })
     }
 }
 
@@ -91,10 +93,35 @@ pub struct Survey {
     pub paths: Vec<String>,
 }
 
-/// The paths to every value in one record that `Paths::read` gives text for, relative to the record. A scalar is the
-/// empty path, itself. A list or bytes holds none, since a path cannot index a list; neither does a key with a `.` in
-/// it, which no path can name.
-struct LeafPaths(Vec<String>);
+/// Where a survey stands in the record it is decoding, and the paths it has found in every record so far.
+#[derive(Default)]
+struct Surveyed {
+    /// The path to the value being decoded.
+    at: String,
+    /// Every path found, each once, in the order found.
+    paths: Vec<String>,
+    found: HashSet<String>,
+}
+
+impl Surveyed {
+    /// Forgets the paths found after the first `kept`.
+    fn forget_after(&mut self, kept: usize) {
+        for path in self.paths.drain(kept..) {
+            self.found.remove(&path);
+        }
+    }
+}
+
+thread_local! {
+    /// A survey's state, which a `LeafPaths` decode reads and adds to: `LookupResult::decode` takes a type and no
+    /// value, so the state reaches the visitor through this thread-local, as `WANTED` does for a read.
+    static SURVEYED: RefCell<Surveyed> = RefCell::new(Surveyed::default());
+}
+
+/// A record decoded for the paths to every value in it that `Paths::read` gives text for, each added to `SURVEYED`.
+/// A list or bytes holds none, since a path cannot index a list; neither does a key with a `.` in it, which no path
+/// can name.
+struct LeafPaths;
 
 impl<'de> Deserialize<'de> for LeafPaths {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<LeafPaths, D::Error> {
@@ -105,8 +132,16 @@ impl<'de> Deserialize<'de> for LeafPaths {
 struct LeafPathsVisitor;
 
 impl LeafPathsVisitor {
+    /// The value at `SURVEYED.at`, which is a path when `readable` and it is not the record itself.
     fn leaf<E>(readable: bool) -> Result<LeafPaths, E> {
-        Ok(LeafPaths(if readable { vec![String::new()] } else { Vec::new() }))
+        SURVEYED.with(|s| {
+            let s = &mut *s.borrow_mut();
+            if readable && !s.at.is_empty() && !s.found.contains(&s.at) {
+                s.found.insert(s.at.clone());
+                s.paths.push(s.at.clone());
+            }
+        });
+        Ok(LeafPaths)
     }
 }
 
@@ -118,26 +153,21 @@ impl<'de> Visitor<'de> for LeafPathsVisitor {
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<LeafPaths, A::Error> {
-        let mut paths = Vec::new();
-        while let Some(key) = map.next_key::<String>()? {
-            let LeafPaths(below) = map.next_value()?;
-            if key.contains('.') {
-                continue;
+        let parent = SURVEYED.with(|s| s.borrow().at.len());
+        while let Some(nameable) = map.next_key_seed(PathKey)? {
+            if nameable {
+                map.next_value::<LeafPaths>()?;
+            } else {
+                map.next_value::<IgnoredAny>()?;
             }
-            paths.extend(below.into_iter().map(|p| {
-                if p.is_empty() {
-                    key.clone()
-                } else {
-                    format!("{key}.{p}")
-                }
-            }));
+            SURVEYED.with(|s| s.borrow_mut().at.truncate(parent));
         }
-        Ok(LeafPaths(paths))
+        Ok(LeafPaths)
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<LeafPaths, A::Error> {
         while seq.next_element::<IgnoredAny>()?.is_some() {}
-        Self::leaf(false)
+        Ok(LeafPaths)
     }
 
     fn visit_bool<E>(self, _v: bool) -> Result<LeafPaths, E> {
@@ -167,7 +197,37 @@ impl<'de> Visitor<'de> for LeafPathsVisitor {
     }
 
     fn visit_bytes<E>(self, _v: &[u8]) -> Result<LeafPaths, E> {
-        Self::leaf(false)
+        Ok(LeafPaths)
+    }
+}
+
+/// Adds a map key to `SURVEYED.at`, and answers whether a path can name it.
+struct PathKey;
+
+impl<'de> DeserializeSeed<'de> for PathKey {
+    type Value = bool;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<bool, D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl<'de> Visitor<'de> for PathKey {
+    type Value = bool;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a map key")
+    }
+
+    fn visit_str<E>(self, key: &str) -> Result<bool, E> {
+        SURVEYED.with(|s| {
+            let at = &mut s.borrow_mut().at;
+            if !at.is_empty() {
+                at.push('.');
+            }
+            at.push_str(key);
+        });
+        Ok(!key.contains('.'))
     }
 }
 
@@ -398,6 +458,7 @@ fn path_value(record: &serde_json::Value, path: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
 
     impl MmdbTable {
         /// The whole record as a JSON value, or `None` on a miss: the oracle `Paths::read` is checked against.
