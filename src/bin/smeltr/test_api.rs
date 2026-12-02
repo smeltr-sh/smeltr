@@ -813,18 +813,21 @@ mod tests {
             table: Default::default(),
             shown: vec![],
         };
-        let manifest = config_file::manifest_bytes(&config_file::FileConfig {
-            version: config_file::CURRENT_VERSION,
-            sources: vec![],
-            destinations: vec![],
-            pipelines: vec![],
-            routes: vec![],
-            lookup_tables: vec![],
-            grok_patterns: vec![],
-            on_exception: None,
-            name: None,
-            schemas: vec![],
-        });
+        let manifest = config_file::manifest_bytes(
+            &config_file::FileConfig {
+                version: config_file::CURRENT_VERSION,
+                sources: vec![],
+                destinations: vec![],
+                pipelines: vec![],
+                routes: vec![],
+                lookup_tables: vec![],
+                grok_patterns: vec![],
+                on_exception: None,
+                name: None,
+                schemas: vec![],
+            },
+            config_file::CURRENT_VERSION,
+        );
 
         let mut edits = Vec::new();
         for group in ["west", "east"] {

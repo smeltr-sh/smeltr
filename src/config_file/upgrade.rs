@@ -6,7 +6,7 @@ use super::CURRENT_VERSION;
 use serde_json::Value;
 
 /// The oldest `"version"` this build reads.
-const OLDEST_VERSION: u32 = 1;
+pub(super) const OLDEST_VERSION: u32 = 1;
 
 /// Whether this build reads a file of `version`.
 pub(super) fn reads(version: u32) -> bool {

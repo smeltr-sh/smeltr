@@ -81,6 +81,7 @@
   import Ticked from './Ticked.svelte';
   import {
     getLookupColumns,
+    SHARED_SCOPE,
     type GrokPatternDto,
     type LookupTableDto,
     type PreviewResult,
@@ -98,6 +99,7 @@
     pipelineNames = {},
     sharedPipelineIds = new Set(),
     lookupTables = [],
+    sharedLookupTableIds = new Set(),
     grokPatterns = [],
     parsedFields,
     fixes = [],
@@ -122,6 +124,8 @@
     /** The pipelines among `pipelineIds` that `shared/` declares, marked so where a Call picks one. */
     sharedPipelineIds?: Set<string>;
     lookupTables?: LookupTableDto[];
+    /** The tables among `lookupTables` that `shared/` declares, whose files are read from `shared/`. */
+    sharedLookupTableIds?: Set<string>;
     /** The bundle's grok patterns, `shared/`'s and the scope's own, which a grok step may name. */
     grokPatterns?: GrokPatternDto[];
     /** Each grok step's fields as the pipeline types them, by step id (`PreviewResult.parsed_fields`). */
@@ -237,7 +241,7 @@
     if (step.type !== 'lookup') return;
     const t = tableOf(step.table);
     if (!t || t.type === 'inline' || !t.path || fileColumns?.table === t) return;
-    getLookupColumns(t).then(
+    getLookupColumns(t, sharedLookupTableIds.has(t.id) ? SHARED_SCOPE : undefined).then(
       (r) => (fileColumns = { table: t, columns: r.ok ? (r.columns ?? []) : null }),
       () => (fileColumns = { table: t, columns: null }),
     );
@@ -626,6 +630,7 @@
           {pipelineIds}
           {pipelineNames}
           {sharedPipelineIds}
+          {sharedLookupTableIds}
           {lookupTables}
           {grokPatterns}
           {parsedFields}
@@ -651,6 +656,7 @@
           {pipelineIds}
           {pipelineNames}
           {sharedPipelineIds}
+          {sharedLookupTableIds}
           {lookupTables}
           {grokPatterns}
           {parsedFields}

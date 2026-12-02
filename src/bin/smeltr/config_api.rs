@@ -732,7 +732,7 @@ fn edits_for(file: &FileConfig, old: &RawBundle, touches: Touches) -> Result<Vec
             }));
             return Ok(edits);
         }
-        Touches::OnlyManifest => return section("system.json", config_file::manifest_bytes(file)),
+        Touches::OnlyManifest => return section("system.json", config_file::manifest_bytes(file, old.files_at)),
         Touches::OnlyPipelines => {}
         Touches::Every => {
             let changed = |of: fn(&FileConfig) -> Vec<u8>| of(file) != of(&old.file);
@@ -2811,10 +2811,7 @@ mod tests {
             grok_patterns: vec![],
             schemas: vec![],
         };
-        let old = RawBundle {
-            file: file.clone(),
-            unreadable: vec![],
-        };
+        let old = RawBundle::current(file.clone());
 
         let err = edits_for(&file, &old, Touches::OnlyPipelines).expect_err("one file, two pipelines");
         assert!(
@@ -3303,10 +3300,7 @@ mod tests {
             grok_patterns: vec![],
             schemas: vec![],
         };
-        let old = RawBundle {
-            file: file.clone(),
-            unreadable: vec![],
-        };
+        let old = RawBundle::current(file.clone());
         let mut changed = file;
         changed.pipelines.retain(|p| p.id != "remove");
         changed.pipelines[1].name = "edited".to_string();
@@ -4587,6 +4581,41 @@ mod tests {
             "{refused:?}"
         );
         assert!(!git::branch_exists(&git::repo_path(&data), "work").unwrap());
+        std::fs::remove_dir_all(&data).ok();
+    }
+
+    /// A manifest save writes `system.json` alone, so it keeps the version the files beside it were written at,
+    /// and they are still brought to this build's when read.
+    #[test]
+    fn a_manifest_save_keeps_the_version_its_files_were_written_at() {
+        let data = a_repo("manifest-version");
+        commit_to(
+            &data,
+            "work",
+            &[
+                ("system.json", br#"{"version":4}"#.to_vec()),
+                (
+                    "lookup-tables.json",
+                    br#"[{"id":"hosts","type":"csv","path":"lookups/h.csv","delimiter":",","headers":["ip"]}]"#
+                        .to_vec(),
+                ),
+                ("lookups/h.csv", b"ip\n".to_vec()),
+            ],
+        );
+        let body: ManifestBody =
+            serde_json::from_str(r#"{"exceptions":{"categories":{"math":"drop"}}}"#).expect("a manifest body");
+        let response = Writing::open_in(&data, "work", None, "shared").unwrap().save(
+            Touches::OnlyManifest,
+            "edit manifest",
+            &Actor::system(),
+            |file| body.apply(file),
+        );
+        assert!(response.succeeded(), "saved: {response:?}");
+
+        let raw = Reading::open_in(&data, "work", "shared").unwrap().raw();
+        assert!(raw.unreadable.is_empty(), "{:?}", raw.unreadable);
+        assert_eq!(raw.files_at, 4);
+        assert_eq!(raw.file.lookup_tables[0].id, "hosts");
         std::fs::remove_dir_all(&data).ok();
     }
 

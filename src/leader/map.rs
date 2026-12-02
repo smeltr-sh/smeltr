@@ -807,10 +807,7 @@ mod tests {
     }
 
     fn raw(file: FileConfig) -> RawBundle {
-        RawBundle {
-            file,
-            unreadable: Vec::new(),
-        }
+        RawBundle::current(file)
     }
 
     fn empty_shared() -> (RawBundle, config_file::BundleAt) {

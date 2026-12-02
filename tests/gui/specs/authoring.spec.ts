@@ -2882,6 +2882,37 @@ test('A9: an uploaded CSV lookup table enriches the records of a pipeline that n
   const key = admin.getByRole('combobox', { name: 'key / match column' });
   await expect(key).toHaveValue('store');
   await expect(key.getByRole('option')).toHaveText(['(choose a column)', 'store', 'region']);
+
+  // A group's pipeline may name the shared table, whose file is read from `shared/`.
+  await api.post(`/api/worker-groups${ON}`, { id: 'west', name: 'west', hue: null });
+  await api.put(`/api/areas/west/pipelines/west-stores${ON}`, {
+    id: 'west-stores',
+    name: 'west-stores',
+    steps: [
+      {
+        type: 'parser',
+        id: 'body',
+        input: '_raw',
+        kind: { type: 'json' },
+        declared: [{ name: 'store', type: 'str' }],
+      },
+      {
+        type: 'lookup',
+        id: 'west-region',
+        input: 'store',
+        table: 'store-regions',
+        matchKind: 'exact',
+        multiplicity: 'first',
+        keyColumn: 'store',
+        outputs: [{ source: 'region', field: 'region' }],
+      },
+    ],
+  });
+  await admin.evaluate(() => localStorage.setItem('smeltr-scope', 'west'));
+  await goto(admin, leader, '#/build/pipelines/west-stores');
+  await admin.reload();
+  await openLookupStep(admin);
+  await expect(key.getByRole('option')).toHaveText(['(choose a column)', 'store', 'region']);
 });
 
 /** Opens the pipeline's lookup step, on the page the pipeline is open on. */

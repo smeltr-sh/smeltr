@@ -678,10 +678,7 @@ fn merge_shared_into(req: &mut PreviewRequest, reading: &config_api::Reading) ->
 
 /// `config`, a scope's own bundle as the editor sent it. `None` when it does not parse.
 fn own_bundle(config: &str) -> Option<config_file::RawBundle> {
-    Some(config_file::RawBundle {
-        file: serde_json::from_str(config).ok()?,
-        unreadable: Vec::new(),
-    })
+    Some(config_file::RawBundle::current(serde_json::from_str(config).ok()?))
 }
 
 // -- lookup file upload ------------------------------------------------
@@ -4160,26 +4157,23 @@ mod tests {
             steps,
             produces: vec![],
         };
-        let raw = RawBundle {
-            file: FileConfig {
-                version: smeltr::config_file::CURRENT_VERSION,
-                sources: vec![],
-                destinations: vec![],
-                pipelines: vec![
-                    pipeline("orders", vec![calls("enrich-geo")]),
-                    pipeline("clicks", vec![calls("enrich-geo")]),
-                    pipeline("audit", vec![calls("enrich-geo")]),
-                    pipeline("enrich-geo", vec![]),
-                ],
-                routes: vec![],
-                lookup_tables: vec![],
-                grok_patterns: vec![],
-                on_exception: None,
-                name: None,
-                schemas: vec![],
-            },
-            unreadable: Vec::new(),
-        };
+        let raw = RawBundle::current(FileConfig {
+            version: smeltr::config_file::CURRENT_VERSION,
+            sources: vec![],
+            destinations: vec![],
+            pipelines: vec![
+                pipeline("orders", vec![calls("enrich-geo")]),
+                pipeline("clicks", vec![calls("enrich-geo")]),
+                pipeline("audit", vec![calls("enrich-geo")]),
+                pipeline("enrich-geo", vec![]),
+            ],
+            routes: vec![],
+            lookup_tables: vec![],
+            grok_patterns: vec![],
+            on_exception: None,
+            name: None,
+            schemas: vec![],
+        });
 
         let response = super::run_pipeline_callers(raw);
 

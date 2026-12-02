@@ -1857,13 +1857,18 @@ export interface LookupColumnsResult {
 }
 
 /** The columns a lookup step can read from a table's file: a CSV's header row, or every path an
- * MMDB file's records give a value at. */
+ * MMDB file's records give a value at. `area` is the area that declares the table; when absent,
+ * the open area. */
 export function getLookupColumns(
   table: Extract<LookupTableDto, { type: 'csv' | 'mmdb' }>,
+  area?: string,
 ): Promise<LookupColumnsResult> {
   const q = new URLSearchParams({ path: table.path, type: table.type });
   if (table.type === 'csv') q.set('delimiter', table.delimiter);
-  return configJson(inArea(`/lookups/columns?${q}`), undefined, { adopt: false, weight: 'quiet' });
+  return configJson(inArea(`/lookups/columns?${q}`, area), undefined, {
+    adopt: false,
+    weight: 'quiet',
+  });
 }
 
 export function getLookupMmdb(path: string, ip?: string): Promise<LookupMmdbResult> {
