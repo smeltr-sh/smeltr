@@ -1296,7 +1296,11 @@ impl Symbols {
 impl Protocol for RemoteWrite {
     type Item = Item;
 
-    const COPIES: usize = 4;
+    const COPIES: usize = 3;
+
+    fn item_heap(&self, item: &Item) -> usize {
+        crate::core::buffer::allocated(item.payload.len())
+    }
 
     fn name(&self) -> &'static str {
         "prometheus"
@@ -2336,7 +2340,8 @@ mod tests {
         assert_eq!(request.timeseries.len(), 1);
     }
 
-    /// A delivery unit takes its requests' copies with its rows: each point's place beside its bytes, once per copy.
+    /// A delivery unit takes its requests' copies with its rows: each point's item, and its place in each copy of the
+    /// body.
     #[test]
     fn a_delivery_unit_takes_its_requests_copies_of_each_point() {
         let row = OwnedRecord {
@@ -2347,21 +2352,19 @@ mod tests {
             ..OwnedRecord::default()
         };
         let held = protocol().held(&row);
+        let item = protocol().item(&row).unwrap();
         assert_eq!(
             held,
-            protocol().size(&protocol().item(&row).unwrap(), None),
-            "what it adds to a request"
-        );
-        assert!(
-            held > 4 * row.value.len(),
-            "a small sample holds more than its {} bytes",
-            row.value.len()
+            2 * std::mem::size_of::<Item>()
+                + crate::core::buffer::allocated(row.value.len())
+                + RemoteWrite::COPIES * protocol().size(&item, None),
+            "its item, and what it adds to each copy of the body"
         );
         let config = ureq::Agent::config_builder().proxy(None).build();
         let make = || HttpTransport::new("http://unused.invalid", "application/x-protobuf", Vec::new(), &config);
         let d = crate::io::http::HttpDestinationBuilder::new(protocol()).with_senders(vec![make()], 1);
         let cost = crate::io::Destination::sending_cost(&d).expect("a destination that sends requests");
-        assert_eq!(cost(&[row.clone(), row]), 2 * RemoteWrite::COPIES * held);
+        assert_eq!(cost(&[row.clone(), row]), 2 * held);
     }
 
     #[test]
