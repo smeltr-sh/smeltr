@@ -386,6 +386,15 @@ pub struct Plan {
 }
 
 impl Plan {
+    /// The `__live` binding after top-level instruction `i`. An instruction that writes the record's `__live` makes a
+    /// new one: a `Drop` step's, or a write to it.
+    pub(crate) fn live_after(&self, i: usize) -> SlotId {
+        self.instrs
+            .get(i + 1)
+            .and_then(|next| next.live)
+            .unwrap_or(self.live_slot)
+    }
+
     /// `slot_layout` with the tag's column and the origin's appended: the layout the runtime builds its batch with.
     /// No instruction reads or writes them.
     pub fn delivery_layout(&self) -> Slots<DataType> {
@@ -749,18 +758,18 @@ pub fn compile(p: &PipelineConfig, meta: &SourceMeta) -> Result<Plan, Vec<Compil
     // them comes twice.
     let mut seen = HashSet::new();
     plan.warnings.retain(|w| seen.insert((w.function, w.message.clone())));
-    stamp_live(&mut plan);
+    stamp_live(&mut plan, &c.syms.local_slots);
     liveness(&mut plan);
     Ok(plan)
 }
 
 /// Each top-level instruction's `Instr::live`: the `__live` binding before it. A `Drop` step's instruction is the
-/// one whose output is named `__live`.
-fn stamp_live(plan: &mut Plan) {
+/// one whose output is named `__live`; a local of that name is the step's own and does not decide which rows are live.
+fn stamp_live(plan: &mut Plan, locals: &HashSet<SlotId>) {
     let mut live = SLOT_LIVE;
     for instr in &mut plan.instrs {
         instr.live = Some(live);
-        if plan.provenance.get(instr.out).is_some_and(|o| o.name == "__live") {
+        if plan.provenance.get(instr.out).is_some_and(|o| o.name == "__live") && !locals.contains(&instr.out) {
             live = instr.out;
         }
     }
