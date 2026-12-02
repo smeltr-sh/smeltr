@@ -1677,19 +1677,18 @@ static SURVEYS: std::sync::LazyLock<smeltr::sync::Mutex<std::collections::HashMa
 fn surveyed_mmdb(data_dir: &Path, area: &str, q: &LookupFileQuery) -> Result<(MmdbTable, Survey), Refusal> {
     let (file, _) = read_lookup_file_in(data_dir, area, q)?;
     let internal = |e: String| Refusal::internal(e);
-    let oid = file
-        .pointer()
-        .map_err(|e| internal(e.to_string()))?
-        .map(|p| p.oid)
-        .unwrap_or_default();
+    let oid = file.pointer().map_err(|e| internal(e.to_string()))?.map(|p| p.oid);
     let map = file.map().map_err(|e| internal(e.to_string()))?;
     let table = MmdbTable::from_map(&q.path, map).map_err(|e| Refusal::invalid(e.to_string()))?;
-    let cached = SURVEYS.lock().get(&oid).cloned();
+    // Only a stored file has a hash to key the cache by; a file committed raw is surveyed each time.
+    let cached = oid.as_ref().and_then(|oid| SURVEYS.lock().get(oid).cloned());
     let survey = match cached {
         Some(survey) => survey,
         None => table.survey().map_err(|e| internal(e.to_string()))?,
     };
-    SURVEYS.lock().insert(oid, survey.clone());
+    if let Some(oid) = oid {
+        SURVEYS.lock().insert(oid, survey.clone());
+    }
     Ok((table, survey))
 }
 
