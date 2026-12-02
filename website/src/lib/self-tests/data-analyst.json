@@ -254,10 +254,10 @@
     },
     {
       "chapter": 10,
-      "question": "A route sends rows where event.action == \"deny\" to security. Can that condition read fields the pipeline wrote?",
+      "question": "A route's delivery condition sends rows where event.action == \"deny\" to security. Can it read fields the pipeline wrote?",
       "choices": [
         "Yes. It runs after the pipeline, so it reads the pipeline's output",
-        "No. A route's condition reads the line as it arrived, before any step",
+        "No. It reads the line as it arrived, before any step of the pipeline",
         "Only the fields the receiver adds, such as the sender's address",
         "Only the fields the route itself declares, not the pipeline's"
       ],
