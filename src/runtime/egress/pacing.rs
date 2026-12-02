@@ -468,7 +468,9 @@ impl Pacing {
         let gap = Duration::from_secs_f64(bytes as f64 / self.pacing_rate.max(1.0));
         let late = began.saturating_duration_since(self.next_send_time);
         self.next_send_time = departed + gap - (gap / 2).min(late);
-        let send_time = departed.max(now);
+        // The time it went, not the schedule's: a hand-over on a transform thread does not wait for the gate, so a
+        // scheduled send time later than its answer would measure a round trip of 0.
+        let send_time = now;
         if self.inflight == 0 {
             self.first_send_time = send_time;
             self.delivered_time = send_time;
@@ -1741,6 +1743,24 @@ mod tests {
         let mut p = Pacing::seeded(BATCH, 1024 * MIB, now, 7);
         let sent = p.dispatched(BATCH, now, now);
         (p, Completion { bytes: BATCH, sent }, now)
+    }
+
+    /// A hand-over on a transform thread goes as soon as the budget has room, ahead of the pacing rate; its round
+    /// trip is measured from when it went.
+    #[test]
+    fn a_batch_sent_ahead_of_the_pacing_rate_measures_its_round_trip_from_when_it_went() {
+        let now = Instant::now();
+        let mut p = Pacing::seeded(BATCH, 1024 * MIB, now, 7);
+        let answered = now + Duration::from_millis(1);
+        let mut sent = Vec::new();
+        while p.next_send_time <= answered {
+            sent.push(p.dispatched(BATCH, now, now));
+            assert!(sent.len() < 100_000, "the schedule never ran past the answer");
+        }
+        for sent in sent {
+            p.completed(Completion { bytes: BATCH, sent }, false, answered);
+        }
+        assert_eq!(p.min_rtt, Some(Duration::from_millis(1)));
     }
 
     #[test]

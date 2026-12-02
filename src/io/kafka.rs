@@ -1874,7 +1874,10 @@ impl Destination for KafkaDestination {
     }
 
     fn shared_send(&self) -> Option<Arc<dyn crate::io::SharedSend>> {
-        Some(self.sending.clone())
+        // Avro registers a new schema with its registry before it sends, a wait of up to the registry's timeout,
+        // which the egress thread bears, not the transform pool.
+        let sending: Arc<dyn crate::io::SharedSend> = self.sending.clone();
+        self.sending.avro.is_none().then_some(sending)
     }
 
     fn poll_completions(&mut self) -> Result<Vec<BatchCompletion>, IoError> {
@@ -3144,6 +3147,40 @@ mod tests {
         };
         assert!(refused.message.contains("enable.idempotence"), "{refused:?}");
         build(KafkaDelivery::Acks(Acks::All)).expect("a producer that is not idempotent takes six in flight");
+    }
+
+    /// A destination that writes Avro sends only from its egress thread: registering a schema may wait on its registry,
+    /// and that wait is not the transform pool's.
+    #[test]
+    fn only_a_destination_that_writes_no_avro_is_sent_to_from_any_thread() {
+        let mock = mock_cluster_with_topic("avro-topic");
+        let build = |avro| {
+            KafkaDestination::new(
+                &destination(KafkaDestinationConfig {
+                    payload: crate::plan::config::Payload::Record,
+                    compression: crate::io::settings::Compression::None,
+                    delivery: KafkaDelivery::Acks(Acks::All),
+                    brokers: mock.bootstrap_servers(),
+                    default_topic: "avro-topic".to_string(),
+                    service: crate::io::settings::KafkaService::Kafka,
+                    props: Default::default(),
+                    avro,
+                }),
+                MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "egress-7"),
+                &Default::default(),
+                None,
+            )
+            .unwrap()
+        };
+        let avro = crate::io::settings::AvroWrite {
+            registry: crate::io::settings::SchemaRegistry {
+                url: "http://127.0.0.1:9".to_string(),
+                basic: None,
+            },
+            other_keys: Default::default(),
+        };
+        assert!(build(None).shared_send().is_some());
+        assert!(build(Some(avro)).shared_send().is_none());
     }
 
     /// The producer's half: a destination whose only broker goes down says so within seconds, not once a record's
