@@ -2925,15 +2925,16 @@ async fn serve_streams<H, F>(
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A sender's TLS handshake on `io`, within [`HANDSHAKE_TIMEOUT`]. When `acceptor` refuses it, the connection is
-/// closed so the sender reads why ([`close_after_alert`]). `Err` says why it failed.
-async fn handshake<I: AsyncRead + AsyncWrite + Unpin>(
+/// closed so the sender reads why. `Err` says why it failed.
+async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
     acceptor: &tokio_rustls::TlsAcceptor,
-    io: I,
-) -> Result<tokio_rustls::server::TlsStream<I>, String> {
+    io: Marked<S>,
+) -> Result<tokio_rustls::server::TlsStream<Marked<S>>, String> {
     match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(io).into_fallible()).await {
         Ok(Ok(stream)) => Ok(stream),
-        Ok(Err((e, io))) => {
-            close_after_alert(io).await;
+        Ok(Err((e, mut io))) => {
+            // The shutdown lingers, so the sender reads the alert the handshake sent it.
+            let _ = tokio::io::AsyncWriteExt::shutdown(&mut io).await;
             Err(e.to_string())
         }
         Err(_) => Err(format!("none within {}s", HANDSHAKE_TIMEOUT.as_secs())),
@@ -2944,32 +2945,22 @@ async fn handshake<I: AsyncRead + AsyncWrite + Unpin>(
 #[derive(Clone)]
 struct Handshaking(tokio_rustls::TlsAcceptor);
 
-impl<I, S> axum_server::accept::Accept<I, S> for Handshaking
+impl<I, S> axum_server::accept::Accept<Marked<I>, S> for Handshaking
 where
     I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     S: Send + 'static,
 {
-    type Stream = tokio_rustls::server::TlsStream<I>;
+    type Stream = tokio_rustls::server::TlsStream<Marked<I>>;
     type Service = S;
     type Future = std::pin::Pin<Box<dyn Future<Output = std::io::Result<(Self::Stream, S)>> + Send>>;
 
-    fn accept(&self, io: I, service: S) -> Self::Future {
+    fn accept(&self, io: Marked<I>, service: S) -> Self::Future {
         let acceptor = self.0.clone();
         Box::pin(async move {
             let stream = handshake(&acceptor, io).await.map_err(std::io::Error::other)?;
             Ok((stream, service))
         })
     }
-}
-
-/// Closes `tcp`, whose TLS handshake failed, so that the sender reads the alert the handshake sent it. A close with the
-/// sender's bytes unread resets the connection, and a reset may discard the alert before the sender reads it: Windows
-/// does. So it closes its own side, then reads what the sender sent until the sender closes too, for a second at most.
-async fn close_after_alert(mut tcp: impl AsyncRead + AsyncWrite + Unpin) {
-    use tokio::io::AsyncWriteExt;
-    let _ = tcp.shutdown().await;
-    let mut sink = tokio::io::sink();
-    let _ = tokio::time::timeout(Duration::from_secs(1), tokio::io::copy(&mut tcp, &mut sink)).await;
 }
 
 /// What a receiver says of the connections its limits close or refuse: each kind once, then again every
