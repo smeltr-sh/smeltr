@@ -1537,12 +1537,13 @@ impl Drop for TopicHandle {
 /// place the record.
 const PARTITION_UNASSIGNED: i32 = -1;
 
-/// Where a record goes: its topic's handle, and the partition when the destination chooses it.
+/// Where a record goes: its topic's handle and its partition, which is [`PARTITION_UNASSIGNED`] when the partitioner
+/// chooses.
 #[derive(Clone, Copy)]
 struct Placement {
     /// Valid while the destination lives: its topics are never removed.
     topic: std::ptr::NonNull<bindings::rd_kafka_topic_t>,
-    partition: Option<i32>,
+    partition: i32,
 }
 
 /// A hand-over's records bound for one topic and partition, in the order they were handed over. librdkafka takes them
@@ -1550,8 +1551,6 @@ struct Placement {
 /// for `'a`.
 struct Group<'a> {
     at: Placement,
-    /// Each message's row in the hand-over.
-    rows: Vec<usize>,
     messages: Vec<bindings::rd_kafka_message_t>,
     rows_live: std::marker::PhantomData<&'a [u8]>,
 }
@@ -1560,7 +1559,6 @@ impl<'a> Group<'a> {
     fn new(at: Placement) -> Self {
         Group {
             at,
-            rows: Vec::new(),
             messages: Vec::new(),
             rows_live: std::marker::PhantomData,
         }
@@ -1573,7 +1571,6 @@ impl<'a> Group<'a> {
         let (key, key_len) = out
             .key
             .map_or((std::ptr::null_mut(), 0), |k| (k.as_ptr().cast_mut().cast(), k.len()));
-        self.rows.push(row);
         self.messages.push(bindings::rd_kafka_message_t {
             err: bindings::rd_kafka_resp_err_t::RD_KAFKA_RESP_ERR_NO_ERROR,
             rkt: std::ptr::null_mut(),
@@ -1881,7 +1878,7 @@ impl KafkaDestination {
             unsafe {
                 bindings::rd_kafka_produce_batch(
                     group.at.topic.as_ptr(),
-                    group.at.partition.unwrap_or(PARTITION_UNASSIGNED),
+                    group.at.partition,
                     bindings::RD_KAFKA_MSG_F_COPY,
                     pending.as_mut_ptr(),
                     count,
@@ -1889,7 +1886,7 @@ impl KafkaDestination {
             };
             // `count` came from `c_int::try_from(len)`, so it is not negative, and a non-negative `c_int` fits a usize.
             let tried = from + count as usize;
-            for (i, message) in group.messages[from..tried].iter().enumerate() {
+            for message in &group.messages[from..tried] {
                 match RDKafkaErrorCode::from(message.err) {
                     RDKafkaErrorCode::NoError => {}
                     // Egress's memory account charges what librdkafka holds (`sending_cost`) and keeps it within the
@@ -1910,7 +1907,9 @@ impl KafkaDestination {
                         if !e.is_rejection() {
                             return Err((group.unqueued(tried), e));
                         }
-                        refused.push((group.rows[from + i], e));
+                        // librdkafka hands the opaque back unchanged and it was made from `sent(seq, row)`, so casting it back gives
+                        // that value.
+                        refused.push((unpack(message._private as usize).1, e));
                     }
                 }
             }
@@ -1957,9 +1956,9 @@ impl KafkaDestination {
     }
 
     /// Where hand-over `seq` sends its records for `topic`: the topic's handle, made on its first record, and the
-    /// partition for the records without a key: one for the whole hand-over, chosen by a hash of its number, or `None`,
-    /// which leaves them to librdkafka's partitioner because the operator chose one or the topic's partitions are not
-    /// known yet (librdkafka's statistics report them: [`Topics::count_partitions`]).
+    /// partition for the records without a key: one for the whole hand-over, chosen by a hash of its number, or
+    /// [`PARTITION_UNASSIGNED`], which leaves them to librdkafka's partitioner because the operator chose one or the
+    /// topic's partitions are not known yet (librdkafka's statistics report them: [`Topics::count_partitions`]).
     fn placement(&self, seq: Seq, topic: &str) -> Result<Placement, IoError> {
         let mut topics = self.topics.lock();
         let found = match topics.by_name.get(topic) {
@@ -1991,9 +1990,10 @@ impl KafkaDestination {
             // The partition follows a hash of the hand-over's number, so a topic that gets every other hand-over still
             // reaches all its partitions. The high 32 bits of the hash's u64 fit a u32.
             Some(n) if self.spread => {
-                i32::try_from((u64::from(seq).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as u32 % n).ok()
+                i32::try_from((u64::from(seq).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as u32 % n)
+                    .unwrap_or(PARTITION_UNASSIGNED)
             }
-            _ => None,
+            _ => PARTITION_UNASSIGNED,
         };
         Ok(Placement {
             topic: handle,
@@ -2116,7 +2116,11 @@ impl Destination for KafkaDestination {
             };
             // Records with a key go where the partitioner puts their key.
             let at = Placement {
-                partition: if out.key.is_some() { None } else { place.partition },
+                partition: if out.key.is_some() {
+                    PARTITION_UNASSIGNED
+                } else {
+                    place.partition
+                },
                 ..place
             };
             // A record joins only its topic's latest group: records with and without a key can share a partition,
