@@ -1571,9 +1571,11 @@ mod vector {
                        "framing": {"method": "newline_delimited"}, "decoding": {"codec": "bytes"}}),
                 In::Kafka | In::S3Sqs => unreachable!("{from:?} is pulled"),
             },
+            // Its librdkafka fetches again as soon as its queue drains, as smeltr's does.
             Take::Kafka { brokers, topic, group } => {
                 json!({"type": "kafka", "bootstrap_servers": brokers, "group_id": group, "topics": [topic],
-                       "auto_offset_reset": "earliest", "decoding": {"codec": codec}})
+                       "auto_offset_reset": "earliest", "decoding": {"codec": codec},
+                       "librdkafka_options": {"fetch.queue.backoff.ms": "10"}})
             }
             // Each object's lines, ungzipped as its name says. A client holds its message until the sink delivers
             // what it read, so the default of a client a core waits out each batch: 23k records/s on one core. 32
@@ -2729,9 +2731,12 @@ mod nifi {
                 },
                 Give::Kafka { topic: to, .. },
             ) => {
+                // The producer batches as the other engines' producers do: up to a megabyte, waiting up to 5 ms to
+                // fill one.
                 let kafka = api.service(
                     "org.apache.nifi.kafka.service.Kafka3ConnectionService",
-                    json!({"bootstrap.servers": brokers, "security.protocol": "PLAINTEXT"}),
+                    json!({"bootstrap.servers": brokers, "security.protocol": "PLAINTEXT",
+                           "batch.size": "1000000", "linger.ms": "5"}),
                 );
                 (
                     api.processor(
