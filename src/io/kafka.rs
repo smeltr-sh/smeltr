@@ -1441,8 +1441,6 @@ pub struct KafkaDestination {
     spread: bool,
     producer: BaseProducer<DeliveryTracker>,
     default_topic: Arc<str>,
-    /// How long one record may wait on a full queue.
-    stall_after: Duration,
     /// Shared with the producer's own `DeliveryTracker`.
     state: Arc<Mutex<Completion>>,
     /// The next hand-over's send-sequence. Each hand-over takes its own, so every record of one batch shares one tag.
@@ -1747,9 +1745,9 @@ impl KafkaDestination {
             .set("acks", config.delivery.acks().as_property())
             // The egress queue in front of this one takes what librdkafka holds of each record with its row
             // (`sending_cost`), so it keeps this queue within `bufferBytes`, or within the most the egress queue may
-            // hold when the worker sizes this destination. `queue.buffering.max.kbytes` only stops librdkafka's own 1 GB
-            // default from being the bound should the egress queue's count ever fall short; a full producer queue is
-            // the stall `send` already reports.
+            // hold when the worker sizes this destination. `queue.buffering.max.kbytes` only keeps librdkafka's own 1 GB
+            // default from being the bound if egress's charge ever falls short; a full producer queue fails the
+            // hand-over (`produce`).
             .set("queue.buffering.max.kbytes", (d.buffer_bytes / 1024).to_string())
             // The egress queue bounds the records by their bytes, so librdkafka's limit on their count, 100,000 by
             // default, is never what stops a link with a long round trip from having as many records in flight as the
@@ -1812,7 +1810,6 @@ impl KafkaDestination {
         Ok(KafkaDestination {
             producer,
             default_topic: Arc::from(config.default_topic.as_str()),
-            stall_after: d.stall_after,
             state,
             seq: AtomicU32::new(0),
             avro: avro.map(Mutex::new),
@@ -1843,14 +1840,11 @@ impl KafkaDestination {
         state.settle(seq);
     }
 
-    /// Queues `group` with librdkafka in one call, and again whenever the queue is full, from the first record not
-    /// queued, until the stall time runs out. Returns the records refused before queuing, by row, each with why. An error stops the
-    /// hand-over, with the number of the group's records it leaves unqueued.
+    /// Queues `group` with librdkafka in one call. Returns the records refused before queuing, by row, each with why.
+    /// An error stops the hand-over and says how many of the group's records it left unqueued.
     fn produce(&self, group: &mut Group) -> Result<Vec<(usize, IoError)>, (usize, IoError)> {
         let mut refused = Vec::new();
         let mut from = 0;
-        // Read only once the queue is full: a clock read per call is a measurable share of the egress thread.
-        let mut deadline = None;
         while from < group.messages.len() {
             let pending = &mut group.messages[from..];
             let count = std::ffi::c_int::try_from(pending.len()).unwrap_or(std::ffi::c_int::MAX);
@@ -1869,14 +1863,19 @@ impl KafkaDestination {
             };
             // `count` came from `c_int::try_from(len)`, so it is not negative, and a non-negative `c_int` fits a usize.
             let tried = from + count as usize;
-            let mut full = None;
             for (i, message) in group.messages[from..tried].iter().enumerate() {
                 match RDKafkaErrorCode::from(message.err) {
                     RDKafkaErrorCode::NoError => {}
-                    // librdkafka refuses every record after the first that finds the queue full.
+                    // Egress's memory account charges what librdkafka holds (`sending_cost`) and keeps it within the
+                    // bound of librdkafka's queue, so a full queue means the charge fell short. A hand-over never
+                    // waits on the network: this one fails, and egress hands it over again.
                     RDKafkaErrorCode::QueueFull => {
-                        full = Some(from + i);
-                        break;
+                        self.producer.context().metrics.incr(
+                            "smeltr_destination_client_full_total",
+                            &[("destination", &self.producer.context().destination)],
+                            1,
+                        );
+                        return Err((group.unqueued(tried), self.client_full()));
                     }
                     // Refused synchronously, before queuing: a rejection of this record (`is_rejection`), distinct
                     // from a delivery failure reported through `DeliveryTracker`. No callback will come for it.
@@ -1889,20 +1888,7 @@ impl KafkaDestination {
                     }
                 }
             }
-            let Some(full) = full else {
-                from = tried;
-                continue;
-            };
-            from = full;
-            // A full queue is ordinarily momentary backpressure: poll to drain, since `BaseProducer` has no thread of
-            // its own. Bounded, because a queue full for the whole stall threshold means the destination is not
-            // draining: the batch fails as transient, and egress sends it again.
-            if Instant::now() >= *deadline.get_or_insert_with(|| Instant::now() + self.stall_after) {
-                return Err((group.unqueued(tried), self.not_draining()));
-            }
-            // `poll` waits out its whole timeout, so a short one: the group is tried again soon after the queue has
-            // room.
-            self.poll(Duration::from_millis(10));
+            from = tried;
         }
         Ok(refused)
     }
@@ -2010,11 +1996,11 @@ impl KafkaDestination {
         }
     }
 
-    /// Why a batch fails when the producer cannot take its records for all of `stallAfterSecs`.
-    fn not_draining(&self) -> IoError {
+    /// Why a hand-over fails when the Kafka client's queue cannot take its records.
+    fn client_full(&self) -> IoError {
         IoError::transient(format!(
-            "destination {} is not draining: its local queue stayed full for {:?}",
-            self.default_topic, self.stall_after
+            "destination {}: the Kafka client's queue is full",
+            self.default_topic
         ))
     }
 }
@@ -3631,32 +3617,59 @@ mod tests {
         assert_eq!(answer(3, None), (None, vec![]), "and the next batch lands");
     }
 
-    /// A producer whose broker is gone queues records only while librdkafka's queue, bounded by `bufferBytes`, has
-    /// room, then says it is not draining once `stallAfterSecs` runs out.
-    #[test]
-    fn a_full_queue_is_not_draining_once_its_stall_runs_out() {
-        let mock = mock_cluster_with_topic("full-topic");
-        let value = [b'x'; 1000];
-        let dest = KafkaDestination::new(
+    use crate::metrics::{MetricValue, Metrics};
+
+    /// A Kafka destination of `topic` on `mock` with `bufferBytes` of `buffer_bytes`, its metrics in `registry`.
+    fn full_queue_destination(
+        mock: &rdkafka::mocking::MockCluster<'static, rdkafka::producer::DefaultProducerContext>,
+        topic: &str,
+        buffer_bytes: usize,
+        registry: &Arc<Metrics>,
+    ) -> KafkaDestination {
+        KafkaDestination::new(
             &DestinationConfig {
-                stall_after: Duration::from_secs(1),
-                buffer_bytes: 2 * 100 * uncompressed().held(value.len(), 0),
+                buffer_bytes,
                 ..destination(KafkaDestinationConfig {
                     payload: crate::plan::config::Payload::Record,
                     compression: crate::io::settings::Compression::None,
                     delivery: crate::io::settings::KafkaDelivery::Acks(crate::io::settings::Acks::All),
                     brokers: mock.bootstrap_servers(),
-                    default_topic: "full-topic".to_string(),
+                    default_topic: topic.to_string(),
                     service: crate::io::settings::KafkaService::Kafka,
                     props: Default::default(),
                     avro: None,
                 })
             },
-            MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "egress-7"),
+            MetricsHandle::new(registry.clone(), "egress-7"),
             &Default::default(),
             None,
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    /// How many hand-overs found the Kafka client's queue full.
+    fn client_full(registry: &Metrics) -> u64 {
+        (registry.snapshot().into_iter())
+            .find(|s| s.key.name == "smeltr_destination_client_full_total")
+            .map_or(0, |s| match s.value {
+                MetricValue::Counter(n) => n,
+                v => panic!("{v:?}"),
+            })
+    }
+
+    /// A producer whose broker is gone queues records only while librdkafka's queue, bounded by `bufferBytes`, has
+    /// room. Once it is full, the next hand-over fails at once and is counted.
+    #[test]
+    fn a_hand_over_the_full_queue_cannot_take_fails_at_once_and_is_counted() {
+        let mock = mock_cluster_with_topic("full-topic");
+        let value = [b'x'; 1000];
+        let registry = Arc::new(Metrics::new());
+        let dest = full_queue_destination(
+            &mock,
+            "full-topic",
+            2 * 100 * uncompressed().held(value.len(), 0),
+            &registry,
+        );
         mock.broker_down(1).unwrap();
         let place = dest.placement(0, "full-topic").unwrap();
         let produce = || {
@@ -3666,9 +3679,50 @@ mod tests {
         };
         let queued = (0..10_000).take_while(|_| produce().is_ok()).count();
         assert!((50..10_000).contains(&queued), "{queued}");
+        assert_eq!(client_full(&registry), 1);
         let (unqueued, refused) = produce().unwrap_err();
         assert_eq!(unqueued, 1);
-        assert!(refused.message.contains("not draining"), "{}", refused.message);
+        assert!(refused.message.contains("queue is full"), "{}", refused.message);
+        assert_eq!(client_full(&registry), 2);
+    }
+
+    /// Egress's budget of `bufferBytes`, charged with what librdkafka holds of each record, stops hand-overs
+    /// before the Kafka client's queue, bounded by the same `bufferBytes`, is full.
+    #[test]
+    fn the_egress_budget_keeps_the_clients_queue_from_filling() {
+        let topic = "budget-topic";
+        let mock = mock_cluster_with_topic(topic);
+        let value = [b'x'; 1000];
+        let buffer_bytes = 100 * uncompressed().held(value.len(), 0);
+        let registry = Arc::new(Metrics::new());
+        let dest = full_queue_destination(&mock, topic, buffer_bytes, &registry);
+        let stage = crate::runtime::egress::Egress::start(
+            DestId::new(7),
+            "d",
+            Box::new(dest),
+            Duration::from_secs(30),
+            buffer_bytes,
+            MetricsHandle::new(registry.clone(), "egress-7"),
+        );
+        let mut egress = stage.handle();
+        let (to, _acks) = crate::runtime::handoff::reports(
+            crate::core::id::SourceId::new(0),
+            Arc::new(crate::runtime::handoff::Ready::new()),
+        );
+        let row = vec![OwnedRecord::from(&OutgoingRecord::new(&value))];
+        mock.broker_down(1).unwrap();
+        let mut handed = 0;
+        while let Some(room) = egress.try_take(&row).unwrap() {
+            egress.send(handed, row.clone(), room, &to).unwrap();
+            handed += 1;
+            assert!(handed < 10_000, "the egress queue never filled");
+        }
+        assert!(handed >= 50, "{handed}");
+        assert_eq!(
+            client_full(&registry),
+            0,
+            "the client's queue had room for every hand-over"
+        );
     }
 
     /// Every record on `topic`, from its start, as (partition, key, value), each partition's in order. Waits until there
@@ -3713,22 +3767,19 @@ mod tests {
         let topic = "whole-topic";
         let mock = mock_cluster_with_topic(topic);
         let dest = KafkaDestination::new(
-            &DestinationConfig {
-                stall_after: Duration::from_secs(1),
-                ..destination(KafkaDestinationConfig {
-                    payload: crate::plan::config::Payload::Record,
-                    compression: crate::io::settings::Compression::None,
-                    delivery: crate::io::settings::KafkaDelivery::Acks(crate::io::settings::Acks::All),
-                    brokers: mock.bootstrap_servers(),
-                    default_topic: topic.to_string(),
-                    service: crate::io::settings::KafkaService::Kafka,
-                    props: crate::io::settings::KafkaProps {
-                        literal: vec![("queue.buffering.max.messages".to_string(), "10".to_string())],
-                        ..Default::default()
-                    },
-                    avro: None,
-                })
-            },
+            &destination(KafkaDestinationConfig {
+                payload: crate::plan::config::Payload::Record,
+                compression: crate::io::settings::Compression::None,
+                delivery: crate::io::settings::KafkaDelivery::Acks(crate::io::settings::Acks::All),
+                brokers: mock.bootstrap_servers(),
+                default_topic: topic.to_string(),
+                service: crate::io::settings::KafkaService::Kafka,
+                props: crate::io::settings::KafkaProps {
+                    literal: vec![("queue.buffering.max.messages".to_string(), "10".to_string())],
+                    ..Default::default()
+                },
+                avro: None,
+            }),
             MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "egress-7"),
             &Default::default(),
             None,
@@ -3744,7 +3795,7 @@ mod tests {
         let Err(Unsent::Failed(refused)) = dest.send(2, &rows(b'A')) else {
             panic!("6 records more than the 10 the queue holds were taken");
         };
-        assert!(refused.message.contains("not draining"), "{}", refused.message);
+        assert!(refused.message.contains("queue is full"), "{}", refused.message);
         assert_eq!(
             dest.producer.in_flight_count(),
             6,
