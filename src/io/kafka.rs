@@ -4,7 +4,7 @@
 use crate::core::buffer::allocated;
 use crate::sync::Mutex;
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
@@ -1306,6 +1306,9 @@ struct DeliveryTracker {
     reach: Arc<Mutex<Reach>>,
     /// Whether this producer sends gzip to Event Hubs, whose Basic and Standard tiers refuse it.
     gzip_to_event_hubs: bool,
+    /// The destination's topics, whose partition counts each statistics report sets. Weak, so the destination alone
+    /// owns its topic handles and destroys them before the producer.
+    topics: std::sync::Weak<Mutex<Topics>>,
 }
 
 /// Whether the producer reaches a broker, as its callbacks tell it.
@@ -1385,6 +1388,9 @@ impl ClientContext for DeliveryTracker {
     /// may write.
     fn stats(&self, stats: Statistics) {
         publish_stats(&stats, &self.destination, &self.metrics);
+        if let Some(topics) = self.topics.upgrade() {
+            topics.lock().count_partitions(&stats);
+        }
         let mut reach = self.reach.lock();
         reach.up = any_broker_up(&stats);
         if reach.up {
@@ -1431,7 +1437,7 @@ impl ProducerContext for DeliveryTracker {
 /// delivery events. Nothing polls this producer except `send` and `poll_completions`.
 pub struct KafkaDestination {
     /// The topics it sends to. Before `producer`, so its handles are destroyed before the producer they belong to.
-    topics: Mutex<Topics>,
+    topics: Arc<Mutex<Topics>>,
     /// Whether it spreads the records without a key itself, one partition for each hand-over ([`spreads`]).
     spread: bool,
     producer: BaseProducer<DeliveryTracker>,
@@ -1458,19 +1464,29 @@ fn spreads(partitioner: Option<&str>) -> bool {
     partitioner.is_none_or(|p| p.ends_with("random"))
 }
 
-/// The topics a Kafka destination sends to: a librdkafka handle for each, and, when it spreads the records without a
-/// key, each topic's partition count, learned on the egress thread so that a hand-over never waits on the network for
-/// it.
+/// The topics a Kafka destination sends to: a librdkafka handle for each, and each topic's partition count. The count
+/// comes from librdkafka's statistics, so a hand-over never waits on the network for it.
 #[derive(Default)]
 struct Topics {
     by_name: HashMap<Arc<str>, Topic>,
-    /// The topics to ask about, one each poll: a topic a hand-over sent to without knowing its count, and every topic
-    /// once the counts are [`PARTITIONS_REFRESH`] old.
-    due: VecDeque<Arc<str>>,
-    /// When every topic's count was last asked for.
-    refreshed: Option<Instant>,
-    /// The earliest time of the next ask; a failed ask sets it [`PARTITIONS_RETRY`] ahead.
-    next_ask: Option<Instant>,
+}
+
+impl Topics {
+    /// Takes each topic's partition count from `stats`, where it has one.
+    fn count_partitions(&mut self, stats: &Statistics) {
+        for (name, topic) in &mut self.by_name {
+            if let Some(n) = partition_count(stats, name) {
+                topic.partitions = Some(n);
+            }
+        }
+    }
+}
+
+/// How many partitions `stats` says `topic` has, not counting the unassigned one, -1. `None` until librdkafka has the
+/// topic's metadata: until then its statistics list only -1.
+fn partition_count(stats: &Statistics, topic: &str) -> Option<u32> {
+    let partitions = stats.topics.get(topic)?.partitions.keys().filter(|&&p| p >= 0).count();
+    u32::try_from(partitions).ok().filter(|&n| n > 0)
 }
 
 struct Topic {
@@ -1556,13 +1572,6 @@ impl<'a> Group<'a> {
         refused.count() + self.messages.len() - tried
     }
 }
-
-/// How often a Kafka destination asks again how many partitions its topics have, so partitions added since are used,
-/// and how soon after a failed ask. librdkafka's own `topic.metadata.refresh.interval.ms` is 5 minutes.
-const PARTITIONS_REFRESH: Duration = Duration::from_secs(300);
-const PARTITIONS_RETRY: Duration = Duration::from_secs(1);
-/// The longest an ask for a topic's partitions holds the egress thread.
-const PARTITIONS_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// What a Kafka source's client is first sized to hold for each byte a fetch brings over the wire, once the fetch
 /// arrives, until it measures what its own records take (`client::Routes::stats`): the decompressed records,
@@ -1788,6 +1797,7 @@ impl KafkaDestination {
             .map(|r| crate::io::avro::AvroWriter::new(r, d.tls.as_ref(), secrets, records))
             .transpose()?;
         let cost = RecordCost::of(&producer_config, config.compression);
+        let topics = Arc::default();
         let tracker = DeliveryTracker {
             state: Arc::new(Mutex::new(Completion::default())),
             metrics,
@@ -1795,6 +1805,7 @@ impl KafkaDestination {
             reach: Arc::default(),
             gzip_to_event_hubs: config.service == crate::io::settings::KafkaService::EventHubs
                 && matches!(config.compression, crate::io::settings::Compression::Gzip(_)),
+            topics: Arc::downgrade(&topics),
         };
         let state = tracker.state.clone();
         let reach = tracker.reach.clone();
@@ -1810,7 +1821,7 @@ impl KafkaDestination {
             avro: avro.map(Mutex::new),
             reach,
             cost,
-            topics: Mutex::default(),
+            topics,
             spread,
             _ticket: ticket,
         })
@@ -1905,7 +1916,7 @@ impl KafkaDestination {
     /// Where hand-over `seq` sends its records for `topic`: the topic's handle, made on its first record, and the
     /// partition for the records without a key: one for the whole hand-over, chosen by a hash of its number, or `None`,
     /// which leaves them to librdkafka's partitioner because the operator chose one or the topic's partitions are not
-    /// known yet (the egress thread asks for them: [`KafkaDestination::learn_partitions`]).
+    /// known yet (librdkafka's statistics report them: [`Topics::count_partitions`]).
     fn placement(&self, seq: Seq, topic: &str) -> Result<Placement, IoError> {
         let mut topics = self.topics.lock();
         let found = match topics.by_name.get(topic) {
@@ -1939,56 +1950,12 @@ impl KafkaDestination {
             Some(n) if self.spread => {
                 i32::try_from((u64::from(seq).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as u32 % n).ok()
             }
-            None if self.spread => {
-                if !topics.due.iter().any(|t| **t == *topic) {
-                    topics.due.push_back(Arc::from(topic));
-                }
-                None
-            }
             _ => None,
         };
         Ok(Placement {
             topic: handle,
             partition,
         })
-    }
-
-    /// Asks how many partitions one topic has, the next that is due ([`Topics::due`]). Runs on the egress thread,
-    /// since an ask waits on the network, and asks one topic a poll, so a poll waits on at most one ask.
-    fn learn_partitions(&self) {
-        if !self.spread {
-            return;
-        }
-        let topic = {
-            let mut p = self.topics.lock();
-            if p.due.is_empty() && p.refreshed.is_none_or(|at| at.elapsed() >= PARTITIONS_REFRESH) {
-                let known: Vec<Arc<str>> = p.by_name.keys().cloned().collect();
-                p.due.extend(known);
-                p.refreshed = Some(Instant::now());
-            }
-            if p.next_ask.is_some_and(|at| Instant::now() < at) {
-                return;
-            }
-            let Some(topic) = p.due.pop_front() else { return };
-            topic
-        };
-        let metadata = self.producer.client().fetch_metadata(Some(&topic), PARTITIONS_TIMEOUT);
-        let count = (metadata.ok())
-            .and_then(|m| u32::try_from(m.topics().first()?.partitions().len()).ok())
-            .filter(|&n| n > 0);
-        let mut p = self.topics.lock();
-        match count {
-            Some(n) => {
-                if let Some(t) = p.by_name.get_mut(&topic) {
-                    t.partitions = Some(n);
-                }
-                p.next_ask = None;
-            }
-            None => {
-                p.due.push_back(topic);
-                p.next_ask = Some(Instant::now() + PARTITIONS_RETRY);
-            }
-        }
     }
 
     /// Why a hand-over fails when the Kafka client's queue cannot take its records.
@@ -2156,7 +2123,6 @@ impl Destination for KafkaDestination {
     }
 
     fn poll_completions(&self) -> Result<Vec<BatchCompletion>, IoError> {
-        self.learn_partitions();
         self.poll(Duration::ZERO);
         Ok(std::mem::take(&mut self.state.lock().done))
     }
@@ -2293,6 +2259,7 @@ mod tests {
             destination: "test".into(),
             reach: Arc::default(),
             gzip_to_event_hubs: false,
+            topics: std::sync::Weak::new(),
         };
         let producer: BaseProducer<DeliveryTracker> = ClientConfig::new()
             .set("bootstrap.servers", "127.0.0.1:1")
@@ -2656,6 +2623,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A topic's partition count is the number of its partitions in librdkafka's statistics, not counting the unassigned
+    /// one. It has none until librdkafka has the topic's metadata.
+    #[test]
+    fn a_topics_partitions_are_counted_from_statistics() {
+        let topic = |ids: &[i32]| rdkafka::statistics::Topic {
+            partitions: ids.iter().map(|&id| (id, Default::default())).collect(),
+            ..Default::default()
+        };
+        let stats = Statistics {
+            topics: [("known", topic(&[-1, 0, 1, 2])), ("unknown", topic(&[-1]))]
+                .into_iter()
+                .map(|(name, t)| (name.to_string(), t))
+                .collect(),
+            ..Default::default()
+        };
+        assert_eq!(partition_count(&stats, "known"), Some(3));
+        assert_eq!(partition_count(&stats, "unknown"), None);
+        assert_eq!(partition_count(&stats, "absent"), None);
     }
 
     /// The arithmetic, against a payload rather than a broker: a real quota throttle needs a cluster enforcing one,
@@ -4030,7 +4017,8 @@ mod tests {
         assert_eq!(crate::fake::answered(dest, n).unwrap().len(), n);
     }
 
-    /// Waits until `dest` has learned how many partitions `topic` has, which it asks for on its polls.
+    /// Waits until `dest` has learned how many partitions `topic` has, which librdkafka's statistics report as the
+    /// destination polls.
     fn learn_partitions_of(dest: &KafkaDestination, topic: &str) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !(dest.topics.lock().by_name.get(topic)).is_some_and(|t| t.partitions.is_some()) {
