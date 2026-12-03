@@ -296,10 +296,10 @@
         <ul>
           {#each RESULTS.sources as s (s.file)}
             <li>
-              <a href="/benchmarks/runs/{s.file}" download>{s.file}</a>: the runs at
+              <a href="/benchmarks/runs/{s.file}" download>{s.file}</a>: the page shows its runs at
               {s.threads.join(', ')} threads, with {differing
                 .map((k) => `${k}=${s.settings[k] ?? 'unset'}`)
-                .join(', ')}
+                .join(', ')}. {s.note ?? ''}
             </li>
           {/each}
         </ul>

@@ -466,7 +466,8 @@
     "ENGINE_ROUNDS": "1",
     "ENGINE_THREADS": "2,4,8,16,32,64",
     "ENGINE_TRANSPORTS": "kafka"
-   }
+   },
+   "note": "Its 64-thread runs failed after a Kafka broker's log directory failed, so none is shown."
   },
   {
    "file": "results-32-and-64-threads.json",
@@ -482,7 +483,8 @@
     "ENGINE_ROUNDS": "1",
     "ENGINE_THREADS": "32,64",
     "ENGINE_TRANSPORTS": "kafka"
-   }
+   },
+   "note": "Its 32-thread runs were each engine's first, so each timed 1,000,000 input records, smeltr's for 0.6 seconds. None is shown: the 32-thread points are those of results-2-to-32-threads.json."
   }
  ]
 }

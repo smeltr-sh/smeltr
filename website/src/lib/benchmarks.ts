@@ -57,6 +57,8 @@ export interface Source {
   file: string;
   threads: number[];
   settings: Record<string, string>;
+  /** What of the file the page leaves out, and why. */
+  note?: string;
 }
 
 // The file is the harness's, whose types `tests/engines/results.rs` declares; JSON's inferred literal types cannot
