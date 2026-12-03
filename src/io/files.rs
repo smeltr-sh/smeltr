@@ -32,11 +32,10 @@
 
 use crate::io::settings::{Compression, GzipLevel};
 use crate::sync::Mutex;
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError, channel, sync_channel};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -50,7 +49,7 @@ use tokio_util::bytes::Bytes;
 
 use super::other_keys::Parts;
 use super::parquet::{Columns, FileWriter, Schema, WriteOptions};
-use super::{BatchCompletion, BatchId, Destination, Dispatched, IoError, OwnedRecord, Rejection};
+use super::{BatchCompletion, BatchId, Destination, IoError, OwnedRecord, Rejection, Unsent};
 use crate::core::column::DataType;
 use crate::plan::config::Payload;
 
@@ -134,7 +133,7 @@ pub(crate) fn open_file_bytes(parts_in_flight: usize) -> usize {
 pub const BACKOFF_MIN: Duration = Duration::from_millis(200);
 const BACKOFF_MAX: Duration = Duration::from_secs(5);
 
-/// Jobs the egress thread may hand over before `send` waits for the writer.
+/// Jobs a commit leaves room for behind the batch being handed over.
 const JOB_QUEUE: usize = 4;
 
 /// What a commit leaves free of the egress budget: room for the batch egress is handing over and the jobs queued
@@ -597,14 +596,15 @@ struct Job {
 pub struct FileDestination {
     format: Arc<dyn FileFormat>,
     partitioner: Arc<dyn Partitioner>,
-    /// `None` once dropping has closed the channel, which ends the writer thread.
-    jobs: Option<SyncSender<Job>>,
-    results: Receiver<Result<Vec<BatchCompletion>, IoError>>,
+    /// `None` once dropping has closed the channel, which ends the writer thread. Unbounded: what the jobs hold is
+    /// the grant's, taken before each is handed over.
+    jobs: Option<Sender<Job>>,
+    polled: Mutex<Polled>,
+    /// Batches with nothing for the table, answered at the next poll.
+    ready: Mutex<Vec<BatchCompletion>>,
     thread: Option<JoinHandle<()>>,
-    /// A failure `poll_completions` read beside completions it returned first, held for the next call.
-    failed: Option<IoError>,
     /// Counts the failures reported to the caller; each job carries the count at its hand-over.
-    generation: u64,
+    generation: AtomicU64,
     /// What the writer's open files buffer, as it last measured.
     open_bytes: Arc<AtomicUsize>,
     /// Set by `finish`: the writer commits what it holds from then on, without waiting for its interval.
@@ -626,7 +626,7 @@ impl FileDestination {
         let format = config.format.clone();
         format.codec_bytes().check(config.buffer_bytes)?;
         let partitioner = config.partitioner.clone();
-        let (jobs, inbox) = sync_channel(JOB_QUEUE);
+        let (jobs, inbox) = channel();
         let (reports, results) = channel();
         let open_bytes = Arc::new(AtomicUsize::new(0));
         let measured = open_bytes.clone();
@@ -669,10 +669,10 @@ impl FileDestination {
             format,
             partitioner,
             jobs: Some(jobs),
-            results,
+            polled: Mutex::new(Polled { results, failed: None }),
+            ready: Mutex::new(Vec::new()),
             thread: Some(thread),
-            failed: None,
-            generation: 0,
+            generation: AtomicU64::new(0),
             open_bytes,
             finishing,
         })
@@ -683,29 +683,37 @@ impl FileDestination {
     }
 
     /// A failure on its way to the caller, who takes every batch in flight back: the generation ends with it.
-    fn report(&mut self, e: IoError) -> IoError {
-        self.generation += 1;
+    fn report(&self, e: IoError) -> IoError {
+        self.generation.fetch_add(1, Ordering::Relaxed);
         e
     }
 }
 
+/// What the writer reported and `poll_completions` has not yet returned.
+struct Polled {
+    results: Receiver<Result<Vec<BatchCompletion>, IoError>>,
+    /// A failure read in the same poll as completions: the completions are returned first, and the failure is held
+    /// for the next call.
+    failed: Option<IoError>,
+}
+
 impl Destination for FileDestination {
     /// Admits each row and hands the batch to the writer thread by partition. A batch with no row admitted is
-    /// complete at once.
-    fn send(&mut self, batch: BatchId, rows: Cow<'_, [OwnedRecord]>) -> Result<(Dispatched, Vec<Rejection>), IoError> {
+    /// answered at the next poll.
+    fn send(&self, batch: BatchId, rows: &[OwnedRecord]) -> Result<Vec<Rejection>, Unsent> {
         let mut refused = Vec::new();
         let mut groups: Vec<(Partition, Vec<FileRow>)> = Vec::new();
         let mut at: HashMap<Partition, usize> = HashMap::new();
-        let bytes = super::held_bytes(&rows);
+        let bytes = super::held_bytes(rows);
         for (i, row) in rows.iter().enumerate() {
             if let Some(why) = &row.unfit {
-                refused.push(Rejection::of(&rows, i, why.clone()));
+                refused.push(Rejection::of(rows, i, why.clone()));
                 continue;
             }
             let partition = match self.partitioner.partition(row) {
                 Ok(p) => p,
                 Err(why) => {
-                    refused.push(Rejection::of(&rows, i, why));
+                    refused.push(Rejection::of(rows, i, why));
                     continue;
                 }
             };
@@ -713,7 +721,7 @@ impl Destination for FileDestination {
             let admitted = match self.format.admit(row, &mut partition) {
                 Ok(r) => r,
                 Err(why) => {
-                    refused.push(Rejection::of(&rows, i, why));
+                    refused.push(Rejection::of(rows, i, why));
                     continue;
                 }
             };
@@ -729,10 +737,11 @@ impl Destination for FileDestination {
         }
         // Nothing for the table, so nothing to wait for: the refusals go back now.
         if groups.is_empty() {
-            return Ok((Dispatched::Complete, refused));
+            self.ready.lock().push(BatchCompletion::answered(batch, Vec::new()));
+            return Ok(refused);
         }
         let jobs = self.jobs.as_ref().ok_or_else(|| self.stopped())?;
-        let generation = self.generation;
+        let generation = self.generation.load(Ordering::Relaxed);
         jobs.send(Job {
             batch,
             groups,
@@ -740,7 +749,7 @@ impl Destination for FileDestination {
             generation,
         })
         .map_err(|_| self.stopped())?;
-        Ok((Dispatched::InFlight, refused))
+        Ok(refused)
     }
 
     fn open_bytes(&self) -> Option<usize> {
@@ -753,23 +762,24 @@ impl Destination for FileDestination {
     }
 
     /// The writer sees it within `MEASURE_EVERY`. A flag rather than a message, so it never waits on a full queue.
-    fn finish(&mut self) {
+    fn finish(&self) {
         self.finishing.store(true, Ordering::Relaxed);
     }
 
-    fn poll_completions(&mut self) -> Result<Vec<BatchCompletion>, IoError> {
-        if let Some(e) = self.failed.take() {
+    fn poll_completions(&self) -> Result<Vec<BatchCompletion>, IoError> {
+        let mut polled = self.polled.lock();
+        if let Some(e) = polled.failed.take() {
             return Err(self.report(e));
         }
-        let mut done = Vec::new();
+        let mut done = std::mem::take(&mut *self.ready.lock());
         loop {
-            match self.results.try_recv() {
+            match polled.results.try_recv() {
                 Ok(Ok(more)) => done.extend(more),
                 // Completions beside the failure are real commits; a failure returned now would take them back, so it
                 // waits for the next call.
                 Ok(Err(e)) if done.is_empty() => return Err(self.report(e)),
                 Ok(Err(e)) => {
-                    self.failed = Some(e);
+                    polled.failed = Some(e);
                     return Ok(done);
                 }
                 Err(TryRecvError::Empty) => return Ok(done),
@@ -1058,12 +1068,7 @@ impl Writer {
                 Ok(self
                     .pending
                     .drain(..)
-                    .map(|batch| BatchCompletion {
-                        batch,
-                        rejections: Vec::new(),
-                        throttled: false,
-                        undelivered: None,
-                    })
+                    .map(|batch| BatchCompletion::answered(batch, Vec::new()))
                     .collect())
             }
             Err(e) => Err(self.fail(e)),

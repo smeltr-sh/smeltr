@@ -1320,6 +1320,18 @@ pub struct BatchCompletion {
     pub undelivered: Option<Undelivered>,
 }
 
+impl BatchCompletion {
+    /// `batch` answered for: every record delivered, or refused as `rejections` say.
+    pub fn answered(batch: BatchId, rejections: Vec<Rejection>) -> BatchCompletion {
+        BatchCompletion {
+            batch,
+            rejections,
+            throttled: false,
+            undelivered: None,
+        }
+    }
+}
+
 /// What of a batch was not delivered, and why.
 #[derive(Debug)]
 pub struct Undelivered {
@@ -1328,61 +1340,49 @@ pub struct Undelivered {
     pub rows: Vec<usize>,
 }
 
-/// What [`Destination::send`] did with a batch.
-#[derive(Debug, PartialEq)]
-pub enum Dispatched {
-    /// Acknowledged before `send` returned; no completion follows.
-    Complete,
-    /// Handed to the transport. The batch's id comes back from [`Destination::poll_completions`] once it is
-    /// acknowledged.
-    InFlight,
-}
-
-/// A destination for payloads, driven by one egress thread. `Send` so it may be built on one thread and run
-/// on another.
+/// A destination for payloads. Any thread may hand it a batch; one egress thread polls it for what was answered.
 ///
 /// # Hand over, report
 ///
-/// `send` takes one batch's records whole and starts sending them without waiting, and `poll_completions` reports
-/// the batches that were delivered, in any order. A transport with no asynchronous report of its own answers
-/// `Dispatched::Complete` and waits inside `send`. A record the destination examined and refused is not a
-/// failed send: it comes back against its position in the records sent, from `send` if it is known then
-/// and with the batch's completion if not.
+/// `send` takes one batch's records whole and returns without waiting on the network, and `poll_completions` reports
+/// every batch it took once it is answered, in any order: one with nothing to send is answered at the next poll. A
+/// record the destination examined and refused is not a failed send: it comes back against its position in the
+/// records sent, from `send` if it is known then and with the batch's completion if not.
 ///
 /// A failed send loses no record: whatever was not acknowledged goes again, and where a completion names the
 /// records that were not delivered, only they do. The re-send can carry a record the destination already holds, so a
 /// record may arrive more than once -- at-least-once.
-pub trait Destination: Send {
-    /// Hand over `batch`'s records here and start sending them without waiting. A destination ignores whichever of
-    /// `OwnedRecord`'s fields it has no notion of. `records` is owned by a caller that has no further use for them, and
-    /// borrowed by one that keeps them to send again: a destination that queues them takes them without a copy.
+pub trait Destination: Send + Sync {
+    /// Hand over `batch`'s records and start sending them, without waiting on the network: a hand-over that would
+    /// wait returns [`Unsent::Waits`] having handed over nothing, and `prepare` is what it waits for. A destination
+    /// ignores whichever of `OwnedRecord`'s fields it has no notion of; the caller keeps `records` to send again.
     ///
-    /// Answers the refusals known now, each carrying its record. Under `Complete` that is every one; under `InFlight`
-    /// the rest come with the completion. `Err` is a failed send of this batch alone: nothing of it may be
-    /// committed, and the caller hands it over again. What is already in flight is still answered for by
-    /// `poll_completions`, by a completion or by its `Err`.
-    fn send(
-        &mut self,
-        batch: BatchId,
-        records: Cow<'_, [OwnedRecord]>,
-    ) -> Result<(Dispatched, Vec<Rejection>), IoError>;
+    /// Answers the refusals known now, each carrying its record; the rest come with the completion. `Failed` is a
+    /// failed send of this batch alone: nothing of it may be committed, and the caller hands it over again. What is
+    /// already in flight is still answered for by `poll_completions`, by a completion or by its `Err`.
+    fn send(&self, batch: BatchId, records: &[OwnedRecord]) -> Result<Vec<Rejection>, Unsent>;
+
+    /// Does what a hand-over of `records` would wait on the network for, so the next `send` of them need not, such as
+    /// registering a new Avro schema. Run by the egress thread. The default does nothing: a destination whose `send`
+    /// never waits has nothing to prepare.
+    fn prepare(&self, _records: &[OwnedRecord]) -> Result<(), IoError> {
+        Ok(())
+    }
 
     /// Batches answered for since the last call, in any order. A completion naming `undelivered` records says the
     /// destination delivered the rest: only those go again. `Err` means a send failed: nothing in flight may be
     /// committed.
-    fn poll_completions(&mut self) -> Result<Vec<BatchCompletion>, IoError> {
-        Ok(Vec::new())
-    }
+    fn poll_completions(&self) -> Result<Vec<BatchCompletion>, IoError>;
 
     /// Where a destination takes what a sender it spawns past those it started with holds. Given once, before the
     /// first delivery unit is sent, and only when its queue borrows from a memory bank. One that spawns none ignores
     /// it.
-    fn lend(&mut self, _lender: std::sync::Arc<dyn Lender>) {}
+    fn lend(&self, _lender: std::sync::Arc<dyn Lender>) {}
 
     /// What sending a delivery unit's rows holds beside them, such as the copies Kafka's client keeps until they are
     /// acknowledged, or the open files a file destination encodes them into. Its egress queue takes it with the rows, in
-    /// the delivery unit's one grant, so a delivery unit is queued only with room for its own sending. `None` from one
-    /// that holds nothing beside its rows.
+    /// the delivery unit's one grant, so a delivery unit is handed over only with room for its own sending. `None` from
+    /// one that holds nothing beside its rows.
     fn sending_cost(&self) -> Option<SendingCost> {
         None
     }
@@ -1390,11 +1390,11 @@ pub trait Destination: Send {
     /// Its deployment is stopping: from now on, finish what it holds as soon as it can, rather than when its own
     /// interval says. Returns at once; what is delivered is reported by `poll_completions`. The default does nothing: a
     /// destination that acknowledges as it delivers has nothing to finish sooner.
-    fn finish(&mut self) {}
+    fn finish(&self) {}
 
     /// How many requests this destination has open, for a transport that opens them itself. `None` from one whose
     /// requests are not its own to report -- librdkafka's are inside librdkafka.
-    fn concurrency(&mut self) -> Option<usize> {
+    fn concurrency(&self) -> Option<usize> {
         None
     }
 
@@ -1409,6 +1409,22 @@ pub trait Destination: Send {
     /// kind that learns it only from a send. Asked by the egress thread on every pass.
     fn connection_error(&self) -> Option<String> {
         None
+    }
+}
+
+/// Why [`Destination::send`] did not hand a batch over.
+#[derive(Debug)]
+pub enum Unsent {
+    /// It would wait on the network, as a new Avro schema waits on its registry. The egress thread runs
+    /// [`Destination::prepare`] and hands it over again.
+    Waits,
+    /// It failed: nothing of it may be committed, and it goes again.
+    Failed(IoError),
+}
+
+impl From<IoError> for Unsent {
+    fn from(e: IoError) -> Unsent {
+        Unsent::Failed(e)
     }
 }
 
