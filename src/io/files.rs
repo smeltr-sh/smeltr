@@ -1200,26 +1200,23 @@ impl Writer {
         }
     }
 
+    /// Deletes the closed files side by side, so a store that does not answer holds the writer `stall_after` in all.
     fn delete_closed(&mut self) {
-        let mut left = 0;
-        let mut first = None;
-        for file in self.closed.drain(..) {
-            if let Ok(location) = Path::parse(&file.path)
-                && let Err(e) = wait(
-                    &self.shared.runtime,
-                    self.shared.config.stall_after,
-                    self.shared.store.delete(&location),
-                )
-            {
-                left += 1;
-                first.get_or_insert_with(|| format!("{}: {e}", file.path));
-            }
-        }
-        if let Some(error) = first {
+        let closed = std::mem::take(&mut self.closed);
+        let store = &self.shared.store;
+        let deletes = closed.iter().map(|file| {
+            let location = Path::parse(&file.path);
+            async move { store.delete(&location?).await }
+        });
+        let deleted = wait_each(&self.shared.runtime, self.shared.config.stall_after, deletes);
+        let left: Vec<_> = (closed.iter().zip(deleted))
+            .filter_map(|(file, deleted)| deleted.err().map(|e| format!("{}: {e}", file.path)))
+            .collect();
+        if let Some(error) = left.first() {
             tracing::warn!(
                 name: "orphans_left", target: "destinations",
                 subject = %self.shared.subject,
-                count = left,
+                count = left.len(),
                 error,
                 "files of a commit that did not land could not be deleted, so the store keeps them as orphans"
             );
@@ -1256,7 +1253,7 @@ impl Encoder {
                         && let Err(why) = self.write(partition, &rows)
                     {
                         self.broken = true;
-                        self.open.clear();
+                        Upload::abort(&self.shared.runtime, self.open.drain().map(|(_, file)| file.upload));
                         self.shared.fault.lock().get_or_insert(why);
                     }
                     let bytes = rows.iter().map(FileRow::bytes).sum();
@@ -1275,8 +1272,7 @@ impl Encoder {
                     let _ = reply.send(closed);
                 }
                 Some(Order::Abort(reply)) => {
-                    // A dropped upload aborts.
-                    self.open.clear();
+                    Upload::abort(&self.shared.runtime, self.open.drain().map(|(_, file)| file.upload));
                     self.broken = false;
                     let _ = reply.send(std::mem::take(&mut self.closed));
                 }
@@ -1411,12 +1407,8 @@ impl Encoder {
         let (sealed, uploads): (Vec<_>, Vec<_>) = sealed.into_iter().unzip();
         // Each upload waits up to `stall_after` on its own, so the ones that landed are kept when another does not
         // answer.
-        let after = self.shared.config.stall_after;
-        let landing = uploads.into_iter().map(|upload| async move {
-            let landed = tokio::time::timeout(after, upload.landing()).await;
-            landed.unwrap_or_else(|_| Err(format!("no answer within {after:?}")))
-        });
-        let landed = self.shared.runtime.block_on(futures_util::future::join_all(landing));
+        let landing = uploads.into_iter().map(Upload::landing);
+        let landed = wait_each(&self.shared.runtime, self.shared.config.stall_after, landing);
         let mut failed = None;
         for (closed, landed) in sealed.into_iter().zip(landed) {
             match landed {
@@ -1587,6 +1579,24 @@ impl Upload {
         wait(&runtime, after, self.landing())
     }
 
+    /// Aborts `uploads` side by side, each within its `stall_after`, so a store that does not answer holds the caller
+    /// `stall_after` in all. Each upload's parts are taken, so dropping it afterwards aborts nothing.
+    fn abort(runtime: &tokio::runtime::Runtime, uploads: impl IntoIterator<Item = Upload>) {
+        let mut uploads: Vec<_> = uploads.into_iter().collect();
+        let aborting = (uploads.iter_mut()).filter_map(|upload| {
+            let parts = upload.parts.take()?;
+            Some(upload.abort_parts(parts))
+        });
+        runtime.block_on(futures_util::future::join_all(aborting));
+    }
+
+    async fn abort_parts(&self, parts: WriteMultipart) {
+        if let Err(e) = timed(self.stall_after, parts.abort()).await {
+            // A part left behind is an orphan the store's own lifecycle removes.
+            tracing::debug!(name: "upload_not_aborted", target: "destinations", subject = %self.subject, object = %self.name, error = %e, "an upload could not be aborted, so the store keeps its parts until its lifecycle removes them");
+        }
+    }
+
     /// Ends the upload, which lands as the future runs. Dropped before it lands, the object is not in the store, and
     /// a multipart upload's parts are left for the store's lifecycle to remove.
     fn landing(mut self) -> impl Future<Output = Result<(), String>> + use<> {
@@ -1619,11 +1629,8 @@ impl Upload {
 
 impl Drop for Upload {
     fn drop(&mut self) {
-        if let Some(parts) = self.parts.take()
-            && let Err(e) = wait(&self.runtime, self.stall_after, parts.abort())
-        {
-            // A part left behind is an orphan the store's own lifecycle removes.
-            tracing::debug!(name: "upload_not_aborted", target: "destinations", subject = %self.subject, object = %self.name, error = %e, "an upload could not be aborted, so the store keeps its parts until its lifecycle removes them");
+        if let Some(parts) = self.parts.take() {
+            self.runtime.block_on(self.abort_parts(parts));
         }
     }
 }
@@ -1671,8 +1678,27 @@ pub(crate) fn wait<T, E: std::fmt::Display>(
     after: Duration,
     call: impl Future<Output = Result<T, E>>,
 ) -> Result<T, String> {
-    // The timer is made inside the runtime, which is where a timer may be made.
-    match runtime.block_on(async { tokio::time::timeout(after, call).await }) {
+    runtime.block_on(timed(after, call))
+}
+
+/// Runs `calls` side by side on `runtime`, each failing when it has not answered within `after`. The answers are in
+/// the calls' order.
+fn wait_each<T, E: std::fmt::Display, F: Future<Output = Result<T, E>>>(
+    runtime: &tokio::runtime::Runtime,
+    after: Duration,
+    calls: impl IntoIterator<Item = F>,
+) -> Vec<Result<T, String>> {
+    let timed = calls.into_iter().map(|call| timed(after, call));
+    runtime.block_on(futures_util::future::join_all(timed))
+}
+
+/// `call`'s answer, or a failure when it has not answered within `after`. Awaited only inside a runtime, which is
+/// where a timer may be made.
+async fn timed<T, E: std::fmt::Display>(
+    after: Duration,
+    call: impl Future<Output = Result<T, E>>,
+) -> Result<T, String> {
+    match tokio::time::timeout(after, call).await {
         Ok(Ok(value)) => Ok(value),
         Ok(Err(e)) => Err(e.to_string()),
         Err(_) => Err(format!("no answer within {after:?}")),
@@ -1682,6 +1708,8 @@ pub(crate) fn wait<T, E: std::fmt::Display>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::stream::BoxStream;
+    use object_store::{CopyOptions, GetOptions, GetResult, ListResult, ObjectMeta};
 
     #[test]
     fn an_upload_counts_what_is_not_yet_in_the_store() {
@@ -1705,6 +1733,90 @@ mod tests {
         }
         assert_eq!(upload.pending(), 15);
         upload.finish().unwrap();
+    }
+
+    /// A store whose multipart uploads take every part and never answer an abort.
+    #[derive(Debug)]
+    struct Unaborted;
+
+    impl std::fmt::Display for Unaborted {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("Unaborted")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for Unaborted {
+        async fn put_opts(&self, _: &Path, _: PutPayload, _: PutOptions) -> object_store::Result<PutResult> {
+            unreachable!("only multipart uploads")
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            _: &Path,
+            _: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            Ok(Box::new(Unaborted))
+        }
+
+        async fn get_opts(&self, _: &Path, _: GetOptions) -> object_store::Result<GetResult> {
+            unreachable!("only multipart uploads")
+        }
+
+        fn delete_stream(
+            &self,
+            _: BoxStream<'static, object_store::Result<Path>>,
+        ) -> BoxStream<'static, object_store::Result<Path>> {
+            unreachable!("only multipart uploads")
+        }
+
+        fn list(&self, _: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            unreachable!("only multipart uploads")
+        }
+
+        async fn list_with_delimiter(&self, _: Option<&Path>) -> object_store::Result<ListResult> {
+            unreachable!("only multipart uploads")
+        }
+
+        async fn copy_opts(&self, _: &Path, _: &Path, _: CopyOptions) -> object_store::Result<()> {
+            unreachable!("only multipart uploads")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl MultipartUpload for Unaborted {
+        fn put_part(&mut self, _: PutPayload) -> UploadPart {
+            Box::pin(async { Ok(()) })
+        }
+
+        async fn complete(&mut self) -> object_store::Result<PutResult> {
+            unreachable!("every upload is aborted")
+        }
+
+        async fn abort(&mut self) -> object_store::Result<()> {
+            std::future::pending().await
+        }
+    }
+
+    #[test]
+    fn uploads_abort_side_by_side() {
+        let runtime = super::super::objects::runtime().unwrap();
+        let after = Duration::from_millis(500);
+        let uploads: Vec<_> = (0..4)
+            .map(|i| {
+                let store = Arc::new(Unaborted);
+                let name = format!("a/{i}");
+                let mut upload = Upload::new(store, runtime.clone(), after, 2, Attributes::new(), "d", &name).unwrap();
+                upload.write(vec![0; PART_BYTES + 1]).unwrap();
+                upload
+            })
+            .collect();
+
+        let started = Instant::now();
+        Upload::abort(&runtime, uploads);
+        let took = started.elapsed();
+        // Each abort waits `after` and none answers; one after another they would take four times that.
+        assert!(took >= after && took < after * 2, "took {took:?}");
     }
 
     #[test]
