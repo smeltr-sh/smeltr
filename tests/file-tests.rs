@@ -3,7 +3,6 @@
 //! partitioner by the row's text.
 
 use smeltr::sync::Mutex;
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
@@ -27,7 +26,7 @@ use smeltr::io::files::{
 };
 use smeltr::io::parquet::{Chunk, Columns, Schema};
 use smeltr::io::settings::Compression;
-use smeltr::io::{BatchCompletion, Destination, Dispatched, IoError, OwnedRecord, Rejection, held_bytes};
+use smeltr::io::{BatchCompletion, Destination, IoError, OwnedRecord, Rejection, held_bytes};
 use smeltr::plan::config::Payload;
 
 const INTERVAL: Duration = Duration::from_millis(300);
@@ -330,9 +329,7 @@ fn table(config: FileConfig, answers: &[Answer]) -> Table {
 impl Table {
     /// Hands `rows` over as `batch`, which the destination takes in flight.
     fn deliver(&mut self, batch: u64, rows: &[OwnedRecord]) -> Vec<Rejection> {
-        let (dispatched, refused) = self.d.send(batch, Cow::Borrowed(rows)).unwrap();
-        assert_eq!(dispatched, Dispatched::InFlight);
-        refused
+        self.d.send(batch, rows).unwrap()
     }
 
     /// Polls, as egress does, until a completion comes or `within` passes: what came.
