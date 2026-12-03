@@ -337,6 +337,10 @@
           {
             "text": "Records that Routes → Exceptions → `Unmatched` or `Unprocessable` sends to a destination are now written with their source's record type. Before, a SQL source's records, or a Kafka source's records read as Avro, went to a Kafka destination writing Avro without their fields, and a Parquet, Avro or CSV file refused them.",
             "prs": [1145]
+          },
+          {
+            "text": "An Object, SFTP, Iceberg or Delta destination that fails while its store does not answer waits at most `stallAfterSecs` to abandon its unfinished uploads, then at most `stallAfterSecs` to delete its files. Before, it waited `stallAfterSecs` for each upload and each file, one after another. That held the destination, and a stop or redeploy, for `stallAfterSecs` times the number of uploads and files.",
+            "prs": [1203]
           }
         ]
       },
