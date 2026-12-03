@@ -211,7 +211,7 @@ fn fetch_bytes(rng: &mut Rng, cov: &mut Coverage) -> (Option<Value>, Option<usiz
         5 => ("fetchBytes 0", Some(json!(0)), Some(0)),
         6 => ("fetchBytes u64::MAX", Some(json!(u64::MAX)), Some(usize::MAX)),
         7 => ("fetchBytes as text", Some(json!("4 MiB")), Some(min)),
-        8 => ("fetchBytes as text", Some(json!("512 MiB")), Some(max)),
+        8 => ("fetchBytes as text", Some(json!("4 GiB")), Some(max)),
         9 => ("fetchBytes as text", Some(json!("1 TiB")), Some(1 << 40)),
         _ => ("fetchBytes negative", Some(json!(-1)), None),
     };

@@ -203,6 +203,10 @@ pub const LEAST_COLUMNAR_BYTES: usize = 64 * 1024 * 1024;
 /// longer wait on the budget, so more memory serves the queues.
 pub const COLUMNAR_BYTES_PER_THREAD: usize = 128 * 1024 * 1024;
 
+/// The most `fetchBytes` a worker sized to its memory gives a Kafka source for each transform thread: a source's client
+/// splits it over one fill queue per thread, and past this a fill queue reads further ahead without reading faster.
+pub const FETCH_BYTES_PER_THREAD: usize = 16 * 1024 * 1024;
+
 /// What [`fit`] gives a deployment to run under.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Fit {
@@ -290,7 +294,7 @@ pub(super) fn fit(
             .flat_map(|d| reserve_parts(d, topology.fitted.destinations.contains(&d.id), batch_bytes))
             .map(|p| p.bytes)
             .sum::<u64>();
-    let FetchClaims { mut claims, floor } = fetch_claims(sources.iter().map(|&i| &topology.sources[i]));
+    let FetchClaims { mut claims, floor } = fetch_claims(sources.iter().map(|&i| &topology.sources[i]), threads);
     let left = (memory as u64).saturating_sub(fixed + floor) as usize;
 
     // The egress bank weighs what its queues would together: each its weight, as often as its buffer is held. Nothing
@@ -391,8 +395,9 @@ struct FetchClaims {
 
 /// Each Kafka source's claim on its `fetchBytes`. A source holds half of it in its queue; the first source of each
 /// client holds that client's fetches in flight too: half of its `fetchBytes` more, beyond the client's floor. Equal
-/// weights get equal sizes, so the sources of one client are sized alike and still share it.
-fn fetch_claims<'a>(sources: impl IntoIterator<Item = &'a SourceConfig>) -> FetchClaims {
+/// weights get equal sizes, so the sources of one client are sized alike and still share it. No claim is sized above
+/// [`FETCH_BYTES_PER_THREAD`] for each of the `threads` transform threads.
+fn fetch_claims<'a>(sources: impl IntoIterator<Item = &'a SourceConfig>, threads: usize) -> FetchClaims {
     let mut clients: Vec<&SourceConfig> = Vec::new();
     let mut floor = 0;
     let claims = sources
@@ -410,7 +415,7 @@ fn fetch_claims<'a>(sources: impl IntoIterator<Item = &'a SourceConfig>) -> Fetc
                 weight: 2,
                 halves: 1 + client,
                 least: FetchBytes::MIN,
-                most: FetchBytes::MAX,
+                most: (threads * FETCH_BYTES_PER_THREAD).max(FetchBytes::MIN),
             }
         })
         .collect();
@@ -715,7 +720,7 @@ mod tests {
             panic!("a Kafka source")
         };
         let left = 1024 * MIB - 2 * BASELINE_BYTES - 4 * MIB - SENDERS - crate::io::kafka::ClientSizing::of(k).floor();
-        let fitted = fit(&mut topology, &delivered, 0, 1024 * MIB, 8, None);
+        let fitted = fit(&mut topology, &delivered, 0, 1024 * MIB, 64, None);
         let SourceKind::Kafka(k) = &topology.sources[0].kind else {
             panic!("a Kafka source")
         };
@@ -724,6 +729,35 @@ mod tests {
         assert_eq!(fitted.columnar, left / 2);
         assert_eq!(k.fetch_bytes, left / 4);
         assert_eq!(fitted.egress, left / 4);
+    }
+
+    /// A Kafka source sized to its memory takes no more `fetchBytes` than its transform threads' share: what it leaves
+    /// goes to the egress bank.
+    #[test]
+    fn a_fitted_fetch_queue_holds_at_most_its_threads_share() {
+        let mut topology = crate::config_file::load_str(
+            r#"{
+              "version": 1,
+              "sources": [
+                { "id": "in", "type": "kafka", "brokers": "b1:9092,b2:9092", "topics": ["in"], "groupId": "g" }
+              ],
+              "destinations": [
+                { "id": "es", "type": "elasticsearch", "url": "http://es:9200", "defaultIndex": "i" }
+              ]
+            }"#,
+        )
+        .expect("the bundle loads")
+        .topology;
+        let delivered = every(&topology);
+        let fitted = fit(&mut topology, &delivered, 0, 32 * 1024 * MIB, 32, None);
+        let SourceKind::Kafka(k) = &topology.sources[0].kind else {
+            panic!("a Kafka source")
+        };
+        assert_eq!(k.fetch_bytes, 32 * FETCH_BYTES_PER_THREAD);
+        assert!(
+            fitted.egress > 8 * k.fetch_bytes,
+            "the egress bank takes what the source leaves"
+        );
     }
 
     /// Kafka sources that share a client hold its fetches in flight once, each with a queue of its own; one
@@ -987,6 +1021,7 @@ mod tests {
                             .sources
                             .iter()
                             .filter(|s| topology.fitted.sources.contains(&s.id)),
+                        threads,
                     );
                     let least = fixed
                         + reserves

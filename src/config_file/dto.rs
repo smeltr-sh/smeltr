@@ -1916,7 +1916,7 @@ impl FetchBytes {
     pub(crate) const DEFAULT: usize = 64 * 1024 * 1024;
     /// One tick's batch.
     pub const MIN: usize = 4 * 1024 * 1024;
-    pub const MAX: usize = 512 * 1024 * 1024;
+    pub const MAX: usize = 4 * 1024 * 1024 * 1024;
 }
 
 impl Default for FetchBytes {
