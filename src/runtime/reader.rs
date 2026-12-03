@@ -453,6 +453,11 @@ impl Reader {
         }
     }
 
+    /// Nothing it read is outstanding: no batch is tracked, and no transform thread holds a fill it has not reported.
+    pub(crate) fn drained(&self) -> bool {
+        self.commits.is_empty() && self.gate.as_ref().is_none_or(|gate| gate.taken() == 0)
+    }
+
     /// Resume a blocked source once nothing is outstanding. Every batch transform still holds was tracked when polled,
     /// so an empty tracker means nothing is left to re-send.
     fn release_if_idle(&mut self) {
@@ -1023,6 +1028,20 @@ mod tests {
         fn stop_taking(&mut self) -> bool {
             self.0.load(std::sync::atomic::Ordering::SeqCst)
         }
+    }
+
+    /// A reader is not drained while a transform thread holds a fill it has not reported, though the source holds nothing.
+    #[test]
+    fn a_fill_not_yet_reported_keeps_a_reader_from_being_drained() {
+        let gate = Arc::new(Gate::new(10, 0, Arc::new(crate::runtime::handoff::Ready::new()).lane()));
+        let metrics = MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "reader-7");
+        let mut reader = bare_reader(metrics).with_gate(gate.clone());
+        assert!(reader.drained());
+        assert!(gate.take(), "a transform thread takes the source's last records");
+        assert!(!reader.stop_taking(), "the source holds nothing more");
+        assert!(!reader.drained(), "the fill is still to be reported");
+        gate.give_back();
+        assert!(reader.drained());
     }
 
     /// A stopping source that still holds what it took is filled from until it holds nothing.

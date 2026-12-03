@@ -86,6 +86,11 @@ impl Gate {
         self.wake.wake();
     }
 
+    /// Batches taken and not retired. A batch a transform thread is filling and has not yet told the reader of counts.
+    pub(crate) fn taken(&self) -> usize {
+        self.batches.load(Ordering::Acquire)
+    }
+
     /// Refuses every take from now on (rule 5).
     pub(crate) fn close(&self) {
         self.closed.store(true, Ordering::Release);
