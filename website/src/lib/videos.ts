@@ -106,6 +106,8 @@ const roleCourse: { [R in (typeof roles)[number]]?: Pick<Course, 'selfTest' | 'v
       {
         title: 'Smeltr Data Analyst',
         slug: 'smeltr-data-analyst',
+        youtube: 'ZMBvzqbgDg4',
+        minutes: 59,
         poster: '/videos/smeltr-data-analyst-poster.jpg',
         chapters: [
           { title: 'Where a pipeline runs', start: 0 },
