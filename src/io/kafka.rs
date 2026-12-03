@@ -3778,6 +3778,9 @@ mod tests {
             panic!("6 records more than the 10 the queue holds were taken");
         };
         assert!(refused.message.contains("queue is full"), "{}", refused.message);
+        // The broker going down queues an error event, which librdkafka counts beside the records until it is polled,
+        // so the poll comes first, and the count then holds only records.
+        dest.poll(Duration::ZERO);
         assert_eq!(
             dest.producer.in_flight_count(),
             6,
