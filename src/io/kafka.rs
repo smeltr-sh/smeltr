@@ -3730,7 +3730,8 @@ mod tests {
         assert_eq!(crate::fake::answered(dest, n).unwrap().len(), n);
     }
 
-    /// Waits until `dest` has learned how many partitions `topic` has, which librdkafka's statistics report as the destination polls.
+    /// Waits until `dest` has learned how many partitions `topic` has, which librdkafka's statistics report as the
+    /// destination polls.
     fn learn_partitions_of(dest: &KafkaDestination, topic: &str) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !(dest.topics.lock().by_name.get(topic)).is_some_and(|t| t.partitions.is_some()) {
