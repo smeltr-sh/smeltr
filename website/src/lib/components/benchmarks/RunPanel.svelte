@@ -64,7 +64,9 @@
       <span class="dim"
         >{point.rounds.length === 1 ? '' : 'rounds '}{point.rounds
           .map((r) => Math.round(r.records_per_sec!).toLocaleString('en-US'))
-          .join(' · ')} records/s</span
+          .join(' · ')} records/s, timed {point.rounds
+          .map((r) => `${r.seconds!.toFixed(1)}\u00a0s`)
+          .join(' · ')}</span
       >
     {/if}
   </header>
