@@ -255,6 +255,10 @@
         "title": "Sources and destinations",
         "items": [
           {
+            "text": "An SFTP destination whose write fails partway, such as on a full disk, removes the partial file it was writing. Before, each failed attempt left a hidden file on the server that smeltr never removed. Its name was the file's name with a leading dot and `.tmp` at the end.",
+            "prs": [1202]
+          },
+          {
             "text": "A Kafka destination whose properties set `enable.gapless.guarantee` is refused when saved, unless `idempotent` is on. Before, the save took it, and the destination failed to start.",
             "prs": [1146]
           },
