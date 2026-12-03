@@ -145,8 +145,10 @@ keeps. More is a duplicate and less is a loss, and either fails the run.
   disk and slows as it fills.
 - **The clock** starts once the engine has delivered a tenth of the run's records and run for 20 seconds, so the JVM
   engines have compiled their hot paths. Under Kafka, the clock starts sooner for an engine fast enough that waiting
-  the full 20 seconds would leave too few records in the input topic to time. A run then times 2,000,000 records,
-  or the records per run `ENGINE_ROWS` names.
+  the full 20 seconds would leave too few records in the input topic to time. A run times as many records as the same
+  engine's last run of the same pipeline and transport delivered in 30 seconds, scaled to this run's cores. The first
+  such run times 1,000,000 records. No run times more than `ENGINE_ROWS` (2,000,000), which bounds what the Kafka
+  brokers hold, and a run whose count would pass half of `ENGINE_ROWS` times `ENGINE_ROWS`.
 - **Order.** Each of `ENGINE_ROUNDS` rounds, three by default, does every run. Each round starts with a different engine
   and runs the core counts in the reverse of the order the round before used, so a host that slows as it warms costs
   every engine alike.

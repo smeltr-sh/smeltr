@@ -1305,7 +1305,7 @@ fn deploy(
         text("destinations.json", json!([destination])),
         text("lookup-tables.json", json!(tables)),
         text(
-            &format!("pipelines/{pipeline}.json"),
+            &format!("pipelines/{}.json", smeltr::config_file::slugify(pipeline)),
             json!({"id": pipeline, "name": pipeline, "steps": steps}),
         ),
         text(

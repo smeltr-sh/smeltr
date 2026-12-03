@@ -28,7 +28,7 @@
       "part": "Fetch queue",
       "kinds": ["kafka", "eventHubs"],
       "least": "4 MiB",
-      "most": "512 MiB",
+      "most": "4 GiB",
       "each": "source, plus as much again and half of it per broker in `brokers` for its client",
       "what": "Records fetched and not yet in a batch. `fetchBytes` fixes it."
     },
