@@ -675,8 +675,8 @@ fn env_or<T: std::str::FromStr>(name: &str, default: T) -> T {
     std::env::var(name).map_or(default, |v| v.parse().unwrap_or_else(|_| panic!("{name} is not {v}")))
 }
 
-/// Records the corpus a run shares holds, `FINITE` times over: the Kafka topic the harness's ceiling reads, and the S3
-/// bucket.
+/// How many records the corpus a run shares holds, `FINITE` times over: the Kafka topic [`Broker::ceiling`] reads as
+/// fast as the brokers allow, and the S3 bucket.
 fn rows() -> u64 {
     env_or("ENGINE_ROWS", 2_000_000)
 }
@@ -688,8 +688,8 @@ const TIMED_SECS: f64 = 30.0;
 /// Records the first row of a case and an engine times, with no row before it to foretell its speed.
 const FIRST_ROWS: u64 = 1_000_000;
 
-/// The records a row on `cores` times: `TIMED_SECS` of what the engine's last row of the case made, scaled to these
-/// cores. A row from S3 times at most `rows()`, all the bucket holds.
+/// The records a run on `cores` times: `TIMED_SECS` of what the engine's last run of the case made, scaled to these
+/// cores. A run from S3 times at most `rows()`, all the bucket holds.
 fn rows_for(timed: &[(Case, Engine, usize, Result<Timed, String>)], case: Case, engine: Engine, cores: usize) -> u64 {
     let last = timed.iter().rev().find_map(|t| match &t.3 {
         Ok(r) if same(t.0, case) && t.1 == engine => Some(r.rows_per_sec * cores as f64 / t.2 as f64),
@@ -2123,7 +2123,7 @@ fn time(
     rows: u64,
 ) -> Timed {
     let broker = services.broker.as_ref();
-    // A topic of its own for each row, gone with the row.
+    // A topic of its own for each run, gone with the run.
     let _seeded = (transport.from == In::Kafka).then(|| {
         let (broker, topic) = (broker.expect("a broker"), Corpus::Input(rows).topic(w.records));
         broker.create(&topic);
@@ -3387,8 +3387,8 @@ mod stores {
 mod tests {
     use super::*;
 
-    /// A row times `TIMED_SECS` of what the engine's last row of its case made, scaled to its cores, and the first
-    /// `FIRST_ROWS`; a row from S3 times at most `rows()`.
+    /// A run times `TIMED_SECS` of what the engine's last run of its case made, scaled to its cores, and the first
+    /// `FIRST_ROWS`; a run from S3 times at most `rows()`.
     #[test]
     fn a_row_times_what_its_engine_made_in_timed_secs_at_its_last_row() {
         let (one, other) = ((&WORKLOADS[0], TRANSPORTS[0]), (&WORKLOADS[1], TRANSPORTS[0]));
