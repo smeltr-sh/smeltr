@@ -27,6 +27,38 @@ struct SourceState {
     membership_kept: usize,
     /// What it handed out and has not committed, kept as a Kafka source keeps it.
     offsets: Offsets,
+    /// Whether transform threads fill its batches (`FakeSource::filling`).
+    fills: bool,
+    /// How many further `serve` calls should fail.
+    fail_serves: usize,
+    /// `serve` calls so far.
+    serves: usize,
+    /// What its fills' threads are woken with.
+    wake: Option<Box<dyn Fn() + Send + Sync>>,
+}
+
+impl SourceState {
+    /// Takes up to `max_rows` records, and up to `max_bytes` past the first, into batch `batch`. Nothing while blocked,
+    /// as a paused Kafka consumer hands back nothing.
+    fn take(&mut self, batch: BatchId, max_rows: usize, max_bytes: usize) -> Vec<SourceRecord> {
+        let mut out = Vec::new();
+        if self.blocked {
+            return out;
+        }
+        let mut bytes = 0usize;
+        while out.len() < max_rows {
+            let Some(r) = self.pending.front() else {
+                break;
+            };
+            if !out.is_empty() && bytes + r.size() > max_bytes {
+                break;
+            }
+            bytes += r.size();
+            out.push(self.pending.pop_front().unwrap());
+        }
+        self.offsets.read(batch, &out);
+        out
+    }
 }
 
 /// Replays a fixed queue of records, never blocking, and records what each `commit` call committed. Commits each
@@ -39,12 +71,25 @@ impl FakeSource {
     pub fn new(records: impl IntoIterator<Item = SourceRecord>) -> Self {
         FakeSource(Arc::new(Mutex::new(SourceState {
             pending: records.into_iter().collect(),
-            committed: Vec::new(),
-            blocked: false,
-            fail_commits: 0,
-            membership_kept: 0,
-            offsets: Offsets::default(),
+            ..SourceState::default()
         })))
+    }
+
+    /// A source whose batches transform threads fill (`io::Fill`), as a Kafka source's are.
+    pub fn filling(records: impl IntoIterator<Item = SourceRecord>) -> Self {
+        let source = FakeSource::new(records);
+        source.0.lock().fills = true;
+        source
+    }
+
+    /// Make the next `n` `serve` calls fail.
+    pub fn fail_serves(&self, n: usize) {
+        self.0.lock().fail_serves = n;
+    }
+
+    /// How many times its reader served it.
+    pub fn serves(&self) -> usize {
+        self.0.lock().serves
     }
 
     /// What each `commit` call that committed something committed, in order: each partition's last offset.
@@ -71,9 +116,29 @@ impl FakeSource {
         self.0.lock().fail_commits = n;
     }
 
-    /// Put records back for the next poll.
+    /// Put records back for the next poll or fill, and wake the threads that fill it.
     pub fn requeue(&self, records: impl IntoIterator<Item = SourceRecord>) {
-        self.0.lock().pending.extend(records);
+        let mut s = self.0.lock();
+        s.pending.extend(records);
+        if let Some(wake) = &s.wake {
+            wake();
+        }
+    }
+}
+
+/// Fills a `FakeSource::filling` source's batches.
+struct FakeFill(Arc<Mutex<SourceState>>);
+
+impl super::io::Fill for FakeFill {
+    fn fill(&self, batch: BatchId, max_rows: usize, max_bytes: usize) -> super::io::Filled {
+        super::io::Filled {
+            records: self.0.lock().take(batch, max_rows, max_bytes),
+            serve: false,
+        }
+    }
+
+    fn wake_with(&self, wake: Box<dyn Fn() + Send + Sync>) {
+        self.0.lock().wake = Some(wake);
     }
 }
 
@@ -85,25 +150,22 @@ impl Source for FakeSource {
         max_bytes: usize,
         _timeout: Duration,
     ) -> Result<Vec<SourceRecord>, IoError> {
+        Ok(self.0.lock().take(batch, max_rows, max_bytes))
+    }
+
+    fn filler(&self) -> Option<Arc<dyn super::io::Fill>> {
+        let fills = self.0.lock().fills;
+        fills.then(|| Arc::new(FakeFill(Arc::clone(&self.0))) as Arc<dyn super::io::Fill>)
+    }
+
+    fn serve(&mut self) -> Result<(), IoError> {
         let mut s = self.0.lock();
-        let mut out = Vec::new();
-        // A blocked source keeps getting polled and hands back nothing, as a paused Kafka consumer does.
-        if s.blocked {
-            return Ok(out);
+        s.serves += 1;
+        if s.fail_serves > 0 {
+            s.fail_serves -= 1;
+            return Err(IoError::transient("serve refused".to_string()));
         }
-        let mut bytes = 0usize;
-        while out.len() < max_rows {
-            let Some(r) = s.pending.front() else {
-                break;
-            };
-            if !out.is_empty() && bytes + r.size() > max_bytes {
-                break;
-            }
-            bytes += r.size();
-            out.push(s.pending.pop_front().unwrap());
-        }
-        s.offsets.read(batch, &out, &[]);
-        Ok(out)
+        Ok(())
     }
 
     fn block(&mut self) -> Result<(), IoError> {

@@ -2643,7 +2643,7 @@ fn a_reader_that_can_take_no_work_keeps_its_sources_membership() {
         let handoff = Handoff::new();
         let (_reports, acks) = reports(
             smeltr::core::id::SourceId::new(0),
-            Arc::new(smeltr::runtime::handoff::Ready::new()),
+            Arc::new(smeltr::runtime::handoff::Ready::new()).lane(),
         );
 
         let mut full = 0;

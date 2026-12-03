@@ -524,11 +524,10 @@ fn apply_props(config: &mut ClientConfig, props: &KafkaProps, secrets: &HeldSecr
 /// `io::TopicPartition`, so topics sharing a partition number commit independently.
 pub struct KafkaSource {
     client: Arc<client::Client>,
-    /// What this source and the client thread share: its inbox, its partitions, and what the group did to them.
+    /// What this source, its fills and the client thread share: its fill queues, what its batches read, its partitions,
+    /// and what the group did to them.
     slot: Arc<client::Slot>,
     topic: String,
-    /// What it handed over and has not committed.
-    offsets: Offsets,
     /// Where each partition ends, before the record there. `None` never ends.
     stop: Option<StopPosition>,
     /// When `place_held` may next ask the broker.
@@ -560,7 +559,7 @@ fn headers_of(msg: &impl Message, keep: bool) -> Option<Vec<(String, Vec<u8>)>> 
     })
 }
 
-/// What a Kafka source has handed over and not yet committed: each partition's batches in flight, keyed by the last
+/// What a Kafka source's batches read and have not committed: each partition's batches in flight, keyed by the last
 /// offset each read there. A partition commits through an offset once every batch holding its records up to it is
 /// done (`io::pending`, in order), under the assignment they were read in: a partition the group moves away drops its
 /// batches, since a commit there would move its new owner's offset back.
@@ -570,19 +569,24 @@ pub struct Offsets {
 }
 
 impl Offsets {
-    /// `batch` holds `records`, each partition's in order. Those of a partition in `lost`, which the group moved away
-    /// while they were polled, are handed out but never commit.
-    pub fn read(&mut self, batch: BatchId, records: &[SourceRecord], lost: &[TopicPartition]) {
+    /// `batch` holds `records`, each partition's in order.
+    pub fn read(&mut self, batch: BatchId, records: &[SourceRecord]) {
+        let mut read = Vec::new();
         for run in records.chunk_by(|a, b| a.partition == b.partition && Arc::ptr_eq(&a.topic, &b.topic)) {
-            let tp = TopicPartition::new(Arc::clone(&run[0].topic), run[0].partition);
-            if lost.contains(&tp) {
-                continue;
-            }
             let last = run.iter().map(|r| r.offset).max().expect("a run holds a record");
+            read.push((TopicPartition::new(Arc::clone(&run[0].topic), run[0].partition), last));
+        }
+        self.hold(batch, &read);
+    }
+
+    /// `batch` read each partition of `read` through its offset. A partition's batches are held in the order they
+    /// read it.
+    pub(crate) fn hold(&mut self, batch: BatchId, read: &[(TopicPartition, i64)]) {
+        for (tp, last) in read {
             let pending = self.partitions.entry(tp.clone()).or_default();
-            pending.open(last, ());
-            pending.hold(batch, last);
-            pending.end(last);
+            pending.open(*last, ());
+            pending.hold(batch, *last);
+            pending.end(*last);
         }
     }
 
@@ -643,7 +647,6 @@ impl KafkaSource {
             client,
             slot,
             topic: config.topics[0].clone(),
-            offsets: Offsets::default(),
             stop: config.stop,
             place_retry_at: Instant::now(),
             place_failing: crate::logs::Relog::new(),
@@ -661,7 +664,7 @@ impl KafkaSource {
     /// Settles this source for its client's resize once a commit covers everything it handed over, and rebuilds the
     /// client once every source on it has settled (`Client::resize_if_settled`).
     fn settle_if_due(&mut self) -> Result<(), IoError> {
-        if !self.offsets.is_empty() {
+        if !self.slot.offsets.lock().is_empty() {
             return Ok(());
         }
         {
@@ -684,28 +687,6 @@ impl KafkaSource {
             );
             self.client.routes.changed();
         }
-    }
-
-    /// Lose the partitions the group revoked since the last call, and return them.
-    fn note_rebalance(&mut self, state: &mut client::SlotState) -> Vec<TopicPartition> {
-        let revoked: Vec<TopicPartition> = std::mem::take(&mut state.revoked)
-            .into_iter()
-            .map(|(topic, partition)| TopicPartition::new(self.slot_topic(&topic), partition))
-            .collect();
-        for tp in &revoked {
-            self.offsets.lose(tp);
-        }
-        revoked
-    }
-
-    /// This source's name for `topic`, interned.
-    fn slot_topic(&self, topic: &str) -> Arc<str> {
-        self.slot
-            .topics
-            .iter()
-            .find(|t| t.as_ref() == topic)
-            .cloned()
-            .unwrap_or_else(|| Arc::from(topic))
     }
 
     /// Places the partitions the group handed over that the broker could not place then, and lets them fetch. Asks
@@ -776,37 +757,6 @@ impl KafkaSource {
             state.tags.insert(key, tag);
         }
         self.slot.sync(&self.consumer(), &state)
-    }
-
-    /// Marks a partition exhausted and pauses it so librdkafka stops fetching from it. Idempotent.
-    fn mark_exhausted(&self, state: &mut client::SlotState, topic: &str, partition: i32) -> Result<(), IoError> {
-        if state.exhausted.insert((topic.to_string(), partition)) {
-            tracing::info!(name: "partition_at_stop", target: "sources", group = %self.client.routes.group(), topic, partition, "a partition reached the stop time set for the source, so it is no longer fetched");
-            self.slot.sync(&self.consumer(), state)?;
-        }
-        Ok(())
-    }
-
-    /// Whether a record of `topic`'s `partition` stamped `timestamp` is at or past the partition's stop, marking the
-    /// partition exhausted when it is. Such a record is not read. A time stop ends a partition at its first record
-    /// stamped at or after it, the record Kafka's offsets-for-times would name; a record with no timestamp does not
-    /// end it.
-    fn past_stop(
-        &self,
-        state: &mut client::SlotState,
-        topic: &str,
-        partition: i32,
-        timestamp: Option<i64>,
-    ) -> Result<bool, IoError> {
-        // Asked of every row read, and the key is a fresh string: skipped while no partition is at its stop.
-        if !state.exhausted.is_empty() && state.exhausted.contains(&(topic.to_string(), partition)) {
-            return Ok(true);
-        }
-        let at_stop = matches!((self.stop, timestamp), (Some(StopPosition::Timestamp(s)), Some(t)) if t >= s);
-        if at_stop {
-            self.mark_exhausted(state, topic, partition)?;
-        }
-        Ok(at_stop)
     }
 
     /// Hands `tpl` to librdkafka with the consumer's own queue as the reply queue, so the broker's answer comes back
@@ -902,23 +852,21 @@ impl Drop for KafkaSource {
 }
 
 impl Source for KafkaSource {
-    /// `true` while this source owns partitions, every one is at its stop, and every record read has been handed
-    /// out. Always `false` with no stop.
+    /// `true` while this source owns partitions, every one is at its stop, and its fill queues hold nothing a fill
+    /// left. Always `false` with no stop.
     fn is_exhausted(&self) -> bool {
         if self.stop.is_none() {
             return false;
         }
-        let state = self.slot.lock();
-        state.inbox.is_empty() && !state.owned.is_empty() && state.owned.iter().all(|k| state.exhausted.contains(k))
+        let done = {
+            let state = self.slot.lock();
+            !state.owned.is_empty() && state.owned.iter().all(|k| state.exhausted.contains(k))
+        };
+        done && self.slot.left() == 0
     }
 
     fn waiting(&self) -> usize {
-        self.offsets.waiting()
-    }
-
-    /// Its inbox: what the client routed here and the reader has not taken.
-    fn held_bytes(&self) -> Option<u64> {
-        Some(self.slot.held() as u64)
+        self.slot.offsets.lock().waiting()
     }
 
     /// Every partition this source owns.
@@ -926,6 +874,7 @@ impl Source for KafkaSource {
         self.slot.lock().owned.iter().cloned().collect()
     }
 
+    /// Serves the source, then fills a batch as a transform thread does, waiting up to `timeout` for records.
     fn poll_batch(
         &mut self,
         batch: BatchId,
@@ -936,89 +885,62 @@ impl Source for KafkaSource {
         if max_rows == 0 {
             return Ok(Vec::new());
         }
+        let deadline = Instant::now() + timeout;
+        loop {
+            self.serve()?;
+            let filled = self.client.routes.fill(&self.slot, batch, max_rows, max_bytes);
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if !filled.records.is_empty() || remaining.is_zero() {
+                return Ok(filled.records);
+            }
+            self.slot.arrived.wait(remaining);
+        }
+    }
+
+    fn filler(&self) -> Option<Arc<dyn crate::io::Fill>> {
+        Some(Arc::new(client::Filler {
+            routes: self.client.routes.clone(),
+            slot: Arc::downgrade(&self.slot),
+        }))
+    }
+
+    /// Settles it for a resize, brings it back from keeping its membership, places its held partitions, pauses those
+    /// its fills found at their stop, and asks the registry for the Avro schemas they found records naming. What it
+    /// changes that lets fills take again wakes them.
+    fn serve(&mut self) -> Result<(), IoError> {
         self.settle_if_due()?;
         self.touch();
-        {
+        let (asks, wake) = {
             let mut state = self.slot.lock();
-            if state.keeping {
-                state.keeping = false;
-                self.slot.sync(&self.consumer(), &state)?;
-            }
-        }
-        self.place_held()?;
-
-        let deadline = Instant::now() + timeout;
-        // The client thread built each record into a chunk already, so the reader only moves them out.
-        let (mut taken, mut taken_bytes): (Vec<SourceRecord>, usize) = (Vec::new(), 0);
-        let slot = Arc::clone(&self.slot);
-        let consumer = self.consumer();
-        let mut state = slot.lock();
-        let mut lost: Vec<TopicPartition>;
-        'poll: loop {
             if let Some(e) = state.fatal.clone() {
                 return Err(e.into());
             }
-            // A revoke ends the batch: what was read before it is forgotten with the partition, and what is read
-            // after it may be under a new assignment of the same partition, which must commit.
-            lost = self.note_rebalance(&mut state);
-            if !lost.is_empty() {
-                break;
+            let resume = std::mem::take(&mut state.keeping);
+            if resume || std::mem::take(&mut state.resync) {
+                self.slot.sync(&self.consumer(), &state)?;
             }
-            if taken.is_empty() && !state.inbox.is_empty() {
-                let left = state.wait_left();
-                if !left.is_zero() {
-                    state = slot.arrived.wait_timeout(state, left).0;
-                    continue;
-                }
-            }
-            // The first always goes out, however large, as a fresh one would; the rest only while they fit.
-            // A settling source hands nothing over, so what it handed before can commit.
-            while !state.refetch && !state.settling && taken.len() < max_rows {
-                let Some(len) = state.inbox.front().map(SourceRecord::size) else {
-                    break;
-                };
-                if !taken.is_empty() && taken_bytes + len > max_bytes {
-                    break;
-                }
-                // A record at or past its partition's stop ends that partition, and one from a partition not yet
-                // placed is not where it starts: both are dropped unread, and the others read on.
-                let front = state.inbox.front().expect("a front");
-                // Stamped in microseconds from Kafka's milliseconds, so this division is exact.
-                let timestamp = front.chunk.time(front.row as usize).map(|micros| micros / 1000);
-                let (topic, partition) = (Arc::clone(&front.topic), front.partition);
-                if !state.unplaced.is_empty() && state.unplaced.contains(&(topic.to_string(), partition))
-                    || self.past_stop(&mut state, &topic, partition, timestamp)?
-                {
-                    slot.take(&consumer, &mut state);
-                    continue;
-                }
-                // The registry is asked before the record leaves the inbox, so a registry that does not answer
-                // leaves it there to be read again.
-                let unasked = (self.avro.as_mut())
-                    .and_then(|a| a.unasked(state.inbox.front().expect("a front").bytes().unwrap_or_default()));
-                if let (Some(id), Some(avro)) = (unasked, self.avro.as_mut()) {
-                    drop(state);
-                    let asked = avro.ask(id);
-                    state = slot.lock();
-                    match asked {
-                        Ok(()) => continue 'poll,
-                        Err(_) if !taken.is_empty() => break 'poll,
-                        Err(e) => return Err(e),
-                    }
-                }
-                taken.push(slot.take(&consumer, &mut state).expect("a front"));
-                taken_bytes += len;
-            }
-            // Records in hand go out: the inbox held a batch's worth, or its oldest waited its time.
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if !taken.is_empty() || remaining.is_zero() {
-                break;
-            }
-            state = slot.arrived.wait_timeout(state, remaining).0;
+            (std::mem::take(&mut state.asks), resume)
+        };
+        if wake {
+            self.slot.wake_fillers();
         }
-        drop(state);
-        self.offsets.read(batch, &taken, &lost);
-        Ok(taken)
+        self.place_held()?;
+        if asks.is_empty() {
+            return Ok(());
+        }
+        // Only an Avro source's fills ask.
+        let Some(avro) = self.avro.as_mut() else {
+            return Ok(());
+        };
+        for (i, &id) in asks.iter().enumerate() {
+            if let Err(e) = avro.ask(id) {
+                // Asked again on the next turn: the registry may answer then.
+                self.slot.lock().asks.extend_from_slice(&asks[i..]);
+                return Err(e);
+            }
+        }
+        self.slot.wake_fillers();
+        Ok(())
     }
 
     /// Pauses every partition this source owns, and each one the group assigns while blocked. The client keeps
@@ -1029,26 +951,25 @@ impl Source for KafkaSource {
         self.slot.sync(&self.consumer(), &state)
     }
 
-    /// Records already in the inbox when headers are first asked for were copied without them: the client fetches
-    /// them again before the reader takes any more.
+    /// Whether fills copy each record's headers from now on.
     fn keep_headers(&mut self, keep: bool) {
-        let mut state = self.slot.lock();
-        if keep && !state.keep_headers && !state.inbox.is_empty() {
-            state.refetch = true;
-            self.client.routes.request_refetch();
-        }
-        state.keep_headers = keep;
+        self.slot.lock().keep_headers = keep;
     }
 
     fn release(&mut self) -> Result<(), IoError> {
-        let mut state = self.slot.lock();
-        state.blocked = false;
-        self.slot.sync(&self.consumer(), &state)
+        {
+            let mut state = self.slot.lock();
+            state.blocked = false;
+            self.slot.sync(&self.consumer(), &state)?;
+        }
+        // What the fill queues held while it was blocked woke nobody.
+        self.slot.wake_fillers();
+        Ok(())
     }
 
-    /// Pauses every partition this source owns until the next `poll_batch`. The client thread serves the group's
-    /// rebalances and the poll interval, so there is nothing more to serve here. What arrives anyway waits in the
-    /// inbox for that call.
+    /// Pauses every partition this source owns until it is next served. The client thread serves the group's
+    /// rebalances and the poll interval, so there is nothing more to serve here. What arrives anyway waits in its
+    /// fill queues.
     fn keep_membership(&mut self, timeout: Duration) -> Result<(), IoError> {
         self.settle_if_due()?;
         self.touch();
@@ -1079,10 +1000,7 @@ impl Source for KafkaSource {
     /// that does not is a dropped commit like any other, its records redelivered from the commit before it.
     fn commit(&mut self, done: &[BatchId]) -> Result<(), IoError> {
         let (answers, tags) = {
-            let slot = Arc::clone(&self.slot);
-            let mut state = slot.lock();
-            // Before anything commits: a partition the group moved away since the last poll commits nothing it read.
-            self.note_rebalance(&mut state);
+            let mut state = self.slot.lock();
             (std::mem::take(&mut state.commit_results), state.tags.clone())
         };
         // A refusal among this call's answers is this call's even when a later answer landed, so every refused
@@ -1093,7 +1011,7 @@ impl Source for KafkaSource {
                 refused = Some(e);
             }
         }
-        let through = self.offsets.done(done);
+        let through = self.slot.offsets.lock().done(done);
         // Nothing to commit sends nothing: an empty list is an error to the client.
         if !through.is_empty() {
             let mut tpl = TopicPartitionList::new();
@@ -1637,6 +1555,8 @@ pub(crate) struct ClientSizing {
     /// What the client holds for each byte a fetch brings over the wire, once it arrives: [`FETCH_EXPANSION`], or
     /// more once the client measured more.
     expansion: usize,
+    /// The fill queues each source's queue is split over (`client::FillQueue`), at least one.
+    fill_queues: usize,
 }
 
 /// The sizing of a client that names no brokers and has no `fetchBytes`, as a client's routes are before it is built.
@@ -1647,6 +1567,7 @@ impl Default for ClientSizing {
             brokers: 1,
             least: DEFAULT_BATCH_BYTES,
             expansion: FETCH_EXPANSION,
+            fill_queues: 1,
         }
     }
 }
@@ -1658,6 +1579,15 @@ impl ClientSizing {
             brokers: named_brokers(&config.brokers),
             least: least_fetch_request_bytes(&config.props),
             expansion: FETCH_EXPANSION,
+            fill_queues: 1,
+        }
+    }
+
+    /// This sizing, for sources whose queue is split over `fill queues`.
+    pub(crate) fn split_over(self, fill_queues: usize) -> Self {
+        Self {
+            fill_queues: fill_queues.max(1),
+            ..self
         }
     }
 
@@ -1672,23 +1602,24 @@ impl ClientSizing {
         (self.fetch_bytes / 2 / (self.brokers * self.expansion)).max(self.least)
     }
 
-    /// The decompressed payload librdkafka's queue may hold before it stops fetching: as much as fills a quarter of
-    /// `fetchBytes` once its buffers' slack is counted. librdkafka's own record for each message takes the other
-    /// quarter ([`ClientSizing::queue_records`], at [`FETCHED_RECORD_BYTES`] each), and both bounds can be full at
-    /// once.
+    /// The decompressed payload the librdkafka queue behind one fill queue may hold before librdkafka stops fetching for
+    /// it. The fill queues together hold a quarter of `fetchBytes` once their buffers' slack is counted, and each gets
+    /// its share of that. librdkafka's own record for each message takes the other quarter
+    /// ([`ClientSizing::queue_records`], at [`FETCHED_RECORD_BYTES`] each), and both bounds can be full at once.
     fn queue_payload_bytes(self) -> usize {
-        self.fetch_bytes / DECOMPRESS_SLACK_QUARTERS
+        self.fetch_bytes / DECOMPRESS_SLACK_QUARTERS / self.fill_queues
     }
 
-    /// The records librdkafka's queue may hold before it stops fetching: as many as a quarter of `fetchBytes` holds at
-    /// [`FETCHED_RECORD_BYTES`] each, within librdkafka's range for `queued.min.messages`.
+    /// The records the librdkafka queue behind one fill queue may hold before librdkafka stops fetching for it: its share of as many as a
+    /// quarter of `fetchBytes` holds at [`FETCHED_RECORD_BYTES`] each, within librdkafka's range for
+    /// `queued.min.messages`.
     fn queue_records(self) -> usize {
-        (self.fetch_bytes / 4 / FETCHED_RECORD_BYTES).clamp(1, 10_000_000)
+        (self.fetch_bytes / 4 / FETCHED_RECORD_BYTES / self.fill_queues).clamp(1, 10_000_000)
     }
 
-    /// The most the client holds for one of its sources: that source's queue, at half of `fetchBytes` with the
-    /// records and buffers behind it. Only the queue's bounds stop a fetch, so every queue and the fetches in flight
-    /// can be full at once.
+    /// The most the client holds for one of its sources: that source's fill queues, together at half of `fetchBytes`
+    /// with the records and buffers behind them. Only the queues' bounds stop a fetch, so every queue and the fetches
+    /// in flight can be full at once.
     pub(crate) fn queue(self) -> usize {
         self.fetch_bytes / 2
     }
@@ -2228,9 +2159,9 @@ mod tests {
     fn a_partition_commits_through_every_done_batch_before_its_first_outstanding_one() {
         let topic: Arc<str> = Arc::from("t");
         let mut offsets = Offsets::default();
-        offsets.read(1, &[at(&topic, 0, 10), at(&topic, 1, 5)], &[]);
-        offsets.read(2, &[at(&topic, 0, 11), at(&topic, 1, 6)], &[]);
-        offsets.read(3, &[at(&topic, 1, 7)], &[]);
+        offsets.read(1, &[at(&topic, 0, 10), at(&topic, 1, 5)]);
+        offsets.read(2, &[at(&topic, 0, 11), at(&topic, 1, 6)]);
+        offsets.read(3, &[at(&topic, 1, 7)]);
         let tp = |partition| TopicPartition::new(Arc::clone(&topic), partition);
 
         assert_eq!(
@@ -2246,8 +2177,8 @@ mod tests {
         assert_eq!(offsets.done(&[1]), CommitMap::from([(tp(0), 11), (tp(1), 7)]));
         assert!(offsets.is_empty());
         assert_eq!(offsets.waiting(), 0);
-        offsets.read(4, &[at(&topic, 0, 12)], &[]);
-        offsets.read(5, &[at(&topic, 1, 8)], &[]);
+        offsets.read(4, &[at(&topic, 0, 12)]);
+        offsets.read(5, &[at(&topic, 1, 8)]);
         assert_eq!(
             offsets.done(&[5]),
             CommitMap::from([(tp(1), 8)]),
@@ -2255,15 +2186,14 @@ mod tests {
         );
     }
 
-    /// A partition the group moves away commits nothing read under the assignment it had, done or not, and nothing
-    /// polled while it moved.
+    /// A partition the group moves away commits nothing read under the assignment it had, done or not.
     #[test]
     fn a_lost_partition_commits_nothing_read_before_it_moved() {
         let topic: Arc<str> = Arc::from("t");
         let tp = |partition| TopicPartition::new(Arc::clone(&topic), partition);
         let mut offsets = Offsets::default();
-        offsets.read(1, &[at(&topic, 0, 10), at(&topic, 1, 5)], &[]);
-        offsets.read(2, &[at(&topic, 0, 11)], &[tp(0)]);
+        offsets.read(1, &[at(&topic, 0, 10), at(&topic, 1, 5)]);
+        offsets.read(2, &[at(&topic, 0, 11)]);
         offsets.lose(&tp(0));
         assert_eq!(offsets.done(&[1, 2]), CommitMap::from([(tp(1), 5)]));
         assert!(offsets.is_empty(), "nothing waits on the lost partition");
@@ -2619,6 +2549,7 @@ mod tests {
             brokers,
             least: DEFAULT_BATCH_BYTES,
             expansion: FETCH_EXPANSION,
+            fill_queues: 1,
         };
         // What a client with one source holds: `fetchBytes`, unless the least request is more than each broker's share.
         let ceiling = |s: ClientSizing| s.queue() + s.in_flight();
@@ -2660,6 +2591,7 @@ mod tests {
                         brokers,
                         least,
                         expansion: FETCH_EXPANSION,
+                        fill_queues: 1,
                     };
                     let mut config = ClientConfig::new();
                     config
@@ -3266,13 +3198,12 @@ mod tests {
     /// How long a source is watched to see that it takes nothing more.
     const QUIET: Duration = Duration::from_millis(500);
 
-    /// The size of each record `fill_to_cap` produces.
+    /// The size of each record `unfilled` produces.
     const FILL_RECORD_BYTES: usize = 10_000;
 
-    /// Produces `n` records to each of `partitions` partitions of `topic`, then starts a source on them whose reader
-    /// takes nothing, and waits until its inbox is full. The batch that fills an inbox goes into it whole, so the inbox
-    /// holds less than its cap plus a batch. Returns the mock cluster and the source, which reads from it.
-    fn fill_to_cap(
+    /// Produces `n` records to each of `partitions` partitions of `topic`, then starts a source on them that nothing
+    /// fills, and waits until librdkafka has fetched some for it. Returns the mock cluster and the source.
+    fn unfilled(
         topic: &str,
         partitions: i32,
         n: usize,
@@ -3298,26 +3229,18 @@ mod tests {
 
         let mut config = range_config(&mock, &[topic], topic);
         config.stop = None;
-        // An inbox of about a hundred records, fewer than a batch takes (`FETCH_BATCH`), so the inbox is what ends a
-        // batch.
         config.fetch_bytes = 2 * 1024 * 1024;
         let source = KafkaSource::new(&config, None, &Default::default()).unwrap();
-        let cap = source.slot.cap;
         let deadline = Instant::now() + Duration::from_secs(30);
-        while source.slot.held() + FILL_RECORD_BYTES <= cap {
-            assert!(Instant::now() < deadline, "the inbox never filled");
+        while source.slot.lock().owned.len() < partitions as usize {
+            assert!(Instant::now() < deadline, "the group never assigned the partitions");
             std::thread::sleep(Duration::from_millis(10));
         }
         std::thread::sleep(QUIET);
-        let held = source.slot.held();
-        assert!(
-            held < cap + client::FETCH_BATCH * FILL_RECORD_BYTES,
-            "the inbox holds {held} bytes, past its cap of {cap} by more than a batch"
-        );
         (mock, source)
     }
 
-    /// Reads everything `fill_to_cap` produced, and checks that the reader read every record of every partition once,
+    /// Reads everything `unfilled` produced, and checks that the reader read every record of every partition once,
     /// in its partition's order.
     fn read_each_record_once(source: &mut KafkaSource, topic: &str, partitions: i32, n: usize) {
         let total = n * partitions as usize;
@@ -3338,39 +3261,48 @@ mod tests {
         }
     }
 
-    /// A full inbox takes nothing more, its partition's lag is still measured, and every record is read once.
+    /// A source nobody fills keeps what librdkafka fetched, its partition's lag counts from the last record a fill
+    /// took, and every record is read once.
     #[test]
-    fn a_full_inbox_is_measured_and_read_once() {
-        let topic = "batch-cap";
+    fn an_unfilled_source_is_measured_and_read_once() {
+        let topic = "unfilled";
         // 4 MB, under the 5 MB of a partition's newest records that the mock broker keeps.
         let n = 400;
-        let (_mock, mut source) = fill_to_cap(topic, 1, n);
+        let (_mock, mut source) = unfilled(topic, 1, n);
 
-        // Its lag counts from the record after the inbox's last, the last the client took.
-        let next = source.slot.lock().inbox.back().expect("a full inbox").offset + 1;
+        let took = source.client.routes.fill(&source.slot, 1, 10, usize::MAX).records;
+        assert_eq!(took.len(), 10);
         let deadline = Instant::now() + 2 * LAG_SAMPLE_INTERVAL + Duration::from_secs(5);
         let lag = loop {
-            assert!(
-                Instant::now() < deadline,
-                "the paused partition's lag was never measured"
-            );
+            assert!(Instant::now() < deadline, "the partition's lag was never measured");
             if let Some(l) = source.lag().into_iter().find(|l| l.partition.partition == 0) {
                 break l.lag;
             }
             std::thread::sleep(Duration::from_millis(100));
         };
-        assert_eq!(lag, n as i64 - next, "lag from the record after the inbox's last");
+        assert_eq!(lag, n as i64 - 10, "lag from the record after the last a fill took");
 
-        read_each_record_once(&mut source, topic, 1, n);
+        let mut rest = took;
+        let total = n;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while rest.len() < total {
+            assert!(Instant::now() < deadline, "read {} of {total}", rest.len());
+            rest.extend(crate::fake::poll(&mut source, 100, 1 << 20, Duration::from_millis(100)).unwrap());
+        }
+        assert_eq!(
+            offsets_of(&rest, topic, 0),
+            (0..n as i64).collect::<Vec<_>>(),
+            "every record once, in order"
+        );
     }
 
-    /// Across partitions, a full inbox reads every record of each partition once, in order.
+    /// Across partitions, a source nobody filled reads every record of each partition once, in order.
     #[test]
-    fn a_full_inbox_across_partitions_reads_each_record_once() {
-        let topic = "batch-cap-partitions";
+    fn an_unfilled_source_across_partitions_reads_each_record_once() {
+        let topic = "unfilled-partitions";
         // 1.3 MB a partition, under the 5 MB of a partition's newest records that the mock broker keeps.
         let n = 130;
-        let (_mock, mut source) = fill_to_cap(topic, 3, n);
+        let (_mock, mut source) = unfilled(topic, 3, n);
         read_each_record_once(&mut source, topic, 3, n);
     }
 
@@ -3764,7 +3696,7 @@ mod tests {
         let mut egress = stage.handle();
         let (to, _acks) = crate::runtime::handoff::reports(
             crate::core::id::SourceId::new(0),
-            Arc::new(crate::runtime::handoff::Ready::new()),
+            Arc::new(crate::runtime::handoff::Ready::new()).lane(),
         );
         let row = vec![OwnedRecord::from(&OutgoingRecord::new(&value))];
         mock.broker_down(1).unwrap();

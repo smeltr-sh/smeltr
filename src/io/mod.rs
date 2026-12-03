@@ -229,7 +229,7 @@ pub(crate) fn own_rows(records: &mut [SourceRecord]) {
 }
 
 /// The bytes `headers` hold, as `SourceRecord::size` counts them.
-fn headers_size(headers: &Option<Vec<(String, Vec<u8>)>>) -> usize {
+pub(crate) fn headers_size(headers: &Option<Vec<(String, Vec<u8>)>>) -> usize {
     headers.iter().flatten().map(|(k, v)| k.len() + v.len()).sum()
 }
 
@@ -902,7 +902,7 @@ pub trait Source: Send {
     }
 
     /// The bytes it holds now that its reader has not taken: what senders sent a receiver, its reserve's and what it
-    /// shares, what a shared client routed to its inbox, or what a poll or an object read and has not handed out.
+    /// shares, or what a poll or an object read and has not handed out.
     /// `None` for a source that holds nothing of its own.
     fn held_bytes(&self) -> Option<u64> {
         None
@@ -986,6 +986,36 @@ pub trait Source: Send {
     /// The name the bundle gives this source, for the lines it logs itself. The default keeps none: a source that
     /// logs nothing of its own has no use for it.
     fn named(&mut self, _name: &str) {}
+
+    /// How transform threads fill this source's batches themselves, in place of its reader polling them. Asked once,
+    /// before the first `poll_batch`. The default is none: its reader polls every batch.
+    fn filler(&self) -> Option<std::sync::Arc<dyn Fill>> {
+        None
+    }
+
+    /// The reader's turn for a source whose batches transform threads fill ([`Source::filler`]): what only the thread
+    /// that holds the source may do, such as a rebalance, a placement or a schema to ask for. Takes no record.
+    fn serve(&mut self) -> Result<(), IoError> {
+        Ok(())
+    }
+}
+
+/// Fills a source's batches on transform threads (`design doc, Runtime stages`). Each batch is its id's: the source
+/// records what the batch read under it, as `poll_batch` would, and commits it once the reader hands the id back.
+pub trait Fill: Send + Sync {
+    /// Takes up to `max_rows` records, and up to `max_bytes` past the first, into batch `batch`, without waiting.
+    fn fill(&self, batch: BatchId, max_rows: usize, max_bytes: usize) -> Filled;
+
+    /// Has the source call `wake` when it has records to fill a batch with.
+    fn wake_with(&self, wake: Box<dyn Fn() + Send + Sync>);
+}
+
+/// What one fill took.
+#[derive(Default)]
+pub struct Filled {
+    pub records: Vec<SourceRecord>,
+    /// The source needs its reader's turn ([`Source::serve`]) before it can fill on.
+    pub serve: bool,
 }
 
 /// One record on its way out. `key` and `doc_id` are separate channels: a partition key changes how every record on a
