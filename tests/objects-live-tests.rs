@@ -15,7 +15,6 @@ use crate::harness;
 use crate::live;
 use smeltr::io::settings::{DestinationConfig, GzipLevel, IgzipLevel};
 
-use std::borrow::Cow;
 use std::io::Read;
 use std::time::{Duration, Instant};
 
@@ -28,7 +27,7 @@ use smeltr::io::settings::{
     AccessKey, AssumedRole, AzureAccess, AzureCredential, AzureStore, Cloud, Compression, DestinationKind, GcsAccess,
     GcsStore, ObjectFormat, ObjectsDestinationConfig, S3Access, S3Store, SecretRef,
 };
-use smeltr::io::{Destination, Dispatched, OwnedRecord};
+use smeltr::io::{Destination, OwnedRecord};
 
 /// Azurite's account, and a SAS for it signed with the account's published key, good until 2099.
 const AZURE_ACCOUNT: &str = "devstoreaccount1";
@@ -123,11 +122,8 @@ fn row(value: &str, prefix: Option<&str>) -> OwnedRecord {
 
 /// Hands `rows` over as one batch, finishes what holds them, and waits until it lands.
 fn deliver(d: &mut dyn Destination, rows: Vec<OwnedRecord>) {
-    let (dispatched, refused) = d.send(1, Cow::Owned(rows)).expect("delivered");
+    let refused = d.send(1, &rows).expect("delivered");
     assert!(refused.is_empty(), "{refused:?}");
-    if dispatched == Dispatched::Complete {
-        return;
-    }
     // A file is finished at its interval, or once the destination is told to finish.
     d.finish();
     let done = harness::wait_for("the batch to finish", Duration::from_secs(90), || {

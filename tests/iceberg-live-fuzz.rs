@@ -19,7 +19,6 @@ use crate::harness::fuzz::{self, Coverage, Rng};
 use crate::live;
 use smeltr::io::settings::GzipLevel;
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::Duration;
 
@@ -36,7 +35,7 @@ use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
     AccessKey, CatalogSignIn, Compression, DestinationKind, IcebergDestinationConfig, S3Access, SecretRef,
 };
-use smeltr::io::{Destination, Dispatched, OwnedRecord};
+use smeltr::io::{Destination, OwnedRecord};
 use smeltr::ops::civil::{MICROS_PER_DAY, civil_from_days, days_from_civil};
 use tokio_util::bytes::Bytes;
 
@@ -642,12 +641,9 @@ fn drive(d: &mut dyn Destination, plan: &smeltr::plan::compile::Plan, tags: bool
                 ..OwnedRecord::default()
             })
             .collect();
-        let (dispatched, refused) = d.send(batch.id, Cow::Borrowed(&rows)).expect("delivered");
+        let refused = d.send(batch.id, &rows).expect("delivered");
         assert!(refused.is_empty(), "{refused:?}");
-        let in_flight = dispatched == Dispatched::InFlight;
-        if in_flight {
-            waiting.insert(batch.id);
-        }
+        waiting.insert(batch.id);
         take(d, &mut waiting);
     }
     d.finish();

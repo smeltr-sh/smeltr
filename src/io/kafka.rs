@@ -6,6 +6,7 @@ use crate::sync::Mutex;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use rdkafka::ClientContext;
@@ -26,8 +27,8 @@ use crate::io::settings::{
     DestinationConfig, DestinationKind, KafkaDelivery, KafkaProps, KafkaSourceConfig, StopPosition, Tls,
 };
 use crate::io::{
-    BatchCompletion, BatchId, CommitMap, Destination, Dispatched, IoError, OutgoingRecord, OwnedRecord, PartitionLag,
-    Rejection, Source, SourceRecord, TopicPartition, Undelivered,
+    BatchCompletion, BatchId, CommitMap, Destination, IoError, OutgoingRecord, OwnedRecord, PartitionLag, Rejection,
+    Source, SourceRecord, TopicPartition, Undelivered, Unsent,
 };
 use crate::metrics::MetricsHandle;
 
@@ -1342,7 +1343,7 @@ impl ProducerContext for DeliveryTracker {
     }
 }
 
-/// A Kafka producer.
+/// A Kafka producer, which any thread may hand records to: librdkafka takes records from many threads at once.
 ///
 /// `BaseProducer`, not `ThreadedProducer`: the threaded one's background poll races `poll_completions` for the same
 /// delivery events. Nothing polls this producer except `send` and `poll_completions`.
@@ -1353,13 +1354,13 @@ pub struct KafkaDestination {
     stall_after: Duration,
     /// Shared with the producer's own `DeliveryTracker`.
     state: Arc<Mutex<Completion>>,
+    /// The next hand-over's send-sequence. Each hand-over takes its own, so every record of one batch shares one tag.
+    seq: AtomicU32,
+    /// How its rows are written, if they are written as Avro. One hand-over at a time encodes: the writer keeps the
+    /// schemas it registered.
+    avro: Option<Mutex<crate::io::avro::AvroWriter>>,
     /// Shared with the producer's own `DeliveryTracker`.
     reach: Arc<Mutex<Reach>>,
-    /// The send-sequence records are tagged with. Bumped once a hand-over is sealed, so every record of one batch
-    /// shares one tag.
-    seq: Seq,
-    /// How its rows are written, where they are written as Avro.
-    avro: Option<crate::io::avro::AvroWriter>,
     /// What librdkafka holds of each record: what its egress queue takes with the row ([`Destination::sending_cost`]).
     cost: RecordCost,
     /// The Kerberos ticket the producer signs in with, renewed while this lives. Last, so it outlives the producer.
@@ -1621,9 +1622,9 @@ impl KafkaDestination {
             default_topic: Arc::from(config.default_topic.as_str()),
             stall_after: d.stall_after,
             state,
+            seq: AtomicU32::new(0),
+            avro: avro.map(Mutex::new),
             reach,
-            seq: 0,
-            avro,
             cost,
             _ticket: ticket,
         })
@@ -1631,31 +1632,29 @@ impl KafkaDestination {
 }
 
 impl KafkaDestination {
-    /// Give up on the batch being handed over, with `unsent` of its records not queued: it goes again whole, so what
-    /// is already queued of it answers for nothing. Returns `e`.
-    fn abandon(&mut self, unsent: u64, e: IoError) -> IoError {
-        self.uncount(unsent);
-        self.state.lock().abandon(self.seq);
-        self.seq = self.seq.wrapping_add(1);
+    /// Give up on the batch handed over under `seq`, with `unsent` of its records not queued: it goes again whole, so
+    /// what is already queued of it answers for nothing. Returns `e`.
+    fn abandon(&self, seq: Seq, unsent: u64, e: IoError) -> IoError {
+        self.uncount(seq, unsent);
+        self.state.lock().abandon(seq);
         e
     }
 
-    /// Takes `records` that will never be reported off the count `send` makes up front.
-    fn uncount(&mut self, records: u64) {
+    /// Takes `records` of `seq` that will never be reported off the count `send` makes up front.
+    fn uncount(&self, seq: Seq, records: u64) {
         let mut state = self.state.lock();
-        if let Some(n) = state.outstanding.get_mut(&self.seq) {
+        if let Some(n) = state.outstanding.get_mut(&seq) {
             *n = n.saturating_sub(records);
         }
-        let seq = self.seq;
         state.settle(seq);
     }
 
-    /// Queue one record with librdkafka under the batch being handed over. `record.doc_id` is ignored. `key` is the
+    /// Queue one record with librdkafka under the batch handed over as `seq`. `record.doc_id` is ignored. `key` is the
     /// partition key, and routing a document id into it would change partitioning and ordering on every Kafka
     /// destination in a deployment that only meant to turn on Elasticsearch dedupe.
-    fn produce(&mut self, row: usize, out: OutgoingRecord<'_>) -> Result<(), IoError> {
+    fn produce(&self, seq: Seq, row: usize, out: OutgoingRecord<'_>) -> Result<(), IoError> {
         let topic = out.placement.unwrap_or(&self.default_topic);
-        let mut record = BaseRecord::with_opaque_to(topic, sent(self.seq, row)).payload(out.value);
+        let mut record = BaseRecord::with_opaque_to(topic, sent(seq, row)).payload(out.value);
         if let Some(k) = out.key {
             record = record.key(k);
         }
@@ -1705,49 +1704,75 @@ impl KafkaDestination {
     }
 }
 
-/// Each of `rows`, the Avro transform wrote, framed with its schema's id, or why it is refused. Every schema is
-/// registered for its topic before any row is framed, so a registry that does not answer fails the delivery before
-/// anything is produced.
-fn avro_values(
-    avro: &mut crate::io::avro::AvroWriter,
-    default_topic: &str,
-    rows: &[OwnedRecord],
-) -> Result<Vec<Result<Vec<u8>, String>>, IoError> {
-    let topic = |row: &OwnedRecord| row.placement.as_deref().unwrap_or(default_topic).to_string();
-    let encoded: Vec<_> = (rows.iter())
+/// One row in Avro's binary encoding with its schema's place, or why it is refused.
+type AvroEncoded<'r> = Result<(usize, Cow<'r, [u8]>), String>;
+
+/// Each of `rows`, the Avro transform wrote, encoded.
+fn avro_encoded<'r>(avro: &mut crate::io::avro::AvroWriter, rows: &'r [OwnedRecord]) -> Vec<AvroEncoded<'r>> {
+    (rows.iter())
         .map(|row| match &row.unfit {
             Some(why) => Err(why.clone()),
             None => avro.encoded(row.record_of, &row.value),
         })
-        .collect();
-    for (row, encoded) in rows.iter().zip(&encoded) {
-        if let Ok((at, _)) = encoded {
-            avro.register(&topic(row), *at)?;
-        }
+        .collect()
+}
+
+/// The topic `row` goes to.
+fn topic_of<'a>(row: &'a OwnedRecord, default_topic: &'a str) -> &'a str {
+    row.placement.as_deref().unwrap_or(default_topic)
+}
+
+/// Each of `rows`, the Avro transform wrote, framed with its schema's id, or why it is refused. `Waits` if a schema is
+/// not yet registered for its topic: registering waits on the registry ([`register`]).
+fn avro_values(
+    avro: &mut crate::io::avro::AvroWriter,
+    default_topic: &str,
+    rows: &[OwnedRecord],
+) -> Result<Vec<Result<Vec<u8>, String>>, Unsent> {
+    let encoded = avro_encoded(avro, rows);
+    let registered = (rows.iter().zip(&encoded)).all(|(row, e)| {
+        e.as_ref().is_err()
+            || e.as_ref()
+                .is_ok_and(|(at, _)| avro.registered(topic_of(row, default_topic), *at))
+    });
+    if !registered {
+        return Err(Unsent::Waits);
     }
     Ok((rows.iter().zip(encoded))
-        .map(|(row, encoded)| encoded.and_then(|(at, value)| avro.framed(&topic(row), at, &value)))
+        .map(|(row, encoded)| encoded.and_then(|(at, value)| avro.framed(topic_of(row, default_topic), at, &value)))
         .collect())
 }
 
+/// Registers the schema of each of `rows`, the Avro transform wrote, for its topic. An error means the registry may
+/// answer later.
+fn register(avro: &mut crate::io::avro::AvroWriter, default_topic: &str, rows: &[OwnedRecord]) -> Result<(), IoError> {
+    for (row, encoded) in rows.iter().zip(avro_encoded(avro, rows)) {
+        if let Ok((at, _)) = encoded {
+            avro.register(topic_of(row, default_topic), at)?;
+        }
+    }
+    Ok(())
+}
+
 impl Destination for KafkaDestination {
-    fn send(&mut self, batch: BatchId, rows: Cow<'_, [OwnedRecord]>) -> Result<(Dispatched, Vec<Rejection>), IoError> {
+    fn send(&self, batch: BatchId, rows: &[OwnedRecord]) -> Result<Vec<Rejection>, Unsent> {
         let mut rejections = Vec::new();
-        let encoded = match &mut self.avro {
-            Some(avro) => Some(avro_values(avro, &self.default_topic, &rows)?),
+        let encoded = match &self.avro {
+            Some(avro) => Some(avro_values(&mut avro.lock(), &self.default_topic, rows)?),
             None => None,
         };
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
         // Counted up front, once: a delivery report can fire under a queue-full poll in `produce`, and decrementing a
         // record not yet counted would complete the batch early.
         let sendable = |i: &usize| rows[*i].unfit.is_none() && encoded.as_ref().is_none_or(|e| e[*i].is_ok());
         let to_send = (0..rows.len()).filter(sendable).count() as u64;
         if to_send > 0 {
-            self.state.lock().outstanding.insert(self.seq, to_send);
+            self.state.lock().outstanding.insert(seq, to_send);
         }
         let mut unsent = to_send;
         for (i, row) in rows.iter().enumerate() {
             if let Some(why) = &row.unfit {
-                rejections.push(Rejection::of(&rows, i, why.clone()));
+                rejections.push(Rejection::of(rows, i, why.clone()));
                 continue;
             }
             let mut out = row.as_outgoing();
@@ -1755,36 +1780,43 @@ impl Destination for KafkaDestination {
                 match &encoded[i] {
                     Ok(value) => out.value = value,
                     Err(why) => {
-                        rejections.push(Rejection::of(&rows, i, why.clone()));
+                        rejections.push(Rejection::of(rows, i, why.clone()));
                         continue;
                     }
                 }
             }
-            let result = self.produce(i, out);
+            let result = self.produce(seq, i, out);
             unsent -= 1;
             match result {
                 Ok(_) => {}
                 // Refused before queuing: this record is refused, and the batch goes on without it.
                 Err(e) if e.is_rejection() => {
-                    self.uncount(1);
-                    rejections.push(Rejection::of(&rows, i, e.message));
+                    self.uncount(seq, 1);
+                    rejections.push(Rejection::of(rows, i, e.message));
                 }
                 // The batch goes again whole, so what is already queued of it answers for nothing.
-                Err(e) => return Err(self.abandon(unsent + 1, e)),
+                Err(e) => return Err(Unsent::Failed(self.abandon(seq, unsent + 1, e))),
             }
         }
         {
             let mut state = self.state.lock();
-            state.sealed.insert(self.seq, batch);
+            state.sealed.insert(seq, batch);
             // A batch acknowledged before it was sealed, or one that sent nothing, is already done.
-            state.settle(self.seq);
+            state.settle(seq);
         }
-        self.seq = self.seq.wrapping_add(1);
         self.poll(Duration::ZERO);
-        Ok((Dispatched::InFlight, rejections))
+        Ok(rejections)
     }
 
-    fn poll_completions(&mut self) -> Result<Vec<BatchCompletion>, IoError> {
+    /// Registers each new Avro schema `rows` are written with, for its topic.
+    fn prepare(&self, rows: &[OwnedRecord]) -> Result<(), IoError> {
+        match &self.avro {
+            Some(avro) => register(&mut avro.lock(), &self.default_topic, rows),
+            None => Ok(()),
+        }
+    }
+
+    fn poll_completions(&self) -> Result<Vec<BatchCompletion>, IoError> {
         self.poll(Duration::ZERO);
         Ok(std::mem::take(&mut self.state.lock().done))
     }
@@ -3054,13 +3086,58 @@ mod tests {
         build(KafkaDelivery::Acks(Acks::All)).expect("a producer that is not idempotent takes six in flight");
     }
 
+    /// A hand-over that needs a new Avro schema registered does not wait for the registry: it hands over nothing and
+    /// returns `Waits`. `prepare` asks the registry.
+    #[test]
+    fn a_hand_over_waits_for_no_avro_schema_and_prepare_registers_it() {
+        let mock = mock_cluster_with_topic("avro-topic");
+        let avro = crate::io::settings::AvroWrite {
+            registry: crate::io::settings::SchemaRegistry {
+                url: "http://127.0.0.1:9".to_string(),
+                basic: None,
+            },
+            other_keys: Default::default(),
+        };
+        let records = HashMap::from([(
+            crate::io::RecordOf::Route(0),
+            crate::core::column::DataType::Struct(vec![("id".into(), crate::core::column::DataType::I64)], false),
+        )]);
+        let dest = KafkaDestination::new(
+            &destination(KafkaDestinationConfig {
+                payload: crate::plan::config::Payload::Record,
+                compression: crate::io::settings::Compression::None,
+                delivery: KafkaDelivery::Acks(Acks::All),
+                brokers: mock.bootstrap_servers(),
+                default_topic: "avro-topic".to_string(),
+                service: crate::io::settings::KafkaService::Kafka,
+                props: Default::default(),
+                avro: Some(avro),
+            }),
+            MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "egress-7"),
+            &Default::default(),
+            Some(&records),
+        )
+        .unwrap();
+        let mut row = OwnedRecord::from(&OutgoingRecord::new(b"\x02"));
+        row.record_of = Some(crate::io::RecordOf::Route(0));
+        let rows = vec![row];
+
+        assert!(matches!(dest.send(0, &rows), Err(Unsent::Waits)));
+        assert!(dest.state.lock().outstanding.is_empty(), "nothing was handed over");
+        let asked = dest.prepare(&rows).unwrap_err();
+        assert!(
+            !asked.is_rejection(),
+            "the registry was asked, and did not answer: {asked:?}"
+        );
+    }
+
     /// The producer's half: a destination whose only broker goes down says so within seconds, not once a record's
     /// `message.timeout.ms` runs out, and says it is reachable again once the broker is back. Nothing is sent, so
     /// the recovery is the statistics callback's, the only one an idle destination has.
     #[test]
     fn a_destination_reports_its_broker_down_and_back_without_sending() {
         let mock = mock_cluster_with_topic("down-topic");
-        let mut dest = KafkaDestination::new(
+        let dest = KafkaDestination::new(
             &destination(KafkaDestinationConfig {
                 payload: crate::plan::config::Payload::Record,
                 compression: crate::io::settings::Compression::None,
@@ -3076,7 +3153,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let mut poll_until = |want_present: bool| {
+        let poll_until = |want_present: bool| {
             let deadline = Instant::now() + Duration::from_secs(20);
             loop {
                 let _ = dest.poll_completions();
@@ -3143,7 +3220,7 @@ mod tests {
     fn a_failed_record_comes_back_with_its_own_batch() {
         use rdkafka::types::{RDKafkaApiKey, RDKafkaRespErr};
         let mock = mock_cluster_with_topic("failing-topic");
-        let mut dest = KafkaDestination::new(
+        let dest = KafkaDestination::new(
             &DestinationConfig {
                 stall_after: Duration::from_secs(10),
                 ..destination(KafkaDestinationConfig {
@@ -3169,12 +3246,12 @@ mod tests {
         .unwrap();
         let rows =
             |n: usize| -> Vec<OwnedRecord> { (0..n).map(|_| OwnedRecord::from(&OutgoingRecord::new(b"x"))).collect() };
-        let mut answer = |batch: BatchId, error: Option<RDKafkaRespErr>| {
+        let answer = |batch: BatchId, error: Option<RDKafkaRespErr>| {
             if let Some(error) = error {
                 mock.request_errors(RDKafkaApiKey::Produce, &[error]);
             }
-            dest.send(batch, Cow::Owned(rows(2))).unwrap();
-            let done = crate::fake::answered(&mut dest, 1).expect("a failed record fails no poll");
+            dest.send(batch, &rows(2)).unwrap();
+            let done = crate::fake::answered(&dest, 1).expect("a failed record fails no poll");
             assert_eq!(done.iter().map(|c| c.batch).collect::<Vec<_>>(), vec![batch]);
             let c = &done[0];
             (
@@ -3201,7 +3278,7 @@ mod tests {
     fn a_full_queue_is_not_draining_once_its_stall_runs_out() {
         let mock = mock_cluster_with_topic("full-topic");
         let value = [b'x'; 1000];
-        let mut dest = KafkaDestination::new(
+        let dest = KafkaDestination::new(
             &DestinationConfig {
                 stall_after: Duration::from_secs(1),
                 buffer_bytes: 2 * 100 * uncompressed().held(value.len(), 0),
@@ -3223,11 +3300,56 @@ mod tests {
         .unwrap();
         mock.broker_down(1).unwrap();
         let queued = (0..10_000)
-            .take_while(|_| dest.produce(0, OutgoingRecord::new(&value)).is_ok())
+            .take_while(|_| dest.produce(0, 0, OutgoingRecord::new(&value)).is_ok())
             .count();
         assert!((50..10_000).contains(&queued), "{queued}");
-        let refused = dest.produce(0, OutgoingRecord::new(&value)).unwrap_err();
+        let refused = dest.produce(0, 0, OutgoingRecord::new(&value)).unwrap_err();
         assert!(refused.message.contains("not draining"), "{}", refused.message);
+    }
+
+    /// Batches handed over from many threads at once each complete under their own id, once: each hand-over takes a
+    /// send-sequence of its own.
+    #[test]
+    fn batches_sent_from_many_threads_each_complete_once() {
+        const THREADS: u64 = 4;
+        const BATCHES: u64 = 25;
+        let mock = mock_cluster_with_topic("shared-topic");
+        let dest = KafkaDestination::new(
+            &destination(KafkaDestinationConfig {
+                payload: crate::plan::config::Payload::Record,
+                compression: crate::io::settings::Compression::None,
+                delivery: KafkaDelivery::Acks(crate::io::settings::Acks::All),
+                brokers: mock.bootstrap_servers(),
+                default_topic: "shared-topic".to_string(),
+                service: crate::io::settings::KafkaService::Kafka,
+                props: Default::default(),
+                avro: None,
+            }),
+            MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "egress-7"),
+            &Default::default(),
+            None,
+        )
+        .unwrap();
+        std::thread::scope(|scope| {
+            for t in 0..THREADS {
+                let dest = &dest;
+                scope.spawn(move || {
+                    for b in 0..BATCHES {
+                        let rows: Vec<OwnedRecord> =
+                            (0..5).map(|_| OwnedRecord::from(&OutgoingRecord::new(b"x"))).collect();
+                        dest.send(t * BATCHES + b, &rows).unwrap();
+                    }
+                });
+            }
+        });
+        let mut done: Vec<BatchId> = crate::fake::answered(&dest, (THREADS * BATCHES) as usize)
+            .unwrap()
+            .iter()
+            .map(|c| c.batch)
+            .collect();
+        done.sort_unstable();
+        assert_eq!(done, (0..THREADS * BATCHES).collect::<Vec<_>>());
+        assert!(dest.poll_completions().unwrap().is_empty(), "each completes once");
     }
 
     /// One `poll_completions` collects the reports of every batch that is ready, though librdkafka reports each
@@ -3242,7 +3364,7 @@ mod tests {
         for topic in &topics[1..] {
             mock.create_topic(topic, 1, 1).unwrap();
         }
-        let mut dest = KafkaDestination::new(
+        let dest = KafkaDestination::new(
             &destination(KafkaDestinationConfig {
                 payload: crate::plan::config::Payload::Record,
                 compression: crate::io::settings::Compression::None,
@@ -3265,8 +3387,8 @@ mod tests {
         for (batch, topic) in (1..=BATCHES).zip(&topics) {
             let rows = (0..3)
                 .map(|_| OwnedRecord::from(&OutgoingRecord::new(b"x").with_placement(Some(topic))))
-                .collect();
-            dest.send(batch, Cow::Owned(rows)).unwrap();
+                .collect::<Vec<_>>();
+            dest.send(batch, &rows).unwrap();
         }
 
         dest.producer.purge(rdkafka::producer::PurgeConfig::default().queue());
@@ -3435,7 +3557,7 @@ mod tests {
 
         let mock = mock_cluster_with_topic("stats-topic");
         let registry = Arc::new(Metrics::new());
-        let mut dest = KafkaDestination::new(
+        let dest = KafkaDestination::new(
             &destination(KafkaDestinationConfig {
                 payload: crate::plan::config::Payload::Record,
                 compression: crate::io::settings::Compression::None,
@@ -3453,7 +3575,7 @@ mod tests {
         .unwrap();
 
         let row = OwnedRecord::from(&OutgoingRecord::new(b"row"));
-        dest.send(0, Cow::Owned(vec![row])).unwrap();
+        dest.send(0, &[row]).unwrap();
 
         // Statistics arrive through `poll`, which this producer only does when asked.
         let deadline = Instant::now() + STATS_INTERVAL * 4;
