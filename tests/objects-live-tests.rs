@@ -277,7 +277,6 @@ fn live_an_avro_object_lands_and_is_read_back() {
     let bucket = unique("smeltr-avro");
     make_bucket(&endpoint, &bucket);
     let plan = harness::compile_ok(vec![harness::code(0, "n: i64; Object.assign($, json(_raw));")]);
-    let chunk = harness::cut(&plan, &[r#"{"n":1}"#, r#"{"n":2}"#]);
     let record = harness::record(&plan);
     let mut d = writing(
         ObjectsDestinationConfig {
@@ -290,16 +289,21 @@ fn live_an_avro_object_lands_and_is_read_back() {
         },
         Some(&record),
     );
-    let cut = |row: u32| OwnedRecord {
-        payload: smeltr::plan::config::Payload::Record,
-        record_of: Some(smeltr::io::RecordOf::Route(0)),
-        columns: Some(Columns {
-            chunk: chunk.clone(),
-            row,
-        }),
-        ..OwnedRecord::default()
+    // An Avro row is the record as transform encodes it.
+    let mut env = harness::Env::new();
+    let mut batch = harness::raw_batch(&plan, &[r#"{"n":1}"#, r#"{"n":2}"#], &mut env.pool);
+    let payload = smeltr::plan::config::Payload::Avro {
+        other_keys: smeltr::plan::config::OtherKeys::default(),
     };
-    deliver(d.as_mut(), vec![cut(0), cut(1)]);
+    let rows = env.run_payloads(&plan, &mut batch, &payload);
+    batch.reclaim(&mut env.pool);
+    let rows = (rows.into_iter())
+        .map(|row| OwnedRecord {
+            record_of: Some(smeltr::io::RecordOf::Route(0)),
+            ..row
+        })
+        .collect();
+    deliver(d.as_mut(), rows);
     let listing = ureq::get(format!("{endpoint}/{bucket}?list-type=2"))
         .call()
         .expect("listed")
