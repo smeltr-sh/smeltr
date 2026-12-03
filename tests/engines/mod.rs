@@ -2661,7 +2661,7 @@ mod nifi {
             )
             .build()
             .into();
-        // By a name its certificate holds, since it refuses a connection that names no host it serves.
+        // Reached by a name its certificate holds: NiFi refuses a connection to any other name.
         let host = engine_host().map_or("localhost".into(), |h| {
             let name = docker(Some(&h))
                 .args(["info", "--format", "{{.Name}}"])
@@ -2737,8 +2737,8 @@ mod nifi {
                 },
                 Give::Kafka { topic: to, .. },
             ) => {
-                // Its producer batches at the Kafka client's defaults: NiFi refuses a producer setting here, since
-                // validating one fails to load the client's ProducerConfig.
+                // Its producer batches at the Kafka client's defaults: NiFi refuses any producer setting here, because it
+                // cannot load the client's ProducerConfig to validate one.
                 let kafka = api.service(
                     "org.apache.nifi.kafka.service.Kafka3ConnectionService",
                     json!({"bootstrap.servers": brokers, "security.protocol": "PLAINTEXT"}),
