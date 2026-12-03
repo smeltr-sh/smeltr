@@ -601,9 +601,9 @@ fn core_counts() -> Vec<usize> {
     })
 }
 
-/// The hardware threads of each physical core.
+/// How many hardware threads each physical core of the engine host has.
 fn threads_per_core() -> usize {
-    cores_by_cpu()[0].len()
+    engine_cores()[0].len()
 }
 
 /// The online CPUs of each physical core, its hyperthreads together. A row gives an engine whole cores, so every
@@ -614,17 +614,58 @@ fn every_cpu() -> Vec<usize> {
 }
 
 fn cores_by_cpu() -> Vec<Vec<usize>> {
-    let online = cpu_list(&std::fs::read_to_string("/sys/devices/system/cpu/online").expect("online CPUs"));
+    let cpu = |path: &str| std::fs::read_to_string(format!("/sys/devices/system/cpu/{path}")).ok();
+    cores_of(&cpu("online").expect("online CPUs"), |n| {
+        cpu(&format!("cpu{n}/topology/thread_siblings_list"))
+    })
+}
+
+/// The cores engines run on: those of `ENGINE_DOCKER_HOST`, read by a container run there, or those of this host when
+/// it is unset.
+fn engine_cores() -> Vec<Vec<usize>> {
+    static CORES: std::sync::OnceLock<Vec<Vec<usize>>> = std::sync::OnceLock::new();
+    CORES
+        .get_or_init(|| {
+            let Some(host) = engine_host() else {
+                return cores_by_cpu();
+            };
+            // Each line is either `online <list>` or `<cpu> <siblings>`: a CPU's number, then the CPUs that share its
+            // core.
+            let out = docker(Some(&host))
+                .args(["run", "--rm", "--entrypoint", "sh", KAFKA_IMAGE, "-c"])
+                .arg(
+                    "cd /sys/devices/system/cpu && echo online $(cat online) && \
+                     for c in cpu[0-9]*; do echo ${c#cpu} $(cat $c/topology/thread_siblings_list); done",
+                )
+                .output()
+                .expect("docker runs");
+            assert!(
+                out.status.success(),
+                "the engine host's CPUs: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let text = String::from_utf8(out.stdout).expect("CPU lists are text");
+            let field = |key: &str| {
+                text.lines()
+                    .find_map(|l| l.split_once(' ').filter(|(k, _)| *k == key).map(|(_, v)| v.to_string()))
+            };
+            cores_of(&field("online").expect("the engine host's online CPUs"), |n| {
+                field(&n.to_string())
+            })
+        })
+        .clone()
+}
+
+/// Physical cores, each as the list of its hyperthreads' CPU numbers, from the `online` CPU list and each CPU's
+/// `thread_siblings_list`.
+fn cores_of(online: &str, siblings_of: impl Fn(usize) -> Option<String>) -> Vec<Vec<usize>> {
+    let online = cpu_list(online);
     let mut cores: Vec<Vec<usize>> = Vec::new();
     for &cpu in &online {
         if cores.iter().any(|c| c.contains(&cpu)) {
             continue;
         }
-        let siblings = std::fs::read_to_string(format!(
-            "/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list"
-        ))
-        .map(|s| cpu_list(&s))
-        .unwrap_or_else(|_| vec![cpu]);
+        let siblings = siblings_of(cpu).map_or_else(|| vec![cpu], |s| cpu_list(&s));
         cores.push(siblings.into_iter().filter(|c| online.contains(c)).collect());
     }
     cores
@@ -767,7 +808,8 @@ impl Container {
 
 /// The Docker engines run on, from `ENGINE_DOCKER_HOST` (such as `tcp://10.0.0.5:2375`): another host, so an engine
 /// has a host of its own and its rows cross a real network. That host must see the harness's checkout at the same
-/// path, since an engine's files are bind-mounted, and have the same cores. Unset, this host.
+/// path, since an engine's files are bind-mounted. Its cores are the ones [`engine_cores`] reads there.
+/// Unset, it is this host.
 fn engine_host() -> Option<String> {
     std::env::var("ENGINE_DOCKER_HOST").ok()
 }
@@ -870,7 +912,7 @@ struct Broker {
 /// Partitions in every topic: `ENGINE_PARTITIONS`, or at least as many as the hyperthreads the most cores a row gives
 /// an engine have, so each consumer thread can have its own, and never fewer than 16.
 fn partitions() -> i32 {
-    let (cores, most) = (cores_by_cpu(), *core_counts().iter().max().unwrap());
+    let (cores, most) = (engine_cores(), *core_counts().iter().max().unwrap());
     env_or(
         "ENGINE_PARTITIONS",
         cores[..most.min(cores.len())].concat().len().max(16) as i32,
@@ -2183,7 +2225,7 @@ fn speed() {
     }
     remove_dead_harnesses();
     let counts = core_counts();
-    let cores = cores_by_cpu();
+    let cores = engine_cores();
     let most = *counts.iter().max().unwrap();
     // An engine on a host of its own may have all of it; on this one, the harness keeps what it does not have.
     let remote = engine_host().is_some();
@@ -2193,7 +2235,11 @@ fn speed() {
         most * threads_per_core()
     );
     let on = |n: usize| cores[..n].concat();
-    let rest = if remote { cores.concat() } else { cores[most..].concat() };
+    let rest = if remote {
+        cores_by_cpu().concat()
+    } else {
+        cores[most..].concat()
+    };
     // The sender, the sink and the broker run on the cores the engines do not.
     set_affinity(0, &rest);
     let only = |var: &str, name: &str| {
@@ -3282,6 +3328,23 @@ mod stores {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A host's cores are groups of hyperthreads, as each CPU's siblings list names them, and only CPUs that are online
+    /// count.
+    #[test]
+    fn cores_are_the_online_cpus_grouped_by_their_siblings() {
+        let siblings = |n: usize| Some(format!("{},{}", n % 4, n % 4 + 4));
+        assert_eq!(
+            cores_of("0-7", siblings),
+            vec![vec![0, 4], vec![1, 5], vec![2, 6], vec![3, 7]]
+        );
+        assert_eq!(cores_of("0-3,5", siblings), vec![vec![0], vec![1, 5], vec![2], vec![3]]);
+        assert_eq!(
+            cores_of("0-1", |_| None),
+            vec![vec![0], vec![1]],
+            "a CPU with no siblings list is a core"
+        );
+    }
 
     /// Counted on many threads, the records a pipeline keeps are those one thread counts, over a range that starts
     /// past 0 and splits unevenly.
