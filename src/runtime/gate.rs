@@ -7,7 +7,7 @@
 //!    over the reader's depth ([`over_depth`]).
 //! 3. A take whose fill read nothing is given back at once.
 //! 4. A retire gives its batches and their bytes back, and wakes the lane.
-//! 5. Once its deployment stops, every take is refused.
+//! 5. Once its deployment stops and its source holds nothing more to hand over, every take is refused.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 

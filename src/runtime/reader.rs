@@ -59,13 +59,14 @@ impl Reader {
         self
     }
 
-    /// Its deployment is stopping: the source takes nothing more from outside, and no transform thread fills from it.
-    /// Answers whether the source still holds what it took and must hand over (`Source::stop_taking`).
+    /// Its deployment is stopping: the source takes nothing more from outside. Answers whether it still holds what it
+    /// took and must hand over (`Source::stop_taking`); transform threads fill from it until it holds nothing.
     pub(crate) fn stop_taking(&mut self) -> bool {
-        if let Some(gate) = &self.gate {
+        let holds = self.source.stop_taking();
+        if let Some(gate) = self.gate.as_ref().filter(|_| !holds) {
             gate.close();
         }
-        self.source.stop_taking()
+        holds
     }
 
     /// Share `refusals` with the rest of this deployment, in place of the private ring `new` gave it -- one
@@ -1009,5 +1010,34 @@ mod tests {
         let mut reader = bare_reader(metrics).with_gate(gate.clone());
         assert!(!reader.stop_taking(), "the source holds nothing to hand over");
         assert!(!gate.take());
+    }
+
+    struct HandingSource(Arc<std::sync::atomic::AtomicBool>);
+    impl Source for HandingSource {
+        fn poll_batch(&mut self, _: BatchId, _: usize, _: usize, _: Duration) -> Result<Vec<SourceRecord>, IoError> {
+            Ok(Vec::new())
+        }
+        fn commit(&mut self, _: &[BatchId]) -> Result<(), IoError> {
+            Ok(())
+        }
+        fn stop_taking(&mut self) -> bool {
+            self.0.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    /// A stopping source that still holds what it took is filled from until it holds nothing.
+    #[test]
+    fn a_stopping_reader_keeps_its_gate_open_while_its_source_hands_over() {
+        let gate = Arc::new(Gate::new(10, 0, Arc::new(crate::runtime::handoff::Ready::new()).lane()));
+        let metrics = MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "reader-7");
+        let holds = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let source = Box::new(HandingSource(holds.clone()));
+        let mut reader = Reader::new(SourceId::new(7), source, 10, metrics).with_gate(gate.clone());
+        assert!(reader.stop_taking(), "the source still holds records");
+        assert!(gate.take(), "a transform thread fills what it holds");
+        gate.give_back();
+        holds.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(!reader.stop_taking());
+        assert!(!gate.take(), "nothing left to fill");
     }
 }

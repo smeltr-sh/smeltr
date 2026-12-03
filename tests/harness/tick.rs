@@ -136,6 +136,8 @@ struct Plan {
     destinations: Vec<DestinationTarget>,
     egress: Vec<Egress>,
     memory: MemoryBudget,
+    /// The most bytes a filled batch takes past its first record.
+    fill_bytes: usize,
 }
 
 /// The reader and the transform thread over its one lane.
@@ -180,6 +182,7 @@ impl TickDriver {
                 destinations: Vec::new(),
                 egress: Vec::new(),
                 memory,
+                fill_bytes: 0,
             }),
             built: None,
             metrics,
@@ -207,6 +210,11 @@ impl TickDriver {
     /// The topology, to change before the first turn.
     pub fn topology(&mut self) -> &mut CompiledTopology {
         &mut self.plan().topology
+    }
+
+    /// Fill batches of up to `bytes` past their first record, in place of one record each. Only before the first turn.
+    pub fn set_fill_bytes(&mut self, bytes: usize) {
+        self.plan().fill_bytes = bytes;
     }
 
     /// Run batches through the pipelines `bytes` at a time.
@@ -237,7 +245,7 @@ impl TickDriver {
             // One turn of each half in turn, so no transform thread works on the lane while the reader polls.
             let depth = Depth {
                 lane: 0,
-                batch_bytes: 0,
+                batch_bytes: plan.fill_bytes,
                 ack: 0,
             };
             let of = LaneSource {

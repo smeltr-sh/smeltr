@@ -65,8 +65,10 @@ fn a_worker_around_a_metrics_source_ships_real_counters_as_ordinary_json_rows() 
     );
     let dest = FakeDestination::new();
     w.add_destination(Target::named(DestId::new(0), "0", dest.clone()));
+    // Every counter in one batch: a batch of one row would carry one of the worker's own, which count each turn.
+    w.set_fill_bytes(1 << 20);
 
-    // Beside it ride the worker's own counters for source 9, started at 0.
+    // Beside source 0's counter ride the worker's own counters for source 9, started at 0.
     w.tick(100, 1 << 20, Duration::from_millis(1)).unwrap();
     w.settle().unwrap();
     let rows: Vec<serde_json::Value> = dest
