@@ -2419,7 +2419,8 @@ fn speed() {
         .filter(|w| only("ENGINE_PIPELINES", w.name))
         .flat_map(|w| transports.iter().filter(|t| (w.over)(**t)).map(move |&t| (w, t)))
         .collect();
-    if engines.contains(&Engine::Smeltr) {
+    // Every engine of a pipeline that maps must make smeltr's documents, so smeltr's image is built for those too.
+    if engines.contains(&Engine::Smeltr) || cases.iter().any(|(w, _)| !w.forwards) {
         let out = docker(engine_host().as_deref())
             .args(["build", "-q", "-t", Engine::Smeltr.image()])
             .arg(repo().join("tests/engines/smeltr"))
