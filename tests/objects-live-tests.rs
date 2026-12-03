@@ -226,6 +226,7 @@ fn live_a_parquet_object_lands() {
 
     let cut = |row: u32| OwnedRecord {
         payload: smeltr::plan::config::Payload::Record,
+        record_of: Some(smeltr::io::RecordOf::Route(0)),
         columns: Some(Columns {
             chunk: chunk.clone(),
             row,
@@ -291,6 +292,7 @@ fn live_an_avro_object_lands_and_is_read_back() {
     );
     let cut = |row: u32| OwnedRecord {
         payload: smeltr::plan::config::Payload::Record,
+        record_of: Some(smeltr::io::RecordOf::Route(0)),
         columns: Some(Columns {
             chunk: chunk.clone(),
             row,
@@ -1401,6 +1403,7 @@ fn live_an_sftp_parquet_file_lands_whole() {
     );
     let cut = |row: u32| OwnedRecord {
         payload: smeltr::plan::config::Payload::Record,
+        record_of: Some(smeltr::io::RecordOf::Route(0)),
         columns: Some(Columns {
             chunk: chunk.clone(),
             row,
