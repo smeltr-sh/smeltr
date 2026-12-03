@@ -121,7 +121,6 @@ fn two_lanes_to(
     let transform = Transform::new(
         lanes.clone(),
         ready,
-        0,
         topology,
         dests.iter_mut().map(Target::handle).collect(),
         MemoryBudget::unlimited(),
@@ -265,10 +264,19 @@ fn a_lane_waiting_on_a_full_destination_leaves_the_pool_to_the_others() {
     });
     assert_eq!(slow.outstanding().len(), 1, "nothing was re-run against the full queue");
 
-    // Past the threshold, the wait is a stall and the reader is told, once.
+    // Past the threshold, the wait is a stall and the reader is told, once, though the other lane has a batch for
+    // every step: a step looks at every lane once its timeout has passed, busy or not.
     std::thread::sleep(stall_after);
-    for _ in 0..4 {
-        let _ = transform.step(Duration::ZERO);
+    let sweep = stall_after / 4;
+    let busy_until = Instant::now() + 3 * sweep;
+    let mut batch = 300;
+    while Instant::now() < busy_until {
+        push(&lanes[1], batch, br#"{"lane":"B"}"#);
+        batch += 1;
+        assert_eq!(transform.step(sweep).unwrap(), 1, "lane 1 has a batch for every step");
+        for b in fast.outstanding() {
+            fast.complete(b);
+        }
     }
     let blocks = acks[0]
         .drain()
@@ -368,7 +376,7 @@ fn spawn(w: TickDriver) -> Running {
                 }
             }
             while !reader_done.load(Ordering::Relaxed) {
-                transform.answer_returned();
+                let _ = transform.step(Duration::ZERO);
                 std::thread::sleep(Duration::from_millis(2));
             }
             drop(egress);
@@ -746,7 +754,6 @@ fn capturing_routes(
     let transform = Transform::new(
         vec![lane.clone()],
         ready,
-        0,
         topology,
         vec![target.handle()],
         MemoryBudget::unlimited(),

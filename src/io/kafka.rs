@@ -3696,7 +3696,7 @@ mod tests {
         let mut egress = stage.handle();
         let (to, _acks) = crate::runtime::handoff::reports(
             crate::core::id::SourceId::new(0),
-            Arc::new(crate::runtime::handoff::Ready::new()),
+            Arc::new(crate::runtime::handoff::Ready::new()).lane(),
         );
         let row = vec![OwnedRecord::from(&OutgoingRecord::new(&value))];
         mock.broker_down(1).unwrap();

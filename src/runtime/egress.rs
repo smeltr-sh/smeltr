@@ -23,8 +23,8 @@
 //! delivery failure; a reader carries offsets and nothing else, and feels an outage only through the budget filling.
 //!
 //! A full budget never holds the thread asking it for room. It is refused at once, the batch stays parked on its lane,
-//! and the transform pool goes on serving every other lane; the queue wakes the pool when room returns. A destination
-//! that stops answering therefore stops the sources feeding it and nothing else.
+//! and the transform pool goes on serving every other lane; the queue wakes the lanes waiting for room when room
+//! returns. A destination that stops answering therefore stops the sources feeding it and nothing else.
 //!
 //! The ledger keeps its own id space for the client and maps each completion back to the delivery unit it came from.
 //! Each delivery unit carries its lane's return address: a delivery unit the destination takes whole is reported
@@ -170,8 +170,8 @@ struct Queue {
     paced: OnceLock<usize>,
     /// Signaled when a hand-over leaves work for the egress thread, or on close.
     work: Condvar,
-    /// The transform pool's wake-up, signaled when bytes are freed: a lane parked on this queue is the pool's to run
-    /// again, and nothing else tells it room came back.
+    /// The transform pool's lanes, told when bytes are freed: a lane waiting for room on this queue is the pool's to
+    /// run again, and nothing else tells it room came back.
     pool: Mutex<Option<Arc<Ready>>>,
     /// The destination is set to block: it keeps what it refuses. See [`Egress::holding_refusals`].
     holds_refusals: AtomicBool,
@@ -299,15 +299,15 @@ impl Queue {
     }
 
     /// Give back what `delivery_unit` holds past what its rows `keep` hold: on acknowledgment, never merely on send.
-    /// Every waiting pool thread is woken, since more than one lane may be parked on this queue and each has to look
-    /// for itself, and a lane parked on another queue of the same bank may be waiting on these bytes too.
+    /// Every lane waiting for room is woken, since a lane parked on another queue of the same bank may be waiting on
+    /// these bytes too.
     fn release(&self, delivery_unit: &mut DeliveryUnit, keep: &[OwnedRecord]) {
         let kept = self
             .charged(keep, crate::io::held_bytes(keep))
             .min(delivery_unit.grant.bytes());
         drop(delivery_unit.grant.split(delivery_unit.grant.bytes() - kept));
         if let Some(pool) = self.pool.lock().as_ref() {
-            pool.signal_all();
+            pool.room();
         }
     }
 
@@ -323,7 +323,7 @@ impl Queue {
         drop(self.senders.lock().take());
         self.work.notify_all();
         if let Some(pool) = self.pool.lock().as_ref() {
-            pool.signal_all();
+            pool.wake_all();
         }
     }
 }
@@ -422,7 +422,8 @@ impl Egress {
         self
     }
 
-    /// Wake `pool` whenever this queue frees room, so a lane parked on it is run again without polling.
+    /// Tell `pool` whenever this queue frees room, so a lane waiting for room on this queue is run again without
+    /// polling.
     pub fn with_pool(self, pool: Arc<Ready>) -> Egress {
         *self.queue.pool.lock() = Some(pool);
         self
@@ -1208,7 +1209,7 @@ mod tests {
             .expect("it fits the account")
             .expect("there is room");
         DeliveryUnit {
-            to: crate::runtime::handoff::reports(crate::core::id::SourceId::new(0), Arc::new(Ready::new())).0,
+            to: crate::runtime::handoff::reports(crate::core::id::SourceId::new(0), Arc::new(Ready::new()).lane()).0,
             batch: 0,
             rows,
             grant,

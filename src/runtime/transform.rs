@@ -31,21 +31,22 @@ use crate::io::{DecodedBatch, RecordOf};
 use crate::plan::fields::SOURCE_BYTES;
 
 impl Transform {
-    /// One thread of the transform pool, draining `lanes`. `start_at` staggers where each thread begins its scan, so
-    /// they do not all contend on the same lane.
+    /// One thread of the transform pool, draining `lanes`, each a lane of `ready`.
     pub fn new(
         lanes: Vec<Arc<Lane>>,
         ready: Arc<Ready>,
-        start_at: usize,
         topology: Arc<CompiledTopology>,
         destinations: Vec<DestinationTarget>,
         memory: MemoryBudget,
         metrics: MetricsHandle,
     ) -> Transform {
         Transform {
-            next_lane: if lanes.is_empty() { 0 } else { start_at % lanes.len() },
+            lane_of: (lanes.iter().enumerate())
+                .map(|(i, lane)| (lane.batches.wake().lane(), i))
+                .collect(),
             lanes,
             ready,
+            swept: std::time::Instant::now(),
             salvage: Vec::new(),
             metrics,
             columnar: Columnar::of(&topology),
@@ -91,76 +92,94 @@ impl Transform {
 }
 
 impl Transform {
-    /// The next batch to run and the lane it came from: a parked batch before anything queued, since its offsets are
-    /// older, and a queued one before one this thread fills from the lane's source ([`crate::io::Fill`]). A lane whose
-    /// parked batch waits on a full queue is passed over whole, and its reader is told once the wait has become a
-    /// stall. Scans every lane once, then waits up to `pop_timeout` for any lane to have work, or for a queue to free
-    /// room.
+    /// The next batch to run and the lane it came from, from the oldest lane with work ([`Ready`]). Waits up to
+    /// `pop_timeout` for a lane. Every lane is looked at when `pop_timeout` has passed since the last time, busy or
+    /// not, and when no lane had work. That reaches a wait that has become a stall, and a held batch a capture has
+    /// begun to watch, which nothing wakes.
     fn take_next(&mut self, pop_timeout: Duration) -> Option<Turn> {
-        // Read before the scan: a batch that arrives while it runs must not be waited past.
-        let seen = self.ready.seen();
-        for _ in 0..self.lanes.len() {
-            let i = self.next_lane;
-            self.next_lane = (self.next_lane + 1) % self.lanes.len();
-            let destinations = &self.destinations;
-            let take_room = |dest: DestId, rows: &[OwnedRecord]| match destinations.iter().find(|d| d.id == dest) {
-                Some(d) => d.destination.try_take(rows),
-                None => Ok(Some(MemoryGrant::nothing())),
+        if self.swept.elapsed() >= pop_timeout {
+            self.ready.every();
+            self.swept = std::time::Instant::now();
+        }
+        let deadline = std::time::Instant::now() + pop_timeout;
+        loop {
+            let Some(lane) = self
+                .ready
+                .next(deadline.saturating_duration_since(std::time::Instant::now()))
+            else {
+                self.ready.every();
+                return None;
             };
-            match self.lanes[i].take_parked(take_room) {
-                ParkedTake::Batch(u, room) => {
-                    return Some(Turn {
-                        lane: i,
-                        batch: u.batch,
-                        records: u.records,
-                        unprocessable: u.unprocessable,
-                        waiting_since: u.waiting.map(|w| w.since),
-                        processed: u.processed,
-                        room,
-                    });
-                }
-                ParkedTake::Waiting(w) => {
-                    if !w.hold_reported && w.since.elapsed() >= w.stall_after {
-                        self.lanes[i].note_hold_reported(w.dest, w.since);
-                        self.lanes[i].reports.send(Report::Block(
-                            BlockCause::Waiting,
-                            undeliverable(&format!(
-                                "destination {} has had no room for {:?}",
-                                dest_name(&self.destinations, w.dest),
-                                w.stall_after
-                            )),
-                        ));
-                    }
-                    continue;
-                }
-                ParkedTake::Held => {
-                    if let (Some(captures), Some(name)) = (&self.captures, &self.lanes[i].source_name)
-                        && captures.watching(name)
-                    {
-                        self.lanes[i].show_held(captures, name);
-                    }
-                    continue;
-                }
-                ParkedTake::Nothing => {}
-            }
-            // No wait per lane: another may already have work, and the wait below covers all of them at once.
-            if let Taken::Batch(b) = self.lanes[i].batches.pop(Duration::ZERO) {
-                return Some(Turn {
-                    lane: i,
-                    batch: b.batch,
-                    records: b.records,
-                    unprocessable: false,
-                    waiting_since: None,
-                    processed: None,
-                    room: None,
-                });
-            }
-            if let Some(turn) = self.fill(i) {
+            let Some(&i) = self.lane_of.get(&lane) else {
+                continue;
+            };
+            self.answer_returned_on(i);
+            if let Some(turn) = self.take_from(i) {
+                // It may hold more: the next thread looks.
+                self.lanes[i].batches.wake().wake();
                 return Some(turn);
             }
         }
-        self.ready.wait_past(seen, pop_timeout);
-        None
+    }
+
+    /// Lane `i`'s next batch: a parked batch before anything queued, since its offsets are older, and a queued one
+    /// before one this thread fills from the lane's source ([`crate::io::Fill`]). A lane whose parked batch meets a
+    /// full queue waits for room, and its reader is told once the wait has become a stall.
+    fn take_from(&mut self, i: usize) -> Option<Turn> {
+        let destinations = &self.destinations;
+        let take_room = |dest: DestId, rows: &[OwnedRecord]| match destinations.iter().find(|d| d.id == dest) {
+            Some(d) => d.destination.try_take(rows),
+            None => Ok(Some(MemoryGrant::nothing())),
+        };
+        match self.lanes[i].take_parked(take_room) {
+            ParkedTake::Batch(u, room) => {
+                return Some(Turn {
+                    lane: i,
+                    batch: u.batch,
+                    records: u.records,
+                    unprocessable: u.unprocessable,
+                    waiting_since: u.waiting.map(|w| w.since),
+                    processed: u.processed,
+                    room,
+                });
+            }
+            ParkedTake::Waiting(w) => {
+                if !w.hold_reported && w.since.elapsed() >= w.stall_after {
+                    self.lanes[i].note_hold_reported(w.dest, w.since);
+                    self.lanes[i].reports.send(Report::Block(
+                        BlockCause::Waiting,
+                        undeliverable(&format!(
+                            "destination {} has had no room for {:?}",
+                            dest_name(&self.destinations, w.dest),
+                            w.stall_after
+                        )),
+                    ));
+                }
+                self.lanes[i].batches.wake().wait_for_room();
+                return None;
+            }
+            ParkedTake::Held => {
+                if let (Some(captures), Some(name)) = (&self.captures, &self.lanes[i].source_name)
+                    && captures.watching(name)
+                {
+                    self.lanes[i].show_held(captures, name);
+                }
+                return None;
+            }
+            ParkedTake::Nothing => {}
+        }
+        if let Taken::Batch(b) = self.lanes[i].batches.pop(Duration::ZERO) {
+            return Some(Turn {
+                lane: i,
+                batch: b.batch,
+                records: b.records,
+                unprocessable: false,
+                waiting_since: None,
+                processed: None,
+                room: None,
+            });
+        }
+        self.fill(i)
     }
 
     /// A batch filled from lane `i`'s source, when transform threads fill its batches and its gate has room. The
@@ -171,8 +190,13 @@ impl Transform {
         if !filling.gate.take() {
             return None;
         }
+        if filling.found.load(std::sync::atomic::Ordering::Relaxed) {
+            // Before the fill, which is a turn's longest step, so the next thread fills beside this one.
+            lane.batches.wake().wake();
+        }
         let batch = crate::io::next_batch_id();
         let filled = filling.fill.fill(batch, filling.max_rows, filling.max_bytes);
+        (filling.found).store(!filled.records.is_empty(), std::sync::atomic::Ordering::Relaxed);
         if filled.serve {
             lane.reports.send(Report::Serve);
         }
@@ -201,7 +225,7 @@ impl Transform {
     /// One turn: take a batch -- an undelivered one, or the next off some lane's queue -- run it, hand the rows on,
     /// and report to the lane it came from.
     pub fn step(&mut self, pop_timeout: Duration) -> Result<usize, IoError> {
-        self.answer_returned();
+        self.retry_salvage();
         let Some(mut turn) = self.take_next(pop_timeout) else {
             return Ok(0);
         };
@@ -451,23 +475,24 @@ impl Transform {
         Ok(HandOff::Delivered(outcomes))
     }
 
-    /// Answer for the delivery units egress gave back to every lane this thread serves, and hand again to each DLQ the
-    /// refused rows it had no room for.
-    pub fn answer_returned(&mut self) {
+    /// Hand again to each DLQ the refused rows it had no room for.
+    fn retry_salvage(&mut self) {
         for s in std::mem::take(&mut self.salvage) {
             if let Some(s) = self.offer_salvage(s) {
                 self.salvage.push(s);
             }
         }
-        for lane in 0..self.lanes.len() {
-            while let Some(Returned {
-                batch,
-                dest,
-                rejections,
-            }) = self.lanes[lane].reports.take_returned()
-            {
-                self.answer_refusals(lane, batch, dest, rejections);
-            }
+    }
+
+    /// Answer for the delivery units egress gave back to lane `i`.
+    fn answer_returned_on(&mut self, i: usize) {
+        while let Some(Returned {
+            batch,
+            dest,
+            rejections,
+        }) = self.lanes[i].reports.take_returned()
+        {
+            self.answer_refusals(i, batch, dest, rejections);
         }
     }
 
