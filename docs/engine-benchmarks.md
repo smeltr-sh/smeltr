@@ -59,7 +59,8 @@ its name, and its transports and settings in `tests/engines/mod.rs`.
   engine's HTTP listener. Every engine answers a request once it holds its records, before it delivers them: Logstash
   and NiFi cannot answer later, and smeltr and Vector answer on receipt unless told otherwise. A busy answer is
   retried after the time it names, or after a wait that doubles up to a second. Each engine posts what it makes to the
-  harness's sink, which runs a thread for each of the harness's hyperthreads.
+  harness's sink, which runs a thread for each of the harness's hyperthreads. Every request is gzipped, at its sender's
+  default level: gzip is the one encoding every engine both takes and sends over HTTP.
 - **Kafka** is the pull case. One Apache Kafka 4.4.0 broker, or a cluster of the number `ENGINE_BROKERS` names, serves
   every run, on the harness's cores, with its log on tmpfs so the disk sets no limit, and its socket buffers sized by the OS so Kafka's 100 KiB default sets none either. Before the first run the harness writes two runs' worth of records, spread evenly,
   to an input topic with a partition for each hyperthread the engine may have, and at least 16. Each run consumes it

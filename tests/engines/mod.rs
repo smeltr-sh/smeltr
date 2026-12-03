@@ -131,7 +131,8 @@ impl In {
                 Push {
                     path,
                     authorization,
-                    ..receivers::HTTP
+                    headers: &[("content-encoding", "gzip")],
+                    body: |line, first, count| gzipped(&(receivers::HTTP.body)(line, first, count)),
                 }
             }
             In::Hec => receivers::HEC,
@@ -712,6 +713,14 @@ const WARM_SECS: u64 = 20;
 /// The zstd level of every Kafka producer: the seeded input, the ceiling and each engine's Kafka destination. 3 is the
 /// Kafka Java client's default, and Logstash's Kafka output has no setting that changes it.
 const ZSTD_LEVEL: u8 = 3;
+
+/// `body` gzipped at the gzip library's default level, as the harness sends every engine's HTTP listener its records:
+/// each engine compresses what it posts with gzip at its own default level.
+fn gzipped(body: &[u8]) -> Vec<u8> {
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    std::io::Write::write_all(&mut gz, body).expect("a Vec takes every byte");
+    gz.finish().expect("a Vec takes every byte")
+}
 
 /// Seconds an engine keeps adding to an object before it writes it: smeltr's file interval, Vector's batch timeout.
 const STORE_SECS: u64 = 5;
@@ -1410,7 +1419,7 @@ fn start(engine: Engine, w: &Workload, run: &str, cpus: &[usize], ends: &Ends) -
             };
             let mut destination = match &ends.give {
                 Give::Sink { url, to } => match to {
-                    Out::Http => json!({"id": "out", "type": "http", "url": format!("{url}/")}),
+                    Out::Http => json!({"id": "out", "type": "http", "url": format!("{url}/"), "compression": "gzip"}),
                     Out::Elasticsearch => {
                         json!({"id": "out", "type": "elasticsearch", "url": url, "defaultIndex": "bench"})
                     }
@@ -1519,7 +1528,8 @@ mod logstash {
                          additional_codecs => {{}} max_pending_requests => 1024 }}"
                     ),
                     format!(
-                        "http {{ url => \"{sink}\" http_method => \"post\" format => \"json_batch\" pool_max => 64 }}"
+                        "http {{ url => \"{sink}\" http_method => \"post\" format => \"json_batch\" pool_max => 64 \
+                         http_compression => true }}"
                     ),
                 )
             }
@@ -1611,7 +1621,7 @@ mod vector {
         let sink = match &ends.give {
             Give::Sink { url, to } => match to {
                 Out::Http => json!({"type": "http", "uri": format!("{url}/"), "encoding": {"codec": encoding},
-                       "framing": {"method": "newline_delimited"},
+                       "framing": {"method": "newline_delimited"}, "compression": "gzip",
                        "batch": {"max_bytes": 10_000_000, "timeout_secs": 0.2}}),
                 // The sink is no cluster to ask its version or health.
                 Out::Elasticsearch => json!({"type": "elasticsearch", "endpoints": [url], "api_version": "v8",
@@ -2772,7 +2782,7 @@ mod nifi {
                 // hyperthread, past which it took no more on one core.
                 api.processor(
                     "org.apache.nifi.processors.standard.InvokeHTTP",
-                    json!({"HTTP Method": "POST", "HTTP URL": sink}),
+                    json!({"HTTP Method": "POST", "HTTP URL": sink, "Request Content-Encoding": "GZIP"}),
                     &["Original", "Response"],
                     8 * cores,
                 ),
