@@ -80,6 +80,10 @@
   const LOGSTASH_KAFKA =
     'https://www.elastic.co/guide/en/logstash/current/plugins-inputs-kafka.html#plugins-inputs-kafka-auto_commit_interval_ms';
   const CGROUP = 'https://docs.kernel.org/admin-guide/cgroup-v2.html#memory-interface-files';
+  // The settings in which the merged runs differ.
+  const differing = [...new Set((RESULTS.sources ?? []).flatMap((s) => Object.keys(s.settings)))]
+    .filter((k) => new Set(RESULTS.sources!.map((s) => s.settings[k])).size > 1)
+    .sort();
   const failed = RESULTS.rows.filter((r) => r.check_failed);
 
   function openLead() {
@@ -192,16 +196,21 @@
           record it took. Any other count fails the run.
         </li>
         <li>
-          An engine's first run of a pipeline times 1,000,000 input records. Each later run times as
-          many as the engine's run before it made in 30 seconds, times this run's threads over that
-          run's.
+          An engine's first run of a pipeline and transport times 1,000,000 input records. Each
+          later run times as many as the engine's last run of the same pipeline and transport made
+          in 30 seconds, times this run's threads over that run's.
+          {#if RESULTS.rows.some((r) => r.transport.startsWith('s3-sqs'))}
+            A run from an S3 bucket times at most what the bucket holds, {fmt(
+              Number(RESULTS.settings.ENGINE_ROWS ?? 2_000_000),
+            )} input records.
+          {/if}
         </li>
         <li>
           The clock starts once 20 seconds have passed since the engine started and it has delivered
-          what it makes of a tenth of the records the run times, so the JVM engines have compiled
-          their hot paths. Over Kafka, the run's topic holds twice the records the run times. There
-          the clock also starts, before the 20 seconds pass, once the engine has delivered what it
-          makes of half of them.
+          what it makes of a tenth of the records the run times, to give the JVM engines time to
+          compile their hot paths. When the input is a Kafka topic, a syslog stream or an S3 bucket,
+          it holds twice the records the run times. There the clock also starts, before the 20
+          seconds pass, once the engine has delivered what it makes of half of them.
         </li>
         <li>
           {#if rounds === 1}
@@ -280,14 +289,17 @@
       </p>
       {#if RESULTS.sources}
         <p>
-          It merges {RESULTS.sources.length} runs of the harness, on the same hosts and commit, each with
-          its own settings. Its harness ceiling is the lowest of theirs.
+          It merges {RESULTS.sources.length} runs of the harness, on the same hosts and commit. Its harness
+          ceiling is the lowest of theirs. Each file below is given with the settings in which the runs
+          differ.
         </p>
         <ul>
           {#each RESULTS.sources as s (s.file)}
             <li>
               <a href="/benchmarks/runs/{s.file}" download>{s.file}</a>: the runs at
-              {s.threads.join(', ')} threads
+              {s.threads.join(', ')} threads, with {differing
+                .map((k) => `${k}=${s.settings[k] ?? 'unset'}`)
+                .join(', ')}
             </li>
           {/each}
         </ul>
