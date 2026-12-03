@@ -1066,7 +1066,8 @@ impl Slot {
     /// takes from a partition.
     fn queue_of(fill_queues: usize, topic: &str, partition: i32) -> usize {
         use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
-        // A topic's partitions take the queues in turn from its own first one, so each queue has as many as another.
+        // A topic's partitions take the queues in turn, starting at one its name picks, so no queue holds more than one
+        // partition more than another.
         let first = BuildHasherDefault::<DefaultHasher>::default().hash_one(topic) % fill_queues as u64;
         // The remainder is below `fill_queues`, a `usize`.
         ((first + u64::from(partition.unsigned_abs())) % fill_queues as u64) as usize
@@ -1097,7 +1098,7 @@ impl Slot {
             return None;
         }
         Some(View {
-            // Each fill counts references to its own copy: fills sharing one would contend on its count every record.
+            // Each fill counts references to its own copy: fills sharing one would contend on its count on every record.
             names: self.topics.iter().chain(&state.matched).map(|t| Arc::from(&**t)).collect(),
             keep_headers: state.keep_headers,
             unplaced: state.unplaced.clone(),
@@ -3428,7 +3429,7 @@ mod tests {
         assert_eq!(routes.fill(&slot, 1, 10, 5).records.len(), 1);
     }
 
-    /// A partition always forwards to the same fill queue, one of a source's own, and a topic's partitions take each
+    /// A partition always forwards to the same fill queue, one of the source's, and a topic's partitions take each
     /// fill queue in turn.
     #[test]
     fn a_partition_always_forwards_to_the_same_fill_queue() {
