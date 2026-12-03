@@ -1,6 +1,7 @@
 //! Kafka `Source` and `Destination` on `rdkafka`'s blocking clients (`BaseConsumer`, `BaseProducer`): no async runtime
 //! in the data plane.
 
+use crate::core::buffer::allocated;
 use crate::sync::Mutex;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -106,12 +107,6 @@ const REQUEST_BATCHES: usize = 2;
 /// The most report events one `poll` runs after its timeout, so a producer whose reports never stop coming still
 /// returns to its caller.
 const REPORT_EVENTS_A_POLL: usize = 1024;
-
-/// The most memory an allocation of `bytes` takes: jemalloc rounds a size up to one of four sizes between each power
-/// of two and the next, so by less than a quarter.
-fn allocated(bytes: usize) -> usize {
-    bytes + bytes / 4
-}
 
 /// What a record costs the producer's share of `bufferBytes` while librdkafka holds it, measured as the memory it
 /// takes. librdkafka holds the record in its queue until its delivery report, and in the request that carries it until

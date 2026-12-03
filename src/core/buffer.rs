@@ -201,6 +201,17 @@ thread_local! {
 
 static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
 
+/// The most memory an allocation of `bytes` takes. jemalloc rounds a small size up to a multiple of 16, 8 at the
+/// least, and a larger one to one of four sizes between each power of two and the next, so by less than a quarter.
+pub(crate) fn allocated(bytes: usize) -> usize {
+    match bytes {
+        0 => 0,
+        1..=8 => 8,
+        9..=128 => bytes.next_multiple_of(16),
+        _ => bytes + bytes / 4,
+    }
+}
+
 /// What the process's own allocations hold now: what it allocated and has not freed, whatever the allocator keeps of
 /// what was freed. Memory a C library allocates itself is not in it.
 pub(crate) fn allocated_bytes() -> usize {
@@ -288,7 +299,7 @@ pub(crate) fn release_idle() {
 /// Hands every page the process has freed back to the OS now, rather than once it has gone unused for jemalloc's
 /// `dirty_decay_ms`. Until then those pages count against a container's memory limit as if they were still held.
 /// Whether the allocator did it.
-pub(crate) fn purge_freed() -> bool {
+pub fn purge_freed() -> bool {
     // `4096` is jemalloc's `MALLCTL_ARENAS_ALL`: every arena at once.
     // SAFETY: the name is NUL-terminated, and `arena.<i>.purge` reads and writes nothing through the pointers.
     #[cfg(unix)]
@@ -642,6 +653,15 @@ impl BufferPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// jemalloc's smallest size is 8, then multiples of 16 up to 128, then four sizes to each power of two.
+    #[test]
+    fn an_allocation_takes_at_least_its_size_class() {
+        assert_eq!(
+            [0, 1, 9, 17, 128, 129, 4096].map(allocated),
+            [0, 8, 16, 32, 128, 161, 5120]
+        );
+    }
 
     #[test]
     fn purge_freed_hands_back_what_was_freed() {
