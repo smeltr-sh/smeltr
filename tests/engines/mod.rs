@@ -680,14 +680,15 @@ fn rows() -> u64 {
     env_or("ENGINE_ROWS", 2_000_000)
 }
 
-/// How long a row is timed for, as the engine's last row of the same case and its cores foretell its speed.
+/// Seconds a run is timed for: a run times as many records as the engine's last run of the same case, scaled to its
+/// cores, delivered in that time.
 const TIMED_SECS: f64 = 30.0;
 
 /// Records the first row of a case and an engine times, with no row before it to foretell its speed.
 const FIRST_ROWS: u64 = 1_000_000;
 
 /// The records a row on `cores` times: `TIMED_SECS` of what the engine's last row of the case made, scaled to these
-/// cores. Past half of `rows()` it times `rows()`, from the topic seeded throughout, so the brokers never hold more
+/// cores. Past half of `rows()` it times `rows()`, from the topic seeded once for every run, so the brokers never hold more
 /// than one and a half times that topic.
 fn rows_for(timed: &[(Case, Engine, usize, Result<Timed, String>)], case: Case, engine: Engine, cores: usize) -> u64 {
     let last = timed.iter().rev().find_map(|t| match &t.3 {
@@ -1866,8 +1867,8 @@ struct Services {
 /// The topics every Kafka check reads, one for each corpus, seeded with its first `CHECK_ROWS` records.
 const CHECK_TOPIC: &str = "engine-speed-check";
 
-/// The topics timed Kafka rows read, one for each corpus and number of rows timed, seeded with `FINITE` times those
-/// rows: the one of `rows()` throughout, the others for one row each.
+/// The topics timed Kafka runs read, one for each corpus and number of records timed, seeded with `FINITE` times those
+/// records: the one of `rows()` once for every run, the others for one run each.
 const INPUT_TOPIC: &str = "engine-speed-input";
 
 /// How many rows' worth of records a finite input holds, the input topic or a stream of syslog lines: enough for the
