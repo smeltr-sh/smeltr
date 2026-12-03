@@ -63,11 +63,12 @@
       .filter(Boolean)
       .join(' · ');
   const twoHosts = 'ENGINE_DOCKER_HOST' in RESULTS.settings;
-  const machines =
-    twoHosts && RESULTS.engine_host.machine === RESULTS.harness_host.machine
+  const machines = !twoHosts
+    ? RESULTS.engine_host.machine
+    : RESULTS.engine_host.machine === RESULTS.harness_host.machine
       ? `${RESULTS.engine_host.machine} × 2`
-      : RESULTS.engine_host.machine;
-  const rows = Number(RESULTS.settings.ENGINE_ROWS ?? 2_000_000);
+      : `${RESULTS.engine_host.machine} for the engines, ${RESULTS.harness_host.machine} for the harness`;
+  const rounds = Number(RESULTS.settings.ENGINE_ROUNDS ?? 3);
   const brokers = Number(RESULTS.settings.ENGINE_BROKERS ?? 1);
   const MOD_RS = `${SOURCE}/blob/main/tests/engines/mod.rs`;
   const NIFI_ADMIN =
@@ -191,18 +192,25 @@
           record it took. Any other count fails the run.
         </li>
         <li>
-          The clock starts once 20 seconds have passed since the engine started and it has delivered
-          what it makes of {fmt(rows / 10)} input records, a tenth of a run, so the JVM engines have compiled
-          their hot paths. Over Kafka, the topic holds {fmt(3 * rows)} input records. There the clock
-          also starts, before the 20 seconds pass, once the engine has delivered what it makes of {fmt(
-            2 * rows,
-          )} of them, so {fmt(rows)} are left to time. Each run times
-          {fmt(rows)} input records.
+          An engine's first run of a pipeline times 1,000,000 input records. Each later run times as
+          many as the engine's run before it made in 30 seconds, times this run's threads over that
+          run's.
         </li>
         <li>
-          Each of {RESULTS.settings.ENGINE_ROUNDS ?? 3} rounds runs every engine at every thread count.
-          Each round starts with a different engine and runs the thread counts in the reverse order of
-          the round before, so a host that slows as it warms costs every engine alike.
+          The clock starts once 20 seconds have passed since the engine started and it has delivered
+          what it makes of a tenth of the records the run times, so the JVM engines have compiled
+          their hot paths. Over Kafka, the run's topic holds twice the records the run times. There
+          the clock also starts, before the 20 seconds pass, once the engine has delivered what it
+          makes of half of them.
+        </li>
+        <li>
+          {#if rounds === 1}
+            One round runs every engine at every thread count, from the fewest threads to the most.
+          {:else}
+            Each of {rounds} rounds runs every engine at every thread count. Each round starts with a
+            different engine and runs the thread counts in the reverse order of the round before, so a
+            host that slows as it warms costs every engine alike.
+          {/if}
         </li>
         <li>
           Each engine is set up for throughput with its own documented settings. Its configuration
@@ -266,10 +274,24 @@
     <details>
       <summary>Every run, raw</summary>
       <p>
-        <a href="/benchmarks/results.json" download>results.json</a> holds every round of every run, the
-        hosts, the settings and every file the engines ran with. This page draws everything it shows from
-        it.
+        <a href="/benchmarks/results.json" download>results.json</a> holds every run this page shows,
+        the hosts, the settings and every file the engines ran with. This page draws everything it shows
+        from it.
       </p>
+      {#if RESULTS.sources}
+        <p>
+          It merges {RESULTS.sources.length} runs of the harness, on the same hosts and commit, each with
+          its own settings. Its harness ceiling is the lowest of theirs.
+        </p>
+        <ul>
+          {#each RESULTS.sources as s (s.file)}
+            <li>
+              <a href="/benchmarks/runs/{s.file}" download>{s.file}</a>: the runs at
+              {s.threads.join(', ')} threads
+            </li>
+          {/each}
+        </ul>
+      {/if}
       {#if failed.length}
         <p>Runs that failed their check, so were not timed:</p>
         <ul>

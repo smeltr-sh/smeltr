@@ -62,7 +62,7 @@
       <span class="ok">output checked</span>
       {#if harnessBound(row, point)}<span class="warn">near the harness's ceiling</span>{/if}
       <span class="dim"
-        >rounds {point.rounds
+        >{point.rounds.length === 1 ? '' : 'rounds '}{point.rounds
           .map((r) => Math.round(r.records_per_sec!).toLocaleString('en-US'))
           .join(' · ')} records/s</span
       >
@@ -184,8 +184,9 @@
     </div>
     <pre>{rerun(line, threads)}</pre>
     <p class="hint">
-      What each setting does is in <a href={at('docs/engine-benchmarks.md')}
-        >docs/engine-benchmarks.md</a
+      It runs the thread counts before this one too, because each run times what the engine's run
+      before it made in 30 seconds. What each setting does is in <a
+        href={at('docs/engine-benchmarks.md')}>docs/engine-benchmarks.md</a
       > at the commit these runs were made at.
     </p>
   {/if}
@@ -255,8 +256,8 @@
   .cards summary {
     cursor: pointer;
   }
+  /* Display is app.css's, which shows only the shot of the page's theme. */
   .cards img {
-    display: block;
     max-width: 560px;
     width: 100%;
     margin: 0.6rem 0;

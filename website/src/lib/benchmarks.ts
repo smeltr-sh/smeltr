@@ -49,6 +49,14 @@ export interface Results {
   ceilings: { input: string; pipeline: string; records_per_sec: number }[];
   pipelines: { name: string; record_bytes: number }[];
   rows: Row[];
+  /** Present when the page merges several runs of the harness: which thread counts each gave, and its settings. */
+  sources?: Source[];
+}
+
+export interface Source {
+  file: string;
+  threads: number[];
+  settings: Record<string, string>;
 }
 
 // The file is the harness's, whose types `tests/engines/results.rs` declares; JSON's inferred literal types cannot
@@ -321,12 +329,18 @@ export function samples(row: Row): { sent: unknown; expected: unknown }[] {
 
 /** The commands that rerun one point of the sweep, from the settings it ran with. */
 export function rerun(l: Pick<Line, 'engine' | 'pipeline' | 'transport'>, threads: number): string {
+  const ran =
+    RESULTS.sources?.find((s) => s.threads.includes(threads))?.settings ?? RESULTS.settings;
+  // A run times what the engine's run before it made in 30 seconds, so a rerun runs the thread counts before it too.
+  const counts = (ran.ENGINE_THREADS ?? String(threads))
+    .split(',')
+    .filter((t) => Number(t) <= threads);
   const settings: Record<string, string> = {
-    ...RESULTS.settings,
+    ...ran,
     ENGINES: l.engine,
     ENGINE_PIPELINES: l.pipeline,
     ENGINE_TRANSPORTS: l.transport,
-    ENGINE_THREADS: String(threads),
+    ENGINE_THREADS: counts.join(','),
   };
   // The engine host's address was the run's own; a reader names theirs, on the same scheme and port.
   if (settings.ENGINE_DOCKER_HOST)
