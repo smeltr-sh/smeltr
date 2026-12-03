@@ -1,0 +1,74 @@
+# tests/panos's mapping of PAN-OS TRAFFIC to ECS, and the site, the user and the App-ID from the company's tables.
+envelope = parse_regex!(.message, r'^<\d+>\w{3} +\d+ [\d:]+ \S+ (?P<body>.*)$')
+f = parse_csv!(envelope.body)
+action = string!(f[30])
+elapsed = to_int!(f[36])
+sent = to_int!(f[32])
+received = to_int!(f[33])
+packets_sent = to_int!(f[44])
+packets_received = to_int!(f[45])
+user = string!(f[12])
+outcome = if action == "allow" { "success" } else { "failure" }
+direction = if f[16] == "trust" { "outbound" } else { "inbound" }
+. = {
+  "@timestamp": parse_timestamp!(f[1], "%Y/%m/%d %H:%M:%S"),
+  "event": {
+    "dataset": "panw.traffic",
+    "module": "panw",
+    "kind": "event",
+    "category": "network",
+    "action": downcase(action),
+    "outcome": outcome,
+    "duration": elapsed * 1000000000
+  },
+  "source": {
+    "ip": f[7],
+    "port": to_int!(f[24]),
+    "bytes": sent,
+    "packets": packets_sent,
+    "nat": {"ip": f[9]}
+  },
+  "destination": {
+    "ip": f[8],
+    "port": to_int!(f[25]),
+    "bytes": received,
+    "packets": packets_received
+  },
+  "network": {
+    "transport": f[29],
+    "protocol": f[14],
+    "bytes": sent + received,
+    "packets": packets_sent + packets_received,
+    "direction": direction
+  },
+  "rule": {"name": f[11]},
+  "user": {"name": split(user, "\\")[-1]},
+  "observer": {
+    "name": f[52],
+    "serial_number": f[2],
+    "ingress": {"zone": f[16], "interface": {"name": f[18]}},
+    "egress": {"zone": f[17], "interface": {"name": f[19]}}
+  },
+  "panw": {
+    "session_id": f[22],
+    "category": f[37],
+    "session_end_reason": f[46],
+    "subtype": f[4]
+  }
+}
+site, err = get_enrichment_table_record("sites", {"ip": .source.ip})
+if err == null {
+  .source.site = site.site
+  .source.tier = site.tier
+  .organization = {"id": site.business_unit}
+}
+person, err = get_enrichment_table_record("users", {"account": user})
+if err == null {
+  .user.department = person.department
+  .user.full_name = person.full_name
+}
+app, err = get_enrichment_table_record("apps", {"name": .network.protocol})
+if err == null {
+  .panw.app_category = app.category
+  .panw.app_risk = to_int!(app.risk)
+}

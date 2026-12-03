@@ -1,0 +1,24 @@
+# tests/reference/k8s.rs's mapping to ECS: Fluent Bit's envelope, and the app's line inside it, which is JSON for most
+# services and text for the rest.
+."@timestamp" = parse_timestamp!(del(.time), "%+")
+.orchestrator.namespace = .kubernetes.namespace_name
+.orchestrator.pod = .kubernetes.pod_name
+.orchestrator.container = .kubernetes.container_name
+.message = del(.log)
+app, err = parse_json(.message)
+if err == null && is_object(app) {
+  .message = app.msg || .message
+  .log.level = app.level
+  if app.trace_id != null { .trace.id = app.trace_id }
+}
+del(.kubernetes)
+del(._p)
+# What the sources add.
+del(.source_type)
+del(.path)
+del(.timestamp)
+del(.topic)
+del(.partition)
+del(.offset)
+del(.headers)
+del(.message_key)

@@ -1,21 +1,11 @@
 package sh.smeltr.bench;
 
 import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.maxmind.db.Reader;
-import java.io.BufferedReader;
-import java.io.BufferedWriter;
 import java.io.File;
 import java.io.IOException;
-import java.io.InputStreamReader;
-import java.io.OutputStreamWriter;
-import java.io.Writer;
 import java.net.InetAddress;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.time.OffsetDateTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeFormatterBuilder;
@@ -25,22 +15,15 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Consumer;
 import java.util.regex.Pattern;
-import org.apache.commons.csv.CSVFormat;
 import org.apache.commons.csv.CSVRecord;
 import org.apache.nifi.annotation.documentation.CapabilityDescription;
 import org.apache.nifi.annotation.documentation.Tags;
 import org.apache.nifi.annotation.lifecycle.OnScheduled;
 import org.apache.nifi.annotation.lifecycle.OnStopped;
 import org.apache.nifi.components.PropertyDescriptor;
-import org.apache.nifi.components.Validator;
-import org.apache.nifi.flowfile.FlowFile;
-import org.apache.nifi.flowfile.attributes.CoreAttributes;
-import org.apache.nifi.processor.AbstractProcessor;
 import org.apache.nifi.processor.ProcessContext;
-import org.apache.nifi.processor.ProcessSession;
-import org.apache.nifi.processor.Relationship;
-import org.apache.nifi.processor.exception.ProcessException;
 
 /**
  * tests/reference/suricata.rs's mapping to ECS, and its enrichment, an event a line. A flowfile is lines of EVE JSON
@@ -50,13 +33,11 @@ import org.apache.nifi.processor.exception.ProcessException;
 @Tags({"suricata", "ecs", "geoip"})
 @CapabilityDescription("Maps Suricata's EVE events to ECS, enriched from a GeoIP database, the company's networks and its"
         + " domain lists.")
-public class NormalizeSuricata extends AbstractProcessor {
+public class NormalizeSuricata extends LineMapper {
     static final PropertyDescriptor GEOIP = file("GeoIP Database");
     static final PropertyDescriptor NETWORKS = file("Networks Database");
     static final PropertyDescriptor DOMAINS = file("Domains");
     static final PropertyDescriptor PATTERNS = file("Domain Patterns");
-    static final Relationship SUCCESS = new Relationship.Builder().name("success").build();
-    static final Relationship FAILURE = new Relationship.Builder().name("failure").build();
 
     /** What Suricata sends, each event type's object, moved whole under {@code suricata.eve}. */
     private static final Set<String> EVE_OBJECTS = Set.of("alert", "flow", "tcp", "dns", "http", "tls", "fileinfo",
@@ -67,8 +48,6 @@ public class NormalizeSuricata extends AbstractProcessor {
             .optionalStart().appendFraction(ChronoField.NANO_OF_SECOND, 0, 9, true).optionalEnd()
             .appendOffset("+HHMM", "Z")
             .toFormatter();
-    private static final ObjectMapper JSON = new ObjectMapper();
-    private static final JsonNodeFactory NODES = JsonNodeFactory.instance;
 
     private volatile Reader geoip;
     private volatile Reader networks;
@@ -78,15 +57,6 @@ public class NormalizeSuricata extends AbstractProcessor {
     private volatile List<Verdict> patterns;
 
     private record Verdict(Pattern pattern, String verdict, String reason) {}
-
-    private static PropertyDescriptor file(String name) {
-        return new PropertyDescriptor.Builder().name(name).required(true).addValidator(Validator.VALID).build();
-    }
-
-    @Override
-    public Set<Relationship> getRelationships() {
-        return Set.of(SUCCESS, FAILURE);
-    }
 
     @Override
     protected List<PropertyDescriptor> getSupportedPropertyDescriptors() {
@@ -115,36 +85,9 @@ public class NormalizeSuricata extends AbstractProcessor {
         networks.close();
     }
 
-    private static List<CSVRecord> csv(String path) throws IOException {
-        try (var in = Files.newBufferedReader(Path.of(path), StandardCharsets.UTF_8)) {
-            return CSVFormat.DEFAULT.builder().setHeader().setSkipHeaderRecord(true).build().parse(in).getRecords();
-        }
-    }
-
     @Override
-    public void onTrigger(ProcessContext context, ProcessSession session) throws ProcessException {
-        FlowFile in = session.get();
-        if (in == null) {
-            return;
-        }
-        FlowFile out = session.create(in);
-        try (BufferedReader lines = new BufferedReader(new InputStreamReader(session.read(in), StandardCharsets.UTF_8));
-                Writer writer = new BufferedWriter(new OutputStreamWriter(session.write(out), StandardCharsets.UTF_8))) {
-            String line;
-            while ((line = lines.readLine()) != null) {
-                if (!line.isEmpty()) {
-                    writer.write(JSON.writeValueAsString(ecs((ObjectNode) JSON.readTree(line))));
-                    writer.write('\n');
-                }
-            }
-        } catch (Exception e) {
-            getLogger().error("Could not map {}", in, e);
-            session.remove(out);
-            session.transfer(in, FAILURE);
-            return;
-        }
-        session.transfer(session.putAttribute(out, CoreAttributes.MIME_TYPE.key(), "application/json"), SUCCESS);
-        session.remove(in);
+    protected void map(String line, Consumer<ObjectNode> out) throws IOException {
+        out.accept(ecs((ObjectNode) JSON.readTree(line)));
     }
 
     private ObjectNode ecs(ObjectNode e) throws IOException {
@@ -309,30 +252,6 @@ public class NormalizeSuricata extends AbstractProcessor {
         return doc;
     }
 
-    /** The field at dotted {@code path} of {@code e}, or null where it is missing or null. */
-    private static JsonNode get(JsonNode e, String path) {
-        JsonNode at = e.at("/" + path.replace('.', '/'));
-        return at.isMissingNode() || at.isNull() ? null : at;
-    }
-
-    private static String text(JsonNode e, String path) {
-        JsonNode at = get(e, path);
-        return at != null && at.isTextual() ? at.asText() : null;
-    }
-
-    /** Sets the field at dotted {@code path} of {@code doc}, making the objects on the way; null sets nothing. */
-    private static void set(ObjectNode doc, String path, JsonNode value) {
-        if (value == null) {
-            return;
-        }
-        String[] parts = path.split("\\.");
-        ObjectNode at = doc;
-        for (int i = 0; i < parts.length - 1; i++) {
-            at = at.has(parts[i]) ? (ObjectNode) at.get(parts[i]) : at.putObject(parts[i]);
-        }
-        at.set(parts[parts.length - 1], value);
-    }
-
     private static JsonNode sum(JsonNode a, JsonNode b) {
         return a != null && b != null && a.isIntegralNumber() && b.isIntegralNumber()
                 ? NODES.numberNode(a.asLong() + b.asLong())
@@ -341,17 +260,5 @@ public class NormalizeSuricata extends AbstractProcessor {
 
     private static JsonNode instant(JsonNode at) {
         return at == null ? null : NODES.textNode(OffsetDateTime.parse(at.asText(), EVE_TIME).toInstant().toString());
-    }
-
-    /** The value at {@code path} in a MaxMind record, as JSON. */
-    private static JsonNode value(Map<?, ?> record, String... path) {
-        Object at = record;
-        for (String key : path) {
-            if (!(at instanceof Map<?, ?> map)) {
-                return null;
-            }
-            at = map.get(key);
-        }
-        return at == null ? null : JSON.valueToTree(at);
     }
 }

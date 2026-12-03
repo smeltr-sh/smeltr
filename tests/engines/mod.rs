@@ -158,7 +158,10 @@ impl In {
                 "value": i as f64,
                 "time": utc_millis(1_790_000_000_000 + i),
             }),
-            In::Http | In::Kafka | In::Hec | In::Otlp | In::S3Sqs => serde_json::from_str(&(records.line)(i)).unwrap(),
+            In::Http | In::Kafka | In::Hec | In::Otlp | In::S3Sqs if records.json => {
+                serde_json::from_str(&(records.line)(i)).unwrap()
+            }
+            In::Http | In::Kafka | In::Hec | In::Otlp | In::S3Sqs => Value::String((records.line)(i)),
         }
     }
 
@@ -371,8 +374,9 @@ enum Give {
     },
 }
 
-/// What a pipeline makes of record `line`, as the check compares it: `None` when the pipeline drops it.
-type Expect = fn(line: &str) -> Option<Value>;
+/// How many documents a pipeline makes of record `line`: none when it drops the record, more than one when it
+/// unrolls it.
+type Documents = fn(line: &str) -> u64;
 
 /// A corpus: the records a workload's input is made of, record `i` as `line` makes it.
 #[derive(Clone, Copy)]
@@ -380,6 +384,8 @@ struct Records {
     /// Names its topics.
     name: &'static str,
     line: Line,
+    /// Each record is a JSON object, which an engine may read as JSON as it takes it, rather than as text.
+    json: bool,
 }
 
 impl Records {
@@ -391,12 +397,59 @@ impl Records {
 }
 
 /// A service's JSON log, as `tests/reference/json_app.rs` makes it.
-const APP_LOG: Records = Records { name: "app", line };
+const APP_LOG: Records = Records {
+    name: "app",
+    line,
+    json: true,
+};
 
 /// Suricata's EVE events, as `tests/reference/suricata.rs` makes them.
 const EVE: Records = Records {
     name: "eve",
     line: reference::suricata::line,
+    json: true,
+};
+
+/// Fluent Bit's Kubernetes container logs, as `tests/reference/k8s.rs` makes them.
+const K8S: Records = Records {
+    name: "k8s",
+    line: reference::k8s::line,
+    json: true,
+};
+
+/// CloudTrail's deliveries, each many events, as `tests/reference/cloudtrail.rs` makes them.
+const CLOUDTRAIL: Records = Records {
+    name: "cloudtrail",
+    line: reference::cloudtrail::line,
+    json: true,
+};
+
+/// FortiGate's key-value syslog, as `tests/reference/fortigate.rs` makes it.
+const FORTIGATE: Records = Records {
+    name: "fortigate",
+    line: reference::fortigate::line,
+    json: false,
+};
+
+/// Cisco ASA's syslog, as `tests/reference/asa.rs` makes it.
+const ASA: Records = Records {
+    name: "asa",
+    line: reference::asa::line,
+    json: false,
+};
+
+/// PAN-OS's TRAFFIC syslog, as `tests/panos` makes it.
+const PANOS: Records = Records {
+    name: "panos",
+    line: panos::line,
+    json: false,
+};
+
+/// nginx's access log, as `tests/reference/nginx.rs` makes it.
+const NGINX: Records = Records {
+    name: "nginx",
+    line: reference::nginx::line,
+    json: false,
 };
 
 /// One pipeline, as each engine runs it.
@@ -408,8 +461,8 @@ struct Workload {
     /// The lookup files it reads, each by its name under `lookups/`, and smeltr's tables over them.
     lookups: fn() -> Vec<(&'static str, Vec<u8>)>,
     tables: fn() -> Vec<Value>,
-    expect: Expect,
-    /// An engine's document, put in the form `expect` writes.
+    documents: Documents,
+    /// An engine's document, with what no two engines write alike, or no two runs, made alike.
     normal: fn(Value) -> Value,
     /// Each record leaves as it came: every engine sends the bytes it read, wrapped in nothing of its own.
     forwards: bool,
@@ -424,7 +477,7 @@ const WORKLOADS: &[Workload] = &[
         lookups: Vec::new,
         tables: Vec::new,
         steps: || json!([]),
-        expect: |line| serde_json::from_str(line).ok(),
+        documents: |_| 1,
         normal: |doc| doc,
         forwards: true,
         // And each source delivering to the sink, each protocol of its own records to itself, and each store of lines.
@@ -439,7 +492,7 @@ const WORKLOADS: &[Workload] = &[
             json!([{"id": "parse", "type": "parser", "input": "_raw", "kind": {"type": "json"}},
                    {"id": "unraw", "type": "eval", "assignments": [{"target": "_raw", "expr": "null"}]}])
         },
-        expect: |line| serde_json::from_str(line).ok(),
+        documents: |_| 1,
         normal: |doc| doc,
         forwards: false,
         // Each destination of documents, a document each record, taken from the sender.
@@ -455,7 +508,7 @@ const WORKLOADS: &[Workload] = &[
                    {"id": "unraw", "type": "eval", "assignments": [{"target": "_raw", "expr": "null"},
                                                                   {"target": "TimeGenerated", "expr": "now()"}]}])
         },
-        expect: |line| serde_json::from_str(line).ok(),
+        documents: |_| 1,
         // The time each was taken, which no two runs share: an instant is all that is checked of it.
         normal: |mut doc| {
             let at = doc.get("TimeGenerated").and_then(Value::as_str);
@@ -478,13 +531,9 @@ const WORKLOADS: &[Workload] = &[
             let bundle: Value = serde_json::from_str(&(reference::json_app::PIPELINE.bundle)()).unwrap();
             bundle["pipelines"][0]["steps"].clone()
         },
-        expect: json_app,
-        normal: |mut doc| {
-            if let Some(at) = doc.get_mut("@timestamp") {
-                *at = Value::String(instant(at.as_str().unwrap_or_default()));
-            }
-            doc
-        },
+        // Its debug records are dropped.
+        documents: |line| u64::from(serde_json::from_str::<Value>(line).unwrap()["level"] != "debug"),
+        normal: alike,
         forwards: false,
         over: Transport::shared,
     },
@@ -494,15 +543,110 @@ const WORKLOADS: &[Workload] = &[
         lookups: reference::suricata::files,
         tables: reference::suricata::tables,
         steps: || Value::Array(reference::suricata::steps()),
-        expect: suricata::expect,
-        normal: suricata::normal,
+        documents: |_| 1,
+        normal: alike,
+        forwards: false,
+        over: Transport::shared,
+    },
+    Workload {
+        name: "k8s",
+        records: K8S,
+        lookups: Vec::new,
+        tables: Vec::new,
+        steps: || Value::Array(reference::k8s::steps()),
+        documents: |_| 1,
+        normal: alike,
+        forwards: false,
+        over: Transport::shared,
+    },
+    Workload {
+        name: "asa",
+        records: ASA,
+        lookups: reference::asa::files,
+        tables: reference::asa::tables,
+        steps: || Value::Array(reference::asa::steps()),
+        documents: |_| 1,
+        normal: alike,
+        forwards: false,
+        over: Transport::shared,
+    },
+    Workload {
+        name: "cloudtrail",
+        records: CLOUDTRAIL,
+        lookups: Vec::new,
+        tables: Vec::new,
+        steps: || Value::Array(reference::cloudtrail::steps()),
+        // A document for each of a delivery's events.
+        documents: |line| {
+            let delivery: Value = serde_json::from_str(line).unwrap();
+            delivery["Records"].as_array().map_or(0, |r| r.len() as u64)
+        },
+        normal: alike,
+        forwards: false,
+        // Over Kafka only: a request of the sender's 2,000 deliveries is past the 10 MiB smeltr's HTTP receiver takes
+        // by default.
+        over: |t| t.shared() && t.kafka(),
+    },
+    Workload {
+        name: "fortigate",
+        records: FORTIGATE,
+        lookups: reference::fortigate::files,
+        tables: reference::fortigate::tables,
+        steps: || Value::Array(reference::fortigate::steps()),
+        documents: |_| 1,
+        normal: alike,
+        forwards: false,
+        over: Transport::shared,
+    },
+    Workload {
+        name: "panos",
+        records: PANOS,
+        lookups: panos::files,
+        tables: panos::tables,
+        steps: || Value::Array(panos::steps(panos::Stage::Ecs)),
+        documents: |_| 1,
+        normal: alike,
+        forwards: false,
+        over: Transport::shared,
+    },
+    Workload {
+        name: "nginx",
+        records: NGINX,
+        lookups: reference::nginx::files,
+        tables: reference::nginx::tables,
+        steps: || Value::Array(reference::nginx::steps()),
+        documents: |_| 1,
+        normal: alike,
         forwards: false,
         over: Transport::shared,
     },
 ];
 
+/// `doc` with each instant ECS names written as `instant` writes it, and without its null fields or empty objects:
+/// smeltr writes neither, and a search engine indexes no field for either.
+fn alike(mut doc: Value) -> Value {
+    fn without_empties(v: &mut Value) {
+        match v {
+            Value::Object(fields) => {
+                fields.values_mut().for_each(without_empties);
+                fields.retain(|_, f| !f.is_null() && f.as_object().is_none_or(|o| !o.is_empty()));
+            }
+            Value::Array(items) => items.iter_mut().for_each(without_empties),
+            _ => {}
+        }
+    }
+    for path in ["/@timestamp", "/event/start", "/event/end"] {
+        if let Some(at) = doc.pointer_mut(path) {
+            *at = Value::String(instant(at.as_str().unwrap_or_default()));
+        }
+    }
+    without_empties(&mut doc);
+    doc
+}
+
 /// `2026-10-01T00:00:01.727000Z` and `2026-10-01T00:00:01.727+00:00` alike as `2026-10-01T00:00:01.727Z`: the engines
-/// write a UTC instant each in its own way. Any other instant is returned as it is, so it differs from what is wanted.
+/// write a UTC instant each in its own way. To the microsecond, which is what smeltr's datetime holds; the others keep
+/// nanoseconds. Any other instant is returned as it is, so it differs from what is wanted.
 fn instant(at: &str) -> String {
     let Some(zone) = ["Z", "+00:00", "-00:00"].into_iter().find(|z| at.ends_with(z)) else {
         return at.to_string();
@@ -510,7 +654,7 @@ fn instant(at: &str) -> String {
     let at = &at[..at.len() - zone.len()];
     let (seconds, rest) = at.split_at(at.len().min(19));
     let fraction = match rest.strip_prefix('.') {
-        Some(f) if f.chars().all(|c| c.is_ascii_digit()) => f.trim_end_matches('0'),
+        Some(f) if f.chars().all(|c| c.is_ascii_digit()) => f[..f.len().min(6)].trim_end_matches('0'),
         None if rest.is_empty() => "",
         _ => return at.to_string(),
     };
@@ -518,30 +662,6 @@ fn instant(at: &str) -> String {
         "" => format!("{seconds}Z"),
         f => format!("{seconds}.{f}Z"),
     }
-}
-
-/// `tests/reference/json_app.rs`'s ECS document for `line`, as its `check` describes it.
-fn json_app(line: &str) -> Option<Value> {
-    let src: Value = serde_json::from_str(line).unwrap();
-    if src["level"] == "debug" {
-        return None;
-    }
-    let mut labels = json!({"attempt": src["attempt"], "tier": src["user"]["tier"]});
-    if let Some(order) = src.get("order_id") {
-        labels["order_id"] = order.clone();
-    }
-    let mut doc = json!({
-        "@timestamp": instant(src["ts"].as_str().unwrap()),
-        "event": {"duration": (src["latency_ms"].as_f64().unwrap() * 1e6).round() as i64},
-        "labels": labels,
-        "log": {"level": src["level"], "logger": src["logger"]},
-        "message": src["msg"],
-        "user": {"id": src["user"]["id"]},
-    });
-    if let Some(e) = src.get("error") {
-        doc["error"] = json!({"type": e["type"], "message": e["message"], "stack_trace": e["stack"]});
-    }
-    Some(doc)
 }
 
 /// `millis` after the Unix epoch as a UTC instant, `2026-09-21T14:13:20.001Z`, as `instant` writes one.
@@ -1482,7 +1602,6 @@ fn start(engine: Engine, w: &Workload, run: &str, cpus: &[usize], ends: &Ends) -
 }
 
 mod results;
-mod suricata;
 
 /// Logstash's pipeline and settings, as its performance tuning guide sets them for throughput.
 mod logstash {
@@ -1562,7 +1681,7 @@ mod vector {
     pub fn config(w: &Workload, ends: &Ends) -> Value {
         let remap = Engine::Vector.pipeline(w, "vrl");
         // A pipeline that reads the record parses it as it arrives; one that forwards it sends the line it read.
-        let codec = if w.forwards { "bytes" } else { "json" };
+        let codec = if w.records.json && !w.forwards { "json" } else { "bytes" };
         let encoding = if w.forwards && ends.from() != In::Prometheus {
             "text"
         } else {
@@ -1875,44 +1994,58 @@ const INPUT_TOPIC: &str = "engine-speed-input";
 /// warm-up and the timed rows of the fastest engine.
 const FINITE: u64 = 3;
 
-/// Panics unless the documents `engine` makes of the first `CHECK_ROWS` records are those `workload` must make, no
-/// more and no fewer, in any order.
-fn check(
-    engine: Engine,
+/// The documents every engine must make of the first `CHECK_ROWS` records sent over `transport`: the records as sent,
+/// when `w` forwards them, and otherwise the documents smeltr makes of them in `run`. Smeltr's pipeline is the one
+/// `tests/reference` checks.
+fn wanted(
     w: &Workload,
     run: &str,
     cpus: &[usize],
     rest: &[usize],
     transport: Transport,
     services: &Services,
-) {
-    let from = transport.from;
-    let mut want: Vec<String> = (0..CHECK_ROWS)
-        .filter_map(|i| expected(w, from, i))
-        .map(|d| canonical(&d))
-        .collect();
-    let made = made(engine, w, run, cpus, rest, transport, services);
-    let mut got: Vec<String> = (made.iter())
-        .map(|d| canonical(&from.normal((w.normal)(d.clone()))))
-        .collect();
-    want.sort_unstable();
-    got.sort_unstable();
-    if got != want {
-        let missing = want.iter().find(|w| got.binary_search(w).is_err());
-        let extra = got.iter().find(|g| want.binary_search(g).is_err());
+) -> Vec<Value> {
+    if w.forwards {
+        return (0..CHECK_ROWS).map(|i| transport.from.sent(i, w.records)).collect();
+    }
+    let made = made(Engine::Smeltr, w, run, cpus, rest, transport, services);
+    let want = kept(w, 0, CHECK_ROWS);
+    assert_eq!(
+        made.len() as u64,
+        want,
+        "{run}: smeltr made {} documents, want {want}",
+        made.len()
+    );
+    made
+}
+
+/// Panics unless `made`, the documents `engine` made of the first `CHECK_ROWS` records in `run`, are those `want`
+/// holds, no more and no fewer, in any order.
+fn check(engine: Engine, w: &Workload, run: &str, transport: Transport, made: &[Value], want: &[Value]) {
+    let canonical_of = |docs: &[Value]| {
+        let mut docs: Vec<String> = (docs.iter())
+            .map(|d| canonical(&transport.from.normal((w.normal)(d.clone()))))
+            .collect();
+        docs.sort_unstable();
+        docs
+    };
+    let (got, need) = (canonical_of(made), canonical_of(want));
+    if got != need {
+        let missing = need.iter().find(|n| got.binary_search(n).is_err());
+        let extra = got.iter().find(|g| need.binary_search(g).is_err());
         panic!(
             "{run}: {} documents, want {}. First missing: {}. First unexpected: {}",
             got.len(),
-            want.len(),
+            need.len(),
             missing.map_or("none", String::as_str),
             extra.map_or("none", String::as_str)
         );
     }
-    publish(engine, w, run, transport, &made);
+    publish(engine, w, run, transport, made, want);
 }
 
-/// How many of records `from..from + n` the pipeline of `w` keeps, counted on one thread for each hardware thread,
-/// since making each record and running the pipeline on it is most of the work.
+/// How many documents the pipeline of `w` makes of records `from..from + n`, counted on one thread for each hardware
+/// thread, since making each record is most of the work.
 fn kept(w: &Workload, from: u64, n: u64) -> u64 {
     let cpus = every_cpu();
     let each = n.div_ceil(cpus.len() as u64).max(1);
@@ -1924,9 +2057,7 @@ fn kept(w: &Workload, from: u64, n: u64) -> u64 {
                 let cpus = &cpus;
                 scope.spawn(move || {
                     set_affinity(0, cpus);
-                    (start..end)
-                        .filter(|&i| (w.expect)(&(w.records.line)(i)).is_some())
-                        .count() as u64
+                    (start..end).map(|i| (w.documents)(&(w.records.line)(i))).sum::<u64>()
                 })
             })
             .collect();
@@ -1934,23 +2065,14 @@ fn kept(w: &Workload, from: u64, n: u64) -> u64 {
     })
 }
 
-/// The document a row of `w` must make of record `i` sent `from`, or none when the pipeline drops the record.
-fn expected(w: &Workload, from: In, i: u64) -> Option<Value> {
-    if w.forwards {
-        Some(from.sent(i, w.records))
-    } else {
-        (w.expect)(&(w.records.line)(i))
-    }
-}
-
 /// How many of the records sent and the documents made a row publishes.
 const SAMPLE: usize = 20;
 
 /// Keeps what `engine` ran with for the row of `w` over `transport`, which `run` checked and found `made` right:
 /// its container's arguments, its configuration as the engine read it, smeltr's as it was deployed, the lookup files,
-/// the first records sent, the documents they must make, and the first documents made, under
+/// the first records sent, the first documents every engine must make of them, `want`, and the first `made`, under
 /// `target/engine-speed/published/{pipeline}/{transport}/{engine}`.
-fn publish(engine: Engine, w: &Workload, run: &str, transport: Transport, made: &[Value]) {
+fn publish(engine: Engine, w: &Workload, run: &str, transport: Transport, made: &[Value], want: &[Value]) {
     let from = repo().join("target/engine-speed").join(run);
     let to = published_dir(w, transport, engine);
     let _ = std::fs::remove_dir_all(&to);
@@ -1981,9 +2103,11 @@ fn publish(engine: Engine, w: &Workload, run: &str, transport: Transport, made: 
     let lines = |docs: &mut dyn Iterator<Item = Value>| docs.map(|d| d.to_string() + "\n").collect::<String>();
     let sent = lines(&mut (0..SAMPLE as u64).map(|i| transport.from.sent(i, w.records)));
     std::fs::write(to.join("sent.ndjson"), sent).unwrap();
-    // Line for line with `sent.ndjson`: what every engine must make of each record, `null` for one it drops.
-    let mut expected = (0..SAMPLE as u64).map(|i| expected(w, transport.from, i).unwrap_or(Value::Null));
-    std::fs::write(to.join("expected.ndjson"), lines(&mut expected)).unwrap();
+    std::fs::write(
+        to.join("expected.ndjson"),
+        lines(&mut want.iter().take(SAMPLE).cloned()),
+    )
+    .unwrap();
     std::fs::write(to.join("made.ndjson"), lines(&mut made.iter().take(SAMPLE).cloned())).unwrap();
 }
 
@@ -2374,16 +2498,37 @@ fn speed() {
             .map(|c| c.2)
     };
 
-    // Checked once each, on the fewest cores: an engine that makes other documents is not timed.
+    // Checked once each, on the fewest cores: an engine that makes other documents is not timed. Every engine must
+    // make what smeltr makes, so smeltr runs first, and when it cannot, no engine is checked.
     let mut refused: Vec<(Case, Engine, String)> = Vec::new();
+    let fewest = on(*counts.iter().min().unwrap());
+    let check_run =
+        |w: &Workload, t: Transport, e: Engine| format!("es-check-{}-{}-{}-{id}", w.name, t.label(), e.label());
     for &(w, t) in &cases {
+        let want = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            wanted(w, &check_run(w, t, Engine::Smeltr), &fewest, &rest, t, &services)
+        }))
+        .map_err(|p| {
+            format!(
+                "smeltr's documents, which every engine must make: {}",
+                panic_message(&p)
+            )
+        });
         for &e in engines.iter().filter(|e| e.runs(w, t)) {
-            let run = format!("es-check-{}-{}-{}-{id}", w.name, t.label(), e.label());
-            let fewest = *counts.iter().min().unwrap();
-            if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                check(e, w, &run, &on(fewest), &rest, t, &services)
-            })) {
-                let why = panic_message(&panic);
+            let run = check_run(w, t, e);
+            let checked = want.as_ref().map_err(Clone::clone).and_then(|want| {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    // Smeltr's own were made making `want`.
+                    let made = if e == Engine::Smeltr && !w.forwards {
+                        want.clone()
+                    } else {
+                        made(e, w, &run, &fewest, &rest, t, &services)
+                    };
+                    check(e, w, &run, t, &made, want)
+                }))
+                .map_err(|p| panic_message(&p))
+            });
+            if let Err(why) = checked {
                 println!("{:<12} {:<6} {:<9} check failed: {why}", w.name, t.label(), e.label());
                 refused.push(((w, t), e, why));
             } else {
@@ -3433,21 +3578,21 @@ mod tests {
         );
     }
 
-    /// Counted on many threads, the records a pipeline keeps are those one thread counts, over a range that starts
+    /// Counted on many threads, the documents a pipeline makes are those one thread counts, over a range that starts
     /// past 0 and splits unevenly.
     #[test]
-    fn the_kept_records_counted_on_many_threads_are_those_one_thread_counts() {
+    fn the_documents_counted_on_many_threads_are_those_one_thread_counts() {
         let w = WORKLOADS
             .iter()
-            .find(|w| w.name == "suricata")
-            .expect("the suricata workload");
+            .find(|w| w.name == "json_app")
+            .expect("the json_app workload");
         let (from, n) = (7, 10_003);
         let one = (from..from + n)
-            .filter(|&i| (w.expect)(&(w.records.line)(i)).is_some())
-            .count() as u64;
+            .map(|i| (w.documents)(&(w.records.line)(i)))
+            .sum::<u64>();
         assert!(
             one > 0,
-            "the pipeline keeps some records, so the comparison counts something"
+            "the pipeline makes some documents, so the comparison counts something"
         );
         assert_eq!(kept(w, from, n), one);
     }
@@ -3503,6 +3648,7 @@ mod tests {
         let records = Records {
             name: "seed-order",
             line: |i| i.to_string(),
+            json: false,
         };
         let cpus: Vec<usize> = cores_by_cpu().concat();
         let broker = Broker::start(&format!("es-test-seed-{}", std::process::id()), &cpus);
@@ -3533,18 +3679,41 @@ mod tests {
         }
     }
 
+    /// A null field or an empty object reads as an absent one, at any depth; a null in an array stays, since it holds
+    /// a place.
     #[test]
-    fn a_record_is_expected_as_sent_when_forwarded_and_as_none_when_dropped() {
-        let forwards = WORKLOADS.iter().find(|w| w.forwards).unwrap();
-        assert_eq!(
-            expected(forwards, In::Kafka, 0),
-            Some(In::Kafka.sent(0, forwards.records))
-        );
-        let json_app = WORKLOADS.iter().find(|w| w.name == "json_app").unwrap();
-        assert!(expected(json_app, In::Kafka, 0).is_some());
-        assert!(
-            (0..100).any(|i| expected(json_app, In::Kafka, i).is_none()),
-            "json_app drops its debug records"
-        );
+    fn a_null_field_or_an_empty_object_reads_as_an_absent_one() {
+        let doc = json!({"a": null, "b": {"c": null, "d": 1}, "e": [null, {"f": null}], "g": {"h": {}}});
+        assert_eq!(alike(doc), json!({"b": {"d": 1}, "e": [null, {}]}));
+    }
+
+    /// Every engine's way of writing one UTC instant reads alike, to the microsecond.
+    #[test]
+    fn an_instant_reads_alike_to_the_microsecond() {
+        for at in [
+            "2026-10-01T00:00:01.963606Z",
+            "2026-10-01T00:00:01.963606035Z",
+            "2026-10-01T00:00:01.9636060+00:00",
+        ] {
+            assert_eq!(instant(at), "2026-10-01T00:00:01.963606Z", "{at}");
+        }
+        assert_eq!(instant("2026-10-01T00:00:01.000000Z"), "2026-10-01T00:00:01Z");
+        assert_eq!(instant("2026-10-01T00:00:01+01:00"), "2026-10-01T00:00:01+01:00");
+    }
+
+    /// Each workload counts as many documents as its pipeline makes in smeltr, so a timed row waits for them all.
+    #[test]
+    fn a_workload_counts_the_documents_its_pipeline_makes() {
+        const ROWS: u64 = 2_000;
+        for w in WORKLOADS.iter().filter(|w| !w.forwards) {
+            for (name, contents) in (w.lookups)() {
+                crate::reference::lookup_file(name, &contents);
+            }
+            let steps = (w.steps)().as_array().expect("steps").clone();
+            let bundle = crate::reference::bundle(steps, (w.tables)());
+            let (run, _) = crate::reference::run(&bundle, w.records.line, ROWS, 500, 0);
+            // The run counts what follows its warm-up batch.
+            assert_eq!(run.docs, kept(w, ROWS - run.rows, run.rows), "{}", w.name);
+        }
     }
 }
