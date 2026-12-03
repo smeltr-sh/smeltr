@@ -1955,7 +1955,7 @@ fn publish(engine: Engine, w: &Workload, run: &str, transport: Transport, made: 
     let to = published_dir(w, transport, engine);
     let _ = std::fs::remove_dir_all(&to);
     std::fs::create_dir_all(&to).unwrap();
-    let pipeline = format!("deployed/pipelines/{}.json", w.name);
+    let pipeline = format!("deployed/pipelines/{}.json", smeltr::config_file::slugify(w.name));
     let files = [
         "docker-run.txt",
         "deployed/sources.json",
