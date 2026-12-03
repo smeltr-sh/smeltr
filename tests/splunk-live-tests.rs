@@ -8,6 +8,7 @@
 //! Point it at `SPLUNK_TEST_HEC` and the rest of `tests/live/mod.rs`'s `Splunk`. Under `SMELTR_LIVE_TESTS=required`
 //! a missing one fails rather than skips.
 
+use crate::harness::destination::deliver;
 use crate::harness::wait_for;
 use crate::live;
 
@@ -18,7 +19,7 @@ use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
     Acknowledgement, Address, DestinationKind, Endpoint, SecretRef, SplunkHecDestinationConfig,
 };
-use smeltr::io::{Destination, IoError, OwnedRecord, Rejection};
+use smeltr::io::{Destination, OwnedRecord};
 
 /// A marker no earlier run wrote, so a search sees this test's events alone.
 fn unique(prefix: &str) -> String {
@@ -70,23 +71,6 @@ fn open(config: SplunkHecDestinationConfig, token: &str) -> Box<dyn Destination>
         None,
     )
     .expect("built")
-}
-
-/// Hands `rows` over as one batch and waits for its outcome.
-fn deliver(d: &mut dyn Destination, rows: Vec<OwnedRecord>) -> Result<Vec<Rejection>, IoError> {
-    let mut refused = crate::harness::fake::hand_over(d, 1, &rows)?;
-    let done = wait_for("the batch to finish", Duration::from_secs(90), || {
-        match d.poll_completions() {
-            Ok(done) => done.into_iter().find(|c| c.batch == 1).map(Ok),
-            Err(e) => Some(Err(e)),
-        }
-    })
-    .unwrap_or_else(|late| panic!("{late}"))?;
-    if let Some(undelivered) = done.undelivered {
-        return Err(undelivered.error);
-    }
-    refused.extend(done.rejections);
-    Ok(refused)
 }
 
 fn row(value: &str) -> OwnedRecord {
