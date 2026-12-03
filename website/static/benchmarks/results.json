@@ -467,7 +467,7 @@
     "ENGINE_THREADS": "2,4,8,16,32,64",
     "ENGINE_TRANSPORTS": "kafka"
    },
-   "note": "Its 64-thread runs failed after a Kafka broker's log directory failed, so none is shown."
+   "note": "Its 64-thread runs stopped when a Kafka broker's log directory failed, so none is shown."
   },
   {
    "file": "results-32-and-64-threads.json",
