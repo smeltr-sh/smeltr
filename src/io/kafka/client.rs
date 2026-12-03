@@ -2011,23 +2011,14 @@ impl ConsumerContext for Routes {
             self.forward(rk, tpl);
         }
         let cooperative = matches!(base_consumer.rebalance_protocol(), RebalanceProtocol::Cooperative);
-        // SAFETY: `rk` is the live client calling this handler, and `tpl` is the list it handed over, alive for the
-        // call. The same calls rdkafka's default handler makes.
-        unsafe {
-            match (assign, cooperative) {
-                (true, true) => {
-                    bindings::rd_kafka_incremental_assign(rk, tpl.ptr());
-                }
-                (true, false) => {
-                    bindings::rd_kafka_assign(rk, tpl.ptr());
-                }
-                (false, true) => {
-                    bindings::rd_kafka_incremental_unassign(rk, tpl.ptr());
-                }
-                (false, false) => {
-                    bindings::rd_kafka_assign(rk, std::ptr::null());
-                }
-            }
+        let taken = match (assign, cooperative) {
+            (true, true) => base_consumer.incremental_assign(tpl),
+            (true, false) => base_consumer.assign(tpl),
+            (false, true) => base_consumer.incremental_unassign(tpl),
+            (false, false) => base_consumer.unassign(),
+        };
+        if let Err(error) = taken {
+            tracing::warn!(name: "assign_failed", target: "sources", group = %self.group(), error = %error, "a Kafka client could not take on or let go of partitions after a rebalance");
         }
         if revoke {
             self.revoked(tpl);
@@ -3710,6 +3701,31 @@ mod tests {
         assert!(
             second.slot.lock().refused.is_some(),
             "the source refused before is the one refused after"
+        );
+    }
+
+    #[test]
+    fn a_failed_assign_is_logged() {
+        // A consumer without a `group.id` has every assign refused, which gives the test the failed assign it needs.
+        let consumer: BaseConsumer<Routes> = ClientConfig::new()
+            .set("bootstrap.servers", "127.0.0.1:9")
+            .create_with_context(Routes::default())
+            .unwrap();
+        let mut tpl = TopicPartitionList::new();
+        tpl.add_partition("t", 0);
+        let said = crate::logs::said(|| {
+            consumer.context().rebalance(
+                &consumer,
+                bindings::rd_kafka_resp_err_t::RD_KAFKA_RESP_ERR__REVOKE_PARTITIONS,
+                &mut tpl,
+            );
+        });
+        let failed = said.iter().find(|(_, _, name, _)| name == "assign_failed");
+        let (level, _, _, fields) = failed.expect("the failed assign is logged");
+        assert_eq!(*level, crate::logs::Level::WARN);
+        assert!(
+            fields.iter().any(|(k, v)| k == "error" && v.contains("Unknown group")),
+            "with librdkafka's reason: {fields:?}"
         );
     }
 }
