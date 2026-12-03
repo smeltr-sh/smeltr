@@ -2737,12 +2737,11 @@ mod nifi {
                 },
                 Give::Kafka { topic: to, .. },
             ) => {
-                // The producer batches as the other engines' producers do: up to a megabyte, waiting up to 5 ms to
-                // fill one.
+                // Its producer batches at the Kafka client's defaults: NiFi refuses a producer setting here, since
+                // validating one fails to load the client's ProducerConfig.
                 let kafka = api.service(
                     "org.apache.nifi.kafka.service.Kafka3ConnectionService",
-                    json!({"bootstrap.servers": brokers, "security.protocol": "PLAINTEXT",
-                           "batch.size": "1000000", "linger.ms": "5"}),
+                    json!({"bootstrap.servers": brokers, "security.protocol": "PLAINTEXT"}),
                 );
                 (
                     api.processor(
