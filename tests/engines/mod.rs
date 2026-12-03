@@ -2123,8 +2123,8 @@ fn time(
     rows: u64,
 ) -> Timed {
     let broker = services.broker.as_ref();
-    // A topic of its own for each run, gone with the run.
-    let _seeded = (transport.from == In::Kafka).then(|| {
+    // A topic of its own for each run, gone with the run, unless the ceiling's holds the same records.
+    let _seeded = (transport.from == In::Kafka && rows != self::rows()).then(|| {
         let (broker, topic) = (broker.expect("a broker"), Corpus::Input(rows).topic(w.records));
         broker.create(&topic);
         broker.seed(&topic, FINITE * rows, w.records);
