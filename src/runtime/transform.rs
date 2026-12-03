@@ -190,8 +190,13 @@ impl Transform {
         if !filling.gate.take() {
             return None;
         }
+        if filling.found.load(std::sync::atomic::Ordering::Relaxed) {
+            // Before the fill, which is a turn's longest step, so the next thread fills beside this one.
+            lane.batches.wake().wake();
+        }
         let batch = crate::io::next_batch_id();
         let filled = filling.fill.fill(batch, filling.max_rows, filling.max_bytes);
+        (filling.found).store(!filled.records.is_empty(), std::sync::atomic::Ordering::Relaxed);
         if filled.serve {
             lane.reports.send(Report::Serve);
         }

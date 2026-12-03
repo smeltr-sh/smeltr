@@ -347,6 +347,8 @@ struct Filling {
     /// A filled batch's most rows and bytes, as a reader polls them.
     max_rows: usize,
     max_bytes: usize,
+    /// The last fill found records, so the source likely holds more for another thread to fill beside it.
+    found: std::sync::atomic::AtomicBool,
 }
 
 impl Lane {
@@ -550,6 +552,7 @@ pub fn lane(
             gate: Arc::new(gate::Gate::new(max_in_flight, byte_budget, wake.clone())),
             max_rows: crate::worker::deploy::TICK_MAX_ROWS,
             max_bytes: depth.batch_bytes,
+            found: std::sync::atomic::AtomicBool::new(false),
         }
     });
     let gate = fill.as_ref().map(|f| f.gate.clone());
