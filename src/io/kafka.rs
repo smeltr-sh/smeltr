@@ -1469,15 +1469,11 @@ pub struct KafkaDestination {
     spread: bool,
     producer: BaseProducer<DeliveryTracker>,
     default_topic: Arc<str>,
-    /// Shared with the producer's own `DeliveryTracker`.
-    state: Arc<Mutex<Completion>>,
     /// The next hand-over's send-sequence. Each hand-over takes its own, so every record of one batch shares one tag.
     seq: AtomicU32,
     /// How its rows are written, if they are written as Avro. One hand-over at a time encodes: the writer keeps the
     /// schemas it registered.
     avro: Option<Mutex<crate::io::avro::AvroWriter>>,
-    /// Shared with the producer's own `DeliveryTracker`.
-    reach: Arc<Mutex<Reach>>,
     /// What librdkafka holds of each record: what its egress queue takes with the row ([`Destination::sending_cost`]).
     cost: RecordCost,
     /// The Kerberos ticket the producer signs in with, renewed while this lives. Last, so it outlives the producer.
@@ -1835,8 +1831,6 @@ impl KafkaDestination {
                 && matches!(config.compression, crate::io::settings::Compression::Gzip(_)),
             topics: Arc::downgrade(&topics),
         };
-        let state = tracker.state.clone();
-        let reach = tracker.reach.clone();
         let spread = spreads(producer_config.get("partitioner"));
         let producer: BaseProducer<DeliveryTracker> = producer_config.create_with_context(tracker)?;
         // The first token now, so the first delivery does not wait on a sign-in. Later ones come through its polls.
@@ -1844,10 +1838,8 @@ impl KafkaDestination {
         Ok(KafkaDestination {
             producer,
             default_topic: Arc::from(config.default_topic.as_str()),
-            state,
             seq: AtomicU32::new(0),
             avro: avro.map(Mutex::new),
-            reach,
             cost,
             topics,
             spread,
@@ -1861,13 +1853,13 @@ impl KafkaDestination {
     /// what is already queued of it answers for nothing. Returns `e`.
     fn abandon(&self, seq: Seq, unsent: u64, e: IoError) -> IoError {
         self.uncount(seq, unsent);
-        self.state.lock().abandon(seq);
+        self.producer.context().state.lock().abandon(seq);
         e
     }
 
     /// Takes `records` of `seq` that will never be reported off the count `send` makes up front.
     fn uncount(&self, seq: Seq, records: u64) {
-        let mut state = self.state.lock();
+        let mut state = self.producer.context().state.lock();
         if let Some(n) = state.outstanding.get_mut(&seq) {
             *n = n.saturating_sub(records);
         }
@@ -1955,7 +1947,7 @@ impl KafkaDestination {
         if mine.is_empty() {
             return 0;
         }
-        let mut state = self.state.lock();
+        let mut state = self.producer.context().state.lock();
         mine.iter()
             .map(|&(seq, n)| {
                 state.reported(seq, n);
@@ -2081,7 +2073,7 @@ impl Destination for KafkaDestination {
         let sendable = |i: &usize| rows[*i].unfit.is_none() && encoded.as_ref().is_none_or(|e| e[*i].is_ok());
         let to_send = (0..rows.len()).filter(sendable).count() as u64;
         if to_send > 0 {
-            self.state.lock().outstanding.insert(seq, to_send);
+            self.producer.context().state.lock().outstanding.insert(seq, to_send);
         }
         // Counted up front and neither queued nor taken off the count yet.
         let mut unsent = to_send;
@@ -2156,7 +2148,7 @@ impl Destination for KafkaDestination {
             }
         }
         {
-            let mut state = self.state.lock();
+            let mut state = self.producer.context().state.lock();
             state.sealed.insert(seq, batch);
             // A batch acknowledged before it was sealed, or one that sent nothing, is already done.
             state.settle(seq);
@@ -2175,12 +2167,12 @@ impl Destination for KafkaDestination {
 
     fn poll_completions(&self) -> Result<Vec<BatchCompletion>, IoError> {
         self.poll(Duration::ZERO);
-        Ok(std::mem::take(&mut self.state.lock().done))
+        Ok(std::mem::take(&mut self.producer.context().state.lock().done))
     }
 
     /// Set by the producer's own error callback, which `poll_completions` runs.
     fn connection_error(&self) -> Option<String> {
-        self.reach.lock().unreachable()
+        self.producer.context().reach.lock().unreachable()
     }
 
     /// What librdkafka holds of each record, queued and in its request, until it is delivered.
@@ -3502,7 +3494,10 @@ mod tests {
         let rows = vec![row];
 
         assert!(matches!(dest.send(0, &rows), Err(Unsent::Waits)));
-        assert!(dest.state.lock().outstanding.is_empty(), "nothing was handed over");
+        assert!(
+            dest.producer.context().state.lock().outstanding.is_empty(),
+            "nothing was handed over"
+        );
         let asked = dest.prepare(&rows).unwrap_err();
         assert!(
             !asked.is_rejection(),
