@@ -1340,7 +1340,7 @@ fn start(engine: Engine, w: &Workload, run: &str, cpus: &[usize], ends: &Ends) -
             }
             docker
                 .args(["-e", &format!("NIFI_WEB_HTTPS_PORT={api_port}")])
-                .args(["-e", "NIFI_WEB_HTTPS_HOST=127.0.0.1"])
+                .args(["-e", &format!("NIFI_WEB_HTTPS_HOST={}", engine_address())])
                 .args(["-e", "SINGLE_USER_CREDENTIALS_USERNAME=bench"])
                 .args(["-e", &format!("SINGLE_USER_CREDENTIALS_PASSWORD={}", nifi::PASSWORD)])
                 .args(["-e", &format!("NIFI_JVM_HEAP_INIT={}", Engine::heap(gb))])
@@ -2652,7 +2652,7 @@ mod nifi {
         cores: usize,
         engine: Engine,
     ) {
-        // NiFi's certificate is its own, for `localhost`, on loopback.
+        // NiFi's certificate is its own, for the address it serves on.
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
             .tls_config(
@@ -2663,7 +2663,9 @@ mod nifi {
             )
             .build()
             .into();
-        let base = format!("https://localhost:{api_port}/nifi-api");
+        // On this host, by the name NiFi always answers to; on an engine host, by its address.
+        let host = engine_host().map_or("localhost".into(), |_| engine_address());
+        let base = format!("https://{host}:{api_port}/nifi-api");
         let deadline = Instant::now() + PATIENCE;
         let token = loop {
             container.check(run);
