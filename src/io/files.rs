@@ -28,15 +28,14 @@
 //!
 //! Every open file closes at the commit, so the batches a commit completes are exactly the ones delivered before it
 //! began. The commit happens when the interval has passed since the last one, when the bytes held since the last one
-//! reach [`commit_at`] of the egress budget, or when `flush` asks.
+//! reach [`commit_at`] of the egress budget, or once the destination is told to finish.
 
 use crate::io::settings::{Compression, GzipLevel};
 use crate::sync::Mutex;
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError, channel, sync_channel};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -48,8 +47,11 @@ use object_store::{
 use parquet::file::metadata::ParquetMetaData;
 use tokio_util::bytes::Bytes;
 
+use super::other_keys::Parts;
 use super::parquet::{Columns, FileWriter, Schema, WriteOptions};
-use super::{BatchCompletion, BatchId, Destination, Dispatched, IoError, OwnedRecord, Rejection};
+use super::{BatchCompletion, BatchId, Destination, IoError, OwnedRecord, Rejection, Unsent};
+use crate::core::column::DataType;
+use crate::plan::config::Payload;
 
 /// Files open per destination, across its encoders. An encoder that has files open and would open one more closes its
 /// least recently written first; one with none opens one whatever the others hold.
@@ -131,13 +133,10 @@ pub(crate) fn open_file_bytes(parts_in_flight: usize) -> usize {
 pub const BACKOFF_MIN: Duration = Duration::from_millis(200);
 const BACKOFF_MAX: Duration = Duration::from_secs(5);
 
-/// Jobs the egress thread may hand over before `send` waits for the writer.
-const JOB_QUEUE: usize = 4;
-
-/// What a commit leaves free of the egress budget: room for the batch egress is handing over and the jobs queued
-/// behind it, each at most one poll. Egress refuses a batch past the budget, so a writer that waited for it to fill
-/// would never see the batch that fills it, and its sources would wait out the interval.
-const COMMIT_ROOM: usize = (JOB_QUEUE + 1) * crate::worker::deploy::TICK_MAX_BYTES;
+/// What a commit leaves free of the egress budget, in batches. Egress refuses a batch past the budget, so a writer that
+/// waited for the budget to fill would never see the batch that fills it, and its sources would wait out the commit
+/// interval.
+const COMMIT_ROOM: usize = 5 * crate::worker::deploy::TICK_MAX_BYTES;
 
 /// How often the writer measures its open files when no batch comes.
 const MEASURE_EVERY: Duration = Duration::from_secs(1);
@@ -263,12 +262,23 @@ pub trait Committer: Send + 'static {
     fn commit(&mut self, files: &[DataFile]) -> Result<(), CommitError>;
 }
 
+/// A committer a table's format shares, to widen the table as a new key arrives (`OtherKeys::Each`).
+impl<C: Committer> Committer for Arc<Mutex<C>> {
+    fn file_path(&self, partition: &Partition, id: &str) -> String {
+        self.lock().file_path(partition, id)
+    }
+
+    fn commit(&mut self, files: &[DataFile]) -> Result<(), CommitError> {
+        self.lock().commit(files)
+    }
+}
+
 /// One admitted row as its file's encoder takes it.
 #[derive(Clone, Debug)]
 pub enum FileRow {
     /// A row of a Parquet chunk, cut to its part's schema.
     Columns(Columns),
-    /// A row's line, without its separator (the encoder adds framing).
+    /// A row as transform wrote it, without a separator (the encoder adds framing): a line, or an Avro value.
     Line(Vec<u8>),
 }
 
@@ -285,7 +295,8 @@ impl FileRow {
 /// How rows become a destination's files.
 pub trait FileFormat: Send + Sync + 'static {
     /// `row`, whose partition is `partition`, as its file takes it; `Err` is why it is refused.
-    fn admit(&self, row: &OwnedRecord, partition: &Partition) -> Result<FileRow, String>;
+    /// The format may move the row to another of its parts, as a widening does (`other_keys::Parts`).
+    fn admit(&self, row: &OwnedRecord, partition: &mut Partition) -> Result<FileRow, String>;
     /// A new file's encoder for `partition`.
     fn open(&self, partition: &Partition) -> Box<dyn FileEncoder>;
     /// What its codecs hold besides the bytes they encode.
@@ -358,65 +369,139 @@ pub trait FileEncoder: Send {
     fn finish(self: Box<Self>) -> (Vec<u8>, Option<ParquetMetaData>);
 }
 
-/// Parquet files, one record per part: each row's chunk is cut to its part's schema.
+/// Parquet files, one schema per part (`other_keys::Parts`): each row's chunk is cut to its record type's schema, and
+/// its file is written with its part's.
 pub struct ParquetFormat {
-    /// The records the destination writes, one per part. A table has one.
-    schemas: Vec<Schema>,
+    /// The schemas the destination writes, a part for each record type at first. A table has one record type.
+    parts: Parts<Schema>,
+    /// Under `each`, what builds the schema of record type `i` widened by the keys seen (`other_keys::widened`), and
+    /// the destination's buffer, which every part's codecs must fit.
+    widen: Option<(Widen, usize)>,
     options: WriteOptions,
     /// What a file of the part whose schema has the most columns holds in its columns' codecs.
-    codec_bytes: usize,
+    codec_bytes: AtomicUsize,
 }
 
+/// Builds the schema of a record type, by its index, widened to the record given.
+type Widen = Box<dyn Fn(usize, &DataType) -> Result<Schema, String> + Send + Sync>;
+
 impl ParquetFormat {
+    /// The format of `schemas`, one for each record type, which never widen.
     pub fn new(schemas: Vec<Schema>, options: WriteOptions) -> ParquetFormat {
         let codec_bytes = (schemas.iter())
             .map(|schema| super::parquet::codec_bytes(schema, &options))
             .max()
             .unwrap_or(0);
         ParquetFormat {
-            schemas,
+            parts: Parts::fixed(schemas),
+            widen: None,
+            options,
+            codec_bytes: AtomicUsize::new(codec_bytes),
+        }
+    }
+
+    /// The format of `records`, each widened by the keys its rows bring (`OtherKeys::Each`): `widen` builds record
+    /// type `i`'s schema for its record widened. A widening whose columns' codecs would not fit `buffer_bytes`
+    /// (`CodecBytes::check`) is refused, with the row that brought it; the records as they are before any key arrives
+    /// are checked as every format's are, when the destination starts.
+    pub fn widening(records: &[&DataType], widen: Widen, options: WriteOptions, buffer_bytes: usize) -> ParquetFormat {
+        let codec_bytes = AtomicUsize::new(0);
+        let mut at = 0;
+        let parts = Parts::new(records, true, |record| {
+            let built = widen(at, record).inspect(|s| {
+                codec_bytes.fetch_max(super::parquet::codec_bytes(s, &options), Ordering::Relaxed);
+            });
+            at += 1;
+            built
+        });
+        ParquetFormat {
+            parts,
+            widen: Some((widen, buffer_bytes)),
             options,
             codec_bytes,
         }
     }
 }
 
-/// `row` as a file of one record per part takes it: its columns, cut to `schemas[partition.part]`.
-pub(crate) fn admit_columns(schemas: &[Schema], row: &OwnedRecord, partition: &Partition) -> Result<FileRow, String> {
-    let Some(columns) = &row.columns else {
-        return Err("the row has no columns".into());
-    };
-    let Some(schema) = schemas.get(partition.part) else {
+/// Returns `schema` if its columns' codecs fit `buffer_bytes`, and keeps in `codec_bytes` the most any part's codecs
+/// hold.
+fn fitted(
+    schema: Schema,
+    options: &WriteOptions,
+    buffer_bytes: usize,
+    codec_bytes: &AtomicUsize,
+) -> Result<Schema, String> {
+    let bytes = super::parquet::codec_bytes(&schema, options);
+    (CodecBytes {
+        file: bytes,
+        encoder: 0,
+    })
+    .check(buffer_bytes)
+    .map_err(|e| format!("the columns for this row's new keys do not fit: {e}"))?;
+    codec_bytes.fetch_max(bytes, Ordering::Relaxed);
+    Ok(schema)
+}
+
+/// `row` as a file of a row format takes it: the line or value transform wrote, when it was written as `payload` and
+/// its partition is of one of the `parts` record types.
+pub(crate) fn admit_line(
+    row: &OwnedRecord,
+    partition: &Partition,
+    payload: &Payload,
+    parts: usize,
+) -> Result<FileRow, String> {
+    if row.payload != *payload {
+        return Err(format!("the row is written as {:?}, not {payload:?}", row.payload));
+    }
+    if partition.part >= parts {
         return Err(format!(
-            "the row's partition is of part {}, and the destination has {} schemas",
-            partition.part,
-            schemas.len()
+            "the row's partition is of part {}, and the destination has {parts} record types",
+            partition.part
         ));
-    };
-    if !schema.matches(columns) {
-        return Err("the row's record is not its part's schema".into());
     }
-    if let Some(why) = schema.unfit(columns) {
-        return Err(why);
-    }
-    // Egress made the row in this destination's form; a row the cut could not fit is marked in its chunk.
-    if let Some(why) = columns.chunk.unfit(columns.row) {
-        return Err(why.to_string());
-    }
-    // Last, as a computed column may set a value aside for each row it admits.
-    schema.admit(columns)?;
-    Ok(FileRow::Columns(columns.clone()))
+    Ok(FileRow::Line(row.value.clone()))
 }
 
 impl FileFormat for ParquetFormat {
-    fn admit(&self, row: &OwnedRecord, partition: &Partition) -> Result<FileRow, String> {
-        admit_columns(&self.schemas, row, partition)
+    /// `row`'s columns, cut to its record type's schema; under `each`, written to its record type's newest part, once
+    /// that part has widened by the row's keys.
+    fn admit(&self, row: &OwnedRecord, partition: &mut Partition) -> Result<FileRow, String> {
+        let Some(columns) = &row.columns else {
+            return Err("the row has no columns".into());
+        };
+        let record = partition.part;
+        let (part, schema) = match &self.widen {
+            None => (record, self.parts.schema(record)?),
+            Some((widen, buffer)) => {
+                let keys = super::parquet::keys_of_row(columns);
+                self.parts.place(record, &keys, |widened| {
+                    widen(record, widened).and_then(|s| fitted(s, &self.options, *buffer, &self.codec_bytes))
+                })?
+            }
+        };
+        if !schema.matches(columns) {
+            return Err("the row's record is not its part's schema".into());
+        }
+        if schema.writes_nothing() {
+            return Err(super::other_keys::NOTHING.into());
+        }
+        if let Some(why) = schema.unfit(columns) {
+            return Err(why);
+        }
+        // Egress made the row in this destination's form; a row the cut could not fit is marked in its chunk.
+        if let Some(why) = columns.chunk.unfit(columns.row) {
+            return Err(why.to_string());
+        }
+        // Last, as a computed column may set a value aside for each row it admits.
+        schema.admit(columns)?;
+        partition.part = part;
+        Ok(FileRow::Columns(columns.clone()))
     }
 
     fn open(&self, partition: &Partition) -> Box<dyn FileEncoder> {
-        // `admit` let through only parts this format has a schema for.
+        let schema = (self.parts.schema(partition.part)).expect("`admit` let through only parts with a schema");
         Box::new(ParquetEncoder(FileWriter::of_partition(
-            &self.schemas[partition.part],
+            &schema,
             &self.options,
             &partition.values,
         )))
@@ -424,7 +509,7 @@ impl FileFormat for ParquetFormat {
 
     fn codec_bytes(&self) -> CodecBytes {
         CodecBytes {
-            file: self.codec_bytes,
+            file: self.codec_bytes.load(Ordering::Relaxed),
             encoder: 0,
         }
     }
@@ -505,27 +590,18 @@ struct Job {
     generation: u64,
 }
 
-/// What the egress thread sends the writer thread.
-enum Message {
-    Job(Job),
-    /// Commit now, and answer on the channel instead of the results channel.
-    Barrier(Sender<Result<Vec<BatchCompletion>, IoError>>),
-}
-
 pub struct FileDestination {
     format: Arc<dyn FileFormat>,
     partitioner: Arc<dyn Partitioner>,
-    /// `None` once dropping has closed the channel, which ends the writer thread.
-    jobs: Option<SyncSender<Message>>,
-    results: Receiver<Result<Vec<BatchCompletion>, IoError>>,
+    /// `None` once dropping has closed the channel, which ends the writer thread. Unbounded: what the jobs hold is
+    /// the grant's, taken before each is handed over.
+    jobs: Option<Sender<Job>>,
+    polled: Mutex<Polled>,
+    /// Batches with nothing for the table, answered at the next poll.
+    ready: Mutex<Vec<BatchCompletion>>,
     thread: Option<JoinHandle<()>>,
-    /// Completions a barrier `flush` collected, held for the next `poll_completions`; dropping them would leave
-    /// those batches uncommitted.
-    drained: Vec<BatchCompletion>,
-    /// A failure `poll_completions` read beside completions it returned first, held for the next call.
-    failed: Option<IoError>,
     /// Counts the failures reported to the caller; each job carries the count at its hand-over.
-    generation: u64,
+    generation: AtomicU64,
     /// What the writer's open files buffer, as it last measured.
     open_bytes: Arc<AtomicUsize>,
     /// Set by `finish`: the writer commits what it holds from then on, without waiting for its interval.
@@ -547,7 +623,7 @@ impl FileDestination {
         let format = config.format.clone();
         format.codec_bytes().check(config.buffer_bytes)?;
         let partitioner = config.partitioner.clone();
-        let (jobs, inbox) = sync_channel(JOB_QUEUE);
+        let (jobs, inbox) = channel();
         let (reports, results) = channel();
         let open_bytes = Arc::new(AtomicUsize::new(0));
         let measured = open_bytes.clone();
@@ -590,11 +666,10 @@ impl FileDestination {
             format,
             partitioner,
             jobs: Some(jobs),
-            results,
+            polled: Mutex::new(Polled { results, failed: None }),
+            ready: Mutex::new(Vec::new()),
             thread: Some(thread),
-            drained: Vec::new(),
-            failed: None,
-            generation: 0,
+            generation: AtomicU64::new(0),
             open_bytes,
             finishing,
         })
@@ -605,36 +680,45 @@ impl FileDestination {
     }
 
     /// A failure on its way to the caller, who takes every batch in flight back: the generation ends with it.
-    fn report(&mut self, e: IoError) -> IoError {
-        self.generation += 1;
+    fn report(&self, e: IoError) -> IoError {
+        self.generation.fetch_add(1, Ordering::Relaxed);
         e
     }
 }
 
+/// What the writer reported and `poll_completions` has not yet returned.
+struct Polled {
+    results: Receiver<Result<Vec<BatchCompletion>, IoError>>,
+    /// A failure read in the same poll as completions: the completions are returned first, and the failure is held
+    /// for the next call.
+    failed: Option<IoError>,
+}
+
 impl Destination for FileDestination {
     /// Admits each row and hands the batch to the writer thread by partition. A batch with no row admitted is
-    /// complete at once.
-    fn send(&mut self, batch: BatchId, rows: Cow<'_, [OwnedRecord]>) -> Result<(Dispatched, Vec<Rejection>), IoError> {
+    /// answered at the next poll.
+    fn send(&self, batch: BatchId, rows: &[OwnedRecord]) -> Result<Vec<Rejection>, Unsent> {
         let mut refused = Vec::new();
         let mut groups: Vec<(Partition, Vec<FileRow>)> = Vec::new();
         let mut at: HashMap<Partition, usize> = HashMap::new();
-        let bytes = super::held_bytes(&rows);
+        let bytes = super::held_bytes(rows);
         for (i, row) in rows.iter().enumerate() {
             if let Some(why) = &row.unfit {
-                refused.push(Rejection::of(&rows, i, why.clone()));
+                refused.push(Rejection::of(rows, i, why.clone()));
                 continue;
             }
             let partition = match self.partitioner.partition(row) {
                 Ok(p) => p,
                 Err(why) => {
-                    refused.push(Rejection::of(&rows, i, why));
+                    refused.push(Rejection::of(rows, i, why));
                     continue;
                 }
             };
-            let admitted = match self.format.admit(row, &partition) {
+            let mut partition = partition;
+            let admitted = match self.format.admit(row, &mut partition) {
                 Ok(r) => r,
                 Err(why) => {
-                    refused.push(Rejection::of(&rows, i, why));
+                    refused.push(Rejection::of(rows, i, why));
                     continue;
                 }
             };
@@ -650,73 +734,49 @@ impl Destination for FileDestination {
         }
         // Nothing for the table, so nothing to wait for: the refusals go back now.
         if groups.is_empty() {
-            return Ok((Dispatched::Complete, refused));
+            self.ready.lock().push(BatchCompletion::answered(batch, Vec::new()));
+            return Ok(refused);
         }
         let jobs = self.jobs.as_ref().ok_or_else(|| self.stopped())?;
-        let generation = self.generation;
-        jobs.send(Message::Job(Job {
+        let generation = self.generation.load(Ordering::Relaxed);
+        jobs.send(Job {
             batch,
             groups,
             bytes,
             generation,
-        }))
+        })
         .map_err(|_| self.stopped())?;
-        Ok((Dispatched::InFlight, refused))
-    }
-
-    /// Commits now and waits for it. `flush` cannot return the completions, so they are held for the next
-    /// `poll_completions`.
-    fn flush(&mut self) -> Result<(), IoError> {
-        let (reply, answer) = channel();
-        let jobs = self.jobs.as_ref().ok_or_else(|| self.stopped())?;
-        jobs.send(Message::Barrier(reply)).map_err(|_| self.stopped())?;
-        let answer = answer.recv().map_err(|_| self.stopped())?;
-        // The writer answered the barrier after every earlier commit's result was sent, so all of those are here.
-        let mut failed = None;
-        while let Ok(result) = self.results.try_recv() {
-            match result {
-                Ok(done) => self.drained.extend(done),
-                Err(e) => failed = Some(e),
-            }
-        }
-        match answer {
-            Ok(done) => self.drained.extend(done),
-            Err(e) => failed = Some(e),
-        }
-        match failed {
-            Some(e) => Err(self.report(e)),
-            None => Ok(()),
-        }
+        Ok(refused)
     }
 
     fn open_bytes(&self) -> Option<usize> {
         Some(self.open_bytes.load(Ordering::Relaxed))
     }
 
+    /// The open files hold as much again as the rows they encode, until the files commit.
+    fn sending_cost(&self) -> Option<crate::io::SendingCost> {
+        Some(Arc::new(|rows: &[OwnedRecord]| crate::io::held_bytes(rows)))
+    }
+
     /// The writer sees it within `MEASURE_EVERY`. A flag rather than a message, so it never waits on a full queue.
-    fn finish(&mut self) {
+    fn finish(&self) {
         self.finishing.store(true, Ordering::Relaxed);
     }
 
-    fn poll_completions(&mut self) -> Result<Vec<BatchCompletion>, IoError> {
-        // What a barrier saw land is reported before the writer is asked: a failure there would otherwise take it
-        // back.
-        let drained = std::mem::take(&mut self.drained);
-        if !drained.is_empty() {
-            return Ok(drained);
-        }
-        if let Some(e) = self.failed.take() {
+    fn poll_completions(&self) -> Result<Vec<BatchCompletion>, IoError> {
+        let mut polled = self.polled.lock();
+        if let Some(e) = polled.failed.take() {
             return Err(self.report(e));
         }
-        let mut done = Vec::new();
+        let mut done = std::mem::take(&mut *self.ready.lock());
         loop {
-            match self.results.try_recv() {
+            match polled.results.try_recv() {
                 Ok(Ok(more)) => done.extend(more),
                 // Completions beside the failure are real commits; a failure returned now would take them back, so it
                 // waits for the next call.
                 Ok(Err(e)) if done.is_empty() => return Err(self.report(e)),
                 Ok(Err(e)) => {
-                    self.failed = Some(e);
+                    polled.failed = Some(e);
                     return Ok(done);
                 }
                 Err(TryRecvError::Empty) => return Ok(done),
@@ -838,8 +898,8 @@ struct Writer {
 }
 
 impl Writer {
-    fn run(&mut self, inbox: Receiver<Message>, reports: Sender<Result<Vec<BatchCompletion>, IoError>>) {
-        // A message taken from the inbox ahead of a commit, handled before any other.
+    fn run(&mut self, inbox: Receiver<Job>, reports: Sender<Result<Vec<BatchCompletion>, IoError>>) {
+        // A job taken from the inbox ahead of a commit, handled before any other.
         let mut next = None;
         loop {
             // Woken at least every `MEASURE_EVERY`, so a `finish` is seen. A finishing writer's commit is always due,
@@ -853,16 +913,12 @@ impl Writer {
                     .saturating_duration_since(Instant::now())
                     .min(MEASURE_EVERY),
             };
-            let message = match next.take() {
-                Some(message) => Ok(message),
+            let job = match next.take() {
+                Some(job) => Ok(job),
                 None => inbox.recv_timeout(wait),
             };
-            let failed = match message {
-                Ok(Message::Job(job)) => self.take(job).err(),
-                Ok(Message::Barrier(reply)) => {
-                    let _ = reply.send(self.commit());
-                    None
-                }
+            let failed = match job {
+                Ok(job) => self.take(job).err(),
                 Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => break,
             };
@@ -878,8 +934,8 @@ impl Writer {
             if due && !full && finishing {
                 // A finishing writer takes what is queued before it commits, so the queue lands as one commit rather
                 // than one per batch.
-                if let Ok(message) = inbox.try_recv() {
-                    next = Some(message);
+                if let Ok(job) = inbox.try_recv() {
+                    next = Some(job);
                     due = false;
                 }
             }
@@ -1009,12 +1065,7 @@ impl Writer {
                 Ok(self
                     .pending
                     .drain(..)
-                    .map(|batch| BatchCompletion {
-                        batch,
-                        rejections: Vec::new(),
-                        throttled: false,
-                        undelivered: None,
-                    })
+                    .map(|batch| BatchCompletion::answered(batch, Vec::new()))
                     .collect())
             }
             Err(e) => Err(self.fail(e)),
@@ -1151,26 +1202,23 @@ impl Writer {
         }
     }
 
+    /// Deletes the closed files side by side, so a store that does not answer holds the writer `stall_after` in all.
     fn delete_closed(&mut self) {
-        let mut left = 0;
-        let mut first = None;
-        for file in self.closed.drain(..) {
-            if let Ok(location) = Path::parse(&file.path)
-                && let Err(e) = wait(
-                    &self.shared.runtime,
-                    self.shared.config.stall_after,
-                    self.shared.store.delete(&location),
-                )
-            {
-                left += 1;
-                first.get_or_insert_with(|| format!("{}: {e}", file.path));
-            }
-        }
-        if let Some(error) = first {
+        let closed = std::mem::take(&mut self.closed);
+        let store = &self.shared.store;
+        let deletes = closed.iter().map(|file| {
+            let location = Path::parse(&file.path);
+            async move { store.delete(&location?).await }
+        });
+        let deleted = wait_each(&self.shared.runtime, self.shared.config.stall_after, deletes);
+        let left: Vec<_> = (closed.iter().zip(deleted))
+            .filter_map(|(file, deleted)| deleted.err().map(|e| format!("{}: {e}", file.path)))
+            .collect();
+        if let Some(error) = left.first() {
             tracing::warn!(
                 name: "orphans_left", target: "destinations",
                 subject = %self.shared.subject,
-                count = left,
+                count = left.len(),
                 error,
                 "files of a commit that did not land could not be deleted, so the store keeps them as orphans"
             );
@@ -1207,7 +1255,7 @@ impl Encoder {
                         && let Err(why) = self.write(partition, &rows)
                     {
                         self.broken = true;
-                        self.open.clear();
+                        Upload::abort(&self.shared.runtime, self.open.drain().map(|(_, file)| file.upload));
                         self.shared.fault.lock().get_or_insert(why);
                     }
                     let bytes = rows.iter().map(FileRow::bytes).sum();
@@ -1226,8 +1274,7 @@ impl Encoder {
                     let _ = reply.send(closed);
                 }
                 Some(Order::Abort(reply)) => {
-                    // A dropped upload aborts.
-                    self.open.clear();
+                    Upload::abort(&self.shared.runtime, self.open.drain().map(|(_, file)| file.upload));
                     self.broken = false;
                     let _ = reply.send(std::mem::take(&mut self.closed));
                 }
@@ -1362,12 +1409,8 @@ impl Encoder {
         let (sealed, uploads): (Vec<_>, Vec<_>) = sealed.into_iter().unzip();
         // Each upload waits up to `stall_after` on its own, so the ones that landed are kept when another does not
         // answer.
-        let after = self.shared.config.stall_after;
-        let landing = uploads.into_iter().map(|upload| async move {
-            let landed = tokio::time::timeout(after, upload.landing()).await;
-            landed.unwrap_or_else(|_| Err(format!("no answer within {after:?}")))
-        });
-        let landed = self.shared.runtime.block_on(futures_util::future::join_all(landing));
+        let landing = uploads.into_iter().map(Upload::landing);
+        let landed = wait_each(&self.shared.runtime, self.shared.config.stall_after, landing);
         let mut failed = None;
         for (closed, landed) in sealed.into_iter().zip(landed) {
             match landed {
@@ -1538,6 +1581,24 @@ impl Upload {
         wait(&runtime, after, self.landing())
     }
 
+    /// Aborts `uploads` side by side, each within its `stall_after`, so a store that does not answer holds the caller
+    /// `stall_after` in all. Each upload's parts are taken, so dropping it afterwards aborts nothing.
+    fn abort(runtime: &tokio::runtime::Runtime, uploads: impl IntoIterator<Item = Upload>) {
+        let mut uploads: Vec<_> = uploads.into_iter().collect();
+        let aborting = (uploads.iter_mut()).filter_map(|upload| {
+            let parts = upload.parts.take()?;
+            Some(upload.abort_parts(parts))
+        });
+        runtime.block_on(futures_util::future::join_all(aborting));
+    }
+
+    async fn abort_parts(&self, parts: WriteMultipart) {
+        if let Err(e) = timed(self.stall_after, parts.abort()).await {
+            // A part left behind is an orphan the store's own lifecycle removes.
+            tracing::debug!(name: "upload_not_aborted", target: "destinations", subject = %self.subject, object = %self.name, error = %e, "an upload could not be aborted, so the store keeps its parts until its lifecycle removes them");
+        }
+    }
+
     /// Ends the upload, which lands as the future runs. Dropped before it lands, the object is not in the store, and
     /// a multipart upload's parts are left for the store's lifecycle to remove.
     fn landing(mut self) -> impl Future<Output = Result<(), String>> + use<> {
@@ -1570,11 +1631,8 @@ impl Upload {
 
 impl Drop for Upload {
     fn drop(&mut self) {
-        if let Some(parts) = self.parts.take()
-            && let Err(e) = wait(&self.runtime, self.stall_after, parts.abort())
-        {
-            // A part left behind is an orphan the store's own lifecycle removes.
-            tracing::debug!(name: "upload_not_aborted", target: "destinations", subject = %self.subject, object = %self.name, error = %e, "an upload could not be aborted, so the store keeps its parts until its lifecycle removes them");
+        if let Some(parts) = self.parts.take() {
+            self.runtime.block_on(self.abort_parts(parts));
         }
     }
 }
@@ -1622,8 +1680,27 @@ pub(crate) fn wait<T, E: std::fmt::Display>(
     after: Duration,
     call: impl Future<Output = Result<T, E>>,
 ) -> Result<T, String> {
-    // The timer is made inside the runtime, which is where a timer may be made.
-    match runtime.block_on(async { tokio::time::timeout(after, call).await }) {
+    runtime.block_on(timed(after, call))
+}
+
+/// Runs `calls` side by side on `runtime`, each failing when it has not answered within `after`. The answers are in
+/// the calls' order.
+fn wait_each<T, E: std::fmt::Display, F: Future<Output = Result<T, E>>>(
+    runtime: &tokio::runtime::Runtime,
+    after: Duration,
+    calls: impl IntoIterator<Item = F>,
+) -> Vec<Result<T, String>> {
+    let timed = calls.into_iter().map(|call| timed(after, call));
+    runtime.block_on(futures_util::future::join_all(timed))
+}
+
+/// `call`'s answer, or a failure when it has not answered within `after`. Awaited only inside a runtime, which is
+/// where a timer may be made.
+async fn timed<T, E: std::fmt::Display>(
+    after: Duration,
+    call: impl Future<Output = Result<T, E>>,
+) -> Result<T, String> {
+    match tokio::time::timeout(after, call).await {
         Ok(Ok(value)) => Ok(value),
         Ok(Err(e)) => Err(e.to_string()),
         Err(_) => Err(format!("no answer within {after:?}")),
@@ -1633,6 +1710,8 @@ pub(crate) fn wait<T, E: std::fmt::Display>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::stream::BoxStream;
+    use object_store::{CopyOptions, GetOptions, GetResult, ListResult, ObjectMeta};
 
     #[test]
     fn an_upload_counts_what_is_not_yet_in_the_store() {
@@ -1656,6 +1735,90 @@ mod tests {
         }
         assert_eq!(upload.pending(), 15);
         upload.finish().unwrap();
+    }
+
+    /// A store whose multipart uploads take every part and never answer an abort.
+    #[derive(Debug)]
+    struct Unaborted;
+
+    impl std::fmt::Display for Unaborted {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("Unaborted")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for Unaborted {
+        async fn put_opts(&self, _: &Path, _: PutPayload, _: PutOptions) -> object_store::Result<PutResult> {
+            unreachable!("only multipart uploads")
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            _: &Path,
+            _: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            Ok(Box::new(Unaborted))
+        }
+
+        async fn get_opts(&self, _: &Path, _: GetOptions) -> object_store::Result<GetResult> {
+            unreachable!("only multipart uploads")
+        }
+
+        fn delete_stream(
+            &self,
+            _: BoxStream<'static, object_store::Result<Path>>,
+        ) -> BoxStream<'static, object_store::Result<Path>> {
+            unreachable!("only multipart uploads")
+        }
+
+        fn list(&self, _: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            unreachable!("only multipart uploads")
+        }
+
+        async fn list_with_delimiter(&self, _: Option<&Path>) -> object_store::Result<ListResult> {
+            unreachable!("only multipart uploads")
+        }
+
+        async fn copy_opts(&self, _: &Path, _: &Path, _: CopyOptions) -> object_store::Result<()> {
+            unreachable!("only multipart uploads")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl MultipartUpload for Unaborted {
+        fn put_part(&mut self, _: PutPayload) -> UploadPart {
+            Box::pin(async { Ok(()) })
+        }
+
+        async fn complete(&mut self) -> object_store::Result<PutResult> {
+            unreachable!("every upload is aborted")
+        }
+
+        async fn abort(&mut self) -> object_store::Result<()> {
+            std::future::pending().await
+        }
+    }
+
+    #[test]
+    fn uploads_abort_side_by_side() {
+        let runtime = super::super::objects::runtime().unwrap();
+        let after = Duration::from_millis(500);
+        let uploads: Vec<_> = (0..4)
+            .map(|i| {
+                let store = Arc::new(Unaborted);
+                let name = format!("a/{i}");
+                let mut upload = Upload::new(store, runtime.clone(), after, 2, Attributes::new(), "d", &name).unwrap();
+                upload.write(vec![0; PART_BYTES + 1]).unwrap();
+                upload
+            })
+            .collect();
+
+        let started = Instant::now();
+        Upload::abort(&runtime, uploads);
+        let took = started.elapsed();
+        // Each abort waits `after` and none answers; one after another they would take four times that.
+        assert!(took >= after && took < after * 2, "took {took:?}");
     }
 
     #[test]

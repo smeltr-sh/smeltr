@@ -40,7 +40,7 @@ flowchart LR
 | send | A destination writes the payloads of a delivery unit to its outside system. A send can fail, and is then retried. |
 | deliver | A record is delivered once it is in the destination's system: a send that succeeded. |
 | acknowledge | A destination says that records it sent were delivered. |
-| commit | Tell a source that a batch is finished, so the source never hands it over again. A batch commits once every destination it reached has acknowledged it. |
+| commit | Tell a source that a batch is finished, so the source never hands it over again. A batch commits once transform has finished with it and every delivery unit of it is acknowledged. |
 | hold | Keep a batch, commit nothing past it, and stop its source, until a new configuration arrives or, for refused records, the destination takes them. It is what the `block` answer to an exception does ([exception taxonomy](architecture/exception-taxonomy.md)). |
 | retry | Send a delivery unit again, or the records of it a destination says were not delivered. |
 
@@ -54,7 +54,7 @@ The five stages a batch passes through, as [runtime stages](architecture/runtime
 | receiver | A source that senders connect to and send to, such as an HTTP endpoint. |
 | reader | One per source. Tracks each batch until it commits, queues it for transform, and stops the source while the queue is full. Never touches a record. |
 | transform | A pool of threads that decodes, routes, runs pipelines and encodes. The only stage that reads what is inside a payload, and the only one that touches a record. |
-| egress | One per destination. Queues each delivery unit, paces it, hands it to the destination whole, retries it, and reports what was acknowledged. Never touches a record. |
+| egress | One per destination. Queues each delivery unit, paces it, hands it to the destination whole, retries it, and reports what was acknowledged. A destination whose client takes delivery units from many threads at once is handed each one by the transform thread that made it, and egress answers for it. Never touches a record. |
 | destination | Takes a delivery unit, frames its payloads into what its outside system takes, compresses where its setting asks, and sends. A file destination also encodes Parquet itself. Its own threads. Its work is per connection, so it scales by connections. |
 
 ## Parts of a batch
@@ -62,7 +62,15 @@ The five stages a batch passes through, as [runtime stages](architecture/runtime
 | name | what it is |
 |---|---|
 | slice | A run of a batch's records that transform works on at one time, sized to fit a thread's cache. Only transform knows of slices. |
-| delivery unit | The payloads one batch makes for one destination. What egress queues and retries. |
+| delivery unit | Payloads of one batch for one destination, handed to egress at once. What egress hands over, retries and acknowledges. A batch makes one or more for each destination it reaches. |
+
+## Memory
+
+| name | what it is |
+|---|---|
+| memory bank | The memory that one stage's sources or queues share: one bank for sources, one for egress queues. A worker sizes each bank to the memory it may use when a deployment starts. Each source or queue borrows only from its own stage's bank, so a source waits only on its reader and a queue only on its destination. |
+| memory account | What one source or one destination's egress queue holds: its reserve, plus whatever it borrows from its stage's memory bank. It waits when the bank has no room. A source gives its bytes back once its reader takes them, and a queue once its destination acknowledges them. A destination's queue takes what sending a delivery unit holds, such as the copies a Kafka destination's client keeps, with the delivery unit's rows, so a delivery unit is queued only with room for its own sending. |
+| reserve | The bytes a memory account keeps for its source or queue alone, whatever the others hold, so that it can always take one payload or delivery unit. A source's reserve is the largest payload every worker takes, and a larger payload borrows the rest from the bank. A destination's reserve is the `bufferBytes` it states, or one batch when it states none. |
 
 ## Formats
 
@@ -89,14 +97,15 @@ Each of these has been used for something above. The name on the right is the on
 | serialize | encode |
 | encoding, for UTF-8 and the like | text encoding |
 | unit | delivery unit |
+| holdings, lend, queue pool, pool, for memory a stage shares | memory bank, or memory account for what one source or queue holds. |
 
 ## The processing model in these terms
 
 1. A source decompresses and frames what it receives into payloads and hands them over in batches. A batch arrives with only its source fields, the payload column among them. A source whose system already gives typed values, as a database query does, hands over a batch that has its records' columns instead.
 2. A reader queues each batch for transform and tracks it until it commits.
-3. Transform decodes the batch, routes its records, runs their pipelines and encodes the result into payloads, one delivery unit for each destination.
-4. Egress queues each delivery unit and hands it whole to its destination, whose own threads frame, compress and send its payloads. Egress retries until the destination acknowledges it.
-5. When every destination a batch reached has acknowledged, the reader commits the batch to its source.
+3. Transform decodes the batch, routes its records, runs their pipelines and encodes the result into payloads, in delivery units for each destination.
+4. Egress queues each delivery unit and hands it whole to its destination, whose own threads frame, compress and send its payloads. A destination whose client takes delivery units from many threads at once is handed each one by the transform thread that made it instead of by egress. Egress retries until the destination acknowledges it.
+5. Egress tells the reader each delivery unit a destination acknowledges. Once transform has finished with a batch and every delivery unit of it is acknowledged, the reader commits the batch to its source.
 
 Commit and hold act on a whole batch, and retry on a delivery unit. Nothing outside transform touches a record.
 

@@ -4,18 +4,16 @@
 //! side with its own copy of this file.
 
 use smeltr::sync::Mutex;
-use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::harness::tick::TickDriver;
+use crate::harness::tick::{Target, TickDriver};
 use smeltr::config_file::{BundleAt, DeclaredAt};
 use smeltr::core::buffer::MemoryBudget;
 use smeltr::io::{
-    BatchCompletion, BatchId, CommitMap, Destination, Dispatched, IoError, OwnedRecord, Rejection, Source, SourceRecord,
+    BatchCompletion, BatchId, Destination, IoError, OwnedRecord, Rejection, Source, SourceRecord, Unsent,
 };
 use smeltr::metrics::{MetricValue, Metrics, MetricsHandle};
-use smeltr::runtime::DestinationTarget;
 
 use super::{CORPUS, GB, bundle_dir};
 
@@ -84,13 +82,14 @@ pub fn run(bundle: &str, line: fn(u64) -> String, rows: u64, max_rows: usize, ke
     let registry = Arc::new(Metrics::new());
     let source = Generator::new(rows, line);
     let sink = Counter::new(keep);
-    let destinations = vec![DestinationTarget {
-        id: system.topology.destinations[0].id,
-        name: system.topology.destinations[0].name.clone(),
-        destination: Box::new(sink.clone()),
-        on_reject: system.topology.destinations[0].on_reject.clone(),
-        placement: Some(smeltr::plan::fields::Placement::Topic),
-    }];
+    let destinations = vec![
+        Target::named(
+            system.topology.destinations[0].id,
+            &system.topology.destinations[0].name,
+            sink.clone(),
+        )
+        .answering(system.topology.destinations[0].on_reject.clone()),
+    ];
 
     let mut worker = TickDriver::new(
         system.topology.sources[0].id,
@@ -104,18 +103,15 @@ pub fn run(bundle: &str, line: fn(u64) -> String, rows: u64, max_rows: usize, ke
     // One batch before the clock starts: the first tick pays for the
     // lookup tables' first touch and every lazily-taken buffer.
     worker.tick(max_rows, MAX_BYTES, Duration::ZERO).expect("warm-up tick");
+    worker.settle().expect("the warm-up batch is delivered");
     let base = registry.snapshot();
     let (b_process, b_rows) = (counter(&base, "smeltr_tick_process_seconds_total"), source.totals().0);
     let b_bytes = source.totals().1;
     let (b_docs, b_out) = sink.totals();
 
     let wall = Instant::now();
-    loop {
-        match worker.tick(max_rows, MAX_BYTES, Duration::ZERO) {
-            Ok(0) => break,
-            Ok(_) => {}
-            Err(e) => panic!("tick failed: {e}"),
-        }
+    if let Err(e) = worker.drain(max_rows, MAX_BYTES, Duration::ZERO) {
+        panic!("tick failed: {e}");
     }
     let wall = wall.elapsed();
 
@@ -186,7 +182,13 @@ impl Generator {
 }
 
 impl Source for Generator {
-    fn poll_batch(&mut self, max_rows: usize, max_bytes: usize, _t: Duration) -> Result<Vec<SourceRecord>, IoError> {
+    fn poll_batch(
+        &mut self,
+        _batch: BatchId,
+        max_rows: usize,
+        max_bytes: usize,
+        _t: Duration,
+    ) -> Result<Vec<SourceRecord>, IoError> {
         let mut g = self.0.lock();
         let mut out = smeltr::io::RecordChunkBuilder::new();
         let mut bytes = 0usize;
@@ -205,7 +207,7 @@ impl Source for Generator {
         Ok(out.finish())
     }
 
-    fn commit(&mut self, _offsets: &CommitMap) -> Result<(), IoError> {
+    fn commit(&mut self, _offsets: &[BatchId]) -> Result<(), IoError> {
         Ok(())
     }
 
@@ -217,6 +219,8 @@ impl Source for Generator {
 
 #[derive(Default)]
 struct Counts {
+    /// Handed over and not yet polled.
+    answered: Vec<BatchId>,
     records: u64,
     bytes: u64,
     kept: Vec<Vec<u8>>,
@@ -249,8 +253,9 @@ impl Counter {
 }
 
 impl Destination for Counter {
-    fn send(&mut self, _batch: BatchId, rows: Cow<'_, [OwnedRecord]>) -> Result<(Dispatched, Vec<Rejection>), IoError> {
+    fn send(&self, batch: BatchId, rows: &[OwnedRecord]) -> Result<Vec<Rejection>, Unsent> {
         let mut c = self.0.lock();
+        c.answered.push(batch);
         for row in rows.iter() {
             c.records += 1;
             c.bytes += row.value.len() as u64;
@@ -258,14 +263,14 @@ impl Destination for Counter {
                 c.kept.push(row.value.clone());
             }
         }
-        Ok((Dispatched::Complete, Vec::new()))
-    }
-
-    fn flush(&mut self) -> Result<(), IoError> {
-        Ok(())
-    }
-
-    fn poll_completions(&mut self) -> Result<Vec<BatchCompletion>, IoError> {
         Ok(Vec::new())
+    }
+
+    fn poll_completions(&self) -> Result<Vec<BatchCompletion>, IoError> {
+        let answered = std::mem::take(&mut self.0.lock().answered);
+        Ok(answered
+            .into_iter()
+            .map(|b| BatchCompletion::answered(b, Vec::new()))
+            .collect())
     }
 }

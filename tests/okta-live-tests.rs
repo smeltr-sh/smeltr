@@ -51,7 +51,14 @@ fn okta(org: &str, sign_in: OktaSignIn, secrets: &HeldSecrets) -> Box<dyn Source
     });
     let registry = std::sync::Arc::new(smeltr::metrics::Metrics::new());
     let subjects = std::sync::Arc::new(smeltr::metrics::Subjects::default());
-    build_source(&crate::harness::source(kind), &registry, &subjects, secrets, None).expect("opens")
+    build_source(
+        &crate::harness::source(kind),
+        &registry,
+        &subjects,
+        secrets,
+        &smeltr::memory_bank::MemoryBank::new(0),
+    )
+    .expect("opens")
 }
 
 /// Okta's pages read in order. The source resumes at a first page of two events, so the pages it then follows are
@@ -70,7 +77,7 @@ fn read_pages(org: &str, mut source: Box<dyn Source>) {
     let deadline = Instant::now() + Duration::from_secs(60);
     let mut pages: Vec<(String, Vec<serde_json::Value>)> = Vec::new();
     while pages.len() < 3 && Instant::now() < deadline {
-        for record in source.poll_batch(10, 1 << 20, Duration::from_secs(1)).unwrap() {
+        for record in crate::harness::fake::poll(source.as_mut(), 10, 1 << 20, Duration::from_secs(1)).unwrap() {
             let event: serde_json::Value = serde_json::from_slice(record.bytes().expect("raw")).expect("JSON");
             assert!(event["uuid"].is_string() && event["eventType"].is_string(), "{event}");
             match pages.last_mut() {

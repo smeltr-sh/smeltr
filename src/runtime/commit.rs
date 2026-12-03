@@ -1,56 +1,48 @@
-//! The commit stage: which batches are outstanding, which destinations still owe an acknowledgment, and what may be
-//! recorded as progress.
+//! The commit stage: which batches are outstanding, what each still owes, and what may be recorded as progress.
 //!
-//! One component rather than methods on the reader because the rule it enforces -- a commit is a watermark, so nothing
-//! commits past a batch still outstanding -- is one invariant, and its bugs are silent loss.
+//! The reader keeps a batch's books, on its one thread, from reports on one channel. A report sent before another is
+//! read before it. The rules:
 //!
-//! It never sees rows. Egress keeps what may have to be re-sent; a batch here is its ack tokens and the destinations
-//! yet to report it.
+//! 1. Each polled batch is tracked, and owes transform.
+//! 2. Transform reports each delivery unit to the reader before handing it to egress. The batch then owes it.
+//! 3. Egress reports each delivery unit acknowledged, on the same channel.
+//! 4. A delivery unit with refused rows goes back to transform, which answers them and then reports that unit
+//!    acknowledged.
+//! 5. Transform reports when it has finished with the batch.
+//! 6. A batch is done once it owes nothing. A done batch is handed to its source, which commits it by its own rules.
+//!
+//! Rules 2 to 5 are kept by transform and egress; this tracker counts what they report. It never sees rows: egress
+//! keeps what may have to be sent again, and the source what the batch read, so a batch here is its id and what it
+//! owes.
 
-use std::collections::{HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::VecDeque;
 
-use crate::core::id::DestId;
-use crate::io::{BatchId, CommitMap, TopicPartition};
+use crate::io::BatchId;
 
-/// A batch handed to its destinations and not yet acknowledged by all of them.
+/// A polled batch, until it is done and retired.
 struct Tracked {
     id: BatchId,
-    tokens: CommitMap,
-    waiting: HashSet<WaitsOn>,
+    /// Delivery units handed to egress and not yet acknowledged.
+    units: usize,
+    /// Whether transform has finished with it.
+    finished: bool,
     /// What the batch read from its source.
     bytes: usize,
+}
+
+impl Tracked {
+    fn done(&self) -> bool {
+        self.finished && self.units == 0
+    }
 }
 
 /// What may be committed, and what is still owed.
 #[derive(Default)]
 pub struct CommitTracker {
-    /// Oldest first: `retire` walks a prefix of it.
+    /// Oldest first.
     in_flight: VecDeque<Tracked>,
     /// Their bytes, summed.
     bytes: usize,
-}
-
-/// Ids are unique across the process rather than per tracker: a completion carries only the id, and a transform thread
-/// draining more than one reader has to tell whose batch came back.
-fn next_batch_id() -> BatchId {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    NEXT.fetch_add(1, Ordering::Relaxed)
-}
-
-/// What a batch waits on before its offsets may commit.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum WaitsOn {
-    /// Transform, until it has finished with the batch. A batch that reaches no destination waits on this: waiting
-    /// on nothing, it would retire at poll time, and a batch transform holds would commit and release its source.
-    Transform,
-    Destination(DestId),
-}
-
-/// One retirement: the merged watermark to commit and how many batches it covers.
-pub(crate) struct Retired {
-    pub(crate) tokens: CommitMap,
-    pub(crate) batches: usize,
 }
 
 impl CommitTracker {
@@ -58,90 +50,65 @@ impl CommitTracker {
         Self::default()
     }
 
-    /// Claim the next batch id. Increasing, never dense: `retire`'s prefix rule walks `in_flight` in push order.
+    /// Claim the next batch id, which no batch of any reader has had.
     pub(crate) fn next_id(&self) -> BatchId {
-        next_batch_id()
+        crate::io::next_batch_id()
     }
 
-    /// Record a batch as outstanding, at poll time and in poll order -- what makes [`retire`](Self::retire)'s prefix a
-    /// watermark. Tracked at dispatch instead, a later batch that transform finishes first could commit its offsets
-    /// past an outstanding earlier one.
-    ///
-    /// `waiting` is every destination reachable from this source: all of them are dispatched, and one with nothing
-    /// outstanding completes immediately. Empty, the batch waits on [`WaitsOn::Transform`]. `bytes` is what the batch read.
-    pub(crate) fn track(&mut self, id: BatchId, tokens: CommitMap, waiting: HashSet<DestId>, bytes: usize) {
-        let mut waiting: HashSet<WaitsOn> = waiting.into_iter().map(WaitsOn::Destination).collect();
-        if waiting.is_empty() {
-            waiting.insert(WaitsOn::Transform);
-        }
+    /// Rule 1: a polled batch, owing transform. `bytes` is what the batch read.
+    pub(crate) fn track(&mut self, id: BatchId, bytes: usize) {
         self.bytes += bytes;
         self.in_flight.push_back(Tracked {
             id,
-            tokens,
-            waiting,
+            units: 0,
+            finished: false,
             bytes,
         });
     }
 
-    /// Give up on delivering a batch through its routes (the unprocessable path): stop waiting on every destination but
-    /// `waits_on`, where it was sent instead. Kept rather than removed, so its offsets commit in poll order rather than
-    /// riding on whatever comes next. A destination in `waits_on` that has already acknowledged stays done.
-    pub(crate) fn abandon(&mut self, id: BatchId, waits_on: &[DestId]) {
-        if let Some(f) = self.in_flight.iter_mut().find(|f| f.id == id) {
-            f.waiting
-                .retain(|h| matches!(h, WaitsOn::Destination(d) if waits_on.contains(d)));
+    /// Rule 2: `batch` owes one more delivery unit's acknowledgment. An unknown id changes nothing.
+    pub(crate) fn unit(&mut self, batch: BatchId) {
+        if let Some(t) = self.find(batch) {
+            t.units += 1;
         }
     }
 
-    /// `batch` waits on `dest` again, for rows sealed there after the batch was dispatched. Unknown ids are ignored.
-    pub(crate) fn owe(&mut self, batch: BatchId, dest: DestId) {
-        if let Some(f) = self.in_flight.iter_mut().find(|f| f.id == batch) {
-            f.waiting.insert(WaitsOn::Destination(dest));
+    /// Rules 3 and 4: one delivery unit of `batch` is acknowledged. An unknown id changes nothing.
+    pub(crate) fn acknowledge(&mut self, batch: BatchId) {
+        if let Some(t) = self.find(batch) {
+            t.units = t.units.saturating_sub(1);
         }
     }
 
-    /// `by` has finished with `batch`. Unknown ids are ignored.
-    pub(crate) fn acknowledge(&mut self, batch: BatchId, by: WaitsOn) {
-        if let Some(f) = self.in_flight.iter_mut().find(|f| f.id == batch) {
-            f.waiting.remove(&by);
+    /// Rule 5: transform has finished with `batch`. An unknown id changes nothing.
+    pub(crate) fn finish(&mut self, batch: BatchId) {
+        if let Some(t) = self.find(batch) {
+            t.finished = true;
         }
     }
 
-    /// The longest run of batches, from the oldest, that every destination has finished with, merged into one
-    /// watermark. Committing batch 7 asserts everything before it is done, so a batch that finishes early waits for its
-    /// elders.
-    pub(crate) fn retire(&mut self) -> Option<Retired> {
-        let mut tokens = CommitMap::new();
-        let mut batches = 0usize;
-        while let Some(front) = self.in_flight.front() {
-            if !front.waiting.is_empty() {
-                break;
+    fn find(&mut self, batch: BatchId) -> Option<&mut Tracked> {
+        self.in_flight.iter_mut().find(|t| t.id == batch)
+    }
+
+    /// Rule 6: every done batch, oldest first, for its source to commit. A batch done early is handed back at once:
+    /// what it must wait for is its source's rule.
+    pub(crate) fn retire(&mut self) -> Vec<BatchId> {
+        let mut done = Vec::new();
+        let bytes = &mut self.bytes;
+        self.in_flight.retain(|t| {
+            if t.done() {
+                *bytes -= t.bytes;
+                done.push(t.id);
             }
-            for (tp, off) in &front.tokens {
-                tokens
-                    .entry(tp.clone())
-                    .and_modify(|o| *o = (*o).max(*off))
-                    .or_insert(*off);
-            }
-            self.bytes -= front.bytes;
-            self.in_flight.pop_front();
-            batches += 1;
-        }
-        (batches > 0).then_some(Retired { tokens, batches })
-    }
-
-    /// The source no longer owns `tp`: no batch polled before now may commit an offset there. Its new owner reads
-    /// from the last committed offset, and may already be past these; one of them committed late would move it back.
-    /// The batches stay, and commit their other partitions as before.
-    pub(crate) fn forget(&mut self, tp: &TopicPartition) {
-        for f in &mut self.in_flight {
-            f.tokens.remove(tp);
-        }
+            !t.done()
+        });
+        done
     }
 
     /// Outstanding batch ids, oldest first.
     pub fn outstanding(&self) -> impl Iterator<Item = BatchId> + '_ {
-        self.in_flight.iter().map(|f| f.id)
+        self.in_flight.iter().map(|t| t.id)
     }
 
     pub fn depth(&self) -> usize {
@@ -161,149 +128,93 @@ impl CommitTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::io::TopicPartition;
 
-    fn tokens(partition: i32, offset: i64) -> CommitMap {
-        let mut m = CommitMap::new();
-        m.insert(TopicPartition::new("t".into(), partition), offset);
-        m
-    }
-
-    fn dest(n: u32) -> WaitsOn {
-        WaitsOn::Destination(DestId::new(n))
-    }
-
-    fn track_one(t: &mut CommitTracker, offset: i64, waiting: &[DestId]) -> BatchId {
+    fn track_one(t: &mut CommitTracker) -> BatchId {
         let id = t.next_id();
-        t.track(id, tokens(0, offset), waiting.iter().copied().collect(), 0);
+        t.track(id, 0);
         id
     }
 
-    /// A partition the source lost commits nothing from the batches polled before, however they finish. Their other
-    /// partitions still commit.
+    /// Rule 1.
     #[test]
-    fn a_forgotten_partition_commits_nothing_from_batches_already_polled() {
+    fn a_polled_batch_owes_transform_until_transform_finishes_with_it() {
         let mut t = CommitTracker::new();
-        let id = t.next_id();
-        let mut both = tokens(0, 100);
-        both.extend(tokens(1, 50));
-        t.track(id, both, [DestId::new(0)].into_iter().collect(), 0);
-
-        t.forget(&TopicPartition::new("t".into(), 0));
-        t.acknowledge(id, dest(0));
-        let retired = t.retire().expect("the batch still retires");
-        assert_eq!(retired.tokens, tokens(1, 50), "partition 0 is someone else's now");
+        let id = track_one(&mut t);
+        assert!(t.retire().is_empty(), "not done on arrival");
+        t.finish(id);
+        assert_eq!(t.retire(), [id], "done once transform is");
     }
 
-    /// Poll order is what the prefix rule is a prefix of.
+    /// Rule 2: a delivery unit reported before transform finishes is owed after it finishes.
     #[test]
-    fn a_batch_dispatched_first_cannot_commit_past_an_earlier_one() {
+    fn a_batch_owes_each_delivery_unit_transform_reports() {
         let mut t = CommitTracker::new();
-        // Polled in offset order, as one reader always polls them.
-        let first = track_one(&mut t, 100, &[DestId::new(0)]);
-        let second = track_one(&mut t, 200, &[DestId::new(0)]);
-
-        // Reached its destination first, and finished first.
-        t.acknowledge(second, dest(0));
-        assert!(
-            t.retire().is_none(),
-            "offset 200 committed while 100 was still outstanding"
-        );
-
-        t.acknowledge(first, dest(0));
-        let retired = t.retire().expect("both are done");
-        assert_eq!(retired.batches, 2);
-        assert_eq!(
-            retired.tokens[&TopicPartition::new("t".into(), 0)],
-            200,
-            "the watermark is the newest offset of the run, once the run is whole"
-        );
+        let id = track_one(&mut t);
+        t.unit(id);
+        t.unit(id);
+        t.finish(id);
+        t.acknowledge(id);
+        assert!(t.retire().is_empty(), "one unit is still owed");
+        t.acknowledge(id);
+        assert_eq!(t.retire(), [id], "both units acknowledged");
     }
 
-    /// An abandoned batch sent to a DLQ waits for that DLQ alone, whichever comes first: the acknowledgment or the
-    /// abandonment.
+    /// Rules 3 and 4: an acknowledgment pays for one delivery unit, whoever sends it.
     #[test]
-    fn an_abandoned_batch_waits_for_where_it_was_sent_instead() {
+    fn each_acknowledgment_pays_for_one_unit() {
         let mut t = CommitTracker::new();
-        let first = track_one(&mut t, 10, &[DestId::new(0), DestId::new(1), DestId::new(2)]);
-        t.abandon(first, &[DestId::new(2)]);
-        assert!(t.retire().is_none(), "destination 2 still has it");
-        t.acknowledge(first, dest(2));
-        assert_eq!(t.retire().expect("2 has acknowledged").batches, 1);
-
-        let second = track_one(&mut t, 20, &[DestId::new(0), DestId::new(1), DestId::new(2)]);
-        t.acknowledge(second, dest(2));
-        t.abandon(second, &[DestId::new(2)]);
-        assert_eq!(
-            t.retire()
-                .expect("an acknowledgment before the abandonment counts")
-                .batches,
-            1
-        );
+        let id = track_one(&mut t);
+        t.unit(id);
+        // A delivery unit a DLQ takes for refused rows, reported before the refused one is acknowledged.
+        t.unit(id);
+        t.acknowledge(id);
+        t.finish(id);
+        assert!(t.retire().is_empty(), "the DLQ's unit is still owed");
+        t.acknowledge(id);
+        assert_eq!(t.retire(), [id]);
     }
 
-    /// An abandoned batch still has offsets to commit, in its own place.
+    /// Rule 5: delivery units all acknowledged do not make a batch done while transform may hand over more.
     #[test]
-    fn an_abandoned_batch_commits_in_its_own_place() {
+    fn a_batch_is_not_done_before_transform_finishes_with_it() {
         let mut t = CommitTracker::new();
-        let poisoned = track_one(&mut t, 10, &[DestId::new(0)]);
-        let after = track_one(&mut t, 20, &[DestId::new(0)]);
+        let id = track_one(&mut t);
+        t.unit(id);
+        t.acknowledge(id);
+        assert!(t.retire().is_empty(), "transform has not finished");
+        t.finish(id);
+        assert_eq!(t.retire(), [id]);
+    }
 
-        t.acknowledge(after, dest(0));
-        assert!(t.retire().is_none(), "the poisoned batch is still ahead");
-
-        t.abandon(poisoned, &[]);
-        let retired = t.retire().expect("nothing is in the way now");
-        assert_eq!(
-            retired.batches, 2,
-            "the abandoned batch retires in poll order, carrying the one behind it"
-        );
-        assert_eq!(
-            retired.tokens[&TopicPartition::new("t".into(), 0)],
-            20,
-            "and the watermark reaches the newest of the run"
-        );
+    /// Rule 6: a done batch is handed back at once, whatever was polled before it, and only once.
+    #[test]
+    fn a_done_batch_is_handed_back_whatever_was_polled_before_it() {
+        let mut t = CommitTracker::new();
+        let first = t.next_id();
+        t.track(first, 100);
+        let second = t.next_id();
+        t.track(second, 200);
+        t.finish(second);
+        assert_eq!(t.retire(), [second], "the source decides what it waits for");
+        assert_eq!((t.depth(), t.bytes()), (1, 100), "the first is still outstanding");
+        assert!(t.retire().is_empty(), "handed back once");
+        t.finish(first);
+        assert_eq!(t.retire(), [first]);
         assert!(t.is_empty());
     }
 
-    /// A batch is done only when *every* destination it reached says so.
+    /// A report for a batch the tracker does not hold changes nothing.
     #[test]
-    fn one_silent_destination_holds_the_whole_batch() {
+    fn a_report_for_an_unknown_batch_changes_nothing() {
         let mut t = CommitTracker::new();
-        let id = track_one(&mut t, 10, &[DestId::new(0), DestId::new(1)]);
-
-        t.acknowledge(id, dest(0));
-        assert!(t.retire().is_none());
-
-        t.acknowledge(id, dest(1));
-        assert_eq!(t.retire().expect("now").batches, 1);
-    }
-
-    /// An acknowledgment for an unknown batch must not retire a live one.
-    #[test]
-    fn a_completion_for_a_batch_that_was_never_tracked_is_ignored() {
-        let mut t = CommitTracker::new();
-        let live = track_one(&mut t, 20, &[DestId::new(0)]);
-
-        t.acknowledge(live + 999, dest(0));
-        assert!(
-            t.retire().is_none(),
-            "an acknowledgment for an unknown batch must not retire a live one"
-        );
-
-        t.acknowledge(live, dest(0));
-        assert_eq!(t.retire().expect("the live batch").batches, 1);
-    }
-
-    /// A late completion cannot land on a batch reusing the same id.
-    #[test]
-    fn batch_ids_are_never_reused() {
-        let mut t = CommitTracker::new();
-        let first = track_one(&mut t, 10, &[DestId::new(1)]);
-        t.acknowledge(first, dest(1));
-        assert_eq!(t.retire().expect("done").batches, 1);
-        let second = track_one(&mut t, 20, &[]);
-        assert_ne!(first, second, "a retired id must not come round again");
+        let live = track_one(&mut t);
+        t.unit(live);
+        t.finish(live + 999);
+        t.acknowledge(live + 999);
+        t.finish(live);
+        assert!(t.retire().is_empty(), "the live batch still owes its unit");
+        t.acknowledge(live);
+        assert_eq!(t.retire(), [live]);
     }
 
     /// Two readers hand batches to one transform thread, which tells them apart by id alone.
@@ -316,30 +227,5 @@ mod tests {
         unique.sort_unstable();
         unique.dedup();
         assert_eq!(unique.len(), ids.len(), "{ids:?} repeats an id");
-    }
-
-    /// A batch transform holds must not commit, so one that reaches no destination waits on transform.
-    #[test]
-    fn a_batch_reaching_no_destination_waits_on_transform() {
-        let mut t = CommitTracker::new();
-        let id = track_one(&mut t, 10, &[]);
-        assert!(t.retire().is_none(), "not done on arrival");
-        t.acknowledge(id, WaitsOn::Transform);
-        assert_eq!(t.retire().expect("done once transform is").batches, 1);
-    }
-
-    /// Watermarks are per partition.
-    #[test]
-    fn each_partition_keeps_its_own_watermark() {
-        let mut t = CommitTracker::new();
-        let id = t.next_id();
-        let mut m = tokens(0, 10);
-        m.insert(TopicPartition::new("t".into(), 1), 99);
-        t.track(id, m, HashSet::new(), 0);
-        t.acknowledge(id, WaitsOn::Transform);
-
-        let r = t.retire().expect("done");
-        assert_eq!(r.tokens[&TopicPartition::new("t".into(), 0)], 10);
-        assert_eq!(r.tokens[&TopicPartition::new("t".into(), 1)], 99);
     }
 }

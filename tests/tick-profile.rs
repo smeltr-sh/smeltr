@@ -16,14 +16,13 @@ use smeltr::core::id::DestId;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::harness::tick::TickDriver;
+use crate::harness::tick::{Target, TickDriver};
 use smeltr::core::buffer::MemoryBudget;
 use smeltr::io::kafka::{KafkaDestination, KafkaSource};
 use smeltr::io::settings::{DestinationConfig, DestinationKind, KafkaDestinationConfig};
 use smeltr::io::{Destination, OutgoingRecord, OwnedRecord};
 use smeltr::metrics::{MetricValue, Metrics, MetricsHandle};
-use smeltr::runtime::DestinationTarget;
-use std::borrow::Cow;
+use smeltr::runtime::egress::Egress;
 
 /// A destination reports librdkafka's statistics through a handle; these tests do not read them.
 fn kafka_metrics() -> smeltr::metrics::MetricsHandle {
@@ -84,7 +83,7 @@ fn produce_with(brokers: &str, topic: &str, n: usize, row: impl Fn(usize) -> Vec
     let config = KafkaDestinationConfig {
         payload: smeltr::plan::config::Payload::Record,
         compression: smeltr::io::settings::Compression::None,
-        acks: smeltr::io::settings::Acks::All,
+        delivery: smeltr::io::settings::KafkaDelivery::Acks(smeltr::io::settings::Acks::All),
         brokers: brokers.to_string(),
         default_topic: topic.to_string(),
         service: smeltr::io::settings::KafkaService::Kafka,
@@ -100,12 +99,12 @@ fn produce_with(brokers: &str, topic: &str, n: usize, row: impl Fn(usize) -> Vec
         stall_after: Duration::from_secs(30),
         buffer_bytes: 64 * 1024 * 1024,
     };
-    let mut dest = KafkaDestination::new(&destination, kafka_metrics(), &Default::default()).expect("producer");
+    let dest = KafkaDestination::new(&destination, kafka_metrics(), &Default::default(), None).expect("producer");
     let rows: Vec<OwnedRecord> = (0..n)
         .map(|i| OwnedRecord::from(&OutgoingRecord::new(&row(i))))
         .collect();
-    dest.send(0, Cow::Owned(rows)).expect("deliver");
-    dest.flush().expect("flush");
+    dest.send(0, &rows).expect("deliver");
+    crate::harness::fake::answered(&dest, 1).expect("acknowledged");
 }
 
 /// A pipeline that parses and does a little work, so this measures more
@@ -233,22 +232,26 @@ fn run_bundle(bundle: &str, rows: usize, max_rows: usize, gate: Option<&Gate>) -
     )
     .expect("consumer");
 
+    // Each destination behind an egress queue, as a worker deploys it; kept until the profile ends.
+    let metrics = MetricsHandle::new(Arc::new(Metrics::new()), "profile");
     let destinations = system
         .topology
         .destinations
         .iter()
-        .map(|d| DestinationTarget {
-            id: d.id,
-            name: d.name.clone(),
-            destination: smeltr::io::build_destination(
-                d,
-                smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "profile"),
-                &Default::default(),
-                None,
-            )
-            .expect("destination"),
-            on_reject: d.on_reject.clone(),
-            placement: d.kind.placement(),
+        .map(|d| {
+            let destination = smeltr::io::build_destination(d, metrics.clone(), &Default::default(), None);
+            let egress = Egress::start(
+                d.id,
+                &d.name,
+                destination.expect("destination"),
+                Duration::from_secs(30),
+                1 << 30,
+                metrics.clone(),
+            );
+            let mut target = Target::of(d.id, egress).answering(d.on_reject.clone());
+            target.name = d.name.clone();
+            target.placement = d.kind.placement();
+            target
         })
         .collect();
 

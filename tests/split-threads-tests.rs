@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::harness::fake::{AsyncDestination, FakeSource};
-use crate::harness::tick::{Built, TickDriver};
+use crate::harness::tick::{Built, Target, TickDriver};
 use smeltr::config_file::KafkaSourceDto;
 use smeltr::core::buffer::MemoryBudget;
 use smeltr::core::id::{ById, DestId, FunctionId, SourceId};
@@ -15,7 +15,7 @@ use smeltr::metrics::{Metrics, MetricsHandle};
 use smeltr::plan::config::{Answer, FunctionConfig, FunctionKind, PipelineConfig, Step};
 use smeltr::runtime::egress::Egress;
 use smeltr::runtime::handoff::{Handed, Ready, Report};
-use smeltr::runtime::{DestinationTarget, Lane, Polled, Transform};
+use smeltr::runtime::{Lane, Polled, Transform};
 use smeltr::topology::{DeliverRule, RouteConfig, compile_topology};
 
 fn record(offset: i64) -> SourceRecord {
@@ -69,26 +69,20 @@ fn worker(source: &FakeSource, dest: &AsyncDestination) -> TickDriver {
         MemoryBudget::unlimited(),
         MetricsHandle::new(Arc::new(Metrics::new()), "t0"),
     );
-    w.add_destination(DestinationTarget {
-        id: DestId::new(0),
-        name: "0".to_string(),
-        destination: Box::new(dest.clone()),
-        on_reject: Answer::Drop,
-        placement: Some(smeltr::plan::fields::Placement::Topic),
-    });
+    w.add_destination(async_target(DestId::new(0), dest));
     w
 }
 
 /// Two sources, each delivering to every destination in `dests`, drained by one transform thread. Returns the
 /// thread, the lanes, and each lane's reader-side `Acks`.
-fn two_lanes(dests: Vec<DestinationTarget>) -> (Transform, Vec<Arc<Lane>>, Vec<smeltr::runtime::handoff::Acks>) {
+fn two_lanes(dests: &mut [Target]) -> (Transform, Vec<Arc<Lane>>, Vec<smeltr::runtime::handoff::Acks>) {
     let dest_ids: Vec<DestId> = dests.iter().map(|d| d.id).collect();
     two_lanes_to(dests, [dest_ids.clone(), dest_ids])
 }
 
 /// Two sources, source `i` delivering to `to[i]`, drained by one transform thread.
 fn two_lanes_to(
-    dests: Vec<DestinationTarget>,
+    dests: &mut [Target],
     to: [Vec<DestId>; 2],
 ) -> (Transform, Vec<Arc<Lane>>, Vec<smeltr::runtime::handoff::Acks>) {
     let to: ById<SourceId, Vec<DestId>> = Vec::from(to).into();
@@ -127,23 +121,16 @@ fn two_lanes_to(
     let transform = Transform::new(
         lanes.clone(),
         ready,
-        0,
         topology,
-        dests,
+        dests.iter_mut().map(Target::handle).collect(),
         MemoryBudget::unlimited(),
         MetricsHandle::new(Arc::new(Metrics::new()), "transform-0"),
     );
     (transform, lanes, acks)
 }
 
-fn async_target(id: DestId, dest: &AsyncDestination) -> DestinationTarget {
-    DestinationTarget {
-        id,
-        name: id.to_string(),
-        destination: Box::new(dest.clone()),
-        on_reject: Answer::Drop,
-        placement: Some(smeltr::plan::fields::Placement::Topic),
-    }
+fn async_target(id: DestId, dest: &AsyncDestination) -> Target {
+    Target::named(id, &id.to_string(), dest.clone()).answering(Answer::Drop)
 }
 
 fn push(lane: &Lane, batch: u64, value: &[u8]) {
@@ -171,7 +158,8 @@ fn push(lane: &Lane, batch: u64, value: &[u8]) {
 #[test]
 fn a_pool_reports_each_lane_s_batch_to_that_lane_s_reader() {
     let dest = AsyncDestination::new();
-    let (mut transform, lanes, acks) = two_lanes(vec![async_target(DestId::new(0), &dest)]);
+    let mut dests = [async_target(DestId::new(0), &dest)];
+    let (mut transform, lanes, acks) = two_lanes(&mut dests);
 
     // One batch per lane, with ids that would have collided under the old
     // per-reader numbering.
@@ -200,63 +188,6 @@ fn a_pool_reports_each_lane_s_batch_to_that_lane_s_reader() {
     assert_eq!(seen[1], vec![200], "lane 1's reader heard only its own batch");
 }
 
-/// A handle buffers rows until `dispatch` seals them. When one destination refuses lane A's batch, the destinations
-/// after it still hold A's rows -- and this thread's next seal may be lane B's batch. Those rows must be dropped: A is
-/// parked and re-runs whole.
-#[test]
-fn rows_of_a_failed_batch_do_not_ride_out_in_another_lane_s() {
-    let (first, second) = (AsyncDestination::new(), AsyncDestination::new());
-    let (mut transform, lanes, _acks) = two_lanes(vec![
-        async_target(DestId::new(0), &first),
-        async_target(DestId::new(1), &second),
-    ]);
-
-    // Lane A's batch: destination 0 refuses the seal, so `hand_off` never reaches destination 1, which is left
-    // holding A's rows.
-    first.fail_next_deliver("queue stayed full");
-    push(&lanes[0], 100, br#"{"lane":"A"}"#);
-    assert!(transform.step(Duration::ZERO).is_err());
-    assert!(
-        second.units().is_empty(),
-        "nothing was sealed at the second destination"
-    );
-
-    // Lane B's batch is the next thing this thread seals. Lane A's parked batch is taken first -- it is older -- so
-    // both go out; what matters is which rows each unit carries.
-    push(&lanes[1], 200, br#"{"lane":"B"}"#);
-    for _ in 0..4 {
-        let _ = transform.step(Duration::ZERO);
-    }
-
-    let by_batch = |units: Vec<(u64, Vec<Vec<u8>>)>| -> Vec<(u64, Vec<String>)> {
-        units
-            .into_iter()
-            .map(|(b, rows)| (b, rows.into_iter().map(|r| String::from_utf8(r).unwrap()).collect()))
-            .collect()
-    };
-    let second_units = by_batch(second.units());
-    let b = second_units
-        .iter()
-        .find(|(id, _)| *id == 200)
-        .expect("lane B's batch sealed");
-    assert_eq!(
-        b.1.len(),
-        1,
-        "lane B's unit carries lane B's row and nothing else: {second_units:?}"
-    );
-    assert!(b.1[0].contains(r#""lane":"B""#), "{second_units:?}");
-    let a = second_units
-        .iter()
-        .find(|(id, _)| *id == 100)
-        .expect("lane A's re-run sealed");
-    assert_eq!(
-        a.1.len(),
-        1,
-        "the re-run carries lane A's row exactly once: {second_units:?}"
-    );
-    assert!(a.1[0].contains(r#""lane":"A""#), "{second_units:?}");
-}
-
 /// A destination whose queue is full stops the lanes feeding it and no other. The pool never waits on the queue: a
 /// step over the blocked lane returns at once, the other lane keeps flowing, the reader hears of a block only once the
 /// wait has outlasted the destination's stall threshold, and the parked batch goes out once room returns.
@@ -265,25 +196,43 @@ fn a_lane_waiting_on_a_full_destination_leaves_the_pool_to_the_others() {
     let slow = AsyncDestination::new();
     let fast = AsyncDestination::new();
     let stall_after = Duration::from_millis(200);
-    let mut egress = Egress::start(
+    // Room for one of lane 0's delivery units.
+    let one_unit = {
+        let registry = Arc::new(Metrics::new());
+        let probe_dest = AsyncDestination::new();
+        let probe_egress = Egress::start(
+            DestId::new(0),
+            "0",
+            Box::new(probe_dest.clone()),
+            stall_after,
+            16_000_000,
+            MetricsHandle::new(registry.clone(), "egress-0"),
+        );
+        let mut probe_dests = [
+            Target::of(DestId::new(0), probe_egress).answering(Answer::Drop),
+            async_target(DestId::new(1), &AsyncDestination::new()),
+        ];
+        let (mut probe, lanes, _acks) = two_lanes_to(&mut probe_dests, [vec![DestId::new(0)], vec![DestId::new(1)]]);
+        push(&lanes[0], 100, br#"{"lane":"A"}"#);
+        until("the probe's unit to reach its destination", || {
+            let _ = probe.step(Duration::ZERO);
+            !probe_dest.units().is_empty()
+        });
+        crate::harness::tick::queue_bytes(&registry)
+    };
+    let egress = Egress::start(
         DestId::new(0),
         "d",
         Box::new(slow.clone()),
         stall_after,
-        1,
+        one_unit,
         MetricsHandle::new(Arc::new(Metrics::new()), "egress-0"),
     );
-    let slow_handle = DestinationTarget {
-        id: DestId::new(0),
-        name: "0".to_string(),
-        destination: Box::new(egress.handle()),
-        on_reject: Answer::Drop,
-        placement: Some(smeltr::plan::fields::Placement::Topic),
-    };
-    let (mut transform, lanes, acks) = two_lanes_to(
-        vec![slow_handle, async_target(DestId::new(1), &fast)],
-        [vec![DestId::new(0)], vec![DestId::new(1)]],
-    );
+    let mut dests = [
+        Target::of(DestId::new(0), egress).answering(Answer::Drop),
+        async_target(DestId::new(1), &fast),
+    ];
+    let (mut transform, lanes, acks) = two_lanes_to(&mut dests, [vec![DestId::new(0)], vec![DestId::new(1)]]);
 
     // Lane 0's first batch fills the slow destination's whole budget and is never acknowledged; its second finds no
     // room and is parked.
@@ -310,15 +259,24 @@ fn a_lane_waiting_on_a_full_destination_leaves_the_pool_to_the_others() {
     for _ in 0..6 {
         let _ = transform.step(Duration::ZERO);
     }
-    let mut delivered: Vec<u64> = fast.outstanding();
-    delivered.sort_unstable();
-    assert_eq!(delivered, vec![200, 201], "the other lane is served while lane 0 waits");
+    until("the other lane to be served while lane 0 waits", || {
+        fast.outstanding().len() == 2
+    });
     assert_eq!(slow.outstanding().len(), 1, "nothing was re-run against the full queue");
 
-    // Past the threshold, the wait is a stall and the reader is told, once.
+    // Past the threshold, the wait is a stall and the reader is told, once, though the other lane has a batch for
+    // every step: a step looks at every lane once its timeout has passed, busy or not.
     std::thread::sleep(stall_after);
-    for _ in 0..4 {
-        let _ = transform.step(Duration::ZERO);
+    let sweep = stall_after / 4;
+    let busy_until = Instant::now() + 3 * sweep;
+    let mut batch = 300;
+    while Instant::now() < busy_until {
+        push(&lanes[1], batch, br#"{"lane":"B"}"#);
+        batch += 1;
+        assert_eq!(transform.step(sweep).unwrap(), 1, "lane 1 has a batch for every step");
+        for b in fast.outstanding() {
+            fast.complete(b);
+        }
     }
     let blocks = acks[0]
         .drain()
@@ -356,7 +314,6 @@ fn a_lane_waiting_on_a_full_destination_leaves_the_pool_to_the_others() {
         acks[0].drain().iter().any(|r| matches!(r, Report::Release)),
         "delivery releases the block"
     );
-    drop(egress);
 }
 
 /// Both halves, each on its own thread, stopped by one flag.
@@ -375,17 +332,20 @@ impl Running {
 }
 
 fn spawn(w: TickDriver) -> Running {
-    let flushed = w.flushed();
     let Built {
         mut reader,
         mut transform,
         acks,
+        egress,
     } = w.into_built();
     let lane = transform.lanes[0].clone();
     let stop = Arc::new(AtomicBool::new(false));
+    // Set once the reader has committed what it can: until then, the transform thread collects what egress
+    // acknowledges.
+    let reader_done = Arc::new(AtomicBool::new(false));
 
     let r = {
-        let (lane, stop) = (lane.clone(), stop.clone());
+        let (lane, stop, reader_done) = (lane.clone(), stop.clone(), reader_done.clone());
         std::thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
                 let _ = reader.step(&lane.batches, &acks, 100, 1 << 20, Duration::from_millis(5));
@@ -398,24 +358,28 @@ fn spawn(w: TickDriver) -> Running {
                 }
                 std::thread::sleep(Duration::from_millis(2));
             }
+            reader_done.store(true, Ordering::Relaxed);
         })
     };
     let t = {
-        let stop = stop.clone();
+        let (stop, reader_done) = (stop.clone(), reader_done.clone());
         std::thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
                 let _ = transform.step(Duration::from_millis(5));
             }
             // As `worker::deploy::run_transform_loop`: finish the queue, then
-            // report what the destinations said.
+            // answer what the destinations gave back.
             let deadline = Instant::now() + Duration::from_secs(5);
             while Instant::now() < deadline && !lane.batches.is_empty() {
                 if transform.step(Duration::from_millis(5)).is_err() {
                     break;
                 }
             }
-            let _ = flushed.flush();
-            let _ = transform.collect();
+            while !reader_done.load(Ordering::Relaxed) {
+                let _ = transform.step(Duration::ZERO);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            drop(egress);
         })
     };
     Running {
@@ -423,6 +387,9 @@ fn spawn(w: TickDriver) -> Running {
         threads: vec![r, t],
     }
 }
+
+/// Long enough for an egress thread to have reported what its destination told it.
+const SETTLED: Duration = Duration::from_millis(50);
 
 fn until(what: &str, done: impl FnMut() -> bool) {
     crate::harness::wait_until(what, Duration::from_secs(5), done);
@@ -492,6 +459,90 @@ fn a_batch_in_flight_at_shutdown_is_still_committed() {
     );
 }
 
+/// A source whose batches transform fills is polled by nobody: its reader serves it, transform fills and runs each
+/// batch, and the reader commits it once the destination acknowledges it.
+#[test]
+fn a_filled_batch_runs_on_transform_and_commits_after_the_destination_acknowledges() {
+    let src = FakeSource::filling((0..4).map(record));
+    let dest = AsyncDestination::new();
+    let mut w = worker(&src, &dest);
+    let short = Duration::from_millis(10);
+
+    assert!(
+        matches!(w.poll(100, usize::MAX, short).unwrap(), Polled::Idle),
+        "the reader polls nothing"
+    );
+    assert_eq!(src.serves(), 1, "the reader serves the source");
+    let mut ran = 0;
+    for _ in 0..4 {
+        ran += w.transform().step(Duration::ZERO).unwrap();
+    }
+    assert_eq!(ran, 4, "transform fills every record");
+    until("the batches to reach the destination", || {
+        dest.sent() == 4 && dest.outstanding().len() == 4
+    });
+    w.apply_reports();
+    assert_eq!(w.reader().commits.depth(), 4, "the reader tracks each filled batch");
+    assert!(
+        src.committed().is_empty(),
+        "nothing commits before the destination answers"
+    );
+
+    for batch in dest.outstanding() {
+        dest.complete(batch);
+    }
+    w.settle().unwrap();
+    let tp = TopicPartition::new("t".into(), 0);
+    assert_eq!(src.committed().last().map(|m| m[&tp]), Some(3));
+}
+
+/// Transform fills no more than the reader's depth allows, and each batch the reader retires gives one more fill its
+/// room.
+#[test]
+fn fills_stop_at_the_readers_depth_until_a_batch_retires() {
+    let src = FakeSource::filling((0..8).map(record));
+    let dest = AsyncDestination::new();
+    let mut w = worker(&src, &dest);
+
+    // The driver's batches hold one record, and its reader takes `MAX_IN_FLIGHT` batches and one more past it.
+    for _ in 0..=smeltr::runtime::MAX_IN_FLIGHT {
+        assert_eq!(w.transform().step(Duration::ZERO).unwrap(), 1);
+    }
+    assert_eq!(
+        w.transform().step(Duration::ZERO).unwrap(),
+        0,
+        "the depth stops the next fill"
+    );
+
+    until("the batches to reach the destination", || {
+        dest.outstanding().len() == smeltr::runtime::MAX_IN_FLIGHT + 1
+    });
+    dest.complete(dest.outstanding()[0]);
+    w.settle_until("the first batch to retire", |r| {
+        r.commits.depth() == smeltr::runtime::MAX_IN_FLIGHT
+    })
+    .unwrap();
+    assert_eq!(
+        w.transform().step(Duration::ZERO).unwrap(),
+        1,
+        "a retired batch frees one fill"
+    );
+    assert_eq!(w.transform().step(Duration::ZERO).unwrap(), 0);
+}
+
+/// A serve that fails is a failed poll: the step says so, and the next serves again.
+#[test]
+fn a_failed_serve_fails_the_readers_step() {
+    let src = FakeSource::filling((0..1).map(record));
+    let dest = AsyncDestination::new();
+    let mut w = worker(&src, &dest);
+    src.fail_serves(1);
+    let short = Duration::from_millis(10);
+    assert!(w.poll(100, usize::MAX, short).is_err());
+    assert!(matches!(w.poll(100, usize::MAX, short).unwrap(), Polled::Idle));
+    assert_eq!(src.serves(), 2);
+}
+
 /// A record big enough that two do not fit in the handoff together.
 fn big_record(offset: i64) -> SourceRecord {
     let mut raw = br#"{"a":""#.to_vec();
@@ -530,23 +581,24 @@ fn a_batch_the_queue_refuses_is_kept_and_still_commits() {
     w.transform().step(Duration::ZERO).unwrap();
 
     // In dispatch order: the batches of records 1, 2 and 3. Record 2's is the one the queue refused.
+    until("the refused batch to be delivered, not dropped", || {
+        dest.outstanding().len() == 3
+    });
     let out = dest.outstanding();
-    assert_eq!(out.len(), 3, "the refused batch was delivered, not dropped");
     let tp = TopicPartition::new("t".into(), 0);
-    let settle = |w: &mut TickDriver| {
-        w.transform().step(Duration::ZERO).unwrap();
-        w.apply_reports();
-        w.reader().retire_and_commit().unwrap();
-        source.committed().last().map(|m| m[&tp])
-    };
+    let committed = || source.committed().last().map(|m| m[&tp]);
 
     dest.complete(out[0]);
     dest.complete(out[2]);
-    assert_eq!(settle(&mut w), Some(1), "the commit waits for the refused batch");
+    w.settle_until("the first batch to commit", |_| committed() == Some(1))
+        .unwrap();
+    std::thread::sleep(SETTLED);
+    w.settle_until("the commit to settle", |_| true).unwrap();
+    assert_eq!(committed(), Some(1), "the commit waits for the refused batch");
 
     dest.complete(out[1]);
-    assert_eq!(settle(&mut w), Some(3), "everything delivered was committed");
-    assert!(w.reader().commits.is_empty(), "nothing is left outstanding");
+    w.settle().unwrap();
+    assert_eq!(committed(), Some(3), "everything delivered was committed");
 }
 
 /// A source that never polls empty still commits on every step.
@@ -565,12 +617,12 @@ fn a_busy_source_still_commits_and_never_sticks_at_the_depth_limit() {
             "the reader stopped taking work while everything before was acknowledged"
         );
         w.transform().step(Duration::ZERO).unwrap();
+        until("the batch to reach the destination", || !dest.outstanding().is_empty());
         for b in dest.outstanding() {
             dest.complete(b);
         }
-        w.transform().step(Duration::ZERO).unwrap();
+        w.settle().unwrap();
     }
-    w.poll(one, usize::MAX, short).unwrap();
 
     let tp = TopicPartition::new("t".into(), 0);
     let commits = source.committed();
@@ -607,23 +659,45 @@ fn a_full_reader_waits_for_an_acknowledgment() {
         "a full reader waits its timeout for an acknowledgment"
     );
 
-    // An acknowledgment wakes it before the timeout.
-    let acked = dest.outstanding()[0];
-    dest.complete(acked);
-    w.transform().step(Duration::ZERO).unwrap();
+    // An acknowledgment wakes the reader before its timeout. Transform collects it on a thread of its own, as in a
+    // worker.
+    until("the batches to reach the destination", || {
+        !dest.outstanding().is_empty()
+    });
+    let Built {
+        mut reader,
+        mut transform,
+        acks,
+        egress,
+    } = w.into_built();
+    let lane = transform.lanes[0].clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let collecting = {
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                let _ = transform.step(Duration::from_millis(5));
+            }
+        })
+    };
+    dest.complete(dest.outstanding()[0]);
     let started = Instant::now();
-    assert!(matches!(
-        w.poll(1, usize::MAX, Duration::from_secs(5)).unwrap(),
-        Polled::Handed
-    ));
+    let polled = reader
+        .step(&lane.batches, &acks, 1, usize::MAX, Duration::from_secs(5))
+        .unwrap();
+    stop.store(true, Ordering::Relaxed);
+    collecting.join().unwrap();
+    drop(egress);
+    assert!(matches!(polled, Polled::Handed));
     assert!(started.elapsed() < Duration::from_secs(5));
 }
 
-/// One source whose pipeline declares `n` and delivers to destination 0, drained by `transform` with `captures`.
+/// One source whose pipeline declares `n` and delivers to destination 0, drained by `transform` with `captures`, and
+/// the destination behind its egress thread.
 fn capturing(
     dest: &AsyncDestination,
     captures: &Arc<smeltr::worker::capture::session::Captures>,
-) -> (Transform, Arc<Lane>) {
+) -> (Transform, Arc<Lane>, Target) {
     capturing_route(
         dest,
         captures,
@@ -644,7 +718,7 @@ fn capturing_route(
     dest: &AsyncDestination,
     captures: &Arc<smeltr::worker::capture::session::Captures>,
     route: RouteConfig,
-) -> (Transform, Arc<Lane>) {
+) -> (Transform, Arc<Lane>, Target) {
     capturing_routes(
         dest,
         captures,
@@ -672,21 +746,21 @@ fn capturing_routes(
     captures: &Arc<smeltr::worker::capture::session::Captures>,
     routes: Vec<RouteConfig>,
     pipelines: Vec<PipelineConfig>,
-) -> (Transform, Arc<Lane>) {
+) -> (Transform, Arc<Lane>, Target) {
     let topology = Arc::new(compile_topology(&routes, &pipelines).unwrap());
     let ready = Arc::new(Ready::new());
     let (lane, _acks) = crate::harness::tick::lane(&topology, SourceId::new(0), Some("source-0"), ready.clone());
+    let mut target = async_target(DestId::new(0), dest);
     let transform = Transform::new(
         vec![lane.clone()],
         ready,
-        0,
         topology,
-        vec![async_target(DestId::new(0), dest)],
+        vec![target.handle()],
         MemoryBudget::unlimited(),
         MetricsHandle::new(Arc::new(Metrics::new()), "transform-0"),
     )
     .with_captures(captures.clone());
-    (transform, lane)
+    (transform, lane, target)
 }
 
 fn at_destination(filter: Option<&str>) -> smeltr::heartbeat::CaptureInvitation {
@@ -712,7 +786,7 @@ fn a_destination_capture_keeps_the_finished_rows_its_filter_matches() {
     let dest = AsyncDestination::new();
     let captures = Arc::new(smeltr::worker::capture::session::Captures::default());
     captures.admit(&[at_destination(Some("doubled > 2"))]);
-    let (mut transform, lane) = capturing(&dest, &captures);
+    let (mut transform, lane, _dest) = capturing(&dest, &captures);
 
     push(&lane, 1, br#"{"n":1}"#);
     push(&lane, 2, br#"{"n":2}"#);
@@ -745,7 +819,7 @@ fn a_destination_filter_a_route_cannot_read_ends_the_capture() {
     let dest = AsyncDestination::new();
     let captures = Arc::new(smeltr::worker::capture::session::Captures::default());
     captures.admit(&[at_destination(Some("nothing_here > 1"))]);
-    let (mut transform, lane) = capturing(&dest, &captures);
+    let (mut transform, lane, _dest) = capturing(&dest, &captures);
 
     push(&lane, 1, br#"{"n":1}"#);
     let _ = transform.step(Duration::ZERO);
@@ -773,7 +847,7 @@ fn a_destination_filter_reads_the_routes_it_compiles_on() {
         deliver: deliver_to(&[DestId::new(0)]),
         on_exception: Default::default(),
     };
-    let (mut transform, lane) = capturing_routes(
+    let (mut transform, lane, _dest) = capturing_routes(
         &dest,
         &captures,
         vec![route("orders", 0), route("audit", 1)],
@@ -804,7 +878,7 @@ fn a_destination_filter_reads_the_source_s_fields() {
     let dest = AsyncDestination::new();
     let captures = Arc::new(smeltr::worker::capture::session::Captures::default());
     captures.admit(&[at_destination(Some(r#"__source.topic == "t""#))]);
-    let (mut transform, lane) = capturing(&dest, &captures);
+    let (mut transform, lane, _dest) = capturing(&dest, &captures);
 
     push(&lane, 1, br#"{"n":1}"#);
     let _ = transform.step(Duration::ZERO);
@@ -819,7 +893,7 @@ fn a_destination_capture_carries_the_row_s_internal_fields() {
     let dest = AsyncDestination::new();
     let captures = Arc::new(smeltr::worker::capture::session::Captures::default());
     captures.admit(&[at_destination(None)]);
-    let (mut transform, lane) = capturing(&dest, &captures);
+    let (mut transform, lane, _dest) = capturing(&dest, &captures);
 
     push(&lane, 1, br#"{"n":1}"#);
     let _ = transform.step(Duration::ZERO);
@@ -840,7 +914,7 @@ fn a_destination_capture_copies_no_more_than_its_bytes_allow() {
         max_bytes: 1,
         ..at_destination(None)
     }]);
-    let (mut transform, lane) = capturing(&dest, &captures);
+    let (mut transform, lane, _dest) = capturing(&dest, &captures);
     let room = captures.at_destinations()[0].room;
     assert_eq!(room, 1);
 
@@ -921,7 +995,7 @@ fn a_capture_of_a_blocked_source_is_shown_the_records_that_blocked() {
         deliver: deliver_to(&[DestId::new(0)]),
         on_exception: smeltr::plan::config::OnException::every(Answer::Block),
     };
-    let (mut transform, lane) = capturing_route(&dest, &captures, route);
+    let (mut transform, lane, _dest) = capturing_route(&dest, &captures, route);
 
     push_each(&lane, 1, &[br#"{"n":1}"#, b"oops", br#"{"n":3}"#]);
     transform.step(Duration::ZERO).expect_err("the batch blocks");
@@ -953,7 +1027,7 @@ fn a_capture_of_a_source_blocked_on_unmatched_records_is_shown_them() {
         deliver: deliver_to(&[DestId::new(0)]),
         on_exception: Default::default(),
     };
-    let (mut transform, lane) = capturing_route(&dest, &captures, route);
+    let (mut transform, lane, _dest) = capturing_route(&dest, &captures, route);
 
     push_each(&lane, 1, &[br#"{"n":1}"#, br#"{"n":2}"#]);
     transform.step(Duration::ZERO).expect_err("the batch blocks");

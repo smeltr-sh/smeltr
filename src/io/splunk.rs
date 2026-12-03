@@ -100,18 +100,15 @@ pub(crate) fn open(
     let config = super::http::agent_config(d.tls.as_ref(), secrets)?;
     // One transport per sender, as Elasticsearch's, and each with its own channel: Splunk tracks
     // acknowledgements per channel.
-    let make = || transport(c, &token, &config);
+    let made = c.clone();
+    let make = move || transport(&made, &token, &config);
     Ok(Box::new(
         super::http::HttpDestinationBuilder::new(Hec::new(c))
             .with_subject(&d.name)
             .with_metrics(metrics, d.id)
             .with_max_request_bytes(c.max_request_bytes)
             .with_stall_after(d.stall_after)
-            .with_senders_from(
-                make,
-                crate::io::settings::max_in_flight(d.buffer_bytes, c.max_request_bytes),
-                c.in_flight,
-            ),
+            .with_senders_from(make, c.in_flight),
     ))
 }
 
@@ -431,6 +428,12 @@ impl Protocol for Hec {
     /// An envelope, or on the raw endpoint a line, without its newline.
     type Item = Vec<u8>;
 
+    const COPIES: usize = 2;
+
+    fn item_heap(&self, item: &Vec<u8>) -> usize {
+        crate::core::buffer::allocated(item.capacity())
+    }
+
     fn name(&self) -> &'static str {
         "splunk"
     }
@@ -440,7 +443,7 @@ impl Protocol for Hec {
     }
 
     /// On the event endpoint, the envelope; the placement is the index. On the raw endpoint, the document.
-    fn admit(&self, row: &OwnedRecord) -> Result<Vec<u8>, String> {
+    fn item(&self, row: &OwnedRecord) -> Result<Vec<u8>, String> {
         if self.endpoint == Endpoint::Raw {
             // The raw endpoint's index is the request's, so a row naming another would land where it did not ask.
             if let Some(own) = &row.placement

@@ -60,6 +60,12 @@ pub struct IcebergDestinationDto {
     /// Seconds files stay open before they are committed and their batches acknowledged.
     #[serde(default, skip_serializing_if = "FileInterval::is_default")]
     pub(crate) file_interval_secs: FileInterval,
+    /// What the table holds of an object's other keys. Absent is `"column"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    other_keys: Option<OtherKeysDto>,
+    /// The column `"column"` writes the other keys in. Absent is `rest`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    other_keys_column: Option<String>,
     #[serde(flatten, default)]
     unknown: NoUnknownKeys,
 }
@@ -90,6 +96,8 @@ impl DestinationSpec for IcebergDestinationDto {
             buffer_bytes,
             stall_after_secs,
             file_interval_secs,
+            other_keys,
+            other_keys_column,
         } = self;
         let id = d.id.as_str();
         check_compression_level(id, *compression, *compression_level, Compressor::Parquet, errors);
@@ -212,6 +220,7 @@ impl DestinationSpec for IcebergDestinationDto {
             access.check(&what, errors);
         }
         check_file_interval(*file_interval_secs, &what, "committed", errors);
+        check_other_keys(id, true, *other_keys, other_keys_column, errors);
     }
 
     fn to_kind(&self) -> DestinationKind {
@@ -237,6 +246,8 @@ impl DestinationSpec for IcebergDestinationDto {
             buffer_bytes: _,
             stall_after_secs: _,
             file_interval_secs,
+            other_keys,
+            other_keys_column,
         } = self;
         DestinationKind::Iceberg(IcebergDestinationConfig {
             catalog: catalog.trim().to_string(),
@@ -268,6 +279,7 @@ impl DestinationSpec for IcebergDestinationDto {
             in_flight: in_flight.0,
             max_object_bytes: max_object_bytes.0,
             file_interval: std::time::Duration::from_secs(file_interval_secs.0),
+            other_keys: to_other_keys(*other_keys, other_keys_column),
         })
     }
 

@@ -602,7 +602,7 @@ pub fn run_runtime_child() -> ! {
 
     while !stopping.load(Ordering::Relaxed) && !SIGNALED.load(Ordering::Relaxed) {
         deployment.relog_memory_warning();
-        deployment.note_pools();
+        deployment.note_banks();
         let mut locked = out.lock();
         let pending = collect_report(&facts, registry, held);
         let owed = Pending {
@@ -1726,7 +1726,7 @@ mod tests {
             })
         });
         assert!(obey(read.into_iter().next().unwrap(), &runtime));
-        crate::io::Source::poll_batch(&mut source, 1, 1, Duration::from_millis(1)).expect("a poll");
+        crate::io::Source::poll_batch(&mut source, 1, 1, 1, Duration::from_millis(1)).expect("a poll");
         assert_eq!(opened.load(Ordering::Relaxed), 1, "a granted source was not opened");
     }
 

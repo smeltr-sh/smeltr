@@ -8,7 +8,9 @@ use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
     Api, ApiSourceConfig, HttpApiConfig, ListStart, OktaLogsConfig, OktaSignIn, SecretRef, Since, SourceKind,
 };
-use smeltr::io::{CommitMap, Source, TopicPartition, build_source};
+use smeltr::io::{Source, build_source};
+
+use crate::harness::fake;
 
 /// A service on a socket that answers each request with the next of `answers`, a status line ending in CRLF with any
 /// headers after it, and a body. Gives back each request's head, lowercased.
@@ -72,7 +74,14 @@ fn source(url: String, follow_links: bool) -> Box<dyn Source> {
     secrets.set_stored([("api".to_string(), 1, "k3y".to_string())]);
     let registry = std::sync::Arc::new(smeltr::metrics::Metrics::new());
     let subjects = std::sync::Arc::new(smeltr::metrics::Subjects::default());
-    build_source(&crate::harness::source(kind), &registry, &subjects, &secrets, None).expect("opens")
+    build_source(
+        &crate::harness::source(kind),
+        &registry,
+        &subjects,
+        &secrets,
+        &smeltr::memory_bank::MemoryBank::new(0),
+    )
+    .expect("opens")
 }
 
 /// The headers and the credential go on every request; a poll follows the next link, and its records carry the page
@@ -87,9 +96,9 @@ fn a_poll_asks_with_the_credential_follows_the_next_link_and_moves_on_delivery()
         ("200 OK\r\n", r#"{"data":[{"n":3}]}"#.to_string()),
     ]);
     let mut s = source(url.clone(), true);
-    let mut records = Vec::new();
+    let mut records = fake::Batches::default();
     while records.len() < 2 {
-        records.extend(s.poll_batch(100, 1 << 20, Duration::from_millis(200)).unwrap());
+        records.extend(fake::poll(s.as_mut(), 100, 1 << 20, Duration::from_millis(200)).unwrap());
     }
     // Each answer is one payload, which a pipeline unrolls.
     let raw: Vec<&[u8]> = records.iter().map(|r| r.bytes().unwrap()).collect();
@@ -109,17 +118,7 @@ fn a_poll_asks_with_the_credential_follows_the_next_link_and_moves_on_delivery()
     }
 
     assert_eq!(s.take_progress(), None);
-    let mut done = CommitMap::new();
-    for r in &records {
-        done.insert(
-            TopicPartition {
-                topic: r.topic.clone(),
-                partition: r.partition,
-            },
-            r.offset,
-        );
-    }
-    s.commit(&done).unwrap();
+    s.commit(&records.ids).unwrap();
     let cursor = s.take_progress().and_then(|p| p.cursor).expect("progress");
     assert!(cursor.ends_with('Z') && cursor.len() == 24, "{cursor}");
 }
@@ -130,7 +129,7 @@ fn a_refusing_api_is_shown() {
     let (url, served) = service(vec![("401 Unauthorized\r\n", "invalid key".to_string())]);
     let mut s = source(url, false);
     assert!(
-        s.poll_batch(100, 1 << 20, Duration::from_millis(200))
+        fake::poll(s.as_mut(), 100, 1 << 20, Duration::from_millis(200))
             .unwrap()
             .is_empty()
     );
@@ -148,7 +147,7 @@ fn a_redirect_is_not_followed() {
     )]);
     let mut s = source(url, false);
     assert!(
-        s.poll_batch(100, 1 << 20, Duration::from_millis(200))
+        fake::poll(s.as_mut(), 100, 1 << 20, Duration::from_millis(200))
             .unwrap()
             .is_empty()
     );
@@ -173,7 +172,14 @@ fn okta(org: String) -> Box<dyn Source> {
     secrets.set_stored([("okta".to_string(), 1, "00tok".to_string())]);
     let registry = std::sync::Arc::new(smeltr::metrics::Metrics::new());
     let subjects = std::sync::Arc::new(smeltr::metrics::Subjects::default());
-    build_source(&crate::harness::source(kind), &registry, &subjects, &secrets, None).expect("opens")
+    build_source(
+        &crate::harness::source(kind),
+        &registry,
+        &subjects,
+        &secrets,
+        &smeltr::memory_bank::MemoryBank::new(0),
+    )
+    .expect("opens")
 }
 
 /// Okta is asked in its own order with the token, its next links are followed until a page holds nothing new, and
@@ -192,11 +198,11 @@ fn okta_is_read_in_order_to_a_page_of_nothing_new_and_resumes_at_its_next_link()
     ]);
     let mut s = okta(url.clone());
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
-    let mut records = Vec::new();
+    let mut records = fake::Batches::default();
     while !served.is_finished() && std::time::Instant::now() < deadline {
-        records.extend(s.poll_batch(100, 1 << 20, Duration::from_millis(200)).unwrap());
+        records.extend(fake::poll(s.as_mut(), 100, 1 << 20, Duration::from_millis(200)).unwrap());
     }
-    records.extend(s.poll_batch(100, 1 << 20, Duration::from_millis(200)).unwrap());
+    records.extend(fake::poll(s.as_mut(), 100, 1 << 20, Duration::from_millis(200)).unwrap());
     // The first page is one payload; the page of nothing new gives none.
     assert_eq!(records.len(), 1);
     let heads = served.join().unwrap();
@@ -210,17 +216,7 @@ fn okta_is_read_in_order_to_a_page_of_nothing_new_and_resumes_at_its_next_link()
         assert!(head.contains("authorization: ssws 00tok\r\n"), "{head}");
     }
 
-    let mut done = CommitMap::new();
-    for r in &records {
-        done.insert(
-            TopicPartition {
-                topic: r.topic.clone(),
-                partition: r.partition,
-            },
-            r.offset,
-        );
-    }
-    s.commit(&done).unwrap();
+    s.commit(&records.ids).unwrap();
     assert_eq!(
         s.take_progress().and_then(|p| p.cursor),
         Some(format!("{url}/api/v1/logs?after=a2&sortOrder=ASCENDING&limit=1000"))
@@ -242,7 +238,7 @@ fn okta_waits_out_its_rate_limit() {
     let mut s = okta(url);
     for _ in 0..3 {
         assert!(
-            s.poll_batch(100, 1 << 20, Duration::from_millis(200))
+            fake::poll(s.as_mut(), 100, 1 << 20, Duration::from_millis(200))
                 .unwrap()
                 .is_empty()
         );
@@ -511,16 +507,23 @@ fn an_okta_service_app_signs_in_with_dpop_and_replaces_a_refused_token() {
     secrets.set_stored([("okta-key".to_string(), 1, pem)]);
     let registry = std::sync::Arc::new(smeltr::metrics::Metrics::new());
     let subjects = std::sync::Arc::new(smeltr::metrics::Subjects::default());
-    let mut s = build_source(&crate::harness::source(kind), &registry, &subjects, &secrets, None).expect("opens");
+    let mut s = build_source(
+        &crate::harness::source(kind),
+        &registry,
+        &subjects,
+        &secrets,
+        &smeltr::memory_bank::MemoryBank::new(0),
+    )
+    .expect("opens");
 
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     let mut records = Vec::new();
     while !served.is_finished() && std::time::Instant::now() < deadline {
-        records.extend(s.poll_batch(100, 1 << 20, Duration::from_millis(200)).unwrap());
+        records.extend(fake::poll(s.as_mut(), 100, 1 << 20, Duration::from_millis(200)).unwrap());
     }
     // A failed check in the fake org fails here, with its message.
     served.join().unwrap();
-    records.extend(s.poll_batch(100, 1 << 20, Duration::from_millis(200)).unwrap());
+    records.extend(fake::poll(s.as_mut(), 100, 1 << 20, Duration::from_millis(200)).unwrap());
     assert_eq!(records.len(), 1);
     assert_eq!(s.connection_error(), None);
 }
@@ -534,7 +537,7 @@ fn okta_refusing_the_caller_names_the_role_it_needs() {
             .to_string(),
     )]);
     let mut s = okta(url);
-    s.poll_batch(100, 1 << 20, Duration::from_millis(200)).unwrap();
+    fake::poll(s.as_mut(), 100, 1 << 20, Duration::from_millis(200)).unwrap();
     served.join().unwrap();
     let error = s.connection_error().unwrap();
     assert!(error.contains("Read-only Administrator"), "{error}");
@@ -570,8 +573,15 @@ fn a_refused_service_app_says_what_to_check_of_its_keys() {
     secrets.set_stored([("okta-key".to_string(), 1, pem)]);
     let registry = std::sync::Arc::new(smeltr::metrics::Metrics::new());
     let subjects = std::sync::Arc::new(smeltr::metrics::Subjects::default());
-    let mut s = build_source(&crate::harness::source(kind), &registry, &subjects, &secrets, None).expect("opens");
-    s.poll_batch(100, 1 << 20, Duration::from_millis(200)).unwrap();
+    let mut s = build_source(
+        &crate::harness::source(kind),
+        &registry,
+        &subjects,
+        &secrets,
+        &smeltr::memory_bank::MemoryBank::new(0),
+    )
+    .expect("opens");
+    fake::poll(s.as_mut(), 100, 1 << 20, Duration::from_millis(200)).unwrap();
     served.join().unwrap();
     let error = s.connection_error().unwrap();
     assert!(
@@ -607,7 +617,14 @@ fn signed_in(
     secrets.set_stored(std::iter::once(secret).chain(pem.map(|pem| ("app-key".to_string(), 1, pem))));
     let registry = std::sync::Arc::new(smeltr::metrics::Metrics::new());
     let subjects = std::sync::Arc::new(smeltr::metrics::Subjects::default());
-    build_source(&crate::harness::source(kind), &registry, &subjects, &secrets, None).expect("opens")
+    build_source(
+        &crate::harness::source(kind),
+        &registry,
+        &subjects,
+        &secrets,
+        &smeltr::memory_bank::MemoryBank::new(0),
+    )
+    .expect("opens")
 }
 
 fn app_secret() -> smeltr::io::settings::AppProof {
@@ -622,7 +639,7 @@ fn drain(s: &mut Box<dyn Source>, served: std::thread::JoinHandle<()>) -> Vec<sm
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     let mut records = Vec::new();
     while !served.is_finished() && std::time::Instant::now() < deadline {
-        records.extend(s.poll_batch(100, 1 << 20, Duration::from_millis(200)).unwrap());
+        records.extend(fake::poll(s.as_mut(), 100, 1 << 20, Duration::from_millis(200)).unwrap());
     }
     // A failed check in the fake service fails here, with its message.
     served.join().unwrap();
@@ -753,7 +770,7 @@ fn a_new_token_refused_is_shown_and_the_next_poll_signs_in_again() {
         None,
         Duration::from_millis(10),
     );
-    s.poll_batch(100, 1 << 20, Duration::from_millis(200)).unwrap();
+    fake::poll(s.as_mut(), 100, 1 << 20, Duration::from_millis(200)).unwrap();
     let error = s.connection_error().expect("an error");
     assert!(error.contains("(401): no"), "{error}");
     drain(&mut s, served);

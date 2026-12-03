@@ -5,11 +5,11 @@ use smeltr::core::id::DestId;
 use std::time::Duration;
 
 use crate::harness::fake::{AsyncDestination, FakeDestination};
-use smeltr::io::{BatchId, Destination, Dispatched, OutgoingRecord, OwnedRecord, SalvageTarget};
-use smeltr::metrics::{Metrics, MetricsHandle};
-use smeltr::runtime::egress::Egress;
-use smeltr::runtime::handoff::Ready;
-use std::borrow::Cow;
+use smeltr::io::{BatchCompletion, BatchId, Destination, IoError, OutgoingRecord, OwnedRecord, SalvageTarget};
+use smeltr::memory_bank::MemoryBank;
+use smeltr::metrics::{MetricValue, Metrics, MetricsHandle};
+use smeltr::runtime::egress::{Egress, EgressHandle};
+use smeltr::runtime::handoff::{Acks, BlockCause, Ready, Report, Reports, Returned};
 use std::sync::Arc;
 
 /// The queue budget these tests run under: what a destination's `bufferBytes` would state.
@@ -26,19 +26,117 @@ fn timeout() -> Duration {
 /// Long enough for the egress thread to have acted on what it was handed.
 const SETTLED: Duration = Duration::from_millis(50);
 
-/// Hand `rows` to `h` as `batch`, in one call, as a transform thread does.
-fn hand(h: &mut dyn Destination, batch: u64, rows: &[OutgoingRecord<'_>]) -> Dispatched {
+/// One lane's handle onto an egress thread: what a transform thread hands it, and what comes back to the lane, as
+/// completions and blocks for held refusals.
+struct Handle {
+    egress: EgressHandle,
+    reports: Reports,
+    acks: Acks,
+    /// Why egress blocked the source for rows it refused and keeps, taken off the lane while looking for completions,
+    /// for `take_held`.
+    held: Vec<String>,
+    /// Completions taken off the lane while looking for held refusals, for `poll_completions`.
+    done: Vec<BatchCompletion>,
+}
+
+impl Handle {
+    fn of(egress: &Egress) -> Handle {
+        let (reports, acks) =
+            smeltr::runtime::handoff::reports(smeltr::core::id::SourceId::new(0), Arc::new(Ready::new()).lane());
+        Handle {
+            egress: egress.handle(),
+            reports,
+            acks,
+            held: Vec::new(),
+            done: Vec::new(),
+        }
+    }
+
+    fn try_take(
+        &self,
+        rows: &[OwnedRecord],
+    ) -> Result<Option<smeltr::memory_bank::MemoryGrant>, smeltr::memory_bank::TooLarge> {
+        self.egress.try_take(rows)
+    }
+
+    /// Everything that came back since the last look, sorted into completions and blocks for held refusals.
+    fn gather(&mut self) -> Result<(), IoError> {
+        while let Some(Returned { batch, rejections, .. }) = self.reports.take_returned() {
+            self.done.push(completion(batch, rejections));
+        }
+        for r in self.acks.drain() {
+            match r {
+                Report::Acked { batch } => self.done.push(completion(batch, Vec::new())),
+                Report::Block(BlockCause::Refused, why) => self.held.push(why),
+                Report::Block(_, why) => return Err(IoError::transient(why)),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// The delivery units acknowledged since the last call, with what was refused of each.
+    fn poll_completions(&mut self) -> Result<Vec<BatchCompletion>, IoError> {
+        self.gather()?;
+        Ok(std::mem::take(&mut self.done))
+    }
+
+    /// Why the source was blocked for refusals the egress thread holds and sends again, since the last call.
+    fn take_held(&mut self) -> Vec<String> {
+        let _ = self.gather();
+        std::mem::take(&mut self.held)
+    }
+}
+
+fn completion(batch: BatchId, rejections: Vec<smeltr::io::Rejection>) -> BatchCompletion {
+    BatchCompletion::answered(batch, rejections)
+}
+
+/// Hand `rows` to `h` as `batch` if it has room for them now, taking the room first as a transform thread does.
+/// Returns false while it has none.
+fn offer(h: &mut Handle, batch: u64, rows: &[OutgoingRecord<'_>]) -> bool {
     let rows: Vec<OwnedRecord> = rows.iter().map(OwnedRecord::from).collect();
-    let (dispatched, refused) = h.send(batch, Cow::Owned(rows)).unwrap();
-    assert!(refused.is_empty(), "a handle refuses nothing itself");
-    dispatched
+    let Some(room) = h.try_take(&rows).expect("the destination could hold the rows") else {
+        return false;
+    };
+    h.egress.send(batch, rows, room, &h.reports).unwrap();
+    true
+}
+
+/// Hand `rows` to `h` as `batch`, which has room for them.
+fn hand(h: &mut Handle, batch: u64, rows: &[OutgoingRecord<'_>]) {
+    assert!(offer(h, batch, rows), "the destination has room");
+}
+
+/// Whether `h` has room for a delivery unit of one row of `bytes` now. The room is given back at once.
+fn has_room(h: &Handle, bytes: usize) -> bool {
+    let row = OwnedRecord {
+        value: vec![0; bytes],
+        ..OwnedRecord::default()
+    };
+    matches!(h.try_take(std::slice::from_ref(&row)), Ok(Some(_)))
+}
+
+/// What `h` reports once `n` batches have completed on it, or the first failure it reports. Waits up to
+/// `timeout()`.
+fn completions(h: &mut Handle, n: usize) -> Result<Vec<BatchCompletion>, IoError> {
+    let mut done = Vec::new();
+    let mut failed = None;
+    wait_until(&format!("{n} batches to complete"), timeout(), || {
+        match h.poll_completions() {
+            Ok(got) => done.extend(got),
+            Err(e) => failed = Some(e),
+        }
+        failed.is_some() || done.len() >= n
+    });
+    failed.map_or(Ok(done), Err)
 }
 
 /// One client, however many readers.
 #[test]
 fn every_reader_shares_one_destination_client() {
     let dest = FakeDestination::new();
-    let mut egress = Egress::start(
+    let egress = Egress::start(
         DestId::new(0),
         "d",
         Box::new(dest.clone()),
@@ -47,10 +145,10 @@ fn every_reader_shares_one_destination_client() {
         metrics(),
     );
 
-    let mut readers: Vec<_> = (0..3).map(|_| egress.handle()).collect();
+    let mut readers: Vec<_> = (0..3).map(|_| Handle::of(&egress)).collect();
     for (i, h) in readers.iter_mut().enumerate() {
         hand(h, i as u64, &[OutgoingRecord::new(format!("row-{i}").as_bytes())]);
-        h.flush().unwrap();
+        completions(h, 1).unwrap();
     }
 
     let mut sent: Vec<String> = dest
@@ -67,7 +165,7 @@ fn every_reader_shares_one_destination_client() {
 #[test]
 fn completions_go_back_to_the_reader_that_dispatched_them() {
     let dest = AsyncDestination::new();
-    let mut egress = Egress::start(
+    let egress = Egress::start(
         DestId::new(0),
         "d",
         Box::new(dest.clone()),
@@ -76,8 +174,8 @@ fn completions_go_back_to_the_reader_that_dispatched_them() {
         metrics(),
     );
 
-    let mut first = egress.handle();
-    let mut second = egress.handle();
+    let mut first = Handle::of(&egress);
+    let mut second = Handle::of(&egress);
 
     // Both readers call their batch 7.
     hand(&mut first, 7, &[OutgoingRecord::new(b"from-first")]);
@@ -92,12 +190,9 @@ fn completions_go_back_to_the_reader_that_dispatched_them() {
         dest.complete(b);
     }
 
-    first.flush().unwrap();
-    second.flush().unwrap();
-
     // Each reader is told about its own batch 7, exactly once.
     for (label, h) in [("first", &mut first), ("second", &mut second)] {
-        let done = h.poll_completions().unwrap();
+        let done = completions(h, 1).unwrap();
         assert!(
             done.iter().all(|c| c.batch == 7),
             "{label} got a completion for someone else's batch: {:?}",
@@ -111,7 +206,7 @@ fn completions_go_back_to_the_reader_that_dispatched_them() {
 #[test]
 fn a_finishing_destination_acknowledges_what_it_holds_without_waiting() {
     let dest = AsyncDestination::new();
-    let mut egress = Egress::start(
+    let egress = Egress::start(
         DestId::new(0),
         "d",
         Box::new(dest.clone()),
@@ -119,7 +214,7 @@ fn a_finishing_destination_acknowledges_what_it_holds_without_waiting() {
         BUDGET,
         metrics(),
     );
-    let mut reader = egress.handle();
+    let mut reader = Handle::of(&egress);
     hand(&mut reader, 1, &[OutgoingRecord::new(b"held")]);
     wait_until("the batch to reach the destination", timeout(), || {
         dest.outstanding().len() == 1
@@ -132,52 +227,32 @@ fn a_finishing_destination_acknowledges_what_it_holds_without_waiting() {
     );
 
     egress.finish();
-    reader.flush().unwrap();
-    let done = reader.poll_completions().unwrap();
+    let done = completions(&mut reader, 1).unwrap();
     assert_eq!(done.iter().map(|c| c.batch).collect::<Vec<_>>(), vec![1]);
 }
 
-/// A batch that sent nothing here never touches the queue.
+/// A destination that will not take records is reported stalled, and its batch stays unacknowledged.
 #[test]
-fn a_batch_with_no_rows_for_this_destination_stays_off_the_queue() {
-    let dest = FakeDestination::new();
-    let mut egress = Egress::start(
+fn a_destination_that_never_drains_is_stalled_and_acknowledges_nothing() {
+    let registry = Arc::new(Metrics::new());
+    let egress = Egress::start(
         DestId::new(0),
         "d",
-        Box::new(dest.clone()),
-        timeout(),
-        BUDGET,
-        metrics(),
-    );
-    let mut h = egress.handle();
-
-    assert!(matches!(hand(&mut h, 1, &[]), smeltr::io::Dispatched::Complete));
-    h.flush().unwrap();
-    assert!(dest.sent().is_empty());
-    assert_eq!(dest.flushes(), 0, "the destination was never asked");
-}
-
-/// A destination that will not take records fails the reader rather than
-/// growing the queue.
-#[test]
-fn a_destination_that_never_drains_fails_the_reader() {
-    let dest = FakeDestination::always_failing();
-    let mut egress = Egress::start(
-        DestId::new(0),
-        "d",
-        Box::new(dest),
+        Box::new(FakeDestination::always_failing()),
         Duration::from_millis(200),
         BUDGET,
-        metrics(),
+        MetricsHandle::new(registry.clone(), "egress-0"),
     );
-    let mut h = egress.handle();
+    let mut h = Handle::of(&egress);
 
     hand(&mut h, 1, &[OutgoingRecord::new(b"row")]);
 
-    let err = h
-        .flush()
-        .expect_err("a destination refusing every record must reach the reader");
-    assert!(!err.to_string().is_empty());
+    wait_until("the destination to be reported stalled", timeout(), || {
+        registry.snapshot().into_iter().any(|s| {
+            s.key.name == "smeltr_destination_stalls_total" && matches!(s.value, MetricValue::Counter(n) if n > 0)
+        })
+    });
+    assert!(h.poll_completions().unwrap().is_empty(), "nothing was delivered");
 }
 
 /// A delivery failure is re-sent from here, not re-run upstream.
@@ -186,7 +261,7 @@ fn a_transient_failure_is_re_sent_from_here_not_re_run_upstream() {
     let dest = FakeDestination::new();
     // The first two attempts at this row fail; the third works.
     dest.fail_next_sends(2);
-    let mut egress = Egress::start(
+    let egress = Egress::start(
         DestId::new(0),
         "d",
         Box::new(dest.clone()),
@@ -194,18 +269,17 @@ fn a_transient_failure_is_re_sent_from_here_not_re_run_upstream() {
         BUDGET,
         metrics(),
     );
-    let mut h = egress.handle();
+    let mut h = Handle::of(&egress);
 
     hand(&mut h, 1, &[OutgoingRecord::new(b"row")]);
 
-    h.flush()
-        .expect("egress re-sends until it lands, without telling the reader to re-run");
+    let done = completions(&mut h, 1)
+        .expect("egress re-sends until the destination takes it, without telling the reader to re-run");
     assert_eq!(
         dest.sent().len(),
         1,
         "delivered exactly once, from the rows egress kept"
     );
-    let done = h.poll_completions().unwrap();
     assert_eq!(done.iter().map(|c| c.batch).collect::<Vec<_>>(), vec![1]);
 }
 
@@ -216,7 +290,7 @@ fn each_destination_holds_its_own_budget() {
     let budget = 1_000_000;
     let big = vec![b'x'; budget / 2];
     let dest = AsyncDestination::new();
-    let mut egress = Egress::start(
+    let egress = Egress::start(
         DestId::new(0),
         "d",
         Box::new(dest.clone()),
@@ -224,7 +298,7 @@ fn each_destination_holds_its_own_budget() {
         budget,
         metrics(),
     );
-    let mut h = egress.handle();
+    let mut h = Handle::of(&egress);
 
     for batch in 0..2 {
         hand(&mut h, batch, &[OutgoingRecord::new(&big)]);
@@ -235,21 +309,15 @@ fn each_destination_holds_its_own_budget() {
     assert_eq!(dest.outstanding().len(), 2, "both were sent");
 
     let started = std::time::Instant::now();
-    let answer = hand(&mut h, 2, &[OutgoingRecord::new(&big)]);
-    let Dispatched::NoRoom { bytes, rows } = answer else {
-        panic!("this destination's own budget is full: {answer:?}");
-    };
-    assert_eq!(
-        rows.len(),
-        1,
-        "the refused rows come back, so the pipelines need not run again"
+    assert!(
+        !offer(&mut h, 2, &[OutgoingRecord::new(&big)]),
+        "this destination's own budget is full"
     );
     assert!(
         started.elapsed() < Duration::from_millis(100),
         "a full queue answers at once; it does not hold the thread"
     );
-    assert_eq!(bytes, big.len(), "the size the batch needs, for asking again");
-    assert!(!h.has_room(bytes), "still full: nothing was acknowledged");
+    assert!(!has_room(&h, big.len()), "still full: nothing was acknowledged");
 }
 
 /// A queue that frees room wakes the transform pool, so a lane parked on it is run again without polling.
@@ -257,30 +325,51 @@ fn each_destination_holds_its_own_budget() {
 fn freed_room_wakes_the_pool() {
     let dest = AsyncDestination::new();
     let pool = Arc::new(Ready::new());
-    let mut egress =
-        Egress::start(DestId::new(0), "d", Box::new(dest.clone()), timeout(), 1, metrics()).with_pool(pool.clone());
-    let mut h = egress.handle();
+    let fills = [OutgoingRecord::new(b"fills the budget alone")];
+    let budget = smeltr::io::held_bytes(&fills.iter().map(OwnedRecord::from).collect::<Vec<_>>());
+    let egress = Egress::start(
+        DestId::new(0),
+        "d",
+        Box::new(dest.clone()),
+        timeout(),
+        budget,
+        metrics(),
+    )
+    .with_pool(pool.clone());
+    let mut h = Handle::of(&egress);
 
-    hand(&mut h, 1, &[OutgoingRecord::new(b"fills the budget alone")]);
+    hand(&mut h, 1, &fills);
     wait_until("the batch to reach the destination", timeout(), || {
         dest.outstanding().len() == 1
     });
-    let Dispatched::NoRoom { bytes, .. } = hand(&mut h, 2, &[OutgoingRecord::new(b"row")]) else {
-        panic!("the one unit fills the budget");
-    };
-    assert!(!h.has_room(bytes));
+    assert!(
+        !offer(&mut h, 2, &[OutgoingRecord::new(b"row")]),
+        "the one unit fills the budget"
+    );
+    let bytes = 1;
+    assert!(!has_room(&h, bytes));
 
-    let seen = pool.seen();
+    let parked = pool.lane();
+    assert_eq!(
+        pool.next(Duration::ZERO),
+        Some(parked.lane()),
+        "a new lane starts in the queue"
+    );
+    parked.wait_for_room();
     for b in dest.outstanding() {
         dest.complete(b);
     }
     let started = std::time::Instant::now();
-    pool.wait_past(seen, Duration::from_secs(5));
+    assert_eq!(
+        pool.next(Duration::from_secs(5)),
+        Some(parked.lane()),
+        "the lane waiting for room is woken"
+    );
     assert!(
         started.elapsed() < Duration::from_secs(1),
         "woken by the release, not the timeout"
     );
-    assert!(h.has_room(bytes), "room again once the rows are acknowledged");
+    assert!(has_room(&h, bytes), "room again once the rows are acknowledged");
 }
 
 /// Sent-but-unacknowledged rows stay charged against the budget.
@@ -289,7 +378,7 @@ fn rows_sent_but_not_acknowledged_still_count_against_the_budget() {
     // Half the budget each, from the constant itself: this is a test about the budget.
     let big = vec![b'x'; BUDGET / 2];
     let dest = AsyncDestination::new();
-    let mut egress = Egress::start(
+    let egress = Egress::start(
         DestId::new(0),
         "d",
         Box::new(dest.clone()),
@@ -297,7 +386,7 @@ fn rows_sent_but_not_acknowledged_still_count_against_the_budget() {
         BUDGET,
         metrics(),
     );
-    let mut h = egress.handle();
+    let mut h = Handle::of(&egress);
 
     // Two units fill the budget. Neither is ever acknowledged.
     for batch in 0..2 {
@@ -308,10 +397,11 @@ fn rows_sent_but_not_acknowledged_still_count_against_the_budget() {
     });
     assert_eq!(dest.outstanding().len(), 2, "both were sent");
 
-    let Dispatched::NoRoom { bytes, .. } = hand(&mut h, 2, &[OutgoingRecord::new(&big)]) else {
-        panic!("the budget is full of unacknowledged rows");
-    };
-    assert!(!h.has_room(bytes));
+    assert!(
+        !offer(&mut h, 2, &[OutgoingRecord::new(&big)]),
+        "the budget is full of unacknowledged rows"
+    );
+    assert!(!has_room(&h, big.len()));
 
     for b in dest.outstanding() {
         dest.complete(b);
@@ -319,46 +409,15 @@ fn rows_sent_but_not_acknowledged_still_count_against_the_budget() {
     wait_until("the rows to be acknowledged", timeout(), || {
         h.poll_completions().map(|c| !c.is_empty()).unwrap_or(false)
     });
-    assert!(h.has_room(big.len()), "room again once the rows are acknowledged");
-    assert_eq!(hand(&mut h, 3, &[OutgoingRecord::new(&big)]), Dispatched::InFlight);
-}
-
-/// Shutting the stage down releases a reader waiting on it.
-#[test]
-fn dropping_the_stage_releases_a_waiting_reader() {
-    let dest = AsyncDestination::new();
-    let mut egress = Egress::start(
-        DestId::new(0),
-        "d",
-        Box::new(dest),
-        Duration::from_secs(30),
-        BUDGET,
-        metrics(),
-    );
-    let mut h = egress.handle();
-
-    hand(&mut h, 1, &[OutgoingRecord::new(b"row")]);
-
-    drop(egress);
-
-    let waiter = std::thread::spawn(move || h.flush());
-    let start = std::time::Instant::now();
-    let outcome = waiter.join().expect("the flush thread must not panic");
-    assert!(
-        outcome.is_err(),
-        "a batch nothing will ever acknowledge has to fail, not wait"
-    );
-    assert!(
-        start.elapsed() < Duration::from_secs(20),
-        "it waited out the stall threshold instead of noticing the shutdown"
-    );
+    assert!(has_room(&h, big.len()), "room again once the rows are acknowledged");
+    hand(&mut h, 3, &[OutgoingRecord::new(&big)]);
 }
 
 /// An idle destination still gets polled for completions.
 #[test]
 fn a_batch_acknowledged_while_the_queue_is_idle_still_comes_back() {
     let dest = AsyncDestination::new();
-    let mut egress = Egress::start(
+    let egress = Egress::start(
         DestId::new(0),
         "d",
         Box::new(dest.clone()),
@@ -366,7 +425,7 @@ fn a_batch_acknowledged_while_the_queue_is_idle_still_comes_back() {
         BUDGET,
         metrics(),
     );
-    let mut h = egress.handle();
+    let mut h = Handle::of(&egress);
 
     hand(&mut h, 3, &[OutgoingRecord::new(b"row")]);
 
@@ -378,14 +437,8 @@ fn a_batch_acknowledged_while_the_queue_is_idle_still_comes_back() {
         dest.complete(b);
     }
 
-    h.flush()
-        .expect("the acknowledgment has to arrive with no further traffic");
-    let done = h.poll_completions().unwrap();
-    assert_eq!(
-        done.iter().map(|c| c.batch).collect::<Vec<_>>(),
-        vec![3],
-        "a completion `flush` consumed still has to reach the commit tracker"
-    );
+    let done = completions(&mut h, 1).expect("the acknowledgment has to arrive with no further traffic");
+    assert_eq!(done.iter().map(|c| c.batch).collect::<Vec<_>>(), vec![3]);
 }
 
 /// A refused record is a rejection against its row, not a failed batch.
@@ -393,7 +446,7 @@ fn a_batch_acknowledged_while_the_queue_is_idle_still_comes_back() {
 fn a_refused_record_comes_back_as_a_rejection_not_a_failed_batch() {
     let dest = FakeDestination::new();
     dest.reject_next_sends(1);
-    let mut egress = Egress::start(
+    let egress = Egress::start(
         DestId::new(0),
         "d",
         Box::new(dest.clone()),
@@ -401,7 +454,7 @@ fn a_refused_record_comes_back_as_a_rejection_not_a_failed_batch() {
         BUDGET,
         metrics(),
     );
-    let mut h = egress.handle();
+    let mut h = Handle::of(&egress);
 
     hand(
         &mut h,
@@ -409,8 +462,7 @@ fn a_refused_record_comes_back_as_a_rejection_not_a_failed_batch() {
         &[OutgoingRecord::new(b"refused"), OutgoingRecord::new(b"fine")],
     );
 
-    h.flush().expect("a refused record must not fail the whole batch");
-    let done = h.poll_completions().unwrap();
+    let done = completions(&mut h, 1).expect("a refused record must not fail the whole batch");
     let all: Vec<_> = done.into_iter().flat_map(|c| c.rejections).collect();
     assert_eq!(all.len(), 1, "the refusal is reported, once");
     assert_eq!(all[0].doc, 0, "against the row it refused");
@@ -424,20 +476,24 @@ fn a_refused_record_comes_back_as_a_rejection_not_a_failed_batch() {
 fn the_requests_a_destination_has_open_are_reported_and_only_when_it_opens_its_own() {
     /// Reports whatever it is told to, so this test is about egress reading the figure, not about what sets it.
     #[derive(Clone)]
-    struct Reporting(Arc<smeltr::sync::Mutex<Option<usize>>>);
+    struct Reporting(
+        Arc<smeltr::sync::Mutex<Option<usize>>>,
+        Arc<smeltr::sync::Mutex<Vec<u64>>>,
+    );
 
     impl Destination for Reporting {
-        fn send(
-            &mut self,
-            _b: u64,
-            _rows: Cow<'_, [OwnedRecord]>,
-        ) -> Result<(Dispatched, Vec<smeltr::io::Rejection>), smeltr::io::IoError> {
-            Ok((Dispatched::Complete, Vec::new()))
+        fn send(&self, b: u64, _rows: &[OwnedRecord]) -> Result<Vec<smeltr::io::Rejection>, smeltr::io::Unsent> {
+            self.1.lock().push(b);
+            Ok(Vec::new())
         }
-        fn flush(&mut self) -> Result<(), smeltr::io::IoError> {
-            Ok(())
+        fn poll_completions(&self) -> Result<Vec<smeltr::io::BatchCompletion>, smeltr::io::IoError> {
+            let sent = std::mem::take(&mut *self.1.lock());
+            Ok(sent
+                .into_iter()
+                .map(|b| BatchCompletion::answered(b, Vec::new()))
+                .collect())
         }
-        fn concurrency(&mut self) -> Option<usize> {
+        fn concurrency(&self) -> Option<usize> {
             *self.0.lock()
         }
     }
@@ -451,17 +507,17 @@ fn the_requests_a_destination_has_open_are_reported_and_only_when_it_opens_its_o
 
     let level = Arc::new(smeltr::sync::Mutex::new(Some(7)));
     let registry = Arc::new(Metrics::new());
-    let mut egress = Egress::start(
+    let egress = Egress::start(
         DestId::new(0),
         "d",
-        Box::new(Reporting(level.clone())),
+        Box::new(Reporting(level.clone(), Default::default())),
         timeout(),
         BUDGET,
         MetricsHandle::new(registry.clone(), "egress-0"),
     );
-    let mut h = egress.handle();
+    let mut h = Handle::of(&egress);
     hand(&mut h, 1, &[OutgoingRecord::new(b"row")]);
-    h.flush().unwrap();
+    completions(&mut h, 1).unwrap();
     wait_until("the destination to report the level it allows", timeout(), || {
         gauge(&registry).is_some()
     });
@@ -469,17 +525,17 @@ fn the_requests_a_destination_has_open_are_reported_and_only_when_it_opens_its_o
 
     // A destination with no loop of its own leaves the series absent.
     let quiet = Arc::new(Metrics::new());
-    let mut egress = Egress::start(
+    let egress = Egress::start(
         DestId::new(1),
         "d",
-        Box::new(Reporting(Arc::new(smeltr::sync::Mutex::new(None)))),
+        Box::new(Reporting(Arc::new(smeltr::sync::Mutex::new(None)), Default::default())),
         timeout(),
         BUDGET,
         MetricsHandle::new(quiet.clone(), "egress-1"),
     );
-    let mut h = egress.handle();
+    let mut h = Handle::of(&egress);
     hand(&mut h, 1, &[OutgoingRecord::new(b"row")]);
-    h.flush().unwrap();
+    completions(&mut h, 1).unwrap();
     std::thread::sleep(SETTLED);
     assert_eq!(gauge(&quiet), None, "no loop, no series");
 }
@@ -492,7 +548,7 @@ fn a_stall_and_its_recovery_are_reported_on_the_destination_gauge() {
     let registry = Arc::new(Metrics::new());
     let dest = FakeDestination::new();
     dest.fail_next_sends(2);
-    let mut egress = Egress::start(
+    let egress = Egress::start(
         DestId::new(0),
         "d",
         Box::new(dest.clone()),
@@ -500,10 +556,10 @@ fn a_stall_and_its_recovery_are_reported_on_the_destination_gauge() {
         BUDGET,
         MetricsHandle::new(registry.clone(), "egress-0"),
     );
-    let mut h = egress.handle();
+    let mut h = Handle::of(&egress);
 
     hand(&mut h, 1, &[OutgoingRecord::new(b"row")]);
-    h.flush().unwrap();
+    completions(&mut h, 1).unwrap();
 
     let gauge = |name: &str| {
         registry.snapshot().into_iter().find_map(|s| match s.value {
@@ -531,7 +587,7 @@ fn a_stall_and_its_recovery_are_reported_on_the_destination_gauge() {
 fn a_client_that_reaches_no_broker_marks_its_destination_down_until_it_does() {
     let registry = Arc::new(Metrics::new());
     let dest = AsyncDestination::new();
-    let mut egress = Egress::start(
+    let egress = Egress::start(
         DestId::new(0),
         "d",
         Box::new(dest.clone()),
@@ -539,7 +595,7 @@ fn a_client_that_reaches_no_broker_marks_its_destination_down_until_it_does() {
         BUDGET,
         MetricsHandle::new(registry.clone(), "egress-0"),
     );
-    let mut h = egress.handle();
+    let mut h = Handle::of(&egress);
     let gauge = || {
         registry.snapshot().into_iter().find_map(|s| match s.value {
             smeltr::metrics::MetricValue::Gauge(v) if s.key.name == "smeltr_destination_healthy" => Some(v),
@@ -568,7 +624,7 @@ fn a_client_that_reaches_no_broker_marks_its_destination_down_until_it_does() {
 fn neither_a_landed_send_nor_a_broker_coming_back_clears_the_other_cause() {
     let registry = Arc::new(Metrics::new());
     let dest = AsyncDestination::new();
-    let mut egress = Egress::start(
+    let egress = Egress::start(
         DestId::new(0),
         "d",
         Box::new(dest.clone()),
@@ -576,7 +632,7 @@ fn neither_a_landed_send_nor_a_broker_coming_back_clears_the_other_cause() {
         BUDGET,
         MetricsHandle::new(registry.clone(), "egress-0"),
     );
-    let mut h = egress.handle();
+    let mut h = Handle::of(&egress);
     let gauge = || {
         registry.snapshot().into_iter().find_map(|s| match s.value {
             smeltr::metrics::MetricValue::Gauge(v) if s.key.name == "smeltr_destination_healthy" => Some(v),
@@ -614,14 +670,14 @@ fn neither_a_landed_send_nor_a_broker_coming_back_clears_the_other_cause() {
     wait_until("the destination to be marked up", timeout(), || gauge() == Some(1.0));
 }
 
-/// `Dispatched::InFlight` means only that a batch was handed to the transport, not that anything landed --
+/// A hand-over means only that a batch was handed to the transport, not that the destination has acknowledged it:
 /// `AsyncDestination` never completes on its own, so a destination this test never told to fail is still not
 /// healthy on that alone: reporting so would call an outage recovered on nothing more than a retry attempt.
 #[test]
 fn an_in_flight_dispatch_alone_never_reports_recovered() {
     let registry = Arc::new(Metrics::new());
     let dest = AsyncDestination::new();
-    let mut egress = Egress::start(
+    let egress = Egress::start(
         DestId::new(0),
         "d",
         Box::new(dest.clone()),
@@ -629,7 +685,7 @@ fn an_in_flight_dispatch_alone_never_reports_recovered() {
         BUDGET,
         MetricsHandle::new(registry.clone(), "egress-0"),
     );
-    let mut h = egress.handle();
+    let mut h = Handle::of(&egress);
 
     let gauge = |name: &str| {
         registry.snapshot().into_iter().find_map(|s| match s.value {
@@ -676,21 +732,21 @@ fn an_in_flight_dispatch_alone_never_reports_recovered() {
     assert_eq!(gauge("smeltr_destination_healthy"), Some(1.0));
 }
 
-/// A completion collected alongside a shutdown failure still reaches the
-/// caller: the batch is off egress's books and would never commit
-/// otherwise.
+/// A completion the egress thread sent before it stopped still reaches the caller: the batch is off egress's books
+/// and would never commit otherwise.
 #[test]
 fn a_completion_that_arrived_before_the_stage_stopped_is_not_lost() {
+    let registry = Arc::new(Metrics::new());
     let dest = AsyncDestination::new();
-    let mut egress = Egress::start(
+    let egress = Egress::start(
         DestId::new(0),
         "d",
         Box::new(dest.clone()),
         timeout(),
         BUDGET,
-        metrics(),
+        MetricsHandle::new(registry.clone(), "egress-0"),
     );
-    let mut h = egress.handle();
+    let mut h = Handle::of(&egress);
 
     hand(&mut h, 4, &[OutgoingRecord::new(b"row")]);
     wait_until("the batch to reach the destination", timeout(), || {
@@ -699,7 +755,13 @@ fn a_completion_that_arrived_before_the_stage_stopped_is_not_lost() {
     for b in dest.outstanding() {
         dest.complete(b);
     }
-    h.flush().unwrap();
+    wait_until("the batch to be delivered", timeout(), || {
+        registry
+            .snapshot()
+            .into_iter()
+            .any(|s| s.key.name == "smeltr_rows_delivered_total" && matches!(s.value, MetricValue::Counter(n) if n > 0))
+    });
+    // Joins the egress thread, so the completion it sent is on the channel before the thread is gone.
     drop(egress);
 
     let mut seen = Vec::new();
@@ -755,7 +817,7 @@ fn a_destination_reports_what_its_queue_holds_and_what_it_may_hold() {
 fn a_queue_holding_an_unacknowledged_batch_reports_the_bytes() {
     let registry = Arc::new(Metrics::new());
     let dest = AsyncDestination::new();
-    let mut egress = Egress::start(
+    let egress = Egress::start(
         DestId::new(0),
         "d",
         Box::new(dest.clone()),
@@ -770,7 +832,7 @@ fn a_queue_holding_an_unacknowledged_batch_reports_the_bytes() {
         })
     };
 
-    let mut h = egress.handle();
+    let mut h = Handle::of(&egress);
     hand(&mut h, 1, &[OutgoingRecord::new(b"a row worth some bytes")]);
 
     wait_until("the queue to report the bytes it holds", timeout(), || {
@@ -790,7 +852,7 @@ fn a_queue_holding_an_unacknowledged_batch_reports_the_bytes() {
 fn a_rows_salvage_plan_counts_against_the_budget() {
     let registry = Arc::new(Metrics::new());
     let dest = AsyncDestination::new();
-    let mut egress = Egress::start(
+    let egress = Egress::start(
         DestId::new(0),
         "d",
         Box::new(dest.clone()),
@@ -812,7 +874,7 @@ fn a_rows_salvage_plan_counts_against_the_budget() {
         })
         .collect();
 
-    let mut h = egress.handle();
+    let mut h = Handle::of(&egress);
     hand(&mut h, 1, &[OutgoingRecord::new(b"x").with_salvage_to(Some(&plan))]);
 
     wait_until("the queue to report the bytes it holds", timeout(), || {
@@ -823,10 +885,7 @@ fn a_rows_salvage_plan_counts_against_the_budget() {
 }
 
 /// Wait for `handle`'s completions, up to `within`, and answer what came back.
-fn completions_within(
-    handle: &mut smeltr::runtime::egress::EgressHandle,
-    within: Duration,
-) -> Vec<smeltr::io::BatchCompletion> {
+fn completions_within(handle: &mut Handle, within: Duration) -> Vec<smeltr::io::BatchCompletion> {
     wait_for("a batch to complete", within, || {
         Some(handle.poll_completions().unwrap()).filter(|got| !got.is_empty())
     })
@@ -839,7 +898,7 @@ fn completions_within(
 fn a_refusal_comes_back_with_its_document() {
     let dest = FakeDestination::new();
     dest.reject_next_sends(1);
-    let mut egress = Egress::start(
+    let egress = Egress::start(
         DestId::new(0),
         "d",
         Box::new(dest.clone()),
@@ -847,7 +906,7 @@ fn a_refusal_comes_back_with_its_document() {
         BUDGET,
         metrics(),
     );
-    let mut h = egress.handle();
+    let mut h = Handle::of(&egress);
     hand(
         &mut h,
         3,
@@ -870,13 +929,59 @@ fn a_refusal_comes_back_with_its_document() {
     assert!(h.take_held().is_empty(), "not set to block: nothing is held");
 }
 
+/// Rule 3 of the commit tracker: a delivery unit the destination takes whole is reported acknowledged straight to its lane's
+/// reader, with no transform thread between, and nothing is given back to transform.
+#[test]
+fn a_unit_taken_whole_is_acknowledged_straight_to_its_reader() {
+    let egress = Egress::start(
+        DestId::new(0),
+        "d",
+        Box::new(FakeDestination::new()),
+        timeout(),
+        BUDGET,
+        metrics(),
+    );
+    let mut h = Handle::of(&egress);
+    hand(&mut h, 5, &[OutgoingRecord::new(b"row")]);
+    let got = wait_for("the acknowledgment to reach the reader", timeout(), || {
+        Some(h.acks.drain()).filter(|got| !got.is_empty())
+    })
+    .unwrap_or_else(|late| panic!("{late}"));
+    assert!(
+        matches!(got[..], [Report::Acked { batch: 5 }]),
+        "one acknowledgment of batch 5"
+    );
+    assert!(h.reports.take_returned().is_none(), "nothing for transform to answer");
+}
+
+/// Rule 4 of the commit tracker: a delivery unit with rows refused goes back to transform, and its reader hears
+/// nothing of it from egress: transform reports it acknowledged once it has answered for them.
+#[test]
+fn a_unit_with_rows_refused_goes_back_to_transform_not_to_the_reader() {
+    let dest = FakeDestination::new();
+    dest.reject_next_sends(1);
+    let egress = Egress::start(DestId::new(0), "d", Box::new(dest), timeout(), BUDGET, metrics());
+    let mut h = Handle::of(&egress);
+    hand(&mut h, 6, &[OutgoingRecord::new(b"refused")]);
+    let returned = wait_for("the unit to come back to transform", timeout(), || {
+        h.reports.take_returned()
+    })
+    .unwrap_or_else(|late| panic!("{late}"));
+    assert!(
+        matches!(&returned, Returned { batch: 6, dest, rejections } if *dest == DestId::new(0) && rejections.len() == 1),
+        "batch 6 comes back from destination 0 with its one refusal"
+    );
+    std::thread::sleep(SETTLED);
+    assert!(h.acks.drain().is_empty(), "egress tells the reader nothing of it");
+}
+
 /// A destination set to block keeps the rows it refused and sends them again after a wait. The batch is reported held,
 /// not done, and completes only once they land -- with nothing refused, since they were taken in the end.
 #[test]
 fn a_blocking_destination_holds_its_refusals_and_sends_them_again() {
     let dest = FakeDestination::new();
     dest.reject_next_sends(1);
-    let mut egress = Egress::start(
+    let egress = Egress::start(
         DestId::new(0),
         "d",
         Box::new(dest.clone()),
@@ -885,7 +990,7 @@ fn a_blocking_destination_holds_its_refusals_and_sends_them_again() {
         metrics(),
     )
     .holding_refusals();
-    let mut h = egress.handle();
+    let mut h = Handle::of(&egress);
     hand(
         &mut h,
         3,
@@ -898,7 +1003,7 @@ fn a_blocking_destination_holds_its_refusals_and_sends_them_again() {
     })
     .unwrap_or_default();
     assert_eq!(held.len(), 1);
-    assert_eq!((held[0].batch, held[0].rejections.len()), (3, 1));
+    assert!(held[0].contains("destination d refused a record"), "{}", held[0]);
 
     let done = completions_within(&mut h, timeout());
     assert_eq!(done.len(), 1, "done once the refused row landed");
@@ -912,13 +1017,55 @@ fn a_blocking_destination_holds_its_refusals_and_sends_them_again() {
     );
 }
 
-/// A DLQ answers for what it refuses with its own policy, what it was sent in salvage included: set to block, it
-/// holds a salvaged row like any other.
+/// Egress blocks the source for the rows it holds on the reader's own channel, so the block is always ahead of the
+/// acknowledgment that the retry sends: a reader never sees a block for a batch it has already retired. It counts
+/// them too, as refusals of that source's rows.
 #[test]
-fn a_blocking_dlq_holds_a_salvaged_row_it_refuses() {
+fn a_held_refusal_blocks_its_source_before_the_unit_is_acknowledged() {
+    let registry = Arc::new(Metrics::new());
     let dest = FakeDestination::new();
     dest.reject_next_sends(1);
-    let mut egress = Egress::start(
+    let egress = Egress::start(
+        DestId::new(0),
+        "d",
+        Box::new(dest.clone()),
+        timeout(),
+        BUDGET,
+        MetricsHandle::new(registry.clone(), "egress-0"),
+    )
+    .holding_refusals();
+    let mut h = Handle::of(&egress);
+    hand(&mut h, 3, &[OutgoingRecord::new(b"refused")]);
+
+    // Nothing reads what goes back to transform, as when transform is busy: the reader's channel alone has the order.
+    let mut seen = Vec::new();
+    wait_until("the held unit to be acknowledged", timeout(), || {
+        seen.extend(h.acks.drain().into_iter().map(|r| match r {
+            Report::Block(cause, why) => {
+                assert!(why.contains("destination d refused a record"), "{why}");
+                format!("block {cause:?}")
+            }
+            Report::Acked { batch } => format!("acked {batch}"),
+            _ => panic!("egress reports only blocks and acknowledgments"),
+        }));
+        seen.last().is_some_and(|r| r.starts_with("acked"))
+    });
+    assert_eq!(seen, ["block Refused", "acked 3"]);
+    let rejected: Vec<_> = (registry.snapshot().into_iter())
+        .filter(|s| s.key.name == "smeltr_rows_rejected_total")
+        .map(|s| (s.key.labels, s.value))
+        .collect();
+    assert_eq!(rejected.len(), 1, "{rejected:?}");
+    assert!(matches!(rejected[0].1, MetricValue::Counter(1)), "{rejected:?}");
+}
+
+/// A destination set to block holds what it refuses, but not a row too large for it: that would be refused every time
+/// it went again, so it goes back with the batch's completion, for its `Unprocessable` answer.
+#[test]
+fn a_blocking_destination_passes_a_row_too_large_back() {
+    let dest = FakeDestination::new();
+    dest.reject_next_sends_as_too_large(1);
+    let egress = Egress::start(
         DestId::new(0),
         "d",
         Box::new(dest.clone()),
@@ -927,7 +1074,36 @@ fn a_blocking_dlq_holds_a_salvaged_row_it_refuses() {
         metrics(),
     )
     .holding_refusals();
-    let mut h = egress.handle();
+    let mut h = Handle::of(&egress);
+    hand(
+        &mut h,
+        3,
+        &[OutgoingRecord::new(b"large"), OutgoingRecord::new(b"taken")],
+    );
+
+    let done = completions_within(&mut h, timeout());
+    assert_eq!(done.len(), 1, "done, not held");
+    let kinds: Vec<_> = done[0].rejections.iter().map(|r| r.kind).collect();
+    assert_eq!(kinds, [smeltr::io::RejectionKind::TooLarge]);
+    assert!(h.take_held().is_empty(), "nothing is held");
+}
+
+/// A DLQ answers for what it refuses with its own policy, what it was sent in salvage included: set to block, it
+/// holds a salvaged row like any other.
+#[test]
+fn a_blocking_dlq_holds_a_salvaged_row_it_refuses() {
+    let dest = FakeDestination::new();
+    dest.reject_next_sends(1);
+    let egress = Egress::start(
+        DestId::new(0),
+        "d",
+        Box::new(dest.clone()),
+        timeout(),
+        BUDGET,
+        metrics(),
+    )
+    .holding_refusals();
+    let mut h = Handle::of(&egress);
     hand(&mut h, 4, &[OutgoingRecord::new(b"salvaged").salvaged()]);
 
     wait_until("the refused batch to be held", timeout(), || {
@@ -1002,7 +1178,7 @@ fn a_capture_at_a_blocking_destination_sees_its_held_rows_once() {
             _ => None,
         })
     };
-    let mut egress = Egress::start(
+    let egress = Egress::start(
         DestId::new(0),
         "es",
         Box::new(dest.clone()),
@@ -1025,7 +1201,7 @@ fn a_capture_at_a_blocking_destination_sees_its_held_rows_once() {
         deadline_secs: 60,
         secrets: Vec::new(),
     }]);
-    let mut h = egress.handle();
+    let mut h = Handle::of(&egress);
     hand(
         &mut h,
         5,
@@ -1117,19 +1293,20 @@ fn budget(registry: &Metrics, id: u32) -> Option<usize> {
 fn a_paced_queue_grows_from_one_batch_while_its_source_presses() {
     let registry = Arc::new(Metrics::new());
     let row = vec![b'x'; 64 * 1024];
-    let pool = smeltr::runtime::egress::QueuePool::new(64 * 1024 * 1024);
+    let lends = 64 * 1024 * 1024;
+    let bank = MemoryBank::new(row.len() + lends);
     let dest = AsyncDestination::new();
-    let mut egress = Egress::start(
+    let egress = Egress::start(
         DestId::new(0),
         "d",
         Box::new(dest.clone()),
         timeout(),
-        pool.limit(),
+        lends,
         MetricsHandle::new(registry.clone(), "egress-0"),
     )
-    .borrowing(pool.clone(), row.len(), 1)
+    .borrowing(bank.open(row.len()))
     .paced(row.len());
-    let mut h = egress.handle();
+    let mut h = Handle::of(&egress);
 
     // A source that always has more, over a link a few milliseconds away.
     let mut link = Link::default();
@@ -1137,7 +1314,7 @@ fn a_paced_queue_grows_from_one_batch_while_its_source_presses() {
     let mut batch = 0;
     let mut most = 0;
     while started.elapsed() < Duration::from_secs(2) {
-        while let Dispatched::InFlight = hand(&mut h, batch, &[OutgoingRecord::new(&row)]) {
+        while offer(&mut h, batch, &[OutgoingRecord::new(&row)]) {
             batch += 1;
         }
         std::thread::sleep(Duration::from_millis(1));
@@ -1145,7 +1322,7 @@ fn a_paced_queue_grows_from_one_batch_while_its_source_presses() {
         most = most.max(budget(&registry, 0).unwrap_or(0));
     }
     assert!(most >= 8 * row.len(), "the budget grew from one batch: {most}");
-    assert!(most <= row.len() + pool.limit(), "never past the share: {most}");
+    assert!(most <= row.len() + lends, "never past the share: {most}");
 }
 
 /// Two paced queues on one pool smaller than either would hold alone. The first, alone, grows over most of it; once
@@ -1155,10 +1332,11 @@ fn a_paced_queue_grows_from_one_batch_while_its_source_presses() {
 fn paced_queues_on_one_pool_settle_near_an_equal_share_and_a_stall_starves_neither() {
     let registry = Arc::new(Metrics::new());
     let row = vec![b'x'; 64 * 1024];
-    let pool = smeltr::runtime::egress::QueuePool::new(8 * 64 * 1024);
-    let batches = pool.limit() / row.len();
+    let lends = 8 * 64 * 1024;
+    let bank = MemoryBank::new(2 * row.len() + lends);
+    let batches = lends / row.len();
     let dests = [AsyncDestination::new(), AsyncDestination::new()];
-    let mut egresses: Vec<Egress> = dests
+    let egresses: Vec<Egress> = dests
         .iter()
         .enumerate()
         .map(|(i, d)| {
@@ -1168,34 +1346,34 @@ fn paced_queues_on_one_pool_settle_near_an_equal_share_and_a_stall_starves_neith
                 "d",
                 Box::new(d.clone()),
                 timeout(),
-                pool.limit(),
+                lends,
                 metrics,
             )
-            .borrowing(pool.clone(), row.len(), 1)
+            .borrowing(bank.open(row.len()))
             .paced(row.len())
         })
         .collect();
-    let mut handles: Vec<_> = egresses.iter_mut().map(Egress::handle).collect();
+    let mut handles: Vec<_> = egresses.iter().map(Handle::of).collect();
     let mut next = [0u64; 2];
     let mut links: [Link; 2] = Default::default();
     // For `secs`, each of `pressing` sends while it has room and each of `answering` answers over its link.
-    // Answers each queue's budget in batches, on average over the last second, and how many batches each delivered.
+    // Answers each queue's budget in batches, on average over the last second, and how many batches each delivered in
+    // it, once the queues have settled.
     let mut run = |secs: u64, pressing: &[usize], answering: &[usize]| {
         let started = std::time::Instant::now();
         let (mut held, mut samples, mut delivered) = ([0usize; 2], 0, [0usize; 2]);
         while started.elapsed() < Duration::from_secs(secs) {
             for &i in pressing {
-                while let Dispatched::InFlight = hand(&mut handles[i], next[i], &[OutgoingRecord::new(&row)]) {
+                while offer(&mut handles[i], next[i], &[OutgoingRecord::new(&row)]) {
                     next[i] += 1;
                 }
             }
             std::thread::sleep(Duration::from_millis(1));
             let last_second = started.elapsed() + Duration::from_secs(1) >= Duration::from_secs(secs);
             for (i, d) in dests.iter().enumerate() {
-                if answering.contains(&i) {
-                    delivered[i] += links[i].answer(d);
-                }
+                let answered = if answering.contains(&i) { links[i].answer(d) } else { 0 };
                 if last_second {
+                    delivered[i] += answered;
                     held[i] += budget(&registry, i as u32).unwrap_or(0) / row.len();
                 }
             }
@@ -1230,44 +1408,9 @@ fn paced_queues_on_one_pool_settle_near_an_equal_share_and_a_stall_starves_neith
         "the first stalled, the second keeps its share: {stalled:?} of {batches}"
     );
     assert!(
-        6 * delivered_stalled[1] >= delivered[1],
-        "and carries at least half as much a second: {delivered_stalled:?} in one, {delivered:?} in three"
+        2 * delivered_stalled[1] >= delivered[1],
+        "and carries at least half as much a second: {delivered_stalled:?}, where both carried {delivered:?}"
     );
-}
-
-/// A destination that answers inside `send` shows egress no round trip, and holds one batch at a time, under the
-/// pacing model's least window: the model is not told of its batches, so its budget stays where the model began.
-#[test]
-fn a_destination_answering_inside_deliver_leaves_the_pacing_model_as_it_began() {
-    let registry = Arc::new(Metrics::new());
-    let row = vec![b'x'; 64 * 1024];
-    let dest = FakeDestination::new();
-    let mut egress = Egress::start(
-        DestId::new(0),
-        "d",
-        Box::new(dest.clone()),
-        timeout(),
-        BUDGET,
-        MetricsHandle::new(registry.clone(), "egress-0"),
-    )
-    .paced(row.len());
-    let mut h = egress.handle();
-    // Until the model sets it, the budget reported is the buffer the queue was started with.
-    let began = wait_for("the pacing model to set the budget", timeout(), || {
-        budget(&registry, 0).filter(|&b| b < BUDGET)
-    })
-    .unwrap();
-
-    for batch in 0..20 {
-        assert!(matches!(
-            hand(&mut h, batch, &[OutgoingRecord::new(&row)]),
-            Dispatched::InFlight
-        ));
-        wait_until("the batch to be answered", timeout(), || {
-            dest.sent().len() == batch as usize + 1
-        });
-    }
-    assert_eq!(budget(&registry, 0), Some(began));
 }
 
 /// A batch part of which did not land is sent again as only that part, while the batches beside it are not sent
@@ -1275,7 +1418,7 @@ fn a_destination_answering_inside_deliver_leaves_the_pacing_model_as_it_began() 
 #[test]
 fn only_the_rows_that_did_not_land_are_sent_again() {
     let dest = AsyncDestination::new();
-    let mut egress = Egress::start(
+    let egress = Egress::start(
         DestId::new(0),
         "d",
         Box::new(dest.clone()),
@@ -1283,7 +1426,7 @@ fn only_the_rows_that_did_not_land_are_sent_again() {
         BUDGET,
         metrics(),
     );
-    let mut h = egress.handle();
+    let mut h = Handle::of(&egress);
     hand(
         &mut h,
         1,
@@ -1307,6 +1450,7 @@ fn only_the_rows_that_did_not_land_are_sent_again() {
     let refused = smeltr::io::Rejection {
         doc: 0,
         reason: "refused it".into(),
+        kind: smeltr::io::RejectionKind::Refused,
         record: None,
     };
     dest.fail_rows(first, vec![1], vec![refused], "the connection was reset");
@@ -1343,7 +1487,7 @@ fn only_the_rows_that_did_not_land_are_sent_again() {
 fn throttled_rows_go_again_after_the_wait_without_a_stall() {
     let registry = Arc::new(Metrics::new());
     let dest = AsyncDestination::new();
-    let mut egress = Egress::start(
+    let egress = Egress::start(
         DestId::new(0),
         "d",
         Box::new(dest.clone()),
@@ -1351,7 +1495,7 @@ fn throttled_rows_go_again_after_the_wait_without_a_stall() {
         BUDGET,
         MetricsHandle::new(registry.clone(), "egress-0"),
     );
-    let mut h = egress.handle();
+    let mut h = Handle::of(&egress);
     hand(
         &mut h,
         1,
@@ -1401,7 +1545,7 @@ const BACKOFF_OF_FIVE_FAILURES: Duration = Duration::from_millis(1550);
 #[test]
 fn a_batch_the_destination_would_not_take_is_sent_again_alone() {
     let dest = AsyncDestination::new();
-    let mut egress = Egress::start(
+    let egress = Egress::start(
         DestId::new(0),
         "d",
         Box::new(dest.clone()),
@@ -1409,7 +1553,7 @@ fn a_batch_the_destination_would_not_take_is_sent_again_alone() {
         BUDGET,
         metrics(),
     );
-    let mut h = egress.handle();
+    let mut h = Handle::of(&egress);
     let units_within = |n: usize| {
         wait_for(&format!("{n} batches to reach the destination"), timeout(), || {
             Some(dest.units()).filter(|units| units.len() >= n)
@@ -1468,7 +1612,7 @@ fn taken_with(dest: &AsyncDestination, from: usize, row: &[u8]) -> (BatchId, std
 fn a_route_that_keeps_failing_holds_the_stall_and_backs_off_alone() {
     let registry = Arc::new(Metrics::new());
     let dest = AsyncDestination::new();
-    let mut egress = Egress::start(
+    let egress = Egress::start(
         DestId::new(0),
         "d",
         Box::new(dest.clone()),
@@ -1476,7 +1620,7 @@ fn a_route_that_keeps_failing_holds_the_stall_and_backs_off_alone() {
         BUDGET,
         MetricsHandle::new(registry.clone(), "egress-0"),
     );
-    let mut h = egress.handle();
+    let mut h = Handle::of(&egress);
     let healthy = || {
         registry.snapshot().into_iter().find_map(|s| match s.value {
             smeltr::metrics::MetricValue::Gauge(v) if s.key.name == "smeltr_destination_healthy" => Some(v),
@@ -1530,7 +1674,7 @@ fn a_route_that_keeps_failing_holds_the_stall_and_backs_off_alone() {
 #[test]
 fn a_destination_where_nothing_lands_backs_off_as_a_whole() {
     let dest = AsyncDestination::new();
-    let mut egress = Egress::start(
+    let egress = Egress::start(
         DestId::new(0),
         "d",
         Box::new(dest.clone()),
@@ -1538,7 +1682,7 @@ fn a_destination_where_nothing_lands_backs_off_as_a_whole() {
         BUDGET,
         metrics(),
     );
-    let mut h = egress.handle();
+    let mut h = Handle::of(&egress);
     hand(&mut h, 1, &[OutgoingRecord::new(b"row")]);
     taken_within(&dest, 1);
     let mut waits = Vec::new();
@@ -1550,4 +1694,174 @@ fn a_destination_where_nothing_lands_backs_off_as_a_whole() {
     assert!(waits[3] >= Duration::from_millis(400), "the waits grow: {waits:?}");
     dest.complete(dest.units()[4].0);
     assert_eq!(completions_within(&mut h, timeout()).len(), 1);
+}
+
+/// Hands `n` one-row batches to `h` on a thread named `name`, as a transform thread does, each row its batch's number.
+fn hand_on(name: &str, mut h: Handle, n: u64) -> Handle {
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            for batch in 0..n {
+                hand(&mut h, batch, &[OutgoingRecord::new(batch.to_string().as_bytes())]);
+            }
+            h
+        })
+        .unwrap()
+        .join()
+        .unwrap()
+}
+
+/// A destination any thread may send to is sent to on the transform thread that hands it a delivery unit, and the
+/// egress thread answers for it.
+#[test]
+fn a_destination_any_thread_may_send_to_is_sent_on_the_transform_thread() {
+    let dest = AsyncDestination::new();
+    let egress = Egress::start(
+        DestId::new(0),
+        "d",
+        Box::new(dest.clone()),
+        timeout(),
+        BUDGET,
+        metrics(),
+    );
+    let mut h = hand_on("transform-t", Handle::of(&egress), 1);
+
+    assert_eq!(dest.threads(), [Some("transform-t".to_string())]);
+    let outstanding = dest.outstanding();
+    assert_eq!(outstanding.len(), 1);
+    dest.complete(outstanding[0]);
+    let done = completions(&mut h, 1).unwrap();
+    assert_eq!(done.iter().map(|c| c.batch).collect::<Vec<_>>(), [0]);
+}
+
+/// Through a paced destination any thread may send to, the budget is the only gate: every delivery unit that gets room
+/// is sent at once on its transform thread, and one that gets none waits on its lane until an answer frees room.
+#[test]
+fn a_destination_any_thread_may_send_to_is_held_to_its_budget_alone() {
+    let registry = Arc::new(Metrics::new());
+    let row = vec![b'x'; 64 * 1024];
+    let dest = AsyncDestination::new();
+    let egress = Egress::start(
+        DestId::new(0),
+        "d",
+        Box::new(dest.clone()),
+        timeout(),
+        BUDGET,
+        MetricsHandle::new(registry.clone(), "egress-0"),
+    )
+    .paced(row.len());
+    // Until the pacing model starts, the budget is one batch.
+    wait_for("the pacing model to set the budget", timeout(), || {
+        budget(&registry, 0).filter(|&b| b < BUDGET)
+    })
+    .unwrap();
+    let h = Handle::of(&egress);
+    let (mut h, handed) = std::thread::Builder::new()
+        .name("transform-t".into())
+        .spawn(move || {
+            let mut h = h;
+            let mut batch = 0;
+            while offer(&mut h, batch, &[OutgoingRecord::new(&row)]) {
+                batch += 1;
+            }
+            (h, batch)
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    assert!(handed >= 1);
+    assert_eq!(dest.sent() as u64, handed, "every unit that got room was sent at once");
+    assert!(dest.threads().iter().all(|t| t.as_deref() == Some("transform-t")));
+    assert!(!has_room(&h, 64 * 1024), "the budget is full");
+
+    for batch in dest.outstanding() {
+        dest.complete(batch);
+    }
+    assert_eq!(completions(&mut h, handed as usize).unwrap().len() as u64, handed);
+    wait_until("answers to free room", timeout(), || has_room(&h, 64 * 1024));
+}
+
+/// A send that fails on a transform thread is the egress thread's to send again, and its reader hears of it once,
+/// when it lands.
+#[test]
+fn a_send_that_fails_on_a_transform_thread_is_sent_again_by_the_egress_thread() {
+    let dest = AsyncDestination::new();
+    dest.fail_next_deliver("the producer's queue is full");
+    let egress = Egress::start(
+        DestId::new(0),
+        "d",
+        Box::new(dest.clone()),
+        timeout(),
+        BUDGET,
+        metrics(),
+    );
+    let mut h = hand_on("transform-t", Handle::of(&egress), 1);
+
+    let outstanding = wait_for("the egress thread to send it again", timeout(), || {
+        Some(dest.outstanding()).filter(|o| !o.is_empty())
+    })
+    .unwrap();
+    let threads = dest.threads();
+    assert_eq!(threads.len(), 1);
+    assert!(
+        threads[0].as_deref().is_some_and(|t| t.starts_with("egress")),
+        "{threads:?}"
+    );
+    dest.complete(outstanding[0]);
+    assert_eq!(completions(&mut h, 1).unwrap().len(), 1);
+    assert!(completions_within(&mut h, SETTLED).is_empty(), "answered once");
+}
+
+/// A hand-over that would wait on the network is the egress thread's: the transform thread leaves it to the egress
+/// thread without waiting, and the egress thread sends it, once.
+#[test]
+fn a_hand_over_that_would_wait_is_sent_by_the_egress_thread() {
+    let dest = AsyncDestination::new();
+    dest.waits_once();
+    let egress = Egress::start(
+        DestId::new(0),
+        "d",
+        Box::new(dest.clone()),
+        timeout(),
+        BUDGET,
+        metrics(),
+    );
+    let mut h = hand_on("transform-t", Handle::of(&egress), 1);
+
+    let outstanding = wait_for("the egress thread to send it", timeout(), || {
+        Some(dest.outstanding()).filter(|o| !o.is_empty())
+    })
+    .unwrap();
+    let threads = dest.threads();
+    assert_eq!(threads.len(), 1);
+    assert!(
+        threads[0].as_deref().is_some_and(|t| t.starts_with("egress")),
+        "{threads:?}"
+    );
+    dest.complete(outstanding[0]);
+    assert_eq!(completions(&mut h, 1).unwrap().len(), 1);
+    assert!(completions_within(&mut h, SETTLED).is_empty(), "answered once");
+}
+
+/// A delivery unit answered before its send returns is answered once, whichever of the two comes first.
+#[test]
+fn a_delivery_unit_answered_before_its_send_returns_is_answered_once() {
+    let dest = AsyncDestination::new();
+    dest.complete_on_send();
+    let egress = Egress::start(
+        DestId::new(0),
+        "d",
+        Box::new(dest.clone()),
+        timeout(),
+        BUDGET,
+        metrics(),
+    );
+    let n = 200;
+    let mut h = hand_on("transform-t", Handle::of(&egress), n);
+
+    let done = completions(&mut h, n as usize).unwrap();
+    let mut batches: Vec<u64> = done.iter().map(|c| c.batch).collect();
+    batches.sort_unstable();
+    assert_eq!(batches, (0..n).collect::<Vec<_>>());
+    assert!(completions_within(&mut h, SETTLED).is_empty(), "each answered once");
 }

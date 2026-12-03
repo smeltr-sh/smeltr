@@ -4,7 +4,7 @@
 
 use std::borrow::Cow;
 
-use crate::core::column::{Column, DataType, Fixed, VarLen, VariantRows};
+use crate::core::column::{Column, DataType, Fixed, Validity, VarLen, VariantRows};
 use crate::core::id::SlotId;
 use crate::core::keys::Keys;
 use crate::core::variant;
@@ -58,7 +58,8 @@ pub(crate) struct Leaf<'a> {
 /// A column's rows, resolved when the tree is built. The two common scalar shapes are written from here; anything else
 /// goes through `write_value`, which resolves per cell.
 pub(crate) enum View<'a> {
-    Str(VarLen<'a>),
+    /// A string column and whether no row of it holds a byte JSON escapes, found the first time a program writes it.
+    Str(VarLen<'a>, std::cell::OnceCell<bool>),
     I64(Fixed<'a, i64>),
     Other,
 }
@@ -70,7 +71,10 @@ impl<'a> Leaf<'a> {
             View::Other
         } else {
             match ty {
-                DataType::Str => col.var().map(View::Str).unwrap_or(View::Other),
+                DataType::Str => col
+                    .var()
+                    .map(|v| View::Str(v, std::cell::OnceCell::new()))
+                    .unwrap_or(View::Other),
                 DataType::I64 => col.i64().map(View::I64).unwrap_or(View::Other),
                 _ => View::Other,
             }
@@ -87,6 +91,29 @@ impl<'a> Object<'a> {
             removed: Vec::new(),
             hide_internal: false,
             keys: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// Whether this object's unclaimed fields can hold a value on `row`. `inherited` says whether its parent's can; an
+    /// object that inherits its unclaimed fields takes that answer.
+    pub(crate) fn may_hold_unclaimed(&self, row: usize, inherited: bool) -> bool {
+        match &self.unclaimed {
+            Unclaimed::None => false,
+            Unclaimed::Slot(v) => v.validity.is_valid(row),
+            Unclaimed::Inherit => inherited,
+        }
+    }
+
+    /// The rows on which this object's own unclaimed fields hold a value; `None` if it has none of its own.
+    /// Whether this object's unclaimed fields are what its parent's hold at its key.
+    pub(crate) fn inherits(&self) -> bool {
+        matches!(self.unclaimed, Unclaimed::Inherit)
+    }
+
+    pub(crate) fn unclaimed_validity(&self) -> Option<&Validity> {
+        match &self.unclaimed {
+            Unclaimed::Slot(v) => Some(v.validity),
+            Unclaimed::None | Unclaimed::Inherit => None,
         }
     }
 
@@ -179,7 +206,7 @@ impl<'a> RecordView<'a> {
     }
 
     /// A record of `fields`, each at its dotted name.
-    pub(crate) fn from_named(fields: impl IntoIterator<Item = (&'a str, &'a Column)>) -> Self {
+    pub fn from_named(fields: impl IntoIterator<Item = (&'a str, &'a Column)>) -> Self {
         Self::from_places(
             fields
                 .into_iter()

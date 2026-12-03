@@ -65,11 +65,13 @@ impl Validity {
         bits::get_row(self.bits(), row)
     }
 
+    #[inline]
     pub fn set_valid(&mut self, row: usize, valid: bool) {
         debug_assert!(row < self.len);
-        let words = bits::words_for(self.len);
-        let b = &mut self.bitmap.as_mut_slice::<u64>()[..words];
-        if bits::set_row(b, row, valid) {
+        let bit = 1u64 << (row % 64);
+        let word = &mut self.bitmap.as_mut_slice::<u64>()[row / 64];
+        if (*word & bit != 0) != valid {
+            *word ^= bit;
             if valid {
                 self.valid_count += 1;
             } else {
@@ -148,5 +150,31 @@ impl Validity {
 impl std::fmt::Debug for Validity {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(f, "Validity({}/{} valid)", self.valid_count, self.len)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The valid count follows each change of a row, in every word of the bitmap: setting a row to what it already is
+    /// changes nothing, and each change moves the count by one.
+    #[test]
+    fn the_valid_count_follows_each_change_of_a_row() {
+        let mut pool = BufferPool::new();
+        let mut v = Validity::alloc(&mut pool, 130);
+        for row in [0, 63, 64, 129] {
+            v.set_valid(row, false);
+            v.set_valid(row, false);
+            assert!(!v.is_valid(row));
+        }
+        assert_eq!(v.valid_count(), 126);
+        assert_eq!(v.recount(), 126);
+        v.set_valid(64, true);
+        v.set_valid(64, true);
+        assert!(v.is_valid(64));
+        assert_eq!(v.valid_count(), 127);
+        assert_eq!(v.recount(), 127);
+        v.reclaim(&mut pool);
     }
 }

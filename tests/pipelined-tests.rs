@@ -3,13 +3,34 @@
 
 use crate::harness::{wait_for, wait_until};
 use smeltr::io::pipelined::{Delivered, Pool, Sender};
-use smeltr::io::{Lender, Rejection, Undelivered};
+use smeltr::io::{BatchCompletion, IoError, Lender, Rejection, Undelivered};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 /// How long a test waits for what it expects.
 const WITHIN: Duration = Duration::from_secs(5);
+
+/// What `pool` reports once `n` batches are answered, or the first failure it reports.
+fn answered<S: Sender>(pool: &Pool<S>, n: usize) -> Result<Vec<BatchCompletion>, IoError> {
+    let mut done = Vec::new();
+    let mut failed = None;
+    wait_for(&format!("{n} batches to be answered"), WITHIN, || match pool.poll() {
+        Ok(more) => {
+            done.extend(more);
+            (done.len() >= n).then_some(())
+        }
+        Err(e) => {
+            failed = Some(e);
+            Some(())
+        }
+    })
+    .map_err(IoError::transient)?;
+    match failed {
+        Some(e) => Err(e),
+        None => Ok(done),
+    }
+}
 
 /// Long enough for a submit that is not blocked to have returned.
 const SUBMIT_RETURNS: Duration = Duration::from_millis(150);
@@ -107,12 +128,11 @@ fn round_trips_actually_overlap() {
             peak: peak.clone(),
         })
         .collect();
-    let mut pool = Pool::new(senders, 4);
+    let pool = Pool::new(senders, 4);
     for b in 0..4u64 {
-        pool.submit(b, vec![b as u32]).unwrap();
+        pool.submit(b, vec![b as u32]);
     }
-    pool.drain().unwrap();
-    let done = pool.poll().unwrap();
+    let done = answered(&pool, 4).unwrap();
 
     assert_eq!(done.len(), 4);
     assert_eq!(peak.load(Ordering::SeqCst), 4, "all four ran at once");
@@ -122,12 +142,12 @@ fn round_trips_actually_overlap() {
 fn one_sender_serializes() {
     // The contrast, so the test above is measuring the pool and not the
     // machine being fast.
-    let (mut pool, peak) = slow_pool(1, Duration::from_millis(60));
+    let (pool, peak) = slow_pool(1, Duration::from_millis(60));
     let t = Instant::now();
     for b in 0..3u64 {
-        pool.submit(b, vec![b as u32]).unwrap();
+        pool.submit(b, vec![b as u32]);
     }
-    pool.drain().unwrap();
+    answered(&pool, 3).unwrap();
     assert_eq!(peak.load(Ordering::SeqCst), 1);
     assert!(t.elapsed() >= Duration::from_millis(150), "one sender cannot overlap");
 }
@@ -151,35 +171,27 @@ impl Sender for Blocked {
     }
 }
 
+/// A submit never waits: what is in flight is bounded by the destination's budget, not by the pool. With every sender
+/// busy the request waits for one to come free.
 #[test]
-fn submit_blocks_once_every_sender_is_busy() {
-    // Backpressure. Without it a worker outrunning its destination queues
-    // batches until it runs out of memory -- the same stall, wearing a
-    // different hat.
+fn a_submit_with_every_sender_busy_returns_and_waits_for_one() {
     let gate = Arc::new(AtomicBool::new(false));
-    let mut pool = Pool::new(vec![Blocked(gate.clone()), Blocked(gate.clone())], 2);
-    // Both senders spawned at the start -- so two fill them and the third
-    // has to wait for one to finish.
-    for b in 0..2u64 {
-        pool.submit(b, vec![()]).unwrap();
+    let pool = Pool::new(vec![Blocked(gate.clone()), Blocked(gate.clone())], 2);
+    for b in 0..3u64 {
+        pool.submit(b, vec![()]);
     }
-
-    let submitted = Arc::new(AtomicUsize::new(0));
-    let s2 = submitted.clone();
-    let handle = std::thread::spawn(move || {
-        pool.submit(2, vec![()]).unwrap();
-        s2.store(1, Ordering::SeqCst);
-        pool
-    });
-    std::thread::sleep(SUBMIT_RETURNS);
     assert_eq!(
-        submitted.load(Ordering::SeqCst),
-        0,
-        "submit returned while every sender was busy and the queue full"
+        pool.outstanding(),
+        3,
+        "the third was taken while both senders were busy"
+    );
+    std::thread::sleep(SUBMIT_RETURNS);
+    assert!(
+        pool.poll().unwrap().is_empty(),
+        "nothing answered while every sender is held"
     );
     gate.store(true, Ordering::SeqCst);
-    let mut pool = handle.join().unwrap();
-    pool.drain().unwrap();
+    answered(&pool, 3).unwrap();
 }
 
 struct Failing(bool);
@@ -193,6 +205,7 @@ impl Sender for Failing {
                 rejections: vec![Rejection {
                     doc: 2,
                     reason: "mapping conflict".into(),
+                    kind: smeltr::io::RejectionKind::Refused,
                     record: None,
                 }],
                 throttled: false,
@@ -204,19 +217,17 @@ impl Sender for Failing {
 
 #[test]
 fn a_failure_and_rejections_come_back_with_their_batch() {
-    let mut pool = Pool::new(vec![Failing(true)], 1);
-    pool.submit(7, vec![()]).unwrap();
-    pool.drain().expect("a failed request is its batch's answer");
-    let done = pool.poll().unwrap();
+    let pool = Pool::new(vec![Failing(true)], 1);
+    pool.submit(7, vec![()]);
+    let done = answered(&pool, 1).expect("a failed request is its batch's answer");
     assert_eq!(done.len(), 1);
     let undelivered = done[0].undelivered.as_ref().expect("the failure must surface");
     assert!(undelivered.error.to_string().contains("cluster said no"));
     assert_eq!(undelivered.rows, vec![3, 4], "naming the rows it did not land");
 
-    let mut pool = Pool::new(vec![Failing(false)], 1);
-    pool.submit(9, vec![()]).unwrap();
-    pool.drain().unwrap();
-    let done = pool.poll().unwrap();
+    let pool = Pool::new(vec![Failing(false)], 1);
+    pool.submit(9, vec![()]);
+    let done = answered(&pool, 1).unwrap();
     assert_eq!(done.len(), 1);
     assert_eq!(done[0].batch, 9, "attributed to the batch that produced it");
     assert_eq!(done[0].rejections.len(), 1);
@@ -248,15 +259,15 @@ impl Sender for Instant0 {
 #[test]
 fn a_sender_is_spawned_when_every_one_is_busy_and_kept() {
     let gate = Arc::new(AtomicBool::new(false));
-    let mut pool = Pool::new((0..8).map(|_| Blocked(gate.clone())).collect(), 2);
+    let pool = Pool::new((0..8).map(|_| Blocked(gate.clone())).collect(), 2);
     assert_eq!(pool.spawned(), 2, "only the senders it starts with");
     for b in 0..5u64 {
-        pool.submit(b, vec![()]).unwrap();
+        pool.submit(b, vec![()]);
     }
     assert_eq!(pool.spawned(), 5, "one more each time every sender was busy");
     gate.store(true, Ordering::SeqCst);
-    pool.drain().unwrap();
-    pool.submit(5, vec![()]).unwrap();
+    answered(&pool, 5).unwrap();
+    pool.submit(5, vec![()]);
     assert_eq!(pool.spawned(), 5, "an idle sender takes the next batch");
 }
 
@@ -275,9 +286,9 @@ impl Sender for Counted {
 #[test]
 fn a_sender_that_has_answered_is_not_counted_busy() {
     let sent = Arc::new(AtomicUsize::new(0));
-    let mut pool = Pool::new((0..8).map(|_| Counted(sent.clone())).collect(), 1);
+    let pool = Pool::new((0..8).map(|_| Counted(sent.clone())).collect(), 1);
     for b in 0..4u64 {
-        pool.submit(b, vec![()]).unwrap();
+        pool.submit(b, vec![()]);
         // Counted as the sender returns: the pause covers only its handing the answer over, not its being scheduled.
         wait_until("the sender to return", WITHIN, || {
             sent.load(Ordering::SeqCst) > b as usize
@@ -297,12 +308,6 @@ impl Lender for Senders {
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
             .is_ok()
     }
-
-    fn take(&self, _bytes: usize, _forced: bool) -> bool {
-        false
-    }
-
-    fn give(&self, _bytes: usize) {}
 }
 
 /// A sender past the start is spawned only when it is lent its memory; refused, a batch waits for a spawned sender
@@ -310,27 +315,25 @@ impl Lender for Senders {
 #[test]
 fn a_sender_past_the_start_waits_to_be_lent_its_memory() {
     let gate = Arc::new(AtomicBool::new(false));
-    let mut pool = Pool::new((0..8).map(|_| Blocked(gate.clone())).collect(), 2);
+    let pool = Pool::new((0..8).map(|_| Blocked(gate.clone())).collect(), 2);
     pool.lend_senders(Arc::new(Senders(AtomicUsize::new(1))));
     for b in 0..3u64 {
-        pool.submit(b, vec![()]).unwrap();
+        pool.submit(b, vec![()]);
     }
     assert_eq!(pool.spawned(), 3, "the two it started with, and the one lent");
-    let submitted = Arc::new(AtomicBool::new(false));
-    let done = submitted.clone();
-    let handle = std::thread::spawn(move || {
-        pool.submit(3, vec![()]).unwrap();
-        done.store(true, Ordering::SeqCst);
-        pool
-    });
+    pool.submit(3, vec![()]);
+    assert_eq!(
+        pool.spawned(),
+        3,
+        "no sender was lent, so the fourth waits for one to come free"
+    );
     std::thread::sleep(SUBMIT_RETURNS);
     assert!(
-        !submitted.load(Ordering::SeqCst),
-        "no sender was lent and none was free"
+        pool.poll().unwrap().is_empty(),
+        "nothing answered while every sender is held"
     );
     gate.store(true, Ordering::SeqCst);
-    let mut pool = handle.join().unwrap();
-    pool.drain().unwrap();
+    answered(&pool, 4).unwrap();
     assert_eq!(pool.spawned(), 3);
 }
 
@@ -360,10 +363,10 @@ impl Sender for FailsLate {
 #[test]
 fn a_failed_batch_is_reported_beside_the_batches_that_landed() {
     // Landed, failed, landed, in that order on the channel.
-    let mut pool = Pool::new(vec![FailsLate, FailsLate, FailsLate], 3);
-    pool.submit(1, vec![0]).unwrap();
-    pool.submit(2, vec![51]).unwrap();
-    pool.submit(3, vec![100]).unwrap();
+    let pool = Pool::new(vec![FailsLate, FailsLate, FailsLate], 3);
+    pool.submit(1, vec![0]);
+    pool.submit(2, vec![51]);
+    pool.submit(3, vec![100]);
     let mut done = Vec::new();
     wait_until("the three batches to be answered", WITHIN, || {
         done.extend(pool.poll().expect("a failure fails no poll"));
@@ -372,11 +375,10 @@ fn a_failed_batch_is_reported_beside_the_batches_that_landed() {
     let failed: Vec<(u64, bool)> = done.iter().map(|c| (c.batch, c.undelivered.is_some())).collect();
     assert_eq!(failed, vec![(1, false), (2, true), (3, false)]);
 
-    let mut pool = Pool::new(vec![FailsLate, FailsLate], 2);
-    pool.submit(1, vec![0]).unwrap();
-    pool.submit(2, vec![51]).unwrap();
-    pool.drain().expect("nor the barrier");
-    let mut done = pool.poll().unwrap();
+    let pool = Pool::new(vec![FailsLate, FailsLate], 2);
+    pool.submit(1, vec![0]);
+    pool.submit(2, vec![51]);
+    let mut done = answered(&pool, 2).expect("nor the poll");
     done.sort_by_key(|c| c.batch);
     let failed: Vec<(u64, bool)> = done.iter().map(|c| (c.batch, c.undelivered.is_some())).collect();
     assert_eq!(failed, vec![(1, false), (2, true)]);
@@ -395,6 +397,7 @@ impl Sender for Part {
             rejections: vec![Rejection {
                 doc,
                 reason: "mapping conflict".into(),
+                kind: smeltr::io::RejectionKind::Refused,
                 record: None,
             }],
             throttled: doc == 1,
@@ -410,16 +413,14 @@ fn a_batch_of_several_requests_completes_once_with_all_their_refusals() {
     /// A pause, counted from the submit, that ends after the second request's answer (100 ms) and before the third's
     /// (150 ms).
     const BEFORE_THE_LAST_ANSWER: Duration = Duration::from_millis(120);
-    let mut pool = Pool::new((0..3).map(|_| Part).collect(), 3);
-    pool.submit(7, vec![(50, Some(0)), (100, Some(1)), (150, Some(2))])
-        .unwrap();
+    let pool = Pool::new((0..3).map(|_| Part).collect(), 3);
+    pool.submit(7, vec![(50, Some(0)), (100, Some(1)), (150, Some(2))]);
     std::thread::sleep(BEFORE_THE_LAST_ANSWER);
     assert!(
         pool.poll().unwrap().is_empty(),
         "not before its last request is answered"
     );
-    pool.drain().unwrap();
-    let done = pool.poll().unwrap();
+    let done = answered(&pool, 1).unwrap();
     assert_eq!(done.len(), 1);
     assert_eq!(done[0].batch, 7);
     let mut docs: Vec<usize> = done[0].rejections.iter().map(|r| r.doc).collect();
@@ -432,17 +433,16 @@ fn a_batch_of_several_requests_completes_once_with_all_their_refusals() {
 /// the others refused, and a batch beside it still lands.
 #[test]
 fn a_failed_request_fails_its_batch_and_no_other() {
-    let mut pool = Pool::new((0..3).map(|_| Part).collect(), 3);
-    pool.submit(1, vec![(0, None), (1000, Some(0))]).unwrap();
-    pool.submit(2, vec![(0, Some(5))]).unwrap();
+    let pool = Pool::new((0..3).map(|_| Part).collect(), 3);
+    pool.submit(1, vec![(0, None), (1000, Some(0))]);
+    pool.submit(2, vec![(0, Some(5))]);
     let done = wait_for("the batch beside the failed one to land", WITHIN, || {
         Some(pool.poll().expect("the batch beside it lands")).filter(|done| !done.is_empty())
     })
     .unwrap_or_default();
     assert_eq!(done.iter().map(|c| c.batch).collect::<Vec<_>>(), vec![2]);
     assert!(pool.poll().unwrap().is_empty(), "not while a request of it is open");
-    pool.drain().unwrap();
-    let done = pool.poll().unwrap();
+    let done = answered(&pool, 1).unwrap();
     assert_eq!(done.len(), 1);
     assert_eq!(done[0].batch, 1);
     assert!(done[0].undelivered.is_some(), "then the failure");
@@ -454,12 +454,28 @@ fn a_failed_request_fails_its_batch_and_no_other() {
 /// request waits does not complete it.
 #[test]
 fn a_batch_waiting_on_one_sender_completes_once_after_its_last_request() {
-    let mut pool = Pool::new(vec![Part], 1);
-    pool.submit(7, vec![(10, Some(0)), (10, None), (10, Some(2))]).unwrap();
-    pool.drain().unwrap();
-    let done = pool.poll().unwrap();
+    let pool = Pool::new(vec![Part], 1);
+    pool.submit(7, vec![(10, Some(0)), (10, None), (10, Some(2))]);
+    let done = answered(&pool, 1).unwrap();
     assert_eq!(done.len(), 1, "once");
     assert!(done[0].undelivered.is_some(), "its second request failed");
     assert_eq!(done[0].rejections.iter().map(|r| r.doc).collect::<Vec<_>>(), vec![0, 2]);
     assert!(pool.poll().unwrap().is_empty());
+}
+
+/// A sender is made when it is first spawned, so a pool that never needs more than it starts with makes no more.
+#[test]
+fn a_sender_is_made_only_when_it_is_spawned() {
+    let made = Arc::new(AtomicUsize::new(0));
+    let counted = made.clone();
+    let pool = Pool::made(
+        64,
+        move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Failing(false)
+        },
+        2,
+    );
+    assert_eq!(made.load(Ordering::SeqCst), 2, "the two it starts with");
+    assert_eq!(pool.spawned(), 2);
 }

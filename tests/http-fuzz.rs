@@ -405,7 +405,7 @@ fn url(rng: &mut Rng, cov: &mut Reached, target: Target, https: bool) -> String 
     url
 }
 
-/// Request size, buffer and senders, together, so the senders the buffer affords are never fewer than the start.
+/// Request size, buffer and senders, together, so the buffer always holds a whole request.
 fn draw_limits(rng: &mut Rng, cov: &mut Reached, d: &mut Map<String, Value>) {
     let request = if rng.chance(2) {
         cov.reach("maxRequestBytes");
@@ -421,19 +421,14 @@ fn draw_limits(rng: &mut Rng, cov: &mut Reached, d: &mut Map<String, Value>) {
             d.insert("maxRequestBytes".into(), json!(request));
         }
     }
-    let buffer = if rng.chance(2) {
+    if rng.chance(2) {
         cov.reach("bufferBytes");
         let buffer = (*rng.pick(&[4 * MIB, 16 * MIB, 64 * MIB, 1024 * MIB])).max(request);
         d.insert("bufferBytes".into(), json!(buffer));
-        buffer
-    } else {
-        (64 * MIB).max(request)
-    };
-    let affords = (buffer / request).min(64);
+    }
     if rng.chance(2) {
         cov.reach("inFlight");
-        let start = *rng.pick(&[1, 2, 4, 16, 64]);
-        d.insert("inFlight".into(), json!(start.min(affords)));
+        d.insert("inFlight".into(), json!(rng.pick(&[1, 2, 4, 16, 64])));
     }
 }
 
@@ -590,12 +585,7 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> &'static str 
             "credentials"
         }
         "inFlight" => {
-            let request = d.get("maxRequestBytes").map_or(DEFAULT_REQUEST, size_of);
-            let buffer = d.get("bufferBytes").map_or((64 * MIB).max(request), size_of);
-            let affords = (buffer / request).min(64);
-            // One more than the buffer affords, unless that is the default, which starts at what it affords instead.
-            let above = if affords + 1 == 4 { 5 } else { affords + 1 };
-            d.insert("inFlight".into(), json!(rng.pick(&[0, 65, above])));
+            d.insert("inFlight".into(), json!(rng.pick(&[0, 65, 1000])));
             "inFlight"
         }
         "maxRequestBytes" => {
@@ -616,7 +606,7 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> &'static str 
             "bufferBytes"
         }
         "stallAfterSecs" => {
-            d.insert("stallAfterSecs".into(), json!(rng.pick(&[0, 121, 3600])));
+            d.insert("stallAfterSecs".into(), json!(rng.pick(&[0, 3601, 86_400])));
             "stallAfterSecs"
         }
         other => unreachable!("{other}"),
@@ -814,11 +804,7 @@ fn check_loaded(draw: &Draw, loaded: &DestinationConfig, named: &[SecretRef]) ->
     expect("maxRequestBytes", request.to_string(), c.max_request_bytes.to_string());
     let buffer = d.get("bufferBytes").map_or((64 * MIB).max(request), size_of);
     expect("bufferBytes", buffer.to_string(), loaded.buffer_bytes.to_string());
-    // Unstated, the start is the default or what the buffer affords, whichever is fewer.
-    let affords = (loaded.buffer_bytes / c.max_request_bytes.max(1)).max(1) as u64;
-    let in_flight = d
-        .get("inFlight")
-        .map_or(4.min(affords) as usize, |v| v.as_u64().unwrap() as usize);
+    let in_flight = d.get("inFlight").map_or(4, |v| v.as_u64().unwrap() as usize);
     expect("inFlight", in_flight.to_string(), c.in_flight.to_string());
     let stall = d.get("stallAfterSecs").map_or(30, |v| v.as_u64().unwrap());
     expect(
@@ -882,6 +868,9 @@ fn item(c: &HttpDestinationConfig, row: &OwnedRecord) -> Vec<u8> {
         (Payload::Bytes { .. }, RequestBody::Lines) => b64(&row.value).into_bytes(),
         (Payload::Bytes { .. }, RequestBody::JsonArray) => format!("\"{}\"", b64(&row.value)).into_bytes(),
         (_, RequestBody::Single) => row.value.clone(),
+        (Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro { .. } | Payload::Csv { .. }, _) => {
+            unreachable!("an HTTP destination writes a record, text or bytes")
+        }
     }
 }
 
@@ -935,6 +924,9 @@ fn row(
                 v.extend((0..len).map(|_| *rng.pick(&[b'a', b'\n', b'\r', 0x00, 0xe9, 0xff, b'"', b'\\'])));
             }
             (v, Payload::Bytes { field: field.clone() })
+        }
+        Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro { .. } | Payload::Csv { .. } => {
+            unreachable!("an HTTP destination writes a record, text or bytes")
         }
     };
     OwnedRecord {
@@ -1153,6 +1145,9 @@ fn content_type(c: &HttpDestinationConfig) -> &'static str {
         (_, Payload::Text { .. }) => "text/plain; charset=utf-8",
         (RequestBody::Single, Payload::Bytes { .. }) => "application/octet-stream",
         (RequestBody::Lines, Payload::Bytes { .. }) => "text/plain",
+        (_, Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro { .. } | Payload::Csv { .. }) => {
+            unreachable!("an HTTP destination writes a record, text or bytes")
+        }
     }
 }
 
@@ -1429,6 +1424,9 @@ fn live_options() -> Vec<&'static str> {
                     "secret.workerLocalUnset",
                     "secret.lineBreak",
                     "requests.several",
+                    // Refusing line breaks only keeps rows from the service; the offline fuzzer covers it.
+                    "newlines.refuse",
+                    "row.lineBreakRefused",
                 ]
                 .contains(o))
         })

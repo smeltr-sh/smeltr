@@ -160,11 +160,7 @@ fn config(url: &str) -> PrometheusDestinationConfig {
 /// A sample of `name` with `job` as its one attribute, at `time`, an ISO 8601 datetime as a row carries one.
 fn sample(name: &str, job: &str, value: f64, time: &str) -> OwnedRecord {
     let json = format!(r#"{{"time":"{time}","name":"{name}","value":{value:?},"attributes":{{"job":"{job}"}}}}"#);
-    OwnedRecord {
-        value: json.into_bytes(),
-        payload: Payload::Record,
-        ..OwnedRecord::default()
-    }
+    crate::harness::encoded(&Payload::RemoteWrite, &json)
 }
 
 type Sent = Arc<Mutex<Vec<Vec<u8>>>>;
@@ -285,11 +281,10 @@ fn a_store_asking_to_wait_gets_the_request_again() {
 #[test]
 fn a_row_that_is_no_sample_is_refused_and_the_rest_are_sent() {
     let (mut d, sent) = scripted(&[204]);
-    let no_value = OwnedRecord {
-        value: br#"{"time":"2026-10-11T18:00:00.000000Z","name":"x"}"#.to_vec(),
-        payload: Payload::Record,
-        ..OwnedRecord::default()
-    };
+    let no_value = crate::harness::encoded(
+        &Payload::RemoteWrite,
+        r#"{"time":"2026-10-11T18:00:00.000000Z","name":"x"}"#,
+    );
     let refused = deliver(
         &mut d,
         vec![no_value, sample("x", "a", 2.0, "2026-10-11T18:00:00.000000Z")],
@@ -304,11 +299,7 @@ fn a_row_that_is_no_sample_is_refused_and_the_rest_are_sent() {
 }
 
 fn row(json: &str) -> OwnedRecord {
-    OwnedRecord {
-        value: json.as_bytes().to_vec(),
-        payload: Payload::Record,
-        ..OwnedRecord::default()
-    }
+    crate::harness::encoded(&Payload::RemoteWrite, json)
 }
 
 fn span(offset: i32, length: u32) -> wire::BucketSpan {

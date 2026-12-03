@@ -3,12 +3,15 @@ use std::sync::Arc;
 use apache_avro::Schema;
 use apache_avro::types::Value as Avro;
 use apache_avro::writer::datum::GenericDatumWriter;
-use arrow_array::{ArrayRef, BooleanArray, Int64Array, RecordBatch, StringArray, StructArray};
 use arrow_schema::{DataType as Arrow, Field};
 
+use std::collections::HashMap;
+
 use super::*;
-use crate::io::settings::SecretRef;
+use crate::io::object_source::Stop;
+use crate::io::settings::{SchemaRegistry, SecretRef};
 use crate::io::{RecordChunk, SourceRecord};
+use crate::plan::config::OtherKeys;
 use crate::plan::fields::SourceMeta;
 
 /// The integration tests' fake registry.
@@ -21,6 +24,14 @@ fn registry(url: &str) -> SchemaRegistry {
     SchemaRegistry {
         url: url.to_string(),
         basic: None,
+    }
+}
+
+/// Avro written with `url`'s registry, the other keys in one column named `rest`.
+fn written_to(url: &str) -> AvroWrite {
+    AvroWrite {
+        registry: registry(url),
+        other_keys: OtherKeys::default(),
     }
 }
 
@@ -173,9 +184,9 @@ fn a_payload_reads_into_the_declared_fields_by_name() {
         .write_value_to_vec(value)
         .unwrap();
     let payload = frame(id, &bytes);
-    assert_eq!(reader.unasked(&payload), Some(id));
+    assert_eq!(Known::default().unasked(&reader.writers, &payload), Some(id));
     reader.ask(id).unwrap();
-    assert_eq!(reader.unasked(&payload), None);
+    assert_eq!(Known::default().unasked(&reader.writers, &payload), None);
     assert_eq!(
         rows(&meta, read(&reader, &meta, &[payload])),
         vec![serde_json::json!({
@@ -235,9 +246,9 @@ fn a_registry_that_does_not_answer_leaves_the_schema_unasked() {
     let (mut reader, _) = reader(&fake.serve(), &[("id", DataType::I64)]);
     let payload = frame(id, b"\x02");
     assert!(reader.ask(id).unwrap_err().message.contains("busy"));
-    assert_eq!(reader.unasked(&payload), Some(id));
+    assert_eq!(Known::default().unasked(&reader.writers, &payload), Some(id));
     reader.ask(id).unwrap();
-    assert_eq!(reader.unasked(&payload), None);
+    assert_eq!(Known::default().unasked(&reader.writers, &payload), None);
 }
 
 #[test]
@@ -263,32 +274,46 @@ fn a_registry_password_signs_in_and_one_not_held_is_an_error() {
     );
 }
 
-/// A batch of `id: i64`, `ok: bool` and `who: {name: str}`, its second row all null.
-fn batch() -> RecordBatch {
-    let name: ArrayRef = Arc::new(StringArray::from(vec![Some("ann"), None]));
-    let who = StructArray::from(vec![(Arc::new(Field::new("name", Arrow::Utf8, true)), name)]);
-    RecordBatch::try_from_iter_with_nullable(vec![
-        ("id", Arc::new(Int64Array::from(vec![Some(1), None])) as ArrayRef, true),
-        (
-            "ok",
-            Arc::new(BooleanArray::from(vec![Some(true), None])) as ArrayRef,
-            true,
-        ),
-        ("who", Arc::new(who) as ArrayRef, true),
-    ])
-    .unwrap()
+/// One route's record, `{id: i64, ok: bool, who: {name: str}}`.
+fn records() -> Records {
+    let who = DataType::Struct(vec![("name".into(), DataType::Str)], false);
+    let record = DataType::Struct(
+        vec![
+            ("id".into(), DataType::I64),
+            ("ok".into(), DataType::Bool),
+            ("who".into(), who),
+        ],
+        false,
+    );
+    HashMap::from([(RecordOf::Route(0), record)])
+}
+
+/// `json`, a row of `records`' route, in Avro's binary encoding, as transform writes it.
+fn value(json: &str) -> Vec<u8> {
+    let schema = row::RowSchema::of(&records()[&RecordOf::Route(0)], &OtherKeys::default()).unwrap();
+    let variant = crate::format::row_value::variant_of(json);
+    schema
+        .write(crate::format::row_value::RowValue::Variant(variant.get()), 0)
+        .unwrap()
+}
+
+/// `value`, a row of the record type `of`, framed for `topic` as the Kafka destination frames it.
+fn framed(writer: &mut AvroWriter, topic: &str, of: RecordOf, value: &[u8]) -> Result<Vec<u8>, String> {
+    let (at, row) = writer.encoded(Some(of), value)?;
+    let row = row.into_owned();
+    writer.register(topic, at).map_err(|e| e.to_string())?;
+    writer.framed(topic, at, &row)
 }
 
 #[test]
 fn a_row_written_reads_back_as_it_was() {
     let fake = Fake::default();
     let url = fake.serve();
-    let mut writer = AvroWriter::new(&registry(&url), None, &HeldSecrets::default()).unwrap();
-    let batch = batch();
-    writer.register("t", batch.schema_ref()).unwrap();
-    writer.register("t", batch.schema_ref()).unwrap();
-    let mut encoder = writer.encoder();
-    let payloads: Vec<Vec<u8>> = (0..2).map(|row| encoder.encode("t", &batch, row).unwrap()).collect();
+    let mut writer = AvroWriter::new(&written_to(&url), None, &HeldSecrets::default(), Some(&records())).unwrap();
+    let payloads: Vec<Vec<u8>> = [r#"{"id":1,"ok":true,"who":{"name":"ann"}}"#, "{}"]
+        .iter()
+        .map(|json| framed(&mut writer, "t", RecordOf::Route(0), &value(json)).unwrap())
+        .collect();
     {
         let schemas = fake.schemas();
         assert_eq!(fake.seen().len(), 1, "registered once");
@@ -316,18 +341,56 @@ fn a_row_written_reads_back_as_it_was() {
     );
 }
 
+/// Under `each`, a row that brings a key not seen before registers the record widened by it, and a key Avro cannot
+/// name refuses its row and widens nothing.
+#[test]
+fn a_new_key_registers_a_wider_schema_and_one_avro_cannot_name_refuses_its_row() {
+    let fake = Fake::default();
+    let url = fake.serve();
+    let config = AvroWrite {
+        other_keys: OtherKeys::Each,
+        ..written_to(&url)
+    };
+    let open = DataType::Struct(vec![("id".into(), DataType::I64)], true);
+    let records: Records = HashMap::from([(RecordOf::Route(0), open)]);
+    let mut writer = AvroWriter::new(&config, None, &HeldSecrets::default(), Some(&records)).unwrap();
+    let row = |json: &str| crate::format::row_value::variant_of(json).get().bytes().to_vec();
+    let payloads: Vec<Vec<u8>> = [r#"{"id":1}"#, r#"{"id":2,"k":5}"#, r#"{"id":3}"#]
+        .iter()
+        .map(|json| framed(&mut writer, "t", RecordOf::Route(0), &row(json)).unwrap())
+        .collect();
+    assert_eq!(fake.schemas().len(), 2, "the record, then the record widened by k");
+    let why = framed(&mut writer, "t", RecordOf::Route(0), &row(r#"{"id":4,"a b":1}"#)).unwrap_err();
+    assert!(why.contains("a b"), "{why}");
+    assert!(framed(&mut writer, "t", RecordOf::Route(0), &row(r#"{"id":5}"#)).is_ok());
+    assert_eq!(fake.schemas().len(), 2, "a refused key widens nothing");
+
+    let (mut reader, meta) = reader(&url, &[("id", DataType::I64), ("k", DataType::Str)]);
+    reader.ask(SchemaId::new(1)).unwrap();
+    reader.ask(SchemaId::new(2)).unwrap();
+    assert_eq!(
+        rows(&meta, read(&reader, &meta, &payloads)),
+        vec![
+            serde_json::json!({ "id": 1 }),
+            serde_json::json!({ "id": 2, "k": "5" }),
+            serde_json::json!({ "id": 3 }),
+        ]
+    );
+}
+
 #[test]
 fn a_schema_the_subject_refuses_refuses_its_rows_there() {
     let fake = Fake::default();
     fake.refuse("no-value");
     let url = fake.serve();
-    let mut writer = AvroWriter::new(&registry(&url), None, &HeldSecrets::default()).unwrap();
-    let batch = batch();
-    writer.register("no", batch.schema_ref()).unwrap();
-    writer.register("yes", batch.schema_ref()).unwrap();
-    let mut encoder = writer.encoder();
-    assert!(encoder.encode("no", &batch, 0).unwrap_err().contains("incompatible"));
-    assert!(encoder.encode("yes", &batch, 0).is_ok());
+    let mut writer = AvroWriter::new(&written_to(&url), None, &HeldSecrets::default(), Some(&records())).unwrap();
+    let row = value(r#"{"id":1}"#);
+    assert!(
+        framed(&mut writer, "no", RecordOf::Route(0), &row)
+            .unwrap_err()
+            .contains("incompatible")
+    );
+    assert!(framed(&mut writer, "yes", RecordOf::Route(0), &row).is_ok());
 }
 
 #[test]
@@ -335,11 +398,36 @@ fn a_registry_that_does_not_answer_a_registration_is_asked_again() {
     let fake = Fake::default();
     fake.fail(1);
     let url = fake.serve();
-    let mut writer = AvroWriter::new(&registry(&url), None, &HeldSecrets::default()).unwrap();
-    let batch = batch();
-    assert!(writer.register("t", batch.schema_ref()).is_err());
-    writer.register("t", batch.schema_ref()).unwrap();
-    assert!(writer.encoder().encode("t", &batch, 0).is_ok());
+    let mut writer = AvroWriter::new(&written_to(&url), None, &HeldSecrets::default(), Some(&records())).unwrap();
+    let (at, row) = writer
+        .encoded(Some(RecordOf::Route(0)), &value("{}"))
+        .map(|(at, row)| (at, row.into_owned()))
+        .unwrap();
+    assert!(writer.register("t", at).is_err());
+    writer.register("t", at).unwrap();
+    assert!(writer.framed("t", at, &row).is_ok());
+}
+
+/// Two routes of one record register it once; a route whose record Avro cannot write refuses its rows with why.
+#[test]
+fn routes_of_one_record_share_its_schema_and_one_avro_cannot_write_refuses_its_rows() {
+    let fake = Fake::default();
+    let url = fake.serve();
+    let mut records = records();
+    records.insert(RecordOf::Route(1), records[&RecordOf::Route(0)].clone());
+    let source = RecordOf::Source(crate::core::id::SourceId::new(0));
+    records.insert(source, DataType::Struct(vec![("a b".into(), DataType::I64)], false));
+    let mut writer = AvroWriter::new(&written_to(&url), None, &HeldSecrets::default(), Some(&records)).unwrap();
+    for route in [RecordOf::Route(0), RecordOf::Route(1)] {
+        assert!(framed(&mut writer, "t", route, &value("{}")).is_ok());
+    }
+    assert_eq!(fake.seen().len(), 1, "one schema, registered once");
+    assert!(framed(&mut writer, "t", source, &[]).unwrap_err().contains("`a b`"));
+    assert!(
+        framed(&mut writer, "t", RecordOf::Route(7), &[])
+            .unwrap_err()
+            .contains("cannot be written as Avro")
+    );
 }
 
 #[test]
@@ -486,18 +574,23 @@ fn container_values(file: &[u8]) -> Result<Vec<Vec<i64>>, String> {
     let container = container::Container::open(&mut input)?;
     let reader = GenericDatumReader::builder(container.schema.schema()).build().unwrap();
     let mut blocks = Vec::new();
-    while let Some(block) = container.block(&mut input, 1 << 20, &|_| Ok(()))? {
+    while let Some(block) = container
+        .block(&mut input, 1 << 20, &|_| Ok(()))
+        .map_err(|e| e.to_string())?
+    {
         let mut values = Vec::new();
-        container.values(&block, |mut v| {
-            match reader.read_value(&mut v).unwrap() {
-                Avro::Record(f) => match f[0].1 {
-                    Avro::Long(n) => values.push(n),
+        container
+            .values(&block, |mut v| {
+                match reader.read_value(&mut v).unwrap() {
+                    Avro::Record(f) => match f[0].1 {
+                        Avro::Long(n) => values.push(n),
+                        _ => unreachable!(),
+                    },
                     _ => unreachable!(),
-                },
-                _ => unreachable!(),
-            }
-            Ok(())
-        })?;
+                }
+                Ok(())
+            })
+            .map_err(|e| e.to_string())?;
         blocks.push(values);
     }
     Ok(blocks)
@@ -539,8 +632,8 @@ fn a_container_block_takes_of_hold_what_it_holds_before_it_holds_it() {
         assert!(block.held >= block.bytes() as u64, "{codec:?}");
         let mut input = &file[..];
         let container = container::Container::open(&mut input).unwrap();
-        let refused = container.block(&mut input, 1 << 20, &|_| Err("full".to_string()));
-        assert_eq!(refused.err(), Some("full".to_string()), "{codec:?}");
+        let refused = container.block(&mut input, 1 << 20, &|_| Err("full".into()));
+        assert_eq!(refused.err(), Some("full".into()), "{codec:?}");
     }
 }
 
@@ -581,14 +674,14 @@ fn a_zstandard_block_holds_the_window_of_each_frame_before_it_decodes_it() {
         .unwrap();
     assert_eq!(block.count(), values.len());
     assert!(took.borrow().iter().sum::<u64>() >= 1 << 20, "{:?}", took.borrow());
-    // A refused window is the hold's own error, not a block that does not decompress.
+    // A refused window is the hold's own stop, carried through the decoder, not a block that does not decompress.
     let mut input = &file[..];
     let container = container::Container::open(&mut input).unwrap();
     let refused = container.block(&mut input, 1 << 20, &|bytes| match bytes > 1 << 19 {
-        true => Err("its reader is gone".to_string()),
+        true => Err(Stop::ReaderGone),
         false => Ok(()),
     });
-    assert_eq!(refused.err(), Some("its reader is gone".to_string()));
+    assert_eq!(refused.err(), Some(Stop::ReaderGone));
 }
 
 #[test]
@@ -629,7 +722,10 @@ fn a_compressed_block_longer_than_the_most_once_decompressed_is_refused() {
         };
         // Each value a long of 0, one byte, so the block decompresses to 10,000 bytes.
         assert_eq!(read(10_000), Ok(10_000), "{codec:?}");
-        assert!(read(9_999).err().unwrap().contains("more than 9999 bytes"), "{codec:?}");
+        assert!(
+            read(9_999).err().unwrap().to_string().contains("more than 9999 bytes"),
+            "{codec:?}"
+        );
     }
 }
 
@@ -652,6 +748,7 @@ fn a_container_file_that_does_not_hold_is_refused() {
             .block(&mut input, 1, &|_| Ok(()))
             .err()
             .unwrap()
+            .to_string()
             .contains("more than 1 bytes")
     );
 }
@@ -818,8 +915,13 @@ fn a_read_names_the_schema_its_last_payload_that_read_was_read_with() {
 #[test]
 fn an_avro_codec_counts_once_for_each_encoder() {
     use crate::io::files::FileFormat;
-    let record = crate::io::parquet::Schema::new(&DataType::Struct(vec![("a".into(), DataType::Str)], false)).unwrap();
-    let format = super::container::AvroFormat::new(vec![record], crate::io::settings::Compression::Zstd(3)).unwrap();
+    let record = DataType::Struct(vec![("a".into(), DataType::Str)], false);
+    let format = super::container::AvroFormat::new(
+        &[&record],
+        &OtherKeys::default(),
+        crate::io::settings::Compression::Zstd(3),
+    )
+    .unwrap();
     let codecs = format.codec_bytes();
     assert_eq!(codecs.file, 0);
     assert_eq!(

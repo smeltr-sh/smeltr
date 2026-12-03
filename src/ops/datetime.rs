@@ -39,7 +39,31 @@ pub fn write_iso8601_micros_bare(micros: i64, out: &mut Vec<u8>) {
     let min = (of_day / 60_000_000) % 60;
     let sec = (of_day / 1_000_000) % 60;
     let us = of_day % 1_000_000;
-    write!(out, "{y:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}.{us:06}Z").unwrap();
+    // A year of four digits fills a fixed template, which takes a seventh of the instructions `write!` does. Any other
+    // year takes `write!`, which writes the same digits.
+    let Ok(year @ 0..=9999) = u32::try_from(y) else {
+        write!(out, "{y:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}.{us:06}Z").unwrap();
+        return;
+    };
+    let mut text = *b"0000-00-00T00:00:00.000000Z";
+    put_digits(&mut text[0..4], year);
+    put_digits(&mut text[5..7], m);
+    put_digits(&mut text[8..10], d);
+    // `of_day` is within a day, so each part below fits in a u32.
+    put_digits(&mut text[11..13], hour as u32);
+    put_digits(&mut text[14..16], min as u32);
+    put_digits(&mut text[17..19], sec as u32);
+    put_digits(&mut text[20..26], us as u32);
+    out.extend_from_slice(&text);
+}
+
+/// Writes `n` into `slot` as decimal digits, right-aligned; the zeros already in `slot` pad the left. `n` has no more
+/// digits than `slot` holds. A larger `n` loses its leading digits.
+fn put_digits(slot: &mut [u8], mut n: u32) {
+    for digit in slot.iter_mut().rev() {
+        *digit = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
 }
 
 fn extract(ctx: &mut Ctx, ins: &[&Column], f: impl Fn(i64) -> i64) -> Column {
@@ -225,6 +249,7 @@ pub(crate) fn format_time(ctx: &mut Ctx, ins: &[&Column]) -> Column {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ops::civil::days_from_civil;
 
     fn iso(micros: i64) -> String {
         let mut out = Vec::new();
@@ -260,5 +285,21 @@ mod tests {
         assert_eq!(iso(1_788_091_200_000_000), "2026-08-30T12:00:00.000000Z");
         // Floor division: an instant before the epoch belongs to the earlier day, not to day 0.
         assert_eq!(iso(-1), "1969-12-31T23:59:59.999999Z");
+    }
+
+    /// A year writes as at least four digits, with a minus sign below 0, and the parts are the instant's at each edge:
+    /// the last microsecond of 9999 and the first of 10000, the first of year 0 and the last of the year before it, and
+    /// the ends of the range.
+    #[test]
+    fn an_instant_in_any_year_renders_its_parts() {
+        let year_10000 = days_from_civil(10_000, 1, 1) * MICROS_PER_DAY;
+        let year_0 = days_from_civil(0, 1, 1) * MICROS_PER_DAY;
+        assert_eq!(iso(year_10000 - 1), "9999-12-31T23:59:59.999999Z");
+        assert_eq!(iso(year_10000), "10000-01-01T00:00:00.000000Z");
+        assert_eq!(iso(year_0), "0000-01-01T00:00:00.000000Z");
+        assert_eq!(iso(year_0 - 1), "-001-12-31T23:59:59.999999Z");
+        assert_eq!(iso(i64::MAX), "294247-01-10T04:00:54.775807Z");
+        assert_eq!(iso(i64::MIN), "-290308-12-21T19:59:05.224192Z");
+        assert_eq!(iso(1_788_135_045_123_456), "2026-08-31T00:10:45.123456Z");
     }
 }

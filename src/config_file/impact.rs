@@ -670,6 +670,8 @@ mod tests {
             kind: crate::config_file::dto::DestinationKindDto::Kafka(KafkaDestinationDto {
                 unknown: Default::default(),
                 schema_registry: None,
+                other_keys: None,
+                other_keys_column: None,
                 brokers: "kafka:9092".to_string(),
                 default_topic: topic.to_string(),
                 tls: Default::default(),
@@ -678,6 +680,7 @@ mod tests {
                 compression: Default::default(),
                 compression_level: None,
                 acks: crate::config_file::dto::AcksDto::All,
+                idempotent: false,
                 stall_after_secs: Default::default(),
                 buffer_bytes: Default::default(),
                 props: Default::default(),

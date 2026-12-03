@@ -105,15 +105,21 @@ enum Store {
 }
 
 impl TypedBuilder {
-    /// A builder for `ty`. A `datetime` reads text as `time` says, by the automatic reading where it says nothing,
-    /// and a reading with no year takes it from `now`.
-    pub(crate) fn new(ty: &DataType, time: Option<&TimeSource>, now: i64, pool: &mut BufferPool) -> TypedBuilder {
+    /// A builder for `ty`, with room for `rows` rows. A `datetime` reads text as `time` says, by the automatic
+    /// reading when it says nothing, and a reading with no year takes its year from `now`.
+    pub(crate) fn new(
+        ty: &DataType,
+        time: Option<&TimeSource>,
+        now: i64,
+        rows: usize,
+        pool: &mut BufferPool,
+    ) -> TypedBuilder {
         let store = match ty {
-            DataType::Bool => Store::Bool(Vec::new()),
-            DataType::I64 => Store::I64(Vec::new()),
-            DataType::F64 => Store::F64(Vec::new()),
+            DataType::Bool => Store::Bool(Vec::with_capacity(rows)),
+            DataType::I64 => Store::I64(Vec::with_capacity(rows)),
+            DataType::F64 => Store::F64(Vec::with_capacity(rows)),
             DataType::DateTime => Store::DateTime {
-                values: Vec::new(),
+                values: Vec::with_capacity(rows),
                 format: match time {
                     Some(TimeSource::Format(f)) => Some(f.clone()),
                     _ => None,
@@ -121,23 +127,24 @@ impl TypedBuilder {
                 hint: usize::MAX,
                 now,
             },
-            DataType::Duration => Store::Duration(Vec::new()),
-            DataType::Str => Store::Str(StrBuilder::growing(pool, VarType::Str)),
-            DataType::Bytes => Store::Bytes(StrBuilder::growing(pool, VarType::Bytes)),
+            DataType::Duration => Store::Duration(Vec::with_capacity(rows)),
+            DataType::Str => Store::Str(StrBuilder::growing_with(pool, VarType::Str, rows, 0)),
+            DataType::Bytes => Store::Bytes(StrBuilder::growing_with(pool, VarType::Bytes, rows, 0)),
             DataType::Array(elem) => Store::List {
                 offsets: vec![0],
                 valid: Vec::new(),
-                child: Box::new(TypedBuilder::new(elem, None, now, pool)),
+                // How many elements the rows hold is not known until they are read.
+                child: Box::new(TypedBuilder::new(elem, None, now, 0, pool)),
             },
             DataType::Struct(fields, open) => Store::Struct {
                 fields: fields
                     .iter()
-                    .map(|(name, ty)| (name.clone(), TypedBuilder::new(ty, None, now, pool)))
+                    .map(|(name, ty)| (name.clone(), TypedBuilder::new(ty, None, now, rows, pool)))
                     .collect(),
-                unclaimed: StrBuilder::growing(pool, VarType::Variant),
+                unclaimed: StrBuilder::growing_with(pool, VarType::Variant, rows, 0),
                 open: *open,
             },
-            DataType::Variant => Store::Variant(StrBuilder::growing(pool, VarType::Variant)),
+            DataType::Variant => Store::Variant(StrBuilder::growing_with(pool, VarType::Variant, rows, 0)),
             other => Store::Refused(other.clone()),
         };
         TypedBuilder {
@@ -190,7 +197,7 @@ impl TypedBuilder {
     /// Write nothing at `row`: no kind, no count.
     fn set_null(&mut self, row: usize, pool: &mut BufferPool) {
         self.open_row(row, pool);
-        self.push_null(pool);
+        self.pad(row + 1, pool);
         self.last_kind = None;
     }
 
@@ -314,29 +321,25 @@ impl TypedBuilder {
         }
     }
 
-    /// Append a null row.
-    fn push_null(&mut self, pool: &mut BufferPool) {
-        match &mut self.store {
-            Store::Bool(v) => v.push(None),
-            Store::I64(v) | Store::Duration(v) | Store::DateTime { values: v, .. } => v.push(None),
-            Store::F64(v) => v.push(None),
-            Store::Str(t) | Store::Bytes(t) | Store::Variant(t) => t.push_null_grow(pool),
-            Store::List { offsets, valid, child } => {
-                offsets.push(child.filled as u32);
-                valid.push(false);
-            }
-            // A field not written on a row is null there, so the fields are padded when they are next written.
-            Store::Struct { unclaimed, .. } => unclaimed.push_null_grow(pool),
-            Store::Refused(_) => {}
-        }
-        self.filled += 1;
-    }
-
     /// Null rows up to `rows`.
     fn pad(&mut self, rows: usize, pool: &mut BufferPool) {
-        while self.filled < rows {
-            self.push_null(pool);
+        let Some(n) = rows.checked_sub(self.filled).filter(|n| *n > 0) else {
+            return;
+        };
+        match &mut self.store {
+            Store::Bool(v) => v.resize(rows, None),
+            Store::I64(v) | Store::Duration(v) | Store::DateTime { values: v, .. } => v.resize(rows, None),
+            Store::F64(v) => v.resize(rows, None),
+            Store::Str(t) | Store::Bytes(t) | Store::Variant(t) => t.push_nulls_grow(pool, n),
+            Store::List { offsets, valid, child } => {
+                offsets.resize(rows + 1, child.filled as u32);
+                valid.resize(rows, false);
+            }
+            // A field not written on a row is null there, so the fields are padded when they are next written.
+            Store::Struct { unclaimed, .. } => unclaimed.push_nulls_grow(pool, n),
+            Store::Refused(_) => {}
         }
+        self.filled = rows;
     }
 
     /// Undo the write at `row`, the row last written, so the next write replaces it.
@@ -824,7 +827,7 @@ pub(crate) fn build<'a, 'd: 'a>(
     now: i64,
     pool: &mut BufferPool,
 ) -> (Column, Vec<Failed>) {
-    let mut b = TypedBuilder::new(ty, None, now, pool);
+    let mut b = TypedBuilder::new(ty, None, now, rows, pool);
     for (row, v) in values.enumerate() {
         if let Some(v) = v {
             b.set(row, v, pool);
@@ -870,7 +873,7 @@ mod tests {
     #[test]
     fn quoted_text_coerces_and_is_tallied_as_text() {
         let mut pool = BufferPool::new();
-        let mut d = TypedBuilder::new(&DataType::I64, None, 0, &mut pool);
+        let mut d = TypedBuilder::new(&DataType::I64, None, 0, 0, &mut pool);
         d.set(
             0,
             Cell::Text {
@@ -889,7 +892,7 @@ mod tests {
     #[test]
     fn a_string_column_fills_the_rows_it_skips_and_pads_the_end() {
         let mut pool = BufferPool::new();
-        let mut d = TypedBuilder::new(&DataType::Str, None, 0, &mut pool);
+        let mut d = TypedBuilder::new(&DataType::Str, None, 0, 0, &mut pool);
         d.set(1, text("a"), &mut pool);
         d.set(3, text("b"), &mut pool);
         let (col, failed) = d.finish(5, &mut pool);
@@ -902,10 +905,41 @@ mod tests {
         col.reclaim(&mut pool);
     }
 
+    /// The room a builder is given for rows is a guess: a batch with fewer or more rows makes the same column.
+    #[test]
+    fn a_builder_holds_its_rows_whatever_room_it_started_with() {
+        let mut pool = BufferPool::new();
+        for rows in [0, 2, 5, 200] {
+            let mut s = TypedBuilder::new(&DataType::Str, None, 0, rows, &mut pool);
+            let mut i = TypedBuilder::new(&DataType::I64, None, 0, rows, &mut pool);
+            for row in [0, 1, 4] {
+                s.set(row, text(&"x".repeat(row * 40)), &mut pool);
+                i.set(row, Cell::Tag(&Tag::I64(row as i64)), &mut pool);
+            }
+            let ((s, _), (i, _)) = (s.finish(5, &mut pool), i.finish(5, &mut pool));
+            let (v, n) = (s.var().unwrap(), i.i64().unwrap());
+            for row in 0..5 {
+                let held = [0, 1, 4].contains(&row);
+                assert_eq!(v.validity.is_valid(row), held, "room for {rows}, row {row}");
+                assert_eq!(n.validity.is_valid(row), held, "room for {rows}, row {row}");
+                if held {
+                    assert_eq!(
+                        v.get(row),
+                        "x".repeat(row * 40).as_bytes(),
+                        "room for {rows}, row {row}"
+                    );
+                    assert_eq!(n.values[row], row as i64, "room for {rows}, row {row}");
+                }
+            }
+            s.reclaim(&mut pool);
+            i.reclaim(&mut pool);
+        }
+    }
+
     #[test]
     fn the_last_write_to_a_row_wins() {
         let mut pool = BufferPool::new();
-        let mut d = TypedBuilder::new(&DataType::Str, None, 0, &mut pool);
+        let mut d = TypedBuilder::new(&DataType::Str, None, 0, 0, &mut pool);
         d.set(0, text("first"), &mut pool);
         d.set(0, text("second"), &mut pool);
         d.set(1, Cell::Tag(&Tag::I64(7)), &mut pool);
@@ -923,7 +957,7 @@ mod tests {
     #[test]
     fn a_failure_is_taken_back_by_a_later_write_to_the_same_row() {
         let mut pool = BufferPool::new();
-        let mut d = TypedBuilder::new(&DataType::I64, None, 0, &mut pool);
+        let mut d = TypedBuilder::new(&DataType::I64, None, 0, 0, &mut pool);
         d.set(0, text("abc"), &mut pool);
         d.set(0, text(" 42 "), &mut pool);
         d.set(1, Cell::Tag(&Tag::F64(1e300)), &mut pool);
@@ -931,7 +965,7 @@ mod tests {
         assert_eq!((d.counts().ints, d.counts().floats, d.counts().strings), (1, 1, 1));
         let (col, failed) = d.finish(3, &mut pool);
         let f = col.i64().unwrap();
-        assert_eq!(failed, vec![(1, Some("1e300".into()))]);
+        assert_eq!(failed, vec![(1, Some("1e+300".into()))]);
         assert_eq!(f.values[0], 42);
         assert!(!f.validity.is_valid(1));
         assert_eq!(f.values[2], 9);
@@ -941,7 +975,7 @@ mod tests {
     #[test]
     fn a_float_column_widens_an_integer_and_a_bool_column_reads_text() {
         let mut pool = BufferPool::new();
-        let mut f = TypedBuilder::new(&DataType::F64, None, 0, &mut pool);
+        let mut f = TypedBuilder::new(&DataType::F64, None, 0, 0, &mut pool);
         f.set(0, Cell::Tag(&Tag::I64(3)), &mut pool);
         f.set(1, text("2.5"), &mut pool);
         let (fc, failed) = f.finish(2, &mut pool);
@@ -949,7 +983,7 @@ mod tests {
         assert_eq!(fc.f64().unwrap().values, &[3.0, 2.5]);
         fc.reclaim(&mut pool);
 
-        let mut b = TypedBuilder::new(&DataType::Bool, None, 0, &mut pool);
+        let mut b = TypedBuilder::new(&DataType::Bool, None, 0, 0, &mut pool);
         b.set(0, text("true"), &mut pool);
         b.set(2, text("maybe"), &mut pool);
         let (bc, failed) = b.finish(3, &mut pool);
@@ -1104,7 +1138,7 @@ mod tests {
         let big = "x".repeat(1 << 16);
         for ty in [DataType::Str, DataType::Struct(vec![], true)] {
             let mut pool = BufferPool::with_budget(MemoryBudget::new(1 << 12));
-            let mut b = TypedBuilder::new(&ty, None, 0, &mut pool);
+            let mut b = TypedBuilder::new(&ty, None, 0, 0, &mut pool);
             let tag = object_tag(vec![("k", Tag::Str(Cow::Borrowed(big.as_str())))]);
             let cell = match ty {
                 DataType::Str => text(&big),
@@ -1122,7 +1156,7 @@ mod tests {
         let inner = object_tag(vec![("x", Tag::I64(1)), ("y", Tag::I64(2))]);
         let row = object_tag(vec![("a", Tag::Array(vec![Some(inner)])), ("z", Tag::I64(3))]);
         let mut pool = BufferPool::new();
-        let mut b = TypedBuilder::new(&ty, None, 0, &mut pool);
+        let mut b = TypedBuilder::new(&ty, None, 0, 0, &mut pool);
         b.set(0, Cell::Tag(&row), &mut pool);
         b.set(1, Cell::Tag(&object_tag(vec![("z", Tag::I64(4))])), &mut pool);
         let (c, failed) = b.finish(2, &mut pool);
@@ -1149,7 +1183,7 @@ mod tests {
             Some(object_tag(vec![("a", Tag::Str("x".into()))])),
         ]);
         let mut pool = BufferPool::new();
-        let mut b = TypedBuilder::new(&ty, None, 0, &mut pool);
+        let mut b = TypedBuilder::new(&ty, None, 0, 0, &mut pool);
         b.set(0, Cell::Tag(&first), &mut pool);
         b.set(0, Cell::Tag(&second), &mut pool);
         b.set(1, Cell::Tag(&first), &mut pool);

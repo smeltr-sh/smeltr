@@ -55,8 +55,9 @@ use crate::format::json_scan::{Next, Reader};
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{
     AssumedRole, AzureAccess, AzureCredential, AzureStore, Cloud, Compression, DestinationConfig, GcsAccess, GcsStore,
-    ObjectFormat, ObjectsDestinationConfig, Records, S3Access, S3Store, Tls,
+    ObjectFormat, ObjectsDestinationConfig, RecordOf, Records, S3Access, S3Store, Tls,
 };
+use crate::plan::config::OtherKeys;
 
 /// The placeholders a configured prefix may hold, each filled from the write time.
 const PLACEHOLDERS: [char; 5] = ['Y', 'm', 'd', 'H', 'M'];
@@ -171,9 +172,9 @@ fn attributes(content_type: &'static str, storage_class: Option<&str>) -> Attrib
 fn extension(format: &ObjectFormat, compression: Compression) -> String {
     let format = match format {
         ObjectFormat::Parquet { .. } => return "parquet".into(),
-        ObjectFormat::Avro => return "avro".into(),
+        ObjectFormat::Avro { .. } => return "avro".into(),
         ObjectFormat::Ndjson => "ndjson",
-        ObjectFormat::Csv => "csv",
+        ObjectFormat::Csv { .. } => "csv",
         ObjectFormat::Json => "json",
         ObjectFormat::Text { .. } => "txt",
         ObjectFormat::Bytes { .. } => "raw",
@@ -191,14 +192,14 @@ fn extension(format: &ObjectFormat, compression: Compression) -> String {
 fn content_type(format: &ObjectFormat, compression: Compression) -> &'static str {
     match (format, compression) {
         (ObjectFormat::Parquet { .. }, _) => "application/vnd.apache.parquet",
-        (ObjectFormat::Avro, _) => "application/avro",
+        (ObjectFormat::Avro { .. }, _) => "application/avro",
         (_, Compression::Gzip(_)) => "application/gzip",
         (_, Compression::Snappy) => "application/x-snappy-framed",
         (_, Compression::Lz4(_)) => "application/x-lz4",
         (_, Compression::Zstd(_)) => "application/zstd",
         (ObjectFormat::Ndjson, Compression::None) => "application/x-ndjson",
         (ObjectFormat::Json, Compression::None) => "application/json",
-        (ObjectFormat::Csv, Compression::None) => "text/csv; charset=utf-8",
+        (ObjectFormat::Csv { .. }, Compression::None) => "text/csv; charset=utf-8",
         (ObjectFormat::Text { .. }, Compression::None) => "text/plain; charset=utf-8",
         (ObjectFormat::Bytes { .. }, Compression::None) => "application/octet-stream",
     }
@@ -236,7 +237,7 @@ pub fn destination(
     store: Arc<dyn ObjectStore>,
     runtime: Arc<tokio::runtime::Runtime>,
 ) -> Result<FileDestination, String> {
-    let (format, part_of) = format(config, records)?;
+    let (format, part_of) = format(config, records, d.buffer_bytes)?;
     let files = FileConfig {
         format,
         partitioner: Arc::new(ObjectsPartitioner {
@@ -271,40 +272,59 @@ pub fn destination(
 /// The bytes the codecs of `config`'s files hold. The leader checks the destination's buffer against them before it
 /// deploys.
 pub fn codec_bytes(config: &ObjectsDestinationConfig, records: Option<&Records>) -> Result<CodecBytes, String> {
-    Ok(format(config, records)?.0.codec_bytes())
+    // The leader checks the buffer against the record as it starts; a widening is checked when it arrives.
+    Ok(format(config, records, usize::MAX)?.0.codec_bytes())
 }
 
 /// The format `config`'s files are written in, and for Parquet, Avro and CSV each route's record as its index in the
-/// format's schemas (`ObjectsPartitioner::part_of`).
+/// format's schemas (`ObjectsPartitioner::part_of`). A Parquet file under `each` widens only as far as its columns'
+/// codecs fit `buffer_bytes`.
 fn format(
     config: &ObjectsDestinationConfig,
     records: Option<&Records>,
+    buffer_bytes: usize,
 ) -> Result<(Arc<dyn FileFormat>, Option<PartOf>), String> {
-    Ok(match &config.format {
-        format if format.writes_columns() => {
-            let mut types: Vec<&DataType> = Vec::new();
-            let mut part_of = HashMap::new();
-            for (&route, record) in records.into_iter().flatten() {
-                // Routes running one pipeline write one record, and share its files.
-                let at = types.iter().position(|t| *t == record).unwrap_or_else(|| {
-                    types.push(record);
-                    types.len() - 1
-                });
-                part_of.insert(route, at);
-            }
-            let mut schemas = types.into_iter().map(Schema::new).collect::<Result<Vec<_>, _>>()?;
-            if let ObjectFormat::Parquet { native_variants: true } = config.format {
+    // Records of one record type share its files.
+    let mut types: Vec<&DataType> = Vec::new();
+    let mut part_of = HashMap::new();
+    for (&of, record) in records.into_iter().flatten() {
+        let at = types.iter().position(|t| *t == record).unwrap_or_else(|| {
+            types.push(record);
+            types.len() - 1
+        });
+        part_of.insert(of, at);
+    }
+    let format: Arc<dyn FileFormat> = match &config.format {
+        ObjectFormat::Avro { other_keys } => Arc::new(AvroFormat::new(&types, other_keys, config.compression)?),
+        ObjectFormat::Csv { other_keys } => Arc::new(CsvFormat::new(&types, other_keys, config.compression)?),
+        ObjectFormat::Parquet {
+            native_variants,
+            other_keys: OtherKeys::Each,
+        } => {
+            let routes: Vec<DataType> = types.iter().map(|&t| t.clone()).collect();
+            let native = *native_variants;
+            let widen = move |i: usize, widened: &DataType| {
+                let schema = Schema::route(&routes[i])?.with_keys(widened)?;
+                Ok(if native { schema.with_native_variants() } else { schema })
+            };
+            let options = config.compression.into();
+            Arc::new(ParquetFormat::widening(&types, Box::new(widen), options, buffer_bytes))
+        }
+        ObjectFormat::Parquet {
+            native_variants,
+            other_keys,
+        } => {
+            let mut schemas = (types.into_iter())
+                .map(|t| Schema::route(t)?.with_other_keys(other_keys))
+                .collect::<Result<Vec<_>, _>>()?;
+            if *native_variants {
                 schemas = schemas.into_iter().map(Schema::with_native_variants).collect();
             }
-            let format: Arc<dyn FileFormat> = match config.format {
-                ObjectFormat::Avro => Arc::new(AvroFormat::new(schemas, config.compression)?),
-                ObjectFormat::Csv => Arc::new(CsvFormat::new(schemas, config.compression)),
-                _ => Arc::new(ParquetFormat::new(schemas, config.compression.into())),
-            };
-            (format, Some(part_of))
+            Arc::new(ParquetFormat::new(schemas, config.compression.into()))
         }
-        lines => (Arc::new(LineFormat::new(lines.clone(), config.compression)), None),
-    })
+        lines => return Ok((Arc::new(LineFormat::new(lines.clone(), config.compression)), None)),
+    };
+    Ok((format, Some(part_of)))
 }
 
 /// A row's partition: the prefix its file goes under, and for Parquet, Avro and CSV its record's part.
@@ -315,17 +335,17 @@ struct ObjectsPartitioner {
     part_of: Option<PartOf>,
 }
 
-/// Each route's record, as its index in the destination's schemas: routes whose record types are equal share files.
-type PartOf = HashMap<Option<u32>, usize>;
+/// Each record type the destination writes, by whose it is, as its index in the destination's schemas: equal record
+/// types share files.
+type PartOf = HashMap<RecordOf, usize>;
 
 impl Partitioner for ObjectsPartitioner {
     fn partition(&self, row: &OwnedRecord) -> Result<Partition, String> {
         let prefix = prefix_of(&self.prefix, row)?;
         let part = match &self.part_of {
             None => 0,
-            Some(part_of) => *part_of
-                .get(&row.route)
-                .ok_or("no route that writes here made it, so it has no columns here")?,
+            Some(part_of) => *(row.record_of.and_then(|of| part_of.get(&of)))
+                .ok_or("this row's record type is not one this destination writes, so it has no columns here")?,
         };
         Ok(Partition {
             part,

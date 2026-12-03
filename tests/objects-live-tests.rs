@@ -15,7 +15,6 @@ use crate::harness;
 use crate::live;
 use smeltr::io::settings::{DestinationConfig, GzipLevel, IgzipLevel};
 
-use std::borrow::Cow;
 use std::io::Read;
 use std::time::{Duration, Instant};
 
@@ -28,7 +27,7 @@ use smeltr::io::settings::{
     AccessKey, AssumedRole, AzureAccess, AzureCredential, AzureStore, Cloud, Compression, DestinationKind, GcsAccess,
     GcsStore, ObjectFormat, ObjectsDestinationConfig, S3Access, S3Store, SecretRef,
 };
-use smeltr::io::{Destination, Dispatched, OwnedRecord};
+use smeltr::io::{Destination, OwnedRecord};
 
 /// Azurite's account, and a SAS for it signed with the account's published key, good until 2099.
 const AZURE_ACCOUNT: &str = "devstoreaccount1";
@@ -103,7 +102,7 @@ fn writing(config: ObjectsDestinationConfig, record: Option<&DataType>) -> Box<d
         ("sftp-ed25519".to_string(), 1, SFTP_ED25519.to_string()),
     ]);
     let metrics = smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "live");
-    let records = record.map(|r| smeltr::io::settings::Records::from([(None, r.clone())]));
+    let records = record.map(|r| smeltr::io::settings::Records::from([(smeltr::io::RecordOf::Route(0), r.clone())]));
     let destination = DestinationConfig {
         buffer_bytes: 4 * 1024 * 1024,
         stall_after: Duration::from_secs(60),
@@ -123,13 +122,10 @@ fn row(value: &str, prefix: Option<&str>) -> OwnedRecord {
 
 /// Hands `rows` over as one batch, finishes what holds them, and waits until it lands.
 fn deliver(d: &mut dyn Destination, rows: Vec<OwnedRecord>) {
-    let (dispatched, refused) = d.send(1, Cow::Owned(rows)).expect("delivered");
+    let refused = d.send(1, &rows).expect("delivered");
     assert!(refused.is_empty(), "{refused:?}");
-    if dispatched == Dispatched::Complete {
-        return;
-    }
-    // A file is finished at its interval or here.
-    d.flush().expect("flushed");
+    // A file is finished at its interval, or once the destination is told to finish.
+    d.finish();
     let done = harness::wait_for("the batch to finish", Duration::from_secs(90), || {
         d.poll_completions().expect("landed").into_iter().find(|c| c.batch == 1)
     })
@@ -219,7 +215,10 @@ fn live_a_parquet_object_lands() {
     let record = harness::record(&plan);
     let mut d = writing(
         ObjectsDestinationConfig {
-            format: ObjectFormat::Parquet { native_variants: false },
+            format: ObjectFormat::Parquet {
+                native_variants: false,
+                other_keys: smeltr::plan::config::OtherKeys::default(),
+            },
             ..config(&endpoint, &bucket)
         },
         Some(&record),
@@ -282,7 +281,9 @@ fn live_an_avro_object_lands_and_is_read_back() {
     let mut d = writing(
         ObjectsDestinationConfig {
             prefix: "in/".to_string(),
-            format: ObjectFormat::Avro,
+            format: ObjectFormat::Avro {
+                other_keys: smeltr::plan::config::OtherKeys::default(),
+            },
             compression: Compression::Zstd(3),
             ..config(&endpoint, &bucket)
         },
@@ -324,16 +325,21 @@ fn live_an_avro_object_lands_and_is_read_back() {
     ]);
     let registry = std::sync::Arc::new(smeltr::metrics::Metrics::new());
     let subjects = std::sync::Arc::new(smeltr::metrics::Subjects::default());
-    let mut source = smeltr::io::build_source(loaded, &registry, &subjects, &secrets, None).expect("built");
+    let mut source = smeltr::io::build_source(
+        loaded,
+        &registry,
+        &subjects,
+        &secrets,
+        &smeltr::memory_bank::MemoryBank::new(0),
+    )
+    .expect("built");
     source.resume(smeltr::io::Progress::default()).expect("resumed");
     let mut records = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(30);
     while records.len() < 2 {
         assert!(Instant::now() < deadline, "only {} records", records.len());
         records.extend(
-            source
-                .poll_batch(100, 1 << 20, Duration::from_millis(500))
-                .expect("polled"),
+            crate::harness::fake::poll(source.as_mut(), 100, 1 << 20, Duration::from_millis(500)).expect("polled"),
         );
     }
     let meta = loaded.meta();
@@ -556,7 +562,14 @@ fn live_an_announced_object_is_read_and_its_message_deleted() {
     };
     let registry = std::sync::Arc::new(smeltr::metrics::Metrics::new());
     let subjects = std::sync::Arc::new(smeltr::metrics::Subjects::default());
-    let mut source = smeltr::io::build_source(&source, &registry, &subjects, &secrets, None).expect("built");
+    let mut source = smeltr::io::build_source(
+        &source,
+        &registry,
+        &subjects,
+        &secrets,
+        &smeltr::memory_bank::MemoryBank::new(0),
+    )
+    .expect("built");
     let name = queue.rsplit('/').next().unwrap();
     assert_eq!(
         first_lag(source.as_mut()),
@@ -564,27 +577,19 @@ fn live_an_announced_object_is_read_and_its_message_deleted() {
         "the message waits"
     );
 
-    let mut records = Vec::new();
+    let mut records = harness::fake::Batches::default();
     let deadline = Instant::now() + Duration::from_secs(30);
     while records.len() < 3 {
-        assert!(Instant::now() < deadline, "only {records:?}");
+        assert!(Instant::now() < deadline, "only {:?}", records.records);
         records.extend(
-            source
-                .poll_batch(100, 1 << 20, Duration::from_millis(500))
-                .expect("polled"),
+            crate::harness::fake::poll(source.as_mut(), 100, 1 << 20, Duration::from_millis(500)).expect("polled"),
         );
     }
     let lines: Vec<&[u8]> = records.iter().map(|r| r.bytes().unwrap()).collect();
     assert_eq!(lines, [&b"one"[..], b"two", b"three"]);
     assert_eq!(&*records[0].topic, format!("{bucket}/{key}"));
 
-    let last = records.last().unwrap();
-    let offsets: smeltr::io::CommitMap = std::iter::once((
-        smeltr::io::TopicPartition::new(last.topic.clone(), last.partition),
-        last.offset,
-    ))
-    .collect();
-    source.commit(&offsets).expect("committed");
+    source.commit(&records.ids).expect("committed");
     // Received and not deleted, it would still count, hidden.
     let attributes = sqs(
         &endpoint,
@@ -653,30 +658,29 @@ fn live_a_listed_object_is_read_and_deleted_once_committed() {
     };
     let registry = std::sync::Arc::new(smeltr::metrics::Metrics::new());
     let subjects = std::sync::Arc::new(smeltr::metrics::Subjects::default());
-    let mut source = smeltr::io::build_source(&source, &registry, &subjects, &secrets, None).expect("built");
+    let mut source = smeltr::io::build_source(
+        &source,
+        &registry,
+        &subjects,
+        &secrets,
+        &smeltr::memory_bank::MemoryBank::new(0),
+    )
+    .expect("built");
     source.resume(smeltr::io::Progress::default()).expect("resumed");
 
-    let mut records = Vec::new();
+    let mut records = harness::fake::Batches::default();
     let deadline = Instant::now() + Duration::from_secs(30);
     while records.len() < 2 {
-        assert!(Instant::now() < deadline, "only {records:?}");
+        assert!(Instant::now() < deadline, "only {:?}", records.records);
         records.extend(
-            source
-                .poll_batch(100, 1 << 20, Duration::from_millis(500))
-                .expect("polled"),
+            crate::harness::fake::poll(source.as_mut(), 100, 1 << 20, Duration::from_millis(500)).expect("polled"),
         );
     }
     let lines: Vec<&[u8]> = records.iter().map(|r| r.bytes().unwrap()).collect();
     assert_eq!(lines, [&b"one"[..], b"two"]);
     assert_eq!(&*records[0].topic, format!("{bucket}/in/2024-01.log"));
 
-    let last = records.last().unwrap();
-    let offsets: smeltr::io::CommitMap = std::iter::once((
-        smeltr::io::TopicPartition::new(last.topic.clone(), last.partition),
-        last.offset,
-    ))
-    .collect();
-    source.commit(&offsets).expect("committed");
+    source.commit(&records.ids).expect("committed");
     assert_eq!(source.take_progress(), None, "a deleting listing keeps no ledger");
     let listing = ureq::get(format!("{endpoint}/{bucket}?list-type=2"))
         .call()
@@ -763,7 +767,14 @@ fn azure_source(queue: &str, blobs: &str, visibility: Duration, max_deliveries: 
     };
     let registry = std::sync::Arc::new(smeltr::metrics::Metrics::new());
     let subjects = std::sync::Arc::new(smeltr::metrics::Subjects::default());
-    smeltr::io::build_source(&source, &registry, &subjects, &secrets, None).expect("built")
+    smeltr::io::build_source(
+        &source,
+        &registry,
+        &subjects,
+        &secrets,
+        &smeltr::memory_bank::MemoryBank::new(0),
+    )
+    .expect("built")
 }
 
 /// An Event Grid `BlobCreated` event for `url`, base64-encoded as Azure's SDKs write a queue message.
@@ -807,27 +818,19 @@ fn live_an_announced_blob_is_read_and_its_message_deleted() {
         (name.to_string(), 0, 1),
         "the message waits"
     );
-    let mut records = Vec::new();
+    let mut records = harness::fake::Batches::default();
     let deadline = Instant::now() + Duration::from_secs(30);
     while records.len() < 3 {
-        assert!(Instant::now() < deadline, "only {records:?}");
+        assert!(Instant::now() < deadline, "only {:?}", records.records);
         records.extend(
-            source
-                .poll_batch(100, 1 << 20, Duration::from_millis(500))
-                .expect("polled"),
+            crate::harness::fake::poll(source.as_mut(), 100, 1 << 20, Duration::from_millis(500)).expect("polled"),
         );
     }
     let lines: Vec<&[u8]> = records.iter().map(|r| r.bytes().unwrap()).collect();
     assert_eq!(lines, [&b"one"[..], b"two", b"three"]);
     assert_eq!(&*records[0].topic, format!("{container}/in/a b.log"));
 
-    let last = records.last().unwrap();
-    let offsets: smeltr::io::CommitMap = std::iter::once((
-        smeltr::io::TopicPartition::new(last.topic.clone(), last.partition),
-        last.offset,
-    ))
-    .collect();
-    source.commit(&offsets).expect("committed");
+    source.commit(&records.ids).expect("committed");
     // Received and not deleted, it would still count, hidden.
     assert_eq!(azure_count(&queue), Some(0), "the message was deleted");
 }
@@ -849,9 +852,8 @@ fn live_a_message_received_too_often_is_moved_to_the_poison_queue() {
     let deadline = Instant::now() + Duration::from_secs(30);
     while azure_count(&poison) != Some(1) {
         assert!(Instant::now() < deadline, "the message was never moved to {poison}");
-        let records = source
-            .poll_batch(100, 1 << 20, Duration::from_millis(500))
-            .expect("polled");
+        let records =
+            crate::harness::fake::poll(source.as_mut(), 100, 1 << 20, Duration::from_millis(500)).expect("polled");
         assert!(records.is_empty(), "{records:?}");
     }
     assert_eq!(azure_count(&queue), Some(0), "the message left its queue");
@@ -949,29 +951,28 @@ fn live_an_announced_gcs_object_is_read_at_its_generation_and_acknowledged() {
     };
     let registry = std::sync::Arc::new(smeltr::metrics::Metrics::new());
     let subjects = std::sync::Arc::new(smeltr::metrics::Subjects::default());
-    let mut source = smeltr::io::build_source(&source, &registry, &subjects, &secrets, None).expect("built");
+    let mut source = smeltr::io::build_source(
+        &source,
+        &registry,
+        &subjects,
+        &secrets,
+        &smeltr::memory_bank::MemoryBank::new(0),
+    )
+    .expect("built");
 
-    let mut records = Vec::new();
+    let mut records = harness::fake::Batches::default();
     let deadline = Instant::now() + Duration::from_secs(30);
     while records.len() < 3 {
-        assert!(Instant::now() < deadline, "only {records:?}");
+        assert!(Instant::now() < deadline, "only {:?}", records.records);
         records.extend(
-            source
-                .poll_batch(100, 1 << 20, Duration::from_millis(500))
-                .expect("polled"),
+            crate::harness::fake::poll(source.as_mut(), 100, 1 << 20, Duration::from_millis(500)).expect("polled"),
         );
     }
     let lines: Vec<&[u8]> = records.iter().map(|r| r.bytes().unwrap()).collect();
     assert_eq!(lines, [&b"one"[..], b"two", b"three"]);
     assert_eq!(&*records[0].topic, format!("{bucket}/{key}"));
 
-    let last = records.last().unwrap();
-    let offsets: smeltr::io::CommitMap = std::iter::once((
-        smeltr::io::TopicPartition::new(last.topic.clone(), last.partition),
-        last.offset,
-    ))
-    .collect();
-    source.commit(&offsets).expect("committed");
+    source.commit(&records.ids).expect("committed");
     drop(source);
     // A message pulled and not acknowledged comes back once its deadline lapses.
     std::thread::sleep(visibility * 2);
@@ -1015,34 +1016,31 @@ fn listing_source(
     };
     let registry = std::sync::Arc::new(smeltr::metrics::Metrics::new());
     let subjects = std::sync::Arc::new(smeltr::metrics::Subjects::default());
-    let mut source = smeltr::io::build_source(&source, &registry, &subjects, &secrets, None).expect("built");
+    let mut source = smeltr::io::build_source(
+        &source,
+        &registry,
+        &subjects,
+        &secrets,
+        &smeltr::memory_bank::MemoryBank::new(0),
+    )
+    .expect("built");
     source.resume(smeltr::io::Progress::default()).expect("resumed");
     source
 }
 
 /// Reads `source` until it gives exactly `want` lines, checks they came from `topic`, and commits the last.
 fn read_and_commit(source: &mut dyn smeltr::io::Source, topic: &str, want: &[&[u8]]) {
-    let mut records = Vec::new();
+    let mut records = harness::fake::Batches::default();
     let deadline = Instant::now() + Duration::from_secs(30);
     while records.len() < want.len() {
-        assert!(Instant::now() < deadline, "only {records:?}");
-        records.extend(
-            source
-                .poll_batch(100, 1 << 20, Duration::from_millis(500))
-                .expect("polled"),
-        );
+        assert!(Instant::now() < deadline, "only {:?}", records.records);
+        records.extend(crate::harness::fake::poll(source, 100, 1 << 20, Duration::from_millis(500)).expect("polled"));
     }
     let lines: Vec<&[u8]> = records.iter().map(|r| r.bytes().unwrap()).collect();
     assert_eq!(lines, want);
     assert!(records.iter().all(|r| &*r.topic == topic), "{records:?}");
 
-    let last = records.last().unwrap();
-    let offsets: smeltr::io::CommitMap = std::iter::once((
-        smeltr::io::TopicPartition::new(last.topic.clone(), last.partition),
-        last.offset,
-    ))
-    .collect();
-    source.commit(&offsets).expect("committed");
+    source.commit(&records.ids).expect("committed");
 }
 
 /// Every key in `store`.
@@ -1281,7 +1279,14 @@ fn sftp_source(
     };
     let registry = std::sync::Arc::new(smeltr::metrics::Metrics::new());
     let subjects = std::sync::Arc::new(smeltr::metrics::Subjects::default());
-    let mut source = smeltr::io::build_source(&source, &registry, &subjects, &sftp_secrets(), None).expect("built");
+    let mut source = smeltr::io::build_source(
+        &source,
+        &registry,
+        &subjects,
+        &sftp_secrets(),
+        &smeltr::memory_bank::MemoryBank::new(0),
+    )
+    .expect("built");
     source.resume(smeltr::io::Progress::default()).expect("resumed");
     source
 }
@@ -1386,7 +1391,10 @@ fn live_an_sftp_parquet_file_lands_whole() {
     let record = harness::record(&plan);
     let mut d = writing(
         ObjectsDestinationConfig {
-            format: ObjectFormat::Parquet { native_variants: false },
+            format: ObjectFormat::Parquet {
+                native_variants: false,
+                other_keys: smeltr::plan::config::OtherKeys::default(),
+            },
             ..on(Cloud::Sftp(store.clone()))
         },
         Some(&record),
@@ -1458,7 +1466,7 @@ fn live_an_sftp_server_with_another_host_key_is_refused() {
     let deadline = Instant::now() + Duration::from_secs(30);
     let error = loop {
         assert!(Instant::now() < deadline, "no error");
-        match source.poll_batch(100, 1 << 20, Duration::from_millis(500)) {
+        match crate::harness::fake::poll(source.as_mut(), 100, 1 << 20, Duration::from_millis(500)) {
             Ok(records) => assert!(records.is_empty(), "read through a wrong host key: {records:?}"),
             Err(e) => break e.to_string(),
         }

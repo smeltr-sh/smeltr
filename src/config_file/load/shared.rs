@@ -7,16 +7,16 @@ pub(super) use std::time::Duration;
 
 pub(super) use crate::core::column::DataType;
 pub(super) use crate::format::encoding::Encoding;
+pub(super) use crate::io::PAYLOAD_RESERVE;
 pub(super) use crate::io::entra::IMDS_API_VERSION;
 pub(super) use crate::io::framing::Framing;
 pub(super) use crate::io::framing::{ByteOrder, Counts, LengthPrefix};
 pub(super) use crate::io::line_breaker::{LineBreaker, PER_LINE};
 pub(super) use crate::io::logs::LogsSourceConfig;
-pub(super) use crate::io::object_source::MAX_RECORD_BYTES;
 pub(super) use crate::io::settings::{
     AccessKey, Acknowledgement, Address, AfterCommit, AssumedRole, AzureAccess, AzureCredential, BulkAction,
     CatalogSignIn, Cloud, ConnectionLimits, DeltaDestinationConfig, DestinationKind, Endpoint, EntraSignIn, GcsAccess,
-    HttpDestinationConfig, IcebergDestinationConfig, KafkaDestinationConfig, KafkaProps, KafkaService,
+    HttpDestinationConfig, IcebergDestinationConfig, KafkaDelivery, KafkaDestinationConfig, KafkaProps, KafkaService,
     KafkaSourceConfig, ListPlace, ListStart, LogAnalyticsDestinationConfig, Newlines, ObjectFormat, ObjectQueue,
     ObjectSourceConfig, ObjectsDestinationConfig, OktaSignIn, OtlpDestinationConfig, PrometheusDestinationConfig,
     RemoteWriteVersion, RequestBody, S3Access, SftpAccess, SftpCredential, SftpStore, SourceKind,
@@ -24,7 +24,7 @@ pub(super) use crate::io::settings::{
 };
 pub(super) use crate::io::trust::Side;
 pub(super) use crate::metrics::MetricsSourceConfig;
-pub(super) use crate::plan::config::Payload;
+pub(super) use crate::plan::config::{OtherKeys, Payload};
 pub(super) use crate::plan::fields::{Signal, SourceMeta};
 
 pub(super) use super::super::bytes;
@@ -211,14 +211,10 @@ pub(super) fn sql_database(sql: &SqlSourceDto) -> crate::io::settings::SqlDataba
     }
 }
 
-/// A flush that outlasts the consumer's `max.poll.interval.ms` gets the consumer evicted, which turns one stalled
-/// destination into a group-wide rebalance.
 pub(super) fn check_stall_after(t: StallAfter, id: &str, errors: &mut ItemErrors<'_>) {
     if t.0 < StallAfter::MIN || t.0 > StallAfter::MAX {
         errors.at("stallAfterSecs").push(format!(
-            "destination {id:?} sets a stall threshold of {}s; it must be between {} and {}. \
-             A flush that outlasts the consumer's poll interval gets the consumer evicted, \
-             which turns one stalled destination into a group-wide rebalance",
+            "destination {id:?} sets a stall threshold of {}s; it must be between {} and {}.",
             t.0,
             StallAfter::MIN,
             StallAfter::MAX
@@ -254,7 +250,7 @@ pub(crate) const RESERVED_KAFKA_PROPS: &[(&str, &str)] = &[
     ("group.id", "set from this source's `groupId` field"),
     ("client.rack", "each worker sets it from its zone"),
     ("group.instance.id", "each worker sets it from its own id"),
-    // smeltr commits explicitly once a batch's destinations have flushed; letting librdkafka auto-commit would
+    // smeltr commits explicitly once a batch's destinations have acknowledged it; letting librdkafka auto-commit would
     // acknowledge offsets for rows that have not been delivered, silently breaking at-least-once.
     (
         "enable.auto.commit",
@@ -268,11 +264,6 @@ pub(crate) const RESERVED_KAFKA_PROPS: &[(&str, &str)] = &[
         "it does nothing on the consumer smeltr runs, and smeltr keeps auto-commit off",
     ),
     ("auto.offset.reset", "set from this source's `start` field"),
-    // `io::kafka::MAX_POLL_INTERVAL`. A flush must not outlast it (`StallAfter::MAX`), or the group evicts the consumer.
-    (
-        "max.poll.interval.ms",
-        "fixed at 5 minutes, which caps each destination's `stallAfterSecs` field, so a slow destination cannot rebalance the group",
-    ),
     // That field offers exactly the codecs this build can produce.
     ("compression.type", "set from this destination's `compression` field"),
     (
@@ -290,7 +281,7 @@ pub(crate) const RESERVED_KAFKA_PROPS: &[(&str, &str)] = &[
         "set from this source's `fetchBytes` field",
     ),
     ("queued.min.messages", "set from this source's `fetchBytes` field"),
-    // The producer holds half of that field, and the egress queue in front of it the other half.
+    // That field bounds the producer's queue.
     (
         "queue.buffering.max.kbytes",
         "set from this destination's `bufferBytes` field",
@@ -315,12 +306,7 @@ pub(crate) const RESERVED_KAFKA_PROPS: &[(&str, &str)] = &[
     ),
     // The same as `fetch.max.bytes`, so one hot partition may fill a fetch.
     ("fetch.message.max.bytes", "set from this source's `fetchBytes` field"),
-    // smeltr runs the producer with it off: an idempotent producer keeps at most five requests in flight, too few for a
-    // far link.
-    (
-        "enable.idempotence",
-        "smeltr keeps it off, because an idempotent producer allows too few requests in flight for a distant broker",
-    ),
+    ("enable.idempotence", "set from this destination's `idempotent` field"),
     (
         "transactional.id",
         "smeltr never begins a transaction, and a transactional producer refuses records sent outside one",
@@ -716,12 +702,18 @@ pub(super) fn check_sftp_access(a: &SftpAccessDto, what: &str, errors: &mut Item
     }
 }
 
-/// The registry a Kafka or Event Hubs destination registers its Avro schemas in, where its format is Avro.
+/// How a Kafka or Event Hubs destination writes Avro, where its format is Avro: the registry it registers its schemas
+/// in, and its other keys.
 pub(super) fn avro_write(
     format: FormatDto,
     registry: &Option<crate::config_file::dto::SchemaRegistryDto>,
-) -> Option<crate::io::settings::SchemaRegistry> {
-    registry.as_ref().filter(|_| format == FormatDto::Avro).map(to_registry)
+    other_keys: OtherKeys,
+) -> Option<crate::io::settings::AvroWrite> {
+    let registry = registry.as_ref().filter(|_| format == FormatDto::Avro)?;
+    Some(crate::io::settings::AvroWrite {
+        registry: to_registry(registry),
+        other_keys,
+    })
 }
 
 pub(super) fn to_registry(dto: &crate::config_file::dto::SchemaRegistryDto) -> crate::io::settings::SchemaRegistry {
@@ -1843,6 +1835,11 @@ pub(super) fn check_objects(id: &str, o: &ObjectSettingsDto, url: &str, tls: &Tl
             "destination {id:?} names variant, which only the \"parquet\" format reads"
         ));
     }
+    let writes_record = matches!(
+        o.format,
+        ObjectFormatDto::Parquet | ObjectFormatDto::Avro | ObjectFormatDto::Csv
+    );
+    check_other_keys(id, writes_record, o.other_keys, &o.other_keys_column, errors);
     check_compression_level(id, o.compression, o.compression_level, o.format.compressor(), errors);
     if o.format == ObjectFormatDto::Avro && o.compression == CompressionDto::Lz4 {
         errors.at("compression").push(format!(
@@ -1974,6 +1971,60 @@ pub(super) fn check_field(id: &str, reads_field: bool, field: &Option<String>, e
             "destination {id:?} has an empty field; name one, or leave it out"
         )),
         _ => {}
+    }
+}
+
+/// Refuses `otherKeys` and `otherKeysColumn` on a destination that does not write the route's record type, a column
+/// named when the other keys are dropped, and a column name that is blank or starts with `__`: no name that starts
+/// with `__` is ever written.
+pub(super) fn check_other_keys(
+    id: &str,
+    writes_record: bool,
+    other_keys: Option<OtherKeysDto>,
+    column: &Option<String>,
+    errors: &mut ItemErrors<'_>,
+) {
+    let what = format!("destination {id:?}");
+    if !writes_record {
+        if other_keys.is_some() || column.is_some() {
+            let at = if other_keys.is_some() {
+                "otherKeys"
+            } else {
+                "otherKeysColumn"
+            };
+            errors.at(at).push(format!(
+                "{what} names other keys, which only a format that writes the record type reads: \"parquet\", \"avro\" or \"csv\""
+            ));
+        }
+        return;
+    }
+    match (other_keys, column.as_deref().map(str::trim)) {
+        (Some(OtherKeysDto::Drop), Some(_)) => errors.at("otherKeysColumn").push(format!(
+            "{what} names a column for its other keys, and drops them; leave otherKeysColumn out, or set otherKeys to \"column\""
+        )),
+        (Some(OtherKeysDto::Each), Some(_)) => errors.at("otherKeysColumn").push(format!(
+            "{what} sets otherKeys to \"each\", which writes a column for each key, and names a column for them; leave otherKeysColumn out, or set otherKeys to \"column\""
+        )),
+        (_, Some("")) => errors.at("otherKeysColumn").push(format!(
+            "{what} has an empty otherKeysColumn; name one, or leave it out for `{}`",
+            OtherKeys::COLUMN
+        )),
+        (_, Some(name)) if name.starts_with("__") => errors.at("otherKeysColumn").push(format!(
+            "{what} names the column {name:?} for its other keys, and a name that starts with __ is never written"
+        )),
+        _ => {}
+    }
+}
+
+/// What `otherKeys` and `otherKeysColumn` name; with neither set, one column named `rest`.
+pub(super) fn to_other_keys(other_keys: Option<OtherKeysDto>, column: &Option<String>) -> OtherKeys {
+    match other_keys {
+        Some(OtherKeysDto::Drop) => OtherKeys::Drop,
+        Some(OtherKeysDto::Each) => OtherKeys::Each,
+        None | Some(OtherKeysDto::Column) => match column {
+            Some(name) => OtherKeys::Column(name.trim().into()),
+            None => OtherKeys::default(),
+        },
     }
 }
 
@@ -2162,7 +2213,6 @@ pub(super) fn check_http_delivery(d: &HttpDelivery<'_>, errors: &mut ItemErrors<
     let Some(in_flight) = d.in_flight else {
         return;
     };
-    let affords = affords(d.buffer_bytes, d.request_bytes);
     if in_flight.0 == 0 || in_flight.0 > crate::io::settings::MAX_SENDERS {
         errors.at("inFlight").push(format!(
             "destination {id:?} starts at {} concurrent requests; it must be between 1 and \
@@ -2170,13 +2220,6 @@ pub(super) fn check_http_delivery(d: &HttpDelivery<'_>, errors: &mut ItemErrors<
              one thread per destination, so this is what one worker shows the service",
             in_flight.0,
             crate::io::settings::MAX_SENDERS
-        ));
-    } else if in_flight.start(affords) > affords {
-        errors.at("inFlight").push(format!(
-            "destination {id:?} starts at {} concurrent requests but its buffer affords {}. \
-             The buffer holds a request from acceptance until the service answers for it, \
-             so a start above what it affords can never be reached",
-            in_flight.0, affords
         ));
     }
 }
@@ -2902,14 +2945,8 @@ pub(super) fn is_token_byte(b: u8) -> bool {
 }
 
 /// A destination over the HTTP core, sending to `address` with no headers, at most `max_request_bytes` to a request, and
-/// starting with as many requests outstanding as `in_flight` asks for and `buffer_bytes` holds. Each kind sets what it
-/// sends on top of it.
-pub(super) fn to_http_core(
-    address: Address,
-    in_flight: &InFlight,
-    max_request_bytes: usize,
-    buffer_bytes: Option<BufferBytes>,
-) -> HttpDestinationConfig {
+/// starting with `in_flight` requests outstanding. Each kind sets what it sends on top of it.
+pub(super) fn to_http_core(address: Address, in_flight: &InFlight, max_request_bytes: usize) -> HttpDestinationConfig {
     HttpDestinationConfig {
         address,
         body: RequestBody::default(),
@@ -2918,7 +2955,7 @@ pub(super) fn to_http_core(
         gzip: None,
         headers: Vec::new(),
         credentials: Vec::new(),
-        in_flight: in_flight.start(affords(buffer_bytes, max_request_bytes)),
+        in_flight: in_flight.0,
         max_request_bytes,
     }
 }
@@ -2973,11 +3010,6 @@ impl RequestCompressionDto {
     }
 }
 
-/// How many requests of `request_bytes` the buffer holds at once.
-pub(super) fn affords(buffer_bytes: Option<BufferBytes>, request_bytes: usize) -> usize {
-    effective_buffer_bytes(buffer_bytes, request_bytes) / request_bytes.max(1)
-}
-
 /// What egress may hold for an HTTP destination. Unset takes the default, or one whole request if that is larger:
 /// raising the request size alone must never leave a destination unable to hand a request over.
 pub(super) fn effective_buffer_bytes(stated: Option<BufferBytes>, request_bytes: usize) -> usize {
@@ -3004,9 +3036,14 @@ pub(super) fn to_objects(cloud: Cloud, o: &ObjectSettingsDto, settings: &CloudSe
             ObjectFormatDto::Json => ObjectFormat::Json,
             ObjectFormatDto::Parquet => ObjectFormat::Parquet {
                 native_variants: o.variant == Some(VariantDto::Native),
+                other_keys: to_other_keys(o.other_keys, &o.other_keys_column),
             },
-            ObjectFormatDto::Avro => ObjectFormat::Avro,
-            ObjectFormatDto::Csv => ObjectFormat::Csv,
+            ObjectFormatDto::Avro => ObjectFormat::Avro {
+                other_keys: to_other_keys(o.other_keys, &o.other_keys_column),
+            },
+            ObjectFormatDto::Csv => ObjectFormat::Csv {
+                other_keys: to_other_keys(o.other_keys, &o.other_keys_column),
+            },
             ObjectFormatDto::Bytes => ObjectFormat::Bytes {
                 field: bytes_field(&o.field).into(),
                 newlines: to_newlines(o.newlines),

@@ -23,21 +23,19 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
+use super::PAYLOAD_RESERVE;
 use super::pacer::Pacer;
 use super::reads::Reads;
 use super::sql::{Bind, Dialect, Poll, Query, ReadFrom, Statement};
 use super::values::{Value, column, spell, stored, unbuilt};
-use super::{CommitMap, IoError, Progress, RecordChunk, Source, SourceRecord};
+use super::{BatchId, IoError, Progress, RecordChunk, Source, SourceRecord};
 use crate::core::column::DataType;
 use crate::core::variant;
 use crate::heartbeat::{LedgerEntry, MAX_CURSOR, MAX_LEDGER_ENTRY, MAX_LEDGER_ITEM};
+use crate::memory_bank::{MemoryAccount, MemoryBank, MemoryGrant, TooLarge};
 
 /// The most rows comparing values reads in one poll. Each is a ledger entry the leader keeps.
 const MAX_COMPARED_ROWS: u32 = 1_000_000;
-
-/// The most a poll's result may hold, by [`held`]. The whole result is held while it is handed out, so this is what a
-/// source holds beyond its lane.
-pub const MAX_RESULT_BYTES: usize = 256 * 1024 * 1024;
 
 /// About the bytes `row` takes in memory: its own allocation, and each value's. A narrow cell costs more held than its
 /// eight bytes of record.
@@ -55,12 +53,28 @@ pub(crate) fn cause(e: &(dyn std::error::Error + 'static)) -> String {
     cause.to_string()
 }
 
-/// Why a driver stops reading a result past [`MAX_RESULT_BYTES`].
-pub(crate) fn too_large() -> String {
+/// Takes what `row` holds, by [`held`], into `result`, waiting while the sources' bank has no room. Err once the
+/// result is larger than its source could ever hold.
+pub(crate) async fn hold_row(result: &mut MemoryGrant, row: &[Value]) -> Result<(), String> {
+    result.grow(held(row)).await.map_err(|e| too_large(&e))
+}
+
+/// `rows`, and what they hold taken of `account` at once: a driver's answer for a test.
+#[cfg(test)]
+pub(crate) fn held_whole(account: &Arc<MemoryAccount>, rows: Rows) -> Result<(Rows, MemoryGrant), String> {
+    let mut grant = account.grant();
+    let bytes = rows.rows.iter().map(|row| held(row)).sum();
+    match grant.try_grow(bytes) {
+        Ok(true) => Ok((rows, grant)),
+        Ok(false) => Err("no room for the result".to_string()),
+        Err(e) => Err(too_large(&e)),
+    }
+}
+
+/// Why a driver stops reading a result its source could never hold.
+pub(crate) fn too_large(e: &TooLarge) -> String {
     format!(
-        "this poll's result holds more than {} MiB; read fewer rows a poll with a smaller batch, or fewer or \
-         narrower fields",
-        MAX_RESULT_BYTES / (1024 * 1024)
+        "this poll's result is too large: {e}; make `batch` smaller so a poll reads fewer rows, or read fewer or narrower fields"
     )
 }
 
@@ -138,10 +152,15 @@ pub enum Encrypted {
 pub trait Driver: Send {
     fn dialect(&self) -> Dialect;
 
-    /// Runs `statement` in a read-only transaction, `values[n]` bound to placeholder `n + 1`. A connection that
-    /// broke is opened again here. Err is the database's own message, or [`too_large`] for a result past
-    /// [`MAX_RESULT_BYTES`].
-    fn run(&mut self, statement: &Statement, values: &[Value]) -> Result<Rows, String>;
+    /// Runs `statement` in a read-only transaction, `values[n]` bound to placeholder `n + 1`, and the bytes its rows
+    /// hold, taken of `account` row by row ([`hold_row`]). A connection that broke is opened again here. Err is the
+    /// database's own message, or [`too_large`] for a result the source could never hold.
+    fn run(
+        &mut self,
+        statement: &Statement,
+        values: &[Value],
+        account: &Arc<MemoryAccount>,
+    ) -> Result<(Rows, MemoryGrant), String>;
 
     /// The columns `statement`'s result has, without running it.
     fn describe(&mut self, statement: &Statement) -> Result<Vec<Described>, String>;
@@ -367,7 +386,7 @@ struct Pending {
     /// Keys this poll found gone, sent with its last hand-out.
     removed: Vec<String>,
     /// What `rows` hold, by [`held`].
-    held: usize,
+    held: MemoryGrant,
 }
 
 /// What a read moves progress to once it is committed whole: where the position stands after it, and what comparing
@@ -378,10 +397,15 @@ struct Reached {
     removed: Vec<String>,
 }
 
+/// What a statement answers: its rows and the memory they hold, or why it failed.
+type Answer = Result<(Rows, MemoryGrant), String>;
+
 pub struct SqlSource<D: Driver> {
     /// `None` while a statement runs; it comes back with the answer.
     driver: Option<D>,
-    running: Option<Receiver<(D, Result<Rows, String>)>>,
+    running: Option<Receiver<(D, Answer)>>,
+    /// What its results hold: its reserve, and what it borrows of the sources' bank.
+    account: Arc<MemoryAccount>,
     config: SqlSourceConfig,
     /// The result column each field is read from, found on the first result.
     columns: Option<Vec<usize>>,
@@ -412,7 +436,8 @@ pub struct SqlSource<D: Driver> {
 }
 
 impl<D: Driver + 'static> SqlSource<D> {
-    pub fn new(driver: D, config: SqlSourceConfig) -> SqlSource<D> {
+    /// A source reading through `driver`, its results held of an account in `sources`.
+    pub fn new(driver: D, config: SqlSourceConfig, sources: &Arc<MemoryBank>) -> SqlSource<D> {
         let (from, from_known) = match &config.mode {
             Mode::Incrementing(p) | Mode::UpdatedAt(p) => match &p.start {
                 Start::Beginning => (None, true),
@@ -424,6 +449,8 @@ impl<D: Driver + 'static> SqlSource<D> {
         SqlSource {
             driver: Some(driver),
             running: None,
+            // A reserve fits in `usize` wherever a result of it could be held.
+            account: sources.open(usize::try_from(PAYLOAD_RESERVE).unwrap_or(usize::MAX)),
             config,
             columns: None,
             cursor: None,
@@ -432,7 +459,7 @@ impl<D: Driver + 'static> SqlSource<D> {
             finding_from: false,
             ledger: HashMap::new(),
             pending: None,
-            reads: Reads::default(),
+            reads: Reads::in_order(),
             progress: None,
             next_poll: Instant::now(),
             blocked: false,
@@ -550,14 +577,17 @@ impl<D: Driver + 'static> SqlSource<D> {
         let (statement, values) = found.unwrap_or_else(|| self.next_statement());
         let mut driver = self.driver.take().expect("no statement is running");
         let (answer, running) = mpsc::channel();
+        let account = self.account.clone();
         std::thread::spawn(move || {
             // A driver parses what the database sent, so a panic in it is the database's bad answer, reported and
             // retried like any other. The driver is kept: a connection it left broken is opened again on its next run.
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| driver.run(&statement, &values)))
-                .unwrap_or_else(|panic| {
-                    let said = crate::logs::panic_text(&*panic);
-                    Err(format!("the driver panicked running the statement: {said}"))
-                });
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                driver.run(&statement, &values, &account)
+            }))
+            .unwrap_or_else(|panic| {
+                let said = crate::logs::panic_text(&*panic);
+                Err(format!("the driver panicked running the statement: {said}"))
+            });
             // The source may be gone; the answer then has no one to go to.
             let _ = answer.send((driver, result));
         });
@@ -565,7 +595,7 @@ impl<D: Driver + 'static> SqlSource<D> {
     }
 
     /// The running statement's answer, once it comes within `timeout`.
-    fn answer(&mut self, timeout: Duration) -> Option<Result<Rows, String>> {
+    fn answer(&mut self, timeout: Duration) -> Option<Result<(Rows, MemoryGrant), String>> {
         let running = self.running.as_ref()?;
         let (driver, result) = match running.recv_timeout(timeout) {
             Ok(answered) => answered,
@@ -577,8 +607,8 @@ impl<D: Driver + 'static> SqlSource<D> {
         Some(result)
     }
 
-    fn poll(&mut self, result: Result<Rows, String>) -> Result<(), String> {
-        let result = result?;
+    fn poll(&mut self, result: Result<(Rows, MemoryGrant), String>) -> Result<(), String> {
+        let (result, result_held) = result?;
         let index = |name: &str| result.columns.iter().position(|c| c == name);
         self.columns = Some(self.match_fields(&result.columns)?);
         let mut pending = Pending {
@@ -586,7 +616,7 @@ impl<D: Driver + 'static> SqlSource<D> {
             entries: VecDeque::new(),
             cursor: None,
             removed: Vec::new(),
-            held: 0,
+            held: result_held,
         };
         let mut full = false;
         match &self.config.mode {
@@ -712,7 +742,9 @@ impl<D: Driver + 'static> SqlSource<D> {
             }
             return Ok(());
         }
-        pending.held = pending.rows.iter().map(|row| held(row)).sum();
+        // Rows the poll left out are given back.
+        let kept = pending.rows.iter().map(|row| held(row)).sum();
+        drop(pending.held.split(pending.held.bytes().saturating_sub(kept)));
         self.pending = Some(pending);
         Ok(())
     }
@@ -792,8 +824,8 @@ impl<D: Driver + 'static> SqlSource<D> {
         Ok(found)
     }
 
-    /// Hands out up to `max_rows` pending rows as one read.
-    fn hand_out(&mut self, max_rows: usize, max_bytes: usize) -> Vec<SourceRecord> {
+    /// Hands out up to `max_rows` pending rows as one read, in `batch`.
+    fn hand_out(&mut self, batch: BatchId, max_rows: usize, max_bytes: usize) -> Vec<SourceRecord> {
         let Some(pending) = self.pending.as_mut() else {
             return Vec::new();
         };
@@ -809,7 +841,7 @@ impl<D: Driver + 'static> SqlSource<D> {
         // A row over `max_bytes` still goes, alone: refusing it would stop the source there.
         let n = n.max(1);
         let rows: Vec<Vec<Value>> = pending.rows.drain(..n).collect();
-        pending.held -= rows.iter().map(|row| held(row)).sum::<usize>();
+        drop(pending.held.split(rows.iter().map(|row| held(row)).sum::<usize>()));
         let added: Vec<LedgerEntry> = pending.entries.drain(..n.min(pending.entries.len())).collect();
         let last = pending.rows.is_empty();
         let (cursor, removed) = match last {
@@ -824,7 +856,7 @@ impl<D: Driver + 'static> SqlSource<D> {
         let reached = Reached { cursor, added, removed };
         let partition = self
             .reads
-            .open_whole(self.config.place.clone(), rows.len() as i64, reached);
+            .open_whole(batch, self.config.place.clone(), rows.len() as i64, reached);
         (0..rows.len())
             .map(|row| SourceRecord {
                 chunk: chunk.clone(),
@@ -837,9 +869,9 @@ impl<D: Driver + 'static> SqlSource<D> {
             .collect()
     }
 
-    /// Retires the oldest reads that are done, and takes what they reached as progress.
+    /// Takes the oldest reads that are finished, and keeps what they reached as progress.
     fn settle(&mut self) {
-        for reached in self.reads.settle() {
+        for reached in self.reads.take() {
             if reached.cursor.is_none() && reached.added.is_empty() && reached.removed.is_empty() {
                 continue;
             }
@@ -867,6 +899,7 @@ impl<D: Driver + 'static> Source for SqlSource<D> {
 
     fn poll_batch(
         &mut self,
+        batch: BatchId,
         max_rows: usize,
         max_bytes: usize,
         timeout: Duration,
@@ -894,7 +927,7 @@ impl<D: Driver + 'static> Source for SqlSource<D> {
                 return Ok(Vec::new());
             };
             if std::mem::take(&mut self.finding_from) {
-                match self.found_from(result) {
+                match self.found_from(result.map(|(rows, _)| rows)) {
                     Ok(()) => self.pacer.landed(),
                     Err(why) => self.pacer.failed(why, None),
                 }
@@ -914,11 +947,11 @@ impl<D: Driver + 'static> Source for SqlSource<D> {
                 }
             }
         }
-        Ok(self.hand_out(max_rows, max_bytes))
+        Ok(self.hand_out(batch, max_rows, max_bytes))
     }
 
-    fn commit(&mut self, offsets: &CommitMap) -> Result<(), IoError> {
-        self.reads.commit(offsets);
+    fn commit(&mut self, done: &[BatchId]) -> Result<(), IoError> {
+        self.reads.commit(done);
         self.settle();
         Ok(())
     }
@@ -937,8 +970,12 @@ impl<D: Driver + 'static> Source for SqlSource<D> {
         self.pacer.error().map(str::to_string)
     }
 
+    fn waiting(&self) -> usize {
+        self.reads.waiting()
+    }
+
     fn held_bytes(&self) -> Option<u64> {
-        Some(self.pending.as_ref().map_or(0, |p| p.held) as u64)
+        Some(self.pending.as_ref().map_or(0, |p| p.held.bytes()) as u64)
     }
 
     fn take_progress(&mut self) -> Option<Progress> {
@@ -1068,7 +1105,7 @@ mod fuzz;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::io::TopicPartition;
+    use crate::fake::Batches;
     use crate::sync::Mutex;
 
     /// `v` as a driver reads a JSON column.
@@ -1117,7 +1154,12 @@ mod tests {
             Dialect::Postgres
         }
 
-        fn run(&mut self, statement: &Statement, values: &[Value]) -> Result<Rows, String> {
+        fn run(
+            &mut self,
+            statement: &Statement,
+            values: &[Value],
+            account: &Arc<MemoryAccount>,
+        ) -> Result<(Rows, MemoryGrant), String> {
             self.asked.lock().push((statement.clone(), values.to_vec()));
             if std::mem::take(&mut *self.panic_next.lock()) {
                 panic!("the wire said nothing a driver expects");
@@ -1125,7 +1167,8 @@ mod tests {
             if let Some(gate) = self.gate.lock().as_ref() {
                 gate.recv().unwrap();
             }
-            self.answers.lock().pop_front().unwrap_or_else(|| Ok(Rows::default()))
+            let rows = self.answers.lock().pop_front().unwrap_or_else(|| Ok(Rows::default()))?;
+            held_whole(account, rows)
         }
 
         fn describe(&mut self, _: &Statement) -> Result<Vec<Described>, String> {
@@ -1160,6 +1203,7 @@ mod tests {
                 batch,
                 place: Arc::from("postgres://db/t"),
             },
+            &MemoryBank::new(0),
         )
     }
 
@@ -1181,26 +1225,17 @@ mod tests {
     }
 
     /// One poll, waiting out the statement it starts.
-    fn poll(s: &mut SqlSource<Scripted>, max_rows: usize) -> Vec<SourceRecord> {
+    fn poll(s: &mut SqlSource<Scripted>, max_rows: usize) -> Batches {
         loop {
-            let got = s.poll_batch(max_rows, usize::MAX, Duration::ZERO).unwrap();
+            let got = crate::fake::poll(s, max_rows, usize::MAX, Duration::ZERO).unwrap();
             if s.running.is_none() {
                 return got;
             }
         }
     }
 
-    fn commit(s: &mut SqlSource<Scripted>, records: &[SourceRecord]) {
-        let mut offsets = CommitMap::new();
-        for r in records {
-            let at = TopicPartition {
-                topic: r.topic.clone(),
-                partition: r.partition,
-            };
-            let o = offsets.entry(at).or_insert(r.offset);
-            *o = (*o).max(r.offset);
-        }
-        s.commit(&offsets).unwrap();
+    fn commit(s: &mut SqlSource<Scripted>, polled: &Batches) {
+        s.commit(&polled.ids).unwrap();
     }
 
     fn ids(records: &[SourceRecord]) -> Vec<i64> {
@@ -1243,6 +1278,21 @@ mod tests {
         assert_eq!(s.held_bytes(), Some(held(&row(3, "c")) as u64));
         poll(&mut s, 2);
         assert_eq!(s.held_bytes(), Some(0));
+    }
+
+    /// A driver takes each row it reads of the source's account, and a result larger than the source could ever hold
+    /// fails the poll, saying so.
+    #[tokio::test]
+    async fn a_result_past_what_its_source_could_hold_fails() {
+        let a = row(1, "a");
+        let account = MemoryBank::new(0).open(held(&a));
+        let mut result = account.grant();
+        hold_row(&mut result, &a).await.unwrap();
+        assert_eq!(account.held(), held(&a));
+        let refused = hold_row(&mut result, &a).await.unwrap_err();
+        assert!(refused.contains("too large"), "{refused}");
+        drop(result);
+        assert_eq!(account.held(), 0);
     }
 
     #[test]
@@ -1366,11 +1416,11 @@ mod tests {
         let big = "x".repeat(100);
         driver.answer(COLUMNS, vec![row(1, "a"), row(2, "b"), row(3, &big), row(4, "c")]);
         let mut s = source(&driver, by_id(), 100);
-        let first = s.poll_batch(10, 20, Duration::from_secs(5)).unwrap();
+        let first = crate::fake::poll(&mut s, 10, 20, Duration::from_secs(5)).unwrap();
         assert_eq!(ids(&first), [1, 2], "each row is eight bytes and one");
-        let second = s.poll_batch(10, 20, Duration::ZERO).unwrap();
+        let second = crate::fake::poll(&mut s, 10, 20, Duration::ZERO).unwrap();
         assert_eq!(ids(&second), [3], "a row over the limit goes alone");
-        assert_eq!(ids(&s.poll_batch(10, 20, Duration::ZERO).unwrap()), [4]);
+        assert_eq!(ids(&crate::fake::poll(&mut s, 10, 20, Duration::ZERO).unwrap()), [4]);
     }
 
     #[test]
@@ -1382,7 +1432,7 @@ mod tests {
         let mut s = source(&driver, by_id(), 100);
         let started = Instant::now();
         assert!(
-            s.poll_batch(10, usize::MAX, Duration::from_millis(50))
+            crate::fake::poll(&mut s, 10, usize::MAX, Duration::from_millis(50))
                 .unwrap()
                 .is_empty()
         );
@@ -1390,9 +1440,13 @@ mod tests {
             started.elapsed() < Duration::from_secs(5),
             "the poll waited out the statement"
         );
-        assert!(s.poll_batch(10, usize::MAX, Duration::ZERO).unwrap().is_empty());
+        assert!(
+            crate::fake::poll(&mut s, 10, usize::MAX, Duration::ZERO)
+                .unwrap()
+                .is_empty()
+        );
         go.send(()).unwrap();
-        let got = s.poll_batch(10, usize::MAX, Duration::from_secs(5)).unwrap();
+        let got = crate::fake::poll(&mut s, 10, usize::MAX, Duration::from_secs(5)).unwrap();
         assert_eq!(ids(&got), [1]);
         assert_eq!(driver.asked.lock().len(), 1, "one statement ran");
     }
@@ -1877,6 +1931,7 @@ mod tests {
                 query: Query::parse("SELECT id, name FROM t WHERE id > :last.id", Dialect::Postgres).unwrap(),
                 ..source(&driver, by_id_from(Start::From(Value::Int(7))), 100).config
             },
+            &MemoryBank::new(0),
         );
         poll(&mut s, 10);
         assert_eq!(

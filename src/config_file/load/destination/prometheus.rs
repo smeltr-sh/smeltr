@@ -84,7 +84,7 @@ impl DestinationSpec for PrometheusDestinationDto {
             tls: _,
             in_flight,
             max_request_bytes,
-            buffer_bytes,
+            buffer_bytes: _,
             stall_after_secs: _,
         } = self;
         DestinationKind::Prometheus(PrometheusDestinationConfig {
@@ -95,7 +95,7 @@ impl DestinationSpec for PrometheusDestinationDto {
             },
             headers: headers.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
             credentials: credentials.iter().map(|(k, r)| (k.clone(), to_secret_ref(r))).collect(),
-            in_flight: in_flight.start(affords(*buffer_bytes, max_request_bytes.0)),
+            in_flight: in_flight.0,
             max_request_bytes: max_request_bytes.0,
         })
     }

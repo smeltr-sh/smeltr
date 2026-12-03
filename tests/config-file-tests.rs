@@ -1943,9 +1943,8 @@ fn every_destination_states_its_buffer_ceiling_in_bytes() {
         32 * mib
     );
     let loaded = load_str(&json).expect("loads");
-    let ceilings: Vec<usize> = loaded.topology.destinations.iter().map(|d| d.queue_bytes()).collect();
-    // Kafka's `bufferBytes` is the whole a worker holds, half of it in egress; Elasticsearch's is egress's alone.
-    assert_eq!(ceilings, vec![4 * mib, 32 * mib]);
+    let ceilings: Vec<usize> = loaded.topology.destinations.iter().map(|d| d.buffer_bytes).collect();
+    assert_eq!(ceilings, vec![8 * mib, 32 * mib]);
 }
 
 /// An HTTP destination loads its URL as the save parsed it, percent-encoded, a user or password in it included.
@@ -1972,74 +1971,30 @@ fn an_http_destination_url_loads_encoded() {
     }
 }
 
-/// Raising the request size alone loads: the default start comes down to what the buffer affords, while a stated
-/// start above it is refused.
+/// `inFlight` is where pacing starts, from 1 to the most senders one destination may own, whatever the buffer or the
+/// request size. The destination's memory account bounds what its requests hold, as they are sent.
 #[test]
-fn the_default_start_fits_the_buffer_a_larger_request_leaves() {
+fn a_start_loads_whatever_the_buffer_and_the_request_size() {
     let mib = 1024 * 1024;
-    let json = |in_flight: &str| {
+    let json = |in_flight: usize| {
         format!(
             r#"{{"version":1,
                 "destinations":[{{"id":"h","type":"http","url":"https://intake.example.test",
-                  "maxRequestBytes":{}{in_flight}}}]}}"#,
+                  "maxRequestBytes":{},"bufferBytes":{},"inFlight":{in_flight}}}]}}"#,
+            32 * mib,
             32 * mib
         )
     };
-    let unstated = json("");
-    assert!(refusal(&unstated).is_empty(), "{}", refusal(&unstated));
-    let loaded = load_str(&unstated).expect("loads");
+    let most = smeltr::io::settings::MAX_SENDERS;
+    let loaded = load_str(&json(most)).expect("the most senders one destination may own loads");
     match &loaded.topology.destinations[0].kind {
-        smeltr::io::settings::DestinationKind::Http(h) => assert_eq!(h.in_flight, 2),
+        smeltr::io::settings::DestinationKind::Http(h) => assert_eq!(h.in_flight, most, "the start is as stated"),
         _ => panic!("http"),
     }
-    let stated = json(r#","inFlight":3"#);
     assert!(
-        refused_at(
-            &stated,
-            "inFlight",
-            "starts at 3 concurrent requests but its buffer affords 2"
-        ),
+        refused_at(&json(most + 1), "inFlight", "it must be between 1 and 64"),
         "{}",
-        refusal(&stated)
-    );
-}
-
-/// `inFlight` is where the loop starts; what the buffer affords is where it stops. An operator who wants more
-/// concurrency raises the buffer, and never tunes a request count.
-#[test]
-fn the_buffer_decides_how_many_requests_divide_it() {
-    let mib = 1024 * 1024;
-    let ceiling = |buffer: usize, bulk: usize| {
-        let json = format!(
-            r#"{{"version":1,
-                "sources":[{{"id":"in","type":"kafka","brokers":"b:9092","topics":["t"],"groupId":"g"}}],
-                "destinations":[
-                  {{"id":"e","type":"elasticsearch","url":"http://es:9200","defaultIndex":"i","inFlight":1,
-                    "maxBulkBytes":{bulk},"bufferBytes":{buffer}}}],
-                "pipelines":[{{"id":"p","name":"P","steps":[]}}],
-                "routes":[{{"id":"r","source":"in","pipeline":"p","deliver":[{{"to":["e"]}}]}}]}}"#
-        );
-        let loaded = load_str(&json).expect("loads");
-        let d = &loaded.topology.destinations[0];
-        match &d.kind {
-            smeltr::io::settings::DestinationKind::Elasticsearch(e) => {
-                smeltr::io::settings::max_in_flight(d.buffer_bytes, e.max_bulk_bytes)
-            }
-            _ => panic!("elasticsearch"),
-        }
-    };
-
-    assert_eq!(ceiling(64 * mib, 5 * mib), 12, "whole requests only");
-    assert_eq!(ceiling(32 * mib, 5 * mib), 6, "a smaller buffer affords fewer");
-    assert_eq!(
-        ceiling(64 * mib, 64 * mib),
-        1,
-        "a buffer holding one request affords one"
-    );
-    assert_eq!(
-        ceiling(1024 * mib, 64 * 1024),
-        smeltr::io::settings::MAX_SENDERS,
-        "a buffer divided by a small enough request is capped by the senders one destination may own"
+        refusal(&json(most + 1))
     );
 }
 
@@ -2055,7 +2010,7 @@ fn a_destination_that_states_no_buffer_takes_the_default() {
             "routes":[{"id":"r","source":"in","pipeline":"p","deliver":[{"to":["e"]}]}]}"#;
     let loaded = load_str(json).expect("loads");
     assert_eq!(
-        loaded.topology.destinations[0].queue_bytes(),
+        loaded.topology.destinations[0].buffer_bytes,
         64 * 1024 * 1024,
         "one request in flight does not shrink the buffer"
     );
@@ -2646,7 +2601,7 @@ fn a_prometheus_destination_loads_and_names_its_credentials() {
     assert_eq!(p.address.url, "https://mimir.example/api/v1/push");
     assert_eq!(p.headers, vec![("X-Scope-OrgID".to_string(), "t1".to_string())]);
     assert_eq!(p.max_request_bytes, 1024 * 1024);
-    assert_eq!(kind.payload(), smeltr::plan::config::Payload::Record);
+    assert_eq!(kind.payload(), smeltr::plan::config::Payload::RemoteWrite);
     assert_eq!(kind.placement(), None);
     let key = SecretRef::LeaderStored {
         name: "mimir".into(),
@@ -2933,6 +2888,26 @@ fn an_iceberg_destination_with_bad_settings_is_refused() {
             "takes neither",
         ),
         (r#","signingName":" ""#.to_string(), "signingName", "empty signingName"),
+        (
+            r#","otherKeysColumn":" ""#.to_string(),
+            "otherKeysColumn",
+            "empty otherKeysColumn",
+        ),
+        (
+            r#","otherKeysColumn":"__rest""#.to_string(),
+            "otherKeysColumn",
+            "starts with __ is never written",
+        ),
+        (
+            r#","otherKeys":"drop","otherKeysColumn":"rest""#.to_string(),
+            "otherKeysColumn",
+            "and drops them",
+        ),
+        (
+            r#","otherKeys":"each","otherKeysColumn":"rest""#.to_string(),
+            "otherKeysColumn",
+            "writes a column for each",
+        ),
         (
             r#","signingName":"Glue""#.to_string(),
             "signingName",
@@ -4609,7 +4584,7 @@ fn a_parquet_destination_writes_each_routes_own_record() {
         .unwrap()
         .id;
     let n = |route: u32| {
-        let DataType::Struct(fields, _) = &compiled.records[&lake][&Some(route)] else {
+        let DataType::Struct(fields, _) = &compiled.records[&lake][&smeltr::io::RecordOf::Route(route)] else {
             panic!("{:?}", compiled.records[&lake]);
         };
         fields.iter().find(|(name, _)| name == "n").map(|(_, t)| t.clone())
@@ -4660,7 +4635,7 @@ fn a_parquet_tag_column_takes_what_the_pipeline_writes_there_too() {
         .unwrap()
         .id;
     let expected = DataType::Struct(vec![("exception".into(), DataType::Variant)], true);
-    let DataType::Struct(fields, _) = &compiled.records[&lake][&Some(0)] else {
+    let DataType::Struct(fields, _) = &compiled.records[&lake][&smeltr::io::RecordOf::Route(0)] else {
         panic!("{:?}", compiled.records[&lake]);
     };
     assert_eq!(
@@ -4669,20 +4644,28 @@ fn a_parquet_tag_column_takes_what_the_pipeline_writes_there_too() {
     );
 }
 
-/// A row no route takes reaches a Parquet destination through the group's answer as `{_raw: str}`.
+/// A record no route takes reaches a Parquet destination through the group's answer with its source's record type:
+/// `{_raw: str}` for a source of text payloads, the declared fields for a SQL source.
 #[test]
-fn a_parquet_destination_only_the_group_answer_reaches_writes_raw() {
+fn a_parquet_destination_only_the_group_answer_reaches_writes_each_source_s_record_type() {
     use smeltr::core::column::DataType;
-    let json = r#"{"version":1,
-        "sources":[{"id":"s","type":"kafka","brokers":"b:9092","topics":["t"],"groupId":"g"}],
-        "destinations":[{"id":"lake","type":"s3","bucket":"logs","format":"parquet"}],
+    let json = format!(
+        r#"{{"version":1,
+        "sources":[{{"id":"s","type":"kafka","brokers":"b:9092","topics":["t"],"groupId":"g"}},
+                   {{"id":"pg","type":"postgres","host":"db","database":"auth","user":"reader",
+                     "query":{EVENTS:?},"mode":{BY_TIME},
+                     "fields":[{{"name":"event_id","type":"i64"}},{{"name":"occurred_at","type":"datetime"}},
+                               {{"name":"user_name","type":"str"}},{{"name":"tags","type":"array<str>"}}]}}],
+        "destinations":[{{"id":"lake","type":"s3","bucket":"logs","format":"parquet"}}],
         "pipelines":[],
         "routes":[],
-        "exceptions":{"kinds":{"Unmatched":{"deliver":["lake"]}}}}"#;
-    let system = load_str(json).expect("must load");
+        "exceptions":{{"kinds":{{"Unmatched":{{"deliver":["lake"]}}}}}}}}"#
+    );
+    let system = load_str(&json).expect("must load");
     let compiled = system
         .compile_topology()
         .unwrap_or_else(|e| panic!("{}", join_errors(&e)));
+    let id = |name: &str| system.topology.sources.iter().find(|s| s.name == name).unwrap().id;
     let lake = system
         .topology
         .destinations
@@ -4690,9 +4673,19 @@ fn a_parquet_destination_only_the_group_answer_reaches_writes_raw() {
         .find(|d| d.name == "lake")
         .unwrap()
         .id;
+    let of = |name: &str| &compiled.records[&lake][&smeltr::io::RecordOf::Source(id(name))];
+    assert_eq!(*of("s"), DataType::Struct(vec![("_raw".into(), DataType::Str)], false));
     assert_eq!(
-        compiled.records[&lake][&None],
-        DataType::Struct(vec![("_raw".into(), DataType::Str)], false)
+        *of("pg"),
+        DataType::Struct(
+            vec![
+                ("event_id".into(), DataType::I64),
+                ("occurred_at".into(), DataType::DateTime),
+                ("tags".into(), DataType::Array(Box::new(DataType::Str))),
+                ("user_name".into(), DataType::Str),
+            ],
+            false
+        )
     );
 }
 
@@ -6914,5 +6907,66 @@ fn a_receiver_takes_connection_limits() {
             r#"{S2S_TOKEN},"maxConnectionsPerSender":4"#
         ))),
         ""
+    );
+}
+
+/// A destination that writes the record type loads its other keys setting: one column named `rest` where none is
+/// set, the column it names, or none. One that writes each row as egress made it refuses the setting.
+#[test]
+fn a_destinations_other_keys_load_as_set_and_only_where_the_record_type_is_written() {
+    use smeltr::io::settings::{DestinationKind, ObjectFormat};
+    use smeltr::plan::config::OtherKeys;
+    let objects = |extra: &str| {
+        let system = load_str(&s3_config(extra)).unwrap_or_else(|e| panic!("{extra}: {e}"));
+        let DestinationKind::Objects(o) = &system.topology.destinations[0].kind else {
+            panic!("an object destination")
+        };
+        o.format.clone()
+    };
+    assert!(matches!(
+        objects(r#","format":"parquet""#),
+        ObjectFormat::Parquet { other_keys, .. } if other_keys == OtherKeys::default()
+    ));
+    assert!(matches!(
+        objects(r#","format":"avro","otherKeysColumn":"extra""#),
+        ObjectFormat::Avro { other_keys } if other_keys == OtherKeys::Column("extra".into())
+    ));
+    assert!(matches!(
+        objects(r#","format":"csv","otherKeys":"drop""#),
+        ObjectFormat::Csv { other_keys } if other_keys == OtherKeys::Drop
+    ));
+    assert!(matches!(
+        objects(r#","format":"parquet","otherKeys":"each""#),
+        ObjectFormat::Parquet { other_keys, .. } if other_keys == OtherKeys::Each
+    ));
+    assert!(refused_at(
+        &s3_config(r#","otherKeys":"drop""#),
+        "otherKeys",
+        "only a format that writes the record type reads"
+    ));
+    let system = load_str(&iceberg_config(r#","otherKeys":"drop""#)).expect("must load");
+    assert_eq!(iceberg(&system).other_keys, OtherKeys::Drop);
+    let system = load_str(&iceberg_config(r#","otherKeys":"each""#)).expect("must load");
+    assert_eq!(iceberg(&system).other_keys, OtherKeys::Each);
+}
+
+/// A column for the other keys cannot be written under the name of a field the pipeline declares: the bundle does not
+/// compile.
+#[test]
+fn an_other_keys_column_a_declared_field_takes_does_not_compile() {
+    let declares = r#"{"id":"p","name":"p","steps":[
+        {"type":"code","id":"c","body":"extra: str; Object.assign($, json(_raw));"}]}"#;
+    let json = cfg(
+        r#"{"id":"lake","type":"s3","bucket":"logs","format":"parquet","otherKeysColumn":"extra"}"#,
+        declares,
+        r#"{"id":"r","source":"s","pipeline":"p","deliver":[{"to":["lake"]}]}"#,
+    );
+    let errors = load_str(&json)
+        .expect("loads")
+        .compile_topology()
+        .expect_err("must not compile");
+    assert!(
+        format!("{errors:?}").contains("extra is a field of an open struct, whose other keys the column extra holds"),
+        "{errors:?}"
     );
 }

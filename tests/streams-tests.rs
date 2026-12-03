@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::harness::fake::AsyncDestination;
+use crate::harness::tick::Target;
 use smeltr::core::buffer::MemoryBudget;
 use smeltr::core::id::{DestId, FunctionId, SourceId};
 use smeltr::heartbeat::SenderFields;
@@ -13,7 +14,7 @@ use smeltr::metrics::{Metrics, MetricsHandle};
 use smeltr::plan::config::{Answer, FunctionConfig, FunctionKind, OnException, PipelineConfig, Step};
 use smeltr::runtime::handoff::{Handed, Ready};
 use smeltr::runtime::streams::{SenderEdits, Streams};
-use smeltr::runtime::{DestinationTarget, Lane, Transform};
+use smeltr::runtime::{Lane, Transform};
 use smeltr::topology::{DeliverRule, RouteConfig, compile_topology};
 
 fn code(id: u32, body: &str) -> Step {
@@ -23,12 +24,12 @@ fn code(id: u32, body: &str) -> Step {
 
 /// One source, `orders`, with a route that takes only even offsets through a JSON Parser, drained by one transform
 /// thread whose streams are accounted to `streams`.
-fn transform(streams: &Arc<Streams>) -> (Transform, Arc<Lane>, AsyncDestination) {
+fn transform(streams: &Arc<Streams>) -> (Transform, Arc<Lane>, Target) {
     transform_answering(streams, Answer::Drop)
 }
 
 /// `transform`, with every exception answered with `answer`.
-fn transform_answering(streams: &Arc<Streams>, answer: Answer) -> (Transform, Arc<Lane>, AsyncDestination) {
+fn transform_answering(streams: &Arc<Streams>, answer: Answer) -> (Transform, Arc<Lane>, Target) {
     let even = route("even", Some("__source.offset % 2 == 0"));
     transform_with(streams, answer, vec![even], "Object.assign($, json(_raw));")
 }
@@ -55,7 +56,7 @@ fn transform_with(
     answer: Answer,
     routes: Vec<RouteConfig>,
     body: &str,
-) -> (Transform, Arc<Lane>, AsyncDestination) {
+) -> (Transform, Arc<Lane>, Target) {
     let pipelines = vec![PipelineConfig {
         id: 0,
         name: "normalize".into(),
@@ -70,25 +71,17 @@ fn transform_with(
     let topology = Arc::new(topology);
     let ready = Arc::new(Ready::new());
     let (lane, _acks) = crate::harness::tick::lane(&topology, SourceId::new(0), Some("orders"), ready.clone());
-    let dest = AsyncDestination::new();
-    let target = DestinationTarget {
-        id: DestId::new(0),
-        name: "es".to_string(),
-        destination: Box::new(dest.clone()),
-        on_reject: Answer::Drop,
-        placement: Some(smeltr::plan::fields::Placement::Topic),
-    };
+    let mut target = Target::named(DestId::new(0), "es", AsyncDestination::new()).answering(Answer::Drop);
     let transform = Transform::new(
         vec![lane.clone()],
         ready,
-        0,
         topology,
-        vec![target],
+        vec![target.handle()],
         MemoryBudget::unlimited(),
         MetricsHandle::new(Arc::new(Metrics::new()), "transform-0"),
     )
     .with_streams(streams.clone());
-    (transform, lane, dest)
+    (transform, lane, target)
 }
 
 fn record(offset: i64, value: &[u8]) -> SourceRecord {

@@ -172,6 +172,8 @@ The engines are built differently, and some of the difference cannot be set away
 
 - **records/s** is input records a second, the median of the rounds. **Spread** is the fastest round minus the
   slowest, divided by the median.
+- **Input MB/s** is records/s times the mean size in bytes of the input's records before parsing, in MB of 10^6
+  bytes.
 - **records/s per thread used** divides by the hardware threads the container used, as its cgroup counts them.
 - **Peak memory** is the most the container held, page cache included, as its cgroup counts it.
 - **Service cores** is what the service at the other end used: the Kafka broker, or the object store. Near the number

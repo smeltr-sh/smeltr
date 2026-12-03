@@ -36,9 +36,10 @@ use smeltr::plan::fields::{Signal, SourceMeta};
 use crate::certs;
 use crate::harness::destination::{self, Taken, send_and_wait};
 use crate::harness::docker::{Container, Scratch, container_logs, share};
+use crate::harness::fake;
 use crate::harness::fuzz::{self, Coverage, Rng};
 use crate::harness::receiver::{commit, free_loopback};
-use crate::otlp_destination_tests::{carried, post, receiver};
+use crate::otlp_destination_tests::{carried, documents, post, receiver};
 use crate::otlp_receiver_fuzz::{Gen, pb_export, random_export};
 
 const SIGNALS: [Signal; 3] = [Signal::Logs, Signal::Metrics, Signal::Traces];
@@ -49,12 +50,11 @@ fn any(rng: &mut Rng, items: Vec<Value>) -> Value {
     items.into_iter().nth(at).expect("at is within items")
 }
 
-fn row(value: Vec<u8>) -> OwnedRecord {
-    OwnedRecord {
-        value,
-        payload: Payload::Record,
-        ..OwnedRecord::default()
-    }
+fn row(signal: Signal, document: Vec<u8>) -> OwnedRecord {
+    crate::harness::encoded(
+        &Payload::Otlp { signal },
+        std::str::from_utf8(&document).expect("a JSON document"),
+    )
 }
 
 /// Every record of `body`, an export of `signal` as the receiver reads protobuf, or why it reads none.
@@ -410,8 +410,8 @@ fn settle(json: &str, secrets: &HeldSecrets, taken: Option<&Taken>) -> Result<Re
         .with_max_request_bytes(c.http.max_request_bytes)
         .with_stall_after(destination.stall_after)
         .with_senders(vec![service], 1);
-    let refused =
-        deliver(&mut d, vec![row(sample(c.signal).to_vec())]).map_err(|e| format!("delivering a row: {e}"))?;
+    let refused = deliver(&mut d, vec![row(c.signal, sample(c.signal).to_vec())])
+        .map_err(|e| format!("delivering a row: {e}"))?;
     if !refused.is_empty() {
         return Err(format!("a row was refused: {}", refused[0].reason));
     }
@@ -649,7 +649,7 @@ fn taken(source: &mut Box<dyn Source>, signal: Signal, answered: impl Fn() -> bo
     let mut records = Vec::new();
     loop {
         let answered = answered();
-        let batch = source.poll_batch(10_000, 1 << 26, Duration::from_millis(5)).unwrap();
+        let batch = fake::poll(source.as_mut(), 10_000, 1 << 26, Duration::from_millis(5)).unwrap();
         commit(source, &batch);
         let none = batch.is_empty();
         records.extend(crate::harness::receiver::decoded(&SourceMeta::otlp(signal), &batch));
@@ -871,10 +871,11 @@ fn fuzz_one(seed: u64, receivers: &mut [Ends], coverage: &mut Coverage) -> Resul
             continue;
         }
         let mut rows = carried(signal, &records);
+        let given_documents = documents(signal, &records);
         if wild {
-            for r in &mut rows {
+            for (r, document) in rows.iter_mut().zip(&given_documents) {
                 if g.rng.chance(2) {
-                    r.value = mutated(&mut g.rng, signal, &r.value);
+                    *r = row(signal, mutated(&mut g.rng, signal, document));
                 }
             }
         }
@@ -899,9 +900,9 @@ fn fuzz_one(seed: u64, receivers: &mut [Ends], coverage: &mut Coverage) -> Resul
                 ));
             }
             coverage.reach("a body read back");
-            arrived.extend(carried(signal, &records).into_iter().map(|r| r.value));
+            arrived.extend(documents(signal, &records));
         }
-        let mut expected: Vec<Option<Vec<u8>>> = given.iter().map(|r| Some(r.value.clone())).collect();
+        let mut expected: Vec<Option<Vec<u8>>> = given_documents.iter().cloned().map(Some).collect();
         match delivered {
             Ok(refused) => {
                 for r in &refused {
@@ -927,7 +928,7 @@ fn fuzz_one(seed: u64, receivers: &mut [Ends], coverage: &mut Coverage) -> Resul
                         return Err(format!(
                             "refused a row a receiver gave: {}\n{}",
                             r.reason,
-                            String::from_utf8_lossy(&given[r.doc].value)
+                            String::from_utf8_lossy(&given_documents[r.doc])
                         ));
                     }
                 }
@@ -1189,7 +1190,7 @@ fn live_a_collector_passes_on_what_the_fuzzed_destination_sends() {
 
         let (from, to) = (free_loopback(), free_loopback());
         let (mut first, mut second) = (receiver(from, signal), receiver(to, signal));
-        let mut given = Vec::new();
+        let (mut given, mut given_documents) = (Vec::new(), Vec::new());
         for _ in 0..1 + g.rng.below(4) {
             let export = random_export(&mut g, signal);
             let body = pb_export(&mut g, &export);
@@ -1198,6 +1199,7 @@ fn live_a_collector_passes_on_what_the_fuzzed_destination_sends() {
                 return Err(format!("the receiver answered {status} to a collected export"));
             }
             given.extend(carried(signal, &records));
+            given_documents.extend(documents(signal, &records));
         }
 
         let scratch = Scratch(std::env::temp_dir().join(format!("smeltr-otlp-out-{}-{seed}", std::process::id())));
@@ -1249,12 +1251,12 @@ fn live_a_collector_passes_on_what_the_fuzzed_destination_sends() {
         let mut arrived = Vec::new();
         let mut requests = 0;
         let mut poll = |arrived: &mut Vec<Vec<u8>>| {
-            let batch = second.poll_batch(10_000, 1 << 26, Duration::from_millis(20)).unwrap();
+            let batch = fake::poll(second.as_mut(), 10_000, 1 << 26, Duration::from_millis(20)).unwrap();
             commit(&mut second, &batch);
             if !batch.is_empty() {
                 requests += 1;
             }
-            arrived.extend(carried(signal, &batch).into_iter().map(|r| r.value));
+            arrived.extend(documents(signal, &batch));
         };
         while !delivered.is_finished() {
             poll(&mut arrived);
@@ -1272,13 +1274,13 @@ fn live_a_collector_passes_on_what_the_fuzzed_destination_sends() {
             .unwrap()
             .map_err(|e| format!("delivering to the collector: {e}\n{json}\n{}", logs()))?
             .remove(0);
-        let mut expected: Vec<Option<Vec<u8>>> = given.iter().map(|r| Some(r.value.clone())).collect();
+        let mut expected: Vec<Option<Vec<u8>>> = given_documents.into_iter().map(Some).collect();
         for r in &refused {
             if !REFUSALS.iter().any(|s| r.reason.contains(s)) {
                 return Err(format!(
                     "refused a row a receiver gave: {}\n{}",
                     r.reason,
-                    String::from_utf8_lossy(&given[r.doc].value)
+                    String::from_utf8_lossy(&expected[r.doc].clone().unwrap_or_default())
                 ));
             }
             expected[r.doc] = None;

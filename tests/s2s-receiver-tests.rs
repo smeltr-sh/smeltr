@@ -9,13 +9,14 @@ use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::harness::receiver::{free_loopback, poll_until};
+use crate::harness::fake;
+use crate::harness::receiver::{commit, free_loopback, poll_rows, poll_until};
 use smeltr::io::line_breaker::LineBreaker;
 use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
     HecReceiverConfig, Receiver, ReceiverConfig, S2sReceiverConfig, SecretRef, SourceConfig, SourceKind, Tls,
 };
-use smeltr::io::{CommitMap, Source, SourceRecord, TopicPartition, build_source};
+use smeltr::io::{Source, SourceRecord, build_source};
 use smeltr::plan::fields::SourceMeta;
 
 const TOKEN: &str = "0d2a5f6c-4b1e-4c3a-9f7d-2e8b6a1c5d40";
@@ -54,24 +55,14 @@ fn receiver(listen: SocketAddr, token: Option<&str>, tls: Option<Tls>, secrets: 
         &registry,
         &subjects,
         secrets,
-        None,
+        &smeltr::memory_bank::MemoryBank::new(0),
     )
     .expect("opens")
 }
 
 fn nothing_arrives(source: &mut Box<dyn Source>) {
-    let polled = source.poll_batch(100, 1 << 20, Duration::from_millis(300)).unwrap();
+    let polled = fake::poll(source.as_mut(), 100, 1 << 20, Duration::from_millis(300)).unwrap();
     assert!(polled.is_empty(), "{} records arrived", polled.len());
-}
-
-fn commit(source: &mut Box<dyn Source>, records: &[SourceRecord]) {
-    let mut done = CommitMap::new();
-    for r in records {
-        let at = TopicPartition::new(r.topic.clone(), r.partition);
-        let o = done.entry(at).or_insert(r.offset);
-        *o = (*o).max(r.offset);
-    }
-    source.commit(&done).unwrap();
 }
 
 fn text(records: &[SourceRecord]) -> Vec<String> {
@@ -397,17 +388,19 @@ fn an_id_is_acked_once_every_record_holding_its_bytes_is_committed() {
         .chunk(1, 4, b"", true);
     forwarder.send(&v4.0);
 
-    let records = poll_until(&mut source, 2);
-    assert_eq!(text(&records), ["ERROR first\n  at a", "ERROR second, at length"]);
+    let first = poll_rows(&mut source, 1, 1);
+    let second = poll_rows(&mut source, 1, 1);
+    assert_eq!(text(&first), ["ERROR first\n  at a"]);
+    assert_eq!(text(&second), ["ERROR second, at length"]);
     assert!(forwarder.silent(), "nothing is acked before it is committed");
-    commit(&mut source, &records[..1]);
+    commit(&mut source, &first);
     assert_eq!(
         forwarder.ack(),
         (2, 2),
         "id 2's bytes are all in the first record; id 3's are in the second"
     );
     assert!(forwarder.silent());
-    commit(&mut source, &records);
+    commit(&mut source, &second);
     assert_eq!(forwarder.ack(), (3, 4));
 }
 
@@ -709,7 +702,7 @@ fn hec_receiver(listen: SocketAddr, max: usize) -> Box<dyn Source> {
         &registry,
         &subjects,
         &secrets,
-        None,
+        &smeltr::memory_bank::MemoryBank::new(0),
     )
     .expect("opens")
 }

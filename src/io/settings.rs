@@ -6,7 +6,7 @@ use crate::core::id::{DestId, SourceId};
 use crate::format::encoding::Encoding;
 use crate::io::framing::Framing;
 use crate::metrics::MetricsSourceConfig;
-use crate::plan::config::{Answer, Payload};
+use crate::plan::config::{Answer, OtherKeys, Payload};
 use crate::plan::fields::{DOC_ID, Placement, Signal, SourceMeta};
 
 #[derive(Clone, Debug)]
@@ -315,38 +315,10 @@ pub struct DestinationConfig {
     /// How long one batch may take to deliver, its acknowledgement included, before it is a stall. For a destination
     /// that writes files, how long one store or catalog call may take, and one commit of its files.
     pub stall_after: std::time::Duration,
-    /// The destination's `bufferBytes`: all it holds of what it has not yet delivered, queued and sent but
-    /// unacknowledged. A Kafka destination holds it in two queues ([`DestinationConfig::queue_bytes`]).
+    /// The destination's `bufferBytes`: its egress queue's budget and reserve. A batch holds part of it from its
+    /// acceptance by the queue until the destination acknowledges it, together with what sending it holds. So it also
+    /// bounds what is sent and unacknowledged, and the reader depth in front of it (`worker::deploy::reader_depth`).
     pub buffer_bytes: usize,
-}
-
-impl DestinationConfig {
-    /// Bytes egress may hold for this destination before a reader pushing to it waits: the egress queue's budget,
-    /// which a batch holds from acceptance until the destination acknowledges it. So it also bounds what is sent and
-    /// unacknowledged, and so bounds the reader depth in front of it (`worker::deploy::reader_depth`).
-    ///
-    /// For a destination that sends requests that is the whole of `buffer_bytes`: the senders hold the same bytes the
-    /// queue counts. A Kafka destination holds a batch twice, once in egress and once in librdkafka's own queue, so its
-    /// `buffer_bytes` is split between the two and this is egress's half.
-    pub fn queue_bytes(&self) -> usize {
-        match self.kind {
-            DestinationKind::Kafka(_) => self.buffer_bytes / 2,
-            _ => self.buffer_bytes,
-        }
-    }
-
-    /// A Kafka destination's producer's share of `buffer_bytes`: its queue's bound (`queue.buffering.max.kbytes`),
-    /// and what its batches are sized from at deployment.
-    pub(crate) fn producer_bytes(&self) -> usize {
-        self.buffer_bytes - self.queue_bytes()
-    }
-}
-
-/// The most requests a destination that sends them may have outstanding at once: as many whole requests of
-/// `request_bytes` as its `buffer_bytes` holds, and never more senders than one destination may own. Its `in_flight`
-/// is where pacing starts; this is where it stops.
-pub fn max_in_flight(buffer_bytes: usize, request_bytes: usize) -> usize {
-    (buffer_bytes / request_bytes.max(1)).clamp(1, MAX_SENDERS)
 }
 
 /// Every DLQ a refusal at `dest` can reach, given each destination's own list: its DLQs, theirs, and so on, each once,
@@ -443,24 +415,29 @@ impl DestinationKind {
     /// What this destination writes of each row.
     pub fn payload(&self) -> Payload {
         match self {
+            DestinationKind::Kafka(KafkaDestinationConfig { avro: Some(a), .. }) => Payload::Avro {
+                other_keys: a.other_keys.clone(),
+            },
             DestinationKind::Kafka(c) => c.payload.clone(),
             DestinationKind::Elasticsearch(_) => Payload::Record,
             DestinationKind::SplunkHec(c) => c.payload.clone(),
             DestinationKind::Http(c) => c.payload.clone(),
             DestinationKind::Objects(c) => match &c.format {
-                ObjectFormat::Ndjson
-                | ObjectFormat::Json
-                | ObjectFormat::Parquet { .. }
-                | ObjectFormat::Avro
-                | ObjectFormat::Csv => Payload::Record,
+                ObjectFormat::Ndjson | ObjectFormat::Json | ObjectFormat::Parquet { .. } => Payload::Record,
+                ObjectFormat::Avro { other_keys } => Payload::Avro {
+                    other_keys: other_keys.clone(),
+                },
+                ObjectFormat::Csv { other_keys } => Payload::Csv {
+                    other_keys: other_keys.clone(),
+                },
                 ObjectFormat::Text { field, .. } => Payload::Text { field: field.clone() },
                 ObjectFormat::Bytes { field, .. } => Payload::Bytes { field: field.clone() },
             },
-            DestinationKind::Prometheus(_)
-            | DestinationKind::LogAnalytics(_)
-            | DestinationKind::Otlp(_)
-            | DestinationKind::Iceberg(_)
-            | DestinationKind::Delta(_) => Payload::Record,
+            DestinationKind::Prometheus(_) => Payload::RemoteWrite,
+            DestinationKind::Otlp(c) => Payload::Otlp { signal: c.signal },
+            DestinationKind::LogAnalytics(_) | DestinationKind::Iceberg(_) | DestinationKind::Delta(_) => {
+                Payload::Record
+            }
         }
     }
 
@@ -488,11 +465,29 @@ impl DestinationKind {
         )
     }
 
+    /// What this destination writes of an object's other keys, where it writes the route's record type: as Parquet,
+    /// Iceberg, Delta, Avro or CSV. `None` for one that writes each row as egress made it.
+    pub(crate) fn other_keys(&self) -> Option<&OtherKeys> {
+        match self {
+            DestinationKind::Objects(o) => o.format.other_keys(),
+            DestinationKind::Iceberg(i) => Some(&i.other_keys),
+            DestinationKind::Delta(d) => Some(&d.other_keys),
+            DestinationKind::Kafka(k) => k.avro.as_ref().map(|a| &a.other_keys),
+            _ => None,
+        }
+    }
+
     /// Whether this destination may hold a variant as Parquet's variant, and so reads its bytes (`parquet::Schema`).
     pub(crate) fn holds_native_variants(&self) -> bool {
         match self {
             DestinationKind::Iceberg(_) | DestinationKind::Delta(_) => true,
-            DestinationKind::Objects(o) => o.format == ObjectFormat::Parquet { native_variants: true },
+            DestinationKind::Objects(o) => matches!(
+                o.format,
+                ObjectFormat::Parquet {
+                    native_variants: true,
+                    ..
+                }
+            ),
             _ => false,
         }
     }
@@ -537,7 +532,7 @@ pub struct ElasticDestinationConfig {
     pub gzip: Option<IgzipLevel>,
     /// How many bulk requests this destination starts with outstanding, each on its own connection.
     ///
-    /// Where it begins, not where it stays: see `max_in_flight` for where it stops, and `runtime::egress::pacing` for
+    /// Where it begins, not where it stays: see [`MAX_SENDERS`] for where it stops, and `runtime::egress::pacing` for
     /// what moves it.
     ///
     /// Concurrency is what buys throughput here, because a bulk round trip costs about the same whatever the batch
@@ -626,6 +621,8 @@ pub struct IcebergDestinationConfig {
     pub max_object_bytes: usize,
     /// How long files stay open before they are committed and their batches acknowledged.
     pub file_interval: std::time::Duration,
+    /// What the table holds of an object's other keys.
+    pub other_keys: OtherKeys,
 }
 
 /// A Delta table at a path in S3, committed by adding the next entry to its `_delta_log` only where none is. The
@@ -650,6 +647,8 @@ pub struct DeltaDestinationConfig {
     pub max_object_bytes: usize,
     /// How long files stay open before they are committed and their batches acknowledged.
     pub file_interval: std::time::Duration,
+    /// What the table holds of an object's other keys.
+    pub other_keys: OtherKeys,
 }
 
 /// A Databricks Unity Catalog external table, signed in to as a service principal with OAuth client credentials.
@@ -779,9 +778,18 @@ pub enum RequestBody {
     Single,
 }
 
-/// The record each route writes to one destination (`plan::dictionary::record_type`), by its index in
-/// `CompiledTopology::routes`. `None` is the record no pipeline ran on, `{_raw: str}`.
-pub type Records = HashMap<Option<u32>, crate::core::column::DataType>;
+/// Whose record type a record has: the route whose pipeline made it, or, for a record no pipeline ran on, the source
+/// that gave it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum RecordOf {
+    /// By its index in `CompiledTopology::routes`.
+    Route(u32),
+    Source(SourceId),
+}
+
+/// The record types one destination writes (`plan::dictionary::record_type` for a route, `source_record_type` for
+/// a source).
+pub type Records = HashMap<RecordOf, crate::core::column::DataType>;
 
 /// Where an object store destination writes, and how. A file stays open across batches, one per prefix (and per
 /// record, for Parquet), named for a random id, until `file_interval` or `max_object_bytes`.
@@ -1351,11 +1359,14 @@ pub enum ObjectFormat {
     },
     /// One Parquet file, its columns the record of the route whose rows it holds (`CompiledTopology::records`). With
     /// `native_variants`, a variant is Parquet's variant rather than JSON text (`parquet::Schema::with_native_variants`).
-    Parquet { native_variants: bool },
+    Parquet {
+        native_variants: bool,
+        other_keys: OtherKeys,
+    },
     /// One Avro container file, its schema the record of the route whose rows it holds, as `Parquet`'s is.
-    Avro,
+    Avro { other_keys: OtherKeys },
     /// One CSV file, a column per leaf of the record of the route whose rows it holds, as `Parquet`'s is (`io::csv`).
-    Csv,
+    Csv { other_keys: OtherKeys },
     /// One `bytes` field of each source record, one per line (`Payload::Bytes`).
     Bytes {
         field: std::sync::Arc<str>,
@@ -1369,8 +1380,8 @@ impl ObjectFormat {
     pub(crate) fn column_format(&self) -> Option<&'static str> {
         match self {
             ObjectFormat::Parquet { .. } => Some("Parquet"),
-            ObjectFormat::Avro => Some("Avro"),
-            ObjectFormat::Csv => Some("CSV"),
+            ObjectFormat::Avro { .. } => Some("Avro"),
+            ObjectFormat::Csv { .. } => Some("CSV"),
             ObjectFormat::Ndjson | ObjectFormat::Json | ObjectFormat::Text { .. } | ObjectFormat::Bytes { .. } => None,
         }
     }
@@ -1378,6 +1389,16 @@ impl ObjectFormat {
     /// Whether this format writes the route's record as columns.
     pub fn writes_columns(&self) -> bool {
         self.column_format().is_some()
+    }
+
+    /// What this format writes of an object's other keys, where it writes the route's record.
+    pub(crate) fn other_keys(&self) -> Option<&OtherKeys> {
+        match self {
+            ObjectFormat::Parquet { other_keys, .. }
+            | ObjectFormat::Avro { other_keys }
+            | ObjectFormat::Csv { other_keys } => Some(other_keys),
+            ObjectFormat::Ndjson | ObjectFormat::Json | ObjectFormat::Text { .. } | ObjectFormat::Bytes { .. } => None,
+        }
     }
 }
 
@@ -1496,6 +1517,26 @@ impl Acks {
     }
 }
 
+/// What a Kafka producer waits for before a batch counts as acknowledged, and whether its own retries may repeat a
+/// record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KafkaDelivery {
+    /// Acknowledged once `Acks` say so. librdkafka's own retry of a request may write a record twice, or out of order.
+    Acks(Acks),
+    /// Acknowledged once every in-sync replica holds it, and librdkafka's own retries write each record once, in order,
+    /// within its partition. A batch smeltr sends again may still repeat records.
+    Idempotent,
+}
+
+impl KafkaDelivery {
+    pub fn acks(self) -> Acks {
+        match self {
+            KafkaDelivery::Acks(acks) => acks,
+            KafkaDelivery::Idempotent => Acks::All,
+        }
+    }
+}
+
 /// Which HEC endpoint a destination sends to.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Endpoint {
@@ -1521,9 +1562,10 @@ pub enum Acknowledgement {
 
 /// The most senders one destination may own.
 ///
-/// Concurrency is bounded by the buffer, and a buffer divided by a small enough bulk size runs to thousands. Each
-/// sender is a parked thread holding its own client, so the process needs a bound of its own; the cluster's is its
-/// own 429s, which is what the loop reads.
+/// What its requests hold is bounded by its memory account: each delivery unit's grant holds its rows and their
+/// copies, and each sender past those it starts with takes its own share. Each sender spawned is a thread holding its
+/// own client, so the process needs a bound on threads of its own; the service's bound is its own 429s, which is what
+/// pacing reads.
 pub const MAX_SENDERS: usize = 64;
 
 /// The bulk action an Elasticsearch destination writes each document with, named as Elasticsearch names it. A
@@ -1550,7 +1592,7 @@ pub struct KafkaDestinationConfig {
     /// What each message's value is.
     pub payload: Payload,
     pub compression: Compression,
-    pub acks: Acks,
+    pub delivery: KafkaDelivery,
     pub brokers: String,
     /// Used when a row has no live `__destination.topic` (see the design doc's "Pipeline-set config variables") — the
     /// destination's own default, not a per-row override.
@@ -1559,8 +1601,17 @@ pub struct KafkaDestinationConfig {
     pub props: KafkaProps,
     /// What the brokers are, which is what the destination is called, and which a refusal it explains names.
     pub service: KafkaService,
-    /// Each row written as Avro, its route's record registered here. `None` writes `payload`.
-    pub avro: Option<SchemaRegistry>,
+    /// Each row written as Avro, its route's record registered with a schema registry. `None` writes `payload`.
+    pub avro: Option<AvroWrite>,
+}
+
+/// How a Kafka destination writes each row as Avro.
+#[derive(Clone, Debug)]
+pub struct AvroWrite {
+    /// Where each route's record is registered.
+    pub registry: SchemaRegistry,
+    /// What each row writes of an object's other keys.
+    pub other_keys: OtherKeys,
 }
 
 #[cfg(test)]
@@ -1581,37 +1632,5 @@ mod tests {
             vec![DestId::new(1), DestId::new(2), DestId::new(3)]
         );
         assert_eq!(dlq_chain(&named, DestId::new(2)), Vec::<DestId>::new());
-    }
-
-    /// A Kafka destination holds a batch twice: in the egress queue and in librdkafka's own. Its `bufferBytes` is split
-    /// between the two, so one worker holds no more than the admin set.
-    #[test]
-    fn a_kafka_destinations_two_queues_add_up_to_its_buffer_bytes() {
-        // Odd, so two shares each rounded down fall one byte short.
-        let k = KafkaDestinationConfig {
-            payload: crate::plan::config::Payload::Record,
-            compression: Compression::None,
-            acks: Acks::All,
-            brokers: "k:9092".into(),
-            default_topic: "t".into(),
-            service: crate::io::settings::KafkaService::Kafka,
-            props: KafkaProps {
-                literal: Vec::new(),
-                credentials: Vec::new(),
-            },
-            avro: None,
-        };
-        let d = DestinationConfig {
-            id: DestId::new(0),
-            name: "d".into(),
-            kind: DestinationKind::Kafka(k),
-            on_reject: Answer::Block,
-            tls: None,
-            stall_after: std::time::Duration::from_secs(30),
-            buffer_bytes: 200_000_001,
-        };
-        let (queue, producer) = (d.queue_bytes(), d.producer_bytes());
-        assert_eq!(queue + producer, 200_000_001);
-        assert!(queue > 0 && producer > 0, "queue {queue}, producer {producer}");
     }
 }

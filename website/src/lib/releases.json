@@ -7,6 +7,10 @@
         "title": "Before you upgrade",
         "items": [
           {
+            "text": "Floats in JSON, in document ids and in conversion errors: smeltr writes some differently. A positive exponent carries its sign, as in `1e+16`. A float from 0.00001 to below 0.0001 is written in full, as in `0.00001`. A few floats end in a different last digit. Each still reads back as the same number. A document id made from such a float changes, so a record sent again after the upgrade can be stored twice. To keep ids stable, make them from a field that is not a float.",
+            "prs": [1162]
+          },
+          {
             "text": "File and HTTP destinations writing text as lines now write a backslash as `\\\\`, a newline as `\\n` and a carriage return as `\\r`, so a record's text no longer spans lines and an HTTP destination's backslashes are doubled. With newlines refused, a record holding a line break is refused instead. A source reads these lines back with framing `escapedLines`.",
             "prs": [1061]
           },
@@ -69,6 +73,10 @@
           {
             "text": "HTTP receivers and HTTP API sources: a new `encoding` setting, `auto` by default, reads some bodies and answers differently than before. One with a UTF-16 byte-order mark or NUL bytes in a UTF-16 pattern is read as UTF-16, and one that is otherwise not UTF-8 is read as Windows-1252 and marked `GuessedEncoding`. Before, each was read as UTF-8: bytes that did not decode became U+FFFD and the record was marked `InvalidUtf8`. To keep that, set `encoding` to `utf-8`.",
             "prs": [1082]
+          },
+          {
+            "text": "Alerts and dashboards that use the receiver or destination pool metrics: they are renamed. `smeltr_receiver_pool_bytes` is now `smeltr_source_shared_memory_bytes`, `smeltr_receiver_pool_budget_bytes` is now `smeltr_source_shared_memory_budget_bytes`, `smeltr_destination_pool_bytes` is now `smeltr_destination_shared_memory_bytes`, and `smeltr_destination_pool_budget_bytes` is now `smeltr_destination_shared_memory_budget_bytes`. In `smeltr_memory_part_bytes`, the part `destination pool` is now `destination shared memory`, and `receiver pool` is now `source shared memory`. The two source metrics now count what every source borrows, not only receivers. Rename them in each alert and dashboard.",
+            "prs": [1120]
           }
         ]
       },
@@ -135,6 +143,30 @@
           {
             "text": "The HTTP receiver and HTTP API source take `framing`, like the other sources that read bytes, such as `lines` for one record per line. Without it, a request's body or an answer is one record, which a pipeline reads with `json` and splits with `unroll`.",
             "prs": [1062]
+          },
+          {
+            "text": "A destination's `stallAfterSecs` now goes up to 3600, an hour. Before, it stopped at 120.",
+            "prs": [1142]
+          },
+          {
+            "text": "A Kafka source takes `max.poll.interval.ms` in its `properties`. Left unset, it is still 5 minutes. Before, smeltr set it and refused another value.",
+            "prs": [1142]
+          },
+          {
+            "text": "Object, SFTP, HTTP API and SQL sources can read a larger record, answer or result when their worker has the memory for it. Each keeps room for a 64 MiB record and borrows above that from the shared memory for sources. Before, a record over 64 MiB, or an answer or result over 256 MiB, was refused.",
+            "prs": [1120]
+          },
+          {
+            "text": "Object and SFTP destinations writing Parquet, Avro or CSV, Kafka and Event Hubs destinations writing Avro, and Iceberg and Delta destinations take `otherKeys`, for the keys an object holds that no field declares. With `otherKeys` set to `column`, the default, they are written as JSON text in a column named `rest`, or the name `otherKeysColumn` gives. With it set to `each`, every such key gets a column of its own, named for the key and added the first time the key arrives. With it set to `drop`, they are left out.",
+            "prs": [1132]
+          },
+          {
+            "text": "A destination that sets `bufferBytes` now has it reserved, and borrows above it from the shared memory for destinations, as one without `bufferBytes` does. Before, it held no more than its `bufferBytes`. When every destination sets `bufferBytes`, transform now shares what the worker has left with them, so on a worker short of memory transform may get less.",
+            "prs": [1135]
+          },
+          {
+            "text": "A Kafka destination can be idempotent, so the client's own retries write each record once and keep each partition's records in order. Turn on `idempotent`. It needs `acks` set to `all`, and sends at most five requests at a time to each broker, which slows delivery to a distant broker.",
+            "prs": [1146]
           }
         ]
       },
@@ -173,6 +205,22 @@
           {
             "text": "Object sources and receivers decompress with ISA-L: gzip of 275-byte JSON log lines takes about 44% less CPU to decompress. Avro's deflate and Splunk S2S receivers' compressed data decompress with it too.",
             "prs": [1086]
+          },
+          {
+            "text": "Pipelines that rename or delete keys that no field declares use less CPU. Our Suricata reference pipeline, which renames 16 such keys, takes 25% less CPU per record.",
+            "prs": [1139]
+          },
+          {
+            "text": "On seven of our reference pipelines, writing records as JSON takes 35% to 57% fewer CPU instructions per record, and whole pipelines take 3% to 12% fewer.",
+            "prs": [1167]
+          },
+          {
+            "text": "Parsing records with `json()` takes fewer CPU instructions when their keys come in the same order each time. On our fortigate reference pipeline a whole run takes 8.5% fewer per record, and on suricata 1.9% fewer.",
+            "prs": [1168]
+          },
+          {
+            "text": "A Kafka destination keeps more of its batches in flight. On our Suricata pipeline from Kafka to Kafka, with smeltr given 16 hardware threads, it delivers 34% more records a second than before.",
+            "prs": [1157]
           }
         ]
       }
@@ -207,12 +255,20 @@
         "title": "Sources and destinations",
         "items": [
           {
+            "text": "An SFTP destination whose write fails partway, such as on a full disk, removes the partial file it was writing. Before, each failed attempt left a hidden file on the server that smeltr never removed. Its name was the file's name with a leading dot and `.tmp` at the end.",
+            "prs": [1202]
+          },
+          {
+            "text": "A Kafka destination whose properties set `enable.gapless.guarantee` is refused when saved, unless `idempotent` is on. Before, the save took it, and the destination failed to start.",
+            "prs": [1146]
+          },
+          {
             "text": "A Kafka source keeps to its worker's memory limit with many brokers and lz4 or other compressed records. Its client asks each broker for a share of `fetchBytes` and bounds its queue by records as well as bytes, so 10 brokers no longer run a 4 GB worker out of memory.",
             "prs": [1040]
           },
           {
             "text": "A Kafka source whose records take more memory than it expected, such as small records that compress well, no longer risks running past the worker's memory: it pauses, then reads on, fetching less at a time, without skipping a record.",
-            "prs": [1079]
+            "prs": [1079, 1179]
           },
           {
             "text": "An object source reading Avro container files stays within its worker's memory. Before, a 64 MiB block of one-byte values could take about 1.4 GiB. A block of nulls or other values that take no bytes is now unreadable when it claims more than about 13 million of them.",
@@ -259,8 +315,36 @@
             "prs": [1097]
           },
           {
+            "text": "A destination's queue and its senders now hold what they deliver within the shared memory for destinations. A batch of large records no longer takes a worker past its memory limit. A batch too large for what its destination can hold is handed over in parts. A single record too large for it is unprocessable, and Routes → Exceptions → `Unprocessable` decides what happens to it. By default it blocks.",
+            "prs": [1120]
+          },
+          {
+            "text": "HTTP, Log Analytics, Elasticsearch, Splunk HEC, OTLP and Prometheus remote_write destinations count the memory each request holds on its way out. That is the copies it makes of its rows, each at the rows' own size: four for OTLP and Prometheus remote_write, and three for the others. Before, they counted a fixed 6 MiB, so large requests could take a worker past its memory limit. A destination that sends little now holds little. Each starts with `inFlight` requests at once and grows to 64 while its memory holds them. Before, each sent no more requests at once than `bufferBytes` divided by the request size, and an `inFlight` above that did not load.",
+            "prs": [1124, 1147]
+          },
+          {
+            "text": "Elasticsearch and Prometheus remote_write destinations hold less memory for each request. With four requests of 16 MiB in flight, each Elasticsearch sender held 38.4 MiB, down from 66.5 MiB, and each Prometheus remote_write sender held at most 50.9 MiB, down from 65.2 MiB.",
+            "prs": [1147]
+          },
+          {
+            "text": "OTLP and Prometheus remote_write destinations hold a fraction of the memory they did. Before, they could hold a request's records in up to 17 times the request's size.",
+            "prs": [1124]
+          },
+          {
             "text": "An object source reading Avro files now keeps a file's schema only until that file's records are delivered, so reading many files with different schemas no longer grows memory.",
             "prs": [1027]
+          },
+          {
+            "text": "`smeltr_rows_salvaged_total` counts only the records a dead-letter destination took. Before, a record it refused was counted as both salvaged and lost.",
+            "prs": [1137]
+          },
+          {
+            "text": "Records that Routes → Exceptions → `Unmatched` or `Unprocessable` sends to a destination are now written with their source's record type. Before, a SQL source's records, or a Kafka source's records read as Avro, went to a Kafka destination writing Avro without their fields, and a Parquet, Avro or CSV file refused them.",
+            "prs": [1145]
+          },
+          {
+            "text": "An Object, SFTP, Iceberg or Delta destination that fails while its store does not answer waits at most `stallAfterSecs` to abandon its unfinished uploads, then at most `stallAfterSecs` to delete its files. Before, it waited `stallAfterSecs` for each upload and each file, one after another. That held the destination, and a stop or redeploy, for `stallAfterSecs` times the number of uploads and files.",
+            "prs": [1203]
           }
         ]
       },

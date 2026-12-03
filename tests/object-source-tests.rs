@@ -12,7 +12,9 @@ use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 use smeltr::io::framing::Framing;
 use smeltr::io::line_breaker::LineBreaker;
 use smeltr::io::object_source::{Message, ObjectRef, ObjectSource, Queue, Unread};
-use smeltr::io::{CommitMap, IoError, PartitionLag, Source, SourceRecord, TopicPartition};
+use smeltr::io::{IoError, PartitionLag, Source, SourceRecord, TopicPartition};
+
+use crate::harness::fake::{self, Batches};
 
 #[derive(Default)]
 struct Calls {
@@ -109,10 +111,11 @@ impl Setup {
     }
 
     fn source(&self, framing: Framing, visibility: Duration) -> ObjectSource {
-        self.source_up_to(framing, visibility, smeltr::io::object_source::MAX_RECORD_BYTES)
+        self.source_up_to(framing, visibility, smeltr::io::PAYLOAD_RESERVE)
     }
 
-    fn source_up_to(&self, framing: Framing, visibility: Duration, max_record: u64) -> ObjectSource {
+    /// A source whose reserve holds a record of `reserved_record` bytes, and nothing to borrow above it.
+    fn source_up_to(&self, framing: Framing, visibility: Duration, reserved_record: u64) -> ObjectSource {
         let store: Arc<dyn ObjectStore> = self.store.clone();
         ObjectSource::new(
             Arc::new(self.queue.clone()),
@@ -120,7 +123,8 @@ impl Setup {
             self.runtime.clone(),
             framing,
             visibility,
-            max_record,
+            &smeltr::memory_bank::MemoryBank::new(0),
+            reserved_record,
         )
         .unwrap()
     }
@@ -138,13 +142,18 @@ const POLL: Duration = Duration::from_millis(50);
 const WAIT: Duration = Duration::from_secs(10);
 
 /// What is announced, read. Waits for the receive, and ends once everything received is read.
-fn poll(source: &mut ObjectSource) -> Vec<SourceRecord> {
-    source.poll_batch(1000, 1 << 20, WAIT).unwrap()
+fn poll(source: &mut ObjectSource) -> Batches {
+    fake::poll(source, 1000, 1 << 20, WAIT).unwrap()
+}
+
+/// The next `n` records, each a batch of its own.
+fn poll_each(source: &mut ObjectSource, n: usize) -> Vec<Batches> {
+    (0..n).map(|_| fake::poll(source, 1, 1 << 20, WAIT).unwrap()).collect()
 }
 
 /// One short poll, for a source that should hand out nothing: with nothing to read it waits out its whole timeout.
-fn poll_briefly(source: &mut ObjectSource) -> Vec<SourceRecord> {
-    source.poll_batch(1000, 1 << 20, POLL).unwrap()
+fn poll_briefly(source: &mut ObjectSource) -> Batches {
+    fake::poll(source, 1000, 1 << 20, POLL).unwrap()
 }
 
 /// What the queue was asked to extend, once it was asked: the source extends on a thread of its own, on its own clock.
@@ -162,16 +171,9 @@ fn raw(records: &[SourceRecord]) -> Vec<&str> {
         .collect()
 }
 
-/// The watermark the reader would commit for `records`.
-fn commit(source: &mut ObjectSource, records: &[SourceRecord]) {
-    let mut offsets = CommitMap::new();
-    for r in records {
-        let at = offsets
-            .entry(TopicPartition::new(r.topic.clone(), r.partition))
-            .or_insert(r.offset);
-        *at = (*at).max(r.offset);
-    }
-    source.commit(&offsets).unwrap();
+/// Marks every batch of `read` done.
+fn commit(source: &mut ObjectSource, read: &Batches) {
+    source.commit(&read.ids).unwrap();
 }
 
 fn gzip(parts: &[&[u8]]) -> Vec<u8> {
@@ -328,7 +330,7 @@ fn a_line_breaker_cuts_events_across_reads() {
     s.put("events.xml.gz", &gzip(&[body.as_bytes()]));
     s.announce("m", &["events.xml.gz"]);
     let mut source = s.source(broken(r"</e>(\s*)"), HOUR);
-    let records = source.poll_batch(20_000, 1 << 20, Duration::from_secs(10)).unwrap();
+    let records = fake::poll(&mut source, 20_000, 1 << 20, Duration::from_secs(10)).unwrap();
     assert_eq!(raw(&records), want);
     commit(&mut source, &records);
     assert_eq!(s.deleted(), ["m"]);
@@ -353,10 +355,11 @@ fn an_object_streams_across_polls_under_a_byte_cap() {
     s.announce("m", &["big.gz"]);
     let mut source = s.source(Framing::Lines, HOUR);
     // A record over the cap still comes back, alone.
-    let mut all = source.poll_batch(1000, 1, WAIT).unwrap();
+    let mut all = fake::poll(&mut source, 1000, 1, WAIT).unwrap();
     assert_eq!(all.len(), 1);
+    commit(&mut source, &all);
     while all.len() < lines.len() {
-        let records = source.poll_batch(1000, 20, WAIT).unwrap();
+        let records = fake::poll(&mut source, 1000, 20, WAIT).unwrap();
         assert!(!records.is_empty(), "the object ended early");
         assert!(records.len() <= 2, "{} records over 20 bytes", records.len());
         commit(&mut source, &records);
@@ -374,7 +377,7 @@ fn a_source_holds_the_record_a_batch_had_no_room_for() {
     s.announce("m", &["small"]);
     let mut source = s.source(Framing::Lines, HOUR);
     assert_eq!(source.held_bytes(), Some(0));
-    assert_eq!(raw(&source.poll_batch(1000, 1, WAIT).unwrap()), ["a"]);
+    assert_eq!(raw(&fake::poll(&mut source, 1000, 1, WAIT).unwrap()), ["a"]);
     // Its fetch gives back its chunk and the rest once it has sent the object's end.
     crate::harness::wait_until("the fetch to end", WAIT, || source.held_bytes() == Some(4));
     assert_eq!(raw(&poll(&mut source)), ["bbbb"]);
@@ -388,18 +391,41 @@ fn a_message_is_deleted_once_every_record_of_every_object_is_committed() {
     s.put("b", b"3\n4\n");
     s.announce("m", &["a", "b", "a"]);
     let mut source = s.source(Framing::Lines, HOUR);
-    let records = poll(&mut source);
+    let batches = poll_each(&mut source, 6);
+    let records: Vec<SourceRecord> = batches.iter().flat_map(|b| b.records.clone()).collect();
     assert_eq!(raw(&records), ["1", "2", "3", "4", "1", "2"]);
     let partitions: std::collections::HashSet<i32> = records.iter().map(|r| r.partition).collect();
     assert_eq!(partitions.len(), 3, "each read of an object is its own partition");
-    commit(&mut source, &records[..4]);
-    commit(&mut source, &records[4..5]);
+    // The poll after the last record sees its object end.
+    assert!(poll_briefly(&mut source).is_empty());
+    for batch in &batches[..5] {
+        commit(&mut source, batch);
+    }
     assert!(
         s.deleted().is_empty(),
         "the second read of a is not committed to its end"
     );
-    commit(&mut source, &records[5..]);
+    commit(&mut source, &batches[5]);
     assert_eq!(s.deleted(), ["m"]);
+}
+
+/// Each object is finished on its own: a message whose objects are done is deleted while one announced before it
+/// still waits.
+#[test]
+fn an_object_is_finished_once_its_batches_are_done_whatever_was_read_before_it() {
+    let s = Setup::new();
+    s.put("a", b"1\n");
+    s.put("b", b"2\n");
+    s.announce("first", &["a"]);
+    s.announce("second", &["b"]);
+    let mut source = s.source(Framing::Lines, HOUR);
+    let [a, b]: [Batches; 2] = poll_each(&mut source, 2).try_into().unwrap();
+    assert_eq!((raw(&a), raw(&b)), (vec!["1"], vec!["2"]));
+    assert!(poll_briefly(&mut source).is_empty());
+    commit(&mut source, &b);
+    assert_eq!(s.deleted(), ["second"]);
+    commit(&mut source, &a);
+    assert_eq!(s.deleted(), ["second", "first"]);
 }
 
 /// Objects are fetched side by side ahead of the one being read, so a store's round trips overlap rather than add up.
@@ -424,13 +450,14 @@ fn objects_are_fetched_ahead_of_the_one_read() {
         s.runtime.clone(),
         Framing::Lines,
         HOUR,
-        smeltr::io::object_source::MAX_RECORD_BYTES,
+        &smeltr::memory_bank::MemoryBank::new(0),
+        smeltr::io::PAYLOAD_RESERVE,
     )
     .unwrap();
     let started = Instant::now();
     let mut records = Vec::new();
     while records.len() < keys.len() && started.elapsed() < WAIT {
-        records.extend(source.poll_batch(1000, 1 << 20, WAIT).unwrap());
+        records.extend(fake::poll(&mut source, 1000, 1 << 20, WAIT).unwrap());
     }
     assert_eq!(raw(&records), keys);
     // Read one after another, each object's HEAD and GET take 16 calls.
@@ -454,7 +481,7 @@ fn a_reader_that_keeps_up_has_no_more_fetched_for_it() {
     }
     s.announce("m", &keys.iter().map(String::as_str).collect::<Vec<_>>());
     let mut source = s.source(Framing::Lines, HOUR);
-    assert_eq!(source.poll_batch(1, 1 << 20, WAIT).unwrap().len(), 1);
+    assert_eq!(fake::poll(&mut source, 1, 1 << 20, WAIT).unwrap().len(), 1);
     std::thread::sleep(FETCHED);
     let held = source.held_bytes().unwrap();
     // Each fetch queues about 4 MB and holds its 8 MB chunk: the one read and the two its first wait asked for, not
@@ -480,7 +507,7 @@ fn objects_too_large_to_decode_ahead_are_read_in_turn() {
     let started = Instant::now();
     let mut records = Vec::new();
     while records.len() < keys.len() && started.elapsed() < WAIT {
-        records.extend(source.poll_batch(1000, 1 << 20, WAIT).unwrap());
+        records.extend(fake::poll(&mut source, 1000, 1 << 20, WAIT).unwrap());
     }
     assert_eq!(raw(&records), keys);
 }
@@ -493,7 +520,7 @@ fn a_fetch_queues_records_up_to_a_budget_of_bytes() {
     s.put("long", record.repeat(64).as_bytes());
     s.announce("m", &["long"]);
     let mut source = s.source(Framing::Lines, HOUR);
-    assert_eq!(source.poll_batch(1, 1 << 20, WAIT).unwrap().len(), 1);
+    assert_eq!(fake::poll(&mut source, 1, 1 << 20, WAIT).unwrap().len(), 1);
     std::thread::sleep(FETCHED);
     let held = source.held_bytes().unwrap();
     // Its 8 MB chunk, its framer, and about 4 MB of records queued.
@@ -632,14 +659,15 @@ fn a_listed_object_is_read_and_its_progress_taken_once_committed() {
             s.runtime.clone(),
             Framing::Lines,
             HOUR,
-            smeltr::io::object_source::MAX_RECORD_BYTES,
+            &smeltr::memory_bank::MemoryBank::new(0),
+            smeltr::io::PAYLOAD_RESERVE,
         )
         .unwrap()
     };
 
     let mut source = open(&s);
     source.resume(smeltr::io::Progress::default()).unwrap();
-    let mut records = Vec::new();
+    let mut records = Batches::default();
     for _ in 0..20 {
         records.extend(poll(&mut source));
         if records.len() >= 3 {

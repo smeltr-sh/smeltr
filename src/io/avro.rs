@@ -5,9 +5,11 @@
 //! by name, as the declared type (`io::values::column`): what a payload holds is the writer's to say, and what a
 //! pipeline reads is the bundle's. A schema is asked for once per id and kept for as long as the source.
 //!
-//! Writing, a route's record, as Parquet's columns (`io::parquet::Schema`), is an Avro record. It is registered under
-//! `<topic>-value` the first time a row of it goes to that topic, and each row is its columns written with it. The
-//! types are written as Parquet writes them:
+//! Writing, a route's record type is made into an Avro schema through Parquet's columns (`io::parquet::Schema`).
+//! Transform writes each row in that schema from the batch (`row`). A Kafka destination registers the schema under
+//! `<topic>-value` the first time a row of the route goes to that topic, and frames each row with the schema's id. A
+//! file destination writes the rows into container files whose header holds the schema (`container`). The types are
+//! written as Parquet writes them:
 //!
 //! | record | Avro |
 //! |---|---|
@@ -21,6 +23,7 @@
 
 pub(crate) mod container;
 pub mod registry;
+pub(crate) mod row;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -29,19 +32,19 @@ use apache_avro::Schema;
 use apache_avro::reader::datum::GenericDatumReader;
 use apache_avro::schema::{NamesRef, ResolvedSchema};
 use apache_avro::types::Value as Avro;
-use apache_avro::writer::datum::GenericDatumWriter;
-use arrow_array::cast::AsArray;
-use arrow_array::types::{Float64Type, Int64Type, TimestampMicrosecondType};
-use arrow_array::{Array, RecordBatch};
-use arrow_schema::{DataType as Arrow, Fields, Schema as ArrowSchema, SchemaRef};
+use arrow_schema::{DataType as Arrow, Fields, Schema as ArrowSchema};
 
 use self::registry::{Registry, Unread};
 use crate::core::column::DataType;
+use crate::core::time::DateTime;
 use crate::core::variant::{self, Encoded};
+use crate::format::row_value::RowValue;
 use crate::io::IoError;
+use crate::io::other_keys::{self, Widening};
 use crate::io::secrets::HeldSecrets;
-use crate::io::settings::{AvroRead, SchemaRegistry, Tls};
+use crate::io::settings::{AvroRead, AvroWrite, RecordOf, Records, Tls};
 use crate::io::values::{self, Value};
+use crate::plan::config::OtherKeys;
 
 /// The byte a framed payload starts with.
 const MAGIC: u8 = 0;
@@ -201,8 +204,27 @@ impl Writers {
 pub struct AvroReader {
     registry: Option<Registry>,
     writers: Arc<Writers>,
-    /// The ids `writers` has an entry for, as this reader last saw: read for every payload, so without its lock.
-    known: std::collections::HashSet<SchemaId>,
+}
+
+/// The schema ids a reader of payloads has seen `Writers` hold an entry for: read for every payload, so without the
+/// writers' lock.
+#[derive(Default)]
+pub(crate) struct Known(std::collections::HashSet<SchemaId>);
+
+impl Known {
+    /// The schema id `payload` names that `writers` holds no entry for yet. `None` for a payload whose schema is
+    /// known, or that names none.
+    pub(crate) fn unasked(&mut self, writers: &Writers, payload: &[u8]) -> Option<SchemaId> {
+        let (id, _) = unframe(payload).ok()?;
+        if self.0.contains(&id) {
+            return None;
+        }
+        if !writers.knows(id) {
+            return Some(id);
+        }
+        self.0.insert(id);
+        None
+    }
 }
 
 impl AvroReader {
@@ -212,25 +234,10 @@ impl AvroReader {
                 .map(|r| Registry::new(r, tls, secrets))
                 .transpose()?,
             writers: config.writers.clone(),
-            known: std::collections::HashSet::new(),
         })
     }
 
-    /// The schema id `payload` names that this reader has not asked for yet. `None` for a payload whose schema is
-    /// known, or that names none.
-    pub(crate) fn unasked(&mut self, payload: &[u8]) -> Option<SchemaId> {
-        let (id, _) = unframe(payload).ok()?;
-        if self.known.contains(&id) {
-            return None;
-        }
-        if !self.writers.knows(id) {
-            return Some(id);
-        }
-        self.known.insert(id);
-        None
-    }
-
-    /// Asks the registry for schema `id`. Err is a registry that may answer later, and leaves the schema unasked; a
+    /// Asks the registry for schema `id`. An error means the registry may answer later, and leaves the schema unasked; a
     /// refusal is kept, and every payload naming it is read as one that does not read.
     pub(crate) fn ask(&mut self, id: SchemaId) -> Result<(), IoError> {
         let answer = match self.registry.as_ref().map(|r| fetch(r, id)) {
@@ -792,13 +799,6 @@ fn refuse_name(name: &str) -> Option<String> {
     })
 }
 
-/// `schema_of`'s text, and that text parsed.
-fn parsed_schema_of(arrow: &ArrowSchema) -> Result<(String, Schema), String> {
-    let text = schema_of(arrow)?;
-    let parsed = Schema::parse_str(&text).map_err(|e| e.to_string())?;
-    Ok((text, parsed))
-}
-
 /// A route's record, as Parquet's columns, as an Avro record schema's text. Err names a field Avro cannot name.
 pub(crate) fn schema_of(arrow: &ArrowSchema) -> Result<String, String> {
     let mut taken = Vec::new();
@@ -850,152 +850,141 @@ fn type_of(arrow: &Arrow, name: &str, taken: &mut Vec<String>) -> Result<serde_j
     })
 }
 
-/// Row `row` of `batch`, as a value of the record schema `schema_of` made of its schema.
-fn row_of(batch: &RecordBatch, row: usize) -> Avro {
-    Avro::Record(
-        (batch.schema().fields().iter().zip(batch.columns()))
-            .map(|(f, column)| (f.name().clone(), field_value(column.as_ref(), row)))
-            .collect(),
-    )
-}
-
-/// Row `row` of `array`, as its field's union with `null`.
-fn field_value(array: &dyn Array, row: usize) -> Avro {
-    match array.data_type() {
-        Arrow::Null => Avro::Null,
-        _ if array.is_null(row) => Avro::Union(0, Box::new(Avro::Null)),
-        _ => Avro::Union(1, Box::new(value_at(array, row))),
-    }
-}
-
-fn value_at(array: &dyn Array, row: usize) -> Avro {
-    match array.data_type() {
-        Arrow::Null => Avro::Null,
-        Arrow::Boolean => Avro::Boolean(array.as_boolean().value(row)),
-        Arrow::Int64 => Avro::Long(array.as_primitive::<Int64Type>().value(row)),
-        Arrow::Float64 => Avro::Double(array.as_primitive::<Float64Type>().value(row)),
-        Arrow::Utf8 => Avro::String(array.as_string::<i32>().value(row).to_string()),
-        Arrow::Binary => Avro::Bytes(array.as_binary::<i32>().value(row).to_vec()),
-        Arrow::Timestamp(..) => Avro::TimestampMicros(array.as_primitive::<TimestampMicrosecondType>().value(row)),
-        Arrow::List(_) => {
-            let items = array.as_list::<i32>().value(row);
-            Avro::Array((0..items.len()).map(|i| field_value(items.as_ref(), i)).collect())
-        }
-        Arrow::Struct(fields) => {
-            let s = array.as_struct();
-            Avro::Record(
-                (fields.iter().zip(s.columns()))
-                    .map(|(f, column)| (f.name().clone(), field_value(column.as_ref(), row)))
-                    .collect(),
-            )
-        }
-        other => unreachable!("`io::parquet::Schema` cuts no {other} column"),
-    }
-}
-
-/// One record's schema as a Kafka destination writes it: parsed, and its id under each topic it was registered for.
-struct Written {
-    arrow: SchemaRef,
-    /// Its text, as registered, and parsed.
-    schema: Result<(String, Schema), String>,
-    /// By topic: the id, or why the registry refused it there.
-    ids: HashMap<String, Result<SchemaId, String>>,
-}
-
-/// How a Kafka destination writes its rows as Avro: the registry it registers each record's schema with, and every
-/// schema it has registered.
+/// How a Kafka destination frames the rows transform wrote as Avro (`row`): the registry it registers each record
+/// type's schema with, and the id each schema took under each topic. Under `each`, a row arrives as one variant and is
+/// written here, with its record type widened by its keys (`other_keys::Widening`); each widening is a schema of its
+/// own, registered the first time a row of that schema goes to a topic.
 pub(crate) struct AvroWriter {
     registry: Registry,
-    written: Vec<Written>,
+    /// Each distinct schema's text, as it is registered.
+    texts: Vec<String>,
+    /// By whose record type it is: its schema's place in `texts`, or why Avro cannot write it.
+    routes: HashMap<RecordOf, Result<usize, String>>,
+    /// Under `each`, by whose record type it is: its widening, and each of its versions' places in `texts`.
+    widenings: HashMap<RecordOf, RouteWidening>,
+    /// By place in `texts` and topic: the id, or why the registry refused it there.
+    ids: HashMap<(usize, String), Result<SchemaId, String>>,
 }
 
 impl AvroWriter {
+    /// A writer for the record types the destination writes (`CompiledTopology::records`), registering with `config`'s
+    /// registry.
     pub(crate) fn new(
-        config: &SchemaRegistry,
+        config: &AvroWrite,
         tls: Option<&Tls>,
         secrets: &HeldSecrets,
+        records: Option<&Records>,
     ) -> Result<AvroWriter, IoError> {
-        Ok(AvroWriter {
-            registry: Registry::new(config, tls, secrets)?,
-            written: Vec::new(),
-        })
-    }
-
-    /// The place in `written` of `arrow`'s schema, if it has one.
-    fn find(&self, arrow: &SchemaRef) -> Option<usize> {
-        // By pointer first: every row of a route shares its record's schema.
-        (self.written.iter()).position(|w| Arc::ptr_eq(&w.arrow, arrow) || *w.arrow == **arrow)
-    }
-
-    /// The place in `written` of `arrow`'s schema, made the first time it is asked.
-    fn place(&mut self, arrow: &SchemaRef) -> usize {
-        if let Some(at) = self.find(arrow) {
-            return at;
-        }
-        let schema = parsed_schema_of(arrow);
-        self.written.push(Written {
-            arrow: arrow.clone(),
-            schema,
+        let mut writer = AvroWriter {
+            registry: Registry::new(&config.registry, tls, secrets)?,
+            texts: Vec::new(),
+            routes: HashMap::new(),
+            widenings: HashMap::new(),
             ids: HashMap::new(),
-        });
-        self.written.len() - 1
+        };
+        for (&of, record) in records.into_iter().flatten() {
+            if config.other_keys == OtherKeys::Each {
+                let widening = Widening::new(record, schema_of_widened);
+                let route_widening = RouteWidening {
+                    record: record.clone(),
+                    widening,
+                    places: HashMap::new(),
+                };
+                writer.widenings.insert(of, route_widening);
+                continue;
+            }
+            let at =
+                row::RowSchema::of(record, &config.other_keys).map(|schema| place(&mut writer.texts, schema.text()));
+            writer.routes.insert(of, at);
+        }
+        Ok(writer)
     }
 
-    /// Makes sure `arrow`'s schema is registered for `topic`. Err is a registry that may answer later; a refusal is
+    /// `value`, a row of the record type `of` as transform wrote it: in Avro's binary encoding, or under `each` as one
+    /// variant. Returns the row in Avro's binary encoding and the place of its schema, which under `each` is the record
+    /// type widened by the row's keys. Err is why the row is refused.
+    pub(crate) fn encoded<'v>(
+        &mut self,
+        of: Option<RecordOf>,
+        value: &'v [u8],
+    ) -> Result<(usize, std::borrow::Cow<'v, [u8]>), String> {
+        let Some(RouteWidening {
+            record,
+            widening,
+            places,
+        }) = of.and_then(|of| self.widenings.get_mut(&of))
+        else {
+            return match of.and_then(|of| self.routes.get(&of)) {
+                Some(Ok(at)) => Ok((*at, std::borrow::Cow::Borrowed(value))),
+                Some(Err(why)) => Err(why.clone()),
+                None => Err("this row's record type cannot be written as Avro".to_string()),
+            };
+        };
+        let row = Encoded::check(value);
+        let keys = other_keys::keys_of(record, row);
+        let keys = keys.iter().map(|(p, k)| (p.as_str(), k.as_str()));
+        let (version, schema) = widening.take(keys, schema_of_widened)?;
+        let written = schema.write(RowValue::Variant(row), DateTime::now().as_micros())?;
+        let at = *places
+            .entry(version)
+            .or_insert_with(|| place(&mut self.texts, schema.text()));
+        Ok((at, std::borrow::Cow::Owned(written)))
+    }
+
+    /// Whether the schema at `at` is registered for `topic`, or refused there, so `register` would not ask the registry.
+    pub(crate) fn registered(&self, topic: &str, at: usize) -> bool {
+        self.ids.contains_key(&(at, topic.to_string()))
+    }
+
+    /// Makes sure the schema at `at` is registered for `topic`. An error means the registry may answer later; a refusal is
     /// kept, and every row of that schema to that topic is refused for it.
-    pub(crate) fn register(&mut self, topic: &str, arrow: &SchemaRef) -> Result<(), IoError> {
-        let at = self.place(arrow);
-        if self.written[at].ids.contains_key(topic) {
+    pub(crate) fn register(&mut self, topic: &str, at: usize) -> Result<(), IoError> {
+        let key = (at, topic.to_string());
+        if self.ids.contains_key(&key) {
             return Ok(());
         }
-        let id = match &self.written[at].schema {
-            Err(why) => Err(why.clone()),
-            // Its own text, not its canonical form, which leaves out the logical types and defaults.
-            Ok((text, _)) => match self.registry.register(&subject(topic), text) {
-                Ok(id) => Ok(id),
-                Err(Unread::Refused(why)) => Err(why),
-                Err(Unread::Transient(e)) => return Err(e),
-            },
+        // Its own text, not its canonical form, which leaves out the logical types and defaults.
+        let id = match self.registry.register(&subject(topic), &self.texts[at]) {
+            Ok(id) => Ok(id),
+            Err(Unread::Refused(why)) => Err(why),
+            Err(Unread::Transient(e)) => return Err(e),
         };
-        self.written[at].ids.insert(topic.to_string(), id);
+        self.ids.insert(key, id);
         Ok(())
     }
 
-    /// An encoder for the rows of one delivery, each of whose schemas `register` has registered for its topic.
-    pub(crate) fn encoder(&self) -> Encoder<'_> {
-        Encoder {
-            writer: self,
-            datum: HashMap::new(),
+    /// `value`, a row in Avro's binary encoding of the schema at `at`, framed for `topic` once `register` has
+    /// registered that schema there. Err is why the row is refused.
+    pub(crate) fn framed(&self, topic: &str, at: usize, value: &[u8]) -> Result<Vec<u8>, String> {
+        match self.ids.get(&(at, topic.to_string())) {
+            Some(Ok(id)) => Ok(frame(*id, value)),
+            Some(Err(why)) => Err(why.clone()),
+            None => unreachable!("registered for its topic before it is framed"),
         }
     }
 }
 
-/// Encodes rows for one delivery: a datum writer per schema, built the first time a row needs it.
-pub(crate) struct Encoder<'w> {
-    writer: &'w AvroWriter,
-    datum: HashMap<usize, Result<GenericDatumWriter<'w>, String>>,
+/// A route's record widening under `each`, and each of its versions' places in the writer's schema texts.
+struct RouteWidening {
+    record: DataType,
+    widening: Widening<row::RowSchema>,
+    /// By version of the widening.
+    places: HashMap<usize, usize>,
 }
 
-impl Encoder<'_> {
-    /// Row `row` of `batch`, framed for `topic`. Err is why the row is refused.
-    pub(crate) fn encode(&mut self, topic: &str, batch: &RecordBatch, row: usize) -> Result<Vec<u8>, String> {
-        let arrow = batch.schema_ref();
-        let at = self.writer.find(arrow).expect("registered before it is encoded");
-        let written = &self.writer.written[at];
-        let id = match written.ids.get(topic) {
-            Some(Ok(id)) => *id,
-            Some(Err(why)) => return Err(why.clone()),
-            None => unreachable!("registered for its topic before it is encoded"),
-        };
-        let datum = self.datum.entry(at).or_insert_with(|| {
-            let (_, schema) = written.schema.as_ref().map_err(String::clone)?;
-            GenericDatumWriter::builder(schema).build().map_err(|e| e.to_string())
-        });
-        let datum = datum.as_ref().map_err(String::clone)?;
-        let value = datum
-            .write_value_to_vec(row_of(batch, row))
-            .map_err(|e| format!("a row that does not write as its Avro schema: {e}"))?;
-        Ok(frame(id, &value))
+/// The place of the schema `text` in `texts`: routes whose record types make one schema share its registration.
+fn place(texts: &mut Vec<String>, text: &str) -> usize {
+    (texts.iter().position(|t| t == text)).unwrap_or_else(|| {
+        texts.push(text.to_string());
+        texts.len() - 1
+    })
+}
+
+/// The schema of a route's record widened by its keys (`OtherKeys::Each`); Err for a record that writes nothing yet.
+fn schema_of_widened(widened: &DataType) -> Result<row::RowSchema, String> {
+    match other_keys::writes_nothing(widened) {
+        true => Err(other_keys::NOTHING.to_string()),
+        false => row::RowSchema::of(widened, &OtherKeys::Each),
     }
 }
 

@@ -24,9 +24,10 @@ use smeltr::io::settings::{
     Api, ApiMethod, ApiSourceConfig, AppProof, AppSignIn, HttpApiConfig, ListStart, OktaLogsConfig, OktaSignIn,
     SecretRef, Since, SourceConfig, SourceKind, TokenAt,
 };
-use smeltr::io::{CommitMap, Source, SourceRecord, TopicPartition, build_source};
+use smeltr::io::{BatchId, Source, build_source};
 
 use crate::harness::check_decoded;
+use crate::harness::fake;
 use crate::harness::fuzz::{self, Coverage, Rng};
 
 /// One request a service read.
@@ -185,24 +186,43 @@ type Cut = Vec<(Vec<u8>, Vec<u64>)>;
 /// What a sender of the source's records holds of one page: its records by offset.
 type Delivered = BTreeMap<(usize, i32), Vec<(i64, Vec<u8>)>>;
 
+/// What a sender of the source's records has done with the batches it holds.
+#[derive(Default)]
+struct Committed {
+    /// Batches not yet done, oldest first, with the page of each of their records.
+    held: Vec<(BatchId, Vec<(usize, i32)>)>,
+    /// How many records of each page are in a batch that is done.
+    records: BTreeMap<(usize, i32), usize>,
+}
+
+impl Committed {
+    /// Whether every one of `n` records of page `at` is in a batch that is done.
+    fn whole(&self, at: (usize, i32), n: usize) -> bool {
+        self.records.get(&at).is_some_and(|c| *c >= n)
+    }
+
+    /// A new holder knows none of the batches the old one handed out.
+    fn fail_over(&mut self) {
+        self.held.clear();
+    }
+}
+
 /// Polls `source`, built from `config`, once. It checks that each record the poll hands out decodes as `config`'s
-/// encoding reads it, takes them into `delivered` under `holder`, and commits all, some or none of what has been
-/// delivered so far into `committed`, by page, as `rng` draws.
+/// encoding reads it, takes them into `delivered` under `holder`, and marks all, some or none of the batches it holds
+/// done, in any order, as `rng` draws.
 fn poll(
     rng: &mut Rng,
     source: &mut Box<dyn Source>,
     config: &SourceConfig,
     holder: usize,
     delivered: &mut Delivered,
-    committed: &mut BTreeMap<(usize, i32), i64>,
+    committed: &mut Committed,
     cov: &mut Coverage,
 ) -> Result<(), String> {
     let max_rows = 1 + rng.below(40);
     let bound = if rng.chance(2) { 100 } else { 1 << 16 };
     let max_bytes = 1 + rng.below(bound);
-    let batch = source
-        .poll_batch(max_rows, max_bytes, Duration::from_millis(30))
-        .map_err(|e| e.message)?;
+    let batch = fake::poll(source.as_mut(), max_rows, max_bytes, Duration::from_millis(30)).map_err(|e| e.message)?;
     let size: usize = batch.iter().map(|r| r.bytes().unwrap().len()).sum();
     if batch.len() > max_rows || (batch.len() > 1 && size > max_bytes) {
         return Err(format!(
@@ -211,45 +231,42 @@ fn poll(
         ));
     }
     check_decoded(&batch, &config.meta(), config.encoding)?;
-    for record in &batch {
+    for record in batch.iter() {
         let at = (holder, record.partition);
         delivered
             .entry(at)
             .or_default()
             .push((record.offset, record.bytes().unwrap().to_vec()));
     }
-    let mut offsets = CommitMap::new();
-    let commit = |record: &SourceRecord, offsets: &mut CommitMap| {
-        let o = offsets
-            .entry(TopicPartition::new(record.topic.clone(), record.partition))
-            .or_insert(record.offset);
-        *o = (*o).max(record.offset);
-    };
-    match (rng.below(4), rng.index(batch.len())) {
+    if let Some(&id) = batch.ids.first() {
+        committed
+            .held
+            .push((id, batch.iter().map(|r| (holder, r.partition)).collect()));
+    }
+    let done: Vec<(BatchId, Vec<(usize, i32)>)> = match (rng.below(4), rng.index(committed.held.len())) {
         // A sender that has not delivered them yet.
-        (0, _) => cov.reach("a batch not yet committed"),
-        // A prefix, as a sender acknowledges in order.
-        (1, Some(part)) => {
-            cov.reach("a batch committed in part");
-            for record in &batch[..part] {
-                commit(record, &mut offsets);
-            }
+        (0, _) => {
+            cov.reach("a batch not yet committed");
+            Vec::new()
         }
-        _ => {
-            for record in &batch {
-                commit(record, &mut offsets);
+        // One, as senders that deliver side by side finish in any order.
+        (1, Some(at)) => {
+            if at + 1 < committed.held.len() {
+                cov.reach("a batch done before one handed out earlier");
             }
+            vec![committed.held.remove(at)]
+        }
+        _ => std::mem::take(&mut committed.held),
+    };
+    for (_, pages) in &done {
+        for at in pages {
+            *committed.records.entry(*at).or_default() += 1;
         }
     }
-    for (at, &offset) in &offsets {
-        let held = committed.entry((holder, at.partition)).or_insert(-1);
-        *held = (*held).max(offset);
-    }
-    source.commit(&offsets).map_err(|e| e.message)
+    let ids: Vec<BatchId> = done.iter().map(|(id, _)| *id).collect();
+    source.commit(&ids).map_err(|e| e.message)
 }
 
-/// The failures seed `seed` meets: for one seed in `every`, `count` of the `kinds`, each kind in turn; none for the
-/// rest. Failures cost the source a second's wait each, so only some seeds meet them.
 fn failures_in_turn(seed: u64, every: u64, count: usize, kinds: usize) -> Vec<usize> {
     if !seed.is_multiple_of(every) {
         return Vec::new();
@@ -277,7 +294,14 @@ fn open(
 ) -> Result<Box<dyn Source>, String> {
     let registry = Arc::new(smeltr::metrics::Metrics::new());
     let subjects = Arc::new(smeltr::metrics::Subjects::default());
-    let mut source = build_source(config, &registry, &subjects, secrets, None).map_err(|e| e.message)?;
+    let mut source = build_source(
+        config,
+        &registry,
+        &subjects,
+        secrets,
+        &smeltr::memory_bank::MemoryBank::new(0),
+    )
+    .map_err(|e| e.message)?;
     if let Some(progress) = progress {
         source.resume(progress).map_err(|e| e.message)?;
     }
@@ -816,7 +840,7 @@ fn every_http_api_setting_delivers_each_page_once_and_every_event_in_the_end() {
             .chain([
                 "a link back to a page already asked",
                 "a batch not yet committed",
-                "a batch committed in part",
+                "a batch done before one handed out earlier",
                 "a failover",
                 "a failover with pages not committed",
                 "a page of several events",
@@ -1036,7 +1060,7 @@ fn every_http_api_setting_delivers_each_page_once_and_every_event_in_the_end() {
         let mut source = open(&config, &secrets, None)?;
         let mut holder = 0;
         let mut delivered = Delivered::new();
-        let mut committed: BTreeMap<(usize, i32), i64> = BTreeMap::new();
+        let mut committed = Committed::default();
         let mut failed_shown = false;
         // What the leader holds of the source's progress: each poll hands on what it has delivered since the last.
         let mut stored = None;
@@ -1079,9 +1103,7 @@ fn every_http_api_setting_delivers_each_page_once_and_every_event_in_the_end() {
                     .count();
                 let whole = (0..read).all(|p| {
                     let handed = delivered.get(&(holder, p as i32)).map(Vec::len).unwrap_or(0);
-                    committed
-                        .get(&(holder, p as i32))
-                        .is_some_and(|c| *c + 1 >= handed as i64)
+                    committed.whole((holder, p as i32), handed)
                 });
                 cov.reach(if whole {
                     "a failover"
@@ -1095,6 +1117,7 @@ fn every_http_api_setting_delivers_each_page_once_and_every_event_in_the_end() {
                     millis(SystemTime::now()),
                     stored.as_ref().and_then(|p| p.cursor.clone()),
                 ));
+                committed.fail_over();
                 source = open(&config, &secrets, stored.clone())?;
             }
         }
@@ -1588,7 +1611,7 @@ fn every_okta_setting_delivers_each_event_in_order_and_resumes_after_what_it_del
             "a page of nothing new",
             "a role named for a 403",
             "a batch not yet committed",
-            "a batch committed in part",
+            "a batch done before one handed out earlier",
             "a holder handing on every page but its last",
             "a holder handing on pages not committed",
             "a new holder asked for the nonce",
@@ -1701,7 +1724,7 @@ fn every_okta_setting_delivers_each_event_in_order_and_resumes_after_what_it_del
         let mut source = open(&config, &secrets, None)?;
         let mut holder = 0;
         let mut delivered = Delivered::new();
-        let mut committed: BTreeMap<(usize, i32), i64> = BTreeMap::new();
+        let mut committed = Committed::default();
         let mut stored = None;
         // The highest event each holder handed on as delivered when it failed over.
         let mut handed_on: Vec<Option<u64>> = Vec::new();
@@ -1709,7 +1732,7 @@ fn every_okta_setting_delivers_each_event_in_order_and_resumes_after_what_it_del
                     source: &mut Box<dyn Source>,
                     holder: usize,
                     delivered: &mut Delivered,
-                    committed: &mut BTreeMap<(usize, i32), i64>,
+                    committed: &mut Committed,
                     stored: &mut Option<smeltr::io::Progress>,
                     cov: &mut Coverage|
          -> Result<(), String> {
@@ -1756,8 +1779,7 @@ fn every_okta_setting_delivers_each_event_in_order_and_resumes_after_what_it_del
                 let held = state.lock();
                 let read: Vec<&Page> = held.pages.iter().filter(|p| p.holder == holder && p.readable).collect();
                 let whole = |(p, page): &(usize, &&Page)| {
-                    p + 1 < read.len()
-                        && committed.get(&(holder, *p as i32)).map_or(-1, |c| *c) + 1 >= page.records.len() as i64
+                    p + 1 < read.len() && committed.whole((holder, *p as i32), page.records.len())
                 };
                 let settled = read.iter().enumerate().take_while(|p| whole(p)).count();
                 let last = read[..settled]
@@ -1774,6 +1796,7 @@ fn every_okta_setting_delivers_each_event_in_order_and_resumes_after_what_it_del
                 drop(source);
                 holder += 1;
                 state.lock().holder = holder;
+                committed.fail_over();
                 source = open(&config, &secrets, stored.clone())?;
             }
         }

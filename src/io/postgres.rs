@@ -9,6 +9,7 @@
 //!
 //! tokio-postgres is async; the connection and the runtime it is driven on are a [`Shell`]'s.
 
+use crate::memory_bank::{MemoryAccount, MemoryGrant};
 use std::error::Error as StdError;
 use std::fmt::{self, Write as _};
 use std::future::Future;
@@ -33,8 +34,8 @@ use tokio_rustls::TlsConnector;
 use super::IoError;
 use super::sql::{Dialect, Statement, quote};
 use super::sql_source::{
-    CALL_TIMEOUT, CONNECT_TIMEOUT, Connection, Described, Driver, Encrypted, Failure, MAX_RESULT_BYTES, Rows,
-    STATEMENT_MARGIN, Shell, Verdict, held, text_at, too_large,
+    CALL_TIMEOUT, CONNECT_TIMEOUT, Connection, Described, Driver, Encrypted, Failure, Rows, STATEMENT_MARGIN, Shell,
+    Verdict, hold_row, text_at,
 };
 use super::values::Value;
 use crate::core::column::DataType;
@@ -168,11 +169,16 @@ impl Driver for PostgresDriver {
         Dialect::Postgres
     }
 
-    fn run(&mut self, statement: &Statement, values: &[Value]) -> Result<Rows, String> {
+    fn run(
+        &mut self,
+        statement: &Statement,
+        values: &[Value],
+        account: &Arc<MemoryAccount>,
+    ) -> Result<(Rows, MemoryGrant), String> {
         let sql = statement.sql.clone();
         let values = values.to_vec();
         self.shell.call(move |client| {
-            let (sql, values) = (sql.clone(), values.clone());
+            let (sql, values, account) = (sql.clone(), values.clone(), account.clone());
             Box::pin(async move {
                 let tx = client
                     .build_transaction()
@@ -192,22 +198,20 @@ impl Driver for PostgresDriver {
                 let found = tx.query_raw(&prepared, bound(&params)).await.map_err(failed)?;
                 let mut found = std::pin::pin!(found);
                 let mut rows = Vec::new();
-                let mut bytes = 0;
+                let mut held = account.grant();
                 while let Some(row) = found.next().await {
                     let row = read_row(&row.map_err(failed)?)?;
-                    bytes += held(&row);
-                    if bytes > MAX_RESULT_BYTES {
-                        return Err(Failure::from(too_large()));
-                    }
+                    hold_row(&mut held, &row).await?;
                     rows.push(row);
                 }
                 let columns = prepared.columns().iter().map(|c| c.name().to_string()).collect();
                 tx.commit().await.map_err(failed)?;
-                Ok(Rows {
+                let rows = Rows {
                     columns,
                     rows,
                     as_text: cast.into_iter().flatten().collect(),
-                })
+                };
+                Ok((rows, held))
             })
         })
     }

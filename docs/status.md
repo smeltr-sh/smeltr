@@ -75,10 +75,10 @@ document's systems.
 | area | status |
 |---|---|
 | Delivery: routes, exception answers, `Unmatched`/`Unprocessable`/`Refused` (Runtime stages) | built |
-| Only transform touches a record (Runtime stages) | not built. A reader reads each record's offset and size. Egress sends record by record on its own thread, and a Kafka destination encodes Avro there |
+| Only transform touches a record (Runtime stages) | not built. A reader reads each record's offset and size. Egress sends record by record on its own thread |
 | Reader/transform split, `Lane`s (Runtime stages) | built |
 | Egress: one thread per destination behind a `bufferBytes` queue (Runtime stages) | built |
-| A destination paced to its link, `runtime::egress::pacing`, and the pool's equal shares while queues contend (Runtime stages) | built |
+| A destination paced to its link, `runtime::egress::pacing`, each queue to its share of its memory bank (Runtime stages) | built |
 | Commit tracker, `runtime/commit.rs` (Runtime stages) | built |
 | A worker sized to its memory, `worker::memory::fit` (Runtime stages) | built. Lookup tables are not counted: they are mapped files |
 | `MemoryBudget`, split on refusal (Runtime stages) | built; chunked materialization not built |

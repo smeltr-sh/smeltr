@@ -28,11 +28,12 @@ use smeltr::config_file::load_str;
 use smeltr::io::kafka::KafkaSource;
 use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{DestinationKind, SourceKind};
-use smeltr::io::{CommitMap, OwnedRecord, Source, SourceRecord, TopicPartition};
-use smeltr::plan::config::Payload;
+use smeltr::io::{OwnedRecord, Source, SourceRecord};
+use smeltr::plan::config::{OtherKeys, Payload};
 use smeltr::plan::fields::SourceMeta;
 
 use crate::harness::destination::{self, Broken, Reached};
+use crate::harness::fake;
 use crate::harness::fuzz::{self, Coverage, Rng};
 use crate::harness::registry::Registry;
 use crate::{harness, live};
@@ -100,6 +101,10 @@ const OPTIONS: &[&str] = &[
     "field.unclaimed",
     "topic.default",
     "topic.placed",
+    "otherKeys.column",
+    "otherKeys.drop",
+    "otherKeys.each",
+    "otherKeysColumn",
     "registry.trailingSlash",
     "registry.signsIn",
     "registry.refusesSubject",
@@ -183,13 +188,16 @@ impl Kind {
         }
     }
 
-    /// As the source declares it: a variant is written as its JSON text, and an open struct's unclaimed fields as
-    /// the JSON text of `rest`.
-    fn read(self) -> &'static str {
-        match self {
-            Kind::Variant => "str",
-            Kind::Open => "{name: str, rest: str}",
-            other => other.written(),
+    /// As the source declares it: a variant is written as its JSON text, and an open struct's other keys as the JSON
+    /// text of the column the destination writes them in, or of each key's own column, where it writes them.
+    fn read(self, other_keys: &OtherKeys) -> String {
+        match (self, other_keys) {
+            (Kind::Variant, _) => "str".into(),
+            (Kind::Open, OtherKeys::Column(column)) => format!("{{name: str, {column}: str}}"),
+            (Kind::Open, OtherKeys::Drop) => "{name: str}".into(),
+            // The one other key a row's open struct holds, in a column of its own.
+            (Kind::Open, OtherKeys::Each) => "{name: str, more: str}".into(),
+            (other, _) => other.written().into(),
         }
     }
 
@@ -253,6 +261,9 @@ struct Draw {
     signs_in: bool,
     source_registry: Value,
     destination_registry: Value,
+    /// The destination's `otherKeys` and `otherKeysColumn`, where it names them.
+    other_keys: Option<&'static str>,
+    other_keys_column: Option<&'static str>,
     broken: Option<&'static str>,
     /// Whether the break is the source's rather than the destination's.
     broken_at_source: bool,
@@ -286,6 +297,20 @@ fn draw(rng: &mut Rng, cov: &mut Reached, url: &str, live: bool) -> Draw {
         cov.reach(if *p { "topic.placed" } else { "topic.default" });
     }
 
+    let other_keys = rng.chance(2).then(|| *rng.pick(&["column", "drop"]));
+    // Drawn apart, so the seeds reach what they reached before the setting had `each`.
+    let other_keys = match other_keys {
+        Some("drop") if Rng::seeded(!rng.0).chance(2) => Some("each"),
+        o => o,
+    };
+    if let Some(o) = other_keys {
+        cov.reach(format!("otherKeys.{o}"));
+    }
+    let other_keys_column = (!matches!(other_keys, Some("drop" | "each")) && rng.chance(2)).then(|| {
+        cov.reach("otherKeysColumn");
+        *rng.pick(&["rest", "extra"])
+    });
+    let written_keys = self::other_keys_of(other_keys, other_keys_column);
     let mut declared = Vec::new();
     for (i, (name, kind)) in columns.iter().enumerate() {
         match kind {
@@ -308,7 +333,7 @@ fn draw(rng: &mut Rng, cov: &mut Reached, url: &str, live: bool) -> Draw {
             // The id identifies the row it was read from.
             _ if i == 0 || !rng.chance(5) => declared.push(Declared {
                 name: name.clone(),
-                ty: kind.read().into(),
+                ty: kind.read(&written_keys),
                 reads: Reads::Column(i),
             }),
             _ => cov.reach("field.unclaimed"),
@@ -351,6 +376,8 @@ fn draw(rng: &mut Rng, cov: &mut Reached, url: &str, live: bool) -> Draw {
         signs_in,
         source_registry,
         destination_registry,
+        other_keys,
+        other_keys_column,
         broken: None,
         broken_at_source: false,
         uncompiled: false,
@@ -370,7 +397,7 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> &'static str 
     } else {
         &mut draw.destination_registry
     };
-    match *rng.pick(&[0, 1, 2, 3, 5, 6, 7, 8]) {
+    match *rng.pick(&[0, 1, 2, 3, 5, 6, 7, 8, 9]) {
         0 => {
             cov.reach("break.registry.url");
             registry["url"] = json!(" ");
@@ -398,6 +425,12 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> &'static str 
             cov.reach("break.registry.unused");
             "schemaRegistry"
         }
+        9 => {
+            cov.reach("break.otherKeysColumn");
+            draw.other_keys_column = Some("__rest");
+            draw.broken_at_source = false;
+            "otherKeysColumn"
+        }
         3 => {
             cov.reach("break.encoding");
             "encoding"
@@ -421,6 +454,21 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> &'static str 
             draw.uncompiled = true;
             ""
         }
+    }
+}
+
+/// What the drawn destination writes of an object's other keys.
+fn other_keys(draw: &Draw) -> OtherKeys {
+    other_keys_of(draw.other_keys, draw.other_keys_column)
+}
+
+/// What a destination's `otherKeys` and `otherKeysColumn` name.
+fn other_keys_of(other_keys: Option<&str>, column: Option<&str>) -> OtherKeys {
+    match (other_keys, column) {
+        (Some("drop"), _) => OtherKeys::Drop,
+        (Some("each"), _) => OtherKeys::Each,
+        (_, Some(column)) => OtherKeys::Column(column.into()),
+        _ => OtherKeys::default(),
     }
 }
 
@@ -448,6 +496,12 @@ fn bundle(draw: &Draw, service: Service, topics: [&str; 2], group: &str) -> Valu
     let mut destination = service.destination("out", topics[0]);
     destination["format"] = json!("avro");
     destination["schemaRegistry"] = draw.destination_registry.clone();
+    if let Some(o) = draw.other_keys {
+        destination["otherKeys"] = json!(o);
+    }
+    if let Some(c) = draw.other_keys_column {
+        destination["otherKeysColumn"] = json!(c);
+    }
     for o in [&mut source, &mut destination] {
         if o["schemaRegistry"].is_null() {
             o.as_object_mut().unwrap().remove("schemaRegistry");
@@ -544,9 +598,16 @@ fn decoded(
 fn expected(draw: &Draw, row: &[Value], text: &str) -> Value {
     let mut out = Map::new();
     let claimed = |name: &str| (draw.declared.iter()).any(|d| d.name.split('.').next() == Some(name));
+    // Dropped, an open struct's other keys read as nothing.
+    let dropped =
+        |i: usize| draw.columns[i].1 == Kind::Open && other_keys(draw) == OtherKeys::Drop && !row[i].is_null();
     for (i, (name, _)) in draw.columns.iter().enumerate() {
         if !claimed(name) {
-            out.insert(name.clone(), row[i].clone());
+            let value = match dropped(i) {
+                true => json!({ "name": row[i]["name"] }),
+                false => row[i].clone(),
+            };
+            out.insert(name.clone(), value);
         }
     }
     if !claimed("_raw") {
@@ -554,6 +615,7 @@ fn expected(draw: &Draw, row: &[Value], text: &str) -> Value {
     }
     for d in &draw.declared {
         let (name, value) = match d.reads {
+            Reads::Column(i) if dropped(i) => (draw.columns[i].0.clone(), json!({ "name": row[i]["name"] })),
             Reads::Column(i) => (draw.columns[i].0.clone(), row[i].clone()),
             Reads::Nested(i) if row[i].is_null() => continue,
             Reads::Nested(i) => (draw.columns[i].0.clone(), json!({ "name": row[i]["name"] })),
@@ -564,7 +626,7 @@ fn expected(draw: &Draw, row: &[Value], text: &str) -> Value {
     unnulled(Value::Object(out))
 }
 
-/// `read` as `expected` writes it: a variant's text and an open struct's `rest` read as the JSON they hold.
+/// `read` as `expected` writes it: a variant's text and an open struct's other keys read as the JSON they hold.
 fn normal(draw: &Draw, read: Value) -> Value {
     let Value::Object(mut read) = read else {
         return read;
@@ -577,8 +639,18 @@ fn normal(draw: &Draw, read: Value) -> Value {
                     *v = serde_json::from_str(text).unwrap_or(json!({ "unparsed": text }));
                 }
             }
+            Kind::Open if other_keys(draw) == OtherKeys::Each => {
+                if let Some(more) = v.get_mut("more")
+                    && let Some(text) = more.as_str()
+                {
+                    *more = serde_json::from_str(text).unwrap_or(json!({ "unparsed": text }));
+                }
+            }
             Kind::Open => {
-                if let Some(rest) = v.as_object_mut().and_then(|o| o.remove("rest"))
+                let OtherKeys::Column(column) = other_keys(draw) else {
+                    continue;
+                };
+                if let Some(rest) = v.as_object_mut().and_then(|o| o.remove(&*column))
                     && let Some(text) = rest.as_str()
                     && let Ok(Value::Object(unclaimed)) = serde_json::from_str::<Value>(text)
                 {
@@ -676,6 +748,13 @@ fn seed(
     else {
         return Ok(());
     };
+    let DestinationKind::Kafka(k) = &destination_config.kind else {
+        unreachable!("`loaded` checked its kind")
+    };
+    let loaded_keys = k.avro.as_ref().map(|a| &a.other_keys);
+    if loaded_keys != Some(&other_keys(&draw)) {
+        return Err(fail(format!("loaded its other keys as {loaded_keys:?}")));
+    }
     let faults = match registry {
         Some(r) => {
             if draw.signs_in {
@@ -700,25 +779,37 @@ fn seed(
             Value::Object(object).to_string()
         })
         .collect();
-    let chunk = harness::cut(&plan, &texts.iter().map(String::as_str).collect::<Vec<_>>());
-    let rows: Vec<OwnedRecord> = (0..texts.len() as u32)
-        .map(|row| OwnedRecord {
-            payload: Payload::Record,
-            placement: draw.placed[row as usize].then(|| topics[1].to_string()),
-            columns: Some(smeltr::io::parquet::Columns {
-                chunk: chunk.clone(),
-                row,
-            }),
-            ..OwnedRecord::default()
-        })
-        .collect();
+    let mut env = harness::Env::new();
+    let mut batch = harness::raw_batch(
+        &plan,
+        &texts.iter().map(String::as_str).collect::<Vec<_>>(),
+        &mut env.pool,
+    );
+    let rows: Vec<OwnedRecord> = (env
+        .run_payloads(
+            &plan,
+            &mut batch,
+            &Payload::Avro {
+                other_keys: other_keys(&draw),
+            },
+        )
+        .into_iter()
+        .enumerate())
+    .map(|(i, row)| OwnedRecord {
+        placement: draw.placed[i].then(|| topics[1].to_string()),
+        record_of: Some(smeltr::io::RecordOf::Route(0)),
+        ..row
+    })
+    .collect();
+    batch.reclaim(&mut env.pool);
+    let records = std::collections::HashMap::from([(smeltr::io::RecordOf::Route(0), harness::record(&plan))]);
     let secrets = secrets();
     let metrics = smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "fuzz");
-    let mut d = smeltr::io::build_destination(&destination_config, metrics, &secrets, None)
+    let mut d = smeltr::io::build_destination(&destination_config, metrics, &secrets, Some(&records))
         .map_err(|e| fail(format!("does not build: {e:?}")))?;
     if faults.busy_destination {
         registry.unwrap().fail(1);
-        match d.send(99, std::borrow::Cow::Borrowed(&rows)) {
+        match crate::harness::fake::hand_over(d.as_ref(), 99, &rows) {
             Err(e) if e.message.contains("busy") => {}
             other => return Err(fail(format!("delivered to a registry that did not answer: {other:?}"))),
         }
@@ -766,7 +857,7 @@ fn seed(
         registry.unwrap().fail(1);
     }
     let mut read: Vec<SourceRecord> = Vec::new();
-    let mut commit = CommitMap::new();
+    let mut done = Vec::new();
     let mut failed_poll = None;
     let deadline = Instant::now() + Duration::from_secs(60);
     while read.len() < want.len() + unread.len() {
@@ -777,11 +868,11 @@ fn seed(
                 want.len() + unread.len()
             )));
         }
-        match source.poll_batch(100, 1 << 20, Duration::from_millis(100)) {
+        match fake::poll(&mut source, 100, 1 << 20, Duration::from_millis(100)) {
             Ok(records) => {
                 let rows = decoded(&meta, &writers, &records);
+                done.extend_from_slice(&records.ids);
                 for (r, (row, why)) in records.into_iter().zip(rows) {
-                    commit.insert(TopicPartition::new(Arc::clone(&r.topic), r.partition), r.offset);
                     if let Service::EventHubs(_) = service
                         && (why.is_some() || !row["id"].as_i64().is_some_and(mine))
                     {
@@ -820,7 +911,7 @@ fn seed(
     if got != want {
         return Err(fail(format!("read\n  {got:?}\nnot\n  {want:?}")));
     }
-    source.commit(&commit).map_err(|e| fail(format!("committing: {e}")))?;
+    source.commit(&done).map_err(|e| fail(format!("committing: {e}")))?;
     // Each says why in its own words, and the default topic may have several partitions, so in any order.
     for (_, why) in &unread {
         if !unread_got.iter().any(|got| got.contains(why)) {

@@ -10,7 +10,6 @@ use crate::sync::Mutex;
 
 use super::*;
 use crate::fuzz::{self, Coverage, Rng};
-use crate::io::TopicPartition;
 
 /// The result's columns. `x` is a field of a type each seed picks, holding values of any type.
 const COLUMNS: [&str; 5] = ["id", "t", "name", "ver", "x"];
@@ -82,16 +81,13 @@ struct Fake {
     dialect: Dialect,
 }
 
-impl Driver for Fake {
-    fn dialect(&self) -> Dialect {
-        self.dialect
-    }
-
-    fn run(&mut self, statement: &Statement, values: &[Value]) -> Result<Rows, String> {
+impl Fake {
+    /// What it answers `statement` with, before what that holds is taken.
+    fn rows(&mut self, statement: &Statement, values: &[Value]) -> Result<Rows, String> {
         let fault = self.db.lock().fault.take();
         match fault {
             Some(Fault::Fails) => return Err("server closed the connection unexpectedly".into()),
-            Some(Fault::TooLarge) => return Err(too_large()),
+            Some(Fault::TooLarge) => return Err(too_large(&TooLarge { bytes: 2, most: 1 })),
             Some(Fault::Late) => std::thread::sleep(Duration::from_millis(3)),
             _ => {}
         }
@@ -174,6 +170,22 @@ impl Driver for Fake {
             _ => {}
         }
         Ok(Rows { columns, rows, as_text })
+    }
+}
+
+impl Driver for Fake {
+    fn dialect(&self) -> Dialect {
+        self.dialect
+    }
+
+    fn run(
+        &mut self,
+        statement: &Statement,
+        values: &[Value],
+        account: &Arc<MemoryAccount>,
+    ) -> Result<(Rows, MemoryGrant), String> {
+        let rows = self.rows(statement, values)?;
+        held_whole(account, rows)
     }
 
     fn describe(&mut self, _: &Statement) -> Result<Vec<Described>, String> {
@@ -347,8 +359,8 @@ struct Run<'a> {
     sharing: HashMap<i64, usize>,
     /// The largest `t` ever written, a deleted row's too: a time only grows.
     latest: i64,
-    /// Handed out and not yet committed.
-    handed: Vec<SourceRecord>,
+    /// Batches handed out and not yet committed, oldest first.
+    handed: Vec<BatchId>,
     delivered: Vec<(i64, i64)>,
     kept: Progress,
     restarted: bool,
@@ -437,7 +449,8 @@ impl Run<'_> {
         let max_rows = 1 + self.rng.below(self.case.batch as usize * 2 + 2);
         let max_bytes = *self.rng.pick(&[1, 64, usize::MAX]);
         let known = self.source.from_known;
-        let records = self.source.poll_batch(max_rows, max_bytes, timeout).unwrap();
+        let batch = crate::io::next_batch_id();
+        let records = self.source.poll_batch(batch, max_rows, max_bytes, timeout).unwrap();
         if !known && self.source.from_known {
             self.begun = self.source.from.clone();
         }
@@ -460,38 +473,32 @@ impl Run<'_> {
         );
         self.delivered.extend(records.iter().map(version));
         let n = records.len();
-        self.handed.extend(records);
+        if n > 0 {
+            self.handed.push(batch);
+        }
         n
     }
 
-    /// Commits the records of one hand-out up to a random one of them.
+    /// Commits one batch handed out, at random.
     fn commit(&mut self) {
         let Some(pick) = self.rng.index(self.handed.len()) else {
             return;
         };
-        let (partition, offset) = (self.handed[pick].partition, self.handed[pick].offset);
-        if self
-            .handed
-            .iter()
-            .any(|r| r.partition == partition && r.offset > offset)
-        {
-            self.coverage.reach("a hand-out committed in part");
+        if pick > 0 {
+            self.coverage.reach("a batch done before one handed out earlier");
         }
-        self.commit_where(|r| r.partition == partition && r.offset <= offset);
+        let batch = self.handed.remove(pick);
+        self.commit_batches(&[batch]);
     }
 
-    fn commit_where(&mut self, done: impl Fn(&SourceRecord) -> bool) {
-        let mut offsets = CommitMap::new();
-        for r in self.handed.iter().filter(|r| done(r)) {
-            let at = TopicPartition {
-                topic: r.topic.clone(),
-                partition: r.partition,
-            };
-            let o = offsets.entry(at).or_insert(r.offset);
-            *o = (*o).max(r.offset);
-        }
-        self.handed.retain(|r| !done(r));
-        self.source.commit(&offsets).unwrap();
+    /// Commits every batch handed out.
+    fn commit_all(&mut self) {
+        let handed = std::mem::take(&mut self.handed);
+        self.commit_batches(&handed);
+    }
+
+    fn commit_batches(&mut self, done: &[BatchId]) {
+        self.source.commit(done).unwrap();
         if let Some(delta) = self.source.take_progress() {
             if !delta.removed.is_empty() {
                 self.coverage.reach("a deletion kept");
@@ -510,7 +517,7 @@ impl Run<'_> {
             db: self.db.clone(),
             dialect: self.case.dialect,
         };
-        self.source = SqlSource::new(driver, self.config.clone());
+        self.source = SqlSource::new(driver, self.config.clone(), &MemoryBank::new(0));
         let known = self.source.from_known;
         self.source
             .resume(self.kept.clone())
@@ -533,7 +540,7 @@ impl Run<'_> {
         let mut quiet = 0;
         for _ in 0..100_000 {
             let n = self.poll(false);
-            self.commit_where(|_| true);
+            self.commit_all();
             quiet = match n == 0 && self.source.pending.is_none() && self.source.running.is_none() {
                 true => quiet + 1,
                 false => 0,
@@ -594,7 +601,7 @@ fn engine_seed(seed: u64, coverage: &mut Coverage) -> Result<(), String> {
     let mut run = Run {
         rng,
         coverage,
-        source: SqlSource::new(driver, config.clone()),
+        source: SqlSource::new(driver, config.clone(), &MemoryBank::new(0)),
         config,
         db,
         next_id: 1,
@@ -644,12 +651,12 @@ fn check(mut run: Run<'_>) -> Result<(), String> {
         while run.source.pending.is_some() || run.source.running.is_some() {
             run.poll(false);
         }
-        run.commit_where(|_| true);
+        run.commit_all();
         let from = run.delivered.len();
         let answered = run.source.answered;
         while run.source.answered == answered || run.source.pending.is_some() {
             run.poll(false);
-            run.commit_where(|_| true);
+            run.commit_all();
             if run.source.pacer.error().is_some() {
                 break;
             }
@@ -750,7 +757,7 @@ fn every_mode_reads_every_row_it_promises_whatever_the_database_does() {
             "a wide read",
             "a failed poll",
             "a record over the bytes alone",
-            "a hand-out committed in part",
+            "a batch done before one handed out earlier",
             "a deletion kept",
             "a run past twice the batch",
             "every poll over its batch",

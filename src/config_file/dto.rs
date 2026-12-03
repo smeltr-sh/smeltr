@@ -1408,6 +1408,12 @@ pub(crate) struct ObjectSettingsDto {
     /// How `"parquet"` writes a variant. Absent is `"json"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) variant: Option<VariantDto>,
+    /// What `"parquet"`, `"avro"` or `"csv"` writes of an object's other keys. Absent is `"column"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) other_keys: Option<OtherKeysDto>,
+    /// The column `"column"` writes the other keys in. Absent is `rest`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) other_keys_column: Option<String>,
     /// Absent is gzip.
     #[serde(default = "CompressionDto::gzip", skip_serializing_if = "CompressionDto::is_gzip")]
     pub(crate) compression: CompressionDto,
@@ -1615,6 +1621,17 @@ pub(crate) enum NewlinesDto {
 pub(crate) enum VariantDto {
     Json,
     Native,
+}
+
+/// What a destination that writes the route's record type writes of an object's other keys, the keys an open struct
+/// holds that none of its fields declares: `column`, all of them in one column (`otherKeysColumn`), `drop`, or
+/// `each`, a column for each key.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum OtherKeysDto {
+    Column,
+    Drop,
+    Each,
 }
 
 /// The largest file an object destination puts in its bucket, compressed.
@@ -1887,8 +1904,9 @@ impl Default for BufferBytes {
 }
 
 /// Bytes a Kafka source's client may hold that are fetched and not yet processed: the largest part of a reader's
-/// footprint. One client per group of sources, whatever the partition count. Half of it is the client's queue and half
-/// the fetches in flight to its brokers (`io::kafka::ClientSizing`); each source's inbox holds up to that much again.
+/// footprint. One client per group of sources, whatever the partition count. Half of it is for the source's queue in
+/// the client and half for the client's fetches in flight to its brokers, which the sources of one client share
+/// (`io::kafka::ClientSizing`); the source's inbox holds up to that much again.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(transparent)]
 pub struct FetchBytes(#[serde(with = "super::bytes")] pub usize);
@@ -1898,7 +1916,7 @@ impl FetchBytes {
     pub(crate) const DEFAULT: usize = 64 * 1024 * 1024;
     /// One tick's batch.
     pub const MIN: usize = 4 * 1024 * 1024;
-    pub const MAX: usize = 512 * 1024 * 1024;
+    pub const MAX: usize = 4 * 1024 * 1024 * 1024;
 }
 
 impl Default for FetchBytes {
@@ -1966,9 +1984,9 @@ pub(crate) struct StallAfter(pub(crate) u64);
 impl StallAfter {
     pub(crate) const DEFAULT: u64 = 30;
     pub(crate) const MIN: u64 = 1;
-    /// A fraction of the consumer's `max.poll.interval.ms` (300 s), which a flush must not outlast
-    /// (`io::kafka::MAX_POLL_INTERVAL`).
-    pub(crate) const MAX: u64 = 120;
+    /// An hour, long enough for the slowest single call to a store. A deadline is the present instant plus the
+    /// threshold, so the threshold has a ceiling, or a huge one would overflow that sum.
+    pub(crate) const MAX: u64 = 3600;
 
     pub(crate) fn is_default(&self) -> bool {
         self.0 == Self::DEFAULT
@@ -1987,23 +2005,12 @@ impl Default for StallAfter {
 pub(crate) struct InFlight(pub(crate) usize);
 
 impl InFlight {
-    /// Where pacing starts, not where it stops: a destination climbs from here to what its buffer affords
-    /// (`io::settings::max_in_flight`).
+    /// Where pacing starts, not where it stops: a destination climbs from here to what its memory account holds, at
+    /// most `io::settings::MAX_SENDERS`.
     pub(crate) const DEFAULT: usize = 4;
 
     pub(crate) fn is_default(&self) -> bool {
         self.0 == Self::DEFAULT
-    }
-
-    /// Where a destination whose buffer affords `affords` requests starts. The default starts no higher than that, so
-    /// raising the request size alone never leaves the start out of reach; any other start above it is refused. A
-    /// bundle cannot tell a stated default from an absent one, so a stated default is lowered too.
-    pub(crate) fn start(&self, affords: usize) -> usize {
-        if self.is_default() {
-            self.0.min(affords).max(1)
-        } else {
-            self.0
-        }
     }
 }
 

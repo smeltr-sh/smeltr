@@ -306,11 +306,6 @@ path = "tests/connector-speed.rs"
 test = false
 
 [[test]]
-name = "flush-cost"
-path = "tests/flush-cost.rs"
-test = false
-
-[[test]]
 name = "record-cost"
 path = "tests/record-cost.rs"
 test = false
@@ -383,8 +378,12 @@ inherits = "release"
 lto = "fat"
 codegen-units = 1
 
-# rdkafka-sys 4.11.0 with one change to its build.rs, on smeltr-sh's fork: over AWS-LC, `openssl-sys` names
-# AWS-LC's headers but no root, so librdkafka's CMake found the build host's OpenSSL headers and the link failed.
-# The change hands CMake AWS-LC's headers. Drop this once an rdkafka-sys release does the same.
+# rdkafka-sys 4.11.1 on smeltr-sh's fork, with three changes. Its build.rs hands librdkafka's CMake AWS-LC's headers:
+# over AWS-LC, `openssl-sys` names AWS-LC's headers but no root, so CMake found the build host's OpenSSL headers and
+# the link failed. Its librdkafka is smeltr-sh's fork, which counts each `rd_kafka_produce_batch` call and each
+# delivery report in the producer's queue once, rather than once a record, so the Kafka destination's threads do
+# not queue on that count's lock. A fetch request waits no longer than `fetch.queue.backoff.ms` while a partition whose
+# queue is full waits to rejoin the next request, so a Kafka source's fill queue that drains is fetched from again within
+# `fetch.queue.backoff.ms`.
 [patch.crates-io]
-rdkafka-sys = { git = "https://github.com/smeltr-sh/rust-rdkafka", rev = "729be129b58b7cd02fd9623a3a07b19e85823130" }
+rdkafka-sys = { git = "https://github.com/smeltr-sh/rust-rdkafka", rev = "e8d73f73a10904f98c9aa81ff35d988d9a48e3a9" }

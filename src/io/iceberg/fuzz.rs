@@ -2,7 +2,7 @@
 //!
 //! Each seed draws a record, a partitioning, a sign-in, a namespace and table name, delivery limits, maybe a table
 //! an earlier record made, and faults for the catalog's commits. One or two writers then deliver batches of random
-//! rows, flushing now and then, until every batch is acknowledged. The table is read back from the catalog and the
+//! rows, committing now and then, until every batch is acknowledged. The table is read back from the catalog and the
 //! bucket and held to what was delivered:
 //!
 //! - a writer that cannot take the table, for a partition term its record cannot fill or a column of another type,
@@ -51,13 +51,18 @@ use crate::io::iceberg::transform::apply;
 use crate::io::parquet::{Chunk, Columns};
 use crate::io::parquet_variant::tests::read as read_variant;
 use crate::io::settings::{Compression, DestinationConfig, SecretRef};
-use crate::io::{BatchCompletion, Destination, Dispatched, OwnedRecord};
+use crate::io::{BatchCompletion, Destination, OwnedRecord};
+use crate::plan::config::OtherKeys;
 
 /// The seeds a run takes.
 const SEEDS: std::ops::Range<u64> = 1..241;
 
 /// What a run must reach over its seeds.
 const COVERED: &[&str] = &[
+    "open record, other keys Column(\"rest\")",
+    "open record, other keys Column(\"extra\")",
+    "open record, other keys Drop",
+    "open record, other keys Each",
     "type bool",
     "type i64",
     "type f64",
@@ -142,11 +147,11 @@ const COVERED: &[&str] = &[
     "inFlight several",
     "maxObjectBytes small",
     "file rolled",
+    "file interval short",
     "writers 2",
     "row unfit",
     "batch all unfit",
     "batches several",
-    "flush between",
     "fault Lost",
     "fault Late",
     "fault Dropped",
@@ -337,10 +342,25 @@ fn leaves(columns: &[(&str, &'static str)]) -> Vec<(String, &'static str)> {
     leaves
 }
 
-fn record_of(columns: &[(&str, &str)]) -> DataType {
+fn record_of(columns: &[(&str, &str)], open: bool) -> DataType {
     let mut fields = vec![("id".to_string(), DataType::I64)];
     fields.extend(columns.iter().map(|(n, k)| (n.to_string(), data_type(k))));
-    DataType::Struct(fields, false)
+    DataType::Struct(fields, open)
+}
+
+/// Whether the seed's record is open, and what its writer writes of the other keys an open one holds.
+fn other_keys(rng: &mut Rng, reached: &mut Vec<String>) -> (bool, OtherKeys) {
+    if !rng.chance(2) {
+        return (false, OtherKeys::default());
+    }
+    let other_keys = match rng.below(4) {
+        0 => OtherKeys::default(),
+        1 => OtherKeys::Column("extra".into()),
+        2 => OtherKeys::Each,
+        _ => OtherKeys::Drop,
+    };
+    reached.push(format!("open record, other keys {other_keys:?}"));
+    (true, other_keys)
 }
 
 /// One value of a row, as it was delivered and as it reads back.
@@ -528,7 +548,6 @@ struct Batch {
     /// The rows the destination refuses: the unfit ones, and those with a value a column the table holds narrower
     /// cannot hold.
     refused: Vec<usize>,
-    flush: bool,
 }
 
 /// A chunk of `rows`' values of `leaves`, cut as egress cuts them, and the rows delivered from it. An unfit row
@@ -654,37 +673,15 @@ fn drive(
     let deadline = Instant::now() + Duration::from_secs(120);
     for batch in batches {
         let rows = delivered(record, leaves, &batch.rows);
-        loop {
-            let (dispatched, now) = d
-                .send(batch.id, Cow::Borrowed(&rows))
-                .map_err(|e| format!("batch {} not delivered: {e:?}", batch.id))?;
-            match dispatched {
-                Dispatched::NoRoom { .. } => {
-                    if Instant::now() > deadline {
-                        return Err(format!("batch {} never found room", batch.id));
-                    }
-                    let done = d.poll_completions().map_err(|e| format!("not landed: {e:?}"))?;
-                    take(done, &mut waiting, &mut refused);
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Dispatched::InFlight => {
-                    refused.entry(batch.id).or_default().extend(now.iter().map(|r| r.doc));
-                    waiting.push(batch.id);
-                    break;
-                }
-                Dispatched::Complete => {
-                    refused.entry(batch.id).or_default().extend(now.iter().map(|r| r.doc));
-                    break;
-                }
-            }
-        }
-        if batch.flush {
-            d.flush().map_err(|e| format!("not flushed: {e:?}"))?;
-        }
+        let now = d
+            .send(batch.id, &rows)
+            .map_err(|e| format!("batch {} not delivered: {e:?}", batch.id))?;
+        refused.entry(batch.id).or_default().extend(now.iter().map(|r| r.doc));
+        waiting.push(batch.id);
         let done = d.poll_completions().map_err(|e| format!("not landed: {e:?}"))?;
         take(done, &mut waiting, &mut refused);
     }
-    d.flush().map_err(|e| format!("not flushed: {e:?}"))?;
+    d.finish();
     while !waiting.is_empty() {
         let done = d.poll_completions().map_err(|e| format!("not landed: {e:?}"))?;
         take(done, &mut waiting, &mut refused);
@@ -736,6 +733,18 @@ fn writer(
     let mut catalog = client(config, d, secrets);
     let (loaded, schema) = open(&mut catalog, "d", config, record)?;
     let refused = |why: String| IoError::transient(format!("iceberg table {}: {why}", config.table));
+    // An open record's other keys are a column of the table under the setting's name, or none.
+    let names: Vec<&str> = schema.fields.iter().map(|f| f.name.as_str()).collect();
+    let column = match (record, &config.other_keys) {
+        (DataType::Struct(_, true), OtherKeys::Column(c)) => Some(&**c),
+        _ => None,
+    };
+    let held = (["rest", "extra"].into_iter()).find(|n| names.contains(n));
+    if held != column {
+        return Err(refused(format!(
+            "the table holds {held:?} for the other keys, not {column:?}"
+        )));
+    }
     let committer = IcebergCommitter::new(
         catalog,
         d,
@@ -1045,7 +1054,9 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
     for (_, kind) in &columns {
         reached.push(format!("type {kind}"));
     }
-    let record = record_of(&columns);
+    // Drawn apart, so the seeds reach what they reached before the setting existed.
+    let (open_record, other_keys) = other_keys(&mut Rng::seeded(!seed), reached);
+    let record = record_of(&columns, open_record);
     let leaves = leaves(&columns);
 
     let fake = Arc::new(Mutex::new(Fake::default()));
@@ -1139,7 +1150,16 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
         partition_by.push(term);
     }
 
+    // A short interval commits while batches are still coming, so a table takes more than one commit. By the seed, not
+    // a draw, so the seeds' other draws stay as they were.
+    let file_interval = if seed.is_multiple_of(5) {
+        reached.push("file interval short".into());
+        Duration::from_millis(20)
+    } else {
+        Duration::from_secs(60)
+    };
     let config = IcebergDestinationConfig {
+        other_keys,
         catalog: url.clone(),
         warehouse,
         sign_in,
@@ -1150,7 +1170,7 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
         compression,
         in_flight,
         max_object_bytes,
-        file_interval: Duration::from_secs(60),
+        file_interval,
     };
     let d = DestinationConfig {
         id: crate::core::id::DestId::new(0),
@@ -1193,7 +1213,7 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
             ..config.clone()
         };
         let mut catalog = client(&earlier_config, &d, &secrets);
-        open(&mut catalog, "d", &earlier_config, &record_of(&earlier))
+        open(&mut catalog, "d", &earlier_config, &record_of(&earlier, open_record))
             .map_err(|e| format!("the earlier table: {e:?}"))?;
         // As an engine of format version 3 made it, or upgraded it, its row ids already counted up to somewhere.
         if rng.chance(2) {
@@ -1509,15 +1529,10 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
             if all_unfit {
                 reached.push("batch all unfit".into());
             }
-            let flush = rng.chance(3);
-            if flush {
-                reached.push("flush between".into());
-            }
             batches.push(Batch {
                 id: batch_id,
                 rows,
                 refused,
-                flush,
             });
         }
         plans.push(batches);

@@ -176,8 +176,8 @@
     request go oldest first.
   </p>
   <p>
-    The destination sends requests side by side, as many at once as <code>inFlight</code> starts with
-    and its buffer affords, so nothing orders one request against another. A store that refuses a sample
+    The destination sends requests side by side: <code>inFlight</code> at once to start, and up to 64
+    while its memory holds them. Nothing orders one request against another. A store that refuses a sample
     older than its series' newest takes those only within its out-of-order window.
   </p>
 

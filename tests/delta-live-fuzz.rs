@@ -19,7 +19,6 @@ use crate::harness::fuzz::{self, Coverage, Rng};
 use crate::live;
 use smeltr::io::settings::GzipLevel;
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -33,7 +32,7 @@ use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
     AccessKey, Compression, DeltaDestinationConfig, DestinationKind, S3Access, SecretRef, UnityCatalogTable,
 };
-use smeltr::io::{Destination, Dispatched, OwnedRecord};
+use smeltr::io::{Destination, OwnedRecord};
 use tokio_util::bytes::Bytes;
 
 const BUCKET: &str = "delta-live";
@@ -264,7 +263,6 @@ fn expected_partition(value: Option<&Value>) -> Option<String> {
 #[derive(Clone, Copy, Debug)]
 enum Then {
     Nothing,
-    Flush,
     /// Waits out the file interval, so the commit that ends it is the writer's own.
     WaitInterval,
 }
@@ -458,8 +456,6 @@ fn case(seed: u64, rng: &mut Rng, coverage: &mut Coverage) -> Case {
             }
             let then = if wait_once && w == 0 && b == 0 {
                 Then::WaitInterval
-            } else if size != "big" && rng.chance(3) {
-                Then::Flush
             } else {
                 Then::Nothing
             };
@@ -558,7 +554,6 @@ fn live_generated_tables_hold_every_row_once_in_a_consistent_log() {
             "writers 1",
             "writers 2",
             "then Nothing",
-            "then Flush",
             "then WaitInterval",
             "checkpoint written",
             "multipart upload",
@@ -615,6 +610,7 @@ fn run(s3: &str, seed: u64, case: &Case) -> Seen {
     )]);
     let record = harness::record(&plan);
     let config = DeltaDestinationConfig {
+        other_keys: Default::default(),
         location: if case.unity {
             String::new()
         } else {
@@ -649,7 +645,7 @@ fn run(s3: &str, seed: u64, case: &Case) -> Seen {
         ("client-secret".to_string(), 1, "s3cr3t".to_string()),
     ]);
     let metrics = smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "live");
-    let records = smeltr::io::settings::Records::from([(None, record)]);
+    let records = smeltr::io::settings::Records::from([(smeltr::io::RecordOf::Route(0), record)]);
     let build = || {
         smeltr::io::build_destination(
             &smeltr::io::settings::DestinationConfig {
@@ -770,23 +766,16 @@ fn drive(d: &mut dyn Destination, batches: Vec<(u64, Vec<OwnedRecord>, Then)>, i
         }
     };
     for (batch, rows, then) in batches {
-        let (dispatched, refused) = d.send(batch, Cow::Owned(rows)).expect("delivered");
+        let refused = d.send(batch, &rows).expect("delivered");
         assert!(refused.is_empty(), "{refused:?}");
-        match dispatched {
-            Dispatched::InFlight => {
-                waiting.insert(batch);
-            }
-            Dispatched::Complete => {}
-            Dispatched::NoRoom { .. } => panic!("batch {batch} found no room"),
-        }
+        waiting.insert(batch);
         match then {
             Then::Nothing => {}
-            Then::Flush => d.flush().expect("flushed"),
             Then::WaitInterval => std::thread::sleep(interval + Duration::from_millis(500)),
         }
         take(d, &mut waiting);
     }
-    d.flush().expect("flushed");
+    d.finish();
     harness::wait_for("every batch to reach the destination", REACH_DESTINATION, || {
         take(d, &mut waiting);
         waiting.is_empty().then_some(())

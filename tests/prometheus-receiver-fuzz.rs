@@ -19,6 +19,7 @@ use smeltr::io::receiver::INBOX_BYTES;
 use smeltr::io::settings::{ConnectionLimits, Receiver};
 
 use crate::harness::docker::{Container, Hook, share};
+use crate::harness::fake;
 use crate::harness::fuzz::{self, Coverage, Rng};
 use crate::harness::receiver::{self, Answer, Pki, Presents, Request, Tls, commit};
 
@@ -1185,12 +1186,12 @@ fn every_setting_answers_random_requests_within_the_documented_set() {
             if Instant::now() > deadline {
                 return Err("the sender is still waiting".into());
             }
-            let batch = source.poll_batch(10_000, 1 << 26, Duration::from_millis(10)).unwrap();
+            let batch = fake::poll(source.as_mut(), 10_000, 1 << 26, Duration::from_millis(10)).unwrap();
             records += decoded(&batch);
             commit(&mut source, &batch);
         }
         let answers = sender.join().unwrap();
-        records += decoded(&source.poll_batch(10_000, 1 << 26, Duration::from_millis(10)).unwrap());
+        records += decoded(&fake::poll(source.as_mut(), 10_000, 1 << 26, Duration::from_millis(10)).unwrap());
 
         for (i, (sent, answer)) in sending.iter().zip(&answers).enumerate() {
             let what = format!(
@@ -1498,7 +1499,8 @@ remote_write:
                     let stopping = stop.clone();
                     let drain = std::thread::spawn(move || {
                         while !stopping.load(std::sync::atomic::Ordering::Relaxed) {
-                            let batch = source.poll_batch(10_000, 1 << 26, Duration::from_millis(100)).unwrap();
+                            let batch =
+                                fake::poll(source.as_mut(), 10_000, 1 << 26, Duration::from_millis(100)).unwrap();
                             commit(&mut source, &batch);
                         }
                     });
@@ -1528,7 +1530,7 @@ remote_write:
         let started = Instant::now();
         let deadline = started + Duration::from_secs(60);
         loop {
-            let batch = source.poll_batch(10_000, 1 << 26, Duration::from_millis(200)).unwrap();
+            let batch = fake::poll(source.as_mut(), 10_000, 1 << 26, Duration::from_millis(200)).unwrap();
             let decoded = meta.decode(&batch, None::<&[&str]>, None, None, &mut pool);
             for row in 0..decoded.rows() {
                 let row = decoded.record_object(&meta, row);

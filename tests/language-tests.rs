@@ -787,7 +787,7 @@ cases! {
     r2_as_rounds_halves_away_from_zero: r#"x: f64; Object.assign($, json(_raw)) n = x as i64;"#,
         [r#"{"x": 0.5}"#, r#"{"x": 1.5}"#], Rows(&[(r#"{"x": 0.5, "n": 1}"#, None), (r#"{"x": 1.5, "n": 2}"#, None)]);
     r3_an_f64_out_of_range_refuses_the_row: r#"x: f64; Object.assign($, json(_raw)) n: i64 = x as i64;"#,
-        [r#"{"x": 1e300}"#], Rows(&[(r#"{"x": 1e300}"#, Some(r#"x is 1e300, which could not convert to i64 in n"#))]);
+        [r#"{"x": 1e300}"#], Rows(&[(r#"{"x": 1e300}"#, Some(r#"x is 1e+300, which could not convert to i64 in n"#))]);
     r4_a_string_reads_a_number_then_rounds: r#"s: str; Object.assign($, json(_raw)) n: i64 = s as i64;"#,
         [r#"{"s": "2.5"}"#], Rows(&[(r#"{"s": "2.5", "n": 3}"#, None)]);
     r5_as_rounds_an_f64_product: r#"n: i64; Object.assign($, json(_raw)) f: f64 = n; m: i64 = (f * 1.25) as i64;"#,

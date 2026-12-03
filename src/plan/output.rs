@@ -32,6 +32,29 @@ pub fn run_to_json<'a>(plan: &'a Plan, batch: &mut Batch, ctx: &mut Ctx<'a>) -> 
     out
 }
 
+/// Run `plan`, then encode every row still live, in row order, as `payload`, a format with its own fields, as
+/// transform encodes a row for a destination of that format: its payload, or why the format cannot hold it.
+pub fn run_to_payloads<'a>(
+    plan: &'a Plan,
+    batch: &mut Batch,
+    ctx: &mut Ctx<'a>,
+    payload: &crate::plan::config::Payload,
+) -> Vec<Result<Vec<u8>, String>> {
+    run(plan, batch, ctx);
+    // A record type Avro or CSV cannot write refuses every row.
+    let record = crate::plan::dictionary::record_type(plan, crate::plan::config::DEFAULT_TAG_FIELD);
+    let schemas = crate::io::RowSchemas::of(&record, std::slice::from_ref(payload));
+    let view = RecordView::new(&plan.tree, |slot| batch.peek(slot));
+    let live = batch.peek(plan.live_slot).bool().unwrap();
+    (0..batch.rows())
+        .filter(|&row| live.validity.is_valid(row) && bits::get_row(live.values, row))
+        .map(|row| {
+            (crate::io::encode_fields(payload, view.row_value(row), Some(&schemas), 0))
+                .expect("a format with its own fields")
+        })
+        .collect()
+}
+
 /// One row's fate: its JSON if it survived, and every exception against it. Exceptions are already in final row
 /// numbering, `Unroll` included.
 pub struct PreviewRow {

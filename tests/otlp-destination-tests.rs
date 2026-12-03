@@ -1,7 +1,6 @@
 //! The OTLP destination (`io::otlp::export` over `io::http`) between two of smeltr's own OTLP receivers: what one
 //! receiver takes, carried through a pipeline that keeps its resource and scope, arrives at the other as it was.
 
-use std::borrow::Cow;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
@@ -22,6 +21,7 @@ use smeltr::plan::config::Payload;
 use smeltr::plan::fields::{Signal, SourceMeta};
 
 use crate::harness::destination::send_and_wait;
+use crate::harness::fake;
 use crate::harness::receiver::free_loopback;
 use crate::harness::{Env, code, compile_ok_for};
 
@@ -54,7 +54,7 @@ pub fn receiver(listen: SocketAddr, signal: Signal) -> Box<dyn Source> {
         &registry,
         &subjects,
         &secrets,
-        None,
+        &smeltr::memory_bank::MemoryBank::new(0),
     )
     .expect("opens")
 }
@@ -87,7 +87,7 @@ fn take(source: &mut Box<dyn Source>, signal: Signal, n: usize) -> Vec<SourceRec
             "only {} of {n} records arrived",
             records.len()
         );
-        let batch = source.poll_batch(1000, 1 << 24, Duration::from_millis(100)).unwrap();
+        let batch = fake::poll(source.as_mut(), 1000, 1 << 24, Duration::from_millis(100)).unwrap();
         crate::harness::receiver::commit(source, &batch);
         records.extend(crate::harness::receiver::decoded(&SourceMeta::otlp(signal), &batch));
     }
@@ -107,9 +107,24 @@ fn read(signal: Signal, records: &[SourceRecord]) -> Vec<Value> {
         .collect()
 }
 
-/// The JSON rows a pipeline running [`CARRY`] makes of `records`, as egress hands them to a destination. A batch is
-/// one chunk's records, as a poll ends where what they came under changes.
+/// The rows a pipeline running [`CARRY`] makes of `records`, as egress hands them to an OTLP destination of
+/// `signal`. A batch is one chunk's records, as a poll ends where what they came under changes.
 pub fn carried(signal: Signal, records: &[SourceRecord]) -> Vec<OwnedRecord> {
+    carry(signal, records, |env, plan, columns| {
+        env.run_payloads(plan, columns, &Payload::Otlp { signal })
+    })
+}
+
+/// The JSON documents of the records a pipeline running [`CARRY`] makes of `records`, to compare and to show.
+pub fn documents(signal: Signal, records: &[SourceRecord]) -> Vec<Vec<u8>> {
+    carry(signal, records, |env, plan, columns| env.run(plan, columns))
+}
+
+fn carry<T>(
+    signal: Signal,
+    records: &[SourceRecord],
+    run: impl Fn(&mut Env, &smeltr::plan::compile::Plan, &mut Batch) -> Vec<T>,
+) -> Vec<T> {
     let meta = SourceMeta::otlp(signal);
     let plan = compile_ok_for(meta.clone(), vec![code(0, CARRY)]);
     let mut env = Env::new();
@@ -117,11 +132,7 @@ pub fn carried(signal: Signal, records: &[SourceRecord]) -> Vec<OwnedRecord> {
     for batch in records.chunk_by(|a, b| Arc::ptr_eq(&a.chunk, &b.chunk)) {
         let mut columns = Batch::new(&plan.slot_layout, batch.len(), 0);
         meta.ingest(&mut columns, batch, None, None, Some("in"), &mut env.pool);
-        rows.extend(env.run(&plan, &mut columns).into_iter().map(|value| OwnedRecord {
-            value,
-            payload: Payload::Record,
-            ..OwnedRecord::default()
-        }));
+        rows.extend(run(&mut env, &plan, &mut columns));
         columns.reclaim(&mut env.pool);
     }
     rows
@@ -313,11 +324,7 @@ fn a_row_of_no_resource_lands_and_a_row_otlp_cannot_take_is_refused() {
     let config = destination(to, Signal::Traces, None);
     let agent = agent_config(None, &HeldSecrets::default()).unwrap();
     let transport = http_post::transport_as(&config.http, Encoding::Protobuf.content_type(), &[], &agent);
-    let row = |json: &str| OwnedRecord {
-        value: json.as_bytes().to_vec(),
-        payload: Payload::Record,
-        ..OwnedRecord::default()
-    };
+    let row = |json: &str| crate::harness::encoded(&Payload::Otlp { signal: Signal::Traces }, json);
     let rows = vec![
         row(&format!(
             r#"{{"traceId":"{TRACE}","spanId":"{SPAN}","name":"bare","other":1}}"#
@@ -326,8 +333,8 @@ fn a_row_of_no_resource_lands_and_a_row_otlp_cannot_take_is_refused() {
         row(&format!(r#"{{"traceId":"{TRACE}","spanId":"short"}}"#)),
     ];
     let delivered = std::thread::spawn(move || {
-        let mut d = HttpDestinationBuilder::new(Otlp::new(&config)).with_senders(vec![transport], 1);
-        d.send(0, Cow::Owned(rows)).map(|(_, refused)| refused)
+        let d = HttpDestinationBuilder::new(Otlp::new(&config)).with_senders(vec![transport], 1);
+        d.send(0, &rows)
     });
     let arrived = read(Signal::Traces, &take(&mut second, Signal::Traces, 1));
     let refused = delivered.join().unwrap().expect("delivers");

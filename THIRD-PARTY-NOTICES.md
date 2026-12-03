@@ -1548,7 +1548,7 @@ requirements of the license of GCC.
 
 ## Rust crates
 
-- Apache License 2.0 (393)
+- Apache License 2.0 (392)
 - MIT License (94)
 - Unicode License v3 (21)
 - BSD 3-Clause "New" or "Revised" License (15)
@@ -1556,6 +1556,7 @@ requirements of the license of GCC.
 - BSD Zero Clause License (2)
 - Community Data License Agreement Permissive 2.0 (2)
 - zlib License (2)
+- BSD 2-Clause "Simplified" License (1)
 - Mozilla Public License 2.0 (1)
 - OpenSSL License (1)
 
@@ -4002,7 +4003,7 @@ Used by:
 - [email-encoding 0.4.3](https://github.com/lettre/email-encoding)
 - [instant-acme 0.8.5](https://github.com/djc/instant-acme)
 - [rustls-platform-verifier 0.7.1](https://github.com/rustls/rustls-platform-verifier)
-- [ureq 3.5.1](https://github.com/algesten/ureq)
+- [ureq 3.5.2](https://github.com/algesten/ureq)
 
 ```
                                  Apache License
@@ -4853,7 +4854,7 @@ Used by:
 
 Used by:
 
-- [crc32fast 1.5.4](https://github.com/srijs/rust-crc32fast)
+- [crc32fast 1.5.5](https://github.com/srijs/rust-crc32fast)
 - [fallible-iterator 0.2.0](https://github.com/sfackler/rust-fallible-iterator)
 - [fallible-iterator 0.3.0](https://github.com/sfackler/rust-fallible-iterator)
 - [fallible-streaming-iterator 0.1.9](https://github.com/sfackler/fallible-streaming-iterator)
@@ -7406,7 +7407,7 @@ limitations under the License.
 
 Used by:
 
-- [rustls-pki-types 1.15.1](https://github.com/rustls/pki-types)
+- [rustls-pki-types 1.16.0](https://github.com/rustls/pki-types)
 
 ```
                               Apache License
@@ -8042,7 +8043,7 @@ limitations under the License.
 Used by:
 
 - [core_detect 1.0.0](https://github.com/thomcc/core_detect)
-- [rsa 0.10.0-rc.18](https://github.com/RustCrypto/RSA)
+- [rsa 0.10.0](https://github.com/RustCrypto/RSA)
 
 ```
                               Apache License
@@ -8253,7 +8254,7 @@ limitations under the License.
 Used by:
 
 - [ahash 0.8.12](https://github.com/tkaitchuck/ahash)
-- [arc-swap 1.9.4](https://github.com/vorner/arc-swap)
+- [arc-swap 1.9.5](https://github.com/vorner/arc-swap)
 - [arrayvec 0.7.8](https://github.com/bluss/arrayvec)
 - [asn1-rs-derive 0.6.0](https://github.com/rusticata/asn1-rs.git)
 - [asn1-rs 0.7.2](https://github.com/rusticata/asn1-rs.git)
@@ -8279,7 +8280,7 @@ Used by:
 - [displaydoc 0.2.7](https://github.com/yaahc/displaydoc)
 - [either 1.19.0](https://github.com/rayon-rs/either)
 - [equivalent 1.0.3](https://github.com/indexmap-rs/equivalent)
-- [errno 0.3.14](https://github.com/lambda-fairy/rust-errno)
+- [errno 0.3.15](https://github.com/lambda-fairy/rust-errno)
 - [fastrand 2.5.0](https://github.com/smol-rs/fastrand)
 - [filetime 0.2.29](https://github.com/alexcrichton/filetime)
 - [flate2 1.1.11](https://github.com/rust-lang/flate2-rs)
@@ -8300,7 +8301,6 @@ Used by:
 - [idna_adapter 1.2.2](https://github.com/hsivonen/idna_adapter)
 - [indexmap 2.14.2](https://github.com/indexmap-rs/indexmap)
 - [ipconfig 0.3.4](https://github.com/liranringel/ipconfig)
-- [itertools 0.13.0](https://github.com/rust-itertools/itertools)
 - [itertools 0.15.0](https://github.com/rust-itertools/itertools)
 - [lazy_static 1.5.1](https://github.com/rust-lang-nursery/lazy-static.rs)
 - [libz-sys 1.1.33](https://github.com/rust-lang/libz-sys)
@@ -8323,8 +8323,8 @@ Used by:
 - [percent-encoding 2.3.2](https://github.com/servo/rust-url/)
 - [postgres-protocol 0.6.12](https://github.com/rust-postgres/rust-postgres)
 - [postgres-types 0.2.14](https://github.com/rust-postgres/rust-postgres)
-- [prost-derive 0.14.4](https://github.com/tokio-rs/prost)
-- [prost 0.14.4](https://github.com/tokio-rs/prost)
+- [prost-derive 0.14.6](https://github.com/tokio-rs/prost)
+- [prost 0.14.6](https://github.com/tokio-rs/prost)
 - [psl-types 2.0.11](https://github.com/addr-rs/psl-types)
 - [regex-automata 0.4.18](https://github.com/rust-lang/regex)
 - [regex-lite 0.1.9](https://github.com/rust-lang/regex)
@@ -9418,7 +9418,7 @@ Used by:
 - [cbc 0.2.1](https://github.com/RustCrypto/block-modes)
 - [chacha20 0.10.2](https://github.com/RustCrypto/stream-ciphers)
 - [cipher 0.5.2](https://github.com/RustCrypto/traits)
-- [const-oid 0.10.2](https://github.com/RustCrypto/formats)
+- [const-oid 0.10.3](https://github.com/RustCrypto/formats)
 - [cpubits 0.1.1](https://github.com/RustCrypto/utils)
 - [cpufeatures 0.2.17](https://github.com/RustCrypto/utils)
 - [cpufeatures 0.3.1](https://github.com/RustCrypto/utils)
@@ -9446,7 +9446,7 @@ Used by:
 - [pbkdf2 0.13.0](https://github.com/RustCrypto/password-hashes)
 - [pem-rfc7468 1.0.0](https://github.com/RustCrypto/formats)
 - [phc 0.6.1](https://github.com/RustCrypto/formats)
-- [pkcs1 0.8.0-rc.4](https://github.com/RustCrypto/formats)
+- [pkcs1 0.8.0](https://github.com/RustCrypto/formats)
 - [pkcs5 0.8.1](https://github.com/RustCrypto/formats)
 - [pkcs8 0.11.0](https://github.com/RustCrypto/formats)
 - [poly1305 0.9.1](https://github.com/RustCrypto/universal-hashes)
@@ -9468,7 +9468,7 @@ Used by:
 - [sponge-cursor 0.1.0](https://github.com/RustCrypto/utils)
 - [ssh-cipher 0.3.0](https://github.com/RustCrypto/SSH)
 - [ssh-encoding 0.3.0](https://github.com/RustCrypto/SSH)
-- [ssh-key 0.7.0-rc.11](https://github.com/RustCrypto/SSH)
+- [ssh-key 0.7.0-rc.12](https://github.com/RustCrypto/SSH)
 - [universal-hash 0.6.1](https://github.com/RustCrypto/traits)
 - [wnaf 0.14.1](https://github.com/RustCrypto/elliptic-curves)
 
@@ -11626,13 +11626,13 @@ Used by:
 - [prettyplease 0.3.0](https://github.com/dtolnay/prettyplease)
 - [proc-macro2-diagnostics 0.10.1](https://github.com/SergioBenitez/proc-macro2-diagnostics)
 - [proc-macro2 1.0.107](https://github.com/dtolnay/proc-macro2)
-- [psl 2.1.249](https://github.com/addr-rs/psl)
+- [psl 2.1.255](https://github.com/addr-rs/psl)
 - [quote 1.0.47](https://github.com/dtolnay/quote)
-- [rand 0.10.3](https://github.com/rust-random/rand)
+- [rand 0.10.4](https://github.com/rust-random/rand)
 - [rcgen 0.14.10](https://github.com/rustls/rcgen)
 - [russh-cryptovec 0.62.0](https://github.com/warp-tech/russh)
 - [russh-util 0.52.0](https://github.com/warp-tech/russh)
-- [russh 0.65.1](https://github.com/warp-tech/russh)
+- [russh 0.65.2](https://github.com/warp-tech/russh)
 - [rustversion 1.0.23](https://github.com/dtolnay/rustversion)
 - [ryu 1.0.23](https://github.com/dtolnay/ryu)
 - [sasl2-sys 0.1.22+2.1.28](https://github.com/MaterializeInc/rust-sasl)
@@ -12189,6 +12189,45 @@ limitations under the License.
 
 ```
 
+### BSD 2-Clause "Simplified" License
+
+Used by:
+
+- [zstd-sys 2.1.3+zstd.1.5.7](https://github.com/gyscos/zstd-rs)
+
+```
+The decoders for legacy formats, in zstd/lib/legacy/, include code under the
+2-clause BSD license:
+
+BSD 2-Clause License
+
+Copyright (C) 2013-2016, Yann Collet.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+    * Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+    * Redistributions in binary form must reproduce the above
+copyright notice, this list of conditions and the following disclaimer
+in the documentation and/or other materials provided with the
+distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+```
+
 ### BSD 3-Clause "New" or "Revised" License
 
 Used by:
@@ -12699,9 +12738,9 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 Used by:
 
-- [zstd-safe 8.2.0](https://github.com/gyscos/zstd-rs)
-- [zstd-sys 2.1.2+zstd.1.5.7](https://github.com/gyscos/zstd-rs)
-- [zstd 0.14.3](https://github.com/gyscos/zstd-rs)
+- [zstd-safe 8.3.0](https://github.com/gyscos/zstd-rs)
+- [zstd-sys 2.1.3+zstd.1.5.7](https://github.com/gyscos/zstd-rs)
+- [zstd 0.14.4](https://github.com/gyscos/zstd-rs)
 
 ```
 BSD 3-Clause License
@@ -12739,7 +12778,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 Used by:
 
-- [zstd-sys 2.1.2+zstd.1.5.7](https://github.com/gyscos/zstd-rs)
+- [zstd-sys 2.1.3+zstd.1.5.7](https://github.com/gyscos/zstd-rs)
 
 ```
 BSD License
@@ -12818,11 +12857,12 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 Used by:
 
-- [curve25519-dalek 5.0.0](https://github.com/dalek-cryptography/curve25519-dalek/tree/main/curve25519-dalek)
+- [curve25519-dalek 5.1.0](https://github.com/dalek-cryptography/curve25519-dalek/tree/main/curve25519-dalek)
 
 ```
 Copyright (c) 2016-2021 isis agora lovecruft. All rights reserved.
 Copyright (c) 2016-2021 Henry de Valence. All rights reserved.
+Copyright (c) 2025-2026 The Beneficial AI Foundation. All rights reserved.
 
 Redistribution and use in source and binary forms, with or without
 modification, are permitted provided that the following conditions are
@@ -12968,7 +13008,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 Used by:
 
-- [zstd-sys 2.1.2+zstd.1.5.7](https://github.com/gyscos/zstd-rs)
+- [zstd-sys 2.1.3+zstd.1.5.7](https://github.com/gyscos/zstd-rs)
 
 ```
 The auto-generated bindings are under the 3-clause BSD license:
@@ -13010,8 +13050,8 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 Used by:
 
-- [webpki-root-certs 1.0.11](https://github.com/rustls/webpki-roots)
-- [webpki-roots 1.0.11](https://github.com/rustls/webpki-roots)
+- [webpki-root-certs 1.0.12](https://github.com/rustls/webpki-roots)
+- [webpki-roots 1.0.12](https://github.com/rustls/webpki-roots)
 
 ```
 # Community Data License Agreement - Permissive - Version 2.0
@@ -13432,7 +13472,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 
 Used by:
 
-- [rustls-webpki 0.103.16](https://github.com/rustls/webpki)
+- [rustls-webpki 0.103.17](https://github.com/rustls/webpki)
 
 ```
 Except as otherwise noted, this project is licensed under the following
@@ -14588,7 +14628,7 @@ THE SOFTWARE.
 
 Used by:
 
-- [mio 1.2.4](https://github.com/tokio-rs/mio)
+- [mio 1.2.5](https://github.com/tokio-rs/mio)
 
 ```
 Copyright (c) 2014 Carl Lerche and other MIO contributors
@@ -15324,7 +15364,7 @@ SOFTWARE.
 
 Used by:
 
-- [rdkafka-sys 4.11.0+2.16.0](https://github.com/fede1024/rust-rdkafka)
+- [rdkafka-sys 4.11.1+2.16.0](https://github.com/fede1024/rust-rdkafka)
 
 ```
 For cJSON.c and cJSON.h:
@@ -15949,7 +15989,7 @@ SOFTWARE.
 Used by:
 
 - [tracing-core 0.1.36](https://github.com/tokio-rs/tracing)
-- [zip 9.5.0](https://github.com/zip-rs/zip2)
+- [zip 9.6.0](https://github.com/zip-rs/zip2)
 
 ```
 The MIT License (MIT)
@@ -16013,10 +16053,10 @@ Used by:
 
 - [aho-corasick 1.1.5](https://github.com/BurntSushi/aho-corasick)
 - [byteorder 1.5.0](https://github.com/BurntSushi/byteorder)
-- [jiff-core 0.1.4](https://github.com/BurntSushi/jiff)
+- [jiff-core 0.1.8](https://github.com/BurntSushi/jiff)
 - [jiff-tzdb-platform 0.1.3](https://github.com/BurntSushi/jiff)
-- [jiff-tzdb 0.1.9](https://github.com/BurntSushi/jiff)
-- [jiff 0.2.41](https://github.com/BurntSushi/jiff)
+- [jiff-tzdb 0.1.10](https://github.com/BurntSushi/jiff)
+- [jiff 0.2.46](https://github.com/BurntSushi/jiff)
 - [memchr 2.8.3](https://github.com/BurntSushi/memchr)
 - [walkdir 2.5.0](https://github.com/BurntSushi/walkdir)
 
@@ -16270,7 +16310,7 @@ SOFTWARE.
 
 Used by:
 
-- [lz4_flex 0.14.0](https://github.com/pseitz/lz4_flex)
+- [lz4_flex 0.14.2](https://github.com/pseitz/lz4_flex)
 
 ```
 The MIT License (MIT)
@@ -16399,7 +16439,7 @@ THE SOFTWARE.
 
 Used by:
 
-- [rdkafka-sys 4.11.0+2.16.0](https://github.com/fede1024/rust-rdkafka)
+- [rdkafka-sys 4.11.1+2.16.0](https://github.com/fede1024/rust-rdkafka)
 
 ```
 The following license applies to the files rdcrc32.c and rdcrc32.h which
@@ -16432,7 +16472,7 @@ THE SOFTWARE.
 
 Used by:
 
-- [rdkafka-sys 4.11.0+2.16.0](https://github.com/fede1024/rust-rdkafka)
+- [rdkafka-sys 4.11.1+2.16.0](https://github.com/fede1024/rust-rdkafka)
 
 ```
 This license covers src/rdhdrhistogram.c which is a C port of
@@ -16469,7 +16509,7 @@ THE SOFTWARE
 
 Used by:
 
-- [rdkafka-sys 4.11.0+2.16.0](https://github.com/fede1024/rust-rdkafka)
+- [rdkafka-sys 4.11.1+2.16.0](https://github.com/fede1024/rust-rdkafka)
 
 ```
 parts of src/rdmurmur2.c: git@github.com:abrandoned/murmur2.git

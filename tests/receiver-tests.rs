@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use crate::live;
 
-use crate::harness::receiver::{decoded, free_loopback, poll_decoded, poll_until, undecoded};
+use crate::harness::fake;
+use crate::harness::receiver::commit;
+use crate::harness::receiver::{HELD_PORTS, decoded, free_loopback, poll_decoded, poll_until, port_lock, undecoded};
 use crate::harness::{wait_for, wait_until};
 use smeltr::heartbeat::pasted_from;
 use smeltr::io::framing::Framing;
@@ -17,7 +19,7 @@ use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
     HecReceiverConfig, HttpReceiverConfig, Receiver, ReceiverConfig, SecretRef, SourceConfig, SourceKind, Tls,
 };
-use smeltr::io::{CommitMap, Source, SourceRecord, TopicPartition, build_source};
+use smeltr::io::{Source, build_source};
 use smeltr::plan::fields::Signal;
 
 /// How long a test waits for what it expects.
@@ -25,6 +27,9 @@ const WITHIN: Duration = Duration::from_secs(5);
 
 /// Long enough for a receiver that answers on receipt to have answered.
 const ANSWERED: Duration = Duration::from_millis(200);
+
+/// Long enough for a reset on loopback to have reached the sender.
+const RESET_ARRIVED: Duration = Duration::from_millis(200);
 
 /// Long enough for a collector to send an export again when it was refused or never answered: it does so after five
 /// seconds.
@@ -52,7 +57,14 @@ fn open_under(config: ReceiverConfig, tls: Option<Tls>, secrets: &HeldSecrets) -
         tls,
         ..crate::harness::source(SourceKind::Receiver(config))
     };
-    build_source(&source, &registry, &subjects, secrets, None).expect("opens")
+    build_source(
+        &source,
+        &registry,
+        &subjects,
+        secrets,
+        &smeltr::memory_bank::MemoryBank::new(0),
+    )
+    .expect("opens")
 }
 
 fn receiver(listen: SocketAddr, framing: Framing) -> Box<dyn Source> {
@@ -113,16 +125,6 @@ fn request(mut stream: impl Read + Write, method: &str, path: &str, headers: &st
 
 fn send(at: SocketAddr, path: &str, token: Option<&str>, body: &[u8]) -> (u16, String) {
     exchange(TcpStream::connect(at).unwrap(), "POST", path, token, body)
-}
-
-fn commit(source: &mut Box<dyn Source>, records: &[SourceRecord]) {
-    let mut done = CommitMap::new();
-    for r in records {
-        let at = TopicPartition::new(r.topic.clone(), r.partition);
-        let o = done.entry(at).or_insert(r.offset);
-        *o = (*o).max(r.offset);
-    }
-    source.commit(&done).unwrap();
 }
 
 /// The sender hears nothing until every record of its request is committed, and then 200.
@@ -189,8 +191,7 @@ fn a_request_without_a_listed_token_is_refused_and_nothing_is_taken() {
     assert_eq!(send(at, "/ingest", None, b"{}").0, 401);
     assert_eq!(send(at, "/ingest", Some("wrong"), b"{}").0, 401);
     assert!(
-        source
-            .poll_batch(100, 1 << 20, Duration::from_millis(100))
+        fake::poll(source.as_mut(), 100, 1 << 20, Duration::from_millis(100))
             .unwrap()
             .is_empty()
     );
@@ -225,8 +226,7 @@ fn a_body_past_its_limit_is_refused_whole() {
         "past maxRequestBytes"
     );
     assert!(
-        source
-            .poll_batch(100, 1 << 20, Duration::from_millis(100))
+        fake::poll(source.as_mut(), 100, 1 << 20, Duration::from_millis(100))
             .unwrap()
             .is_empty()
     );
@@ -546,8 +546,7 @@ fn a_hec_receiver_refuses_in_hecs_codes() {
         (200, serde_json::json!({"text": "HEC is healthy", "code": 17}))
     );
     assert!(
-        source
-            .poll_batch(10, 1 << 20, Duration::from_millis(100))
+        fake::poll(source.as_mut(), 10, 1 << 20, Duration::from_millis(100))
             .unwrap()
             .is_empty(),
         "no refused request reached the inbox"
@@ -843,8 +842,7 @@ fn an_otlp_receiver_refuses_before_anything_is_taken() {
     let (status, answer) = send("Authorization: Bearer s3cret\r\nContent-Type: text/plain\r\n", export);
     assert_eq!(status, 415, "{answer}");
     assert!(
-        source
-            .poll_batch(100, 1 << 20, Duration::from_millis(200))
+        fake::poll(source.as_mut(), 100, 1 << 20, Duration::from_millis(200))
             .unwrap()
             .is_empty()
     );
@@ -1045,11 +1043,32 @@ fn a_grpc_receiver_refuses_in_grpcs_codes() {
     let answer = grpc(at, &[GRPC[0], ("content-type", "application/x-protobuf")], message);
     assert_eq!(answer.status, 415);
     assert!(
-        source
-            .poll_batch(100, 1 << 20, Duration::from_millis(200))
+        fake::poll(source.as_mut(), 100, 1 << 20, Duration::from_millis(200))
             .unwrap()
             .is_empty()
     );
+}
+
+/// A request refused before its body is read is answered, and its connection ends cleanly once the sender has sent
+/// the body: a close with the body unread would reset it, and a reset discards the answer on Windows.
+#[test]
+fn a_request_refused_unread_ends_without_a_reset() {
+    let at = free_loopback();
+    let _logs = otlp_receiver(at);
+    let mut exporter = TcpStream::connect(at).unwrap();
+    write!(
+        exporter,
+        "POST /v1/metrics HTTP/1.1\r\nHost: receiver\r\n{OTLP_JSON}Content-Length: 2\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut answer = Vec::new();
+    exporter.read_to_end(&mut answer).unwrap();
+    assert!(String::from_utf8_lossy(&answer).starts_with("HTTP/1.1 404"));
+
+    exporter.write_all(b"{}").unwrap();
+    exporter.shutdown(std::net::Shutdown::Write).unwrap();
+    std::thread::sleep(RESET_ARRIVED);
+    assert_eq!(exporter.read(&mut [0; 16]).map_err(|e| e.kind()), Ok(0));
 }
 
 /// An exporter sends every signal to one port. The receiver of each signal there takes its own exports, as its own
@@ -1080,8 +1099,7 @@ fn otlp_receivers_of_each_signal_share_a_port() {
     commit(&mut logs, &records);
     assert_eq!(sent.join().unwrap().0, 200);
     assert!(
-        traces
-            .poll_batch(100, 1 << 20, Duration::from_millis(200))
+        fake::poll(traces.as_mut(), 100, 1 << 20, Duration::from_millis(200))
             .unwrap()
             .is_empty(),
         "a log record reaches only the receiver of logs"
@@ -1180,7 +1198,7 @@ service:
     let meta = smeltr::plan::fields::SourceMeta::OTLP_LOGS;
     for (wire, source) in [("gRPC", &mut over_grpc), ("HTTP", &mut over_http)] {
         let records = wait_for(&format!("a record over {wire}"), Duration::from_secs(60), || {
-            let records = source.poll_batch(100, 1 << 20, Duration::from_millis(200)).unwrap();
+            let records = fake::poll(source.as_mut(), 100, 1 << 20, Duration::from_millis(200)).unwrap();
             (!records.is_empty()).then_some(records)
         })
         .unwrap_or_else(|late| panic!("{late}"));
@@ -1195,7 +1213,7 @@ service:
     // An export the collector heard refused, or never heard answered, it sends again after five seconds.
     std::thread::sleep(COLLECTOR_RESENT);
     for (wire, source) in [("gRPC", &mut over_grpc), ("HTTP", &mut over_http)] {
-        let again = source.poll_batch(100, 1 << 20, Duration::from_millis(200)).unwrap();
+        let again = fake::poll(source.as_mut(), 100, 1 << 20, Duration::from_millis(200)).unwrap();
         assert!(again.is_empty(), "the collector sent its export over {wire} again");
     }
     let logs = std::process::Command::new("docker")
@@ -1245,7 +1263,7 @@ fn an_opentelemetry_sdk_exports_every_signal_over_grpc_and_http() {
                 &format!("telemetrygen to finish sending {what}"),
                 Duration::from_secs(60),
                 || {
-                    let taken = source.poll_batch(100, 1 << 20, Duration::from_millis(200)).unwrap();
+                    let taken = fake::poll(source.as_mut(), 100, 1 << 20, Duration::from_millis(200)).unwrap();
                     commit(source, &taken);
                     records.extend(decoded(&meta, &taken));
                     sent.try_wait().unwrap()
@@ -1564,8 +1582,7 @@ fn a_prometheus_receiver_refuses_before_anything_is_taken() {
     assert_eq!(send(gzip, &body).0, 415);
     assert_eq!(send(REMOTE_WRITE, b"\xff\xff\xff\xff").0, 400);
     assert!(
-        source
-            .poll_batch(100, 1 << 20, Duration::from_millis(200))
+        fake::poll(source.as_mut(), 100, 1 << 20, Duration::from_millis(200))
             .unwrap()
             .is_empty()
     );
@@ -1977,8 +1994,7 @@ fn remote_write_exemplars_are_shaped_as_otlp_exemplars_on_a_series_last_record()
     commit(&mut source, &records);
     assert_eq!(sent.join().unwrap().0, 202);
     assert!(
-        source
-            .poll_batch(100, 1 << 20, Duration::from_millis(200))
+        fake::poll(source.as_mut(), 100, 1 << 20, Duration::from_millis(200))
             .unwrap()
             .is_empty()
     );
@@ -2034,8 +2050,7 @@ fn remote_write_metadata_is_a_record_of_each_metric_family() {
     commit(&mut source, &records);
     assert_eq!(sent.join().unwrap().0, 202);
     assert!(
-        source
-            .poll_batch(100, 1 << 20, Duration::from_millis(200))
+        fake::poll(source.as_mut(), 100, 1 << 20, Duration::from_millis(200))
             .unwrap()
             .is_empty()
     );
@@ -2187,8 +2202,7 @@ fn a_histogram_that_does_not_add_up_or_does_not_fit_does_not_decode() {
     assert_eq!(status, 413, "{answer}");
     assert!(answer.contains("decodes within"), "{answer}");
     assert!(
-        source
-            .poll_batch(100, 1 << 20, Duration::from_millis(200))
+        fake::poll(source.as_mut(), 100, 1 << 20, Duration::from_millis(200))
             .unwrap()
             .is_empty()
     );
@@ -2280,7 +2294,7 @@ remote_write:
 
     let meta = smeltr::plan::fields::SourceMeta::prometheus_receiver();
     let up = wait_for("an `up` sample", Duration::from_secs(60), || {
-        let records = source.poll_batch(1000, 16 << 20, Duration::from_millis(200)).unwrap();
+        let records = fake::poll(source.as_mut(), 1000, 16 << 20, Duration::from_millis(200)).unwrap();
         let rows: Vec<_> = decoded(&meta, &records).iter().map(|r| meta.record_object(r)).collect();
         commit(&mut source, &records);
         rows.into_iter().find(|r| r["name"] == "up")
@@ -2492,8 +2506,7 @@ fn an_elastic_receiver_refuses_in_elasticsearchs_words() {
     let (status, named, _) = elastic(at, "PUT", "/_index_template/filebeat", "", b"{}");
     assert_eq!((status, named), (401, true), "any path asks for a token");
     assert!(
-        source
-            .poll_batch(100, 1 << 20, Duration::from_millis(200))
+        fake::poll(source.as_mut(), 100, 1 << 20, Duration::from_millis(200))
             .unwrap()
             .is_empty()
     );
@@ -2532,7 +2545,7 @@ fn shipper(name: &str, image: &str, dir: &std::path::Path, args: &[&str]) -> Con
 fn shipped(source: &mut Box<dyn Source>, shipper: &Container, field: &str, line: &str) -> serde_json::Value {
     let meta = smeltr::plan::fields::SourceMeta::ELASTIC_RECEIVER;
     wait_for(&format!("a document holding {line:?}"), Duration::from_secs(90), || {
-        let records = source.poll_batch(100, 1 << 20, Duration::from_millis(200)).unwrap();
+        let records = fake::poll(source.as_mut(), 100, 1 << 20, Duration::from_millis(200)).unwrap();
         commit(source, &records);
         records
             .iter()
@@ -2667,8 +2680,7 @@ fn a_bulk_request_too_large_to_answer_is_refused() {
         "{refused}"
     );
     assert!(
-        source
-            .poll_batch(100, 1 << 20, Duration::from_millis(200))
+        fake::poll(source.as_mut(), 100, 1 << 20, Duration::from_millis(200))
             .unwrap()
             .is_empty()
     );
@@ -2723,4 +2735,28 @@ fn a_requests_records_are_counted_polled_as_unmatched_counts_them() {
     );
     assert_eq!(counted("smeltr_rows_polled_total"), 3, "one request, three records");
     assert_eq!(sent.join().unwrap(), 202);
+}
+
+/// A port a test picks stays locked to its process, so a test in another process cannot pick it before it is bound.
+#[test]
+fn a_picked_port_is_locked_against_other_test_processes() {
+    let port = free_loopback().port();
+    let other = std::fs::File::open(port_lock(port)).expect("the port's lock file");
+    assert!(other.try_lock().is_err(), "port {port} is not locked");
+}
+
+/// A process keeps only its latest ports locked, so a long fuzzer neither runs out of files nor of ports.
+#[test]
+fn a_process_lets_go_of_its_oldest_port_once_it_holds_enough() {
+    let first = free_loopback().port();
+    let latest: Vec<u16> = (0..HELD_PORTS).map(|_| free_loopback().port()).collect();
+    let lock = |port: u16| {
+        std::fs::File::open(port_lock(port))
+            .expect("the port's lock file")
+            .try_lock()
+    };
+    assert!(lock(first).is_ok(), "port {first} is still locked");
+    for port in latest {
+        assert!(lock(port).is_err(), "port {port} is not locked");
+    }
 }

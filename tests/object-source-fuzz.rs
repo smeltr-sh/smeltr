@@ -25,16 +25,19 @@ use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 use serde_json::{Map, Value, json};
 use smeltr::config_file::load_str;
 use smeltr::format::encoding::Encoding;
+use smeltr::io::PAYLOAD_RESERVE;
 use smeltr::io::framing::Framing;
 use smeltr::io::framing::{ByteOrder, Counts, LengthPrefix};
 use smeltr::io::line_breaker::LineBreaker;
-use smeltr::io::object_source::{MAX_RECORD_BYTES, Message, ObjectRef, ObjectSource, Queue};
+use smeltr::io::object_source::{Message, ObjectRef, ObjectSource, Queue};
 use smeltr::io::settings::{
     AfterCommit, ListPlace, ListStart, ObjectQueue, ObjectSourceConfig, SecretRef, SourceConfig, SourceKind,
 };
-use smeltr::io::{CommitMap, IoError, Source, SourceRecord, TopicPartition};
+use smeltr::io::{BatchId, IoError, Source, SourceRecord};
+use smeltr::memory_bank::MemoryBank;
 
 use crate::harness::destination::{self, loads};
+use crate::harness::fake::{self, Batches};
 use crate::harness::fuzz::{self, Coverage, Rng};
 use crate::live;
 use crate::store_access::{
@@ -1459,10 +1462,8 @@ impl Reading {
         }
     }
 
-    fn poll(&self, source: &mut dyn Source) -> Result<Vec<SourceRecord>, String> {
-        source
-            .poll_batch(self.max_rows, self.max_bytes, self.pace.poll)
-            .map_err(|e| format!("poll: {e:?}"))
+    fn poll(&self, source: &mut dyn Source) -> Result<Batches, String> {
+        fake::poll(source, self.max_rows, self.max_bytes, self.pace.poll).map_err(|e| format!("poll: {e:?}"))
     }
 
     /// One poll, which must read nothing: everything there was is read.
@@ -1473,37 +1474,32 @@ impl Reading {
         }
     }
 
-    /// Polls `source` until `want` records came, committing as drawn, and answers them.
+    /// Polls `source` until `want` records came, marking each batch done as it is read or, as drawn, every batch at
+    /// the end, newest first, and answers them.
     fn read(&self, source: &mut dyn Source, want: usize) -> Result<Vec<SourceRecord>, String> {
         let until = Instant::now() + self.pace.patience;
-        let mut records = Vec::new();
-        while records.len() < want {
+        let mut read = Batches::default();
+        while read.len() < want {
             if Instant::now() > until {
-                return Err(format!("only {} of {want} records came", records.len()));
+                return Err(format!("only {} of {want} records came", read.len()));
             }
             let batch = self.poll(source)?;
             if self.as_read {
-                commit(source, &batch)?;
+                commit(source, &batch.ids)?;
             }
-            records.extend(batch);
+            read.extend(batch);
         }
         if !self.as_read {
-            commit(source, &records)?;
+            read.ids.reverse();
+            commit(source, &read.ids)?;
         }
-        Ok(records)
+        Ok(read.records)
     }
 }
 
-/// The watermark the reader would commit for `records`.
-fn commit(source: &mut dyn Source, records: &[SourceRecord]) -> Result<(), String> {
-    let mut offsets = CommitMap::new();
-    for r in records {
-        let at = offsets
-            .entry(TopicPartition::new(r.topic.clone(), r.partition))
-            .or_insert(r.offset);
-        *at = (*at).max(r.offset);
-    }
-    source.commit(&offsets).map_err(|e| format!("commit: {e:?}"))
+/// Marks `done` done, as the reader does once they are delivered.
+fn commit(source: &mut dyn Source, done: &[BatchId]) -> Result<(), String> {
+    source.commit(done).map_err(|e| format!("commit: {e:?}"))
 }
 
 /// Checks `records` are `objects`' records, each object's in order under its own topic and offsets, and nothing more.
@@ -1973,7 +1969,12 @@ fn offline_seed(seed: u64, reached: &mut Reached, runtime: &Arc<tokio::runtime::
 
     let (secrets, unheld) = held(&draw.source);
     match (
-        smeltr::io::object_source::open(c, config.tls.as_ref(), &secrets),
+        smeltr::io::object_source::open(
+            c,
+            config.tls.as_ref(),
+            &secrets,
+            &smeltr::memory_bank::MemoryBank::new(0),
+        ),
         unheld,
     ) {
         (Ok(_), false) => {}
@@ -2035,7 +2036,8 @@ fn offline_seed(seed: u64, reached: &mut Reached, runtime: &Arc<tokio::runtime::
                 runtime.clone(),
                 framing,
                 visibility,
-                MAX_RECORD_BYTES,
+                &MemoryBank::new(0),
+                PAYLOAD_RESERVE,
             )
             .map_err(|e| format!("no source: {e:?}"))?;
             Ok(Box::new(reading(source, avro.as_ref())) as Box<dyn Source>)
@@ -2063,7 +2065,8 @@ fn in_memory(
         runtime.clone(),
         c.framing.clone(),
         c.visibility,
-        MAX_RECORD_BYTES,
+        &MemoryBank::new(0),
+        PAYLOAD_RESERVE,
     )
     .map_err(|e| format!("no source: {e:?}"))?;
     Ok(Box::new(reading(source, c.avro.as_ref())))
@@ -2122,8 +2125,13 @@ fn live_fuzz(
         let (secrets, _) = held(&draw.source);
         let stores = live_stores(c, &secrets, &runtime, &made.buckets).map_err(|e| format!("{e:?}\n{json}"))?;
         let open = || {
-            smeltr::io::object_source::open(c, config.tls.as_ref(), &secrets)
-                .map_err(|e| format!("does not build: {e:?}"))
+            smeltr::io::object_source::open(
+                c,
+                config.tls.as_ref(),
+                &secrets,
+                &smeltr::memory_bank::MemoryBank::new(0),
+            )
+            .map_err(|e| format!("does not build: {e:?}"))
         };
         let backend = Backend {
             stores,

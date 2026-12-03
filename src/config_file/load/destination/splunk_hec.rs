@@ -146,7 +146,7 @@ impl DestinationSpec for SplunkHecDestinationDto {
             compression,
             in_flight,
             max_request_bytes,
-            buffer_bytes,
+            buffer_bytes: _,
             stall_after_secs: _,
         } = self;
         DestinationKind::SplunkHec(SplunkHecDestinationConfig {
@@ -166,7 +166,7 @@ impl DestinationSpec for SplunkHecDestinationDto {
                 AcknowledgementDto::Receipt => Acknowledgement::Receipt,
             },
             gzip: compression.gzip(),
-            in_flight: in_flight.start(affords(*buffer_bytes, max_request_bytes.0)),
+            in_flight: in_flight.0,
             max_request_bytes: max_request_bytes.0,
         })
     }

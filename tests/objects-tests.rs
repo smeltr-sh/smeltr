@@ -1,11 +1,10 @@
 //! The object store destinations (`io::objects`), writing into `object_store`'s in-memory store: how rows are grouped
 //! into objects by prefix, what an object holds in each format and codec, how it is named and typed, and when a batch
-//! is acknowledged. Every format runs on the file destination, a file open across batches until its interval or
-//! `flush`.
+//! is acknowledged. Every format runs on the file destination, a file open across batches until its interval or until
+//! the destination is told to finish.
 
 use crate::harness;
 
-use std::borrow::Cow;
 use std::io::Read;
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,8 +18,9 @@ use smeltr::io::settings::{
     Cloud, Compression, Newlines, ObjectFormat, ObjectsDestinationConfig, Records, S3Access, S3Store,
 };
 use smeltr::io::settings::{GzipLevel, IgzipLevel};
-use smeltr::io::{BatchId, Destination, Dispatched, OwnedRecord};
+use smeltr::io::{BatchId, Destination, OwnedRecord};
 use smeltr::plan::compile::Plan;
+use smeltr::plan::config::{OtherKeys, Payload};
 
 /// The destination is the same for every cloud; S3 stands in for them all.
 fn config(format: ObjectFormat, compression: Compression) -> ObjectsDestinationConfig {
@@ -60,6 +60,8 @@ struct Fixture {
     store: Arc<InMemory>,
     runtime: Arc<tokio::runtime::Runtime>,
     destination: Box<dyn Destination>,
+    /// Batches handed over since the last `finish`.
+    handed: usize,
 }
 
 /// How long a test waits for what it expects.
@@ -88,6 +90,7 @@ fn open(config: &ObjectsDestinationConfig, records: Option<&Records>) -> Fixture
         store,
         runtime,
         destination: Box::new(destination),
+        handed: 0,
     }
 }
 
@@ -103,7 +106,10 @@ fn parquet(config: &ObjectsDestinationConfig, records: &Records) -> Fixture {
 
 /// A Parquet destination writing `record` for rows no route made.
 fn writing(config: &ObjectsDestinationConfig, record: &DataType) -> Fixture {
-    parquet(config, &Records::from([(None, record.clone())]))
+    parquet(
+        config,
+        &Records::from([(smeltr::io::RecordOf::Route(0), record.clone())]),
+    )
 }
 
 impl Fixture {
@@ -142,17 +148,19 @@ impl Fixture {
 
     /// Hands `rows` over as batch `batch`, which stays in flight until its file is finished.
     fn hand_over(&mut self, batch: BatchId, rows: Vec<OwnedRecord>) -> Vec<smeltr::io::Rejection> {
-        let (dispatched, refused) = self.destination.send(batch, Cow::Owned(rows)).unwrap();
-        assert_eq!(dispatched, Dispatched::InFlight);
-        refused
+        self.handed += 1;
+        self.destination.send(batch, &rows).unwrap()
     }
 
-    /// Finishes every open file, and answers the batches that completed, in order.
+    /// Finishes every open file, and answers the batches handed over since the last call, in order, once each is
+    /// acknowledged.
     fn finish(&mut self) -> Vec<BatchId> {
-        self.destination.flush().unwrap();
-        let done = self.destination.poll_completions().unwrap();
+        self.destination.finish();
+        let done = harness::fake::answered(self.destination.as_mut(), std::mem::take(&mut self.handed)).unwrap();
         assert!(done.iter().all(|c| c.rejections.is_empty()), "{done:?}");
-        done.iter().map(|c| c.batch).collect()
+        let mut batches: Vec<BatchId> = done.iter().map(|c| c.batch).collect();
+        batches.sort_unstable();
+        batches
     }
 }
 
@@ -187,7 +195,7 @@ fn each_prefix_gets_an_object_of_its_own() {
         row(r#"{"n":1}"#, Some("a/")),
         row(r#"{"n":2}"#, Some("b/")),
         OwnedRecord {
-            route: Some(5),
+            record_of: Some(smeltr::io::RecordOf::Route(5)),
             ..row(r#"{"n":3}"#, Some("a/"))
         },
         row(r#"{"n":4}"#, None),
@@ -323,7 +331,13 @@ fn every_line_format_and_codec_names_types_and_reads_back() {
 /// An object takes the configured storage class; with none, it names none and takes the bucket's default.
 #[test]
 fn an_object_takes_its_storage_class() {
-    for format in [ObjectFormat::Ndjson, ObjectFormat::Parquet { native_variants: false }] {
+    for format in [
+        ObjectFormat::Ndjson,
+        ObjectFormat::Parquet {
+            native_variants: false,
+            other_keys: OtherKeys::default(),
+        },
+    ] {
         for class in [None, Some("GLACIER")] {
             let mut c = config(format.clone(), Compression::None);
             c.storage_class = class.map(str::to_string);
@@ -332,7 +346,7 @@ fn an_object_takes_its_storage_class() {
                     let plan = parsing("n: i64;");
                     let chunk = harness::cut(&plan, &[r#"{"n":1}"#]);
                     let mut f = writing(&c, &harness::record(&plan));
-                    f.hand_over(0, vec![cut_row(&chunk, 0, None)]);
+                    f.hand_over(0, vec![cut_row(&chunk, 0, 0)]);
                     f
                 }
                 _ => {
@@ -563,7 +577,7 @@ fn a_finishing_destination_commits_its_queue_together() {
     );
 }
 
-/// A line object is finished at its interval with no `flush`, and its batch acknowledged then.
+/// A line object is finished at its interval, and its batch acknowledged then.
 #[test]
 fn a_line_object_is_finished_at_its_interval() {
     let mut c = config(ObjectFormat::Ndjson, Compression::Zstd(3));
@@ -579,16 +593,30 @@ fn a_line_object_is_finished_at_its_interval() {
 
 /// `pipeline`'s row `at` over `texts`, as egress hands it to a Parquet destination: its place in the chunk, from
 /// route `route`.
-fn cut_row(chunk: &Arc<Chunk>, at: u32, route: Option<u32>) -> OwnedRecord {
+fn cut_row(chunk: &Arc<Chunk>, at: u32, route: u32) -> OwnedRecord {
     OwnedRecord {
         payload: smeltr::plan::config::Payload::Record,
-        route,
+        record_of: Some(smeltr::io::RecordOf::Route(route)),
         columns: Some(Columns {
             chunk: chunk.clone(),
             row: at,
         }),
         ..OwnedRecord::default()
     }
+}
+
+/// `plan`'s rows over `texts` as transform writes them for a destination writing `payload`, a row format, each of route 0.
+fn written(plan: &Plan, texts: &[&str], payload: &Payload) -> Vec<OwnedRecord> {
+    let mut env = harness::Env::new();
+    let mut batch = harness::raw_batch(plan, texts, &mut env.pool);
+    let rows = env.run_payloads(plan, &mut batch, payload);
+    batch.reclaim(&mut env.pool);
+    (rows.into_iter())
+        .map(|row| OwnedRecord {
+            record_of: Some(smeltr::io::RecordOf::Route(0)),
+            ..row
+        })
+        .collect()
 }
 
 /// `declarations`, then the JSON parse: a pipeline whose record a Parquet destination writes.
@@ -609,12 +637,15 @@ fn a_parquet_object_holds_the_records_columns() {
     let record = harness::record(&plan);
     let mut f = writing(
         &config(
-            ObjectFormat::Parquet { native_variants: false },
+            ObjectFormat::Parquet {
+                native_variants: false,
+                other_keys: OtherKeys::default(),
+            },
             Compression::Gzip(GzipLevel::Zlib(6)),
         ),
         &record,
     );
-    let refused = f.hand_over(0, (0..3).map(|at| cut_row(&chunk, at, None)).collect());
+    let refused = f.hand_over(0, (0..3).map(|at| cut_row(&chunk, at, 0)).collect());
     assert_eq!(refused.len(), 1, "{refused:?}");
     assert_eq!(f.finish(), [0]);
     let objects = f.objects();
@@ -675,11 +706,17 @@ fn a_parquet_object_holds_native_variants_where_the_destination_asks() {
     );
     let record = harness::record(&plan);
     let mut f = writing(
-        &config(ObjectFormat::Parquet { native_variants: true }, Compression::None),
+        &config(
+            ObjectFormat::Parquet {
+                native_variants: true,
+                other_keys: OtherKeys::default(),
+            },
+            Compression::None,
+        ),
         &record,
     );
     assert!(
-        f.hand_over(0, (0..2).map(|at| cut_row(&chunk, at, None)).collect())
+        f.hand_over(0, (0..2).map(|at| cut_row(&chunk, at, 0)).collect())
             .is_empty()
     );
     assert_eq!(f.finish(), [0]);
@@ -780,22 +817,27 @@ fn variant_text(v: &parquet_variant::Variant<'_, '_>) -> String {
 #[test]
 fn a_csv_object_holds_the_records_leaves() {
     let plan = parsing("n: i64; msg: str; f: f64; v: variant; tags: array<str>; o: {a: i64, ...};");
-    let chunk = harness::cut(
+    let rows = written(
         &plan,
         &[
             r#"{"n":1,"msg":"a, \"b\"","f":2,"v":{"x":1},"tags":["p","q"],"o":{"a":5,"z":"y"},"extra":true}"#,
             r#"{"n":2,"msg":""}"#,
         ],
+        &Payload::Csv {
+            other_keys: OtherKeys::default(),
+        },
     );
     let record = harness::record(&plan);
     let mut f = writing(
         &config(
-            ObjectFormat::Csv,
+            ObjectFormat::Csv {
+                other_keys: OtherKeys::default(),
+            },
             Compression::Gzip(GzipLevel::Igzip(IgzipLevel::DEFAULT)),
         ),
         &record,
     );
-    let refused = f.hand_over(0, (0..2).map(|at| cut_row(&chunk, at, None)).collect());
+    let refused = f.hand_over(0, rows);
     assert!(refused.is_empty(), "{refused:?}");
     assert_eq!(f.finish(), [0]);
     let objects = f.objects();
@@ -845,9 +887,18 @@ fn parquet_rows(body: &[u8]) -> Vec<String> {
 #[test]
 fn each_routes_rows_make_objects_of_their_own() {
     let (int, float) = (parsing("n: i64;"), parsing("n: f64;"));
-    let records = Records::from([(Some(0), harness::record(&int)), (Some(1), harness::record(&float))]);
+    let records = Records::from([
+        (smeltr::io::RecordOf::Route(0), harness::record(&int)),
+        (smeltr::io::RecordOf::Route(1), harness::record(&float)),
+    ]);
     let mut f = parquet(
-        &config(ObjectFormat::Parquet { native_variants: false }, Compression::None),
+        &config(
+            ObjectFormat::Parquet {
+                native_variants: false,
+                other_keys: OtherKeys::default(),
+            },
+            Compression::None,
+        ),
         &records,
     );
     let (ints, floats) = (
@@ -856,11 +907,7 @@ fn each_routes_rows_make_objects_of_their_own() {
     );
     let refused = f.hand_over(
         0,
-        vec![
-            cut_row(&ints, 0, Some(0)),
-            cut_row(&floats, 0, Some(1)),
-            cut_row(&ints, 0, Some(2)),
-        ],
+        vec![cut_row(&ints, 0, 0), cut_row(&floats, 0, 1), cut_row(&ints, 0, 2)],
     );
     assert_eq!(
         refused.len(),
@@ -878,12 +925,18 @@ fn batches_within_the_interval_share_one_parquet_object() {
     let plan = parsing("n: i64;");
     let chunk = harness::cut(&plan, &[r#"{"n":1}"#, r#"{"n":2}"#, r#"{"n":3}"#]);
     let mut f = writing(
-        &config(ObjectFormat::Parquet { native_variants: false }, Compression::None),
+        &config(
+            ObjectFormat::Parquet {
+                native_variants: false,
+                other_keys: OtherKeys::default(),
+            },
+            Compression::None,
+        ),
         &harness::record(&plan),
     );
-    assert!(f.hand_over(1, vec![cut_row(&chunk, 0, None)]).is_empty());
+    assert!(f.hand_over(1, vec![cut_row(&chunk, 0, 0)]).is_empty());
     assert!(
-        f.hand_over(2, vec![cut_row(&chunk, 1, None), cut_row(&chunk, 2, None)])
+        f.hand_over(2, vec![cut_row(&chunk, 1, 0), cut_row(&chunk, 2, 0)])
             .is_empty()
     );
     assert!(
@@ -910,15 +963,21 @@ fn batches_within_the_interval_share_one_parquet_object() {
     assert_eq!(ns, ["n: 1", "n: 2", "n: 3"]);
 }
 
-/// A file is finished at its interval with no `flush`, and its batch acknowledged then.
+/// A file is finished at its interval, and its batch acknowledged then.
 #[test]
 fn a_parquet_object_is_finished_at_its_interval() {
     let plan = parsing("n: i64;");
     let chunk = harness::cut(&plan, &[r#"{"n":1}"#]);
-    let mut c = config(ObjectFormat::Parquet { native_variants: false }, Compression::None);
+    let mut c = config(
+        ObjectFormat::Parquet {
+            native_variants: false,
+            other_keys: OtherKeys::default(),
+        },
+        Compression::None,
+    );
     c.file_interval = Duration::from_millis(200);
     let mut f = writing(&c, &harness::record(&plan));
-    assert!(f.hand_over(4, vec![cut_row(&chunk, 0, None)]).is_empty());
+    assert!(f.hand_over(4, vec![cut_row(&chunk, 0, 0)]).is_empty());
     let done = completed_within(&mut f, "a batch to finish at its interval");
     assert_eq!(done.iter().map(|c| c.batch).collect::<Vec<_>>(), [4]);
     assert_eq!(f.objects().len(), 1);
@@ -934,12 +993,18 @@ fn parquet_rows_land_under_their_own_prefix() {
         &[r#"{"n":1}"#, r#"{"n":2}"#, r#"{"n":3}"#, r#"{"n":4}"#, r#"{"n":5}"#],
     );
     let mut f = writing(
-        &config(ObjectFormat::Parquet { native_variants: false }, Compression::None),
+        &config(
+            ObjectFormat::Parquet {
+                native_variants: false,
+                other_keys: OtherKeys::default(),
+            },
+            Compression::None,
+        ),
         &harness::record(&plan),
     );
     let placed = |at: u32, prefix: Option<&str>| OwnedRecord {
         placement: prefix.map(str::to_string),
-        ..cut_row(&chunk, at, None)
+        ..cut_row(&chunk, at, 0)
     };
     let refused = f.hand_over(
         0,

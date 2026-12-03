@@ -57,6 +57,7 @@ impl<'a> Encoded<'a> {
     /// # Safety
     /// Every string and key in the value `b` starts with must be UTF-8.
     pub(crate) unsafe fn unchecked(b: &'a [u8]) -> Encoded<'a> {
+        debug_assert!(text_is_utf8(b), "a variant's strings and keys are UTF-8");
         Encoded(b)
     }
 

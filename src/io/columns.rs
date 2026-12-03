@@ -8,7 +8,6 @@ use crate::core::variant::EncodedBuf;
 use crate::plan::compile::ingest_fields;
 use crate::plan::fields::{Entry, Format, SOURCE_BYTES, SourceMeta, TOPIC_FIELDS};
 
-mod requests;
 mod stored;
 
 /// The bucket and key an SQS/S3 record's topic, `bucket/key`, names.
@@ -405,6 +404,48 @@ impl SourceMeta {
     }
 }
 
+impl SourceMeta {
+    /// The records `payloads` hold, for a source whose payloads are requests; `None` for any other. Returns the
+    /// records, their rows in one chunk, each filed under its resource and scope where its protocol has them; each
+    /// record's payload, by its place in `payloads`; and what was noted. A payload that does not decode is one record
+    /// of nulls, noted `Unparsable` with why.
+    pub fn decode_requests(
+        &self,
+        payloads: &[crate::io::SourceRecord],
+        pool: &mut crate::core::buffer::BufferPool,
+    ) -> Option<(Vec<crate::io::SourceRecord>, Vec<u32>, Vec<Noted>)> {
+        payloads.first()?.bytes()?;
+        let requests = (payloads.iter()).map(|p| {
+            let content_type = filed(p, crate::io::hec::CONTENT_TYPE).and_then(|v| std::str::from_utf8(v).ok());
+            (p.bytes().unwrap_or_default(), content_type)
+        });
+        let decoded = match self.format {
+            Format::Otlp(signal) => crate::io::otlp::decode(signal, &self.record, requests, pool),
+            Format::RemoteWrite => crate::io::prometheus::decode(&self.record, requests, pool),
+            _ => return None,
+        };
+        let mut noted = Vec::new();
+        for (row, why) in &decoded.unread {
+            self.note_read(&mut noted, *row, Some(why), std::iter::empty());
+        }
+        let chunk = std::sync::Arc::new(decoded.chunk);
+        let records = (decoded.payload.iter().enumerate())
+            .map(|(row, &at)| {
+                let from = &payloads[at as usize];
+                crate::io::SourceRecord {
+                    chunk: chunk.clone(),
+                    row: row as u32,
+                    offset: from.offset,
+                    partition: from.partition,
+                    topic: from.topic.clone(),
+                    headers: None,
+                }
+            })
+            .collect();
+        Some((records, decoded.payload, noted))
+    }
+}
+
 impl DecodedBatch {
     /// How many records decoding made.
     pub fn rows(&self) -> usize {
@@ -456,6 +497,18 @@ impl DecodedBatch {
         }))
     }
 
+    /// Rows `rows` of the record, which no pipeline ran on, cut to `schema`: its source's record type
+    /// (`plan::dictionary::source_record_type`).
+    pub(crate) fn cut(
+        &self,
+        meta: &SourceMeta,
+        schema: &crate::io::parquet::Schema,
+        rows: &[u32],
+        pool: &mut crate::core::buffer::BufferPool,
+    ) -> crate::io::parquet::Chunk {
+        crate::io::parquet::Chunk::cut(schema, &[(&self.record(meta), rows)], 0, pool)
+    }
+
     /// Row `row` as the document a pipeline with no steps would write for it.
     pub fn record_json(&self, meta: &SourceMeta, row: usize) -> Vec<u8> {
         self.record(meta).row(row)
@@ -464,6 +517,19 @@ impl DecodedBatch {
     /// Row `row` as its record object. A null field is left out, as a document leaves it out.
     pub fn record_object(&self, meta: &SourceMeta, row: usize) -> crate::io::RecordObject {
         serde_json::from_slice(&self.record_json(meta, row)).expect("a serialized row is a JSON object")
+    }
+
+    /// Row `row` encoded as `payload`, a format with its own fields, or why the format cannot hold it. `schemas` is
+    /// the route's `RowSchemas`, which Avro and CSV write with (`Columnar`).
+    pub(crate) fn record_fields(
+        &self,
+        meta: &SourceMeta,
+        row: usize,
+        payload: &crate::plan::config::Payload,
+        schemas: Option<&crate::io::RowSchemas>,
+    ) -> Result<Vec<u8>, String> {
+        let view = self.record(meta);
+        crate::io::encode_fields(payload, view.row_value(row), schemas, 0).expect("a format with its own fields")
     }
 
     /// The text of row `row`'s field `field`, as a destination writing one field's text takes it. `None` for a
@@ -642,7 +708,9 @@ fn i64_column(pool: &mut crate::core::buffer::BufferPool, values: impl ExactSize
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plan::fields::{SOURCE_BYTES, SourceMeta};
+    use crate::core::error::ExceptionKind;
+    use crate::io::{RecordChunk, SourceRecord, hec, otlp};
+    use crate::plan::fields::{SOURCE_BYTES, Signal, SourceMeta};
 
     use crate::core::buffer::BufferPool;
 
@@ -1247,5 +1315,133 @@ mod tests {
         for c in [shared, name, version] {
             c.reclaim(&mut pool);
         }
+    }
+
+    /// A payload of `body`, sent as `content_type`.
+    fn payload(body: &str, content_type: &str) -> SourceRecord {
+        SourceRecord {
+            chunk: RecordChunk::of_bytes(body),
+            row: 0,
+            offset: 0,
+            partition: 0,
+            topic: "10.0.0.1".into(),
+            headers: Some(vec![(hec::CONTENT_TYPE.into(), content_type.as_bytes().to_vec())]),
+        }
+    }
+
+    /// Each request decodes into its records, each filed under its own resource, and each record's payload is its
+    /// request's place in the batch; one that does not decode is one record that says why.
+    #[test]
+    fn each_request_decodes_into_its_records_filed_under_their_resources() {
+        let resource = |r| {
+            format!(
+                r#"{{"resource": {{"attributes": [{{"key": "r", "value": {{"stringValue": "{r}"}}}}]}},
+                    "scopeLogs": [{{"scope": {{"name": "s"}}, "logRecords": [{{}}, {{}}]}}]}}"#
+            )
+        };
+        let body = format!(r#"{{"resourceLogs": [{}, {}]}}"#, resource("r1"), resource("r2"));
+        let json = otlp::Encoding::Json.content_type();
+        let payloads = [payload(&body, json), payload("not an export", json)];
+        let meta = SourceMeta::OTLP_LOGS;
+        let mut pool = crate::core::buffer::BufferPool::new();
+        let decoded = meta.decode(&payloads, None::<&[&str]>, None, None, &mut pool);
+        assert_eq!(decoded.payload, [0, 0, 0, 0, 1]);
+        let at = |name| meta.source_fields().iter().position(|(n, _)| *n == name).unwrap();
+        let resource = decoded.batch.peek(meta.source_slot(at("__source.resource")));
+        let resources = resource.varlen().unwrap();
+        assert_eq!(resources.get(0), resources.get(1));
+        assert_ne!(resources.get(1), resources.get(2));
+        assert!(!resource.is_valid(4), "an export that does not decode has no resource");
+        let [(row, _, ExceptionKind::Unparsable, Some(_))] = &decoded.noted[..] else {
+            panic!("{:?}", decoded.noted)
+        };
+        assert_eq!(*row, 4);
+        decoded.batch.reclaim(&mut pool);
+    }
+
+    /// An export sent as no type OTLP takes, or with none, is one record that says which.
+    #[test]
+    fn an_export_of_no_type_otlp_takes_says_what_it_was_sent_as() {
+        let meta = SourceMeta::OTLP_LOGS;
+        let mut pool = crate::core::buffer::BufferPool::new();
+        let mut untyped = payload("{}", "text/plain");
+        let sent = [payload("{}", "text/plain"), {
+            untyped.headers = None;
+            untyped
+        }];
+        let decoded = meta.decode(&sent, None::<&[&str]>, None, None, &mut pool);
+        let why: Vec<_> = decoded
+            .noted
+            .iter()
+            .map(|(row, _, _, why)| (*row, why.clone()))
+            .collect();
+        assert_eq!(
+            why,
+            [
+                (
+                    0,
+                    Some("an export is sent as text/plain, which is none OTLP takes".to_string())
+                ),
+                (1, Some("an export is sent with no content type".to_string())),
+            ]
+        );
+        decoded.batch.reclaim(&mut pool);
+    }
+
+    #[test]
+    fn a_remote_write_request_that_does_not_decode_is_one_record_that_says_why() {
+        let sent = payload("\u{ff}", "application/x-protobuf");
+        let meta = SourceMeta::prometheus_receiver();
+        let mut pool = crate::core::buffer::BufferPool::new();
+        let decoded = meta.decode(&[sent], None::<&[&str]>, None, None, &mut pool);
+        assert_eq!(decoded.payload, [0]);
+        assert!(matches!(
+            decoded.noted[..],
+            [(0, _, ExceptionKind::Unparsable, Some(_))]
+        ));
+        decoded.batch.reclaim(&mut pool);
+    }
+
+    /// A data point's arrays and structs are columns of their declared types, holding what the decoder wrote.
+    #[test]
+    fn a_metric_points_arrays_and_structs_are_typed_columns() {
+        use crate::core::column::DataType;
+        let body = r#"{"resourceMetrics": [{"scopeMetrics": [{"metrics": [
+            {"name": "h", "histogram": {"dataPoints": [{"bucketCounts": ["1", "2"], "explicitBounds": [1.5]}]}},
+            {"name": "e", "exponentialHistogram": {"dataPoints": [{"positive": {"offset": 1, "bucketCounts": ["3"]}}]}},
+            {"name": "s", "summary": {"dataPoints": [{"quantileValues": [{"quantile": 0.5, "value": 2}]}]}}
+        ]}]}]}"#;
+        let meta = SourceMeta::otlp(Signal::Metrics);
+        let mut export = otlp::Export::json(Signal::Metrics, body.as_bytes()).unwrap();
+        let rows: Vec<otlp::Row> = std::iter::from_fn(|| export.next_record())
+            .map(|(row, _)| row)
+            .collect();
+        let mut pool = crate::core::buffer::BufferPool::new();
+        let sent = payload(body, otlp::Encoding::Json.content_type());
+        let decoded = meta.decode(&[sent], None::<&[&str]>, None, None, &mut pool);
+        assert_eq!(decoded.rows(), 3);
+        let mut typed = 0;
+        for (at, (name, ty)) in meta.record().iter().enumerate() {
+            let column = decoded.batch.peek(record_slot(at));
+            assert_eq!(&column.data_type(), ty, "{name}");
+            if !matches!(ty, DataType::Array(_) | DataType::Struct(..)) {
+                continue;
+            }
+            let as_variant = crate::format::tag::to_variant(column, &mut pool);
+            let shown = as_variant.variant().unwrap();
+            for (row, cells) in rows.iter().enumerate() {
+                match &cells.0[at] {
+                    Some(otlp::Cell::Variant(wrote)) => {
+                        typed += 1;
+                        assert_eq!(shown.get(row).bytes(), wrote.as_slice(), "{name} at row {row}");
+                    }
+                    None => assert!(!shown.validity.is_valid(row), "{name} at row {row}"),
+                    Some(other) => panic!("{name} is {other:?}"),
+                }
+            }
+            as_variant.reclaim(&mut pool);
+        }
+        assert_eq!(typed, 4, "bucket counts, bounds, positive and quantiles");
+        decoded.batch.reclaim(&mut pool);
     }
 }

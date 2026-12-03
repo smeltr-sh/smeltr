@@ -4,7 +4,7 @@
 
 use std::time::{Duration, SystemTime};
 
-use super::api::{Answer, Api, First, MAX_ANSWER_BYTES, Page, at_micros, next_link};
+use super::api::{Answer, Api, First, Page, at_micros, next_link};
 use super::framing::{Body, Framing};
 use crate::io::settings::{ListStart, OktaLogsConfig};
 use crate::logs::stamp;
@@ -64,7 +64,8 @@ impl Api for OktaLogs {
         } else {
             answer.body
         };
-        let records = Body::new(Framing::Object, MAX_ANSWER_BYTES, body)?;
+        let longest = body.len();
+        let records = Body::new(Framing::Object, longest, body)?;
         Ok(Page {
             records,
             cursor: next.clone(),

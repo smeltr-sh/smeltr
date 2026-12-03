@@ -19,7 +19,6 @@ use crate::harness::fuzz::{self, Coverage, Rng};
 use crate::live;
 use smeltr::io::settings::GzipLevel;
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::Duration;
 
@@ -36,7 +35,7 @@ use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
     AccessKey, CatalogSignIn, Compression, DestinationKind, IcebergDestinationConfig, S3Access, SecretRef,
 };
-use smeltr::io::{Destination, Dispatched, OwnedRecord};
+use smeltr::io::{Destination, OwnedRecord};
 use smeltr::ops::civil::{MICROS_PER_DAY, civil_from_days, days_from_civil};
 use tokio_util::bytes::Bytes;
 
@@ -206,7 +205,6 @@ struct Batch {
     id: u64,
     /// Each row's values by leaf, `id` among them.
     rows: Vec<BTreeMap<String, Val>>,
-    flush: bool,
 }
 
 struct Case {
@@ -220,6 +218,8 @@ struct Case {
     in_flight: usize,
     max_object_bytes: usize,
     buffer_bytes: usize,
+    /// Short, so a writer commits while its batches are still coming.
+    file_interval: Duration,
     writers: Vec<Vec<Batch>>,
 }
 
@@ -227,11 +227,7 @@ impl Case {
     /// The case without its rows, for a failure's message.
     fn summary(&self) -> String {
         let writers: Vec<Vec<String>> = (self.writers.iter())
-            .map(|w| {
-                w.iter()
-                    .map(|b| format!("{}x{} flush {}", b.id, b.rows.len(), b.flush))
-                    .collect()
-            })
+            .map(|w| w.iter().map(|b| format!("{}x{}", b.id, b.rows.len())).collect())
             .collect();
         format!(
             "columns {:?}, partitionBy {:?}, namespace {:?}, table {:?}, earlier {:?}, {:?}, inFlight {}, \
@@ -357,14 +353,7 @@ fn case(rng: &mut Rng, coverage: &mut Coverage) -> Case {
         let rows = (0..1 + rng.below(20))
             .map(|_| row(rng, &self::leaves(&earlier)))
             .collect();
-        (
-            earlier,
-            Batch {
-                id: batch_id,
-                rows,
-                flush: false,
-            },
-        )
+        (earlier, Batch { id: batch_id, rows })
     });
     let writer_count = 1 + rng.below(2);
     coverage.reach(format!("writers {writer_count}"));
@@ -377,19 +366,20 @@ fn case(rng: &mut Rng, coverage: &mut Coverage) -> Case {
             (0..count)
                 .map(|_| {
                     batch_id += 1;
-                    let flush = rng.chance(3);
-                    if flush {
-                        coverage.reach("flush between");
-                    }
                     Batch {
                         id: batch_id,
                         rows: (0..1 + rng.below(40)).map(|_| row(rng, &leaves)).collect(),
-                        flush,
                     }
                 })
                 .collect()
         })
         .collect();
+    let file_interval = if rng.chance(3) {
+        coverage.reach("file interval short");
+        Duration::from_millis(20)
+    } else {
+        Duration::from_secs(60)
+    };
     Case {
         columns,
         partition_by,
@@ -400,6 +390,7 @@ fn case(rng: &mut Rng, coverage: &mut Coverage) -> Case {
         in_flight,
         max_object_bytes,
         buffer_bytes: (4 << 20) + rng.below(4 << 20),
+        file_interval,
         writers,
     }
 }
@@ -451,7 +442,7 @@ fn live_generated_tables_hold_every_row_once() {
             "writers 1",
             "writers 2",
             "batches several",
-            "flush between",
+            "file interval short",
         ]
         .map(String::from),
     );
@@ -511,6 +502,7 @@ fn run(catalog: &str, s3: &str, seed: u64, case: &Case) -> Seen {
     }
 
     let config = IcebergDestinationConfig {
+        other_keys: Default::default(),
         catalog: catalog.to_string(),
         warehouse: None,
         sign_in: CatalogSignIn::None,
@@ -531,7 +523,7 @@ fn run(catalog: &str, s3: &str, seed: u64, case: &Case) -> Seen {
         compression: case.compression,
         in_flight: case.in_flight,
         max_object_bytes: case.max_object_bytes,
-        file_interval: Duration::from_secs(60),
+        file_interval: case.file_interval,
     };
     let mut secrets = HeldSecrets::default();
     secrets.set_stored([
@@ -541,7 +533,7 @@ fn run(catalog: &str, s3: &str, seed: u64, case: &Case) -> Seen {
     let metrics = smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "live");
     let build = |config: &IcebergDestinationConfig, columns: &[(&str, &str)]| {
         let plan = plan(columns);
-        let records = smeltr::io::settings::Records::from([(None, harness::record(&plan))]);
+        let records = smeltr::io::settings::Records::from([(smeltr::io::RecordOf::Route(0), harness::record(&plan))]);
         let d = smeltr::io::build_destination(
             &smeltr::io::settings::DestinationConfig {
                 buffer_bytes: case.buffer_bytes,
@@ -649,28 +641,12 @@ fn drive(d: &mut dyn Destination, plan: &smeltr::plan::compile::Plan, tags: bool
                 ..OwnedRecord::default()
             })
             .collect();
-        let in_flight = harness::wait_for(&format!("batch {} to find room", batch.id), REACH_DESTINATION, || {
-            let (dispatched, refused) = d.send(batch.id, Cow::Borrowed(&rows)).expect("delivered");
-            assert!(refused.is_empty(), "{refused:?}");
-            match dispatched {
-                Dispatched::InFlight => Some(true),
-                Dispatched::Complete => Some(false),
-                Dispatched::NoRoom { .. } => {
-                    take(d, &mut waiting);
-                    None
-                }
-            }
-        })
-        .unwrap_or_else(|late| panic!("{late}"));
-        if in_flight {
-            waiting.insert(batch.id);
-        }
-        if batch.flush {
-            d.flush().expect("flushed");
-        }
+        let refused = d.send(batch.id, &rows).expect("delivered");
+        assert!(refused.is_empty(), "{refused:?}");
+        waiting.insert(batch.id);
         take(d, &mut waiting);
     }
-    d.flush().expect("flushed");
+    d.finish();
     harness::wait_for("every batch to reach the destination", REACH_DESTINATION, || {
         take(d, &mut waiting);
         waiting.is_empty().then_some(())

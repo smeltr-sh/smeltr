@@ -43,7 +43,7 @@ pub struct Post {
     /// The URL's trailing slashes, which the transport trims off its base address and this puts back.
     path: String,
     /// Where the next row's part is taken from under [`RequestBody::Single`]. Shared by every clone, though only the
-    /// egress thread admits.
+    /// egress thread makes items.
     next_part: Arc<AtomicUsize>,
     /// Names the service in errors and refusals.
     name: &'static str,
@@ -78,7 +78,8 @@ pub(crate) fn open(
 ) -> Result<Box<dyn super::Destination>, IoError> {
     let credentials = super::http::credential_headers("http destination", &c.credentials, secrets)?;
     let config = super::http::agent_config(d.tls.as_ref(), secrets)?;
-    let make = || transport(c, &credentials, &config);
+    let made = c.clone();
+    let make = move || transport(&made, &credentials, &config);
     Ok(Box::new(destination(c, d, make, "http", metrics)))
 }
 
@@ -95,7 +96,8 @@ pub(crate) fn open_log_analytics(
         &c.sign_in, resource, secrets, what,
     )?)));
     let config = super::http::agent_config(d.tls.as_ref(), secrets)?;
-    let make = || transport(&c.http, &[], &config).signed_in(sign_in.clone());
+    let made = c.http.clone();
+    let make = move || transport(&made, &[], &config).signed_in(sign_in.clone());
     Ok(Box::new(destination(&c.http, d, make, "logAnalytics", metrics)))
 }
 
@@ -104,7 +106,7 @@ pub(crate) fn open_log_analytics(
 fn destination(
     config: &HttpDestinationConfig,
     d: &DestinationConfig,
-    make: impl Fn() -> HttpTransport,
+    make: impl FnMut() -> HttpTransport + Send + 'static,
     name: &'static str,
     metrics: crate::metrics::MetricsHandle,
 ) -> HttpDestination<Post, HttpTransport> {
@@ -116,7 +118,7 @@ pub(crate) fn destination_of<P: Protocol>(
     protocol: P,
     config: &HttpDestinationConfig,
     d: &DestinationConfig,
-    make: impl Fn() -> HttpTransport,
+    make: impl FnMut() -> HttpTransport + Send + 'static,
     metrics: crate::metrics::MetricsHandle,
 ) -> HttpDestination<P, HttpTransport> {
     HttpDestinationBuilder::new(protocol)
@@ -124,11 +126,7 @@ pub(crate) fn destination_of<P: Protocol>(
         .with_metrics(metrics, d.id)
         .with_max_request_bytes(config.max_request_bytes)
         .with_stall_after(d.stall_after)
-        .with_senders_from(
-            make,
-            crate::io::settings::max_in_flight(d.buffer_bytes, config.max_request_bytes),
-            config.in_flight,
-        )
+        .with_senders_from(make, config.in_flight)
 }
 
 /// A transport to `config.url`, carrying its committed headers and `credentials`, each a header's name and its
@@ -161,14 +159,34 @@ fn content_type(config: &HttpDestinationConfig) -> &'static str {
         (RequestBody::JsonArray, _) | (RequestBody::Single, Payload::Record) => "application/json",
         (RequestBody::Lines, Payload::Record) => "application/x-ndjson",
         (_, Payload::Text { .. }) => "text/plain; charset=utf-8",
-        (RequestBody::Single, Payload::Bytes { .. }) => "application/octet-stream",
+        (
+            RequestBody::Single,
+            Payload::Bytes { .. }
+            | Payload::Otlp { .. }
+            | Payload::RemoteWrite
+            | Payload::Avro { .. }
+            | Payload::Csv { .. },
+        ) => "application/octet-stream",
         // Base64 lines.
-        (RequestBody::Lines, Payload::Bytes { .. }) => "text/plain",
+        (
+            RequestBody::Lines,
+            Payload::Bytes { .. }
+            | Payload::Otlp { .. }
+            | Payload::RemoteWrite
+            | Payload::Avro { .. }
+            | Payload::Csv { .. },
+        ) => "text/plain",
     }
 }
 
 impl Protocol for Post {
     type Item = Item;
+
+    const COPIES: usize = 2;
+
+    fn item_heap(&self, item: &Item) -> usize {
+        crate::core::buffer::allocated(item.bytes.capacity())
+    }
 
     fn name(&self) -> &'static str {
         self.name
@@ -185,24 +203,38 @@ impl Protocol for Post {
     /// The record as JSON, or the text or bytes as they are. Under `lines` each line is one row, so text is kept to
     /// one line as `newlines` says. In a JSON array text is a JSON string. Bytes that share a request with other rows
     /// are base64, as JSON holds bytes: a JSON string in an array, a line of their own in `lines`.
-    fn admit(&self, row: &OwnedRecord) -> Result<Item, String> {
+    fn item(&self, row: &OwnedRecord) -> Result<Item, String> {
         let bytes = match (&row.payload, self.shape) {
             (Payload::Record, _) => row.value.trim_ascii().to_vec(),
-            (Payload::Bytes { .. }, RequestBody::JsonArray) => {
+            (
+                Payload::Bytes { .. }
+                | Payload::Otlp { .. }
+                | Payload::RemoteWrite
+                | Payload::Avro { .. }
+                | Payload::Csv { .. },
+                RequestBody::JsonArray,
+            ) => {
                 let mut out = Vec::with_capacity(row.value.len() * 4 / 3 + 6);
                 out.push(b'"');
                 BytesForm::Base64.write(&row.value, &mut out);
                 out.push(b'"');
                 out
             }
-            (Payload::Bytes { .. }, RequestBody::Lines) => BytesForm::Base64.text(&row.value).into_bytes(),
+            (
+                Payload::Bytes { .. }
+                | Payload::Otlp { .. }
+                | Payload::RemoteWrite
+                | Payload::Avro { .. }
+                | Payload::Csv { .. },
+                RequestBody::Lines,
+            ) => BytesForm::Base64.text(&row.value).into_bytes(),
             (Payload::Text { .. }, RequestBody::JsonArray) => {
                 let mut out = Vec::with_capacity(row.value.len() + 2);
                 push_json_string(&mut out, &String::from_utf8_lossy(&row.value));
                 out
             }
             (Payload::Text { .. }, RequestBody::Lines) => one_line(&row.value, self.newlines)?,
-            (Payload::Text { .. } | Payload::Bytes { .. }, RequestBody::Single) => row.value.clone(),
+            (_, RequestBody::Single) => row.value.clone(),
         };
         let part = match self.shape {
             RequestBody::Single => self.next_part.fetch_add(1, Ordering::Relaxed),

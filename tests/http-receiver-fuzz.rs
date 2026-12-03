@@ -24,6 +24,7 @@ use smeltr::plan::fields::SourceMeta;
 
 use crate::harness::check_decoded;
 use crate::harness::docker::{Container, Hook, Scratch, container_logs, share};
+use crate::harness::fake;
 use crate::harness::fuzz::{self, Coverage, Rng};
 use crate::harness::receiver::{self, Answer, Pki, Presents, Request, Tls, commit};
 
@@ -704,13 +705,13 @@ fn every_setting_answers_random_requests_and_cuts_their_records() {
             if Instant::now() > deadline {
                 return Err("the sender is still waiting".into());
             }
-            let batch = source.poll_batch(10_000, 1 << 26, Duration::from_millis(10)).unwrap();
+            let batch = fake::poll(source.as_mut(), 10_000, 1 << 26, Duration::from_millis(10)).unwrap();
             commit(&mut source, &batch);
             check_decoded(&batch, &meta, settings.encoding)?;
             records.extend(read_back(&batch, &remote)?);
         }
         let answers = sender.join().unwrap();
-        let batch = source.poll_batch(10_000, 1 << 26, Duration::from_millis(50)).unwrap();
+        let batch = fake::poll(source.as_mut(), 10_000, 1 << 26, Duration::from_millis(50)).unwrap();
         commit(&mut source, &batch);
         check_decoded(&batch, &meta, settings.encoding)?;
         records.extend(read_back(&batch, &remote)?);

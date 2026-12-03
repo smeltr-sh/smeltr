@@ -32,15 +32,17 @@ use rdkafka::{Offset, TopicPartitionList};
 use serde_json::{Map, Value, json};
 use smeltr::config_file::load_str;
 use smeltr::io::secrets::HeldSecrets;
-use smeltr::io::settings::{Acks, DestinationConfig, DestinationKind, KafkaDestinationConfig, KafkaService, SecretRef};
-use smeltr::io::{Destination, Dispatched, IoError, OutgoingRecord, OwnedRecord, Rejection};
+use smeltr::io::settings::{
+    Acks, DestinationConfig, DestinationKind, KafkaDelivery, KafkaDestinationConfig, KafkaService, SecretRef,
+};
+use smeltr::io::{Destination, IoError, OutgoingRecord, OwnedRecord, Rejection};
 use smeltr::plan::config::Payload;
 
 use crate::harness::destination::{self, Broken, ClientTls, Pki, Reached, set_tls, unknown_key_taken};
 use crate::harness::fuzz::{self, Coverage, Rng};
 use crate::live;
 
-const SEEDS: u64 = 400;
+const SEEDS: u64 = 500;
 const LIVE_SEEDS: u64 = 24;
 
 /// A worker-local credential no test sets, so a destination naming it cannot build.
@@ -79,6 +81,7 @@ const OPTIONS: &[&str] = &[
     "acks.all",
     "acks.one",
     "acks.none",
+    "idempotent",
     "stallAfterSecs",
     "bufferBytes",
     "bufferBytes.text",
@@ -108,6 +111,8 @@ const OPTIONS: &[&str] = &[
     "broken.tls.material",
     "broken.tls.plaintext",
     "broken.properties.reserved",
+    "broken.properties.idempotence",
+    "broken.idempotent.acks",
     "broken.properties.credential",
     "broken.properties.pem",
     "broken.properties.unknown",
@@ -233,6 +238,11 @@ fn draw(rng: &mut Rng, cov: &mut Reached, target: Target) -> Draw {
         cov.reach(format!("acks.{acks}"));
         d.insert("acks".into(), json!(acks));
     }
+    // Idempotence takes `acks` all alone; a deliberate break gives it another.
+    if matches!(acks, "" | "all") && rng.chance(3) {
+        cov.reach("idempotent");
+        d.insert("idempotent".into(), json!(true));
+    }
     if rng.chance(2) {
         cov.reach("stallAfterSecs");
         d.insert("stallAfterSecs".into(), json!(rng.pick(&[1, 5, 30, 120])));
@@ -355,6 +365,8 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> &'static str 
         "tls.material",
         "tls.plaintext",
         "properties.reserved",
+        "properties.idempotence",
+        "idempotent.acks",
         "properties.credential",
         "properties.pem",
         "properties.unknown",
@@ -435,6 +447,29 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> &'static str 
             object(d, "properties").insert(k.into(), json!(v));
             "properties"
         }
+        // A property librdkafka holds to idempotence, broken: past what an idempotent producer takes, or gap-less
+        // delivery on one that is not.
+        "properties.idempotence" => {
+            let idempotent = d.get("idempotent") == Some(&json!(true));
+            let (k, v) = match idempotent {
+                true => *rng.pick(&[
+                    ("max.in.flight", "6"),
+                    ("max.in.flight.requests.per.connection", "100"),
+                    ("retries", "0"),
+                    ("message.send.max.retries", "0"),
+                    ("queue.buffering.backpressure.threshold", "2"),
+                    ("queuing.strategy", "lifo"),
+                ]),
+                false => ("enable.gapless.guarantee", "true"),
+            };
+            object(d, "properties").insert(k.into(), json!(v));
+            "properties"
+        }
+        "idempotent.acks" => {
+            d.insert("idempotent".into(), json!(true));
+            d.insert("acks".into(), json!(rng.pick(&["none", "one"])));
+            "acks"
+        }
         "properties.credential" => {
             let k = *rng.pick(&["sasl.password", "ssl.key.password", "sasl.oauthbearer.client.secret"]);
             object(d, "properties").insert(k.into(), json!("hunter2"));
@@ -495,7 +530,7 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> &'static str 
             "properties"
         }
         "stallAfterSecs" => {
-            d.insert("stallAfterSecs".into(), json!(rng.pick(&[0, 121, 3600])));
+            d.insert("stallAfterSecs".into(), json!(rng.pick(&[0, 3601, 86_400])));
             "stallAfterSecs"
         }
         "bufferBytes" => {
@@ -628,7 +663,13 @@ fn check_loaded(draw: &Draw, loaded: &DestinationConfig) -> Result<(), String> {
         format!("{:?}", c.compression.level()),
     );
     let acks = s("acks").unwrap_or_else(|| "all".into());
-    expect("acks", acks, format!("{:?}", c.acks).to_lowercase());
+    expect("acks", acks, format!("{:?}", c.delivery.acks()).to_lowercase());
+    let idempotent = d.get("idempotent") == Some(&json!(true));
+    expect(
+        "idempotent",
+        idempotent.to_string(),
+        (c.delivery == KafkaDelivery::Idempotent).to_string(),
+    );
     let stall = d.get("stallAfterSecs").map_or(30, |v| v.as_u64().unwrap());
     expect(
         "stallAfterSecs",
@@ -759,16 +800,13 @@ fn deliver(d: &mut dyn Destination, batches: &[Vec<Sent>]) -> Result<(Vec<Vec<Re
     let mut pending = Vec::new();
     for (batch, rows) in batches.iter().enumerate() {
         let owned: Vec<OwnedRecord> = rows.iter().map(|s| s.row.clone()).collect();
-        let (dispatched, now) = d.send(batch as u64, Cow::Owned(owned))?;
-        refused[batch].extend(now);
-        if dispatched == Dispatched::InFlight {
-            pending.push(batch as u64);
-        }
+        refused[batch].extend(crate::harness::fake::hand_over(d, batch as u64, &owned)?);
+        pending.push(batch as u64);
     }
     Ok((refused, pending))
 }
 
-/// Hands every batch to `d`, flushes, and waits for each to complete, sending again the rows a completion names
+/// Hands every batch to `d` and waits for each to complete, sending again the rows a completion names
 /// undelivered, as egress does. Answers each batch's refused rows, by its own positions, and how many rows went again.
 fn write(
     d: &mut dyn Destination,
@@ -783,15 +821,6 @@ fn write(
     let mut next = batches.len() as u64;
     let mut sent_again = 0;
     let until = Instant::now() + deadline;
-    // A flush that times out leaves its rows in flight, as the next tick's flush finds them.
-    let flush = |d: &mut dyn Destination| loop {
-        match d.flush() {
-            Ok(()) => return Ok(()),
-            Err(e) if Instant::now() > until => return Err(format!("not flushed: {e:?}")),
-            Err(_) => {}
-        }
-    };
-    flush(d)?;
     while !pending.is_empty() {
         for done in d.poll_completions().map_err(|e| format!("not landed: {e:?}"))? {
             let Some((batch, rows)) = pending.remove(&done.batch) else {
@@ -802,14 +831,11 @@ fn write(
             let again: Vec<usize> = u.rows.iter().map(|&i| rows[i]).collect();
             let owned: Vec<OwnedRecord> = again.iter().map(|&i| batches[batch][i].row.clone()).collect();
             sent_again += again.len();
-            let (dispatched, now) = (d.send(next, Cow::Owned(owned)))
+            let now = crate::harness::fake::hand_over(d, next, &owned)
                 .map_err(|e| format!("rows {again:?} of batch {batch} not sent again: {e:?}"))?;
             refused[batch].extend(now.into_iter().map(|r| Rejection { doc: again[r.doc], ..r }));
-            if dispatched == Dispatched::InFlight {
-                pending.insert(next, (batch, again));
-            }
+            pending.insert(next, (batch, again));
             next += 1;
-            flush(d)?;
         }
         if Instant::now() > until {
             return Err(format!(
@@ -825,17 +851,84 @@ fn write(
 /// One message read back: its topic, key and value.
 type Read = (String, Option<Vec<u8>>, Vec<u8>);
 
-/// Reads every partition of `topics` from the start to its end. Answers each message carrying `marker`.
-fn read_back(brokers: &str, topics: &[&str], marker: &str) -> Result<Vec<Read>, String> {
+/// Reads every partition of `topics` from the start to its end. Returns each record carrying `marker`. With `expect`,
+/// reads on until that many have arrived: a producer that waits for no acknowledgment answers once its rows are sent,
+/// which can be before the broker has written them.
+fn read_back(brokers: &str, topics: &[&str], marker: &str, expect: Option<usize>) -> Result<Vec<Read>, String> {
     let consumer: BaseConsumer = ClientConfig::new()
         .set("bootstrap.servers", brokers)
         .set("group.id", "smeltr-fuzz-read")
         .set("enable.auto.commit", "false")
         .create()
         .map_err(|e| format!("a reader: {e}"))?;
-    // Every partition's end, as the flush left it: the next offset to read on each until it is reached.
     let mut assignment = TopicPartitionList::new();
-    let mut left: BTreeMap<(String, i32), (i64, i64)> = BTreeMap::new();
+    // The next offset to read on each partition.
+    let mut next: BTreeMap<Partition, i64> = BTreeMap::new();
+    for ((topic, p), (low, _)) in ends(&consumer, topics)? {
+        assignment
+            .add_partition_offset(&topic, p, Offset::Beginning)
+            .map_err(|e| e.to_string())?;
+        next.insert((topic, p), low);
+    }
+    consumer.assign(&assignment).map_err(|e| format!("assigning: {e}"))?;
+    let mut seen = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        // Every partition's end as it is now: the offset to read on each until it is reached.
+        let left: BTreeMap<Partition, i64> = (ends(&consumer, topics)?.into_iter())
+            .filter(|(at, (_, high))| next.get(at).is_some_and(|n| n < high))
+            .map(|(at, (_, high))| (at, high))
+            .collect();
+        if left.is_empty() {
+            if expect.is_none_or(|n| seen.len() >= n) {
+                return Ok(seen);
+            }
+            // The broker has not written them all yet: wait until a partition has more to read.
+            let within = deadline.saturating_duration_since(Instant::now());
+            crate::harness::wait_for(&format!("{expect:?} rows, having read {}", seen.len()), within, || {
+                let ends = ends(&consumer, topics).ok()?;
+                ends.iter()
+                    .any(|(at, (_, high))| next.get(at).is_some_and(|n| n < high))
+                    .then_some(())
+            })?;
+            continue;
+        }
+        let mut left = left;
+        while !left.is_empty() {
+            if Instant::now() > deadline {
+                return Err(format!(
+                    "never read to the end of {:?}",
+                    left.keys().collect::<Vec<_>>()
+                ));
+            }
+            match consumer.poll(Duration::from_millis(100)) {
+                Some(Ok(m)) => {
+                    let v = m.payload().unwrap_or_default().to_vec();
+                    if v.starts_with(marker.as_bytes()) {
+                        seen.push((m.topic().to_string(), m.key().map(<[u8]>::to_vec), v));
+                    }
+                    let at = (m.topic().to_string(), m.partition());
+                    next.insert(at.clone(), m.offset() + 1);
+                    if left.get(&at).is_some_and(|high| m.offset() + 1 >= *high) {
+                        left.remove(&at);
+                    }
+                }
+                Some(Err(e)) => return Err(format!("reading: {e}")),
+                None => {}
+            }
+        }
+    }
+}
+
+/// A topic and one of its partitions.
+type Partition = (String, i32);
+
+/// Partitions, each with its first offset and the next one to be written.
+type Ends = Vec<(Partition, (i64, i64))>;
+
+/// Every partition of `topics`, with its first offset and the next one to be written.
+fn ends(consumer: &BaseConsumer, topics: &[&str]) -> Result<Ends, String> {
+    let mut ends = Vec::new();
     for topic in topics {
         let md = consumer
             .fetch_metadata(Some(topic), Duration::from_secs(10))
@@ -849,7 +942,7 @@ fn read_back(brokers: &str, topics: &[&str], marker: &str) -> Result<Vec<Read>, 
             return Err(format!("{topic} has no partitions"));
         }
         for p in partitions {
-            let (low, high) = crate::harness::wait_for(
+            let watermarks = crate::harness::wait_for(
                 &format!("{topic}/{p} to have a leader"),
                 Duration::from_secs(10),
                 || match consumer.fetch_watermarks(topic, p, Duration::from_secs(10)) {
@@ -861,40 +954,10 @@ fn read_back(brokers: &str, topics: &[&str], marker: &str) -> Result<Vec<Read>, 
                 },
             )?
             .map_err(|e| format!("the end of {topic}/{p}: {e}"))?;
-            if high > low {
-                left.insert((topic.to_string(), p), (low, high));
-            }
-            assignment
-                .add_partition_offset(topic, p, Offset::Beginning)
-                .map_err(|e| e.to_string())?;
+            ends.push(((topic.to_string(), p), watermarks));
         }
     }
-    consumer.assign(&assignment).map_err(|e| format!("assigning: {e}"))?;
-    let mut seen = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !left.is_empty() {
-        if Instant::now() > deadline {
-            return Err(format!(
-                "never read to the end of {:?}",
-                left.keys().collect::<Vec<_>>()
-            ));
-        }
-        match consumer.poll(Duration::from_millis(100)) {
-            Some(Ok(m)) => {
-                let v = m.payload().unwrap_or_default().to_vec();
-                if v.starts_with(marker.as_bytes()) {
-                    seen.push((m.topic().to_string(), m.key().map(<[u8]>::to_vec), v));
-                }
-                let at = (m.topic().to_string(), m.partition());
-                if left.get(&at).is_some_and(|(_, high)| m.offset() + 1 >= *high) {
-                    left.remove(&at);
-                }
-            }
-            Some(Err(e)) => return Err(format!("reading: {e}")),
-            None => {}
-        }
-    }
-    Ok(seen)
+    Ok(ends)
 }
 
 /// Checks that the topics hold each row `sent` took, once, with its key, on its topic, and nothing else. A `lossy`
@@ -1061,25 +1124,34 @@ fn offline_seed(seed: u64, reached: &mut Reached, pki: &Pki) -> Result<(), Strin
     let sent = batches(&mut rng, reached, c, &marker, OTHER_TOPIC);
     let taken = sent.iter().flatten().filter(|s| s.topic.is_some()).count();
     if config.stall_after <= Duration::from_secs(5) && taken > 0 && rng.chance(4) {
-        // Every broker gone: the batches cannot land. A queue too small for them stops taking rows once the stall runs
-        // out; otherwise the flush says so once it does.
+        // Every broker gone: the batches cannot be delivered. A queue too small for them stops taking rows once the
+        // stall runs out; otherwise none is acknowledged, however long it waits, and egress sees the stall.
         for id in 1..=brokers {
             mock.broker_down(id).map_err(|e| e.to_string())?;
         }
         let started = Instant::now();
-        let failed = match deliver(d.as_mut(), &sent) {
-            Err(e) if e.message.contains("not draining") => Ok(()),
-            Err(e) => Err(format!("with every broker down, not delivered: {e:?}")),
-            Ok(_) => match d.flush() {
-                Ok(()) => Err("flushed with every broker down".to_string()),
-                Err(e) if e.message.to_ascii_lowercase().contains("timed out") => Ok(()),
-                Err(e) => Err(format!("with every broker down, not flushed: {e:?}")),
-            },
-        };
-        let took = started.elapsed();
-        failed.map_err(|e| format!("{e}\n{json}"))?;
-        if took < config.stall_after || took > config.stall_after + Duration::from_secs(5) {
-            return Err(format!("with every broker down, gave up after {took:?}\n{json}"));
+        match deliver(d.as_mut(), &sent) {
+            Err(e) if e.message.contains("not draining") => {
+                let took = started.elapsed();
+                if took < config.stall_after || took > config.stall_after + Duration::from_secs(5) {
+                    return Err(format!("with every broker down, gave up after {took:?}\n{json}"));
+                }
+            }
+            Err(e) => return Err(format!("with every broker down, not delivered: {e:?}\n{json}")),
+            Ok(_) => {
+                while started.elapsed() < config.stall_after {
+                    let done = d
+                        .poll_completions()
+                        .map_err(|e| format!("with every broker down: {e:?}\n{json}"))?;
+                    if let Some(c) = done.iter().find(|c| c.undelivered.is_none()) {
+                        return Err(format!(
+                            "with every broker down, batch {} acknowledged\n{json}",
+                            c.batch
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
         }
         // Nothing but the fault was checked: no row was read back.
         reached.keep_only(&["fault.brokersDown"]);
@@ -1125,17 +1197,15 @@ fn offline_seed(seed: u64, reached: &mut Reached, pki: &Pki) -> Result<(), Strin
         }
     }
     destination::check_refused(&held, &refused, |s| s.topic.is_none()).map_err(fail)?;
-    if failed == Some(false) && sent_again == 0 && c.acks != Acks::None {
+    if failed == Some(false) && sent_again == 0 && c.delivery.acks() != Acks::None {
         return Err(fail("a produce request failed, and no row was sent again".to_string()));
     }
-    let read = read_back(&bootstrap, &[DEFAULT_TOPIC, OTHER_TOPIC], &marker).map_err(fail)?;
-    check_held(
-        &held,
-        &read,
-        (retried || failed.is_some()) && c.acks == Acks::None,
-        retried,
-    )
-    .map_err(fail)?;
+    let lossy = (retried || failed.is_some()) && c.delivery.acks() == Acks::None;
+    let expect = (!lossy).then(|| held.iter().flatten().filter(|s| s.topic.is_some()).count());
+    let read = read_back(&bootstrap, &[DEFAULT_TOPIC, OTHER_TOPIC], &marker, expect).map_err(fail)?;
+    // An idempotent producer's own retries write each row once.
+    let repeats = retried && c.delivery != KafkaDelivery::Idempotent;
+    check_held(&held, &read, lossy, repeats).map_err(fail)?;
     if retried {
         reached.reach("fault.produceRetried");
     }
@@ -1255,8 +1325,8 @@ fn live_seed(seed: u64, brokers: &str, reached: &mut Reached, pki: &Pki) -> Resu
         let (refused, _) = write(d.as_mut(), &sent, Duration::from_secs(60))?;
         drop(d);
         destination::check_refused(&sent, &refused, |s| s.topic.is_none())?;
-        let read = read_back(brokers, &[&default_topic, &other_topic], &marker)?;
-        check_held(&sent, &read, c.acks == Acks::None, false)
+        let read = read_back(brokers, &[&default_topic, &other_topic], &marker, None)?;
+        check_held(&sent, &read, c.delivery.acks() == Acks::None, false)
     })();
     checked.map_err(|e| format!("{e}\n{json}"))
 }
