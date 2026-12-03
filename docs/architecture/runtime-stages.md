@@ -11,14 +11,16 @@ reader for each source and an egress for each destination keep the books: what
 is in flight, what to send again, what to commit. Acknowledgments flow back
 the same way: destination, egress, reader, then the commit to the source.
 Bounded queues join the stages, and a full queue is the only backpressure. A
-shared source's batches take no queue: transform threads fill them from the
+filled source's batches take no queue: transform threads fill them from the
 source once its reader's gate has room, and the reader keeps only their books.
+Kafka, receivers, logs and metrics are filled sources. Every other source's
+reader polls its batches into the queue.
 
 ```mermaid
 flowchart LR
   S[source] -->|batches| R[reader]
   R -->|bounded queue| T[transform]
-  S -->|filled batches, shared source| T
+  S -->|filled batches, filled source| T
   T -.->|filled| R
   T -->|bounded queue| E[egress]
   E --> D[destination]
@@ -31,8 +33,8 @@ flowchart LR
 
 | stage | threads | does | scales by |
 |---|---|---|---|
-| source | its own, as many as its connections need, and transform threads for a shared source | receives a stream, decompresses and frames it into payloads, hands them over in batches | connections, and hardware threads for a shared source |
-| reader | one per source | tracks each batch for commit, queues it for transform, stops the source while the queue is full; for a shared source, gives transform room to fill and serves the source | nothing: one thread |
+| source | its own, as many as its connections need, and transform threads for a filled source | receives a stream, decompresses and frames it into payloads, hands them over in batches | connections, and hardware threads for a filled source |
+| reader | one per source | tracks each batch for commit, queues it for transform, stops the source while the queue is full; for a filled source, gives transform room to fill and serves the source | nothing: one thread |
 | transform | one pool, sized by hardware threads | decodes payloads into records, routes, runs pipelines, encodes records into payloads | hardware threads |
 | egress | one per destination | paces what is sent, hands each delivery unit to its destination, hands over again what was not delivered, reports what was | nothing: one thread |
 | destination | its own, as many as its connections need | frames payloads into what its system takes, compresses, sends | connections |
@@ -104,7 +106,7 @@ A reader blocks when its queue is full: it stops its source, stays connected,
 and keeps whatever membership the source's protocol requires. A stalled
 destination never costs a source its membership.
 
-A shared source's reader polls nothing. A transform thread takes room at the
+A filled source's reader polls nothing. A transform thread takes room at the
 source's gate before it fills a batch, and tells the reader of the batch
 before any of its delivery units. The gate refuses past the depth that stops
 a reader's polls, and each batch the reader retires gives its room back. On

@@ -265,7 +265,7 @@ fn run_reader_loop(
         if reader.retire_and_commit().is_err() {
             break;
         }
-        if !handing && reader.commits.is_empty() {
+        if !handing && reader.drained() {
             break;
         }
         // A source blocked by a route or a refusal commits nothing more until a new config or the destination takes the
@@ -275,7 +275,7 @@ fn run_reader_loop(
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    if !reader.commits.is_empty() {
+    if !reader.drained() {
         tracing::info!(name: "drain_incomplete", target: "pipelines", subject = %reader.source_id, "a source stopped with some in-flight batches uncommitted, so they are read again by the next deployment");
     }
     reader.report_in_flight();

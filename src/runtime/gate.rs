@@ -7,7 +7,7 @@
 //!    over the reader's depth ([`over_depth`]).
 //! 3. A take whose fill read nothing is given back at once.
 //! 4. A retire gives its batches and their bytes back, and wakes the lane.
-//! 5. Once its deployment stops, every take is refused.
+//! 5. Once its deployment stops and its source holds nothing more to hand over, every take is refused.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -84,6 +84,11 @@ impl Gate {
         self.bytes.fetch_sub(bytes, Ordering::AcqRel);
         self.batches.fetch_sub(batches, Ordering::AcqRel);
         self.wake.wake();
+    }
+
+    /// Batches taken and not retired. A batch a transform thread is filling and has not yet told the reader of counts.
+    pub(crate) fn taken(&self) -> usize {
+        self.batches.load(Ordering::Acquire)
     }
 
     /// Refuses every take from now on (rule 5).
