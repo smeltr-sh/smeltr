@@ -182,9 +182,21 @@ export function harnessBound(row: Row, p: Point): boolean {
 }
 
 /** An engine as the page names it: its name and the version its image carries, or smeltr's commit. */
-export function engineLabel(engine: string): string {
+/** The commits smeltr ran at, over `transport` or over any. */
+export function smeltrCommits(transport?: string): string[] {
+  const sources = (RESULTS.sources ?? [RESULTS]).filter(
+    (s) => !transport || !('transport' in s) || s.transport === transport,
+  );
+  return [...new Set(sources.map((s) => s.commit.slice(0, 7)))];
+}
+
+/** An engine's name and version; smeltr's version is its commit over `transport`, where that is one commit. */
+export function engineLabel(engine: string, transport?: string): string {
   const name = ENGINE_NAMES[engine] ?? engine;
-  if (engine === 'smeltr') return `${name} ${RESULTS.commit.slice(0, 7)}`;
+  if (engine === 'smeltr') {
+    const commits = smeltrCommits(transport);
+    return commits.length === 1 ? `${name} ${commits[0]}` : name;
+  }
   const tag = RESULTS.engines
     .find((e) => e.engine === engine)
     ?.image.split(':')[1]

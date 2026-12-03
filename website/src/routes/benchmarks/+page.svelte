@@ -16,6 +16,7 @@
     RESULTS,
     rowOf,
     SOURCE,
+    smeltrCommits,
     TRANSPORT_NAMES,
     type Host,
     type Line,
@@ -48,8 +49,7 @@
 
   const fmt = (n: number) => Math.round(n).toLocaleString('en-US');
   const measured = new Date(RESULTS.finished_unix_s * 1000).toISOString().slice(0, 10);
-  const commit = RESULTS.commit.slice(0, 7);
-  const commits = [...new Set((RESULTS.sources ?? [RESULTS]).map((s) => s.commit.slice(0, 7)))];
+  const commits = smeltrCommits();
   const gib = (b: number | null) => b && `${Math.round(b / 2 ** 30)}\u00a0GiB`;
   const host = (h: Host) =>
     [
@@ -179,9 +179,9 @@
             <tr>
               <td>{engineLabel(e.engine)}</td>
               <td
-                >{#if e.engine === 'smeltr'}the <code>optimized</code> build of {commit}{:else}<code
-                    >{e.image}</code
-                  >{/if}</td
+                >{#if e.engine === 'smeltr'}the <code>optimized</code> build of {commits.join(
+                    ' and ',
+                  )}{:else}<code>{e.image}</code>{/if}</td
               >
             </tr>
           {/each}
@@ -323,7 +323,7 @@
         <ul>
           {#each failed as r (r.engine + r.pipeline + r.transport)}
             <li>
-              {engineLabel(r.engine)} · {PIPELINE_NAMES[r.pipeline] ?? r.pipeline} ·
+              {engineLabel(r.engine, r.transport)} · {PIPELINE_NAMES[r.pipeline] ?? r.pipeline} ·
               {TRANSPORT_NAMES[r.transport] ?? r.transport}: {r.check_failed}
             </li>
           {/each}

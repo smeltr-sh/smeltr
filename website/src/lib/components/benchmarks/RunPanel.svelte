@@ -55,7 +55,8 @@
 <div class="run">
   <header>
     <span
-      ><b>{engineLabel(row.engine)}</b> · {PIPELINE_NAMES[row.pipeline] ?? row.pipeline} ·
+      ><b>{engineLabel(row.engine, row.transport)}</b> · {PIPELINE_NAMES[row.pipeline] ??
+        row.pipeline} ·
       {TRANSPORT_NAMES[row.transport] ?? row.transport} · {threads} threads</span
     >
     {#if point}
