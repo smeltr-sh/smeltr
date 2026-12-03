@@ -55,7 +55,9 @@ export interface Results {
 
 export interface Source {
   file: string;
+  transport: string;
   threads: number[];
+  commit: string;
   settings: Record<string, string>;
   /** What of the file the page leaves out, and why. */
   note?: string;
@@ -331,8 +333,10 @@ export function samples(row: Row): { sent: unknown; expected: unknown }[] {
 
 /** The commands that rerun one point of the sweep, from the settings it ran with. */
 export function rerun(l: Pick<Line, 'engine' | 'pipeline' | 'transport'>, threads: number): string {
-  const ran =
-    RESULTS.sources?.find((s) => s.threads.includes(threads))?.settings ?? RESULTS.settings;
+  const source = RESULTS.sources?.find(
+    (s) => s.transport === l.transport && s.threads.includes(threads),
+  );
+  const ran = source?.settings ?? RESULTS.settings;
   // A run times what the engine's run before it made in 30 seconds, so a rerun runs the thread counts before it too.
   const counts = (ran.ENGINE_THREADS ?? String(threads))
     .split(',')
@@ -351,7 +355,7 @@ export function rerun(l: Pick<Line, 'engine' | 'pipeline' | 'transport'>, thread
       '$1<engine host>',
     );
   const vars = Object.entries(settings).map(([k, v]) => `${k}=${v}`);
-  return `git checkout ${RESULTS.commit}\n${vars.join(' \\\n')} \\\njust engine-speed`;
+  return `git checkout ${source?.commit ?? RESULTS.commit}\n${vars.join(' \\\n')} \\\njust engine-speed`;
 }
 
 export const SOURCE = 'https://github.com/smeltr-sh/smeltr';

@@ -49,6 +49,7 @@
   const fmt = (n: number) => Math.round(n).toLocaleString('en-US');
   const measured = new Date(RESULTS.finished_unix_s * 1000).toISOString().slice(0, 10);
   const commit = RESULTS.commit.slice(0, 7);
+  const commits = [...new Set((RESULTS.sources ?? [RESULTS]).map((s) => s.commit.slice(0, 7)))];
   const gib = (b: number | null) => b && `${Math.round(b / 2 ** 30)}\u00a0GiB`;
   const host = (h: Host) =>
     [
@@ -128,7 +129,11 @@
         <span class="more">Explore this run →</span>
       </button>
     {/if}
-    <p class="meta">{machines} · commit <a href={at('')}>{commit}</a> · measured {measured}</p>
+    <p class="meta">
+      {machines} · {commits.length === 1 ? 'commit' : 'commits'}
+      {#each commits as c, i (c)}{i ? ', ' : ''}<a href="{SOURCE}/commit/{c}">{c}</a>{/each} · measured
+      {measured}
+    </p>
   </section>
 
   <section id="explore">
@@ -212,6 +217,12 @@
           it holds twice the records the run times. There the clock also starts, before the 20
           seconds pass, once the engine has delivered what it makes of half of them.
         </li>
+        {#if RESULTS.rows.some((r) => r.transport === 'http')}
+          <li>
+            Over HTTP, the harness gzips every request at level 6, the default of its gzip library,
+            flate2. Each engine gzips what it posts at its own default level.
+          </li>
+        {/if}
         <li>
           {#if rounds === 1}
             One round runs every engine at every thread count, from the fewest threads to the most.
@@ -289,14 +300,17 @@
       </p>
       {#if RESULTS.sources}
         <p>
-          It merges {RESULTS.sources.length} runs of the harness, on the same hosts and commit. Its harness
-          ceiling is the lowest of theirs. Each file below is given with the settings in which the runs
-          differ.
+          It merges {RESULTS.sources.length} runs of the harness, on the same hosts. Each harness ceiling
+          is the lowest of the runs' ceilings for that pipeline and input. Each file below is given with
+          its commit and the settings in which the runs differ.
         </p>
         <ul>
           {#each RESULTS.sources as s (s.file)}
             <li>
-              <a href="/benchmarks/runs/{s.file}" download>{s.file}</a>: the page shows its runs at
+              <a href="/benchmarks/runs/{s.file}" download>{s.file}</a>, commit {s.commit.slice(
+                0,
+                7,
+              )}: the page shows its {TRANSPORT_NAMES[s.transport] ?? s.transport} runs at
               {s.threads.join(', ')} threads, with {differing
                 .map((k) => `${k}=${s.settings[k] ?? 'unset'}`)
                 .join(', ')}. {s.note ?? ''}
