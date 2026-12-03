@@ -675,9 +675,30 @@ fn env_or<T: std::str::FromStr>(name: &str, default: T) -> T {
     std::env::var(name).map_or(default, |v| v.parse().unwrap_or_else(|_| panic!("{name} is not {v}")))
 }
 
-/// Records each row times, after its warm-up.
+/// The most records a row times, after its warm-up: the brokers hold `FINITE` times this for each corpus.
 fn rows() -> u64 {
     env_or("ENGINE_ROWS", 2_000_000)
+}
+
+/// How long a row is timed for, as the engine's last row of the same case and its cores foretell its speed.
+const TIMED_SECS: f64 = 30.0;
+
+/// Records the first row of a case and an engine times, with no row before it to foretell its speed.
+const FIRST_ROWS: u64 = 1_000_000;
+
+/// The records a row on `cores` times: `TIMED_SECS` of what the engine's last row of the case made, scaled to these
+/// cores. Past half of `rows()` it times `rows()`, from the topic seeded throughout, so the brokers never hold more
+/// than one and a half times that topic.
+fn rows_for(timed: &[(Case, Engine, usize, Result<Timed, String>)], case: Case, engine: Engine, cores: usize) -> u64 {
+    let last = timed.iter().rev().find_map(|t| match &t.3 {
+        Ok(r) if same(t.0, case) && t.1 == engine => Some(r.rows_per_sec * cores as f64 / t.2 as f64),
+        _ => None,
+    });
+    // A float past `u64::MAX` casts to `u64::MAX`, which times `rows()`.
+    let rows = last
+        .map_or(FIRST_ROWS, |speed| (speed * TIMED_SECS) as u64)
+        .max(CHECK_ROWS);
+    if rows < self::rows() / 2 { rows } else { self::rows() }
 }
 
 /// Each engine warms for this long and for a tenth of its rows, whichever is longer: the JVM engines compile their
@@ -1816,23 +1837,22 @@ fn made(
 #[derive(Clone, Copy)]
 enum Corpus {
     Check,
-    Input,
+    Input(u64),
 }
 
 impl Corpus {
     /// The topic that holds it of `records`.
     fn topic(self, records: Records) -> String {
-        let topic = match self {
-            Corpus::Check => CHECK_TOPIC,
-            Corpus::Input => INPUT_TOPIC,
-        };
-        format!("{topic}-{}", records.name)
+        match self {
+            Corpus::Check => format!("{CHECK_TOPIC}-{}", records.name),
+            Corpus::Input(rows) => format!("{INPUT_TOPIC}-{}-{rows}", records.name),
+        }
     }
 
     fn rows(self) -> u64 {
         match self {
             Corpus::Check => CHECK_ROWS,
-            Corpus::Input => FINITE * rows(),
+            Corpus::Input(rows) => FINITE * rows,
         }
     }
 }
@@ -1846,7 +1866,8 @@ struct Services {
 /// The topics every Kafka check reads, one for each corpus, seeded with its first `CHECK_ROWS` records.
 const CHECK_TOPIC: &str = "engine-speed-check";
 
-/// The topics every timed Kafka row reads, one for each corpus, seeded with `FINITE` times the rows a row times.
+/// The topics timed Kafka rows read, one for each corpus and number of rows timed, seeded with `FINITE` times those
+/// rows: the one of `rows()` throughout, the others for one row each.
 const INPUT_TOPIC: &str = "engine-speed-input";
 
 /// How many rows' worth of records a finite input holds, the input topic or a stream of syslog lines: enough for the
@@ -2087,23 +2108,29 @@ fn syslog_ceiling(apart: &[usize], rest: &[usize]) -> f64 {
     rate
 }
 
-/// Times `engine` running `workload` over `transport` on `cpus`, the harness on `rest`.
+/// Times `rows` records of `engine` running `case`'s workload over its transport on `cpus`, the harness on `rest`.
 fn time(
     engine: Engine,
-    w: &Workload,
+    (w, transport): Case,
     run: &str,
     cpus: &[usize],
     rest: &[usize],
-    transport: Transport,
     services: &Services,
+    rows: u64,
 ) -> Timed {
     let broker = services.broker.as_ref();
-    let rows = rows();
+    // A topic of its own for a row that times fewer than `rows()`, gone with the row.
+    let _seeded = (transport.from == In::Kafka && rows < self::rows()).then(|| {
+        let (broker, topic) = (broker.expect("a broker"), Corpus::Input(rows).topic(w.records));
+        broker.create(&topic);
+        broker.seed(&topic, FINITE * rows, w.records);
+        Seeded(broker, topic)
+    });
     // Under HTTP the sender cycles through its bodies; under Kafka the engine reads the seeded topic.
     let kept_of = |from: u64, n: u64| kept(w, from, n);
     let keeps = |n: u64| kept_of(0, n) as f64 / n as f64;
     let sink = Sink::start();
-    let ends = Ends::new(transport, run, &sink, services, (Corpus::Input, w.records), rest);
+    let ends = Ends::new(transport, run, &sink, services, (Corpus::Input(rows), w.records), rest);
     let delivered = Delivered::new(&ends.give, &sink, broker);
     // A stream of lines, like a topic, is as long as a topic is seeded.
     let (kept, most) = match ends.take {
@@ -2206,6 +2233,15 @@ fn time(
     timed
 }
 
+/// A topic seeded for one row, deleted when the row ends.
+struct Seeded<'a>(&'a Broker, String);
+
+impl Drop for Seeded<'_> {
+    fn drop(&mut self) {
+        self.0.delete(&self.1);
+    }
+}
+
 /// One row: which pipeline, over which transport.
 type Case<'a> = (&'a Workload, Transport);
 
@@ -2280,7 +2316,7 @@ fn speed() {
                 continue;
             }
             seeded.push(w.records.name);
-            for (corpus, rows) in [(Corpus::Check, CHECK_ROWS), (Corpus::Input, FINITE * rows())] {
+            for (corpus, rows) in [(Corpus::Check, CHECK_ROWS), (Corpus::Input(rows()), FINITE * rows())] {
                 let topic = corpus.topic(w.records);
                 broker.create(&topic);
                 broker.seed(&topic, rows, w.records);
@@ -2316,7 +2352,7 @@ fn speed() {
             (_, Some(push)) => Some(http_ceiling(&push, w.records, &apart, &rest)),
             (In::Syslog, None) => Some(syslog_ceiling(&apart, &rest)),
             (In::Kafka, None) => {
-                (services.broker.as_ref()).map(|b| b.ceiling(&Corpus::Input.topic(w.records), &apart, &rest))
+                (services.broker.as_ref()).map(|b| b.ceiling(&Corpus::Input(rows()).topic(w.records), &apart, &rest))
             }
             (In::S3Sqs, None) => services.objects.as_ref().map(|o| o.ceiling(&apart, &rest)),
             _ => None,
@@ -2374,7 +2410,15 @@ fn speed() {
                     }
                     let run = format!("es-{}-{}-{}-{n}c-{round}-{id}", w.name, t.label(), e.label());
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        time(e, w, &run, &on(n), &rest, t, &services)
+                        time(
+                            e,
+                            (w, t),
+                            &run,
+                            &on(n),
+                            &rest,
+                            &services,
+                            rows_for(&timed, (w, t), e, n),
+                        )
                     }))
                     .map_err(|p| panic_message(&p));
                     match &result {
@@ -3338,6 +3382,38 @@ mod stores {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A row times `TIMED_SECS` of what the engine's last row of its case made, scaled to its cores; the first times
+    /// `FIRST_ROWS`; and from half of `rows()` on, `rows()`.
+    #[test]
+    fn a_row_times_what_its_engine_made_in_timed_secs_at_its_last_row() {
+        let (one, other) = ((&WORKLOADS[0], TRANSPORTS[0]), (&WORKLOADS[1], TRANSPORTS[0]));
+        let at = |speed: f64| Timed {
+            rows_per_sec: speed,
+            cpu: 0.0,
+            peak: 0,
+            broker: 0.0,
+            harness: 0.0,
+            documents: 0,
+            seconds: 0.0,
+            delivered: 0,
+        };
+        let first = if FIRST_ROWS < rows() / 2 { FIRST_ROWS } else { rows() };
+        assert_eq!(rows_for(&[], one, Engine::Smeltr, 2), first);
+        let slow = 1_000.0;
+        let timed = vec![
+            (one, Engine::Logstash, 2, Ok(at(slow))),
+            (one, Engine::Smeltr, 2, Err("failed".into())),
+            (other, Engine::Logstash, 2, Ok(at(slow * 10.0))),
+        ];
+        assert_eq!(
+            rows_for(&timed, one, Engine::Logstash, 4),
+            (slow * 2.0 * TIMED_SECS) as u64
+        );
+        assert_eq!(rows_for(&timed, one, Engine::Smeltr, 4), first);
+        let fast = vec![(one, Engine::Logstash, 2, Ok(at(rows() as f64 / TIMED_SECS)))];
+        assert_eq!(rows_for(&fast, one, Engine::Logstash, 2), rows());
+    }
 
     /// A host's cores are groups of hyperthreads, as each CPU's siblings list names them, and only CPUs that are online
     /// count.
