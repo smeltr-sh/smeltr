@@ -1,0 +1,268 @@
+{
+  "questions": [
+    {
+      "chapter": 1,
+      "question": "You add a receiver in shared. Which workers listen on its port?",
+      "choices": [
+        "Only the workers of the group whose route reads from it",
+        "Every worker in every worker group",
+        "Only the standalone group's workers",
+        "None, until a worker group copies it into its own configuration"
+      ],
+      "answer": "Every worker in every worker group. Shared runs everywhere, so a receiver there opens its port on every worker.",
+      "right": 1
+    },
+    {
+      "chapter": 1,
+      "question": "Two worker groups both send records to the same Elasticsearch. Where does that destination belong?",
+      "choices": [
+        "In each group's own configuration, one copy each",
+        "In the group that sends the most records",
+        "In shared, once",
+        "On the leader, outside any configuration"
+      ],
+      "answer": "In shared, once, so a change to it reaches both groups.",
+      "right": 2
+    },
+    {
+      "chapter": 1,
+      "question": "How can you tell which configuration you're about to change?",
+      "choices": [
+        "By the color of the rail and the chip at the top of Build",
+        "By the name of the worker you signed in to on the leader",
+        "By the address of the page in the browser's address bar",
+        "By the worker group you deployed to the last time you did"
+      ],
+      "answer": "By the color of the rail and the chip at the top of Build.",
+      "right": 0
+    },
+    {
+      "chapter": 2,
+      "question": "A field arrives as a variant. What do you need before you can add it to a number?",
+      "choices": [
+        "Nothing: smeltr converts a variant to a number as it adds the two",
+        "A Code step before it that checks the field on every single row",
+        "A test that locks the field to the values it holds on the sample",
+        "A type: declare it in the parser, or convert it with as where you use it"
+      ],
+      "answer": "A type. Declare it in the parser, or convert it with as where you use it.",
+      "right": 3
+    },
+    {
+      "chapter": 2,
+      "question": "A line has no sentbyte. What is sentbyte + rcvdbyte?",
+      "choices": [
+        "rcvdbyte, since the missing field counts as zero",
+        "Null",
+        "Zero",
+        "The record gets an exception"
+      ],
+      "answer": "Null. Not there is not the same as zero.",
+      "right": 1
+    },
+    {
+      "chapter": 3,
+      "question": "Why type a CSV column skip instead of deleting it?",
+      "choices": [
+        "CSV values are known by position, so deleting a column shifts every name after it",
+        "A skipped column is still sent to the destination, so nothing is lost",
+        "Deleting a column drops every line that has a value in that position",
+        "Once a CSV column is declared, the parser won't let you delete it"
+      ],
+      "answer": "CSV values are known by position. Deleting a column shifts every name after it.",
+      "right": 0
+    },
+    {
+      "chapter": 3,
+      "question": "A line arrives cut short, and the parser can't read it. What happens to the record?",
+      "choices": [
+        "It's dropped, and the worker logs the line it couldn't read as a warning",
+        "It waits on the worker until the rest of the line arrives, then is parsed",
+        "It goes on, with the exception in smeltr.exception and the line as it arrived",
+        "The pipeline stops until you fix the parser, and lines queue up"
+      ],
+      "answer": "It goes on, with the exception in smeltr.exception and the line as it arrived.",
+      "right": 2
+    },
+    {
+      "chapter": 4,
+      "question": "A value is written with let, inside a Code step. Does it reach the destination?",
+      "choices": [
+        "Yes, as a field of the same name",
+        "Yes, if the Code step is the last step",
+        "No. A local lives only inside its step",
+        "Only when its value is a string"
+      ],
+      "answer": "No. A local lives only inside its step. Declare a field to send it on.",
+      "right": 2
+    },
+    {
+      "chapter": 4,
+      "question": "A line of code reads tags.push(\"dns\"); on its own. What changes?",
+      "choices": [
+        "dns is added to the end of tags",
+        "Nothing",
+        "tags becomes null",
+        "tags is replaced by an array that holds only dns"
+      ],
+      "answer": "Nothing. push gives back a new array, so assign it: tags = tags.push(\"dns\");",
+      "right": 1
+    },
+    {
+      "chapter": 4,
+      "question": "When should a Code step catch an exception?",
+      "choices": [
+        "Around every step, so that no record ever fails",
+        "Never: an exception must always reach the record",
+        "Only around a parser, where a line can fail to read",
+        "When the failure is expected and you know the right answer"
+      ],
+      "answer": "When the failure is expected and you know the right answer, like a console sign-in with no address.",
+      "right": 3
+    },
+    {
+      "chapter": 5,
+      "question": "A function's parameter is a string. You pass it a variant. What happens?",
+      "choices": [
+        "smeltr refuses the step until you convert it",
+        "smeltr converts it to a string for you",
+        "The function gives back null",
+        "Each row that isn't a string gets an exception"
+      ],
+      "answer": "smeltr refuses the step until you convert it, for example with as str.",
+      "right": 0
+    },
+    {
+      "chapter": 5,
+      "question": "What does filter keep, and what does map give back?",
+      "choices": [
+        "filter keeps the items its arrow says no to; map gives back the items in a new order",
+        "filter keeps the items that aren't null; map gives back one value for the whole array",
+        "filter keeps the items its arrow says yes to; map gives back the arrow's result for each item",
+        "filter and map both give back the arrow's result for each item"
+      ],
+      "answer": "filter keeps the items its arrow says yes to. map gives back the arrow's result for each item.",
+      "right": 2
+    },
+    {
+      "chapter": 6,
+      "question": "Why lock a few fields on a few rows, instead of the whole output?",
+      "choices": [
+        "The whole output can't be locked, only a few fields at a time",
+        "So the test keeps passing after you rename the fields it checks",
+        "So the test fails only when its behavior breaks, and its name says which one",
+        "A small test runs on every save, and a whole-output test only on deploy"
+      ],
+      "answer": "So the test fails only when its behavior breaks, and its name says which one.",
+      "right": 2
+    },
+    {
+      "chapter": 6,
+      "question": "A test fails. What does it tell you?",
+      "choices": [
+        "Only that the pipeline changed since the test was locked",
+        "The row and the field, what it expected, and what it got",
+        "Which commit broke it, and who saved that commit",
+        "Which worker ran it, and when it last passed there"
+      ],
+      "answer": "The row and the field, what it expected, and what it got.",
+      "right": 1
+    },
+    {
+      "chapter": 7,
+      "question": "Where does a schema that both worker groups' pipelines produce belong?",
+      "choices": [
+        "In each pipeline that produces it",
+        "In the worker group with the most pipelines",
+        "In Elasticsearch, as an index template",
+        "In shared, once"
+      ],
+      "answer": "In shared, so there's one copy every group holds its pipelines to.",
+      "right": 3
+    },
+    {
+      "chapter": 7,
+      "question": "When do you see a pipeline's schema findings?",
+      "choices": [
+        "Only after it's deployed, as records reach Elasticsearch",
+        "As you run a sample in the editor, and again in review",
+        "Only in review, once the change is opened for review",
+        "When Elasticsearch refuses a record that breaks the schema"
+      ],
+      "answer": "As you run a sample in the editor, and again in review.",
+      "right": 1
+    },
+    {
+      "chapter": 8,
+      "question": "Why look up an address's owner as the record passes, rather than when someone searches?",
+      "choices": [
+        "The owner can change, and the record keeps the answer that was true when it happened",
+        "A search tool can't look up an address's owner, so it has to be done first",
+        "A lookup as the record passes costs nothing, and one at search time costs a lot",
+        "The databases are too large for a search tool to load when someone searches"
+      ],
+      "answer": "The owner can change. Looked up as it passes, the record keeps the answer that was true when it happened.",
+      "right": 0
+    },
+    {
+      "chapter": 8,
+      "question": "A Lookup finds no match. What happens to the record?",
+      "choices": [
+        "It gets an exception in smeltr.exception",
+        "It's dropped before it reaches the destination",
+        "Its fields are left empty, or set to the default you gave",
+        "It goes to Unmatched, with the address it couldn't find"
+      ],
+      "answer": "Nothing goes wrong. Its fields are left empty, or set to the default you gave.",
+      "right": 2
+    },
+    {
+      "chapter": 9,
+      "question": "Why sample by a hash of the session ID, rather than at random?",
+      "choices": [
+        "A hash is faster to compute than a random number, so the worker does less",
+        "So every record of every session is kept, and only the other kinds are dropped",
+        "A session is always kept or always dropped, and the kept ones spread evenly",
+        "A hash keeps exactly one record in ten, where random sampling only comes close"
+      ],
+      "answer": "A session is always kept or always dropped, and the kept ones spread evenly.",
+      "right": 2
+    },
+    {
+      "chapter": 9,
+      "question": "Why put a Drop step early in the pipeline?",
+      "choices": [
+        "A Drop step works only as the first step of a pipeline",
+        "So the steps after it don't spend work on a record that's thrown away",
+        "So the dropped records still reach the destination, marked as dropped",
+        "So the tests on the sample don't see the records it drops"
+      ],
+      "answer": "So the steps after it don't spend work on a record that's thrown away.",
+      "right": 1
+    },
+    {
+      "chapter": 10,
+      "question": "Two pipelines call enrich. You change one of its steps. Which of the two run the change?",
+      "choices": [
+        "Only the one you had open",
+        "The one in the same worker group as enrich",
+        "Neither, until you change each one",
+        "Both"
+      ],
+      "answer": "Both. Every pipeline that calls enrich runs its steps, and the review lists each one.",
+      "right": 3
+    },
+    {
+      "chapter": 10,
+      "question": "A route's delivery condition sends rows where event.action == \"deny\" to security. Can it read fields the pipeline wrote?",
+      "choices": [
+        "Yes. It runs after the pipeline, so it reads the pipeline's output",
+        "No. It reads the line as it arrived, before any step of the pipeline",
+        "Only the fields the receiver adds, such as the sender's address",
+        "Only the fields the route itself declares, not the pipeline's"
+      ],
+      "answer": "Yes. It runs after the pipeline, so it reads the pipeline's output.",
+      "right": 0
+    }
+  ]
+}
