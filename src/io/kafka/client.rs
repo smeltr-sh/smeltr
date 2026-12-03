@@ -1099,7 +1099,12 @@ impl Slot {
         }
         Some(View {
             // Each fill counts references to its own copy: fills sharing one would contend on its count on every record.
-            names: self.topics.iter().chain(&state.matched).map(|t| Arc::from(&**t)).collect(),
+            names: self
+                .topics
+                .iter()
+                .chain(&state.matched)
+                .map(|t| Arc::from(&**t))
+                .collect(),
             keep_headers: state.keep_headers,
             unplaced: state.unplaced.clone(),
             exhausted: state.exhausted.clone(),
@@ -3446,7 +3451,10 @@ mod tests {
                 each[Slot::queue_of(fill_queues, "orders", p)] += 1;
             }
             let (least, most) = (each.iter().min().unwrap(), each.iter().max().unwrap());
-            assert!(most - least <= 1, "a topic's partitions spread evenly over the fill queues: {each:?}");
+            assert!(
+                most - least <= 1,
+                "a topic's partitions spread evenly over the fill queues: {each:?}"
+            );
         }
     }
 
