@@ -1541,12 +1541,17 @@ impl ClientSizing {
         (self.fetch_bytes / 4 / FETCHED_RECORD_BYTES).clamp(1, 10_000_000)
     }
 
-    /// The most the client holds: its queue, at half of `fetchBytes` with the records and buffers behind it, and the
-    /// fetch in flight to each broker, at `expansion` times the fetch's wire bytes. Only the queue's bounds stop
-    /// a fetch, so both halves can be full at once. It is `fetchBytes`, unless the least request is more than each
-    /// broker's share of `fetchBytes`.
-    pub(crate) fn ceiling(self) -> usize {
-        self.fetch_bytes / 2 + self.brokers * self.request() * self.expansion
+    /// The most the client holds for one of its sources: that source's queue, at half of `fetchBytes` with the
+    /// records and buffers behind it. Only the queue's bounds stop a fetch, so every queue and the fetches in flight
+    /// can be full at once.
+    pub(crate) fn queue(self) -> usize {
+        self.fetch_bytes / 2
+    }
+
+    /// The most the client holds in fetches, whatever its sources: the fetch in flight to each broker, at `expansion`
+    /// times the fetch's wire bytes.
+    pub(crate) fn in_flight(self) -> usize {
+        self.brokers * self.request() * self.expansion
     }
 
     /// The most [`ClientSizing::ceiling`] can exceed `fetchBytes` by, whatever `fetchBytes` is: the least request in
@@ -2296,17 +2301,19 @@ mod tests {
             least: DEFAULT_BATCH_BYTES,
             expansion: FETCH_EXPANSION,
         };
+        // What a client with one source holds: `fetchBytes`, unless the least request is more than each broker's share.
+        let ceiling = |s: ClientSizing| s.queue() + s.in_flight();
         assert_eq!(sized(fetch, 1).request(), 10 << 20);
         assert_eq!(sized(fetch, 5).request(), 2 << 20);
-        assert_eq!(sized(fetch, 1).ceiling(), fetch);
-        assert_eq!(sized(fetch, 5).ceiling(), fetch);
+        assert_eq!(ceiling(sized(fetch, 1)), fetch);
+        assert_eq!(ceiling(sized(fetch, 5)), fetch);
         assert_eq!(
             sized(fetch, 100).request(),
             DEFAULT_BATCH_BYTES,
             "librdkafka takes no request below a message"
         );
-        assert_eq!(sized(fetch, 100).ceiling(), fetch / 2 + sized(fetch, 100).floor());
-        assert!(sized(4 << 20, 1).ceiling() <= (4 << 20) + sized(4 << 20, 1).floor());
+        assert_eq!(ceiling(sized(fetch, 100)), fetch / 2 + sized(fetch, 100).floor());
+        assert!(ceiling(sized(4 << 20, 1)) <= (4 << 20) + sized(4 << 20, 1).floor());
         let queue = sized(fetch, 1).queue_payload_bytes() * DECOMPRESS_SLACK_QUARTERS / 4
             + sized(fetch, 1).queue_records() * FETCHED_RECORD_BYTES;
         assert!(
@@ -2924,9 +2931,8 @@ mod tests {
     const FILL_RECORD_BYTES: usize = 10_000;
 
     /// Produces `n` records to each of `partitions` partitions of `topic`, then starts a source on them whose reader
-    /// takes nothing, and waits until its inbox is full. Batches fill an inbox to the record that crosses its cap and
-    /// no further: the inbox holds less than the cap plus two records. Returns the mock cluster and the source, which
-    /// reads from it.
+    /// takes nothing, and waits until its inbox is full. The batch that fills an inbox goes into it whole, so the inbox
+    /// holds less than its cap plus a batch. Returns the mock cluster and the source, which reads from it.
     fn fill_to_cap(
         topic: &str,
         partitions: i32,
@@ -2966,14 +2972,14 @@ mod tests {
         std::thread::sleep(QUIET);
         let held = source.slot.held();
         assert!(
-            held < cap + 2 * FILL_RECORD_BYTES,
-            "the inbox holds {held} bytes, past its cap of {cap} by more than the record that crossed it"
+            held < cap + client::FETCH_BATCH * FILL_RECORD_BYTES,
+            "the inbox holds {held} bytes, past its cap of {cap} by more than a batch"
         );
         (mock, source)
     }
 
     /// Reads everything `fill_to_cap` produced, and checks that the reader read every record of every partition once,
-    /// in its partition's order; that holds because the rest of each batch past the cap was fetched again.
+    /// in its partition's order.
     fn read_each_record_once(source: &mut KafkaSource, topic: &str, partitions: i32, n: usize) {
         let total = n * partitions as usize;
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -2993,17 +2999,15 @@ mod tests {
         }
     }
 
-    /// A batch stops filling an inbox at the record that fills it, and the paused partition's lag is still measured.
-    /// The rest of the batch is fetched again.
+    /// A full inbox takes nothing more, its partition's lag is still measured, and every record is read once.
     #[test]
-    fn a_batch_fills_an_inbox_to_its_cap_and_its_rest_is_fetched_again() {
+    fn a_full_inbox_is_measured_and_read_once() {
         let topic = "batch-cap";
         // 4 MB, under the 5 MB of a partition's newest records that the mock broker keeps.
         let n = 400;
         let (_mock, mut source) = fill_to_cap(topic, 1, n);
 
-        // Paused and sought back, the partition has no position in librdkafka, and its lag counts from the record after
-        // the one that filled the inbox.
+        // Its lag counts from the record after the inbox's last, the last the client took.
         let next = source.slot.lock().inbox.back().expect("a full inbox").offset + 1;
         let deadline = Instant::now() + 2 * LAG_SAMPLE_INTERVAL + Duration::from_secs(5);
         let lag = loop {
@@ -3021,10 +3025,9 @@ mod tests {
         read_each_record_once(&mut source, topic, 1, n);
     }
 
-    /// Across partitions, a batch stops filling an inbox at the record that fills it, and the rest of each partition is
-    /// fetched again.
+    /// Across partitions, a full inbox reads every record of each partition once, in order.
     #[test]
-    fn a_batch_across_partitions_stops_at_the_cap_and_each_partition_is_fetched_again() {
+    fn a_full_inbox_across_partitions_reads_each_record_once() {
         let topic = "batch-cap-partitions";
         // 1.3 MB a partition, under the 5 MB of a partition's newest records that the mock broker keeps.
         let n = 130;
