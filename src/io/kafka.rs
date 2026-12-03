@@ -4,7 +4,7 @@
 use crate::core::buffer::allocated;
 use crate::sync::Mutex;
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
@@ -1445,9 +1445,40 @@ pub struct KafkaDestination {
     reach: Arc<Mutex<Reach>>,
     /// What librdkafka holds of each record: what its egress queue takes with the row ([`Destination::sending_cost`]).
     cost: RecordCost,
+    /// The partitions of each topic it sends to, for spreading the records without a key across them: `None` when the
+    /// operator's partitioner places them.
+    partitions: Option<Mutex<Partitions>>,
     /// The Kerberos ticket the producer signs in with, renewed while this lives. Last, so it outlives the producer.
     _ticket: Option<kerberos::Held>,
 }
+
+/// Whether a Kafka destination under `partitioner` spreads the records without a key itself, one partition for each
+/// hand-over. librdkafka's random partitioners send every record without a key to one partition at a time, under one
+/// lock that every thread handing over waits on; spreading by hand-over spreads them as evenly.
+fn spreads(partitioner: Option<&str>) -> bool {
+    partitioner.is_none_or(|p| p.ends_with("random"))
+}
+
+/// The partition counts of the topics a Kafka destination sends to, learned on the egress thread so that a hand-over
+/// never waits on the network for them.
+#[derive(Default)]
+struct Partitions {
+    counts: HashMap<Arc<str>, u32>,
+    /// The topics to ask about, one each poll: a topic a hand-over sent to without knowing its count, and every topic
+    /// once the counts are [`PARTITIONS_REFRESH`] old.
+    due: VecDeque<Arc<str>>,
+    /// When every topic's count was last asked for.
+    refreshed: Option<Instant>,
+    /// The earliest time of the next ask; a failed ask sets it [`PARTITIONS_RETRY`] ahead.
+    next_ask: Option<Instant>,
+}
+
+/// How often a Kafka destination asks again how many partitions its topics have, so partitions added since are used,
+/// and how soon after a failed ask. librdkafka's own `topic.metadata.refresh.interval.ms` is 5 minutes.
+const PARTITIONS_REFRESH: Duration = Duration::from_secs(300);
+const PARTITIONS_RETRY: Duration = Duration::from_secs(1);
+/// The longest an ask for a topic's partitions holds the egress thread.
+const PARTITIONS_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// What a Kafka source's client is first sized to hold for each byte a fetch brings over the wire, once the fetch
 /// arrives, until it measures what its own records take (`client::Routes::stats`): the decompressed records,
@@ -1683,6 +1714,7 @@ impl KafkaDestination {
         };
         let state = tracker.state.clone();
         let reach = tracker.reach.clone();
+        let spread = spreads(producer_config.get("partitioner"));
         let producer: BaseProducer<DeliveryTracker> = producer_config.create_with_context(tracker)?;
         // The first token now, so the first delivery does not wait on a sign-in. Later ones come through its polls.
         entra::sign_in_unpolled(producer.client(), producer_config.get("sasl.oauthbearer.config"));
@@ -1695,6 +1727,7 @@ impl KafkaDestination {
             avro: avro.map(Mutex::new),
             reach,
             cost,
+            partitions: spread.then(Mutex::default),
             _ticket: ticket,
         })
     }
@@ -1721,11 +1754,14 @@ impl KafkaDestination {
     /// Queue one record with librdkafka under the batch handed over as `seq`. `record.doc_id` is ignored. `key` is the
     /// partition key, and routing a document id into it would change partitioning and ordering on every Kafka
     /// destination in a deployment that only meant to turn on Elasticsearch dedupe.
-    fn produce(&self, seq: Seq, row: usize, out: OutgoingRecord<'_>) -> Result<(), IoError> {
+    fn produce(&self, seq: Seq, row: usize, out: OutgoingRecord<'_>, partition: Option<i32>) -> Result<(), IoError> {
         let topic = out.placement.unwrap_or(&self.default_topic);
         let mut record = BaseRecord::with_opaque_to(topic, sent(seq, row)).payload(out.value);
         if let Some(k) = out.key {
             record = record.key(k);
+        }
+        if let Some(p) = partition {
+            record = record.partition(p);
         }
         // Read only once the queue is full: a clock read per record is a measurable share of the egress thread.
         let mut deadline = None;
@@ -1760,6 +1796,59 @@ impl KafkaDestination {
             self.producer.poll(Duration::ZERO);
             if self.state.lock().reports == before {
                 return;
+            }
+        }
+    }
+
+    /// The partition for the records without a key that hand-over `seq` sends to `topic`: one partition for the whole
+    /// hand-over, the next for the next. `None` leaves them to librdkafka's partitioner, because the operator chose one
+    /// or the topic's partitions are not known yet (the egress thread asks for them:
+    /// [`KafkaDestination::learn_partitions`]).
+    fn partition(&self, seq: Seq, topic: &str) -> Option<i32> {
+        let mut partitions = self.partitions.as_ref()?.lock();
+        match partitions.counts.get(topic) {
+            // The partition follows a hash of the hand-over's number, so a topic that gets every other hand-over still
+            // reaches all its partitions. The high 32 bits of the hash's u64 fit a u32.
+            Some(&n) => i32::try_from((u64::from(seq).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as u32 % n).ok(),
+            None => {
+                if !partitions.due.iter().any(|t| **t == *topic) {
+                    partitions.due.push_back(Arc::from(topic));
+                }
+                None
+            }
+        }
+    }
+
+    /// Asks how many partitions one topic has, the next that is due ([`Partitions::due`]). Runs on the egress thread,
+    /// since an ask waits on the network, and asks one topic a poll, so a poll waits on at most one ask.
+    fn learn_partitions(&self) {
+        let Some(partitions) = &self.partitions else { return };
+        let topic = {
+            let mut p = partitions.lock();
+            if p.due.is_empty() && p.refreshed.is_none_or(|at| at.elapsed() >= PARTITIONS_REFRESH) {
+                let known: Vec<Arc<str>> = p.counts.keys().cloned().collect();
+                p.due.extend(known);
+                p.refreshed = Some(Instant::now());
+            }
+            if p.next_ask.is_some_and(|at| Instant::now() < at) {
+                return;
+            }
+            let Some(topic) = p.due.pop_front() else { return };
+            topic
+        };
+        let metadata = self.producer.client().fetch_metadata(Some(&topic), PARTITIONS_TIMEOUT);
+        let count = (metadata.ok())
+            .and_then(|m| u32::try_from(m.topics().first()?.partitions().len()).ok())
+            .filter(|&n| n > 0);
+        let mut p = partitions.lock();
+        match count {
+            Some(n) => {
+                p.counts.insert(topic, n);
+                p.next_ask = None;
+            }
+            None => {
+                p.due.push_back(topic);
+                p.next_ask = Some(Instant::now() + PARTITIONS_RETRY);
             }
         }
     }
@@ -1839,6 +1928,7 @@ impl Destination for KafkaDestination {
             self.state.lock().outstanding.insert(seq, to_send);
         }
         let mut unsent = to_send;
+        let mut placed: Option<(&str, Option<i32>)> = None;
         for (i, row) in rows.iter().enumerate() {
             if let Some(why) = &row.unfit {
                 rejections.push(Rejection::of(rows, i, why.clone()));
@@ -1854,7 +1944,15 @@ impl Destination for KafkaDestination {
                     }
                 }
             }
-            let result = self.produce(seq, i, out);
+            let partition = match (out.key, out.placement.unwrap_or(&self.default_topic)) {
+                (Some(_), _) => None,
+                // Looked up once per topic a hand-over sends to: a lock per record is the contention this avoids.
+                (None, topic) => match placed {
+                    Some((at, p)) if at == topic => p,
+                    _ => placed.insert((topic, self.partition(seq, topic))).1,
+                },
+            };
+            let result = self.produce(seq, i, out, partition);
             unsent -= 1;
             match result {
                 Ok(_) => {}
@@ -1886,6 +1984,7 @@ impl Destination for KafkaDestination {
     }
 
     fn poll_completions(&self) -> Result<Vec<BatchCompletion>, IoError> {
+        self.learn_partitions();
         self.poll(Duration::ZERO);
         Ok(std::mem::take(&mut self.state.lock().done))
     }
@@ -3368,10 +3467,10 @@ mod tests {
         .unwrap();
         mock.broker_down(1).unwrap();
         let queued = (0..10_000)
-            .take_while(|_| dest.produce(0, 0, OutgoingRecord::new(&value)).is_ok())
+            .take_while(|_| dest.produce(0, 0, OutgoingRecord::new(&value), None).is_ok())
             .count();
         assert!((50..10_000).contains(&queued), "{queued}");
-        let refused = dest.produce(0, 0, OutgoingRecord::new(&value)).unwrap_err();
+        let refused = dest.produce(0, 0, OutgoingRecord::new(&value), None).unwrap_err();
         assert!(refused.message.contains("not draining"), "{}", refused.message);
     }
 
@@ -3463,6 +3562,180 @@ mod tests {
         let mut collected: Vec<BatchId> = dest.poll_completions().unwrap().iter().map(|c| c.batch).collect();
         collected.sort_unstable();
         assert_eq!(collected, (1..=BATCHES).collect::<Vec<_>>());
+    }
+
+    /// A Kafka destination on `mock` that sends to `topic`, with `props`.
+    fn spreading_destination(
+        mock: &rdkafka::mocking::MockCluster<'static, rdkafka::producer::DefaultProducerContext>,
+        topic: &str,
+        props: &[(&str, &str)],
+    ) -> KafkaDestination {
+        KafkaDestination::new(
+            &destination(KafkaDestinationConfig {
+                payload: crate::plan::config::Payload::Record,
+                compression: crate::io::settings::Compression::None,
+                delivery: KafkaDelivery::Acks(crate::io::settings::Acks::All),
+                brokers: mock.bootstrap_servers(),
+                default_topic: topic.to_string(),
+                service: crate::io::settings::KafkaService::Kafka,
+                props: crate::io::settings::KafkaProps {
+                    literal: props.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+                    ..Default::default()
+                },
+                avro: None,
+            }),
+            MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "egress-7"),
+            &Default::default(),
+            None,
+        )
+        .unwrap()
+    }
+
+    /// How many records each of `topic`'s first `partitions` holds on `mock`.
+    fn partition_sizes(
+        mock: &rdkafka::mocking::MockCluster<'static, rdkafka::producer::DefaultProducerContext>,
+        topic: &str,
+        partitions: i32,
+    ) -> Vec<i64> {
+        let asker: BaseConsumer = ClientConfig::new()
+            .set("bootstrap.servers", mock.bootstrap_servers())
+            .create()
+            .unwrap();
+        (0..partitions)
+            .map(|p| asker.fetch_watermarks(topic, p, Duration::from_secs(10)).unwrap().1)
+            .collect()
+    }
+
+    /// Hands `delivery_units` over to `dest` one after another, each `rows` records with `key`, and waits for every
+    /// answer.
+    fn hand_over_all(
+        dest: &KafkaDestination,
+        delivery_units: std::ops::Range<BatchId>,
+        rows: usize,
+        key: Option<&[u8]>,
+    ) {
+        let n = delivery_units.clone().count();
+        for delivery_unit in delivery_units {
+            let rows: Vec<OwnedRecord> = (0..rows)
+                .map(|_| OwnedRecord::from(&OutgoingRecord::new(b"x").with_key(key)))
+                .collect();
+            assert!(dest.send(delivery_unit, &rows).unwrap().is_empty());
+        }
+        assert_eq!(crate::fake::answered(dest, n).unwrap().len(), n);
+    }
+
+    /// Waits until `dest` has learned how many partitions `topic` has, which it asks for on its polls.
+    fn learn_partitions_of(dest: &KafkaDestination, topic: &str) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !dest.partitions.as_ref().unwrap().lock().counts.contains_key(topic) {
+            assert!(
+                Instant::now() < deadline,
+                "the partitions of {topic} were never learned"
+            );
+            dest.poll_completions().unwrap();
+        }
+    }
+
+    /// Once a topic's partitions are known, the records without a key of one hand-over all go to one partition, and
+    /// the hand-overs reach every partition.
+    #[test]
+    fn records_without_a_key_go_to_one_partition_for_each_hand_over() {
+        let topic = "spread-topic";
+        let mock = rdkafka::mocking::MockCluster::new(1).unwrap();
+        mock.create_topic(topic, 4, 1).unwrap();
+        let dest = spreading_destination(&mock, topic, &[]);
+        hand_over_all(&dest, 0..1, 5, None);
+        learn_partitions_of(&dest, topic);
+
+        let before = partition_sizes(&mock, topic, 4);
+        hand_over_all(&dest, 1..41, 5, None);
+        let added: Vec<i64> = (partition_sizes(&mock, topic, 4).iter().zip(&before))
+            .map(|(a, b)| a - b)
+            .collect();
+        assert!(
+            added.iter().all(|&n| n > 0 && n % 5 == 0),
+            "each hand-over whole on one partition: {added:?}"
+        );
+    }
+
+    /// A topic that gets every other hand-over still reaches every one of its partitions.
+    #[test]
+    fn topics_taking_turns_each_reach_all_their_partitions() {
+        let topics = ["turn-a", "turn-b"];
+        let mock = rdkafka::mocking::MockCluster::new(1).unwrap();
+        for topic in topics {
+            mock.create_topic(topic, 2, 1).unwrap();
+        }
+        let dest = spreading_destination(&mock, topics[0], &[]);
+        let hand_over = |delivery_unit: BatchId, topic: &str| {
+            let rows = vec![OwnedRecord::from(
+                &OutgoingRecord::new(b"x").with_placement(Some(topic)),
+            )];
+            assert!(dest.send(delivery_unit, &rows).unwrap().is_empty());
+        };
+        for (delivery_unit, topic) in topics.iter().enumerate() {
+            hand_over(delivery_unit as BatchId, topic);
+        }
+        crate::fake::answered(&dest, 2).unwrap();
+        for topic in topics {
+            learn_partitions_of(&dest, topic);
+        }
+
+        let before: Vec<Vec<i64>> = topics.iter().map(|t| partition_sizes(&mock, t, 2)).collect();
+        for delivery_unit in 2..42 {
+            hand_over(delivery_unit, topics[delivery_unit as usize % 2]);
+        }
+        crate::fake::answered(&dest, 40).unwrap();
+        for (topic, before) in topics.iter().zip(&before) {
+            let after = partition_sizes(&mock, topic, 2);
+            assert!(
+                after.iter().zip(before).all(|(a, b)| a > b),
+                "{topic}: {before:?} -> {after:?}"
+            );
+        }
+    }
+
+    /// Records with a key stay where librdkafka's partitioner puts them: one key, one partition.
+    #[test]
+    fn records_with_a_key_keep_the_partition_of_their_key() {
+        let topic = "keyed-topic";
+        let mock = rdkafka::mocking::MockCluster::new(1).unwrap();
+        mock.create_topic(topic, 4, 1).unwrap();
+        let dest = spreading_destination(&mock, topic, &[]);
+        hand_over_all(&dest, 0..1, 1, None);
+        learn_partitions_of(&dest, topic);
+
+        let before = partition_sizes(&mock, topic, 4);
+        hand_over_all(&dest, 1..5, 5, Some(b"one-key"));
+        let added: Vec<i64> = (partition_sizes(&mock, topic, 4).iter().zip(&before))
+            .map(|(a, b)| a - b)
+            .collect();
+        assert_eq!(added.iter().filter(|&&n| n > 0).count(), 1, "{added:?}");
+        assert_eq!(added.iter().sum::<i64>(), 20);
+    }
+
+    /// The records without a key are spread by hand-over under librdkafka's default partitioner and the random ones it
+    /// offers, and placed by any other partitioner the operator sets.
+    #[test]
+    fn a_partitioner_the_operator_sets_places_records_without_a_key() {
+        for (partitioner, spread) in [
+            (None, true),
+            (Some("random"), true),
+            (Some("consistent_random"), true),
+            (Some("murmur2_random"), true),
+            (Some("fnv1a_random"), true),
+            (Some("consistent"), false),
+            (Some("murmur2"), false),
+            (Some("fnv1a"), false),
+        ] {
+            assert_eq!(spreads(partitioner), spread, "{partitioner:?}");
+        }
+        let mock = mock_cluster_with_topic("partitioner-topic");
+        let dest = spreading_destination(&mock, "partitioner-topic", &[("partitioner", "murmur2")]);
+        assert!(
+            dest.partitions.is_none(),
+            "the operator's partitioner reaches the destination"
+        );
     }
 
     /// Produces `n` one-byte records to `topic` on `mock` and waits for every delivery.
