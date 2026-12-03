@@ -1571,11 +1571,9 @@ mod vector {
                        "framing": {"method": "newline_delimited"}, "decoding": {"codec": "bytes"}}),
                 In::Kafka | In::S3Sqs => unreachable!("{from:?} is pulled"),
             },
-            // Its librdkafka fetches again as soon as its queue drains, as smeltr's does.
             Take::Kafka { brokers, topic, group } => {
                 json!({"type": "kafka", "bootstrap_servers": brokers, "group_id": group, "topics": [topic],
-                       "auto_offset_reset": "earliest", "decoding": {"codec": codec},
-                       "librdkafka_options": {"fetch.queue.backoff.ms": "10"}})
+                       "auto_offset_reset": "earliest", "decoding": {"codec": codec}})
             }
             // Each object's lines, ungzipped as its name says. A client holds its message until the sink delivers
             // what it read, so the default of a client a core waits out each batch: 23k records/s on one core. 32
@@ -2652,7 +2650,7 @@ mod nifi {
         cores: usize,
         engine: Engine,
     ) {
-        // NiFi's certificate is its own, for the address it serves on.
+        // NiFi's certificate is its own, for `localhost` and its host's name.
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
             .tls_config(
@@ -2663,8 +2661,14 @@ mod nifi {
             )
             .build()
             .into();
-        // On this host, by the name NiFi always answers to; on an engine host, by its address.
-        let host = engine_host().map_or("localhost".into(), |_| engine_address());
+        // By a name its certificate holds, since it refuses a connection that names no host it serves.
+        let host = engine_host().map_or("localhost".into(), |h| {
+            let name = docker(Some(&h))
+                .args(["info", "--format", "{{.Name}}"])
+                .output()
+                .unwrap();
+            String::from_utf8(name.stdout).unwrap().trim().to_string()
+        });
         let base = format!("https://{host}:{api_port}/nifi-api");
         let deadline = Instant::now() + PATIENCE;
         let token = loop {
