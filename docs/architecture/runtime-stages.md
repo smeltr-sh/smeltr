@@ -12,14 +12,16 @@ is in flight, what to send again, what to commit. Acknowledgments flow back
 the same way: destination, egress, reader, then the commit to the source.
 Bounded queues join the stages, and each destination's budget bounds what is
 handed to it: a full queue or a full budget is the only backpressure. A
-shared source's batches take no queue: transform threads fill them from the
+filled source's batches take no queue: transform threads fill them from the
 source once its reader's gate has room, and the reader keeps only their books.
+Kafka, receivers, logs and metrics are filled sources. Every other source's
+reader polls its batches into the queue.
 
 ```mermaid
 flowchart LR
   S[source] -->|batches| R[reader]
   R -->|bounded queue| T[transform]
-  S -->|filled batches, shared source| T
+  S -->|filled batches, filled source| T
   T -.->|filled| R
   T -->|budget has room| D[destination]
   D -.->|answers| E[egress]
@@ -31,8 +33,8 @@ flowchart LR
 
 | stage | threads | does | scales by |
 |---|---|---|---|
-| source | its own, as many as its connections need, and transform threads for a shared source | receives a stream, decompresses and frames it into payloads, hands them over in batches | connections, and hardware threads for a shared source |
-| reader | one per source | tracks each batch for commit, queues it for transform, stops the source while the queue is full; for a shared source, gives transform room to fill and serves the source | nothing: one thread |
+| source | its own, as many as its connections need, and transform threads for a filled source | receives a stream, decompresses and frames it into payloads, hands them over in batches | connections, and hardware threads for a filled source |
+| reader | one per source | tracks each batch for commit, queues it for transform, stops the source while the queue is full; for a filled source, gives transform room to fill and serves the source | nothing: one thread |
 | transform | one pool, sized by hardware threads | decodes payloads into records, routes, runs pipelines, encodes records into payloads | hardware threads |
 | egress | one per destination | paces what is handed over, prepares a hand-over that would wait, hands over again what was not delivered, reports what was | nothing: one thread |
 | destination | its own, as many as its connections need | frames payloads into what its system takes, compresses, sends | connections |
@@ -106,7 +108,7 @@ A reader blocks when its queue is full: it stops its source, stays connected,
 and keeps whatever membership the source's protocol requires. A stalled
 destination never costs a source its membership.
 
-A shared source's reader polls nothing. A transform thread takes room at the
+A filled source's reader polls nothing. A transform thread takes room at the
 source's gate before it fills a batch, and tells the reader of the batch
 before any of its delivery units. The gate refuses past the depth that stops
 a reader's polls, and each batch the reader retires gives its room back. On
@@ -133,10 +135,12 @@ the source's edge.
 ## Transform
 
 Transform is stateless per batch. It is the only stage running user-authored
-logic, so panic isolation lives here. One batch fans out to delivery units
-for each destination it touched, encoded once. A capture taps a batch at
-both ends of transform: as its records arrive, and as each route's pipeline
-finishes its records.
+logic, so panic isolation lives here. Each source's batches reach transform on
+a lane. Whatever gives a lane work wakes it, and a transform thread takes the
+lane woken first, so a thread does not look at every lane.
+One batch fans out to delivery units for each destination it touched, encoded
+once. A capture taps a batch at both ends of transform: as its records
+arrive, and as each route's pipeline finishes its records.
 
 A batch runs through transform in slices sized to the L2 cache one hardware
 thread has to itself, since a pipeline runs each step over all its input
@@ -198,8 +202,7 @@ flowchart LR
 ```
 
 A full budget refuses a batch at once and never holds the thread that asked.
-The refused batch waits and transform passes over that source until the
-budget has room. Once the wait outlasts the destination's stall threshold, the
+The refused batch waits, and its lane waits for room. Once the wait outlasts the destination's stall threshold, the
 source's reader is told, which stops the source. So a stalled destination stops every source
 feeding it and nothing else.
 

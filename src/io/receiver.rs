@@ -798,16 +798,13 @@ impl Source for ReceiverSource {
         max_bytes: usize,
         timeout: Duration,
     ) -> Result<Vec<SourceRecord>, IoError> {
-        let taken = self.shared.take(batch, max_rows, max_bytes, timeout);
-        let records = taken.into_iter().map(|q| SourceRecord {
-            chunk: q.chunk,
-            row: q.row,
-            offset: q.offset,
-            partition: 0,
-            topic: q.remote,
-            headers: q.filed.map(Arc::unwrap_or_clone),
-        });
-        Ok(records.collect())
+        Ok(records(self.shared.take(batch, max_rows, max_bytes, timeout)))
+    }
+
+    fn filler(&self) -> Option<Arc<dyn super::Fill>> {
+        Some(Arc::new(Filler {
+            shared: Arc::downgrade(&self.shared),
+        }))
     }
 
     fn take_dropped(&mut self) -> u64 {
@@ -852,10 +849,44 @@ impl Source for ReceiverSource {
 
     fn release(&mut self) -> Result<(), IoError> {
         self.shared.state.lock().blocked = false;
-        self.shared.arrived.notify_all();
+        self.shared.woken(Duration::ZERO);
         self.shared.room.notify_waiters();
         Ok(())
     }
+}
+
+/// A receiver's batches, filled by transform threads from its inbox.
+struct Filler {
+    /// Weak, so a lane that outlives its receiver holds nothing of it.
+    shared: Weak<Shared>,
+}
+
+impl super::Fill for Filler {
+    fn fill(&self, batch: BatchId, max_rows: usize, max_bytes: usize) -> super::Filled {
+        super::Filled {
+            records: (self.shared.upgrade()).map_or_else(Vec::new, |s| records(s.take_now(batch, max_rows, max_bytes))),
+            serve: false,
+        }
+    }
+
+    fn wake_with(&self, wake: Box<dyn Fn() + Send + Sync>) {
+        if let Some(shared) = self.shared.upgrade() {
+            let _ = shared.fillers.set(Arc::from(wake));
+        }
+    }
+}
+
+/// What a receiver took from its inbox, as records.
+fn records(taken: Vec<Queued>) -> Vec<SourceRecord> {
+    let records = taken.into_iter().map(|q| SourceRecord {
+        chunk: q.chunk,
+        row: q.row,
+        offset: q.offset,
+        partition: 0,
+        topic: q.remote,
+        headers: q.filed.map(Arc::unwrap_or_clone),
+    });
+    records.collect()
 }
 
 /// What the server and the reader share.
@@ -866,6 +897,8 @@ struct Shared {
     /// Times a taker found no room, once for each wait, since the reader last asked.
     full: std::sync::atomic::AtomicU64,
     arrived: Condvar,
+    /// What wakes the transform threads that fill from the inbox, once its lane is made.
+    fillers: OnceLock<Arc<dyn Fn() + Send + Sync>>,
     /// Woken when the inbox may take what it could not: bytes taken, the source released, or the receiver closed.
     room: Notify,
     /// Datagrams let go for want of room since the reader last asked.
@@ -930,9 +963,9 @@ impl Inbox {
         !self.closed && !self.blocked && !self.stopping
     }
 
-    /// Queues a request. `answer` hears when it is delivered, if anyone waits for it. Returns whether a reader waiting
-    /// on `arrived` needs waking ([`BatchWait::arrived`]).
-    fn queue(&mut self, mut request: Request, answer: Option<Answer>) -> bool {
+    /// Queues a request. `answer` hears when it is delivered, if anyone waits for it. When whoever takes from the inbox
+    /// needs waking, returns how long until what it holds can be taken ([`BatchWait::arrived`]).
+    fn queue(&mut self, mut request: Request, answer: Option<Answer>) -> Option<Duration> {
         request.key = self.next_request;
         self.next_request += 1;
         if let Some(answer) = answer {
@@ -942,7 +975,8 @@ impl Inbox {
         let before = self.queued_bytes;
         self.queued_bytes += request.bytes.bytes();
         self.queued.push_back(request);
-        self.wait.arrived(first, before, self.queued_bytes)
+        let wake = self.wait.arrived(first, before, self.queued_bytes);
+        wake.then(|| self.wait.left(self.queued_bytes))
     }
 }
 
@@ -1151,8 +1185,8 @@ impl Shared {
             answer,
         );
         drop(inbox);
-        if wake {
-            self.arrived.notify_all();
+        if let Some(after) = wake {
+            self.woken(after);
         }
         admitted
     }
@@ -1190,8 +1224,8 @@ impl Shared {
                 if inbox.open() {
                     let wake = inbox.queue(request, Some(Answer::Held(answer)));
                     drop(inbox);
-                    if wake {
-                        self.arrived.notify_all();
+                    if let Some(after) = wake {
+                        self.woken(after);
                     }
                     return Ok(delivered);
                 }
@@ -1200,9 +1234,26 @@ impl Shared {
         }
     }
 
-    /// Up to `max_rows` records and `max_bytes` of them, the first whatever its size, waiting up to `timeout` for
-    /// the first to arrive, and then as [`BatchWait`] says for a batch's worth. Nothing while blocked: a blocked source
-    /// stops supplying.
+    /// Wakes whoever takes from the inbox: a reader waiting on `arrived` now, and the transform threads that fill from
+    /// it once `after` has passed, when what it holds can be taken. Every arrival runs on the receiver's runtime, which
+    /// keeps the timer.
+    fn woken(&self, after: Duration) {
+        self.arrived.notify_all();
+        let Some(fillers) = self.fillers.get().cloned() else {
+            return;
+        };
+        if after.is_zero() {
+            fillers();
+        } else {
+            tokio::spawn(async move {
+                tokio::time::sleep(after).await;
+                fillers();
+            });
+        }
+    }
+
+    /// As [`take_now`](Self::take_now), waiting up to `timeout` for the first record to arrive, and then as
+    /// [`BatchWait`] says for a batch's worth.
     fn take(&self, batch: BatchId, max_rows: usize, max_bytes: usize, timeout: Duration) -> Vec<Queued> {
         let deadline = Instant::now() + timeout;
         let mut inbox = self.state.lock();
@@ -1220,7 +1271,15 @@ impl Shared {
             }
             inbox = self.arrived.wait_timeout(inbox, left).0;
         }
-        if inbox.queued.is_empty() {
+        drop(inbox);
+        self.take_now(batch, max_rows, max_bytes)
+    }
+
+    /// Up to `max_rows` records and `max_bytes` of them, the first whatever its size, once [`BatchWait`] lets what the
+    /// inbox holds go. Nothing while blocked: a blocked source stops supplying.
+    fn take_now(&self, batch: BatchId, max_rows: usize, max_bytes: usize) -> Vec<Queued> {
+        let mut inbox = self.state.lock();
+        if inbox.queued.is_empty() || inbox.blocked || !inbox.wait.left(inbox.queued_bytes).is_zero() {
             return Vec::new();
         }
         let inbox = &mut *inbox;
@@ -1310,6 +1369,7 @@ impl Shared {
             account,
             full: std::sync::atomic::AtomicU64::default(),
             arrived: Condvar::default(),
+            fillers: OnceLock::default(),
             room: Notify::default(),
             dropped: std::sync::atomic::AtomicU64::default(),
             refused: Mutex::default(),
@@ -3435,6 +3495,75 @@ mod tests {
             let waited = sent.elapsed();
             assert!(waited >= SMALL_BATCH_WAIT, "handed over after {waited:?}");
         }
+    }
+
+    /// How long a test waits for a wake it expects.
+    const WAKE_WITHIN: Duration = Duration::from_secs(5);
+
+    /// A filler of `shared`, and the channel each wake it gets sends its time on.
+    fn filler(shared: &Arc<Shared>) -> (Filler, std::sync::mpsc::Receiver<Instant>) {
+        use crate::io::Fill;
+        let fill = Filler {
+            shared: Arc::downgrade(shared),
+        };
+        let (woke, wakes) = std::sync::mpsc::channel();
+        fill.wake_with(Box::new(move || {
+            let _ = woke.send(Instant::now());
+        }));
+        (fill, wakes)
+    }
+
+    /// A lone small request is filled once its batch wait ends, and the fillers are woken then.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_lone_small_request_wakes_its_fillers_once_its_batch_wait_ends() {
+        use crate::io::Fill;
+        let shared = Arc::new(Shared::default());
+        let (fill, wakes) = filler(&shared);
+        let sent = Instant::now();
+        admit(&shared, records(1));
+        let early = fill.fill(BATCH, 10, 1 << 20).records;
+        assert!(
+            early.is_empty() || sent.elapsed() >= SMALL_BATCH_WAIT,
+            "taken before its wait ended"
+        );
+        assert!(wakes.try_recv().is_err(), "nothing to fill yet");
+        let woken = wakes.recv_timeout(WAKE_WITHIN).expect("woken once the wait ends");
+        assert!(woken - sent >= SMALL_BATCH_WAIT, "woken after {:?}", woken - sent);
+        assert_eq!(early.len() + fill.fill(BATCH, 10, 1 << 20).records.len(), 1);
+    }
+
+    /// A request that makes a batch's worth wakes the fillers at once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_batchs_worth_wakes_the_fillers_at_once() {
+        use crate::io::Fill;
+        let shared = Arc::new(Shared::default());
+        let (fill, wakes) = filler(&shared);
+        let line = format!("{}\n", "x".repeat(1000));
+        let body = line.repeat(crate::worker::LEAST_BATCH_BYTES / 1000 + 1).into_bytes();
+        let bytes = body.len();
+        admit(&shared, (lines(body), bytes));
+        assert!(wakes.try_recv().is_ok(), "woken as it arrived");
+        assert!(!fill.fill(BATCH, 1, 1 << 20).records.is_empty());
+    }
+
+    /// A blocked receiver fills nothing, and its release wakes the fillers for what it held.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_blocked_receiver_fills_nothing_and_its_release_wakes_the_fillers() {
+        use crate::io::Fill;
+        let shared = Arc::new(Shared::default());
+        let mut source = ReceiverSource {
+            shared: shared.clone(),
+            serving: None,
+            _port: None,
+        };
+        let (fill, wakes) = filler(&shared);
+        admit(&shared, records(1));
+        wakes.recv_timeout(WAKE_WITHIN).expect("woken once the wait ends");
+        source.block().unwrap();
+        assert!(fill.fill(BATCH, 10, 1 << 20).records.is_empty(), "blocked");
+        source.release().unwrap();
+        assert!(wakes.try_recv().is_ok(), "the release wakes the fillers");
+        assert_eq!(fill.fill(BATCH, 10, 1 << 20).records.len(), 1);
     }
 
     /// A stopping receiver takes nothing new, hands over what it holds, and answers its senders once that lands.

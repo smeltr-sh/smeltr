@@ -59,13 +59,14 @@ impl Reader {
         self
     }
 
-    /// Its deployment is stopping: the source takes nothing more from outside, and no transform thread fills from it.
-    /// Answers whether the source still holds what it took and must hand over (`Source::stop_taking`).
+    /// Its deployment is stopping: the source takes nothing more from outside. Answers whether it still holds what it
+    /// took and must hand over (`Source::stop_taking`); transform threads fill from it until it holds nothing.
     pub(crate) fn stop_taking(&mut self) -> bool {
-        if let Some(gate) = &self.gate {
+        let holds = self.source.stop_taking();
+        if let Some(gate) = self.gate.as_ref().filter(|_| !holds) {
             gate.close();
         }
-        self.source.stop_taking()
+        holds
     }
 
     /// Share `refusals` with the rest of this deployment, in place of the private ring `new` gave it -- one
@@ -450,6 +451,11 @@ impl Reader {
                 "a source is being read again"
             );
         }
+    }
+
+    /// Nothing it read is outstanding: no batch is tracked, and no transform thread holds a fill it has not reported.
+    pub(crate) fn drained(&self) -> bool {
+        self.commits.is_empty() && self.gate.as_ref().is_none_or(|gate| gate.taken() == 0)
     }
 
     /// Resume a blocked source once nothing is outstanding. Every batch transform still holds was tracked when polled,
@@ -842,7 +848,7 @@ mod tests {
             MetricsHandle::new(registry.clone(), "reader-7"),
         );
         let (_reports, acks) =
-            crate::runtime::handoff::reports(SourceId::new(0), Arc::new(crate::runtime::handoff::Ready::new()));
+            crate::runtime::handoff::reports(SourceId::new(0), Arc::new(crate::runtime::handoff::Ready::new()).lane());
         let batches = Handoff::new();
         let step = |reader: &mut Reader| reader.step(&batches, &acks, 10, 1 << 20, Duration::ZERO);
         assert!(step(&mut reader).is_err());
@@ -899,9 +905,9 @@ mod tests {
                 })
         };
         let (_reports, acks) =
-            crate::runtime::handoff::reports(SourceId::new(0), Arc::new(crate::runtime::handoff::Ready::new()));
+            crate::runtime::handoff::reports(SourceId::new(0), Arc::new(crate::runtime::handoff::Ready::new()).lane());
         // Room for one batch: the second is refused and kept.
-        let batches = Handoff::watched(Arc::new(crate::runtime::handoff::Ready::new()), size);
+        let batches = Handoff::watched(Arc::new(crate::runtime::handoff::Ready::new()).lane(), size);
         let step = |reader: &mut Reader| reader.step(&batches, &acks, 1, 1 << 20, Duration::ZERO).unwrap();
         step(&mut reader);
         assert_eq!(
@@ -963,7 +969,7 @@ mod tests {
             "reported before the first message is finished"
         );
         let (_reports, acks) =
-            crate::runtime::handoff::reports(SourceId::new(0), Arc::new(crate::runtime::handoff::Ready::new()));
+            crate::runtime::handoff::reports(SourceId::new(0), Arc::new(crate::runtime::handoff::Ready::new()).lane());
         let batches = Handoff::new();
         for _ in 0..2 {
             reader.step(&batches, &acks, 10, 1 << 20, Duration::ZERO).unwrap();
@@ -977,7 +983,7 @@ mod tests {
     #[test]
     fn a_filled_batch_is_tracked_and_its_retire_gives_its_room_back() {
         let registry = Arc::new(crate::metrics::Metrics::new());
-        let gate = Arc::new(Gate::new(0, 0, Arc::new(crate::runtime::handoff::Ready::new())));
+        let gate = Arc::new(Gate::new(0, 0, Arc::new(crate::runtime::handoff::Ready::new()).lane()));
         let mut reader = bare_reader(MetricsHandle::new(registry.clone(), "reader-7")).with_gate(gate.clone());
         assert!(gate.take());
         gate.filled(10);
@@ -1004,10 +1010,53 @@ mod tests {
     /// Once its deployment stops, no transform thread fills from the source.
     #[test]
     fn a_stopping_reader_closes_its_gate() {
-        let gate = Arc::new(Gate::new(10, 0, Arc::new(crate::runtime::handoff::Ready::new())));
+        let gate = Arc::new(Gate::new(10, 0, Arc::new(crate::runtime::handoff::Ready::new()).lane()));
         let metrics = MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "reader-7");
         let mut reader = bare_reader(metrics).with_gate(gate.clone());
         assert!(!reader.stop_taking(), "the source holds nothing to hand over");
         assert!(!gate.take());
+    }
+
+    struct HandingSource(Arc<std::sync::atomic::AtomicBool>);
+    impl Source for HandingSource {
+        fn poll_batch(&mut self, _: BatchId, _: usize, _: usize, _: Duration) -> Result<Vec<SourceRecord>, IoError> {
+            Ok(Vec::new())
+        }
+        fn commit(&mut self, _: &[BatchId]) -> Result<(), IoError> {
+            Ok(())
+        }
+        fn stop_taking(&mut self) -> bool {
+            self.0.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    /// A reader is not drained while a transform thread holds a fill it has not reported, though the source holds nothing.
+    #[test]
+    fn a_fill_not_yet_reported_keeps_a_reader_from_being_drained() {
+        let gate = Arc::new(Gate::new(10, 0, Arc::new(crate::runtime::handoff::Ready::new()).lane()));
+        let metrics = MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "reader-7");
+        let mut reader = bare_reader(metrics).with_gate(gate.clone());
+        assert!(reader.drained());
+        assert!(gate.take(), "a transform thread takes the source's last records");
+        assert!(!reader.stop_taking(), "the source holds nothing more");
+        assert!(!reader.drained(), "the fill is still to be reported");
+        gate.give_back();
+        assert!(reader.drained());
+    }
+
+    /// A stopping source that still holds what it took is filled from until it holds nothing.
+    #[test]
+    fn a_stopping_reader_keeps_its_gate_open_while_its_source_hands_over() {
+        let gate = Arc::new(Gate::new(10, 0, Arc::new(crate::runtime::handoff::Ready::new()).lane()));
+        let metrics = MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "reader-7");
+        let holds = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let source = Box::new(HandingSource(holds.clone()));
+        let mut reader = Reader::new(SourceId::new(7), source, 10, metrics).with_gate(gate.clone());
+        assert!(reader.stop_taking(), "the source still holds records");
+        assert!(gate.take(), "a transform thread fills what it holds");
+        gate.give_back();
+        holds.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(!reader.stop_taking());
+        assert!(!gate.take(), "nothing left to fill");
     }
 }

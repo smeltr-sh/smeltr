@@ -101,13 +101,42 @@ pub struct Unsent {
     pub(crate) batch: Handed,
 }
 
-/// One signal across every queue a transform thread watches. A thread that found nothing anywhere waits here rather
-/// than on one queue, so a batch arriving on any of them wakes it.
+/// The lanes with work, for the transform threads serving them. Each lane is in it at most once, oldest first, and
+/// whatever gives a lane work wakes that lane ([`Wake`]), so a thread takes the oldest lane instead of looking at
+/// every one. A thread that takes a turn on a lane puts it back, since it may hold more, and the next thread finds
+/// what is left. A lane whose oldest batch waits for a destination's room is kept apart until room frees.
+///
+/// ```mermaid
+/// flowchart LR
+///   W[batch queued, parked, filled, retired, given back] -->|wake| Q[lanes with work]
+///   Q -->|oldest| T[transform thread]
+///   T -->|took a turn: back| Q
+///   T -->|waits for room| R[lanes waiting for room]
+///   R -->|a destination frees room| Q
+/// ```
 #[derive(Default)]
 pub struct Ready {
-    /// Bumped whenever a batch becomes available; the value itself means nothing beyond "something changed".
-    tick: Mutex<u64>,
+    lanes: Mutex<Lanes>,
     arrived: Condvar,
+}
+
+#[derive(Default)]
+struct Lanes {
+    with_work: VecDeque<LaneId>,
+    /// Whether each lane, by id, is in `with_work`.
+    queued: Vec<bool>,
+    waiting_for_room: Vec<LaneId>,
+}
+
+/// One lane of a [`Ready`], as it numbers them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct LaneId(usize);
+
+/// What wakes one lane: everything that gives the lane work holds it.
+#[derive(Clone)]
+pub struct Wake {
+    ready: Arc<Ready>,
+    lane: LaneId,
 }
 
 impl Ready {
@@ -115,30 +144,94 @@ impl Ready {
         Ready::default()
     }
 
-    /// Say a batch is available. Wakes one waiter: one batch is one thread's work.
-    pub(crate) fn signal(&self) {
-        *self.tick.lock() += 1;
+    /// A new lane's wake. The lane starts in the queue: its source may hold work from before anything could wake it.
+    pub fn lane(self: &Arc<Self>) -> Wake {
+        let mut lanes = self.lanes.lock();
+        let lane = LaneId(lanes.queued.len());
+        lanes.queued.push(true);
+        lanes.with_work.push_back(lane);
         self.arrived.notify_one();
+        Wake {
+            ready: Arc::clone(self),
+            lane,
+        }
     }
 
-    /// Wakes every waiter, for a change they all have to see -- a close.
-    pub(crate) fn signal_all(&self) {
-        *self.tick.lock() += 1;
+    /// The oldest lane with work, waiting up to `timeout` for one. The lane leaves the queue: a wake from now on puts
+    /// it back.
+    pub fn next(&self, timeout: Duration) -> Option<LaneId> {
+        let deadline = Instant::now() + timeout;
+        let mut lanes = self.lanes.lock();
+        loop {
+            if let Some(lane) = lanes.with_work.pop_front() {
+                lanes.queued[lane.0] = false;
+                return Some(lane);
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            lanes = self.arrived.wait_timeout(lanes, left).0;
+        }
+    }
+
+    /// A destination freed room. Every lane waiting for room is woken, since a destination's room is taken from a
+    /// memory bank its neighbours share.
+    pub(crate) fn room(&self) {
+        let mut lanes = self.lanes.lock();
+        for lane in std::mem::take(&mut lanes.waiting_for_room) {
+            if lanes.queue(lane) {
+                self.arrived.notify_one();
+            }
+        }
+    }
+
+    /// Puts every lane in the queue without waking anyone, so a thread that found no lane can look at all of them.
+    pub(crate) fn every(&self) {
+        let mut lanes = self.lanes.lock();
+        for lane in 0..lanes.queued.len() {
+            lanes.queue(LaneId(lane));
+        }
+    }
+
+    /// Every lane goes in the queue, and every waiting thread is woken, for a change they all have to see: a close.
+    pub(crate) fn wake_all(&self) {
+        self.every();
         self.arrived.notify_all();
     }
+}
 
-    /// Read before scanning, so a batch that arrives during the scan is not waited past.
-    pub fn seen(&self) -> u64 {
-        *self.tick.lock()
+impl Lanes {
+    /// Puts `lane` in the queue. Answers whether it was out of it.
+    fn queue(&mut self, lane: LaneId) -> bool {
+        if std::mem::replace(&mut self.queued[lane.0], true) {
+            return false;
+        }
+        self.with_work.push_back(lane);
+        true
+    }
+}
+
+impl Wake {
+    /// The lane this wakes.
+    pub fn lane(&self) -> LaneId {
+        self.lane
     }
 
-    /// Wait until something has been signaled since `seen`, or `timeout` elapses.
-    pub fn wait_past(&self, seen: u64, timeout: Duration) {
-        let tick = self.tick.lock();
-        if *tick != seen {
-            return;
+    /// The lane has work. Wakes one waiting thread, unless the lane is already in the queue.
+    pub(crate) fn wake(&self) {
+        if self.ready.lanes.lock().queue(self.lane) {
+            self.ready.arrived.notify_one();
         }
-        let _ = self.arrived.wait_timeout(tick, timeout);
+    }
+
+    /// Records that the lane's oldest batch waits for a destination's room. The lane is woken once room frees
+    /// ([`Ready::room`]).
+    pub fn wait_for_room(&self) {
+        let mut lanes = self.ready.lanes.lock();
+        if !lanes.waiting_for_room.contains(&self.lane) {
+            lanes.waiting_for_room.push(self.lane);
+        }
     }
 }
 
@@ -150,8 +243,8 @@ pub struct Handoff {
     room: Condvar,
     /// Signaled when a batch arrives, or on close.
     work: Condvar,
-    /// Shared with every other queue one transform thread watches, so it can wait across all of them.
-    ready: Arc<Ready>,
+    /// Its lane's wake: a batch queued is the lane's work.
+    wake: Wake,
 }
 
 /// What a `pop` found.
@@ -170,12 +263,11 @@ impl Default for Handoff {
 
 impl Handoff {
     pub fn new() -> Handoff {
-        Handoff::watched(Arc::new(Ready::new()), HANDOFF_BYTES)
+        Handoff::watched(Arc::new(Ready::new()).lane(), HANDOFF_BYTES)
     }
 
-    /// A queue holding `capacity` bytes, whose arrivals are announced on `ready` -- shared with every other queue the
-    /// same transform threads watch.
-    pub fn watched(ready: Arc<Ready>, capacity: usize) -> Handoff {
+    /// A queue holding `capacity` bytes, whose arrivals wake its lane.
+    pub fn watched(wake: Wake, capacity: usize) -> Handoff {
         Handoff {
             capacity,
             state: Mutex::new(State {
@@ -185,13 +277,13 @@ impl Handoff {
             }),
             room: Condvar::new(),
             work: Condvar::new(),
-            ready,
+            wake,
         }
     }
 
-    /// What this queue's arrivals are announced on.
-    pub(crate) fn ready(&self) -> &Arc<Ready> {
-        &self.ready
+    /// Its lane's wake.
+    pub fn wake(&self) -> &Wake {
+        &self.wake
     }
 
     /// Hand a batch over, waiting up to `timeout` for room. A batch larger than the whole budget goes in alone: the cap
@@ -215,7 +307,7 @@ impl Handoff {
         st.queued.push_back(batch);
         self.work.notify_one();
         drop(st);
-        self.ready.signal();
+        self.wake.wake();
         Ok(())
     }
 
@@ -250,7 +342,7 @@ impl Handoff {
         self.room.notify_all();
         self.work.notify_all();
         drop(st);
-        self.ready.signal_all();
+        self.wake.ready.wake_all();
     }
 
     pub fn is_empty(&self) -> bool {
@@ -277,19 +369,19 @@ pub struct Reports {
 struct ReturnedUnits {
     /// A poisoned lock keeps its units: each is a delivery unit whose batch waits on transform's answer.
     units: Mutex<VecDeque<Returned>>,
-    /// The pool's wake-up: a returned unit is a lane's work like a batch is.
-    ready: Arc<Ready>,
+    /// The lane's wake: a returned unit is the lane's work like a batch is.
+    wake: Wake,
 }
 
 /// The reader's end.
 pub struct Acks(Receiver<Report>);
 
-/// `source`'s lane's return address and its reader's end of it. A delivery unit given back wakes `ready`.
-pub fn reports(source: SourceId, ready: Arc<Ready>) -> (Reports, Acks) {
+/// `source`'s lane's return address and its reader's end of it. A delivery unit given back wakes the lane.
+pub fn reports(source: SourceId, wake: Wake) -> (Reports, Acks) {
     let (tx, rx) = channel();
     let returned = Arc::new(ReturnedUnits {
         units: Mutex::new(VecDeque::new()),
-        ready,
+        wake,
     });
     (Reports { source, tx, returned }, Acks(rx))
 }
@@ -308,7 +400,7 @@ impl Reports {
     /// Give `unit` back to the transform threads serving this lane, and wake one.
     pub(crate) fn give_back(&self, unit: Returned) {
         self.returned.units.lock().push_back(unit);
-        self.returned.ready.signal();
+        self.returned.wake.wake();
     }
 
     /// The oldest delivery unit given back, if any.
@@ -457,7 +549,7 @@ mod tests {
     }
 
     fn reports() -> (Reports, Acks) {
-        super::reports(SourceId::new(0), Arc::new(Ready::new()))
+        super::reports(SourceId::new(0), Arc::new(Ready::new()).lane())
     }
 
     #[test]
@@ -472,12 +564,13 @@ mod tests {
         assert!(matches!(got[1], Report::Acked { batch: 4 }));
     }
 
-    /// A unit given back is the pool's work, so it wakes a waiting transform thread, and comes back oldest first.
+    /// A unit given back is its lane's work, so it wakes the lane, and comes back oldest first.
     #[test]
-    fn a_unit_given_back_wakes_the_pool_and_comes_back_in_order() {
+    fn a_unit_given_back_wakes_its_lane_and_comes_back_in_order() {
         let ready = Arc::new(Ready::new());
-        let (tx, _rx) = super::reports(SourceId::new(0), ready.clone());
-        let seen = ready.seen();
+        let wake = ready.lane();
+        drain(&ready);
+        let (tx, _rx) = super::reports(SourceId::new(0), wake.clone());
         for batch in [1, 2] {
             tx.give_back(Returned {
                 batch,
@@ -485,7 +578,8 @@ mod tests {
                 rejections: Vec::new(),
             });
         }
-        assert_ne!(ready.seen(), seen, "the pool was not woken");
+        assert_eq!(ready.next(Duration::ZERO), Some(wake.lane()), "the lane is woken");
+        assert_eq!(ready.next(Duration::ZERO), None, "once");
         let order: Vec<BatchId> = std::iter::from_fn(|| tx.take_returned()).map(|r| r.batch).collect();
         assert_eq!(order, [1, 2]);
     }
@@ -510,6 +604,75 @@ mod tests {
         // `send` and drained only one of them -- it is not required to catch both at once, only to lose neither.
         let total = got.len() + rx.drain().len();
         assert_eq!(total, 2, "no report is lost across a wait and a following drain");
+    }
+
+    /// Every lane taken from the queue.
+    fn drain(ready: &Ready) {
+        while ready.next(Duration::ZERO).is_some() {}
+    }
+
+    /// A new lane starts in the queue. A lane woken twice before a thread takes it is in the queue once; lanes come
+    /// out in the order they were woken, and a lane taken can be woken again.
+    #[test]
+    fn a_lane_is_queued_once_and_lanes_come_out_oldest_first() {
+        let ready = Arc::new(Ready::new());
+        let (a, b) = (ready.lane(), ready.lane());
+        assert_eq!(
+            ready.next(Duration::ZERO),
+            Some(a.lane()),
+            "a new lane is looked at once"
+        );
+        assert_eq!(ready.next(Duration::ZERO), Some(b.lane()));
+        b.wake();
+        a.wake();
+        b.wake();
+        assert_eq!(ready.next(Duration::ZERO), Some(b.lane()));
+        assert_eq!(ready.next(Duration::ZERO), Some(a.lane()));
+        assert_eq!(ready.next(Duration::ZERO), None);
+        b.wake();
+        assert_eq!(ready.next(Duration::ZERO), Some(b.lane()));
+    }
+
+    /// A lane waiting for room comes back only once a destination frees room, and only lanes that waited do.
+    #[test]
+    fn a_lane_waiting_for_room_comes_back_when_room_frees() {
+        let ready = Arc::new(Ready::new());
+        let (waiting, other) = (ready.lane(), ready.lane());
+        drain(&ready);
+        waiting.wait_for_room();
+        assert_eq!(ready.next(Duration::ZERO), None);
+        ready.room();
+        assert_eq!(ready.next(Duration::ZERO), Some(waiting.lane()));
+        assert_eq!(ready.next(Duration::ZERO), None, "{:?} never waited", other.lane());
+        ready.room();
+        assert_eq!(ready.next(Duration::ZERO), None, "a lane waits for room once per wait");
+    }
+
+    /// A thread waiting for a lane is woken by a wake on another thread.
+    #[test]
+    fn a_wake_reaches_a_waiting_thread() {
+        let ready = Arc::new(Ready::new());
+        let wake = ready.lane();
+        drain(&ready);
+        let waiter = std::thread::spawn({
+            let ready = Arc::clone(&ready);
+            move || ready.next(Duration::from_secs(30))
+        });
+        wake.wake();
+        assert_eq!(waiter.join().expect("the waiter"), Some(wake.lane()));
+    }
+
+    /// `every` queues every lane without waking anyone; `wake_all` does the same and wakes every waiting thread.
+    #[test]
+    fn every_lane_can_be_queued_at_once() {
+        let ready = Arc::new(Ready::new());
+        let (a, b) = (ready.lane(), ready.lane());
+        drain(&ready);
+        a.wake();
+        ready.every();
+        assert_eq!(ready.next(Duration::ZERO), Some(a.lane()));
+        assert_eq!(ready.next(Duration::ZERO), Some(b.lane()));
+        assert_eq!(ready.next(Duration::ZERO), None);
     }
 
     #[test]

@@ -412,23 +412,33 @@ pub struct MetricsSourceConfig {
     pub bucket: Duration,
 }
 
-/// An ordinary `Source` whose "waiting for data" is a wall clock.
-pub struct MetricsSource {
+/// An ordinary `Source` whose "waiting for data" is a wall clock. Transform threads fill its batches.
+pub struct MetricsSource(Arc<Drain>);
+
+/// What a metrics source reads, shared with the transform threads that fill its batches.
+struct Drain {
     metrics: std::sync::Arc<Metrics>,
+    bucket: Duration,
+    /// A fixed synthetic `__source.topic`, so a route can select metrics rows like any other source's.
+    topic: std::sync::Arc<str>,
+    /// Held while a batch is taken: one batch at a time moves the cursors.
+    state: Mutex<Drained>,
+    fillers: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
+}
+
+/// Where a metrics source has read to.
+struct Drained {
     /// Where this source has read to. Its own: any number of metrics sources in one process, a capture's included,
-    /// each read every count. Its first poll carries what the process has counted since it started.
+    /// each read every count. Its first batch carries what the process has counted since it started.
     cursor: Cursor,
     /// The same, over what the registry mirrors from the worker's other process.
     mirrored: Cursor,
-    bucket: Duration,
-    /// `None` until the first poll, which is due immediately.
+    /// `None` until the first batch, which is due immediately.
     last_drain: Option<Instant>,
     /// Its deployment is stopping: what it counted since its last poll is owed now, and dies with the runtime unless
     /// a poll carries it ([`Source::stop_taking`]).
     stopping: bool,
     next_offset: i64,
-    /// A fixed synthetic `__source.topic`, so a route can select metrics rows like any other source's.
-    topic: std::sync::Arc<str>,
     /// What a record's labels name its subjects by.
     subjects: Arc<Subjects>,
 }
@@ -507,23 +517,93 @@ const METRICS_TOPIC: &str = "__smeltr_metrics";
 
 impl MetricsSource {
     pub fn new(metrics: std::sync::Arc<Metrics>, config: MetricsSourceConfig) -> MetricsSource {
-        MetricsSource {
+        MetricsSource(Arc::new(Drain {
             metrics,
-            cursor: Cursor::default(),
-            mirrored: Cursor::default(),
             bucket: config.bucket,
-            last_drain: None,
-            stopping: false,
-            next_offset: 0,
             topic: std::sync::Arc::from(METRICS_TOPIC),
-            subjects: Arc::default(),
-        }
+            state: Mutex::new(Drained {
+                cursor: Cursor::default(),
+                mirrored: Cursor::default(),
+                last_drain: None,
+                stopping: false,
+                next_offset: 0,
+                subjects: Arc::default(),
+            }),
+            fillers: std::sync::OnceLock::new(),
+        }))
     }
 
     /// `self`, labeling each record's subjects by the names in `subjects`.
-    pub(crate) fn with_subjects(mut self, subjects: Arc<Subjects>) -> MetricsSource {
-        self.subjects = subjects;
+    pub(crate) fn with_subjects(self, subjects: Arc<Subjects>) -> MetricsSource {
+        self.0.state.lock().subjects = subjects;
         self
+    }
+}
+
+impl Drain {
+    /// How long until the bucket has elapsed: zero once a batch is due.
+    fn due_in(&self) -> Duration {
+        match self.state.lock().last_drain {
+            Some(last) => self.bucket.saturating_sub(last.elapsed()),
+            None => Duration::ZERO,
+        }
+    }
+
+    /// What was counted since the last batch, up to `max_rows` samples and `max_bytes` of them, the first whatever its
+    /// size, once the bucket has elapsed. Nothing before.
+    fn take(&self, max_rows: usize, max_bytes: usize) -> Vec<SourceRecord> {
+        let mut state = self.state.lock();
+        let state = &mut *state;
+        if state.last_drain.is_some_and(|last| last.elapsed() < self.bucket) {
+            return Vec::new();
+        }
+        state.last_drain = Some(Instant::now());
+        let ts_millis = SystemTime::now().duration_since(UNIX_EPOCH).map(millis).unwrap_or(0);
+
+        // Samples past `max_rows`/`max_bytes` stay owed: a cursor moves past only what a batch carries.
+        let mut out = crate::io::RecordChunkBuilder::new();
+        let mut bytes = 0usize;
+        // What this process recorded, then what the worker's other process did: one worker, one stream.
+        let own = delta(&self.metrics.read(), Some(&state.cursor));
+        let mirrored = delta(&self.metrics.mirrored.lock(), Some(&state.mirrored));
+        let mut samples: Vec<(bool, MetricSample)> = own
+            .into_iter()
+            .map(|s| (false, s))
+            .chain(mirrored.into_iter().map(|s| (true, s)))
+            .collect();
+        // Idle counters go last, so a cutoff leaves out a 0 before it leaves out a count.
+        samples.sort_by_key(|(_, s)| s.value.is_idle());
+        let moved = |s: &MetricSample| s.value.is_counter() && !s.value.is_idle();
+        let owed = samples.iter().filter(|(_, s)| moved(s)).count();
+        let (mut sent, mut sent_mirrored) = (Vec::new(), Vec::new());
+        for (is_mirrored, sample) in samples {
+            if out.len() >= max_rows {
+                break;
+            }
+            let mut labeled = sample.clone();
+            state.subjects.resolve(&mut labeled.key.labels);
+            let mut raw = Vec::new();
+            labeled.write_json(ts_millis, &mut raw);
+            if !out.is_empty() && bytes + raw.len() > max_bytes {
+                break;
+            }
+            bytes += raw.len();
+            out.push(&raw, state.next_offset, 0, self.topic.clone(), None);
+            state.next_offset += 1;
+            if is_mirrored {
+                sent_mirrored.push(sample)
+            } else {
+                sent.push(sample)
+            }
+        }
+        // A count the cutoff left out is polled again at once, not at the next bucket: the cut falls on the same keys
+        // every time, and waiting would starve them. A gauge or an idle counter left out owes nothing.
+        if sent.iter().chain(&sent_mirrored).filter(|s| moved(s)).count() < owed {
+            state.last_drain = None;
+        }
+        advance(&mut state.cursor, &sent);
+        advance(&mut state.mirrored, &sent_mirrored);
+        out.finish()
     }
 }
 
@@ -540,64 +620,12 @@ impl Source for MetricsSource {
         max_bytes: usize,
         timeout: Duration,
     ) -> Result<Vec<SourceRecord>, IoError> {
-        if let Some(last) = self.last_drain {
-            let waited = last.elapsed();
-            if waited < self.bucket {
-                std::thread::sleep((self.bucket - waited).min(timeout));
-                // The caller's budget was the shorter of the two: give it back the empty poll it asked for.
-                if last.elapsed() < self.bucket {
-                    return Ok(Vec::new());
-                }
-            }
+        let wait = self.0.due_in();
+        if !wait.is_zero() {
+            std::thread::sleep(wait.min(timeout));
         }
-        self.last_drain = Some(Instant::now());
-
-        let ts_millis = SystemTime::now().duration_since(UNIX_EPOCH).map(millis).unwrap_or(0);
-
-        // Samples past `max_rows`/`max_bytes` stay owed: a cursor moves past only what a batch carries.
-        let mut out = crate::io::RecordChunkBuilder::new();
-        let mut bytes = 0usize;
-        // What this process recorded, then what the worker's other process did: one worker, one stream.
-        let own = delta(&self.metrics.read(), Some(&self.cursor));
-        let mirrored = delta(&self.metrics.mirrored.lock(), Some(&self.mirrored));
-        let mut samples: Vec<(bool, MetricSample)> = own
-            .into_iter()
-            .map(|s| (false, s))
-            .chain(mirrored.into_iter().map(|s| (true, s)))
-            .collect();
-        // Idle counters go last, so a cutoff leaves out a 0 before it leaves out a count.
-        samples.sort_by_key(|(_, s)| s.value.is_idle());
-        let moved = |s: &MetricSample| s.value.is_counter() && !s.value.is_idle();
-        let owed = samples.iter().filter(|(_, s)| moved(s)).count();
-        let (mut sent, mut sent_mirrored) = (Vec::new(), Vec::new());
-        for (is_mirrored, sample) in samples {
-            if out.len() >= max_rows {
-                break;
-            }
-            let mut labeled = sample.clone();
-            self.subjects.resolve(&mut labeled.key.labels);
-            let mut raw = Vec::new();
-            labeled.write_json(ts_millis, &mut raw);
-            if !out.is_empty() && bytes + raw.len() > max_bytes {
-                break;
-            }
-            bytes += raw.len();
-            out.push(&raw, self.next_offset, 0, self.topic.clone(), None);
-            self.next_offset += 1;
-            if is_mirrored {
-                sent_mirrored.push(sample)
-            } else {
-                sent.push(sample)
-            }
-        }
-        // A count the cutoff left out is polled again at once, not at the next bucket: the cut falls on the same keys
-        // every time, and waiting would starve them. A gauge or an idle counter left out owes nothing.
-        if sent.iter().chain(&sent_mirrored).filter(|s| moved(s)).count() < owed {
-            self.last_drain = None;
-        }
-        advance(&mut self.cursor, &sent);
-        advance(&mut self.mirrored, &sent_mirrored);
-        Ok(out.finish())
+        // The caller's budget may be shorter than the time left in the bucket: then it gets the empty poll it asked for.
+        Ok(self.0.take(max_rows, max_bytes))
     }
 
     /// Nothing upstream to acknowledge.
@@ -608,11 +636,38 @@ impl Source for MetricsSource {
     /// It holds what was counted since its last poll until a poll carries it, so it is polled again at once. The
     /// deployment stops it after every other source, so that poll carries their last counts too.
     fn stop_taking(&mut self) -> bool {
-        if !self.stopping {
-            self.stopping = true;
-            self.last_drain = None;
+        let mut state = self.0.state.lock();
+        if !state.stopping {
+            state.stopping = true;
+            state.last_drain = None;
         }
-        self.last_drain.is_none()
+        state.last_drain.is_none()
+    }
+
+    fn filler(&self) -> Option<Arc<dyn crate::io::Fill>> {
+        Some(self.0.clone())
+    }
+
+    /// Nothing tells it when its bucket has elapsed, so each turn of its reader after its bucket has elapsed has the
+    /// transform threads look.
+    fn serve(&mut self) -> Result<(), IoError> {
+        if let Some(wake) = self.0.fillers.get().filter(|_| self.0.due_in().is_zero()) {
+            wake();
+        }
+        Ok(())
+    }
+}
+
+impl crate::io::Fill for Drain {
+    fn fill(&self, _batch: BatchId, max_rows: usize, max_bytes: usize) -> crate::io::Filled {
+        crate::io::Filled {
+            records: self.take(max_rows, max_bytes),
+            serve: false,
+        }
+    }
+
+    fn wake_with(&self, wake: Box<dyn Fn() + Send + Sync>) {
+        let _ = self.fillers.set(wake);
     }
 }
 
@@ -628,6 +683,36 @@ mod tests {
     fn value_of(m: &Metrics, name: &'static str, labels: &[(&'static str, &str)]) -> Option<MetricValue> {
         let key = MetricKey::new(name, labels);
         m.snapshot().into_iter().find(|s| s.key == key).map(|s| s.value)
+    }
+
+    /// A metrics source's fill takes nothing until its bucket has elapsed, and its reader wakes the transform threads
+    /// that fill it only once its bucket has elapsed.
+    #[test]
+    fn a_metrics_source_is_filled_and_woken_only_once_its_bucket_has_elapsed() {
+        let metrics = Arc::new(Metrics::new());
+        metrics.incr("smeltr_fill_test_total", &[], 1);
+        let bucket = Duration::from_millis(50);
+        let mut source = MetricsSource::new(metrics.clone(), MetricsSourceConfig { bucket });
+        let fill = source.filler().expect("a metrics source is filled");
+        let woken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        fill.wake_with(Box::new({
+            let woken = woken.clone();
+            move || {
+                woken.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }));
+        let woke = || woken.load(std::sync::atomic::Ordering::SeqCst);
+        source.serve().unwrap();
+        assert_eq!(woke(), 1, "its first batch is due at once");
+        assert!(!fill.fill(crate::io::next_batch_id(), 100, 1 << 20).records.is_empty());
+        metrics.incr("smeltr_fill_test_total", &[], 1);
+        source.serve().unwrap();
+        assert_eq!(woke(), 1, "not due until the bucket has elapsed");
+        assert!(fill.fill(crate::io::next_batch_id(), 100, 1 << 20).records.is_empty());
+        std::thread::sleep(bucket);
+        source.serve().unwrap();
+        assert_eq!(woke(), 2, "due once the bucket has elapsed");
+        assert!(!fill.fill(crate::io::next_batch_id(), 100, 1 << 20).records.is_empty());
     }
 
     #[test]
