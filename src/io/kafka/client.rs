@@ -1066,9 +1066,10 @@ impl Slot {
     /// takes from a partition.
     fn queue_of(fill_queues: usize, topic: &str, partition: i32) -> usize {
         use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
-        let hash = BuildHasherDefault::<DefaultHasher>::default().hash_one((topic, partition));
+        // A topic's partitions take the queues in turn from its own first one, so each queue has as many as another.
+        let first = BuildHasherDefault::<DefaultHasher>::default().hash_one(topic) % fill_queues as u64;
         // The remainder is below `fill_queues`, a `usize`.
-        (hash % fill_queues as u64) as usize
+        ((first + u64::from(partition.unsigned_abs())) % fill_queues as u64) as usize
     }
 
     /// Drops what its fill queues left of `topic`'s `partition`, and forgets what its batches read there: nothing read
@@ -1096,7 +1097,8 @@ impl Slot {
             return None;
         }
         Some(View {
-            names: self.topics.iter().chain(&state.matched).cloned().collect(),
+            // Each fill counts references to its own copy: fills sharing one would contend on its count every record.
+            names: self.topics.iter().chain(&state.matched).map(|t| Arc::from(&**t)).collect(),
             keep_headers: state.keep_headers,
             unplaced: state.unplaced.clone(),
             exhausted: state.exhausted.clone(),
@@ -3426,7 +3428,8 @@ mod tests {
         assert_eq!(routes.fill(&slot, 1, 10, 5).records.len(), 1);
     }
 
-    /// A partition always forwards to the same fill queue, one of a source's own.
+    /// A partition always forwards to the same fill queue, one of a source's own, and a topic's partitions take each
+    /// fill queue in turn.
     #[test]
     fn a_partition_always_forwards_to_the_same_fill_queue() {
         for fill_queues in [1, 4, 64] {
@@ -3436,8 +3439,14 @@ mod tests {
                 assert_eq!(at, Slot::queue_of(fill_queues, "orders", partition));
             }
         }
-        let spread: HashSet<usize> = (0..100).map(|p| Slot::queue_of(4, "orders", p)).collect();
-        assert_eq!(spread.len(), 4, "a topic's partitions spread over every fill queue");
+        for (fill_queues, partitions) in [(4, 100), (64, 64), (64, 130)] {
+            let mut each = vec![0; fill_queues];
+            for p in 0..partitions {
+                each[Slot::queue_of(fill_queues, "orders", p)] += 1;
+            }
+            let (least, most) = (each.iter().min().unwrap(), each.iter().max().unwrap());
+            assert!(most - least <= 1, "a topic's partitions spread evenly over the fill queues: {each:?}");
+        }
     }
 
     /// What librdkafka's statistics say of each broker: its node id (-1 for a broker known only from the bootstrap
