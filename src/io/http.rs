@@ -167,16 +167,21 @@ pub trait Protocol: Clone + Send + Sync + 'static {
     /// What one row becomes, kept until the service confirms it: a retry is rebuilt from the items that failed.
     type Item: Clone + Send + 'static;
 
-    /// How many copies of its rows a request holds while it is in flight, each up to what the rows add to it: the
-    /// items a retry is built from, the body made of them, and what the body becomes on the way, compressed or framed.
-    /// `tests/sender-memory-tests.rs` measures it.
+    /// How many copies of its rows' bytes a request holds while it is in flight, beside its items: the body made of
+    /// them, and what the body becomes on the way, compressed or framed. `tests/sender-memory-tests.rs` measures it.
     const COPIES: usize;
 
-    /// What `row` adds to a request that holds it alone: the size of its item. A row the service could never take adds
-    /// nothing.
+    /// What `row` holds while its request is in flight: its item, as allocated, and what it adds to each copy of the
+    /// body. A row the service could never take holds nothing.
     fn held(&self, row: &OwnedRecord) -> usize {
-        self.item(row).map_or(0, |item| self.size(&item, None))
+        self.item(row).map_or(0, |item| {
+            // Its slot in its request's list of items, which grows by doubling, so it holds up to twice its items.
+            2 * std::mem::size_of::<Self::Item>() + self.item_heap(&item) + Self::COPIES * self.size(&item, None)
+        })
     }
+
+    /// What `item` allocates beside itself, as the allocator takes it.
+    fn item_heap(&self, item: &Self::Item) -> usize;
 
     /// Names the service in errors and refusals.
     fn name(&self) -> &'static str;
@@ -694,7 +699,7 @@ impl<P: Protocol, T: Transport> Destination for HttpDestination<P, T> {
     fn sending_cost(&self) -> Option<crate::io::SendingCost> {
         let protocol = self.protocol.clone();
         Some(Arc::new(move |rows: &[OwnedRecord]| {
-            P::COPIES * rows.iter().map(|row| protocol.held(row)).sum::<usize>()
+            rows.iter().map(|row| protocol.held(row)).sum::<usize>()
         }))
     }
 

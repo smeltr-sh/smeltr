@@ -120,6 +120,11 @@ fn holds_what_it_is_counted_at(destination: impl Fn(&str) -> String, row: impl F
         bytes += counted_at(kind, rows.last().expect("a row was pushed"));
     }
     // The rows are egress's, counted in the destination's buffer.
+    // Pages freed while the rows were made would be taken again unseen, so the send is measured from none.
+    assert!(
+        smeltr::core::buffer::purge_freed(),
+        "the allocator hands back what was freed"
+    );
     let before = kib("VmRSS:");
     std::fs::write("/proc/self/clear_refs", "5").expect("the peak resets");
     d.send(1, &rows).unwrap();
