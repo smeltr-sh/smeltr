@@ -595,6 +595,8 @@ pub struct Transform {
     ready: Arc<Ready>,
     /// Each lane's index in `lanes`, by its id in `ready`.
     lane_of: HashMap<LaneId, usize>,
+    /// When this thread last put every lane in the queue ([`Ready::every`]).
+    swept: std::time::Instant,
     /// Refused rows a DLQ's queue had no room for yet. The refusing destination's acknowledgment waits with them.
     salvage: Vec<Salvage>,
     pub metrics: MetricsHandle,

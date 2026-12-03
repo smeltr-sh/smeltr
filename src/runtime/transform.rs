@@ -46,6 +46,7 @@ impl Transform {
                 .collect(),
             lanes,
             ready,
+            swept: std::time::Instant::now(),
             salvage: Vec::new(),
             metrics,
             columnar: Columnar::of(&topology),
@@ -92,9 +93,14 @@ impl Transform {
 
 impl Transform {
     /// The next batch to run and the lane it came from, from the oldest lane with work ([`Ready`]). Waits up to
-    /// `pop_timeout` for a lane. With none, every lane is looked at on the next turn: that is what reaches a wait that
-    /// has become a stall, and a held batch a capture has begun to watch, which nothing wakes.
+    /// `pop_timeout` for a lane. Every lane is looked at when `pop_timeout` has passed since the last time, busy or
+    /// not, and when no lane had work. That reaches a wait that has become a stall, and a held batch a capture has
+    /// begun to watch, which nothing wakes.
     fn take_next(&mut self, pop_timeout: Duration) -> Option<Turn> {
+        if self.swept.elapsed() >= pop_timeout {
+            self.ready.every();
+            self.swept = std::time::Instant::now();
+        }
         let deadline = std::time::Instant::now() + pop_timeout;
         loop {
             let Some(lane) = self
