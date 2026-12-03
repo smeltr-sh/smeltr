@@ -5,6 +5,7 @@
 //! Each fuzzer keeps its own draw, its breaks, the check that what loaded is what was drawn, its fake service and its
 //! live half.
 
+use crate::harness::wait_for;
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::ops::Range;
@@ -12,7 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use smeltr::config_file::{FileConfig, load_str, validation_errors};
-use smeltr::io::{Destination, OwnedRecord, Rejection};
+use smeltr::io::{Destination, IoError, OwnedRecord, Rejection};
 
 use crate::certs;
 use crate::harness::fuzz::{self, Coverage, Rng};
@@ -375,6 +376,24 @@ impl Pki {
 }
 
 // -- delivering ---------------------------------------------------------------------------------------------------
+
+/// Long enough for a live service to answer one batch.
+const DELIVERED_WITHIN: Duration = Duration::from_secs(90);
+
+/// Hands `rows` over as one batch and waits for its outcome.
+pub fn deliver(d: &mut dyn Destination, rows: Vec<OwnedRecord>) -> Result<Vec<Rejection>, IoError> {
+    let mut refused = crate::harness::fake::hand_over(d, 1, &rows)?;
+    let done = wait_for("the batch to finish", DELIVERED_WITHIN, || match d.poll_completions() {
+        Ok(done) => done.into_iter().find(|c| c.batch == 1).map(Ok),
+        Err(e) => Some(Err(e)),
+    })
+    .unwrap_or_else(|late| panic!("{late}"))?;
+    if let Some(undelivered) = done.undelivered {
+        return Err(undelivered.error);
+    }
+    refused.extend(done.rejections);
+    Ok(refused)
+}
 
 /// Hands `batches` to `d` one after another, tells it to finish, waits for every one, and answers what each refused,
 /// by batch. Rows the destination answered with a wait go again after that wait, as egress sends them; a batch with any
