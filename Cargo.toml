@@ -378,8 +378,10 @@ inherits = "release"
 lto = "fat"
 codegen-units = 1
 
-# rdkafka-sys 4.11.1 with one change to its build.rs, on smeltr-sh's fork: over AWS-LC, `openssl-sys` names
-# AWS-LC's headers but no root, so librdkafka's CMake found the build host's OpenSSL headers and the link failed.
-# The change hands CMake AWS-LC's headers. Drop this once an rdkafka-sys release does the same.
+# rdkafka-sys 4.11.1 on smeltr-sh's fork, with two changes. Its build.rs hands librdkafka's CMake AWS-LC's headers:
+# over AWS-LC, `openssl-sys` names AWS-LC's headers but no root, so CMake found the build host's OpenSSL headers and
+# the link failed. Its librdkafka is smeltr-sh's fork, which counts each `rd_kafka_produce_batch` call and each
+# delivery report in the producer's queue once, rather than once a record, so the Kafka destination's threads do
+# not queue on that count's lock.
 [patch.crates-io]
-rdkafka-sys = { git = "https://github.com/smeltr-sh/rust-rdkafka", rev = "dbd243ca1d3fc0b0bd11928a58e1bc3d1eb579bd" }
+rdkafka-sys = { git = "https://github.com/smeltr-sh/rust-rdkafka", rev = "0ebe7f5a4279affc27ee471f62e41d138baa32df" }

@@ -153,14 +153,10 @@ impl Ledger {
     }
 }
 
-#[derive(Default)]
-struct QueueState {
-    closed: bool,
-}
-
 struct Queue {
-    state: Mutex<QueueState>,
-    /// Locked before `state` wherever both are held.
+    /// Whether the queue is closed. `work` waits under this lock.
+    closed: Mutex<bool>,
+    /// Locked before `closed` wherever both are held.
     ledger: Mutex<Ledger>,
     /// Handed each delivery unit by the thread that made it; polled by the egress thread.
     destination: Arc<dyn Destination>,
@@ -202,7 +198,7 @@ struct Queue {
 impl Queue {
     fn new(budget: usize, destination: Arc<dyn Destination>) -> Self {
         Queue {
-            state: Mutex::new(QueueState::default()),
+            closed: Mutex::new(false),
             ledger: Mutex::new(Ledger::default()),
             sending: destination.sending_cost(),
             destination,
@@ -254,8 +250,8 @@ impl Queue {
         // The lock is held while it looks and takes, so threads taking at once each see what the others took. What the
         // delivery units hold is measured off the account: room taken and not yet queued counts, and gives itself back
         // when dropped.
-        let st = self.state.lock();
-        if st.closed {
+        let st = self.closed.lock();
+        if *st {
             return Ok(Some(account.grant()));
         }
         let held = self.units_held();
@@ -293,17 +289,10 @@ impl Queue {
         self.budget.store(bytes, Ordering::Relaxed);
     }
 
-    /// What this destination is holding against [`Queue::budget`]: handed over and not yet acknowledged, or waiting to
-    /// be handed over again. The
-    /// number room is decided against, which is what makes it the one worth reporting.
-    fn held(&self) -> usize {
-        self.units_held()
-    }
-
     /// A retry backoff, cut short by shutdown.
     fn sleep_unless_closed(&self, d: Duration) {
-        let st = self.state.lock();
-        if st.closed {
+        let st = self.closed.lock();
+        if *st {
             return;
         }
         let _ = self.work.wait_timeout(st, d);
@@ -323,12 +312,12 @@ impl Queue {
     }
 
     fn is_closed(&self) -> bool {
-        self.state.lock().closed
+        *self.closed.lock()
     }
 
     fn close(&self) {
-        let mut st = self.state.lock();
-        st.closed = true;
+        let mut st = self.closed.lock();
+        *st = true;
         drop(st);
         // The senders end with the queue.
         drop(self.senders.lock().take());
@@ -1073,7 +1062,7 @@ fn note_queue(metrics: &MetricsHandle, id: DestId, queue: &Queue, last: &mut Opt
         return;
     }
     *at = Instant::now();
-    let held = queue.held();
+    let held = queue.units_held();
     if *last == Some(held) {
         return;
     }
@@ -1443,7 +1432,7 @@ mod tests {
         queue.set_budget(8);
         queued(&queue, 2);
         assert_eq!(
-            queue.held(),
+            queue.units_held(),
             8,
             "the budget counts its 2 bytes of rows and the 6 their sending holds"
         );
@@ -1452,7 +1441,7 @@ mod tests {
             "2 bytes of rows and their sending fill the budget of 8"
         );
         acknowledge(&queue);
-        assert_eq!(queue.held(), 0);
+        assert_eq!(queue.units_held(), 0);
     }
 
     #[test]

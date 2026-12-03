@@ -133,13 +133,10 @@ pub(crate) fn open_file_bytes(parts_in_flight: usize) -> usize {
 pub const BACKOFF_MIN: Duration = Duration::from_millis(200);
 const BACKOFF_MAX: Duration = Duration::from_secs(5);
 
-/// Jobs a commit leaves room for behind the batch being handed over.
-const JOB_QUEUE: usize = 4;
-
-/// What a commit leaves free of the egress budget: room for the batch egress is handing over and the jobs queued
-/// behind it, each at most one poll. Egress refuses a batch past the budget, so a writer that waited for it to fill
-/// would never see the batch that fills it, and its sources would wait out the interval.
-const COMMIT_ROOM: usize = (JOB_QUEUE + 1) * crate::worker::deploy::TICK_MAX_BYTES;
+/// What a commit leaves free of the egress budget, in batches. Egress refuses a batch past the budget, so a writer that
+/// waited for the budget to fill would never see the batch that fills it, and its sources would wait out the commit
+/// interval.
+const COMMIT_ROOM: usize = 5 * crate::worker::deploy::TICK_MAX_BYTES;
 
 /// How often the writer measures its open files when no batch comes.
 const MEASURE_EVERY: Duration = Duration::from_secs(1);
