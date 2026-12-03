@@ -1424,6 +1424,9 @@ fn live_options() -> Vec<&'static str> {
                     "secret.workerLocalUnset",
                     "secret.lineBreak",
                     "requests.several",
+                    // Refusing line breaks only keeps rows from the service; the offline fuzzer covers it.
+                    "newlines.refuse",
+                    "row.lineBreakRefused",
                 ]
                 .contains(o))
         })
