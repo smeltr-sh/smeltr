@@ -50,6 +50,15 @@
   const fmt = (n: number) => Math.round(n).toLocaleString('en-US');
   const measured = new Date(RESULTS.finished_unix_s * 1000).toISOString().slice(0, 10);
   const commits = smeltrCommits();
+  // Which build ran over which transports, where they differ: "410213a for Kafka and 43eecc1 for HTTP".
+  const builds = commits
+    .map((c) => {
+      const over = (RESULTS.sources ?? [])
+        .filter((s) => s.commit.startsWith(c))
+        .map((s) => TRANSPORT_NAMES[s.transport] ?? s.transport);
+      return `${c} for ${[...new Set(over)].join(' and ')}`;
+    })
+    .join(' and ');
   const gib = (b: number | null) => b && `${Math.round(b / 2 ** 30)}\u00a0GiB`;
   const host = (h: Host) =>
     [
@@ -179,9 +188,10 @@
             <tr>
               <td>{engineLabel(e.engine)}</td>
               <td
-                >{#if e.engine === 'smeltr'}the <code>optimized</code> build of {commits.join(
-                    ' and ',
-                  )}{:else}<code>{e.image}</code>{/if}</td
+                >{#if e.engine === 'smeltr'}{#if commits.length === 1}the <code>optimized</code>
+                    build of {commits[0]}{:else}<code>optimized</code> builds of {builds}{/if}{:else}<code
+                    >{e.image}</code
+                  >{/if}</td
               >
             </tr>
           {/each}
