@@ -601,7 +601,7 @@ fn core_counts() -> Vec<usize> {
     })
 }
 
-/// The hardware threads of each of the engine host's physical cores.
+/// How many hardware threads each physical core of the engine host has.
 fn threads_per_core() -> usize {
     engine_cores()[0].len()
 }
@@ -620,7 +620,8 @@ fn cores_by_cpu() -> Vec<Vec<usize>> {
     })
 }
 
-/// The cores engines run on: those of `ENGINE_DOCKER_HOST`, read by a container there, or this host's.
+/// The cores engines run on: those of `ENGINE_DOCKER_HOST`, read by a container run there, or those of this host when
+/// it is unset.
 fn engine_cores() -> Vec<Vec<usize>> {
     static CORES: std::sync::OnceLock<Vec<Vec<usize>>> = std::sync::OnceLock::new();
     CORES
@@ -628,7 +629,8 @@ fn engine_cores() -> Vec<Vec<usize>> {
             let Some(host) = engine_host() else {
                 return cores_by_cpu();
             };
-            // Each line is `online <list>`, or a CPU's number and its siblings.
+            // Each line is either `online <list>` or `<cpu> <siblings>`: a CPU's number, then the CPUs that share its
+            // core.
             let out = docker(Some(&host))
                 .args(["run", "--rm", "--entrypoint", "sh", KAFKA_IMAGE, "-c"])
                 .arg(
@@ -654,7 +656,8 @@ fn engine_cores() -> Vec<Vec<usize>> {
         .clone()
 }
 
-/// Physical cores, each its hyperthreads, from the `online` CPU list and each CPU's `thread_siblings_list`.
+/// Physical cores, each as the list of its hyperthreads' CPU numbers, from the `online` CPU list and each CPU's
+/// `thread_siblings_list`.
 fn cores_of(online: &str, siblings_of: impl Fn(usize) -> Option<String>) -> Vec<Vec<usize>> {
     let online = cpu_list(online);
     let mut cores: Vec<Vec<usize>> = Vec::new();
@@ -805,7 +808,8 @@ impl Container {
 
 /// The Docker engines run on, from `ENGINE_DOCKER_HOST` (such as `tcp://10.0.0.5:2375`): another host, so an engine
 /// has a host of its own and its rows cross a real network. That host must see the harness's checkout at the same
-/// path, since an engine's files are bind-mounted. Its cores are its own ([`engine_cores`]). Unset, this host.
+/// path, since an engine's files are bind-mounted. Its cores are the ones [`engine_cores`] reads there.
+/// Unset, it is this host.
 fn engine_host() -> Option<String> {
     std::env::var("ENGINE_DOCKER_HOST").ok()
 }
@@ -3325,7 +3329,8 @@ mod stores {
 mod tests {
     use super::*;
 
-    /// A host's cores are its hyperthreads together, as each CPU's siblings list names them, of the CPUs online only.
+    /// A host's cores are groups of hyperthreads, as each CPU's siblings list names them, and only CPUs that are online
+    /// count.
     #[test]
     fn cores_are_the_online_cpus_grouped_by_their_siblings() {
         let siblings = |n: usize| Some(format!("{},{}", n % 4, n % 4 + 4));
