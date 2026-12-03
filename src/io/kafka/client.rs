@@ -1839,23 +1839,14 @@ impl ConsumerContext for Routes {
         if assign {
             self.deliver_to_own_queue(rk, tpl);
         }
-        // SAFETY: `rk` is the live client calling this handler, and `tpl` is the list it handed over, alive for the
-        // call. The same calls rdkafka's default handler makes.
-        unsafe {
-            match (assign, cooperative) {
-                (true, true) => {
-                    bindings::rd_kafka_incremental_assign(rk, tpl.ptr());
-                }
-                (true, false) => {
-                    bindings::rd_kafka_assign(rk, tpl.ptr());
-                }
-                (false, true) => {
-                    bindings::rd_kafka_incremental_unassign(rk, tpl.ptr());
-                }
-                (false, false) => {
-                    bindings::rd_kafka_assign(rk, std::ptr::null());
-                }
-            }
+        let taken = match (assign, cooperative) {
+            (true, true) => base_consumer.incremental_assign(tpl),
+            (true, false) => base_consumer.assign(tpl),
+            (false, true) => base_consumer.incremental_unassign(tpl),
+            (false, false) => base_consumer.unassign(),
+        };
+        if let Err(error) = taken {
+            tracing::warn!(name: "assign_failed", target: "sources", group = %self.group(), error = %error, "a Kafka client could not take on or let go of partitions after a rebalance");
         }
         // Each source takes its partitions now that they are assigned: a pause before the assignment would be lost.
         let mut touched: Vec<Arc<Slot>> = Vec::new();
