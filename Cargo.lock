@@ -2114,7 +2114,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7518b930f6aeb75e871d32ce873c2ae46e35cef19b5a0b039d4337f651d897cd"
 dependencies = [
  "bstr",
- "hashbrown 0.17.1",
+ "hashbrown 0.16.1",
 ]
 
 [[package]]
@@ -4683,7 +4683,7 @@ dependencies = [
 [[package]]
 name = "rdkafka-sys"
 version = "4.11.1+2.16.0"
-source = "git+https://github.com/smeltr-sh/rust-rdkafka?rev=0ebe7f5a4279affc27ee471f62e41d138baa32df#0ebe7f5a4279affc27ee471f62e41d138baa32df"
+source = "git+https://github.com/smeltr-sh/rust-rdkafka?rev=c2f9611d7f9352e1f4ebfa0aebbea56dfca7a9c1#c2f9611d7f9352e1f4ebfa0aebbea56dfca7a9c1"
 dependencies = [
  "cmake",
  "curl-sys",
