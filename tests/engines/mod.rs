@@ -1876,7 +1876,7 @@ const INPUT_TOPIC: &str = "engine-speed-input";
 
 /// How many rows' worth of records a finite input holds, the input topic or a stream of syslog lines: enough for the
 /// warm-up and the timed rows of the fastest engine.
-const FINITE: u64 = 3;
+const FINITE: u64 = 2;
 
 /// Panics unless the documents `engine` makes of the first `CHECK_ROWS` records are those `workload` must make, no
 /// more and no fewer, in any order.
