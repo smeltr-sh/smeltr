@@ -51,7 +51,7 @@ use crate::io::iceberg::transform::apply;
 use crate::io::parquet::{Chunk, Columns};
 use crate::io::parquet_variant::tests::read as read_variant;
 use crate::io::settings::{Compression, DestinationConfig, SecretRef};
-use crate::io::{BatchCompletion, Destination, Dispatched, OwnedRecord};
+use crate::io::{BatchCompletion, Destination, OwnedRecord};
 use crate::plan::config::OtherKeys;
 
 /// The seeds a run takes.
@@ -673,13 +673,11 @@ fn drive(
     let deadline = Instant::now() + Duration::from_secs(120);
     for batch in batches {
         let rows = delivered(record, leaves, &batch.rows);
-        let (dispatched, now) = d
-            .send(batch.id, Cow::Borrowed(&rows))
+        let now = d
+            .send(batch.id, &rows)
             .map_err(|e| format!("batch {} not delivered: {e:?}", batch.id))?;
         refused.entry(batch.id).or_default().extend(now.iter().map(|r| r.doc));
-        if dispatched == Dispatched::InFlight {
-            waiting.push(batch.id);
-        }
+        waiting.push(batch.id);
         let done = d.poll_completions().map_err(|e| format!("not landed: {e:?}"))?;
         take(done, &mut waiting, &mut refused);
     }

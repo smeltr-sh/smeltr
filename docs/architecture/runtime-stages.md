@@ -10,7 +10,8 @@ between them, does all the work on records. A
 reader for each source and an egress for each destination keep the books: what
 is in flight, what to send again, what to commit. Acknowledgments flow back
 the same way: destination, egress, reader, then the commit to the source.
-Bounded queues join the stages, and a full queue is the only backpressure. A
+Bounded queues join the stages, and each destination's budget bounds what is
+handed to it: a full queue or a full budget is the only backpressure. A
 shared source's batches take no queue: transform threads fill them from the
 source once its reader's gate has room, and the reader keeps only their books.
 
@@ -20,9 +21,8 @@ flowchart LR
   R -->|bounded queue| T[transform]
   S -->|filled batches, shared source| T
   T -.->|filled| R
-  T -->|bounded queue| E[egress]
-  E --> D[destination]
-  D -.->|acknowledged| E
+  T -->|budget has room| D[destination]
+  D -.->|answers| E[egress]
   E -.->|acknowledged| R
   E -.->|refused| T
   T -.->|finished| R
@@ -34,7 +34,7 @@ flowchart LR
 | source | its own, as many as its connections need, and transform threads for a shared source | receives a stream, decompresses and frames it into payloads, hands them over in batches | connections, and hardware threads for a shared source |
 | reader | one per source | tracks each batch for commit, queues it for transform, stops the source while the queue is full; for a shared source, gives transform room to fill and serves the source | nothing: one thread |
 | transform | one pool, sized by hardware threads | decodes payloads into records, routes, runs pipelines, encodes records into payloads | hardware threads |
-| egress | one per destination | paces what is sent, hands each delivery unit to its destination, hands over again what was not delivered, reports what was | nothing: one thread |
+| egress | one per destination | paces what is handed over, prepares a hand-over that would wait, hands over again what was not delivered, reports what was | nothing: one thread |
 | destination | its own, as many as its connections need | frames payloads into what its system takes, compresses, sends | connections |
 
 Every path a record takes through these stages, and what each one commits,
@@ -55,7 +55,9 @@ is drawn in [`data-paths.md`](../data-paths.md).
   columns of many batches.
 - A source and a destination work one stream at a time, so they scale by
   connections. Transform scales by hardware threads. A reader and an egress
-  do not scale: each is one thread.
+  do not scale: each is one thread. Each delivery unit is handed to its
+  destination on the transform thread that made it, so hand-overs scale with
+  transform.
 
 ## Source
 
@@ -162,19 +164,42 @@ Egress paces each destination with BBR (Bottleneck Bandwidth and Round-trip
 propagation time), as the IETF draft
 [draft-ietf-ccwg-bbr](https://datatracker.ietf.org/doc/draft-ietf-ccwg-bbr/)
 specifies it, with a batch for a packet and for the send quantum.
-It hands over a batch only while the congestion window has room for it, or
-nothing is in flight, and the pacing rate allows it. The window is never over
-the destination's limit and never under four batches; the queue's
-budget is the window and one batch ready behind it. An answer that asks to be
+The destination's budget is the congestion window: a delivery unit is handed
+over once the window has room for it, or nothing is in flight. The window is
+never over the destination's limit and never under four batches. A delivery
+unit is made before it takes room, so the next one is ready while the last is
+on the wire. An answer that asks to be
 sent less (429, 503, or a full queue) counts as loss. Its rows come back to
 egress as soon as it is answered and go again after the wait the destination
 asked for, so the model hears a throttle within the round trip that drew it, as
 TCP hears a loss. A destination that delivers a batch in order waits a throttle
 out itself, since its rows cannot go back behind those after them.
 
-A full queue refuses a batch at once and never holds the thread that offered
-it. The refused batch waits and transform passes over that source until the
-queue has room. Once the wait outlasts the destination's stall threshold, the
+Every destination is handed each delivery unit by the transform thread that
+made it, as soon as the budget has room for it. The budget is the only gate. A
+hand-over never waits on the network: one that would, such as an Avro record
+whose schema is not yet registered, is left to the egress thread, which
+prepares it and hands it over. The egress thread answers for what was handed
+over: it polls the destination, gives the pacing model each round trip, gives
+the memory back, reports to the reader, and hands over again what was not
+delivered. A round trip starts when its hand-over
+starts, on whichever thread runs it, so an answer that comes before the
+hand-over returns still measures one.
+
+```mermaid
+flowchart LR
+  T[transform thread] -->|budget has room| D[destination]
+  T -->|would wait| E[egress thread]
+  E -->|prepared| D
+  D -.->|answers| E
+  E -.->|acknowledged| R[reader]
+  E -.->|refused| T
+  E -->|not delivered: wait, hand over again| D
+```
+
+A full budget refuses a batch at once and never holds the thread that asked.
+The refused batch waits and transform passes over that source until the
+budget has room. Once the wait outlasts the destination's stall threshold, the
 source's reader is told, which stops the source. So a stalled destination stops every source
 feeding it and nothing else.
 

@@ -7,12 +7,11 @@
 use super::io::kafka::Offsets;
 use super::io::parquet::Columns;
 use super::io::{
-    BatchCompletion, BatchId, CommitMap, Destination, Dispatched, IoError, OwnedRecord, Rejection, RejectionKind,
-    Source, SourceRecord, TopicPartition, Undelivered,
+    BatchCompletion, BatchId, CommitMap, Destination, IoError, OwnedRecord, Rejection, RejectionKind, Source,
+    SourceRecord, TopicPartition, Undelivered, Unsent,
 };
 use super::plan::config::Payload;
 use super::sync::Mutex;
-use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
@@ -263,15 +262,32 @@ struct DestinationState {
     too_large: bool,
     late_rejections: Vec<Rejection>,
     fail_acknowledgments: usize,
+    /// Batches sent and not yet polled for.
+    ready: Vec<BatchCompletion>,
 }
 
 /// How long [`answered`] waits for a destination's completions.
 pub const ANSWER_WITHIN: Duration = Duration::from_secs(30);
 
+/// Hands `rows` to `dest` as `batch`, preparing them first when the hand-over would wait, as the egress thread does.
+pub fn hand_over(dest: &dyn Destination, batch: BatchId, rows: &[OwnedRecord]) -> Result<Vec<Rejection>, IoError> {
+    let unsent = match dest.send(batch, rows) {
+        Err(Unsent::Waits) => {
+            dest.prepare(rows)?;
+            dest.send(batch, rows)
+        }
+        sent => sent,
+    };
+    unsent.map_err(|unsent| match unsent {
+        Unsent::Waits => IoError::transient("a prepared hand-over would still wait"),
+        Unsent::Failed(e) => e,
+    })
+}
+
 /// The completions `dest` reports until `n` batches are answered, or the first failure it reports. Errs once
 /// [`ANSWER_WITHIN`] has passed. A destination that holds batches until it commits answers them sooner once told to
 /// `finish`.
-pub fn answered(dest: &mut dyn Destination, n: usize) -> Result<Vec<BatchCompletion>, IoError> {
+pub fn answered(dest: &dyn Destination, n: usize) -> Result<Vec<BatchCompletion>, IoError> {
     let deadline = std::time::Instant::now() + ANSWER_WITHIN;
     let mut done = Vec::new();
     loop {
@@ -289,9 +305,8 @@ pub fn answered(dest: &mut dyn Destination, n: usize) -> Result<Vec<BatchComplet
     }
 }
 
-/// A destination that acknowledges out of band: `send` returns without waiting and a batch completes only when
-/// the test says so. `FakeDestination` completes every batch inside `send`, so it cannot exercise anything in
-/// flight.
+/// A destination that acknowledges out of band: a batch completes only when the test says so. `FakeDestination`
+/// answers every batch at the next poll, so it cannot hold anything in flight.
 #[derive(Clone, Default)]
 pub struct AsyncDestination(Arc<Mutex<AsyncState>>);
 
@@ -307,11 +322,32 @@ struct AsyncState {
     fail_next_poll: Option<String>,
     fail_next_deliver: Option<String>,
     connection_error: Option<String>,
+    /// The thread each batch was sent on, in order.
+    threads: Vec<Option<String>>,
+    /// Whether each batch is answered as it is sent ([`AsyncDestination::complete_on_send`]).
+    complete_on_send: bool,
+    /// Whether the next send would wait on the network ([`AsyncDestination::waits_once`]).
+    waits_once: bool,
 }
 
 impl AsyncDestination {
     pub fn new() -> Self {
         AsyncDestination::default()
+    }
+
+    /// Makes its next send return [`super::io::Unsent::Waits`], as if it would wait on the network.
+    pub fn waits_once(&self) {
+        self.0.lock().waits_once = true;
+    }
+
+    /// Answers each batch delivered as it is sent, so its answer can come before its send returns.
+    pub fn complete_on_send(&self) {
+        self.0.lock().complete_on_send = true;
+    }
+
+    /// The name of the thread each batch was sent on, in order.
+    pub fn threads(&self) -> Vec<Option<String>> {
+        self.0.lock().threads.clone()
     }
 
     /// Batches handed over and not yet acknowledged.
@@ -345,12 +381,7 @@ impl AsyncDestination {
                 }
             }
         }
-        st.ready.push(BatchCompletion {
-            batch,
-            rejections,
-            throttled: false,
-            undelivered: None,
-        });
+        st.ready.push(BatchCompletion::answered(batch, rejections));
     }
 
     /// Answer `batch` with `rows` of it undelivered, for `why`, and `rejections` refused: the rest were delivered.
@@ -407,34 +438,41 @@ impl AsyncDestination {
     pub fn acknowledge_all(&self) {
         let mut st = self.0.lock();
         let pending = std::mem::take(&mut st.dispatched);
-        st.ready.extend(pending.into_iter().map(|batch| BatchCompletion {
-            batch,
-            rejections: Vec::new(),
-            throttled: false,
-            undelivered: None,
-        }));
+        st.ready.extend(
+            pending
+                .into_iter()
+                .map(|batch| BatchCompletion::answered(batch, Vec::new())),
+        );
     }
 }
 
 impl Destination for AsyncDestination {
-    fn send(&mut self, batch: BatchId, rows: Cow<'_, [OwnedRecord]>) -> Result<(Dispatched, Vec<Rejection>), IoError> {
+    fn send(&self, batch: BatchId, rows: &[OwnedRecord]) -> Result<Vec<Rejection>, super::io::Unsent> {
         let mut st = self.0.lock();
+        if std::mem::take(&mut st.waits_once) {
+            return Err(super::io::Unsent::Waits);
+        }
         st.sent += rows.len();
         if let Some(msg) = st.fail_next_deliver.take() {
-            return Err(IoError::transient(msg));
+            return Err(IoError::transient(msg).into());
         }
+        st.threads.push(std::thread::current().name().map(str::to_string));
         st.units.push((batch, rows.iter().map(|r| r.value.clone()).collect()));
-        st.records.push((batch, rows.into_owned()));
-        st.dispatched.push(batch);
-        Ok((Dispatched::InFlight, Vec::new()))
+        st.records.push((batch, rows.to_vec()));
+        if st.complete_on_send {
+            st.ready.push(BatchCompletion::answered(batch, Vec::new()));
+        } else {
+            st.dispatched.push(batch);
+        }
+        Ok(Vec::new())
     }
 
     /// As a file destination does: what it holds is acknowledged without waiting for `complete`.
-    fn finish(&mut self) {
+    fn finish(&self) {
         self.acknowledge_all();
     }
 
-    fn poll_completions(&mut self) -> Result<Vec<BatchCompletion>, IoError> {
+    fn poll_completions(&self) -> Result<Vec<BatchCompletion>, IoError> {
         let mut st = self.0.lock();
         if let Some(msg) = st.fail_next_poll.take() {
             // What was outstanding is forgotten, as the Kafka
@@ -451,7 +489,7 @@ impl Destination for AsyncDestination {
     }
 }
 
-/// Collects every row verbatim and completes each batch inside `send`.
+/// Collects every row verbatim and answers each batch at the first poll after its send.
 #[derive(Clone, Default)]
 pub struct FakeDestination(Arc<Mutex<DestinationState>>);
 
@@ -521,22 +559,22 @@ impl FakeDestination {
 }
 
 impl Destination for FakeDestination {
-    fn send(&mut self, _batch: BatchId, rows: Cow<'_, [OwnedRecord]>) -> Result<(Dispatched, Vec<Rejection>), IoError> {
+    fn send(&self, batch: BatchId, rows: &[OwnedRecord]) -> Result<Vec<Rejection>, super::io::Unsent> {
         let mut rejections = Vec::new();
         let mut failed = None;
         {
             let mut st = self.0.lock();
             for (i, row) in rows.iter().enumerate() {
                 if let Some(why) = &row.unfit {
-                    rejections.push(Rejection::of(&rows, i, why.as_str()));
+                    rejections.push(Rejection::of(rows, i, why.as_str()));
                     continue;
                 }
                 if st.fail_sends > 0 {
                     st.fail_sends -= 1;
                     if st.reject && st.too_large {
-                        rejections.push(Rejection::too_large(&rows, i, "fake destination: record too large"));
+                        rejections.push(Rejection::too_large(rows, i, "fake destination: record too large"));
                     } else if st.reject {
-                        rejections.push(Rejection::of(&rows, i, "fake destination: record refused"));
+                        rejections.push(Rejection::of(rows, i, "fake destination: record refused"));
                     } else {
                         failed = Some(IoError::transient("fake destination: send failed"));
                     }
@@ -554,18 +592,24 @@ impl Destination for FakeDestination {
             }
         }
         if let Some(e) = failed {
-            return Err(e);
+            return Err(e.into());
         }
         let mut st = self.0.lock();
         if st.fail_acknowledgments > 0 {
             st.fail_acknowledgments -= 1;
-            return Err(IoError::transient("fake destination: stalled, never acknowledged"));
+            return Err(IoError::transient("fake destination: stalled, never acknowledged").into());
         }
         st.flushes += 1;
         for mut r in std::mem::take(&mut st.late_rejections) {
             r.record = rows.get(r.doc).cloned();
             rejections.push(r);
         }
-        Ok((Dispatched::Complete, rejections))
+        st.ready.push(BatchCompletion::answered(batch, Vec::new()));
+        Ok(rejections)
+    }
+
+    /// Every batch is answered at the first poll after its send.
+    fn poll_completions(&self) -> Result<Vec<BatchCompletion>, IoError> {
+        Ok(std::mem::take(&mut self.0.lock().ready))
     }
 }

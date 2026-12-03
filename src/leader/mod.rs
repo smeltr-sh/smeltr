@@ -1506,7 +1506,7 @@ const ROWS_IN_METRIC: &str = "smeltr_rows_polled_total";
 /// page calls these received: they are not yet acknowledged.
 const ROWS_SENT_METRIC: &str = "smeltr_rows_sent_total";
 /// `runtime::egress::run`'s count of rows a destination has acknowledged (`runtime/egress.rs`), the "out" of E2 -- a
-/// real delivery, past `Dispatched::InFlight`.
+/// real delivery, not a hand-over.
 const ROWS_DELIVERED_METRIC: &str = "smeltr_rows_delivered_total";
 /// The wire name `Reader::lag` gauges, per source, topic and partition (E6). Only a source kind that overrides
 /// `Source::lag` ever reports it, so a source that cannot is simply absent from this metric rather than reporting

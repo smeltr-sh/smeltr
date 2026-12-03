@@ -9,13 +9,12 @@
 use crate::harness;
 use crate::live;
 
-use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
 use smeltr::io::parquet::Columns;
 use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{AccessKey, Compression, DeltaDestinationConfig, DestinationKind, S3Access, SecretRef};
-use smeltr::io::{Destination, Dispatched, OwnedRecord};
+use smeltr::io::{Destination, OwnedRecord};
 
 const BUCKET: &str = "delta-live";
 
@@ -39,11 +38,8 @@ fn stored(name: &str) -> SecretRef {
 
 /// Hands `rows` over as batch `batch`, commits, and waits until the commit lands.
 fn deliver(d: &mut dyn Destination, batch: u64, rows: Vec<OwnedRecord>) {
-    let (dispatched, refused) = d.send(batch, Cow::Owned(rows)).expect("delivered");
+    let refused = d.send(batch, &rows).expect("delivered");
     assert!(refused.is_empty(), "{refused:?}");
-    if dispatched == Dispatched::Complete {
-        return;
-    }
     d.finish();
     let deadline = Instant::now() + Duration::from_secs(90);
     loop {

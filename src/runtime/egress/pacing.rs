@@ -1,9 +1,8 @@
 //! How much a destination may hold, and how fast it is sent: BBR, as the IETF specifies it
 //! ([draft-ietf-ccwg-bbr](https://datatracker.ietf.org/doc/draft-ietf-ccwg-bbr/), version 3 of the algorithm).
 //!
-//! Each paced destination is one BBR flow. Its egress thread is the sender: it hands a batch over only while what is
-//! in flight leaves room in the congestion window (cwnd) and the pacing rate says the batch is due, and each
-//! acknowledgment is a rate sample that drives the model. The model and its state machine are the draft's, in its
+//! Each paced destination is one BBR flow. Its budget is the congestion window (cwnd): a batch is handed over once
+//! what is in flight leaves room for it, and each acknowledgment is a rate sample that drives the model. The model and its state machine are the draft's, in its
 //! names, so a line here can be read against the draft's pseudocode:
 //!
 //! ```mermaid
@@ -43,9 +42,9 @@
 //!   loss. Under TCP a slower network is never loss here, only longer round trips, so without this a link that
 //!   narrows behind a deep enough queue keeps its old max_bw for good: the round trips it stretches keep the cycle
 //!   from ending.
-//!
-//! The egress queue holds the window and one batch ready behind it, so the next batch is made while the last is on
-//! the wire.
+//! - Batches go as the window has room, with no pacing rate: a hand-over runs on the transform thread that made the
+//!   batch, and waiting there for a rate would hold that thread.
+//! - A batch is made before it takes room, so the next is ready while the last is on the wire.
 
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
@@ -68,18 +67,11 @@ const INITIAL_CWND: f64 = 10.0;
 /// The offload budget, in send quanta: TCP's three.
 const OFFLOAD_BUDGET: f64 = 3.0;
 
-/// BBR.StartupPacingGain: 4 ln 2, the least gain that doubles the sending rate each round.
-const STARTUP_PACING_GAIN: f64 = 2.77;
-/// BBR.DrainPacingGain.
-const DRAIN_PACING_GAIN: f64 = 0.5;
-/// The pacing gains of ProbeBW_DOWN and ProbeBW_UP; CRUISE and REFILL pace at 1.
-const PROBE_DOWN_PACING_GAIN: f64 = 0.9;
+/// The pacing gain of ProbeBW_UP: how far above the measured rate a probe reaches.
 const PROBE_UP_PACING_GAIN: f64 = 1.25;
 /// BBR.DefaultCwndGain, and the cwnd gain of ProbeBW_UP.
 const DEFAULT_CWND_GAIN: f64 = 2.0;
 const PROBE_UP_CWND_GAIN: f64 = 2.25;
-/// BBR.PacingMarginPercent.
-const PACING_MARGIN_PERCENT: f64 = 1.0;
 
 /// BBR.MaxBwFilterLen, in ProbeBW cycles.
 const MAX_BW_FILTER_LEN: u64 = 2;
@@ -129,16 +121,6 @@ pub(super) struct Completion {
     pub(super) bytes: usize,
     /// What [`Pacing::dispatched`] answered for the batch.
     sent: Sent,
-}
-
-/// Whether a batch of some size may be sent now.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Gate {
-    Send,
-    /// The pacing rate has it due this much later.
-    Wait(Duration),
-    /// What is in flight leaves it no room: it waits for an acknowledgment.
-    Full,
 }
 
 /// BBR.state.
@@ -255,15 +237,12 @@ struct Pacing {
     recovery: Option<u64>,
 
     // Control parameters.
-    /// C.cwnd, C.pacing_rate (bytes a second), C.next_send_time.
+    /// C.cwnd.
     cwnd: f64,
-    pacing_rate: f64,
-    next_send_time: Instant,
     prior_cwnd: f64,
 
     // The model.
     state: State,
-    pacing_gain: f64,
     cwnd_gain: f64,
     round_count: u64,
     round_start: bool,
@@ -337,11 +316,8 @@ impl Pacing {
             cwnd_limited_last: false,
             recovery: None,
             cwnd: INITIAL_CWND * smss,
-            pacing_rate: 0.0,
-            next_send_time: now,
             prior_cwnd: 0.0,
             state: State::Startup,
-            pacing_gain: STARTUP_PACING_GAIN,
             cwnd_gain: DEFAULT_CWND_GAIN,
             round_count: 0,
             round_start: false,
@@ -388,8 +364,6 @@ impl Pacing {
             idle_restart: false,
             rng,
         };
-        // With no round trip yet, one millisecond stands for it.
-        p.init_pacing_rate(Duration::from_millis(1));
         p.enter_startup();
         p
     }
@@ -397,11 +371,6 @@ impl Pacing {
     /// What the destination may have in flight: the lesser of cwnd and the receiver's window.
     fn window(&self) -> f64 {
         self.cwnd.min(self.ceiling)
-    }
-
-    /// What the egress queue may hold: the window, and one batch ready behind it. Never past the ceiling.
-    fn queue_bytes(&self) -> usize {
-        (self.window() + self.smss).min(self.ceiling).max(self.window()) as usize
     }
 
     /// The receiver's window. Moves as the pool's share does.
@@ -417,24 +386,6 @@ impl Pacing {
             .min_rtt
             .map_or(0.0, |rtt| PROBE_UP_PACING_GAIN * self.max_bw * rtt.as_secs_f64());
         (self.ceiling - wanted).max(0.0) as usize
-    }
-
-    /// Whether a batch of `bytes` may go now: cwnd and the receiver's window must have room for it, unless nothing is
-    /// in flight, and the pacing rate must have it due.
-    fn gate(&mut self, bytes: usize, now: Instant) -> Gate {
-        // The send quantum is the largest batch the destination is given: a window of quanta then holds whole batches.
-        self.smss = self.smss.max(bytes as f64);
-        self.ceiling = self.ceiling.max(self.smss);
-        // OnTransmit, before the batch goes: a flow restarting from idle paces it at the restarted rate.
-        self.handle_restart_from_idle(now);
-        if self.inflight > 0 && (self.inflight + bytes as u64) as f64 > self.window() {
-            self.mark_cwnd_limited();
-            return Gate::Full;
-        }
-        match self.next_send_time.checked_duration_since(now) {
-            Some(wait) if !wait.is_zero() => Gate::Wait(wait),
-            _ => Gate::Send,
-        }
     }
 
     /// CheckIfApplicationLimited: the source has `nothing_to_send` while the window has room for a batch, so the
@@ -456,19 +407,14 @@ impl Pacing {
         }
     }
 
-    /// A batch of `bytes` whose handoff to the destination began at `began` and ended at `now`: OnPacketSent.
-    /// The answer goes back with its [`Completion`].
-    fn dispatched(&mut self, bytes: usize, began: Instant, now: Instant) -> Sent {
+    /// A batch of `bytes` handed to the destination at `send_time`: OnTransmit and OnPacketSent. The answer goes back
+    /// with its [`Completion`].
+    fn dispatched(&mut self, bytes: usize, send_time: Instant) -> Sent {
+        // The send quantum is the largest batch the destination is given: a window of quanta then holds whole batches.
+        self.smss = self.smss.max(bytes as f64);
+        self.ceiling = self.ceiling.max(self.smss);
+        self.handle_restart_from_idle(send_time);
         let bytes = bytes as u64;
-        // The batch departs when its handoff begins, so the handoff is spent from its own pacing delay.
-        let departed = self.next_send_time.max(began);
-        // A thread that waits for the pacing rate wakes late, and a late send is never made up: so the lateness comes
-        // off the next gap, up to half of it, as Linux's TCP pacing takes OS jitter into account
-        // (tcp_update_skb_after_send, in net/ipv4/tcp_output.c).
-        let gap = Duration::from_secs_f64(bytes as f64 / self.pacing_rate.max(1.0));
-        let late = began.saturating_duration_since(self.next_send_time);
-        self.next_send_time = departed + gap - (gap / 2).min(late);
-        let send_time = departed.max(now);
         if self.inflight == 0 {
             self.first_send_time = send_time;
             self.delivered_time = send_time;
@@ -530,9 +476,6 @@ impl Pacing {
         let ack_elapsed = now.saturating_duration_since(p.delivered_time);
         self.first_send_time = p.send_time;
         let rtt = now.saturating_duration_since(p.send_time);
-        if self.lifetime_min_rtt.is_none() && !rtt.is_zero() {
-            self.init_pacing_rate(rtt);
-        }
         if self.lifetime_min_rtt.is_none_or(|m| rtt < m) {
             self.lifetime_min_rtt = Some(rtt);
         }
@@ -571,7 +514,6 @@ impl Pacing {
         self.bw = self.max_bw.min(self.bw_shortterm);
 
         // UpdateControlParameters.
-        self.set_pacing_rate();
         self.set_cwnd(&rs);
     }
 
@@ -788,7 +730,6 @@ impl Pacing {
 
     fn enter_startup(&mut self) {
         self.state = State::Startup;
-        self.pacing_gain = STARTUP_PACING_GAIN;
         self.cwnd_gain = DEFAULT_CWND_GAIN;
     }
 
@@ -820,7 +761,6 @@ impl Pacing {
             // The cycle timer runs from the pipe filling, not from the flow's start.
             self.cycle_ended_at = now;
             self.state = State::Drain;
-            self.pacing_gain = DRAIN_PACING_GAIN;
             self.cwnd_gain = DEFAULT_CWND_GAIN;
             self.drain_start_round = self.round_count;
         }
@@ -856,13 +796,11 @@ impl Pacing {
         self.is_bw_probe_stopping = true;
         self.start_round();
         self.state = State::ProbeBwDown;
-        self.pacing_gain = PROBE_DOWN_PACING_GAIN;
         self.cwnd_gain = DEFAULT_CWND_GAIN;
     }
 
     fn start_probe_bw_cruise(&mut self) {
         self.state = State::ProbeBwCruise;
-        self.pacing_gain = 1.0;
         self.cwnd_gain = DEFAULT_CWND_GAIN;
     }
 
@@ -874,7 +812,6 @@ impl Pacing {
         self.is_bw_probe_stopping = false;
         self.start_round();
         self.state = State::ProbeBwRefill;
-        self.pacing_gain = 1.0;
         self.cwnd_gain = DEFAULT_CWND_GAIN;
     }
 
@@ -883,7 +820,6 @@ impl Pacing {
         self.reset_full_bw();
         self.full_bw = rs.delivery_rate;
         self.state = State::ProbeBwUp;
-        self.pacing_gain = PROBE_UP_PACING_GAIN;
         self.cwnd_gain = PROBE_UP_CWND_GAIN;
         self.raise_inflight_longterm_slope();
     }
@@ -1042,7 +978,6 @@ impl Pacing {
         if self.state != State::ProbeRtt && self.min_rtt_expired && !self.idle_restart {
             self.save_cwnd();
             self.state = State::ProbeRtt;
-            self.pacing_gain = 1.0;
             self.cwnd_gain = PROBE_RTT_CWND_GAIN;
             self.probe_rtt_done_stamp = None;
             self.is_bw_probe_stopping = true;
@@ -1098,31 +1033,13 @@ impl Pacing {
             self.idle_restart = true;
             self.extra_acked_interval_start = now;
             self.extra_acked_delivered = 0;
-            if self.state.is_probe_bw() {
-                self.set_pacing_rate_with_gain(1.0);
-            } else if self.state == State::ProbeRtt {
+            if self.state == State::ProbeRtt {
                 self.check_probe_rtt_done(now);
             }
         }
     }
 
     // Control parameters (draft §5.6).
-
-    /// InitPacingRate, over a round trip of `rtt`.
-    fn init_pacing_rate(&mut self, rtt: Duration) {
-        self.pacing_rate = STARTUP_PACING_GAIN * INITIAL_CWND * self.smss / rtt.as_secs_f64();
-    }
-
-    fn set_pacing_rate_with_gain(&mut self, gain: f64) {
-        let rate = gain * self.bw * (100.0 - PACING_MARGIN_PERCENT) / 100.0;
-        if self.full_bw_reached || rate > self.pacing_rate {
-            self.pacing_rate = rate;
-        }
-    }
-
-    fn set_pacing_rate(&mut self) {
-        self.set_pacing_rate_with_gain(self.pacing_gain);
-    }
 
     fn save_cwnd(&mut self) {
         if self.recovery.is_none() && self.state != State::ProbeRtt {
@@ -1176,7 +1093,7 @@ impl Pacer {
     /// Starts a flow whose send quantum begins at one batch of `batch` bytes, and sets the queue's budget to its window.
     pub(super) fn new(batch: usize, queue: &Queue, metrics: &MetricsHandle, id: DestId) -> Pacer {
         let model = Pacing::new(batch, queue.share(), Instant::now());
-        queue.set_budget(model.queue_bytes());
+        queue.set_budget(model.window() as usize);
         note_queue_budget(metrics, id, queue);
         Pacer {
             model,
@@ -1186,22 +1103,16 @@ impl Pacer {
         }
     }
 
-    /// Whether a batch of `bytes` may be handed over now.
-    pub(super) fn gate(&mut self, bytes: usize) -> Gate {
-        self.model.gate(bytes, Instant::now())
-    }
-
     /// The source has `nothing_to_send`: see [`Pacing::check_app_limited`].
     pub(super) fn check_app_limited(&mut self, nothing_to_send: bool) {
         self.model.check_app_limited(nothing_to_send);
     }
 
-    /// A batch of `bytes` handed to the destination in a handoff that began at `began`: what the model is told when it
-    /// is acknowledged.
-    pub(super) fn dispatched(&mut self, bytes: usize, began: Instant) -> Completion {
+    /// A batch of `bytes` handed to the destination now: what the model is told when it is acknowledged.
+    pub(super) fn dispatched(&mut self, bytes: usize) -> Completion {
         Completion {
             bytes,
-            sent: self.model.dispatched(bytes, began, Instant::now()),
+            sent: self.model.dispatched(bytes, Instant::now()),
         }
     }
 
@@ -1221,12 +1132,12 @@ impl Pacer {
 
     fn answered(&mut self, queue: &Queue, answer: impl FnOnce(&mut Pacing, Instant)) {
         let now = Instant::now();
-        let before = self.model.queue_bytes();
+        let before = self.model.window();
         let ceiling = queue.share();
         self.model.set_ceiling(ceiling);
         answer(&mut self.model, now);
-        if self.model.queue_bytes() != before {
-            queue.set_budget(self.model.queue_bytes());
+        if self.model.window() != before {
+            queue.set_budget(self.model.window() as usize);
             note_queue_budget(&self.metrics, self.id, queue);
         }
         let share = self.model.headroom() as f64 / ceiling.max(1) as f64;
@@ -1284,10 +1195,8 @@ mod tests {
 
     /// A path, and the source feeding it: a bottleneck that carries `capacity` bytes a second, a round trip of `rtt`
     /// besides, and each acknowledgment seen up to `late` after it arrives (cycling through that span), as an egress
-    /// thread that polls between pops sees it. The source has a batch whenever asked, or offers `offered` bytes a
-    /// second. A destination with a `limit` asks to be sent less for each batch sent while more than that was out.
-    /// Handing a batch over takes `handoff`, which the egress thread spends before it can send the next. A wait for
-    /// the pacing rate ends `wake_late` after it was due, as a timed wait on a condition variable does.
+    /// thread that polls sees it. The source has a batch whenever asked, or offers `offered` bytes a second. A
+    /// destination with a `limit` asks to be sent less for each batch sent while more than that was out.
     #[derive(Clone, Copy)]
     struct Path {
         capacity: f64,
@@ -1295,8 +1204,6 @@ mod tests {
         late: Duration,
         offered: Option<f64>,
         limit: Option<u64>,
-        handoff: Duration,
-        wake_late: Duration,
     }
 
     impl Path {
@@ -1307,8 +1214,6 @@ mod tests {
                 late: Duration::ZERO,
                 offered: None,
                 limit: None,
-                handoff: Duration::ZERO,
-                wake_late: Duration::ZERO,
             }
         }
     }
@@ -1362,13 +1267,10 @@ mod tests {
             while self.now < end {
                 let mut next = end;
                 if self.has_batch() {
-                    match self.p.gate(BATCH, self.now) {
-                        Gate::Send => {
-                            self.send();
-                            continue;
-                        }
-                        Gate::Wait(d) => next = next.min(self.now + d + self.path.wake_late),
-                        Gate::Full => {}
+                    // The budget is the window: a batch goes once it has room, or alone.
+                    if self.p.inflight == 0 || (self.p.inflight as usize + BATCH) as f64 <= self.p.window() {
+                        self.send();
+                        continue;
                     }
                 } else {
                     self.p.check_app_limited(true);
@@ -1384,9 +1286,7 @@ mod tests {
 
         fn send(&mut self) {
             let held = self.p.inflight;
-            let began = self.now;
-            self.now += self.path.handoff;
-            let sent = self.p.dispatched(BATCH, began, self.now);
+            let sent = self.p.dispatched(BATCH, self.now);
             let throttled = self.path.limit.is_some_and(|l| held + BATCH as u64 > l);
             self.link_free = self.link_free.max(self.now) + Duration::from_secs_f64(BATCH as f64 / self.path.capacity);
             let span = self.path.late.as_micros() as u64;
@@ -1510,12 +1410,17 @@ mod tests {
     fn a_min_rtt_ten_seconds_old_is_measured_again_in_probe_rtt() {
         let mut s = Sim::lan();
         let mut least = f64::INFINITY;
+        // The cwnd gain on the first step out of ProbeRTT.
+        let mut restored = None;
         let mut t = 0.0;
         while t < 13.0 {
             t += 0.001;
+            let was = s.p.state;
             s.run_to(t);
             if s.p.state == State::ProbeRtt {
                 least = least.min(s.p.window());
+            } else if was == State::ProbeRtt && restored.is_none() {
+                restored = Some(s.p.cwnd_gain);
             }
         }
         let i = s
@@ -1532,7 +1437,7 @@ mod tests {
             least <= (0.5 * GIB * 0.02).max(MIN_PIPE_CWND * BATCH as f64) + 1.0,
             "cwnd held to ProbeRTTCwnd: {least}"
         );
-        assert_eq!(s.p.cwnd_gain, DEFAULT_CWND_GAIN, "and its gain restored");
+        assert_eq!(restored, Some(DEFAULT_CWND_GAIN), "and its gain restored");
     }
 
     #[test]
@@ -1552,17 +1457,16 @@ mod tests {
         );
     }
 
-    /// A batch larger than the flow's send quantum grows it to that size, so the least window, and the one batch the
-    /// queue keeps ready behind it, are whole batches of the size sent.
+    /// A batch larger than the flow's send quantum grows it to that size, so the least window is whole batches of the
+    /// size sent.
     #[test]
     fn the_send_quantum_grows_to_the_largest_batch_given() {
         let now = Instant::now();
         let mut p = Pacing::seeded(BATCH, 1024 * MIB, now, 1);
-        let _ = p.gate(6 * BATCH, now);
+        let _ = p.dispatched(6 * BATCH, now);
         assert_eq!(p.smss, 6.0 * BATCH as f64);
-        let _ = p.gate(BATCH, now);
+        let _ = p.dispatched(BATCH, now);
         assert_eq!(p.smss, 6.0 * BATCH as f64, "a smaller batch leaves it");
-        assert!(p.queue_bytes() as f64 >= p.window() + 6.0 * BATCH as f64);
     }
 
     #[test]
@@ -1615,7 +1519,6 @@ mod tests {
         let mut s = Sim::new(BATCH, ceiling, Path::new(GIB, Duration::from_millis(20)));
         s.run_to(3.0);
         assert!(s.p.window() <= ceiling as f64, "{}", s.p.window());
-        assert!(s.p.queue_bytes() <= ceiling);
         assert_eq!(s.p.headroom(), 0, "the link is wider than the ceiling");
 
         let mut s = Sim::new(
@@ -1635,20 +1538,6 @@ mod tests {
         s.run_to(20.0);
         let carried = s.throughput(16.0, 20.0);
         assert!(carried > 0.8 * GIB, "found the wider link: {carried}");
-    }
-
-    /// The pacing delay runs from when a handoff begins, so a handoff shorter than a batch's time on the link costs
-    /// nothing.
-    #[test]
-    fn a_handoff_shorter_than_the_pacing_delay_does_not_slow_the_flow() {
-        let path = Path {
-            handoff: Duration::from_millis(2),
-            ..Path::new(GIB, Duration::from_millis(20))
-        };
-        let mut s = Sim::new(BATCH, 1024 * MIB, path);
-        s.run_to(8.0);
-        let carried = s.throughput(4.0, 8.0) / GIB;
-        assert!(carried > 0.9, "{carried:.2} GiB/s");
     }
 
     /// When the link narrows, the batches a destination asks to be sent less are the loss that brings the model down
@@ -1694,52 +1583,11 @@ mod tests {
         assert!(carried > 0.09, "the link stays full: {carried:.3} GiB/s");
     }
 
-    #[test]
-    fn sends_are_spaced_at_the_pacing_rate() {
-        let mut s = Sim::lan();
-        s.run_to(4.0);
-        let before = s.p.next_send_time;
-        let rate = s.p.pacing_rate;
-        s.p.dispatched(BATCH, before, before);
-        let gap = s.p.next_send_time.duration_since(before).as_secs_f64();
-        assert!(
-            (gap - BATCH as f64 / rate).abs() < 1e-6,
-            "one batch's time at the rate: {gap}"
-        );
-        assert!(
-            rate < 1.3 * GIB && rate > 0.8 * GIB,
-            "the rate follows the link: {rate}"
-        );
-    }
-
-    /// A batch due every 0.92 ms on an 80 ms path, and each wait for it ending 200 µs late: without the late send's
-    /// credit the flow carries 84% of the link.
-    #[test]
-    fn waking_late_for_the_pacing_rate_costs_no_throughput() {
-        let capacity = BATCH as f64 / 0.00092;
-        let mut carried = [0.0; 2];
-        for (i, late) in [Duration::ZERO, Duration::from_micros(200)].into_iter().enumerate() {
-            let path = Path {
-                wake_late: late,
-                ..Path::new(capacity, Duration::from_millis(80))
-            };
-            let mut s = Sim::new(BATCH, 1024 * MIB, path);
-            s.run_to(20.0);
-            carried[i] = s.throughput(5.0, 20.0) / capacity;
-        }
-        assert!(
-            carried[1] > carried[0] - 0.01,
-            "waking late carries what waking on time does: {:.3} vs {:.3}",
-            carried[1],
-            carried[0]
-        );
-    }
-
     /// A flow with one batch handed over at `now`, and what its answer tells the model.
     fn one_batch_out() -> (Pacing, Completion, Instant) {
         let now = Instant::now();
         let mut p = Pacing::seeded(BATCH, 1024 * MIB, now, 7);
-        let sent = p.dispatched(BATCH, now, now);
+        let sent = p.dispatched(BATCH, now);
         (p, Completion { bytes: BATCH, sent }, now)
     }
 

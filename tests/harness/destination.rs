@@ -5,8 +5,6 @@
 //! Each fuzzer keeps its own draw, its breaks, the check that what loaded is what was drawn, its fake service and its
 //! live half.
 
-use std::borrow::Cow;
-
 use crate::harness::wait_for;
 use std::collections::HashMap;
 use std::fmt::Debug;
@@ -15,7 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use smeltr::config_file::{FileConfig, load_str, validation_errors};
-use smeltr::io::{Destination, Dispatched, IoError, OwnedRecord, Rejection};
+use smeltr::io::{Destination, IoError, OwnedRecord, Rejection};
 
 use crate::certs;
 use crate::harness::fuzz::{self, Coverage, Rng};
@@ -384,10 +382,7 @@ const DELIVERED_WITHIN: Duration = Duration::from_secs(90);
 
 /// Hands `rows` over as one batch and waits for its outcome.
 pub fn deliver(d: &mut dyn Destination, rows: Vec<OwnedRecord>) -> Result<Vec<Rejection>, IoError> {
-    let (dispatched, mut refused) = d.send(1, Cow::Owned(rows))?;
-    if dispatched == Dispatched::Complete {
-        return Ok(refused);
-    }
+    let mut refused = crate::harness::fake::hand_over(d, 1, &rows)?;
     let done = wait_for("the batch to finish", DELIVERED_WITHIN, || match d.poll_completions() {
         Ok(done) => done.into_iter().find(|c| c.batch == 1).map(Ok),
         Err(e) => Some(Err(e)),
@@ -465,13 +460,10 @@ fn hand_over(
     refused: &mut [Vec<Rejection>],
 ) -> Result<(), String> {
     let owned: Vec<OwnedRecord> = rows.iter().map(|&i| batches[batch][i].clone()).collect();
-    let (dispatched, now) = d
-        .send(id, Cow::Owned(owned))
-        .map_err(|e| format!("batch {batch} not delivered: {e}"))?;
+    let now =
+        crate::harness::fake::hand_over(d, id, &owned).map_err(|e| format!("batch {batch} not delivered: {e}"))?;
     refused[batch].extend(now.into_iter().map(|r| Rejection { doc: rows[r.doc], ..r }));
-    if dispatched == Dispatched::InFlight {
-        pending.insert(id, (batch, rows));
-    }
+    pending.insert(id, (batch, rows));
     Ok(())
 }
 
@@ -621,14 +613,12 @@ pub fn send_and_answer(
     batch: smeltr::io::BatchId,
     rows: Vec<OwnedRecord>,
 ) -> Result<Answer, smeltr::io::IoError> {
-    let (dispatched, mut refused) = d.send(batch, Cow::Borrowed(&rows))?;
+    let mut refused = crate::harness::fake::hand_over(d, batch, &rows)?;
     let mut undelivered = None;
-    if dispatched == Dispatched::InFlight {
-        d.finish();
-        for c in crate::harness::fake::answered(d, 1)? {
-            refused.extend(c.rejections);
-            undelivered = undelivered.or(c.undelivered);
-        }
+    d.finish();
+    for c in crate::harness::fake::answered(d, 1)? {
+        refused.extend(c.rejections);
+        undelivered = undelivered.or(c.undelivered);
     }
     for r in &mut refused {
         if r.record.is_none() {
