@@ -23,7 +23,7 @@
             "prs": [1034]
           },
           {
-            "text": "`queued.min.messages` in a Kafka source's properties: a config that sets it is refused, because smeltr now sets it from the source's `fetchBytes`. Remove it from the properties.",
+            "text": "`queued.min.messages` in a Kafka source's properties: a config that sets it is refused, because smeltr now sizes it to the worker's memory. Remove it from the properties.",
             "prs": [1040]
           },
           {
@@ -37,10 +37,6 @@
           {
             "text": "Samples and locked tests saved before 1.4.0: 1.4.0 cannot read them. The Samples page lists each such sample as a file it cannot read, and the Tests page leaves each such test out. Capture each sample and lock each test again after you upgrade.",
             "prs": [947]
-          },
-          {
-            "text": "Object, Delta and Iceberg destinations at zstd 20 to 22 (NDJSON, JSON, text or bytes files), or zstd Parquet with very many columns: at the default `bufferBytes` they are refused, because the buffer must now hold twice what one file's compression uses. Saving such a configuration is refused, and after the upgrade a worker refuses one already saved, so it runs nothing until it is fixed. Raise `bufferBytes` before you upgrade, or use zstd 19 or lower.",
-            "prs": [1073]
           },
           {
             "text": "Splunk HEC destinations with a `zoneUrls` address that includes `/services/collector`: the configuration no longer loads, so nothing in it runs. Remove the path from the address before you upgrade.",
@@ -161,8 +157,8 @@
             "prs": [1132]
           },
           {
-            "text": "A destination that sets `bufferBytes` now has it reserved, and borrows above it from the shared memory for destinations, as one without `bufferBytes` does. Before, it held no more than its `bufferBytes`. When every destination sets `bufferBytes`, transform now shares what the worker has left with them, so on a worker short of memory transform may get less.",
-            "prs": [1135]
+            "text": "Every destination's buffer and every Kafka and Event Hubs source's fetch size are sized to the worker's memory. The `bufferBytes` and `fetchBytes` settings are gone, and a configuration saved with them loads without them. To give a worker's destinations and sources more memory, give the worker more memory.",
+            "prs": [0]
           },
           {
             "text": "A Kafka destination can be idempotent, so the client's own retries write each record once and keep each partition's records in order. Turn on `idempotent`. It needs `acks` set to `all`, and sends at most five requests at a time to each broker, which slows delivery to a distant broker.",
@@ -263,7 +259,7 @@
             "prs": [1146]
           },
           {
-            "text": "A Kafka source keeps to its worker's memory limit with many brokers and lz4 or other compressed records. Its client asks each broker for a share of `fetchBytes` and bounds its queue by records as well as bytes, so 10 brokers no longer run a 4 GB worker out of memory.",
+            "text": "A Kafka source keeps to its worker's memory limit with many brokers and lz4 or other compressed records. Its client asks each broker for a share of its fetch size and bounds its queue by records as well as bytes, so 10 brokers no longer run a 4 GB worker out of memory.",
             "prs": [1040]
           },
           {
@@ -283,7 +279,7 @@
             "prs": [1052]
           },
           {
-            "text": "A file or object destination writing many files at once with heavy compression, such as zstd at a high level, no longer takes its worker past the worker's memory limit. It counts each open file's compression in `bufferBytes`, the file it is writing included, and when its buffer fills, it uploads the open file using the most memory, so some files come out smaller.",
+            "text": "A file or object destination writing many files at once with heavy compression, such as zstd at a high level, no longer takes its worker past the worker's memory limit. It counts each open file's compression in its buffer, the file it is writing included, and when its buffer fills, it uploads the open file using the most memory, so some files come out smaller.",
             "prs": [1036, 1073]
           },
           {
@@ -311,7 +307,7 @@
             "prs": [1103]
           },
           {
-            "text": "A Kafka destination stays within its memory: the `bufferBytes` it sets, or its share of the worker's memory when it sets none. Before, it could hold up to about twice what it counted while its broker had not yet answered. One that sets `bufferBytes` now has fewer records waiting on the broker at a time, so a distant broker may need a larger `bufferBytes` to keep its throughput.",
+            "text": "A Kafka destination stays within its share of the worker's memory. Before, it could hold up to about twice what it counted while its broker had not yet answered.",
             "prs": [1097]
           },
           {

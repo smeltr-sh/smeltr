@@ -98,13 +98,12 @@
     </table>
   </div>
   <p>
-    A stated <code>fetchBytes</code>, <code>bufferBytes</code> or
-    <code>SMELTR_MEMORY_BUDGET_BYTES</code>
-    fixes that part at what it states, and the worker sets it aside whole. A worker whose fixed parts
-    add up to more than its memory limit still runs, but can be killed for memory under load. It logs
-    a warning naming each part and its share, and the warning stays on Issues while it holds. Select the
-    worker on Status and open <strong>Memory by part</strong> to see which part it is. Raise the limit,
-    or lower what the configuration fixes.
+    A stated <code>SMELTR_MEMORY_BUDGET_BYTES</code> fixes that part at what it states, and the
+    worker sets it aside whole. A worker whose fixed parts add up to more than its memory limit
+    still runs, but can be killed for memory under load. It logs a warning naming each part and its
+    share, and the warning stays on Issues while it holds. Select the worker on Status and open
+    <strong>Memory by part</strong> to see which part it is. Raise the limit, or lower what the configuration
+    fixes.
   </p>
   <p>
     Set a memory limit on every worker container, so the worker sizes itself to what it may really

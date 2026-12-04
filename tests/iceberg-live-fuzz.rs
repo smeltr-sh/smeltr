@@ -231,7 +231,7 @@ impl Case {
             .collect();
         format!(
             "columns {:?}, partitionBy {:?}, namespace {:?}, table {:?}, earlier {:?}, {:?}, inFlight {}, \
-             maxObjectBytes {}, bufferBytes {}, batches {writers:?}",
+             maxObjectBytes {}, buffer {}, batches {writers:?}",
             self.columns,
             self.partition_by,
             self.namespace,
@@ -545,10 +545,7 @@ fn run(catalog: &str, s3: &str, seed: u64, case: &Case) -> Seen {
                 Some(&records),
             )
         };
-        (
-            harness::destination::built_to_fit(build, case.buffer_bytes).expect("built"),
-            plan,
-        )
+        (build(case.buffer_bytes).expect("built"), plan)
     };
 
     let mut sent: BTreeMap<i64, BTreeMap<String, Val>> = BTreeMap::new();

@@ -40,7 +40,7 @@ use crate::store_access::{
     compare_s3, compare_sftp, connector_secrets, draw_access, held, refusals, text, uint,
 };
 
-const SEEDS: u64 = 1000;
+const SEEDS: u64 = 1100;
 const LIVE_SEEDS: u64 = 100;
 
 const KIB: u64 = 1024;
@@ -106,8 +106,6 @@ const OPTIONS: &[&str] = &[
     "compressionLevel",
     "inFlight",
     "maxObjectBytes",
-    "bufferBytes",
-    "bufferBytes.refused",
     "stallAfterSecs",
     "fileIntervalSecs",
     "storageClass",
@@ -125,7 +123,6 @@ const OPTIONS: &[&str] = &[
     "broken.compression",
     "broken.compressionLevel",
     "broken.maxObjectBytes",
-    "broken.bufferBytes",
     "broken.inFlight",
     "broken.stallAfterSecs",
     "broken.fileIntervalSecs",
@@ -305,13 +302,6 @@ fn draw_objects(rng: &mut Rng, cov: &mut Reached, store: Store, d: &mut Map<Stri
             json!(rng.pick(&[64 * KIB, 64 * KIB, MIB, 64 * MIB, 64 * GIB])),
         );
     }
-    if rng.chance(2) {
-        cov.reach("bufferBytes");
-        d.insert(
-            "bufferBytes".into(),
-            json!(rng.pick(&[4 * MIB, 64 * MIB, 32 * 1024 * GIB])),
-        );
-    }
     let floor = if store == Store::Sftp { 15 } else { 1 };
     if store == Store::Sftp || rng.chance(2) {
         cov.reach("stallAfterSecs");
@@ -330,7 +320,6 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> Option<&'stat
     let mut breaks: Vec<&'static str> = vec![
         "prefix",
         "maxObjectBytes",
-        "bufferBytes",
         "inFlight",
         "stallAfterSecs",
         "fileIntervalSecs",
@@ -415,10 +404,6 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> Option<&'stat
         "maxObjectBytes" => {
             set("maxObjectBytes", json!(rng.pick(&[0, 64 * KIB - 1, 64 * GIB + 1])));
             Some("maxObjectBytes")
-        }
-        "bufferBytes" => {
-            set("bufferBytes", json!(rng.pick(&[0, 4 * MIB - 1, 32 * 1024 * GIB + 1])));
-            Some("bufferBytes")
         }
         "inFlight" => {
             set("inFlight", json!(rng.pick(&[0, 65])));
@@ -512,31 +497,8 @@ fn objects(d: &DestinationConfig) -> &ObjectsDestinationConfig {
 }
 
 /// Checks the save: a broken draw is refused on its field, and an unbroken one is accepted, loads as drawn, and
-/// loads the same once saved.
-/// A whole draw whose buffer is under twice what one file's codecs hold is refused on `bufferBytes` when it is saved,
-/// so the draw yields `None`.
-fn check_save(draw: &Draw, json: &str, reached: &mut Reached) -> Result<Option<DestinationConfig>, String> {
-    if draw.broken.is_none()
-        && let Ok(system) = load_str(json)
-        && let DestinationKind::Objects(c) = &system.topology.destinations[0].kind
-    {
-        let compiled = system.compile_topology().ok();
-        let records = compiled
-            .as_ref()
-            .and_then(|t| t.records.get(&system.topology.destinations[0].id));
-        let buffer_bytes = system.topology.destinations[0].buffer_bytes;
-        if let Err(under) = smeltr::io::objects::codec_bytes(c, records)?.check(buffer_bytes) {
-            let expected = vec![(Some("bufferBytes"), format!("destination `lake`: {under}"))];
-            if c.compression == Compression::None || destination::refusals(json)? != expected {
-                return Err(format!(
-                    "expected {expected:?}, refused {:?}",
-                    destination::refusals(json)
-                ));
-            }
-            reached.reach("bufferBytes.refused");
-            return Ok(None);
-        }
-    }
+/// loads the same once saved. A broken draw yields `None`.
+fn check_save(draw: &Draw, json: &str) -> Result<Option<DestinationConfig>, String> {
     let config = store_access::check_save(json, draw.broken.map(Broken::Field), destination::loads, loaded)?;
     if let Some((c, named)) = &config {
         check_loaded(draw, c, named)?;
@@ -611,7 +573,7 @@ fn check_loaded(draw: &Draw, loaded: &DestinationConfig, named: &[SecretRef]) ->
         uint(d, "maxObjectBytes", 64 * MIB),
         c.max_object_bytes,
     );
-    cmp.expect("bufferBytes", uint(d, "bufferBytes", 256 * MIB), loaded.buffer_bytes);
+    cmp.expect("buffer", 256 * MIB, loaded.buffer_bytes);
     cmp.expect(
         "stallAfterSecs",
         uint(d, "stallAfterSecs", 30),
@@ -1252,7 +1214,7 @@ fn offline_seed(
         }
         return Ok(());
     }
-    let Some(config) = check_save(&draw, &json, reached).map_err(|e| format!("{e}\n{json}"))? else {
+    let Some(config) = check_save(&draw, &json).map_err(|e| format!("{e}\n{json}"))? else {
         return Ok(());
     };
     let c = objects(&config);
@@ -1266,30 +1228,6 @@ fn offline_seed(
     }
 
     let parquet = c.format.writes_columns();
-    // A buffer under twice what a file's codecs hold is refused, and only a compressed one is that large.
-    let codecs = smeltr::io::objects::codec_bytes(c, parquet.then_some(records)).map_err(|e| format!("{e}\n{json}"))?;
-    if let Err(under) = codecs.check(config.buffer_bytes) {
-        if c.compression == Compression::None {
-            return Err(format!("{under}, uncompressed\n{json}"));
-        }
-        match smeltr::io::objects::destination(
-            c,
-            &config,
-            parquet.then_some(records),
-            Arc::new(InMemory::new()),
-            runtime.clone(),
-        ) {
-            Err(e) if e == under.to_string() => {}
-            other => {
-                return Err(format!(
-                    "expected `{under}`, and the destination answered {:?}\n{json}",
-                    other.err()
-                ));
-            }
-        }
-        reached.reach("bufferBytes.refused");
-        return Ok(());
-    }
     let store = Arc::new(InMemory::new());
     let mut d =
         smeltr::io::objects::destination(c, &config, parquet.then_some(records), store.clone(), runtime.clone())
@@ -1342,22 +1280,12 @@ fn live_fuzz(
         let mut draw = draw(&mut rng, reached, Target::Live(address), Some(store));
         make(&mut draw.destination);
         let json = bundle(&draw, "").to_string();
-        let config = check_save(&draw, &json, reached).map_err(|e| format!("{e}\n{json}"))?;
-        // A live draw is never broken, so a `None` can only mean its buffer was refused for its codecs.
-        let Some(config) = config else {
-            reached.keep_only(&["bufferBytes.refused"]);
-            return Ok(());
-        };
+        let config = check_save(&draw, &json).map_err(|e| format!("{e}\n{json}"))?;
+        let config = config.expect("a live draw is never broken");
         let c = objects(&config);
         let (secrets, _) = held(&draw.destination);
         let metrics = smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "fuzz");
         let parquet = c.format.writes_columns();
-        // The draw's save checked its buffer against the draw's record, and this writes `records`: a buffer under
-        // what their codecs take is refused here too, as the offline fuzzer checks.
-        if (smeltr::io::objects::codec_bytes(c, parquet.then_some(&records))?.check(config.buffer_bytes)).is_err() {
-            reached.keep_only(&[]);
-            return Ok(());
-        }
         let mut d = smeltr::io::build_destination(&config, metrics, &secrets, parquet.then_some(&records))
             .map_err(|e| format!("does not build: {e:?}\n{json}"))?;
         let sent = batches_for(&mut rng, reached, c, Some(&plan));

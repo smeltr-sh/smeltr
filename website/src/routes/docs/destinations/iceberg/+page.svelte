@@ -234,7 +234,7 @@
   </p>
   <p>
     The destination commits when <code>fileIntervalSecs</code> passes, when the records it holds
-    near <code>bufferBytes</code>, and whenever the worker waits for its destinations to acknowledge
+    near its memory on the worker, and whenever the worker waits for its destinations to acknowledge
     everything they hold. A commit closes every open file, writes a manifest of the new files and a
     manifest list under the table's metadata location, merging the parent's small manifests as the
     table's

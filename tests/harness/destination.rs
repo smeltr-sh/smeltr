@@ -380,21 +380,6 @@ impl Pki {
 /// Long enough for a live service to answer one batch.
 const DELIVERED_WITHIN: Duration = Duration::from_secs(90);
 
-/// What `build` makes with a buffer of `buffer_bytes`, or of the least its codecs take where that is more. A live test
-/// is about what reaches the service; the offline fuzzers cover a buffer refused for its codecs.
-pub fn built_to_fit(
-    build: impl Fn(usize) -> Result<Box<dyn Destination>, IoError>,
-    buffer_bytes: usize,
-) -> Result<Box<dyn Destination>, IoError> {
-    // A table's own columns and codec count only once the table is read, so only its refusal names the least.
-    build(buffer_bytes).or_else(|e| {
-        match (e.message.split_once("bufferBytes must be at least ")).and_then(|(_, n)| n.parse().ok()) {
-            Some(least) => build(least),
-            None => Err(e),
-        }
-    })
-}
-
 /// Hands `rows` over as one batch and waits for its outcome.
 pub fn deliver(d: &mut dyn Destination, rows: Vec<OwnedRecord>) -> Result<Vec<Rejection>, IoError> {
     let mut refused = crate::harness::fake::hand_over(d, 1, &rows)?;

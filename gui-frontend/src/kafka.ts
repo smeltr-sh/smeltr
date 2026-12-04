@@ -259,8 +259,6 @@ const FIELD_LABELS = new Map([
   ['compression', 'compression'],
   ['acks', 'acks'],
   ['idempotent', 'idempotent'],
-  ['fetchBytes', 'fetch buffer'],
-  ['bufferBytes', 'buffer'],
 ]);
 
 /** A reason the leader gives, which names a field by its JSON key in backticks, with the form's label for each. */

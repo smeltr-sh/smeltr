@@ -74,9 +74,9 @@
     the routes feeding it, across batches, at
     <code>&lt;directory&gt;/&lt;prefix&gt;&lt;random id&gt;.&lt;extension&gt;</code>. It finishes
     the file when it reaches <code>maxObjectBytes</code> on disk, when <code>fileIntervalSecs</code>
-    passes, when <code>bufferBytes</code> fills on the worker, or when a 65th file opens and this one
-    was written least recently, and acknowledges a batch once every file holding its records has been
-    written. It makes the folders the prefix names first when they are not there.
+    passes, when its memory on the worker fills, or when a 65th file opens and this one was written least
+    recently, and acknowledges a batch once every file holding its records has been written. It makes
+    the folders the prefix names first when they are not there.
   </p>
   <p>
     It writes a file under a hidden temporary name in the same folder, a dot, its own name and a
