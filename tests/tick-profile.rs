@@ -97,7 +97,6 @@ fn produce_with(brokers: &str, topic: &str, n: usize, row: impl Fn(usize) -> Vec
         on_reject: smeltr::plan::config::Answer::Block,
         tls: None,
         stall_after: Duration::from_secs(30),
-        buffer_bytes: 64 * 1024 * 1024,
     };
     let dest = KafkaDestination::new(
         &destination,
