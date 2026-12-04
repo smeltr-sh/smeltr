@@ -271,12 +271,19 @@ fn write_json(
                 if v.is_null() {
                     continue;
                 }
-                if !std::mem::take(&mut first) {
+                let before = out.len();
+                if !first {
                     out.push(b',');
                 }
                 write_json_string(name.as_bytes(), out);
                 out.push(b':');
                 write_json(t, v, &at(path, name), now, other_keys, out)?;
+                // A NaN or infinity member is written as null, then left out as a null one is.
+                if out.ends_with(b":null") {
+                    out.truncate(before);
+                } else {
+                    first = false;
+                }
             }
             // The unclaimed keys join the struct's own members.
             if *open
@@ -379,15 +386,20 @@ mod tests {
         assert_eq!(line_with(&record, &OtherKeys::Drop, json).unwrap(), "b,1");
     }
 
-    /// A NaN or an infinity, which JSON cannot hold, is an empty cell in CSV, and null inside a cell's JSON.
+    /// A NaN or an infinity, which JSON cannot hold, is an empty cell, null inside a cell's JSON, and left out of a
+    /// struct as a null member is.
     #[test]
     fn a_nan_is_an_empty_cell_and_null_in_json() {
-        use crate::core::variant::{Encoded, begin_array, begin_object, end, put_f64, put_key};
+        use crate::core::variant::{Encoded, begin_array, begin_object, end, put_f64, put_i64, put_key};
         let record = of(
             vec![
                 ("f", DataType::F64),
                 ("a", DataType::Array(Box::new(DataType::F64))),
                 ("v", DataType::Array(Box::new(DataType::Variant))),
+                (
+                    "o",
+                    DataType::Array(Box::new(of(vec![("n", DataType::F64), ("k", DataType::I64)], false))),
+                ),
             ],
             false,
         );
@@ -405,12 +417,24 @@ mod tests {
         put_f64(&mut json, 1.0);
         put_f64(&mut json, f64::NAN);
         end(&mut json, list, 2);
-        end(&mut json, open, 3);
+        put_key(&mut json, "o");
+        let list = begin_array(&mut json);
+        let member = begin_object(&mut json);
+        put_key(&mut json, "n");
+        put_f64(&mut json, f64::NAN);
+        put_key(&mut json, "k");
+        put_i64(&mut json, 1);
+        end(&mut json, member, 2);
+        end(&mut json, list, 1);
+        end(&mut json, open, 4);
         let written = CsvSchema::of(&record, &OtherKeys::default())
             .unwrap()
             .write(RowValue::Variant(Encoded::check(&json)), 0)
             .unwrap();
-        assert_eq!(String::from_utf8(written).unwrap(), r#","[1.5,null]","[1.0,null]""#);
+        assert_eq!(
+            String::from_utf8(written).unwrap(),
+            r#","[1.5,null]","[1.0,null]","[{""k"":1}]""#
+        );
     }
 
     #[test]
