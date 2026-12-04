@@ -1005,7 +1005,7 @@ fn a_rotation_neither_starts_nor_finishes_while_the_socket_and_the_disk_disagree
     let refused = smeltr::leader::tls::begin_rotation(&dir, a_year, deadline, now_ms);
     // The lock is what makes the answer binding: a caller can check, a reload can fail underneath it, and the
     // cutover still has to refuse when it gets there.
-    let pressed = smeltr::leader::tls::cut_over(&dir, names.clone(), a_year);
+    let pressed = smeltr::leader::tls::cut_over(&dir, &rotation.incoming, names.clone(), a_year);
     let preflight = smeltr::leader::tls::cut_over_is_possible(&dir);
     // Put back before asserting: two numbers for the whole process, shared with every test in this file.
     socket_caught_up(&dir);

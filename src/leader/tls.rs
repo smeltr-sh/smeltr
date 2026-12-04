@@ -4255,7 +4255,7 @@ pub(crate) mod tests {
 mod certificate_fuzz {
     use super::tests::{
         A_WEEK_OUT, A_YEAR, NOW, back_changes_root, back_to_own, elsewhere, give_back, install, lose_entry, names,
-        open_incoming, rotate_to, scratch, torn_cutover,
+        rotate_to, scratch, torn_cutover,
     };
     use super::*;
     use crate::fuzz::{Coverage, Rng, run};
@@ -4401,7 +4401,7 @@ mod certificate_fuzz {
                     coverage.reach("upload-renewal-while-open");
                     if state.installs == Installs::NextKey {
                         // Parked: the operator's button refuses until the leader's own is served again.
-                        cut_over(dir, &open_incoming(dir), names(), A_YEAR)
+                        cut_over(dir, &state.incoming, names(), A_YEAR)
                             .err()
                             .ok_or("the leader's own key was promoted beneath a supplied set")?;
                         cut_over_is_possible(dir)
@@ -4460,13 +4460,14 @@ mod certificate_fuzz {
             }
             "cutover-nextKey" | "cutover-supplied" => {
                 let Some(state) = open else {
-                    cut_over(dir, &open_incoming(dir), names(), A_YEAR)
+                    // Any root names nothing while no rotation is open.
+                    cut_over(dir, "a root", names(), A_YEAR)
                         .err()
                         .ok_or("a cutover with no rotation")?;
                     return Ok("cutover refused".to_string());
                 };
                 if state.installs == Installs::NextKey && supplied {
-                    cut_over(dir, &open_incoming(dir), names(), A_YEAR)
+                    cut_over(dir, &state.incoming, names(), A_YEAR)
                         .err()
                         .ok_or("the leader's own key was promoted beneath a supplied set")?;
                     cut_over_is_possible(dir)
@@ -4475,7 +4476,7 @@ mod certificate_fuzz {
                     coverage.reach("cutover-parked");
                     return Ok("cutover refused: parked under a supplied set".to_string());
                 }
-                cut_over(dir, &open_incoming(dir), names(), A_YEAR)?;
+                cut_over(dir, &state.incoming, names(), A_YEAR)?;
                 coverage.reach(format!("cutover-{}", kind(state.installs)));
                 if in_force_signing(dir)? != state.incoming {
                     return Err("a cutover did not sign under the incoming root".to_string());
