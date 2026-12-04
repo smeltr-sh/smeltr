@@ -27,8 +27,9 @@ const MAX_DEADLINE_SECS: u64 = 300;
 /// also serves the GUI and every heartbeat.
 const SESSION_BYTES_CEILING: usize = MAX_BYTES_CEILING;
 
-/// What every capture the leader holds may weigh together. A capture still running is charged all it may grow to,
-/// a finished one what it holds; a new one drops the oldest until it fits ([`Captures::open`]).
+/// What every capture the leader holds may hold together: the reserve of `held` in the leader's capture memory. A
+/// capture still running holds all it may grow to, a finished one what it holds; a new one drops the oldest until it
+/// fits ([`Captures::open`]).
 const HELD_BYTES_CEILING: usize = 8 * SESSION_BYTES_CEILING;
 
 /// How long a finished capture is held once nobody reads it: its status, its records or a preview over them.
@@ -197,6 +198,9 @@ struct Session {
     avro: Vec<crate::heartbeat::AvroField>,
     /// Set on records a person pasted rather than captured ([`Captures::hold`]).
     pasted: Option<Pasted>,
+    /// What it holds of the leader's capture memory: all it may grow to while it runs, then what it holds
+    /// ([`Session::settle`]).
+    memory: MemoryGrant,
 }
 
 /// Records a person pasted, held as a capture is so that every preview runs over them and they save as one does. They
@@ -232,6 +236,7 @@ impl Session {
             sql: None,
             avro: Vec::new(),
             pasted: None,
+            memory: MemoryGrant::nothing(),
         }
     }
 
@@ -370,9 +375,11 @@ impl Session {
         self.started.elapsed()
     }
 
-    /// What it counts against [`HELD_BYTES_CEILING`]: all it may still grow to while it runs, what it holds once over.
-    fn charge(&self) -> usize {
-        if self.done() { self.bytes } else { SESSION_BYTES_CEILING }
+    /// Gives back what a capture that is over no longer needs of its memory: all but what it holds.
+    fn settle(&mut self) {
+        if self.done() && self.memory.bytes() > self.bytes {
+            drop(self.memory.split(self.memory.bytes() - self.bytes));
+        }
     }
 
     fn seconds_left(&self) -> u64 {
@@ -484,9 +491,14 @@ pub struct Opened {
     pub config: Option<String>,
 }
 
-/// Make room for a capture `owner` opens: drop the one they hold, then the oldest until one more running capture fits
-/// [`HELD_BYTES_CEILING`].
-fn drop_to_hold(sessions: &mut HashMap<String, Session>, owner: &str) {
+/// Makes room for a capture `owner` opens and returns its grant of `bytes` from `held`: drops the one they hold, then
+/// the oldest until `bytes` fits.
+fn make_room(
+    sessions: &mut HashMap<String, Session>,
+    owner: &str,
+    held: &Arc<MemoryAccount>,
+    bytes: usize,
+) -> MemoryGrant {
     let theirs: Vec<String> = sessions
         .iter()
         .filter(|(_, s)| s.owner == owner)
@@ -496,10 +508,18 @@ fn drop_to_hold(sessions: &mut HashMap<String, Session>, owner: &str) {
         sessions.remove(&id);
         tracing::info!(name: "dropped_for_next", target: "captures", session = %id, owner, "a capture was dropped for its owner's next one");
     }
-    while sessions.values().map(Session::charge).sum::<usize>() + SESSION_BYTES_CEILING > HELD_BYTES_CEILING {
-        let Some(oldest) = sessions.iter().min_by_key(|(_, s)| s.started).map(|(id, _)| id.clone()) else {
-            break;
-        };
+    sessions.values_mut().for_each(Session::settle);
+    loop {
+        // `held`'s reserve is its own, so `try_take` answers `None` only while other captures hold the room, and fails
+        // only for `bytes` above the reserve, which no capture asks.
+        if let Some(grant) = held
+            .try_take(bytes)
+            .expect("one capture fits what the leader holds of every capture")
+        {
+            return grant;
+        }
+        let oldest = (sessions.iter().min_by_key(|(_, s)| s.started).map(|(id, _)| id.clone()))
+            .expect("one capture fits what the leader holds of every capture");
         let dropped = sessions.remove(&oldest).map(|s| s.owner).unwrap_or_default();
         tracing::info!(name: "dropped_for_room", target: "captures", session = %oldest, owner = %dropped, "the oldest capture was dropped to make room for a new one");
     }
@@ -530,8 +550,18 @@ impl std::fmt::Display for ReportRefused {
 }
 
 /// Every capture the leader is running.
+///
+/// What they hold is the leader's capture memory, one bank of two accounts. The bank holds exactly their reserves, so
+/// neither borrows from the other:
+///
+/// ```text
+/// capture memory
+/// ├─ held      every capture held, each a grant (HELD_BYTES_CEILING)
+/// └─ reading   every report being read, each a grant (READING_BYTES)
+/// ```
 pub struct Captures {
     sessions: Mutex<HashMap<String, Session>>,
+    held: Arc<MemoryAccount>,
     /// What the reports being read hold, before [`Captures::record`] keeps what a capture takes of them
     /// ([`Captures::read_report`]).
     reading: Arc<MemoryAccount>,
@@ -539,9 +569,11 @@ pub struct Captures {
 
 impl Default for Captures {
     fn default() -> Captures {
+        let memory = MemoryBank::new(HELD_BYTES_CEILING + READING_BYTES);
         Captures {
             sessions: Mutex::default(),
-            reading: MemoryBank::new(READING_BYTES).open(0),
+            held: memory.open(HELD_BYTES_CEILING),
+            reading: memory.open(READING_BYTES),
         }
     }
 }
@@ -594,7 +626,7 @@ impl Captures {
     /// than on every heartbeat that hands the invitation on.
     ///
     /// Its owner holds this capture in place of any other they held, which is dropped, running or not. Then the
-    /// oldest captures are dropped until this one fits [`HELD_BYTES_CEILING`].
+    /// oldest captures are dropped until all this one may grow to fits [`HELD_BYTES_CEILING`].
     pub fn open(
         &self,
         id: String,
@@ -633,13 +665,14 @@ impl Captures {
             secrets,
         };
         let mut sessions = self.sessions.lock();
-        drop_to_hold(&mut sessions, &owner);
+        let memory = make_room(&mut sessions, &owner, &self.held, SESSION_BYTES_CEILING);
         sessions.insert(
             id,
             Session {
                 expected,
                 holding,
                 one_worker,
+                memory,
                 ..Session::new(invitation.clone(), owner, config)
             },
         );
@@ -680,11 +713,12 @@ impl Captures {
             secrets: Vec::new(),
         };
         let mut sessions = self.sessions.lock();
-        drop_to_hold(&mut sessions, &owner);
+        let memory = make_room(&mut sessions, &owner, &self.held, bytes);
         sessions.insert(
             id,
             Session {
                 stopped: true,
+                memory,
                 rows,
                 bytes,
                 revision: 1,
@@ -2253,7 +2287,7 @@ mod tests {
         assert!(captures.status("s0").is_none(), "the oldest made room");
         assert!((1..=fit).all(|i| captures.status(&format!("s{i}")).is_some()));
 
-        // A finished capture is charged only what it holds, so it leaves room for running ones.
+        // A finished capture gives back all but what its records hold, so it leaves room for running ones.
         captures.stop("s1");
         captures.open(
             "late".to_string(),
@@ -2269,6 +2303,17 @@ mod tests {
         assert!(
             (1..=fit).all(|i| captures.status(&format!("s{i}")).is_some()),
             "an empty finished capture took no room"
+        );
+        assert_eq!(
+            captures.held.held(),
+            fit * SESSION_BYTES_CEILING,
+            "each running capture holds all it may grow to, and the finished one what it holds"
+        );
+        captures.close("late");
+        assert_eq!(
+            captures.held.held(),
+            (fit - 1) * SESSION_BYTES_CEILING,
+            "closing a capture gives back what it held"
         );
     }
 
