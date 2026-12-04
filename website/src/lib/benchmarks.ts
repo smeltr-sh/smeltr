@@ -205,14 +205,6 @@ export const TRANSPORT_NAMES: Record<string, string> = { kafka: 'Kafka', http: '
 export const describe = (l: Pick<Line, 'engine' | 'pipeline' | 'transport'>) =>
   `${ENGINE_NAMES[l.engine] ?? l.engine} · ${PIPELINE_NAMES[l.pipeline] ?? l.pipeline} · ${TRANSPORT_NAMES[l.transport] ?? l.transport}`;
 
-/** The point the page leads with: the featured row's fastest median. */
-export function featured(): { row: Row; point: Point } | undefined {
-  const row = rowOf(FEATURED);
-  const best =
-    row && points(row).sort((a, b) => b.median.records_per_sec! - a.median.records_per_sec!)[0];
-  return row && best ? { row, point: best } : undefined;
-}
-
 /** Ready-made views, each only where the results hold its rows. */
 export function presets(): Record<string, Line[]> {
   const { pipeline } = FEATURED;
@@ -227,12 +219,7 @@ export function presets(): Record<string, Line[]> {
   const all: Record<string, Line[]> = Object.fromEntries([
     ...ts.map((t) => [`Records/s over ${over(t)}`, every(t, 'rps')]),
     ...ts.map((t) => [`Records/s per thread used over ${over(t)}`, every(t, 'perThread')]),
-    ...ts.map((t) => [`Threads used over ${over(t)}`, every(t, 'threadsUsed')]),
     ...ts.map((t) => [`Peak memory over ${over(t)}`, every(t, 'memory')]),
-    [
-      'smeltr: Kafka against HTTP',
-      ts.map((transport) => ({ engine: 'smeltr', pipeline, transport, measure: 'rps' })),
-    ],
   ]);
   return Object.fromEntries(
     Object.entries(all)

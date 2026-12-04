@@ -54,28 +54,27 @@
     const all = p.rounds.map((r) => MEASURES[measure].of(r, row));
     return [Math.min(...all), Math.max(...all)];
   };
-  // An axis tops out at a round number, so its four ticks read as round numbers too.
-  const nice = (v: number) => {
-    const p = 10 ** Math.floor(Math.log10(v));
-    return [1, 2, 4, 5, 10].map((m) => m * p).find((n) => n >= v)!;
-  };
-  const tops = $derived(
-    axes.map((m) =>
-      nice(
-        1.05 *
-          Math.max(
-            1e-9,
-            ...series
-              .filter((s) => s.l.measure === m && s.row)
-              .flatMap((s) =>
-                s.points.map((p) =>
-                  MEASURES[m].spread ? range(s.row!, p, m)[1] : value(s.row!, p, m),
-                ),
-              ),
+  // Each axis is logarithmic and spans whole powers of ten, from the one at or below its least value to the one at or
+  // above its greatest, so a line that rises by the same ratio each time the threads double is straight.
+  const bounds = $derived(
+    axes.map((m) => {
+      const vs = series
+        .filter((s) => s.l.measure === m && s.row)
+        .flatMap((s) =>
+          s.points.flatMap((p) =>
+            MEASURES[m].spread ? range(s.row!, p, m) : [value(s.row!, p, m)],
           ),
-      ),
-    ),
+        )
+        .filter((v) => v > 0);
+      const lo = 10 ** Math.floor(Math.log10(vs.length ? Math.min(...vs) : 1));
+      const hi = 10 ** Math.ceil(Math.log10(vs.length ? Math.max(...vs) : 10));
+      return { lo, hi: hi > lo ? hi : lo * 10 };
+    }),
   );
+  const decades = (axis: number) => {
+    const { lo, hi } = bounds[axis];
+    return Array.from({ length: Math.round(Math.log10(hi / lo)) + 1 }, (_, k) => lo * 10 ** k);
+  };
 
   const W = 1000;
   const H = 360;
@@ -84,7 +83,10 @@
     threads.length < 2
       ? W / 2
       : LEFT + (threads.indexOf(t) * (W - 2 * LEFT)) / (threads.length - 1);
-  const y = (axis: number, v: number) => H - 34 - (v / tops[axis]) * (H - 60);
+  const y = (axis: number, v: number) =>
+    H -
+    34 -
+    (Math.log10(v / bounds[axis].lo) / Math.log10(bounds[axis].hi / bounds[axis].lo)) * (H - 60);
   const fmt = (n: number) =>
     Math.abs(n) < 20 && n % 1 ? n.toFixed(1) : Math.round(n).toLocaleString('en-US');
 
@@ -107,18 +109,21 @@
 
   <div>
     <svg viewBox="0 0 {W} {H}" role="img" aria-label="The chosen lines by threads">
-      {#each [0, 0.25, 0.5, 0.75, 1] as g (g)}
-        <line
-          x1={LEFT}
-          x2={W - LEFT}
-          y1={H - 34 - g * (H - 60)}
-          y2={H - 34 - g * (H - 60)}
-          class="grid"
-        />
-        {#if axes[0]}<text x={LEFT - 8} y={H - 30 - g * (H - 60)} text-anchor="end"
-            >{fmt(g * tops[0])}</text
-          >{/if}
-        {#if axes[1]}<text x={W - LEFT + 8} y={H - 30 - g * (H - 60)}>{fmt(g * tops[1])}</text>{/if}
+      {#each axes as _, axis (axis)}
+        {#each decades(axis) as d (d)}
+          {#if axis === 0}<line
+              x1={LEFT}
+              x2={W - LEFT}
+              y1={y(0, d)}
+              y2={y(0, d)}
+              class="grid"
+            />{/if}
+          <text
+            x={axis === 0 ? LEFT - 8 : W - LEFT + 8}
+            y={y(axis, d) + 4}
+            text-anchor={axis === 0 ? 'end' : 'start'}>{fmt(d)}</text
+          >
+        {/each}
       {/each}
       {#if axes[0]}<text x={LEFT} y="12" class="axis">{MEASURES[axes[0]].label}</text>{/if}
       {#if axes[1]}<text x={W - LEFT} y="12" text-anchor="end" class="axis"
@@ -169,6 +174,8 @@
       {/each}
     </svg>
     <p class="hint">
+      Both axes are logarithmic. A line that rises by the same ratio each time the threads double is
+      straight.
       {#if RESULTS.settings.ENGINE_ROUNDS === '1'}Each point is one run.{:else}Each point is the
         median of its rounds, or with an even number of rounds the slower of the middle two, and a
         whisker spans the slowest round to the fastest.{/if} A hollow point ran at more than 70% of the

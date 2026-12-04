@@ -67,7 +67,8 @@
           .map((r) => Math.round(r.records_per_sec!).toLocaleString('en-US'))
           .join(' · ')} records/s, timed {point.rounds
           .map((r) => `${r.seconds!.toFixed(1)}\u00a0s`)
-          .join(' · ')}</span
+          .join(' · ')}, {point.rounds.map((r) => r.threads_used!.toFixed(2)).join(' · ')} of {threads}
+        threads used</span
       >
     {/if}
   </header>

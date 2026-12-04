@@ -3,11 +3,9 @@
   import Explorer from '#lib/components/benchmarks/Explorer.svelte';
   import RunPanel from '#lib/components/benchmarks/RunPanel.svelte';
   import Configs from '#lib/components/benchmarks/Configs.svelte';
-  import Scaling from '#lib/components/benchmarks/Scaling.svelte';
   import {
     at,
     engineLabel,
-    featured,
     PIPELINE_NAMES,
     points,
     presets,
@@ -21,10 +19,9 @@
   } from '#lib/benchmarks.ts';
 
   const PRESETS = presets();
-  const lead = featured();
   const LEAD = Object.keys(PRESETS)[0];
   let view = $state(LEAD);
-  let picked: Picked = $state({ line: 0, threads: lead?.point.threads ?? 0 });
+  let picked: Picked = $state({ line: 0, threads: 0 });
   const lines = $derived(PRESETS[view] ?? []);
 
   // A shared view comes in the link's query, and the link follows the view, so it can be copied at any time.
@@ -93,18 +90,6 @@
     .filter((k) => new Set(RESULTS.sources!.map((s) => s.settings[k])).size > 1)
     .sort();
   const failed = RESULTS.rows.filter((r) => r.check_failed);
-
-  function openLead() {
-    view = LEAD;
-    picked = {
-      line: Math.max(
-        0,
-        lines.findIndex((l) => l.engine === 'smeltr'),
-      ),
-      threads: lead!.point.threads,
-    };
-    document.getElementById('explore')?.scrollIntoView();
-  }
 </script>
 
 <svelte:head>
@@ -119,21 +104,6 @@
   <section class="page-hero">
     <p class="eyebrow">Benchmarks</p>
     <h1>How fast smeltr runs real pipelines.</h1>
-    {#if lead}
-      {@const t = TRANSPORT_NAMES[lead.row.transport]}
-      <button class="featured" onclick={openLead}>
-        <span class="tag"
-          >{PIPELINE_NAMES[lead.row.pipeline]} · {t} source to {t} destination · records a second at each
-          thread count</span
-        >
-        <Scaling pipeline={lead.row.pipeline} transport={lead.row.transport} />
-        <span class="tag"
-          >Both axes are logarithmic. A line that rises by the same ratio each time the threads
-          double is straight.</span
-        >
-        <span class="more">Explore this run →</span>
-      </button>
-    {/if}
     <p class="meta">
       {machines} · {commits.length === 1 ? 'commit' : 'commits'}
       {#each commits as c, i (c)}{i ? ', ' : ''}<a href="{SOURCE}/commit/{c}">{c}</a>{/each} · measured
@@ -343,30 +313,9 @@
   .bench .page-hero {
     padding-bottom: 1.5rem;
   }
-  .featured {
-    display: block;
-    width: 100%;
-    text-align: left;
-    margin-top: 2rem;
-    padding: 1.4rem 1.6rem;
-    border: 1px solid var(--border);
-    background: var(--panel);
-    border-radius: var(--radius-card);
-    cursor: pointer;
-    color: var(--ink);
-    font: inherit;
-  }
-  .featured:hover {
-    border-color: var(--accent);
-  }
-  .tag,
   .meta {
     color: var(--dim);
     font-size: 0.88rem;
-  }
-  .more {
-    color: var(--accent);
-    font-weight: 600;
   }
   #explore {
     padding-top: 1rem;
