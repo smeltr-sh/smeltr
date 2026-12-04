@@ -388,14 +388,14 @@ fn outside(judged: &[Judged], gap: Option<&Gap>, below_held: bool) -> Option<Out
 
 /// The last answer, what it was computed for, and the normal it was judged against. A new five-minute bucket or a
 /// new mark is a new question, and a new hour or a new mark a new normal. One caller computes a new answer at a
-/// time; the rest wait for it.
+/// time, on the blocking pool; the rest wait for it on the async runtime.
 #[derive(Default)]
 pub struct Readings {
     last: Mutex<Option<Answer>>,
     learned: Mutex<Option<(i64, Marks, Arc<Learned>)>>,
     /// The senders picked as of the day it names, read again each day.
     pick: Mutex<Option<Arc<Pick>>>,
-    computing: Mutex<()>,
+    computing: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// A source, by its group and id.
@@ -405,22 +405,17 @@ type Answer = (i64, Marks, Arc<Vec<Reading>>);
 
 impl Readings {
     /// Every source with enough history to judge, as of `now_ms`. Waits for every heartbeat sent before
-    /// `now_ms - heartbeat_interval` to land in the window it judges.
-    ///
-    /// While another caller computes the new answer, this waits for it: a catalog given the last answer would be
-    /// newer than the one given the new answer, and would end every issue the new answer had just started.
+    /// `now_ms - heartbeat_interval` to land in the window it judges. Holding `computing` is what makes this the one
+    /// caller computing.
     fn at(
         &self,
         store: &RegistryStore,
         now_ms: i64,
         heartbeat_interval: Duration,
         learning: &Marks,
+        _computing: &tokio::sync::OwnedMutexGuard<()>,
     ) -> Arc<Vec<Reading>> {
         let ended_ms = ended(now_ms, heartbeat_interval);
-        if let Some(fresh) = self.fresh(ended_ms, learning) {
-            return fresh;
-        }
-        let _computing = self.computing.lock();
         // Whoever held the lock before may have just computed this very answer.
         if let Some(fresh) = self.fresh(ended_ms, learning) {
             return fresh;
@@ -443,6 +438,36 @@ impl Readings {
     /// The answer held, whatever it was computed for.
     fn last(&self) -> Option<Arc<Vec<Reading>>> {
         self.last.lock().as_ref().map(|(_, _, readings)| readings.clone())
+    }
+
+    /// The answer for the window ending at `ended_ms`, computed by `compute` on the blocking pool when the answer held
+    /// is not for that window. Without `wait`, when an earlier answer is held, the caller gets that one at once, and
+    /// the new one is computed behind it unless another caller is already computing.
+    ///
+    /// With `wait`, the caller waits for whoever is computing: warnings judged later from the last answer would end
+    /// every issue the new answer had just started.
+    async fn answer(
+        &self,
+        ended_ms: i64,
+        learning: &Marks,
+        wait: bool,
+        compute: impl FnOnce(&tokio::sync::OwnedMutexGuard<()>) -> Arc<Vec<Reading>> + Send + 'static,
+    ) -> Arc<Vec<Reading>> {
+        if let Some(fresh) = self.fresh(ended_ms, learning) {
+            return fresh;
+        }
+        let computing = match self.last() {
+            Some(last) if !wait => {
+                if let Ok(computing) = self.computing.clone().try_lock_owned() {
+                    tokio::task::spawn_blocking(move || compute(&computing));
+                }
+                return last;
+            }
+            _ => self.computing.clone().lock_owned().await,
+        };
+        tokio::task::spawn_blocking(move || compute(&computing))
+            .await
+            .unwrap_or_default()
     }
 
     /// Every source's normal and gap as of the hour `ended_ms` is in, learned again when that hour or `learning` is
@@ -1810,26 +1835,21 @@ fn quantile(sorted: &[f64], q: f64) -> f64 {
 /// Every source's last window against its normal, off the async runtime. The marks are read first
 /// ([`Marks::read`]).
 ///
-/// Without `wait`, a caller holding an earlier answer gets that one at once and the new one is computed behind it:
-/// what a heartbeat asks, which must not wait on a week of history being read.
+/// Without `wait`, a caller holding an earlier answer gets that one at once: what a page asks, which must not wait
+/// on a week of history being read ([`Readings::answer`]).
 pub async fn readings(state: &AppState, now_ms: i64, heartbeat_interval: Duration, wait: bool) -> Arc<Vec<Reading>> {
     let learning = run_store(state.store.clone(), |s| Ok(Marks::read(s)))
         .await
         .unwrap_or_default();
-    let cache = state.throughput.clone();
-    if let Some(fresh) = cache.fresh(ended(now_ms, heartbeat_interval), &learning) {
-        return fresh;
-    }
-    let registry = state.registry.clone();
-    let behind = cache.clone();
-    let job = tokio::task::spawn_blocking(move || match registry.series() {
-        Some(store) => behind.at(store, now_ms, heartbeat_interval, &learning),
-        None => Arc::default(),
-    });
-    if !wait && let Some(last) = cache.last() {
-        return last;
-    }
-    job.await.unwrap_or_default()
+    let (registry, behind, asked) = (state.registry.clone(), state.throughput.clone(), learning.clone());
+    let ended_ms = ended(now_ms, heartbeat_interval);
+    let answer = state
+        .throughput
+        .answer(ended_ms, &learning, wait, move |computing| match registry.series() {
+            Some(store) => behind.at(store, now_ms, heartbeat_interval, &asked, computing),
+            None => Arc::default(),
+        });
+    answer.await
 }
 
 #[cfg(test)]
@@ -2507,28 +2527,85 @@ mod tests {
         let store = store_with(7, |_| Some(100.0));
         let readings = Readings::default();
         let none = Marks::default();
-        let first = readings.at(&store, END + 60_000, Duration::from_secs(1), &none);
-        let again = readings.at(&store, END + 2 * 60_000, Duration::from_secs(1), &none);
+        let first = computed(&readings, &store, END + 60_000, &none);
+        let again = computed(&readings, &store, END + 2 * 60_000, &none);
         assert!(Arc::ptr_eq(&first, &again));
         let reset = reset_at(END - 30 * DAY_MS);
-        let other = readings.at(&store, END + 2 * 60_000, Duration::from_secs(1), &reset);
+        let other = computed(&readings, &store, END + 2 * 60_000, &reset);
         assert!(!Arc::ptr_eq(&first, &other));
     }
 
-    #[test]
-    fn a_reading_asked_while_another_is_computed_waits_for_it() {
-        let store = store_with(7, |_| Some(100.0));
+    /// How long a test watches a caller to show it has not returned.
+    const STILL_WAITING: Duration = Duration::from_millis(100);
+
+    /// How long a test waits for a computation it expects.
+    const DEADLINE: Duration = Duration::from_secs(5);
+
+    /// [`Readings::at`] as the one caller computing.
+    fn computed(readings: &Readings, store: &RegistryStore, now_ms: i64, learning: &Marks) -> Arc<Vec<Reading>> {
+        let computing = readings.computing.clone().try_lock_owned().unwrap();
+        readings.at(store, now_ms, Duration::from_secs(1), learning, &computing)
+    }
+
+    /// Readings holding an answer for the window before `END + FIVE`'s, so a question about the window of `END + FIVE`
+    /// is new.
+    fn held_before() -> (Readings, Arc<Vec<Reading>>) {
         let readings = Readings::default();
+        let old = Arc::new(vec![]);
+        *readings.last.lock() = Some((
+            ended(END + 60_000, Duration::from_secs(1)),
+            Marks::default(),
+            old.clone(),
+        ));
+        (readings, old)
+    }
+
+    /// A caller that may take the last answer gets it at once while another computes, and starts no second
+    /// computation.
+    #[tokio::test]
+    async fn a_reading_that_need_not_wait_takes_the_last_while_another_computes() {
+        let (readings, old) = held_before();
+        let computing = readings.computing.clone().lock_owned().await;
+        let ended_ms = ended(END + FIVE + 60_000, Duration::from_secs(1));
         let none = Marks::default();
-        let old = readings.at(&store, END + 60_000, Duration::from_secs(1), &none);
-        let computing = readings.computing.lock();
-        std::thread::scope(|s| {
-            let asked = s.spawn(|| readings.at(&store, END + FIVE + 60_000, Duration::from_secs(1), &none));
-            std::thread::sleep(Duration::from_millis(100));
-            assert!(!asked.is_finished());
-            drop(computing);
-            assert!(!Arc::ptr_eq(&asked.join().unwrap(), &old));
+        let answer = readings.answer(ended_ms, &none, false, |_| panic!("a second computation started"));
+        assert!(Arc::ptr_eq(&answer.await, &old));
+        drop(computing);
+    }
+
+    /// With nobody computing, a caller that may take the last answer gets it at once, and the new one is computed
+    /// behind it.
+    #[tokio::test]
+    async fn a_reading_that_need_not_wait_starts_the_new_one_behind_it() {
+        let (readings, old) = held_before();
+        let (computed, done) = tokio::sync::oneshot::channel();
+        let ended_ms = ended(END + FIVE + 60_000, Duration::from_secs(1));
+        let none = Marks::default();
+        let answer = readings.answer(ended_ms, &none, false, move |_| {
+            computed.send(()).unwrap();
+            Arc::new(vec![])
         });
+        assert!(Arc::ptr_eq(&answer.await, &old));
+        tokio::time::timeout(DEADLINE, done).await.unwrap().unwrap();
+    }
+
+    /// A caller that waits gets the new answer once whoever is computing is done.
+    #[tokio::test]
+    async fn a_reading_that_waits_gets_the_new_one() {
+        let (readings, old) = held_before();
+        let readings = Arc::new(readings);
+        let computing = readings.computing.clone().lock_owned().await;
+        let ended_ms = ended(END + FIVE + 60_000, Duration::from_secs(1));
+        let new = Arc::new(vec![]);
+        let asked = tokio::spawn({
+            let (readings, new) = (readings.clone(), new.clone());
+            async move { readings.answer(ended_ms, &Marks::default(), true, move |_| new).await }
+        });
+        tokio::time::sleep(STILL_WAITING).await;
+        assert!(!asked.is_finished());
+        drop(computing);
+        let answer = tokio::time::timeout(DEADLINE, asked).await.unwrap().unwrap();
+        assert!(Arc::ptr_eq(&answer, &new) && !Arc::ptr_eq(&answer, &old));
     }
 
     fn reset_at(from_millis: i64) -> Marks {
@@ -2752,11 +2829,7 @@ mod tests {
         let store = store_with(0, |at| (at >= END - HOUR).then_some(100.0));
         let readings = Readings::default();
         let none = Marks::default();
-        assert!(
-            readings
-                .at(&store, END + 60_000, Duration::from_secs(1), &none)
-                .is_empty()
-        );
+        assert!(computed(&readings, &store, END + 60_000, &none).is_empty());
         let mut at = END - 8 * DAY_MS;
         while at <= END {
             if at < END - HOUR || at == END {
@@ -2764,12 +2837,7 @@ mod tests {
             }
             at += FIVE;
         }
-        assert_eq!(
-            readings
-                .at(&store, END + FIVE + 60_000, Duration::from_secs(1), &none)
-                .len(),
-            1
-        );
+        assert_eq!(computed(&readings, &store, END + FIVE + 60_000, &none).len(), 1);
     }
 
     /// Source `s` of group `g`, which most of these tests read.
