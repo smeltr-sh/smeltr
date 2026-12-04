@@ -375,15 +375,13 @@ fn random_system(rng: &mut Rng, authority: &str) -> (String, Vec<String>, Option
         };
         d.insert("inFlight".into(), in_flight);
     }
-    for field in ["maxRequestBytes", "bufferBytes"] {
-        if rng.chance(2) {
-            let size = if loose(rng) {
-                size(rng)
-            } else {
-                any(rng, vec![json!(4096), json!("256 KiB"), json!("4 MiB"), json!(4 << 20)])
-            };
-            d.insert(field.into(), size);
-        }
+    if rng.chance(2) {
+        let size = if loose(rng) {
+            size(rng)
+        } else {
+            any(rng, vec![json!(4096), json!("256 KiB"), json!("4 MiB"), json!(4 << 20)])
+        };
+        d.insert("maxRequestBytes".into(), size);
     }
     if rng.chance(2) {
         let stall = if loose(rng) {
@@ -507,7 +505,7 @@ fn deliver<T: Transport>(
 }
 
 /// Every setting of a Prometheus destination, as a bundle names it.
-const SETTINGS: [&str; 12] = [
+const SETTINGS: [&str; 11] = [
     "url",
     "zoneUrls",
     "version",
@@ -518,7 +516,6 @@ const SETTINGS: [&str; 12] = [
     "trustPublic",
     "inFlight",
     "maxRequestBytes",
-    "bufferBytes",
     "stallAfterSecs",
 ];
 

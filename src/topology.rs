@@ -74,20 +74,10 @@ pub struct DeliverRule {
     pub to: Vec<DestId>,
 }
 
-/// The sources whose `fetchBytes` and the destinations whose `bufferBytes` the bundle leaves out. Each holds its default
-/// here, and a worker with a memory figure sizes it to that memory (`worker::memory::fit`).
-#[derive(Clone, Debug, Default)]
-pub(crate) struct Fitted {
-    pub(crate) sources: std::collections::BTreeSet<SourceId>,
-    pub(crate) destinations: std::collections::BTreeSet<DestId>,
-}
-
 #[derive(Clone, Debug, Default)]
 pub struct TopologyConfig {
     pub sources: Vec<SourceConfig>,
     pub destinations: Vec<DestinationConfig>,
-    /// What the bundle leaves for the worker to size. See [`Fitted`].
-    pub(crate) fitted: Fitted,
     pub routes: Vec<RouteConfig>,
     /// The group's answer to every exception kind. See `CompiledTopology::on_exception`.
     pub on_exception: OnException,

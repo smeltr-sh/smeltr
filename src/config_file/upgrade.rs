@@ -31,12 +31,20 @@ fn sources(version: u32, sources: &mut [Value]) {
     if version < 4 {
         sources.iter_mut().for_each(http_frames_as_every_source_does);
     }
+    if version < 5 {
+        sources.iter_mut().for_each(|s| sized_by_the_worker(s, "fetchBytes"));
+    }
 }
 
 /// Brings destinations written at `version` to the current version.
 fn destinations(version: u32, destinations: &mut [Value]) {
     if version < 3 {
         destinations.iter_mut().for_each(smeltr_gzips_at_most_3);
+    }
+    if version < 5 {
+        destinations
+            .iter_mut()
+            .for_each(|d| sized_by_the_worker(d, "bufferBytes"));
     }
 }
 
@@ -132,6 +140,14 @@ fn columns_come_from_the_file(table: &mut Value) {
     };
     if table.get("type").and_then(Value::as_str) == Some("csv") {
         table.remove("headers");
+    }
+}
+
+/// Version 5: a worker sizes every destination's queue budget and every Kafka source's fetches to its memory, or to a
+/// default where it does not know it (`worker::memory::fit`), so `bufferBytes` and `fetchBytes` are removed.
+fn sized_by_the_worker(item: &mut Value, field: &str) {
+    if let Some(item) = item.as_object_mut() {
+        item.remove(field);
     }
 }
 
@@ -236,5 +252,27 @@ mod tests {
             file(&mut unread);
             assert_eq!(unread, before);
         }
+    }
+
+    #[test]
+    fn a_version_4_buffer_or_fetch_size_is_left_to_the_worker() {
+        let mut v4 = json!({"version": 4,
+            "sources": [
+                {"id": "k", "type": "kafka", "brokers": "b:9092", "topics": ["t"], "groupId": "g", "fetchBytes": "128 MiB"},
+                {"id": "h", "type": "eventHubs", "namespace": "n", "eventHub": "e", "fetchBytes": 8388608}],
+            "destinations": [
+                {"id": "es", "type": "elasticsearch", "url": "http://es:9200", "defaultIndex": "i", "bufferBytes": "1 GiB"},
+                {"id": "lake", "type": "s3", "bucket": "b", "format": "parquet", "bufferBytes": "2 GiB"}]});
+        file(&mut v4);
+        assert_eq!(
+            v4,
+            json!({"version": CURRENT_VERSION,
+                "sources": [
+                    {"id": "k", "type": "kafka", "brokers": "b:9092", "topics": ["t"], "groupId": "g"},
+                    {"id": "h", "type": "eventHubs", "namespace": "n", "eventHub": "e"}],
+                "destinations": [
+                    {"id": "es", "type": "elasticsearch", "url": "http://es:9200", "defaultIndex": "i"},
+                    {"id": "lake", "type": "s3", "bucket": "b", "format": "parquet"}]})
+        );
     }
 }

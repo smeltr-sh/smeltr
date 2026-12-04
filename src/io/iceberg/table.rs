@@ -131,7 +131,7 @@ fn assemble(
         OtherKeys::Each => {
             let (table, config, route) = (committer.clone(), config.clone(), record.clone());
             let widen = move |_: usize, widened: &DataType| table.lock().widen(&config, &route, widened);
-            ParquetFormat::widening(&[record], Box::new(widen), settings.options, d.buffer_bytes)
+            ParquetFormat::widening(&[record], Box::new(widen), settings.options)
         }
         _ => {
             let schema = parquet::Schema::route(record).and_then(|s| s.with_other_keys(&config.other_keys));
@@ -151,8 +151,14 @@ fn assemble(
         parts_in_flight: config.in_flight,
         encoders: crate::startup_config::worker_thread_limit(),
     };
-    FileDestination::new("iceberg", &d.name, files, store, runtime, Box::new(committer))
-        .map_err(|e| IoError::transient(e.to_string()))
+    Ok(FileDestination::new(
+        "iceberg",
+        &d.name,
+        files,
+        store,
+        runtime,
+        Box::new(committer),
+    ))
 }
 
 /// A client of the catalog `config` names, signed in as it says. An AWS signature is made on `runtime`.

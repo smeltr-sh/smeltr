@@ -308,7 +308,7 @@ impl Case {
             })
             .collect();
         format!(
-            "fields [{}], partitionBy {:?}, unity {}, {:?}, maxObjectBytes {}, bufferBytes {}, fileInterval {:?}, \
+            "fields [{}], partitionBy {:?}, unity {}, {:?}, maxObjectBytes {}, buffer {}, fileInterval {:?}, \
              checkpointInterval {:?}, identity {:?}, inCommitTimestamps {}, batches {writers:?}",
             fields.join("; "),
             self.partition_by,
@@ -658,7 +658,7 @@ fn run(s3: &str, seed: u64, case: &Case) -> Seen {
                 Some(&records),
             )
         };
-        crate::harness::destination::built_to_fit(build, case.buffer_bytes).expect("built")
+        build(case.buffer_bytes).expect("built")
     };
     let writers: Vec<Vec<(u64, Vec<OwnedRecord>, Then)>> = (case.writers.iter())
         .map(|batches| {

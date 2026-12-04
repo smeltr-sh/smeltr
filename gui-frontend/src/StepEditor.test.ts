@@ -427,8 +427,10 @@ describe('a lookup card', () => {
       matchKind: 'exact',
       multiplicity: 'first',
       keyColumn: 'store',
-      outputs: [{ source: 'region', field: 'region', default: '', ty: { kind: 'str' } }],
-    } as Step;
+      outputs: [
+        { source: 'region', field: 'region', default: '', ty: { kind: 'named', name: 'str' } },
+      ],
+    };
     const { body } = render(StepEditor, {
       props: {
         steps: [step],

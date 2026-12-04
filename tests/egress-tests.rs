@@ -12,7 +12,7 @@ use smeltr::runtime::egress::{Egress, EgressHandle};
 use smeltr::runtime::handoff::{Acks, BlockCause, Ready, Report, Reports, Returned};
 use std::sync::Arc;
 
-/// The queue budget these tests run under: what a destination's `bufferBytes` would state.
+/// The queue budget these tests run under: a destination's egress queue budget.
 const BUDGET: usize = 16_000_000;
 
 fn metrics() -> MetricsHandle {

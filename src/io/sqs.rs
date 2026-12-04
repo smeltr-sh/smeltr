@@ -8,7 +8,7 @@ use object_store::client::HttpRequestBody;
 use serde_json::{Value, json};
 
 use super::object_source::{Message, ObjectRef, Queue, Unread, queue_lag};
-use super::objects::{Aws, AwsService, Signed};
+use super::objects::{Aws, AwsService, Signed, Until};
 use super::{IoError, PartitionLag};
 
 /// The most entries one batch call takes. SQS's own limit.
@@ -67,6 +67,12 @@ impl Sqs {
                 HttpRequestBody::from(body.to_string()),
                 action,
                 wait + CALL_TIMEOUT,
+                // Only a receive waits, and a closing source has no use for what it would answer.
+                if wait.is_zero() {
+                    Until::Answer
+                } else {
+                    Until::AnswerOrStop
+                },
             )
             .map_err(|why| Failed { denied: false, why })?;
         let answer: Value = serde_json::from_slice(&answered.body).unwrap_or(Value::Null);
@@ -118,6 +124,10 @@ impl Sqs {
 impl Queue for Sqs {
     fn name(&self) -> &str {
         &self.queue_url
+    }
+
+    fn stop(&self) {
+        self.signed.stop();
     }
 
     fn receive(&self, max: usize, wait: Duration, visibility: Duration) -> Result<Vec<Message>, IoError> {
