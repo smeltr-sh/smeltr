@@ -167,33 +167,15 @@ fn type_of(said: &str, types: &BTreeMap<String, String>) -> Option<String> {
 /// line end.
 pub(super) fn rows(text: &str) -> Result<Vec<(usize, Vec<String>)>, String> {
     let mut out = Vec::new();
-    for (n, record) in records(text).into_iter().enumerate() {
-        if record.trim().is_empty() {
+    for (n, (_, record)) in csv_scan::Records::new(text.as_bytes(), 1).enumerate() {
+        if record.trim_ascii().is_empty() {
             continue;
         }
-        let cells = csv_scan::split_line(record.as_bytes(), b',')
-            .ok_or_else(|| format!("row {}: a quote is not closed", n + 1))?;
+        let cells =
+            csv_scan::split_line(record, b',').ok_or_else(|| format!("row {}: a quote is not closed", n + 1))?;
         out.push((n + 1, cells.into_iter().map(|c| c.text.into_owned()).collect()));
     }
     Ok(out)
-}
-
-/// `text` cut at each line end outside quotes.
-fn records(text: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let (mut start, mut quoted) = (0, false);
-    for (i, b) in text.bytes().enumerate() {
-        match b {
-            b'"' => quoted = !quoted,
-            b'\n' if !quoted => {
-                out.push(text[start..i].trim_end_matches('\r'));
-                start = i + 1;
-            }
-            _ => {}
-        }
-    }
-    out.push(&text[start..]);
-    out
 }
 
 /// A spreadsheet's yes or no. Blank is no.

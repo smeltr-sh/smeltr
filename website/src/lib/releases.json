@@ -366,6 +366,10 @@
           {
             "text": "On the Map, Escape in an open dialog closes only the dialog.",
             "prs": [1060]
+          },
+          {
+            "text": "A CSV lookup table's cell can hold a line break inside quotes. Before, the file was refused as malformed.",
+            "prs": []
           }
         ]
       },

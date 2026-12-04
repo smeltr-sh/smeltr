@@ -358,7 +358,7 @@ impl RowTable {
         {
             return RowTable::open(headers, Some(file), index, match_kind, key);
         }
-        let lines = csv_rows(shown, &file[rest..], delimiter)?;
+        let lines = csv_rows(shown, &file, rest, delimiter)?;
         let mut cells = CellsBuilder::default();
         for (i, fields) in lines.enumerate() {
             let fields = fields?;
@@ -783,46 +783,55 @@ pub(crate) fn check_relative(path: &str) -> Result<(), LookupError> {
 /// be gigabytes.
 pub fn csv_headers(shown: &str, bytes: &[u8], delimiter: u8) -> Result<Vec<String>, LookupError> {
     let (headers, rest) = csv_header(shown, bytes, delimiter)?;
-    for line in csv_rows(shown, &bytes[rest..], delimiter)? {
+    for line in csv_rows(shown, bytes, rest, delimiter)? {
         line?;
     }
     Ok(headers)
 }
 
-/// A lookup file's headers, from its first line that is not blank, and where the rest begins. Only that line is read.
-fn csv_header(shown: &str, bytes: &[u8], delimiter: u8) -> Result<(Vec<String>, usize), LookupError> {
+/// A lookup file's headers, from its first record that is not blank, and where the rest begins: the byte, and the
+/// line it is on. Only that record is read.
+fn csv_header(shown: &str, bytes: &[u8], delimiter: u8) -> Result<(Vec<String>, Rest), LookupError> {
     // A spreadsheet's "CSV UTF-8" export starts with a byte order mark, which is not part of the first column's name.
-    let mut at = if bytes.starts_with(b"\xEF\xBB\xBF") { 3 } else { 0 };
-    while at < bytes.len() {
-        let end = bytes[at..]
-            .iter()
-            .position(|&b| b == b'\n')
-            .map_or(bytes.len(), |n| at + n + 1);
-        let line = std::str::from_utf8(&bytes[at..end])
+    let bom = if bytes.starts_with(b"\xEF\xBB\xBF") { 3 } else { 0 };
+    let mut records = csv_scan::Records::new(&bytes[bom..], 1);
+    while let Some((line, record)) = records.next() {
+        let record = std::str::from_utf8(record)
             .map_err(|e| LookupError(format!("lookup file `{shown}` is not valid UTF-8: {e}")))?;
-        if !line.trim().is_empty() {
-            let fields = csv_scan::split_line(line.as_bytes(), delimiter)
-                .ok_or_else(|| LookupError(format!("lookup file `{shown}` line 1: malformed quoting")))?;
-            return Ok((fields.iter().map(|f| f.text.to_string()).collect(), end));
+        if !record.trim().is_empty() {
+            let fields = csv_scan::split_line(record.as_bytes(), delimiter)
+                .ok_or_else(|| LookupError(format!("lookup file `{shown}` line {line}: malformed quoting")))?;
+            let rest = Rest {
+                at: (bom + records.at).min(bytes.len()),
+                line: records.line,
+            };
+            return Ok((fields.iter().map(|f| f.text.to_string()).collect(), rest));
         }
-        at = end;
     }
     Err(LookupError(format!("lookup file `{shown}` is empty")))
 }
 
-/// A lookup file's lines after its header, `rows`, each split into its fields. Blank lines are skipped.
+/// Where a lookup file's rows begin: the byte, and the line it is on.
+#[derive(Clone, Copy)]
+struct Rest {
+    at: usize,
+    line: usize,
+}
+
+/// A lookup file's records from `rest`, each split into its fields. Blank records are skipped.
 fn csv_rows<'b>(
     shown: &str,
-    rows: &'b [u8],
+    bytes: &'b [u8],
+    rest: Rest,
     delimiter: u8,
 ) -> Result<impl Iterator<Item = Result<Vec<csv_scan::Field<'b>>, LookupError>>, LookupError> {
-    let text =
-        std::str::from_utf8(rows).map_err(|e| LookupError(format!("lookup file `{shown}` is not valid UTF-8: {e}")))?;
+    let rows = &bytes[rest.at..];
+    std::str::from_utf8(rows).map_err(|e| LookupError(format!("lookup file `{shown}` is not valid UTF-8: {e}")))?;
     let shown = shown.to_string();
-    let lines = text.lines().filter(|l| !l.trim().is_empty()).enumerate();
-    Ok(lines.map(move |(n, line)| {
-        csv_scan::split_line(line.as_bytes(), delimiter)
-            .ok_or_else(|| LookupError(format!("lookup file `{shown}` line {}: malformed quoting", n + 2)))
+    let records = csv_scan::Records::new(rows, rest.line).filter(|(_, r)| !r.trim_ascii().is_empty());
+    Ok(records.map(move |(line, record)| {
+        csv_scan::split_line(record, delimiter)
+            .ok_or_else(|| LookupError(format!("lookup file `{shown}` line {line}: malformed quoting")))
     }))
 }
 
@@ -1201,6 +1210,15 @@ mod tests {
             csv_headers("t.csv", b"\xEF\xBB\xBFip,region\n", b',').unwrap(),
             vec!["ip", "region"]
         );
+    }
+
+    /// A quoted cell may hold a line end, and an error names the line its record starts on, blank lines counted.
+    #[test]
+    fn a_quoted_cell_may_hold_a_line_end() {
+        let t = csv("t.csv", b"k,note\r\na,\"line one\r\nline two\"\r\nb,x\r\n").unwrap();
+        assert_eq!(rows_of(&t), vec![vec!["a", "line one\r\nline two"], vec!["b", "x"]]);
+        let err = csv_headers("t.csv", b"k,v\n\n\"a\nb\",1\n\nc,\"open\n", b',').unwrap_err();
+        assert_eq!(err.0, "lookup file `t.csv` line 6: malformed quoting");
     }
 
     #[test]

@@ -255,9 +255,68 @@ fn unescape(raw: &[u8], c: &CsvConfig) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
+/// The records of a CSV document, in order, each without its line end. A line end inside a quoted field is part of
+/// its record.
+pub(crate) struct Records<'t> {
+    text: &'t [u8],
+    /// Where the next record starts.
+    pub(crate) at: usize,
+    /// The line the next record starts on.
+    pub(crate) line: usize,
+}
+
+impl<'t> Records<'t> {
+    /// The records of `text`, whose first line is line `line`.
+    pub(crate) fn new(text: &'t [u8], line: usize) -> Records<'t> {
+        Records { text, at: 0, line }
+    }
+}
+
+impl<'t> Iterator for Records<'t> {
+    /// The line the record starts on, and the record.
+    type Item = (usize, &'t [u8]);
+
+    fn next(&mut self) -> Option<(usize, &'t [u8])> {
+        let text = self.text;
+        if self.at >= text.len() {
+            return None;
+        }
+        let (start, line) = (self.at, self.line);
+        let (mut i, mut quoted) = (start, false);
+        let end = loop {
+            let Some(n) = memchr::memchr2(b'"', b'\n', &text[i..]) else {
+                break text.len();
+            };
+            i += n;
+            if text[i] == b'"' {
+                quoted = !quoted;
+            } else {
+                self.line += 1;
+                if !quoted {
+                    break i;
+                }
+            }
+            i += 1;
+        };
+        self.at = end + 1;
+        let record = &text[start..end];
+        Some((line, record.strip_suffix(b"\r").unwrap_or(record)))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A record ends at a line end outside quotes, starts on the line after the one the record before it ended on, and
+    /// leaves its line end out.
+    #[test]
+    fn a_record_ends_at_a_line_end_outside_quotes() {
+        let records: Vec<_> = Records::new(b"a,\"b\nc\"\r\n\nd\n", 1).collect();
+        assert_eq!(records, vec![(1, &b"a,\"b\nc\""[..]), (3, &b""[..]), (4, &b"d"[..])]);
+        assert_eq!(Records::new(b"", 1).count(), 0);
+        assert_eq!(Records::new(b"x", 7).collect::<Vec<_>>(), vec![(7, &b"x"[..])]);
+    }
 
     fn texts(line: &str, delimiter: u8) -> Vec<String> {
         split_line(line.as_bytes(), delimiter)
