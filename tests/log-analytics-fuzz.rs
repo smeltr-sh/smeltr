@@ -999,13 +999,14 @@ fn live_options() -> Vec<&'static str> {
         .collect()
 }
 
-/// A name no earlier run used.
-fn unique() -> String {
+/// A name no earlier run used. The seed in the name keeps the names of two seeds that start within one tick of the
+/// clock apart.
+fn unique(seed: u64) -> String {
     let n = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    format!("sf{n:x}")
+    format!("sf{n:x}s{seed}")
 }
 
 /// Every `Message` the rule's table holds under a tag starting with `run`, by tag. Asked until each of `tags` is
@@ -1067,7 +1068,7 @@ fn live_log_analytics_fuzz() {
     };
     destination::run(0..LIVE_SEEDS, live_options(), |seed, reached| {
         let mut rng = Rng::seeded(seed);
-        let run = unique();
+        let run = unique(seed);
         let mut stored = String::new();
         let draw = draw(&mut rng, reached, Target::Live(&s), &mut stored);
         let json = bundle(&draw).to_string();

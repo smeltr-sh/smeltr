@@ -39,6 +39,7 @@ use smeltr::memory_bank::MemoryBank;
 use crate::harness::destination::{self, loads};
 use crate::harness::fake::{self, Batches};
 use crate::harness::fuzz::{self, Coverage, Rng};
+use crate::harness::unique;
 use crate::live;
 use crate::store_access::{
     self, ACCESS_OPTIONS, AZURE_SAS, Broken, Compare, Reached, SFTP_HOST_KEY, SFTP_PASSWORD, Store, Target,
@@ -2083,18 +2084,6 @@ fn reading(source: ObjectSource, avro: Option<&smeltr::io::settings::AvroRead>) 
 // -- the live fuzzers -------------------------------------------------------------------------------------------
 
 const LIVE_SEEDS: u64 = 100;
-
-/// A name no earlier run used, fit for a bucket, a queue or a directory: lowercase letters, digits and `-`.
-fn unique(prefix: &str) -> String {
-    // The count keeps apart two names asked for within one tick of a coarse clock.
-    static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    format!("{prefix}-{nanos}-{n}")
-}
 
 /// What a live seed made fresh for its draw: the buckets a queue kind's objects go in, and its queue.
 struct Made {

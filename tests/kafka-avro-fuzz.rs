@@ -1026,16 +1026,22 @@ fn live_event_hubs_avro_fuzz() {
         .iter()
         .copied()
         .filter(|o| !o.starts_with("break.") && !OFFLINE_ONLY.contains(o));
-    destination::run(0..LIVE_SEEDS, options, |n, cov| {
+    // Every seed reads the emulator's two fixed hubs, so the seeds run one at a time.
+    let mut cov = Coverage::new(options);
+    fuzz::run(0..LIVE_SEEDS, |n| {
         let mut rng = Rng::seeded(n);
+        let mut reached = Reached::default();
         seed(
             &mut rng,
-            cov,
+            &mut reached,
             Service::EventHubs(&namespace),
             &url,
             HUBS,
             "smeltr-avro-fuzz",
             None,
-        )
+        )?;
+        reached.credit(&mut cov);
+        Ok(())
     });
+    cov.assert_complete();
 }
