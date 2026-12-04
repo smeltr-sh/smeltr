@@ -1338,6 +1338,7 @@ impl Broker {
     /// for `group`, so an engine in `group` reads from there to the topic's end.
     fn tail(&self, topic: &str, group: &str, rows: u64, records: Records) -> u64 {
         use rdkafka::consumer::{CommitMode, Consumer};
+        use rdkafka::types::RDKafkaErrorCode::{CoordinatorLoadInProgress, CoordinatorNotAvailable, NotCoordinator};
         let holds = self.holds(topic);
         if holds < rows {
             self.seed(topic, holds..rows, records);
@@ -1360,8 +1361,22 @@ impl Broker {
                 .add_partition_offset(topic, p as i32, rdkafka::Offset::Offset(offset))
                 .expect("a partition of the topic");
         }
-        consumer
-            .commit(&starts, CommitMode::Sync)
+        // A group's coordinator may still be moving or loading just after the brokers start, and Kafka marks the
+        // errors this gives as retriable: the commit is tried again until the deadline.
+        let committed = || match consumer.commit(&starts, CommitMode::Sync) {
+            Ok(()) => Some(Ok(())),
+            Err(e)
+                if matches!(
+                    e.rdkafka_error_code(),
+                    Some(NotCoordinator | CoordinatorLoadInProgress | CoordinatorNotAvailable)
+                ) =>
+            {
+                None
+            }
+            Err(e) => Some(Err(e)),
+        };
+        crate::harness::wait_for(&format!("{group}'s offsets in {topic} committed"), PATIENCE, committed)
+            .unwrap_or_else(|why| panic!("{why}"))
             .unwrap_or_else(|e| panic!("{group}: its offsets in {topic} could not be committed: {e}"));
         first
     }
