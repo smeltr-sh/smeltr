@@ -377,7 +377,7 @@
           },
           {
             "text": "A CSV lookup table's cell can hold a line break inside quotes. Before, the file was refused as malformed.",
-            "prs": []
+            "prs": [1239]
           }
         ]
       },
