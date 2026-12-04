@@ -310,6 +310,7 @@ mod tests {
             documents: 1_000,
             seconds: 2.0,
             delivered: 3_000,
+            compression: None,
         }
     }
 
