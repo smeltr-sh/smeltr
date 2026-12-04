@@ -339,6 +339,7 @@ impl Session {
             rows: std::mem::replace(&mut self.reported, self.batches.iter().map(|b| b.rows.len()).collect()),
             sql: self.sql_reported,
             avro: self.avro_reported,
+            once: self.reported_once,
         });
         self.reported_once = true;
         self.sql_reported = true;
@@ -352,6 +353,7 @@ impl Session {
             self.reported = before.rows;
             self.sql_reported = before.sql;
             self.avro_reported = before.avro;
+            self.reported_once = before.once;
         }
     }
 
@@ -383,13 +385,15 @@ impl Session {
     }
 }
 
-/// What a session's progress reports have carried: how many rows of each of its batches, and whether its SQL run and
-/// Avro fields as they stand.
+/// What a session's progress reports have carried: how many rows of each of its batches; whether its SQL run and its
+/// Avro fields were carried as they now stand; and whether a report had gone before the last.
 #[derive(Debug)]
 struct Carried {
     rows: Vec<usize>,
     sql: bool,
     avro: bool,
+    /// Whether a progress report had gone before the last one.
+    once: bool,
 }
 
 /// One admission of a capture session: the invitation it was admitted for, and which admission of that id it is. A
