@@ -82,7 +82,12 @@ pub(crate) fn run(default: Range<u64>, mut check: impl FnMut(u64) -> Result<(), 
 /// Runs `check` on each of `seeds(default)` as [`run`] does, but on every hardware thread at once, so the seeds must
 /// share nothing. Returns what each seed answered, in seed order, once every seed has passed.
 pub(crate) fn run_parallel<T: Send>(default: Range<u64>, check: impl Fn(u64) -> Result<T, String> + Sync) -> Vec<T> {
-    let seeds = seeds(default);
+    parallel(seeds(default), check)
+}
+
+/// Runs `check` on exactly `seeds`, as [`run_parallel`] does, whatever `SMELTR_FUZZ_SEED` and `SMELTR_FUZZ_SEEDS` ask
+/// for.
+fn parallel<T: Send>(seeds: Range<u64>, check: impl Fn(u64) -> Result<T, String> + Sync) -> Vec<T> {
     let total = seeds.end - seeds.start;
     let threads = std::thread::available_parallelism().map_or(1, usize::from);
     let next = std::sync::atomic::AtomicU64::new(seeds.start);
@@ -186,7 +191,7 @@ mod tests {
     #[test]
     fn a_parallel_run_answers_what_each_seed_answered_in_seed_order() {
         assert_eq!(
-            run_parallel(0..20, |seed| Ok(seed * 2)),
+            parallel(0..20, |seed| Ok(seed * 2)),
             (0..20).map(|s| s * 2).collect::<Vec<_>>()
         );
     }
@@ -197,13 +202,13 @@ mod tests {
         // The barrier opens only once every seed waits on it at the same time, so this passes only if the seeds run at
         // once (otherwise it hangs).
         let together = std::sync::Barrier::new(threads);
-        run_parallel(0..threads as u64, |_| Ok(together.wait()));
+        parallel(0..threads as u64, |_| Ok(together.wait()));
     }
 
     #[test]
     fn a_parallel_run_fails_naming_every_seed_that_failed_or_panicked() {
         let run = catch_unwind(|| {
-            run_parallel(0..6, |seed| match seed {
+            parallel(0..6, |seed| match seed {
                 1 | 3 => Err("wrong".to_string()),
                 4 => panic!("broke"),
                 _ => Ok(()),
