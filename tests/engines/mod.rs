@@ -2309,7 +2309,7 @@ fn published_dir(w: &Workload, transport: Transport, engine: Engine) -> PathBuf 
 }
 
 /// What a row cost, between the end of its warm-up and its last record.
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug, Default, serde::Serialize)]
 struct Timed {
     /// Input records a second.
     #[serde(rename = "records_per_sec")]
@@ -3839,14 +3839,9 @@ mod tests {
         let s3 = (&WORKLOADS[0], *TRANSPORTS.iter().find(|t| t.from == In::S3Sqs).unwrap());
         let unsteady = Timed {
             rows_per_sec: 10_000.0,
-            cpu: 0.0,
-            peak: 0,
-            broker: 0.0,
-            harness: 0.0,
             documents: 300_000,
             seconds: 30.0,
-            warmed: false,
-            delivered: 0,
+            ..Default::default()
         };
         let warm = (10_000.0 * MOST_WARM_SECS as f64 / (FINITE - 1) as f64) as u64;
         assert_eq!(again(&unsteady, one, 300_000), Some(warm));
