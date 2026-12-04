@@ -850,12 +850,14 @@ const SHORT_SECS: f64 = 20.0;
 
 /// How many records a run times again when its `timed` was under `SHORT_SECS`: `TIMED_SECS` of its own speed, when
 /// that is more than the `rows` it had, and otherwise `AGAIN_GROWS` times `rows`. A run whose input ran short before
-/// its engine's speed was steady runs again on `AGAIN_UNSTEADY` times `rows` instead, however long it was timed, which
-/// leaves its warm-up more records.
+/// its engine's speed was steady runs again instead of on 30 seconds of its speed, however long it was timed: on as
+/// many records as its speed gives a warm-up of `MOST_WARM_SECS`, and no fewer than `AGAIN_UNSTEADY` times `rows`.
 fn again(timed: &Timed, case: Case, rows: u64) -> Option<u64> {
     let speed = (timed.rows_per_sec * TIMED_SECS) as u64;
     let more = if !timed.warmed {
-        rows.saturating_mul(AGAIN_UNSTEADY)
+        // A finite input holds `FINITE - 1` times the rows a run times, for the warm-up.
+        let warm = timed.rows_per_sec * MOST_WARM_SECS as f64 / (FINITE - 1) as f64;
+        (warm as u64).max(rows.saturating_mul(AGAIN_UNSTEADY))
     } else if timed.seconds < SHORT_SECS {
         if speed > rows {
             speed
@@ -891,16 +893,22 @@ fn adds(transport: Transport, rows: u64, holds: u64, grows: f64) -> f64 {
 /// compile their hot paths as they run.
 const WARM_SECS: u64 = 20;
 
-/// After `WARM_SECS`, an engine warms on until a `STEADY_SECS` window delivers within `STEADY_WITHIN` of the window
-/// before it, or for `MOST_WARM_SECS` in all: a JVM engine on few cores compiles while it competes for them, and is
-/// still speeding up long after `WARM_SECS`.
+/// After `WARM_SECS`, an engine warms on until its last `STEADY_WINDOWS` windows of `STEADY_SECS` each deliver within
+/// `STEADY_WITHIN` of the first of them, or for `MOST_WARM_SECS` in all: a JVM engine on few cores compiles while it
+/// competes for them, and is still speeding up long after `WARM_SECS`. Two windows alone agree on a plateau the
+/// engine later leaves: Logstash on 2 threads delivered 7.9k and 8.0k records/s, then 15k.
 const STEADY_SECS: f64 = 5.0;
+const STEADY_WINDOWS: usize = 3;
 const STEADY_WITHIN: f64 = 0.05;
 const MOST_WARM_SECS: u64 = 120;
 
-/// Whether the second of two speeds, each of one `STEADY_SECS` window, is within `STEADY_WITHIN` of the first.
-fn steady(before: f64, now: f64) -> bool {
-    before > 0.0 && (now - before).abs() <= STEADY_WITHIN * before
+/// Whether the last `STEADY_WINDOWS` of `speeds`, each the speed of one `STEADY_SECS` window, are all within
+/// `STEADY_WITHIN` of the first of them.
+fn steady(speeds: &[f64]) -> bool {
+    let Some(last) = speeds.len().checked_sub(STEADY_WINDOWS).map(|from| &speeds[from..]) else {
+        return false;
+    };
+    last[0] > 0.0 && last.iter().all(|s| (s - last[0]).abs() <= STEADY_WITHIN * last[0])
 }
 
 /// The zstd level of every Kafka producer: the seeded input, the ceiling and each engine's Kafka destination. 3 is the
@@ -2486,10 +2494,7 @@ fn time(
     let left = || count() + window < most;
     let mut speeds: Vec<f64> = Vec::new();
     let warmed = loop {
-        if let [.., before, now] = speeds[..]
-            && began.elapsed() >= Duration::from_secs(WARM_SECS)
-            && steady(before, now)
-        {
+        if began.elapsed() >= Duration::from_secs(WARM_SECS) && steady(&speeds) {
             break true;
         }
         if began.elapsed() >= Duration::from_secs(MOST_WARM_SECS) {
@@ -3809,17 +3814,19 @@ mod tests {
         assert_eq!(rows_for(&timed, (one.0, s3), Engine::Smeltr, 2), rows());
     }
 
-    /// Two speeds are steady when the second is within `STEADY_WITHIN` of the first, and a speed of zero is never steady.
+    /// Speeds are steady when each of the last `STEADY_WINDOWS` is within `STEADY_WITHIN` of the first of them; fewer
+    /// speeds than that, or a first speed of zero, are never steady.
     #[test]
-    fn an_engine_is_warm_once_two_windows_in_a_row_deliver_within_steady_within() {
-        assert!(steady(10_000.0, 10_400.0));
-        assert!(steady(10_000.0, 9_600.0));
-        assert!(!steady(10_000.0, 11_000.0));
-        assert!(!steady(0.0, 0.0));
+    fn an_engine_is_warm_once_its_last_windows_deliver_within_steady_within_of_the_first() {
+        assert!(steady(&[5_000.0, 10_000.0, 10_400.0, 9_600.0]));
+        assert!(!steady(&[10_000.0, 10_400.0]));
+        assert!(!steady(&[7_900.0, 8_000.0, 9_000.0]));
+        assert!(!steady(&[0.0, 0.0, 0.0]));
     }
 
-    /// A run whose input ran short before its engine's speed was steady runs again on `AGAIN_UNSTEADY` times its
-    /// records, however long it was timed; one reading from S3 is not given more records than the bucket holds.
+    /// A run whose input ran short before its engine's speed was steady runs again, however long it was timed, on
+    /// enough records to warm for `MOST_WARM_SECS` at the speed it timed, and on at least `AGAIN_UNSTEADY` times its
+    /// records; one reading from S3 is not given more records than the bucket holds.
     #[test]
     fn a_run_whose_input_ran_short_while_it_warmed_runs_again_on_more() {
         let one = (&WORKLOADS[0], TRANSPORTS[0]);
@@ -3835,7 +3842,9 @@ mod tests {
             warmed: false,
             delivered: 0,
         };
-        assert_eq!(again(&unsteady, one, 300_000), Some(300_000 * AGAIN_UNSTEADY));
+        let warm = (10_000.0 * MOST_WARM_SECS as f64 / (FINITE - 1) as f64) as u64;
+        assert_eq!(again(&unsteady, one, 300_000), Some(warm));
+        assert_eq!(again(&unsteady, one, warm), Some(warm * AGAIN_UNSTEADY));
         assert_eq!(again(&unsteady, s3, rows()), None);
         assert_eq!(
             again(
