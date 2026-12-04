@@ -104,7 +104,6 @@ fn writing(config: ObjectsDestinationConfig, record: Option<&DataType>) -> Box<d
     let metrics = smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "live");
     let records = record.map(|r| smeltr::io::settings::Records::from([(smeltr::io::RecordOf::Route(0), r.clone())]));
     let destination = DestinationConfig {
-        buffer_bytes: 4 * 1024 * 1024,
         stall_after: Duration::from_secs(60),
         ..crate::harness::destination(DestinationKind::Objects(config))
     };

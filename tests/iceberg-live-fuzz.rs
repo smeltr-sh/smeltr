@@ -534,17 +534,21 @@ fn run(catalog: &str, s3: &str, seed: u64, case: &Case) -> Seen {
     let build = |config: &IcebergDestinationConfig, columns: &[(&str, &str)]| {
         let plan = plan(columns);
         let records = smeltr::io::settings::Records::from([(smeltr::io::RecordOf::Route(0), harness::record(&plan))]);
-        let d = smeltr::io::build_destination(
-            &smeltr::io::settings::DestinationConfig {
-                buffer_bytes: case.buffer_bytes,
-                ..crate::harness::destination(DestinationKind::Iceberg(config.clone()))
-            },
-            metrics.clone(),
-            &secrets,
-            Some(&records),
+        let build = |buffer_bytes| {
+            smeltr::io::build_destination(
+                &smeltr::io::settings::DestinationConfig {
+                    buffer_bytes,
+                    ..crate::harness::destination(DestinationKind::Iceberg(config.clone()))
+                },
+                metrics.clone(),
+                &secrets,
+                Some(&records),
+            )
+        };
+        (
+            harness::destination::built_to_fit(build, case.buffer_bytes).expect("built"),
+            plan,
         )
-        .expect("built");
-        (d, plan)
     };
 
     let mut sent: BTreeMap<i64, BTreeMap<String, Val>> = BTreeMap::new();

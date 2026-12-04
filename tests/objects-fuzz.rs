@@ -1345,12 +1345,19 @@ fn live_fuzz(
         let config = check_save(&draw, &json, reached).map_err(|e| format!("{e}\n{json}"))?;
         // A live draw is never broken, so a `None` can only mean its buffer was refused for its codecs.
         let Some(config) = config else {
+            reached.keep_only(&["bufferBytes.refused"]);
             return Ok(());
         };
         let c = objects(&config);
         let (secrets, _) = held(&draw.destination);
         let metrics = smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "fuzz");
         let parquet = c.format.writes_columns();
+        // The draw's save checked its buffer against the draw's record, and this writes `records`: a buffer under
+        // what their codecs take is refused here too, as the offline fuzzer checks.
+        if (smeltr::io::objects::codec_bytes(c, parquet.then_some(&records))?.check(config.buffer_bytes)).is_err() {
+            reached.keep_only(&[]);
+            return Ok(());
+        }
         let mut d = smeltr::io::build_destination(&config, metrics, &secrets, parquet.then_some(&records))
             .map_err(|e| format!("does not build: {e:?}\n{json}"))?;
         let sent = batches_for(&mut rng, reached, c, Some(&plan));
