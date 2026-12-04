@@ -345,6 +345,10 @@
           {
             "text": "An Object, SFTP, Iceberg or Delta destination that fails while its store does not answer waits at most `stallAfterSecs` to abandon its unfinished uploads, then at most `stallAfterSecs` to delete its files. Before, it waited `stallAfterSecs` for each upload and each file, one after another. That held the destination, and a stop or redeploy, for `stallAfterSecs` times the number of uploads and files.",
             "prs": [1203]
+          },
+          {
+            "text": "A worker decoding records holds less memory between batches. Decoding a 4,000-log OTLP JSON export, it held 33.7% less between batches and 15.1% less at its peak.",
+            "prs": [1219]
           }
         ]
       },
