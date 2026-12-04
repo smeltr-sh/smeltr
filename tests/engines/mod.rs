@@ -838,6 +838,19 @@ fn again(timed: &Timed, case: Case, rows: u64) -> Option<u64> {
     (timed.seconds < SHORT_SECS && more > rows).then_some(more)
 }
 
+/// The multiple of its `rows` of records that a run over `transport` adds to the brokers' logs, counting its output as
+/// `grows` times its records' bytes. A run from Kafka seeds `FINITE` times its rows in a topic of its own, unless it
+/// reads the corpus's shared topic, and delivers output for every record it reads. A run from elsewhere delivers
+/// output for its warm-up, as many records as its rows' speed gives in `WARM_SECS`, and for its rows.
+fn adds(transport: Transport, rows: u64, grows: f64) -> f64 {
+    let (seeded, taken) = match transport.from {
+        In::Kafka if rows == self::rows() => (0.0, FINITE as f64),
+        In::Kafka => (FINITE as f64, FINITE as f64),
+        _ => (0.0, 1.0 + WARM_SECS as f64 / TIMED_SECS),
+    };
+    seeded + if transport.to == Out::Kafka { taken * grows } else { 0.0 }
+}
+
 /// Each engine warms for this long and for a tenth of its rows, whichever is longer: the JVM engines compile their
 /// hot paths as they run.
 const WARM_SECS: u64 = 20;
@@ -1227,11 +1240,10 @@ impl Broker {
         }
     }
 
-    /// Panics, naming `run`, unless the topics of its records fit the brokers' in-memory logs. Its input is `FINITE`
-    /// times `rows` of `records` when it `seeds` a topic of its own; a run that reads the corpus's shared topic adds
-    /// none. Each record takes as much of the logs as one of the shared topic's does, and its output takes `grows`
-    /// times what its input does. A broker whose log is full stops, and every run after it fails.
-    fn fits(&self, run: &str, records: Records, rows: u64, grows: f64, seeds: bool) {
+    /// Panics, naming `run`, unless its topics fit the brokers' in-memory logs: `adds` times its `rows` of `records`,
+    /// each taking as much of the logs as a record of the corpus's shared topic does. A broker whose log is full stops,
+    /// and every run after it fails.
+    fn fits(&self, run: &str, records: Records, rows: u64, adds: f64) {
         let log = "/var/lib/kafka/data";
         let shared = Corpus::Input(self::rows()).topic(records);
         let held: u64 = (self.containers.iter())
@@ -1242,8 +1254,7 @@ impl Broker {
             })
             .sum();
         let per_record = (held * 1024) as f64 / (FINITE * self::rows()) as f64;
-        let input = if seeds { FINITE as f64 } else { 0.0 };
-        let need = (rows as f64 * per_record * (input + grows)) as u64;
+        let need = (rows as f64 * per_record * adds) as u64;
         // Partitions spread evenly, so the busiest broker holds the partition count divided by the brokers, rounded up.
         let (parts, count) = (partitions() as u64, self.containers.len() as u64);
         let busiest = need / parts * parts.div_ceil(count);
@@ -2634,9 +2645,9 @@ fn speed() {
                     let mut rows = rows_for(&timed, (w, t), e, n);
                     let result = loop {
                         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            if let (Some(broker), true) = (&services.broker, t.from == In::Kafka) {
+                            if let (Some(broker), true) = (&services.broker, t.kafka()) {
                                 let grown = grows.iter().find(|g| same(g.0, (w, t))).map_or(1.0, |g| g.1);
-                                broker.fits(&run, w.records, rows, grown, rows != self::rows());
+                                broker.fits(&run, w.records, rows, adds(t, rows, grown));
                             }
                             time(e, (w, t), &run, &on(n), &rest, &services, rows)
                         }))
@@ -3701,6 +3712,20 @@ mod tests {
         assert_eq!(again(&ran(fast, 2.0), s3, rows()), None);
     }
 
+    /// A run from Kafka adds its seeded topic, unless it reads the shared one, and output for every record it reads; a
+    /// run from elsewhere adds output for its warm-up and its rows; a run to elsewhere adds no output.
+    #[test]
+    fn a_run_adds_its_seeded_input_and_its_kafka_output_to_the_brokers() {
+        let over = |from, to| Transport { from, to };
+        let (few, finite, warmed) = (1_000, FINITE as f64, 1.0 + WARM_SECS as f64 / TIMED_SECS);
+        assert_eq!(adds(over(In::Kafka, Out::Kafka), few, 0.5), finite + finite * 0.5);
+        assert_eq!(adds(over(In::Kafka, Out::Kafka), rows(), 0.5), finite * 0.5);
+        assert_eq!(adds(over(In::Kafka, Out::Http), few, 0.5), finite);
+        assert_eq!(adds(over(In::Kafka, Out::Http), rows(), 0.5), 0.0);
+        assert_eq!(adds(over(In::Http, Out::Kafka), few, 0.5), warmed * 0.5);
+        assert_eq!(adds(over(In::Http, Out::Http), few, 0.5), 0.0);
+    }
+
     /// A host's cores are groups of hyperthreads, as each CPU's siblings list names them, and only CPUs that are online
     /// count.
     #[test]
@@ -3794,9 +3819,9 @@ mod tests {
         let shared = Corpus::Input(rows()).topic(records);
         broker.create(&shared);
         broker.seed(&shared, FINITE * rows(), records);
-        broker.fits("es-test-fits-small", records, 1_000, 1.5, true);
+        broker.fits("es-test-fits-small", records, 1_000, 3.0);
         let overflow = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            broker.fits("es-test-fits-huge", records, u64::MAX / 4, 1.5, true)
+            broker.fits("es-test-fits-huge", records, u64::MAX / 4, 3.0)
         }))
         .expect_err("no log holds that many records");
         let why = panic_message(&overflow);
