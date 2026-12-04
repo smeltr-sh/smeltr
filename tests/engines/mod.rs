@@ -830,14 +830,33 @@ fn sized(case: Case, rows: u64) -> u64 {
     }
 }
 
+/// The last run's `result`, which fails naming `run` if it timed no records, since no speed can be read from it.
+fn counted(run: &str, result: Result<Timed, String>) -> Result<Timed, String> {
+    result.and_then(|r| match r.documents {
+        0 => Err(format!(
+            "{run} timed no records: the engine delivered them all while it warmed, so no speed can be read from it"
+        )),
+        _ => Ok(r),
+    })
+}
+
+/// The multiple of its records that a run which timed none runs again on.
+const AGAIN_UNTIMED: u64 = 10;
+
 /// The fewest seconds a run may be timed for. A shorter one was sized from a speed that did not foretell its own: a
 /// case's first run, or a run that sped up by more than its cores scale.
 const SHORT_SECS: f64 = 20.0;
 
 /// How many records a run times again when its `timed` was under `SHORT_SECS`: `TIMED_SECS` of its own speed, when
-/// that is more than the `rows` it timed.
+/// that is more than the `rows` it timed. A run that timed no records, because its engine delivered them all while it
+/// warmed, has no speed to go on: it runs again on `AGAIN_UNTIMED` times its records.
 fn again(timed: &Timed, case: Case, rows: u64) -> Option<u64> {
-    let more = sized(case, (timed.rows_per_sec * TIMED_SECS) as u64);
+    let more = if timed.documents == 0 {
+        rows.saturating_mul(AGAIN_UNTIMED)
+    } else {
+        (timed.rows_per_sec * TIMED_SECS) as u64
+    };
+    let more = sized(case, more);
     (timed.seconds < SHORT_SECS && more > rows).then_some(more)
 }
 
@@ -2721,7 +2740,7 @@ fn speed() {
                                 );
                                 rows = more;
                             }
-                            None => break result,
+                            None => break counted(&run, result),
                         }
                     };
                     match &result {
@@ -3756,7 +3775,7 @@ mod tests {
             peak: 0,
             broker: 0.0,
             harness: 0.0,
-            documents: 0,
+            documents: (speed * seconds) as u64,
             seconds,
             delivered: 0,
         };
@@ -3766,6 +3785,16 @@ mod tests {
             Some((fast * TIMED_SECS) as u64)
         );
         assert_eq!(again(&ran(fast, SHORT_SECS), one, FIRST_ROWS), None);
+        // A run whose engine delivered every record while it warmed timed none, and runs again on more records.
+        let untimed = Timed {
+            documents: 0,
+            ..ran(0.0, 0.1)
+        };
+        assert_eq!(again(&untimed, one, FIRST_ROWS), Some(FIRST_ROWS * AGAIN_UNTIMED));
+        assert_eq!(again(&untimed, s3, rows()), None);
+        let why = counted("es-test-untimed", Ok(untimed)).expect_err("a run that timed no records fails");
+        assert!(why.starts_with("es-test-untimed timed no records"), "{why}");
+        assert!(counted("es-test-timed", Ok(ran(fast, 2.0))).is_ok());
         assert_eq!(again(&ran(fast, 2.0), s3, rows()), None);
     }
 
