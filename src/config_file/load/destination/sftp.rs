@@ -63,15 +63,11 @@ impl DestinationSpec for SftpDestinationDto {
         None
     }
 
-    fn states_buffer(&self) -> bool {
-        self.objects.buffer_bytes.is_some()
-    }
-
     fn stall_after(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.objects.stall_after_secs.0)
     }
 
     fn buffer_bytes(&self) -> usize {
-        self.objects.buffer_bytes.map_or(BufferBytes::OBJECT_DEFAULT, |b| b.0)
+        crate::io::settings::FILE_BUFFER_BYTES
     }
 }

@@ -32,8 +32,6 @@ export function objectModified(d: ObjectDestination): boolean {
     (isCloud(d) && d.storageClass !== undefined) ||
     (d.inFlight ?? LIMITS.inFlight.default) !== LIMITS.inFlight.default ||
     byteCount(d.maxObjectBytes, LIMITS.maxObjectBytes.default) !== LIMITS.maxObjectBytes.default ||
-    byteCount(d.bufferBytes, LIMITS.objectBufferBytes.default) !==
-      LIMITS.objectBufferBytes.default ||
     (d.stallAfterSecs ?? LIMITS.stallAfterSecs.default) !== LIMITS.stallAfterSecs.default ||
     (d.fileIntervalSecs ?? LIMITS.fileIntervalSecs.default) !== LIMITS.fileIntervalSecs.default
   );

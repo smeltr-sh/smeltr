@@ -26,7 +26,8 @@ mod memory;
 mod slot;
 // What the sizing guide states of how a deployment is sized (`website/src/lib/worker-sizing.json`).
 pub use memory::{
-    BASELINE_BYTES, COLUMNAR_BYTES_PER_THREAD, LEAST_BATCH_BYTES, LEAST_COLUMNAR_BYTES, SENDER_BYTES, sender_bytes,
+    BASELINE_BYTES, COLUMNAR_BYTES_PER_THREAD, FETCH_BYTES_PER_THREAD, LEAST_BATCH_BYTES, LEAST_COLUMNAR_BYTES,
+    SENDER_BYTES, sender_bytes,
 };
 pub mod deploy;
 pub mod enroll;
@@ -593,7 +594,6 @@ pub(crate) mod tests {
                     tls: Default::default(),
                     start: Default::default(),
                     stop: None,
-                    fetch_bytes: Default::default(),
                     encoding: Default::default(),
                     props: Default::default(),
                 }),

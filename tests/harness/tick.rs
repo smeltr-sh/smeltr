@@ -124,7 +124,7 @@ pub fn queue_bytes(registry: &smeltr::metrics::Metrics) -> usize {
 
 /// The stall a [`Target::new`] egress thread reports after.
 pub const STALL_AFTER: Duration = Duration::from_secs(5);
-/// The queue a [`Target::new`] egress thread holds: what a destination's `bufferBytes` would state.
+/// The queue a [`Target::new`] egress thread holds: a destination's egress queue budget.
 pub const QUEUE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Everything a deployment knows before it starts a source: the topology and the destinations it delivers to. Kept

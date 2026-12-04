@@ -51,11 +51,10 @@
     ACKS,
     STORAGE_CLASSES,
     SFTP_MIN_STALL_AFTER,
-    BUFFER_HELP,
   } from './api';
   import { numberOrUnset } from './page';
   import BytesInput from './BytesInput.svelte';
-  import { byteCount, exactBytes } from './bytes';
+  import { exactBytes } from './bytes';
   import {
     httpModified,
     isCloud,
@@ -99,8 +98,7 @@
       d.compressionLevel !== undefined ||
       (d.acks ?? 'all') !== 'all' ||
       d.idempotent === true ||
-      (d.stallAfterSecs ?? LIMITS.stallAfterSecs.default) !== LIMITS.stallAfterSecs.default ||
-      byteCount(d.bufferBytes, LIMITS.bufferBytes.default) !== LIMITS.bufferBytes.default
+      (d.stallAfterSecs ?? LIMITS.stallAfterSecs.default) !== LIMITS.stallAfterSecs.default
     );
   }
 
@@ -110,8 +108,7 @@
       accessModified('eventHubs', d) ||
       (d.compression ?? 'none') !== 'none' ||
       d.compressionLevel !== undefined ||
-      (d.stallAfterSecs ?? LIMITS.stallAfterSecs.default) !== LIMITS.stallAfterSecs.default ||
-      byteCount(d.bufferBytes, LIMITS.bufferBytes.default) !== LIMITS.bufferBytes.default
+      (d.stallAfterSecs ?? LIMITS.stallAfterSecs.default) !== LIMITS.stallAfterSecs.default
     );
   }
 
@@ -270,19 +267,6 @@
           }}
         />
       </Field>
-      <Field optional field="bufferBytes" label="buffer">
-        {#snippet help()}
-          {BUFFER_HELP}
-        {/snippet}
-        <BytesInput
-          value={destination.bufferBytes}
-          fallback={LIMITS.bufferBytes.default}
-          auto
-          onchange={(n) => {
-            if (destination.type === 'kafka') destination.bufferBytes = n;
-          }}
-        />
-      </Field>
       <KafkaPropsEditor value={destination} {secrets} {kafka} hasTls={tlsSet(destination)} />
     </Advanced>
   {:else if destination.type === 'eventHubs'}
@@ -347,19 +331,6 @@
           oninput={(e) => {
             if (destination.type === 'eventHubs')
               destination.stallAfterSecs = numberOrUnset(e.currentTarget);
-          }}
-        />
-      </Field>
-      <Field optional field="bufferBytes" label="buffer">
-        {#snippet help()}
-          {BUFFER_HELP}
-        {/snippet}
-        <BytesInput
-          value={destination.bufferBytes}
-          fallback={LIMITS.bufferBytes.default}
-          auto
-          onchange={(n) => {
-            if (destination.type === 'eventHubs') destination.bufferBytes = n;
           }}
         />
       </Field>
@@ -955,17 +926,6 @@
           value={o.maxObjectBytes}
           fallback={LIMITS.maxObjectBytes.default}
           onchange={(n) => (o.maxObjectBytes = n)}
-        />
-      </Field>
-      <Field optional field="bufferBytes" label="buffer">
-        {#snippet help()}
-          {BUFFER_HELP}
-        {/snippet}
-        <BytesInput
-          value={o.bufferBytes}
-          fallback={LIMITS.objectBufferBytes.default}
-          auto
-          onchange={(n) => (o.bufferBytes = n)}
         />
       </Field>
       <Field optional field="stallAfterSecs" label="stall after (seconds)">
