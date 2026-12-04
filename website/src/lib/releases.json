@@ -230,6 +230,10 @@
         "title": "Run a fleet",
         "items": [
           {
+            "text": "One client signing in under many invented usernames no longer stops everyone else from signing in, `admin` included. Before, once 4,096 different usernames had been tried within a minute, every username not among them was refused. A username that has used its 5 attempts now gets one back every 12 seconds. Before, it waited for its oldest attempt to be a minute old.",
+            "prs": [0]
+          },
+          {
             "text": "When the leader cannot read or write its accounts while signing someone in, it logs the failure under the class `accounts`, with its other sign-in lines. Before, it logged it under `enrollment`.",
             "prs": [1118]
           },
