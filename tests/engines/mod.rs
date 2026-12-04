@@ -487,7 +487,7 @@ const WORKLOADS: &[Workload] = &[
         normal: |doc| doc,
         forwards: true,
         // And each source delivering to the sink, each protocol of its own records to itself, and each store of lines.
-        over: |t| !matches!(t.to, Out::Elasticsearch | Out::SplunkHec | Out::LogAnalytics),
+        over: |t| !matches!(t.to, Out::Elasticsearch | Out::LogAnalytics),
     },
     Workload {
         name: "json",
@@ -503,19 +503,6 @@ const WORKLOADS: &[Workload] = &[
         forwards: false,
         // Elasticsearch, a document each record, taken from the sender.
         over: |t| t.to == Out::Elasticsearch,
-    },
-    Workload {
-        name: "json_event",
-        records: APP_LOG,
-        lookups: Vec::new,
-        tables: Vec::new,
-        // Smeltr's Splunk HEC destination sends `_raw` as the event, so the step parses the record into `_raw`.
-        steps: || json!([{"id": "parse", "type": "code", "body": "_raw: {...} = json(_raw);"}]),
-        documents: |_| 1,
-        normal: |doc| doc,
-        forwards: false,
-        // Splunk HEC, each record parsed and sent whole as the event, as Vector sends it.
-        over: |t| t.to == Out::SplunkHec,
     },
     Workload {
         name: "json_timed",
@@ -1897,7 +1884,7 @@ mod vector {
                        "mode": "bulk", "bulk": {"index": "bench", "action": "create"},
                        "healthcheck": {"enabled": false}}),
                 Out::SplunkHec => json!({"type": "splunk_hec_logs", "endpoint": url, "default_token": RECEIVER_TOKEN,
-                       "index": "main", "encoding": {"codec": "json"}, "healthcheck": {"enabled": false}}),
+                       "index": "main", "encoding": {"codec": encoding}, "healthcheck": {"enabled": false}}),
                 Out::Prometheus => json!({"type": "prometheus_remote_write", "endpoint": format!("{url}/api/v1/write"),
                        "healthcheck": {"enabled": false}}),
                 Out::Otlp => {
