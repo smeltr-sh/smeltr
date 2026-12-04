@@ -189,6 +189,11 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_parallel_run_runs_the_seeds_the_environment_asks_for() {
+        assert_eq!(run_parallel(0..5, Ok), seeds(0..5).collect::<Vec<_>>());
+    }
+
+    #[test]
     fn a_parallel_run_answers_what_each_seed_answered_in_seed_order() {
         assert_eq!(
             parallel(0..20, |seed| Ok(seed * 2)),
