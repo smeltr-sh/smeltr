@@ -67,6 +67,8 @@ struct Inliner {
     arrow_written: HashSet<String>,
     /// Calls inlined so far, bounded by `MAX_INLINED_CALLS`.
     inlined: usize,
+    /// How deep in the tree being made the inliner is, bounded by `parse::MAX_DEPTH`.
+    depth: u32,
 }
 
 /// The prefixes this pass mints temporaries under. A bare `__` cannot be reserved: `__destination.topic` is a user-set control
@@ -280,6 +282,7 @@ pub(crate) fn expand(stmts: &[Stmt]) -> Result<Vec<Stmt>, InlineError> {
         next_arrow: 0,
         arrow_written: HashSet::new(),
         inlined: 0,
+        depth: 0,
     };
     inliner.block(stmts)
 }
@@ -631,7 +634,26 @@ impl Inliner {
         expanded.map(|()| out)
     }
 
+    /// Runs `f` one level deeper in the tree being made, or refuses past the parser's bound. Each body is within that
+    /// bound alone, but a call's value stands where the call was, so the bodies of calls nested in one another add up.
+    fn deeper<T>(&mut self, span: Span, f: impl FnOnce(&mut Self) -> Result<T, InlineError>) -> Result<T, InlineError> {
+        if self.depth >= parse::MAX_DEPTH {
+            return Err(InlineError {
+                span,
+                message: parse::too_deep_message(),
+            });
+        }
+        self.depth += 1;
+        let r = f(self);
+        self.depth -= 1;
+        r
+    }
+
     fn stmt(&mut self, stmt: &Stmt, out: &mut Vec<Stmt>) -> Result<(), InlineError> {
+        self.deeper(stmt.head_span().unwrap_or_default(), |i| i.stmt_inner(stmt, out))
+    }
+
+    fn stmt_inner(&mut self, stmt: &Stmt, out: &mut Vec<Stmt>) -> Result<(), InlineError> {
         self.refuse_function_name(stmt)?;
         match stmt {
             // The "assigns nothing" check runs here, before `emit_while` adds an assignment of its own.
@@ -720,6 +742,10 @@ impl Inliner {
 
     /// Rewrite an expression in place, hoisting statements onto `out`.
     fn rewrite(&mut self, e: &mut Expr, out: &mut Vec<Stmt>) -> Result<(), InlineError> {
+        self.deeper(e.span, |i| i.rewrite_inner(e, out))
+    }
+
+    fn rewrite_inner(&mut self, e: &mut Expr, out: &mut Vec<Stmt>) -> Result<(), InlineError> {
         let span = e.span;
         match &e.kind {
             ExprKind::Call { name, args } => {
@@ -1735,6 +1761,47 @@ mod tests {
             };
             let at = e.span.start as usize..e.span.end as usize;
             assert_eq!(&src[at], name, "`{src}`: {}", e.message);
+        }
+    }
+
+    /// Each function's body passes the parser's bound alone, but a call's value stands where the call was, so calls
+    /// nested in one another's values are refused once the tree they make together nests past it.
+    #[test]
+    fn inlined_values_are_bounded_as_nesting_is() {
+        let chain = |calls: usize| {
+            let fs: String = (1..calls)
+                .map(|k| {
+                    format!(
+                        "function f{k}(v: i64): i64 {{ return f{}(v){}; }} ",
+                        k + 1,
+                        " + 1".repeat(100)
+                    )
+                })
+                .collect();
+            format!("{fs}function f{calls}(v: i64): i64 {{ return v; }} y = f1(x);")
+        };
+        assert!(expand(&parse::parse_block(&chain(1)).unwrap()).is_ok());
+        let Err(e) = expand(&parse::parse_block(&chain(32)).unwrap()) else {
+            panic!("calls past the bound expanded");
+        };
+        assert!(e.message.contains("nests more than"), "{}", e.message);
+    }
+
+    /// Code at the parser's bound expands: only a call's value standing where the call was adds depth.
+    #[test]
+    fn code_at_the_parsers_bound_expands() {
+        let shapes: [fn(usize) -> String; 2] = [
+            |n| format!("x = 1{};", " + 1".repeat(n)),
+            |n| format!("{}x = 1;{}", "if (a) {".repeat(n), "}".repeat(n)),
+        ];
+        for shape in shapes {
+            let deepest = (0..=parse::MAX_DEPTH as usize)
+                .rev()
+                .find_map(|n| parse::parse_block(&shape(n)).ok())
+                .expect("a depth the parser takes");
+            if let Err(e) = expand(&deepest) {
+                panic!("{}: {}", shape(1), e.message);
+            }
         }
     }
 }
