@@ -411,3 +411,34 @@ describe('a step a viewer reads', () => {
     },
   );
 });
+
+describe('a lookup card', () => {
+  beforeEach(() => vi.stubGlobal('localStorage', { getItem: () => '1', setItem: () => {} }));
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('marks a key column and an output its table does not have', () => {
+    const step: Step = {
+      type: 'lookup',
+      id: 'stores',
+      filter: '',
+      disabled: false,
+      input: 'store',
+      table: 'stores',
+      matchKind: 'exact',
+      multiplicity: 'first',
+      keyColumn: 'store',
+      outputs: [{ source: 'region', field: 'region', default: '', ty: { kind: 'str' } }],
+    } as Step;
+    const { body } = render(StepEditor, {
+      props: {
+        steps: [step],
+        index: 0,
+        lookupTables: [{ id: 'stores', type: 'inline', headers: ['shop', 'city'], rows: [] }],
+      },
+    });
+    expect(body).toContain('store (not in this file!)');
+    expect(body).toMatch(
+      /output-col-name[^"]*field-error[^>]*>region<!--\[0-->.\(not in this file!\)/,
+    );
+  });
+});

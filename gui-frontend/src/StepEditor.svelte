@@ -253,11 +253,18 @@
     return t && fileColumns?.table === t ? fileColumns.columns : null;
   }
 
-  /** The table's columns with the key column first, so its row can be told apart. */
-  function orderedColumns(columns: string[], keyColumn: string): string[] {
-    return columns.includes(keyColumn)
+  /** The table's columns with the key column first, where the grid tags it "key", then each output's column that
+   * the file does not have, which the grid marks "(not in this file!)". */
+  function gridColumns(
+    columns: string[],
+    keyColumn: string,
+    outputs: { source: string }[],
+  ): string[] {
+    const missing = outputs.map((o) => o.source).filter((h) => h !== '' && !columns.includes(h));
+    const ordered = columns.includes(keyColumn)
       ? [keyColumn, ...columns.filter((h) => h !== keyColumn)]
       : columns;
+    return [...ordered, ...new Set(missing)];
   }
 
   /** A lookup output as `key` types it. */
@@ -1380,8 +1387,14 @@
 
               {#if columns}
                 <Field label="key / match column">
-                  <select bind:value={step.keyColumn}>
+                  <select
+                    bind:value={step.keyColumn}
+                    class:field-error={step.keyColumn !== '' && !columns.includes(step.keyColumn)}
+                  >
                     <option value="">(choose a column)</option>
+                    {#if step.keyColumn !== '' && !columns.includes(step.keyColumn)}
+                      <option value={step.keyColumn}>{step.keyColumn} (not in this file!)</option>
+                    {/if}
                     {#each columns as h}
                       <option value={h}>{h}</option>
                     {/each}
@@ -1411,12 +1424,15 @@
                   <span>type</span>
                   <span>default on miss</span>
                 </div>
-                {#each orderedColumns(columns, step.keyColumn) as h, ci (ci)}
+                {#each gridColumns(columns, step.keyColumn, step.outputs) as h, ci (ci)}
                   {@const existing = step.outputs.find((o) => o.source === h)}
                   {@const isKey = h === step.keyColumn}
+                  {@const missing = !columns.includes(h)}
                   <div class="output-row" class:skipped={!existing}>
-                    <span class="output-col-name"
-                      >{h}{#if isKey}<span class="key-tag uppercase-label">key</span>{/if}</span
+                    <span class="output-col-name" class:field-error={missing}
+                      >{h}{#if missing}&nbsp;(not in this file!){/if}{#if isKey}<span
+                          class="key-tag uppercase-label">key</span
+                        >{/if}</span
                     >
                     {#if existing}
                       <Locked>
@@ -2075,6 +2091,10 @@
     font-family: var(--mono);
     font-size: var(--text-label);
     overflow-wrap: anywhere;
+  }
+
+  .output-col-name.field-error {
+    color: var(--error);
   }
 
   .eq {

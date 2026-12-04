@@ -1277,6 +1277,23 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// The lenient read brings a version 2 bundle's destinations to this version, as the deployment's read does.
+    #[test]
+    fn a_lenient_read_upgrades_an_older_bundle_s_destinations() {
+        let dir = temp_dir("raw-version-2-destinations");
+        std::fs::write(dir.join("system.json"), br#"{"version":2}"#).unwrap();
+        std::fs::write(
+            dir.join("destinations.json"),
+            br#"[{"id":"d","type":"http","url":"https://intake.example/","compression":"gzip","compressionLevel":9}]"#,
+        )
+        .unwrap();
+        let raw = read_raw_from(&mut DirFileSet { root: &dir });
+        assert!(raw.unreadable.is_empty(), "{:?}", raw.unreadable);
+        let read = serde_json::to_value(&raw.file.destinations[0]).unwrap();
+        assert_eq!(read["compressionLevel"], 3, "{read}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// The lenient read names the manifest as the file that does not load, and reads the rest as the current
     /// version, so the GUI shows the bundle beside the one file to fix.
     #[test]

@@ -74,7 +74,7 @@ impl MmdbTable {
             // A record the decoder rejects is a miss for every output of every read, so the paths found in it before
             // the value it rejects are dropped.
             let before = SURVEYED.with(|s| s.borrow().paths.len());
-            if network.decode::<LeafPaths>().is_err() {
+            if network.decode::<SurveyedRecord>().is_err() {
                 SURVEYED.with(|s| s.borrow_mut().forget_after(before));
             }
         }
@@ -93,12 +93,11 @@ pub struct Survey {
     pub paths: Vec<String>,
 }
 
-/// Where a survey stands in the record it is decoding, and the paths it has found in every record so far.
+/// Every path found in the records a survey has decoded, each once, in the order found, and the path to the value
+/// being walked.
 #[derive(Default)]
 struct Surveyed {
-    /// The path to the value being decoded.
     at: String,
-    /// Every path found, each once, in the order found.
     paths: Vec<String>,
     found: HashSet<String>,
 }
@@ -113,121 +112,58 @@ impl Surveyed {
 }
 
 thread_local! {
-    /// A survey's state, which a `LeafPaths` decode reads and adds to: `LookupResult::decode` takes a type and no
-    /// value, so the state reaches the visitor through this thread-local, as `WANTED` does for a read.
+    /// A survey's paths, which a `SurveyedRecord` decode adds to: `LookupResult::decode` takes a type and no value, so
+    /// they reach the walk through this thread-local, as the tree does for a read through `WANTED`.
     static SURVEYED: RefCell<Surveyed> = RefCell::new(Surveyed::default());
 }
 
-/// A record decoded for the paths to every value in it that `Paths::read` gives text for, each added to `SURVEYED`.
-/// A list or bytes holds none, since a path cannot index a list; neither does a key with a `.` in it, which no path
-/// can name.
-struct LeafPaths;
+/// A record walked for the path to every value in it that `Paths::read` gives text for, each added to `SURVEYED`.
+struct SurveyedRecord;
 
-impl<'de> Deserialize<'de> for LeafPaths {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<LeafPaths, D::Error> {
-        deserializer.deserialize_any(LeafPathsVisitor)
-    }
-}
-
-struct LeafPathsVisitor;
-
-impl LeafPathsVisitor {
-    /// The value at `SURVEYED.at`, which is a path when `readable` and it is not the record itself.
-    fn leaf<E>(readable: bool) -> Result<LeafPaths, E> {
+impl<'de> Deserialize<'de> for SurveyedRecord {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<SurveyedRecord, D::Error> {
         SURVEYED.with(|s| {
-            let s = &mut *s.borrow_mut();
-            if readable && !s.at.is_empty() && !s.found.contains(&s.at) {
-                s.found.insert(s.at.clone());
-                s.paths.push(s.at.clone());
-            }
-        });
-        Ok(LeafPaths)
+            let found = &mut *s.borrow_mut();
+            // A record the decoder rejected may have left `at` part-way along a path.
+            found.at.clear();
+            deserializer.deserialize_any(Walker {
+                at: Everywhere(0),
+                found,
+            })
+        })?;
+        Ok(SurveyedRecord)
     }
 }
 
-impl<'de> Visitor<'de> for LeafPathsVisitor {
-    type Value = LeafPaths;
+/// A survey's place in a record: the length `Surveyed::at` had above it. A survey enters every key except one with a
+/// `.` in it, which no path can name.
+#[derive(Clone, Copy)]
+struct Everywhere(usize);
 
-    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str("an MMDB value")
-    }
+impl At for Everywhere {
+    type Found = Surveyed;
 
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<LeafPaths, A::Error> {
-        let parent = SURVEYED.with(|s| s.borrow().at.len());
-        while let Some(nameable) = map.next_key_seed(PathKey)? {
-            if nameable {
-                map.next_value::<LeafPaths>()?;
-            } else {
-                map.next_value::<IgnoredAny>()?;
-            }
-            SURVEYED.with(|s| s.borrow_mut().at.truncate(parent));
+    fn child(self, found: &mut Surveyed, key: &str) -> Option<Everywhere> {
+        if key.contains('.') {
+            return None;
         }
-        Ok(LeafPaths)
+        let above = found.at.len();
+        if above > 0 {
+            found.at.push('.');
+        }
+        found.at.push_str(key);
+        Some(Everywhere(above))
     }
 
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<LeafPaths, A::Error> {
-        while seq.next_element::<IgnoredAny>()?.is_some() {}
-        Ok(LeafPaths)
+    fn left(self, found: &mut Surveyed) {
+        found.at.truncate(self.0);
     }
 
-    fn visit_bool<E>(self, _v: bool) -> Result<LeafPaths, E> {
-        Self::leaf(true)
-    }
-
-    fn visit_i64<E>(self, _v: i64) -> Result<LeafPaths, E> {
-        Self::leaf(true)
-    }
-
-    fn visit_u64<E>(self, _v: u64) -> Result<LeafPaths, E> {
-        Self::leaf(true)
-    }
-
-    /// `NodeVisitor` gives text only for what fits a `u64`.
-    fn visit_u128<E>(self, v: u128) -> Result<LeafPaths, E> {
-        Self::leaf(u64::try_from(v).is_ok())
-    }
-
-    /// `NodeVisitor` gives text only for a finite number.
-    fn visit_f64<E>(self, v: f64) -> Result<LeafPaths, E> {
-        Self::leaf(v.is_finite())
-    }
-
-    fn visit_str<E>(self, _v: &str) -> Result<LeafPaths, E> {
-        Self::leaf(true)
-    }
-
-    fn visit_bytes<E>(self, _v: &[u8]) -> Result<LeafPaths, E> {
-        Ok(LeafPaths)
-    }
-}
-
-/// Adds a map key to `SURVEYED.at`, and answers whether a path can name it.
-struct PathKey;
-
-impl<'de> DeserializeSeed<'de> for PathKey {
-    type Value = bool;
-
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<bool, D::Error> {
-        deserializer.deserialize_str(self)
-    }
-}
-
-impl<'de> Visitor<'de> for PathKey {
-    type Value = bool;
-
-    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str("a map key")
-    }
-
-    fn visit_str<E>(self, key: &str) -> Result<bool, E> {
-        SURVEYED.with(|s| {
-            let at = &mut s.borrow_mut().at;
-            if !at.is_empty() {
-                at.push('.');
-            }
-            at.push_str(key);
-        });
-        Ok(!key.contains('.'))
+    fn leaf(self, found: &mut Surveyed, value: Scalar<'_>) {
+        if !found.at.is_empty() && value.readable() && !found.found.contains(&found.at) {
+            found.found.insert(found.at.clone());
+            found.paths.push(found.at.clone());
+        }
     }
 }
 
@@ -296,7 +232,7 @@ impl Paths {
 
 thread_local! {
     /// The tree a `Leaves` decode reads. `LookupResult::decode` takes a type and no value, so the tree reaches the
-    /// visitor by this door: set for the one call, cleared after it.
+    /// walk through this thread-local: set for the one call, cleared after it.
     static WANTED: RefCell<Option<Paths>> = const { RefCell::new(None) };
 }
 
@@ -308,49 +244,126 @@ impl<'de> Deserialize<'de> for Leaves {
         let paths = WANTED
             .with(|w| w.borrow().clone())
             .expect("a read sets the tree before it decodes");
-        let mut out = vec![None; paths.0.count];
-        deserializer.deserialize_any(NodeVisitor {
-            node: &paths.0.root,
-            out: &mut out,
+        let mut found = vec![None; paths.0.count];
+        deserializer.deserialize_any(Walker {
+            at: &paths.0.root,
+            found: found.as_mut_slice(),
         })?;
-        Ok(Leaves(out))
+        Ok(Leaves(found))
     }
 }
 
-/// The value under one tree node. A map is walked for the node's children; a scalar is the text of the node's own
-/// leaves; anything else is stepped over and leaves them `None`. The narrower scalars (16- and 32-bit integers, single
-/// floats) reach the wider methods here through serde's own defaults, the way a `serde_json` value does.
-struct NodeVisitor<'a> {
-    node: &'a Node,
-    out: &'a mut [Option<String>],
-}
+/// A read's place in a record: a tree node, whose children are the keys entered and whose leaves take the value's text.
+impl<'a> At for &'a Node {
+    type Found = [Option<String>];
 
-impl NodeVisitor<'_> {
-    fn leaf(self, text: String) {
-        let Some((last, rest)) = self.node.leaves.split_last() else {
+    fn child(self, _found: &mut [Option<String>], key: &str) -> Option<&'a Node> {
+        self.children.iter().find(|c| c.key == key)
+    }
+
+    fn leaf(self, found: &mut [Option<String>], value: Scalar<'_>) {
+        let Some((last, rest)) = self.leaves.split_last() else {
+            return;
+        };
+        let Some(text) = value.text() else {
             return;
         };
         for &i in rest {
-            self.out[i] = Some(text.clone());
+            found[i] = Some(text.clone());
         }
-        self.out[*last] = Some(text);
+        found[*last] = Some(text);
     }
 }
 
-impl<'de> Visitor<'de> for NodeVisitor<'_> {
+/// Where a walk is in a record, and what it does there: which keys of a map it enters, and what a value it lands on
+/// adds to `Found`.
+trait At: Copy {
+    type Found: ?Sized;
+
+    /// The place under `key`, or none to step over its value.
+    fn child(self, found: &mut Self::Found, key: &str) -> Option<Self>;
+
+    /// The walk is done with the value at `self`, which `child` gave.
+    fn left(self, _found: &mut Self::Found) {}
+
+    fn leaf(self, found: &mut Self::Found, value: Scalar<'_>);
+}
+
+/// A value a walk lands on that is not a map or a list.
+enum Scalar<'v> {
+    Bool(bool),
+    I64(i64),
+    U64(u64),
+    U128(u128),
+    F64(f64),
+    Str(&'v str),
+    Bytes,
+}
+
+impl Scalar<'_> {
+    /// Whether a read gives the value text, as `path_value` does off a `serde_json` value: not for bytes, a number
+    /// past `u64`, or a float that is NaN or infinite.
+    fn readable(&self) -> bool {
+        match *self {
+            Scalar::U128(v) => u64::try_from(v).is_ok(),
+            Scalar::F64(v) => v.is_finite(),
+            Scalar::Bytes => false,
+            Scalar::Bool(_) | Scalar::I64(_) | Scalar::U64(_) | Scalar::Str(_) => true,
+        }
+    }
+
+    /// The text a read gives the value, when it is `readable`. A float is written by `zmij`, as `serde_json` does.
+    fn text(&self) -> Option<String> {
+        if !self.readable() {
+            return None;
+        }
+        match *self {
+            Scalar::Bool(v) => Some(v.to_string()),
+            Scalar::I64(v) => Some(v.to_string()),
+            Scalar::U64(v) => Some(v.to_string()),
+            Scalar::U128(v) => Some(v.to_string()),
+            Scalar::F64(v) => Some(zmij::Buffer::new().format_finite(v).to_string()),
+            Scalar::Str(v) => Some(v.to_string()),
+            Scalar::Bytes => None,
+        }
+    }
+}
+
+/// A walk of the value at `at`. A map is walked for the keys `at` enters; a list is stepped over, since a path cannot
+/// index one; any other value is a leaf. The narrower scalars (16- and 32-bit integers, single floats) reach the
+/// wider methods here through serde's own defaults, the way a `serde_json` value does.
+struct Walker<'f, A: At> {
+    at: A,
+    found: &'f mut A::Found,
+}
+
+impl<A: At> Walker<'_, A> {
+    fn leaf<E>(self, value: Scalar<'_>) -> Result<(), E> {
+        self.at.leaf(self.found, value);
+        Ok(())
+    }
+}
+
+impl<'de, A: At> Visitor<'de> for Walker<'_, A> {
     type Value = ();
 
     fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.write_str("an MMDB value")
     }
 
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
-        while let Some(child) = map.next_key_seed(KeySeed { node: self.node })? {
+    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
+        while let Some(child) = map.next_key_seed(KeySeed {
+            at: self.at,
+            found: &mut *self.found,
+        })? {
             match child {
-                Some(child) => map.next_value_seed(NodeVisitor {
-                    node: child,
-                    out: &mut *self.out,
-                })?,
+                Some(at) => {
+                    map.next_value_seed(Walker {
+                        at,
+                        found: &mut *self.found,
+                    })?;
+                    at.left(self.found);
+                }
                 None => {
                     map.next_value::<IgnoredAny>()?;
                 }
@@ -359,54 +372,41 @@ impl<'de> Visitor<'de> for NodeVisitor<'_> {
         Ok(())
     }
 
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+    fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<(), S::Error> {
         while seq.next_element::<IgnoredAny>()?.is_some() {}
         Ok(())
     }
 
     fn visit_bool<E>(self, v: bool) -> Result<(), E> {
-        self.leaf(v.to_string());
-        Ok(())
+        self.leaf(Scalar::Bool(v))
     }
 
     fn visit_i64<E>(self, v: i64) -> Result<(), E> {
-        self.leaf(v.to_string());
-        Ok(())
+        self.leaf(Scalar::I64(v))
     }
 
     fn visit_u64<E>(self, v: u64) -> Result<(), E> {
-        self.leaf(v.to_string());
-        Ok(())
+        self.leaf(Scalar::U64(v))
     }
 
-    /// Past `u64` a JSON number cannot hold it, and `path_value` gives none; the same here.
     fn visit_u128<E>(self, v: u128) -> Result<(), E> {
-        if let Ok(v) = u64::try_from(v) {
-            self.leaf(v.to_string());
-        }
-        Ok(())
+        self.leaf(Scalar::U128(v))
     }
 
-    /// The text `serde_json` gives the number, as `path_value` has it, written by the same `zmij`. Not a number (NaN,
-    /// an infinity) is no leaf.
     fn visit_f64<E>(self, v: f64) -> Result<(), E> {
-        if v.is_finite() {
-            self.leaf(zmij::Buffer::new().format_finite(v).to_string());
-        }
-        Ok(())
+        self.leaf(Scalar::F64(v))
     }
 
     fn visit_str<E>(self, v: &str) -> Result<(), E> {
-        self.leaf(v.to_string());
-        Ok(())
+        self.leaf(Scalar::Str(v))
     }
 
     fn visit_bytes<E>(self, _v: &[u8]) -> Result<(), E> {
-        Ok(())
+        self.leaf(Scalar::Bytes)
     }
 }
 
-impl<'de> DeserializeSeed<'de> for NodeVisitor<'_> {
+impl<'de, A: At> DeserializeSeed<'de> for Walker<'_, A> {
     type Value = ();
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
@@ -414,28 +414,29 @@ impl<'de> DeserializeSeed<'de> for NodeVisitor<'_> {
     }
 }
 
-/// A map key, answered as the child of `node` it names, without copying the key out of the record.
-struct KeySeed<'a> {
-    node: &'a Node,
+/// A map key, answered as the place under it, without copying the key out of the record.
+struct KeySeed<'f, A: At> {
+    at: A,
+    found: &'f mut A::Found,
 }
 
-impl<'de, 'a> DeserializeSeed<'de> for KeySeed<'a> {
-    type Value = Option<&'a Node>;
+impl<'de, A: At> DeserializeSeed<'de> for KeySeed<'_, A> {
+    type Value = Option<A>;
 
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Option<A>, D::Error> {
         deserializer.deserialize_str(self)
     }
 }
 
-impl<'de, 'a> Visitor<'de> for KeySeed<'a> {
-    type Value = Option<&'a Node>;
+impl<'de, A: At> Visitor<'de> for KeySeed<'_, A> {
+    type Value = Option<A>;
 
     fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.write_str("a map key")
     }
 
-    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
-        Ok(self.node.children.iter().find(|c| c.key == v))
+    fn visit_str<E>(self, key: &str) -> Result<Option<A>, E> {
+        Ok(self.at.child(self.found, key))
     }
 }
 
