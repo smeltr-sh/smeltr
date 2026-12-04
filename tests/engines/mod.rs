@@ -496,8 +496,21 @@ const WORKLOADS: &[Workload] = &[
         documents: |_| 1,
         normal: |doc| doc,
         forwards: false,
-        // Each destination of documents, a document each record, taken from the sender.
-        over: |t| matches!(t.to, Out::Elasticsearch | Out::SplunkHec),
+        // Elasticsearch, a document each record, taken from the sender.
+        over: |t| t.to == Out::Elasticsearch,
+    },
+    Workload {
+        name: "json_event",
+        records: APP_LOG,
+        lookups: Vec::new,
+        tables: Vec::new,
+        // Smeltr's Splunk HEC destination sends `_raw` as the event, so the step parses the record into `_raw`.
+        steps: || json!([{"id": "parse", "type": "code", "body": "_raw: {...} = json(_raw);"}]),
+        documents: |_| 1,
+        normal: |doc| doc,
+        forwards: false,
+        // Splunk HEC, each record parsed and sent whole as the event, as Vector sends it.
+        over: |t| t.to == Out::SplunkHec,
     },
     Workload {
         name: "json_timed",
