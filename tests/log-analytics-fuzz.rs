@@ -78,7 +78,6 @@ const OPTIONS: &[&str] = &[
     "tls.trustedAuthorities",
     "inFlight",
     "maxRequestBytes",
-    "bufferBytes",
     "stallAfterSecs",
     "batches.several",
     "requests.several",
@@ -101,7 +100,6 @@ const OPTIONS: &[&str] = &[
     "broken.certificate",
     "broken.inFlight",
     "broken.maxRequestBytes",
-    "broken.bufferBytes",
     "broken.stallAfterSecs",
     "mangled",
 ];
@@ -248,7 +246,7 @@ fn draw(rng: &mut Rng, cov: &mut Reached, target: Target, stored: &mut String) -
     draw
 }
 
-/// Request size, buffer and senders are drawn together.
+/// Request size and senders.
 fn draw_limits(rng: &mut Rng, cov: &mut Reached, d: &mut Map<String, Value>) {
     if rng.chance(2) {
         cov.reach("maxRequestBytes");
@@ -256,10 +254,6 @@ fn draw_limits(rng: &mut Rng, cov: &mut Reached, d: &mut Map<String, Value>) {
             "maxRequestBytes".into(),
             json!(rng.pick(&[4 * KIB, 16 * KIB, 256 * KIB, MIB])),
         );
-    }
-    if rng.chance(2) {
-        cov.reach("bufferBytes");
-        d.insert("bufferBytes".into(), json!(rng.pick(&[4 * MIB, 16 * MIB, 64 * MIB])));
     }
     if rng.chance(2) {
         cov.reach("inFlight");
@@ -282,7 +276,6 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> &'static str 
         "certificate",
         "inFlight",
         "maxRequestBytes",
-        "bufferBytes",
         "stallAfterSecs",
     ];
     if principal {
@@ -380,10 +373,6 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> &'static str 
                 json!(rng.pick(&[0, 4 * KIB - 1, MIB + 1, 5 * MIB])),
             );
             "maxRequestBytes"
-        }
-        "bufferBytes" => {
-            d.insert("bufferBytes".into(), json!(rng.pick(&[0, 4 * MIB - 1, 1024 * MIB + 1])));
-            "bufferBytes"
         }
         "stallAfterSecs" => {
             d.insert("stallAfterSecs".into(), json!(rng.pick(&[0, 3601, 86_400])));
@@ -540,8 +529,7 @@ fn check_loaded(draw: &Draw, loaded: &DestinationConfig, named: &[SecretRef]) ->
     let size = |key: &str, default: usize| d.get(key).map_or(default, |v| v.as_u64().unwrap() as usize);
     let request = size("maxRequestBytes", MIB);
     expect("maxRequestBytes", request.to_string(), h.max_request_bytes.to_string());
-    let buffer = size("bufferBytes", 64 * MIB);
-    expect("bufferBytes", buffer.to_string(), loaded.buffer_bytes.to_string());
+    expect("buffer", (64 * MIB).to_string(), loaded.buffer_bytes.to_string());
     expect("inFlight", size("inFlight", 4).to_string(), h.in_flight.to_string());
     expect(
         "stallAfterSecs",

@@ -174,10 +174,7 @@ fn sized(url: &str, kind: &str, extra: &str) -> String {
     } else {
         "maxRequestBytes"
     };
-    format!(
-        r#"{{"id":"d","type":"{kind}","url":"{url}","{field}":{REQUEST},"bufferBytes":{},"inFlight":{SENDERS}{extra}}}"#,
-        SENDERS * REQUEST
-    )
+    format!(r#"{{"id":"d","type":"{kind}","url":"{url}","{field}":{REQUEST},"inFlight":{SENDERS}{extra}}}"#)
 }
 
 #[test]

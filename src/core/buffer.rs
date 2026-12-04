@@ -486,8 +486,9 @@ impl Buffer {
         }
         let mut bigger = buffer_pool.take(new_capacity);
         bigger.as_mut_slice::<u8>()[..self.capacity].copy_from_slice(self.as_slice::<u8>());
-        let old = std::mem::replace(self, bigger);
-        buffer_pool.give(old);
+        // Dropped, not given back: a pool keeps what it is given, and the buffers a column outgrew at each size class
+        // would together stay in it, holding up to as much again as the column.
+        drop(std::mem::replace(self, bigger));
     }
 }
 
@@ -908,6 +909,18 @@ mod tests {
         p.give(b);
         p.trim();
         assert_eq!(budget.used(), 4096);
+    }
+
+    /// A column that grew holds only the buffer it grew into: the pool keeps none of the ones it outgrew.
+    #[test]
+    fn growing_frees_the_outgrown_buffer() {
+        let budget = MemoryBudget::new(1 << 20);
+        let mut p = BufferPool::with_budget(budget.clone());
+        let mut column = p.take(1024);
+        column.grow(&mut p, 4096);
+        column.grow(&mut p, 16384);
+        assert_eq!(budget.used(), 16384);
+        assert!(!p.holds_idle());
     }
 
     #[test]

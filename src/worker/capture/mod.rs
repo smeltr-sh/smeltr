@@ -90,7 +90,6 @@ pub(crate) mod tests {
                 tls: Default::default(),
                 start: Default::default(),
                 stop: None,
-                fetch_bytes: Default::default(),
                 encoding: Default::default(),
                 props: Default::default(),
             }),

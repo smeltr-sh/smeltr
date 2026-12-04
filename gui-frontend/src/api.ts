@@ -108,8 +108,8 @@ export type TlsDto = {
  * credential-valued property in the first map.
  *
  * Properties smeltr sets itself (`brokers`, `groupId`, `compression`,
- * `fetchBytes`, `bufferBytes`, `start`) are refused in both maps, and so are the fetch sizes the worker
- * derives from `fetchBytes` at deployment. */
+ * `start`) are refused in both maps, and so are the fetch and queue sizes the worker
+ * sizes to its memory. */
 export type KafkaProps = {
   properties?: Record<string, string>;
   credentials?: Record<string, SecretRef>;
@@ -158,7 +158,6 @@ export type SourceDto =
       start?: StartPosition;
       /** Where it ends, exclusive. Absent keeps reading. */
       stop?: StopPosition;
-      fetchBytes?: ByteCount;
       /** `auto` (absent) detects each record's encoding; anything else is a
        * WHATWG label the save validates. */
       encoding?: string;
@@ -176,7 +175,6 @@ export type SourceDto =
       /** As a Kafka source's. */
       start?: StartPosition;
       stop?: StopPosition;
-      fetchBytes?: ByteCount;
       encoding?: string;
     } & StreamReadFormat)
   | (TlsDto &
@@ -528,7 +526,7 @@ export const ACKS = ['none', 'one', 'all'] as const;
 export type Acks = (typeof ACKS)[number];
 
 /** Bounds and defaults of the numeric delivery settings, mirroring the
- * newtypes in `config_file::dto` (`BulkBytes`, `FetchBytes`, ...). The Rust
+ * newtypes in `config_file::dto` (`BulkBytes`, `ObjectBytes`, ...). The Rust
  * side is the authority, and `config_file::load`'s
  * `the_gui_offers_the_bounds_a_save_enforces` keeps these equal to it, so the
  * inputs never offer a value the save would reject. */
@@ -555,16 +553,8 @@ export const LIMITS = {
   maxConnections: { min: 1, max: 1_000_000 },
   maxObjectBytes: { min: 64 * 1024, max: 64 * 1024 * 1024 * 1024, default: 64 * 1024 * 1024 },
   stallAfterSecs: { min: 1, max: 3600, default: 30 },
-  bufferBytes: { min: 4 * 1024 * 1024, max: 1024 * 1024 * 1024, default: 64 * 1024 * 1024 },
   /** An object store or table destination's `fileIntervalSecs` (`FileInterval`). */
   fileIntervalSecs: { min: 5, max: 3600, default: 300 },
-  /** An object store destination's `bufferBytes`: it sizes the files (`BufferBytes::OBJECT_DEFAULT`). */
-  objectBufferBytes: {
-    min: 4 * 1024 * 1024,
-    max: 32 * 1024 * 1024 * 1024 * 1024,
-    default: 256 * 1024 * 1024,
-  },
-  fetchBytes: { min: 4 * 1024 * 1024, max: 4 * 1024 * 1024 * 1024, default: 64 * 1024 * 1024 },
   visibilitySecs: { min: 1, max: 43_200, default: 60 },
   /** A Pub/Sub/GCS source's `visibilitySecs`: Pub/Sub's ack deadline is at most ten minutes. */
   ackDeadlineSecs: { min: 1, max: 600, default: 60 },
@@ -585,7 +575,6 @@ type HttpRequestsDto = TlsDto & {
   credentials?: Record<string, SecretRef>;
   inFlight?: number;
   maxRequestBytes?: ByteCount;
-  bufferBytes?: ByteCount;
   stallAfterSecs?: number;
 };
 
@@ -615,7 +604,6 @@ export type DestinationDto = {
       acks?: Acks;
       idempotent?: boolean;
       stallAfterSecs?: number;
-      bufferBytes?: ByteCount;
       /** Where `format` is `avro`: the registry each route's record is registered with. */
       schemaRegistry?: SchemaRegistry;
     } & OtherKeys &
@@ -636,7 +624,6 @@ export type DestinationDto = {
       compression?: 'none' | 'gzip';
       compressionLevel?: number;
       stallAfterSecs?: number;
-      bufferBytes?: ByteCount;
       schemaRegistry?: SchemaRegistry;
     } & OtherKeys)
   | (TlsDto & {
@@ -659,7 +646,6 @@ export type DestinationDto = {
       compressionLevel?: number;
       inFlight?: number;
       maxBulkBytes?: ByteCount;
-      bufferBytes?: ByteCount;
       stallAfterSecs?: number;
       /** Whether a worker learns the cluster's nodes from `url` and spreads its requests across them. */
       sniff?: boolean;
@@ -691,7 +677,6 @@ export type DestinationDto = {
       compressionLevel?: number;
       inFlight?: number;
       maxRequestBytes?: ByteCount;
-      bufferBytes?: ByteCount;
       stallAfterSecs?: number;
     })
   | (HttpRequestsDto & {
@@ -743,7 +728,6 @@ export type DestinationDto = {
         stream: string;
         inFlight?: number;
         maxRequestBytes?: ByteCount;
-        bufferBytes?: ByteCount;
         stallAfterSecs?: number;
       })
   | (ObjectSettings &
@@ -810,8 +794,6 @@ export type DestinationDto = {
         /** Parts of one file uploading at once. */
         inFlight?: number;
         maxObjectBytes?: ByteCount;
-        /** Memory for records not yet committed. Absent is `LIMITS.objectBufferBytes.default`. */
-        bufferBytes?: ByteCount;
         stallAfterSecs?: number;
         /** Seconds files stay open before they are committed. Within `LIMITS.fileIntervalSecs`. */
         fileIntervalSecs?: number;
@@ -833,8 +815,6 @@ export type DestinationDto = {
         /** Parts of one file uploading at once. */
         inFlight?: number;
         maxObjectBytes?: ByteCount;
-        /** Memory for records not yet committed. Absent is `LIMITS.objectBufferBytes.default`. */
-        bufferBytes?: ByteCount;
         stallAfterSecs?: number;
         /** Seconds files stay open before they are committed. Within `LIMITS.fileIntervalSecs`. */
         fileIntervalSecs?: number;
@@ -984,10 +964,6 @@ export type HecToken = {
   acknowledgement?: boolean;
 };
 
-/** Every destination's `bufferBytes` help, in the reference too (`connector-reference.json`). */
-export const BUFFER_HELP =
-  'Recommended: auto. The max in-flight bytes each worker holds for this destination. With auto, the worker gives it a share of its available memory, holding up to what the connection can carry. If set too small, it limits throughput.';
-
 /** How an S2S receiver breaks one sourcetype's stream into events, mirroring `config_file::dto::SourcetypeDto`. */
 export type Sourcetype = {
   /** A pattern whose first capture group is where an event ends, the group dropped, as Splunk's `LINE_BREAKER`. */
@@ -1080,8 +1056,6 @@ export interface ObjectSettings extends OtherKeys {
   compressionLevel?: number;
   inFlight?: number;
   maxObjectBytes?: ByteCount;
-  /** Unset is 512 MiB. */
-  bufferBytes?: ByteCount;
   stallAfterSecs?: number;
   /** Seconds a file stays open, taking batch after batch, before it is finished. */
   fileIntervalSecs?: number;
@@ -5921,25 +5895,28 @@ export function beginRotation(
 }
 
 /** Signs under the incoming authority now. A worker that has not yet taken it
- * stops being able to verify this leader. */
-export function cutOverRotation(): Promise<CertificatesDto | AccountRefusal> {
-  return accountCall('/api/settings/tls/rotation/cutover', {
-    method: 'POST',
-  });
+ * stops being able to verify this leader. `incoming` is the fingerprint of the
+ * incoming root the page showed: the leader refuses unless that rotation is the open one. */
+export function cutOverRotation(incoming: string): Promise<CertificatesDto | AccountRefusal> {
+  return accountCall('/api/settings/tls/rotation/cutover', json('POST', { incoming }));
 }
 
-/** Moves when the open rotation cuts over without the fleet. */
+/** Moves when the open rotation cuts over without the fleet. `incoming` as for
+ * `cutOverRotation`. */
 export function setRotationDeadline(
+  incoming: string,
   deadlineMillis: number,
 ): Promise<CertificatesDto | AccountRefusal> {
-  return accountCall('/api/settings/tls/rotation/deadline', json('PUT', { deadlineMillis }));
+  return accountCall(
+    '/api/settings/tls/rotation/deadline',
+    json('PUT', { incoming, deadlineMillis }),
+  );
 }
 
-/** Drops the incoming authority. This leader keeps serving what it serves today. */
-export function abandonRotation(): Promise<CertificatesDto | AccountRefusal> {
-  return accountCall('/api/settings/tls/rotation', {
-    method: 'DELETE',
-  });
+/** Drops the incoming authority. This leader keeps serving what it serves today.
+ * `incoming` as for `cutOverRotation`. */
+export function abandonRotation(incoming: string): Promise<CertificatesDto | AccountRefusal> {
+  return accountCall('/api/settings/tls/rotation', json('DELETE', { incoming }));
 }
 
 /** The ACME settings, and what the last order left. */
