@@ -17,7 +17,7 @@ use serde_json::Value;
 
 use super::http::percent_encode;
 use super::object_source::{Message, ObjectRef, Queue, Unread, queue_lag, receive_polling};
-use super::objects::{Azure, Signed};
+use super::objects::{Azure, Signed, Until};
 use super::{IoError, PartitionLag};
 use crate::format::bytes_text::BytesForm;
 use crate::io::settings::AzureAccess;
@@ -85,7 +85,13 @@ impl StorageQueue {
             .header(CONTENT_LENGTH, body.len());
         let answered = self
             .signed
-            .call(request, HttpRequestBody::from(body), method.as_str(), CALL_TIMEOUT)
+            .call(
+                request,
+                HttpRequestBody::from(body),
+                method.as_str(),
+                CALL_TIMEOUT,
+                Until::Answer,
+            )
             .map_err(|why| Failed { status: None, why })?;
         let body = String::from_utf8_lossy(&answered.body).into_owned();
         if !answered.status.is_success() {
@@ -221,8 +227,12 @@ impl Queue for StorageQueue {
         &self.queue_url
     }
 
+    fn stop(&self) {
+        self.signed.stop();
+    }
+
     fn receive(&self, max: usize, wait: Duration, visibility: Duration) -> Result<Vec<Message>, IoError> {
-        receive_polling(wait, || self.get(max, visibility))
+        receive_polling(wait, |pause| self.signed.pause(pause), || self.get(max, visibility))
     }
 
     fn extend(&self, handles: &[String], visibility: Duration) -> Vec<(String, String)> {
