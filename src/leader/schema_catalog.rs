@@ -78,13 +78,7 @@ pub struct ReadSchema {
 pub fn read(req: &ReadRequest) -> Result<ReadSchema, String> {
     let json = || serde_json::from_str::<Value>(&req.text).map_err(|e| format!("the file is not JSON: {e}"));
     let fields = match req.format {
-        ReadFormat::JsonSchema => {
-            let schema = json_schema::read(&req.id, &json()?)?;
-            return Ok(ReadSchema {
-                schema: crate::schema::to_dto(&schema),
-                preview: None,
-            });
-        }
+        ReadFormat::JsonSchema => return declared(json_schema::read(&req.id, &json()?)?),
         ReadFormat::Ecs => {
             let text = if req.built_in {
                 carried("ECS", &req.release, [standard::ecs_version()])?;
@@ -102,10 +96,12 @@ pub fn read(req: &ReadRequest) -> Result<ReadSchema, String> {
                 }
                 false => json()?,
             };
-            let fields = crate::schema::ocsf::read(&doc, &req.class, &req.cut)?;
-            let mut read = declared(&req.id, "", fields)?;
-            read.schema.description = crate::schema::ocsf::described(&doc, &req.class, &req.cut);
-            return Ok(read);
+            return declared(SchemaDto {
+                id: req.id.clone(),
+                description: crate::schema::ocsf::described(&doc, &req.class, &req.cut),
+                fields: crate::schema::ocsf::read(&doc, &req.class, &req.cut)?,
+                ..SchemaDto::default()
+            });
         }
         ReadFormat::Otlp => crate::schema::otlp::read(req.signal),
         _ if req.built_in => return Err("only ECS and OCSF are built in".to_string()),
@@ -117,7 +113,11 @@ pub fn read(req: &ReadRequest) -> Result<ReadSchema, String> {
         }
         ReadFormat::Csv => crate::schema::csv::read(&req.text, req.columns.as_ref(), &req.types)?,
     };
-    declared(&req.id, "", fields)
+    declared(SchemaDto {
+        id: req.id.clone(),
+        fields,
+        ..SchemaDto::default()
+    })
 }
 
 /// The release of `standard` a built-in read takes: the one `named`, or the newest where `named` is empty.
@@ -174,14 +174,8 @@ pub fn standards() -> Standards {
     }
 }
 
-/// The schema `id` of `fields`, checked as a bundle's would be.
-fn declared(id: &str, title: &str, fields: Vec<crate::config_file::SchemaFieldDto>) -> Result<ReadSchema, String> {
-    let schema = SchemaDto {
-        id: id.to_string(),
-        title: title.to_string(),
-        description: String::new(),
-        fields,
-    };
+/// `schema`, checked as a bundle's would be.
+fn declared(schema: SchemaDto) -> Result<ReadSchema, String> {
     crate::schema::read(&schema)?;
     Ok(ReadSchema { schema, preview: None })
 }
@@ -289,7 +283,12 @@ pub fn from_rows(id: &str, title: &str, rows: &[crate::leader::preview::RowOut])
     if fields.is_empty() {
         return Err("the importer wrote no rows".to_string());
     }
-    declared(id, title, fields)
+    declared(SchemaDto {
+        id: id.to_string(),
+        title: title.to_string(),
+        description: String::new(),
+        fields,
+    })
 }
 
 /// What breaks a schema in `file`, a group's bundle merged with `shared/`: each pipeline's rows against the schemas it

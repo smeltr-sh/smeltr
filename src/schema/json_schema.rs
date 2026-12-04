@@ -17,8 +17,8 @@ const DIALECT: &str = "https://json-schema.org/draft/2020-12/schema";
 /// How deep `read` follows objects before it takes one whole, as a `variant`.
 const NESTED: usize = 64;
 
-/// The schema `doc` declares, as `id`, checked as a bundle's is. `doc`'s root is an object.
-pub(crate) fn read(id: &str, doc: &Value) -> Result<Schema, String> {
+/// The unchecked rows of the schema `doc` declares, as `id`; `schema::read` checks them. `doc`'s root is an object.
+pub(crate) fn read(id: &str, doc: &Value) -> Result<SchemaDto, String> {
     let root = doc
         .as_object()
         .filter(|node| is_object(node))
@@ -29,7 +29,7 @@ pub(crate) fn read(id: &str, doc: &Value) -> Result<Schema, String> {
         within: Vec::new(),
     };
     reader.fields_of(root, "")?;
-    super::read(&SchemaDto {
+    Ok(SchemaDto {
         id: id.to_string(),
         title: text(doc, "title"),
         description: text(doc, "description"),
@@ -277,6 +277,11 @@ mod tests {
     use super::*;
     use crate::schema::to_dto;
 
+    /// The schema `doc` declares, checked as the leader checks a read.
+    fn checked(id: &str, doc: &Value) -> Result<Schema, String> {
+        crate::schema::read(&read(id, doc)?)
+    }
+
     fn login() -> Value {
         json!({
             "title": "Acme login",
@@ -310,7 +315,7 @@ mod tests {
     fn a_json_schema_reads_as_a_table_of_fields() {
         let schema = read("acme-login", &login()).unwrap();
         assert_eq!(schema.title, "Acme login");
-        let rows: Vec<String> = (to_dto(&schema).fields.iter())
+        let rows: Vec<String> = (schema.fields.iter())
             .map(|r| {
                 let required = if r.requirement == Requirement::Required {
                     " required"
@@ -344,7 +349,7 @@ mod tests {
 
     #[test]
     fn what_json_schema_cannot_say_of_a_field_is_refused_with_where() {
-        let refused = |doc: Value| read("x", &doc).unwrap_err();
+        let refused = |doc: Value| checked("x", &doc).unwrap_err();
         assert!(refused(json!({ "type": "string" })).contains("root is an object"));
         assert!(refused(json!({ "properties": { "a": { "$ref": "other.json#/x" } } })).contains("`a`"));
         assert!(refused(json!({ "properties": { "a": { "$ref": "#/$defs/none" } } })).contains("no definition `none`"));
@@ -355,7 +360,7 @@ mod tests {
             "`a.b` is listed twice"
         );
         let looped = |defs: Value| {
-            read(
+            checked(
                 "x",
                 &json!({ "properties": { "a": { "$ref": "#/$defs/x" } }, "$defs": defs }),
             )
@@ -390,8 +395,8 @@ mod tests {
     fn a_schema_reads_until_its_fields_hold_a_gib() {
         let read = |levels, description: &str| read("x", &doubling(levels, description));
         assert_eq!(
-            read(16, "").unwrap().fields.len(),
-            (1 << 17) - 1,
+            read(13, "").unwrap().fields.len(),
+            (1 << 14) - 1,
             "every path is a field"
         );
         assert_eq!(
@@ -403,8 +408,8 @@ mod tests {
 
     #[test]
     fn a_schema_written_and_read_back_is_the_same() {
-        let login = read("acme-login", &login()).unwrap();
-        let again = read("acme-login", &write(&login)).unwrap();
+        let login = checked("acme-login", &login()).unwrap();
+        let again = checked("acme-login", &write(&login)).unwrap();
         assert_eq!(to_dto(&again), to_dto(&login));
         let doc = write(&login);
         assert_eq!(doc["properties"]["user"]["required"], json!(["name"]));

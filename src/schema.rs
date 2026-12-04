@@ -68,11 +68,7 @@ impl Fields {
             + row.field.len()
             + row.ty.len()
             + row.description.len()
-            + row.example.len()
-            + row
-                .elasticsearch
-                .as_ref()
-                .map_or(0, |m| serde_json::to_string(m).map_or(0, |t| t.len()));
+            + row.example.len();
         if self.bytes > MOST_BYTES {
             return Err(TooLarge);
         }
@@ -170,6 +166,7 @@ pub(crate) fn read(dto: &SchemaDto) -> Result<Schema, String> {
 }
 
 /// `schema` as a bundle declares it.
+#[cfg(test)]
 pub(crate) fn to_dto(schema: &Schema) -> SchemaDto {
     SchemaDto {
         id: schema.id.clone(),
