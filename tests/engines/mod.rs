@@ -814,14 +814,28 @@ fn rows_for(timed: &[(Case, Engine, usize, Result<Timed, String>)], case: Case, 
         Ok(r) if same(t.0, case) && t.1 == engine => Some(r.rows_per_sec * cores as f64 / t.2 as f64),
         _ => None,
     });
-    let rows = last
-        .map_or(FIRST_ROWS, |speed| (speed * TIMED_SECS) as u64)
-        .max(CHECK_ROWS);
+    sized(case, last.map_or(FIRST_ROWS, |speed| (speed * TIMED_SECS) as u64))
+}
+
+/// The records a run times: `rows`, but never fewer than the check sends, and from S3 never more than the bucket holds.
+fn sized(case: Case, rows: u64) -> u64 {
+    let rows = rows.max(CHECK_ROWS);
     if case.1.from == In::S3Sqs {
         rows.min(self::rows())
     } else {
         rows
     }
+}
+
+/// The fewest seconds a run may be timed for. A shorter one was sized from a speed that did not foretell its own: a
+/// case's first run, or a run that sped up by more than its cores scale.
+const SHORT_SECS: f64 = 20.0;
+
+/// How many records a run times again when its `timed` was under `SHORT_SECS`: `TIMED_SECS` of its own speed, when
+/// that is more than the `rows` it timed.
+fn again(timed: &Timed, case: Case, rows: u64) -> Option<u64> {
+    let more = sized(case, (timed.rows_per_sec * TIMED_SECS) as u64);
+    (timed.seconds < SHORT_SECS && more > rows).then_some(more)
 }
 
 /// Each engine warms for this long and for a tenth of its rows, whichever is longer: the JVM engines compile their
@@ -921,6 +935,18 @@ impl Container {
             .output()
             .expect("docker runs");
         String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr)
+    }
+
+    /// The number `script` prints, run by the container's shell.
+    fn number(&self, script: &str) -> u64 {
+        let out = docker(self.host.as_deref())
+            .args(["exec", &self.id, "sh", "-c", script])
+            .output()
+            .expect("docker runs");
+        let text = String::from_utf8_lossy(&out.stdout);
+        text.trim()
+            .parse()
+            .unwrap_or_else(|_| panic!("{script} printed {text:?}, not a number"))
     }
 
     /// CPU seconds and the most memory the container has used, as its cgroup counts them.
@@ -1199,6 +1225,37 @@ impl Broker {
         for result in made.expect("the broker answers") {
             result.unwrap_or_else(|(t, e)| panic!("topic {t}: {e}"));
         }
+    }
+
+    /// Panics, naming `run`, unless the topics of its records fit the brokers' in-memory logs. Its input is `FINITE`
+    /// times `rows` of `records` when it `seeds` a topic of its own; a run that reads the corpus's shared topic adds
+    /// none. Each record takes as much of the logs as one of the shared topic's does, and its output takes `grows`
+    /// times what its input does. A broker whose log is full stops, and every run after it fails.
+    fn fits(&self, run: &str, records: Records, rows: u64, grows: f64, seeds: bool) {
+        let log = "/var/lib/kafka/data";
+        let shared = Corpus::Input(self::rows()).topic(records);
+        let held: u64 = (self.containers.iter())
+            .map(|c| {
+                c.number(&format!(
+                    "du -sk {log}/{shared}-* | awk '{{k += $1}} END {{print k + 0}}'"
+                ))
+            })
+            .sum();
+        let per_record = (held * 1024) as f64 / (FINITE * self::rows()) as f64;
+        let input = if seeds { FINITE as f64 } else { 0.0 };
+        let need = (rows as f64 * per_record * (input + grows)) as u64;
+        // Partitions spread evenly, so the busiest broker holds the partition count divided by the brokers, rounded up.
+        let (parts, count) = (partitions() as u64, self.containers.len() as u64);
+        let busiest = need / parts * parts.div_ceil(count);
+        let free = (self.containers.iter())
+            .map(|c| c.number(&format!("df -k {log} | awk 'NR == 2 {{print $4}}'")) * 1024)
+            .min()
+            .expect("a broker");
+        assert!(
+            busiest <= free,
+            "{run}: the topics of its {rows} records need {need} bytes of the brokers' logs, {busiest} on the \
+             busiest broker, which has {free} free; give the brokers more memory with ENGINE_BROKER_MEMORY_GB"
+        );
     }
 
     fn delete(&self, topic: &str) {
@@ -2513,6 +2570,9 @@ fn speed() {
     // Checked once each, on the fewest cores: an engine that makes other documents is not timed. Every engine must
     // make what smeltr makes, so smeltr runs first, and when it cannot, no engine is checked.
     let mut refused: Vec<(Case, Engine, String)> = Vec::new();
+    // The bytes of output each case makes for each byte of its records, so a Kafka run knows what its output takes of
+    // the brokers before it starts.
+    let mut grows: Vec<(Case, f64)> = Vec::new();
     let fewest = on(*counts.iter().min().unwrap());
     let check_run =
         |w: &Workload, t: Transport, e: Engine| format!("es-check-{}-{}-{}-{id}", w.name, t.label(), e.label());
@@ -2526,6 +2586,10 @@ fn speed() {
                 panic_message(&p)
             )
         });
+        if let Ok(want) = &want {
+            let made: usize = want.iter().map(|d| d.to_string().len()).sum();
+            grows.push(((w, t), made as f64 / (CHECK_ROWS as f64 * w.records.record_bytes())));
+        }
         for &e in engines.iter().filter(|e| e.runs(w, t)) {
             let run = check_run(w, t, e);
             let checked = want.as_ref().map_err(Clone::clone).and_then(|want| {
@@ -2567,18 +2631,31 @@ fn speed() {
                         continue;
                     }
                     let run = format!("es-{}-{}-{}-{n}c-{round}-{id}", w.name, t.label(), e.label());
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        time(
-                            e,
-                            (w, t),
-                            &run,
-                            &on(n),
-                            &rest,
-                            &services,
-                            rows_for(&timed, (w, t), e, n),
-                        )
-                    }))
-                    .map_err(|p| panic_message(&p));
+                    let mut rows = rows_for(&timed, (w, t), e, n);
+                    let result = loop {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            if let (Some(broker), true) = (&services.broker, t.from == In::Kafka) {
+                                let grown = grows.iter().find(|g| same(g.0, (w, t))).map_or(1.0, |g| g.1);
+                                broker.fits(&run, w.records, rows, grown, rows != self::rows());
+                            }
+                            time(e, (w, t), &run, &on(n), &rest, &services, rows)
+                        }))
+                        .map_err(|p| panic_message(&p));
+                        match result.as_ref().ok().and_then(|r| Some((r, again(r, (w, t), rows)?))) {
+                            Some((r, more)) => {
+                                println!(
+                                    "{:<12} {:<6} {:<9} {:>2} threads timed {:.1} s of {rows} records, again on {more}",
+                                    w.name,
+                                    t.label(),
+                                    e.label(),
+                                    n * threads_per_core(),
+                                    r.seconds
+                                );
+                                rows = more;
+                            }
+                            None => break result,
+                        }
+                    };
                     match &result {
                         Ok(r) => println!(
                             "{:<12} {:<6} {:<9} {:>2} threads {:>9.0} records/s {:>6.0} MB/s in  cpu {:>5.2}  peak {:>6.0} MB  \
@@ -3599,6 +3676,31 @@ mod tests {
         assert_eq!(rows_for(&timed, (one.0, s3), Engine::Smeltr, 2), rows());
     }
 
+    /// A run timed for less than `SHORT_SECS` runs again on `TIMED_SECS` of its own speed; one timed long enough, or
+    /// one from S3 that already took all the bucket holds, does not.
+    #[test]
+    fn a_row_timed_too_briefly_runs_again_on_its_own_speed() {
+        let one = (&WORKLOADS[0], TRANSPORTS[0]);
+        let s3 = (&WORKLOADS[0], *TRANSPORTS.iter().find(|t| t.from == In::S3Sqs).unwrap());
+        let ran = |speed: f64, seconds: f64| Timed {
+            rows_per_sec: speed,
+            cpu: 0.0,
+            peak: 0,
+            broker: 0.0,
+            harness: 0.0,
+            documents: 0,
+            seconds,
+            delivered: 0,
+        };
+        let fast = 500_000.0;
+        assert_eq!(
+            again(&ran(fast, 2.0), one, FIRST_ROWS),
+            Some((fast * TIMED_SECS) as u64)
+        );
+        assert_eq!(again(&ran(fast, SHORT_SECS), one, FIRST_ROWS), None);
+        assert_eq!(again(&ran(fast, 2.0), s3, rows()), None);
+    }
+
     /// A host's cores are groups of hyperthreads, as each CPU's siblings list names them, and only CPUs that are online
     /// count.
     #[test]
@@ -3675,6 +3777,32 @@ mod tests {
         assert!(
             exists(&elsewhere_name),
             "a container of a harness on another host was removed"
+        );
+    }
+
+    /// A run whose topics fit the brokers' logs passes, and one whose topics do not fails before it seeds, naming the
+    /// run and what it needs.
+    #[test]
+    fn a_row_whose_topics_overflow_the_brokers_logs_fails_before_it_seeds() {
+        let records = Records {
+            name: "fits",
+            line: |i| format!("{{\"n\":{i},\"pad\":\"{}\"}}", "x".repeat(64)),
+            json: true,
+        };
+        let cpus: Vec<usize> = cores_by_cpu().concat();
+        let broker = Broker::start(&format!("es-test-fits-{}", std::process::id()), &cpus);
+        let shared = Corpus::Input(rows()).topic(records);
+        broker.create(&shared);
+        broker.seed(&shared, FINITE * rows(), records);
+        broker.fits("es-test-fits-small", records, 1_000, 1.5, true);
+        let overflow = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            broker.fits("es-test-fits-huge", records, u64::MAX / 4, 1.5, true)
+        }))
+        .expect_err("no log holds that many records");
+        let why = panic_message(&overflow);
+        assert!(
+            why.starts_with("es-test-fits-huge: the topics of its") && why.contains("free"),
+            "{why}"
         );
     }
 
