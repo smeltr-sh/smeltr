@@ -307,7 +307,8 @@ pub enum StopPosition {
 pub(crate) const DEFAULT_BUFFER_BYTES: usize = 64 * 1024 * 1024;
 
 /// What a destination that writes files holds before it forces a commit, on a worker that does not know its memory,
-/// unless its compression needs more (`io::files::CodecBytes::buffer`). Its files are finished early when it fills, so it bounds them too.
+/// unless its compression needs more (`io::files::CodecBytes::buffer`). Its files are finished early when it fills,
+/// so it bounds them too.
 pub(crate) const FILE_BUFFER_BYTES: usize = 256 * 1024 * 1024;
 
 /// What a Kafka source's client may hold on a worker that does not know its memory: librdkafka's own default.
