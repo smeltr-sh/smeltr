@@ -1156,8 +1156,8 @@ test("a worker's memory by part reads what an API source holds", async ({
   await expect(parts).toBeVisible({ timeout: 30_000 });
   await parts.locator('summary').click();
   await parts.getByRole('button', { name: 'Expand runtime' }).click();
-  const answer = parts.getByRole('row').filter({ hasText: /^\s*answer\s*source poll/ });
-  await expect(answer.getByRole('cell').nth(1)).toHaveText(/\d/, { timeout: 30_000 });
+  const reserve = parts.getByRole('row').filter({ hasText: /^\s*reserve\s*source poll/ });
+  await expect(reserve.getByRole('cell').nth(1)).toHaveText(/\d/, { timeout: 30_000 });
 });
 
 /** A UDP port nothing on this host holds now. */

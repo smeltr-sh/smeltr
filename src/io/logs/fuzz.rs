@@ -352,8 +352,9 @@ fn every_reader_carries_each_event_at_its_level_once_in_order_within_its_batch()
                         "round {round}, reader {r} at {}, max_rows {max_rows}, max_bytes {max_bytes}",
                         reader.min_level
                     );
-                    let batch = crate::fake::poll(&mut reader.source, max_rows, max_bytes, Duration::ZERO)
-                        .map_err(|e| format!("{what}: {e}"))?;
+                    // Filled, since transform threads fill a logs source's batches.
+                    let fill = reader.source.filler().expect("a logs source is filled");
+                    let batch = fill.fill(crate::io::next_batch_id(), max_rows, max_bytes).records;
                     // What the reader must carry: of the oldest it holds, up to its rows, the ones at its level, until
                     // the next would pass its bytes, which goes back with all after it.
                     if max_rows == 0 {

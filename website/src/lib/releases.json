@@ -255,6 +255,10 @@
         "title": "Sources and destinations",
         "items": [
           {
+            "text": "An SFTP destination whose write fails partway, such as on a full disk, removes the partial file it was writing. Before, each failed attempt left a hidden file on the server that smeltr never removed. Its name was the file's name with a leading dot and `.tmp` at the end.",
+            "prs": [1202]
+          },
+          {
             "text": "A Kafka destination whose properties set `enable.gapless.guarantee` is refused when saved, unless `idempotent` is on. Before, the save took it, and the destination failed to start.",
             "prs": [1146]
           },
@@ -337,6 +341,10 @@
           {
             "text": "Records that Routes → Exceptions → `Unmatched` or `Unprocessable` sends to a destination are now written with their source's record type. Before, a SQL source's records, or a Kafka source's records read as Avro, went to a Kafka destination writing Avro without their fields, and a Parquet, Avro or CSV file refused them.",
             "prs": [1145]
+          },
+          {
+            "text": "An Object, SFTP, Iceberg or Delta destination that fails while its store does not answer waits at most `stallAfterSecs` to abandon its unfinished uploads, then at most `stallAfterSecs` to delete its files. Before, it waited `stallAfterSecs` for each upload and each file, one after another. That held the destination, and a stop or redeploy, for `stallAfterSecs` times the number of uploads and files.",
+            "prs": [1203]
           },
           {
             "text": "OTLP and Prometheus remote_write destinations send a NaN or an infinite value as it is, so a Prometheus staleness marker or a summary's NaN quantile arrives as it was received. Before, the OTLP destination sent a NaN quantile or summary sum as 0, and a NaN gauge or sum point with no value. The Prometheus remote_write destination refused the record.",
