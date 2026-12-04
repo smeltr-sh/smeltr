@@ -1785,7 +1785,7 @@ fn out_of_range_bounds_are_load_errors() {
         ),
         (bounded_cfg(r#","fetchBytes":1024"#, &kafka_out("")), "fetched records"),
         (
-            bounded_cfg(&format!(r#","fetchBytes":{big}"#), &kafka_out("")),
+            bounded_cfg(&format!(r#","fetchBytes":{}"#, big + 1), &kafka_out("")),
             "fetched records",
         ),
     ];

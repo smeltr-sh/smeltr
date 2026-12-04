@@ -19,7 +19,6 @@ use crate::harness::fuzz::{self, Coverage, Rng};
 use crate::live;
 use smeltr::io::settings::GzipLevel;
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::Duration;
 
@@ -36,7 +35,7 @@ use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
     AccessKey, CatalogSignIn, Compression, DestinationKind, IcebergDestinationConfig, S3Access, SecretRef,
 };
-use smeltr::io::{Destination, Dispatched, OwnedRecord};
+use smeltr::io::{Destination, OwnedRecord};
 use smeltr::ops::civil::{MICROS_PER_DAY, civil_from_days, days_from_civil};
 use tokio_util::bytes::Bytes;
 
@@ -535,17 +534,21 @@ fn run(catalog: &str, s3: &str, seed: u64, case: &Case) -> Seen {
     let build = |config: &IcebergDestinationConfig, columns: &[(&str, &str)]| {
         let plan = plan(columns);
         let records = smeltr::io::settings::Records::from([(smeltr::io::RecordOf::Route(0), harness::record(&plan))]);
-        let d = smeltr::io::build_destination(
-            &smeltr::io::settings::DestinationConfig {
-                buffer_bytes: case.buffer_bytes,
-                ..crate::harness::destination(DestinationKind::Iceberg(config.clone()))
-            },
-            metrics.clone(),
-            &secrets,
-            Some(&records),
+        let build = |buffer_bytes| {
+            smeltr::io::build_destination(
+                &smeltr::io::settings::DestinationConfig {
+                    buffer_bytes,
+                    ..crate::harness::destination(DestinationKind::Iceberg(config.clone()))
+                },
+                metrics.clone(),
+                &secrets,
+                Some(&records),
+            )
+        };
+        (
+            harness::destination::built_to_fit(build, case.buffer_bytes).expect("built"),
+            plan,
         )
-        .expect("built");
-        (d, plan)
     };
 
     let mut sent: BTreeMap<i64, BTreeMap<String, Val>> = BTreeMap::new();
@@ -642,12 +645,9 @@ fn drive(d: &mut dyn Destination, plan: &smeltr::plan::compile::Plan, tags: bool
                 ..OwnedRecord::default()
             })
             .collect();
-        let (dispatched, refused) = d.send(batch.id, Cow::Borrowed(&rows)).expect("delivered");
+        let refused = d.send(batch.id, &rows).expect("delivered");
         assert!(refused.is_empty(), "{refused:?}");
-        let in_flight = dispatched == Dispatched::InFlight;
-        if in_flight {
-            waiting.insert(batch.id);
-        }
+        waiting.insert(batch.id);
         take(d, &mut waiting);
     }
     d.finish();

@@ -1904,8 +1904,9 @@ impl Default for BufferBytes {
 }
 
 /// Bytes a Kafka source's client may hold that are fetched and not yet processed: the largest part of a reader's
-/// footprint. One client per group of sources, whatever the partition count. Half of it is the client's queue and half
-/// the fetches in flight to its brokers (`io::kafka::ClientSizing`); each source's inbox holds up to that much again.
+/// footprint. One client per group of sources, whatever the partition count. Half of it is for the source's queue in
+/// the client and half for the client's fetches in flight to its brokers, which the sources of one client share
+/// (`io::kafka::ClientSizing`); the source's inbox holds up to that much again.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(transparent)]
 pub struct FetchBytes(#[serde(with = "super::bytes")] pub usize);
@@ -1915,7 +1916,7 @@ impl FetchBytes {
     pub(crate) const DEFAULT: usize = 64 * 1024 * 1024;
     /// One tick's batch.
     pub const MIN: usize = 4 * 1024 * 1024;
-    pub const MAX: usize = 512 * 1024 * 1024;
+    pub const MAX: usize = 4 * 1024 * 1024 * 1024;
 }
 
 impl Default for FetchBytes {

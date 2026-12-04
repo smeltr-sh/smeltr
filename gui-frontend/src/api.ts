@@ -564,7 +564,7 @@ export const LIMITS = {
     max: 32 * 1024 * 1024 * 1024 * 1024,
     default: 256 * 1024 * 1024,
   },
-  fetchBytes: { min: 4 * 1024 * 1024, max: 512 * 1024 * 1024, default: 64 * 1024 * 1024 },
+  fetchBytes: { min: 4 * 1024 * 1024, max: 4 * 1024 * 1024 * 1024, default: 64 * 1024 * 1024 },
   visibilitySecs: { min: 1, max: 43_200, default: 60 },
   /** A Pub/Sub/GCS source's `visibilitySecs`: Pub/Sub's ack deadline is at most ten minutes. */
   ackDeadlineSecs: { min: 1, max: 600, default: 60 },

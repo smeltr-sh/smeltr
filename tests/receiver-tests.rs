@@ -28,6 +28,9 @@ const WITHIN: Duration = Duration::from_secs(5);
 /// Long enough for a receiver that answers on receipt to have answered.
 const ANSWERED: Duration = Duration::from_millis(200);
 
+/// Long enough for a reset on loopback to have reached the sender.
+const RESET_ARRIVED: Duration = Duration::from_millis(200);
+
 /// Long enough for a collector to send an export again when it was refused or never answered: it does so after five
 /// seconds.
 const COLLECTOR_RESENT: Duration = Duration::from_secs(8);
@@ -1044,6 +1047,28 @@ fn a_grpc_receiver_refuses_in_grpcs_codes() {
             .unwrap()
             .is_empty()
     );
+}
+
+/// A request refused before its body is read is answered, and its connection ends cleanly once the sender has sent
+/// the body: a close with the body unread would reset it, and a reset discards the answer on Windows.
+#[test]
+fn a_request_refused_unread_ends_without_a_reset() {
+    let at = free_loopback();
+    let _logs = otlp_receiver(at);
+    let mut exporter = TcpStream::connect(at).unwrap();
+    write!(
+        exporter,
+        "POST /v1/metrics HTTP/1.1\r\nHost: receiver\r\n{OTLP_JSON}Content-Length: 2\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut answer = Vec::new();
+    exporter.read_to_end(&mut answer).unwrap();
+    assert!(String::from_utf8_lossy(&answer).starts_with("HTTP/1.1 404"));
+
+    exporter.write_all(b"{}").unwrap();
+    exporter.shutdown(std::net::Shutdown::Write).unwrap();
+    std::thread::sleep(RESET_ARRIVED);
+    assert_eq!(exporter.read(&mut [0; 16]).map_err(|e| e.kind()), Ok(0));
 }
 
 /// An exporter sends every signal to one port. The receiver of each signal there takes its own exports, as its own

@@ -19,7 +19,6 @@ use crate::harness::fuzz::{self, Coverage, Rng};
 use crate::live;
 use smeltr::io::settings::GzipLevel;
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -33,7 +32,7 @@ use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
     AccessKey, Compression, DeltaDestinationConfig, DestinationKind, S3Access, SecretRef, UnityCatalogTable,
 };
-use smeltr::io::{Destination, Dispatched, OwnedRecord};
+use smeltr::io::{Destination, OwnedRecord};
 use tokio_util::bytes::Bytes;
 
 const BUCKET: &str = "delta-live";
@@ -648,16 +647,18 @@ fn run(s3: &str, seed: u64, case: &Case) -> Seen {
     let metrics = smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "live");
     let records = smeltr::io::settings::Records::from([(smeltr::io::RecordOf::Route(0), record)]);
     let build = || {
-        smeltr::io::build_destination(
-            &smeltr::io::settings::DestinationConfig {
-                buffer_bytes: case.buffer_bytes,
-                ..crate::harness::destination(DestinationKind::Delta(config.clone()))
-            },
-            metrics.clone(),
-            &secrets,
-            Some(&records),
-        )
-        .expect("built")
+        let build = |buffer_bytes| {
+            smeltr::io::build_destination(
+                &smeltr::io::settings::DestinationConfig {
+                    buffer_bytes,
+                    ..crate::harness::destination(DestinationKind::Delta(config.clone()))
+                },
+                metrics.clone(),
+                &secrets,
+                Some(&records),
+            )
+        };
+        crate::harness::destination::built_to_fit(build, case.buffer_bytes).expect("built")
     };
     let writers: Vec<Vec<(u64, Vec<OwnedRecord>, Then)>> = (case.writers.iter())
         .map(|batches| {
@@ -767,14 +768,9 @@ fn drive(d: &mut dyn Destination, batches: Vec<(u64, Vec<OwnedRecord>, Then)>, i
         }
     };
     for (batch, rows, then) in batches {
-        let (dispatched, refused) = d.send(batch, Cow::Owned(rows)).expect("delivered");
+        let refused = d.send(batch, &rows).expect("delivered");
         assert!(refused.is_empty(), "{refused:?}");
-        match dispatched {
-            Dispatched::InFlight => {
-                waiting.insert(batch);
-            }
-            Dispatched::Complete => {}
-        }
+        waiting.insert(batch);
         match then {
             Then::Nothing => {}
             Then::WaitInterval => std::thread::sleep(interval + Duration::from_millis(500)),

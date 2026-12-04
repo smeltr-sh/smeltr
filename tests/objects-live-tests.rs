@@ -15,7 +15,6 @@ use crate::harness;
 use crate::live;
 use smeltr::io::settings::{DestinationConfig, GzipLevel, IgzipLevel};
 
-use std::borrow::Cow;
 use std::io::Read;
 use std::time::{Duration, Instant};
 
@@ -28,7 +27,7 @@ use smeltr::io::settings::{
     AccessKey, AssumedRole, AzureAccess, AzureCredential, AzureStore, Cloud, Compression, DestinationKind, GcsAccess,
     GcsStore, ObjectFormat, ObjectsDestinationConfig, S3Access, S3Store, SecretRef,
 };
-use smeltr::io::{Destination, Dispatched, OwnedRecord};
+use smeltr::io::{Destination, OwnedRecord};
 
 /// Azurite's account, and a SAS for it signed with the account's published key, good until 2099.
 const AZURE_ACCOUNT: &str = "devstoreaccount1";
@@ -105,7 +104,6 @@ fn writing(config: ObjectsDestinationConfig, record: Option<&DataType>) -> Box<d
     let metrics = smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "live");
     let records = record.map(|r| smeltr::io::settings::Records::from([(smeltr::io::RecordOf::Route(0), r.clone())]));
     let destination = DestinationConfig {
-        buffer_bytes: 4 * 1024 * 1024,
         stall_after: Duration::from_secs(60),
         ..crate::harness::destination(DestinationKind::Objects(config))
     };
@@ -123,11 +121,8 @@ fn row(value: &str, prefix: Option<&str>) -> OwnedRecord {
 
 /// Hands `rows` over as one batch, finishes what holds them, and waits until it lands.
 fn deliver(d: &mut dyn Destination, rows: Vec<OwnedRecord>) {
-    let (dispatched, refused) = d.send(1, Cow::Owned(rows)).expect("delivered");
+    let refused = d.send(1, &rows).expect("delivered");
     assert!(refused.is_empty(), "{refused:?}");
-    if dispatched == Dispatched::Complete {
-        return;
-    }
     // A file is finished at its interval, or once the destination is told to finish.
     d.finish();
     let done = harness::wait_for("the batch to finish", Duration::from_secs(90), || {
@@ -230,6 +225,7 @@ fn live_a_parquet_object_lands() {
 
     let cut = |row: u32| OwnedRecord {
         payload: smeltr::plan::config::Payload::Record,
+        record_of: Some(smeltr::io::RecordOf::Route(0)),
         columns: Some(Columns {
             chunk: chunk.clone(),
             row,
@@ -280,7 +276,6 @@ fn live_an_avro_object_lands_and_is_read_back() {
     let bucket = unique("smeltr-avro");
     make_bucket(&endpoint, &bucket);
     let plan = harness::compile_ok(vec![harness::code(0, "n: i64; Object.assign($, json(_raw));")]);
-    let chunk = harness::cut(&plan, &[r#"{"n":1}"#, r#"{"n":2}"#]);
     let record = harness::record(&plan);
     let mut d = writing(
         ObjectsDestinationConfig {
@@ -293,15 +288,21 @@ fn live_an_avro_object_lands_and_is_read_back() {
         },
         Some(&record),
     );
-    let cut = |row: u32| OwnedRecord {
-        payload: smeltr::plan::config::Payload::Record,
-        columns: Some(Columns {
-            chunk: chunk.clone(),
-            row,
-        }),
-        ..OwnedRecord::default()
+    // An Avro row is the record as transform encodes it.
+    let mut env = harness::Env::new();
+    let mut batch = harness::raw_batch(&plan, &[r#"{"n":1}"#, r#"{"n":2}"#], &mut env.pool);
+    let payload = smeltr::plan::config::Payload::Avro {
+        other_keys: smeltr::plan::config::OtherKeys::default(),
     };
-    deliver(d.as_mut(), vec![cut(0), cut(1)]);
+    let rows = env.run_payloads(&plan, &mut batch, &payload);
+    batch.reclaim(&mut env.pool);
+    let rows = (rows.into_iter())
+        .map(|row| OwnedRecord {
+            record_of: Some(smeltr::io::RecordOf::Route(0)),
+            ..row
+        })
+        .collect();
+    deliver(d.as_mut(), rows);
     let listing = ureq::get(format!("{endpoint}/{bucket}?list-type=2"))
         .call()
         .expect("listed")
@@ -1405,6 +1406,7 @@ fn live_an_sftp_parquet_file_lands_whole() {
     );
     let cut = |row: u32| OwnedRecord {
         payload: smeltr::plan::config::Payload::Record,
+        record_of: Some(smeltr::io::RecordOf::Route(0)),
         columns: Some(Columns {
             chunk: chunk.clone(),
             row,
