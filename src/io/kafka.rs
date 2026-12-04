@@ -2581,7 +2581,7 @@ mod tests {
     /// The smallest and largest fetch sizes a worker gives a Kafka source build a consumer, with librdkafka's own
     /// `message.max.bytes` or an operator's larger one: librdkafka accepts the request and queue bounds they set.
     #[test]
-    fn every_fetch_buffer_the_loader_allows_builds_a_consumer() {
+    fn every_fetch_buffer_a_worker_gives_builds_a_consumer() {
         let operators = KafkaProps {
             literal: vec![("message.max.bytes".into(), "10000000".into())],
             credentials: Vec::new(),

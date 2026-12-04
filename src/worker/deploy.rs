@@ -111,7 +111,7 @@ pub(crate) struct Deployment {
     memory_warning: Option<memory::Overcommit>,
     /// The banks sized to the worker's memory, the destination queues' and the sources', and where what they have
     /// lent is reported ([`Deployment::note_banks`]).
-    banks: (Option<Arc<MemoryBank>>, Option<Arc<MemoryBank>>),
+    banks: (Arc<MemoryBank>, Arc<MemoryBank>),
     registry: Arc<Metrics>,
 }
 
@@ -144,12 +144,12 @@ impl Deployment {
     /// each pass. A bank lent to its capacity is what limits the pace, not a destination or a sender.
     pub(crate) fn note_banks(&self) {
         let ((destinations, sources), registry) = (&self.banks, &self.registry);
-        if let Some(bank) = destinations {
-            registry_gauge(registry, "smeltr_destination_shared_memory_bytes", bank.lent() as f64);
-        }
-        if let Some(bank) = sources {
-            registry_gauge(registry, "smeltr_source_shared_memory_bytes", bank.lent() as f64);
-        }
+        registry_gauge(
+            registry,
+            "smeltr_destination_shared_memory_bytes",
+            destinations.lent() as f64,
+        );
+        registry_gauge(registry, "smeltr_source_shared_memory_bytes", sources.lent() as f64);
         let allocated = crate::core::buffer::allocated_bytes();
         registry_gauge(registry, "smeltr_memory_allocated_bytes", allocated as f64);
     }
@@ -582,7 +582,7 @@ pub(crate) fn deploy(
                     subjects,
                     streams: streams.clone(),
                     memory_warning: None,
-                    banks: (None, None),
+                    banks: (egress_bank.clone(), source_bank.clone()),
                     registry: registry.clone(),
                 });
                 return Err(format!(
@@ -609,7 +609,7 @@ pub(crate) fn deploy(
                         subjects,
                         streams: streams.clone(),
                         memory_warning: None,
-                        banks: (None, None),
+                        banks: (egress_bank.clone(), source_bank.clone()),
                         registry: registry.clone(),
                     });
                     return Err(e);
@@ -647,7 +647,7 @@ pub(crate) fn deploy(
                         subjects,
                         streams: streams.clone(),
                         memory_warning: None,
-                        banks: (None, None),
+                        banks: (egress_bank.clone(), source_bank.clone()),
                         registry: registry.clone(),
                     });
                     return Err(format!("transform thread {i} did not start: {e}"));
@@ -720,7 +720,7 @@ pub(crate) fn deploy(
         subjects,
         streams,
         memory_warning,
-        banks: (Some(egress_bank), Some(source_bank)),
+        banks: (egress_bank, source_bank),
         registry,
     })
 }
@@ -877,7 +877,7 @@ mod tests {
                 ]],
             }),
             memory_warning: None,
-            banks: (None, None),
+            banks: (MemoryBank::new(0), MemoryBank::new(0)),
             registry: registry.clone(),
         });
 

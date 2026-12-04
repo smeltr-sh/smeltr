@@ -1210,7 +1210,7 @@ mod tests {
     /// its delivery unit as owed.
     #[test]
     fn an_answer_before_its_send_returns_waits_for_the_send() {
-        let queue = Queue::new(100, MemoryBank::new(100).open(100), fake());
+        let queue = borrowing(100, &MemoryBank::new(100), 100);
         let mut ledger = Ledger::default();
         let local = ledger.begin(10);
         let answer = BatchCompletion::answered(local, Vec::new());
@@ -1224,7 +1224,7 @@ mod tests {
     /// A hand-over that failed leaves nothing of it owed or in flight.
     #[test]
     fn a_failed_hand_over_leaves_nothing_owed() {
-        let queue = Queue::new(100, MemoryBank::new(100).open(100), fake());
+        let queue = borrowing(100, &MemoryBank::new(100), 100);
         let mut ledger = Ledger::default();
         let local = ledger.begin(10);
         ledger.unsent(&queue, local);
@@ -1307,7 +1307,7 @@ mod tests {
 
     #[test]
     fn a_paced_queue_holds_what_its_budget_says_and_moves_with_it() {
-        let queue = Queue::new(100, MemoryBank::new(100).open(100), fake());
+        let queue = borrowing(100, &MemoryBank::new(100), 100);
         let _ = queue.paced.set(4);
         queue.set_budget(4);
         queued(&queue, 4);
@@ -1326,7 +1326,7 @@ mod tests {
     /// dropped unqueued gives itself back.
     #[test]
     fn room_taken_and_not_yet_queued_counts_against_the_budget() {
-        let queue = Queue::new(100, MemoryBank::new(100).open(100), fake());
+        let queue = borrowing(100, &MemoryBank::new(100), 100);
         let _ = queue.paced.set(4);
         queue.set_budget(4);
         let first = queue.try_take(&rows(4)).unwrap().expect("an empty queue has room");
@@ -1392,7 +1392,7 @@ mod tests {
     /// and their sending. What the queue reports holding is that same count.
     #[test]
     fn a_paced_budget_counts_what_the_delivery_units_hold_with_their_sending() {
-        let mut queue = Queue::new(100, MemoryBank::new(100).open(100), fake());
+        let mut queue = borrowing(100, &MemoryBank::new(100), 100);
         queue.sending = Some(Arc::new(|rows: &[OwnedRecord]| 3 * crate::io::held_bytes(rows)));
         let _ = queue.paced.set(8);
         queue.set_budget(8);

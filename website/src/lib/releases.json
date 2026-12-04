@@ -11,7 +11,7 @@
             "prs": [1221]
           },
           {
-            "text": "A worker that can read neither its container's memory limit nor its host's memory: it now refuses to start. Set `worker.runtime.memory` on it before you upgrade.",
+            "text": "If a worker refuses to start because it cannot read its container's memory limit or its host's memory, set `worker.runtime.memory` on it.",
             "prs": [1240]
           },
           {
