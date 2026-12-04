@@ -437,11 +437,10 @@ impl Handler {
                     let range = acks.after(id, acks.open(channels));
                     admit(inlet, held, records, range, answers.as_ref()).await?;
                 }
-                // Room for what it holds: the decoder's, the inflater's and the channels' buffers at twice their
-                // present size, as each may grow to that; the inflater's state, which does not grow; and the step it
-                // takes next.
-                let buffers = v4.memory() + channels.memory();
-                held.hold(read.len() + 2 * buffers + v4.inflater_bytes() + STREAM_STEP)
+                // Room for what it holds: its buffers at the size each grows to next; the inflater's state, which does
+                // not grow; and the step it takes next.
+                let buffers = v4.grown_memory() + channels.grown_memory();
+                held.hold(read.len() + buffers + v4.inflater_bytes() + STREAM_STEP)
                     .await?;
                 if v4.inflate_step()? {
                     // A read can inflate a thousandfold; between steps the other connections on this thread are served.
@@ -714,9 +713,11 @@ impl V4 {
         }
     }
 
-    /// The memory it holds between reads: frames not yet whole, and what is not yet inflated.
-    fn memory(&self) -> usize {
-        self.decoder.memory() + self.inflated.capacity() + self.inflate.as_ref().map_or(0, Inflate::memory)
+    /// The memory it holds between reads once its buffers next grow: frames not yet whole, to the longest frame; and
+    /// what is not yet inflated, a read or an inflate step, to twice what it is.
+    fn grown_memory(&self) -> usize {
+        let inflating = self.inflated.capacity() + self.inflate.as_ref().map_or(0, Inflate::memory);
+        self.decoder.grown_memory() + 2 * inflating
     }
 
     /// The memory held for the inflater's state on a compressed connection.
@@ -1171,9 +1172,9 @@ impl<'a> Channels<'a> {
         }
     }
 
-    /// The memory its channels hold for events not yet whole.
-    fn memory(&self) -> usize {
-        self.held.values().map(|held| held.tail.capacity()).sum()
+    /// The memory its channels hold for events not yet whole, once each grows next.
+    fn grown_memory(&self) -> usize {
+        self.held.values().map(|held| held.grown_memory(self.max)).sum()
     }
 
     /// The bytes the channels hold between them.
@@ -1254,13 +1255,13 @@ impl ChannelBytes {
     /// the sourcetype's line breaker breaks it, or without one at `\n`, `\r\n` or a lone `\r`, as an indexer's
     /// default LINE_BREAKER ends it.
     fn chunk(&mut self, mut bytes: &[u8], from: &Origin, max: usize, records: &mut Cuts) {
-        let limit = if self.line_breaker.is_some() {
+        let limit = self.most(max);
+        if self.line_breaker.is_some() {
             let before = self.tail.len();
-            self.hold(bytes, from);
+            self.hold(bytes, from, limit);
             if self.searched.due(self.tail.len()) {
                 self.break_tail(before, from, false, max, records);
             }
-            max + BREAK_SLACK
         } else {
             // A `\r` the last chunk ended on and the `\n` this one starts with are one line end.
             if self.after_cr && !bytes.is_empty() {
@@ -1272,16 +1273,14 @@ impl ChannelBytes {
                 match self.tail_from.take() {
                     None => cut(&bytes[..end], from, max, records),
                     Some(tail_from) => {
-                        let mut line = std::mem::take(&mut self.tail);
-                        line.extend_from_slice(&bytes[..end]);
-                        cut(&line, &tail_from, max, records);
+                        self.hold(&bytes[..end], from, limit);
+                        cut(&std::mem::take(&mut self.tail), &tail_from, max, records);
                     }
                 }
                 bytes = &bytes[next..];
             }
-            self.hold(bytes, from);
-            max
-        };
+            self.hold(bytes, from, limit);
+        }
         // An event longer than a record may be is cut where it reaches the limit; none of it is dropped. A line breaker
         // holds the slack past it first, so a break the limit falls in is taken whole.
         while self.tail.len() > limit {
@@ -1292,15 +1291,30 @@ impl ChannelBytes {
         }
     }
 
-    /// Adds `bytes`, which came at `from`, to the partial last event.
-    fn hold(&mut self, bytes: &[u8], from: &Origin) {
+    /// Adds `bytes`, which came at `from`, to the partial last event, growing it to `most`.
+    fn hold(&mut self, bytes: &[u8], from: &Origin, most: usize) {
         if bytes.is_empty() {
             return;
         }
         if self.tail.is_empty() {
             self.tail_from = Some(from.clone());
         }
-        self.tail.extend_from_slice(bytes);
+        crate::io::framing::extend(&mut self.tail, bytes, most);
+    }
+
+    /// The most its partial last event holds before it is cut: `max`, and a line breaker's slack past it, so a break
+    /// the limit falls in is taken whole.
+    fn most(&self, max: usize) -> usize {
+        match self.line_breaker {
+            Some(_) => max + BREAK_SLACK,
+            None => max,
+        }
+    }
+
+    /// The memory its partial last event holds once it grows next.
+    fn grown_memory(&self, max: usize) -> usize {
+        let capacity = self.tail.capacity();
+        crate::io::framing::grown(capacity, capacity + 1, self.most(max))
     }
 
     /// Takes each whole event the line breaker breaks off the held bytes, of which the first `before` came before
