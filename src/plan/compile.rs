@@ -4088,13 +4088,13 @@ impl Compiler<'_> {
         if !matches!(self.pass, Pass::Outside) {
             return f(self);
         }
-        let saved = self.clone();
+        let saved = self.snapshot();
         self.pass = Pass::Typing(Vec::new());
         f(self);
         let Pass::Typing(found) = std::mem::replace(&mut self.pass, Pass::Outside) else {
             unreachable!("the typing pass just ran")
         };
-        *self = saved;
+        self.restore(saved);
         let mut names = Vec::new();
         for (name, first) in found {
             // A value with no type binds nothing (Language): the write itself says so. Where the record may
@@ -4435,6 +4435,21 @@ impl Compiler<'_> {
             .push((target.to_string(), fold, ty));
     }
 
+    /// The compiler as it stands, for `restore` to return to. The instructions are only ever appended, so the
+    /// snapshot keeps how many there are, not a copy of them.
+    fn snapshot(&mut self) -> (Self, usize) {
+        let instrs = std::mem::take(&mut self.instrs);
+        let compiler = self.clone();
+        self.instrs = instrs;
+        (compiler, self.instrs.len())
+    }
+
+    fn restore(&mut self, (compiler, len): (Self, usize)) {
+        let mut instrs = std::mem::replace(self, compiler).instrs;
+        instrs.truncate(len);
+        self.instrs = instrs;
+    }
+
     fn compile_isolated(&mut self, f: impl FnOnce(&mut Self)) -> Vec<Instr> {
         self.outer.push(std::mem::take(&mut self.instrs));
         self.loop_firsts.push(self.syms.next_slot());
@@ -4764,14 +4779,14 @@ impl Compiler<'_> {
         let outer = self.untyped.take();
         let mut untyped = Untyped::default();
         for round in 1.. {
-            let saved = self.clone();
+            let saved = self.snapshot();
             self.untyped = Some(untyped.clone());
             f(self);
             let found = std::mem::take(&mut self.untyped.as_mut().expect("set above").found);
             if found.is_empty() || untyped.last {
                 break;
             }
-            *self = saved;
+            self.restore(saved);
             let changed = found.iter().any(|(at, _, _, t)| untyped.settled.get(at) != Some(t));
             untyped.settled.extend(found.into_iter().map(|(at, _, _, t)| (at, t)));
             // A round types at least one more first write, or changes nothing.
