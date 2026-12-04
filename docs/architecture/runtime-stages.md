@@ -100,7 +100,11 @@ A receiver answers a request once it is in the inbox, so a sender never waits
 on a destination; a stop delivers what the inbox holds, and a crash loses
 it. Set to answer after delivery, it answers once every batch holding the
 request's records is done, and a protocol whose answer is its acknowledgement
-always does. A receiver counts everything it holds against one ceiling.
+always does. An S2S receiver is the exception for one case. A Splunk forwarder
+sends no more of a line while its window, the bytes it has sent and not had
+acknowledged, is full, so the receiver acknowledges a line longer than the
+window before the line ends, and a stop or crash before then loses it. A
+receiver counts everything it holds against one ceiling.
 
 ## Reader
 
@@ -220,11 +224,11 @@ on purpose.
 
 Where the worker does not know its memory, each queue's account is its buffer,
 so flow memory is linear in the number of sources and destinations. A worker
-that knows its memory sets aside what the bundle fixes and every reserve, and
+that knows its memory sets aside every reserve, and
 shares the rest through two memory banks
 ([definitions](../definitions.md#memory)), one for sources and one for egress
-queues, so a source never stops a queue from draining. A destination's
-`bufferBytes` is its reserve, and its queue borrows above it. A delivery unit
+queues, so a source never stops a queue from draining. A destination reserves
+one batch, and its queue borrows above it. A delivery unit
 takes one grant for its rows and what sending them holds, so it is queued only
 with room for its own sending.
 `memory_bank` states the bank's rules. Pacing keeps each queue to its share of

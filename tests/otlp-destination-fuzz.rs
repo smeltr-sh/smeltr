@@ -300,15 +300,13 @@ fn random_system(rng: &mut Rng, authority: &str) -> (String, Vec<String>, Option
         };
         d.insert("inFlight".into(), in_flight);
     }
-    for field in ["maxRequestBytes", "bufferBytes"] {
-        if rng.chance(2) {
-            let size = if loose(rng) {
-                size(rng)
-            } else {
-                any(rng, vec![json!(4096), json!("256 KiB"), json!("4 MiB"), json!(4 << 20)])
-            };
-            d.insert(field.into(), size);
-        }
+    if rng.chance(2) {
+        let size = if loose(rng) {
+            size(rng)
+        } else {
+            any(rng, vec![json!(4096), json!("256 KiB"), json!("4 MiB"), json!(4 << 20)])
+        };
+        d.insert("maxRequestBytes".into(), size);
     }
     if rng.chance(2) {
         let stall = if loose(rng) {
@@ -460,7 +458,7 @@ impl Transport for Takes {
 }
 
 /// Every setting of an OTLP destination, as a bundle names it.
-const SETTINGS: [&str; 14] = [
+const SETTINGS: [&str; 13] = [
     "url",
     "zoneUrls",
     "signal",
@@ -473,7 +471,6 @@ const SETTINGS: [&str; 14] = [
     "trustPublic",
     "inFlight",
     "maxRequestBytes",
-    "bufferBytes",
     "stallAfterSecs",
 ];
 
@@ -1135,7 +1132,6 @@ fn live_a_collector_passes_on_what_the_fuzzed_destination_sends() {
                     "no compression",
                     "a bearer token",
                     "no token",
-                    "bufferBytes",
                     "requests split",
                     "rows arrived as they were given",
                 ]
@@ -1160,10 +1156,6 @@ fn live_a_collector_passes_on_what_the_fuzzed_destination_sends() {
         settings.insert("maxRequestBytes".into(), json!(max_request_bytes));
         settings.insert("inFlight".into(), json!(in_flight));
         settings.insert("stallAfterSecs".into(), json!(*g.rng.pick(&[10, 30])));
-        let buffered = g.rng.chance(2);
-        if buffered {
-            settings.insert("bufferBytes".into(), json!(4 * max_request_bytes.max(1 << 20)));
-        }
         if token {
             settings.insert(
                 "credentials".into(),
@@ -1184,9 +1176,6 @@ fn live_a_collector_passes_on_what_the_fuzzed_destination_sends() {
             (if gzip { "gzip" } else { "no compression" }).to_string(),
             (if token { "a bearer token" } else { "no token" }).to_string(),
         ];
-        if buffered {
-            reached.push("bufferBytes".into());
-        }
 
         let (from, to) = (free_loopback(), free_loopback());
         let (mut first, mut second) = (receiver(from, signal), receiver(to, signal));

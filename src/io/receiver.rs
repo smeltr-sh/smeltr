@@ -2750,6 +2750,7 @@ impl Inlet {
         Held {
             grant: self.shared.account.grant(),
             shared: self.shared.clone(),
+            remote: self.remote.clone(),
         }
     }
 }
@@ -2759,6 +2760,8 @@ impl Inlet {
 pub(super) struct Held {
     grant: MemoryGrant,
     shared: Arc<Shared>,
+    /// The connection's sender, named when what it holds can never fit.
+    remote: Arc<str>,
 }
 
 impl Held {
@@ -2782,7 +2785,18 @@ impl Held {
                 Ok(true) => return Ok(()),
                 // A connection whose next step this worker could never hold ends rather than wait for room that never
                 // comes.
-                Err(_) => return Err(Closed),
+                Err(too_large) => {
+                    tracing::warn!(
+                        name: "connection_too_large",
+                        target: "sources",
+                        subject = %self.remote,
+                        "a connection is closed: what it holds and its next read need {} bytes, and the receiver \
+                         holds at most {}",
+                        too_large.bytes,
+                        too_large.most
+                    );
+                    return Err(Closed);
+                }
                 Ok(false) => {}
             }
             if !waited {
@@ -2810,6 +2824,7 @@ impl Held {
         Held {
             grant: shared.account.grant(),
             shared,
+            remote: Arc::from("alone"),
         }
     }
 }

@@ -2833,6 +2833,11 @@ mod nifi {
                 .status()
                 .unwrap();
             assert!(copied.success(), "could not copy the NAR's sources");
+            let owner = {
+                use std::os::unix::fs::MetadataExt;
+                let sources = std::fs::metadata(&dir).unwrap();
+                format!("{}:{}", sources.uid(), sources.gid())
+            };
             let built = Command::new("docker")
                 .args([
                     "run",
@@ -2844,15 +2849,9 @@ mod nifi {
                     "-v",
                 ])
                 .arg(format!("{}:/nar", dir.display()))
-                .args([
-                    "-w",
-                    "/nar",
-                    "maven:3.9.11-eclipse-temurin-21",
-                    "mvn",
-                    "-q",
-                    "-B",
-                    "package",
-                ])
+                .args(["-w", "/nar", "maven:3.9.11-eclipse-temurin-21", "sh", "-c"])
+                // Leaves the build owned by whoever runs the harness, so the next run can clear it.
+                .arg(format!("mvn -q -B package && chown -R {owner} /nar"))
                 .status()
                 .unwrap();
             assert!(built.success(), "Maven could not build the NAR");

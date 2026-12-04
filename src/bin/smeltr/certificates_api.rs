@@ -599,30 +599,26 @@ async fn begin_rotation(
 ///
 /// The operator's answer to a worker that is not coming back. Every worker without the incoming root stops
 /// verifying this leader at this moment, which is why it is a button and not a timer.
-async fn cut_over(State(state): State<Certificates>, actor: axum::Extension<Actor>) -> Response {
+async fn cut_over(
+    State(state): State<Certificates>,
+    actor: axum::Extension<Actor>,
+    Json(req): Json<RotationNamed>,
+) -> Response {
     let serving = match serving(&state) {
         Ok(serving) => serving,
         Err(response) => return *response,
     };
     let _ordered = state.auth.settings_writes.lock().await;
-    let incoming = match tls::rotation(&serving.dir) {
-        Ok(Some(state)) => state.incoming,
-        Ok(None) => {
-            return refuse(
-                StatusCode::CONFLICT,
-                "this leader is not rotating its authority, so there is nothing to cut over to.",
-            );
-        }
-        Err(e) => return refuse(StatusCode::SERVICE_UNAVAILABLE, &e),
-    };
-    // Every way `tls::cut_over` refuses, asked before the row saying it happened is written. A late press against
-    // an incoming root with no life left is a refusal, and the log recording it as a cutover would be the one
-    // account of what this leader did saying the opposite.
-    if let Err(e) = tls::cut_over_is_possible(&serving.dir) {
+    // Every way `tls::cut_over` refuses, asked before the row saying it happened is written. A press from a page
+    // showing another rotation, or a late one against an incoming root with no life left, is a refusal. A log that
+    // recorded it as a cutover would be the one account of what this leader did that says the opposite.
+    if let Err(e) =
+        tls::rotation_named(&serving.dir, &req.incoming).and_then(|_| tls::cut_over_is_possible(&serving.dir))
+    {
         return refused(e);
     }
-    record(&state.auth, &actor, "authority-cut-over", &incoming).await;
-    if let Err(e) = tls::cut_over(&serving.dir, serving.names.clone(), serving.validity) {
+    record(&state.auth, &actor, "authority-cut-over", &req.incoming).await;
+    if let Err(e) = tls::cut_over(&serving.dir, &req.incoming, serving.names.clone(), serving.validity) {
         return refuse(StatusCode::CONFLICT, &e);
     }
     // The same withdrawal the deadline performs, through the same function: an enrollment code naming the root just
@@ -631,9 +627,17 @@ async fn cut_over(State(state): State<Certificates>, actor: axum::Extension<Acto
     serve_what_is_on_disk(&state, &serving).await
 }
 
+/// The rotation a request acts on, by its incoming root's fingerprint: the one the page showed when it was pressed.
+#[derive(serde::Deserialize)]
+struct RotationNamed {
+    incoming: String,
+}
+
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DeadlineRequest {
+    /// As in [`RotationNamed`].
+    incoming: String,
     deadline_millis: i64,
 }
 
@@ -649,24 +653,31 @@ async fn move_deadline(
     };
     let _ordered = state.auth.settings_writes.lock().await;
     let now_ms = smeltr::leader::warnings::now_millis();
-    let incoming = match tls::deadline_may_move(&serving.dir, req.deadline_millis, now_ms) {
-        Ok(rotation) => rotation.incoming,
-        Err(e) => return refused(e),
-    };
-    record(&state.auth, &actor, "authority-cutover-moved", &incoming).await;
-    if let Err(e) = tls::set_deadline(&serving.dir, req.deadline_millis, now_ms) {
+    if let Err(e) = tls::deadline_may_move(&serving.dir, &req.incoming, req.deadline_millis, now_ms) {
+        return refused(e);
+    }
+    record(&state.auth, &actor, "authority-cutover-moved", &req.incoming).await;
+    if let Err(e) = tls::set_deadline(&serving.dir, &req.incoming, req.deadline_millis, now_ms) {
         return refused(e);
     }
     answer(&state).await
 }
 
 /// `DELETE /api/settings/tls/rotation`: drop the incoming authority and keep serving what is served.
-async fn abandon_rotation(State(state): State<Certificates>, actor: axum::Extension<Actor>) -> Response {
+async fn abandon_rotation(
+    State(state): State<Certificates>,
+    actor: axum::Extension<Actor>,
+    Json(req): Json<RotationNamed>,
+) -> Response {
     let serving = match serving(&state) {
         Ok(serving) => serving,
         Err(response) => return *response,
     };
     let _ordered = state.auth.settings_writes.lock().await;
+    let rotation = match tls::rotation_named(&serving.dir, &req.incoming) {
+        Ok(rotation) => rotation,
+        Err(e) => return refused(e),
+    };
     // Past the promotion there is nothing to go back to, and `abandon_rotation` says so. Asked before the row is
     // written, so a refused request does not leave the log claiming a rotation was abandoned.
     match tls::cut_over_began(&serving.dir) {
@@ -680,19 +691,12 @@ async fn abandon_rotation(State(state): State<Certificates>, actor: axum::Extens
         Ok(false) => {}
         Err(e) => return refuse(StatusCode::SERVICE_UNAVAILABLE, &e),
     }
-    // Nothing to record where nothing is being abandoned, and nothing to change either.
-    let Some(rotation) = (match tls::rotation(&serving.dir) {
-        Ok(rotation) => rotation,
-        Err(e) => return refuse(StatusCode::SERVICE_UNAVAILABLE, &e),
-    }) else {
-        return answer(&state).await;
-    };
     let ordered = acme::incoming(&rotation) == acme::Source::Acme;
     record(&state.auth, &actor, "authority-rotation-abandoned", &rotation.incoming).await;
     // Named, because `settings_writes` orders these handlers against each other and not against the cutover a
     // heartbeat's deadline runs. Between the check above and here, that cutover can finish this very rotation --
     // and an abandonment reported for it would be its security event describing the opposite of what happened.
-    if let Err(e) = tls::abandon_rotation(&serving.dir, &rotation.incoming) {
+    if let Err(e) = tls::abandon_rotation(&serving.dir, &req.incoming) {
         return refused(e);
     }
     if ordered && let Err(e) = acme::abandoned(&serving.dir) {

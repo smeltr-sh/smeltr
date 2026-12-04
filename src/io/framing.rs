@@ -398,21 +398,13 @@ impl Framer {
             self.held.drain(..self.cut);
             self.cut = 0;
         }
-        let grows = self.growth(bytes.len());
-        self.held.reserve_exact(self.held.capacity() + grows - self.held.len());
-        self.held.extend_from_slice(bytes);
+        extend(&mut self.held, bytes, self.max);
     }
 
-    /// How many bytes its buffer grows by when `bytes` more are pushed: to twice what it was, but not past the longest
-    /// frame the framer accepts, so a long frame is held once; or to what it must hold, where that is more.
+    /// How many bytes its buffer grows by when `bytes` more are pushed, by [`grown`] to the longest frame it accepts.
     pub(super) fn growth(&self, bytes: usize) -> usize {
-        let needed = self.held.len() - self.cut + bytes;
         let capacity = self.held.capacity();
-        if needed <= capacity {
-            0
-        } else {
-            needed.max((2 * capacity).min(self.max)) - capacity
-        }
+        grown(capacity, self.held.len() - self.cut + bytes, self.max) - capacity
     }
 
     /// How many bytes it holds that frames come from: the most the frames its next push completes can hold.
@@ -799,6 +791,21 @@ impl Framer {
             what,
         }
     }
+}
+
+/// The capacity a buffer of `capacity` grows to so it holds `needed` bytes: twice what it was, but not past `most`, the
+/// longest it holds, so a long frame or line is held once; or what it must hold, where that is more.
+pub(crate) fn grown(capacity: usize, needed: usize, most: usize) -> usize {
+    match needed <= capacity {
+        true => capacity,
+        false => needed.max((2 * capacity).min(most)),
+    }
+}
+
+/// Adds `bytes` to `buffer`, growing it by [`grown`] to `most`.
+pub(crate) fn extend(buffer: &mut Vec<u8>, bytes: &[u8], most: usize) {
+    buffer.reserve_exact(grown(buffer.capacity(), buffer.len() + bytes.len(), most) - buffer.len());
+    buffer.extend_from_slice(bytes);
 }
 
 #[cfg(test)]
