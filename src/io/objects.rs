@@ -39,6 +39,7 @@ use object_store::{
     Attribute, AttributeValue, Attributes, ClientConfigKey, ClientOptions, CredentialProvider, ObjectStore,
 };
 use tokio_util::bytes::Bytes;
+use tokio_util::sync::CancellationToken;
 
 use super::avro::container::AvroFormat;
 use super::csv::CsvFormat;
@@ -705,6 +706,18 @@ pub(crate) struct Signed<C> {
     name: &'static str,
     client: HttpClient,
     runtime: Arc<tokio::runtime::Runtime>,
+    /// Cancelled once its source closes, which ends every wait for messages under way.
+    stop: CancellationToken,
+}
+
+/// What ends a call besides its timeout.
+#[derive(Clone, Copy)]
+pub(crate) enum Until {
+    /// Its answer.
+    Answer,
+    /// Its answer, or [`Signed::stop`]: for a call that waits for messages to come, whose answer a closing source
+    /// does not need.
+    AnswerOrStop,
 }
 
 impl<C: Signing> Signed<C> {
@@ -724,6 +737,7 @@ impl<C: Signing> Signed<C> {
             name,
             client,
             runtime,
+            stop: CancellationToken::new(),
         })
     }
 
@@ -735,6 +749,7 @@ impl<C: Signing> Signed<C> {
         body: HttpRequestBody,
         what: &str,
         timeout: Duration,
+        until: Until,
     ) -> Result<Answered, String> {
         let call = async {
             let mut request = request.body(body).map_err(|e| e.to_string())?;
@@ -745,9 +760,29 @@ impl<C: Signing> Signed<C> {
             let body = response.into_body().bytes().await.map_err(|e| e.to_string())?;
             Ok(Answered { status, headers, body })
         };
-        self.runtime
-            .block_on(async { tokio::time::timeout(timeout, call).await })
-            .unwrap_or_else(|_| Err(format!("{} did not answer {what} within {timeout:?}", self.name)))
+        let stoppable = matches!(until, Until::AnswerOrStop);
+        self.runtime.block_on(async {
+            tokio::select! {
+                answered = tokio::time::timeout(timeout, call) => answered
+                    .unwrap_or_else(|_| Err(format!("{} did not answer {what} within {timeout:?}", self.name))),
+                () = self.stop.cancelled(), if stoppable => Err(format!("{what} was stopped: its source is closing")),
+            }
+        })
+    }
+
+    /// Waits `pause`, or until stopped if that is sooner, and answers whether it was stopped.
+    pub(crate) fn pause(&self, pause: Duration) -> bool {
+        self.runtime.block_on(async {
+            tokio::select! {
+                () = tokio::time::sleep(pause) => false,
+                () = self.stop.cancelled() => true,
+            }
+        })
+    }
+
+    /// Its source is closing: ends every wait for messages, those under way and those to come.
+    pub(crate) fn stop(&self) {
+        self.stop.cancel();
     }
 }
 
@@ -1410,6 +1445,99 @@ mod tests {
             gcp(Some("s3nsapis.fr"), Some("https://gcs.example"), None).1,
             Some("https://gcs.example".to_string())
         );
+    }
+
+    /// A signer that signs nothing.
+    struct Unsigned(Connector);
+
+    impl Signing for Unsigned {
+        const CLOUD: &'static str = "test";
+
+        fn connector(&self) -> &Connector {
+            &self.0
+        }
+
+        async fn sign(&self, _: &mut http::Request<HttpRequestBody>) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// A server that answers `{}` to every request except a `POST /wait`, which it never answers; it says on
+    /// `waiting` when one comes.
+    fn server(waiting: std::sync::mpsc::Sender<()>) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut request = [0; 1024];
+                let n = std::io::Read::read(&mut stream, &mut request).unwrap();
+                if request[..n].starts_with(b"POST /wait ") {
+                    held.push(stream);
+                    let _ = waiting.send(());
+                } else {
+                    let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+                    std::io::Write::write_all(&mut stream, answer).unwrap();
+                }
+            }
+        });
+        address
+    }
+
+    fn signed(address: &str) -> Signed<Unsigned> {
+        let connector = Connector {
+            tls: client_config(None, &HeldSecrets::default()).unwrap(),
+        };
+        Signed::new(Unsigned(connector), "test", address, runtime().unwrap()).unwrap()
+    }
+
+    fn post(
+        signed: &Signed<Unsigned>,
+        address: &str,
+        path: &str,
+        timeout: Duration,
+        until: Until,
+    ) -> Result<u16, String> {
+        let request = http::Request::post(format!("{address}{path}"));
+        (signed.call(request, HttpRequestBody::empty(), path, timeout, until)).map(|a| a.status.as_u16())
+    }
+
+    /// A stop ends a call waiting for messages, and no other: a call made after it that does not wait is still answered.
+    #[test]
+    fn a_stop_ends_a_call_waiting_for_messages_and_no_other() {
+        let (waiting, came) = std::sync::mpsc::channel();
+        let address = server(waiting);
+        let signed = signed(&address);
+        const LONG: Duration = Duration::from_secs(60);
+        let started = std::time::Instant::now();
+        std::thread::scope(|s| {
+            let call = s.spawn(|| post(&signed, &address, "/wait", LONG, Until::AnswerOrStop));
+            came.recv_timeout(LONG).unwrap();
+            signed.stop();
+            let stopped = call.join().unwrap().unwrap_err();
+            assert!(stopped.contains("stopped"), "{stopped}");
+        });
+        assert!(started.elapsed() < LONG, "it waited for its timeout");
+        assert_eq!(post(&signed, &address, "/answer", LONG, Until::Answer), Ok(200));
+        let unstopped = post(&signed, &address, "/wait", Duration::from_millis(200), Until::Answer).unwrap_err();
+        assert!(unstopped.contains("did not answer"), "{unstopped}");
+    }
+
+    /// A pause ends once stopped, and one begun after the stop ends at once.
+    #[test]
+    fn a_pause_ends_once_stopped() {
+        let signed = signed("http://127.0.0.1:1");
+        assert!(!signed.pause(Duration::from_millis(1)), "not stopped");
+        const LONG: Duration = Duration::from_secs(60);
+        let started = std::time::Instant::now();
+        std::thread::scope(|s| {
+            let pause = s.spawn(|| signed.pause(LONG));
+            signed.stop();
+            assert!(pause.join().unwrap(), "stopped");
+        });
+        assert!(started.elapsed() < LONG, "it paused for all of it");
+        assert!(signed.pause(LONG), "a pause after the stop ends at once");
     }
 
     /// A client speaks plain HTTP only where its caller allows it, whatever address it is handed.
