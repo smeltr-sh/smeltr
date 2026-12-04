@@ -2082,7 +2082,7 @@ fn reading(source: ObjectSource, avro: Option<&smeltr::io::settings::AvroRead>) 
 
 // -- the live fuzzers -------------------------------------------------------------------------------------------
 
-const LIVE_SEEDS: u64 = 30;
+const LIVE_SEEDS: u64 = 100;
 
 /// A name no earlier run used, fit for a bucket, a queue or a directory: lowercase letters, digits and `-`.
 fn unique(prefix: &str) -> String {

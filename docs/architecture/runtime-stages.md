@@ -100,7 +100,11 @@ A receiver answers a request once it is in the inbox, so a sender never waits
 on a destination; a stop delivers what the inbox holds, and a crash loses
 it. Set to answer after delivery, it answers once every batch holding the
 request's records is done, and a protocol whose answer is its acknowledgement
-always does. A receiver counts everything it holds against one ceiling.
+always does. An S2S receiver is the exception for one case. A Splunk forwarder
+sends no more of a line while its window, the bytes it has sent and not had
+acknowledged, is full, so the receiver acknowledges a line longer than the
+window before the line ends, and a stop or crash before then loses it. A
+receiver counts everything it holds against one ceiling.
 
 ## Reader
 

@@ -256,9 +256,11 @@ pub struct Decoder {
 }
 
 impl Decoder {
-    /// The memory it holds for frames not yet whole.
-    pub(crate) fn memory(&self) -> usize {
-        self.pending.capacity()
+    /// The memory it holds for frames not yet whole once its buffer next grows, by [`crate::io::framing::grown`] to
+    /// the longest frame.
+    pub(crate) fn grown_memory(&self) -> usize {
+        let capacity = self.pending.capacity();
+        crate::io::framing::grown(capacity, capacity + 1, self.max_frame)
     }
 
     /// A decoder that refuses a frame longer than `max_frame`, so a stream cannot make it hold more than that while
@@ -281,7 +283,7 @@ impl Decoder {
             self.base += self.at as u64;
             self.at = 0;
         }
-        self.pending.extend_from_slice(bytes);
+        crate::io::framing::extend(&mut self.pending, bytes, self.max_frame);
     }
 
     /// The bytes held that are not yet a whole frame.
