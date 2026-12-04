@@ -1157,12 +1157,10 @@ impl Broker {
                         "-e",
                         "KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT",
                     ])
-                    .args([
-                        "-e",
-                        "KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1",
-                        "-e",
-                        "KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS=0",
-                    ])
+                    // The brokers keep Kafka's default initial rebalance delay, 3 s: consumers that join within it
+                    // of the first are assigned their partitions together, not one rebalance after another while
+                    // they read.
+                    .args(["-e", "KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1"])
                     .args([
                         "-e",
                         "KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1",
