@@ -196,6 +196,10 @@ pub(super) fn destination_parts(destination: &DestinationConfig) -> Vec<Part> {
 /// What a worker process holds whatever it runs: its code, its allocator's slack and its threads' stacks.
 pub const BASELINE_BYTES: usize = 150 * 1024 * 1024;
 
+/// What the captures a runtime serves hold before they borrow from the sources' memory bank: one capture of the most
+/// a leader asks of a worker. The reserve of their account, so a capture's rows never wait on a source's payload.
+pub const CAPTURE_RESERVE: usize = crate::leader::capture::MAX_BYTES_CEILING;
+
 /// The least columnar budget a worker sized to its memory gives its transform threads, however little is left.
 pub const LEAST_COLUMNAR_BYTES: usize = 64 * 1024 * 1024;
 
@@ -226,7 +230,7 @@ pub const LEAST_BATCH_BYTES: usize = 512 * 1024;
 /// Sizes `topology` to `memory`, the bytes its worker may use, and gives what to run it under.
 ///
 /// The parts held whatever the traffic are set aside first:
-/// - the worker's two processes, and the lanes (`lane_batches` batches);
+/// - the worker's two processes, the reserve of the captures it serves, and the lanes (`lane_batches` batches);
 /// - the fetch queue of every source that states one;
 /// - each destination's reserve ([`reserve`]): the `bufferBytes` it states, or one batch for each destination that
 ///   states none (`TopologyConfig::fitted`); and the senders each starts with;
@@ -277,8 +281,8 @@ pub(super) fn fit(
         .iter()
         .filter_map(|s| source_reserve(&s.kind))
         .collect();
-    // A worker is two processes, its supervisor and the runtime running the deployment.
-    let fixed = 2 * BASELINE_BYTES as u64
+    // A worker is two processes, its supervisor and the runtime running the deployment, which serves captures.
+    let fixed = (2 * BASELINE_BYTES + CAPTURE_RESERVE) as u64
         + source_parts(
             topology
                 .sources
@@ -600,7 +604,7 @@ mod tests {
             panic!("a Kafka source")
         };
         let client = crate::io::kafka::ClientSizing::of(k);
-        2 * BASELINE_BYTES + client.queue() + client.in_flight() + 8 * MIB
+        2 * BASELINE_BYTES + CAPTURE_RESERVE + client.queue() + client.in_flight() + 8 * MIB
     }
 
     #[test]
@@ -719,7 +723,12 @@ mod tests {
         let SourceKind::Kafka(k) = &topology.sources[0].kind else {
             panic!("a Kafka source")
         };
-        let left = 1024 * MIB - 2 * BASELINE_BYTES - 4 * MIB - SENDERS - crate::io::kafka::ClientSizing::of(k).floor();
+        let left = 1024 * MIB
+            - 2 * BASELINE_BYTES
+            - CAPTURE_RESERVE
+            - 4 * MIB
+            - SENDERS
+            - crate::io::kafka::ClientSizing::of(k).floor();
         let fitted = fit(&mut topology, &delivered, 0, 1024 * MIB, 64, None);
         let SourceKind::Kafka(k) = &topology.sources[0].kind else {
             panic!("a Kafka source")
@@ -959,7 +968,7 @@ mod tests {
     /// Every part a deployment of `topology`, all of whose destinations the worker fitted, holds at most: the fixed
     /// parts, each queue's reserve, the egress bank and the columnar budget.
     fn held(topology: &TopologyConfig, lane_batches: usize, fitted: Fit) -> u64 {
-        2 * BASELINE_BYTES as u64
+        (2 * BASELINE_BYTES + CAPTURE_RESERVE) as u64
             + topology
                 .sources
                 .iter()
@@ -1004,7 +1013,8 @@ mod tests {
                     let delivered = every(&topology);
                     let lane_batches = sources * super::super::deploy::lane_depth(threads, sources);
                     let fitted = fit(&mut topology, &delivered, lane_batches, memory, threads, None);
-                    let fixed = 2 * BASELINE_BYTES as u64 + (lane_batches * fitted.batch_bytes) as u64;
+                    let fixed =
+                        (2 * BASELINE_BYTES + CAPTURE_RESERVE) as u64 + (lane_batches * fitted.batch_bytes) as u64;
                     let reserves: u64 = topology
                         .destinations
                         .iter()

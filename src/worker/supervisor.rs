@@ -465,7 +465,7 @@ impl Supervisor {
             repo_dir: repo_dir(&config.state_dir),
             // The process's, not a deployment's: a capture in flight when a redeploy lands is one somebody is still
             // watching, and losing it would be losing their records rather than restarting their session.
-            captures: Arc::new(capture::session::Captures::default()),
+            captures: own_captures(),
             // The supervisor's own, for the life of the process. Its heartbeat reports from it, and a capture this
             // process serves reads it and reports into it under its own label, so a worker running nothing still has
             // somewhere to report from. A runtime builds a registry of its own.
@@ -2710,6 +2710,19 @@ pub(crate) fn start_deployment(spec: &child::StartSpec, runtime: &child::Runtime
     .map_err(|e| e.to_string())
 }
 
+/// The captures the supervisor serves itself, while no runtime runs. They are charged to the memory a runtime would
+/// otherwise be sized to, which is idle while none runs.
+fn own_captures() -> Arc<capture::session::Captures> {
+    let captures = capture::session::Captures::default();
+    if let Some(memory) = super::deploy::memory_to_fit() {
+        captures.charge_to(
+            &crate::memory_bank::MemoryBank::new(memory.saturating_sub(2 * memory::BASELINE_BYTES)),
+            0,
+        );
+    }
+    Arc::new(captures)
+}
+
 /// Serve one capture invitation. A source this deployment already reads is tapped by the transform threads with
 /// no help from here, unless the capture reads the source itself; any other is opened on a thread of its own, which
 /// never commits. A destination is
@@ -4833,6 +4846,7 @@ mod tests {
         let mut expected = vec![
             label(&[("part", "supervisor")]),
             label(&[("part", "runtime")]),
+            label(&[("part", "captures")]),
             label(&[("part", "reserve"), ("source", source)]),
             label(&[("part", "lanes")]),
             label(&[("part", "reserve"), ("destination", destination)]),

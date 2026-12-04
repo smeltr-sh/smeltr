@@ -486,7 +486,18 @@ pub(crate) fn deploy(
         .iter()
         .filter_map(|s| memory::source_reserve(&s.kind))
         .sum();
-    let source_bank = fitted.map(|f| MemoryBank::new(reserves.saturating_add(f.sources)));
+    // The captures' reserve is part of the sources' bank: what a capture holds is records read, as a source's payloads
+    // are.
+    let source_bank = fitted.map(|f| {
+        MemoryBank::new(
+            reserves
+                .saturating_add(memory::CAPTURE_RESERVE)
+                .saturating_add(f.sources),
+        )
+    });
+    if let Some(bank) = &source_bank {
+        captures.charge_to(bank, memory::CAPTURE_RESERVE);
+    }
     // A destination may borrow up to the whole egress bank above its reserve, so the bank is the most its queue may hold
     // and what a reader may have outstanding toward it; its pacing holds it to what its throughput asks.
     let queue_budget = |d: &crate::io::settings::DestinationConfig| match fitted {
@@ -695,6 +706,7 @@ pub(crate) fn deploy(
     let mut ceilings: Vec<memory::Part> = ["supervisor", "runtime"]
         .map(|process| memory::Part::worker(format!("{process} process"), process, memory::BASELINE_BYTES))
         .into();
+    ceilings.push(memory::Part::worker("captures", "captures", memory::CAPTURE_RESERVE));
     for s in &system.topology.sources {
         if let Some(reserve) = memory::source_reserve(&s.kind) {
             ceilings.push(memory::Part::source(s, "reserve", reserve));

@@ -7,6 +7,7 @@ use crate::expr::eval::eval;
 use crate::expr::ir::{Ir, flatten};
 use crate::heartbeat::{CaptureBatch, CaptureColumn, CaptureEnd, CaptureInvitation, CaptureReport, CapturedRow};
 use crate::io::{DecodedBatch, SourceRecord};
+use crate::memory_bank::{MemoryAccount, MemoryBank, MemoryGrant};
 use crate::plan::compile::parse;
 use crate::plan::compile::{compile_patterns, ingest_fields};
 use crate::plan::fields::SourceMeta;
@@ -105,6 +106,9 @@ struct Session {
     /// How many rows `batches` holds in all.
     rows: usize,
     bytes: usize,
+    /// `bytes`, taken from the memory this worker's captures are charged to ([`Captures::charge_to`]). `None` when
+    /// that memory is not known.
+    memory: Option<MemoryGrant>,
     /// What this session already holds, where the source stamps a record with an identity. A source can be read
     /// twice at once -- a cold capture whose source a redeploy makes hot is tapped by the transform threads while
     /// its own consumer is still polling -- and the same record must appear in the sample once.
@@ -186,6 +190,7 @@ impl Session {
             batches: Vec::new(),
             rows: 0,
             bytes: 0,
+            memory: None,
             seen,
             end,
             reported: 0,
@@ -269,7 +274,11 @@ impl Session {
             None => CaptureBatch::new(columns.to_vec()).header_size(),
         };
         let cost = header + row.size();
-        if self.bytes + cost > self.invitation.max_bytes {
+        // A row the worker has no memory left for ends the capture as its byte limit would: both are bytes it may
+        // not hold.
+        let room = self.bytes + cost <= self.invitation.max_bytes
+            && (self.memory.as_mut()).is_none_or(|memory| memory.try_add(cost).unwrap_or(false));
+        if !room {
             self.end = Some(CaptureEnd::Bytes);
             return false;
         }
@@ -364,6 +373,8 @@ pub struct Captures {
     /// How many things here hold rows a block keeps, by where a capture is shown them. Taken inside the sessions lock
     /// wherever both are, so a session admitted as a holder lets go is never left awaiting it.
     holders: Mutex<HashMap<HeldAt, usize>>,
+    /// The memory a session admitted from now on charges its rows to ([`Captures::charge_to`]).
+    memory: Mutex<Option<Arc<MemoryAccount>>>,
 }
 
 /// Where a worker holds rows a block keeps: a source whose block keeps records, or a destination that keeps rows it
@@ -423,6 +434,7 @@ impl Captures {
             if !sessions.contains_key(&invitation.session) {
                 let admission = self.admissions.fetch_add(1, Ordering::Relaxed);
                 let mut session = Session::new(invitation.clone(), admission);
+                session.memory = self.memory.lock().as_ref().map(|account| account.grant());
                 session.awaiting_held = session
                     .held_at()
                     .is_some_and(|at| self.holders.lock().contains_key(&at));
@@ -435,6 +447,13 @@ impl Captures {
         }
         self.recount(&sessions);
         started
+    }
+
+    /// Charges the rows of every session admitted from now on to `bank`, on an account that keeps `reserve`: captures
+    /// hold their reserve, then what the bank lends while it has room, and a capture ends when there is none. A
+    /// session admitted before keeps the memory it was admitted with.
+    pub(crate) fn charge_to(&self, bank: &Arc<MemoryBank>, reserve: usize) {
+        *self.memory.lock() = Some(bank.open(reserve));
     }
 
     /// Record what this worker's deployment reads, as `deploy` left it.
@@ -1071,6 +1090,43 @@ pub(crate) mod tests {
         let reports = captures.finished("w1");
         assert_eq!(rows(&reports[0].batches), 1, "the second would have passed the ceiling");
         assert_eq!(reports[0].finished, Some(CaptureEnd::Bytes));
+    }
+
+    /// A capture holds what the worker's memory lends it. A row past what the memory has room for ends it as its byte
+    /// limit would, and what it held is given back once it is gone.
+    #[test]
+    fn a_session_stops_where_the_workers_memory_has_no_room() {
+        let one = captured(&["12345"], Some(Vec::new()));
+        let bank = MemoryBank::new(one.size() + one.rows[0].size() - 1);
+        let captures = Arc::new(Captures::default());
+        captures.charge_to(&bank, 0);
+        let s1 = captures.admit(&[invitation("s1", 1000, 1_000_000, 60)]).remove(0);
+        offer(&captures, &s1, &records(0, &["12345", "67890"]), &["12345", "67890"]);
+        assert_eq!(bank.lent(), one.size(), "the session holds what it took");
+
+        let reports = captures.finished("w1");
+        assert_eq!(rows(&reports[0].batches), 1, "the second had no room");
+        assert_eq!(reports[0].finished, Some(CaptureEnd::Bytes));
+        captures.sent("s1");
+        assert_eq!(bank.lent(), 0, "a session gone holds nothing");
+    }
+
+    /// Within its reserve a capture takes rows whatever else the bank is doing: it does not end while a source's
+    /// payload, growing past its own reserve, holds the bank's turn.
+    #[test]
+    fn a_session_takes_its_reserve_while_a_source_grows_a_payload() {
+        let one = captured(&["12345"], Some(Vec::new()));
+        let bank = MemoryBank::new(2 * one.size() + 100);
+        let source = bank.open(0);
+        let mut payload = source.grant();
+        assert!(payload.try_grow(100).unwrap(), "the payload holds the bank's turn");
+        let captures = Arc::new(Captures::default());
+        captures.charge_to(&bank, 2 * one.size());
+        let s1 = captures.admit(&[invitation("s1", 2, 1_000_000, 60)]).remove(0);
+        offer(&captures, &s1, &records(0, &["12345", "67890"]), &["12345", "67890"]);
+
+        let reports = captures.finished("w1");
+        assert_eq!(rows(&reports[0].batches), 2, "both fit its reserve");
     }
 
     /// A batch's names travel with it, so they weigh against the ceiling as its values do.
