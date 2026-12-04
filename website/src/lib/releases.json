@@ -77,6 +77,10 @@
           {
             "text": "Alerts and dashboards that use the receiver or destination pool metrics: they are renamed. `smeltr_receiver_pool_bytes` is now `smeltr_source_shared_memory_bytes`, `smeltr_receiver_pool_budget_bytes` is now `smeltr_source_shared_memory_budget_bytes`, `smeltr_destination_pool_bytes` is now `smeltr_destination_shared_memory_bytes`, and `smeltr_destination_pool_budget_bytes` is now `smeltr_destination_shared_memory_budget_bytes`. In `smeltr_memory_part_bytes`, the part `destination pool` is now `destination shared memory`, and `receiver pool` is now `source shared memory`. The two source metrics now count what every source borrows, not only receivers. Rename them in each alert and dashboard.",
             "prs": [1120]
+          },
+          {
+            "text": "Scripts that cut over, abandon or move the cutover of an authority rotation through the leader's API: a request without `incoming` is refused, with 415 when it has no body and 422 when its body lacks `incoming`. Send `incoming`, the open rotation's incoming fingerprint, as `/api/settings/tls` shows it. A request that names a rotation that is no longer open is refused with 409.",
+            "prs": [1216]
           }
         ]
       },
@@ -244,6 +248,10 @@
           {
             "text": "A sender's times below normal are kept a year, as a source's warnings are, so each can be marked Normal or Outage for up to a year. Before, they were kept 30 days, and an older one could not be marked.",
             "prs": [1109]
+          },
+          {
+            "text": "In Admin › System › Leader certificate, Cut over now, Abandon rotation, Abandon switch and a new Cut over by time act only on the rotation the page shows. Before, they acted on whichever rotation was open. Pressing Cut over now on a page that still showed a replaced rotation could put in force an authority no worker held yet. Every worker then had to be enrolled again.",
+            "prs": [1216]
           }
         ]
       },
@@ -341,6 +349,10 @@
           {
             "text": "An Object, SFTP, Iceberg or Delta destination that fails while its store does not answer waits at most `stallAfterSecs` to abandon its unfinished uploads, then at most `stallAfterSecs` to delete its files. Before, it waited `stallAfterSecs` for each upload and each file, one after another. That held the destination, and a stop or redeploy, for `stallAfterSecs` times the number of uploads and files.",
             "prs": [1203]
+          },
+          {
+            "text": "A worker decoding records holds less memory between batches. Decoding a 4,000-log OTLP JSON export, it held 33.7% less between batches and 15.1% less at its peak.",
+            "prs": [1219]
           }
         ]
       },
