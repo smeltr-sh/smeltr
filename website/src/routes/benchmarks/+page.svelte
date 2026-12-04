@@ -3,13 +3,11 @@
   import Explorer from '#lib/components/benchmarks/Explorer.svelte';
   import RunPanel from '#lib/components/benchmarks/RunPanel.svelte';
   import Configs from '#lib/components/benchmarks/Configs.svelte';
+  import Scaling from '#lib/components/benchmarks/Scaling.svelte';
   import {
     at,
-    decodeLines,
-    encodeLines,
     engineLabel,
     featured,
-    MEASURES,
     PIPELINE_NAMES,
     points,
     presets,
@@ -19,24 +17,24 @@
     smeltrCommits,
     TRANSPORT_NAMES,
     type Host,
-    type Line,
     type Picked,
   } from '#lib/benchmarks.ts';
 
   const PRESETS = presets();
   const lead = featured();
-  const leadLines: Line[] = PRESETS['Engines on one pipeline'] ?? [];
-  let lines: Line[] = $state(leadLines.map((l) => ({ ...l })));
+  const LEAD = Object.keys(PRESETS)[0];
+  let view = $state(LEAD);
   let picked: Picked = $state({ line: 0, threads: lead?.point.threads ?? 0 });
+  const lines = $derived(PRESETS[view] ?? []);
 
   // A shared view comes in the link's query, and the link follows the view, so it can be copied at any time.
   onMount(() => {
-    const shared = decodeLines(new URLSearchParams(location.search).get('lines') ?? '');
-    if (shared.length) lines = shared;
+    const shared = new URLSearchParams(location.search).get('view');
+    if (shared && PRESETS[shared]) view = shared;
   });
   $effect(() => {
     const url = new URL(location.href);
-    url.searchParams.set('lines', encodeLines(lines));
+    url.searchParams.set('view', view);
     history.replaceState(history.state, '', url);
   });
 
@@ -97,7 +95,7 @@
   const failed = RESULTS.rows.filter((r) => r.check_failed);
 
   function openLead() {
-    lines = leadLines.map((l) => ({ ...l }));
+    view = LEAD;
     picked = {
       line: Math.max(
         0,
@@ -122,19 +120,17 @@
     <p class="eyebrow">Benchmarks</p>
     <h1>How fast smeltr runs real pipelines.</h1>
     {#if lead}
-      {@const m = lead.point.median}
       {@const t = TRANSPORT_NAMES[lead.row.transport]}
       <button class="featured" onclick={openLead}>
         <span class="tag"
-          >{PIPELINE_NAMES[lead.row.pipeline]} · {t} source to {t} destination · {lead.point
-            .threads} threads</span
+          >{PIPELINE_NAMES[lead.row.pipeline]} · {t} source to {t} destination · records a second at each
+          thread count</span
         >
-        <span class="kpis">
-          <span><b>{fmt(m.records_per_sec!)}</b>records/s</span>
-          <span><b>{fmt(MEASURES.perThread.of(m, lead.row))}</b>records/s per thread used</span>
-          <span><b>{fmt(MEASURES.mbps.of(m, lead.row))}</b>MiB/s of records</span>
-          <span><b>{fmt(m.peak_bytes! / 2 ** 20)} MiB</b>peak memory</span>
-        </span>
+        <Scaling pipeline={lead.row.pipeline} transport={lead.row.transport} />
+        <span class="tag"
+          >Both axes are logarithmic, so a line that doubles its speed each time its threads double
+          is straight.</span
+        >
         <span class="more">Explore this run →</span>
       </button>
     {/if}
@@ -146,7 +142,7 @@
   </section>
 
   <section id="explore">
-    <Explorer bind:lines bind:picked presets={PRESETS} />
+    <Explorer bind:view bind:picked presets={PRESETS} />
     {#if row && runThreads !== undefined && !row.check_failed}
       <RunPanel {line} {row} threads={runThreads} />
     {/if}
@@ -368,27 +364,6 @@
     color: var(--dim);
     font-size: 0.88rem;
   }
-  .kpis {
-    display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-    gap: 1rem;
-    margin-block: 0.8rem;
-  }
-  @media (max-width: 50rem) {
-    .kpis {
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-    }
-  }
-  .kpis span {
-    color: var(--dim);
-    font-size: 0.9rem;
-  }
-  .kpis b {
-    display: block;
-    color: var(--ink);
-    font-family: var(--font-display);
-    font-size: 2.3rem;
-  }
   .more {
     color: var(--accent);
     font-weight: 600;
@@ -428,6 +403,9 @@
     border-collapse: collapse;
     margin-top: 1rem;
     font-size: 0.92rem;
+  }
+  td code {
+    overflow-wrap: anywhere;
   }
   th,
   td {

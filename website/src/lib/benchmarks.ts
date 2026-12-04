@@ -154,24 +154,6 @@ export const engines = () => [...new Set(RESULTS.rows.map((r) => r.engine))];
 export const pipelines = () => [...new Set(RESULTS.rows.map((r) => r.pipeline))];
 export const transports = () => [...new Set(RESULTS.rows.map((r) => r.transport))];
 
-/** The view's lines as a link's query, and back, so a view can be shared. */
-export function encodeLines(lines: Line[]): string {
-  return lines.map((l) => [l.engine, l.pipeline, l.transport, l.measure].join('.')).join(',');
-}
-
-export function decodeLines(text: string): Line[] {
-  return text
-    .split(',')
-    .map((part) => part.split('.'))
-    .filter(
-      (p) =>
-        p.length === 4 &&
-        rowOf({ engine: p[0], pipeline: p[1], transport: p[2] }) &&
-        MEASURES[p[3]],
-    )
-    .map(([engine, pipeline, transport, measure]) => ({ engine, pipeline, transport, measure }));
-}
-
 /** The share of a harness ceiling above which a point may be the harness's speed, not the engine's (`HEADROOM`). */
 export const HARNESS_BOUND = 0.7;
 
@@ -233,36 +215,28 @@ export function featured(): { row: Row; point: Point } | undefined {
 
 /** Ready-made views, each only where the results hold its rows. */
 export function presets(): Record<string, Line[]> {
-  const { pipeline, transport } = FEATURED;
+  const { pipeline } = FEATURED;
   const has = (l: Line) => rowOf(l) !== undefined;
-  const others = engines().filter((e) => e !== 'smeltr');
-  const all: Record<string, Line[]> = {
-    'Engines on one pipeline': engines().map((engine) => ({
-      engine,
-      pipeline,
-      transport,
-      measure: 'rps',
-    })),
-    'smeltr on every pipeline': pipelines().map((p) => ({
-      engine: 'smeltr',
-      pipeline: p,
-      transport,
-      measure: 'perThread',
-    })),
-    'Speed against memory': ['smeltr', ...others.slice(0, 1)].flatMap((engine) =>
-      ['rps', 'memory'].map((measure) => ({ engine, pipeline, transport, measure })),
-    ),
-    'Kafka against HTTP': transports().map((t) => ({
-      engine: 'smeltr',
-      pipeline,
-      transport: t,
-      measure: 'rps',
-    })),
-  };
+  const every = (transport: string, measure: string) =>
+    engines().map((engine) => ({ engine, pipeline, transport, measure }));
+  const over = (t: string) => TRANSPORT_NAMES[t] ?? t;
+  // Kafka first: the page leads with it.
+  const ts = transports().sort(
+    (a, b) => Number(b === FEATURED.transport) - Number(a === FEATURED.transport),
+  );
+  const all: Record<string, Line[]> = Object.fromEntries([
+    ...ts.map((t) => [`Records/s over ${over(t)}`, every(t, 'rps')]),
+    ...ts.map((t) => [`Per thread used over ${over(t)}`, every(t, 'perThread')]),
+    ...ts.map((t) => [`Peak memory over ${over(t)}`, every(t, 'memory')]),
+    [
+      'smeltr: Kafka against HTTP',
+      ts.map((transport) => ({ engine: 'smeltr', pipeline, transport, measure: 'rps' })),
+    ],
+  ]);
   return Object.fromEntries(
     Object.entries(all)
       .map(([name, lines]) => [name, lines.filter(has)] as const)
-      .filter(([name, lines]) => lines.length > (name === 'Engines on one pipeline' ? 0 : 1)),
+      .filter(([, lines]) => lines.length > 1),
   );
 }
 
