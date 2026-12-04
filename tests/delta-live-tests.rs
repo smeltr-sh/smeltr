@@ -137,10 +137,7 @@ fn live_rows_are_committed_to_a_delta_log_it_creates() {
     let records = smeltr::io::settings::Records::from([(smeltr::io::RecordOf::Route(0), record)]);
     let build = || {
         smeltr::io::build_destination(
-            &smeltr::io::settings::DestinationConfig {
-                buffer_bytes: 4 * 1024 * 1024,
-                ..crate::harness::destination(DestinationKind::Delta(config.clone()))
-            },
+            &crate::harness::destination(DestinationKind::Delta(config.clone())),
             metrics.clone(),
             &secrets,
             Some(&records),
@@ -328,10 +325,7 @@ fn live_a_unity_catalog_table_is_written_with_the_credentials_it_vends() {
     let metrics = smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "live");
     let records = smeltr::io::settings::Records::from([(smeltr::io::RecordOf::Route(0), record)]);
     let mut d = smeltr::io::build_destination(
-        &smeltr::io::settings::DestinationConfig {
-            buffer_bytes: 4 * 1024 * 1024,
-            ..crate::harness::destination(DestinationKind::Delta(config))
-        },
+        &crate::harness::destination(DestinationKind::Delta(config)),
         metrics,
         &secrets,
         Some(&records),
