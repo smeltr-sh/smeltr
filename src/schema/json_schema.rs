@@ -8,8 +8,8 @@
 
 use serde_json::{Map, Value, json};
 
-use super::{Field, Node, Schema};
-use crate::config_file::Requirement;
+use super::{Fields, Node, Schema, TooLarge};
+use crate::config_file::{Requirement, SchemaDto, SchemaFieldDto};
 use crate::core::column::DataType;
 
 const DIALECT: &str = "https://json-schema.org/draft/2020-12/schema";
@@ -17,7 +17,7 @@ const DIALECT: &str = "https://json-schema.org/draft/2020-12/schema";
 /// How deep `read` follows objects before it takes one whole, as a `variant`.
 const NESTED: usize = 64;
 
-/// The schema `id` that `doc` declares. Its root is an object.
+/// The schema `doc` declares, as `id`, checked as a bundle's is. `doc`'s root is an object.
 pub(crate) fn read(id: &str, doc: &Value) -> Result<Schema, String> {
     let root = doc
         .as_object()
@@ -25,22 +25,21 @@ pub(crate) fn read(id: &str, doc: &Value) -> Result<Schema, String> {
         .ok_or_else(|| "a schema's root is an object: `\"type\": \"object\"` with its `properties`".to_string())?;
     let mut reader = Reader {
         doc,
-        fields: Vec::new(),
+        fields: Fields::default(),
         within: Vec::new(),
     };
     reader.fields_of(root, "")?;
-    let text = |key: &str| doc.get(key).and_then(Value::as_str).map(str::to_string);
-    Ok(Schema {
+    super::read(&SchemaDto {
         id: id.to_string(),
-        title: text("title").unwrap_or_else(|| id.to_string()),
-        description: text("description").unwrap_or_default(),
-        fields: reader.fields,
+        title: text(doc, "title"),
+        description: text(doc, "description"),
+        fields: reader.fields.fields,
     })
 }
 
 struct Reader<'d> {
     doc: &'d Value,
-    fields: Vec<Field>,
+    fields: Fields,
     /// Each definition being read, outermost first, so one naming itself ends.
     within: Vec<String>,
 }
@@ -73,17 +72,23 @@ impl<'d> Reader<'d> {
                 format!("{prefix}.{name}")
             };
             let typed = self.ty(property, &path)?;
-            self.fields.push(Field {
-                path: path.clone(),
-                ty: typed.ty,
-                requirement: match required.contains(&name.as_str()) {
-                    true => Requirement::Required,
-                    false => Requirement::Optional,
-                },
-                description: text(property, "description"),
-                example: super::example_of(property.get("examples").and_then(|e| e.get(0))),
-                elasticsearch: None,
-            });
+            self.fields
+                .push(SchemaFieldDto {
+                    field: path.clone(),
+                    ty: typed.ty.spell(),
+                    requirement: match required.contains(&name.as_str()) {
+                        true => Requirement::Required,
+                        false => Requirement::Optional,
+                    },
+                    description: text(property, "description"),
+                    example: super::example_of(property.get("examples").and_then(|e| e.get(0))),
+                    elasticsearch: None,
+                })
+                .map_err(|TooLarge| {
+                    "the schema's fields would hold more than 1 GiB: one definition named from many places is copied \
+                     into each place; name it from fewer places"
+                        .to_string()
+                })?;
             let read = match typed.holds {
                 Some(object) => self.fields_of(object, &path),
                 None => Ok(()),
@@ -344,6 +349,11 @@ mod tests {
         assert!(refused(json!({ "properties": { "a": { "$ref": "other.json#/x" } } })).contains("`a`"));
         assert!(refused(json!({ "properties": { "a": { "$ref": "#/$defs/none" } } })).contains("no definition `none`"));
         assert!(refused(json!({ "properties": { "a": 1 } })).contains("`a`: a schema is an object"));
+        assert!(refused(json!({ "properties": { "": {} } })).contains("is no field path"));
+        assert_eq!(
+            refused(json!({ "properties": { "a.b": {}, "a": { "properties": { "b": {} } } } })),
+            "`a.b` is listed twice"
+        );
         let looped = |defs: Value| {
             read(
                 "x",
@@ -359,6 +369,35 @@ mod tests {
             rows(looped(json!({ "x": { "$ref": "#/$defs/y" }, "y": { "$ref": "#/$defs/x" } })).unwrap()),
             ["variant"],
             "a definition that comes back to itself is a variant"
+        );
+    }
+
+    /// Definitions `d0` to `d<levels>`, each but the last naming the next twice, with `description` on each.
+    fn doubling(levels: usize, description: &str) -> Value {
+        let mut defs = Map::new();
+        for i in 0..levels {
+            let next = json!({ "$ref": format!("#/$defs/d{}", i + 1), "description": description });
+            defs.insert(
+                format!("d{i}"),
+                json!({ "type": "object", "properties": { "a": next, "b": next } }),
+            );
+        }
+        defs.insert(format!("d{levels}"), json!({ "type": "string" }));
+        json!({ "properties": { "root": { "$ref": "#/$defs/d0" } }, "$defs": defs })
+    }
+
+    #[test]
+    fn a_schema_reads_until_its_fields_hold_a_gib() {
+        let read = |levels, description: &str| read("x", &doubling(levels, description));
+        assert_eq!(
+            read(16, "").unwrap().fields.len(),
+            (1 << 17) - 1,
+            "every path is a field"
+        );
+        assert_eq!(
+            read(16, &"d".repeat(64 << 10)).unwrap_err(),
+            "the schema's fields would hold more than 1 GiB: one definition named from many places is copied into each \
+             place; name it from fewer places"
         );
     }
 

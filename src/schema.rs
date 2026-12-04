@@ -48,6 +48,39 @@ fn example_of(value: Option<&serde_json::Value>) -> String {
     }
 }
 
+/// The most bytes the fields a reader makes may hold. A file names one object from many places, and each place
+/// copies its fields, so a short file can make more than the leader has room for.
+const MOST_BYTES: usize = 1 << 30;
+
+/// The fields would hold more than `MOST_BYTES`.
+struct TooLarge;
+
+/// The fields a reader makes from a file, holding at most `MOST_BYTES`.
+#[derive(Default)]
+struct Fields {
+    fields: Vec<SchemaFieldDto>,
+    bytes: usize,
+}
+
+impl Fields {
+    fn push(&mut self, row: SchemaFieldDto) -> Result<(), TooLarge> {
+        self.bytes += std::mem::size_of::<SchemaFieldDto>()
+            + row.field.len()
+            + row.ty.len()
+            + row.description.len()
+            + row.example.len()
+            + row
+                .elasticsearch
+                .as_ref()
+                .map_or(0, |m| serde_json::to_string(m).map_or(0, |t| t.len()));
+        if self.bytes > MOST_BYTES {
+            return Err(TooLarge);
+        }
+        self.fields.push(row);
+        Ok(())
+    }
+}
+
 /// One contract, by its id in the bundle.
 #[derive(Debug)]
 pub struct Schema {
