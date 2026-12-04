@@ -43,7 +43,8 @@ its name, and its transports and settings in `tests/engines/mod.rs`.
 - **smeltr** runs its defaults, as one process holding its leader and a worker, except that its worker's threads are
   limited to the hyperthreads it has.
 - **Logstash** runs a worker for each hyperthread, batches of 1,000 and no ordering. Its heap is half the container's
-  memory.
+  memory. The timeout of each grok covers the whole event, not each pattern (`timeout_scope => "event"`),
+  which the grok documentation calls usually better.
 - **Vector** runs a worker thread for each hyperthread.
 - **NiFi** runs a flow the harness builds through its REST API: the transport's consumer, the mapping, and the
   transport's producer. The consumer runs a task for each hyperthread over Kafka and one over HTTP, the mapping a task
