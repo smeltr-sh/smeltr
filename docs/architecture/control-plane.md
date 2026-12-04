@@ -287,7 +287,9 @@ is over at the leader, what the leader holds of it is final. What it holds,
 saved, is a **sample**: a bundle file on the branch it was saved to, which
 reaches `main` when that branch deploys (`config-plane.md`). The leader reads
 worker reports within a bank of their own, and answers busy to a report that
-finds no room; the worker sends it again.
+finds no room; the worker sends it again. While a capture fills, a worker
+reports the records it caught since its last report; a lost progress report
+costs the sample nothing, since its last report carries every record.
 
 A capture belongs to whoever opened it, and a person holds one at a time:
 opening another drops the last, running or not. Its owner may preview over it

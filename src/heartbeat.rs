@@ -1181,16 +1181,22 @@ impl<'de> Deserialize<'de> for Invited {
 
 /// What one worker captured. Posted to the leader, which merges every worker's answer into one sample.
 ///
-/// Posted more than once: a worker still filling posts its growth so far, with `finished: None`, on the same
-/// schedule it checks in on everything else. `finished: Some(reason)` is the last one -- why it stopped, for the
-/// leader to show beside the count -- and the leader stops waiting on this worker once it sees one.
+/// Posted more than once: a worker still filling posts the rows it caught since its last report, with `finished:
+/// None`, on the same schedule it checks in on everything else. `finished: Some(reason)` is the last one -- every row
+/// it caught, and why it stopped, for the leader to show beside the count -- and the leader stops waiting on this
+/// worker once it sees one.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CaptureReport {
     pub session: String,
     pub worker_id: String,
-    /// What the worker holds for the session, as batches: one at a source, one per route at a destination.
+    /// What the worker holds for the session, as batches: one at a source, one per route at a destination. When
+    /// `from` is set, only the rows after the first `from` the worker holds.
     pub batches: Vec<CaptureBatch>,
+    /// How many rows the worker's earlier reports carried, when this one carries only the rows after them. `None`
+    /// when it carries every row the worker holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished: Option<CaptureEnd>,
     /// What Run found out about an SQL source's query, beyond its rows. `None` from any other source.
@@ -1200,6 +1206,44 @@ pub struct CaptureReport {
     /// not, in its order. Empty from a source that reads no Avro, or before one has read.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub avro: Vec<AvroField>,
+}
+
+impl CaptureReport {
+    /// Joins `next`, this worker's later report, onto this one. A `next` that carries every row replaces this one; one
+    /// that carries the rows after this one's is added to it; one that does not start where this one ends is handed
+    /// back as `Err`, and this one stays as it was.
+    pub(crate) fn join(&mut self, next: CaptureReport) -> Result<(), Box<CaptureReport>> {
+        match next.from {
+            None => *self = next,
+            Some(from) if from == self.from.unwrap_or(0) + rows_in(&self.batches) => {
+                append(&mut self.batches, next.batches);
+                if next.sql.is_some() {
+                    self.sql = next.sql;
+                }
+                if !next.avro.is_empty() {
+                    self.avro = next.avro;
+                }
+            }
+            Some(_) => return Err(Box::new(next)),
+        }
+        Ok(())
+    }
+}
+
+/// How many rows `batches` hold.
+pub(crate) fn rows_in(batches: &[CaptureBatch]) -> usize {
+    batches.iter().map(|b| b.rows.len()).sum()
+}
+
+/// Adds each batch of `more` to the batch of `held` that has its columns, or to the end of `held` when none does: a
+/// worker keeps one batch per distinct column list.
+pub(crate) fn append(held: &mut Vec<CaptureBatch>, more: Vec<CaptureBatch>) {
+    for batch in more {
+        match held.iter_mut().find(|h| h.columns == batch.columns) {
+            Some(h) => h.rows.extend(batch.rows),
+            None => held.push(batch),
+        }
+    }
 }
 
 /// One field an Avro writer's schema declares: a leaf, a nested record's named with dots.
@@ -2606,6 +2650,44 @@ mod tests {
             values: values.as_array().unwrap().clone(),
             ..CapturedRow::default()
         }
+    }
+
+    /// Rows that follow on join the batch with their columns, or are a batch of their own; a report of every row
+    /// replaces what was joined; a report that does not follow on is handed back and changes nothing.
+    #[test]
+    fn a_report_joins_the_rows_that_follow_on() {
+        let report = |from: Option<usize>, batches: Vec<CaptureBatch>| CaptureReport {
+            session: "s1".to_string(),
+            worker_id: "w1".to_string(),
+            from,
+            batches,
+            finished: None,
+            sql: None,
+            avro: Vec::new(),
+        };
+        let a = |rows: serde_json::Value| CaptureBatch {
+            columns: vec![column("a", "str")],
+            rows: rows.as_array().unwrap().iter().map(|r| row(r.clone())).collect(),
+        };
+        let b = CaptureBatch {
+            columns: vec![column("b", "i64")],
+            rows: vec![row(serde_json::json!([1]))],
+        };
+        let mut held = report(Some(0), vec![a(serde_json::json!([["x"]]))]);
+        held.join(report(Some(1), vec![a(serde_json::json!([["y"]])), b.clone()]))
+            .unwrap();
+        assert_eq!(held.batches, [a(serde_json::json!([["x"], ["y"]])), b.clone()]);
+
+        let gap = report(Some(5), vec![b.clone()]);
+        assert!(held.join(gap).is_err());
+        assert_eq!(
+            rows_in(&held.batches),
+            3,
+            "a report that does not follow on changed nothing"
+        );
+
+        held.join(report(None, vec![b.clone()])).unwrap();
+        assert_eq!((held.from, held.batches.clone()), (None, vec![b]), "every row replaces");
     }
 
     /// Workers and leaders one release apart still trade heartbeats, and a field the newer one adds is one the

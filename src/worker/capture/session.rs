@@ -114,9 +114,12 @@ struct Session {
     /// its own consumer is still polling -- and the same record must appear in the sample once.
     seen: Option<HashSet<String>>,
     end: Option<CaptureEnd>,
-    /// How many of its rows a progress report has already carried. A session with nothing past this has nothing
-    /// new to say, so [`Session::progress`] is silent until it grows again.
-    reported: usize,
+    /// For each batch of `batches`, how many of its rows progress reports have already carried. A session with nothing
+    /// past these has nothing new to say, so [`Session::progress`] is silent until it grows again.
+    reported: Vec<usize>,
+    /// What `reported`, `sql_reported` and `avro_reported` were before the last progress report, for
+    /// [`Session::unsent`] to put back if that report did not go.
+    before_progress: Option<Carried>,
     /// What Run found out about an SQL source's query, and whether a progress report has carried it since it
     /// changed.
     sql: Option<crate::heartbeat::SqlRun>,
@@ -193,7 +196,8 @@ impl Session {
             memory: MemoryGrant::nothing(),
             seen,
             end,
-            reported: 0,
+            reported: Vec::new(),
+            before_progress: None,
             sql: None,
             sql_reported: true,
             avro_writer: None,
@@ -298,34 +302,69 @@ impl Session {
         true
     }
 
-    /// This session's growth since its last progress report, or nothing when it is closed or has caught nothing
-    /// new. A closed session is [`Captures::finished`]'s to report, once, with why it stopped -- this is only for
-    /// one still filling.
+    /// This session's growth since its last progress report: the rows past what progress reports carried, with what
+    /// Run and the newest Avro writer's schema told it. Nothing when it is closed or has nothing new. A closed session
+    /// is [`Captures::finished`]'s to report, once, with every row and why it stopped -- this is only for one still
+    /// filling.
     fn progress(&mut self, session: &str, worker_id: &str) -> Option<Report> {
         if !self.open() || self.awaiting_held {
             return None;
         }
-        if self.reported_once && self.rows <= self.reported && self.sql_reported && self.avro_reported {
+        let carried: usize = self.reported.iter().sum();
+        if self.reported_once && self.rows <= carried && self.sql_reported && self.avro_reported {
             return None;
         }
-        let report = self.report(session, worker_id, None);
+        let grown = (self.batches.iter().enumerate())
+            .filter_map(|(i, batch)| {
+                let from = self.reported.get(i).copied().unwrap_or(0);
+                (batch.rows.len() > from).then(|| CaptureBatch {
+                    columns: batch.columns.clone(),
+                    rows: batch.rows[from..].to_vec(),
+                })
+            })
+            .collect();
+        let report = Report {
+            report: CaptureReport {
+                session: session.to_string(),
+                worker_id: worker_id.to_string(),
+                batches: grown,
+                from: Some(carried),
+                finished: None,
+                sql: self.sql.clone(),
+                avro: self.avro.clone(),
+            },
+            memory: self.memory.account().grant(),
+        };
+        self.before_progress = Some(Carried {
+            rows: std::mem::replace(&mut self.reported, self.batches.iter().map(|b| b.rows.len()).collect()),
+            sql: self.sql_reported,
+            avro: self.avro_reported,
+        });
         self.reported_once = true;
-        self.reported = self.rows;
         self.sql_reported = true;
         self.avro_reported = true;
         Some(report)
     }
 
-    /// A report of everything it holds: `finished` says why it ended, `None` while it is still filling. The copy of
-    /// the rows it makes lies in the room the session took for it. Its grant on the same account is what its line is
-    /// charged to when it is sent.
-    fn report(&self, session: &str, worker_id: &str, finished: Option<CaptureEnd>) -> Report {
+    /// Takes back its last progress report, which did not go, so the next one carries the rows it carried.
+    fn unsent(&mut self) {
+        if let Some(before) = self.before_progress.take() {
+            self.reported = before.rows;
+            self.sql_reported = before.sql;
+            self.avro_reported = before.avro;
+        }
+    }
+
+    /// A report of every row it holds, and why it ended. The copy of the rows it makes lies in the room the session
+    /// took for it. The report's grant on the same account is what its line is charged to when it is sent.
+    fn report(&self, session: &str, worker_id: &str, finished: CaptureEnd) -> Report {
         Report {
             report: CaptureReport {
                 session: session.to_string(),
                 worker_id: worker_id.to_string(),
                 batches: self.batches.clone(),
-                finished,
+                from: None,
+                finished: Some(finished),
                 sql: self.sql.clone(),
                 avro: self.avro.clone(),
             },
@@ -342,6 +381,15 @@ impl Session {
         self.avro_writer = Some(writer.clone());
         self.avro_reported = false;
     }
+}
+
+/// What a session's progress reports have carried: how many rows of each of its batches, and whether its SQL run and
+/// Avro fields as they stand.
+#[derive(Debug)]
+struct Carried {
+    rows: Vec<usize>,
+    sql: bool,
+    avro: bool,
 }
 
 /// One admission of a capture session: the invitation it was admitted for, and which admission of that id it is. A
@@ -941,7 +989,7 @@ impl Captures {
             .iter_mut()
             .filter_map(|(id, s)| {
                 let done = !s.open();
-                done.then(|| s.report(id, worker_id, Some(s.end.clone().unwrap_or(CaptureEnd::Deadline))))
+                done.then(|| s.report(id, worker_id, s.end.clone().unwrap_or(CaptureEnd::Deadline)))
             })
             .collect()
     }
@@ -955,6 +1003,13 @@ impl Captures {
             .iter_mut()
             .filter_map(|(id, s)| s.progress(id, worker_id))
             .collect()
+    }
+
+    /// Takes back `session`'s last progress report, which did not go, so its next one carries that one's rows.
+    pub(crate) fn unsent(&self, session: &str) {
+        if let Some(s) = self.sessions.lock().get_mut(session) {
+            s.unsent();
+        }
     }
 
     /// Forget a session the leader has acknowledged.
@@ -1318,10 +1373,73 @@ pub(crate) mod tests {
         let second = captures.progress("w1");
         assert_eq!(second.len(), 1, "the second record is news again");
         assert_eq!(
-            rows(&second[0].batches),
-            2,
-            "the whole of what is kept, not just what is new"
+            column(&second[0].batches, "_raw"),
+            [serde_json::json!("two")],
+            "only what is new"
         );
+        assert_eq!(second[0].from, Some(1), "after the one the first report carried");
+    }
+
+    /// Each batch's new rows go, under its columns: rows that join a batch already reported carry only themselves.
+    #[test]
+    fn progress_carries_the_new_rows_of_each_batch() {
+        let captures = Arc::new(Captures::default());
+        let s1 = captures.admit(&[invitation("s1", 10, 1_000_000, 60)]).remove(0);
+        offer(&captures, &s1, &records(0, &["one"]), &["one"]);
+        let first = captures.progress("w1").remove(0);
+        assert_eq!(first.from, Some(0));
+
+        offer(&captures, &s1, &records(1, &["two", "three"]), &["two", "three"]);
+        let second = captures.progress("w1").remove(0);
+        assert_eq!(second.batches.len(), 1);
+        assert_eq!(second.batches[0].columns, first.batches[0].columns);
+        assert_eq!(
+            column(&second.batches, "_raw"),
+            [serde_json::json!("two"), serde_json::json!("three")]
+        );
+    }
+
+    /// A progress report taken back, one that did not go, leaves its rows to the next, which follows on from the
+    /// report before it.
+    #[test]
+    fn a_progress_report_taken_back_leaves_its_rows_to_the_next() {
+        let captures = Arc::new(Captures::default());
+        let s1 = captures.admit(&[invitation("s1", 10, 1_000_000, 60)]).remove(0);
+        offer(&captures, &s1, &records(0, &["one"]), &["one"]);
+        captures.progress("w1");
+        offer(&captures, &s1, &records(1, &["two"]), &["two"]);
+        captures.progress("w1");
+        captures.unsent("s1");
+
+        offer(&captures, &s1, &records(2, &["three"]), &["three"]);
+        let next = captures.progress("w1").remove(0);
+        assert_eq!(next.from, Some(1));
+        assert_eq!(
+            column(&next.batches, "_raw"),
+            [serde_json::json!("two"), serde_json::json!("three")]
+        );
+        captures.unsent("s1");
+        captures.unsent("s1");
+        assert_eq!(
+            captures.progress("w1")[0].from,
+            Some(1),
+            "only the last report is taken back"
+        );
+    }
+
+    /// The final report carries every row, whatever progress reports carried before it, so it stands in for any
+    /// that were lost on the way.
+    #[test]
+    fn the_final_report_carries_every_row() {
+        let captures = Arc::new(Captures::default());
+        let s1 = captures.admit(&[invitation("s1", 2, 1_000_000, 60)]).remove(0);
+        offer(&captures, &s1, &records(0, &["one"]), &["one"]);
+        captures.progress("w1");
+        offer(&captures, &s1, &records(1, &["two"]), &["two"]);
+
+        let report = captures.finished("w1").remove(0);
+        assert_eq!(report.from, None, "it carries every row");
+        assert_eq!(rows(&report.batches), 2);
     }
 
     /// A closed session is `finished`'s to report, once, with why it stopped -- not `progress`'s, whatever it

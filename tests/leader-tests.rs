@@ -524,6 +524,7 @@ fn a_capture_report_over_tls_trusts_the_same_pinned_cert() {
         .report_capture(&smeltr::heartbeat::CaptureReport {
             session: "s1".to_string(),
             worker_id: "w1".to_string(),
+            from: None,
             batches: vec![smeltr::heartbeat::CaptureBatch {
                 columns: vec![smeltr::heartbeat::CaptureColumn {
                     name: "_raw".to_string(),
@@ -702,6 +703,7 @@ fn a_capture_report_larger_than_a_framework_default_body_is_accepted() {
     let report = smeltr::heartbeat::CaptureReport {
         session: "s1".to_string(),
         worker_id: "w1".to_string(),
+        from: None,
         batches: vec![smeltr::heartbeat::CaptureBatch {
             columns: vec![smeltr::heartbeat::CaptureColumn {
                 name: "_raw".to_string(),

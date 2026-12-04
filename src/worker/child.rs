@@ -370,9 +370,9 @@ fn send<T: Frame>(out: &mut impl Write, frame: &T) -> std::io::Result<()> {
 }
 
 /// Sends a capture's report. Its line is charged to the report's memory before it is written, and given back after,
-/// written or not. `false` when that memory has no room for the line or the pipe refused it, so the caller does not
-/// mark the report sent: a final report is offered again on the next tick, and a progress report is left to the next,
-/// which carries the same rows. At shutdown there is no next tick, and a report that did not go is lost.
+/// written or not. `false` when that memory has no room for the line or the pipe refused it. The caller then leaves a
+/// final report unsent, to be offered again on the next tick, and takes back a progress report, whose rows the next one
+/// carries. At shutdown there is no next tick, and a report that did not go is lost.
 fn send_captured(
     out: &mut impl Write,
     incarnation: u64,
@@ -679,12 +679,13 @@ pub fn run_runtime_child() -> ! {
                 captures.sent(&session);
             }
         }
-        // A session still filling, offered as it grows. Best effort, on the same pipe and the same interval as
-        // everything else here: a frame this write loses is not retried, since the next tick's larger growth --
-        // or the eventual final report, which always carries everything -- covers it. Nothing a progress report
-        // ends by not reaching the supervisor is unrecoverable.
+        // A session still filling, offered as it grows, on the same pipe and the same interval as everything else
+        // here. A report that does not go is taken back, so the next tick's report carries its rows too.
         for report in captures.progress(&spec.worker_id) {
-            send_captured(&mut locked, incarnation, report);
+            let session = report.session.clone();
+            if !send_captured(&mut locked, incarnation, report) {
+                captures.unsent(&session);
+            }
         }
         drop(locked);
         std::thread::sleep(REPORT_INTERVAL);
@@ -1386,6 +1387,7 @@ mod tests {
             report: Box::new(crate::heartbeat::CaptureReport {
                 session: "s1".to_string(),
                 worker_id: "w1".to_string(),
+                from: None,
                 batches: vec![],
                 finished: Some(crate::heartbeat::CaptureEnd::Bytes),
                 sql: None,
@@ -1592,6 +1594,7 @@ mod tests {
         let report = || crate::heartbeat::CaptureReport {
             session: "s".to_string(),
             worker_id: "w".to_string(),
+            from: None,
             batches: Vec::new(),
             finished: Some(crate::heartbeat::CaptureEnd::Matches),
             sql: None,
@@ -1628,6 +1631,7 @@ mod tests {
         let report = crate::heartbeat::CaptureReport {
             session: "s".to_string(),
             worker_id: "w".to_string(),
+            from: None,
             batches: vec![crate::heartbeat::CaptureBatch {
                 columns: vec![crate::heartbeat::CaptureColumn {
                     name: "_raw".to_string(),

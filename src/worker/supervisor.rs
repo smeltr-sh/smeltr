@@ -1053,6 +1053,7 @@ impl Supervisor {
                     unreadable.push(crate::heartbeat::CaptureReport {
                         session,
                         worker_id: self.worker_id.clone(),
+                        from: None,
                         batches: Vec::new(),
                         // Not the parser's own words: they can quote a value from the entry, and an entry carries
                         // its source's credentials.
@@ -1214,11 +1215,11 @@ impl Supervisor {
                 failures = 0;
                 continue;
             }
-            // Merged with whatever finished while this batch was in flight, which is where it came from, rather
-            // than appended: a session this batch failed to deliver may have been offered again in the meantime
-            // with a fuller answer, and concatenating the two would queue the stale one behind it instead of
-            // replacing it. Capped again on the way back: a leader refusing every batch would otherwise add one
-            // each pass.
+            // The failed batch is merged with whatever arrived while it was in flight, and stays ahead of it, rather
+            // than queued apart: a session this batch failed to deliver may have been offered again in the meantime,
+            // with the rows after these or with every row, and the leader adds rows only in the order the worker
+            // caught them. Capped again on the way back: a leader refusing every batch would otherwise add one each
+            // pass.
             {
                 let mut outbox = self.outbox.lock();
                 let arrived = std::mem::take(&mut *outbox);
@@ -2825,21 +2826,25 @@ fn expires(pem: &[u8]) -> Option<i64> {
     }
 }
 
-/// Fold `incoming` into `base` by session: a session already present has its entry replaced with the incoming
-/// one, since `incoming` is always the fresher of the two -- newly finished captures over what the outbox already
-/// held, or what arrived while a failed upload was in flight over the copy that failed. A session `incoming`
-/// does not name is left exactly where `base` had it.
+/// Folds `incoming` into `base` by session, `incoming` being the later of each pair: a session `base` holds has the
+/// incoming report joined onto it (`CaptureReport::join`), and one it does not hold is added at the end. A session
+/// `incoming` does not name is left exactly where `base` had it.
 ///
-/// A final report already queued is never replaced by a progress report for the same session: a runtime
-/// releases its local session as soon as it writes a final report to its own pipe, not once the leader has it
-/// (`docs/status.md`), so a repeated invitation can re-admit that session and start it filling again while the
-/// original final report is still waiting to go out. Its own next progress report must not erase what the
-/// finished capture already caught.
+/// A final report already queued is never joined by a progress report for the same session: a runtime releases its
+/// local session as soon as it writes a final report to its own pipe, not once the leader has it (`docs/status.md`),
+/// so a repeated invitation can re-admit that session and start it filling again while the original final report is
+/// still waiting to go out. Its own next progress report must not erase what the finished capture already caught.
+/// A progress report that does not follow on from the one queued, after one was lost on the way, replaces it: the
+/// leader takes only the reports that follow on from what it holds, and the final report carries every row.
 fn merge_owed(base: &mut Vec<crate::heartbeat::CaptureReport>, incoming: Vec<crate::heartbeat::CaptureReport>) {
     for report in incoming {
         match base.iter_mut().find(|held| held.session == report.session) {
             Some(held) if held.finished.is_some() && report.finished.is_none() => {}
-            Some(held) => *held = report,
+            Some(held) => {
+                if let Err(report) = held.join(report) {
+                    *held = *report;
+                }
+            }
             None => base.push(report),
         }
     }
@@ -2848,10 +2853,10 @@ fn merge_owed(base: &mut Vec<crate::heartbeat::CaptureReport>, incoming: Vec<cra
 /// Drop what is waiting until the outbox is within its bound. Every path that puts a report there ends here,
 /// because one that did not would be the path that grows without limit.
 ///
-/// The oldest progress report goes first, however many finished reports sit behind it: a progress report is one
-/// growth tick away from being offered again, where a finished one -- once a live runtime has written it home
-/// and released its own copy -- is gone for good if this worker does not keep it. Only once no progress report
-/// is left does a finished one become the oldest thing here, and so the one dropped.
+/// The oldest progress report goes first, however many finished reports sit behind it: the rows a progress report
+/// carries go to the leader again in its session's final report, but a finished one -- once a live runtime has
+/// written it home and released its own copy -- is gone for good if this worker does not keep it. Only once no
+/// progress report is left does a finished one become the oldest thing here, and so the one dropped.
 fn trim_outbox(outbox: &mut Vec<crate::heartbeat::CaptureReport>) {
     let Some(over) = outbox.len().checked_sub(CAPTURES_WAITING).filter(|n| *n > 0) else {
         return;
@@ -3368,6 +3373,7 @@ mod tests {
         let report = |session: &str| crate::heartbeat::CaptureReport {
             session: session.to_string(),
             worker_id: "w1".to_string(),
+            from: None,
             batches: vec![],
             finished: Some(crate::heartbeat::CaptureEnd::Bytes),
             sql: None,
@@ -3398,6 +3404,7 @@ mod tests {
         let report = |session: &str, finished: crate::heartbeat::CaptureEnd| crate::heartbeat::CaptureReport {
             session: session.to_string(),
             worker_id: "w1".to_string(),
+            from: None,
             batches: vec![],
             finished: Some(finished),
             sql: None,
@@ -3428,6 +3435,52 @@ mod tests {
         );
     }
 
+    /// A progress report that follows on from the one queued for its session joins it, so the leader gets both
+    /// reports' rows in one; one that does not follow on replaces it.
+    #[test]
+    fn merge_owed_joins_growth_that_follows_on() {
+        let growth = |from: usize, raws: &[&str]| crate::heartbeat::CaptureReport {
+            session: "s1".to_string(),
+            worker_id: "w1".to_string(),
+            from: Some(from),
+            batches: vec![crate::heartbeat::CaptureBatch {
+                columns: vec![crate::heartbeat::CaptureColumn {
+                    name: "_raw".to_string(),
+                    ty: "str".to_string(),
+                }],
+                rows: raws
+                    .iter()
+                    .map(|raw| crate::heartbeat::CapturedRow {
+                        values: vec![serde_json::json!(raw)],
+                        ..Default::default()
+                    })
+                    .collect(),
+            }],
+            finished: None,
+            sql: None,
+            avro: Vec::new(),
+        };
+        let raws = |base: &[crate::heartbeat::CaptureReport]| -> Vec<serde_json::Value> {
+            base[0]
+                .batches
+                .iter()
+                .flat_map(|b| b.rows.iter().map(|r| r.values[0].clone()))
+                .collect()
+        };
+        let mut base = vec![growth(0, &["a"])];
+        merge_owed(&mut base, vec![growth(1, &["b", "c"])]);
+        assert_eq!((base.len(), base[0].from), (1, Some(0)));
+        assert_eq!(raws(&base), ["a", "b", "c"]);
+
+        merge_owed(&mut base, vec![growth(5, &["f"])]);
+        assert_eq!(
+            base[0].from,
+            Some(5),
+            "the later report replaced the one it does not follow"
+        );
+        assert_eq!(raws(&base), ["f"]);
+    }
+
     /// A session offered again before it is sent -- `Captures::finished`'s own contract, since a leader still
     /// short of the report repeats the invitation -- replaces its place in the outbox rather than adding to it.
     /// Otherwise the queue this bounds would fill with repeated copies of the one session slowest to be
@@ -3438,6 +3491,7 @@ mod tests {
         let report = |session: &str, finished: crate::heartbeat::CaptureEnd| crate::heartbeat::CaptureReport {
             session: session.to_string(),
             worker_id: "w1".to_string(),
+            from: None,
             batches: vec![],
             finished: Some(finished),
             sql: None,
@@ -3554,6 +3608,7 @@ mod tests {
         let report = |session: &str, finished: Option<crate::heartbeat::CaptureEnd>| crate::heartbeat::CaptureReport {
             session: session.to_string(),
             worker_id: "w1".to_string(),
+            from: None,
             batches: Vec::new(),
             finished,
             sql: None,
@@ -3907,6 +3962,7 @@ mod tests {
             supervisor.owe_captures(vec![crate::heartbeat::CaptureReport {
                 session: format!("s{i}"),
                 worker_id: "w1".to_string(),
+                from: None,
                 batches: vec![],
                 finished: Some(crate::heartbeat::CaptureEnd::Bytes),
                 sql: None,
@@ -5117,6 +5173,7 @@ mod tests {
         let mut base = vec![crate::heartbeat::CaptureReport {
             session: "s1".to_string(),
             worker_id: "w1".to_string(),
+            from: None,
             batches: vec![crate::heartbeat::CaptureBatch {
                 columns: vec![crate::heartbeat::CaptureColumn {
                     name: "_raw".to_string(),
@@ -5138,6 +5195,7 @@ mod tests {
             vec![crate::heartbeat::CaptureReport {
                 session: "s1".to_string(),
                 worker_id: "w1".to_string(),
+                from: None,
                 batches: vec![],
                 finished: None,
                 sql: None,
@@ -5162,6 +5220,7 @@ mod tests {
             crate::heartbeat::CaptureReport {
                 session: session.to_string(),
                 worker_id: "w1".to_string(),
+                from: None,
                 batches: vec![],
                 finished,
                 sql: None,
@@ -5202,6 +5261,7 @@ mod tests {
                 .map(|i| crate::heartbeat::CaptureReport {
                     session: format!("s{i}"),
                     worker_id: "w1".to_string(),
+                    from: None,
                     batches: vec![],
                     finished: Some(crate::heartbeat::CaptureEnd::Bytes),
                     sql: None,
