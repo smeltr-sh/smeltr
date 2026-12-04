@@ -186,7 +186,9 @@ pub(crate) fn decode<'r>(
             Some(content_type) => format!("an export is sent as {content_type}, which is none OTLP takes"),
             None => "an export is sent with no content type".to_string(),
         })?;
-        let mut export = Export::read(signal, encoding, body, crate::io::receiver::INBOX_BYTES)?;
+        // A receiver refuses a request that would decode past what it takes before it takes it, so decoding sets no
+        // bound of its own.
+        let mut export = Export::read(signal, encoding, body, usize::MAX)?;
         while let Some((row, under)) = export.next_record() {
             push(&row, Some(under));
         }
@@ -195,8 +197,7 @@ pub(crate) fn decode<'r>(
 }
 
 /// `requests` decoded into records of `fields` by `read`. `read` pushes each record a body holds, with what it is
-/// filed under when `files`, or says why the body does not read. A body that does not read is one record of nulls. A
-/// request is read within `INBOX_BYTES`, the most a receiver takes in one.
+/// filed under when `files`, or says why the body does not read. A body that does not read is one record of nulls.
 pub(crate) fn decode_each<'r>(
     fields: &[(Entry, DataType)],
     requests: impl Iterator<Item = (&'r [u8], Option<&'r str>)>,
