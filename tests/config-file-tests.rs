@@ -5325,7 +5325,7 @@ fn a_minimal_http_receiver_loads_with_the_defaults() {
     assert_eq!(h.framing, Framing::Object);
     assert_eq!(r.listen, "[::]:8088".parse().unwrap());
     assert_eq!(r.tokens.len(), 1);
-    assert_eq!(r.max_request_bytes, 10 * 1024 * 1024);
+    assert_eq!(r.max_request_bytes, 64 * 1024 * 1024);
     assert!(!r.answer_after_delivery, "a request is answered once received");
     assert_eq!(source.meta(), SourceMeta::HTTP_RECEIVER.with_encoding(source.encoding));
     assert_eq!(kind.single_worker(), None, "every worker of the group listens");
@@ -5387,7 +5387,7 @@ fn an_http_receiver_with_a_bad_address_path_or_size_is_refused() {
         8088,
         &format!(r#"{RECEIVER_TOKEN},"maxRequestBytes":1"#),
     ));
-    assert!(e.contains("maxRequestBytes is between"), "{e}");
+    assert!(e.contains("maxRequestBytes is at least 2048"), "{e}");
     let e = refusal(&http_receiver_config(
         8088,
         &format!(r#"{RECEIVER_TOKEN},"fixedBytes":4"#),
@@ -5808,7 +5808,7 @@ fn an_s2s_receiver_is_held_to_what_every_receiver_is() {
     assert!(refused_at(
         &s2s_receiver_config(&format!(r#"{S2S_TOKEN},"maxRequestBytes":1"#)),
         "maxRequestBytes",
-        "maxRequestBytes is between"
+        "maxRequestBytes is at least 2048"
     ));
     assert!(refused_at(
         &s2s_receiver_config(r#","tokens":{" ":"S2S_TOKEN"}"#),
@@ -6244,7 +6244,8 @@ fn syslog_receivers_share_a_port_only_across_transports() {
     );
 }
 
-/// A receiver reads no less than 2048 bytes: RFC 5425 has a syslog receiver take messages of 2048 octets.
+/// A receiver reads no less than 2048 bytes: RFC 5425 has a syslog receiver take messages of 2048 octets. It may
+/// read as many as it is set to.
 #[test]
 fn a_receiver_below_2048_bytes_is_refused() {
     let json = |bytes: u64| {
@@ -6255,7 +6256,8 @@ fn a_receiver_below_2048_bytes_is_refused() {
     };
     assert!(refusal(&json(2048)).is_empty(), "{}", refusal(&json(2048)));
     let e = refusal(&json(2047));
-    assert!(e.contains("maxRequestBytes is between 2048 and 67108864"), "{e}");
+    assert!(e.contains("maxRequestBytes is at least 2048"), "{e}");
+    assert!(refusal(&json(u64::MAX)).is_empty(), "{}", refusal(&json(u64::MAX)));
 }
 
 /// One PostgreSQL source reading `auth.events` by `mode`, its password in the leader's store, with `extra` spliced
