@@ -36,7 +36,7 @@ use crate::harness::http::{self, Answer, Answers, Id, Seen, Sent, Service, fnv, 
 use crate::harness::wait_for;
 use crate::live;
 
-const SEEDS: u64 = 350;
+const SEEDS: u64 = 400;
 const LIVE_SEEDS: u64 = 24;
 
 const KIB: usize = 1024;
@@ -125,7 +125,6 @@ const OPTIONS: &[&str] = &[
     "inFlight",
     "maxRequestBytes",
     "maxRequestBytes.text",
-    "bufferBytes",
     "stallAfterSecs",
     "batches.several",
     "requests.several",
@@ -156,7 +155,6 @@ const OPTIONS: &[&str] = &[
     "broken.credentials.blank",
     "broken.inFlight",
     "broken.maxRequestBytes",
-    "broken.bufferBytes",
     "broken.stallAfterSecs",
     "mangled",
 ];
@@ -405,7 +403,7 @@ fn url(rng: &mut Rng, cov: &mut Reached, target: Target, https: bool) -> String 
     url
 }
 
-/// Request size, buffer and senders, together, so the buffer always holds a whole request.
+/// Request size and senders.
 fn draw_limits(rng: &mut Rng, cov: &mut Reached, d: &mut Map<String, Value>) {
     let request = if rng.chance(2) {
         cov.reach("maxRequestBytes");
@@ -420,11 +418,6 @@ fn draw_limits(rng: &mut Rng, cov: &mut Reached, d: &mut Map<String, Value>) {
         } else {
             d.insert("maxRequestBytes".into(), json!(request));
         }
-    }
-    if rng.chance(2) {
-        cov.reach("bufferBytes");
-        let buffer = (*rng.pick(&[4 * MIB, 16 * MIB, 64 * MIB, 1024 * MIB])).max(request);
-        d.insert("bufferBytes".into(), json!(buffer));
     }
     if rng.chance(2) {
         cov.reach("inFlight");
@@ -461,7 +454,6 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> &'static str 
         "credentials.blank",
         "inFlight",
         "maxRequestBytes",
-        "bufferBytes",
         "stallAfterSecs",
     ];
     breaks.push(if format == "json" { "field.json" } else { "field.blank" });
@@ -594,16 +586,6 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> &'static str 
                 json!(rng.pick(&[0, 4 * KIB - 1, 100 * MIB + 1])),
             );
             "maxRequestBytes"
-        }
-        "bufferBytes" => {
-            let request = d.get("maxRequestBytes").map_or(DEFAULT_REQUEST, size_of);
-            // Out of bounds, or in them and short of one whole request.
-            let mut bad = vec![0, 4 * MIB - 1, 1024 * MIB + 1];
-            if request > 4 * MIB {
-                bad.push(request - 1);
-            }
-            d.insert("bufferBytes".into(), json!(rng.pick(&bad)));
-            "bufferBytes"
         }
         "stallAfterSecs" => {
             d.insert("stallAfterSecs".into(), json!(rng.pick(&[0, 3601, 86_400])));
@@ -802,8 +784,8 @@ fn check_loaded(draw: &Draw, loaded: &DestinationConfig, named: &[SecretRef]) ->
     );
     let request = d.get("maxRequestBytes").map_or(DEFAULT_REQUEST, size_of);
     expect("maxRequestBytes", request.to_string(), c.max_request_bytes.to_string());
-    let buffer = d.get("bufferBytes").map_or((64 * MIB).max(request), size_of);
-    expect("bufferBytes", buffer.to_string(), loaded.buffer_bytes.to_string());
+    let buffer = (64 * MIB).max(request);
+    expect("buffer", buffer.to_string(), loaded.buffer_bytes.to_string());
     let in_flight = d.get("inFlight").map_or(4, |v| v.as_u64().unwrap() as usize);
     expect("inFlight", in_flight.to_string(), c.in_flight.to_string());
     let stall = d.get("stallAfterSecs").map_or(30, |v| v.as_u64().unwrap());
@@ -1434,11 +1416,13 @@ fn live_options() -> Vec<&'static str> {
 }
 
 /// A name no earlier run used, in letters alone: Splunk reads a long run of digits as a time.
-fn unique() -> String {
-    let mut n = std::time::SystemTime::now()
+fn unique(seed: u64) -> String {
+    let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
+    // The seed in the name keeps the names of two seeds that start within one tick of the clock apart.
+    let mut n = (nanos << 64) | u128::from(seed);
     let mut out = String::from("hf");
     while n > 0 {
         out.push((b'a' + (n % 26) as u8) as char);
@@ -1510,7 +1494,7 @@ fn live_http_fuzz() {
     };
     destination::run(0..LIVE_SEEDS, live_options(), |seed, reached| {
         let mut rng = Rng::seeded(seed);
-        let run = unique();
+        let run = unique(seed);
         let sourcetype = format!("smeltr:fuzz:{run}");
         let target = Target::Live {
             hec: &s.hec,

@@ -88,7 +88,9 @@ pub(crate) fn decode<'r>(
     pool: &mut crate::core::buffer::BufferPool,
 ) -> super::otlp::Decoded {
     super::otlp::decode_each(fields, requests, false, pool, |body, content_type, push| {
-        let mut samples = Samples::read(body, readable(content_type)?, crate::io::receiver::INBOX_BYTES)?;
+        // A receiver refuses a request that would decode past what it takes before it takes it, so decoding sets no
+        // bound of its own.
+        let mut samples = Samples::read(body, readable(content_type)?, usize::MAX)?;
         while let Some(row) = samples.next_record() {
             push(&row, None);
         }

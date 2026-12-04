@@ -51,6 +51,11 @@ fn open(config: ReceiverConfig, secrets: &HeldSecrets) -> Box<dyn Source> {
 
 /// `config` serving `tls`.
 fn open_under(config: ReceiverConfig, tls: Option<Tls>, secrets: &HeldSecrets) -> Box<dyn Source> {
+    open_on(config, tls, secrets, 0)
+}
+
+/// `config` serving `tls`, its sources' bank holding `capacity` bytes, its reserve among them.
+fn open_on(config: ReceiverConfig, tls: Option<Tls>, secrets: &HeldSecrets, capacity: usize) -> Box<dyn Source> {
     let registry = Arc::new(smeltr::metrics::Metrics::new());
     let subjects = Arc::new(smeltr::metrics::Subjects::default());
     let source = SourceConfig {
@@ -62,7 +67,7 @@ fn open_under(config: ReceiverConfig, tls: Option<Tls>, secrets: &HeldSecrets) -
         &registry,
         &subjects,
         secrets,
-        &smeltr::memory_bank::MemoryBank::new(0),
+        &smeltr::memory_bank::MemoryBank::new(capacity),
     )
     .expect("opens")
 }
@@ -224,6 +229,49 @@ fn a_body_past_its_limit_is_refused_whole() {
         send(at, "/ingest", Some("s3cret"), &[b'x'; 2000]).0,
         413,
         "past maxRequestBytes"
+    );
+    assert!(
+        fake::poll(source.as_mut(), 100, 1 << 20, Duration::from_millis(100))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// A request larger than a receiver keeps for one of its own is taken up to its maxRequestBytes, borrowing the rest
+/// from the sources' bank, and refused 413 when the bank can never lend it.
+#[test]
+fn a_request_past_the_inbox_borrows_up_to_its_limit() {
+    let largest = smeltr::io::receiver::INBOX_BYTES + (1 << 20);
+    let body = vec![b'x'; largest - 1024];
+    let opened = |at, capacity| {
+        let mut secrets = HeldSecrets::default();
+        secrets.set_stored([("hook".to_string(), 1, "s3cret".to_string())]);
+        let config = ReceiverConfig {
+            receiver: Receiver::Http(HttpReceiverConfig {
+                path: "/ingest".into(),
+                framing: Framing::Object,
+            }),
+            listen: at,
+            tokens: vec![("ci".into(), token())],
+            max_request_bytes: largest,
+            answer_after_delivery: false,
+            connections: Default::default(),
+        };
+        open_on(config, None, &secrets, capacity)
+    };
+    let at = free_loopback();
+    let mut source = opened(at, 2 * largest);
+    assert_eq!(send(at, "/ingest", Some("s3cret"), &body).0, 200);
+    let records = poll_until(&mut source, 1);
+    assert_eq!(records[0].bytes().unwrap().len(), body.len());
+    drop(source);
+
+    let at = free_loopback();
+    let mut source = opened(at, 0);
+    assert_eq!(
+        send(at, "/ingest", Some("s3cret"), &body).0,
+        413,
+        "the bank holds only the reserve"
     );
     assert!(
         fake::poll(source.as_mut(), 100, 1 << 20, Duration::from_millis(100))

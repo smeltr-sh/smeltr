@@ -316,8 +316,7 @@ fn table(config: FileConfig, answers: &[Answer]) -> Table {
             answers: answers.iter().copied().collect(),
             record: record.clone(),
         }),
-    )
-    .unwrap();
+    );
     Table {
         d,
         store,
@@ -1135,28 +1134,17 @@ fn the_codec_of_the_file_being_written_counts_against_the_buffer() {
     assert!(commits[0].len() > 4, "{} files", commits[0].len());
 }
 
-/// A buffer under twice one file's codecs is refused, with the size it would need.
+/// A buffer under twice one file's codecs grows to hold them, so the destination writes and commits every row.
 #[test]
-fn a_buffer_too_small_for_its_codec_is_refused() {
+fn a_buffer_under_its_codecs_grows_to_hold_them() {
     let schema = raw_schema();
     let mut c = config(&schema, Arc::new(Unpartitioned));
     c.format = Arc::new(HeavyCodecLines(c.buffer_bytes / 2 + 1));
-    let need = c.buffer_bytes + 2;
-    let buffer = c.buffer_bytes;
-    let refused = FileDestination::new(
-        "table",
-        "d",
-        c,
-        Arc::new(Unsteady::default()),
-        smeltr::io::objects::runtime().unwrap(),
-        Box::new(Recording {
-            answers: Default::default(),
-            record: Arc::default(),
-        }),
-    )
-    .err()
-    .expect("refused");
-    assert_eq!(refused, smeltr::io::files::BufferUnderCodecs { buffer, need });
+    let mut t = table(c, &[]);
+    assert!(t.deliver(1, &partitioned_rows(&schema, &["a-1"])).is_empty());
+    t.d.finish();
+    assert_eq!(t.completed(1), [1]);
+    assert_eq!(t.commits().concat().len(), 1, "one file");
 }
 
 /// No further encoder starts once its share could not hold a file's codec twice: with each codec two fifths of the

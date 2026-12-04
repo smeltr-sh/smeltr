@@ -139,7 +139,7 @@ pub(crate) fn destination(
         OtherKeys::Each => {
             let table = committer.clone();
             let widen = move |_: usize, widened: &DataType| table.lock().widen(widened);
-            ParquetFormat::widening(&[record], Box::new(widen), config.compression.into(), d.buffer_bytes)
+            ParquetFormat::widening(&[record], Box::new(widen), config.compression.into())
         }
         _ => {
             let file_schema = committer.lock().file_schema().map_err(refused)?;
@@ -158,8 +158,14 @@ pub(crate) fn destination(
         parts_in_flight: config.in_flight,
         encoders: crate::startup_config::worker_thread_limit(),
     };
-    FileDestination::new("delta", &d.name, files, store, runtime, Box::new(committer))
-        .map_err(|e| IoError::transient(e.to_string()))
+    Ok(FileDestination::new(
+        "delta",
+        &d.name,
+        files,
+        store,
+        runtime,
+        Box::new(committer),
+    ))
 }
 
 /// The root of the Unity Catalog table `table`, and what Unity Catalog vends for its storage, the credentials renewed

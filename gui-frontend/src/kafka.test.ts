@@ -20,7 +20,7 @@ const kafka = {
   tlsProps: new Set(['ssl.ca.location']),
   reserved: new Map([
     ['group.id', "set from this source's `groupId` field"],
-    ['queue.buffering.max.kbytes', "set from this destination's `bufferBytes` field"],
+    ['queue.buffering.max.kbytes', "sized to the worker's memory"],
   ]),
 };
 describe('the security section', () => {
@@ -155,7 +155,7 @@ describe('what a save refuses', () => {
       "smeltr owns this: set from this source's group id field",
     );
     expect(propertyRefusal('queue.buffering.max.kbytes', false, false, kafka)).toBe(
-      "smeltr owns this: set from this destination's buffer field",
+      "smeltr owns this: sized to the worker's memory",
     );
     expect(propertyRefusal('GROUP.ID', false, false, kafka)).toBeUndefined();
   });

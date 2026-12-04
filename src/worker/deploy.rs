@@ -468,15 +468,12 @@ pub(crate) fn deploy(
     let mut egress = Vec::new();
     let wanted = delivered(system, &topology);
     // The destinations share a bank, which holds their reserves and lends the rest (`memory::fit`).
-    let fitted_ids = &system.topology.fitted.destinations;
-    let reserve_of = |d: &crate::io::settings::DestinationConfig, f: &memory::Fit| {
-        memory::reserve(d, fitted_ids.contains(&d.id), f.batch_bytes)
-    };
+    // Each delivered destination reserves one batch.
     let egress_reserves: usize = fitted.map_or(0, |f| {
         (system.topology.destinations.iter())
             .filter(|d| wanted.contains(&d.id))
-            .map(|d| reserve_of(d, &f))
-            .sum()
+            .count()
+            * f.batch_bytes
     });
     let egress_bank = fitted.map(|f| MemoryBank::new(egress_reserves.saturating_add(f.egress)));
     // The sources share a bank of their own, which holds their reserves and lends the rest.
@@ -501,7 +498,7 @@ pub(crate) fn deploy(
     // A destination may borrow up to the whole egress bank above its reserve, so the bank is the most its queue may hold
     // and what a reader may have outstanding toward it; its pacing holds it to what its throughput asks.
     let queue_budget = |d: &crate::io::settings::DestinationConfig| match fitted {
-        Some(f) => reserve_of(d, &f).max(f.egress),
+        Some(f) => f.batch_bytes.max(f.egress),
         None => d.buffer_bytes,
     };
     let batch_bytes = fitted.map_or(TICK_MAX_BYTES, |f| f.batch_bytes);
@@ -527,7 +524,7 @@ pub(crate) fn deploy(
             .with_refusals(refusals.clone())
             .charging_senders(memory::sender_bytes(d));
         let stage = match (&egress_bank, fitted) {
-            (Some(bank), Some(f)) => stage.borrowing(bank.open(reserve_of(d, &f))),
+            (Some(bank), Some(f)) => stage.borrowing(bank.open(f.batch_bytes)),
             _ => stage,
         };
         // Every destination but one that writes files is paced: up to its share of the egress bank on a worker that
@@ -587,11 +584,17 @@ pub(crate) fn deploy(
         captures: captures.clone(),
         subjects: subjects.clone(),
         held: held.clone(),
-        // Unfitted, the sources share one inbox above their reserves: a stream receiver's connection holds more than
-        // its reserve while it frames.
-        sources: source_bank
-            .clone()
-            .unwrap_or_else(|| MemoryBank::new(reserves + crate::io::receiver::INBOX_BYTES)),
+        // Unfitted, the sources share, above their reserves, the larger of one inbox and what the largest request any
+        // receiver takes borrows. A stream receiver's connection holds more than its reserve while it frames.
+        sources: source_bank.clone().unwrap_or_else(|| {
+            let lends = (system.topology.sources.iter())
+                .filter_map(|s| match &s.kind {
+                    crate::io::settings::SourceKind::Receiver(r) => Some(crate::io::receiver::borrows(r)),
+                    _ => None,
+                })
+                .fold(crate::io::receiver::INBOX_BYTES, usize::max);
+            MemoryBank::new(reserves.saturating_add(lends))
+        }),
         // Each Kafka source has a fill queue for each transform thread that fills its batches.
         kafka: Arc::new(crate::io::kafka::Clients::with_fill_queues(thread_limit)),
     };
@@ -720,7 +723,7 @@ pub(crate) fn deploy(
     ));
     for d in system.topology.destinations.iter().filter(|d| wanted.contains(&d.id)) {
         match fitted {
-            Some(f) => ceilings.extend(memory::reserve_parts(d, fitted_ids.contains(&d.id), f.batch_bytes)),
+            Some(f) => ceilings.extend(memory::reserve_parts(d, f.batch_bytes)),
             None => ceilings.extend(memory::destination_parts(d)),
         }
     }

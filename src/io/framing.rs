@@ -14,8 +14,8 @@
 //! ```
 //!
 //! A frame longer than the largest keeps its first bytes, up to the largest, and the rest of it is discarded as it
-//! arrives: the stream reads on. A frame whose length is over [`INBOX_BYTES`], the most any receiver takes, is a
-//! misframed stream, and cutting refuses it.
+//! arrives: the stream reads on. A frame whose length is over what the receiver takes ([`INBOX_BYTES`], or its
+//! largest frame when that is larger) is a misframed stream, and cutting refuses it.
 
 use super::line_breaker::{BREAK_SLACK, LineBreaker, Searched};
 use super::lines::unescape_line;
@@ -398,21 +398,13 @@ impl Framer {
             self.held.drain(..self.cut);
             self.cut = 0;
         }
-        let grows = self.growth(bytes.len());
-        self.held.reserve_exact(self.held.capacity() + grows - self.held.len());
-        self.held.extend_from_slice(bytes);
+        extend(&mut self.held, bytes, self.max);
     }
 
-    /// How many bytes its buffer grows by when `bytes` more are pushed: to twice what it was, but not past the longest
-    /// frame the framer accepts, so a long frame is held once; or to what it must hold, where that is more.
+    /// How many bytes its buffer grows by when `bytes` more are pushed, by [`grown`] to the longest frame it accepts.
     pub(super) fn growth(&self, bytes: usize) -> usize {
-        let needed = self.held.len() - self.cut + bytes;
         let capacity = self.held.capacity();
-        if needed <= capacity {
-            0
-        } else {
-            needed.max((2 * capacity).min(self.max)) - capacity
-        }
+        grown(capacity, self.held.len() - self.cut + bytes, self.max) - capacity
     }
 
     /// How many bytes it holds that frames come from: the most the frames its next push completes can hold.
@@ -707,14 +699,18 @@ impl Framer {
         Ok(self.counted(start, len))
     }
 
-    /// Refuses a frame at `start` of `len` bytes, over what any receiver takes: a misframed stream, not a frame to
-    /// truncate.
+    /// Refuses a frame at `start` of `len` bytes, over what this receiver takes: a misframed stream, not a frame to
+    /// truncate. A receiver takes [`INBOX_BYTES`], or its largest message when that is larger.
     fn within_inbox(&self, start: usize, len: u64) -> Result<(), Malformed> {
-        match len > INBOX_BYTES as u64 {
+        let takes = match self.truncates {
+            true => self.max.max(INBOX_BYTES),
+            false => INBOX_BYTES,
+        };
+        match len > takes as u64 {
             true => Err(self.malformed(
                 start,
                 match self.truncates {
-                    true => "a message's length is over 64 MiB, the most any receiver takes".into(),
+                    true => format!("a message's length is over {takes} bytes, the most this receiver takes"),
                     false => "a record's length is over 64 MiB, the most a record holds".into(),
                 },
             )),
@@ -795,6 +791,21 @@ impl Framer {
             what,
         }
     }
+}
+
+/// The capacity a buffer of `capacity` grows to so it holds `needed` bytes: twice what it was, but not past `most`, the
+/// longest it holds, so a long frame or line is held once; or what it must hold, where that is more.
+pub(crate) fn grown(capacity: usize, needed: usize, most: usize) -> usize {
+    match needed <= capacity {
+        true => capacity,
+        false => needed.max((2 * capacity).min(most)),
+    }
+}
+
+/// Adds `bytes` to `buffer`, growing it by [`grown`] to `most`.
+pub(crate) fn extend(buffer: &mut Vec<u8>, bytes: &[u8], most: usize) {
+    buffer.reserve_exact(grown(buffer.capacity(), buffer.len() + bytes.len(), most) - buffer.len());
+    buffer.extend_from_slice(bytes);
 }
 
 #[cfg(test)]
@@ -890,12 +901,23 @@ mod tests {
         // A length too long for any message is refused as its digits arrive, before the space.
         assert!(cut_each(&[b"99999999999999999999999"]).is_err());
         assert_eq!(cut_each(&[b"64 "]).unwrap(), [Vec::<String>::new()]);
-        // A length over what any receiver takes is a misframed stream, which would otherwise discard all that follows.
+        // A length over what the receiver takes is a misframed stream, which would otherwise discard all that follows.
         assert!(cut_each(&[format!("{} ", INBOX_BYTES + 1).as_bytes()]).is_err());
         assert_eq!(
             cut_each(&[format!("{INBOX_BYTES} ").as_bytes()]).unwrap(),
             [Vec::<String>::new()]
         );
+    }
+
+    #[test]
+    fn a_receiver_whose_largest_message_is_over_the_inbox_takes_a_length_up_to_it() {
+        let largest = 2 * INBOX_BYTES;
+        let mut framer = Framer::new(Framing::Syslog(None), largest);
+        framer.push(format!("{largest} ").as_bytes());
+        assert!(framer.cut(&mut Framed::default()).is_ok());
+        let mut framer = Framer::new(Framing::Syslog(None), largest);
+        framer.push(format!("{} ", largest + 1).as_bytes());
+        assert!(framer.cut(&mut Framed::default()).is_err());
     }
 
     #[test]

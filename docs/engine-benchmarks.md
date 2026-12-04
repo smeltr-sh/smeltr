@@ -43,7 +43,8 @@ its name, and its transports and settings in `tests/engines/mod.rs`.
 - **smeltr** runs its defaults, as one process holding its leader and a worker, except that its worker's threads are
   limited to the hyperthreads it has.
 - **Logstash** runs a worker for each hyperthread, batches of 1,000 and no ordering. Its heap is half the container's
-  memory.
+  memory. The timeout of each grok covers the whole event, not each pattern (`timeout_scope => "event"`),
+  which the grok documentation calls usually better.
 - **Vector** runs a worker thread for each hyperthread.
 - **NiFi** runs a flow the harness builds through its REST API: the transport's consumer, the mapping, and the
   transport's producer. The consumer runs a task for each hyperthread over Kafka and one over HTTP, the mapping a task
@@ -62,9 +63,11 @@ its name, and its transports and settings in `tests/engines/mod.rs`.
   harness's sink, which runs a thread for each of the harness's hyperthreads. Every request is gzipped, at its sender's
   default level: gzip is the one encoding every engine both takes and sends over HTTP.
 - **Kafka** is the pull case. One Apache Kafka 4.4.0 broker, or a cluster of the number `ENGINE_BROKERS` names, serves
-  every run, on the harness's cores, with its log on tmpfs so the disk sets no limit, and its socket buffers sized by the OS so Kafka's 100 KiB default sets none either. Before the first run the harness writes two runs' worth of records, spread evenly,
-  to an input topic with a partition for each hyperthread the engine may have, and at least 16. Each run consumes it
-  from the start under a group of its own and produces to a topic of its own, which the harness counts by its offsets.
+  every run, on the harness's cores, with its log on tmpfs so the disk sets no limit, and its socket buffers sized by the OS so Kafka's 100 KiB default sets none either. Each pipeline's records go to one input topic, spread
+  evenly over its partitions, which number one for each hyperthread the engine may have and never fewer than 16. Before
+  each run the harness adds the records the topic still lacks for two runs' worth, and commits the run's own group at
+  the offset where the last two runs' worth begins, so the run consumes exactly those records, to the topic's end. Each run produces to a topic of its own,
+  which the harness counts by its offsets.
   Each engine uses its own Kafka client, with a consumer thread for each hyperthread where it has them, the producer
   batching as the client batches by default, every write acknowledged by the broker, and no transactions. Logstash's
   producer is told to batch as librdkafka does, up to a megabyte waiting up to 5 ms, since by default it waits for no
@@ -148,7 +151,8 @@ keeps. More is a duplicate and less is a loss, and either fails the run.
   engines have compiled their hot paths. Under Kafka, the clock starts sooner for an engine fast enough that waiting
   the full 20 seconds would leave too few records in the input topic to time. A run times as many records as the same
   engine's last run of the same pipeline and transport delivered in 30 seconds, scaled to this run's cores. The first
-  such run times 1,000,000 records. Under Kafka, each run reads a topic seeded for it alone.
+  such run times 100,000 records. A run that took under 20 seconds is repeated with as many records as its speed gives
+  in 30 seconds.
   From S3, no run times more than `ENGINE_ROWS` (2,000,000), all the bucket holds.
 - **Order.** Each of `ENGINE_ROUNDS` rounds, three by default, does every run. Each round starts with a different engine
   and runs the core counts in the reverse of the order the round before used, so a host that slows as it warms costs
