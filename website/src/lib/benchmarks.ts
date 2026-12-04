@@ -226,7 +226,7 @@ export function presets(): Record<string, Line[]> {
   );
   const all: Record<string, Line[]> = Object.fromEntries([
     ...ts.map((t) => [`Records/s over ${over(t)}`, every(t, 'rps')]),
-    ...ts.map((t) => [`Per thread used over ${over(t)}`, every(t, 'perThread')]),
+    ...ts.map((t) => [`Records/s per thread used over ${over(t)}`, every(t, 'perThread')]),
     ...ts.map((t) => [`Peak memory over ${over(t)}`, every(t, 'memory')]),
     [
       'smeltr: Kafka against HTTP',

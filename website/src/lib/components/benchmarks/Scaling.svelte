@@ -49,14 +49,21 @@
     for (let k = 1; k < at.length; k++) at[k].y = Math.max(at[k].y, at[k - 1].y + GAP);
     return at;
   });
+  // A value to three significant figures, in k or M: 2.60M, 105k, 98.9k.
   const short = (v: number) =>
-    v >= 1e6 ? `${+(v / 1e6).toFixed(2)}M` : v >= 1e3 ? `${Math.round(v / 1e3)}k` : `${v}`;
+    v >= 1e6
+      ? `${(v / 1e6).toPrecision(3)}M`
+      : v >= 1e3
+        ? `${(v / 1e3).toPrecision(3)}k`
+        : v.toPrecision(3);
+  // A power of ten, as an axis tick: 10k, 1M.
+  const decade = (v: number) => (v >= 1e6 ? `${v / 1e6}M` : v >= 1e3 ? `${v / 1e3}k` : `${v}`);
 </script>
 
 <svg viewBox="0 0 {W} {H}" role="img" aria-label="Records a second against threads, every engine">
   {#each decades as d (d)}
     <line class="grid" x1={L} x2={W - R} y1={y(d)} y2={y(d)} />
-    <text class="tick" x={L - 8} y={y(d) + 4} text-anchor="end">{short(d)}</text>
+    <text class="tick" x={L - 8} y={y(d) + 4} text-anchor="end">{decade(d)}</text>
   {/each}
   {#each threads as t (t)}
     <text class="tick" x={x(t)} y={H - 8} text-anchor="middle">{t}</text>
@@ -79,7 +86,7 @@
   {/each}
   {#each names as n (n.s.row.engine)}
     <text class="name" x={x(n.last.threads) + 10} y={n.y + 4} style:fill={n.s.color}
-      >{engineLabel(n.s.row.engine, transport)} {short(n.last.v)}</text
+      >{engineLabel(n.s.row.engine, transport)}: {short(n.last.v)}</text
     >
   {/each}
 </svg>

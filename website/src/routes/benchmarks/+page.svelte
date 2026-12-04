@@ -128,8 +128,8 @@
         >
         <Scaling pipeline={lead.row.pipeline} transport={lead.row.transport} />
         <span class="tag"
-          >Both axes are logarithmic, so a line that doubles its speed each time its threads double
-          is straight.</span
+          >Both axes are logarithmic. A line that rises by the same ratio each time the threads
+          double is straight.</span
         >
         <span class="more">Explore this run →</span>
       </button>
