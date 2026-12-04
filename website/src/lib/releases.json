@@ -353,9 +353,7 @@
         "items": [
           {
             "text": "The memory a capture's records take now counts toward its worker's memory. Before, a capture counted only their text, so a record of 20 text fields of 6 bytes each took 7.5 times what was counted. A capture of records with short fields can now stop with fewer records than before. A worker that sizes itself to its memory sets aside 64 MiB for captures, and that comes off the memory it shares among everything else.",
-            "prs": [
-              1220
-            ]
+            "prs": [1220]
           },
           {
             "text": "The sample chip shows its failing-test count while a test is open.",
