@@ -898,15 +898,14 @@ fn stringify_key(col: &Column, row: usize) -> Option<Cow<'_, str>> {
 }
 
 /// Accumulates one output field's column, in whichever shape `Multiplicity` calls for: `Scalar` pushes at most one
-/// value per row (`Str`), `Array` pushes every matched row's value per row (`Array (Str)`). An array's elements are
-/// held as text until `finish`, since a batch can match more rows than it has and the child column is sized by its
-/// element count.
+/// value per row (`Str`), `Array` pushes every matched row's value per row (`Array (Str)`). An array's elements go
+/// into a child column that grows with them, since a row can match several rows of the table, so a batch can yield
+/// more elements than it has rows.
 enum OutBuilder {
     Scalar(StrBuilder),
     Array {
-        /// Every element's bytes, back to back, and where each ends.
-        data: Vec<u8>,
-        ends: Vec<u32>,
+        elements: StrBuilder,
+        /// Where each row's elements start in `elements`, then where the last row's end.
         offsets: Vec<u32>,
     },
 }
@@ -915,8 +914,7 @@ impl OutBuilder {
     fn new(pool: &mut BufferPool, rows: usize, all: bool) -> OutBuilder {
         if all {
             OutBuilder::Array {
-                data: Vec::new(),
-                ends: Vec::new(),
+                elements: StrBuilder::growing_with(pool, VarType::Str, rows, 0),
                 offsets: vec![0u32; rows + 1],
             }
         } else {
@@ -936,43 +934,26 @@ impl OutBuilder {
     /// (already `Best`/`First`/ `All`-filtered by the caller); an empty slice with `default` set pushes that one value
     /// instead, matching `Scalar`'s own miss behavior — otherwise the row's array is simply empty (present, not null:
     /// "an absent value is unremarkable," this engine's usual stance, `ops::arrayops::array_push`'s doc).
-    fn push_array_row(&mut self, row: usize, values: &[&[u8]], default: Option<&[u8]>) {
-        let OutBuilder::Array { data, ends, offsets } = self else {
+    fn push_array_row(&mut self, pool: &mut BufferPool, row: usize, values: &[&[u8]], default: Option<&[u8]>) {
+        let OutBuilder::Array { elements, offsets } = self else {
             unreachable!("Array/Scalar never mixed for one field");
         };
-        let mut push = |v: &[u8]| {
-            data.extend_from_slice(v);
-            ends.push(data.len() as u32);
-        };
-        if values.is_empty() {
-            if let Some(d) = default {
-                push(d);
-            }
-        } else {
-            for v in values {
-                push(v);
-            }
+        let miss = default.as_slice();
+        let pushed = if values.is_empty() { miss } else { values };
+        for v in pushed {
+            elements.push_grow(pool, v);
         }
-        offsets[row + 1] = offsets[row]
-            + if values.is_empty() {
-                u32::from(default.is_some())
-            } else {
-                values.len() as u32
-            };
+        let count = u32::try_from(pushed.len()).ok();
+        offsets[row + 1] = count
+            .and_then(|n| offsets[row].checked_add(n))
+            .expect("a list column holds at most u32::MAX elements");
     }
 
     /// `live[r]` false makes row `r` null: a row the guard masks takes nothing, not an empty array.
     fn finish(self, pool: &mut BufferPool, live: &[bool]) -> Column {
         match self {
             OutBuilder::Scalar(b) => b.finish(),
-            OutBuilder::Array { data, ends, offsets } => {
-                let mut child = StrBuilder::new(pool, VarType::Str, ends.len());
-                child.reserve(pool, data.len());
-                let mut start = 0;
-                for &end in &ends {
-                    child.push(&data[start..end as usize]);
-                    start = end as usize;
-                }
+            OutBuilder::Array { elements, offsets } => {
                 let rows = offsets.len() - 1;
                 let mut buf = pool.take(offsets.len() * 4);
                 buf.as_mut_slice::<u32>().copy_from_slice(&offsets);
@@ -980,7 +961,7 @@ impl OutBuilder {
                 for (r, &l) in live.iter().enumerate() {
                     validity.set_valid(r, l);
                 }
-                Column::list_from_parts(buf, child.finish(), validity, rows)
+                Column::list_from_parts(buf, elements.finish_growing(), validity, rows)
             }
         }
     }
@@ -1036,7 +1017,7 @@ pub(crate) fn run(
         if !live {
             for builder in &mut builders {
                 match all {
-                    true => builder.push_array_row(row, &[], None),
+                    true => builder.push_array_row(pool, row, &[], None),
                     false => builder.push_scalar(pool, None),
                 }
             }
@@ -1058,7 +1039,7 @@ pub(crate) fn run(
                     let default = defaults[i].as_deref().map(str::as_bytes);
                     if all {
                         let values: Vec<&[u8]> = indices.iter().map(|&r| t.cells.get(r, col_idx)).collect();
-                        builder.push_array_row(row, &values, default);
+                        builder.push_array_row(pool, row, &values, default);
                     } else {
                         let value = indices.first().map(|&r| t.cells.get(r, col_idx)).or(default);
                         builder.push_scalar(pool, value);
@@ -1083,7 +1064,7 @@ pub(crate) fn run(
                         // `All` for this source as a compile error, so this arm is unreachable in practice; kept
                         // exhaustive rather than assumed away.
                         let texts: Vec<&[u8]> = value.into_iter().collect();
-                        builder.push_array_row(row, &texts, default);
+                        builder.push_array_row(pool, row, &texts, default);
                     } else {
                         builder.push_scalar(pool, value.or(default));
                     }
@@ -1404,6 +1385,24 @@ mod tests {
         );
         assert_eq!(list_row(col, 1), Vec::<String>::new());
         batch.reclaim(&mut pool);
+    }
+
+    /// An `All` output's elements are charged to the pool's budget as they are pushed, not only once the column is
+    /// done.
+    #[test]
+    fn an_all_output_s_elements_are_charged_as_they_are_pushed() {
+        let budget = crate::core::buffer::MemoryBudget::new(64 << 20);
+        let mut pool = BufferPool::with_budget(budget.clone());
+        let mut out = OutBuilder::new(&mut pool, 2, true);
+        let cell = [b'x'; 1024];
+        let values = vec![&cell[..]; 1024];
+        out.push_array_row(&mut pool, 0, &values, None);
+        assert!(budget.used() >= 1 << 20, "{} bytes charged", budget.used());
+        out.push_array_row(&mut pool, 1, &[], Some(b"miss"));
+        let col = out.finish(&mut pool, &[true, true]);
+        assert_eq!(list_row(&col, 0).len(), 1024);
+        assert_eq!(list_row(&col, 1), ["miss"]);
+        col.reclaim(&mut pool);
     }
 
     /// Row `row` of an `Array(Str)` column as text.
