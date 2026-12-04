@@ -894,21 +894,26 @@ fn adds(transport: Transport, rows: u64, holds: u64, grows: f64) -> f64 {
 const WARM_SECS: u64 = 20;
 
 /// After `WARM_SECS`, an engine warms on until its last `STEADY_WINDOWS` windows of `STEADY_SECS` each deliver within
-/// `STEADY_WITHIN` of the first of them, or for `MOST_WARM_SECS` in all: a JVM engine on few cores compiles while it
+/// `STEADY_WITHIN` of the first of them and the last within `STEADY_CLIMB` of it, or for `MOST_WARM_SECS` in all: a JVM engine on few cores compiles while it
 /// competes for them, and is still speeding up long after `WARM_SECS`. Two windows alone agree on a plateau the
-/// engine later leaves: Logstash on 2 threads delivered 7.9k and 8.0k records/s, then 15k.
+/// engine later leaves: Logstash on 2 threads delivered 7.9k and 8.0k records/s, then 15k. Three windows alone pass
+/// a slow climb: NiFi on 2 threads delivered 46.9k, 48.4k and 49.1k, then timed 55.2k.
 const STEADY_SECS: f64 = 5.0;
 const STEADY_WINDOWS: usize = 3;
 const STEADY_WITHIN: f64 = 0.05;
+const STEADY_CLIMB: f64 = 0.02;
 const MOST_WARM_SECS: u64 = 120;
 
 /// Whether the last `STEADY_WINDOWS` of `speeds`, each the speed of one `STEADY_SECS` window, are all within
-/// `STEADY_WITHIN` of the first of them.
+/// `STEADY_WITHIN` of the first of them, and the last is within `STEADY_CLIMB` of it.
 fn steady(speeds: &[f64]) -> bool {
     let Some(last) = speeds.len().checked_sub(STEADY_WINDOWS).map(|from| &speeds[from..]) else {
         return false;
     };
-    last[0] > 0.0 && last.iter().all(|s| (s - last[0]).abs() <= STEADY_WITHIN * last[0])
+    let within = |s: &f64, share: f64| (s - last[0]).abs() <= share * last[0];
+    last[0] > 0.0
+        && last.iter().all(|s| within(s, STEADY_WITHIN))
+        && last.last().is_some_and(|s| within(s, STEADY_CLIMB))
 }
 
 /// The zstd level of every Kafka producer: the seeded input, the ceiling and each engine's Kafka destination. 3 is the
@@ -3814,13 +3819,14 @@ mod tests {
         assert_eq!(rows_for(&timed, (one.0, s3), Engine::Smeltr, 2), rows());
     }
 
-    /// Speeds are steady when each of the last `STEADY_WINDOWS` is within `STEADY_WITHIN` of the first of them; fewer
-    /// speeds than that, or a first speed of zero, are never steady.
+    /// Speeds are steady when each of the last `STEADY_WINDOWS` is within `STEADY_WITHIN` of the first of them and the
+    /// last within `STEADY_CLIMB` of it; fewer speeds than that, or a first speed of zero, are never steady.
     #[test]
     fn an_engine_is_warm_once_its_last_windows_deliver_within_steady_within_of_the_first() {
-        assert!(steady(&[5_000.0, 10_000.0, 10_400.0, 9_600.0]));
+        assert!(steady(&[5_000.0, 10_000.0, 10_400.0, 10_100.0]));
         assert!(!steady(&[10_000.0, 10_400.0]));
         assert!(!steady(&[7_900.0, 8_000.0, 9_000.0]));
+        assert!(!steady(&[46_900.0, 48_400.0, 49_100.0]));
         assert!(!steady(&[0.0, 0.0, 0.0]));
     }
 
