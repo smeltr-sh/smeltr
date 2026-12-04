@@ -365,7 +365,7 @@
           },
           {
             "text": "A lookup output of type `i64` now reads a table value such as 2.5 by rounding it to the nearest whole number, with halves away from zero, so 2.5 reads as 3. Saving the pipeline already accepted such values. Before, the output was null and the record got an `UnparsableField` exception.",
-            "prs": []
+            "prs": [1231]
           }
         ]
       },
