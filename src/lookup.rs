@@ -794,21 +794,22 @@ pub fn csv_headers(shown: &str, bytes: &[u8], delimiter: u8) -> Result<Vec<Strin
 fn csv_header(shown: &str, bytes: &[u8], delimiter: u8) -> Result<(Vec<String>, Rest), LookupError> {
     // A spreadsheet's "CSV UTF-8" export starts with a byte order mark, which is not part of the first column's name.
     let bom = if bytes.starts_with(b"\xEF\xBB\xBF") { 3 } else { 0 };
-    let mut records = csv_scan::Records::new(&bytes[bom..], 1);
-    while let Some((line, record)) = records.next() {
-        let record = std::str::from_utf8(record)
+    let mut records = csv_scan::Records::new(&bytes[bom..], 1, delimiter);
+    let Some((line, fields)) = records.next() else {
+        return Err(LookupError(format!("lookup file `{shown}` is empty")));
+    };
+    let Some(fields) = fields else {
+        std::str::from_utf8(&bytes[bom..])
             .map_err(|e| LookupError(format!("lookup file `{shown}` is not valid UTF-8: {e}")))?;
-        if !record.trim().is_empty() {
-            let fields = csv_scan::split_line(record.as_bytes(), delimiter)
-                .ok_or_else(|| LookupError(format!("lookup file `{shown}` line {line}: malformed quoting")))?;
-            let rest = Rest {
-                at: (bom + records.at).min(bytes.len()),
-                line: records.line,
-            };
-            return Ok((fields.iter().map(|f| f.text.to_string()).collect(), rest));
-        }
-    }
-    Err(LookupError(format!("lookup file `{shown}` is empty")))
+        return Err(LookupError(format!(
+            "lookup file `{shown}` line {line}: malformed quoting"
+        )));
+    };
+    let rest = Rest {
+        at: (bom + records.at).min(bytes.len()),
+        line: records.line,
+    };
+    Ok((fields.iter().map(|f| f.text.to_string()).collect(), rest))
 }
 
 /// Where a lookup file's rows begin: the byte, and the line it is on.
@@ -828,10 +829,9 @@ fn csv_rows<'b>(
     let rows = &bytes[rest.at..];
     std::str::from_utf8(rows).map_err(|e| LookupError(format!("lookup file `{shown}` is not valid UTF-8: {e}")))?;
     let shown = shown.to_string();
-    let records = csv_scan::Records::new(rows, rest.line).filter(|(_, r)| !r.trim_ascii().is_empty());
-    Ok(records.map(move |(line, record)| {
-        csv_scan::split_line(record, delimiter)
-            .ok_or_else(|| LookupError(format!("lookup file `{shown}` line {line}: malformed quoting")))
+    let records = csv_scan::Records::new(rows, rest.line, delimiter);
+    Ok(records.map(move |(line, fields)| {
+        fields.ok_or_else(|| LookupError(format!("lookup file `{shown}` line {line}: malformed quoting")))
     }))
 }
 

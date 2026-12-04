@@ -163,17 +163,13 @@ fn type_of(said: &str, types: &BTreeMap<String, String>) -> Option<String> {
     super::named(said).map(str::to_string)
 }
 
-/// Each record of `text` but blank ones, split into its cells, with its row number from 1. A quoted cell may hold a
-/// line end.
+/// Each record of `text` but blank ones, split into its cells, with the line it starts on, counting from 1. A quoted
+/// cell may hold a line end.
 pub(super) fn rows(text: &str) -> Result<Vec<(usize, Vec<String>)>, String> {
     let mut out = Vec::new();
-    for (n, (_, record)) in csv_scan::Records::new(text.as_bytes(), 1).enumerate() {
-        if record.trim_ascii().is_empty() {
-            continue;
-        }
-        let cells =
-            csv_scan::split_line(record, b',').ok_or_else(|| format!("row {}: a quote is not closed", n + 1))?;
-        out.push((n + 1, cells.into_iter().map(|c| c.text.into_owned()).collect()));
+    for (n, cells) in csv_scan::Records::new(text.as_bytes(), 1, b',') {
+        let cells = cells.ok_or_else(|| format!("row {n}: a quote is not closed"))?;
+        out.push((n, cells.into_iter().map(|c| c.text.into_owned()).collect()));
     }
     Ok(out)
 }
