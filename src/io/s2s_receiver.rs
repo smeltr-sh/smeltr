@@ -12,7 +12,9 @@
 //! A universal forwarder sends a file in chunks cut wherever it cut them, so a channel's chunks are one stream of
 //! bytes, broken into events here as an indexer breaks them. An event may take bytes of several forwarder events, so
 //! a forwarder event is acked only once every record holding any of its bytes is delivered: the ids a channel still
-//! holds bytes of are not acked until the event holding them is broken off.
+//! holds bytes of are not acked until the event holding them is broken off. A forwarder sends no more until acks free
+//! its window, so a line longer than the window is acked before it ends, and is lost if the receiver stops or crashes
+//! before then.
 //!
 //! Every byte is understood or the connection is closed. What the connection had admitted stays admitted; what the
 //! forwarder sent and no ack covers, it sends again.
