@@ -1,0 +1,1 @@
+{"geoip": {"type": "geoip", "path": "/etc/engine/lookups/city.mmdb"}}

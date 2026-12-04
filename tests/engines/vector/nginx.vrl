@@ -1,0 +1,31 @@
+# tests/reference/nginx.rs's mapping to ECS, and the client's location.
+a = parse_nginx_log!(.message, "combined")
+# `GET /search?q=shoes HTTP/1.1`
+request = split(a.request, " ")
+target = split(string!(request[1]), "?", limit: 2)
+. = {
+  "@timestamp": a.timestamp,
+  "source": {"ip": a.client},
+  "user": {"name": a.user},
+  "http": {
+    "version": replace(string!(request[2]), "HTTP/", ""),
+    "request": {"method": request[0]},
+    "response": {"status_code": a.status, "body": {"bytes": a.size}}
+  },
+  "url": {"path": target[0], "query": target[1]},
+  "user_agent": {"original": a.agent},
+  "event": {"category": "web"}
+}
+# nginx writes `-` for a referrer it has none of.
+if a.referer != "-" { .http.request.referrer = a.referer }
+.event.outcome = if a.status >= 400 { "failure" } else { "success" }
+geo, err = get_enrichment_table_record("geoip", {"ip": .source.ip})
+if err == null {
+  .source.geo = {
+    "country_iso_code": geo.country_code,
+    "city_name": geo.city_name,
+    "location": {"lat": geo.latitude, "lon": geo.longitude}
+  }
+}
+# A field the line did not have is left out, as it is from every other engine's document.
+. = compact(., string: false, object: true, array: false)

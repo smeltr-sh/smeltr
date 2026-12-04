@@ -452,11 +452,11 @@ fn root() -> String {
 pub(crate) struct MaxRequestBytes(pub(crate) u64);
 
 impl MaxRequestBytes {
-    pub(crate) const DEFAULT: u64 = 10 * 1024 * 1024;
+    /// What a receiver keeps for one request of its own (`io::receiver::INBOX_BYTES`), so a request of the default
+    /// size never borrows.
+    pub(crate) const DEFAULT: u64 = 64 * 1024 * 1024;
     /// RFC 5425 (4.3.1) has a syslog receiver take messages of 2048 octets.
     pub(crate) const MIN: u64 = 2048;
-    /// What one request may hold of a receiver's inbox (`io::receiver::INBOX_BYTES`).
-    pub(crate) const MAX: u64 = 64 * 1024 * 1024;
 
     fn is_default(&self) -> bool {
         self.0 == Self::DEFAULT

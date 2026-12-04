@@ -573,11 +573,17 @@ pub(crate) fn deploy(
         captures: captures.clone(),
         subjects: subjects.clone(),
         held: held.clone(),
-        // Unfitted, the sources share one inbox above their reserves: a stream receiver's connection holds more than
-        // its reserve while it frames.
-        sources: source_bank
-            .clone()
-            .unwrap_or_else(|| MemoryBank::new(reserves + crate::io::receiver::INBOX_BYTES)),
+        // Unfitted, the sources share, above their reserves, the larger of one inbox and what the largest request any
+        // receiver takes borrows. A stream receiver's connection holds more than its reserve while it frames.
+        sources: source_bank.clone().unwrap_or_else(|| {
+            let lends = (system.topology.sources.iter())
+                .filter_map(|s| match &s.kind {
+                    crate::io::settings::SourceKind::Receiver(r) => Some(crate::io::receiver::borrows(r)),
+                    _ => None,
+                })
+                .fold(crate::io::receiver::INBOX_BYTES, usize::max);
+            MemoryBank::new(reserves.saturating_add(lends))
+        }),
         // Each Kafka source has a fill queue for each transform thread that fills its batches.
         kafka: Arc::new(crate::io::kafka::Clients::with_fill_queues(thread_limit)),
     };
