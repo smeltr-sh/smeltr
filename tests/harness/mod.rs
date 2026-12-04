@@ -57,6 +57,18 @@ pub fn wait_for<T>(what: &str, within: Duration, mut look: impl FnMut() -> Optio
     }
 }
 
+/// A name no earlier run used, fit for a bucket, a queue or a directory: lowercase letters, digits and `-`.
+pub fn unique(prefix: &str) -> String {
+    // The count keeps apart two names asked for within one tick of a coarse clock.
+    static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    format!("{prefix}-{nanos}-{n}")
+}
+
 /// Waits until `holds`, as [`wait_for`] does, and panics naming `what` once `within` has passed.
 pub fn wait_until(what: &str, within: Duration, mut holds: impl FnMut() -> bool) {
     if let Err(late) = wait_for(what, within, || holds().then_some(())) {
