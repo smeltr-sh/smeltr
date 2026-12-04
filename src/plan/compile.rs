@@ -4877,8 +4877,14 @@ fn liveness(plan: &mut Plan) {
         }
     }
 
+    let mut last_reads: Vec<Vec<SlotId>> = vec![Vec::new(); n];
+    for (s, &lr) in last_read.entries().skip(runtime_filled) {
+        if let Some(at) = last_reads.get_mut(lr) {
+            at.push(s);
+        }
+    }
     let mut available: Vec<SlotId> = Vec::new();
-    for i in 0..n {
+    for (i, last) in last_reads.into_iter().enumerate() {
         let out_ty = plan.instrs[i].out_ty.clone();
         if let Some(pos) = available
             .iter()
@@ -4887,11 +4893,7 @@ fn liveness(plan: &mut Plan) {
             let dead = available.remove(pos);
             plan.instrs[i].reuse = Some(dead);
         }
-        for (s, &lr) in last_read.entries().skip(runtime_filled) {
-            if lr == i && !available.contains(&s) {
-                available.push(s);
-            }
-        }
+        available.extend(last);
     }
 }
 
