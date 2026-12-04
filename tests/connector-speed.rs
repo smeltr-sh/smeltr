@@ -1467,7 +1467,12 @@ impl Sink {
         if path == "/services/collector/event" {
             let envelopes = serde_json::Deserializer::from_slice(body).into_iter::<Value>();
             let docs = envelopes
-                .map(|e| Doc::Value(e.map_or(Value::Null, |mut e| e["event"].take())))
+                // The check reads an event sent as text as the JSON it holds, so a line and its parsed object compare as the
+                // same record.
+                .map(|e| match e.map_or(Value::Null, |mut e| e["event"].take()) {
+                    Value::String(text) => Doc::Value(serde_json::from_str(&text).unwrap_or(Value::String(text))),
+                    event => Doc::Value(event),
+                })
                 .collect();
             // Indexer acknowledgement, which every engine's HEC destination asks for by default: each request gets an
             // id, and the acknowledgement endpoint then says when its records are indexed.
