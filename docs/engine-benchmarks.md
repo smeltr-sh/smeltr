@@ -152,8 +152,8 @@ keeps. More is a duplicate and less is a loss, and either fails the run.
   the full 20 seconds would leave too few records in the input topic to time. A run times as many records as the same
   engine's last run of the same pipeline and transport delivered in 30 seconds, scaled to this run's cores. The first
   such run times 100,000 records. A run that took under 20 seconds is repeated with as many records as its speed gives
-  in 30 seconds, and a run that timed no records, its engine having delivered them all during the warm-up, with ten
-  times the records it had.
+  in 30 seconds. When that is no more than the run had, because its engine delivered so many of them during the
+  warm-up, it is repeated with ten times the records it had.
   From S3, no run times more than `ENGINE_ROWS` (2,000,000), all the bucket holds.
 - **Order.** Each of `ENGINE_ROUNDS` rounds, three by default, does every run. Each round starts with a different engine
   and runs the core counts in the reverse of the order the round before used, so a host that slows as it warms costs

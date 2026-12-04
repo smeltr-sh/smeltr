@@ -840,23 +840,26 @@ fn counted(run: &str, result: Result<Timed, String>) -> Result<Timed, String> {
     })
 }
 
-/// The multiple of its records that a run which timed none runs again on.
-const AGAIN_UNTIMED: u64 = 10;
+/// How many times its records a short run runs again on when its speed gives no more records than it had. Its engine
+/// then delivered so many of them while it warmed that the speed it timed is not the engine's.
+const AGAIN_GROWS: u64 = 10;
 
 /// The fewest seconds a run may be timed for. A shorter one was sized from a speed that did not foretell its own: a
 /// case's first run, or a run that sped up by more than its cores scale.
 const SHORT_SECS: f64 = 20.0;
 
 /// How many records a run times again when its `timed` was under `SHORT_SECS`: `TIMED_SECS` of its own speed, when
-/// that is more than the `rows` it timed. A run that timed no records, because its engine delivered them all while it
-/// warmed, has no speed to go on: it runs again on `AGAIN_UNTIMED` times its records.
+/// that is more than the `rows` it had, and otherwise `AGAIN_GROWS` times `rows`.
 fn again(timed: &Timed, case: Case, rows: u64) -> Option<u64> {
-    let more = if timed.documents == 0 {
-        rows.saturating_mul(AGAIN_UNTIMED)
-    } else {
-        (timed.rows_per_sec * TIMED_SECS) as u64
-    };
-    let more = sized(case, more);
+    let speed = (timed.rows_per_sec * TIMED_SECS) as u64;
+    let more = sized(
+        case,
+        if speed > rows {
+            speed
+        } else {
+            rows.saturating_mul(AGAIN_GROWS)
+        },
+    );
     (timed.seconds < SHORT_SECS && more > rows).then_some(more)
 }
 
@@ -3790,7 +3793,14 @@ mod tests {
             documents: 0,
             ..ran(0.0, 0.1)
         };
-        assert_eq!(again(&untimed, one, FIRST_ROWS), Some(FIRST_ROWS * AGAIN_UNTIMED));
+        assert_eq!(again(&untimed, one, FIRST_ROWS), Some(FIRST_ROWS * AGAIN_GROWS));
+        // A run whose engine delivered most records while it warmed timed a speed that gives no more records than it
+        // had, and is repeated on more records too.
+        let drained = Timed {
+            documents: 1_030,
+            ..ran(15_900.0, 0.065)
+        };
+        assert_eq!(again(&drained, one, 536_000), Some(536_000 * AGAIN_GROWS));
         assert_eq!(again(&untimed, s3, rows()), None);
         let why = counted("es-test-untimed", Ok(untimed)).expect_err("a run that timed no records fails");
         assert!(why.starts_with("es-test-untimed timed no records"), "{why}");
