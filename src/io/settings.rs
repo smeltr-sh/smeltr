@@ -317,8 +317,9 @@ pub const DEFAULT_FETCH_BYTES: usize = 64 * 1024 * 1024;
 /// The least a worker sizes a Kafka source's client to: one batch (`worker::deploy::TICK_MAX_BYTES`).
 pub const LEAST_FETCH_BYTES: usize = 4 * 1024 * 1024;
 
-/// The most a worker sizes a Kafka source's client to, however many transform threads it has. The client's queue
-/// (`queued.max.messages.kbytes`) gets a seventh of it, which stays within the 2 GiB librdkafka accepts.
+/// The most a worker sizes a Kafka source's client to, however many transform threads it has. The client's fill
+/// queues together get a seventh of it, so each queue's bound (`queued.max.messages.kbytes`) stays within the 2 GiB
+/// librdkafka accepts.
 pub(crate) const MOST_FETCH_BYTES: usize = 4 * 1024 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
