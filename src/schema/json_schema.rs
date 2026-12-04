@@ -275,7 +275,6 @@ impl Node<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schema::to_dto;
 
     /// The schema `doc` declares, checked as the leader checks a read.
     fn checked(id: &str, doc: &Value) -> Result<Schema, String> {
@@ -408,10 +407,9 @@ mod tests {
 
     #[test]
     fn a_schema_written_and_read_back_is_the_same() {
-        let login = checked("acme-login", &login()).unwrap();
-        let again = checked("acme-login", &write(&login)).unwrap();
-        assert_eq!(to_dto(&again), to_dto(&login));
-        let doc = write(&login);
+        let login = read("acme-login", &login()).unwrap();
+        let doc = write(&crate::schema::read(&login).unwrap());
+        assert_eq!(read("acme-login", &doc).unwrap(), login);
         assert_eq!(doc["properties"]["user"]["required"], json!(["name"]));
         assert_eq!(doc["properties"]["observables"]["items"]["type"], "object");
         assert_eq!(doc["properties"]["at"]["description"], "When it happened.");

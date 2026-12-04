@@ -165,28 +165,6 @@ pub(crate) fn read(dto: &SchemaDto) -> Result<Schema, String> {
     })
 }
 
-/// `schema` as a bundle declares it.
-#[cfg(test)]
-pub(crate) fn to_dto(schema: &Schema) -> SchemaDto {
-    SchemaDto {
-        id: schema.id.clone(),
-        title: schema.title.clone(),
-        description: schema.description.clone(),
-        fields: schema
-            .fields
-            .iter()
-            .map(|f| SchemaFieldDto {
-                field: f.path.clone(),
-                ty: f.ty.spell(),
-                requirement: f.requirement,
-                description: f.description.clone(),
-                example: f.example.clone(),
-                elasticsearch: f.elasticsearch.clone(),
-            })
-            .collect(),
-    }
-}
-
 /// Whether a value of `ty` is an object, or an array of them, so fields may sit under it.
 fn holds_an_object(ty: &DataType) -> bool {
     match ty {
@@ -800,10 +778,6 @@ mod tests {
             "`a.b` is under `a`, which is str"
         );
         assert!(refused(vec![row("a..b", "str", false)]).contains("no field path"));
-        assert!(
-            read(&to_dto(&login())).is_ok(),
-            "a schema written and read back is the same"
-        );
         assert_eq!(
             read(&SchemaDto {
                 id: "t".to_string(),
