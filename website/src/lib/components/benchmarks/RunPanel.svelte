@@ -298,7 +298,8 @@
       grid-template-columns: minmax(0, 1fr);
     }
   }
-  figure {
+  /* Side by side, so neither takes the site's space between stacked figures. */
+  .two figure {
     margin: 0;
     min-width: 0;
   }
