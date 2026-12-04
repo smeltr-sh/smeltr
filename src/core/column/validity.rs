@@ -112,12 +112,6 @@ impl Validity {
         self.valid_count = len;
     }
 
-    pub(crate) fn set_all_null(&mut self) {
-        let words = bits::words_for(self.len);
-        bits::fill_invalid(&mut self.bitmap.as_mut_slice::<u64>()[..words]);
-        self.valid_count = 0;
-    }
-
     /// Raw bitmap. Bits past `len` are always 0.
     #[inline]
     pub(crate) fn bits(&self) -> &[u64] {
