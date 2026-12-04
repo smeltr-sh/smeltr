@@ -84,7 +84,7 @@ fn tls_props() -> KafkaProps {
 fn source(brokers: &str) -> KafkaSourceConfig {
     KafkaSourceConfig {
         service: smeltr::io::settings::KafkaService::Kafka,
-        fetch_bytes: smeltr::config_file::FetchBytes::MIN,
+        fetch_bytes: smeltr::io::settings::LEAST_FETCH_BYTES,
         brokers: brokers.to_string(),
         topics: vec![topic()],
         group_id: "smeltr-tls-tests".to_string(),

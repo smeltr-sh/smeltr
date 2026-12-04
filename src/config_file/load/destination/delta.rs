@@ -31,9 +31,6 @@ pub struct DeltaDestinationDto {
     pub(crate) in_flight: InFlight,
     #[serde(default, skip_serializing_if = "ObjectBytes::is_default")]
     pub(crate) max_object_bytes: ObjectBytes,
-    /// Memory for records not yet committed. Unset is `BufferBytes::OBJECT_DEFAULT`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    buffer_bytes: Option<BufferBytes>,
     /// Seconds one store call, or one commit, may take before it is a stall.
     #[serde(default, skip_serializing_if = "StallAfter::is_default")]
     pub(crate) stall_after_secs: StallAfter,
@@ -65,7 +62,6 @@ impl DestinationSpec for DeltaDestinationDto {
             compression_level,
             in_flight,
             max_object_bytes,
-            buffer_bytes,
             stall_after_secs,
             file_interval_secs,
             other_keys,
@@ -88,13 +84,11 @@ impl DestinationSpec for DeltaDestinationDto {
                 request_limits: (ObjectBytes::MIN, ObjectBytes::MAX),
                 request_what: "a data file size",
                 limit_why: "a file is finished early at this size",
-                // Bounded below, against a file's own limits: files upload in parts, so it need not hold one.
-                buffer_bytes: None,
                 stall_after: *stall_after_secs,
             },
             errors,
         );
-        check_file_limits(id, *in_flight, *buffer_bytes, errors);
+        check_file_limits(id, *in_flight, errors);
         let what = format!("destination {id:?}");
         access.check(&what, errors);
         match (location, unity_catalog) {
@@ -149,7 +143,6 @@ impl DestinationSpec for DeltaDestinationDto {
             compression_level,
             in_flight,
             max_object_bytes,
-            buffer_bytes: _,
             stall_after_secs: _,
             file_interval_secs,
             other_keys,
@@ -203,15 +196,11 @@ impl DestinationSpec for DeltaDestinationDto {
         Some(self.tls.clone())
     }
 
-    fn states_buffer(&self) -> bool {
-        self.buffer_bytes.is_some()
-    }
-
     fn stall_after(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.stall_after_secs.0)
     }
 
     fn buffer_bytes(&self) -> usize {
-        self.buffer_bytes.map_or(BufferBytes::OBJECT_DEFAULT, |b| b.0)
+        crate::io::settings::FILE_BUFFER_BYTES
     }
 }

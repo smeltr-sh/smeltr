@@ -51,8 +51,7 @@ pub fn load_str_at(json: &str, declared_at: &DeclaredAt) -> Result<super::Loaded
 }
 
 /// Every problem a save refuses `file` for: what `validate` reports, structural first and compile errors only once
-/// the structure resolves, then what only a save refuses (`LoadedSystem::refused_on_save`). Empty means `file` can be
-/// saved.
+/// the structure resolves. Empty means `file` can be saved.
 pub fn validation_errors(file: FileConfig) -> Vec<ValidationError> {
     validation_errors_at(file, &DeclaredAt::new())
 }
@@ -60,7 +59,7 @@ pub fn validation_errors(file: FileConfig) -> Vec<ValidationError> {
 /// `validation_errors` for a bundle read from a directory, so a relative lookup path resolves.
 pub fn validation_errors_at(file: FileConfig, declared_at: &DeclaredAt) -> Vec<ValidationError> {
     match super::validate(file, declared_at) {
-        Ok(system) => system.refused_on_save(system.compiled.as_ref().expect("`validate` compiles what it loads")),
+        Ok(_) => Vec::new(),
         Err(LoadError::Validation(errs)) => errs,
         Err(e) => vec![e.to_string().into()],
     }
@@ -271,20 +270,6 @@ pub(crate) fn from_file_config_at(
         topology: TopologyConfig {
             named_secrets,
             named_certificates,
-            fitted: crate::topology::Fitted {
-                sources: file
-                    .sources
-                    .iter()
-                    .filter(|s| s.kind.leaves_fetch())
-                    .map(|s| maps.sources[&s.id])
-                    .collect(),
-                destinations: file
-                    .destinations
-                    .iter()
-                    .filter(|d| !d.kind.states_buffer())
-                    .map(|d| maps.destinations[&d.id])
-                    .collect(),
-            },
             sources,
             destinations,
             routes,
@@ -2463,9 +2448,9 @@ mod tests {
     #[test]
     fn the_gui_offers_the_bounds_a_save_enforces() {
         use crate::config_file::dto::{
-            BufferBytes as Buffer, BulkBytes as Bulk, FetchBytes as Fetch, FileInterval as File, HttpRequestBytes,
-            InFlight, MaxDeliveries as Deliveries, MaxRequestBytes as Receiver, ObjectBytes as Object,
-            PollIntervalSecs, RequestBytes, StallAfter as Stall, VisibilitySecs as Visibility,
+            BulkBytes as Bulk, FileInterval as File, HttpRequestBytes, InFlight, MaxDeliveries as Deliveries,
+            MaxRequestBytes as Receiver, ObjectBytes as Object, PollIntervalSecs, RequestBytes, StallAfter as Stall,
+            VisibilitySecs as Visibility,
         };
         use crate::io::settings::MAX_SENDERS;
         type Request = RequestBytes;
@@ -2527,25 +2512,7 @@ mod tests {
                 Object::DEFAULT as u64,
             ),
             ("stallAfterSecs", Stall::MIN, Some(Stall::MAX), Stall::DEFAULT),
-            (
-                "bufferBytes",
-                Buffer::MIN as u64,
-                Some(Buffer::MAX as u64),
-                Buffer::DEFAULT as u64,
-            ),
             ("fileIntervalSecs", File::MIN, Some(File::MAX), File::DEFAULT),
-            (
-                "objectBufferBytes",
-                Buffer::MIN as u64,
-                Some(Buffer::OBJECT_MAX as u64),
-                Buffer::OBJECT_DEFAULT as u64,
-            ),
-            (
-                "fetchBytes",
-                Fetch::MIN as u64,
-                Some(Fetch::MAX as u64),
-                Fetch::DEFAULT as u64,
-            ),
             (
                 "visibilitySecs",
                 Visibility::MIN,
@@ -3554,7 +3521,7 @@ mod tests {
         assert_eq!(c.compression, crate::io::settings::Compression::Zstd(3));
         assert_eq!(c.in_flight, InFlight::default().0);
         assert_eq!(c.max_object_bytes, ObjectBytes::default().0);
-        assert_eq!(dest.buffer_bytes, BufferBytes::OBJECT_DEFAULT);
+        assert_eq!(dest.buffer_bytes, crate::io::settings::FILE_BUFFER_BYTES);
         assert_eq!(
             dest.stall_after,
             std::time::Duration::from_secs(StallAfter::default().0)

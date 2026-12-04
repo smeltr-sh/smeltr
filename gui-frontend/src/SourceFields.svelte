@@ -41,7 +41,7 @@
   import { brokersWarning, SECTION_PROPS } from './kafka';
   import { fromLocalInput, toLocalInput } from './time';
   import { numberOrUnset } from './page';
-  import { byteCount, exactBytes } from './bytes';
+  import { exactBytes } from './bytes';
   import {
     DEFAULT_LEVEL,
     LEVELS,
@@ -101,7 +101,6 @@
       hasProps(s) ||
       (s.type === 'kafka' && (s.groupId ?? '') !== '') ||
       (s.type === 'eventHubs' && accessModified('eventHubs', s)) ||
-      byteCount(s.fetchBytes, LIMITS.fetchBytes.default) !== LIMITS.fetchBytes.default ||
       (s.encoding ?? 'auto') !== 'auto'
     );
   }
@@ -1320,20 +1319,6 @@
           <input type="text" bind:value={source.groupId} placeholder={defaultGroupId()} />
         </Field>
       {/if}
-      <Field optional field="fetchBytes" label="fetch buffer">
-        {#snippet help()}
-          The most fetched but not yet processed data this source holds on a worker, across all its
-          partitions. Left empty, the worker sizes it from its memory.
-        {/snippet}
-        <BytesInput
-          value={source.fetchBytes}
-          fallback={LIMITS.fetchBytes.default}
-          auto
-          onchange={(n) => {
-            if (isStream(source)) source.fetchBytes = n;
-          }}
-        />
-      </Field>
       {@render encodingField(source)}
       {#if source.type === 'kafka'}
         <KafkaPropsEditor value={source} {secrets} {kafka} hasTls={tlsSet(source)} />

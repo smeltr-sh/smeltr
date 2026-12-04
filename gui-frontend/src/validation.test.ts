@@ -131,9 +131,9 @@ describe('an error whose field is not on screen', () => {
     const focus = vi.fn();
     // The card mounts the disclosure; the disclosure mounts the field.
     v.opener('es', () => {
-      v.opener('es', () => v.mount('es', 'bufferBytes', focus));
+      v.opener('es', () => v.mount('es', 'maxBulkBytes', focus));
     });
-    await v.save(async () => refused(on('destinations', 'es', 'bufferBytes', 'too small')));
+    await v.save(async () => refused(on('destinations', 'es', 'maxBulkBytes', 'too small')));
     await vi.waitFor(() => expect(focus).toHaveBeenCalledOnce());
   });
 

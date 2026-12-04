@@ -79,12 +79,11 @@ fn settings(rng: &mut Rng, namespace: &str) -> Settings {
         "defaultEventHub".into(),
         "connectionString".into(),
     ];
-    let pools: [(&str, &[serde_json::Value]); 6] = [
+    let pools: [(&str, &[serde_json::Value]); 5] = [
         ("format", &[json!("json"), json!("text"), json!("bytes")]),
         ("field", &[json!("message"), json!("_raw")]),
         ("compression", &[json!("none"), json!("gzip")]),
         ("compressionLevel", &[json!(1), json!(9)]),
-        ("bufferBytes", &[json!(4 * 1024 * 1024), json!("64 MiB")]),
         ("stallAfterSecs", &[json!(10), json!(30)]),
     ];
     for (key, pool) in pools {
@@ -313,8 +312,6 @@ fn live_generated_rows_reach_their_event_hub_once_or_are_refused() {
         r#"compression="gzip""#,
         "compressionLevel=1",
         "compressionLevel=9",
-        "bufferBytes=4194304",
-        r#"bufferBytes="64 MiB""#,
         "stallAfterSecs=10",
         "stallAfterSecs=30",
         "default hub",
