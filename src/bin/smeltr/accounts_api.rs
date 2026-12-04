@@ -236,13 +236,14 @@ async fn create_user(auth: &Auth, actor: &Actor, username: &str, display_name: &
         Err(response) => return *response,
     };
     if let Err(e) = outcome {
-        accounts::record(
-            auth.store.as_ref(),
+        accounts::record_async(
+            auth.store.clone(),
             actor,
             "account-create",
             &created_username,
             "refused",
-        );
+        )
+        .await;
         return account_error(e);
     }
     (
@@ -319,7 +320,7 @@ pub async fn patch_account(
         match store_call(move || store.change_access(&target, &roles, &event)).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
-                accounts::record(auth.store.as_ref(), &actor, "account-access", &id, "refused");
+                accounts::record_async(auth.store.clone(), &actor, "account-access", &id, "refused").await;
                 return account_error(e);
             }
             Err(response) => return *response,
@@ -349,7 +350,7 @@ pub async fn patch_account(
         match store_call(move || store.set_user_enabled(&target, enabled, &event)).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
-                accounts::record(auth.store.as_ref(), &actor, action, &id, "refused");
+                accounts::record_async(auth.store.clone(), &actor, action, &id, "refused").await;
                 return account_error(e);
             }
             Err(response) => return *response,

@@ -486,12 +486,11 @@ pub async fn create_branch(
     Extension(actor): Extension<Actor>,
     Json(req): Json<CreateBranchRequest>,
 ) -> Envelope<BranchMutation> {
-    let created = blocking(move || {
-        let head = git::create_branch(&leader_data_dir(), &req.name).map_err(Refusal::from)?;
-        accounts::record(state.store.as_ref(), &actor, "branch-create", &req.name, "ok");
-        Ok::<_, Refusal>(head)
-    })
-    .await;
+    let name = req.name.clone();
+    let created = blocking(move || git::create_branch(&leader_data_dir(), &req.name).map_err(Refusal::from)).await;
+    if created.is_ok() {
+        accounts::record_async(state.store.clone(), &actor, "branch-create", &name, "ok").await;
+    }
     created.map_or_else(Envelope::refused, |head| BranchMutation::done(Some(head)))
 }
 
@@ -505,15 +504,17 @@ pub async fn delete_branch(
     Extension(actor): Extension<Actor>,
     AxPath(name): AxPath<String>,
 ) -> Response {
-    answered(
-        blocking(move || {
-            refused_to_change(&access, &leader_data_dir(), &name, Level::Editor)?;
-            git::delete_branch(&leader_data_dir(), &name, None)?;
-            accounts::record(state.store.as_ref(), &actor, "branch-delete", &name, "ok");
-            Ok(BranchMutation::done(None))
-        })
-        .await,
-    )
+    let deleted = name.clone();
+    let done = blocking(move || {
+        refused_to_change(&access, &leader_data_dir(), &deleted, Level::Editor)?;
+        git::delete_branch(&leader_data_dir(), &deleted, None)?;
+        Ok(BranchMutation::done(None))
+    })
+    .await;
+    if done.is_ok() {
+        accounts::record_async(state.store.clone(), &actor, "branch-delete", &name, "ok").await;
+    }
+    answered(done)
 }
 
 // -- POST /api/branches/:name/open, POST /api/branches/:name/close, PATCH /api/branches/:name ------------

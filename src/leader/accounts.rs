@@ -438,14 +438,17 @@ pub fn changed(fields: &[(bool, &str)]) -> String {
     }
 }
 
-/// Say one security event on its own, for something with no write of its own to ride along with: a sign-in, a
-/// sign-out, a refused attempt. A write says its own once its transaction commits.
-pub fn record(store: &Store, actor: &Actor, action: &str, target: &str, outcome: &str) {
+/// Say one security event from code already on the blocking pool. It waits on the store's connection, so async code
+/// calls [`record_async`].
+pub(crate) fn record(store: &Store, actor: &Actor, action: &str, target: &str, outcome: &str) {
     store.record_security_event(&event_for(actor, action, target, outcome));
 }
 
-/// [`record`] from async code: on the blocking pool, where the store reads the names the line carries, and awaited,
-/// so the line is said before the answer goes out.
+/// Say one security event on its own, for something with no write of its own to ride along with: a sign-in, a
+/// sign-out, a refused attempt. A write says its own once its transaction commits.
+///
+/// The store reads the names the line carries on the blocking pool, and the line is said before this returns, so
+/// before the answer goes out.
 pub async fn record_async(store: std::sync::Arc<Store>, actor: &Actor, action: &str, target: &str, outcome: &str) {
     let (actor, action, target, outcome) = (
         actor.clone(),
