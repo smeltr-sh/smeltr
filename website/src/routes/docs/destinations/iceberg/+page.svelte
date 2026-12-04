@@ -234,10 +234,10 @@
   </p>
   <p>
     The destination commits when <code>fileIntervalSecs</code> passes, when the records it holds
-    near its memory on the worker, and whenever the worker waits for its destinations to acknowledge
-    everything they hold. A commit closes every open file, writes a manifest of the new files and a
-    manifest list under the table's metadata location, merging the parent's small manifests as the
-    table's
+    near its share of the worker's memory, and whenever the worker waits for its destinations to
+    acknowledge everything they hold. A commit closes every open file, writes a manifest of the new
+    files and a manifest list under the table's metadata location, merging the parent's small
+    manifests as the table's
     <code>commit.manifest.*</code> properties say, and asks the catalog to append them as the
     table's next snapshot on top of the one it read. In a table of format version 3, the snapshot
     gives its manifests row ids from the table's <code>next-row-id</code>, as the spec's

@@ -306,8 +306,8 @@ pub enum StopPosition {
 /// What a destination's egress queue holds on a worker that does not know its memory.
 pub(crate) const DEFAULT_BUFFER_BYTES: usize = 64 * 1024 * 1024;
 
-/// What a destination that writes files holds before it forces a commit, unless its compression needs more
-/// (`io::files::CodecBytes::buffer`). Its files are finished early when it fills, so it bounds them too.
+/// What a destination that writes files holds before it forces a commit, on a worker that does not know its memory,
+/// unless its compression needs more (`io::files::CodecBytes::buffer`). Its files are finished early when it fills, so it bounds them too.
 pub(crate) const FILE_BUFFER_BYTES: usize = 256 * 1024 * 1024;
 
 /// What a Kafka source's client may hold on a worker that does not know its memory: librdkafka's own default.
@@ -316,8 +316,8 @@ pub const DEFAULT_FETCH_BYTES: usize = 64 * 1024 * 1024;
 /// The least a worker sizes a Kafka source's client to: one batch (`worker::deploy::TICK_MAX_BYTES`).
 pub const LEAST_FETCH_BYTES: usize = 4 * 1024 * 1024;
 
-/// The most a worker sizes a Kafka source's client to, however many transform threads it has: well within the 2 GiB
-/// librdkafka holds a client's queue to (`queued.max.messages.kbytes`), which gets a seventh of it.
+/// The most a worker sizes a Kafka source's client to, however many transform threads it has. The client's queue
+/// (`queued.max.messages.kbytes`) gets a seventh of it, which stays within the 2 GiB librdkafka accepts.
 pub(crate) const MOST_FETCH_BYTES: usize = 4 * 1024 * 1024 * 1024;
 
 #[derive(Clone, Debug)]

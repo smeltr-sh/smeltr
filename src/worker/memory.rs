@@ -8,7 +8,7 @@
 //! its warning fades.
 //!
 //! A worker that knows its memory sizes each deployment to it ([`fit`]): its processes, lanes and reserves are set
-//! aside, and the columnar budget, the fetch queues, and what the destination queues and the sources borrow share the
+//! aside, and the columnar budget, the fetches, and what the destination queues and the sources borrow share the
 //! rest.
 
 use std::cell::Cell;
@@ -203,7 +203,8 @@ pub const LEAST_COLUMNAR_BYTES: usize = 64 * 1024 * 1024;
 pub const COLUMNAR_BYTES_PER_THREAD: usize = 128 * 1024 * 1024;
 
 /// The most fetch memory a worker sized to its memory gives a Kafka source for each transform thread: a source's
-/// client splits it over one fill queue per thread, and past this a fill queue reads further ahead without reading faster.
+/// client splits it over one fill queue per thread, and past this a fill queue reads further ahead without reading
+/// faster.
 pub const FETCH_BYTES_PER_THREAD: usize = 16 * 1024 * 1024;
 
 /// What [`fit`] gives a deployment to run under.
@@ -233,7 +234,7 @@ pub const LEAST_BATCH_BYTES: usize = 512 * 1024;
 /// Those grow with the count of sources and destinations, so the batch is cut when memory is short: 4 MiB, cut down
 /// to 512 KiB when the lanes and reserves would otherwise take more than half the memory.
 ///
-/// The rest is shared: the columnar budget, the Kafka sources' fetches, the egress bank every destination
+/// The rest is shared: the columnar budget, the fetches, the egress bank every destination
 /// borrows from above its reserve, and the sources' memory bank, which their accounts borrow from above theirs. The columnar budget takes
 /// half, unless `stated_columnar` fixes it, and below 128 MiB for each of its `threads` transform threads. A queue's
 /// share follows its default, so an object store's buffer, which sets how large its files grow, weighs four times
@@ -393,7 +394,7 @@ fn fetch_claims<'a>(sources: impl IntoIterator<Item = &'a SourceConfig>, threads
     FetchClaims { claims, floor }
 }
 
-/// How many halves of its buffer a destination holds: an object store or table holds it twice, once more for
+/// How many halves of its queue budget a destination holds: an object store or table holds it twice, once more for
 /// the open files encoding it.
 fn buffer_halves(kind: &DestinationKind) -> u64 {
     if kind.writes_files() { 4 } else { 2 }

@@ -3087,8 +3087,8 @@ fn an_object_destinations_file_interval_defaults_and_is_bounded() {
     );
 }
 
-/// An object destination's files default to 64 MiB and its memory, on a worker that does not know its own, to
-/// 256 MiB; memory need not hold a whole file, which uploads in parts.
+/// An object destination's files default to 64 MiB and its buffer, on a worker that does not know its memory, to
+/// 256 MiB; the buffer need not hold a whole file, which uploads in parts.
 #[test]
 fn an_object_destinations_buffer_and_file_size_defaults() {
     let mib = 1024 * 1024;

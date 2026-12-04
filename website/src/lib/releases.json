@@ -7,6 +7,10 @@
         "title": "Before you upgrade",
         "items": [
           {
+            "text": "`bufferBytes` on a destination, or `fetchBytes` on a Kafka or Event Hubs source: smeltr now sizes each to its share of the worker's memory, and a value you set is dropped when the configuration loads. To give them more memory, give the worker more, or set `worker.runtime.memory`. A worker that can read neither its container's memory limit nor its host's memory uses 64 MiB per destination, or one request when that is larger, 256 MiB per object, Delta or Iceberg destination, and 64 MiB per fetch, until `worker.runtime.memory` is set.",
+            "prs": [1221]
+          },
+          {
             "text": "Floats in JSON, in document ids and in conversion errors: smeltr writes some differently. A positive exponent carries its sign, as in `1e+16`. A float from 0.00001 to below 0.0001 is written in full, as in `0.00001`. A few floats end in a different last digit. Each still reads back as the same number. A document id made from such a float changes, so a record sent again after the upgrade can be stored twice. To keep ids stable, make them from a field that is not a float.",
             "prs": [1162]
           },
@@ -155,10 +159,6 @@
           {
             "text": "Object and SFTP destinations writing Parquet, Avro or CSV, Kafka and Event Hubs destinations writing Avro, and Iceberg and Delta destinations take `otherKeys`, for the keys an object holds that no field declares. With `otherKeys` set to `column`, the default, they are written as JSON text in a column named `rest`, or the name `otherKeysColumn` gives. With it set to `each`, every such key gets a column of its own, named for the key and added the first time the key arrives. With it set to `drop`, they are left out.",
             "prs": [1132]
-          },
-          {
-            "text": "Every destination's buffer and every Kafka and Event Hubs source's fetch size are sized to the worker's memory. The `bufferBytes` and `fetchBytes` settings are gone, and a configuration saved with them loads without them. To give a worker's destinations and sources more memory, give the worker more memory.",
-            "prs": [1221]
           },
           {
             "text": "A Kafka destination can be idempotent, so the client's own retries write each record once and keep each partition's records in order. Turn on `idempotent`. It needs `acks` set to `all`, and sends at most five requests at a time to each broker, which slows delivery to a distant broker.",

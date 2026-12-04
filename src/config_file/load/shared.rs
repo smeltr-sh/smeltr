@@ -297,7 +297,7 @@ pub(crate) const RESERVED_KAFKA_PROPS: &[(&str, &str)] = &[
     // librdkafka refuses a fetch larger than the message that carries it.
     (
         "receive.message.max.bytes",
-        "kept above the fetch size, as librdkafka requires; the fetch size is sized to the worker's memory",
+        "kept above the fetch size, as librdkafka requires; the fetch size follows the worker's memory",
     ),
     // The same as `fetch.max.bytes`, so one hot partition may fill a fetch.
     ("fetch.message.max.bytes", "sized to the worker's memory"),

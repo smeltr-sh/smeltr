@@ -320,8 +320,8 @@ impl CodecBytes {
         2 * (self.file + self.encoder) <= share
     }
 
-    /// The buffer of a destination that writes files and states `least`: `least`, or twice what one file's codecs hold
-    /// where that is more, so the buffer always holds the codecs of the file an encoder is writing.
+    /// The queue budget of a destination that writes files and is given `least`: `least`, or twice what one file's
+    /// codecs hold where that is more, so the queue budget always holds the codecs of the file an encoder is writing.
     pub fn buffer(self, least: usize) -> usize {
         least.max(2 * (self.file + self.encoder))
     }
@@ -789,7 +789,7 @@ struct Shared {
 }
 
 impl Shared {
-    /// The destination's buffer: its `buffer_bytes`, or more where its codecs need it (`CodecBytes::buffer`). A
+    /// The destination's queue budget: its `buffer_bytes`, or more where its codecs need it (`CodecBytes::buffer`). A
     /// widening Parquet part raises it as its columns arrive.
     fn buffer(&self) -> usize {
         self.config.format.codec_bytes().buffer(self.config.buffer_bytes)
