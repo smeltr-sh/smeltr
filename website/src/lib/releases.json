@@ -158,7 +158,7 @@
           },
           {
             "text": "Every destination's buffer and every Kafka and Event Hubs source's fetch size are sized to the worker's memory. The `bufferBytes` and `fetchBytes` settings are gone, and a configuration saved with them loads without them. To give a worker's destinations and sources more memory, give the worker more memory.",
-            "prs": [0]
+            "prs": [1221]
           },
           {
             "text": "A Kafka destination can be idempotent, so the client's own retries write each record once and keep each partition's records in order. Turn on `idempotent`. It needs `acks` set to `all`, and sends at most five requests at a time to each broker, which slows delivery to a distant broker.",
