@@ -153,37 +153,40 @@ public class NormalizeAsa extends LineMapper {
         out.accept(doc);
     }
 
+    /** The ECS name of each text group a branch's parse names. */
+    private static final Map<String, String> STRINGS = Map.ofEntries(
+            Map.entry("direction", "network.direction"), Map.entry("reason", "event.reason"),
+            Map.entry("srcInterface", "observer.ingress.interface.name"),
+            Map.entry("dstInterface", "observer.egress.interface.name"), Map.entry("srcIp", "source.ip"),
+            Map.entry("srcXlatedIp", "source.nat.ip"), Map.entry("dstIp", "destination.ip"),
+            Map.entry("dstXlatedIp", "destination.nat.ip"), Map.entry("acl", "rule.name"),
+            Map.entry("user", "user.name"), Map.entry("connectionId", "cisco.asa.connection_id"),
+            Map.entry("vpnGroup", "cisco.asa.tunnel_group"), Map.entry("sessionType", "cisco.asa.session_type"),
+            Map.entry("threatObject", "cisco.asa.burst.object"));
+    /** The ECS name of each number group a branch's parse names. */
+    private static final Map<String, String> NUMBERS = Map.ofEntries(
+            Map.entry("srcPort", "source.port"), Map.entry("srcXlatedPort", "source.nat.port"),
+            Map.entry("dstPort", "destination.port"), Map.entry("dstXlatedPort", "destination.nat.port"),
+            Map.entry("bytes", "network.bytes"), Map.entry("bytesRcv", "source.bytes"),
+            Map.entry("bytesXmt", "destination.bytes"), Map.entry("icmpType", "cisco.asa.icmp_type"),
+            Map.entry("icmpCode", "cisco.asa.icmp_code"), Map.entry("burstRate", "cisco.asa.burst.current_rate"),
+            Map.entry("burstMax", "cisco.asa.burst.configured_rate"),
+            Map.entry("avgRate", "cisco.asa.burst.avg_rate"),
+            Map.entry("avgMax", "cisco.asa.burst.configured_avg_rate"),
+            Map.entry("totalCount", "cisco.asa.burst.cumulative_count"));
+
     /** What a branch's parse found, under its ECS names. */
     private static void fields(ObjectNode doc, Matcher m) {
         Map<String, Integer> names = m.pattern().namedGroups();
-        Map<String, String> strings = Map.ofEntries(
-                Map.entry("direction", "network.direction"), Map.entry("reason", "event.reason"),
-                Map.entry("srcInterface", "observer.ingress.interface.name"),
-                Map.entry("dstInterface", "observer.egress.interface.name"), Map.entry("srcIp", "source.ip"),
-                Map.entry("srcXlatedIp", "source.nat.ip"), Map.entry("dstIp", "destination.ip"),
-                Map.entry("dstXlatedIp", "destination.nat.ip"), Map.entry("acl", "rule.name"),
-                Map.entry("user", "user.name"), Map.entry("connectionId", "cisco.asa.connection_id"),
-                Map.entry("vpnGroup", "cisco.asa.tunnel_group"), Map.entry("sessionType", "cisco.asa.session_type"),
-                Map.entry("threatObject", "cisco.asa.burst.object"));
-        Map<String, String> numbers = Map.ofEntries(
-                Map.entry("srcPort", "source.port"), Map.entry("srcXlatedPort", "source.nat.port"),
-                Map.entry("dstPort", "destination.port"), Map.entry("dstXlatedPort", "destination.nat.port"),
-                Map.entry("bytes", "network.bytes"), Map.entry("bytesRcv", "source.bytes"),
-                Map.entry("bytesXmt", "destination.bytes"), Map.entry("icmpType", "cisco.asa.icmp_type"),
-                Map.entry("icmpCode", "cisco.asa.icmp_code"), Map.entry("burstRate", "cisco.asa.burst.current_rate"),
-                Map.entry("burstMax", "cisco.asa.burst.configured_rate"),
-                Map.entry("avgRate", "cisco.asa.burst.avg_rate"),
-                Map.entry("avgMax", "cisco.asa.burst.configured_avg_rate"),
-                Map.entry("totalCount", "cisco.asa.burst.cumulative_count"));
         for (String name : names.keySet()) {
             String value = m.group(name);
             if (value == null) {
                 continue;
             }
-            if (strings.containsKey(name)) {
-                set(doc, strings.get(name), value);
-            } else if (numbers.containsKey(name)) {
-                set(doc, numbers.get(name), NODES.numberNode(Long.parseLong(value)));
+            if (STRINGS.containsKey(name)) {
+                set(doc, STRINGS.get(name), value);
+            } else if (NUMBERS.containsKey(name)) {
+                set(doc, NUMBERS.get(name), NODES.numberNode(Long.parseLong(value)));
             } else if (name.equals("protocol")) {
                 set(doc, "network.transport", value.toLowerCase(Locale.ROOT));
             }

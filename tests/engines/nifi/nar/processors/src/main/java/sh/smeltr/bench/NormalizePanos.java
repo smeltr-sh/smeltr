@@ -1,6 +1,7 @@
 package sh.smeltr.bench;
 
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.maxmind.db.CHMCache;
 import com.maxmind.db.Reader;
 import java.io.File;
 import java.io.IOException;
@@ -12,6 +13,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Consumer;
+import java.util.regex.Pattern;
 import org.apache.commons.csv.CSVRecord;
 import org.apache.nifi.annotation.documentation.CapabilityDescription;
 import org.apache.nifi.annotation.documentation.Tags;
@@ -44,14 +46,16 @@ public class NormalizePanos extends LineMapper {
 
     @OnScheduled
     public void open(ProcessContext context) throws IOException {
-        sites = new Reader(new File(context.getProperty(SITES).getValue()));
+        sites = new Reader(new File(context.getProperty(SITES).getValue()), new CHMCache());
         directory = keyed(context.getProperty(DIRECTORY).getValue(), "account");
         apps = keyed(context.getProperty(APPS).getValue(), "name");
     }
 
     @OnStopped
     public void close() throws IOException {
-        sites.close();
+        if (sites != null) {
+            sites.close();
+        }
     }
 
     private static Map<String, CSVRecord> keyed(String path, String key) throws IOException {
@@ -62,10 +66,12 @@ public class NormalizePanos extends LineMapper {
         return rows;
     }
 
+    private static final Pattern SPACES = Pattern.compile(" +");
+
     @Override
     protected void map(String line, Consumer<ObjectNode> out) throws IOException {
         // `<pri>Mmm dd hh:mm:ss relay ` and then the firewall's comma-separated columns.
-        String[] head = line.split(" +", 5);
+        String[] head = SPACES.split(line, 5);
         String[] f = head[4].split(",", -1);
         String action = f[30];
         long elapsed = Long.parseLong(f[36]);

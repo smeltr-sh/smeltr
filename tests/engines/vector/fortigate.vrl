@@ -1,9 +1,9 @@
 # tests/reference/fortigate.rs's mapping to ECS, and the source host from the asset inventory. The keys the mapping
 # does not read go under `fortinet`.
 header = parse_regex!(.message, r'^<(?P<pri>\d+)>(?P<body>.*)$')
-f = parse_key_value!(header.body, key_value_delimiter: "=", field_delimiter: " ")
+f = parse_key_value!(header.body)
 . = {
-  "@timestamp": parse_timestamp!(string!(del(f.date)) + " " + string!(del(f.time)), "%Y-%m-%d %H:%M:%S"),
+  "@timestamp": parse_timestamp!(string!(del(f.date)) + " " + string!(del(f.time)), "%Y-%m-%d %H:%M:%S", timezone: "UTC"),
   "event": {
     "dataset": "fortinet." + string!(del(f.type)),
     "action": del(f.action),
@@ -27,7 +27,7 @@ if bytes != null { .source.bytes = to_int!(bytes) }
 bytes = del(f.rcvdbyte)
 if bytes != null { .destination.bytes = to_int!(bytes) }
 proto = del(f.proto)
-.network.transport = get!({"6": "tcp", "17": "udp", "1": "icmp"}, [string!(proto)]) || proto
+if proto != null { .network.transport = get!({"6": "tcp", "17": "udp", "1": "icmp"}, [string!(proto)]) || proto }
 asset, err = get_enrichment_table_record("assets", {"ip": .source.ip})
 if err == null {
   .source.asset = {

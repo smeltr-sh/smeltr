@@ -8,7 +8,7 @@
 app, err = parse_json(.message)
 if err == null && is_object(app) {
   .message = app.msg || .message
-  .log.level = app.level
+  if app.level != null { .log.level = app.level }
   if app.trace_id != null { .trace.id = app.trace_id }
 }
 del(.kubernetes)

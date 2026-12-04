@@ -43,7 +43,7 @@ for_each(["src_port", "dst_port", "src_xlated_port", "dst_xlated_port", "dur_h",
 severity = num.severity
 levels = ["emergency", "alert", "critical", "error", "warning", "notification", "informational", "debug"]
 . = {
-  "@timestamp": parse_timestamp!(f.timestamp, "%b %d %Y %H:%M:%S"),
+  "@timestamp": parse_timestamp!(f.timestamp, "%b %d %Y %H:%M:%S", timezone: "UTC"),
   "message": text,
   "event": {
     "dataset": "cisco.asa", "module": "cisco", "kind": "event", "category": "network",
@@ -140,19 +140,19 @@ zones = [
   [r'^failover$', "ha", "failover"],
   [r'^state(-link)?$', "ha", "state"]
 ]
-for_each(["ingress", "egress"]) -> |_i, side| {
-  name = if side == "ingress" { p.src_interface } else { p.dst_interface }
-  if is_string(name) {
-    found = null
-    for_each(zones) -> |_j, z| {
-      if found == null && match(string!(name), z[0]) { found = z }
-    }
-    if found != null {
-      . = set!(., ["observer", side, "zone"], found[1])
-      key = if side == "ingress" { "source_zone_category" } else { "destination_zone_category" }
-      . = set!(., ["cisco", "asa", key], found[2])
-    }
-  }
+ingress = null
+egress = null
+for_each(zones) -> |_j, z| {
+  if ingress == null && is_string(p.src_interface) && match(string!(p.src_interface), z[0]) { ingress = z }
+  if egress == null && is_string(p.dst_interface) && match(string!(p.dst_interface), z[0]) { egress = z }
+}
+if ingress != null {
+  .observer.ingress.zone = ingress[1]
+  .cisco.asa.source_zone_category = ingress[2]
+}
+if egress != null {
+  .observer.egress.zone = egress[1]
+  .cisco.asa.destination_zone_category = egress[2]
 }
 # A field the message did not have is left out, as it is from every other engine's document.
 . = compact(., string: false, object: true, array: false)

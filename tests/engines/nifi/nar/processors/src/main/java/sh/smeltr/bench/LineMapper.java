@@ -1,24 +1,27 @@
 package sh.smeltr.bench;
 
+import com.fasterxml.jackson.core.JsonGenerator;
+import com.fasterxml.jackson.core.JsonPointer;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.io.BufferedReader;
-import java.io.BufferedWriter;
 import java.io.IOException;
 import java.io.InputStreamReader;
-import java.io.OutputStreamWriter;
-import java.io.Writer;
+import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
 import org.apache.commons.csv.CSVFormat;
 import org.apache.commons.csv.CSVRecord;
+import org.apache.nifi.annotation.behavior.InputRequirement;
+import org.apache.nifi.annotation.behavior.SupportsBatching;
 import org.apache.nifi.components.PropertyDescriptor;
 import org.apache.nifi.components.Validator;
 import org.apache.nifi.flowfile.FlowFile;
@@ -33,12 +36,17 @@ import org.apache.nifi.processor.exception.ProcessException;
  * A processor that maps a flowfile of lines, a record each, to a flowfile of lines of ECS JSON. A pipeline whose
  * documents take no one schema, or whose records are text, reads each line itself rather than through a record reader.
  */
+@SupportsBatching
+@InputRequirement(InputRequirement.Requirement.INPUT_REQUIRED)
 public abstract class LineMapper extends AbstractProcessor {
     static final Relationship SUCCESS = new Relationship.Builder().name("success").build();
     static final Relationship FAILURE = new Relationship.Builder().name("failure").build();
 
     static final ObjectMapper JSON = new ObjectMapper();
     static final JsonNodeFactory NODES = JsonNodeFactory.instance;
+    /** Each dotted path read or written, compiled once. */
+    private static final Map<String, JsonPointer> POINTERS = new ConcurrentHashMap<>();
+    private static final Map<String, String[]> PATHS = new ConcurrentHashMap<>();
 
     /** Hands {@code out} each document {@code line} makes: none for a record the pipeline drops. */
     protected abstract void map(String line, Consumer<ObjectNode> out) throws IOException;
@@ -50,40 +58,42 @@ public abstract class LineMapper extends AbstractProcessor {
 
     @Override
     public void onTrigger(ProcessContext context, ProcessSession session) throws ProcessException {
-        FlowFile in = session.get();
-        if (in == null) {
+        FlowFile flowFile = session.get();
+        if (flowFile == null) {
             return;
         }
-        FlowFile out = session.create(in);
-        try (BufferedReader lines = new BufferedReader(new InputStreamReader(session.read(in), StandardCharsets.UTF_8));
-                Writer writer = new BufferedWriter(new OutputStreamWriter(session.write(out), StandardCharsets.UTF_8))) {
-            Consumer<ObjectNode> write = doc -> {
-                try {
-                    writer.write(JSON.writeValueAsString(doc));
-                    writer.write('\n');
-                } catch (IOException e) {
-                    throw new java.io.UncheckedIOException(e);
+        try {
+            flowFile = session.write(flowFile, (in, out) -> {
+                try (BufferedReader lines = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8));
+                        JsonGenerator json = JSON.getFactory().createGenerator(out)) {
+                    // One document a line: the generator writes no separator of its own.
+                    json.setRootValueSeparator(null);
+                    String line;
+                    while ((line = lines.readLine()) != null) {
+                        if (!line.isEmpty()) {
+                            map(line, doc -> {
+                                try {
+                                    JSON.writeTree(json, doc);
+                                    json.writeRaw('\n');
+                                } catch (IOException e) {
+                                    throw new UncheckedIOException(e);
+                                }
+                            });
+                        }
+                    }
                 }
-            };
-            String line;
-            while ((line = lines.readLine()) != null) {
-                if (!line.isEmpty()) {
-                    map(line, write);
-                }
-            }
+            });
         } catch (Exception e) {
-            getLogger().error("Could not map {}", in, e);
-            session.remove(out);
-            session.transfer(in, FAILURE);
+            getLogger().error("Could not map {}", flowFile, e);
+            session.transfer(flowFile, FAILURE);
             return;
         }
-        session.transfer(session.putAttribute(out, CoreAttributes.MIME_TYPE.key(), "application/json"), SUCCESS);
-        session.remove(in);
+        session.transfer(session.putAttribute(flowFile, CoreAttributes.MIME_TYPE.key(), "application/json"), SUCCESS);
     }
 
     /** The field at dotted {@code path} of {@code e}, or null where it is missing or null. */
     static JsonNode get(JsonNode e, String path) {
-        JsonNode at = e.at("/" + path.replace('.', '/'));
+        JsonNode at = e.at(POINTERS.computeIfAbsent(path, p -> JsonPointer.compile("/" + p.replace('.', '/'))));
         return at.isMissingNode() || at.isNull() ? null : at;
     }
 
@@ -102,7 +112,7 @@ public abstract class LineMapper extends AbstractProcessor {
         if (value == null) {
             return;
         }
-        String[] parts = path.split("\\.");
+        String[] parts = PATHS.computeIfAbsent(path, p -> p.split("\\."));
         ObjectNode at = doc;
         for (int i = 0; i < parts.length - 1; i++) {
             at = at.has(parts[i]) ? (ObjectNode) at.get(parts[i]) : at.putObject(parts[i]);

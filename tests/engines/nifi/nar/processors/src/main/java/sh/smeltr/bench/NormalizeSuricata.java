@@ -2,6 +2,7 @@ package sh.smeltr.bench;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.maxmind.db.CHMCache;
 import com.maxmind.db.Reader;
 import java.io.File;
 import java.io.IOException;
@@ -65,8 +66,8 @@ public class NormalizeSuricata extends LineMapper {
 
     @OnScheduled
     public void open(ProcessContext context) throws IOException {
-        geoip = new Reader(new File(context.getProperty(GEOIP).getValue()));
-        networks = new Reader(new File(context.getProperty(NETWORKS).getValue()));
+        geoip = new Reader(new File(context.getProperty(GEOIP).getValue()), new CHMCache());
+        networks = new Reader(new File(context.getProperty(NETWORKS).getValue()), new CHMCache());
         Map<String, String[]> listed = new HashMap<>();
         for (CSVRecord row : csv(context.getProperty(DOMAINS).getValue())) {
             listed.put(row.get("domain"), new String[] {row.get("category"), row.get("owner")});
@@ -81,8 +82,12 @@ public class NormalizeSuricata extends LineMapper {
 
     @OnStopped
     public void close() throws IOException {
-        geoip.close();
-        networks.close();
+        if (geoip != null) {
+            geoip.close();
+        }
+        if (networks != null) {
+            networks.close();
+        }
     }
 
     @Override

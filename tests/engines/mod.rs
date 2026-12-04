@@ -2714,6 +2714,11 @@ mod nifi {
     /// The single user NiFi's image starts with, which the API needs a token for. NiFi wants twelve characters.
     pub const PASSWORD: &str = "connector-speed-bench";
 
+    /// How long a processor that supports batching runs each task, committing its flowfiles together: the run
+    /// duration NiFi's tuning guidance sets for throughput
+    /// (<https://docs.cloudera.com/cfm/2.1.4/nifi-tuning/topics/cfm-tuning-run-duration.html>).
+    const BATCHING: Duration = Duration::from_millis(25);
+
     struct Api {
         base: String,
         token: String,
@@ -2773,6 +2778,19 @@ mod nifi {
 
         /// A processor of `kind`, its relationships in `ended` going nowhere, running `tasks` at once.
         fn processor(&self, kind: &str, properties: Value, ended: &[&str], tasks: usize) -> String {
+            self.processor_running(kind, properties, ended, tasks, Duration::ZERO)
+        }
+
+        /// A processor as [`Api::processor`] adds one, that keeps each task running for `run` and commits what it
+        /// did in that time at once: NiFi's run duration, for a processor that supports batching.
+        fn processor_running(
+            &self,
+            kind: &str,
+            properties: Value,
+            ended: &[&str],
+            tasks: usize,
+            run: Duration,
+        ) -> String {
             let p = self.call(
                 "POST",
                 &format!("/process-groups/{}/processors", self.root),
@@ -2782,6 +2800,7 @@ mod nifi {
                         "properties": properties,
                         "autoTerminatedRelationships": ended,
                         "concurrentlySchedulableTaskCount": tasks,
+                        "runDurationMillis": run.as_millis(),
                     },
                 }})),
             );
@@ -2924,11 +2943,12 @@ mod nifi {
                 ),
                 // A producer spends its task waiting on the answer, so it runs more than the cores: eight tasks a
                 // hyperthread, past which it took no more on one core.
-                api.processor(
+                api.processor_running(
                     "org.apache.nifi.processors.standard.InvokeHTTP",
                     json!({"HTTP Method": "POST", "HTTP URL": sink, "Request Content-Encoding": "GZIP"}),
                     &["Original", "Response"],
                     8 * cores,
+                    BATCHING,
                 ),
             ),
             (
@@ -3010,11 +3030,12 @@ mod nifi {
                     properties["Record Reader"] = json!(reader);
                     properties["Record Writer"] = json!(writer);
                 }
-                api.processor(
+                api.processor_running(
                     p["type"].as_str().expect("a processor type"),
                     properties,
                     &["failure"],
                     cores,
+                    BATCHING,
                 )
             }),
         };

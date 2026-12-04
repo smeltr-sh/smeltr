@@ -11,7 +11,7 @@ user = string!(f[12])
 outcome = if action == "allow" { "success" } else { "failure" }
 direction = if f[16] == "trust" { "outbound" } else { "inbound" }
 . = {
-  "@timestamp": parse_timestamp!(f[1], "%Y/%m/%d %H:%M:%S"),
+  "@timestamp": parse_timestamp!(f[1], "%Y/%m/%d %H:%M:%S", timezone: "UTC"),
   "event": {
     "dataset": "panw.traffic",
     "module": "panw",

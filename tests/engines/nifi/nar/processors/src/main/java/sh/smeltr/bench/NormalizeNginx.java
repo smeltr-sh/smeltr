@@ -1,6 +1,7 @@
 package sh.smeltr.bench;
 
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.maxmind.db.CHMCache;
 import com.maxmind.db.Reader;
 import java.io.File;
 import java.io.IOException;
@@ -41,12 +42,14 @@ public class NormalizeNginx extends LineMapper {
 
     @OnScheduled
     public void open(ProcessContext context) throws IOException {
-        geoip = new Reader(new File(context.getProperty(GEOIP).getValue()));
+        geoip = new Reader(new File(context.getProperty(GEOIP).getValue()), new CHMCache());
     }
 
     @OnStopped
     public void close() throws IOException {
-        geoip.close();
+        if (geoip != null) {
+            geoip.close();
+        }
     }
 
     @Override
