@@ -31,6 +31,10 @@ const NOT_DEFINED_HERE: &[(&str, &str)] = &[
     // librdkafka and the rdkafka crate.
     ("RD_KAFKA_EVENT_ERROR", "librdkafka's event type"),
     (
+        "RD_KAFKA_PARTITION_UA",
+        "librdkafka's macro for a partition left to the partitioner, which the bindings leave out",
+    ),
+    (
         "RD_KAFKAP_MESSAGE_V2_MAX_OVERHEAD",
         "librdkafka's most bytes of a record's own fields",
     ),

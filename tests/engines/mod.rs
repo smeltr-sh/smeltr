@@ -131,7 +131,8 @@ impl In {
                 Push {
                     path,
                     authorization,
-                    ..receivers::HTTP
+                    headers: &[("content-encoding", "gzip")],
+                    body: |line, first, count| gzipped(&(receivers::HTTP.body)(line, first, count)),
                 }
             }
             In::Hec => receivers::HEC,
@@ -601,9 +602,9 @@ fn core_counts() -> Vec<usize> {
     })
 }
 
-/// The hardware threads of each physical core.
+/// How many hardware threads each physical core of the engine host has.
 fn threads_per_core() -> usize {
-    cores_by_cpu()[0].len()
+    engine_cores()[0].len()
 }
 
 /// The online CPUs of each physical core, its hyperthreads together. A row gives an engine whole cores, so every
@@ -614,17 +615,58 @@ fn every_cpu() -> Vec<usize> {
 }
 
 fn cores_by_cpu() -> Vec<Vec<usize>> {
-    let online = cpu_list(&std::fs::read_to_string("/sys/devices/system/cpu/online").expect("online CPUs"));
+    let cpu = |path: &str| std::fs::read_to_string(format!("/sys/devices/system/cpu/{path}")).ok();
+    cores_of(&cpu("online").expect("online CPUs"), |n| {
+        cpu(&format!("cpu{n}/topology/thread_siblings_list"))
+    })
+}
+
+/// The cores engines run on: those of `ENGINE_DOCKER_HOST`, read by a container run there, or those of this host when
+/// it is unset.
+fn engine_cores() -> Vec<Vec<usize>> {
+    static CORES: std::sync::OnceLock<Vec<Vec<usize>>> = std::sync::OnceLock::new();
+    CORES
+        .get_or_init(|| {
+            let Some(host) = engine_host() else {
+                return cores_by_cpu();
+            };
+            // Each line is either `online <list>` or `<cpu> <siblings>`: a CPU's number, then the CPUs that share its
+            // core.
+            let out = docker(Some(&host))
+                .args(["run", "--rm", "--entrypoint", "sh", KAFKA_IMAGE, "-c"])
+                .arg(
+                    "cd /sys/devices/system/cpu && echo online $(cat online) && \
+                     for c in cpu[0-9]*; do echo ${c#cpu} $(cat $c/topology/thread_siblings_list); done",
+                )
+                .output()
+                .expect("docker runs");
+            assert!(
+                out.status.success(),
+                "the engine host's CPUs: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let text = String::from_utf8(out.stdout).expect("CPU lists are text");
+            let field = |key: &str| {
+                text.lines()
+                    .find_map(|l| l.split_once(' ').filter(|(k, _)| *k == key).map(|(_, v)| v.to_string()))
+            };
+            cores_of(&field("online").expect("the engine host's online CPUs"), |n| {
+                field(&n.to_string())
+            })
+        })
+        .clone()
+}
+
+/// Physical cores, each as the list of its hyperthreads' CPU numbers, from the `online` CPU list and each CPU's
+/// `thread_siblings_list`.
+fn cores_of(online: &str, siblings_of: impl Fn(usize) -> Option<String>) -> Vec<Vec<usize>> {
+    let online = cpu_list(online);
     let mut cores: Vec<Vec<usize>> = Vec::new();
     for &cpu in &online {
         if cores.iter().any(|c| c.contains(&cpu)) {
             continue;
         }
-        let siblings = std::fs::read_to_string(format!(
-            "/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list"
-        ))
-        .map(|s| cpu_list(&s))
-        .unwrap_or_else(|_| vec![cpu]);
+        let siblings = siblings_of(cpu).map_or_else(|| vec![cpu], |s| cpu_list(&s));
         cores.push(siblings.into_iter().filter(|c| online.contains(c)).collect());
     }
     cores
@@ -634,9 +676,34 @@ fn env_or<T: std::str::FromStr>(name: &str, default: T) -> T {
     std::env::var(name).map_or(default, |v| v.parse().unwrap_or_else(|_| panic!("{name} is not {v}")))
 }
 
-/// Records each row times, after its warm-up.
+/// How many records the corpus a run shares holds, `FINITE` times over: the Kafka topic [`Broker::ceiling`] reads as
+/// fast as the brokers allow, and the S3 bucket.
 fn rows() -> u64 {
     env_or("ENGINE_ROWS", 2_000_000)
+}
+
+/// Seconds a run is timed for: a run times as many records as the engine's last run of the same case, scaled to its
+/// cores, delivered in that time.
+const TIMED_SECS: f64 = 30.0;
+
+/// Records the first row of a case and an engine times, with no row before it to foretell its speed.
+const FIRST_ROWS: u64 = 1_000_000;
+
+/// The records a run on `cores` times: `TIMED_SECS` of what the engine's last run of the case made, scaled to these
+/// cores. A run from S3 times at most `rows()`, all the bucket holds.
+fn rows_for(timed: &[(Case, Engine, usize, Result<Timed, String>)], case: Case, engine: Engine, cores: usize) -> u64 {
+    let last = timed.iter().rev().find_map(|t| match &t.3 {
+        Ok(r) if same(t.0, case) && t.1 == engine => Some(r.rows_per_sec * cores as f64 / t.2 as f64),
+        _ => None,
+    });
+    let rows = last
+        .map_or(FIRST_ROWS, |speed| (speed * TIMED_SECS) as u64)
+        .max(CHECK_ROWS);
+    if case.1.from == In::S3Sqs {
+        rows.min(self::rows())
+    } else {
+        rows
+    }
 }
 
 /// Each engine warms for this long and for a tenth of its rows, whichever is longer: the JVM engines compile their
@@ -646,6 +713,14 @@ const WARM_SECS: u64 = 20;
 /// The zstd level of every Kafka producer: the seeded input, the ceiling and each engine's Kafka destination. 3 is the
 /// Kafka Java client's default, and Logstash's Kafka output has no setting that changes it.
 const ZSTD_LEVEL: u8 = 3;
+
+/// `body` gzipped at the gzip library's default level, as the harness sends every engine's HTTP listener its records:
+/// each engine compresses what it posts with gzip at its own default level.
+fn gzipped(body: &[u8]) -> Vec<u8> {
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    std::io::Write::write_all(&mut gz, body).expect("a Vec takes every byte");
+    gz.finish().expect("a Vec takes every byte")
+}
 
 /// Seconds an engine keeps adding to an object before it writes it: smeltr's file interval, Vector's batch timeout.
 const STORE_SECS: u64 = 5;
@@ -767,7 +842,8 @@ impl Container {
 
 /// The Docker engines run on, from `ENGINE_DOCKER_HOST` (such as `tcp://10.0.0.5:2375`): another host, so an engine
 /// has a host of its own and its rows cross a real network. That host must see the harness's checkout at the same
-/// path, since an engine's files are bind-mounted, and have the same cores. Unset, this host.
+/// path, since an engine's files are bind-mounted. Its cores are the ones [`engine_cores`] reads there.
+/// Unset, it is this host.
 fn engine_host() -> Option<String> {
     std::env::var("ENGINE_DOCKER_HOST").ok()
 }
@@ -870,7 +946,7 @@ struct Broker {
 /// Partitions in every topic: `ENGINE_PARTITIONS`, or at least as many as the hyperthreads the most cores a row gives
 /// an engine have, so each consumer thread can have its own, and never fewer than 16.
 fn partitions() -> i32 {
-    let (cores, most) = (cores_by_cpu(), *core_counts().iter().max().unwrap());
+    let (cores, most) = (engine_cores(), *core_counts().iter().max().unwrap());
     env_or(
         "ENGINE_PARTITIONS",
         cores[..most.min(cores.len())].concat().len().max(16) as i32,
@@ -1298,7 +1374,7 @@ fn start(engine: Engine, w: &Workload, run: &str, cpus: &[usize], ends: &Ends) -
             }
             docker
                 .args(["-e", &format!("NIFI_WEB_HTTPS_PORT={api_port}")])
-                .args(["-e", "NIFI_WEB_HTTPS_HOST=127.0.0.1"])
+                .args(["-e", &format!("NIFI_WEB_HTTPS_HOST={}", engine_address())])
                 .args(["-e", "SINGLE_USER_CREDENTIALS_USERNAME=bench"])
                 .args(["-e", &format!("SINGLE_USER_CREDENTIALS_PASSWORD={}", nifi::PASSWORD)])
                 .args(["-e", &format!("NIFI_JVM_HEAP_INIT={}", Engine::heap(gb))])
@@ -1343,7 +1419,7 @@ fn start(engine: Engine, w: &Workload, run: &str, cpus: &[usize], ends: &Ends) -
             };
             let mut destination = match &ends.give {
                 Give::Sink { url, to } => match to {
-                    Out::Http => json!({"id": "out", "type": "http", "url": format!("{url}/")}),
+                    Out::Http => json!({"id": "out", "type": "http", "url": format!("{url}/"), "compression": "gzip"}),
                     Out::Elasticsearch => {
                         json!({"id": "out", "type": "elasticsearch", "url": url, "defaultIndex": "bench"})
                     }
@@ -1452,7 +1528,8 @@ mod logstash {
                          additional_codecs => {{}} max_pending_requests => 1024 }}"
                     ),
                     format!(
-                        "http {{ url => \"{sink}\" http_method => \"post\" format => \"json_batch\" pool_max => 64 }}"
+                        "http {{ url => \"{sink}\" http_method => \"post\" format => \"json_batch\" pool_max => 64 \
+                         http_compression => true }}"
                     ),
                 )
             }
@@ -1544,7 +1621,7 @@ mod vector {
         let sink = match &ends.give {
             Give::Sink { url, to } => match to {
                 Out::Http => json!({"type": "http", "uri": format!("{url}/"), "encoding": {"codec": encoding},
-                       "framing": {"method": "newline_delimited"},
+                       "framing": {"method": "newline_delimited"}, "compression": "gzip",
                        "batch": {"max_bytes": 10_000_000, "timeout_secs": 0.2}}),
                 // The sink is no cluster to ask its version or health.
                 Out::Elasticsearch => json!({"type": "elasticsearch", "endpoints": [url], "api_version": "v8",
@@ -1774,23 +1851,22 @@ fn made(
 #[derive(Clone, Copy)]
 enum Corpus {
     Check,
-    Input,
+    Input(u64),
 }
 
 impl Corpus {
     /// The topic that holds it of `records`.
     fn topic(self, records: Records) -> String {
-        let topic = match self {
-            Corpus::Check => CHECK_TOPIC,
-            Corpus::Input => INPUT_TOPIC,
-        };
-        format!("{topic}-{}", records.name)
+        match self {
+            Corpus::Check => format!("{CHECK_TOPIC}-{}", records.name),
+            Corpus::Input(rows) => format!("{INPUT_TOPIC}-{}-{rows}", records.name),
+        }
     }
 
     fn rows(self) -> u64 {
         match self {
             Corpus::Check => CHECK_ROWS,
-            Corpus::Input => FINITE * rows(),
+            Corpus::Input(rows) => FINITE * rows,
         }
     }
 }
@@ -1804,12 +1880,13 @@ struct Services {
 /// The topics every Kafka check reads, one for each corpus, seeded with its first `CHECK_ROWS` records.
 const CHECK_TOPIC: &str = "engine-speed-check";
 
-/// The topics every timed Kafka row reads, one for each corpus, seeded with `FINITE` times the rows a row times.
+/// The topics timed Kafka runs read, one for each corpus and number of records timed, seeded with `FINITE` times those
+/// records: the one of `rows()` for the harness's ceiling, the others for one run each.
 const INPUT_TOPIC: &str = "engine-speed-input";
 
 /// How many rows' worth of records a finite input holds, the input topic or a stream of syslog lines: enough for the
 /// warm-up and the timed rows of the fastest engine.
-const FINITE: u64 = 3;
+const FINITE: u64 = 2;
 
 /// Panics unless the documents `engine` makes of the first `CHECK_ROWS` records are those `workload` must make, no
 /// more and no fewer, in any order.
@@ -1891,7 +1968,7 @@ fn publish(engine: Engine, w: &Workload, run: &str, transport: Transport, made: 
     let to = published_dir(w, transport, engine);
     let _ = std::fs::remove_dir_all(&to);
     std::fs::create_dir_all(&to).unwrap();
-    let pipeline = format!("deployed/pipelines/{}.json", w.name);
+    let pipeline = format!("deployed/pipelines/{}.json", smeltr::config_file::slugify(w.name));
     let files = [
         "docker-run.txt",
         "deployed/sources.json",
@@ -2045,23 +2122,29 @@ fn syslog_ceiling(apart: &[usize], rest: &[usize]) -> f64 {
     rate
 }
 
-/// Times `engine` running `workload` over `transport` on `cpus`, the harness on `rest`.
+/// Times `rows` records of `engine` running `case`'s workload over its transport on `cpus`, the harness on `rest`.
 fn time(
     engine: Engine,
-    w: &Workload,
+    (w, transport): Case,
     run: &str,
     cpus: &[usize],
     rest: &[usize],
-    transport: Transport,
     services: &Services,
+    rows: u64,
 ) -> Timed {
     let broker = services.broker.as_ref();
-    let rows = rows();
+    // A topic of its own for each run, gone with the run, unless the ceiling's holds the same records.
+    let _seeded = (transport.from == In::Kafka && rows != self::rows()).then(|| {
+        let (broker, topic) = (broker.expect("a broker"), Corpus::Input(rows).topic(w.records));
+        broker.create(&topic);
+        broker.seed(&topic, FINITE * rows, w.records);
+        Seeded(broker, topic)
+    });
     // Under HTTP the sender cycles through its bodies; under Kafka the engine reads the seeded topic.
     let kept_of = |from: u64, n: u64| kept(w, from, n);
     let keeps = |n: u64| kept_of(0, n) as f64 / n as f64;
     let sink = Sink::start();
-    let ends = Ends::new(transport, run, &sink, services, (Corpus::Input, w.records), rest);
+    let ends = Ends::new(transport, run, &sink, services, (Corpus::Input(rows), w.records), rest);
     let delivered = Delivered::new(&ends.give, &sink, broker);
     // A stream of lines, like a topic, is as long as a topic is seeded.
     let (kept, most) = match ends.take {
@@ -2164,6 +2247,15 @@ fn time(
     timed
 }
 
+/// A topic seeded for one row, deleted when the row ends.
+struct Seeded<'a>(&'a Broker, String);
+
+impl Drop for Seeded<'_> {
+    fn drop(&mut self) {
+        self.0.delete(&self.1);
+    }
+}
+
 /// One row: which pipeline, over which transport.
 type Case<'a> = (&'a Workload, Transport);
 
@@ -2183,7 +2275,7 @@ fn speed() {
     }
     remove_dead_harnesses();
     let counts = core_counts();
-    let cores = cores_by_cpu();
+    let cores = engine_cores();
     let most = *counts.iter().max().unwrap();
     // An engine on a host of its own may have all of it; on this one, the harness keeps what it does not have.
     let remote = engine_host().is_some();
@@ -2193,7 +2285,11 @@ fn speed() {
         most * threads_per_core()
     );
     let on = |n: usize| cores[..n].concat();
-    let rest = if remote { cores.concat() } else { cores[most..].concat() };
+    let rest = if remote {
+        cores_by_cpu().concat()
+    } else {
+        cores[most..].concat()
+    };
     // The sender, the sink and the broker run on the cores the engines do not.
     set_affinity(0, &rest);
     let only = |var: &str, name: &str| {
@@ -2234,7 +2330,7 @@ fn speed() {
                 continue;
             }
             seeded.push(w.records.name);
-            for (corpus, rows) in [(Corpus::Check, CHECK_ROWS), (Corpus::Input, FINITE * rows())] {
+            for (corpus, rows) in [(Corpus::Check, CHECK_ROWS), (Corpus::Input(rows()), FINITE * rows())] {
                 let topic = corpus.topic(w.records);
                 broker.create(&topic);
                 broker.seed(&topic, rows, w.records);
@@ -2270,7 +2366,7 @@ fn speed() {
             (_, Some(push)) => Some(http_ceiling(&push, w.records, &apart, &rest)),
             (In::Syslog, None) => Some(syslog_ceiling(&apart, &rest)),
             (In::Kafka, None) => {
-                (services.broker.as_ref()).map(|b| b.ceiling(&Corpus::Input.topic(w.records), &apart, &rest))
+                (services.broker.as_ref()).map(|b| b.ceiling(&Corpus::Input(rows()).topic(w.records), &apart, &rest))
             }
             (In::S3Sqs, None) => services.objects.as_ref().map(|o| o.ceiling(&apart, &rest)),
             _ => None,
@@ -2328,7 +2424,15 @@ fn speed() {
                     }
                     let run = format!("es-{}-{}-{}-{n}c-{round}-{id}", w.name, t.label(), e.label());
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        time(e, w, &run, &on(n), &rest, t, &services)
+                        time(
+                            e,
+                            (w, t),
+                            &run,
+                            &on(n),
+                            &rest,
+                            &services,
+                            rows_for(&timed, (w, t), e, n),
+                        )
                     }))
                     .map_err(|p| panic_message(&p));
                     match &result {
@@ -2604,7 +2708,7 @@ mod nifi {
         cores: usize,
         engine: Engine,
     ) {
-        // NiFi's certificate is its own, for `localhost`, on loopback.
+        // NiFi's certificate is its own, for `localhost` and its host's name.
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
             .tls_config(
@@ -2615,7 +2719,15 @@ mod nifi {
             )
             .build()
             .into();
-        let base = format!("https://localhost:{api_port}/nifi-api");
+        // Reached by a name its certificate holds: NiFi refuses a connection to any other name.
+        let host = engine_host().map_or("localhost".into(), |h| {
+            let name = docker(Some(&h))
+                .args(["info", "--format", "{{.Name}}"])
+                .output()
+                .unwrap();
+            String::from_utf8(name.stdout).unwrap().trim().to_string()
+        });
+        let base = format!("https://{host}:{api_port}/nifi-api");
         let deadline = Instant::now() + PATIENCE;
         let token = loop {
             container.check(run);
@@ -2670,7 +2782,7 @@ mod nifi {
                 // hyperthread, past which it took no more on one core.
                 api.processor(
                     "org.apache.nifi.processors.standard.InvokeHTTP",
-                    json!({"HTTP Method": "POST", "HTTP URL": sink}),
+                    json!({"HTTP Method": "POST", "HTTP URL": sink, "Request Content-Encoding": "GZIP"}),
                     &["Original", "Response"],
                     8 * cores,
                 ),
@@ -2683,6 +2795,8 @@ mod nifi {
                 },
                 Give::Kafka { topic: to, .. },
             ) => {
+                // Its producer batches at the Kafka client's defaults: NiFi refuses any producer setting here, because it
+                // cannot load the client's ProducerConfig to validate one.
                 let kafka = api.service(
                     "org.apache.nifi.kafka.service.Kafka3ConnectionService",
                     json!({"bootstrap.servers": brokers, "security.protocol": "PLAINTEXT"}),
@@ -3282,6 +3396,61 @@ mod stores {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A run times `TIMED_SECS` of what the engine's last run of its case made, scaled to its cores, and the first
+    /// `FIRST_ROWS`; a run from S3 times at most `rows()`.
+    #[test]
+    fn a_row_times_what_its_engine_made_in_timed_secs_at_its_last_row() {
+        let (one, other) = ((&WORKLOADS[0], TRANSPORTS[0]), (&WORKLOADS[1], TRANSPORTS[0]));
+        let at = |speed: f64| Timed {
+            rows_per_sec: speed,
+            cpu: 0.0,
+            peak: 0,
+            broker: 0.0,
+            harness: 0.0,
+            documents: 0,
+            seconds: 0.0,
+            delivered: 0,
+        };
+        let first = FIRST_ROWS;
+        assert_eq!(rows_for(&[], one, Engine::Smeltr, 2), first);
+        let slow = 1_000.0;
+        let timed = vec![
+            (one, Engine::Logstash, 2, Ok(at(slow))),
+            (one, Engine::Smeltr, 2, Err("failed".into())),
+            (other, Engine::Logstash, 2, Ok(at(slow * 10.0))),
+        ];
+        assert_eq!(
+            rows_for(&timed, one, Engine::Logstash, 4),
+            (slow * 2.0 * TIMED_SECS) as u64
+        );
+        assert_eq!(rows_for(&timed, one, Engine::Smeltr, 4), first);
+        let fast = rows() as f64; // records a second
+        let s3 = *TRANSPORTS.iter().find(|t| t.from == In::S3Sqs).unwrap();
+        let timed = vec![
+            (one, Engine::Smeltr, 2, Ok(at(fast))),
+            ((one.0, s3), Engine::Smeltr, 2, Ok(at(fast))),
+        ];
+        assert_eq!(rows_for(&timed, one, Engine::Smeltr, 2), (fast * TIMED_SECS) as u64);
+        assert_eq!(rows_for(&timed, (one.0, s3), Engine::Smeltr, 2), rows());
+    }
+
+    /// A host's cores are groups of hyperthreads, as each CPU's siblings list names them, and only CPUs that are online
+    /// count.
+    #[test]
+    fn cores_are_the_online_cpus_grouped_by_their_siblings() {
+        let siblings = |n: usize| Some(format!("{},{}", n % 4, n % 4 + 4));
+        assert_eq!(
+            cores_of("0-7", siblings),
+            vec![vec![0, 4], vec![1, 5], vec![2, 6], vec![3, 7]]
+        );
+        assert_eq!(cores_of("0-3,5", siblings), vec![vec![0], vec![1, 5], vec![2], vec![3]]);
+        assert_eq!(
+            cores_of("0-1", |_| None),
+            vec![vec![0], vec![1]],
+            "a CPU with no siblings list is a core"
+        );
+    }
 
     /// Counted on many threads, the records a pipeline keeps are those one thread counts, over a range that starts
     /// past 0 and splits unevenly.

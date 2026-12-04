@@ -23,6 +23,8 @@
 //! 4. One grant at a time grows past its account's reserve: the bank's turn. Every other grant that grows waits
 //!    holding at most its account's reserve, so the grant with the turn can grow as far as its account may hold.
 //! 5. A grant of more than its account's reserve and all the bank lends could never fit, and is [`TooLarge`].
+//! 6. An account's share is its reserve and an equal part of what the bank lends, split among the accounts that borrow
+//!    and those the bank refused room since their grants last grew. So an account refused room still counts.
 //!
 //! A grant taken whole holds no turn. It holds what it took until it is dropped.
 
@@ -62,6 +64,8 @@ struct AccountState {
     borrowed: usize,
     /// The grant that holds its turn on the reserve.
     turn: Option<u64>,
+    /// Whether the bank refused room for one of the account's grants and none of its grants has grown since.
+    refused: bool,
 }
 
 impl BankState {
@@ -75,10 +79,10 @@ impl BankState {
         capacity.saturating_sub(self.reserved)
     }
 
-    /// What the bank lends, split equally among `account` and the others that borrow.
+    /// What the bank lends, split equally among `account` and the others that borrow or were refused room (rule 6).
     fn equal_part(&self, account: u64, capacity: usize) -> usize {
         let borrowers = (self.accounts.iter())
-            .filter(|&(&a, s)| a == account || s.borrowed > 0)
+            .filter(|&(&a, s)| a == account || s.borrowed > 0 || s.refused)
             .count();
         self.lendable(capacity) / borrowers.max(1)
     }
@@ -188,8 +192,8 @@ impl MemoryAccount {
         }
     }
 
-    /// Its share: its reserve and an equal part of what the bank lends among the accounts that borrow. Pacing holds a
-    /// queue to it, so queues on one bank leave each other room. A hint: no take is held to it.
+    /// Its share (rule 6). Pacing holds a queue to it, so queues on one bank leave each other room. A hint: no take is
+    /// held to it.
     pub(crate) fn most(&self) -> usize {
         let state = self.bank.state.lock();
         self.reserve + state.equal_part(self.id, self.bank.capacity)
@@ -295,11 +299,15 @@ impl MemoryGrant {
         };
         let of_reserve = bytes.min(reserve_free);
         let borrowed = bytes - of_reserve;
-        if borrowed > state.lendable(bank.capacity).saturating_sub(state.lent) {
+        let lendable_free = state.lendable(bank.capacity).saturating_sub(state.lent);
+        let account_id = self.account.id;
+        let account = state.accounts.get_mut(&account_id).expect("checked above");
+        account.refused = borrowed > 0 && borrowed > lendable_free;
+        if account.refused {
             return Ok(false);
         }
         state.lent += borrowed;
-        let account = state.accounts.get_mut(&self.account.id).expect("checked above");
+        let account = state.accounts.get_mut(&account_id).expect("checked above");
         account.of_reserve += of_reserve;
         account.borrowed += borrowed;
         if of_reserve > 0 {
@@ -531,6 +539,23 @@ mod tests {
     }
 
     /// Two whole takes larger than an equal share each go once there is room: no share holds them back.
+    /// Rule 6: an account's share is an equal part of what the bank lends among those that borrow and those refused
+    /// room, so an account refused room still counts.
+    #[test]
+    fn an_account_refused_room_counts_in_the_split() {
+        let bank = MemoryBank::new(100);
+        let (a, b) = (bank.open(10), bank.open(10));
+        let held = a.try_take(90).unwrap().expect("its reserve and all the bank lends");
+        assert_eq!(a.most(), 10 + 80, "b borrows nothing and was refused nothing");
+        assert!(b.try_take(20).unwrap().is_none(), "the bank is dry");
+        assert_eq!(a.most(), 10 + 40, "b was refused room, so it counts");
+        drop(held);
+        let taken = b.try_take(20).unwrap().expect("room came back");
+        assert_eq!(a.most(), 10 + 40, "b borrows");
+        drop(taken);
+        assert_eq!(a.most(), 10 + 80, "b neither borrows nor was refused since");
+    }
+
     #[test]
     fn a_whole_take_larger_than_an_equal_share_goes_once_there_is_room() {
         let bank = MemoryBank::new(100);

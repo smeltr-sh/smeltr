@@ -1,4 +1,5 @@
 import beginnerSelfTest from '#lib/self-tests/beginner.json';
+import dataAnalystSelfTest from '#lib/self-tests/data-analyst.json';
 
 /** Each video has one level. Learn lists videos easiest level first. */
 export const levels = ['Beginner', 'Intermediate', 'Advanced'] as const;
@@ -97,12 +98,52 @@ export const walkthrough: Video = {
   poster: '/videos/walkthrough-poster.jpg',
 };
 
+/** What each role's course has so far: a role with none is coming soon. */
+const roleCourse: { [R in (typeof roles)[number]]?: Pick<Course, 'selfTest' | 'videos'> } = {
+  'Data analyst': {
+    selfTest: dataAnalystSelfTest,
+    videos: [
+      {
+        title: 'Smeltr Data Analyst',
+        slug: 'smeltr-data-analyst',
+        youtube: 'ZMBvzqbgDg4',
+        minutes: 59,
+        poster: '/videos/smeltr-data-analyst-poster.jpg',
+        chapters: [
+          { title: 'Where a pipeline runs', start: 0 },
+          { title: 'Records, fields and types', start: 305 },
+          { title: 'Parse two formats', start: 728 },
+          { title: 'Code steps in depth', start: 1067 },
+          { title: 'Smeltr code as a language', start: 1347 },
+          { title: 'Test as you build', start: 1600 },
+          { title: 'Normalize to one schema', start: 1944 },
+          { title: 'Enrich', start: 2484 },
+          { title: 'Reduce the noise', start: 2945 },
+          { title: 'Route and share', start: 3336 },
+        ],
+        level: 'Intermediate',
+        roles: ['Data analyst'],
+        topics: [
+          'Workers',
+          'Parsing',
+          'Transform',
+          'Pipelines',
+          'Schemas',
+          'Lookups',
+          'Exceptions',
+        ],
+      },
+    ],
+  },
+};
+
 /** The full courses that follow Beginner, one for each role. */
 const roleCourses: Course[] = roles.map((role) => ({
   title: role,
   slug: role.toLowerCase().replaceAll(' ', '-'),
   full: true,
   videos: [],
+  ...roleCourse[role],
 }));
 
 const allCourses: Course[] = [

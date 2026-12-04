@@ -184,9 +184,9 @@ fn a_payload_reads_into_the_declared_fields_by_name() {
         .write_value_to_vec(value)
         .unwrap();
     let payload = frame(id, &bytes);
-    assert_eq!(reader.unasked(&payload), Some(id));
+    assert_eq!(Known::default().unasked(&reader.writers, &payload), Some(id));
     reader.ask(id).unwrap();
-    assert_eq!(reader.unasked(&payload), None);
+    assert_eq!(Known::default().unasked(&reader.writers, &payload), None);
     assert_eq!(
         rows(&meta, read(&reader, &meta, &[payload])),
         vec![serde_json::json!({
@@ -246,9 +246,9 @@ fn a_registry_that_does_not_answer_leaves_the_schema_unasked() {
     let (mut reader, _) = reader(&fake.serve(), &[("id", DataType::I64)]);
     let payload = frame(id, b"\x02");
     assert!(reader.ask(id).unwrap_err().message.contains("busy"));
-    assert_eq!(reader.unasked(&payload), Some(id));
+    assert_eq!(Known::default().unasked(&reader.writers, &payload), Some(id));
     reader.ask(id).unwrap();
-    assert_eq!(reader.unasked(&payload), None);
+    assert_eq!(Known::default().unasked(&reader.writers, &payload), None);
 }
 
 #[test]

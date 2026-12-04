@@ -257,7 +257,7 @@ fn run_reader_loop(
     let deadline = stop.drain_by().unwrap_or_else(Instant::now);
     let mut handing = true;
     while Instant::now() < deadline {
-        handing = handing && reader.source.stop_taking();
+        handing = handing && reader.stop_taking();
         if handing {
             let _ = reader.step(&lane.batches, &acks, TICK_MAX_ROWS, batch_bytes, TICK_TIMEOUT);
         }
@@ -265,7 +265,7 @@ fn run_reader_loop(
         if reader.retire_and_commit().is_err() {
             break;
         }
-        if !handing && reader.commits.is_empty() {
+        if !handing && reader.drained() {
             break;
         }
         // A source blocked by a route or a refusal commits nothing more until a new config or the destination takes the
@@ -275,7 +275,7 @@ fn run_reader_loop(
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    if !reader.commits.is_empty() {
+    if !reader.drained() {
         tracing::info!(name: "drain_incomplete", target: "pipelines", subject = %reader.source_id, "a source stopped with some in-flight batches uncommitted, so they are read again by the next deployment");
     }
     reader.report_in_flight();
@@ -581,7 +581,8 @@ pub(crate) fn deploy(
         sources: source_bank
             .clone()
             .unwrap_or_else(|| MemoryBank::new(reserves + crate::io::receiver::INBOX_BYTES)),
-        kafka: Arc::default(),
+        // Each Kafka source has a fill queue for each transform thread that fills its batches.
+        kafka: Arc::new(crate::io::kafka::Clients::with_fill_queues(thread_limit)),
     };
     let depth = lane_depth(thread_limit, system.topology.sources.len());
     let mut readers = Vec::new();
@@ -647,7 +648,6 @@ pub(crate) fn deploy(
             let transform = Transform::new(
                 lanes.clone(),
                 ready.clone(),
-                i,
                 topology.clone(),
                 destinations,
                 memory.clone(),

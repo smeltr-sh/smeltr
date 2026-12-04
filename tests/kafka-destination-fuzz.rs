@@ -35,7 +35,7 @@ use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
     Acks, DestinationConfig, DestinationKind, KafkaDelivery, KafkaDestinationConfig, KafkaService, SecretRef,
 };
-use smeltr::io::{Destination, Dispatched, IoError, OutgoingRecord, OwnedRecord, Rejection};
+use smeltr::io::{Destination, IoError, OutgoingRecord, OwnedRecord, Rejection};
 use smeltr::plan::config::Payload;
 
 use crate::harness::destination::{self, Broken, ClientTls, Pki, Reached, set_tls, unknown_key_taken};
@@ -800,11 +800,8 @@ fn deliver(d: &mut dyn Destination, batches: &[Vec<Sent>]) -> Result<(Vec<Vec<Re
     let mut pending = Vec::new();
     for (batch, rows) in batches.iter().enumerate() {
         let owned: Vec<OwnedRecord> = rows.iter().map(|s| s.row.clone()).collect();
-        let (dispatched, now) = d.send(batch as u64, Cow::Owned(owned))?;
-        refused[batch].extend(now);
-        if dispatched == Dispatched::InFlight {
-            pending.push(batch as u64);
-        }
+        refused[batch].extend(crate::harness::fake::hand_over(d, batch as u64, &owned)?);
+        pending.push(batch as u64);
     }
     Ok((refused, pending))
 }
@@ -834,12 +831,10 @@ fn write(
             let again: Vec<usize> = u.rows.iter().map(|&i| rows[i]).collect();
             let owned: Vec<OwnedRecord> = again.iter().map(|&i| batches[batch][i].row.clone()).collect();
             sent_again += again.len();
-            let (dispatched, now) = (d.send(next, Cow::Owned(owned)))
+            let now = crate::harness::fake::hand_over(d, next, &owned)
                 .map_err(|e| format!("rows {again:?} of batch {batch} not sent again: {e:?}"))?;
             refused[batch].extend(now.into_iter().map(|r| Rejection { doc: again[r.doc], ..r }));
-            if dispatched == Dispatched::InFlight {
-                pending.insert(next, (batch, again));
-            }
+            pending.insert(next, (batch, again));
             next += 1;
         }
         if Instant::now() > until {

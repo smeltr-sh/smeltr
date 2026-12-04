@@ -20,7 +20,6 @@ use smeltr::io::settings::{
     DestinationConfig, DestinationKind, KafkaDestinationConfig, KafkaProps, KafkaSourceConfig, StartPosition, Tls,
 };
 use smeltr::io::{Destination, OutgoingRecord, OwnedRecord};
-use std::borrow::Cow;
 
 use rdkafka::config::ClientConfig;
 use rdkafka::consumer::{BaseConsumer, Consumer, DefaultConsumerContext};
@@ -28,7 +27,7 @@ use rdkafka::consumer::{BaseConsumer, Consumer, DefaultConsumerContext};
 /// Hand `rows` to `dest` as one batch.
 fn hand(dest: &mut dyn Destination, rows: &[OutgoingRecord<'_>]) {
     let rows: Vec<OwnedRecord> = rows.iter().map(OwnedRecord::from).collect();
-    dest.send(0, Cow::Owned(rows)).unwrap();
+    dest.send(0, &rows).unwrap();
 }
 
 /// The name the certificate is held under.
@@ -149,7 +148,7 @@ fn a_destination_under_a_certificate_delivers_to_a_broker_that_demands_one() {
     let mut dest =
         smeltr::io::kafka::KafkaDestination::new(&destination, metrics(), &secrets, None).expect("open a destination");
     hand(&mut dest, &[OutgoingRecord::new(b"under-a-certificate")]);
-    let done = crate::harness::fake::answered(&mut dest, 1).expect("the destination answers");
+    let done = crate::harness::fake::answered(&dest, 1).expect("the destination answers");
     assert!(
         done[0].undelivered.is_none(),
         "delivering a record needs a completed mutual-TLS handshake: {:?}",

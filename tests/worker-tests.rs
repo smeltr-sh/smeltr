@@ -16,12 +16,11 @@ use smeltr::io::{Destination, OutgoingRecord, OwnedRecord};
 use smeltr::leader::registry::Registry;
 use smeltr::leader::store::Store;
 use smeltr::leader::{AppState, router};
-use std::borrow::Cow;
 
 /// Hands `rows` over as one batch and waits until it is acknowledged.
 fn hand(dest: &mut dyn Destination, rows: &[OutgoingRecord<'_>]) {
     let rows: Vec<OwnedRecord> = rows.iter().map(OwnedRecord::from).collect();
-    dest.send(0, Cow::Owned(rows)).unwrap();
+    dest.send(0, &rows).unwrap();
     crate::harness::fake::answered(dest, 1).unwrap();
 }
 

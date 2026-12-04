@@ -72,22 +72,20 @@ impl Part {
     }
 }
 
-/// What `sources` hold beyond their lanes, at most: each source's own part, and each Kafka client once, however many
-/// of the sources share it (`io::kafka::Clients`).
+/// What `sources` hold beyond their lanes, at most: each source's own part, each Kafka source's queue in its client,
+/// and each Kafka client's fetches in flight once, however many sources share that client (`io::kafka::Clients`).
 pub(super) fn source_parts<'a>(sources: impl IntoIterator<Item = &'a SourceConfig>) -> Vec<Part> {
     let mut parts = Vec::new();
     let mut clients: Vec<&SourceConfig> = Vec::new();
     for source in sources {
         parts.extend(source_part(source));
-        if let SourceKind::Kafka(k) = &source.kind
-            && !clients.iter().any(|c| one_client(c, source))
-        {
-            clients.push(source);
-            parts.push(Part::source(
-                source,
-                "kafka client",
-                crate::io::kafka::ClientSizing::of(k).ceiling(),
-            ));
+        if let SourceKind::Kafka(k) = &source.kind {
+            let sizing = crate::io::kafka::ClientSizing::of(k);
+            parts.push(Part::source(source, "kafka queue", sizing.queue()));
+            if !clients.iter().any(|c| one_client(c, source)) {
+                clients.push(source);
+                parts.push(Part::source(source, "kafka client", sizing.in_flight()));
+            }
         }
     }
     parts
@@ -112,14 +110,12 @@ fn one_client(a: &SourceConfig, b: &SourceConfig) -> bool {
 /// of its own: what it reads goes straight to its lane.
 fn source_part(source: &SourceConfig) -> Option<Part> {
     match &source.kind {
-        // Its inbox, which pauses its partitions once it passes half a fetch, so the record that crosses it, as large
-        // as half a fetch, can take it to a whole one.
-        SourceKind::Kafka(k) => Some(Part::source(source, "inbox", k.fetch_bytes)),
         // The objects fetched ahead of the one being read, in a bank of their own.
         SourceKind::Objects(_) => Some(Part::source(source, "fetches", crate::io::object_source::ROOM as usize)),
         // What the rest hold is their memory account: its reserve here, and what it borrows of the sources' bank.
         SourceKind::Receiver(_) | SourceKind::Api(_) | SourceKind::Sql(_) => None,
-        SourceKind::Metrics(_) | SourceKind::Logs(_) => None,
+        // What a Kafka source holds is its queue in its client (`source_parts`).
+        SourceKind::Kafka(_) | SourceKind::Metrics(_) | SourceKind::Logs(_) => None,
     }
 }
 
@@ -206,6 +202,10 @@ pub const LEAST_COLUMNAR_BYTES: usize = 64 * 1024 * 1024;
 /// The most columnar budget a worker sized to its memory gives each transform thread. Past it a thread's batches no
 /// longer wait on the budget, so more memory serves the queues.
 pub const COLUMNAR_BYTES_PER_THREAD: usize = 128 * 1024 * 1024;
+
+/// The most `fetchBytes` a worker sized to its memory gives a Kafka source for each transform thread: a source's client
+/// splits it over one fill queue per thread, and past this a fill queue reads further ahead without reading faster.
+pub const FETCH_BYTES_PER_THREAD: usize = 16 * 1024 * 1024;
 
 /// What [`fit`] gives a deployment to run under.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -294,7 +294,7 @@ pub(super) fn fit(
             .flat_map(|d| reserve_parts(d, topology.fitted.destinations.contains(&d.id), batch_bytes))
             .map(|p| p.bytes)
             .sum::<u64>();
-    let FetchClaims { mut claims, floor } = fetch_claims(sources.iter().map(|&i| &topology.sources[i]));
+    let FetchClaims { mut claims, floor } = fetch_claims(sources.iter().map(|&i| &topology.sources[i]), threads);
     let left = (memory as u64).saturating_sub(fixed + floor) as usize;
 
     // The egress bank weighs what its queues would together: each its weight, as often as its buffer is held. Nothing
@@ -393,10 +393,11 @@ struct FetchClaims {
     floor: u64,
 }
 
-/// Each Kafka source's claim on its `fetchBytes`. A source holds all of it in its inbox; the first source of each
-/// client holds that client too: its `fetchBytes` once more, beyond the client's floor. Equal weights get equal sizes,
-/// so the sources of one client are sized alike and still share it.
-fn fetch_claims<'a>(sources: impl IntoIterator<Item = &'a SourceConfig>) -> FetchClaims {
+/// Each Kafka source's claim on its `fetchBytes`. A source holds half of it in its queue; the first source of each
+/// client holds that client's fetches in flight too: half of its `fetchBytes` more, beyond the client's floor. Equal
+/// weights get equal sizes, so the sources of one client are sized alike and still share it. No claim is sized above
+/// [`FETCH_BYTES_PER_THREAD`] for each of the `threads` transform threads.
+fn fetch_claims<'a>(sources: impl IntoIterator<Item = &'a SourceConfig>, threads: usize) -> FetchClaims {
     let mut clients: Vec<&SourceConfig> = Vec::new();
     let mut floor = 0;
     let claims = sources
@@ -406,15 +407,15 @@ fn fetch_claims<'a>(sources: impl IntoIterator<Item = &'a SourceConfig>) -> Fetc
                 SourceKind::Kafka(k) if !clients.iter().any(|c| one_client(c, source)) => {
                     clients.push(source);
                     floor += crate::io::kafka::ClientSizing::of(k).floor() as u64;
-                    2
+                    1
                 }
                 _ => 0,
             };
             Claim {
                 weight: 2,
-                halves: 2 + client,
+                halves: 1 + client,
                 least: FetchBytes::MIN,
-                most: FetchBytes::MAX,
+                most: (threads * FETCH_BYTES_PER_THREAD).max(FetchBytes::MIN),
             }
         })
         .collect();
@@ -593,12 +594,13 @@ mod tests {
         topology.destinations.iter().map(|d| d.id).collect()
     }
 
-    /// What the bundle fixes: the process, the source's client and inbox, and the stated buffer.
+    /// What the bundle fixes: the process, the source's client, and the stated buffer.
     fn fixed() -> usize {
         let SourceKind::Kafka(k) = &bundle().sources[0].kind else {
             panic!("a Kafka source")
         };
-        2 * BASELINE_BYTES + 64 * MIB + crate::io::kafka::ClientSizing::of(k).ceiling() + 8 * MIB
+        let client = crate::io::kafka::ClientSizing::of(k);
+        2 * BASELINE_BYTES + client.queue() + client.in_flight() + 8 * MIB
     }
 
     #[test]
@@ -699,7 +701,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unset_fetch_queue_takes_a_share_held_in_its_inbox_and_its_client() {
+    fn an_unset_fetch_queue_takes_a_share_held_in_its_client() {
         let mut topology = crate::config_file::load_str(
             r#"{
               "version": 1,
@@ -718,19 +720,49 @@ mod tests {
             panic!("a Kafka source")
         };
         let left = 1024 * MIB - 2 * BASELINE_BYTES - 4 * MIB - SENDERS - crate::io::kafka::ClientSizing::of(k).floor();
-        let fitted = fit(&mut topology, &delivered, 0, 1024 * MIB, 8, None);
+        let fitted = fit(&mut topology, &delivered, 0, 1024 * MIB, 64, None);
         let SourceKind::Kafka(k) = &topology.sources[0].kind else {
             panic!("a Kafka source")
         };
-        // `fetchBytes` is held twice: once in the source's inbox and once in its client, beyond the least request the
-        // client asks of each broker; the egress bank once; the columnar budget as much as both together.
+        // `fetchBytes` is held once, in its client's queue and fetches in flight, beyond the least request the client
+        // asks of each broker; the egress bank once; the columnar budget as much as both together.
         assert_eq!(fitted.columnar, left / 2);
-        assert_eq!(k.fetch_bytes, left / 6);
-        assert_eq!(fitted.egress, left / 6);
+        assert_eq!(k.fetch_bytes, left / 4);
+        assert_eq!(fitted.egress, left / 4);
     }
 
-    /// Kafka sources that share a client hold it once, each with an inbox of its own; one in another group holds a
-    /// client of its own. Sized to memory, the sources of one client are sized alike, so they still share it.
+    /// A Kafka source sized to its memory takes no more `fetchBytes` than its transform threads' share: what it leaves
+    /// goes to the egress bank.
+    #[test]
+    fn a_fitted_fetch_queue_holds_at_most_its_threads_share() {
+        let mut topology = crate::config_file::load_str(
+            r#"{
+              "version": 1,
+              "sources": [
+                { "id": "in", "type": "kafka", "brokers": "b1:9092,b2:9092", "topics": ["in"], "groupId": "g" }
+              ],
+              "destinations": [
+                { "id": "es", "type": "elasticsearch", "url": "http://es:9200", "defaultIndex": "i" }
+              ]
+            }"#,
+        )
+        .expect("the bundle loads")
+        .topology;
+        let delivered = every(&topology);
+        let fitted = fit(&mut topology, &delivered, 0, 32 * 1024 * MIB, 32, None);
+        let SourceKind::Kafka(k) = &topology.sources[0].kind else {
+            panic!("a Kafka source")
+        };
+        assert_eq!(k.fetch_bytes, 32 * FETCH_BYTES_PER_THREAD);
+        assert!(
+            fitted.egress > 8 * k.fetch_bytes,
+            "the egress bank takes what the source leaves"
+        );
+    }
+
+    /// Kafka sources that share a client hold its fetches in flight once, each with a queue of its own; one
+    /// in another group holds a client of its own. Sized to memory, the sources of one client are sized alike, so they
+    /// still share it.
     #[test]
     fn sources_sharing_a_kafka_client_hold_it_once() {
         let mut topology = crate::config_file::load_str(
@@ -752,10 +784,10 @@ mod tests {
         assert_eq!(
             names,
             [
-                "source \"a\" inbox",
+                "source \"a\" kafka queue",
                 "source \"a\" kafka client",
-                "source \"b\" inbox",
-                "source \"c\" inbox",
+                "source \"b\" kafka queue",
+                "source \"c\" kafka queue",
                 "source \"c\" kafka client",
             ]
         );
@@ -989,6 +1021,7 @@ mod tests {
                             .sources
                             .iter()
                             .filter(|s| topology.fitted.sources.contains(&s.id)),
+                        threads,
                     );
                     let least = fixed
                         + reserves
