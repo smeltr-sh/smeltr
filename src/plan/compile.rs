@@ -5241,7 +5241,7 @@ mod tests {
         }
     }
 
-    /// A slot is offered for reuse only after its last reader has run, and a slot that dies is offered.
+    /// A slot is offered for reuse only after its last reader has run, and every slot that dies is offered then.
     #[test]
     fn a_dead_slot_is_offered_after_its_last_read() {
         let body: String = (0..50)
