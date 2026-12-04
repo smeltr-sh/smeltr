@@ -1727,6 +1727,11 @@ fn start(engine: Engine, w: &Workload, run: &str, cpus: &[usize], ends: &Ends) -
                     }
                     _ => destination["format"] = json!("text"),
                 }
+                // Each record was read as one line, so it holds no line break for `refuse` to refuse, and it is sent as it
+                // came; with `escape` its backslashes would be doubled.
+                if destination["format"] == "text" && !matches!(ends.give, Give::Kafka { .. }) {
+                    destination["newlines"] = json!("refuse");
+                }
             }
             deploy(&dir, source, destination, w.name, (w.steps)(), &(w.tables)(), &lookups);
         }
