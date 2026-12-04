@@ -147,10 +147,12 @@ keeps. More is a duplicate and less is a loss, and either fails the run.
 - **Memory.** Every container gets the same limit, 4 GB unless `ENGINE_MEMORY_GB` says otherwise.
 - **Disk.** A run fails when less than 5 GB of the disk is free, before or while it runs: NiFi keeps its queues on the
   disk and slows as it fills.
-- **The clock** starts once the engine has delivered a tenth of the run's records and run for 20 seconds, so the JVM
-  engines have compiled their hot paths. Under Kafka, the clock starts sooner for an engine fast enough that waiting
-  the full 20 seconds would leave too few records in the input topic to time. A run times as many records as the same
-  engine's last run of the same pipeline and transport delivered in 30 seconds, scaled to this run's cores. The first
+- **The clock** starts when the engine has warmed: it has delivered a tenth of the run's records, has run for at least
+  20 seconds, and has delivered in its last 5-second window a number of records within 5% of the window before. An
+  engine not steady after 120 seconds starts the clock anyway. This lets the JVM engines compile their hot paths first.
+  Under Kafka, the clock starts when no more than the records the run times are left in the input topic, steady or
+  not, and a run whose engine was not steady by then is repeated with twice the records. A run times as many records
+  as the same engine's last run of the same pipeline and transport delivered in 30 seconds, scaled to this run's cores. The first
   such run times 100,000 records. A run that took under 20 seconds is repeated with as many records as its speed gives
   in 30 seconds. When that is no more than the run had, because its engine delivered so many of them during the
   warm-up, it is repeated with ten times the records it had.

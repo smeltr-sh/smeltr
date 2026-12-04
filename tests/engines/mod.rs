@@ -849,39 +849,59 @@ const AGAIN_GROWS: u64 = 10;
 const SHORT_SECS: f64 = 20.0;
 
 /// How many records a run times again when its `timed` was under `SHORT_SECS`: `TIMED_SECS` of its own speed, when
-/// that is more than the `rows` it had, and otherwise `AGAIN_GROWS` times `rows`.
+/// that is more than the `rows` it had, and otherwise `AGAIN_GROWS` times `rows`. A run whose input ran short before
+/// its engine's speed was steady runs again on `AGAIN_UNSTEADY` times `rows` instead, however long it was timed, which
+/// leaves its warm-up more records.
 fn again(timed: &Timed, case: Case, rows: u64) -> Option<u64> {
     let speed = (timed.rows_per_sec * TIMED_SECS) as u64;
-    let more = sized(
-        case,
+    let more = if !timed.warmed {
+        rows.saturating_mul(AGAIN_UNSTEADY)
+    } else if timed.seconds < SHORT_SECS {
         if speed > rows {
             speed
         } else {
             rows.saturating_mul(AGAIN_GROWS)
-        },
-    );
-    (timed.seconds < SHORT_SECS && more > rows).then_some(more)
+        }
+    } else {
+        return None;
+    };
+    Some(sized(case, more)).filter(|&more| more > rows)
 }
+
+/// The multiple of its records that a run whose input ran short before its engine's speed was steady runs again on.
+const AGAIN_UNSTEADY: u64 = 2;
 
 /// The multiple of its `rows` of records that a run over `transport` adds to the brokers' logs, counting its output as
 /// `grows` times its records' bytes, when the corpus's input topic holds `holds` records. A run from Kafka reads the
 /// last `FINITE` times its `rows` records of that topic, adding the records it lacks, and delivers output for every
 /// record it reads. A run from elsewhere delivers output for its warm-up, as many records as its rows' speed gives in
-/// `WARM_SECS`, and for its rows.
+/// `MOST_WARM_SECS`, and for its rows.
 fn adds(transport: Transport, rows: u64, holds: u64, grows: f64) -> f64 {
     let (seeded, taken) = match transport.from {
         In::Kafka => (
             (FINITE * rows).saturating_sub(holds) as f64 / rows as f64,
             FINITE as f64,
         ),
-        _ => (0.0, 1.0 + WARM_SECS as f64 / TIMED_SECS),
+        _ => (0.0, 1.0 + MOST_WARM_SECS as f64 / TIMED_SECS),
     };
     seeded + if transport.to == Out::Kafka { taken * grows } else { 0.0 }
 }
 
-/// Each engine warms for this long and for a tenth of its rows, whichever is longer: the JVM engines compile their
-/// hot paths as they run.
+/// Each engine warms for at least this many seconds, and for a tenth of its rows if that takes longer: the JVM engines
+/// compile their hot paths as they run.
 const WARM_SECS: u64 = 20;
+
+/// After `WARM_SECS`, an engine warms on until a `STEADY_SECS` window delivers within `STEADY_WITHIN` of the window
+/// before it, or for `MOST_WARM_SECS` in all: a JVM engine on few cores compiles while it competes for them, and is
+/// still speeding up long after `WARM_SECS`.
+const STEADY_SECS: f64 = 5.0;
+const STEADY_WITHIN: f64 = 0.05;
+const MOST_WARM_SECS: u64 = 120;
+
+/// Whether the second of two speeds, each of one `STEADY_SECS` window, is within `STEADY_WITHIN` of the first.
+fn steady(before: f64, now: f64) -> bool {
+    before > 0.0 && (now - before).abs() <= STEADY_WITHIN * before
+}
 
 /// The zstd level of every Kafka producer: the seeded input, the ceiling and each engine's Kafka destination. 3 is the
 /// Kafka Java client's default, and Logstash's Kafka output has no setting that changes it.
@@ -2298,6 +2318,9 @@ struct Timed {
     documents: u64,
     /// How long the clock ran.
     seconds: f64,
+    /// Whether the engine's speed was steady when the clock started, rather than its input running short first.
+    #[serde(skip)]
+    warmed: bool,
     /// Documents delivered in the whole run, each once: every one the pipeline makes of the records the engine took.
     delivered: u64,
 }
@@ -2459,11 +2482,29 @@ fn time(
         count,
         &mut each,
     );
-    // A finite topic ends the warm-up early for an engine fast enough to need most of it.
-    while began.elapsed() < Duration::from_secs(WARM_SECS) && count() + window < most {
-        std::thread::sleep(Duration::from_millis(100));
-        each();
-    }
+    // A finite input ends the warm-up once no more than the run's rows are left, steady or not.
+    let left = || count() + window < most;
+    let mut speeds: Vec<f64> = Vec::new();
+    let warmed = loop {
+        if let [.., before, now] = speeds[..]
+            && began.elapsed() >= Duration::from_secs(WARM_SECS)
+            && steady(before, now)
+        {
+            break true;
+        }
+        if began.elapsed() >= Duration::from_secs(MOST_WARM_SECS) {
+            break true;
+        }
+        let (from, at) = (count(), Instant::now());
+        while at.elapsed().as_secs_f64() < STEADY_SECS && left() {
+            std::thread::sleep(Duration::from_millis(100));
+            each();
+        }
+        if !left() {
+            break false;
+        }
+        speeds.push((count() - from) as f64 / at.elapsed().as_secs_f64());
+    };
     // The service at the other end, the broker or the store, whose cores the harness's are.
     let peer = |b: Option<&Broker>| match (&ends.take, &ends.give) {
         (_, Give::Store(store)) => store.container.usage().0,
@@ -2488,6 +2529,7 @@ fn time(
         harness: 1.0 - (idle(rest) - idle_before) / wall / rest.len() as f64,
         documents: docs,
         seconds: wall,
+        warmed,
         delivered: 0,
     };
     // Every record the engine took is delivered once: the count holds no loss and no duplicate.
@@ -3741,6 +3783,7 @@ mod tests {
             harness: 0.0,
             documents: 0,
             seconds: 0.0,
+            warmed: true,
             delivered: 0,
         };
         let first = FIRST_ROWS;
@@ -3766,6 +3809,47 @@ mod tests {
         assert_eq!(rows_for(&timed, (one.0, s3), Engine::Smeltr, 2), rows());
     }
 
+    /// Two speeds are steady when the second is within `STEADY_WITHIN` of the first, and a speed of zero is never steady.
+    #[test]
+    fn an_engine_is_warm_once_two_windows_in_a_row_deliver_within_steady_within() {
+        assert!(steady(10_000.0, 10_400.0));
+        assert!(steady(10_000.0, 9_600.0));
+        assert!(!steady(10_000.0, 11_000.0));
+        assert!(!steady(0.0, 0.0));
+    }
+
+    /// A run whose input ran short before its engine's speed was steady runs again on `AGAIN_UNSTEADY` times its
+    /// records, however long it was timed; one reading from S3 is not given more records than the bucket holds.
+    #[test]
+    fn a_run_whose_input_ran_short_while_it_warmed_runs_again_on_more() {
+        let one = (&WORKLOADS[0], TRANSPORTS[0]);
+        let s3 = (&WORKLOADS[0], *TRANSPORTS.iter().find(|t| t.from == In::S3Sqs).unwrap());
+        let unsteady = Timed {
+            rows_per_sec: 10_000.0,
+            cpu: 0.0,
+            peak: 0,
+            broker: 0.0,
+            harness: 0.0,
+            documents: 300_000,
+            seconds: 30.0,
+            warmed: false,
+            delivered: 0,
+        };
+        assert_eq!(again(&unsteady, one, 300_000), Some(300_000 * AGAIN_UNSTEADY));
+        assert_eq!(again(&unsteady, s3, rows()), None);
+        assert_eq!(
+            again(
+                &Timed {
+                    warmed: true,
+                    ..unsteady
+                },
+                one,
+                300_000
+            ),
+            None
+        );
+    }
+
     /// A run timed for less than `SHORT_SECS` runs again on `TIMED_SECS` of its own speed; one timed long enough, or
     /// one from S3 that already took all the bucket holds, does not.
     #[test]
@@ -3780,6 +3864,7 @@ mod tests {
             harness: 0.0,
             documents: (speed * seconds) as u64,
             seconds,
+            warmed: true,
             delivered: 0,
         };
         let fast = 500_000.0;
@@ -3813,7 +3898,7 @@ mod tests {
     #[test]
     fn a_run_adds_its_seeded_input_and_its_kafka_output_to_the_brokers() {
         let over = |from, to| Transport { from, to };
-        let (few, finite, warmed) = (1_000, FINITE as f64, 1.0 + WARM_SECS as f64 / TIMED_SECS);
+        let (few, finite, warmed) = (1_000, FINITE as f64, 1.0 + MOST_WARM_SECS as f64 / TIMED_SECS);
         let (empty, half, full) = (0, FINITE * few / 2, FINITE * few);
         assert_eq!(
             adds(over(In::Kafka, Out::Kafka), few, empty, 0.5),
