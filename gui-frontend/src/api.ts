@@ -5903,25 +5903,28 @@ export function beginRotation(
 }
 
 /** Signs under the incoming authority now. A worker that has not yet taken it
- * stops being able to verify this leader. */
-export function cutOverRotation(): Promise<CertificatesDto | AccountRefusal> {
-  return accountCall('/api/settings/tls/rotation/cutover', {
-    method: 'POST',
-  });
+ * stops being able to verify this leader. `incoming` is the fingerprint of the
+ * incoming root the page showed: the leader refuses unless that rotation is the open one. */
+export function cutOverRotation(incoming: string): Promise<CertificatesDto | AccountRefusal> {
+  return accountCall('/api/settings/tls/rotation/cutover', json('POST', { incoming }));
 }
 
-/** Moves when the open rotation cuts over without the fleet. */
+/** Moves when the open rotation cuts over without the fleet. `incoming` as for
+ * `cutOverRotation`. */
 export function setRotationDeadline(
+  incoming: string,
   deadlineMillis: number,
 ): Promise<CertificatesDto | AccountRefusal> {
-  return accountCall('/api/settings/tls/rotation/deadline', json('PUT', { deadlineMillis }));
+  return accountCall(
+    '/api/settings/tls/rotation/deadline',
+    json('PUT', { incoming, deadlineMillis }),
+  );
 }
 
-/** Drops the incoming authority. This leader keeps serving what it serves today. */
-export function abandonRotation(): Promise<CertificatesDto | AccountRefusal> {
-  return accountCall('/api/settings/tls/rotation', {
-    method: 'DELETE',
-  });
+/** Drops the incoming authority. This leader keeps serving what it serves today.
+ * `incoming` as for `cutOverRotation`. */
+export function abandonRotation(incoming: string): Promise<CertificatesDto | AccountRefusal> {
+  return accountCall('/api/settings/tls/rotation', json('DELETE', { incoming }));
 }
 
 /** The ACME settings, and what the last order left. */
