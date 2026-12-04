@@ -53,8 +53,6 @@ pub(super) trait DestinationSpec {
     }
     /// How long one batch may take to deliver before it is a stall (`DestinationConfig::stall_after`).
     fn stall_after(&self) -> std::time::Duration;
-    /// Its kind's egress queue budget on a worker that does not know its memory (`DestinationConfig::buffer_bytes`).
-    fn buffer_bytes(&self) -> usize;
 }
 
 impl DestinationKindDto {

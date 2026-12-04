@@ -1,25 +1,24 @@
 //! Whether what a deployment may hold in memory fits what its worker may use.
 //!
-//! Each part of a deployment has a ceiling of its own: a source's fetch queue, a destination's buffer, the columnar
+//! Each part of a deployment has a ceiling of its own: a source's fetch queue, a destination's queue, the columnar
 //! budget the transform threads share. A deployment whose ceilings add up to more than the worker's memory limit can
 //! be killed for memory under load. It is warned of, never refused: the ceilings are worst cases that rarely all fill
 //! at once. The warning is logged at deploy time and again every [`crate::logs::RELOG_EVERY`] while it holds,
 //! because the leader's warning for the site fades a while after the last log; a deploy that fits logs nothing, and
 //! its warning fades.
 //!
-//! A worker that knows its memory sizes each deployment to it ([`fit`]): its processes, lanes and reserves are set
-//! aside, and the columnar budget, the fetches, and what the destination queues and the sources borrow share the
-//! rest.
+//! A worker sizes each deployment to its memory ([`fit`]): its processes, lanes and reserves are set aside, and the
+//! columnar budget, the fetches, and what the destination queues and the sources borrow share the rest.
 
 use std::cell::Cell;
 use std::time::Instant;
 
 use crate::core::id::{DestId, SourceId};
-use crate::io::settings::{DEFAULT_BUFFER_BYTES, FILE_BUFFER_BYTES, LEAST_FETCH_BYTES, MOST_FETCH_BYTES};
 use crate::io::settings::{
     DestinationConfig, DestinationKind, KafkaSourceConfig, LogAnalyticsDestinationConfig, OtlpDestinationConfig,
     SourceConfig, SourceKind, StartPosition,
 };
+use crate::io::settings::{LEAST_FETCH_BYTES, MOST_FETCH_BYTES};
 use crate::topology::TopologyConfig;
 
 /// One thing a deployment holds memory for, and the most it may hold.
@@ -164,32 +163,6 @@ fn starting_senders(kind: &DestinationKind) -> Option<usize> {
         | DestinationKind::Iceberg(_)
         | DestinationKind::Delta(_) => return None,
     })
-}
-
-/// What `destination` holds, at most: its buffer, its senders, and for a file destination (objects, a table) the
-/// files it has open.
-pub(super) fn destination_parts(destination: &DestinationConfig) -> Vec<Part> {
-    let buffer = destination.buffer_bytes;
-    let mut parts = vec![Part::destination(destination, "buffer", buffer)];
-    let senders = starting_senders_bytes(destination);
-    if senders > 0 {
-        parts.push(Part::destination(destination, "senders", senders));
-    }
-    let in_flight = match &destination.kind {
-        DestinationKind::Objects(c) => Some(c.in_flight),
-        DestinationKind::Iceberg(c) => Some(c.in_flight),
-        DestinationKind::Delta(c) => Some(c.in_flight),
-        _ => None,
-    };
-    if let Some(in_flight) = in_flight {
-        // An open file's take, codec and upload are held within the destination's buffer (`io::files::CodecBytes::fit`).
-        parts.push(Part::destination(
-            destination,
-            "open files",
-            (crate::io::files::MAX_OPEN_FILES * crate::io::files::open_file_bytes(in_flight)).min(buffer),
-        ));
-    }
-    parts
 }
 
 /// What a worker process holds whatever it runs: its code, its allocator's slack and its threads' stacks.
@@ -400,13 +373,10 @@ fn buffer_halves(kind: &DestinationKind) -> u64 {
     if kind.writes_files() { 4 } else { 2 }
 }
 
-/// A destination's weight in sharing memory: its default, against a default buffer's 2.
+/// A destination's weight in sharing memory: 2, or four times that for a destination that writes files, whose files
+/// grow with what it holds.
 fn buffer_weight(kind: &DestinationKind) -> u64 {
-    if kind.writes_files() {
-        2 * (FILE_BUFFER_BYTES / DEFAULT_BUFFER_BYTES) as u64
-    } else {
-        2
-    }
+    if kind.writes_files() { 8 } else { 2 }
 }
 
 /// One part's claim on what the fixed parts leave: its share, how many halves of its size it holds, and the least and
@@ -553,36 +523,12 @@ mod tests {
         .topology
     }
 
-    fn buffer(topology: &TopologyConfig, name: &str) -> usize {
-        let d = topology.destinations.iter().find(|d| d.name == name).expect("named");
-        d.buffer_bytes
-    }
-
     fn every(topology: &TopologyConfig) -> Vec<DestId> {
         topology.destinations.iter().map(|d| d.id).collect()
     }
 
     /// The worker's two processes.
     const FIXED: usize = 2 * BASELINE_BYTES;
-
-    #[test]
-    fn open_files_hold_their_takes_and_uploads_up_to_their_buffer() {
-        let open_files = |buffer_bytes: Option<usize>| {
-            let topology = crate::config_file::load_str(
-                r#"{ "version": 5, "destinations": [
-                     { "id": "lake", "type": "s3", "bucket": "logs", "format": "parquet", "inFlight": 2 } ] }"#,
-            )
-            .expect("the bundle loads")
-            .topology;
-            let mut lake = topology.destinations[0].clone();
-            lake.buffer_bytes = buffer_bytes.unwrap_or(lake.buffer_bytes);
-            let parts = destination_parts(&lake);
-            parts.iter().find(|p| p.part == "open files").expect("open files").bytes
-        };
-        assert_eq!(open_files(None), FILE_BUFFER_BYTES as u64);
-        // Each of 64 files: a 32 MiB take, the part its upload fills and the 2 on their way.
-        assert_eq!(open_files(Some(8 * 1024 * MIB)), 64 * (32 + 3 * 8) * MIB as u64);
-    }
 
     #[test]
     fn a_prometheus_destination_holds_the_senders_it_starts_with() {
@@ -596,7 +542,7 @@ mod tests {
         let DestinationKind::Prometheus(p) = &d.kind else {
             panic!("a Prometheus destination");
         };
-        let parts = destination_parts(d);
+        let parts = reserve_parts(d, 4 * MIB);
         let senders = parts.iter().find(|p| p.part == "senders").expect("senders").bytes;
         assert_eq!(
             senders,
@@ -620,11 +566,6 @@ mod tests {
         let fitted = fit(&mut topology, &delivered, 0, 4096 * MIB, 32, None);
         assert_eq!(fitted.columnar, left / 2);
         assert_eq!(fitted.egress, left / 2);
-        assert_eq!(
-            buffer(&topology, "es"),
-            DEFAULT_BUFFER_BYTES,
-            "a destination keeps its default buffer, and so its senders"
-        );
     }
 
     #[test]

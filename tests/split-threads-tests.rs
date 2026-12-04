@@ -206,6 +206,7 @@ fn a_lane_waiting_on_a_full_destination_leaves_the_pool_to_the_others() {
             Box::new(probe_dest.clone()),
             stall_after,
             16_000_000,
+            crate::harness::account(16_000_000),
             MetricsHandle::new(registry.clone(), "egress-0"),
         );
         let mut probe_dests = [
@@ -226,6 +227,7 @@ fn a_lane_waiting_on_a_full_destination_leaves_the_pool_to_the_others() {
         Box::new(slow.clone()),
         stall_after,
         one_unit,
+        crate::harness::account(one_unit),
         MetricsHandle::new(Arc::new(Metrics::new()), "egress-0"),
     );
     let mut dests = [

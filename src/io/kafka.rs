@@ -108,7 +108,7 @@ const REQUEST_BATCHES: usize = 2;
 /// returns to its caller.
 const REPORT_EVENTS_A_POLL: usize = 1024;
 
-/// What a record costs the producer's share of `buffer_bytes` while librdkafka holds it, measured as the memory it
+/// What a record costs the producer's share of its queue budget while librdkafka holds it, measured as the memory it
 /// takes. librdkafka holds the record in its queue until its delivery report, and in the request that carries it until
 /// the broker answers. Each request holds a buffer as large as `message.max.bytes`, up to `REQUEST_BATCHES` batches,
 /// whenever it may copy payloads into it (`message.copy.max.bytes` above 0), and a record pays its share of it:
@@ -1181,7 +1181,7 @@ fn publish_stats(stats: &Statistics, destination: &str, metrics: &MetricsHandle)
         throttled.max(0) as f64 / 1e3,
     );
 
-    // What `buffer_bytes` bounds, as librdkafka currently holds it: waiting for a partition, and ready to transmit.
+    // What the queue budget bounds, as librdkafka currently holds it: waiting for a partition, and ready to transmit.
     // Partition -1 is the internal unassigned queue, which a message leaves for a real partition, so nothing is
     // counted twice.
     let buffered: u64 = stats
@@ -1197,8 +1197,8 @@ fn publish_stats(stats: &Statistics, destination: &str, metrics: &MetricsHandle)
     );
 
     // The link as the producer sees it: the mean round trip over the brokers that answered a request this interval.
-    // What `buffer_bytes` reaches over it is bytes in flight over this figure, and the leader draws that beside the
-    // queue.
+    // The queue budget divided by this round trip is the most the producer can deliver each second, so the leader draws
+    // the round trip beside the queue.
     let answered: Vec<i64> = stats
         .brokers
         .values()
@@ -1675,9 +1675,11 @@ fn request_sizes(ceiling: usize) -> (usize, usize) {
 }
 
 impl KafkaDestination {
-    /// Destination `d`, counting into `metrics` as `d`. Panics when `d` is not a Kafka destination.
+    /// Destination `d`, its producer's queue bounded at `queue_budget`, counting into `metrics` as `d`. Panics when `d`
+    /// is not a Kafka destination.
     pub fn new(
         d: &DestinationConfig,
+        queue_budget: usize,
         metrics: MetricsHandle,
         secrets: &HeldSecrets,
         records: Option<&crate::io::settings::Records>,
@@ -1699,11 +1701,11 @@ impl KafkaDestination {
             )
             .set("acks", config.delivery.acks().as_property())
             // The egress queue in front of this one takes what librdkafka holds of each record with its row
-            // (`sending_cost`), so it keeps this queue within `buffer_bytes`, or within the most the egress queue may
-            // hold when the worker sizes this destination. `queue.buffering.max.kbytes` only keeps librdkafka's own 1 GB
+            // (`sending_cost`), so it keeps this queue within `queue_budget`, the most the egress queue may hold.
+            // `queue.buffering.max.kbytes` only keeps librdkafka's own 1 GB
             // default from being the bound if egress's charge ever falls short; a full producer queue fails the
             // hand-over (`produce`).
-            .set("queue.buffering.max.kbytes", (d.buffer_bytes / 1024).to_string())
+            .set("queue.buffering.max.kbytes", (queue_budget / 1024).to_string())
             // The egress queue bounds the records by their bytes, so librdkafka's limit on their count, 100,000 by
             // default, is never what stops a link with a long round trip from having as many records in flight as the
             // buffer has room for.
@@ -2129,7 +2131,10 @@ mod tests {
     use rdkafka::consumer::ConsumerContext;
     use rdkafka::producer::BaseRecord;
 
-    /// `config` as destination 7, with no TLS, a 30-second stall and a 64 MiB buffer.
+    /// The egress queue budget these tests build a destination with.
+    const TEST_QUEUE_BYTES: usize = 64 * 1024 * 1024;
+
+    /// `config` as destination 7, with no TLS and a 30-second stall.
     fn destination(config: KafkaDestinationConfig) -> DestinationConfig {
         DestinationConfig {
             id: DestId::new(7),
@@ -2138,7 +2143,6 @@ mod tests {
             on_reject: crate::plan::config::Answer::Block,
             tls: None,
             stall_after: Duration::from_secs(30),
-            buffer_bytes: 64 * 1024 * 1024,
         }
     }
 
@@ -3384,6 +3388,7 @@ mod tests {
                     },
                     avro: None,
                 }),
+                TEST_QUEUE_BYTES,
                 MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "egress-7"),
                 &Default::default(),
                 None,
@@ -3423,6 +3428,7 @@ mod tests {
                 props: Default::default(),
                 avro: Some(avro),
             }),
+            TEST_QUEUE_BYTES,
             MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "egress-7"),
             &Default::default(),
             Some(&records),
@@ -3461,6 +3467,7 @@ mod tests {
                 props: Default::default(),
                 avro: None,
             }),
+            TEST_QUEUE_BYTES,
             MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "egress-7"),
             &Default::default(),
             None,
@@ -3555,6 +3562,7 @@ mod tests {
                     avro: None,
                 })
             },
+            TEST_QUEUE_BYTES,
             MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "egress-7"),
             &Default::default(),
             None,
@@ -3611,7 +3619,7 @@ mod tests {
 
     use crate::metrics::{MetricValue, Metrics};
 
-    /// A Kafka destination of `topic` on `mock` with `buffer_bytes` of `buffer_bytes`, its metrics in `registry`.
+    /// A Kafka destination of `topic` on `mock` with a queue budget of `buffer_bytes`, its metrics in `registry`.
     fn full_queue_destination(
         mock: &rdkafka::mocking::MockCluster<'static, rdkafka::producer::DefaultProducerContext>,
         topic: &str,
@@ -3619,19 +3627,17 @@ mod tests {
         registry: &Arc<Metrics>,
     ) -> KafkaDestination {
         KafkaDestination::new(
-            &DestinationConfig {
-                buffer_bytes,
-                ..destination(KafkaDestinationConfig {
-                    payload: crate::plan::config::Payload::Record,
-                    compression: crate::io::settings::Compression::None,
-                    delivery: crate::io::settings::KafkaDelivery::Acks(crate::io::settings::Acks::All),
-                    brokers: mock.bootstrap_servers(),
-                    default_topic: topic.to_string(),
-                    service: crate::io::settings::KafkaService::Kafka,
-                    props: Default::default(),
-                    avro: None,
-                })
-            },
+            &destination(KafkaDestinationConfig {
+                payload: crate::plan::config::Payload::Record,
+                compression: crate::io::settings::Compression::None,
+                delivery: crate::io::settings::KafkaDelivery::Acks(crate::io::settings::Acks::All),
+                brokers: mock.bootstrap_servers(),
+                default_topic: topic.to_string(),
+                service: crate::io::settings::KafkaService::Kafka,
+                props: Default::default(),
+                avro: None,
+            }),
+            buffer_bytes,
             MetricsHandle::new(registry.clone(), "egress-7"),
             &Default::default(),
             None,
@@ -3694,6 +3700,7 @@ mod tests {
             Box::new(dest),
             Duration::from_secs(30),
             buffer_bytes,
+            crate::memory_bank::MemoryBank::new(buffer_bytes).open(buffer_bytes),
             MetricsHandle::new(registry.clone(), "egress-7"),
         );
         let mut egress = stage.handle();
@@ -3772,6 +3779,7 @@ mod tests {
                 },
                 avro: None,
             }),
+            TEST_QUEUE_BYTES,
             MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "egress-7"),
             &Default::default(),
             None,
@@ -3898,6 +3906,7 @@ mod tests {
                 props: Default::default(),
                 avro: None,
             }),
+            TEST_QUEUE_BYTES,
             MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "egress-7"),
             &Default::default(),
             None,
@@ -3952,6 +3961,7 @@ mod tests {
                 },
                 avro: None,
             }),
+            TEST_QUEUE_BYTES,
             MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "egress-7"),
             &Default::default(),
             None,
@@ -3990,6 +4000,7 @@ mod tests {
                 },
                 avro: None,
             }),
+            TEST_QUEUE_BYTES,
             MetricsHandle::new(Arc::new(crate::metrics::Metrics::new()), "egress-7"),
             &Default::default(),
             None,
@@ -4347,6 +4358,7 @@ mod tests {
                 props: Default::default(),
                 avro: None,
             }),
+            TEST_QUEUE_BYTES,
             MetricsHandle::new(registry.clone(), "egress-7"),
             &Default::default(),
             None,

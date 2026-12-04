@@ -323,8 +323,4 @@ impl DestinationSpec for IcebergDestinationDto {
     fn stall_after(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.stall_after_secs.0)
     }
-
-    fn buffer_bytes(&self) -> usize {
-        crate::io::settings::FILE_BUFFER_BYTES
-    }
 }

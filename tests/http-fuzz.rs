@@ -784,8 +784,6 @@ fn check_loaded(draw: &Draw, loaded: &DestinationConfig, named: &[SecretRef]) ->
     );
     let request = d.get("maxRequestBytes").map_or(DEFAULT_REQUEST, size_of);
     expect("maxRequestBytes", request.to_string(), c.max_request_bytes.to_string());
-    let buffer = (64 * MIB).max(request);
-    expect("buffer", buffer.to_string(), loaded.buffer_bytes.to_string());
     let in_flight = d.get("inFlight").map_or(4, |v| v.as_u64().unwrap() as usize);
     expect("inFlight", in_flight.to_string(), c.in_flight.to_string());
     let stall = d.get("stallAfterSecs").map_or(30, |v| v.as_u64().unwrap());
@@ -1116,7 +1114,7 @@ impl Script {
 
 fn build(d: &DestinationConfig, secrets: &HeldSecrets) -> Result<Box<dyn Destination>, IoError> {
     let metrics = smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "fuzz");
-    smeltr::io::build_destination(d, metrics, secrets, None)
+    smeltr::io::build_destination(d, crate::harness::tick::QUEUE_BYTES, metrics, secrets, None)
 }
 
 /// The content type a request under `c` says its body is.

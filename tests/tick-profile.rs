@@ -99,7 +99,14 @@ fn produce_with(brokers: &str, topic: &str, n: usize, row: impl Fn(usize) -> Vec
         stall_after: Duration::from_secs(30),
         buffer_bytes: 64 * 1024 * 1024,
     };
-    let dest = KafkaDestination::new(&destination, kafka_metrics(), &Default::default(), None).expect("producer");
+    let dest = KafkaDestination::new(
+        &destination,
+        crate::harness::tick::QUEUE_BYTES,
+        kafka_metrics(),
+        &Default::default(),
+        None,
+    )
+    .expect("producer");
     let rows: Vec<OwnedRecord> = (0..n)
         .map(|i| OwnedRecord::from(&OutgoingRecord::new(&row(i))))
         .collect();
@@ -239,13 +246,20 @@ fn run_bundle(bundle: &str, rows: usize, max_rows: usize, gate: Option<&Gate>) -
         .destinations
         .iter()
         .map(|d| {
-            let destination = smeltr::io::build_destination(d, metrics.clone(), &Default::default(), None);
+            let destination = smeltr::io::build_destination(
+                d,
+                crate::harness::tick::QUEUE_BYTES,
+                metrics.clone(),
+                &Default::default(),
+                None,
+            );
             let egress = Egress::start(
                 d.id,
                 &d.name,
                 destination.expect("destination"),
                 Duration::from_secs(30),
                 1 << 30,
+                crate::harness::account(1 << 30),
                 metrics.clone(),
             );
             let mut target = Target::of(d.id, egress).answering(d.on_reject.clone());

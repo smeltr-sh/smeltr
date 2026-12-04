@@ -573,7 +573,6 @@ fn check_loaded(draw: &Draw, loaded: &DestinationConfig, named: &[SecretRef]) ->
         uint(d, "maxObjectBytes", 64 * MIB),
         c.max_object_bytes,
     );
-    cmp.expect("buffer", 256 * MIB, loaded.buffer_bytes);
     cmp.expect(
         "stallAfterSecs",
         uint(d, "stallAfterSecs", 30),
@@ -1286,8 +1285,14 @@ fn live_fuzz(
         let (secrets, _) = held(&draw.destination);
         let metrics = smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "fuzz");
         let parquet = c.format.writes_columns();
-        let mut d = smeltr::io::build_destination(&config, metrics, &secrets, parquet.then_some(&records))
-            .map_err(|e| format!("does not build: {e:?}\n{json}"))?;
+        let mut d = smeltr::io::build_destination(
+            &config,
+            crate::harness::tick::QUEUE_BYTES,
+            metrics,
+            &secrets,
+            parquet.then_some(&records),
+        )
+        .map_err(|e| format!("does not build: {e:?}\n{json}"))?;
         let sent = batches_for(&mut rng, reached, c, Some(&plan));
         let batches: Vec<Vec<OwnedRecord>> = sent.iter().map(|b| b.iter().map(|s| s.row.clone()).collect()).collect();
         let start = SystemTime::now();

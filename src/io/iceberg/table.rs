@@ -145,7 +145,7 @@ fn assemble(
         commit_interval: config.file_interval,
         max_file_bytes: settings.file_bytes,
         take_bytes: settings.row_group_bytes,
-        buffer_bytes: d.buffer_bytes,
+        buffer_bytes: crate::io::settings::FILE_BUFFER_BYTES,
         stall_after: d.stall_after,
         attributes: Attributes::new(),
         parts_in_flight: config.in_flight,
@@ -1474,7 +1474,6 @@ mod tests {
             kind: crate::io::settings::DestinationKind::Iceberg(config.clone()),
             on_reject: crate::plan::config::Answer::Block,
             tls: None,
-            buffer_bytes: 1 << 24,
             stall_after: Duration::from_secs(10),
         }
     }

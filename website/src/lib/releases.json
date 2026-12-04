@@ -7,8 +7,12 @@
         "title": "Before you upgrade",
         "items": [
           {
-            "text": "`bufferBytes` on a destination, or `fetchBytes` on a Kafka or Event Hubs source: smeltr now sizes each to its share of the worker's memory, and a value you set is dropped when the configuration loads. To give them more memory, give the worker more, or set `worker.runtime.memory`. A worker that can read neither its container's memory limit nor its host's memory uses fixed sizes until `worker.runtime.memory` is set. Each Object, Delta or Iceberg destination gets 256 MiB. Each other destination gets 64 MiB, or one request when that is larger. Each fetch gets 64 MiB.",
+            "text": "`bufferBytes` on a destination, or `fetchBytes` on a Kafka or Event Hubs source: smeltr now sizes each to its share of the worker's memory, and a value you set is dropped when the configuration loads. To give them more memory, give the worker more, or set `worker.runtime.memory`.",
             "prs": [1221]
+          },
+          {
+            "text": "A worker that can read neither its container's memory limit nor its host's memory: it now refuses to start. Set `worker.runtime.memory` on it before you upgrade.",
+            "prs": []
           },
           {
             "text": "Floats in JSON, in document ids and in conversion errors: smeltr writes some differently. A positive exponent carries its sign, as in `1e+16`. A float from 0.00001 to below 0.0001 is written in full, as in `0.00001`. A few floats end in a different last digit. Each still reads back as the same number. A document id made from such a float changes, so a record sent again after the upgrade can be stored twice. To keep ids stable, make them from a field that is not a float.",
