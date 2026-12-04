@@ -1252,7 +1252,7 @@ impl Broker {
     fn fits(&self, run: &str, records: Records, rows: u64, adds: f64) {
         let log = "/var/lib/kafka/data";
         let shared = Corpus::Input(self::rows()).topic(records);
-        let holds = self.count(&self.consumer(), &shared);
+        let holds = self.holds(&shared);
         let held: u64 = (self.containers.iter())
             .map(|c| {
                 c.number(&format!(
@@ -1335,7 +1335,7 @@ impl Broker {
     /// for `group`, so an engine in `group` reads from there to the topic's end.
     fn tail(&self, topic: &str, group: &str, rows: u64, records: Records) -> u64 {
         use rdkafka::consumer::{CommitMode, Consumer};
-        let holds = self.count(&self.consumer(), topic);
+        let holds = self.holds(topic);
         if holds < rows {
             self.seed(topic, holds..rows, records);
         }
@@ -1370,6 +1370,21 @@ impl Broker {
             .set("enable.auto.commit", "false")
             .create()
             .expect("a Kafka consumer")
+    }
+
+    /// The records in `topic`: the sum of every partition's end offset. Panics when an end cannot be read, since a
+    /// count short of what the topic holds would give new records numbers already used.
+    fn holds(&self, topic: &str) -> u64 {
+        use rdkafka::consumer::Consumer;
+        let consumer = self.consumer();
+        (0..partitions())
+            .map(|p| {
+                let (_, high) = consumer
+                    .fetch_watermarks(topic, p, Duration::from_secs(10))
+                    .unwrap_or_else(|e| panic!("{topic}: partition {p}'s end could not be read: {e}"));
+                u64::try_from(high).expect("an end offset is never negative")
+            })
+            .sum()
     }
 
     /// Records in `topic`, every partition's end added up.
@@ -2673,13 +2688,22 @@ fn speed() {
                     if refused.iter().any(|r| same(r.0, (w, t)) && r.1 == e) {
                         continue;
                     }
-                    let run = format!("es-{}-{}-{}-{n}c-{round}-{id}", w.name, t.label(), e.label());
+                    let named = format!("es-{}-{}-{}-{n}c-{round}-{id}", w.name, t.label(), e.label());
                     let mut rows = rows_for(&timed, (w, t), e, n);
+                    let mut tries = 0;
                     let result = loop {
+                        // Each run has a group of its own, a rerun included: the last run's engine was stopped
+                        // without leaving its group, and Kafka refuses a commit to a group that still has members.
+                        let run = if tries == 0 {
+                            named.clone()
+                        } else {
+                            format!("{named}-{tries}")
+                        };
+                        tries += 1;
                         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             if let (Some(broker), true) = (&services.broker, t.kafka()) {
                                 let grown = grows.iter().find(|g| same(g.0, (w, t))).map_or(1.0, |g| g.1);
-                                let holds = broker.count(&broker.consumer(), &Corpus::Input(rows).topic(w.records));
+                                let holds = broker.holds(&Corpus::Input(rows).topic(w.records));
                                 broker.fits(&run, w.records, rows, adds(t, rows, holds, grown));
                             }
                             time(e, (w, t), &run, &on(n), &rest, &services, rows)
@@ -3960,7 +3984,7 @@ mod tests {
         assert_eq!(broker.tail(topic, "es-test-tail-short", 300, records), 700);
         assert_eq!(read("es-test-tail-short"), (700..1_000).collect::<Vec<_>>());
         assert_eq!(broker.tail(topic, "es-test-tail-long", 1_500, records), 0);
-        assert_eq!(broker.count(&broker.consumer(), topic), 1_500);
+        assert_eq!(broker.holds(topic), 1_500);
         assert_eq!(read("es-test-tail-long"), (0..1_500).collect::<Vec<_>>());
     }
 
