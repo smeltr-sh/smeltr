@@ -187,7 +187,7 @@ pub(crate) struct Fit {
     pub(crate) columnar: usize,
     /// What the egress bank lends above the destinations' reserves, together. 0 when no destination is delivered to.
     pub(crate) egress: usize,
-    /// The most raw bytes one batch holds. A lane holds its batches, and a destination queue left unset reserves one.
+    /// The most raw bytes one batch holds. A lane holds its batches, and each destination's queue reserves one.
     pub(crate) batch_bytes: usize,
     /// What the sources' memory bank lends above their reserves, together. 0 when no source holds an account.
     pub(crate) sources: usize,
@@ -209,9 +209,9 @@ pub const LEAST_BATCH_BYTES: usize = 512 * 1024;
 ///
 /// The rest is shared: the columnar budget, the fetches, the egress bank every destination
 /// borrows from above its reserve, and the sources' memory bank, which their accounts borrow from above theirs. The columnar budget takes
-/// half, unless `stated_columnar` fixes it, and below 128 MiB for each of its `threads` transform threads. A queue's
-/// share follows its default, so an object store's buffer, which sets how large its files grow, weighs four times
-/// another's; a source's account weighs as one default queue. A claim held at a bound gives the rest what its share would have
+/// half, unless `stated_columnar` fixes it, and below 128 MiB for each of its `threads` transform threads. A destination
+/// that writes files weighs four times another, since its files grow with what it holds; a source's account weighs as
+/// one destination that writes none. A claim held at a bound gives the rest what its share would have
 /// exceeded.
 ///
 /// A destination's queue holds what raises its throughput (`runtime::egress::pacing`), borrowing from the
@@ -380,7 +380,8 @@ fn buffer_weight(kind: &DestinationKind) -> u64 {
 }
 
 /// One part's claim on what the fixed parts leave: its share, how many halves of its size it holds, and the least and
-/// most it may be. A queue at its default weighs 2, so the columnar budget can weigh half of all the queues exactly.
+/// most it may be. A destination that writes no files weighs 2, so the columnar budget can weigh half of all the queues
+/// exactly.
 struct Claim {
     weight: u64,
     halves: u64,
