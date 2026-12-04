@@ -127,8 +127,14 @@ pub fn bring_current(
     let trees = Trees::of(&repo, work, main)?;
 
     // A section file git merged as text stands only where it kept what each side did to every object. Otherwise it
-    // is merged like one git could not merge. Without one base there is nothing to check it against.
+    // is merged like one git could not merge. Without one base there is nothing to check it against. A pipeline or a
+    // schema git merged as text is the author's choice: git can put one side's edit into the other side's copy of a
+    // step or field it changed, and nothing checks its steps or fields by object.
     for (file, blob) in text_merged(&merged.tree_merge) {
+        if config_file::is_object_file(&file) {
+            conflicted.insert(file);
+            continue;
+        }
         if !config_file::is_section_file(&file) {
             continue;
         }
