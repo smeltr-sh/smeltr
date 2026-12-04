@@ -176,3 +176,6 @@ del(.proto)
 del(.app_proto)
 del(.community_id)
 del(.in_iface)
+# Removes `source_type` and `path`, which Vector's HTTP source adds to each event when its log namespace is off.
+del(.source_type)
+del(.path)
