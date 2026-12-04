@@ -450,33 +450,21 @@ pub(crate) fn record(store: &Store, actor: &Actor, action: &str, target: &str, o
 /// The store reads the names the line carries on the blocking pool, and the line is said before this returns, so
 /// before the answer goes out.
 pub async fn record_async(store: std::sync::Arc<Store>, actor: &Actor, action: &str, target: &str, outcome: &str) {
-    let (actor, action, target, outcome) = (
-        actor.clone(),
-        action.to_string(),
-        target.to_string(),
-        outcome.to_string(),
-    );
-    let _ = super::blocking(move || {
-        record(store.as_ref(), &actor, &action, &target, &outcome);
-        Ok::<(), StoreError>(())
-    })
-    .await;
+    let event = event_for(actor, action, target, outcome);
+    let _ = audited(store, event, || Ok::<(), StoreError>(())).await;
 }
 
-/// Runs `f` on the blocking pool and, once it succeeds, says its security event in the same job, so a request dropped
-/// while `f` runs still says who did what `f` did.
+/// Runs `f` on the blocking pool and, once it succeeds, says `event` in the same job, so a request dropped while `f`
+/// runs still says who did what `f` did.
 pub async fn audited<T, E>(
     store: std::sync::Arc<Store>,
-    actor: &Actor,
-    action: &str,
-    target: &str,
+    event: SecurityEvent,
     f: impl FnOnce() -> Result<T, E> + Send + 'static,
 ) -> Result<T, E>
 where
     T: Send + 'static,
     E: From<super::Panicked> + Send + 'static,
 {
-    let event = event_for(actor, action, target, "ok");
     super::blocking(move || {
         let done = f()?;
         store.record_security_event(&event);

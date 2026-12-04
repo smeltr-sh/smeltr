@@ -486,11 +486,9 @@ pub async fn create_branch(
     Extension(actor): Extension<Actor>,
     Json(req): Json<CreateBranchRequest>,
 ) -> Envelope<BranchMutation> {
-    let name = req.name.clone();
-    let created = accounts::audited(state.store.clone(), &actor, "branch-create", &name, move || {
-        git::create_branch(&leader_data_dir(), &req.name).map_err(Refusal::from)
-    })
-    .await;
+    let event = accounts::event_for(&actor, "branch-create", &req.name, "ok");
+    let create = move || git::create_branch(&leader_data_dir(), &req.name).map_err(Refusal::from);
+    let created = accounts::audited(state.store.clone(), event, create).await;
     created.map_or_else(Envelope::refused, |head| BranchMutation::done(Some(head)))
 }
 
@@ -504,13 +502,13 @@ pub async fn delete_branch(
     Extension(actor): Extension<Actor>,
     AxPath(name): AxPath<String>,
 ) -> Response {
-    let deleted = name.clone();
-    let done = accounts::audited(state.store.clone(), &actor, "branch-delete", &name, move || {
-        refused_to_change(&access, &leader_data_dir(), &deleted, Level::Editor)?;
-        git::delete_branch(&leader_data_dir(), &deleted, None)?;
+    let event = accounts::event_for(&actor, "branch-delete", &name, "ok");
+    let delete = move || {
+        refused_to_change(&access, &leader_data_dir(), &name, Level::Editor)?;
+        git::delete_branch(&leader_data_dir(), &name, None)?;
         Ok(BranchMutation::done(None))
-    })
-    .await;
+    };
+    let done = accounts::audited(state.store.clone(), event, delete).await;
     answered(done)
 }
 
@@ -1203,7 +1201,8 @@ mod tests {
                 released.recv().unwrap();
                 Ok::<_, Refusal>(())
             };
-            accounts::audited(store, &Actor::system(), "branch-delete", "dropped", change).await
+            let event = accounts::event_for(&Actor::system(), "branch-delete", "dropped", "ok");
+            accounts::audited(store, event, change).await
         });
         let started = tokio::task::spawn_blocking(move || running.recv_timeout(DEADLINE));
         started.await.unwrap().unwrap();
