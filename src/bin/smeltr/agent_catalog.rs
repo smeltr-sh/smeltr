@@ -925,19 +925,19 @@ pub const CATALOG: &[Route] = &[
         method: "DELETE",
         path: "/api/settings/tls/rotation",
         what: "Abandon an open authority rotation. No query.",
-        body: "",
+        body: "{ incoming: string (the open rotation's incoming fingerprint, from /api/settings/tls) }",
     },
     Route {
         method: "POST",
         path: "/api/settings/tls/rotation/cutover",
         what: "Sign under the incoming authority now; workers without it stop verifying. No query.",
-        body: "",
+        body: "{ incoming: string (the open rotation's incoming fingerprint, from /api/settings/tls) }",
     },
     Route {
         method: "PUT",
         path: "/api/settings/tls/rotation/deadline",
         what: "Move when an open rotation cuts over without waiting for the fleet. No query.",
-        body: "{ deadlineMillis: number (after now, no later than the rotation can wait) }",
+        body: "{ incoming: string (as for cutover), deadlineMillis: number (after now, no later than the rotation can wait) }",
     },
     // -- secrets --
     Route {

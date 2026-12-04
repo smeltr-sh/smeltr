@@ -1244,10 +1244,8 @@ fn incoming_chain(dir: &Path, state: &Rotation) -> Result<Vec<u8>, String> {
 ///
 /// A time already past is refused rather than taken as "now": cutting over at once is its own act, and an
 /// operator asks for it by name.
-pub fn deadline_may_move(dir: &Path, deadline_millis: i64, now_ms: i64) -> Result<Rotation, Refused> {
-    let state = rotation(dir)
-        .map_err(Refused::Unavailable)?
-        .ok_or_else(|| Refused::Conflict("no rotation is open, so there is no cutover to move.".to_string()))?;
+pub fn deadline_may_move(dir: &Path, incoming: &str, deadline_millis: i64, now_ms: i64) -> Result<Rotation, Refused> {
+    let state = rotation_named(dir, incoming)?;
     if deadline_millis <= now_ms {
         return Err(Refused::Conflict(
             "that time has passed. Pick a later one, or cut over now.".to_string(),
@@ -1263,9 +1261,9 @@ pub fn deadline_may_move(dir: &Path, deadline_millis: i64, now_ms: i64) -> Resul
 }
 
 /// Moves the open rotation's deadline, which [`cut_over_if_due`] reads afresh each time it asks.
-pub fn set_deadline(dir: &Path, deadline_millis: i64, now_ms: i64) -> Result<Rotation, Refused> {
+pub fn set_deadline(dir: &Path, incoming: &str, deadline_millis: i64, now_ms: i64) -> Result<Rotation, Refused> {
     let _changing = changing();
-    let mut state = deadline_may_move(dir, deadline_millis, now_ms)?;
+    let mut state = deadline_may_move(dir, incoming, deadline_millis, now_ms)?;
     state.deadline_millis = deadline_millis;
     write_rotation(dir, &state).map_err(Refused::Unavailable)?;
     Ok(state)
@@ -1416,7 +1414,9 @@ pub fn cut_over_if_due(
         );
         return Ok(false);
     }
-    cut_over(dir, sans, validity)?;
+    // By name: the decision above was made on the rotation read there, and another can be open by the time the
+    // lock is taken.
+    cut_over(dir, &state.incoming, sans, validity)?;
     tracing::info!(
         name: "authority_cut_over", target: "enrollment",
         incoming = %state.incoming,
@@ -1437,11 +1437,9 @@ pub fn cut_over_if_due(
 ///
 /// Each kind has one step nothing comes back from, and [`promoted`] reads whether it ran. Everything after it is
 /// asked again by a retry and by [`recover_rotation`], so a cutover interrupted anywhere finishes.
-pub fn cut_over(dir: &Path, sans: Vec<String>, validity: Duration) -> Result<(), String> {
+pub fn cut_over(dir: &Path, incoming: &str, sans: Vec<String>, validity: Duration) -> Result<(), String> {
     let _changing = changing();
-    let Some(state) = rotation(dir)? else {
-        return Err("this leader is not rotating its authority, so there is nothing to cut over to.".to_string());
-    };
+    let state = rotation_named(dir, incoming).map_err(|e| e.message().to_string())?;
 
     match state.installs {
         Installs::NextKey => {
@@ -1532,26 +1530,10 @@ fn incoming_serves(dir: &Path, state: &Rotation) -> Result<Entry, String> {
 /// A worker that took the pair holds a root for an authority that will never sign anything, which costs it
 /// nothing: a trust store is a list, and one entry of it going unused is the ordinary state of every machine.
 ///
-/// `expected_incoming` is the rotation the caller means, and it is checked here rather than trusted. A caller
-/// looks, decides and logs a security event, and a cutover due on the deadline can run in any of those gaps: this
-/// is where "the rotation you asked about is not the one on disk" stops being reported as an abandonment that
-/// happened.
-pub fn abandon_rotation(dir: &Path, expected_incoming: &str) -> Result<(), Refused> {
+/// `incoming` names the rotation the caller means, as [`rotation_named`] reads it.
+pub fn abandon_rotation(dir: &Path, incoming: &str) -> Result<(), Refused> {
     let _changing = changing();
-    let Some(state) = rotation(dir).map_err(Refused::Unavailable)? else {
-        return Err(Refused::Conflict(
-            "this leader finished the rotation while the request to abandon it was in flight, so there is \
-             nothing to abandon. What it serves is signed under the authority it was rotating to."
-                .to_string(),
-        ));
-    };
-    if state.incoming != expected_incoming {
-        return Err(Refused::Conflict(
-            "this leader is rotating to a different authority than the one this request names, so nothing was \
-             abandoned. Look at the rotation again."
-                .to_string(),
-        ));
-    }
+    let state = rotation_named(dir, incoming)?;
     // Past the promotion there is nothing to go back to: the outgoing key was renamed over rather than kept.
     // Dropping the incoming root here would leave `ca-key.pem` signing for an authority no file holds, which is a
     // leader that cannot start.
@@ -1574,6 +1556,22 @@ pub fn abandon_rotation(dir: &Path, expected_incoming: &str) -> Result<(), Refus
         }
     };
     undo().map_err(Refused::Unavailable)
+}
+
+/// The open rotation, refused unless its incoming root is the one `incoming` names.
+///
+/// Every act on a rotation names the one it means: a caller looks, decides and logs a security event, and in any of
+/// those gaps the rotation can be abandoned and another begun, or finished by its deadline. Asked under the lock
+/// that makes the answer binding, this is where an act meant for one rotation stops landing on another.
+pub fn rotation_named(dir: &Path, incoming: &str) -> Result<Rotation, Refused> {
+    match rotation(dir).map_err(Refused::Unavailable)? {
+        Some(state) if state.incoming == incoming => Ok(state),
+        _ => Err(Refused::Conflict(
+            "this leader is not rotating to the authority this request names, so nothing changed. Look at the \
+             rotation again."
+                .to_string(),
+        )),
+    }
 }
 
 /// Whether [`cut_over`] would run, for a caller about to write down that it did.
@@ -2162,6 +2160,11 @@ fn window(validity: Duration) -> Result<(OffsetDateTime, OffsetDateTime), String
 pub(crate) mod tests {
     use super::*;
 
+    /// The incoming root of the rotation open in `dir`, which every act on it names.
+    pub(crate) fn open_incoming(dir: &Path) -> String {
+        rotation(dir).unwrap().expect("a rotation is open").incoming
+    }
+
     pub(crate) fn scratch(tag: &str) -> PathBuf {
         socket_follows();
         let dir = std::env::temp_dir().join(format!("smeltr-tls-{}-{tag}", std::process::id()));
@@ -2348,7 +2351,7 @@ pub(crate) mod tests {
         let dir = rotating("cutover");
         let state = begin_rotation(&dir, A_DECADE, A_WEEK_OUT, NOW).expect("a rotation");
 
-        cut_over(&dir, names(), A_YEAR).expect("a cutover");
+        cut_over(&dir, &open_incoming(&dir), names(), A_YEAR).expect("a cutover");
 
         assert_eq!(
             signing(&dir),
@@ -2380,7 +2383,8 @@ pub(crate) mod tests {
         let state = begin_rotation(&dir, A_YEAR, A_WEEK_OUT, NOW).expect("a rotation");
 
         // A name no certificate can carry, which is where `prepare` refuses before anything is written.
-        let refused = cut_over(&dir, vec![String::new()], A_YEAR).expect_err("a certificate for no name");
+        let refused =
+            cut_over(&dir, &open_incoming(&dir), vec![String::new()], A_YEAR).expect_err("a certificate for no name");
         assert!(!refused.is_empty());
 
         // The promotion stands and the intent is still there, which is the pair `recover` reads as a cutover that
@@ -2397,7 +2401,7 @@ pub(crate) mod tests {
         // A short-lived authority, so a decade-long certificate under the incoming root would be obvious.
         ensure(&dir, names(), A_YEAR, &[]).expect("an authority");
         begin_rotation(&dir, A_DECADE, A_WEEK_OUT, NOW).expect("a rotation");
-        cut_over(&dir, names(), A_DECADE).expect("a cutover");
+        cut_over(&dir, &open_incoming(&dir), names(), A_DECADE).expect("a cutover");
 
         let pem = std::fs::read(dir.join(CA_CERT)).unwrap();
         let served = served_cert(&dir).unwrap();
@@ -2818,7 +2822,7 @@ pub(crate) mod tests {
         );
 
         cut_over_is_possible(&dir).expect("the operator's cutover refused");
-        cut_over(&dir, names(), A_YEAR).expect("the operator's cutover");
+        cut_over(&dir, &open_incoming(&dir), names(), A_YEAR).expect("the operator's cutover");
         assert_eq!(served(&dir).unwrap(), Some(next));
         assert!(unserved(&dir).is_none());
         assert!(socket_has_what_is_on_disk(&dir));
@@ -3076,10 +3080,10 @@ pub(crate) mod tests {
     fn a_cutover_that_failed_after_promoting_can_be_finished() {
         let dir = rotating("retry");
         let state = begin_rotation(&dir, A_YEAR, A_WEEK_OUT, NOW).expect("a rotation");
-        cut_over(&dir, vec![String::new()], A_YEAR).expect_err("a certificate for no name");
+        cut_over(&dir, &open_incoming(&dir), vec![String::new()], A_YEAR).expect_err("a certificate for no name");
         assert!(!dir.join(NEXT_CA_KEY).exists(), "the key was promoted");
 
-        cut_over(&dir, names(), A_YEAR).expect("the cutover finishes from where it stopped");
+        cut_over(&dir, &open_incoming(&dir), names(), A_YEAR).expect("the cutover finishes from where it stopped");
         assert_eq!(signing(&dir), state.incoming);
         assert!(rotation(&dir).unwrap().is_none());
     }
@@ -3090,7 +3094,7 @@ pub(crate) mod tests {
     fn a_rotation_past_its_promotion_cannot_be_abandoned() {
         let dir = rotating("no-abandon");
         let state = begin_rotation(&dir, A_YEAR, A_WEEK_OUT, NOW).expect("a rotation");
-        cut_over(&dir, vec![String::new()], A_YEAR).expect_err("a certificate for no name");
+        cut_over(&dir, &open_incoming(&dir), vec![String::new()], A_YEAR).expect_err("a certificate for no name");
 
         let refused = abandon_rotation(&dir, &state.incoming).expect_err("nothing to go back to");
         assert!(
@@ -3161,7 +3165,7 @@ pub(crate) mod tests {
         );
 
         // And a cutover at that deadline issues something that verifies, which is the whole of the margin.
-        cut_over(&dir, names(), a_day).expect("a cutover");
+        cut_over(&dir, &open_incoming(&dir), names(), a_day).expect("a cutover");
         let pem = std::fs::read(dir.join(CA_CERT)).unwrap();
         let served = served_cert(&dir).unwrap();
         verify(&pem, &served, "localhost").expect("a certificate issued under the incoming root verifies");
@@ -3209,7 +3213,7 @@ pub(crate) mod tests {
         );
 
         let promoted = begin_rotation(&dir, A_YEAR, A_WEEK_OUT, NOW).expect("another rotation");
-        cut_over(&dir, vec![String::new()], A_YEAR).expect_err("a certificate for no name");
+        cut_over(&dir, &open_incoming(&dir), vec![String::new()], A_YEAR).expect_err("a certificate for no name");
         assert!(
             cut_over_began(&dir).unwrap(),
             "the key was promoted and this does not say so"
@@ -3552,7 +3556,7 @@ pub(crate) mod tests {
         // Less life than a certificate signed under it would need, so it is already past signing one that serves.
         let state = begin_rotation(&dir, Duration::from_secs(1), A_WEEK_OUT, NOW).expect("a rotation");
 
-        let refused = cut_over(&dir, names(), A_YEAR).expect_err("an authority that cannot sign");
+        let refused = cut_over(&dir, &open_incoming(&dir), names(), A_YEAR).expect_err("an authority that cannot sign");
         assert!(refused.contains("too little life left"), "{refused}");
         assert_eq!(
             std::fs::read(dir.join(CA_KEY)).expect("the outgoing key"),
@@ -3587,10 +3591,44 @@ pub(crate) mod tests {
     fn abandoning_a_rotation_that_finished_underneath_is_refused() {
         let dir = rotating("finished-underneath");
         let state = begin_rotation(&dir, A_DECADE, A_WEEK_OUT, NOW).expect("a rotation");
-        cut_over(&dir, names(), A_YEAR).expect("the cutover finishes");
+        cut_over(&dir, &open_incoming(&dir), names(), A_YEAR).expect("the cutover finishes");
 
         let refused = abandon_rotation(&dir, &state.incoming).expect_err("nothing was abandoned");
-        assert!(refused.message().contains("finished the rotation"), "{refused}");
+        assert!(refused.message().contains("not rotating to the authority"), "{refused}");
+    }
+
+    /// Each act on a rotation names the one it means. A page still showing a rotation that another administrator
+    /// abandoned, and then began another, acts on nothing; the rotation open now is left as it was.
+    #[test]
+    fn an_act_naming_a_rotation_no_longer_open_is_refused() {
+        let dir = rotating("named");
+        let shown = begin_rotation(&dir, A_DECADE, A_WEEK_OUT, NOW).expect("the rotation the page shows");
+        abandon_rotation(&dir, &shown.incoming).expect("abandoned in another tab");
+        let open = begin_rotation(&dir, A_DECADE, A_WEEK_OUT, NOW).expect("and begun again");
+        assert_ne!(open.incoming, shown.incoming);
+        let signer = signing(&dir);
+
+        let refusals = [
+            cut_over(&dir, &shown.incoming, names(), A_YEAR).expect_err("cut over"),
+            set_deadline(&dir, &shown.incoming, NOW + 60 * 60 * 1000, NOW)
+                .expect_err("deadline moved")
+                .message()
+                .to_string(),
+            abandon_rotation(&dir, &shown.incoming)
+                .expect_err("abandoned")
+                .message()
+                .to_string(),
+        ];
+        for refused in refusals {
+            assert!(
+                refused.contains("not rotating to the authority this request names"),
+                "{refused}"
+            );
+        }
+        assert_eq!(signing(&dir), signer, "the rotation open now was cut over");
+        let still = rotation(&dir).unwrap().expect("the rotation open now");
+        assert_eq!(still.incoming, open.incoming);
+        assert_eq!(still.deadline_millis, open.deadline_millis, "its deadline moved");
     }
 
     /// The preflight a caller uses before writing down that a cutover happened has to refuse on exactly what the
@@ -3605,14 +3643,14 @@ pub(crate) mod tests {
 
         let state = begin_rotation(&dir, A_DECADE, A_WEEK_OUT, NOW).expect("a rotation");
         assert!(cut_over_is_possible(&dir).is_ok(), "an open rotation is cuttable");
-        cut_over(&dir, names(), A_YEAR).expect("and so it cuts over");
+        cut_over(&dir, &open_incoming(&dir), names(), A_YEAR).expect("and so it cuts over");
         assert_eq!(signing(&dir), state.incoming);
 
         // An incoming root with no room left: refused, in the same words, and no longer counted as under way.
         let dir = rotating("possible-expired");
         begin_rotation(&dir, Duration::from_secs(1), A_WEEK_OUT, NOW).expect("a rotation");
         let preflight = cut_over_is_possible(&dir).expect_err("no room to sign");
-        let attempted = cut_over(&dir, names(), A_YEAR).expect_err("no room to sign");
+        let attempted = cut_over(&dir, &open_incoming(&dir), names(), A_YEAR).expect_err("no room to sign");
         assert_eq!(
             preflight.message(),
             attempted,
@@ -3648,7 +3686,7 @@ pub(crate) mod tests {
 
         std::fs::remove_file(dir.join(NEXT_CA_KEY)).expect("the incoming key");
         assert!(
-            cut_over(&dir, names(), A_YEAR).is_err(),
+            cut_over(&dir, &open_incoming(&dir), names(), A_YEAR).is_err(),
             "a cutover ran without the key that signs"
         );
         assert!(
@@ -3808,7 +3846,7 @@ pub(crate) mod tests {
             "a start dropped the overlap"
         );
 
-        cut_over(&dir, names(), A_YEAR).expect("a cutover");
+        cut_over(&dir, &open_incoming(&dir), names(), A_YEAR).expect("a cutover");
 
         assert_eq!(
             what_is_served(&dir),
@@ -3883,7 +3921,7 @@ pub(crate) mod tests {
             "a start dropped the overlap"
         );
 
-        cut_over(&dir, names(), A_YEAR).expect("a cutover");
+        cut_over(&dir, &open_incoming(&dir), names(), A_YEAR).expect("a cutover");
 
         assert!(!current(&dir).unwrap().supplied, "the supplied set is still in force");
         assert_eq!(in_force_signing(&dir), own);
@@ -3945,7 +3983,8 @@ pub(crate) mod tests {
 
         let ready = vec![vec![state.outgoing.clone(), state.incoming.clone()]];
         assert!(!cut_over_if_due(&dir, names(), A_YEAR, Some(&ready), state.deadline_millis).unwrap());
-        let refused = cut_over(&dir, names(), A_YEAR).expect_err("promoted beneath a supplied set");
+        let refused =
+            cut_over(&dir, &open_incoming(&dir), names(), A_YEAR).expect_err("promoted beneath a supplied set");
         assert!(refused.contains("Leader issued"), "{refused}");
         assert!(cut_over_is_possible(&dir).is_err());
         assert!(rotation(&dir).unwrap().is_some(), "the rotation was dropped");
@@ -4019,8 +4058,14 @@ pub(crate) mod tests {
         let state = rotate_to(&dir, &chain, &key, &ca, &names(), &[], NOW).expect("a rotation");
         let latest = state.deadline_millis;
 
-        assert!(matches!(set_deadline(&dir, NOW, NOW), Err(Refused::Conflict(_))));
-        assert!(matches!(set_deadline(&dir, latest + 1, NOW), Err(Refused::Conflict(_))));
+        assert!(matches!(
+            set_deadline(&dir, &state.incoming, NOW, NOW),
+            Err(Refused::Conflict(_))
+        ));
+        assert!(matches!(
+            set_deadline(&dir, &state.incoming, latest + 1, NOW),
+            Err(Refused::Conflict(_))
+        ));
         assert_eq!(
             rotation(&dir).unwrap().unwrap().deadline_millis,
             latest,
@@ -4028,12 +4073,20 @@ pub(crate) mod tests {
         );
 
         let sooner = NOW + 60 * 60 * 1000;
-        assert_eq!(set_deadline(&dir, sooner, NOW).expect("moved").deadline_millis, sooner);
+        assert_eq!(
+            set_deadline(&dir, &state.incoming, sooner, NOW)
+                .expect("moved")
+                .deadline_millis,
+            sooner
+        );
         let behind = vec![vec![state.outgoing.clone()]];
         assert!(!cut_over_if_due(&dir, names(), A_YEAR, Some(&behind), sooner - 1).unwrap());
         assert!(cut_over_if_due(&dir, names(), A_YEAR, Some(&behind), sooner).unwrap());
         assert!(
-            matches!(set_deadline(&dir, sooner + 1, NOW), Err(Refused::Conflict(_))),
+            matches!(
+                set_deadline(&dir, &state.incoming, sooner + 1, NOW),
+                Err(Refused::Conflict(_))
+            ),
             "nothing is open"
         );
     }
@@ -4110,7 +4163,7 @@ pub(crate) mod tests {
             Err(Refused::Conflict(_))
         ));
         cut_over_is_possible(&dir).expect("finishable from here");
-        cut_over(&dir, names(), A_YEAR).expect("finished");
+        cut_over(&dir, &open_incoming(&dir), names(), A_YEAR).expect("finished");
         assert_eq!(
             roots(&dir),
             vec![state.outgoing],
@@ -4173,7 +4226,7 @@ pub(crate) mod tests {
         let read = rotation(&dir).unwrap().expect("still a rotation");
         assert_eq!(read.installs, Installs::NextKey);
         assert_eq!(read.incoming, state.incoming);
-        cut_over(&dir, names(), A_YEAR).expect("a cutover");
+        cut_over(&dir, &open_incoming(&dir), names(), A_YEAR).expect("a cutover");
         assert_eq!(signing(&dir), state.incoming);
     }
 
@@ -4202,7 +4255,7 @@ pub(crate) mod tests {
 mod certificate_fuzz {
     use super::tests::{
         A_WEEK_OUT, A_YEAR, NOW, back_changes_root, back_to_own, elsewhere, give_back, install, lose_entry, names,
-        rotate_to, scratch, torn_cutover,
+        open_incoming, rotate_to, scratch, torn_cutover,
     };
     use super::*;
     use crate::fuzz::{Coverage, Rng, run};
@@ -4348,7 +4401,7 @@ mod certificate_fuzz {
                     coverage.reach("upload-renewal-while-open");
                     if state.installs == Installs::NextKey {
                         // Parked: the operator's button refuses until the leader's own is served again.
-                        cut_over(dir, names(), A_YEAR)
+                        cut_over(dir, &open_incoming(dir), names(), A_YEAR)
                             .err()
                             .ok_or("the leader's own key was promoted beneath a supplied set")?;
                         cut_over_is_possible(dir)
@@ -4407,13 +4460,13 @@ mod certificate_fuzz {
             }
             "cutover-nextKey" | "cutover-supplied" => {
                 let Some(state) = open else {
-                    cut_over(dir, names(), A_YEAR)
+                    cut_over(dir, &open_incoming(dir), names(), A_YEAR)
                         .err()
                         .ok_or("a cutover with no rotation")?;
                     return Ok("cutover refused".to_string());
                 };
                 if state.installs == Installs::NextKey && supplied {
-                    cut_over(dir, names(), A_YEAR)
+                    cut_over(dir, &open_incoming(dir), names(), A_YEAR)
                         .err()
                         .ok_or("the leader's own key was promoted beneath a supplied set")?;
                     cut_over_is_possible(dir)
@@ -4422,7 +4475,7 @@ mod certificate_fuzz {
                     coverage.reach("cutover-parked");
                     return Ok("cutover refused: parked under a supplied set".to_string());
                 }
-                cut_over(dir, names(), A_YEAR)?;
+                cut_over(dir, &open_incoming(dir), names(), A_YEAR)?;
                 coverage.reach(format!("cutover-{}", kind(state.installs)));
                 if in_force_signing(dir)? != state.incoming {
                     return Err("a cutover did not sign under the incoming root".to_string());
