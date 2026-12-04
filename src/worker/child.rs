@@ -369,6 +369,40 @@ fn send<T: Frame>(out: &mut impl Write, frame: &T) -> std::io::Result<()> {
     }
 }
 
+/// Sends a capture's report. Its line is charged to the report's memory before it is written, and given back after,
+/// written or not. `false` when that memory has no room for the line or the pipe refused it, so the caller does not
+/// mark the report sent: a final report is offered again on the next tick, and a progress report is left to the next,
+/// which carries the same rows. At shutdown there is no next tick, and a report that did not go is lost.
+fn send_captured(
+    out: &mut impl Write,
+    incarnation: u64,
+    super::capture::session::Report { report, mut memory }: super::capture::session::Report,
+) -> bool {
+    let frame = FromRuntime::Captured {
+        incarnation,
+        report: Box::new(report),
+    };
+    let mut line = Counted(0);
+    if serde_json::to_writer(&mut line, &frame).is_err() || !memory.try_add(line.0).unwrap_or(false) {
+        return false;
+    }
+    send(out, &frame).is_ok()
+}
+
+/// Counts the bytes written to it, and keeps none.
+struct Counted(usize);
+
+impl Write for Counted {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Why a frame did not go, told apart because the answers differ: a frame too large will be too large every time
 /// it is built, and one the pipe refused may not be.
 enum Refused {
@@ -641,15 +675,7 @@ pub fn run_runtime_child() -> ! {
         }
         for report in captures.finished(&spec.worker_id) {
             let session = report.session.clone();
-            if send(
-                &mut locked,
-                &FromRuntime::Captured {
-                    incarnation,
-                    report: Box::new(report),
-                },
-            )
-            .is_ok()
-            {
+            if send_captured(&mut locked, incarnation, report) {
                 captures.sent(&session);
             }
         }
@@ -658,13 +684,7 @@ pub fn run_runtime_child() -> ! {
         // or the eventual final report, which always carries everything -- covers it. Nothing a progress report
         // ends by not reaching the supervisor is unrecoverable.
         for report in captures.progress(&spec.worker_id) {
-            let _ = send(
-                &mut locked,
-                &FromRuntime::Captured {
-                    incarnation,
-                    report: Box::new(report),
-                },
-            );
+            send_captured(&mut locked, incarnation, report);
         }
         drop(locked);
         std::thread::sleep(REPORT_INTERVAL);
@@ -682,13 +702,7 @@ pub fn run_runtime_child() -> ! {
     captures.end_all("the runtime serving this capture stopped");
     let mut locked = out.lock();
     for report in captures.finished(&spec.worker_id) {
-        let _ = send(
-            &mut locked,
-            &FromRuntime::Captured {
-                incarnation,
-                report: Box::new(report),
-            },
-        );
+        send_captured(&mut locked, incarnation, report);
     }
     // One last report, so what the drain committed is not lost with the process that committed it, and as many
     // more as the progress it yielded needs.
@@ -1569,6 +1583,43 @@ mod tests {
         std::fs::write(&named, b"x").unwrap();
         assert_eq!(without_deleted_suffix(named.clone()), named);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A report's line is charged to its memory before it is written: with no room for it nothing is written, and
+    /// once it is written the memory is given back.
+    #[test]
+    fn a_reports_line_is_charged_before_it_is_written() {
+        let report = || crate::heartbeat::CaptureReport {
+            session: "s".to_string(),
+            worker_id: "w".to_string(),
+            batches: Vec::new(),
+            finished: Some(crate::heartbeat::CaptureEnd::Matches),
+            sql: None,
+            avro: Vec::new(),
+        };
+        let frame = FromRuntime::Captured {
+            incarnation: 1,
+            report: Box::new(report()),
+        };
+        let line = serde_json::to_string(&frame).unwrap().len();
+        let account = crate::memory_bank::MemoryBank::new(line).open(0);
+        let other = account.try_take(1).unwrap().expect("room");
+        let mut written = Vec::new();
+        let short = super::super::capture::session::Report {
+            report: report(),
+            memory: account.grant(),
+        };
+        assert!(!send_captured(&mut written, 1, short), "no room for its line");
+        assert!(written.is_empty());
+
+        drop(other);
+        let fits = super::super::capture::session::Report {
+            report: report(),
+            memory: account.grant(),
+        };
+        assert!(send_captured(&mut written, 1, fits));
+        assert_eq!(written.len(), line + 1, "the line and its newline");
+        assert_eq!(account.held(), 0, "written, its memory is given back");
     }
 
     /// The leader may invite a capture of its whole ceiling, and what it invited has to fit the pipe home.

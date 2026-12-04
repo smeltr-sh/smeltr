@@ -1108,9 +1108,10 @@ impl Supervisor {
     /// keeps an answer that crossed the confirmation from doing the same. A session still filling stays admitted
     /// regardless; a progress report never closes one.
     fn hand_back_captures(&self) {
-        let mut reports = self.captures.finished(&self.worker_id);
-        reports.extend(self.captures.progress(&self.worker_id));
-        self.owe_captures(reports);
+        // Only the reports go to the outbox, which holds at most `CAPTURES_WAITING` of them, uncharged.
+        let reports = self.captures.finished(&self.worker_id).into_iter();
+        let reports = reports.chain(self.captures.progress(&self.worker_id));
+        self.owe_captures(reports.map(|r| r.report).collect());
     }
 
     /// Leave finished captures for the upload thread, newest last.

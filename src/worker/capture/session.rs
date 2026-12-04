@@ -106,9 +106,9 @@ struct Session {
     /// How many rows `batches` holds in all.
     rows: usize,
     bytes: usize,
-    /// `bytes`, taken from the memory this worker's captures are charged to ([`Captures::charge_to`]). `None` when
-    /// that memory is not known.
-    memory: Option<MemoryGrant>,
+    /// Twice `bytes`, taken from the memory this worker's captures are charged to ([`Captures::charge_to`]): its rows,
+    /// and the copy of them a report makes ([`Session::report`]), so a report never waits for room for its copy.
+    memory: MemoryGrant,
     /// What this session already holds, where the source stamps a record with an identity. A source can be read
     /// twice at once -- a cold capture whose source a redeploy makes hot is tapped by the transform threads while
     /// its own consumer is still polling -- and the same record must appear in the sample once.
@@ -190,7 +190,7 @@ impl Session {
             batches: Vec::new(),
             rows: 0,
             bytes: 0,
-            memory: None,
+            memory: MemoryGrant::nothing(),
             seen,
             end,
             reported: 0,
@@ -276,8 +276,7 @@ impl Session {
         let cost = header + row.size();
         // A row the worker has no memory left for ends the capture as its byte limit would: both are bytes it may
         // not hold.
-        let room = self.bytes + cost <= self.invitation.max_bytes
-            && (self.memory.as_mut()).is_none_or(|memory| memory.try_add(cost).unwrap_or(false));
+        let room = self.bytes + cost <= self.invitation.max_bytes && self.memory.try_add(2 * cost).unwrap_or(false);
         if !room {
             self.end = Some(CaptureEnd::Bytes);
             return false;
@@ -302,25 +301,36 @@ impl Session {
     /// This session's growth since its last progress report, or nothing when it is closed or has caught nothing
     /// new. A closed session is [`Captures::finished`]'s to report, once, with why it stopped -- this is only for
     /// one still filling.
-    fn progress(&mut self, session: &str, worker_id: &str) -> Option<CaptureReport> {
+    fn progress(&mut self, session: &str, worker_id: &str) -> Option<Report> {
         if !self.open() || self.awaiting_held {
             return None;
         }
         if self.reported_once && self.rows <= self.reported && self.sql_reported && self.avro_reported {
             return None;
         }
+        let report = self.report(session, worker_id, None);
         self.reported_once = true;
         self.reported = self.rows;
         self.sql_reported = true;
         self.avro_reported = true;
-        Some(CaptureReport {
-            session: session.to_string(),
-            worker_id: worker_id.to_string(),
-            batches: self.batches.clone(),
-            finished: None,
-            sql: self.sql.clone(),
-            avro: self.avro.clone(),
-        })
+        Some(report)
+    }
+
+    /// A report of everything it holds: `finished` says why it ended, `None` while it is still filling. The copy of
+    /// the rows it makes lies in the room the session took for it. Its grant on the same account is what its line is
+    /// charged to when it is sent.
+    fn report(&self, session: &str, worker_id: &str, finished: Option<CaptureEnd>) -> Report {
+        Report {
+            report: CaptureReport {
+                session: session.to_string(),
+                worker_id: worker_id.to_string(),
+                batches: self.batches.clone(),
+                finished,
+                sql: self.sql.clone(),
+                avro: self.avro.clone(),
+            },
+            memory: self.memory.account().grant(),
+        }
     }
 
     /// Takes `writer` as the newest Avro writer's schema the session was offered records of.
@@ -342,6 +352,33 @@ impl Session {
 pub struct Admitted {
     pub(crate) invitation: CaptureInvitation,
     pub(crate) admission: u64,
+}
+
+/// A session's report, with the grant its line is charged to while it is sent.
+#[derive(Debug)]
+pub struct Report {
+    pub report: CaptureReport,
+    pub(crate) memory: MemoryGrant,
+}
+
+impl std::ops::Deref for Report {
+    type Target = CaptureReport;
+    fn deref(&self) -> &CaptureReport {
+        &self.report
+    }
+}
+
+impl std::ops::DerefMut for Report {
+    fn deref_mut(&mut self) -> &mut CaptureReport {
+        &mut self.report
+    }
+}
+
+/// The memory captures are charged to on a worker whose memory is not known: nothing bounds it.
+fn unbounded() -> &'static Arc<MemoryAccount> {
+    static UNBOUNDED: std::sync::LazyLock<Arc<MemoryAccount>> =
+        std::sync::LazyLock::new(|| MemoryBank::new(usize::MAX).open(0));
+    &UNBOUNDED
 }
 
 /// How long a worker keeps offering a finished capture to the leader before dropping it. Several heartbeats: a
@@ -434,7 +471,7 @@ impl Captures {
             if !sessions.contains_key(&invitation.session) {
                 let admission = self.admissions.fetch_add(1, Ordering::Relaxed);
                 let mut session = Session::new(invitation.clone(), admission);
-                session.memory = self.memory.lock().as_ref().map(|account| account.grant());
+                session.memory = self.memory.lock().as_ref().unwrap_or_else(|| unbounded()).grant();
                 session.awaiting_held = session
                     .held_at()
                     .is_some_and(|at| self.holders.lock().contains_key(&at));
@@ -895,7 +932,7 @@ impl Captures {
     /// offered again on the next heartbeat. The leader keeps the first answer from each worker and ignores the
     /// rest, so sending one twice cannot double a sample. A session still unacknowledged [`REPORT_GRACE`] past its
     /// deadline is dropped.
-    pub fn finished(&self, worker_id: &str) -> Vec<CaptureReport> {
+    pub fn finished(&self, worker_id: &str) -> Vec<Report> {
         let mut sessions = self.sessions.lock();
         sessions.retain(|_, s| s.started.elapsed() < Duration::from_secs(s.invitation.deadline_secs) + REPORT_GRACE);
         self.recount(&sessions);
@@ -904,14 +941,7 @@ impl Captures {
             .iter_mut()
             .filter_map(|(id, s)| {
                 let done = !s.open();
-                done.then(|| CaptureReport {
-                    session: id.clone(),
-                    worker_id: worker_id.to_string(),
-                    batches: s.batches.clone(),
-                    finished: Some(s.end.clone().unwrap_or(CaptureEnd::Deadline)),
-                    sql: s.sql.clone(),
-                    avro: s.avro.clone(),
-                })
+                done.then(|| s.report(id, worker_id, Some(s.end.clone().unwrap_or(CaptureEnd::Deadline))))
             })
             .collect()
     }
@@ -919,7 +949,7 @@ impl Captures {
     /// Every open session's growth since it last reported, one `CaptureReport` per session that has caught
     /// something new. Polled on the same schedule as [`Captures::finished`]; a session with nothing new since its
     /// last progress report is left out rather than repeating a list nothing changed.
-    pub fn progress(&self, worker_id: &str) -> Vec<CaptureReport> {
+    pub fn progress(&self, worker_id: &str) -> Vec<Report> {
         let mut sessions = self.sessions.lock();
         sessions
             .iter_mut()
@@ -1097,12 +1127,12 @@ pub(crate) mod tests {
     #[test]
     fn a_session_stops_where_the_workers_memory_has_no_room() {
         let one = captured(&["12345"], Some(Vec::new()));
-        let bank = MemoryBank::new(one.size() + one.rows[0].size() - 1);
+        let bank = MemoryBank::new(2 * (one.size() + one.rows[0].size()) - 1);
         let captures = Arc::new(Captures::default());
         captures.charge_to(&bank, 0);
         let s1 = captures.admit(&[invitation("s1", 1000, 1_000_000, 60)]).remove(0);
         offer(&captures, &s1, &records(0, &["12345", "67890"]), &["12345", "67890"]);
-        assert_eq!(bank.lent(), one.size(), "the session holds what it took");
+        assert_eq!(bank.lent(), 2 * one.size(), "the session holds what it took");
 
         let reports = captures.finished("w1");
         assert_eq!(rows(&reports[0].batches), 1, "the second had no room");
@@ -1111,17 +1141,35 @@ pub(crate) mod tests {
         assert_eq!(bank.lent(), 0, "a session gone holds nothing");
     }
 
+    /// A session takes room for each row twice: for the row, and for the copy of it a report makes. So a capture
+    /// that ran out of memory still has the room its report's copy needs.
+    #[test]
+    fn a_session_takes_room_for_its_reports_copy() {
+        let one = captured(&["12345"], Some(Vec::new()));
+        let bank = MemoryBank::new(2 * one.size());
+        let captures = Arc::new(Captures::default());
+        captures.charge_to(&bank, 0);
+        let s1 = captures.admit(&[invitation("s1", 1000, 1_000_000, 60)]).remove(0);
+        offer(&captures, &s1, &records(0, &["12345", "67890"]), &["12345", "67890"]);
+        assert_eq!(bank.lent(), 2 * one.size(), "the row and room for its copy");
+
+        let report = captures.finished("w1").remove(0);
+        assert_eq!(rows(&report.batches), 1, "the second had no room");
+        assert_eq!(report.finished, Some(CaptureEnd::Bytes));
+        assert_eq!(bank.lent(), 2 * one.size(), "the copy took no more");
+    }
+
     /// Within its reserve a capture takes rows whatever else the bank is doing: it does not end while a source's
     /// payload, growing past its own reserve, holds the bank's turn.
     #[test]
     fn a_session_takes_its_reserve_while_a_source_grows_a_payload() {
         let one = captured(&["12345"], Some(Vec::new()));
-        let bank = MemoryBank::new(2 * one.size() + 100);
+        let bank = MemoryBank::new(4 * one.size() + 100);
         let source = bank.open(0);
         let mut payload = source.grant();
         assert!(payload.try_grow(100).unwrap(), "the payload holds the bank's turn");
         let captures = Arc::new(Captures::default());
-        captures.charge_to(&bank, 2 * one.size());
+        captures.charge_to(&bank, 4 * one.size());
         let s1 = captures.admit(&[invitation("s1", 2, 1_000_000, 60)]).remove(0);
         offer(&captures, &s1, &records(0, &["12345", "67890"]), &["12345", "67890"]);
 

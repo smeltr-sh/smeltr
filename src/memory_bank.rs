@@ -240,6 +240,11 @@ impl MemoryGrant {
         self.of_reserve + self.borrowed
     }
 
+    /// The account this grant is taken from.
+    pub(crate) fn account(&self) -> &Arc<MemoryAccount> {
+        &self.account
+    }
+
     /// Takes `bytes` more, waiting until there is room.
     pub(crate) async fn grow(&mut self, bytes: usize) -> Result<(), TooLarge> {
         let bank = self.account.bank.clone();

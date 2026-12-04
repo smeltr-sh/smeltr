@@ -650,7 +650,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(10);
         let finished = loop {
             if let Some(report) = captures.finished("w1").pop() {
-                break report.finished;
+                break report.report.finished;
             }
             assert!(Instant::now() < deadline, "nothing arrived");
             if let Ok(mut sender) = std::net::TcpStream::connect(("127.0.0.1", port)) {
