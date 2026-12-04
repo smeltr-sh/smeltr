@@ -804,8 +804,11 @@ fn rows() -> u64 {
 /// cores, delivered in that time.
 const TIMED_SECS: f64 = 30.0;
 
-/// Records the first row of a case and an engine times, with no row before it to foretell its speed.
-const FIRST_ROWS: u64 = 1_000_000;
+/// Records the first run of a case and an engine times, with no run before it to foretell its speed: few enough that
+/// the slowest engine, Logstash's cloudtrail on two threads at 4,200 records a second, is timed for more than
+/// `SHORT_SECS` seconds. An engine faster than 5,000 records a second is timed for fewer, and runs again on its own
+/// speed.
+const FIRST_ROWS: u64 = 100_000;
 
 /// The records a run on `cores` times: `TIMED_SECS` of what the engine's last run of the case made, scaled to these
 /// cores. A run from S3 times at most `rows()`, all the bucket holds.
@@ -839,13 +842,16 @@ fn again(timed: &Timed, case: Case, rows: u64) -> Option<u64> {
 }
 
 /// The multiple of its `rows` of records that a run over `transport` adds to the brokers' logs, counting its output as
-/// `grows` times its records' bytes. A run from Kafka seeds `FINITE` times its rows in a topic of its own, unless it
-/// reads the corpus's shared topic, and delivers output for every record it reads. A run from elsewhere delivers
-/// output for its warm-up, as many records as its rows' speed gives in `WARM_SECS`, and for its rows.
-fn adds(transport: Transport, rows: u64, grows: f64) -> f64 {
+/// `grows` times its records' bytes, when the corpus's input topic holds `holds` records. A run from Kafka reads the
+/// last `FINITE` times its `rows` records of that topic, adding the records it lacks, and delivers output for every
+/// record it reads. A run from elsewhere delivers output for its warm-up, as many records as its rows' speed gives in
+/// `WARM_SECS`, and for its rows.
+fn adds(transport: Transport, rows: u64, holds: u64, grows: f64) -> f64 {
     let (seeded, taken) = match transport.from {
-        In::Kafka if rows == self::rows() => (0.0, FINITE as f64),
-        In::Kafka => (FINITE as f64, FINITE as f64),
+        In::Kafka => (
+            (FINITE * rows).saturating_sub(holds) as f64 / rows as f64,
+            FINITE as f64,
+        ),
         _ => (0.0, 1.0 + WARM_SECS as f64 / TIMED_SECS),
     };
     seeded + if transport.to == Out::Kafka { taken * grows } else { 0.0 }
@@ -1246,6 +1252,7 @@ impl Broker {
     fn fits(&self, run: &str, records: Records, rows: u64, adds: f64) {
         let log = "/var/lib/kafka/data";
         let shared = Corpus::Input(self::rows()).topic(records);
+        let holds = self.holds(&shared);
         let held: u64 = (self.containers.iter())
             .map(|c| {
                 c.number(&format!(
@@ -1253,7 +1260,7 @@ impl Broker {
                 ))
             })
             .sum();
-        let per_record = (held * 1024) as f64 / (FINITE * self::rows()) as f64;
+        let per_record = (held * 1024) as f64 / holds as f64;
         let need = (rows as f64 * per_record * adds) as u64;
         // Partitions spread evenly, so the busiest broker holds the partition count divided by the brokers, rounded up.
         let (parts, count) = (partitions() as u64, self.containers.len() as u64);
@@ -1276,17 +1283,17 @@ impl Broker {
             .block_on(admin.delete_topics(&[topic], &rdkafka::admin::AdminOptions::new()));
     }
 
-    /// Writes records `0..rows` of `records` to `topic`, on one thread for each hardware thread, since making the
-    /// records is most of the work. Each thread writes whole partitions, so a partition holds its records in the order
-    /// of their numbers.
-    fn seed(&self, topic: &str, rows: u64, records: Records) {
+    /// Writes the records of `records` numbered in `rows` to `topic`, on one thread for each hardware thread, since
+    /// making the records is most of the work. Record `i` goes to partition `i` modulo the partition count, and each
+    /// thread writes whole partitions, so a partition holds its records in the order of their numbers.
+    fn seed(&self, topic: &str, rows: std::ops::Range<u64>, records: Records) {
         use rdkafka::producer::{BaseProducer, BaseRecord, Producer};
         let partitions = partitions();
         let cpus = every_cpu();
         let writers = cpus.len().min(partitions as usize);
         std::thread::scope(|scope| {
             for writer in 0..writers {
-                let cpus = &cpus;
+                let (cpus, rows) = (&cpus, rows.clone());
                 scope.spawn(move || {
                     set_affinity(0, cpus);
                     let producer: BaseProducer = rdkafka::ClientConfig::new()
@@ -1299,7 +1306,7 @@ impl Broker {
                         .expect("a Kafka producer");
                     // Spread evenly, so no partition is left to drain alone at the end.
                     let partition_of = |i: u64| (i % partitions as u64) as i32;
-                    for i in (0..rows).filter(|&i| partition_of(i) as usize % writers == writer) {
+                    for i in rows.filter(|&i| partition_of(i) as usize % writers == writer) {
                         let line = (records.line)(i);
                         let mut record = BaseRecord::<(), String>::to(topic)
                             .payload(&line)
@@ -1323,6 +1330,39 @@ impl Broker {
         });
     }
 
+    /// Has `group` start at the last `rows` records of `topic`, which holds `records` from record 0, and returns the
+    /// number of the first of them. The records the topic lacks are added first. Each partition's offset is committed
+    /// for `group`, so an engine in `group` reads from there to the topic's end.
+    fn tail(&self, topic: &str, group: &str, rows: u64, records: Records) -> u64 {
+        use rdkafka::consumer::{CommitMode, Consumer};
+        let holds = self.holds(topic);
+        if holds < rows {
+            self.seed(topic, holds..rows, records);
+        }
+        let first = holds.max(rows) - rows;
+        let consumer: rdkafka::consumer::BaseConsumer = rdkafka::ClientConfig::new()
+            .set("bootstrap.servers", &self.brokers)
+            .set("group.id", group)
+            .set("enable.auto.commit", "false")
+            .create()
+            .expect("a Kafka consumer");
+        let parts = partitions() as u64;
+        let mut starts = rdkafka::TopicPartitionList::new();
+        for p in 0..parts {
+            // How many of the records before `first` partition `p` holds: `first` divided by `parts`, rounded down,
+            // plus one when `p` is below the remainder.
+            let offset = first / parts + u64::from(p < first % parts);
+            let offset = i64::try_from(offset).expect("a topic holds fewer than 2^63 records");
+            starts
+                .add_partition_offset(topic, p as i32, rdkafka::Offset::Offset(offset))
+                .expect("a partition of the topic");
+        }
+        consumer
+            .commit(&starts, CommitMode::Sync)
+            .unwrap_or_else(|e| panic!("{group}: its offsets in {topic} could not be committed: {e}"));
+        first
+    }
+
     fn consumer(&self) -> rdkafka::consumer::BaseConsumer {
         rdkafka::ClientConfig::new()
             .set("bootstrap.servers", &self.brokers)
@@ -1330,6 +1370,21 @@ impl Broker {
             .set("enable.auto.commit", "false")
             .create()
             .expect("a Kafka consumer")
+    }
+
+    /// The records in `topic`: the sum of every partition's end offset. Panics when an end cannot be read, since a
+    /// count short of what the topic holds would give new records numbers already used.
+    fn holds(&self, topic: &str) -> u64 {
+        use rdkafka::consumer::Consumer;
+        let consumer = self.consumer();
+        (0..partitions())
+            .map(|p| {
+                let (_, high) = consumer
+                    .fetch_watermarks(topic, p, Duration::from_secs(10))
+                    .unwrap_or_else(|e| panic!("{topic}: partition {p}'s end could not be read: {e}"));
+                u64::try_from(high).expect("an end offset is never negative")
+            })
+            .sum()
     }
 
     /// Records in `topic`, every partition's end added up.
@@ -2044,7 +2099,7 @@ impl Corpus {
     fn topic(self, records: Records) -> String {
         match self {
             Corpus::Check => format!("{CHECK_TOPIC}-{}", records.name),
-            Corpus::Input(rows) => format!("{INPUT_TOPIC}-{}-{rows}", records.name),
+            Corpus::Input(_) => format!("{INPUT_TOPIC}-{}", records.name),
         }
     }
 
@@ -2065,8 +2120,8 @@ struct Services {
 /// The topics every Kafka check reads, one for each corpus, seeded with its first `CHECK_ROWS` records.
 const CHECK_TOPIC: &str = "engine-speed-check";
 
-/// The topics timed Kafka runs read, one for each corpus and number of records timed, seeded with `FINITE` times those
-/// records: the one of `rows()` for the harness's ceiling, the others for one run each.
+/// The topics timed Kafka runs read, one for each corpus: seeded with `FINITE` times `rows()` records for the harness's
+/// ceiling, and grown to the most any run reads, each run reading its end (`Broker::tail`).
 const INPUT_TOPIC: &str = "engine-speed-input";
 
 /// How many rows' worth of records a finite input holds, the input topic or a stream of syslog lines: enough for the
@@ -2323,13 +2378,14 @@ fn time(
     rows: u64,
 ) -> Timed {
     let broker = services.broker.as_ref();
-    // A topic of its own for each run, gone with the run, unless the ceiling's holds the same records.
-    let _seeded = (transport.from == In::Kafka && rows != self::rows()).then(|| {
-        let (broker, topic) = (broker.expect("a broker"), Corpus::Input(rows).topic(w.records));
-        broker.create(&topic);
-        broker.seed(&topic, FINITE * rows, w.records);
-        Seeded(broker, topic)
-    });
+    // Every run from Kafka reads the end of the corpus's one input topic, which grows to the most any run reads, so
+    // records are seeded once rather than for each run.
+    let first = match transport.from {
+        In::Kafka => {
+            (broker.expect("a broker")).tail(&Corpus::Input(rows).topic(w.records), run, FINITE * rows, w.records)
+        }
+        _ => 0,
+    };
     // Under HTTP the sender cycles through its bodies; under Kafka the engine reads the seeded topic.
     let kept_of = |from: u64, n: u64| kept(w, from, n);
     let keeps = |n: u64| kept_of(0, n) as f64 / n as f64;
@@ -2339,7 +2395,7 @@ fn time(
     // A stream of lines, like a topic, is as long as a topic is seeded.
     let (kept, most) = match ends.take {
         Take::Listen { from: In::Syslog, .. } | Take::Kafka { .. } | Take::Queue { .. } => {
-            let kept = kept_of(0, FINITE * rows);
+            let kept = kept_of(first, FINITE * rows);
             (kept as f64 / (FINITE * rows) as f64, kept)
         }
         Take::Listen { .. } => (keeps(bodies_count() * per_request()), u64::MAX),
@@ -2437,15 +2493,6 @@ fn time(
     timed
 }
 
-/// A topic seeded for one row, deleted when the row ends.
-struct Seeded<'a>(&'a Broker, String);
-
-impl Drop for Seeded<'_> {
-    fn drop(&mut self) {
-        self.0.delete(&self.1);
-    }
-}
-
 /// One row: which pipeline, over which transport.
 type Case<'a> = (&'a Workload, Transport);
 
@@ -2524,7 +2571,7 @@ fn speed() {
             for (corpus, rows) in [(Corpus::Check, CHECK_ROWS), (Corpus::Input(rows()), FINITE * rows())] {
                 let topic = corpus.topic(w.records);
                 broker.create(&topic);
-                broker.seed(&topic, rows, w.records);
+                broker.seed(&topic, 0..rows, w.records);
             }
         }
         broker
@@ -2641,13 +2688,23 @@ fn speed() {
                     if refused.iter().any(|r| same(r.0, (w, t)) && r.1 == e) {
                         continue;
                     }
-                    let run = format!("es-{}-{}-{}-{n}c-{round}-{id}", w.name, t.label(), e.label());
+                    let named = format!("es-{}-{}-{}-{n}c-{round}-{id}", w.name, t.label(), e.label());
                     let mut rows = rows_for(&timed, (w, t), e, n);
+                    let mut tries = 0;
                     let result = loop {
+                        // Each run has a group of its own, a rerun included: the last run's engine was stopped
+                        // without leaving its group, and Kafka refuses a commit to a group that still has members.
+                        let run = if tries == 0 {
+                            named.clone()
+                        } else {
+                            format!("{named}-{tries}")
+                        };
+                        tries += 1;
                         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             if let (Some(broker), true) = (&services.broker, t.kafka()) {
                                 let grown = grows.iter().find(|g| same(g.0, (w, t))).map_or(1.0, |g| g.1);
-                                broker.fits(&run, w.records, rows, adds(t, rows, grown));
+                                let holds = broker.holds(&Corpus::Input(rows).topic(w.records));
+                                broker.fits(&run, w.records, rows, adds(t, rows, holds, grown));
                             }
                             time(e, (w, t), &run, &on(n), &rest, &services, rows)
                         }))
@@ -3712,18 +3769,26 @@ mod tests {
         assert_eq!(again(&ran(fast, 2.0), s3, rows()), None);
     }
 
-    /// A run from Kafka adds its seeded topic, unless it reads the shared one, and output for every record it reads; a
-    /// run from elsewhere adds output for its warm-up and its rows; a run to elsewhere adds no output.
+    /// A run from Kafka adds the records the input topic lacks of those it reads, and output for every record it reads;
+    /// a run from elsewhere adds output for its warm-up and its rows; a run to elsewhere adds no output.
     #[test]
     fn a_run_adds_its_seeded_input_and_its_kafka_output_to_the_brokers() {
         let over = |from, to| Transport { from, to };
         let (few, finite, warmed) = (1_000, FINITE as f64, 1.0 + WARM_SECS as f64 / TIMED_SECS);
-        assert_eq!(adds(over(In::Kafka, Out::Kafka), few, 0.5), finite + finite * 0.5);
-        assert_eq!(adds(over(In::Kafka, Out::Kafka), rows(), 0.5), finite * 0.5);
-        assert_eq!(adds(over(In::Kafka, Out::Http), few, 0.5), finite);
-        assert_eq!(adds(over(In::Kafka, Out::Http), rows(), 0.5), 0.0);
-        assert_eq!(adds(over(In::Http, Out::Kafka), few, 0.5), warmed * 0.5);
-        assert_eq!(adds(over(In::Http, Out::Http), few, 0.5), 0.0);
+        let (empty, half, full) = (0, FINITE * few / 2, FINITE * few);
+        assert_eq!(
+            adds(over(In::Kafka, Out::Kafka), few, empty, 0.5),
+            finite + finite * 0.5
+        );
+        assert_eq!(
+            adds(over(In::Kafka, Out::Kafka), few, half, 0.5),
+            finite / 2.0 + finite * 0.5
+        );
+        assert_eq!(adds(over(In::Kafka, Out::Kafka), few, full, 0.5), finite * 0.5);
+        assert_eq!(adds(over(In::Kafka, Out::Http), few, empty, 0.5), finite);
+        assert_eq!(adds(over(In::Kafka, Out::Http), few, full, 0.5), 0.0);
+        assert_eq!(adds(over(In::Http, Out::Kafka), few, empty, 0.5), warmed * 0.5);
+        assert_eq!(adds(over(In::Http, Out::Http), few, empty, 0.5), 0.0);
     }
 
     /// A host's cores are groups of hyperthreads, as each CPU's siblings list names them, and only CPUs that are online
@@ -3818,7 +3883,7 @@ mod tests {
         let broker = Broker::start(&format!("es-test-fits-{}", std::process::id()), &cpus);
         let shared = Corpus::Input(rows()).topic(records);
         broker.create(&shared);
-        broker.seed(&shared, FINITE * rows(), records);
+        broker.seed(&shared, 0..FINITE * rows(), records);
         broker.fits("es-test-fits-small", records, 1_000, 3.0);
         let overflow = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             broker.fits("es-test-fits-huge", records, u64::MAX / 4, 3.0)
@@ -3845,7 +3910,7 @@ mod tests {
         let broker = Broker::start(&format!("es-test-seed-{}", std::process::id()), &cpus);
         let topic = "es-test-seed-order";
         broker.create(topic);
-        broker.seed(topic, ROWS, records);
+        broker.seed(topic, 0..ROWS, records);
         let consumer = broker.consumer();
         let mut assignment = rdkafka::TopicPartitionList::new();
         for p in 0..partitions() {
@@ -3868,6 +3933,59 @@ mod tests {
             let want: Vec<u64> = (0..ROWS).filter(|i| i % partitions() as u64 == p as u64).collect();
             assert_eq!(got, &want, "partition {p}");
         }
+    }
+
+    /// A group started at the tail of a topic reads exactly its last records to the end, and a tail longer than the
+    /// topic adds the records it lacks first.
+    #[test]
+    fn a_group_started_at_a_tail_reads_the_last_records_of_the_topic() {
+        use rdkafka::Message;
+        use rdkafka::consumer::Consumer;
+        let records = Records {
+            name: "tail",
+            line: |i| i.to_string(),
+            json: false,
+        };
+        let cpus: Vec<usize> = cores_by_cpu().concat();
+        let broker = Broker::start(&format!("es-test-tail-{}", std::process::id()), &cpus);
+        let topic = "es-test-tail";
+        broker.create(topic);
+        broker.seed(topic, 0..1_000, records);
+        let read = |group: &str| {
+            let consumer: rdkafka::consumer::BaseConsumer = rdkafka::ClientConfig::new()
+                .set("bootstrap.servers", &broker.brokers)
+                .set("group.id", group)
+                .set("enable.auto.commit", "false")
+                .set("enable.partition.eof", "true")
+                .create()
+                .unwrap();
+            consumer.subscribe(&[topic]).unwrap();
+            let (mut got, mut ended) = (Vec::new(), std::collections::HashSet::new());
+            crate::harness::wait_until("every partition read to its end", Duration::from_secs(60), || {
+                while let Some(m) = consumer.poll(Duration::from_millis(100)) {
+                    match m {
+                        Ok(m) => got.push(
+                            std::str::from_utf8(m.payload().unwrap())
+                                .unwrap()
+                                .parse::<u64>()
+                                .unwrap(),
+                        ),
+                        Err(rdkafka::error::KafkaError::PartitionEOF(p)) => {
+                            ended.insert(p);
+                        }
+                        Err(e) => panic!("{e}"),
+                    }
+                }
+                ended.len() == partitions() as usize
+            });
+            got.sort_unstable();
+            got
+        };
+        assert_eq!(broker.tail(topic, "es-test-tail-short", 300, records), 700);
+        assert_eq!(read("es-test-tail-short"), (700..1_000).collect::<Vec<_>>());
+        assert_eq!(broker.tail(topic, "es-test-tail-long", 1_500, records), 0);
+        assert_eq!(broker.holds(topic), 1_500);
+        assert_eq!(read("es-test-tail-long"), (0..1_500).collect::<Vec<_>>());
     }
 
     /// A null field or an empty object reads as an absent one, at any depth; a null in an array stays, since it holds
