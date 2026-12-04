@@ -769,7 +769,10 @@ mod tests {
             .put_settings(&[(MARKS_KEY, "not json".into())], None)
             .unwrap();
         let refused = put_preset(State(state.clone()), None, path(), pick()).await;
-        assert!(refused.why_failed().unwrap().contains("the change was not made"), "{refused:?}");
+        assert!(
+            refused.why_failed().unwrap().contains("the change was not made"),
+            "{refused:?}"
+        );
         assert_eq!(state.store.setting(MARKS_KEY).unwrap().as_deref(), Some("not json"));
 
         state.store.put_settings(&[(MARKS_KEY, "{}".into())], None).unwrap();
