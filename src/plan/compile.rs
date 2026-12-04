@@ -5241,6 +5241,24 @@ mod tests {
         }
     }
 
+    /// A slot is offered for reuse only after its last reader has run, and a slot that dies is offered.
+    #[test]
+    fn a_dead_slot_is_offered_after_its_last_read() {
+        let body: String = (0..50)
+            .map(|i| format!("let t{i} = parseInt(_raw) + {i}; x{i} = t{i} * 2; "))
+            .collect();
+        let plan = compile(&code_pipeline(&body), &SourceMeta::KAFKA).unwrap();
+        let mut offered = 0;
+        for (i, instr) in plan.instrs.iter().enumerate() {
+            let Some(dead) = instr.reuse else { continue };
+            offered += 1;
+            for later in &plan.instrs[i..] {
+                later.reads(&mut |s| assert_ne!(s, dead, "instruction {i} reuses a slot read later"));
+            }
+        }
+        assert!(offered > 0, "no slot was offered");
+    }
+
     /// A local named as a field hides it from the code after it.
     #[test]
     fn a_local_hiding_a_field_is_a_warning() {
