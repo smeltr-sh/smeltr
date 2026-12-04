@@ -1281,6 +1281,15 @@ impl<'s> Parser<'s> {
         }
     }
 
+    /// A type that stands `keys` levels deeper than where it is written, as a field's type stands under each key of
+    /// its path after the first.
+    fn type_under(&mut self, keys: usize) -> Result<DataType, ParseError> {
+        match keys {
+            0 => self.type_expr(),
+            _ => self.deeper(|p| p.type_under(keys - 1)),
+        }
+    }
+
     /// A type exception: one of the engine's types by name, `array<T>`, or `{name: T}`, open where it ends in `...`.
     fn type_expr(&mut self) -> Result<DataType, ParseError> {
         self.depth += 1;
@@ -1348,7 +1357,7 @@ impl<'s> Parser<'s> {
                         token: Token::Ident(n),
                         span,
                     } if span.slice(p.src) == n && n.split('.').all(tree::is_plain) => {
-                        (span, n.split('.').map(String::from).collect())
+                        (span, tree::segments(&n).map(|key| key.into_owned()).collect())
                     }
                     Spanned {
                         token: Token::Str(n),
@@ -1364,7 +1373,7 @@ impl<'s> Parser<'s> {
                     }
                 };
                 p.expect_punct(Punct::Colon, "`:` after the field name")?;
-                let ty = p.type_expr()?;
+                let ty = p.type_under(path.len() - 1)?;
                 entries.push((span, path, ty));
                 Ok(())
             })?;
@@ -3063,6 +3072,23 @@ mod tests {
             let e = parse_block(src).unwrap_err();
             assert_eq!(e.message, message, "{src}");
         }
+        // A path splits into keys as a name does: past the nesting bound, the rest is one key. Each key after the first
+        // nests the field's type one level deeper, so paths written inside one another count toward the bound together.
+        let path = |keys: usize| vec!["a"; keys].join(".");
+        let mut ty = open(&format!("x: {{{}: i64}};", path(20_000)));
+        let mut keys = Vec::new();
+        while let DataType::Struct(fields, _) = ty {
+            let [(key, inner)] = <[_; 1]>::try_from(fields).expect("one field");
+            keys.push(key);
+            ty = inner;
+        }
+        assert_eq!(keys.len(), crate::format::json::MAX_NESTING);
+        assert_eq!(keys.last(), Some(&path(20_000 - keys.len() + 1)));
+        let sixty = path(60);
+        assert!(parse_block(&format!("x: {{{sixty}: {{{sixty}: i64}}}};")).is_ok());
+        let err =
+            parse_block(&format!("x: {{{sixty}: {{{sixty}: {{{sixty}: i64}}}}}};")).expect_err("paths past the bound");
+        assert!(err.message.contains("nests more than"), "{:?}", err.message);
         // A `>` the lexer glued to the next token still closes a type argument.
         let nested = |depth: usize| {
             let mut t = DataType::I64;
