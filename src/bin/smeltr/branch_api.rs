@@ -487,10 +487,10 @@ pub async fn create_branch(
     Json(req): Json<CreateBranchRequest>,
 ) -> Envelope<BranchMutation> {
     let name = req.name.clone();
-    let created = blocking(move || git::create_branch(&leader_data_dir(), &req.name).map_err(Refusal::from)).await;
-    if created.is_ok() {
-        accounts::record_async(state.store.clone(), &actor, "branch-create", &name, "ok").await;
-    }
+    let created = accounts::audited(state.store.clone(), &actor, "branch-create", &name, move || {
+        git::create_branch(&leader_data_dir(), &req.name).map_err(Refusal::from)
+    })
+    .await;
     created.map_or_else(Envelope::refused, |head| BranchMutation::done(Some(head)))
 }
 
@@ -505,15 +505,12 @@ pub async fn delete_branch(
     AxPath(name): AxPath<String>,
 ) -> Response {
     let deleted = name.clone();
-    let done = blocking(move || {
+    let done = accounts::audited(state.store.clone(), &actor, "branch-delete", &name, move || {
         refused_to_change(&access, &leader_data_dir(), &deleted, Level::Editor)?;
         git::delete_branch(&leader_data_dir(), &deleted, None)?;
         Ok(BranchMutation::done(None))
     })
     .await;
-    if done.is_ok() {
-        accounts::record_async(state.store.clone(), &actor, "branch-delete", &name, "ok").await;
-    }
     answered(done)
 }
 
@@ -1188,6 +1185,43 @@ pub async fn commit_diff(Extension(access): Extension<Access>, Query(q): Query<R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A request dropped while its branch changes still leaves the change's security event: the event is said in the
+    /// job that makes the change, which runs on whether or not anyone waits for it.
+    #[tokio::test]
+    async fn a_change_whose_request_was_dropped_is_still_audited() {
+        const DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+        smeltr::logs::start();
+        let tap = smeltr::logs::tap();
+        let key = std::env::temp_dir().join(format!("smeltr-branch-api-dropped-{}.key", std::process::id()));
+        let store = std::sync::Arc::new(smeltr::leader::store::Store::open(Path::new(":memory:"), &key).unwrap());
+        let (started, running) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let request = tokio::spawn(async move {
+            let change = move || {
+                started.send(()).unwrap();
+                released.recv().unwrap();
+                Ok::<_, Refusal>(())
+            };
+            accounts::audited(store, &Actor::system(), "branch-delete", "dropped", change).await
+        });
+        let started = tokio::task::spawn_blocking(move || running.recv_timeout(DEADLINE));
+        started.await.unwrap().unwrap();
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        release.send(()).unwrap();
+
+        let deadline = std::time::Instant::now() + DEADLINE;
+        let mut heard = Vec::new();
+        while !heard
+            .iter()
+            .any(|(_, action, subject)| action == "branch-delete" && subject == "dropped")
+        {
+            assert!(std::time::Instant::now() < deadline, "no security event: {heard:?}");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            heard.extend(crate::accounts_fuzz::recorded(&tap));
+        }
+    }
 
     /// The status a stopped mutation answers with.
     fn status_of<T>(stopped: Result<T, Refusal>) -> StatusCode {

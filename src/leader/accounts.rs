@@ -463,6 +463,28 @@ pub async fn record_async(store: std::sync::Arc<Store>, actor: &Actor, action: &
     .await;
 }
 
+/// Runs `f` on the blocking pool and, once it succeeds, says its security event in the same job, so a request dropped
+/// while `f` runs still says who did what `f` did.
+pub async fn audited<T, E>(
+    store: std::sync::Arc<Store>,
+    actor: &Actor,
+    action: &str,
+    target: &str,
+    f: impl FnOnce() -> Result<T, E> + Send + 'static,
+) -> Result<T, E>
+where
+    T: Send + 'static,
+    E: From<super::Panicked> + Send + 'static,
+{
+    let event = event_for(actor, action, target, "ok");
+    super::blocking(move || {
+        let done = f()?;
+        store.record_security_event(&event);
+        Ok(done)
+    })
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
