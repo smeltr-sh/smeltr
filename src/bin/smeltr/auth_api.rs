@@ -202,7 +202,7 @@ pub async fn login(
     // it, and trusting one unconditionally would let an attacker spend somebody else's bucket -- or, worse, a
     // fresh one per guess. Behind a proxy the peer is the proxy, so there the address bucket is not counted.
     let address = peer.ip().to_string();
-    let per_address = (!auth.origin.proxied).then_some(address.as_str());
+    let per_address = (!auth.origin.proxied).then_some(peer.ip());
     let canonical = accounts::canonical_username(&request.username).unwrap_or_else(|| request.username.clone());
     if let Err(wait) = auth.throttle.allow(&canonical, per_address, Instant::now()) {
         return too_many(wait, "too many sign-in attempts");

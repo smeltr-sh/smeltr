@@ -15,6 +15,7 @@
 
 use crate::sync::Mutex;
 use std::hash::{BuildHasher, RandomState};
+use std::net::{IpAddr, Ipv6Addr};
 use std::time::{Duration, Instant};
 
 /// The window both buckets count over.
@@ -24,7 +25,8 @@ const WINDOW: Duration = Duration::from_secs(60);
 /// few to work through anything.
 const PER_USERNAME: u32 = 5;
 
-/// Attempts per minute from one address. Higher, because an office behind one NAT address is several people.
+/// Attempts per minute from one client: an IPv4 address, or an IPv6 /64. Higher, because an office behind one NAT
+/// address is several people.
 const PER_ADDRESS: u32 = 30;
 
 /// Current-password checks per minute by one already-signed-in account: a password change names the password it
@@ -110,6 +112,18 @@ fn ms(d: Duration) -> u64 {
     d.as_millis() as u64
 }
 
+/// The key `ip` is counted under: an IPv6 address by its /64, because a subscriber is usually given at least a
+/// /64 and would otherwise have a fresh allowance at each of its addresses.
+///
+/// An IPv4 client on a dual-stack socket arrives as an IPv4-mapped IPv6 address. It is counted by its IPv4
+/// address, because every mapped address has the same /64.
+fn client(ip: IpAddr) -> String {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => Ipv6Addr::from_bits(v6.to_bits() & (u128::MAX << 64)).to_string(),
+        v4 => v4.to_string(),
+    }
+}
+
 /// Every bucket password verification is bounded by.
 pub struct LoginThrottle {
     username: Bucket,
@@ -142,7 +156,9 @@ impl LoginThrottle {
     /// browser shares the proxy's address, so an address bucket there is one bucket for everyone, which a
     /// stranger fills with thirty bad guesses a minute to lock every operator out of signing in. Without it,
     /// each account is still bounded by its own name.
-    pub fn allow(&self, username: &str, address: Option<&str>, now: Instant) -> Result<(), Duration> {
+    pub fn allow(&self, username: &str, address: Option<IpAddr>, now: Instant) -> Result<(), Duration> {
+        let address = address.map(client);
+        let address = address.as_deref();
         let by_address = address.is_none_or(|address| self.address.allow(address, now));
         if by_address && self.username.allow(username, now) {
             return Ok(());
@@ -177,6 +193,10 @@ mod tests {
     const FLOOD: usize = 300_000;
 
     const MOMENT: Duration = Duration::from_millis(1);
+
+    fn ip(text: &str) -> IpAddr {
+        text.parse().unwrap()
+    }
 
     fn flood(b: &Bucket, now: Instant) {
         for i in 0..FLOOD {
@@ -303,9 +323,9 @@ mod tests {
         let t = LoginThrottle::default();
         let now = Instant::now();
         for _ in 0..PER_USERNAME {
-            t.allow("alice", Some("10.0.0.1"), now).unwrap();
+            t.allow("alice", Some(ip("10.0.0.1")), now).unwrap();
         }
-        let wait = t.allow("alice", Some("10.0.0.1"), now).unwrap_err();
+        let wait = t.allow("alice", Some(ip("10.0.0.1")), now).unwrap_err();
         assert!(wait > Duration::ZERO && wait <= WINDOW / PER_USERNAME, "{wait:?}");
     }
 
@@ -316,10 +336,10 @@ mod tests {
         let t = LoginThrottle::default();
         let now = Instant::now();
         for i in 0..PER_ADDRESS {
-            t.allow(&format!("user-{i}"), Some("10.0.0.1"), now)
+            t.allow(&format!("user-{i}"), Some(ip("10.0.0.1")), now)
                 .unwrap_or_else(|_| panic!("attempt {i} should be allowed"));
         }
-        assert!(t.allow("user-fresh", Some("10.0.0.1"), now).is_err());
+        assert!(t.allow("user-fresh", Some(ip("10.0.0.1")), now).is_err());
     }
 
     /// An attempt its address refused never reached the username bucket, so it spends nobody's allowance there.
@@ -328,13 +348,13 @@ mod tests {
         let t = LoginThrottle::default();
         let now = Instant::now();
         for i in 0..PER_ADDRESS {
-            let _ = t.allow(&format!("user-{i}"), Some("10.0.0.1"), now);
+            let _ = t.allow(&format!("user-{i}"), Some(ip("10.0.0.1")), now);
         }
         for _ in 0..PER_USERNAME * 2 {
-            assert!(t.allow("alice", Some("10.0.0.1"), now).is_err());
+            assert!(t.allow("alice", Some(ip("10.0.0.1")), now).is_err());
         }
         for i in 0..PER_USERNAME {
-            assert!(t.allow("alice", Some("10.0.0.2"), now).is_ok(), "attempt {i}");
+            assert!(t.allow("alice", Some(ip("10.0.0.2")), now).is_ok(), "attempt {i}");
         }
     }
 
@@ -342,13 +362,13 @@ mod tests {
     /// administrator signing in from elsewhere.
     #[test]
     fn a_flood_of_invented_usernames_does_not_lock_out_admin() {
-        for address in [Some("10.0.0.1"), None] {
+        for address in [Some(ip("10.0.0.1")), None] {
             let t = LoginThrottle::default();
             let now = Instant::now();
             for i in 0..FLOOD {
                 let _ = t.allow(&format!("invented-{i}"), address, now);
             }
-            let admin_from = address.map(|_| "10.0.0.2");
+            let admin_from = address.map(|_| ip("10.0.0.2"));
             assert!(
                 t.allow("admin", admin_from, now).is_ok(),
                 "admin locked out, flood from {address:?}"
@@ -366,7 +386,7 @@ mod tests {
                 .unwrap_or_else(|_| panic!("check {i} should be allowed"));
         }
         assert!(
-            t.allow("admin", Some("10.0.0.1"), now).is_ok(),
+            t.allow("admin", Some(ip("10.0.0.1")), now).is_ok(),
             "signing in was throttled"
         );
     }
@@ -392,9 +412,9 @@ mod tests {
         let t = LoginThrottle::default();
         let now = Instant::now();
         for i in 0..PER_ADDRESS {
-            let _ = t.allow(&format!("user-{i}"), Some("10.0.0.1"), now);
+            let _ = t.allow(&format!("user-{i}"), Some(ip("10.0.0.1")), now);
         }
-        assert!(t.allow("alice", Some("10.0.0.2"), now).is_ok());
+        assert!(t.allow("alice", Some(ip("10.0.0.2")), now).is_ok());
     }
 
     /// Behind a proxy every attempt shares the proxy's address, so the address bucket is not counted there:
@@ -410,5 +430,41 @@ mod tests {
             t.allow("alice", None, now).unwrap();
         }
         assert!(t.allow("alice", None, now).is_err());
+    }
+
+    /// One IPv6 subscriber holds a /64, so another address in it buys no fresh allowance, while the next /64 has
+    /// its own.
+    #[test]
+    fn an_ipv6_client_is_counted_by_its_64() {
+        let t = LoginThrottle::default();
+        let now = Instant::now();
+        for i in 0..PER_ADDRESS {
+            t.allow(&format!("user-{i}"), Some(ip(&format!("2001:db8:0:1::{i:x}"))), now)
+                .unwrap_or_else(|_| panic!("attempt {i} should be allowed"));
+        }
+        assert!(t.allow("user-fresh", Some(ip("2001:db8:0:1:ffff::1")), now).is_err());
+        assert!(
+            t.allow("user-fresh", Some(ip("2001:db8:0:2::1")), now).is_ok(),
+            "the next /64 was counted with it"
+        );
+    }
+
+    /// An IPv4 client on a dual-stack socket is counted by its IPv4 address, mapped or not: it shares an allowance
+    /// with its plain form, and not with other mapped clients.
+    #[test]
+    fn an_ipv4_mapped_client_is_counted_by_its_ipv4_address() {
+        let t = LoginThrottle::default();
+        let now = Instant::now();
+        for i in 0..PER_ADDRESS {
+            let _ = t.allow(&format!("user-{i}"), Some(ip("::ffff:10.0.0.1")), now);
+        }
+        assert!(
+            t.allow("user-fresh", Some(ip("10.0.0.1")), now).is_err(),
+            "the mapped and plain forms of 10.0.0.1 were counted apart"
+        );
+        assert!(
+            t.allow("user-fresh", Some(ip("::ffff:10.0.0.2")), now).is_ok(),
+            "10.0.0.2 was counted with 10.0.0.1"
+        );
     }
 }
