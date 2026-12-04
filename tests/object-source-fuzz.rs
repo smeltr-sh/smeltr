@@ -2107,12 +2107,13 @@ struct Made {
 fn live_fuzz(
     kind: Kind,
     address: &str,
-    mut make: impl FnMut(&mut Rng, &mut Map<String, Value>) -> Result<Made, String>,
+    make: impl Fn(&mut Rng, &mut Map<String, Value>) -> Result<Made, String> + Sync,
 ) {
     crate::certs::install_provider();
     let runtime = smeltr::io::objects::runtime().unwrap();
     let mut cov = Coverage::new(live_options(kind));
-    fuzz::run(0..LIVE_SEEDS, |seed| {
+    // Each seed makes its own buckets and queue, and waits on the emulator rather than computing.
+    let reached = fuzz::run_parallel(0..LIVE_SEEDS, |seed| {
         let mut reached = Reached::default();
         let mut rng = Rng::seeded(seed);
         let mut draw = draw(&mut rng, &mut reached, Target::Live(address), Some(kind));
@@ -2143,9 +2144,11 @@ fn live_fuzz(
             None => read_listing(&mut rng, &mut reached, c, backend, open),
         }
         .map_err(|e| format!("{e}\n{json}"))?;
-        reached.credit(&mut cov);
-        Ok(())
+        Ok(reached)
     });
+    for r in reached {
+        r.credit(&mut cov);
+    }
     cov.assert_complete();
 }
 
