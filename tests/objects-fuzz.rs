@@ -41,7 +41,7 @@ use crate::store_access::{
 };
 
 const SEEDS: u64 = 1000;
-const LIVE_SEEDS: u64 = 100;
+const LIVE_SEEDS: u64 = 200;
 
 const KIB: u64 = 1024;
 const MIB: u64 = 1024 * KIB;
