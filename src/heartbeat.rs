@@ -1536,10 +1536,6 @@ impl From<CaptureBatch> for WireBatch {
     }
 }
 
-/// What one value costs once it is copied onto a row, beyond its text: a constant that is empty still takes a value's
-/// room on every row.
-const EXPANDED_VALUE_COST: usize = 16;
-
 impl TryFrom<WireBatch> for CaptureBatch {
     type Error = String;
 
@@ -1567,7 +1563,7 @@ impl WireBatch {
             .columns
             .iter()
             .filter_map(|c| c.value.as_ref())
-            .map(|v| CapturedRow::value_size(v) + EXPANDED_VALUE_COST)
+            .map(CapturedRow::value_size)
             .sum();
         if constants.saturating_mul(w.rows.len()) > ceiling {
             let limit = match ceiling >> 30 {
@@ -2671,6 +2667,17 @@ mod tests {
         assert!(
             serde_json::from_value::<CaptureBatch>(empties).is_err(),
             "empty constants still cost a value each"
+        );
+
+        // Constants that fill the ceiling on every row, as a worker counts them, are what it may send.
+        let fits = "x".repeat(64 * 1024 * 1024 / 1000 - std::mem::size_of::<serde_json::Value>());
+        let wire = serde_json::json!({
+            "columns": [{"name": "_raw", "type": "str", "value": fits}],
+            "rows": vec![serde_json::json!({"values": []}); 1000],
+        });
+        assert!(
+            serde_json::from_value::<CaptureBatch>(wire).is_ok(),
+            "a batch a worker may send is read"
         );
     }
 
