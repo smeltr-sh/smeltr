@@ -584,9 +584,7 @@ const WORKLOADS: &[Workload] = &[
         },
         normal: alike,
         forwards: false,
-        // Over Kafka only: a request of the sender's 2,000 deliveries is past the 10 MiB smeltr's HTTP receiver takes
-        // by default.
-        over: |t| t.shared() && t.kafka(),
+        over: Transport::shared,
     },
     Workload {
         name: "fortigate",
