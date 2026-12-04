@@ -59,9 +59,10 @@ its name, and its transports and settings in `tests/engines/mod.rs`.
   engine's HTTP listener. Every engine answers a request once it holds its records, before it delivers them: Logstash
   and NiFi cannot answer later, and smeltr and Vector answer on receipt unless told otherwise. A busy answer is
   retried after the time it names, or after a wait that doubles up to a second. Each engine posts what it makes to the
-  harness's sink, which runs a thread for each of the harness's hyperthreads.
+  harness's sink, which runs a thread for each of the harness's hyperthreads. Every request is gzipped, at its sender's
+  default level: gzip is the one encoding every engine both takes and sends over HTTP.
 - **Kafka** is the pull case. One Apache Kafka 4.4.0 broker, or a cluster of the number `ENGINE_BROKERS` names, serves
-  every run, on the harness's cores, with its log on tmpfs so the disk sets no limit, and its socket buffers sized by the OS so Kafka's 100 KiB default sets none either. Before the first run the harness writes three runs' worth of records, spread evenly,
+  every run, on the harness's cores, with its log on tmpfs so the disk sets no limit, and its socket buffers sized by the OS so Kafka's 100 KiB default sets none either. Before the first run the harness writes two runs' worth of records, spread evenly,
   to an input topic with a partition for each hyperthread the engine may have, and at least 16. Each run consumes it
   from the start under a group of its own and produces to a topic of its own, which the harness counts by its offsets.
   Each engine uses its own Kafka client, with a consumer thread for each hyperthread where it has them, the producer
@@ -147,8 +148,8 @@ keeps. More is a duplicate and less is a loss, and either fails the run.
   engines have compiled their hot paths. Under Kafka, the clock starts sooner for an engine fast enough that waiting
   the full 20 seconds would leave too few records in the input topic to time. A run times as many records as the same
   engine's last run of the same pipeline and transport delivered in 30 seconds, scaled to this run's cores. The first
-  such run times 1,000,000 records. No run times more than `ENGINE_ROWS` (2,000,000), which bounds what the Kafka
-  brokers hold, and a run whose count would pass half of `ENGINE_ROWS` times `ENGINE_ROWS`.
+  such run times 1,000,000 records. Under Kafka, each run reads a topic seeded for it alone.
+  From S3, no run times more than `ENGINE_ROWS` (2,000,000), all the bucket holds.
 - **Order.** Each of `ENGINE_ROUNDS` rounds, three by default, does every run. Each round starts with a different engine
   and runs the core counts in the reverse of the order the round before used, so a host that slows as it warms costs
   every engine alike.

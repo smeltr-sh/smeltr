@@ -2514,12 +2514,7 @@ mod tests {
                 Some(LOG_ANALYTICS_MAX_REQUEST_BYTES as u64),
                 Request::DEFAULT as u64,
             ),
-            (
-                "receiverRequestBytes",
-                Receiver::MIN,
-                Some(Receiver::MAX),
-                Receiver::DEFAULT,
-            ),
+            ("receiverRequestBytes", Receiver::MIN, None, Receiver::DEFAULT),
             (
                 "maxObjectBytes",
                 Object::MIN as u64,

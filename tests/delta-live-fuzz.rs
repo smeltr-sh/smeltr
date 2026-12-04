@@ -647,16 +647,18 @@ fn run(s3: &str, seed: u64, case: &Case) -> Seen {
     let metrics = smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "live");
     let records = smeltr::io::settings::Records::from([(smeltr::io::RecordOf::Route(0), record)]);
     let build = || {
-        smeltr::io::build_destination(
-            &smeltr::io::settings::DestinationConfig {
-                buffer_bytes: case.buffer_bytes,
-                ..crate::harness::destination(DestinationKind::Delta(config.clone()))
-            },
-            metrics.clone(),
-            &secrets,
-            Some(&records),
-        )
-        .expect("built")
+        let build = |buffer_bytes| {
+            smeltr::io::build_destination(
+                &smeltr::io::settings::DestinationConfig {
+                    buffer_bytes,
+                    ..crate::harness::destination(DestinationKind::Delta(config.clone()))
+                },
+                metrics.clone(),
+                &secrets,
+                Some(&records),
+            )
+        };
+        crate::harness::destination::built_to_fit(build, case.buffer_bytes).expect("built")
     };
     let writers: Vec<Vec<(u64, Vec<OwnedRecord>, Then)>> = (case.writers.iter())
         .map(|batches| {

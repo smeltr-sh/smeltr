@@ -1167,14 +1167,12 @@
     >
       {#snippet help()}
         {#if source.type === 's2sReceiver'}
-          The largest frame it reads, and the most one record holds, at most
-          {exactBytes(LIMITS.receiverRequestBytes.max)}.
+          The largest frame it reads, and the most one record holds.
         {:else if source.type === 'socketReceiver'}
-          The largest message it keeps, at most {exactBytes(LIMITS.receiverRequestBytes.max)}. A
-          larger one is cut to this size.
+          The largest message it keeps. A larger one is cut to this size.
         {:else}
-          The largest request body it reads, at most {exactBytes(LIMITS.receiverRequestBytes.max)}.
-          A larger one is refused, and a body sent as gzip is held to it as it inflates.
+          The largest request body it reads. A larger one is refused, and a body sent as gzip is
+          held to it as it inflates.
         {/if}
       {/snippet}
       <BytesInput

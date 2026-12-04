@@ -66,8 +66,8 @@ use crate::plan::fields::Signal;
 /// What a balancer's health check or a Kubernetes readiness probe asks.
 pub(crate) const HEALTH_PATH: &str = "/health";
 
-/// What a receiver holds that its reader has not taken. One request may be as large as this
-/// (`MaxRequestBytes::MAX`), so a receiver with room takes any request it may be sent.
+/// The most a receiver keeps for one request of its own: its reserve's bound. A request may be larger, up to the
+/// receiver's `max_request_bytes`, and borrows the rest from the sources' shared memory.
 pub const INBOX_BYTES: usize = 64 * 1024 * 1024;
 
 /// How long a sender has to send a request's whole body. One that sends slower holds read budget other senders need.
@@ -80,18 +80,29 @@ const RETRY_AFTER_SECS: &str = "1";
 #[cfg(unix)]
 pub(crate) const SOCKETS_ENV: &str = "SMELTR_RECEIVER_SOCKETS";
 
-/// What a receiver started from `config` keeps for its turn: the most one request holds, decoded where its protocol
-/// decodes it, or for a receiver that streams, what framing one request holds and the room a connection takes before
-/// it reads on; and the inflater's state, which a gzip request holds while it is read.
+/// What a receiver started from `config` keeps for its turn: one request, up to [`INBOX_BYTES`], decoded where its
+/// protocol decodes it, or for a receiver that streams, what framing one request holds and the room a connection takes
+/// before it reads on; and the inflater's state, which a gzip request holds while it is read.
 pub(crate) fn reserve(config: &ReceiverConfig) -> usize {
-    let request = match config.receiver {
+    holds(config, config.max_request_bytes.min(INBOX_BYTES))
+}
+
+/// The most one request of a receiver started from `config` borrows above its [`reserve`]: what a request of its
+/// `max_request_bytes` holds beyond it.
+pub(crate) fn borrows(config: &ReceiverConfig) -> usize {
+    holds(config, config.max_request_bytes) - reserve(config)
+}
+
+/// What one request of `request` bytes holds in a receiver started from `config`.
+fn holds(config: &ReceiverConfig, request: usize) -> usize {
+    let held = match config.receiver {
         // A HEC receiver also takes a forwarder's `httpout` requests, which it inflates and decodes whole.
-        Receiver::Otlp(_) | Receiver::Prometheus | Receiver::Elastic | Receiver::Hec(_) => INBOX_BYTES,
+        Receiver::Otlp(_) | Receiver::Prometheus | Receiver::Elastic | Receiver::Hec(_) => request.max(INBOX_BYTES),
         // A stream holds its unframed rest twice while it frames it, and again for the read that follows.
-        Receiver::S2s(_) | Receiver::Socket(_) => 2 * config.max_request_bytes + STREAM_STEP,
-        Receiver::Http(_) => config.max_request_bytes,
+        Receiver::S2s(_) | Receiver::Socket(_) => request.saturating_mul(2).saturating_add(STREAM_STEP),
+        Receiver::Http(_) => request,
     };
-    request + crate::io::gzip::INFLATE_STATE_BYTES
+    held.saturating_add(crate::io::gzip::INFLATE_STATE_BYTES)
 }
 
 /// What a connection of a receiver that streams takes room for before it reads on, above what it holds: its read and
@@ -1467,6 +1478,12 @@ enum Outcome {
 }
 
 impl Server {
+    /// The most one request holds decoded: `max_request_bytes`, or [`INBOX_BYTES`] when that is more, as [`reserve`]
+    /// counts it.
+    fn decodes(&self) -> usize {
+        self.max_request_bytes.max(INBOX_BYTES)
+    }
+
     fn token(&self, headers: &HeaderMap) -> Token {
         if self.tokens.is_empty() {
             return Token::Admitted { acknowledges: false };
@@ -1655,8 +1672,8 @@ async fn receive(
     let Speaks::Http(framing) = &server.speaks else {
         unreachable!("only an HTTP receiver routes here")
     };
-    // A body is held whole before it is framed, so a frame is never longer than the most a receiver takes.
-    let cut = |body, _: &mut Holding<'_>| match frame_whole(framing.clone(), INBOX_BYTES, body) {
+    // A body is held whole before it is framed, so a frame is never longer than `max_request_bytes`.
+    let cut = |body, _: &mut Holding<'_>| match frame_whole(framing.clone(), server.max_request_bytes, body) {
         Ok(framed) => Ok(Cutter::Framed(framed)),
         Err(why) => Err(Box::new(
             (StatusCode::BAD_REQUEST, format!("the body is unreadable: {why}\n")).into_response(),
@@ -1767,10 +1784,11 @@ async fn elastic_take(
     // it holds at most before it is read, and the inbox counts it so.
     let cut = |body: Vec<u8>, holding: &mut Holding<'_>| {
         let holds = elastic_receiver::holds(&body);
-        if holds > INBOX_BYTES {
+        if holds > server.decodes() {
             let why = format!(
-                "a request's actions and their answers hold up to {holds} bytes, and a receiver holds at most \
-                 {INBOX_BYTES}; send fewer actions to a request"
+                "a request's actions and their answers hold up to {holds} bytes, and this receiver holds at most \
+                 {}; send fewer actions to a request",
+                server.decodes()
             );
             let too_large = elastic_error(StatusCode::PAYLOAD_TOO_LARGE, "content_too_long", &why);
             return Err(Box::new(too_large));
@@ -1840,10 +1858,9 @@ async fn hec_raw(
         };
         // An event per line where the sourcetype names no line breaker, as an indexer breaks one.
         let line_breaker = line_breaker.unwrap_or(LineBreaker::per_line()).clone();
-        // A body is at most `MaxRequestBytes::MAX`, which is `INBOX_BYTES`, so no event is longer than a frame may be
-        // and framing cannot fail.
-        let framed =
-            frame_whole(Framing::LineBreaker(line_breaker), INBOX_BYTES, body).expect("a body within INBOX_BYTES");
+        // A body is at most `max_request_bytes`, so no event is longer than a frame may be and framing cannot fail.
+        let framed = frame_whole(Framing::LineBreaker(line_breaker), server.max_request_bytes, body)
+            .expect("a body within max_request_bytes");
         Ok(Cutter::Filed(framed, Arc::new(hec::raw_filed(&query))))
     };
     let named = hec_channel(&headers, &query);
@@ -1866,9 +1883,9 @@ async fn hec_s2s(
     };
     let cut = |body: Vec<u8>, holding: &mut Holding<'_>| {
         let refused = |outcome| Box::new(server.answer(outcome));
-        // What it holds past an inbox is never taken, so it is refused as too large rather than as busy.
+        // What it holds past [`Server::decodes`] is never taken, so it is refused as too large rather than as busy.
         let hold = |bytes: usize| match bytes {
-            bytes if bytes > INBOX_BYTES => Err(Outcome::TooLarge),
+            bytes if bytes > server.decodes() => Err(Outcome::TooLarge),
             bytes => holding.hold(bytes),
         };
         let records = match s2s_receiver::httpout(&body, sourcetypes, server.max_request_bytes, hold) {
@@ -1918,7 +1935,7 @@ async fn otlp_export(
         &headers,
         named,
         Incoming::Http(body),
-        |body, _| otlp_cut(signal, body, wire),
+        |body, _| otlp_cut(&server, signal, body, wire),
         |outcome| otlp_answer(&server, outcome, wire),
     )
     .await
@@ -1955,7 +1972,7 @@ async fn otlp_grpc(
         &headers,
         Ok(None),
         Incoming::Grpc(body),
-        |body, _| otlp_cut(signal, body, Wire::Grpc),
+        |body, _| otlp_cut(&server, signal, body, Wire::Grpc),
         |outcome| otlp_answer(&server, outcome, Wire::Grpc),
     )
     .await
@@ -1989,7 +2006,7 @@ async fn prometheus_write(
     .await
 }
 
-/// A request decompressed within what an inbox holds, as one payload filed under its content type, refused with 413
+/// A request decompressed within what the receiver takes, as one payload filed under its content type, refused with 413
 /// where it would hold more decoded than a request decodes within. The snappy header says what decompressing holds
 /// before it starts, so the read budget takes that first, and the inbox counts the request as its decompressed body.
 fn prometheus_cut(
@@ -2000,10 +2017,11 @@ fn prometheus_cut(
 ) -> Result<Cutter, Box<Response>> {
     let refused = |outcome| Box::new(server.answer(outcome));
     let len = prometheus::decompressed_len(&body).map_err(|why| refused(Outcome::Unreadable(why)))?;
-    if body.len().saturating_add(len) > INBOX_BYTES {
+    if body.len().saturating_add(len) > server.decodes() {
         let why = format!(
-            "a request holds {len} bytes decompressed, and a receiver holds at most {INBOX_BYTES}; lower \
-             max_samples_per_send in this remote_write's queue_config"
+            "a request holds {len} bytes decompressed, and this receiver holds at most {}; lower \
+             max_samples_per_send in this remote_write's queue_config",
+            server.decodes()
         );
         return Err(Box::new(
             (StatusCode::PAYLOAD_TOO_LARGE, format!("{why}\n")).into_response(),
@@ -2013,7 +2031,7 @@ fn prometheus_cut(
     let body = prometheus::decompress(&body).map_err(|why| refused(Outcome::Unreadable(why)))?;
     // A request that does not read is taken, and decoding notes why.
     if let Ok(version) = prometheus::readable(Some(content_type))
-        && let Some(why) = prometheus::too_large(&body, version, INBOX_BYTES)
+        && let Some(why) = prometheus::too_large(&body, version, server.decodes())
     {
         let why = format!("{why}; lower max_samples_per_send in this remote_write's queue_config");
         return Err(Box::new(
@@ -2026,8 +2044,8 @@ fn prometheus_cut(
 
 /// An export as one payload, refused with 413 where it would hold more while it is decoded than a request decodes
 /// within, which its wire form says before it is taken. One that does not read is taken, and decoding notes why.
-fn otlp_cut(signal: Signal, body: Vec<u8>, wire: Wire) -> Result<Cutter, Box<Response>> {
-    if let Some(why) = otlp::too_large(signal, wire.encoding(), &body, INBOX_BYTES) {
+fn otlp_cut(server: &Server, signal: Signal, body: Vec<u8>, wire: Wire) -> Result<Cutter, Box<Response>> {
+    if let Some(why) = otlp::too_large(signal, wire.encoding(), &body, server.decodes()) {
         let why = format!("{why}; send it in smaller exports");
         return Err(Box::new(otlp_refused(StatusCode::PAYLOAD_TOO_LARGE, &why, wire)));
     }
@@ -2421,8 +2439,8 @@ struct Holding<'a> {
 }
 
 impl Holding<'_> {
-    /// Takes the read budget for holding `bytes` in all, or busy when the budget has no room for them. At most
-    /// `INBOX_BYTES`.
+    /// Takes the read budget for holding `bytes` in all, or busy when the budget has no room for them. At most what the
+    /// receiver decodes (`Server::decodes`).
     fn hold(&mut self, bytes: usize) -> Result<(), Outcome> {
         if let Some(more) = bytes.checked_sub(self.taken).filter(|n| *n > 0) {
             budget(&mut self.reading, self.shared, more)?;
@@ -4326,5 +4344,31 @@ mod tests {
         assert!(!serves("0.0.0.0:8081".parse().unwrap(), every));
         assert!(!serves("0.0.0.0:8080".parse().unwrap(), "[::1]:8080".parse().unwrap()));
         assert!(!serves("127.0.0.1:8080".parse().unwrap(), every));
+    }
+
+    /// An HTTP receiver whose requests are up to `max_request_bytes`.
+    fn http_config(max_request_bytes: usize) -> ReceiverConfig {
+        ReceiverConfig {
+            receiver: Receiver::Http(crate::io::settings::HttpReceiverConfig {
+                path: "/".into(),
+                framing: Framing::Object,
+            }),
+            listen: "127.0.0.1:0".parse().unwrap(),
+            tokens: Vec::new(),
+            max_request_bytes,
+            answer_after_delivery: false,
+            connections: ConnectionLimits::default(),
+        }
+    }
+
+    #[test]
+    fn a_receiver_keeps_at_most_the_inbox_and_borrows_the_rest_of_its_largest_request() {
+        let inflate = crate::io::gzip::INFLATE_STATE_BYTES;
+        let small = http_config(1 << 20);
+        assert_eq!(reserve(&small), (1 << 20) + inflate);
+        assert_eq!(borrows(&small), 0);
+        let large = http_config(4 * INBOX_BYTES);
+        assert_eq!(reserve(&large), INBOX_BYTES + inflate);
+        assert_eq!(borrows(&large), 3 * INBOX_BYTES);
     }
 }

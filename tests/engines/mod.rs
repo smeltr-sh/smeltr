@@ -131,7 +131,8 @@ impl In {
                 Push {
                     path,
                     authorization,
-                    ..receivers::HTTP
+                    headers: &[("content-encoding", "gzip")],
+                    body: |line, first, count| gzipped(&(receivers::HTTP.body)(line, first, count)),
                 }
             }
             In::Hec => receivers::HEC,
@@ -795,7 +796,8 @@ fn env_or<T: std::str::FromStr>(name: &str, default: T) -> T {
     std::env::var(name).map_or(default, |v| v.parse().unwrap_or_else(|_| panic!("{name} is not {v}")))
 }
 
-/// The most records a row times, after its warm-up: the brokers hold `FINITE` times this for each corpus.
+/// How many records the corpus a run shares holds, `FINITE` times over: the Kafka topic [`Broker::ceiling`] reads as
+/// fast as the brokers allow, and the S3 bucket.
 fn rows() -> u64 {
     env_or("ENGINE_ROWS", 2_000_000)
 }
@@ -807,19 +809,21 @@ const TIMED_SECS: f64 = 30.0;
 /// Records the first row of a case and an engine times, with no row before it to foretell its speed.
 const FIRST_ROWS: u64 = 1_000_000;
 
-/// The records a row on `cores` times: `TIMED_SECS` of what the engine's last row of the case made, scaled to these
-/// cores. Past half of `rows()` it times `rows()`, from the topic seeded once for every run, so the brokers never hold more
-/// than one and a half times that topic.
+/// The records a run on `cores` times: `TIMED_SECS` of what the engine's last run of the case made, scaled to these
+/// cores. A run from S3 times at most `rows()`, all the bucket holds.
 fn rows_for(timed: &[(Case, Engine, usize, Result<Timed, String>)], case: Case, engine: Engine, cores: usize) -> u64 {
     let last = timed.iter().rev().find_map(|t| match &t.3 {
         Ok(r) if same(t.0, case) && t.1 == engine => Some(r.rows_per_sec * cores as f64 / t.2 as f64),
         _ => None,
     });
-    // A float past `u64::MAX` casts to `u64::MAX`, which times `rows()`.
     let rows = last
         .map_or(FIRST_ROWS, |speed| (speed * TIMED_SECS) as u64)
         .max(CHECK_ROWS);
-    if rows < self::rows() / 2 { rows } else { self::rows() }
+    if case.1.from == In::S3Sqs {
+        rows.min(self::rows())
+    } else {
+        rows
+    }
 }
 
 /// Each engine warms for this long and for a tenth of its rows, whichever is longer: the JVM engines compile their
@@ -829,6 +833,14 @@ const WARM_SECS: u64 = 20;
 /// The zstd level of every Kafka producer: the seeded input, the ceiling and each engine's Kafka destination. 3 is the
 /// Kafka Java client's default, and Logstash's Kafka output has no setting that changes it.
 const ZSTD_LEVEL: u8 = 3;
+
+/// `body` gzipped at the gzip library's default level, as the harness sends every engine's HTTP listener its records:
+/// each engine compresses what it posts with gzip at its own default level.
+fn gzipped(body: &[u8]) -> Vec<u8> {
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    std::io::Write::write_all(&mut gz, body).expect("a Vec takes every byte");
+    gz.finish().expect("a Vec takes every byte")
+}
 
 /// Seconds an engine keeps adding to an object before it writes it: smeltr's file interval, Vector's batch timeout.
 const STORE_SECS: u64 = 5;
@@ -1527,7 +1539,7 @@ fn start(engine: Engine, w: &Workload, run: &str, cpus: &[usize], ends: &Ends) -
             };
             let mut destination = match &ends.give {
                 Give::Sink { url, to } => match to {
-                    Out::Http => json!({"id": "out", "type": "http", "url": format!("{url}/")}),
+                    Out::Http => json!({"id": "out", "type": "http", "url": format!("{url}/"), "compression": "gzip"}),
                     Out::Elasticsearch => {
                         json!({"id": "out", "type": "elasticsearch", "url": url, "defaultIndex": "bench"})
                     }
@@ -1635,7 +1647,8 @@ mod logstash {
                          additional_codecs => {{}} max_pending_requests => 1024 }}"
                     ),
                     format!(
-                        "http {{ url => \"{sink}\" http_method => \"post\" format => \"json_batch\" pool_max => 64 }}"
+                        "http {{ url => \"{sink}\" http_method => \"post\" format => \"json_batch\" pool_max => 64 \
+                         http_compression => true }}"
                     ),
                 )
             }
@@ -1727,7 +1740,7 @@ mod vector {
         let sink = match &ends.give {
             Give::Sink { url, to } => match to {
                 Out::Http => json!({"type": "http", "uri": format!("{url}/"), "encoding": {"codec": encoding},
-                       "framing": {"method": "newline_delimited"},
+                       "framing": {"method": "newline_delimited"}, "compression": "gzip",
                        "batch": {"max_bytes": 10_000_000, "timeout_secs": 0.2}}),
                 // The sink is no cluster to ask its version or health.
                 Out::Elasticsearch => json!({"type": "elasticsearch", "endpoints": [url], "api_version": "v8",
@@ -1987,12 +2000,12 @@ struct Services {
 const CHECK_TOPIC: &str = "engine-speed-check";
 
 /// The topics timed Kafka runs read, one for each corpus and number of records timed, seeded with `FINITE` times those
-/// records: the one of `rows()` once for every run, the others for one run each.
+/// records: the one of `rows()` for the harness's ceiling, the others for one run each.
 const INPUT_TOPIC: &str = "engine-speed-input";
 
 /// How many rows' worth of records a finite input holds, the input topic or a stream of syslog lines: enough for the
 /// warm-up and the timed rows of the fastest engine.
-const FINITE: u64 = 3;
+const FINITE: u64 = 2;
 
 /// The documents every engine must make of the first `CHECK_ROWS` records sent over `transport`: the records as sent,
 /// when `w` forwards them, and otherwise the documents smeltr makes of them in `run`. Smeltr's pipeline is the one
@@ -2244,8 +2257,8 @@ fn time(
     rows: u64,
 ) -> Timed {
     let broker = services.broker.as_ref();
-    // A topic of its own for a row that times fewer than `rows()`, gone with the row.
-    let _seeded = (transport.from == In::Kafka && rows < self::rows()).then(|| {
+    // A topic of its own for each run, gone with the run, unless the ceiling's holds the same records.
+    let _seeded = (transport.from == In::Kafka && rows != self::rows()).then(|| {
         let (broker, topic) = (broker.expect("a broker"), Corpus::Input(rows).topic(w.records));
         broker.create(&topic);
         broker.seed(&topic, FINITE * rows, w.records);
@@ -2915,7 +2928,7 @@ mod nifi {
                 // hyperthread, past which it took no more on one core.
                 api.processor(
                     "org.apache.nifi.processors.standard.InvokeHTTP",
-                    json!({"HTTP Method": "POST", "HTTP URL": sink}),
+                    json!({"HTTP Method": "POST", "HTTP URL": sink, "Request Content-Encoding": "GZIP"}),
                     &["Original", "Response"],
                     8 * cores,
                 ),
@@ -3530,8 +3543,8 @@ mod stores {
 mod tests {
     use super::*;
 
-    /// A row times `TIMED_SECS` of what the engine's last row of its case made, scaled to its cores; the first times
-    /// `FIRST_ROWS`; and from half of `rows()` on, `rows()`.
+    /// A run times `TIMED_SECS` of what the engine's last run of its case made, scaled to its cores, and the first
+    /// `FIRST_ROWS`; a run from S3 times at most `rows()`.
     #[test]
     fn a_row_times_what_its_engine_made_in_timed_secs_at_its_last_row() {
         let (one, other) = ((&WORKLOADS[0], TRANSPORTS[0]), (&WORKLOADS[1], TRANSPORTS[0]));
@@ -3545,7 +3558,7 @@ mod tests {
             seconds: 0.0,
             delivered: 0,
         };
-        let first = if FIRST_ROWS < rows() / 2 { FIRST_ROWS } else { rows() };
+        let first = FIRST_ROWS;
         assert_eq!(rows_for(&[], one, Engine::Smeltr, 2), first);
         let slow = 1_000.0;
         let timed = vec![
@@ -3558,8 +3571,14 @@ mod tests {
             (slow * 2.0 * TIMED_SECS) as u64
         );
         assert_eq!(rows_for(&timed, one, Engine::Smeltr, 4), first);
-        let fast = vec![(one, Engine::Logstash, 2, Ok(at(rows() as f64 / TIMED_SECS)))];
-        assert_eq!(rows_for(&fast, one, Engine::Logstash, 2), rows());
+        let fast = rows() as f64; // records a second
+        let s3 = *TRANSPORTS.iter().find(|t| t.from == In::S3Sqs).unwrap();
+        let timed = vec![
+            (one, Engine::Smeltr, 2, Ok(at(fast))),
+            ((one.0, s3), Engine::Smeltr, 2, Ok(at(fast))),
+        ];
+        assert_eq!(rows_for(&timed, one, Engine::Smeltr, 2), (fast * TIMED_SECS) as u64);
+        assert_eq!(rows_for(&timed, (one.0, s3), Engine::Smeltr, 2), rows());
     }
 
     /// A host's cores are groups of hyperthreads, as each CPU's siblings list names them, and only CPUs that are online
