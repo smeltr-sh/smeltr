@@ -473,7 +473,7 @@ impl<'s> Parser<'s> {
             return Ok(Expr::new(sp, ExprKind::Literal(Value::Str(String::new()))));
         }
         // The pieces fold into a left-nested `+` chain, one level per piece.
-        self.fits(parts.len() as u32)?;
+        self.fits(u32::try_from(parts.len()).unwrap_or(u32::MAX))?;
 
         let mut acc: Option<Expr> = None;
         for part in parts {
@@ -575,7 +575,7 @@ impl<'s> Parser<'s> {
     /// Refuses when `levels` more would be past `MAX_DEPTH`, for a loop that builds levels of tree without recursing (a
     /// fold, a wrap, template pieces).
     fn fits(&self, levels: u32) -> Result<(), ParseError> {
-        match self.depth + levels > MAX_DEPTH {
+        match levels > MAX_DEPTH - self.depth {
             true => Err(self.error(format!("code nests more than {MAX_DEPTH} levels deep: flatten it"))),
             false => Ok(()),
         }
@@ -629,7 +629,7 @@ impl<'s> Parser<'s> {
             None
         };
         self.expect_punct(Punct::Assign, "`=` after `let` binding")?;
-        let value = self.expr_bp(0)?;
+        let value = self.deeper_by(u32::from(ty.is_some()), |p| p.expr_bp(0))?;
         let value = declared(&name, ty, value);
         Ok(Stmt::Let { name, name_span, value })
     }
@@ -667,7 +667,7 @@ impl<'s> Parser<'s> {
             let ExprKind::Field(name) = e.kind else { unreachable!() };
             let ty = self.type_expr()?;
             if self.eat_punct(Punct::Assign) {
-                let value = declared(&name, Some(ty), self.expr_bp(0)?);
+                let value = declared(&name, Some(ty), self.deeper_by(1, |p| p.expr_bp(0))?);
                 return Ok(Stmt::Assign {
                     target: name,
                     target_span: e.span,
@@ -704,7 +704,7 @@ impl<'s> Parser<'s> {
         if let Some(op) = self.eat_assign_op() {
             let span = e.span;
             let (target, target_span) = self.assign_target(e, start, "a compound assignment")?;
-            let rhs = self.expr_bp(0)?;
+            let rhs = self.deeper_by(1, |p| p.expr_bp(0))?;
             let value = Expr {
                 kind: ExprKind::Binary {
                     op,
@@ -2864,6 +2864,18 @@ mod tests {
             format!("{}x=1;{}", "for (let i of a) {".repeat(n), "}".repeat(n)),
         ] {
             let err = parse_block(&src).expect_err("should be rejected");
+            assert!(err.message.contains("nests more than"), "{:?}", err.message);
+        }
+    }
+
+    /// A value wrapped by a type check or a compound assignment stands one level deeper than the same value alone, so
+    /// the limit counts its wrapper.
+    #[test]
+    fn a_wrapped_value_counts_its_wrapper() {
+        let at = |prefix: &str, n: usize| format!("{prefix}{}1;", "- ".repeat(n));
+        for prefix in ["let x: i64 = ", "x: i64 = ", "x += "] {
+            assert!(parse_block(&at(prefix, 125)).is_ok(), "{prefix}");
+            let err = parse_block(&at(prefix, 126)).expect_err(prefix);
             assert!(err.message.contains("nests more than"), "{:?}", err.message);
         }
     }

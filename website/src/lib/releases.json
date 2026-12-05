@@ -91,7 +91,7 @@
             "prs": [1216]
           },
           {
-            "text": "A Code step with an `if` followed by more than 125 `else if`s, or a `switch` with more than 124 cases that each run a statement and then `break`, is refused when saved. Before, it was saved. Each `else if`, and each case that ends in `break`, is one level of nesting. A Code step nests at most 128 levels, so each block around the `if` or `switch` lowers its limit by one. To map that many values, use a lookup table.",
+            "text": "A Code step with an `if` followed by more than 125 `else if`s, or a `switch` with more than 125 cases that end in `break`, is refused when saved. Before, it was saved. Each `else if`, and each case that ends in `break`, is one level of nesting. A Code step nests at most 128 levels, so each block around the `if` or `switch` lowers its limit by one. To map that many values, use a lookup table.",
             "prs": [1234, 1235]
           }
         ]
