@@ -1116,7 +1116,9 @@ impl<'s> Parser<'s> {
                     });
                 }
             }
-            // The link's test, `#case >= from && #case <= n`, stands two levels below the link.
+            // The link's test stands two levels below the link for a run of several cases
+            // (`#case >= from && #case <= n`) and one level for a run of one (`#case == n`); the check counts the
+            // greater.
             self.fits(levels + 2)?;
             levels += u32::from(breaks);
         }
@@ -2921,8 +2923,8 @@ mod tests {
         }
     }
 
-    /// Each run of cases up to a `break` is one link of the chain, and its test stands two levels below it, so a long
-    /// switch is refused as a long `else if` chain is, empty cases among them.
+    /// Each run of cases up to a `break` is one link of the chain, and its test stands up to two levels below it, so a
+    /// long switch is refused as a long `else if` chain is, empty cases among them.
     #[test]
     fn a_switch_is_bounded_by_its_runs() {
         let cases = |n: usize| {
@@ -2932,6 +2934,11 @@ mod tests {
             )
         };
         assert!(parse_block(&cases(125)).is_ok());
+        let deep_label = cases(120).replace(" }", &format!("case {}1: break; }}", "- ".repeat(6)));
+        assert!(
+            parse_block(&deep_label).is_ok(),
+            "a label's depth does not grow with the runs before it"
+        );
         let err = parse_block(&cases(126)).expect_err("a switch past the bound");
         assert!(err.message.contains("nests more than"), "{:?}", err.message);
     }
