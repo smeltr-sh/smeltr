@@ -6,8 +6,8 @@
 //! the leader, its API, and the cloud services' own answers.
 //!
 //! A file under `src/` names `serde_json` only if `ALLOWED` lists it, by its path or a directory holding it, with the
-//! reason. Comments, `#[cfg(test)]` items and the files of `#[cfg(test)]` modules, such as the fuzzers, are not read:
-//! tests check against `serde_json` as an oracle.
+//! reason. Comments, `#[cfg(test)]` items and the fuzzers (`fuzz*.rs`) are not read: tests check against
+//! `serde_json` as an oracle.
 
 use std::fs;
 
@@ -25,6 +25,11 @@ const ALLOWED: &[(&str, &str)] = &[
     ("src/config_file/", "config, read and written as it changes"),
     ("src/leader/", "the leader's state, store and sign-in"),
     ("src/heartbeat.rs", "one message per heartbeat"),
+    ("src/releases.rs", "the release fixtures, a test-only module"),
+    (
+        "src/iceberg_read_back.rs",
+        "the Iceberg fuzzers' reader, a test-only module",
+    ),
     (
         "src/plan/dictionary.rs",
         "a sample's types, read when a pipeline compiles",
@@ -73,21 +78,11 @@ const ALLOWED: &[(&str, &str)] = &[
     ("src/schema.rs", "a field's Elasticsearch mapping, once per load"),
 ];
 
-/// A `#[cfg(test)]` module declared in a file of its own.
-#[derive(Debug, PartialEq)]
-struct TestModule<'a> {
-    name: &'a str,
-    /// Its `#[path]`, when it has one.
-    path: Option<&'a str>,
-}
-
-/// The lines of `text` that name `serde_json`, 1-based, outside comments and `#[cfg(test)]` items, and the
-/// `#[cfg(test)]` modules it declares in files of their own. An item ends at the first line that closes a brace at its
-/// attribute's indent, as rustfmt writes it.
-fn naming(text: &str) -> (Vec<usize>, Vec<TestModule<'_>>) {
+/// The lines of `text` that name `serde_json`, 1-based, outside comments and `#[cfg(test)]` items. An item ends at
+/// the first line that closes a brace at its attribute's indent, as rustfmt writes it.
+fn naming(text: &str) -> Vec<usize> {
     let lines: Vec<&str> = text.lines().collect();
     let mut found = Vec::new();
-    let mut test_modules = Vec::new();
     let mut i = 0;
     while i < lines.len() {
         let line = lines[i];
@@ -97,13 +92,7 @@ fn naming(text: &str) -> (Vec<usize>, Vec<TestModule<'_>>) {
             while lines.get(j).is_some_and(|l| l.trim_start().starts_with("#[")) {
                 j += 1;
             }
-            if let Some(name) = lines.get(j).and_then(|l| file_module(l)) {
-                let path = lines[i + 1..j].iter().find_map(|l| {
-                    let path = l.trim().strip_prefix("#[path = \"")?;
-                    path.strip_suffix("\"]")
-                });
-                test_modules.push(TestModule { name, path });
-            } else if lines.get(j).is_some_and(|l| !l.trim_end().ends_with(';')) {
+            if lines.get(j).is_some_and(|l| !l.trim_end().ends_with(';')) {
                 let close = format!("{indent}}}");
                 while lines.get(j).is_some_and(|l| !l.starts_with(&close)) {
                     j += 1;
@@ -117,39 +106,7 @@ fn naming(text: &str) -> (Vec<usize>, Vec<TestModule<'_>>) {
         }
         i += 1;
     }
-    (found, test_modules)
-}
-
-/// The name of the module `line` declares in a file of its own, as `mod name;`.
-fn file_module(line: &str) -> Option<&str> {
-    let declared = line.trim().strip_suffix(';')?;
-    let declared = (declared.strip_prefix("pub(crate) "))
-        .or_else(|| declared.strip_prefix("pub "))
-        .unwrap_or(declared);
-    declared.strip_prefix("mod ")
-}
-
-/// The files and directories, as `covers` takes them, of the module `file` declares as `module`. Without a `#[path]`
-/// they are in the directory holding `file` for a crate root or a `mod.rs`, otherwise in the directory named like
-/// `file` without its `.rs`. A `#[path]` is from the directory holding `file`.
-fn module_files(file: &str, module: &TestModule) -> Vec<String> {
-    let (dir, name) = file.rsplit_once('/').unwrap_or(("", file));
-    if let Some(path) = module.path {
-        let mut parts: Vec<&str> = dir.split('/').collect();
-        for part in path.split('/') {
-            match part {
-                ".." => _ = parts.pop(),
-                "." => {}
-                part => parts.push(part),
-            }
-        }
-        return vec![parts.join("/")];
-    }
-    let dir = match name {
-        "lib.rs" | "main.rs" | "mod.rs" => format!("{dir}/"),
-        _ => format!("{dir}/{}/", name.trim_end_matches(".rs")),
-    };
-    vec![format!("{dir}{}.rs", module.name), format!("{dir}{}/", module.name)]
+    found
 }
 
 #[test]
@@ -157,25 +114,20 @@ fn serde_json_stays_off_the_hot_path() {
     let root = &repository();
     let mut files = Vec::new();
     collect(&root.join("src"), &["rs"], &mut files);
-    let mut read = Vec::new();
-    let mut test_only = Vec::new();
+    let mut naming_files = Vec::new();
+    let mut found = Vec::new();
     for path in &files {
         let shown = path
             .strip_prefix(root)
             .unwrap_or(path)
             .to_string_lossy()
             .replace('\\', "/");
+        let fuzzer = path
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with("fuzz"));
         let Ok(text) = fs::read_to_string(path) else { continue };
-        let (lines, test_modules) = naming(&text);
-        for module in &test_modules {
-            test_only.extend(module_files(&shown, module));
-        }
-        read.push((shown, lines));
-    }
-    let mut naming_files = Vec::new();
-    let mut found = Vec::new();
-    for (shown, lines) in read {
-        if lines.is_empty() || test_only.iter().any(|t| covers(t, &shown)) {
+        let lines = naming(&text);
+        if fuzzer || lines.is_empty() {
             continue;
         }
         if !ALLOWED.iter().any(|(allowed, _)| covers(allowed, &shown)) {
@@ -229,44 +181,10 @@ fn a_test_item_and_a_comment_name_nothing() {
     let text = "use serde_json::Value;\n// serde_json\n#[cfg(test)]\nuse serde_json::json;\n#[cfg(test)]\n\
                 mod tests {\n    use serde_json::json;\n}\nfn f() {\n    #[cfg(test)]\n    #[allow(unused)]\n    \
                 fn g() {\n        serde_json::json!({});\n    }\n    serde_json::to_string(&1);\n}\n";
-    assert_eq!(naming(text).0, [1, 15]);
+    assert_eq!(naming(text), [1, 15]);
     let text = "#[cfg(test)]\nconst X: u8 = {\n    1\n};\nfn f() { serde_json::to_string(&1); }\n\
                 let u = \"http://x\"; serde_json::to_string(&u);\n";
-    assert_eq!(naming(text).0, [5, 6]);
+    assert_eq!(naming(text), [5, 6]);
     let text = "#[cfg(test)]\nfn h(\n    a: u8,\n) -> u8 {\n    serde_json::json!(a);\n}\nserde_json::json!(1);\n";
-    assert_eq!(naming(text).0, [7]);
-}
-
-#[test]
-fn a_test_module_in_a_file_of_its_own_is_not_read() {
-    let text = "#[cfg(test)]\nmod fuzz;\n#[cfg(test)]\n#[doc(hidden)]\npub(crate) mod helpers;\nmod live;\n\
-                #[cfg(test)]\nmod tests {\n    use super::*;\n}\n";
-    let (found, modules) = naming(text);
-    assert!(found.is_empty());
-    assert_eq!(modules.iter().map(|m| m.name).collect::<Vec<_>>(), ["fuzz", "helpers"]);
-    let named = |name| TestModule { name, path: None };
-    assert_eq!(module_files("src/lib.rs", &named("fuzz")), ["src/fuzz.rs", "src/fuzz/"]);
-    assert_eq!(
-        module_files("src/config_file/mod.rs", &named("fuzz_delta")),
-        ["src/config_file/fuzz_delta.rs", "src/config_file/fuzz_delta/"]
-    );
-    assert_eq!(
-        module_files("src/io/logs.rs", &named("fuzz")),
-        ["src/io/logs/fuzz.rs", "src/io/logs/fuzz/"]
-    );
-    let text = "#[cfg(test)]\n#[path = \"../../fuzz.rs\"]\nmod fuzz;\n";
-    let modules = naming(text).1;
-    assert_eq!(
-        modules,
-        [TestModule {
-            name: "fuzz",
-            path: Some("../../fuzz.rs")
-        }]
-    );
-    assert_eq!(module_files("src/bin/smeltr/main.rs", &modules[0]), ["src/fuzz.rs"]);
-    let beside = TestModule {
-        name: "fuzz",
-        path: Some("fuzz.rs"),
-    };
-    assert_eq!(module_files("src/io/delta/table.rs", &beside), ["src/io/delta/fuzz.rs"]);
+    assert_eq!(naming(text), [7]);
 }
