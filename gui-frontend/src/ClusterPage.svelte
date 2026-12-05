@@ -152,20 +152,18 @@
     return { at: Date.now(), total, split };
   }
 
-  const exceptionsRead = new Polled(
-    () =>
-      readExceptions(
-        seriesQuery(
-          { ...DEFAULT_VIEW, filter: selectionFilter(), windowMinutes: exceptionsMinutes },
-          EXCEPTIONS_METRIC,
-          0,
-        ),
-      ),
-    {
-      every: (): number => exceptionsRead.value?.total.pointMillis ?? POLL_MS,
-      repeat: () => autoRefresh,
-    },
+  let exceptionsAsk = $derived(
+    seriesQuery(
+      { ...DEFAULT_VIEW, filter: selectionFilter(), windowMinutes: exceptionsMinutes },
+      EXCEPTIONS_METRIC,
+      0,
+    ),
   );
+  const exceptionsRead = new Polled(() => readExceptions(exceptionsAsk), {
+    every: (): number => exceptionsRead.value?.total.pointMillis ?? POLL_MS,
+    repeat: () => autoRefresh,
+    follow: () => exceptionsAsk,
+  });
   let exceptions = $derived(exceptionsRead.value ?? null);
 
   /** The exceptions' line, per second, up to the last complete point. */
@@ -271,6 +269,7 @@
   const flowRead = new Polled(() => readFlow(flowAsk), {
     every: (): number => flowRead.value?.fleet[0].pointMillis ?? POLL_MS,
     repeat: () => autoRefresh,
+    follow: () => flowAsk,
   });
   let reads = $derived(flowRead.value ?? null);
 

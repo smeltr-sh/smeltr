@@ -247,7 +247,7 @@ fn run_bundle(bundle: &str, rows: usize, max_rows: usize, gate: Option<&Gate>) -
         .map(|d| {
             let destination = smeltr::io::build_destination(
                 d,
-                crate::harness::tick::QUEUE_BYTES,
+                &crate::harness::queue_account(),
                 metrics.clone(),
                 &Default::default(),
                 None,

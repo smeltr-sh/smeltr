@@ -1327,15 +1327,15 @@ fn budget(registry: &Metrics, id: u32) -> Option<usize> {
 fn a_paced_queue_grows_from_one_batch_while_its_source_presses() {
     let registry = Arc::new(Metrics::new());
     let row = vec![b'x'; 64 * 1024];
-    let lends = 64 * 1024 * 1024;
-    let bank = MemoryBank::new(row.len() + lends);
+    let borrowable = 64 * 1024 * 1024;
+    let bank = MemoryBank::new(row.len() + borrowable);
     let dest = AsyncDestination::new();
     let egress = Egress::start(
         DestId::new(0),
         "d",
         Box::new(dest.clone()),
         timeout(),
-        lends,
+        borrowable,
         bank.open(row.len()),
         MetricsHandle::new(registry.clone(), "egress-0"),
     )
@@ -1356,7 +1356,7 @@ fn a_paced_queue_grows_from_one_batch_while_its_source_presses() {
         most = most.max(budget(&registry, 0).unwrap_or(0));
     }
     assert!(most >= 8 * row.len(), "the budget grew from one batch: {most}");
-    assert!(most <= row.len() + lends, "never past the share: {most}");
+    assert!(most <= row.len() + borrowable, "never past the share: {most}");
 }
 
 /// Two paced queues on one pool smaller than either would hold alone. The first, alone, grows over most of it; once
@@ -1366,9 +1366,9 @@ fn a_paced_queue_grows_from_one_batch_while_its_source_presses() {
 fn paced_queues_on_one_pool_settle_near_an_equal_share_and_a_stall_starves_neither() {
     let registry = Arc::new(Metrics::new());
     let row = vec![b'x'; 64 * 1024];
-    let lends = 8 * 64 * 1024;
-    let bank = MemoryBank::new(2 * row.len() + lends);
-    let batches = lends / row.len();
+    let borrowable = 8 * 64 * 1024;
+    let bank = MemoryBank::new(2 * row.len() + borrowable);
+    let batches = borrowable / row.len();
     let dests = [AsyncDestination::new(), AsyncDestination::new()];
     let egresses: Vec<Egress> = dests
         .iter()
@@ -1380,7 +1380,7 @@ fn paced_queues_on_one_pool_settle_near_an_equal_share_and_a_stall_starves_neith
                 "d",
                 Box::new(d.clone()),
                 timeout(),
-                lends,
+                borrowable,
                 bank.open(row.len()),
                 metrics,
             )

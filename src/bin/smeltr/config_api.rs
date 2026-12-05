@@ -1180,8 +1180,8 @@ fn moved_since_you_loaded_it(base: &str, now: Option<&str>) -> NotWritten {
 ///
 /// A branch is allowed to be broken, and has to be: bringing `main` in can leave a reference dangling, and the edit
 /// that repairs it names what only `main` held, so a rule of "no errors at all" leaves the author unable to merge
-/// and unable to fix. What must always run is `main`, and the deploy refuses a tree that does not load
-/// (`leader::git::groups_that_do_not_load`), which is where that belongs.
+/// and unable to fix. A deploy keeps the same rule for what runs: it refuses a commit that breaks a group the fleet
+/// runs now (`leader::git::worse_than_running`).
 fn refuse_worse(
     new_errors: Vec<config_file::ValidationError>,
     old_errors: Vec<config_file::ValidationError>,

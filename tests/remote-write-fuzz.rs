@@ -468,7 +468,7 @@ fn settle(json: &str, secrets: &HeldSecrets, taken: Option<&Taken>) -> Result<Re
     let mut d = HttpDestinationBuilder::new(RemoteWrite::new(c))
         .with_max_request_bytes(c.max_request_bytes)
         .with_stall_after(destination.stall_after)
-        .with_senders_from(store, c.in_flight);
+        .with_senders_from(store, c.in_flight, &crate::harness::queue_account());
     let sample = br#"{"time":"2026-10-11T18:00:00Z","name":"up","value":1,"attributes":{"job":"api"}}"#;
     let refused = deliver(&mut d, vec![row(sample.to_vec())]).map_err(|e| format!("delivering a sample: {e}"))?;
     if !refused.is_empty() {

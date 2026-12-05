@@ -85,7 +85,15 @@ fn open(config: &ObjectsDestinationConfig, records: Option<&Records>) -> Fixture
         stall_after: Duration::from_secs(5),
         ..crate::harness::destination(smeltr::io::settings::DestinationKind::Objects(config.clone()))
     };
-    let destination = smeltr::io::objects::destination(config, &d, records, store.clone(), runtime.clone()).unwrap();
+    let destination = smeltr::io::objects::destination(
+        config,
+        &d,
+        &crate::harness::queue_account(),
+        records,
+        store.clone(),
+        runtime.clone(),
+    )
+    .unwrap();
     Fixture {
         store,
         runtime,
