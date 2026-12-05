@@ -386,15 +386,6 @@ pub struct Plan {
 }
 
 impl Plan {
-    /// The `__live` binding after top-level instruction `i`. An instruction that writes the record's `__live` makes a
-    /// new one: a `Drop` step's, or a write to it.
-    pub(crate) fn live_after(&self, i: usize) -> SlotId {
-        self.instrs
-            .get(i + 1)
-            .and_then(|next| next.live)
-            .unwrap_or(self.live_slot)
-    }
-
     /// `slot_layout` with the tag's column and the origin's appended: the layout the runtime builds its batch with.
     /// No instruction reads or writes them.
     pub fn delivery_layout(&self) -> Slots<DataType> {
