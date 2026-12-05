@@ -16,6 +16,7 @@
     ['/one-schema', 'One schema'],
     ['/feed-health', 'Feed health'],
     ['/how-it-works', 'How it works'],
+    ['/benchmarks', 'Benchmarks'],
   ];
   let productMenu: HTMLDetailsElement | undefined = $state();
   afterNavigate(() => productMenu?.removeAttribute('open'));
