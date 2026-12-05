@@ -432,6 +432,19 @@ impl<'s> Parser<'s> {
         }
     }
 
+    fn expect_name(&mut self, what: &str) -> Result<(String, Span), ParseError> {
+        match self.advance() {
+            Spanned {
+                token: Token::Ident(n),
+                span,
+            } => Ok((n, span)),
+            s => Err(ParseError {
+                span: s.span,
+                message: format!("expected {what}"),
+            }),
+        }
+    }
+
     fn expect_eof(&self) -> Result<(), ParseError> {
         if self.at_eof() {
             Ok(())
@@ -606,18 +619,7 @@ impl<'s> Parser<'s> {
 
     fn let_stmt(&mut self) -> Result<Stmt, ParseError> {
         self.advance(); // `let`
-        let (name, name_span) = match self.advance() {
-            Spanned {
-                token: Token::Ident(n),
-                span,
-            } => (n, span),
-            s => {
-                return Err(ParseError {
-                    span: s.span,
-                    message: "expected a name after `let`".into(),
-                });
-            }
-        };
+        let (name, name_span) = self.expect_name("a name after `let`")?;
         if name.contains('.') {
             return Err(self.error(format!("a local's name cannot be dotted: `{name}`")));
         }
@@ -1176,18 +1178,7 @@ impl<'s> Parser<'s> {
     /// that type, and every `return` coerces to it.
     fn function_decl(&mut self) -> Result<Stmt, ParseError> {
         self.advance(); // `function`
-        let (name, name_span) = match self.advance() {
-            Spanned {
-                token: Token::Ident(n),
-                span,
-            } => (n, span),
-            s => {
-                return Err(ParseError {
-                    span: s.span,
-                    message: "expected a name after `function`".into(),
-                });
-            }
-        };
+        let (name, name_span) = self.expect_name("a name after `function`")?;
         if name.contains('.') {
             return Err(self.error("a function name cannot be dotted"));
         }
@@ -1474,18 +1465,7 @@ impl<'s> Parser<'s> {
             return Err(self.error("expected `let` after `for (`"));
         }
         self.advance();
-        let (var, var_span) = match self.advance() {
-            Spanned {
-                token: Token::Ident(n),
-                span,
-            } => (n, span),
-            s => {
-                return Err(ParseError {
-                    span: s.span,
-                    message: "expected a loop variable name after `let`".into(),
-                });
-            }
-        };
+        let (var, var_span) = self.expect_name("a loop variable name after `let`")?;
         if var.contains('.') {
             return Err(self.error(format!("a loop variable's name cannot be dotted: `{var}`")));
         }
@@ -1679,18 +1659,7 @@ impl<'s> Parser<'s> {
             // A dot here follows an expression, never a bare identifier chain (the lexer collapsed those).
             if self.peek() == &Token::Punct(Punct::Dot) {
                 self.advance();
-                let (name, name_span) = match self.advance() {
-                    Spanned {
-                        token: Token::Ident(n),
-                        span,
-                    } => (n, span),
-                    s => {
-                        return Err(ParseError {
-                            span: s.span,
-                            message: "expected a field or method name after `.`".into(),
-                        });
-                    }
-                };
+                let (name, name_span) = self.expect_name("a field or method name after `.`")?;
                 // Member access desugars to the bracket form, one level per segment: `tags[0].geo.city` is
                 // `tags[0]["geo"]["city"]`.
                 if self.peek() != &Token::Punct(Punct::LParen) {
