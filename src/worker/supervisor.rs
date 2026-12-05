@@ -4833,7 +4833,7 @@ mod tests {
             let at = captures.at_destinations().remove(0);
             captures.offer_sent(&at, row());
             let report = captures.reports("w1").into_iter().next();
-            report.map_or(0, |r| r.batches.iter().map(|b| b.rows.len()).sum::<usize>())
+            report.map_or(0, |r| r.report.batches.iter().map(|b| b.rows.len()).sum::<usize>())
         };
         assert_eq!(
             held(2 * memory::BASELINE_BYTES),

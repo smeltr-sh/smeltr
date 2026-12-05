@@ -543,17 +543,6 @@ pub(crate) enum ReportRefused {
     Unreadable(String),
 }
 
-impl std::fmt::Display for ReportRefused {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            ReportRefused::Busy => {
-                f.write_str("the leader is reading other capture reports, so this one has to be sent again")
-            }
-            ReportRefused::TooLarge(why) | ReportRefused::Unreadable(why) => f.write_str(why),
-        }
-    }
-}
-
 /// Every capture the leader is running.
 ///
 /// What they hold is the leader's capture memory, one bank of two accounts. The bank holds exactly their reserves, so

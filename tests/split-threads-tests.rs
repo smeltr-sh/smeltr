@@ -797,7 +797,7 @@ fn a_destination_capture_keeps_the_finished_rows_its_filter_matches() {
     }
 
     let report = captures.reports("w1").remove(0);
-    let [batch] = &report.batches[..] else {
+    let [batch] = &report.report.batches[..] else {
         panic!("one route, one batch: {report:?}")
     };
     assert_eq!(batch.rows.len(), 1, "the filter read the pipeline's output: {report:?}");
@@ -828,7 +828,7 @@ fn a_destination_filter_a_route_cannot_read_ends_the_capture() {
 
     let report = captures.reports("w1").remove(0);
     assert!(
-        matches!(&report.finished, Some(smeltr::heartbeat::CaptureEnd::Failed(why)) if why.contains("on route orders:")),
+        matches!(&report.report.finished, Some(smeltr::heartbeat::CaptureEnd::Failed(why)) if why.contains("on route orders:")),
         "{report:?}"
     );
 }
@@ -865,11 +865,11 @@ fn a_destination_filter_reads_the_routes_it_compiles_on() {
     }
 
     let report = captures.reports("w1").remove(0);
-    assert_eq!(report.finished, None, "{report:?}");
-    let rows: Vec<_> = report.batches.iter().flat_map(|b| &b.rows).collect();
+    assert_eq!(report.report.finished, None, "{report:?}");
+    let rows: Vec<_> = report.report.batches.iter().flat_map(|b| &b.rows).collect();
     assert_eq!(rows.len(), 1, "{report:?}");
     assert_eq!(
-        held_column(&report, "__destination.route"),
+        held_column(&report.report, "__destination.route"),
         vec![serde_json::json!("orders")]
     );
 }
@@ -886,7 +886,7 @@ fn a_destination_filter_reads_the_source_s_fields() {
     let _ = transform.step(Duration::ZERO);
 
     let report = captures.reports("w1").remove(0);
-    assert_eq!(report.batches[0].rows.len(), 1, "{report:?}");
+    assert_eq!(report.report.batches[0].rows.len(), 1, "{report:?}");
 }
 
 /// A capture at a destination shows every `__` field the row holds, though no filter or pipeline reads them.
@@ -901,7 +901,7 @@ fn a_destination_capture_carries_the_row_s_internal_fields() {
     let _ = transform.step(Duration::ZERO);
 
     let report = captures.reports("w1").remove(0);
-    let batch = &report.batches[0];
+    let batch = &report.report.batches[0];
     let column = |name: &str| batch.column(name).unwrap_or_else(|| panic!("no {name}: {report:?}"));
     assert_eq!(batch.rows[0].values[column("__source.topic")], serde_json::json!("t"));
     assert_eq!(batch.column("__live"), None, "true on every row sent: {report:?}");
@@ -924,8 +924,8 @@ fn a_destination_capture_copies_no_more_than_its_bytes_allow() {
     let _ = transform.step(Duration::ZERO);
 
     let report = captures.reports("w1").remove(0);
-    assert_eq!(report.finished, Some(smeltr::heartbeat::CaptureEnd::Bytes));
-    assert!(report.batches.iter().all(|b| b.rows.is_empty()), "{report:?}");
+    assert_eq!(report.report.finished, Some(smeltr::heartbeat::CaptureEnd::Bytes));
+    assert!(report.report.batches.iter().all(|b| b.rows.is_empty()), "{report:?}");
 }
 
 /// A capture of what `source-0` reads, keeping every record.
@@ -1007,11 +1007,11 @@ fn a_capture_of_a_blocked_source_is_shown_the_records_that_blocked() {
     }
 
     let report = captures.reports("w1").remove(0);
-    let why = held_column(&report, smeltr::worker::capture::rows::EXCEPTION_MESSAGE);
+    let why = held_column(&report.report, smeltr::worker::capture::rows::EXCEPTION_MESSAGE);
     assert_eq!(why.len(), 1, "the one record that blocked, once: {report:?}");
     assert!(why[0].as_str().unwrap().contains("json"), "{why:?}");
-    assert_eq!(held_column(&report, "_raw"), [serde_json::json!("oops")]);
-    assert_eq!(held_column(&report, "__source.offset"), [serde_json::json!(1)]);
+    assert_eq!(held_column(&report.report, "_raw"), [serde_json::json!("oops")]);
+    assert_eq!(held_column(&report.report, "__source.offset"), [serde_json::json!(1)]);
 }
 
 /// A record no route took, under block, is shown saying so.
@@ -1037,8 +1037,8 @@ fn a_capture_of_a_source_blocked_on_unmatched_records_is_shown_them() {
 
     let report = captures.reports("w1").remove(0);
     assert_eq!(
-        held_column(&report, smeltr::worker::capture::rows::EXCEPTION_MESSAGE),
+        held_column(&report.report, smeltr::worker::capture::rows::EXCEPTION_MESSAGE),
         [serde_json::json!("matched no route")]
     );
-    assert_eq!(held_column(&report, "__source.offset"), [serde_json::json!(1)]);
+    assert_eq!(held_column(&report.report, "__source.offset"), [serde_json::json!(1)]);
 }

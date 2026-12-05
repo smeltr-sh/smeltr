@@ -1187,7 +1187,7 @@ fn dropping_an_egress_ends_the_capture_at_its_destination() {
     assert!(!captures.sends_to("es"));
     let report = captures.reports("w1").remove(0);
     assert!(
-        matches!(report.finished, Some(smeltr::heartbeat::CaptureEnd::Failed(_))),
+        matches!(report.report.finished, Some(smeltr::heartbeat::CaptureEnd::Failed(_))),
         "{report:?}"
     );
 }
@@ -1248,8 +1248,8 @@ fn a_capture_at_a_blocking_destination_sees_its_held_rows_once() {
     // Written later in the pass that reported the batch done.
     wait_until("no row to be held once it landed", timeout(), || kept() == Some(0.0));
     let report = captures.reports("w1").remove(0);
-    let [batch] = &report.batches[..] else {
-        panic!("one batch, got {:?}", report.batches)
+    let [batch] = &report.report.batches[..] else {
+        panic!("one batch, got {:?}", report.report.batches)
     };
     let columns: Vec<&str> = batch.columns.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(

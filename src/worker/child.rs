@@ -380,8 +380,8 @@ fn send_captures(
     for mut report in captures.reports(worker_id) {
         if !send_captured(out, incarnation, &mut report) {
             captures.give_back(report);
-        } else if report.finished.is_some() {
-            captures.sent(&report.session);
+        } else if report.report.finished.is_some() {
+            captures.sent(&report.report.session);
         }
     }
 }
