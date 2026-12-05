@@ -1627,7 +1627,7 @@ pub(crate) enum OtherKeysDto {
 pub(crate) struct ObjectBytes(#[serde(with = "super::bytes")] pub(crate) usize);
 
 impl ObjectBytes {
-    pub(crate) const DEFAULT: usize = 64 * 1024 * 1024;
+    pub(crate) const DEFAULT: usize = 512 * 1024 * 1024;
     pub(crate) const MIN: usize = 64 * 1024;
     /// Under S3's largest multipart upload, 10,000 parts of `io::files`' 8 MiB.
     pub(crate) const MAX: usize = 64 * 1024 * 1024 * 1024;
