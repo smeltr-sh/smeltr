@@ -72,11 +72,12 @@ pub async fn start_capture(
         .map(config_file::SourceDto::dials)
         .unwrap_or_default();
     // A capture reads live records out of a group, so who opened one, and on what, is recorded.
-    let started = open_capture(state, request, actor.id.clone(), config).await;
-    if let Ok((_, lent)) = &started {
+    let open = open_capture(state, request, actor.id.clone(), config);
+    let event = move |(_, lent): &(StartedCapture, Vec<String>)| {
         let what = with_lent(what, lent, &dials);
-        accounts::record_async(store, &actor, "capture-start", &what, "ok").await;
-    }
+        Some(accounts::event_for(&actor, "capture-start", &what, "ok"))
+    };
+    let started = accounts::audited(store, open, event).await;
     Envelope::from(started.map(|(started, _)| started)).into_response()
 }
 

@@ -1078,10 +1078,6 @@ mod tests {
             .to_string()
         };
         let system = load_str(&bundle(4)).expect("a version 4 bundle loads");
-        assert_eq!(
-            system.topology.destinations[0].buffer_bytes,
-            crate::io::settings::DEFAULT_BUFFER_BYTES
-        );
         let crate::io::settings::SourceKind::Kafka(k) = &system.topology.sources[0].kind else {
             panic!("a Kafka source")
         };

@@ -7,8 +7,16 @@
         "title": "Before you upgrade",
         "items": [
           {
-            "text": "`bufferBytes` on a destination, or `fetchBytes` on a Kafka or Event Hubs source: smeltr now sizes each to its share of the worker's memory, and a value you set is dropped when the configuration loads. To give them more memory, give the worker more, or set `worker.runtime.memory`. A worker that can read neither its container's memory limit nor its host's memory uses fixed sizes until `worker.runtime.memory` is set. Each Object, Delta or Iceberg destination gets 256 MiB. Each other destination gets 64 MiB, or one request when that is larger. Each fetch gets 64 MiB.",
+            "text": "Object, SFTP, Delta and Iceberg destinations that do not set `maxObjectBytes`: they now write files of up to 512 MiB. Before, the default was 64 MiB. To keep the old limit, set `maxObjectBytes` to 64 MiB. A Delta or Iceberg table that sets its own target file size keeps it.",
+            "prs": [1259]
+          },
+          {
+            "text": "`bufferBytes` on a destination, or `fetchBytes` on a Kafka or Event Hubs source: smeltr now sizes each to its share of the worker's memory, and a value you set is dropped when the configuration loads. To give them more memory, give the worker more, or set `worker.runtime.memory`.",
             "prs": [1221]
+          },
+          {
+            "text": "If a worker refuses to start because it cannot read its container's memory limit or its host's memory, set `worker.runtime.memory` on it.",
+            "prs": [1240]
           },
           {
             "text": "Floats in JSON, in document ids and in conversion errors: smeltr writes some differently. A positive exponent carries its sign, as in `1e+16`. A float from 0.00001 to below 0.0001 is written in full, as in `0.00001`. A few floats end in a different last digit. Each still reads back as the same number. A document id made from such a float changes, so a record sent again after the upgrade can be stored twice. To keep ids stable, make them from a field that is not a float.",
@@ -118,6 +126,10 @@
           {
             "text": "`decode(b, encoding)` now marks the row `InvalidUtf8` when it replaces a byte that does not decode, and `GuessedEncoding` when `\"auto\"` guesses the text encoding, as a source's `encoding` does.",
             "prs": [1028]
+          },
+          {
+            "text": "A lookup step on an MMDB table lets you pick each output's path from a list of the paths the file holds. Before, you typed it.",
+            "prs": [1182]
           }
         ]
       },
@@ -233,6 +245,10 @@
       {
         "title": "Run a fleet",
         "items": [
+          {
+            "text": "One client signing in under many invented usernames no longer stops everyone else from signing in, `admin` included. Before, once 4,096 different usernames had been tried within a minute, every username not among them was refused. A username that has used its 5 attempts now gets one back every 12 seconds. Before, it waited for its oldest attempt to be a minute old. Sign-in attempts from IPv6 addresses are now limited to 30 a minute per /64 network. Before, the limit was per address, so a client could get a new allowance by switching addresses within its network. Clients that share a /64 network now share its 30 attempts.",
+            "prs": [1223]
+          },
           {
             "text": "When the leader cannot read or write its accounts while signing someone in, it logs the failure under the class `accounts`, with its other sign-in lines. Before, it logged it under `enrollment`.",
             "prs": [1118]
@@ -382,6 +398,10 @@
           {
             "text": "On the Map, Escape in an open dialog closes only the dialog.",
             "prs": [1060]
+          },
+          {
+            "text": "A lookup output of type `i64` now reads a table value such as 2.5 by rounding it to the nearest whole number, with halves away from zero, so 2.5 reads as 3. Saving the pipeline already accepted such values. Before, the output was null and the record got an `UnparsableField` exception.",
+            "prs": [1231]
           }
         ]
       },

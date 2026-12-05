@@ -135,8 +135,4 @@ impl DestinationSpec for OtlpDestinationDto {
     fn stall_after(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.stall_after_secs.0)
     }
-
-    fn buffer_bytes(&self) -> usize {
-        effective_buffer_bytes(self.max_request_bytes.0)
-    }
 }

@@ -88,7 +88,12 @@ pub fn source(kind: SourceKind) -> SourceConfig {
     }
 }
 
-/// `kind` as destination 0, `d`, with no TLS, a 30-second stall and a 64 MiB buffer. A test that needs other shared
+/// An account of `bytes` alone on its bank: one egress queue's memory, with no other destination on the worker.
+pub fn account(bytes: usize) -> std::sync::Arc<smeltr::memory_bank::MemoryAccount> {
+    smeltr::memory_bank::MemoryBank::new(bytes).open(bytes)
+}
+
+/// `kind` as destination 0, `d`, with no TLS and a 30-second stall. A test that needs other shared
 /// settings sets them over this one.
 pub fn destination(kind: DestinationKind) -> DestinationConfig {
     DestinationConfig {
@@ -98,7 +103,6 @@ pub fn destination(kind: DestinationKind) -> DestinationConfig {
         on_reject: Answer::Block,
         tls: None,
         stall_after: Duration::from_secs(30),
-        buffer_bytes: 64 * 1024 * 1024,
     }
 }
 

@@ -217,7 +217,6 @@ struct Case {
     compression: Compression,
     in_flight: usize,
     max_object_bytes: usize,
-    buffer_bytes: usize,
     /// Short, so a writer commits while its batches are still coming.
     file_interval: Duration,
     writers: Vec<Vec<Batch>>,
@@ -231,7 +230,7 @@ impl Case {
             .collect();
         format!(
             "columns {:?}, partitionBy {:?}, namespace {:?}, table {:?}, earlier {:?}, {:?}, inFlight {}, \
-             maxObjectBytes {}, buffer {}, batches {writers:?}",
+             maxObjectBytes {}, batches {writers:?}",
             self.columns,
             self.partition_by,
             self.namespace,
@@ -239,8 +238,7 @@ impl Case {
             self.earlier.as_ref().map(|(c, _)| c),
             self.compression,
             self.in_flight,
-            self.max_object_bytes,
-            self.buffer_bytes
+            self.max_object_bytes
         )
     }
 }
@@ -389,7 +387,6 @@ fn case(rng: &mut Rng, coverage: &mut Coverage) -> Case {
         compression,
         in_flight,
         max_object_bytes,
-        buffer_bytes: (4 << 20) + rng.below(4 << 20),
         file_interval,
         writers,
     }
@@ -534,18 +531,15 @@ fn run(catalog: &str, s3: &str, seed: u64, case: &Case) -> Seen {
     let build = |config: &IcebergDestinationConfig, columns: &[(&str, &str)]| {
         let plan = plan(columns);
         let records = smeltr::io::settings::Records::from([(smeltr::io::RecordOf::Route(0), harness::record(&plan))]);
-        let build = |buffer_bytes| {
-            smeltr::io::build_destination(
-                &smeltr::io::settings::DestinationConfig {
-                    buffer_bytes,
-                    ..crate::harness::destination(DestinationKind::Iceberg(config.clone()))
-                },
-                metrics.clone(),
-                &secrets,
-                Some(&records),
-            )
-        };
-        (build(case.buffer_bytes).expect("built"), plan)
+        let destination = smeltr::io::build_destination(
+            &crate::harness::destination(DestinationKind::Iceberg(config.clone())),
+            crate::harness::tick::QUEUE_BYTES,
+            metrics.clone(),
+            &secrets,
+            Some(&records),
+        )
+        .expect("built");
+        (destination, plan)
     };
 
     let mut sent: BTreeMap<i64, BTreeMap<String, Val>> = BTreeMap::new();

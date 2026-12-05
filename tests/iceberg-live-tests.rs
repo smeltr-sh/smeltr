@@ -137,6 +137,7 @@ fn live_rows_are_committed_as_snapshots_of_a_table_it_creates() {
     let records = smeltr::io::settings::Records::from([(smeltr::io::RecordOf::Route(0), record)]);
     let mut d = smeltr::io::build_destination(
         &crate::harness::destination(DestinationKind::Iceberg(config)),
+        crate::harness::tick::QUEUE_BYTES,
         metrics,
         &secrets,
         Some(&records),
@@ -310,6 +311,7 @@ fn live_a_table_made_with_narrower_columns_takes_rows_as_its_types() {
     let records = smeltr::io::settings::Records::from([(smeltr::io::RecordOf::Route(0), record)]);
     let d = smeltr::io::build_destination(
         &crate::harness::destination(DestinationKind::Iceberg(config)),
+        crate::harness::tick::QUEUE_BYTES,
         metrics,
         &secrets,
         Some(&records),

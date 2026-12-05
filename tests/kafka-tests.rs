@@ -68,6 +68,7 @@ fn dest_for(brokers: &str, topic: &str) -> KafkaDestination {
                 avro: None,
             }))
         },
+        crate::harness::tick::QUEUE_BYTES,
         kafka_metrics(),
         &Default::default(),
         None,
@@ -178,6 +179,7 @@ fn operator_properties_reach_the_producer() {
                 avro: None,
             }))
         },
+        crate::harness::tick::QUEUE_BYTES,
         kafka_metrics(),
         &Default::default(),
         None,
@@ -217,6 +219,7 @@ fn a_credential_this_worker_cannot_obtain_is_a_clear_error() {
                 avro: None,
             }))
         },
+        crate::harness::tick::QUEUE_BYTES,
         kafka_metrics(),
         &Default::default(),
         None,
@@ -260,6 +263,7 @@ fn a_stored_credential_the_leader_has_not_sent_yet_is_a_clear_error() {
                     avro: None,
                 }))
             },
+            crate::harness::tick::QUEUE_BYTES,
             kafka_metrics(),
             &held,
             None,
@@ -289,6 +293,7 @@ fn kafka_destination_construction_does_not_require_a_reachable_broker() {
     };
     smeltr::io::kafka::KafkaDestination::new(
         &crate::harness::destination(DestinationKind::Kafka(config)),
+        crate::harness::tick::QUEUE_BYTES,
         kafka_metrics(),
         &Default::default(),
         None,
@@ -1035,7 +1040,6 @@ fn the_producer_buffer_bound_reaches_librdkafka() {
     let ok = smeltr::io::kafka::KafkaDestination::new(
         &DestinationConfig {
             id: DestId::new(0),
-            buffer_bytes: 8 * 1024 * 1024,
             ..crate::harness::destination(DestinationKind::Kafka(KafkaDestinationConfig {
                 payload: smeltr::plan::config::Payload::Record,
                 compression: smeltr::io::settings::Compression::None,
@@ -1047,6 +1051,7 @@ fn the_producer_buffer_bound_reaches_librdkafka() {
                 avro: None,
             }))
         },
+        8 * 1024 * 1024,
         kafka_metrics(),
         &Default::default(),
         None,
@@ -1057,7 +1062,6 @@ fn the_producer_buffer_bound_reaches_librdkafka() {
     let err = smeltr::io::kafka::KafkaDestination::new(
         &DestinationConfig {
             id: DestId::new(0),
-            buffer_bytes: 0,
             ..crate::harness::destination(DestinationKind::Kafka(KafkaDestinationConfig {
                 payload: smeltr::plan::config::Payload::Record,
                 compression: smeltr::io::settings::Compression::None,
@@ -1069,6 +1073,7 @@ fn the_producer_buffer_bound_reaches_librdkafka() {
                 avro: None,
             }))
         },
+        0,
         kafka_metrics(),
         &Default::default(),
         None,
@@ -1932,6 +1937,7 @@ fn live_an_event_hubs_source_reads_and_commits_through_the_kafka_endpoint() {
                 avro: None,
             }))
         },
+        crate::harness::tick::QUEUE_BYTES,
         kafka_metrics(),
         &Default::default(),
         None,
@@ -2197,6 +2203,7 @@ fn live_an_event_hubs_start_moved_to_a_time_skips_what_came_before() {
                 avro: None,
             }))
         },
+        crate::harness::tick::QUEUE_BYTES,
         kafka_metrics(),
         &Default::default(),
         None,
