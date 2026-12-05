@@ -122,4 +122,21 @@ describe('poll', () => {
     expect(apply).toHaveBeenCalledWith(0);
     cleanup();
   });
+
+  it('now while the tab is hidden drops the read in flight, and reads once when shown', async () => {
+    const { read, pending } = reads();
+    const apply = vi.fn();
+    const p = poll(read, apply, { every: () => 1000 });
+    setHidden(true);
+    p.now();
+    pending[0].resolve(1);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(apply).not.toHaveBeenCalled();
+    setHidden(false);
+    expect(read).toHaveBeenCalledTimes(2);
+    pending[1].resolve(2);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(apply.mock.calls).toEqual([[2]]);
+    p.stop();
+  });
 });

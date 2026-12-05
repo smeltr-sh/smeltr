@@ -35,6 +35,7 @@ export function poll<T>(
   function tick() {
     timer = undefined;
     if (document.hidden) {
+      round++;
       hiddenWait = true;
       return;
     }
@@ -59,6 +60,7 @@ export function poll<T>(
   function shown() {
     if (document.hidden || !hiddenWait) return;
     hiddenWait = false;
+    clearTimeout(timer);
     tick();
   }
 
