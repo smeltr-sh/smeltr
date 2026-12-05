@@ -119,13 +119,6 @@
             "what": "Whether the public roots, Mozilla's and the host's, are trusted beside `trustedAuthorities`. `false` accepts only certificates from `trustedAuthorities`."
           },
           {
-            "name": "fetchBytes",
-            "type": "size",
-            "absent": "64 MiB",
-            "examples": ["128 MiB", "16 MiB", "256 MB"],
-            "what": "How much fetched input may wait in memory before it is processed. 4 MiB to 4 GiB."
-          },
-          {
             "name": "encoding",
             "type": "string",
             "default": "auto",
@@ -254,7 +247,7 @@
           },
           {
             "section": "Advanced",
-            "settings": ["groupId", "fetchBytes", "encoding", "properties", "credentials"]
+            "settings": ["groupId", "encoding", "properties", "credentials"]
           }
         ]
       },
@@ -397,13 +390,6 @@
             ]
           },
           {
-            "name": "fetchBytes",
-            "type": "size",
-            "absent": "64 MiB",
-            "examples": ["128 MiB", "16 MiB", "256 MB"],
-            "what": "How much fetched input may wait in memory before it is processed. 4 MiB to 4 GiB."
-          },
-          {
             "name": "encoding",
             "type": "string",
             "default": "auto",
@@ -505,7 +491,7 @@
           },
           {
             "section": "Advanced",
-            "settings": ["authEndpoint", "fetchBytes", "encoding"]
+            "settings": ["authEndpoint", "encoding"]
           }
         ]
       },
@@ -3585,9 +3571,9 @@
           {
             "name": "maxRequestBytes",
             "type": "integer",
-            "default": 10485760,
-            "examples": [1048576, 67108864],
-            "what": "The largest request body it reads, between 2048 and 67108864. A larger one is refused `413`. A body sent as gzip is held to it as it inflates."
+            "default": 67108864,
+            "examples": [1048576, 268435456],
+            "what": "The largest request body it reads, at least 2048. A larger one is refused `413`. A body sent as gzip is held to it as it inflates."
           },
           {
             "name": "answerAfterDelivery",
@@ -3734,9 +3720,9 @@
           {
             "name": "maxRequestBytes",
             "type": "integer",
-            "default": 10485760,
-            "examples": [1048576, 67108864],
-            "what": "The largest request body it reads, between 2048 and 67108864. A larger one is refused `413`. A body sent as gzip is held to it as it inflates."
+            "default": 67108864,
+            "examples": [1048576, 268435456],
+            "what": "The largest request body it reads, at least 2048. A larger one is refused `413`. A body sent as gzip is held to it as it inflates."
           },
           {
             "name": "answerAfterDelivery",
@@ -3887,9 +3873,9 @@
           {
             "name": "maxRequestBytes",
             "type": "integer",
-            "default": 10485760,
-            "examples": [1048576, 67108864],
-            "what": "The largest frame it reads, and the most one record holds, between 2048 and 67108864."
+            "default": 67108864,
+            "examples": [1048576, 268435456],
+            "what": "The largest frame it reads, and the most one record holds, at least 2048."
           },
           {
             "name": "maxConnections",
@@ -4031,9 +4017,9 @@
           {
             "name": "maxRequestBytes",
             "type": "integer",
-            "default": 10485760,
-            "examples": [1048576, 67108864],
-            "what": "The largest request body it reads, between 2048 and 67108864. A larger one is refused `413`. A body sent as gzip is held to it as it inflates."
+            "default": 67108864,
+            "examples": [1048576, 268435456],
+            "what": "The largest request body it reads, at least 2048. A larger one is refused `413`. A body sent as gzip is held to it as it inflates."
           },
           {
             "name": "answerAfterDelivery",
@@ -4233,9 +4219,9 @@
           {
             "name": "maxRequestBytes",
             "type": "integer",
-            "default": 10485760,
+            "default": 67108864,
             "examples": [65536, 1048576],
-            "what": "The largest message it keeps, between 2048 and 67108864. A larger one is cut to this size."
+            "what": "The largest message it keeps, at least 2048. A larger one is cut to this size."
           },
           {
             "name": "maxConnections",
@@ -4378,9 +4364,9 @@
           {
             "name": "maxRequestBytes",
             "type": "integer",
-            "default": 10485760,
-            "examples": [1048576, 67108864],
-            "what": "The largest request body it reads, between 2048 and 67108864. A larger one is refused `413`, which a sender may drop."
+            "default": 67108864,
+            "examples": [1048576, 268435456],
+            "what": "The largest request body it reads, at least 2048. A larger one is refused `413`, which a sender may drop."
           },
           {
             "name": "answerAfterDelivery",
@@ -4501,9 +4487,9 @@
           {
             "name": "maxRequestBytes",
             "type": "integer",
-            "default": 10485760,
-            "examples": [1048576, 67108864],
-            "what": "The largest request body it reads, between 2048 and 67108864. A larger one is refused `413`, so set a sender's bulk size below it."
+            "default": 67108864,
+            "examples": [1048576, 268435456],
+            "what": "The largest request body it reads, at least 2048. A larger one is refused `413`, so set a sender's bulk size below it."
           },
           {
             "name": "answerAfterDelivery",
@@ -4756,16 +4742,9 @@
       {
         "name": "maxObjectBytes",
         "type": "size",
-        "default": "64 MiB",
+        "default": "512 MiB",
         "examples": ["128 MiB", "2 GiB", "32 MB"],
         "what": "The largest file it writes, compressed. Set it to what the tools that read the files handle best. 64 KiB to 64 GiB."
-      },
-      {
-        "name": "bufferBytes",
-        "type": "size",
-        "absent": "256 MiB",
-        "examples": ["1 GiB", "4 GiB"],
-        "what": "Recommended: auto. The max in-flight bytes each worker holds for this destination. With auto, the worker gives it a share of its available memory, holding up to what the connection can carry. If set too small, it limits throughput. 4 MiB to 32 TiB."
       },
       {
         "name": "stallAfterSecs",
@@ -4976,13 +4955,6 @@
             "what": "Seconds one batch may take to be delivered before it counts as stalled. 1 to 3600."
           },
           {
-            "name": "bufferBytes",
-            "type": "size",
-            "absent": "64 MiB",
-            "examples": ["256 MiB", "16 MiB", "1 GiB"],
-            "what": "Recommended: auto. The max in-flight bytes each worker holds for this destination. With auto, the worker gives it a share of its available memory, holding up to what the connection can carry. If set too small, it limits throughput. 4 MiB to 1 GiB."
-          },
-          {
             "name": "properties",
             "type": "map",
             "absent": "none",
@@ -5037,7 +5009,6 @@
               "acks",
               "idempotent",
               "stallAfterSecs",
-              "bufferBytes",
               "properties",
               "credentials"
             ]
@@ -5226,13 +5197,6 @@
             "default": 30,
             "examples": [60, 120],
             "what": "Seconds one batch may take to be delivered before it counts as stalled. 1 to 3600."
-          },
-          {
-            "name": "bufferBytes",
-            "type": "size",
-            "absent": "64 MiB",
-            "examples": ["256 MiB", "16 MiB", "1 GiB"],
-            "what": "Recommended: auto. The max in-flight bytes each worker holds for this destination. With auto, the worker gives it a share of its available memory, holding up to what the connection can carry. If set too small, it limits throughput. 4 MiB to 1 GiB."
           }
         ],
         "reads": ["__destination.topic"],
@@ -5255,13 +5219,7 @@
           },
           {
             "section": "Delivery",
-            "settings": [
-              "authEndpoint",
-              "compression",
-              "compressionLevel",
-              "stallAfterSecs",
-              "bufferBytes"
-            ]
+            "settings": ["authEndpoint", "compression", "compressionLevel", "stallAfterSecs"]
           }
         ]
       },
@@ -5418,13 +5376,6 @@
             "what": "The most one bulk request carries. A record larger than this still goes as a single record. 64 KiB to 100 MiB."
           },
           {
-            "name": "bufferBytes",
-            "type": "size",
-            "absent": "64 MiB, or one bulk request if that is larger",
-            "examples": ["256 MiB", "128 MiB", "1 GiB"],
-            "what": "Recommended: auto. The max in-flight bytes each worker holds for this destination. With auto, the worker gives it a share of its available memory, holding up to what the connection can carry. If set too small, it limits throughput. 4 MiB to 1 GiB, and at least one bulk request."
-          },
-          {
             "name": "stallAfterSecs",
             "type": "integer",
             "default": 30,
@@ -5469,7 +5420,6 @@
               "compressionLevel",
               "inFlight",
               "maxBulkBytes",
-              "bufferBytes",
               "stallAfterSecs",
               "zoneUrls",
               "sniff",
@@ -5673,13 +5623,6 @@
             "what": "The most one request carries. A record larger than this still goes as a single record. 4 KiB to 100 MiB."
           },
           {
-            "name": "bufferBytes",
-            "type": "size",
-            "absent": "64 MiB, or one request if that is larger",
-            "examples": ["256 MiB", "64 MiB", "1 GiB"],
-            "what": "Recommended: auto. The max in-flight bytes each worker holds for this destination. With auto, the worker gives it a share of its available memory, holding up to what the connection can carry. If set too small, it limits throughput. 4 MiB to 1 GiB, and at least one request."
-          },
-          {
             "name": "stallAfterSecs",
             "type": "integer",
             "default": 30,
@@ -5713,7 +5656,6 @@
               "compressionLevel",
               "inFlight",
               "maxRequestBytes",
-              "bufferBytes",
               "stallAfterSecs",
               "zoneUrls"
             ]
@@ -5907,13 +5849,6 @@
             "what": "The most one request carries, before compression. A record larger than this still goes as a single record. 4 KiB to 100 MiB."
           },
           {
-            "name": "bufferBytes",
-            "type": "size",
-            "absent": "64 MiB, or one request if that is larger",
-            "examples": ["256 MiB", "64 MiB", "1 GiB"],
-            "what": "Recommended: auto. The max in-flight bytes each worker holds for this destination. With auto, the worker gives it a share of its available memory, holding up to what the connection can carry. If set too small, it limits throughput. 4 MiB to 1 GiB, and at least one request."
-          },
-          {
             "name": "stallAfterSecs",
             "type": "integer",
             "default": 30,
@@ -5936,7 +5871,6 @@
               "compressionLevel",
               "inFlight",
               "maxRequestBytes",
-              "bufferBytes",
               "stallAfterSecs",
               "zoneUrls"
             ]
@@ -6051,13 +5985,6 @@
             "what": "The most one request carries, before compression. A record larger than this still goes as a single record. 4 KiB to 1 MiB."
           },
           {
-            "name": "bufferBytes",
-            "type": "size",
-            "absent": "64 MiB, or one request if that is larger",
-            "examples": ["256 MiB", "64 MiB", "1 GiB"],
-            "what": "Recommended: auto. The max in-flight bytes each worker holds for this destination. With auto, the worker gives it a share of its available memory, holding up to what the connection can carry. If set too small, it limits throughput. 4 MiB to 1 GiB, and at least one request."
-          },
-          {
             "name": "stallAfterSecs",
             "type": "integer",
             "default": 30,
@@ -6087,7 +6014,6 @@
               "trustPublic",
               "inFlight",
               "maxRequestBytes",
-              "bufferBytes",
               "stallAfterSecs"
             ]
           }
@@ -6200,13 +6126,6 @@
             "what": "The most one request carries, before compression. A record larger than this still goes as a single record. 4 KiB to 100 MiB."
           },
           {
-            "name": "bufferBytes",
-            "type": "size",
-            "absent": "64 MiB, or one request if that is larger",
-            "examples": ["256 MiB", "64 MiB", "1 GiB"],
-            "what": "Recommended: auto. The max in-flight bytes each worker holds for this destination. With auto, the worker gives it a share of its available memory, holding up to what the connection can carry. If set too small, it limits throughput. 4 MiB to 1 GiB, and at least one request."
-          },
-          {
             "name": "stallAfterSecs",
             "type": "integer",
             "default": 30,
@@ -6227,7 +6146,6 @@
               "trustPublic",
               "inFlight",
               "maxRequestBytes",
-              "bufferBytes",
               "stallAfterSecs",
               "zoneUrls"
             ]
@@ -6370,13 +6288,6 @@
             "what": "The most one request carries, before compression. A record larger than this still goes as a single record. 4 KiB to 100 MiB."
           },
           {
-            "name": "bufferBytes",
-            "type": "size",
-            "absent": "64 MiB, or one request if that is larger",
-            "examples": ["256 MiB", "64 MiB", "1 GiB"],
-            "what": "Recommended: auto. The max in-flight bytes each worker holds for this destination. With auto, the worker gives it a share of its available memory, holding up to what the connection can carry. If set too small, it limits throughput. 4 MiB to 1 GiB, and at least one request."
-          },
-          {
             "name": "stallAfterSecs",
             "type": "integer",
             "default": 30,
@@ -6399,7 +6310,6 @@
               "compressionLevel",
               "inFlight",
               "maxRequestBytes",
-              "bufferBytes",
               "stallAfterSecs",
               "zoneUrls"
             ]
@@ -6560,7 +6470,6 @@
               "storageClass",
               "inFlight",
               "maxObjectBytes",
-              "bufferBytes",
               "stallAfterSecs",
               "fileIntervalSecs"
             ]
@@ -6658,7 +6567,6 @@
               "storageClass",
               "inFlight",
               "maxObjectBytes",
-              "bufferBytes",
               "stallAfterSecs",
               "fileIntervalSecs"
             ]
@@ -6827,7 +6735,6 @@
               "storageClass",
               "inFlight",
               "maxObjectBytes",
-              "bufferBytes",
               "stallAfterSecs",
               "fileIntervalSecs"
             ]
@@ -6931,7 +6838,6 @@
               "compressionLevel",
               "inFlight",
               "maxObjectBytes",
-              "bufferBytes",
               "stallAfterSecs",
               "fileIntervalSecs"
             ]
@@ -7203,16 +7109,9 @@
           {
             "name": "maxObjectBytes",
             "type": "size",
-            "default": "64 MiB",
-            "examples": ["256 MiB", "512 MiB"],
+            "default": "512 MiB",
+            "examples": ["256 MiB", "1 GiB"],
             "what": "The largest data file it writes, compressed. 64 KiB to 64 GiB."
-          },
-          {
-            "name": "bufferBytes",
-            "type": "size",
-            "absent": "256 MiB",
-            "examples": ["1 GiB", "4 GiB"],
-            "what": "Recommended: auto. The max in-flight bytes each worker holds for this destination. With auto, the worker gives it a share of its available memory, holding up to what the connection can carry. If set too small, it limits throughput. 4 MiB to 32 TiB."
           },
           {
             "name": "stallAfterSecs",
@@ -7270,7 +7169,6 @@
               "compressionLevel",
               "inFlight",
               "maxObjectBytes",
-              "bufferBytes",
               "stallAfterSecs",
               "fileIntervalSecs"
             ]
@@ -7483,16 +7381,9 @@
           {
             "name": "maxObjectBytes",
             "type": "size",
-            "default": "64 MiB",
-            "examples": ["256 MiB", "512 MiB"],
+            "default": "512 MiB",
+            "examples": ["256 MiB", "1 GiB"],
             "what": "The largest data file it writes, compressed. 64 KiB to 64 GiB."
-          },
-          {
-            "name": "bufferBytes",
-            "type": "size",
-            "absent": "256 MiB",
-            "examples": ["1 GiB", "4 GiB"],
-            "what": "Recommended: auto. The max in-flight bytes each worker holds for this destination. With auto, the worker gives it a share of its available memory, holding up to what the connection can carry. If set too small, it limits throughput. 4 MiB to 32 TiB."
           },
           {
             "name": "stallAfterSecs",
@@ -7536,7 +7427,6 @@
               "compressionLevel",
               "inFlight",
               "maxObjectBytes",
-              "bufferBytes",
               "stallAfterSecs",
               "fileIntervalSecs"
             ]

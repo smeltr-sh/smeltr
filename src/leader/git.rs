@@ -6372,6 +6372,54 @@ mod tests {
         assert_eq!(merged, [table("table-11", "theirs"), table("table-22", "v1")]);
     }
 
+    /// Git merges these two edits cleanly but puts `main`'s edit to `s1` into the branch's copy of `s1`, so a
+    /// pipeline both sides changed is the author's choice.
+    #[test]
+    fn a_pipeline_both_sides_changed_is_the_authors_choice() {
+        let data = temp_dir("pipeline-both-changed");
+        let path = "shared/pipelines/p.json";
+        let step = |id: &str, edited: Option<(usize, &str)>| {
+            let assignments: Vec<serde_json::Value> = (0..8)
+                .map(|i| {
+                    let expr = match edited {
+                        Some((at, value)) if at == i => value.to_string(),
+                        _ => format!("v{i}"),
+                    };
+                    serde_json::json!({"target": format!("f{i}"), "expr": expr})
+                })
+                .collect();
+            serde_json::json!({"id": id, "type": "eval", "assignments": assignments})
+        };
+        let file = |steps: Vec<serde_json::Value>| {
+            serde_json::to_string_pretty(&serde_json::json!({"id": "p", "steps": steps})).unwrap()
+        };
+        save(&data, MAIN_BRANCH, &[(path, &file(vec![step("s1", None)]))], "base");
+        let work = file(vec![step("s2", None), step("s1", Some((0, "mine")))]);
+        save(&data, "work", &[(path, &work)], "work copies s1 and edits it");
+        save(
+            &data,
+            MAIN_BRANCH,
+            &[(path, &file(vec![step("s1", Some((1, "theirs")))]))],
+            "main edits s1",
+        );
+
+        let conflicts = conflicts_of(&data);
+        let asked: Vec<(&str, Option<&str>)> = conflicts
+            .conflicts
+            .iter()
+            .map(|c| (c.path.as_str(), c.id.as_deref()))
+            .collect();
+        assert_eq!(asked, [(path, None)]);
+        bring_current(
+            &data,
+            "work",
+            &Actor::system(),
+            Some(&choose(&conflicts, crate::config_file::Side::Work)),
+        )
+        .unwrap();
+        assert_eq!(read_on(&data, "work", path).unwrap(), work);
+    }
+
     /// Edits to different fields of one object that git merges as text stay merged.
     #[test]
     fn edits_git_merges_are_no_conflict() {

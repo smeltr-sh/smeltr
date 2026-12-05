@@ -324,14 +324,15 @@ const APP_EXTRAS: &[&str] = &[
     "order_id",
 ];
 
-fn bundle() -> String {
-    // Read by the steps above and not carried into the document.
+/// The pipeline's steps: Fluent Bit's envelope parsed, the app's line parsed, both mapped to ECS.
+pub fn steps() -> Vec<serde_json::Value> {
+    // Read by the steps below and not carried into the document.
     let prune: Vec<_> = ["_raw", "_p", "msg", "kubernetes"]
         .iter()
         .chain(APP_EXTRAS)
         .map(|n| serde_json::json!({"target": n, "expr": "null"}))
         .collect();
-    let steps = vec![
+    vec![
         // The envelope. `kubernetes` is a closed object: the three names the
         // document keeps, and the filter's labels, ids and image hashes
         // dropped at the parse.
@@ -356,10 +357,10 @@ fn bundle() -> String {
             "id": "line", "type": "rename",
             "pairs": [{"from": "log", "to": "message"}],
         }),
-        // The app's line. Text that is not JSON leaves every field here null
-        // and the row goes on.
+        // The app's line, where it is JSON. A text line leaves every field
+        // here null.
         serde_json::json!({
-            "id": "app", "type": "parser", "input": "message",
+            "id": "app", "type": "parser", "input": "message", "filter": r#"startsWith(message, "{")"#,
             "kind": {"type": "json"},
             "declared": [
                 {"name": "level", "type": "str"},
@@ -384,8 +385,11 @@ fn bundle() -> String {
             ],
         }),
         serde_json::json!({"id": "prune", "type": "eval", "assignments": prune}),
-    ];
-    super::bundle(steps, vec![])
+    ]
+}
+
+fn bundle() -> String {
+    super::bundle(steps(), vec![])
 }
 
 // -- the check ----------------------------------------------------------------

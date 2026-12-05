@@ -28,9 +28,9 @@
       "part": "Fetch queue",
       "kinds": ["kafka", "eventHubs"],
       "least": "4 MiB",
-      "most": "4 GiB",
+      "most": "16 MiB per transform thread, up to 4 GiB",
       "each": "source, plus as much again and half of it per broker in `brokers` for its client",
-      "what": "Records fetched and not yet in a batch. `fetchBytes` fixes it."
+      "what": "Records fetched and not yet in a batch."
     },
     {
       "id": "receiver",
@@ -97,10 +97,10 @@
         "otlp",
         "prometheus"
       ],
-      "least": "its `bufferBytes`, or one batch without it",
+      "least": "one batch",
       "most": "the shared memory for destinations",
       "each": "destination",
-      "what": "Rows not yet delivered, and the copies of them on their way. A Kafka destination counts its client's copies. Every other destination here counts the copies each request makes of its rows, each at the rows' own size: four for OTLP and Prometheus remote_write, and three for the others. Its `bufferBytes` is reserved for it, or one batch without it. More borrows from the shared memory for destinations."
+      "what": "Rows not yet delivered, and the copies of them on their way. A Kafka destination counts its client's copies. Every other destination here counts the copies each request makes of its rows, each at the rows' own size: four for OTLP and Prometheus remote_write, and three for the others. One batch is reserved for it. More borrows from the shared memory for destinations."
     },
     {
       "id": "senders",
@@ -114,10 +114,10 @@
       "id": "objectBuffer",
       "part": "Queue and open files",
       "kinds": ["s3", "gcs", "azureBlob", "sftp", "iceberg", "delta"],
-      "least": "its `bufferBytes`, or one batch without it",
+      "least": "one batch",
       "most": "the shared memory for destinations",
       "each": "destination",
-      "what": "Rows not yet uploaded, and as much again for the open files encoding and uploading them. Its `bufferBytes` is reserved for it, or one batch without it. More borrows from the shared memory for destinations."
+      "what": "Rows not yet uploaded, and as much again for the open files encoding and uploading them. One batch is reserved for it. More borrows from the shared memory for destinations."
     }
   ]
 }

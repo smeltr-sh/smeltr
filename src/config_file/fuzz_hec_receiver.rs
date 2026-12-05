@@ -34,9 +34,10 @@ const MAX_REQUEST_BYTES: Pool = &[
     ("2048", false),
     ("10485760", false),
     ("67108864", false),
+    ("67108865", false),
+    ("18446744073709551615", false),
     ("0", true),
     ("2047", true),
-    ("67108865", true),
 ];
 
 /// A token's name, and a sourcetype's.

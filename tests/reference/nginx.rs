@@ -200,18 +200,34 @@ pub fn record(i: u64, at: &Clock, failing: bool) -> String {
     )
 }
 
-/// A GeoIP2 City database, read by path. The repository's fixture knows
-/// `10.1.0.0/16` (US, Springfield) and `10.2.0.0/24` (CA, Toronto), and
-/// carries no location.
-fn geoip_table() -> serde_json::Value {
-    let path = super::lookup_file(
+/// The lookup file, by its name under `lookups/`: a GeoIP2 City database that knows `10.1.0.0/16` (US, Springfield)
+/// and `10.2.0.0/24` (CA, Toronto).
+pub fn files() -> Vec<(&'static str, Vec<u8>)> {
+    let place = |iso: &str, country: &str, city: &str, lat: f64, lon: f64| {
+        serde_json::json!({"city": {"names": {"en": city}}, "country": {"iso_code": iso, "names": {"en": country}},
+                           "location": {"latitude": lat, "longitude": lon}})
+    };
+    let networks = [
+        (
+            "10.1.0.0".parse().expect("an address"),
+            16,
+            place("US", "United States", "Springfield", 39.7817, -89.6501),
+        ),
+        (
+            "10.2.0.0".parse().expect("an address"),
+            24,
+            place("CA", "Canada", "Toronto", 43.6532, -79.3832),
+        ),
+    ];
+    vec![(
         "city.mmdb",
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/src/lookup/test-data/test-city.mmdb"
-        )),
-    );
-    serde_json::json!({ "id": "geoip", "type": "mmdb", "path": path })
+        super::mmdb::write("GeoIP2-City", "The nginx corpus's places", &networks),
+    )]
+}
+
+/// The table over [`files`], naming its file as `lookups/<name>`.
+pub fn tables() -> Vec<serde_json::Value> {
+    vec![serde_json::json!({ "id": "geoip", "type": "mmdb", "path": "lookups/city.mmdb" })]
 }
 
 /// The client's location, from the GeoIP table.
@@ -231,7 +247,7 @@ fn geo_step() -> serde_json::Value {
 /// Read by the evals and not carried into the document.
 const PRUNED: [&str; 4] = ["_raw", "remote_user", "target", "referrer"];
 
-fn steps() -> Vec<serde_json::Value> {
+pub fn steps() -> Vec<serde_json::Value> {
     let renames = [
         ("ts", "@timestamp"),
         ("client", "source.ip"),
@@ -292,7 +308,10 @@ fn steps() -> Vec<serde_json::Value> {
 }
 
 fn bundle() -> String {
-    super::bundle(steps(), vec![geoip_table()])
+    for (name, contents) in files() {
+        super::lookup_file(name, &contents);
+    }
+    super::bundle(steps(), tables())
 }
 
 /// Each kept document is row `i` of the corpus, in order: one source, one

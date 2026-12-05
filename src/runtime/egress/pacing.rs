@@ -212,7 +212,7 @@ struct Pacing {
     /// C.SMSS and C.send_quantum: the largest batch given so far, in the bytes its grant holds, and never less than one
     /// batch of rows.
     smss: f64,
-    /// The receiver's window: the destination's share of the pool, or its stated buffer.
+    /// The receiver's window: the destination's share of its bank.
     ceiling: f64,
 
     // Delivery rate sampling (draft §4.1).

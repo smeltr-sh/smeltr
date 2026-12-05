@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 
 use serde_json::{Value, json};
 
-use super::dto::{BufferBytes, ObjectBytes, StallAfter};
+use super::dto::{ObjectBytes, StallAfter};
 use super::fuzz_loader::{self, Fuzzed, Pool, Verdict, garbage_value, parse, random_text, random_value};
 use super::test_fixtures::example_json;
 use crate::fuzz::Rng;
@@ -181,16 +181,6 @@ const OBJECT_BYTES: Pool = &[
     ("0", true),
     (r#""65 GiB""#, true),
     ("68719476737", true),
-];
-
-const BUFFER_BYTES: Pool = &[
-    ("4194304", false),
-    (r#""256 MiB""#, false),
-    (r#""1 GiB""#, false),
-    (r#""32 TiB""#, false),
-    ("4194303", true),
-    ("0", true),
-    (r#""33 TiB""#, true),
 ];
 
 const STALL_AFTERS: Pool = &[
@@ -412,7 +402,6 @@ fn known(rng: &mut Rng) -> Case {
         ("compression", COMPRESSIONS),
         ("inFlight", IN_FLIGHTS),
         ("maxObjectBytes", OBJECT_BYTES),
-        ("bufferBytes", BUFFER_BYTES),
         ("stallAfterSecs", STALL_AFTERS),
         ("fileIntervalSecs", FILE_INTERVALS),
     ] {
@@ -425,12 +414,6 @@ fn known(rng: &mut Rng) -> Case {
     }
 
     let routed = rng.chance(2);
-    // Once the fields load, a save refuses a buffer under twice what the route's column codecs hold. At the
-    // smallest buffer, the default zstd codecs hold more than fits.
-    let zstd = dest.get("compression").is_none_or(|c| c == "zstd");
-    if routed && zstd && dest.get("bufferBytes") == Some(&json!(4194304)) && refused.is_empty() {
-        refused.insert("bufferBytes");
-    }
     Case {
         dest,
         routed,
@@ -509,7 +492,6 @@ fn garbage(rng: &mut Rng) -> Case {
         ("compression", COMPRESSIONS),
         ("inFlight", IN_FLIGHTS),
         ("maxObjectBytes", OBJECT_BYTES),
-        ("bufferBytes", BUFFER_BYTES),
         ("stallAfterSecs", STALL_AFTERS),
         ("fileIntervalSecs", FILE_INTERVALS),
     ] {
@@ -601,7 +583,6 @@ fn built(case: &Case, system: &super::LoadedSystem) -> Result<(), String> {
     }
     let in_range = (1..=MAX_SENDERS).contains(&c.in_flight)
         && (ObjectBytes::MIN..=ObjectBytes::MAX).contains(&c.max_object_bytes)
-        && (BufferBytes::MIN..=BufferBytes::OBJECT_MAX).contains(&dest.buffer_bytes)
         && (StallAfter::MIN..=StallAfter::MAX).contains(&dest.stall_after.as_secs())
         && (5..=3600).contains(&c.file_interval.as_secs());
     if !in_range {
@@ -623,7 +604,7 @@ fn built(case: &Case, system: &super::LoadedSystem) -> Result<(), String> {
 }
 
 /// Every option of a Delta destination, by its name in the file.
-const OPTIONS: [&str; 21] = [
+const OPTIONS: [&str; 20] = [
     "location",
     "unityCatalog",
     "unityCatalog.workspace",
@@ -642,7 +623,6 @@ const OPTIONS: [&str; 21] = [
     "compression",
     "inFlight",
     "maxObjectBytes",
-    "bufferBytes",
     "stallAfterSecs",
     "fileIntervalSecs",
 ];

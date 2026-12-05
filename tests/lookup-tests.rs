@@ -462,6 +462,44 @@ fn every_match_under_all_is_typed() {
     b.reclaim(&mut env.pool);
 }
 
+/// An i64 output reads a cell, a default and an MMDB value as `lookup::fits` checked them: a decimal text or a float
+/// rounds, half away from zero.
+#[test]
+fn an_i64_output_rounds_a_decimal_as_it_was_checked() {
+    let plan = compile_ok_with(
+        vec![code(
+            0,
+            r#"k = __source.offset == 2 ? "z" : __source.offset == 0 ? "a" : "b"; n: i64;
+            Object.assign($, lookup("t", k, {column: "k", first: true, fields: {n: ["n", "1.5"]}}));"#,
+        )],
+        &[("t", inline(&["k", "n"], &[&["a", "2.0"], &["b", "2.5"]]))],
+    );
+    let mut env = Env::new();
+    let mut b = Batch::new(&plan.slot_layout, 3, 0);
+    seed_offset(&mut env, &mut b, &[0, 1, 2]);
+    seed_raw_empty(&mut env, &mut b, 3);
+    let rows = env.run_json(&plan, &mut b);
+    let ns: Vec<_> = rows.iter().map(|r| r["n"].clone()).collect();
+    assert_eq!(ns, [2, 3, 2], "{rows:?}");
+    assert!(env.errors.entries().is_empty(), "{:?}", env.errors.entries());
+    b.reclaim(&mut env.pool);
+
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/lookup/test-data/every-type.mmdb");
+    let plan = compile_ok_with(
+        vec![code(
+            0,
+            r#"ip = "10.1.5.5"; f: i64; Object.assign($, lookup("geo", ip, {match: "cidr", fields: {f: "f64"}}));"#,
+        )],
+        &[("geo", mmdb(path))],
+    );
+    let mut b = Batch::new(&plan.slot_layout, 1, 0);
+    seed_raw_empty(&mut env, &mut b, 1);
+    let rows = env.run_json(&plan, &mut b);
+    assert_eq!(rows[0]["f"], -98, "{}", rows[0]);
+    assert!(env.errors.entries().is_empty(), "{:?}", env.errors.entries());
+    b.reclaim(&mut env.pool);
+}
+
 #[test]
 fn a_row_table_cell_that_does_not_fit_the_type_is_a_compile_error() {
     let errs = compile_err_with(
