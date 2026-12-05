@@ -2,6 +2,11 @@
 
 import { untrack } from 'svelte';
 
+/** Whether this tab is shown, for every poll at once. */
+const tab = $state({ shown: typeof document === 'undefined' || !document.hidden });
+if (typeof document !== 'undefined')
+  document.addEventListener('visibilitychange', () => (tab.shown = !document.hidden));
+
 /** How often a `Polled` reads, and what else takes its answers. */
 export type Polling<T> = {
   /** Milliseconds from an answer or a failure to the next read; a function is called when that read is scheduled. */
@@ -24,6 +29,7 @@ export class Polled<T> {
   /** The last read's failure, until an answer clears it. */
   error: unknown = $state.raw();
   #now = () => {};
+  #repeating = false;
 
   constructor(
     read: () => Promise<T>,
@@ -31,19 +37,21 @@ export class Polled<T> {
   ) {
     const ms = typeof every === 'number' ? () => every : every;
     $effect(() => {
-      repeat();
+      const again = repeat();
+      // `repeat` has just gone false: the poll stops, and this run reads nothing.
+      const paused = this.#repeating && !again;
+      this.#repeating = again;
+      // While the tab is hidden the poll reads nothing. Showing it runs this effect again, which starts the poll
+      // afresh and tracks the first read's inputs again.
+      if (!tab.shown) return;
       let round = 0;
       let timer: ReturnType<typeof setTimeout> | undefined;
-      // A read came due while the tab was hidden.
-      let due = false;
       const later = () => {
         if (untrack(repeat)) timer = setTimeout(tick, untrack(ms));
       };
       const tick = () => {
         clearTimeout(timer);
         const mine = ++round;
-        due = document.hidden;
-        if (due) return;
         read()
           .then(
             (answer) => {
@@ -60,17 +68,12 @@ export class Polled<T> {
             if (mine === round) later();
           });
       };
-      const shown = () => {
-        if (!document.hidden && due) tick();
-      };
       this.#now = tick;
-      document.addEventListener('visibilitychange', shown);
-      if (wait) later();
+      if (wait || paused) later();
       else tick();
       return () => {
         round++;
         clearTimeout(timer);
-        document.removeEventListener('visibilitychange', shown);
         this.#now = () => {};
       };
     });
