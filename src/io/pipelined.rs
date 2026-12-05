@@ -225,13 +225,8 @@ impl<S: Sender> PoolState<S> {
     /// Make one more sender and give it its thread, taking from `jobs`, if the pool has room for one and, past those
     /// spawned at the start, `account` allows it.
     fn spawn_one(&mut self, jobs: &Arc<Jobs<S::Job>>) {
-        if self.unspawned == 0
-            || (self.handles.len() >= self.started
-                && self
-                    .account
-                    .as_ref()
-                    .is_some_and(|account| !account.upgrade().is_some_and(|queue| queue.take_sender())))
-        {
+        let refused = |a: &std::sync::Weak<dyn crate::io::QueueAccount>| !a.upgrade().is_some_and(|q| q.take_sender());
+        if self.unspawned == 0 || (self.handles.len() >= self.started && self.account.as_ref().is_some_and(refused)) {
             return;
         }
         if let Some(done_tx) = self.done_tx.clone() {
