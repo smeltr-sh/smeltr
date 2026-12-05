@@ -96,7 +96,9 @@ pub(crate) fn result_type(transform: &Transform, source: &Primitive) -> Result<P
                     P::Int | P::Long | P::Date | P::Timestamp | P::Timestamptz | P::String | P::Binary
                 )
         }
-        Transform::Truncate(w) => *w > 0 && matches!(source, P::Int | P::Long | P::String | P::Binary),
+        // An `int` is truncated by an `int` width, as Iceberg's Java and Rust transforms take it.
+        Transform::Truncate(w) if matches!(source, P::Int) => i32::try_from(*w).is_ok_and(|w| w > 0),
+        Transform::Truncate(w) => *w > 0 && matches!(source, P::Long | P::String | P::Binary),
         Transform::Void => true,
         Transform::Other(_) => false,
     };
@@ -663,6 +665,7 @@ mod tests {
         assert_eq!(ok(Transform::Month, P::Date), P::Int);
         assert_eq!(ok(Transform::Bucket(8), P::String), P::Int);
         assert_eq!(ok(Transform::Truncate(8), P::Long), P::Long);
+        assert_eq!(ok(Transform::Truncate(i32::MAX as u32 + 1), P::Long), P::Long);
         assert_eq!(ok(Transform::Void, P::Double), P::Double);
         assert_eq!(ok(Transform::Identity, P::Float), P::Float);
         assert_eq!(ok(Transform::Day, P::Timestamp), P::Date);
@@ -674,6 +677,7 @@ mod tests {
             (Transform::Bucket(0), P::Long),
             (Transform::Truncate(4), P::Boolean),
             (Transform::Truncate(4), P::Timestamp),
+            (Transform::Truncate(i32::MAX as u32 + 1), P::Int),
             (Transform::Other("zorder".into()), P::Long),
             (Transform::Identity, P::Other("decimal(9,2)".into())),
         ] {
