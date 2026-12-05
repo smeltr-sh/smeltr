@@ -14,6 +14,7 @@ use crate::core::column::DataType;
 use crate::core::error::ExceptionKind;
 use crate::core::id::{ById, FunctionId, Id, PatternId, SlotId, Slots};
 use crate::expr::ast::{Catch, Expr, ExprKind, Region, Site, Span, Stmt, Value};
+use crate::expr::inline::typed_null;
 use crate::expr::ir::{Ir, IrKind, Layer, flatten};
 use crate::expr::parse::parse_block_shaped;
 use crate::format::grok_pattern::Holds;
@@ -102,6 +103,19 @@ pub struct Instr {
 }
 
 impl Instr {
+    fn new(op: Op, out: SlotId, out_ty: DataType, guard: Option<SlotId>, function: FunctionId) -> Instr {
+        Instr {
+            op,
+            out,
+            out_ty,
+            guard,
+            reuse: None,
+            constant_ok: false,
+            function,
+            live: None,
+        }
+    }
+
     /// Every slot this instruction reads from the batch it runs on, its guard included, a slot possibly more than
     /// once. A loop's body runs on the loop's wave, so what it reads counts here, less the slots the loop fills itself.
     fn reads(&self, f: &mut impl FnMut(SlotId)) {
@@ -1389,16 +1403,7 @@ impl Compiler<'_> {
 
     /// Evaluate `ir` into `out` ahead of the loop at `depth`, on every row.
     fn emit_ahead(&mut self, depth: usize, out: SlotId, ir: Ir, id: FunctionId) {
-        self.outer[depth].push(Instr {
-            op: Op::Eval { ir },
-            out,
-            out_ty: DataType::Variant,
-            guard: None,
-            reuse: None,
-            constant_ok: false,
-            live: None,
-            function: id,
-        });
+        self.outer[depth].push(Instr::new(Op::Eval { ir }, out, DataType::Variant, None, id));
         self.hoisted.insert(out, depth);
     }
 
@@ -1639,16 +1644,7 @@ fn name_hint<'a>(names: impl Iterator<Item = &'a str>) -> String {
 
 impl Compiler<'_> {
     fn emit(&mut self, op: Op, out: SlotId, out_ty: DataType, function: FunctionId) {
-        self.instrs.push(Instr {
-            op,
-            out,
-            out_ty,
-            guard: None,
-            reuse: None,
-            constant_ok: false,
-            live: None,
-            function,
-        });
+        self.instrs.push(Instr::new(op, out, out_ty, None, function));
     }
 
     fn expr(&mut self, src: &str, f: FunctionId) -> Option<Ir> {
@@ -1710,16 +1706,7 @@ impl Compiler<'_> {
     /// `emit`, for an instruction computed ahead of the guarded expression that reads it: it runs on every row, and
     /// what it notes on a row outside `reach` is retracted after it (`plan::exec::retract_masked`).
     fn emit_under(&mut self, reach: Option<SlotId>, op: Op, out: SlotId, out_ty: DataType, f: FunctionId) {
-        self.instrs.push(Instr {
-            op,
-            out,
-            out_ty,
-            guard: reach,
-            reuse: None,
-            constant_ok: false,
-            live: None,
-            function: f,
-        });
+        self.instrs.push(Instr::new(op, out, out_ty, reach, f));
     }
 
     /// What the record holds at `name`, which no step bound: the unclaimed fields of the deepest object on its path,
@@ -1794,16 +1781,7 @@ impl Compiler<'_> {
                 }
                 (_, "", _) => {
                     // Nothing holds the name yet: it is null, of its type, until a value is assigned.
-                    let null = Expr {
-                        span: Span::default(),
-                        kind: ExprKind::Coerce {
-                            ty: to.clone(),
-                            value: Box::new(Expr {
-                                span: Span::default(),
-                                kind: ExprKind::Literal(Value::Null),
-                            }),
-                        },
-                    };
+                    let null = typed_null(to, Span::default());
                     self.assign(name, &null, false, true, Here { guard: None, id });
                     return;
                 }
@@ -4168,8 +4146,8 @@ impl Compiler<'_> {
             Some(&(_, w)) => (w, self.syms.type_of(w).clone()),
             None => (self.syms.temp(DataType::Bool, Origin::Temp), DataType::Bool),
         };
-        self.instrs.push(Instr {
-            op: Op::Loop(Loop {
+        self.instrs.push(Instr::new(
+            Op::Loop(Loop {
                 array: None,
                 accumulators,
                 body: body_instrs,
@@ -4179,11 +4157,8 @@ impl Compiler<'_> {
             out,
             out_ty,
             guard,
-            reuse: None,
-            constant_ok: false,
-            live: None,
-            function: id,
-        });
+            id,
+        ));
     }
 
     /// Compile an `if` or a loop statement under `here`'s guard.
@@ -4262,8 +4237,8 @@ impl Compiler<'_> {
                     Some(&(_, w)) => (w, self.syms.type_of(w).clone()),
                     None => (self.syms.temp(DataType::Bool, Origin::Temp), DataType::Bool),
                 };
-                self.instrs.push(Instr {
-                    op: Op::Loop(Loop {
+                self.instrs.push(Instr::new(
+                    Op::Loop(Loop {
                         array: Some((array_slot, element_slot)),
                         accumulators,
                         body: body_instrs,
@@ -4273,11 +4248,8 @@ impl Compiler<'_> {
                     out,
                     out_ty,
                     guard,
-                    reuse: None,
-                    constant_ok: false,
-                    live: None,
-                    function: id,
-                });
+                    id,
+                ));
             }
             Stmt::Try { body, catches, finally } => self.try_catch(body, catches, finally, here),
             _ => unreachable!("only an `if`, a `try` or a loop is a construct"),
@@ -4321,8 +4293,8 @@ impl Compiler<'_> {
             folds.push(fold);
         }
         let (out, out_ty) = first.unwrap_or_else(|| (self.syms.temp(DataType::Bool, Origin::Temp), DataType::Bool));
-        self.instrs.push(Instr {
-            op: Op::ArrayFold(ArrayFold {
+        self.instrs.push(Instr::new(
+            Op::ArrayFold(ArrayFold {
                 array,
                 element_slot,
                 body,
@@ -4331,11 +4303,8 @@ impl Compiler<'_> {
             out,
             out_ty,
             guard,
-            reuse: None,
-            constant_ok: false,
-            live: None,
-            function: id,
-        });
+            id,
+        ));
         true
     }
 
@@ -4885,13 +4854,12 @@ fn liveness(plan: &mut Plan) {
     }
     let mut available: Vec<SlotId> = Vec::new();
     for (i, last) in last_reads.into_iter().enumerate() {
-        let out_ty = plan.instrs[i].out_ty.clone();
+        let out_ty = &plan.instrs[i].out_ty;
         if let Some(pos) = available
             .iter()
-            .position(|&d| plan.slot_layout[d].same_storage_shape(&out_ty) && last_read[d] < i)
+            .position(|&d| plan.slot_layout[d].same_storage_shape(out_ty))
         {
-            let dead = available.remove(pos);
-            plan.instrs[i].reuse = Some(dead);
+            plan.instrs[i].reuse = Some(available.remove(pos));
         }
         available.extend(last);
     }
