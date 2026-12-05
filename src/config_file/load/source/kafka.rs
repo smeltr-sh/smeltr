@@ -18,10 +18,6 @@ pub struct KafkaSourceDto {
     /// `None` is an unbounded streaming source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop: Option<StopPositionDto>,
-    /// Unset means the worker sizes it to its memory (`worker::memory::fit`), `FetchBytes::DEFAULT` without a memory
-    /// figure.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fetch_bytes: Option<FetchBytes>,
     /// How this source's record bytes become text. See [`EncodingLabel`].
     #[serde(default, skip_serializing_if = "EncodingLabel::is_default")]
     pub encoding: EncodingLabel,
@@ -41,7 +37,6 @@ impl SourceSpec for KafkaSourceDto {
         check_kafka_tls(&self.tls, &self.props, &format!("source {:?}", s.id), errors);
         check_encoding(&self.encoding, &s.id, errors);
         validate_kafka_props(&self.props, &format!("source {:?}", s.id), errors);
-        check_fetch_bytes(self.fetch_bytes, &s.id, errors);
         if blank(&self.brokers) {
             errors.at("brokers").push(format!("source {:?} has no brokers", s.id));
         }
@@ -69,14 +64,13 @@ impl SourceSpec for KafkaSourceDto {
             tls: _,
             start,
             stop,
-            fetch_bytes,
             encoding: _,
             schema_registry: _,
             read: _,
             props,
         } = self;
         SourceKind::Kafka(KafkaSourceConfig {
-            fetch_bytes: fetch_bytes.map_or(FetchBytes::DEFAULT, |f| f.0),
+            fetch_bytes: crate::io::settings::DEFAULT_FETCH_BYTES,
             props: to_kafka_props(props),
             brokers: brokers.clone(),
             topics: topics.clone(),

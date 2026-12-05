@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 
 use serde_json::{Value, json};
 
-use super::dto::{BufferBytes, StallAfter};
+use super::dto::StallAfter;
 use super::fuzz_loader::{self, Fuzzed, Pool, Verdict, garbage_value, parse, random_text, random_value};
 use super::test_fixtures::example_json;
 use crate::fuzz::Rng;
@@ -113,15 +113,6 @@ const COMPRESSIONS: Pool = &[
 /// gzip's levels: one outside them, or beside no compression, is refused.
 const LEVELS: Pool = &[("1", false), ("6", false), ("9", false), ("0", true), ("10", true)];
 
-const BUFFER_BYTES: Pool = &[
-    ("4194304", false),
-    (r#""64 MiB""#, false),
-    (r#""1 GiB""#, false),
-    ("4194303", true),
-    ("0", true),
-    (r#""2 GiB""#, true),
-];
-
 const STALL_AFTERS: Pool = &[
     ("1", false),
     ("30", false),
@@ -195,11 +186,7 @@ fn known(rng: &mut Rng) -> Case {
         }
     }
 
-    for (key, pool) in [
-        ("compression", COMPRESSIONS),
-        ("bufferBytes", BUFFER_BYTES),
-        ("stallAfterSecs", STALL_AFTERS),
-    ] {
+    for (key, pool) in [("compression", COMPRESSIONS), ("stallAfterSecs", STALL_AFTERS)] {
         if rng.chance(2) {
             let (v, bad) = take(rng, pool);
             fields.insert(key.into(), v);
@@ -347,7 +334,6 @@ fn garbage(rng: &mut Rng) -> Case {
         ("field", FIELDS),
         ("compression", COMPRESSIONS),
         ("compressionLevel", LEVELS),
-        ("bufferBytes", BUFFER_BYTES),
         ("stallAfterSecs", STALL_AFTERS),
     ] {
         if !rng.chance(8) {
@@ -502,8 +488,7 @@ fn built(case: &Case, system: &super::LoadedSystem) -> Result<(), String> {
     if !payload_ok {
         return Err(format!("format {format:?} built payload {:?}", k.payload));
     }
-    let in_range = (BufferBytes::MIN..=BufferBytes::MAX).contains(&dest.buffer_bytes)
-        && (StallAfter::MIN..=StallAfter::MAX).contains(&dest.stall_after.as_secs());
+    let in_range = (StallAfter::MIN..=StallAfter::MAX).contains(&dest.stall_after.as_secs());
     if !in_range {
         return Err(format!("built limits out of range: {dest:?}"));
     }
@@ -516,7 +501,7 @@ fn built(case: &Case, system: &super::LoadedSystem) -> Result<(), String> {
 }
 
 /// Every option of an Event Hubs destination, by its name in the file.
-const OPTIONS: [&str; 14] = [
+const OPTIONS: [&str; 13] = [
     "namespace",
     "defaultEventHub",
     "connectionString",
@@ -529,7 +514,6 @@ const OPTIONS: [&str; 14] = [
     "field",
     "compression",
     "compressionLevel",
-    "bufferBytes",
     "stallAfterSecs",
 ];
 

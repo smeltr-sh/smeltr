@@ -2279,7 +2279,7 @@ fn the_worker_sizing_table_matches_the_engine() {
         let mut words = text.split_whitespace();
         smeltr::config_file::bytes::parse(&format!("{} {}", words.next()?, words.next()?)).ok()
     };
-    use smeltr::config_file::FetchBytes;
+    use smeltr::io::settings::LEAST_FETCH_BYTES;
     use smeltr::worker as m;
     let engine: std::collections::BTreeMap<&str, (Option<usize>, Option<usize>)> = [
         ("processes", (Some(2 * m::BASELINE_BYTES), None)),
@@ -2288,7 +2288,7 @@ fn the_worker_sizing_table_matches_the_engine() {
             (Some(m::LEAST_COLUMNAR_BYTES), Some(m::COLUMNAR_BYTES_PER_THREAD)),
         ),
         ("lanes", (Some(m::LEAST_BATCH_BYTES), Some(m::deploy::TICK_MAX_BYTES))),
-        ("kafka", (Some(FetchBytes::MIN), Some(FetchBytes::MAX))),
+        ("kafka", (Some(LEAST_FETCH_BYTES), Some(m::FETCH_BYTES_PER_THREAD))),
         ("receiver", (None, None)),
         ("objectRecord", (Some(smeltr::io::PAYLOAD_RESERVE as usize), None)),
         ("apiAnswer", (Some(smeltr::io::api::RESERVE as usize), None)),

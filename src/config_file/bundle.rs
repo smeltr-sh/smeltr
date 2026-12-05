@@ -260,53 +260,31 @@ fn require(files: &mut dyn FileSet, path: &str) -> Result<Vec<u8>, BundleError> 
         .ok_or_else(|| io_err(path, std::io::ErrorKind::NotFound.into()))
 }
 
-fn read_optional_array<T: DeserializeOwned>(files: &mut dyn FileSet, path: &str) -> Result<Vec<T>, BundleError> {
+/// The array file at `path`, brought from the bundle's version to the current one; empty when there is none. A bundle
+/// with no manifest, such as `shared/`, names no version, so its files take every step.
+fn read_optional_array<T: DeserializeOwned>(
+    files: &mut dyn FileSet,
+    path: &str,
+    version: Option<u32>,
+) -> Result<Vec<T>, BundleError> {
     match files.read(path).map_err(|e| io_err(path, e))? {
-        Some(bytes) => parse_json(path, &bytes),
+        Some(bytes) => array_at(path, version, &bytes).map_err(|source| BundleError::Json {
+            path: path.to_string(),
+            source,
+        }),
         None => Ok(Vec::new()),
     }
 }
 
-/// `sources.json`, brought from the bundle's version to the current one. A bundle with no manifest, as `shared/`,
-/// names no version, so its sources take every step.
-fn read_sources(files: &mut dyn FileSet, version: Option<u32>) -> Result<Vec<SourceDto>, BundleError> {
-    const PATH: &str = "sources.json";
-    let Some(bytes) = files.read(PATH).map_err(|e| io_err(PATH, e))? else {
-        return Ok(Vec::new());
-    };
-    sources_at(version, &bytes).map_err(|source| BundleError::Json {
-        path: PATH.to_string(),
-        source,
-    })
-}
-
-/// `destinations.json`, brought from the bundle's version to the current one, as [`read_sources`] brings sources.
-fn read_destinations(files: &mut dyn FileSet, version: Option<u32>) -> Result<Vec<DestinationDto>, BundleError> {
-    const PATH: &str = "destinations.json";
-    let Some(bytes) = files.read(PATH).map_err(|e| io_err(PATH, e))? else {
-        return Ok(Vec::new());
-    };
-    if version == Some(CURRENT_VERSION) {
-        return parse_json(PATH, &bytes);
-    }
-    let upgraded = serde_json::from_slice(&bytes).and_then(|mut destinations: Vec<serde_json::Value>| {
-        upgrade::destinations(version.unwrap_or(0), &mut destinations);
-        serde_json::from_value(serde_json::Value::Array(destinations))
-    });
-    upgraded.map_err(|source| BundleError::Json {
-        path: PATH.to_string(),
-        source,
-    })
-}
-
-/// A current bundle's sources parse as they are, so an error keeps its line and column.
-fn sources_at(version: Option<u32>, bytes: &[u8]) -> Result<Vec<SourceDto>, serde_json::Error> {
+/// The array file `path` holds as `bytes`, written at `version`. A current one parses as it is, so an error keeps its
+/// line and column.
+fn array_at<T: DeserializeOwned>(path: &str, version: Option<u32>, bytes: &[u8]) -> Result<Vec<T>, serde_json::Error> {
     if version == Some(CURRENT_VERSION) {
         return serde_json::from_slice(bytes);
     }
-    let mut sources: Vec<serde_json::Value> = serde_json::from_slice(bytes)?;
-    upgrade::sources(version.unwrap_or(0), &mut sources);
-    serde_json::from_value(serde_json::Value::Array(sources))
+    let mut items: Vec<serde_json::Value> = serde_json::from_slice(bytes)?;
+    upgrade::array(path, version.unwrap_or(0), &mut items);
+    serde_json::from_value(serde_json::Value::Array(items))
 }
 
 /// One bundle's files, parsed and not yet validated. Split out from [`load_bundle_from`] so two of them can be merged
@@ -358,15 +336,13 @@ fn read_parts(files: &mut dyn FileSet, at: &str) -> Result<Parts, BundleError> {
     }
 
     let version = manifest.as_ref().map(|m| m.version);
-    let sources = read_sources(files, version).map_err(|e| at_path(e, at))?;
-    let destinations = read_destinations(files, version).map_err(|e| at_path(e, at))?;
     Ok(Parts {
+        sources: read_optional_array(files, "sources.json", version).map_err(|e| at_path(e, at))?,
+        destinations: read_optional_array(files, "destinations.json", version).map_err(|e| at_path(e, at))?,
+        routes: read_optional_array(files, "routes.json", version).map_err(|e| at_path(e, at))?,
+        lookup_tables: read_optional_array(files, "lookup-tables.json", version).map_err(|e| at_path(e, at))?,
+        grok_patterns: read_optional_array(files, GROK_PATTERNS_FILE, version).map_err(|e| at_path(e, at))?,
         manifest,
-        sources,
-        destinations,
-        routes: read_optional_array(files, "routes.json").map_err(|e| at_path(e, at))?,
-        lookup_tables: read_optional_array(files, "lookup-tables.json").map_err(|e| at_path(e, at))?,
-        grok_patterns: read_optional_array(files, GROK_PATTERNS_FILE).map_err(|e| at_path(e, at))?,
         schemas,
         pipelines,
     })
@@ -683,15 +659,31 @@ fn kind_file(kind: &str) -> &'static str {
 pub struct RawBundle {
     pub file: FileConfig,
     pub unreadable: Vec<(String, String)>,
+    /// The version the bundle's files were written at, which a save that writes `system.json` alone keeps. When no
+    /// manifest names one, it is the oldest version this build reads, since every upgrade step leaves what is already
+    /// current as it is.
+    pub files_at: u32,
+}
+
+impl RawBundle {
+    /// `file` as a bundle that reads whole, written at this build's version.
+    pub fn current(file: FileConfig) -> RawBundle {
+        RawBundle {
+            file,
+            unreadable: Vec::new(),
+            files_at: CURRENT_VERSION,
+        }
+    }
 }
 
 fn read_array_lenient<T: DeserializeOwned>(
     files: &mut dyn FileSet,
     path: &str,
+    version: Option<u32>,
     unreadable: &mut Vec<(String, String)>,
 ) -> Vec<T> {
     match files.read(path) {
-        Ok(Some(bytes)) => match serde_json::from_slice(&bytes) {
+        Ok(Some(bytes)) => match array_at(path, version, &bytes) {
             Ok(v) => v,
             Err(e) => {
                 unreadable.push((path.to_string(), format!("invalid JSON: {e}")));
@@ -743,26 +735,17 @@ pub fn read_raw_from(files: &mut dyn FileSet) -> RawBundle {
         }
     };
 
-    let sources = match files.read("sources.json") {
-        Ok(Some(bytes)) => sources_at(written_at, &bytes).unwrap_or_else(|e| {
-            unreadable.push(("sources.json".to_string(), format!("invalid JSON: {e}")));
-            Vec::new()
-        }),
-        Ok(None) => Vec::new(),
-        Err(e) => {
-            unreadable.push(("sources.json".to_string(), e.to_string()));
-            Vec::new()
-        }
-    };
-    let destinations = read_array_lenient(files, "destinations.json", &mut unreadable);
-    let routes = read_array_lenient(files, "routes.json", &mut unreadable);
-    let lookup_tables = read_array_lenient(files, "lookup-tables.json", &mut unreadable);
-    let grok_patterns = read_array_lenient(files, GROK_PATTERNS_FILE, &mut unreadable);
+    let sources = read_array_lenient(files, "sources.json", written_at, &mut unreadable);
+    let destinations = read_array_lenient(files, "destinations.json", written_at, &mut unreadable);
+    let routes = read_array_lenient(files, "routes.json", written_at, &mut unreadable);
+    let lookup_tables = read_array_lenient(files, "lookup-tables.json", written_at, &mut unreadable);
+    let grok_patterns = read_array_lenient(files, GROK_PATTERNS_FILE, written_at, &mut unreadable);
 
     let pipelines = read_per_file_lenient(files, PIPELINES_DIR, files_under::pipelines, &mut unreadable);
     let schemas = read_per_file_lenient(files, SCHEMAS_DIR, files_under::schemas, &mut unreadable);
 
     RawBundle {
+        files_at: written_at.unwrap_or(upgrade::OLDEST_VERSION),
         file: FileConfig {
             version,
             on_exception,
@@ -881,12 +864,11 @@ fn to_json_bytes<T: Serialize>(v: &T) -> Vec<u8> {
     serde_json::to_vec_pretty(v).expect("a config_file DTO always serializes")
 }
 
-/// `system.json` for `file`: everything a bundle holds outside its own sections. The GUI's per-section save writes
-/// this too, so the manifest has one writer.
-pub fn manifest_bytes(file: &FileConfig) -> Vec<u8> {
+/// `system.json` for `file`: everything a bundle holds outside its own sections, and `files_at`, the version the
+/// files beside it are written at. The GUI's per-section save writes this too, so the manifest has one writer.
+pub fn manifest_bytes(file: &FileConfig, files_at: u32) -> Vec<u8> {
     to_json_bytes(&Manifest {
-        // Its other files are written as this build's types write them, whatever version they were read at.
-        version: CURRENT_VERSION,
+        version: files_at,
         on_exception: file.on_exception.clone(),
         name: file.name.clone(),
         unknown: BTreeMap::new(),
@@ -897,7 +879,7 @@ pub fn manifest_bytes(file: &FileConfig) -> Vec<u8> {
 /// a directory or committed into a tree. The inverse of `load_bundle_dir`'s split, over the config as authored.
 pub fn bundle_files(file: &FileConfig) -> Result<Vec<(String, Vec<u8>)>, BundleError> {
     let mut files = vec![
-        ("system.json".to_string(), manifest_bytes(file)),
+        ("system.json".to_string(), manifest_bytes(file, CURRENT_VERSION)),
         ("sources.json".to_string(), to_json_bytes(&file.sources)),
         ("destinations.json".to_string(), to_json_bytes(&file.destinations)),
         ("routes.json".to_string(), to_json_bytes(&file.routes)),
@@ -1269,8 +1251,8 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// A version 1 bundle's sources load as this version's, in the strict read and the lenient one, and write back at
-    /// this version.
+    /// A version 1 bundle's sources load as this version's, in the strict read and the lenient one. Its manifest,
+    /// written alone, stays at version 1, since the files beside it are.
     #[test]
     fn a_version_1_bundle_loads_as_the_current_version() {
         let dir = temp_dir("version-1");
@@ -1290,8 +1272,25 @@ mod tests {
         assert!(raw.unreadable.is_empty(), "{:?}", raw.unreadable);
         assert!(is_syslog(&raw.file.sources[0]), "{:?}", raw.file.sources[0]);
         assert_eq!(raw.file.version, CURRENT_VERSION);
-        let written: serde_json::Value = serde_json::from_slice(&manifest_bytes(&raw.file)).unwrap();
-        assert_eq!(written["version"], CURRENT_VERSION);
+        let written: serde_json::Value = serde_json::from_slice(&manifest_bytes(&raw.file, raw.files_at)).unwrap();
+        assert_eq!(written["version"], 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The lenient read brings a version 2 bundle's destinations to this version, as the deployment's read does.
+    #[test]
+    fn a_lenient_read_upgrades_an_older_bundle_s_destinations() {
+        let dir = temp_dir("raw-version-2-destinations");
+        std::fs::write(dir.join("system.json"), br#"{"version":2}"#).unwrap();
+        std::fs::write(
+            dir.join("destinations.json"),
+            br#"[{"id":"d","type":"http","url":"https://intake.example/","compression":"gzip","compressionLevel":9}]"#,
+        )
+        .unwrap();
+        let raw = read_raw_from(&mut DirFileSet { root: &dir });
+        assert!(raw.unreadable.is_empty(), "{:?}", raw.unreadable);
+        let read = serde_json::to_value(&raw.file.destinations[0]).unwrap();
+        assert_eq!(read["compressionLevel"], 3, "{read}");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1465,7 +1464,7 @@ mod tests {
             schemas: vec![],
         };
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("system.json"), manifest_bytes(&file)).unwrap();
+        std::fs::write(dir.join("system.json"), manifest_bytes(&file, CURRENT_VERSION)).unwrap();
         let raw = read_raw_from(&mut DirFileSet { root: &dir });
         assert!(raw.unreadable.is_empty());
         assert_eq!(raw.file.on_exception, Some(exceptions));
@@ -1489,17 +1488,17 @@ mod tests {
             schemas: vec![],
         };
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("system.json"), manifest_bytes(&file)).unwrap();
+        std::fs::write(dir.join("system.json"), manifest_bytes(&file, CURRENT_VERSION)).unwrap();
         let raw = read_raw_from(&mut DirFileSet { root: &dir });
         assert!(raw.unreadable.is_empty());
         assert_eq!(raw.file.name.as_deref(), Some("Order Processing"));
 
         let unnamed = FileConfig { name: None, ..file };
-        std::fs::write(dir.join("system.json"), manifest_bytes(&unnamed)).unwrap();
+        std::fs::write(dir.join("system.json"), manifest_bytes(&unnamed, CURRENT_VERSION)).unwrap();
         let raw = read_raw_from(&mut DirFileSet { root: &dir });
         assert_eq!(raw.file.name, None, "no name was set, so none is invented on load");
         assert!(
-            !String::from_utf8_lossy(&manifest_bytes(&unnamed)).contains("name"),
+            !String::from_utf8_lossy(&manifest_bytes(&unnamed, CURRENT_VERSION)).contains("name"),
             "an absent name is not written either"
         );
         std::fs::remove_dir_all(&dir).ok();

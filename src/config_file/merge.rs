@@ -9,7 +9,7 @@ use serde_json::Value;
 use serde_json::value::RawValue;
 use std::collections::{BTreeSet, HashMap};
 
-use super::bundle::{GROUPS_DIR, LOOKUP_TABLES_FILE, SECTION_FILES, SHARED_DIR};
+use super::bundle::{GROUPS_DIR, LOOKUP_TABLES_FILE, PIPELINES_DIR, SCHEMAS_DIR, SECTION_FILES, SHARED_DIR};
 
 /// One side of a merge: `main`, or the branch being brought current with it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,16 +56,26 @@ pub(crate) enum SectionMerge {
 
 /// Whether `path`, relative to the repository, is a section file directly under a group's or `shared/`'s bundle.
 pub(crate) fn is_section_file(path: &str) -> bool {
-    let (bundle, file) = match path.rsplit_once('/') {
-        Some(split) => split,
-        None => return false,
-    };
-    let in_bundle = bundle == SHARED_DIR
-        || bundle
-            .strip_prefix(GROUPS_DIR)
-            .and_then(|rest| rest.strip_prefix('/'))
-            .is_some_and(|group| !group.is_empty() && !group.contains('/'));
-    in_bundle && SECTION_FILES.contains(&file)
+    in_bundle(path).is_some_and(|file| SECTION_FILES.contains(&file))
+}
+
+/// Whether `path`, relative to the repository, is one pipeline's or one schema's file in a group's or `shared/`'s
+/// bundle.
+pub(crate) fn is_object_file(path: &str) -> bool {
+    in_bundle(path)
+        .and_then(|file| file.split_once('/'))
+        .is_some_and(|(dir, name)| {
+            [PIPELINES_DIR, SCHEMAS_DIR].contains(&dir) && !name.contains('/') && name.ends_with(".json")
+        })
+}
+
+/// The part of `path` inside the bundle of the group or of `shared/` that holds it, or `None` if no bundle does.
+fn in_bundle(path: &str) -> Option<&str> {
+    if let Some(rest) = path.strip_prefix(SHARED_DIR).and_then(|rest| rest.strip_prefix('/')) {
+        return Some(rest);
+    }
+    let (group, rest) = path.strip_prefix(GROUPS_DIR)?.strip_prefix('/')?.split_once('/')?;
+    (!group.is_empty()).then_some(rest)
 }
 
 /// Three-way merge of one section file. `file` is its name in the bundle (`sources.json`); `choice` answers for an
@@ -495,6 +505,22 @@ mod tests {
             ("shared/system.json", false),
         ] {
             assert_eq!(is_section_file(path), want, "{path}");
+        }
+    }
+
+    #[test]
+    fn object_files_are_the_pipelines_and_schemas_of_a_bundle() {
+        for (path, want) in [
+            ("shared/pipelines/orders.json", true),
+            ("groups/west/schemas/http.json", true),
+            ("groups/west/pipelines/nested/orders.json", false),
+            ("groups/west/pipelines/orders.csv", false),
+            ("groups/west/lookups/orders.json", false),
+            ("groups/pipelines/orders.json", false),
+            ("pipelines/orders.json", false),
+            ("shared/routes.json", false),
+        ] {
+            assert_eq!(is_object_file(path), want, "{path}");
         }
     }
 }

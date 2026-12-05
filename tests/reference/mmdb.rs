@@ -88,6 +88,26 @@ pub fn write(database_type: &str, description: &str, networks: &[(Ipv4Addr, u8, 
     out
 }
 
+/// The file holding a table keyed by CIDR, its first column: each network's record is its row's other columns, by
+/// name.
+pub fn of_table(database_type: &str, description: &str, (headers, rows): (Vec<&str>, Vec<Vec<String>>)) -> Vec<u8> {
+    let networks: Vec<_> = (rows.into_iter())
+        .map(|row| {
+            let (net, len) = row[0].split_once('/').expect("a CIDR");
+            let named = headers[1..]
+                .iter()
+                .zip(&row[1..])
+                .map(|(h, v)| (h.to_string(), Value::from(v.as_str())));
+            (
+                net.parse().expect("a network address"),
+                len.parse().expect("a prefix length"),
+                Value::Object(named.collect()),
+            )
+        })
+        .collect();
+    write(database_type, description, &networks)
+}
+
 /// One of a node's two records: a node further down, a network's data, or nothing.
 #[derive(Clone, Copy)]
 enum Record {

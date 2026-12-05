@@ -370,6 +370,33 @@ fn a_connection_without_acks_that_ends_delivers_what_its_channels_hold() {
     }
 }
 
+/// A line shorter than the receiver's largest request arrives whole however many chunks bring it: its connection
+/// holds it within the receiver's own reserve, with nothing borrowed.
+#[test]
+fn a_line_under_the_largest_request_arrives_whole_in_many_chunks() {
+    let at = free_loopback();
+    let mut source = receiver(at, None, None, &mut HeldSecrets::default());
+    let mut forwarder = Forwarder::connect(at);
+    forwarder.open(false, false);
+    forwarder.info(None, false);
+    let piece = vec![b'y'; 64 * 1024];
+    let mut v4 = V4::default();
+    v4.timezone()
+        .channel(1, "source::/var/log/long.log", "host::web-1", "sourcetype::access");
+    for id in 0..14 {
+        v4.chunk(1, id, &piece, false);
+    }
+    v4.chunk(1, 14, b"\n", true);
+    forwarder.send(&v4.0);
+
+    let records = poll_until(&mut source, 1);
+    assert_eq!(
+        text(&records).iter().map(String::len).collect::<Vec<_>>(),
+        [14 * 64 * 1024]
+    );
+    nothing_arrives(&mut source);
+}
+
 /// An id is acked only once every record holding its bytes is committed: one whose bytes sit in an event a later id
 /// closes is acked with that one.
 #[test]

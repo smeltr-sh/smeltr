@@ -96,6 +96,7 @@ struct Run<'a> {
 pub fn write(results: &Results) {
     // Through a file beside it and a rename, so a sweep stopped mid-write leaves the last results whole.
     let partial = path().with_extension("json.partial");
+    std::fs::create_dir_all(partial.parent().expect("a directory")).unwrap();
     std::fs::write(&partial, serde_json::to_string_pretty(results).unwrap()).unwrap();
     std::fs::rename(partial, path()).unwrap();
 }
@@ -310,6 +311,7 @@ mod tests {
             documents: 1_000,
             seconds: 2.0,
             delivered: 3_000,
+            compression: None,
         }
     }
 

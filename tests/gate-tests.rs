@@ -1782,6 +1782,30 @@ fn account_changes_are_audited_without_their_passwords() {
     assert!(!rendered.contains("argon2"), "a security event carried a verifier");
 }
 
+/// Starting and deleting a branch each say who did it, and a delete that was refused says nothing.
+#[test]
+fn a_branch_s_start_and_end_are_audited() {
+    let leader = start("branch-audit");
+    let op = operator(&leader);
+    assert_ne!(leader.delete_as(&op, "/api/branches/main"), 200);
+    let (status, _) = leader.post_as(&op, "/api/branches", serde_json::json!({ "name": "parked" }));
+    assert_eq!(status, 200);
+    assert_eq!(leader.delete_as(&op, "/api/branches/parked"), 200);
+
+    let events = leader.recorded(&op.session, |events| {
+        has(events, "branch-create") && has(events, "branch-delete")
+    });
+    let subjects = |action: &str| -> Vec<String> {
+        events
+            .iter()
+            .filter(|e| e.get("action").is_some_and(|a| a == action))
+            .filter_map(|e| e.get("subject").cloned())
+            .collect()
+    };
+    assert_eq!(subjects("branch-create"), ["parked"]);
+    assert_eq!(subjects("branch-delete"), ["parked"]);
+}
+
 /// A display name reaches a git author line, where a newline would end it and start whatever came next.
 #[test]
 fn a_display_name_with_a_newline_is_refused() {
