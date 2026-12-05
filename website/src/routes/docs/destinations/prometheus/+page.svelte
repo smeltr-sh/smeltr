@@ -201,8 +201,8 @@
         >
         <tr
           ><th scope="row">400, 409, 413, 422</th><td
-            >splits the request in halves and sends each. Halves the store takes are delivered; a
-            sample it still refuses on its own, the destination refuses alone.</td
+            >splits the request in halves, and those halves again, until the store takes each part.
+            A sample the store refuses on its own is refused.</td
           ></tr
         >
         <tr
