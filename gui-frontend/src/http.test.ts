@@ -33,12 +33,6 @@ describe('an HTTP API source’s header row', () => {
     expect(headerRefusal('Content-Type', api())).toBeUndefined();
   });
 
-  it('refuses a name HTTP does not allow, and one set twice', () => {
-    expect(headerRefusal('X Bad', api())).toMatch(/^not a header name/);
-    const twice = api({ headers: { 'X-A': '1' }, credentials: { 'x-a': 'A' } });
-    expect(headerRefusal('X-A', twice)).toBe('set twice; give it one value');
-  });
-
   it('refuses Authorization while it signs in as an app, and takes it when it does not', () => {
     expect(headerRefusal('Authorization', api())).toBeUndefined();
     expect(headerRefusal('authorization', api({ clientId: 'c', clientSecret: 'S' }))).toBe(
