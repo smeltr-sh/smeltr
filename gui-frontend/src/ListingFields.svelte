@@ -101,9 +101,10 @@
       <Field required field="movePrefix" label="move prefix">
         {#snippet help()}
           Where {noun === 'object' ? 'an' : 'a'}
-          {noun} goes once it is read, when after commit is <code>move</code>: its name with the
-          prefix replaced by this. It does not start with the prefix, or the {noun} would be listed again.
-          For example, with the prefix <code>incoming/</code> and the move prefix
+          {noun} goes once it is read: its name with the prefix replaced by this. It does not start with
+          the prefix, or the {noun} would be listed again. For example, with the prefix
+          <code>incoming/</code>
+          and the move prefix
           <code>done/</code>,
           <code>incoming/a.log</code> moves to <code>done/a.log</code>.
         {/snippet}
