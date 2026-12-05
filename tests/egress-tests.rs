@@ -1156,9 +1156,8 @@ fn a_blocking_dlq_holds_a_salvaged_row_it_refuses() {
 #[test]
 fn dropping_an_egress_ends_the_capture_at_its_destination() {
     use smeltr::heartbeat::CaptureInvitation;
-    use smeltr::worker::capture::session::Captures;
 
-    let captures = Arc::new(Captures::default());
+    let captures = crate::harness::captures();
     let egress = Egress::start(
         DestId::new(0),
         "es",
@@ -1186,7 +1185,7 @@ fn dropping_an_egress_ends_the_capture_at_its_destination() {
 
     drop(egress);
     assert!(!captures.sends_to("es"));
-    let report = captures.finished("w1").remove(0);
+    let report = captures.reports("w1").remove(0);
     assert!(
         matches!(report.finished, Some(smeltr::heartbeat::CaptureEnd::Failed(_))),
         "{report:?}"
@@ -1200,12 +1199,11 @@ fn dropping_an_egress_ends_the_capture_at_its_destination() {
 fn a_capture_at_a_blocking_destination_sees_its_held_rows_once() {
     use smeltr::heartbeat::CaptureInvitation;
     use smeltr::worker::capture::rows::EXCEPTION_MESSAGE;
-    use smeltr::worker::capture::session::Captures;
 
     let dest = FakeDestination::new();
     // Refused twice, so the row waits twice; it is shown on the first wait only.
     dest.reject_next_sends(2);
-    let captures = Arc::new(Captures::default());
+    let captures = crate::harness::captures();
     let registry = Arc::new(Metrics::new());
     let kept = || {
         registry.snapshot().into_iter().find_map(|s| match s.value {
@@ -1249,7 +1247,7 @@ fn a_capture_at_a_blocking_destination_sees_its_held_rows_once() {
     assert_eq!(done.len(), 1, "done once the refused row landed");
     // Written later in the pass that reported the batch done.
     wait_until("no row to be held once it landed", timeout(), || kept() == Some(0.0));
-    let report = captures.progress("w1").remove(0);
+    let report = captures.reports("w1").remove(0);
     let [batch] = &report.batches[..] else {
         panic!("one batch, got {:?}", report.batches)
     };

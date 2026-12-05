@@ -909,7 +909,7 @@ fn run_describes_the_query_and_reads_before_any_field_is_declared() {
                 "query": format!("SELECT id, name FROM {table}"), "mode": mode, "fields": fields
             }))
             .unwrap();
-            let captures = std::sync::Arc::new(smeltr::worker::capture::session::Captures::default());
+            let captures = crate::harness::captures();
             let admitted = captures.admit(&[smeltr::heartbeat::CaptureInvitation {
                 raw: false,
                 session: "s1".to_string(),
@@ -929,7 +929,7 @@ fn run_describes_the_query_and_reads_before_any_field_is_declared() {
                 &Arc::new(smeltr::metrics::Metrics::new()),
                 &secrets,
             );
-            captures.finished("w1").pop().expect("a report")
+            captures.reports("w1").pop().expect("a report")
         };
 
         let report = run(serde_json::json!({"type": "everyPoll"}), serde_json::json!([]));

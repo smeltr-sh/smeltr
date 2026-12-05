@@ -245,6 +245,10 @@
           {
             "text": "A Kafka destination keeps more of its batches in flight. On our Suricata pipeline from Kafka to Kafka, with smeltr given 16 hardware threads, it delivers 34% more records a second than before.",
             "prs": [1157]
+          },
+          {
+            "text": "A running capture's workers now send the leader only the records the leader does not hold yet, and the capture window downloads only new records. Capturing 1,000 records averaging 338 bytes over 30 seconds, with a report every 500 ms, a worker sends 338,198 bytes. Before, it resent the whole capture in each report: 10,315,039 bytes.",
+            "prs": [1252]
           }
         ]
       }
@@ -387,6 +391,14 @@
       {
         "title": "Build pipelines",
         "items": [
+          {
+            "text": "When several workers fill a capture, it keeps the records that arrive first. Before, it filled its last places with records from the worker whose id sorted first.",
+            "prs": [1252]
+          },
+          {
+            "text": "The memory a capture's records take now counts toward its worker's memory. Before, a capture counted only their text, so a record of 20 text fields of 6 bytes each took 7.5 times what was counted. A capture of records with short fields can now stop with fewer records than before. A worker that sizes itself to its memory sets aside 64 MiB for captures, and that comes off the memory it shares among everything else.",
+            "prs": [1220]
+          },
           {
             "text": "When a change and main both edited the same pipeline or schema, Bring current asks which version to keep. Before, it could merge the two edits and put main's edit into the change's copy of the step, without asking.",
             "prs": [1187]
