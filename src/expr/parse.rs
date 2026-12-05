@@ -563,7 +563,7 @@ impl<'s> Parser<'s> {
     /// Refuses when `levels` more would be past `MAX_DEPTH`, for a loop that builds levels of tree without recursing (a
     /// fold, a wrap, template pieces).
     fn fits(&self, levels: u32) -> Result<(), ParseError> {
-        match levels > MAX_DEPTH - self.depth {
+        match levels > MAX_DEPTH.saturating_sub(self.depth) {
             true => Err(self.error(too_deep_message())),
             false => Ok(()),
         }
@@ -1123,7 +1123,9 @@ impl<'s> Parser<'s> {
                     });
                 }
             }
-            // The link's test, `#case >= from && #case <= n`, stands two levels below the link.
+            // The link's test stands two levels below the link for a run of several cases
+            // (`#case >= from && #case <= n`) and one level for a run of one (`#case == n`); the check counts the
+            // greater.
             self.fits(levels + 2)?;
             levels += u32::from(breaks);
         }
@@ -2939,8 +2941,8 @@ mod tests {
         }
     }
 
-    /// Each run of cases up to a `break` is one link of the chain, and its test stands two levels below it, so a long
-    /// switch is refused as a long `else if` chain is, empty cases among them.
+    /// Each run of cases up to a `break` is one link of the chain, and its test stands up to two levels below it, so a
+    /// long switch is refused as a long `else if` chain is, empty cases among them.
     #[test]
     fn a_switch_is_bounded_by_its_runs() {
         let cases = |n: usize| {
@@ -2950,7 +2952,18 @@ mod tests {
             )
         };
         assert!(parse_block(&cases(125)).is_ok());
+        let deep_label = cases(120).replace(" }", &format!("case {}1: break; }}", "- ".repeat(6)));
+        assert!(
+            parse_block(&deep_label).is_ok(),
+            "a label's depth does not grow with the runs before it"
+        );
         let err = parse_block(&cases(126)).expect_err("a switch past the bound");
+        assert!(err.message.contains("nests more than"), "{:?}", err.message);
+    }
+
+    #[test]
+    fn a_parse_started_past_the_bound_is_refused() {
+        let err = parse_expr_within("-1", MAX_DEPTH + 1).expect_err("past the bound");
         assert!(err.message.contains("nests more than"), "{:?}", err.message);
     }
 
