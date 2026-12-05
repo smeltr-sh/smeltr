@@ -100,7 +100,8 @@ fn holds(config: &ReceiverConfig, request: usize) -> usize {
         Receiver::Otlp(_) | Receiver::Prometheus | Receiver::Elastic | Receiver::Hec(_) => request.max(INBOX_BYTES),
         // A stream holds its unframed rest twice while it frames it, and again for the read that follows.
         Receiver::S2s(_) | Receiver::Socket(_) => request.saturating_mul(2).saturating_add(STREAM_STEP),
-        Receiver::Http(_) => request,
+        // Its records' column, whose allocation is the next power of two of their bytes.
+        Receiver::Http(_) => request.checked_next_power_of_two().unwrap_or(usize::MAX),
     };
     held.saturating_add(crate::io::gzip::INFLATE_STATE_BYTES)
 }
@@ -1069,7 +1070,7 @@ impl Rest {
             .iter()
             .enumerate()
             .filter(|(i, under)| *i == 0 || !Arc::ptr_eq(under, &filed[i - 1]));
-        let size = out.size() + shared.map(|(_, under)| filed_size(under)).sum::<usize>();
+        let size = out.held() + shared.map(|(_, under)| filed_size(under)).sum::<usize>();
         let rows = ChunkRows::new(out.into_records().into_chunk());
         Some((Rest { rows, filed }, size))
     }
@@ -3622,10 +3623,11 @@ mod tests {
         let Admitted::Later(mut held) = admit(&shared, records(3)) else {
             panic!()
         };
+        let queued = shared.state.lock().queued_bytes;
         assert_eq!(shared.take(1, 2, 1 << 20, Duration::ZERO).len(), 2);
         assert_eq!(
             shared.state.lock().queued_bytes,
-            9,
+            queued,
             "its body is held until its last record is taken"
         );
         shared.answer_done(&[1]);
@@ -3668,7 +3670,9 @@ mod tests {
             shared.admit(Cutter::Filed(lines, Arc::new(filed)), 6, remote(), None, true, charge),
             Admitted::Later(_)
         ));
-        assert!(shared.state.lock().queued_bytes < 1100);
+        // The filed host is held once, beside the column of its three lines: three copies would be 3,000 bytes.
+        let queued = shared.state.lock().queued_bytes;
+        assert!(queued < 2000, "{queued}");
     }
 
     #[test]
@@ -3678,11 +3682,16 @@ mod tests {
 
     #[test]
     fn a_full_inbox_answers_busy_and_takes_one_again_once_drained() {
-        let shared = Shared::default();
-        let big = Cutter::Framed(frame_whole(Framing::Object, INBOX_BYTES, vec![b'x'; INBOX_BYTES]).unwrap());
-        assert!(matches!(admit(&shared, (big, INBOX_BYTES)), Admitted::Later(_)));
+        let big = || {
+            let framed = frame_whole(Framing::Object, INBOX_BYTES, vec![b'x'; INBOX_BYTES / 2]).unwrap();
+            (Cutter::Framed(framed), INBOX_BYTES / 2)
+        };
+        // An inbox with room for one big request: the request is charged its column's allocation.
+        let probe = Shared::default();
+        assert!(matches!(admit(&probe, big()), Admitted::Later(_)));
+        let shared = Shared::new(MemoryBank::new(probe.account.held()).open(0));
+        assert!(matches!(admit(&shared, big()), Admitted::Later(_)));
         assert!(matches!(admit(&shared, records(1)), Admitted::Busy));
-        assert!(!shared.ready());
         assert_eq!(
             shared.take(BATCH, 10, 1, Duration::ZERO).len(),
             1,

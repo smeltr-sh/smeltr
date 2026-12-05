@@ -20,6 +20,11 @@ pub struct Validity {
 }
 
 impl Validity {
+    /// The bytes its bitmap's allocation holds.
+    pub(crate) fn charged(&self) -> usize {
+        self.bitmap.charged()
+    }
+
     pub(crate) fn alloc_null(pool: &mut BufferPool, len: usize) -> Self {
         let mut bitmap = pool.take(bits::bytes_for(len));
         bits::fill_invalid(bitmap.as_mut_slice::<u64>());

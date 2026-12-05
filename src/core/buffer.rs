@@ -440,6 +440,11 @@ impl std::fmt::Debug for Buffer {
 const MIN_ALLOC: usize = 8;
 
 impl Buffer {
+    /// The bytes its allocation holds, which is what a budget is charged for it: the next power of two of `capacity`.
+    pub(crate) fn charged(&self) -> usize {
+        self.charged
+    }
+
     /// Panics if `capacity` is not a multiple of `size_of::<T>()`.
     pub(crate) fn as_slice<T: AnyBitPattern>(&self) -> &[T] {
         let full_bytes: &[u8] = bytemuck::cast_slice(&self.data);
