@@ -570,7 +570,7 @@ fn check_loaded(draw: &Draw, loaded: &DestinationConfig, named: &[SecretRef]) ->
     cmp.expect("inFlight", uint(d, "inFlight", 4), c.in_flight as u64);
     cmp.expect(
         "maxObjectBytes",
-        uint(d, "maxObjectBytes", 64 * MIB),
+        uint(d, "maxObjectBytes", 512 * MIB),
         c.max_object_bytes,
     );
     cmp.expect(

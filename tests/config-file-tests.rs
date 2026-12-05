@@ -2660,7 +2660,7 @@ fn a_minimal_iceberg_destination_loads_with_the_defaults() {
     assert!(system.topology.destinations[0].tls.is_none());
     assert_eq!(c.compression, Compression::Zstd(3));
     assert_eq!(c.in_flight, 4);
-    assert_eq!(c.max_object_bytes, 64 * 1024 * 1024);
+    assert_eq!(c.max_object_bytes, 512 * 1024 * 1024);
     assert_eq!(system.topology.destinations[0].stall_after, Duration::from_secs(30));
     assert_eq!(c.file_interval, Duration::from_secs(300));
     let dest = &system.topology.destinations[0];
@@ -3053,12 +3053,12 @@ fn an_object_destinations_file_interval_defaults_and_is_bounded() {
     );
 }
 
-/// An object destination's files default to 64 MiB.
+/// An object destination's files default to 512 MiB.
 #[test]
 fn an_object_destinations_file_size_defaults() {
     let mib = 1024 * 1024;
     let system = load_str(&s3_config("")).expect("must load");
-    assert_eq!(objects(&system).max_object_bytes, 64 * mib);
+    assert_eq!(objects(&system).max_object_bytes, 512 * mib);
     let json = s3_config(r#","maxObjectBytes":"64 GiB""#);
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
     let json = s3_config(r#","maxObjectBytes":"65 GiB""#);

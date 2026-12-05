@@ -6,15 +6,25 @@ use super::CURRENT_VERSION;
 use serde_json::Value;
 
 /// The oldest `"version"` this build reads.
-const OLDEST_VERSION: u32 = 1;
+pub(super) const OLDEST_VERSION: u32 = 1;
 
 /// Whether this build reads a file of `version`.
 pub(super) fn reads(version: u32) -> bool {
     (OLDEST_VERSION..=CURRENT_VERSION).contains(&version)
 }
 
+/// Brings the items of a bundle's array file `path` (`sources.json`) written at `version` to the current version.
+pub(super) fn array(path: &str, version: u32, items: &mut [Value]) {
+    match path {
+        "sources.json" => sources(version, items),
+        "destinations.json" => destinations(version, items),
+        "lookup-tables.json" => lookup_tables(version, items),
+        _ => {}
+    }
+}
+
 /// Brings sources written at `version` to the current version.
-pub(super) fn sources(version: u32, sources: &mut [Value]) {
+fn sources(version: u32, sources: &mut [Value]) {
     if version < 2 {
         sources.iter_mut().for_each(syslog_is_a_socket_receiver);
     }
@@ -27,7 +37,7 @@ pub(super) fn sources(version: u32, sources: &mut [Value]) {
 }
 
 /// Brings destinations written at `version` to the current version.
-pub(super) fn destinations(version: u32, destinations: &mut [Value]) {
+fn destinations(version: u32, destinations: &mut [Value]) {
     if version < 3 {
         destinations.iter_mut().for_each(smeltr_gzips_at_most_3);
     }
@@ -35,6 +45,13 @@ pub(super) fn destinations(version: u32, destinations: &mut [Value]) {
         destinations
             .iter_mut()
             .for_each(|d| sized_by_the_worker(d, "bufferBytes"));
+    }
+}
+
+/// Brings lookup tables written at `version` to the current version.
+fn lookup_tables(version: u32, tables: &mut [Value]) {
+    if version < 5 {
+        tables.iter_mut().for_each(columns_come_from_the_file);
     }
 }
 
@@ -56,6 +73,9 @@ pub(super) fn file(file: &mut Value) {
     }
     if let Some(Value::Array(written)) = file.get_mut("destinations") {
         destinations(version, written);
+    }
+    if let Some(Value::Array(written)) = file.get_mut("lookupTables") {
+        lookup_tables(version, written);
     }
     file["version"] = CURRENT_VERSION.into();
 }
@@ -110,6 +130,17 @@ fn http_frames_as_every_source_does(source: &mut Value) {
         source.insert("framing".into(), "lines".into());
     }
     source.remove("recordsAt");
+}
+
+/// Version 5: a CSV lookup table's columns are read from its file when they are needed, so the `headers` a table
+/// carried as a copy of its header row are removed. An inline table's `headers` are its data, and stay.
+fn columns_come_from_the_file(table: &mut Value) {
+    let Some(table) = table.as_object_mut() else {
+        return;
+    };
+    if table.get("type").and_then(Value::as_str) == Some("csv") {
+        table.remove("headers");
+    }
 }
 
 /// Version 5: a worker sizes every destination's queue budget and every Kafka source's fetches to its memory
@@ -183,6 +214,33 @@ mod tests {
                 {"id": "c", "type": "httpReceiver", "port": 8081},
                 {"id": "d", "type": "httpApi", "url": "https://d/"},
                 {"id": "e", "type": "socketReceiver", "port": 514, "records": "lines"}]})
+        );
+    }
+
+    #[test]
+    fn a_version_4_csv_lookup_table_reads_its_columns_from_its_file() {
+        let mut v4 = json!({"version": 4, "lookupTables": [
+            {"id": "a", "type": "csv", "path": "lookups/a.csv", "delimiter": ",", "headers": ["ip", "site"]},
+            {"id": "b", "type": "inline", "headers": ["k", "v"], "rows": [["x", "y"]]},
+            {"id": "c", "type": "mmdb", "path": "lookups/c.mmdb"}]});
+        file(&mut v4);
+        assert_eq!(
+            v4,
+            json!({"version": CURRENT_VERSION, "lookupTables": [
+                {"id": "a", "type": "csv", "path": "lookups/a.csv", "delimiter": ","},
+                {"id": "b", "type": "inline", "headers": ["k", "v"], "rows": [["x", "y"]]},
+                {"id": "c", "type": "mmdb", "path": "lookups/c.mmdb"}]})
+        );
+    }
+
+    /// A bundle's `lookup-tables.json` takes the same step as a whole file's `lookupTables`.
+    #[test]
+    fn a_bundles_lookup_tables_take_their_steps() {
+        let mut tables = [json!({"id": "a", "type": "csv", "path": "lookups/a.csv", "delimiter": ",", "headers": []})];
+        array("lookup-tables.json", 4, &mut tables);
+        assert_eq!(
+            tables,
+            [json!({"id": "a", "type": "csv", "path": "lookups/a.csv", "delimiter": ","})]
         );
     }
 
