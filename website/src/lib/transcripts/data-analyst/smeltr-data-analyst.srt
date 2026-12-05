@@ -1,0 +1,3299 @@
+1
+00:00:02,300 --> 00:00:04,370
+In Beginner, you built one feed.
+
+2
+00:00:04,370 --> 00:00:07,730
+In this course, you build the pipelines behind many.
+
+3
+00:00:07,730 --> 00:00:11,670
+Two firewalls join the fleet, each logging in its own format,
+
+4
+00:00:11,670 --> 00:00:14,640
+and by the end their records share one schema,
+
+5
+00:00:14,640 --> 00:00:19,360
+carry a country and a network owner where the databases know the address,
+
+6
+00:00:19,360 --> 00:00:20,590
+and drop the noise.
+
+7
+00:00:20,880 --> 00:00:24,090
+First, where each piece of a pipeline should live.
+
+8
+00:00:24,440 --> 00:00:26,380
+Here's the fleet from Beginner.
+
+9
+00:00:26,380 --> 00:00:29,560
+One leader, and the standalone group's two workers.
+
+10
+00:00:29,560 --> 00:00:31,810
+The Linux server sends to the first.
+
+11
+00:00:32,120 --> 00:00:37,110
+The firewalls sit in another network, one the Linux server's workers can't reach.
+
+12
+00:00:37,110 --> 00:00:42,580
+So an administrator added a worker there, in a worker group of its own, called firewalls.
+
+13
+00:00:42,920 --> 00:00:47,090
+A worker group is a set of workers that run the same configuration.
+
+14
+00:00:47,090 --> 00:00:51,000
+Every worker in it gets the same sources, routes and pipelines.
+
+15
+00:00:51,320 --> 00:00:51,980
+Open Map.
+
+16
+00:00:51,980 --> 00:00:54,980
+It draws one panel for each worker group.
+
+17
+00:00:56,920 --> 00:00:58,030
+Look at firewalls.
+
+18
+00:00:58,030 --> 00:01:03,110
+It's running linux-auth, the receiver for the Linux server, at zero rows a second.
+
+19
+00:01:03,110 --> 00:01:08,110
+That worker never gets a login line, because the Linux server doesn't send there,
+
+20
+00:01:08,110 --> 00:01:08,920
+and it can't.
+
+21
+00:01:09,240 --> 00:01:10,810
+The tag says why.
+
+22
+00:01:10,810 --> 00:01:12,750
+linux-auth is shared.
+
+23
+00:01:13,080 --> 00:01:14,610
+Here's how that works.
+
+24
+00:01:14,610 --> 00:01:17,660
+Each worker group has its own configuration.
+
+25
+00:01:17,660 --> 00:01:19,740
+Beside the groups sits shared.
+
+26
+00:01:19,740 --> 00:01:24,250
+Every group runs its own configuration and all of shared, merged.
+
+27
+00:01:24,560 --> 00:01:29,720
+In Beginner there was one group, so shared and that group ran in the same place,
+
+28
+00:01:29,720 --> 00:01:32,110
+and it didn't matter which you chose.
+
+29
+00:01:32,110 --> 00:01:33,720
+With two groups, it does.
+
+30
+00:01:34,040 --> 00:01:37,730
+A receiver in shared listens on every worker in every group.
+
+31
+00:01:37,730 --> 00:01:41,860
+Here, that's a port listening on a machine in the firewall network,
+
+32
+00:01:41,860 --> 00:01:44,440
+waiting for a sender that will never come.
+
+33
+00:01:44,760 --> 00:01:45,870
+So here's the rule.
+
+34
+00:01:45,870 --> 00:01:49,270
+What depends on where the workers are goes in their group.
+
+35
+00:01:49,270 --> 00:01:52,610
+That's receivers, which need their senders to reach them,
+
+36
+00:01:52,610 --> 00:01:55,250
+and the routes that start at those receivers.
+
+37
+00:01:55,560 --> 00:01:58,800
+What several groups use goes in shared, once.
+
+38
+00:01:58,800 --> 00:02:04,640
+Destinations, lookup tables, schemas, and the pipelines more than one group runs.
+
+39
+00:02:04,960 --> 00:02:05,570
+Why once?
+
+40
+00:02:05,570 --> 00:02:06,990
+Because copies drift.
+
+41
+00:02:06,990 --> 00:02:10,860
+The day someone fixes three copies of a rule out of four,
+
+42
+00:02:10,860 --> 00:02:14,520
+the fourth quietly keeps running last month's version.
+
+43
+00:02:14,840 --> 00:02:18,680
+And a pipeline in shared costs nothing where no route uses it.
+
+44
+00:02:18,680 --> 00:02:21,720
+It only runs where a route sends records into it.
+
+45
+00:02:22,040 --> 00:02:24,820
+Let's put linux-auth where it belongs.
+
+46
+00:02:24,820 --> 00:02:25,620
+Open Build.
+
+47
+00:02:25,960 --> 00:02:27,890
+Look down the left of the page.
+
+48
+00:02:27,890 --> 00:02:33,100
+That coloured rail, and the chip at the top, say which configuration you're editing.
+
+49
+00:02:33,100 --> 00:02:34,220
+Magenta is shared.
+
+50
+00:02:34,520 --> 00:02:38,820
+It's there because editing the wrong one is easy to do and easy to miss.
+
+51
+00:02:38,820 --> 00:02:42,510
+Every group has its own colour, and the save bar names it too,
+
+52
+00:02:42,510 --> 00:02:45,620
+so you see where you are before you change anything.
+
+53
+00:02:45,920 --> 00:02:47,720
+Stay in shared for now.
+
+54
+00:02:48,040 --> 00:02:52,070
+Moving a receiver means taking it out of shared and into standalone.
+
+55
+00:02:52,070 --> 00:02:54,920
+The pipeline and the destination stay in shared.
+
+56
+00:02:54,920 --> 00:02:59,360
+They're what the standalone route uses, and another group can use them too.
+
+57
+00:02:59,680 --> 00:03:03,020
+Open the receiver's menu and choose Move to.
+
+58
+00:03:03,320 --> 00:03:06,760
+Moving saves, so it asks for a branch first.
+
+59
+00:03:06,760 --> 00:03:08,550
+Work on one, as always.
+
+60
+00:03:08,880 --> 00:03:10,930
+Under move to, pick standalone.
+
+61
+00:03:10,930 --> 00:03:13,510
+The dialog lists what the move touches,
+
+62
+00:03:13,510 --> 00:03:18,350
+and what standalone holds of each now: nothing yet, so each is new there.
+
+63
+00:03:18,350 --> 00:03:22,180
+The receiver moves, and its route is ticked to go with it.
+
+64
+00:03:22,180 --> 00:03:26,880
+The pipeline and the destination stay unticked, so they stay in shared.
+
+65
+00:03:26,880 --> 00:03:27,610
+Press Move.
+
+66
+00:03:27,610 --> 00:03:32,710
+From now on, the receiver runs in standalone only, instead of in every group.
+
+67
+00:03:33,040 --> 00:03:34,500
+Switch to standalone.
+
+68
+00:03:34,500 --> 00:03:37,690
+The rail turns blue, and there's the receiver.
+
+69
+00:03:38,000 --> 00:03:42,750
+Its route still goes into the shared pipeline linux-logins, delivering to search.
+
+70
+00:03:42,750 --> 00:03:46,500
+The tags show the pipeline and the destination come from shared.
+
+71
+00:03:46,840 --> 00:03:48,720
+Review it and deploy.
+
+72
+00:03:55,880 --> 00:04:00,820
+Back on Map, linux-auth runs only in standalone, with no shared tag.
+
+73
+00:04:00,820 --> 00:04:03,290
+And firewalls has no panel at all.
+
+74
+00:04:03,290 --> 00:04:04,960
+Nothing runs there yet.
+
+75
+00:04:05,280 --> 00:04:07,090
+So that's where things live.
+
+76
+00:04:07,090 --> 00:04:11,760
+Receivers and their routes in the group whose workers the senders reach.
+
+77
+00:04:11,760 --> 00:04:14,030
+What groups share, in shared, once.
+
+78
+00:04:14,030 --> 00:04:17,850
+And the rail tells you which one you're in before you save.
+
+79
+00:04:19,360 --> 00:04:20,540
+Check on learning.
+
+80
+00:04:20,840 --> 00:04:22,810
+You add a receiver in shared.
+
+81
+00:04:22,810 --> 00:04:25,060
+Which workers listen on its port?
+
+82
+00:04:30,440 --> 00:04:33,030
+Every worker in every worker group.
+
+83
+00:04:34,400 --> 00:04:38,190
+Two worker groups both send records to the same Elasticsearch.
+
+84
+00:04:38,190 --> 00:04:40,330
+Where does that destination belong?
+
+85
+00:04:45,720 --> 00:04:49,810
+In shared, once, so a change to it reaches both groups.
+
+86
+00:04:51,200 --> 00:04:54,350
+How can you tell which configuration you're about to change?
+
+87
+00:04:59,720 --> 00:05:03,010
+By the colour of the rail and the chip at the top of Build.
+
+88
+00:05:05,920 --> 00:05:06,680
+Chapter two.
+
+89
+00:05:06,680 --> 00:05:10,290
+Bring the firewalls in, and see what a record is made of.
+
+90
+00:05:10,600 --> 00:05:12,950
+Both firewalls send syslog over UDP.
+
+91
+00:05:12,950 --> 00:05:17,770
+That's the default on both, and plenty of network gear sends nothing else.
+
+92
+00:05:18,080 --> 00:05:19,020
+UDP has costs.
+
+93
+00:05:19,020 --> 00:05:22,770
+There's no TLS, so lines cross the network in the clear.
+
+94
+00:05:22,770 --> 00:05:28,600
+Nothing slows a sender down, so a line that arrives while the receiver is full is lost.
+
+95
+00:05:28,600 --> 00:05:32,750
+And a datagram's sender address is whatever the sender writes.
+
+96
+00:05:33,080 --> 00:05:38,200
+That's why the firewalls sit next to their worker, on a network of their own.
+
+97
+00:05:38,200 --> 00:05:40,990
+Where a sender can do TCP or TLS, take it.
+
+98
+00:05:41,320 --> 00:05:43,680
+Open Build, and switch to firewalls.
+
+99
+00:05:43,680 --> 00:05:46,180
+The rail turns to that group's colour.
+
+100
+00:05:48,160 --> 00:05:51,910
+Add one syslog receiver for both firewalls.
+
+101
+00:05:51,910 --> 00:05:52,870
+Choose UDP.
+
+102
+00:05:56,600 --> 00:05:57,470
+Port 5514.
+
+103
+00:05:57,470 --> 00:06:04,220
+Both firewalls send to syslog's port, 514, but the worker doesn't run as root,
+
+104
+00:06:04,220 --> 00:06:07,770
+and only root can open a port below 1024.
+
+105
+00:06:08,080 --> 00:06:12,380
+Over UDP, the sender's address is the only thing there is to check,
+
+106
+00:06:12,380 --> 00:06:14,490
+so allow only the two firewalls'.
+
+107
+00:06:14,490 --> 00:06:18,720
+It can be forged, which is why they sit on a network of their own.
+
+108
+00:06:18,720 --> 00:06:21,540
+Then save, on a new branch called firewalls.
+
+109
+00:06:21,880 --> 00:06:26,840
+Then ask the firewalls worker's administrator to publish 514, as UDP,
+
+110
+00:06:26,840 --> 00:06:32,600
+on the worker's container, and pass it to 5514, the way Beginner published 6514.
+
+111
+00:06:32,600 --> 00:06:37,200
+A port the container doesn't publish never reaches the receiver.
+
+112
+00:06:37,520 --> 00:06:41,270
+Each firewall gets a pipeline of its own, empty for now.
+
+113
+00:06:41,270 --> 00:06:44,550
+Only this group runs them, so they live here too.
+
+114
+00:06:51,000 --> 00:06:53,580
+Route the receiver into each pipeline.
+
+115
+00:06:53,580 --> 00:06:56,440
+Both firewalls arrive on the one receiver,
+
+116
+00:06:56,440 --> 00:07:01,950
+so each route takes only its own firewall's lines, by the address they came from.
+
+117
+00:07:01,950 --> 00:07:05,350
+The receiver puts that address in __source.remote,
+
+118
+00:07:05,350 --> 00:07:10,390
+and a route's condition reads the line as it arrives, before any pipeline.
+
+119
+00:07:14,600 --> 00:07:16,820
+Give each route no destination yet.
+
+120
+00:07:16,820 --> 00:07:20,180
+In each one's exceptions, answer Unmatched with drop,
+
+121
+00:07:20,180 --> 00:07:23,980
+so the receiver keeps reading while there's nowhere to send.
+
+122
+00:07:27,240 --> 00:07:29,130
+Review, and deploy.
+
+123
+00:07:35,960 --> 00:07:40,280
+Now capture forty lines for the FortiGate, and save them as its sample.
+
+124
+00:07:40,280 --> 00:07:44,830
+The capture doesn't apply its route, and the receiver takes both firewalls,
+
+125
+00:07:44,830 --> 00:07:48,730
+so keep only the FortiGate's, by its address, as its route does.
+
+126
+00:07:48,730 --> 00:07:52,250
+Every step you write from here on is checked against them.
+
+127
+00:07:59,720 --> 00:08:02,790
+Then the same for the PA-440, by its own address.
+
+128
+00:08:02,790 --> 00:08:08,300
+A sample stays as it was captured, so the rows you check against don't change under you.
+
+129
+00:08:18,240 --> 00:08:21,190
+Open the fortigate pipeline on its sample.
+
+130
+00:08:21,190 --> 00:08:22,660
+Each row is a record.
+
+131
+00:08:26,280 --> 00:08:32,040
+Right now a record is the line as it arrived, in _raw, and the fields the receiver adds,
+
+132
+00:08:32,040 --> 00:08:34,260
+like the address your routes read.
+
+133
+00:08:34,260 --> 00:08:37,010
+Everything you want is in that one string.
+
+134
+00:08:37,320 --> 00:08:41,930
+A FortiGate line is key equals value pairs, separated by spaces,
+
+135
+00:08:41,930 --> 00:08:43,880
+with text values in quotes.
+
+136
+00:08:44,200 --> 00:08:47,590
+So add a Parser step with the key and value format.
+
+137
+00:08:47,590 --> 00:08:53,300
+Its defaults already fit: a space between pairs, an equals sign between key and value,
+
+138
+00:08:53,300 --> 00:08:55,500
+and a double quote around values.
+
+139
+00:09:01,840 --> 00:09:03,360
+Declare nothing yet.
+
+140
+00:09:03,360 --> 00:09:06,020
+Every key still arrives as a field.
+
+141
+00:09:06,320 --> 00:09:07,750
+But look at the type.
+
+142
+00:09:07,750 --> 00:09:11,890
+Each one is a variant: a value whose type only the row knows.
+
+143
+00:09:11,890 --> 00:09:16,240
+The parser read text, and it isn't guessing what you mean by it.
+
+144
+00:09:16,560 --> 00:09:18,950
+Try to add the two byte counts.
+
+145
+00:09:18,950 --> 00:09:22,490
+In an Eval step, write sentbyte plus rcvdbyte.
+
+146
+00:09:24,680 --> 00:09:29,810
+smeltr refuses, and says why: sentbyte is a variant, give it a type first.
+
+147
+00:09:29,810 --> 00:09:32,380
+A variant could be text on some line,
+
+148
+00:09:32,380 --> 00:09:36,330
+and text plus a number is nothing you'd want in a report.
+
+149
+00:09:36,640 --> 00:09:42,570
+One way is to convert where you use it: sentbyte as i64, the integer type.
+
+150
+00:09:43,280 --> 00:09:46,100
+The better way is to type it at the door.
+
+151
+00:09:46,100 --> 00:09:51,320
+In the parser, declare sentbyte and rcvdbyte as integers, and the ports too.
+
+152
+00:10:04,760 --> 00:10:07,660
+Now each value is checked once, as it arrives.
+
+153
+00:10:07,660 --> 00:10:13,220
+If a line ever carried text there, that record would carry an UnparsableField exception,
+
+154
+00:10:13,220 --> 00:10:16,120
+instead of passing on a number that isn't one.
+
+155
+00:10:16,120 --> 00:10:18,830
+Every step after this can rely on the type.
+
+156
+00:10:19,160 --> 00:10:23,250
+So the Eval goes back to plain sentbyte plus rcvdbyte.
+
+157
+00:10:23,720 --> 00:10:24,860
+Look at this row.
+
+158
+00:10:24,860 --> 00:10:28,160
+It's a system event, an administrator signing in.
+
+159
+00:10:28,160 --> 00:10:32,410
+It has no bytes at all, so sentbyte is null, and so is the sum.
+
+160
+00:10:32,410 --> 00:10:33,820
+Null means not there.
+
+161
+00:10:33,820 --> 00:10:37,520
+It's not zero, and a report shouldn't count it as zero.
+
+162
+00:10:37,840 --> 00:10:40,160
+This line carries its time twice.
+
+163
+00:10:40,160 --> 00:10:45,780
+date and time are the firewall's own clock, with its time zone in a third field.
+
+164
+00:10:45,780 --> 00:10:49,080
+eventtime is a count of nanoseconds since 1970.
+
+165
+00:10:49,400 --> 00:10:53,840
+Declare eventtime as a datetime and leave the format on its own.
+
+166
+00:10:53,840 --> 00:10:59,520
+smeltr reads a run of digits as a count from 1970, and tells the unit by its size.
+
+167
+00:10:59,840 --> 00:11:00,810
+Prefer that one.
+
+168
+00:11:00,810 --> 00:11:06,220
+It names one instant everywhere, while a wall clock needs its time zone to mean anything.
+
+169
+00:11:06,560 --> 00:11:07,500
+One more thing.
+
+170
+00:11:07,500 --> 00:11:11,660
+The first key reads less than one eighty-nine, greater than, date.
+
+171
+00:11:11,660 --> 00:11:14,940
+That's the syslog priority, stuck to the first pair.
+
+172
+00:11:14,940 --> 00:11:18,340
+A line of another priority even gets a key of its own.
+
+173
+00:11:18,340 --> 00:11:21,110
+The next chapter takes the header off first.
+
+174
+00:11:21,440 --> 00:11:23,880
+So a record starts as one line of text.
+
+175
+00:11:23,880 --> 00:11:27,830
+Fields come from parsing it, and a field's type comes from you.
+
+176
+00:11:27,830 --> 00:11:31,640
+Declare it in the parser, and it's checked once, at the door.
+
+177
+00:11:33,160 --> 00:11:34,420
+Check on learning.
+
+178
+00:11:34,720 --> 00:11:36,550
+A field arrives as a variant.
+
+179
+00:11:36,550 --> 00:11:39,780
+What do you need before you can add it to a number?
+
+180
+00:11:45,200 --> 00:11:45,710
+A type.
+
+181
+00:11:45,710 --> 00:11:50,460
+Declare it in the parser, or convert it with as where you use it.
+
+182
+00:11:51,840 --> 00:11:54,050
+A line has no sentbyte.
+
+183
+00:11:54,050 --> 00:11:56,750
+What is sentbyte + rcvdbyte?
+
+184
+00:12:02,200 --> 00:12:02,710
+Null.
+
+185
+00:12:02,710 --> 00:12:05,700
+Not there, which is not zero.
+
+186
+00:12:08,600 --> 00:12:09,660
+Chapter three.
+
+187
+00:12:09,660 --> 00:12:14,490
+Two firewalls, two formats, and the lines that don't fit either.
+
+188
+00:12:14,800 --> 00:12:16,730
+A syslog line comes in layers.
+
+189
+00:12:16,730 --> 00:12:20,600
+A header the transport adds, then the body the device wrote.
+
+190
+00:12:20,600 --> 00:12:25,560
+Parse each layer with its own step, and each step stays small enough to read.
+
+191
+00:12:25,880 --> 00:12:27,650
+And parse early, right here.
+
+192
+00:12:27,650 --> 00:12:32,780
+A field parsed once in the pipeline is a field no search tool has to parse again,
+
+193
+00:12:32,780 --> 00:12:34,300
+every time someone asks.
+
+194
+00:12:34,600 --> 00:12:36,460
+Back in the fortigate pipeline.
+
+195
+00:12:36,460 --> 00:12:40,840
+That odd key from the last chapter is the header stuck to the first pair.
+
+196
+00:12:43,880 --> 00:12:46,990
+Add a Parser step before it, with a Grok pattern.
+
+197
+00:12:46,990 --> 00:12:51,120
+A less-than sign, a number for the priority, a greater-than sign,
+
+198
+00:12:51,120 --> 00:12:54,420
+and everything after it into a field called message.
+
+199
+00:12:55,240 --> 00:12:59,750
+Then point the key and value step at message instead of _raw.
+
+200
+00:13:02,400 --> 00:13:03,800
+The odd key is gone.
+
+201
+00:13:03,800 --> 00:13:09,040
+date is a field of its own, and pri holds the priority, already an integer.
+
+202
+00:13:09,360 --> 00:13:11,680
+Look down the type column.
+
+203
+00:13:11,680 --> 00:13:18,300
+Traffic, but also utm, the web filter, and event, the firewall's own news.
+
+204
+00:13:18,300 --> 00:13:21,070
+Each kind carries its own keys.
+
+205
+00:13:21,400 --> 00:13:25,740
+Key and value pairs name themselves, so one step reads them all.
+
+206
+00:13:25,740 --> 00:13:29,400
+A key a line doesn't carry is simply null on that row.
+
+207
+00:13:29,720 --> 00:13:35,620
+The next chapters read a few more of these keys, so declare them now, at the door.
+
+208
+00:13:35,620 --> 00:13:41,090
+Suggest fields lists every key in the sample, with the type its values show.
+
+209
+00:13:41,090 --> 00:13:45,480
+Add srcip and dstip, the two interface roles, action, and ui.
+
+210
+00:13:45,480 --> 00:13:49,650
+All six come up as strings, because their values are text.
+
+211
+00:13:49,960 --> 00:13:52,340
+Two rows have an exception.
+
+212
+00:13:52,340 --> 00:13:53,130
+Open one.
+
+213
+00:13:53,130 --> 00:13:55,500
+kv could not parse message.
+
+214
+00:13:55,840 --> 00:13:57,460
+Read the end of the line.
+
+215
+00:13:57,460 --> 00:14:02,270
+It stops in the middle of a web address, inside a quote that never closes.
+
+216
+00:14:02,270 --> 00:14:06,630
+A sender, or a hop on the way, can cut a long line at a size limit.
+
+217
+00:14:06,960 --> 00:14:08,560
+So what do you do with it?
+
+218
+00:14:08,560 --> 00:14:09,060
+Keep it.
+
+219
+00:14:09,060 --> 00:14:14,110
+smeltr sends it on with the exception named in smeltr.exception and the line as it
+
+220
+00:14:14,110 --> 00:14:14,610
+arrived.
+
+221
+00:14:14,610 --> 00:14:17,810
+It's still evidence that someone hit a blocked site.
+
+222
+00:14:17,810 --> 00:14:22,500
+Dropping what you can't parse hides exactly the lines you'd want to look at.
+
+223
+00:14:22,800 --> 00:14:24,160
+Now the PA-440.
+
+224
+00:14:24,160 --> 00:14:27,590
+Open the panos pipeline on its sample.
+
+225
+00:14:31,240 --> 00:14:37,220
+This header is the classic BSD syslog one: priority, timestamp, host name.
+
+226
+00:14:37,220 --> 00:14:41,180
+After it, the body is values separated by commas.
+
+227
+00:14:41,480 --> 00:14:45,980
+The header pattern is Beginner's without the program, since this header has none,
+
+228
+00:14:45,980 --> 00:14:48,370
+and the rest of the line goes into message.
+
+229
+00:14:53,400 --> 00:14:57,440
+The timestamp has no time zone, so smeltr reads it as UTC.
+
+230
+00:14:57,440 --> 00:15:02,870
+That's right here, because this firewall's administrator set it to log in UTC.
+
+231
+00:15:02,870 --> 00:15:04,270
+Every device should.
+
+232
+00:15:04,270 --> 00:15:07,960
+When one logs local time, its records land hours off.
+
+233
+00:15:08,280 --> 00:15:09,810
+CSV values have no names.
+
+234
+00:15:09,810 --> 00:15:13,610
+They're known by position, and the line carries no header row.
+
+235
+00:15:13,610 --> 00:15:17,230
+So the names come from the vendor, who documents the order.
+
+236
+00:15:17,560 --> 00:15:22,820
+Add a Parser step on message, with the CSV format and a comma between values.
+
+237
+00:15:30,640 --> 00:15:34,310
+Then one column for each position, in the documented order.
+
+238
+00:15:34,310 --> 00:15:35,860
+Name the ones you'll use.
+
+239
+00:15:36,200 --> 00:15:39,470
+For a column you won't use, choose the type skip.
+
+240
+00:15:39,470 --> 00:15:40,540
+Don't delete it.
+
+241
+00:15:40,540 --> 00:15:44,340
+Deleting a column shifts every column after it one place,
+
+242
+00:15:44,340 --> 00:15:46,670
+and every name after that is wrong.
+
+243
+00:15:57,600 --> 00:16:00,350
+Ports and byte counts are integers, as before.
+
+244
+00:16:00,350 --> 00:16:03,590
+You only need to go as far as the last column you use.
+
+245
+00:16:03,590 --> 00:16:05,560
+The values after it are left out.
+
+246
+00:16:10,520 --> 00:16:16,560
+And the fields arrive: source and destination addresses, the rule, the application,
+
+247
+00:16:16,560 --> 00:16:17,360
+the action.
+
+248
+00:16:17,680 --> 00:16:18,580
+Except here.
+
+249
+00:16:18,580 --> 00:16:23,230
+This row's dport says it could not parse a date as an integer.
+
+250
+00:16:23,560 --> 00:16:24,760
+Its type is SYSTEM.
+
+251
+00:16:24,760 --> 00:16:27,110
+A system log uses a different layout,
+
+252
+00:16:27,110 --> 00:16:30,470
+so the traffic column names land on the wrong values.
+
+253
+00:16:30,470 --> 00:16:33,770
+Declaring dport as an integer caught it at the door.
+
+254
+00:16:33,770 --> 00:16:37,640
+Without the type, a date would have gone to search as a port.
+
+255
+00:16:37,960 --> 00:16:40,800
+So run the CSV step only on traffic lines.
+
+256
+00:16:40,800 --> 00:16:43,230
+The fourth value names the log type,
+
+257
+00:16:43,230 --> 00:16:48,760
+so give the step a filter: split message at the commas, and take the fourth value.
+
+258
+00:16:48,760 --> 00:16:51,390
+Counting from zero, that's index three.
+
+259
+00:16:51,720 --> 00:16:53,940
+Now the system line skips that step.
+
+260
+00:16:53,940 --> 00:16:57,760
+It keeps its header fields and its message, with no exception,
+
+261
+00:16:57,760 --> 00:16:59,910
+ready for its own step another day.
+
+262
+00:17:00,240 --> 00:17:04,100
+So, one step per layer, each format read by the step made for it,
+
+263
+00:17:04,100 --> 00:17:09,390
+and the lines that don't fit are either skipped by a filter or kept with what went wrong.
+
+264
+00:17:10,920 --> 00:17:12,080
+Check on learning.
+
+265
+00:17:12,400 --> 00:17:16,180
+Why type a CSV column skip instead of deleting it?
+
+266
+00:17:21,640 --> 00:17:24,140
+CSV values are known by position.
+
+267
+00:17:24,140 --> 00:17:27,550
+Deleting a column shifts every name after it.
+
+268
+00:17:28,960 --> 00:17:32,230
+A line arrives cut short, and the parser can't read it.
+
+269
+00:17:32,230 --> 00:17:33,840
+What happens to the record?
+
+270
+00:17:39,280 --> 00:17:44,480
+It goes on, with the exception in smeltr.exception and the line as it arrived.
+
+271
+00:17:47,440 --> 00:17:48,380
+Chapter four.
+
+272
+00:17:48,380 --> 00:17:51,910
+When a field needs a decision, write a Code step.
+
+273
+00:17:52,200 --> 00:17:54,550
+Parser steps read text into fields.
+
+274
+00:17:54,550 --> 00:17:57,510
+An Eval step sets a field to one expression.
+
+275
+00:17:57,510 --> 00:18:03,150
+A Code step is for everything else: choosing between values, walking through a list,
+
+276
+00:18:03,150 --> 00:18:05,100
+and handling what might fail.
+
+277
+00:18:05,440 --> 00:18:07,320
+Keep each one small and pure.
+
+278
+00:18:07,320 --> 00:18:11,210
+It reads the record and writes the record, and nothing else.
+
+279
+00:18:11,210 --> 00:18:15,240
+Feed it the same line twice and you get the same output twice.
+
+280
+00:18:15,240 --> 00:18:17,440
+That's what lets a sample test it.
+
+281
+00:18:17,760 --> 00:18:20,810
+First job: which way did each connection go?
+
+282
+00:18:20,810 --> 00:18:24,630
+Out to the internet, in from it, or inside the network.
+
+283
+00:18:26,680 --> 00:18:30,710
+The FortiGate tells you, in the roles of its interfaces.
+
+284
+00:18:30,710 --> 00:18:35,090
+srcintfrole is lan or wan for where the connection came from,
+
+285
+00:18:35,090 --> 00:18:37,540
+and dstintfrole for where it went.
+
+286
+00:18:37,840 --> 00:18:40,360
+Add a Code step after the parser.
+
+287
+00:18:42,480 --> 00:18:47,480
+Start by declaring the field it writes, with its type: direction is a string,
+
+288
+00:18:47,480 --> 00:18:48,720
+and starts as null.
+
+289
+00:18:49,040 --> 00:18:50,070
+Then decide.
+
+290
+00:18:50,070 --> 00:18:52,040
+lan to wan is outbound.
+
+291
+00:18:52,040 --> 00:18:54,520
+Anything from wan is inbound.
+
+292
+00:18:54,520 --> 00:18:57,600
+Anything else from lan stays inside.
+
+293
+00:19:04,360 --> 00:19:05,700
+Now the sign-in rows.
+
+294
+00:19:05,700 --> 00:19:10,430
+They aren't connections, so they carry no roles, and direction stays null.
+
+295
+00:19:10,430 --> 00:19:11,960
+That's the right answer.
+
+296
+00:19:11,960 --> 00:19:16,040
+A comparison with null is never true, so no branch claimed them.
+
+297
+00:19:16,040 --> 00:19:20,190
+Starting the field at null, rather than at a guess like internal,
+
+298
+00:19:20,190 --> 00:19:21,850
+is what keeps that honest.
+
+299
+00:19:22,240 --> 00:19:26,630
+Second job: where did an administrator sign in from?
+
+300
+00:19:26,630 --> 00:19:31,280
+The ui field reads https, then the address in brackets.
+
+301
+00:19:31,600 --> 00:19:36,540
+Split it at the opening bracket and keep a working value in a local, with let.
+
+302
+00:19:36,540 --> 00:19:38,760
+A local lives only inside the step.
+
+303
+00:19:38,760 --> 00:19:43,510
+It never reaches a destination, so scratch work doesn't clutter the record.
+
+304
+00:19:43,840 --> 00:19:48,910
+Then the field: declare admin_from as a string, and set it to what's inside,
+
+305
+00:19:48,910 --> 00:19:50,640
+up to the closing bracket.
+
+306
+00:19:56,240 --> 00:19:58,890
+But the other sign-in has an exception.
+
+307
+00:19:58,890 --> 00:20:00,450
+Its ui is just console.
+
+308
+00:20:00,450 --> 00:20:04,870
+Somebody signed in at the firewall itself, so there's no bracket,
+
+309
+00:20:04,870 --> 00:20:07,800
+and index one is past the end of the split.
+
+310
+00:20:08,120 --> 00:20:10,210
+That's not an error in the data.
+
+311
+00:20:10,210 --> 00:20:14,700
+A console sign-in really has no address, and null is the true answer.
+
+312
+00:20:15,040 --> 00:20:19,950
+So wrap those two lines in try, and in catch, write admin_from as null.
+
+313
+00:20:19,950 --> 00:20:23,540
+The exception is gone, and the row says what's true.
+
+314
+00:20:29,680 --> 00:20:31,080
+Keep a try that small.
+
+315
+00:20:31,080 --> 00:20:34,840
+Catch only the failure you expected and know the answer to.
+
+316
+00:20:34,840 --> 00:20:38,350
+A wide catch also hides the failures you didn't expect,
+
+317
+00:20:38,350 --> 00:20:40,830
+and those are the ones you need to see.
+
+318
+00:20:41,160 --> 00:20:44,760
+Last job: a list of labels an analyst can filter on.
+
+319
+00:20:44,760 --> 00:20:48,360
+Declare tags as an array of strings, starting empty.
+
+320
+00:20:48,680 --> 00:20:51,870
+When the action is deny, add denied.
+
+321
+00:20:51,870 --> 00:20:55,510
+When the destination port is 53, add dns.
+
+322
+00:20:56,800 --> 00:20:59,320
+Notice it's tags equals tags dot push.
+
+323
+00:20:59,320 --> 00:21:02,910
+push gives back a new array with the value on the end.
+
+324
+00:21:02,910 --> 00:21:04,900
+It doesn't change the old one.
+
+325
+00:21:04,900 --> 00:21:08,280
+A push on a line of its own changes nothing at all.
+
+326
+00:21:08,600 --> 00:21:10,880
+Now each row carries its labels.
+
+327
+00:21:10,880 --> 00:21:14,440
+A denied broadcast says denied, a lookup says dns,
+
+328
+00:21:14,440 --> 00:21:17,850
+and an ordinary visit to a website says nothing.
+
+329
+00:21:21,480 --> 00:21:26,360
+So a Code step declares the fields it writes, keeps its working values in locals,
+
+330
+00:21:26,360 --> 00:21:31,070
+and decides what null and failure mean, instead of letting them decide for it.
+
+331
+00:21:32,600 --> 00:21:33,800
+Check on learning.
+
+332
+00:21:34,120 --> 00:21:37,330
+A value is written with let, inside a Code step.
+
+333
+00:21:37,330 --> 00:21:39,330
+Does it reach the destination?
+
+334
+00:21:44,720 --> 00:21:44,970
+No.
+
+335
+00:21:44,970 --> 00:21:47,880
+A local lives only inside its step.
+
+336
+00:21:47,880 --> 00:21:50,370
+Declare a field to send it on.
+
+337
+00:21:51,720 --> 00:21:56,220
+A line of code reads tags.push("dns"); on its own.
+
+338
+00:21:56,220 --> 00:21:57,380
+What changes?
+
+339
+00:22:02,800 --> 00:22:03,480
+Nothing.
+
+340
+00:22:03,480 --> 00:22:09,200
+push gives back a new array, so assign it: tags = tags.push("dns");
+
+341
+00:22:10,600 --> 00:22:13,160
+When should a Code step catch an exception?
+
+342
+00:22:18,600 --> 00:22:21,930
+When the failure is expected and you know the right answer,
+
+343
+00:22:21,930 --> 00:22:24,130
+like a console sign-in with no address.
+
+344
+00:22:27,040 --> 00:22:27,960
+Chapter five.
+
+345
+00:22:27,960 --> 00:22:32,850
+Code steps share one language, and it has more in it than if and let.
+
+346
+00:22:33,160 --> 00:22:37,440
+If you've written TypeScript or JavaScript, most of it will look familiar.
+
+347
+00:22:37,440 --> 00:22:42,020
+Every field and value has a type, and smeltr checks them as you write the step.
+
+348
+00:22:44,720 --> 00:22:50,290
+Here's a question an analyst asks of every address: is it ours, or out on the internet?
+
+349
+00:22:50,290 --> 00:22:55,980
+You'll ask it of the source, the destination, and the address the firewall translated to.
+
+350
+00:22:56,320 --> 00:22:58,840
+You could write the same if three times.
+
+351
+00:22:58,840 --> 00:23:02,880
+Then one day the network grows, and you'll fix two of the three.
+
+352
+00:23:03,200 --> 00:23:05,520
+So write it once, as a function.
+
+353
+00:23:05,520 --> 00:23:06,680
+Add a Code step.
+
+354
+00:23:06,680 --> 00:23:10,810
+zone takes an address, a string, and gives back a string.
+
+355
+00:23:11,720 --> 00:23:13,480
+No address gives null.
+
+356
+00:23:13,480 --> 00:23:15,640
+Our two networks give ours.
+
+357
+00:23:15,640 --> 00:23:21,240
+Anything else, ask ipScope: public, private, and a few special ranges.
+
+358
+00:23:21,560 --> 00:23:26,050
+The last line, with no semicolon, is the value the function gives back.
+
+359
+00:23:26,360 --> 00:23:27,600
+Now call it.
+
+360
+00:23:27,600 --> 00:23:33,510
+src_zone is zone of srcip, and dst_zone is zone of dstip.
+
+361
+00:23:39,080 --> 00:23:42,650
+And the translated address, in the field transip.
+
+362
+00:23:43,160 --> 00:23:43,750
+Refused.
+
+363
+00:23:43,750 --> 00:23:50,230
+transip is a variant, because the parser never declared it, and zone asked for a string.
+
+364
+00:23:50,230 --> 00:23:53,400
+A typed parameter is checked at every call.
+
+365
+00:23:53,720 --> 00:23:56,730
+Convert it at the call, with as str.
+
+366
+00:23:56,730 --> 00:24:02,160
+On rows with no transip, as gives null, and zone gives null back.
+
+367
+00:24:04,400 --> 00:24:08,790
+One more tool for values that may be missing: the double question mark.
+
+368
+00:24:08,790 --> 00:24:13,860
+It gives the value on its left, unless that's null, and then the one on its right.
+
+369
+00:24:13,860 --> 00:24:17,640
+It works on any type, so a variant needs no conversion first.
+
+370
+00:24:17,960 --> 00:24:18,970
+Next, a list.
+
+371
+00:24:18,970 --> 00:24:24,170
+Search tools like one field holding every address a record touches,
+
+372
+00:24:24,170 --> 00:24:26,340
+so one query finds them all.
+
+373
+00:24:26,340 --> 00:24:28,520
+ECS calls it related dot ip.
+
+374
+00:24:28,840 --> 00:24:31,460
+Start with an array of the two addresses.
+
+375
+00:24:33,360 --> 00:24:37,170
+Some rows have no destination, so filter out the nulls.
+
+376
+00:24:37,170 --> 00:24:43,120
+filter takes a function, written as an arrow: for each ip, keep it when it isn't null.
+
+377
+00:24:43,440 --> 00:24:46,810
+map takes a function too, and gives back each result.
+
+378
+00:24:46,810 --> 00:24:49,860
+Here, each address in its standard written form,
+
+379
+00:24:49,860 --> 00:24:53,100
+so the same address is always spelled the same way.
+
+380
+00:24:53,400 --> 00:24:55,420
+Read the chain left to right.
+
+381
+00:24:55,420 --> 00:25:00,440
+Make the list, keep the real addresses, write each one the standard way.
+
+382
+00:25:00,440 --> 00:25:02,180
+Each step does one thing.
+
+383
+00:25:02,520 --> 00:25:04,640
+Last, the keys you never named.
+
+384
+00:25:04,640 --> 00:25:09,850
+The FortiGate sends forty or so per line, and you've declared about a dozen.
+
+385
+00:25:10,160 --> 00:25:14,680
+undeclared, of the record, gives you all of them, in one open object.
+
+386
+00:25:14,680 --> 00:25:20,310
+Open means it keeps whatever keys the row has, without knowing their names in advance.
+
+387
+00:25:20,640 --> 00:25:23,280
+They're still at the top of the record too.
+
+388
+00:25:23,280 --> 00:25:28,700
+So set the record, dollar, to declared of the record: every field you declared or wrote,
+
+389
+00:25:28,700 --> 00:25:31,400
+fortinet among them, and none of the others.
+
+390
+00:25:31,400 --> 00:25:34,730
+Declared and undeclared together are the whole record,
+
+391
+00:25:34,730 --> 00:25:38,350
+and fortinet keeps the undeclared ones, so nothing is lost.
+
+392
+00:25:38,680 --> 00:25:42,700
+So the vendor's detail travels in one place, under the vendor's name,
+
+393
+00:25:42,700 --> 00:25:45,200
+while the fields you chose stay at the top.
+
+394
+00:25:45,200 --> 00:25:49,100
+In chapter seven, that's how the records are shaped for one schema.
+
+395
+00:25:49,400 --> 00:25:52,620
+So a rule you need more than once becomes a function,
+
+396
+00:25:52,620 --> 00:25:55,300
+with typed parameters checked at every call.
+
+397
+00:25:55,300 --> 00:25:58,220
+Lists are filtered and mapped with small arrows.
+
+398
+00:25:58,220 --> 00:26:01,930
+And the keys you didn't name are still there, under fortinet.
+
+399
+00:26:03,440 --> 00:26:04,700
+Check on learning.
+
+400
+00:26:05,040 --> 00:26:07,560
+A function's parameter is a string.
+
+401
+00:26:07,560 --> 00:26:09,150
+You pass it a variant.
+
+402
+00:26:09,150 --> 00:26:10,090
+What happens?
+
+403
+00:26:15,480 --> 00:26:20,910
+smeltr refuses the step until you convert it, for example with as str.
+
+404
+00:26:22,320 --> 00:26:25,920
+What does filter keep, and what does map give back?
+
+405
+00:26:31,320 --> 00:26:34,450
+filter keeps the items its arrow says yes to.
+
+406
+00:26:34,450 --> 00:26:37,790
+map gives back the arrow's result for each item.
+
+407
+00:26:40,760 --> 00:26:41,580
+Chapter six.
+
+408
+00:26:41,580 --> 00:26:43,630
+You've written a lot of logic.
+
+409
+00:26:43,630 --> 00:26:45,610
+Now make sure it stays right.
+
+410
+00:26:45,880 --> 00:26:47,090
+Pipelines change.
+
+411
+00:26:47,090 --> 00:26:51,220
+Somebody tidies a condition, adds a field, renames a step.
+
+412
+00:26:51,220 --> 00:26:56,920
+Each change is small, and any one of them can quietly change what a record says.
+
+413
+00:26:57,240 --> 00:26:59,630
+Your sample is real lines, frozen.
+
+414
+00:26:59,630 --> 00:27:01,180
+Same input every time.
+
+415
+00:27:01,180 --> 00:27:05,760
+So the output it gives today is something you can check tomorrow.
+
+416
+00:27:06,080 --> 00:27:07,360
+Lock small things.
+
+417
+00:27:07,360 --> 00:27:12,830
+A test that checks every field fails on every edit, and soon nobody reads it.
+
+418
+00:27:12,830 --> 00:27:17,870
+A test that checks one behaviour fails only when that behaviour breaks,
+
+419
+00:27:17,870 --> 00:27:19,930
+and its name tells you which.
+
+420
+00:27:20,240 --> 00:27:21,670
+First test: direction.
+
+421
+00:27:21,670 --> 00:27:27,310
+Open the fortigate pipeline on its sample, the forty lines you captured in chapter two.
+
+422
+00:27:29,000 --> 00:27:34,290
+With Fields, show only what this behaviour is about: the two interface roles,
+
+423
+00:27:34,290 --> 00:27:35,250
+and direction.
+
+424
+00:27:35,250 --> 00:27:38,000
+What's on screen is what the test locks.
+
+425
+00:27:39,920 --> 00:27:44,560
+With the find box, keep the rows this is about: the ones with interface roles,
+
+426
+00:27:44,560 --> 00:27:46,110
+which are the connections.
+
+427
+00:27:46,440 --> 00:27:49,830
+Lock this as a test, and name it for what it checks.
+
+428
+00:27:51,640 --> 00:27:56,570
+It checks those fields, on those rows, and whether each row is dropped.
+
+429
+00:27:56,570 --> 00:27:57,480
+Nothing else.
+
+430
+00:27:57,480 --> 00:28:00,530
+Change any other field, and it still passes.
+
+431
+00:28:00,840 --> 00:28:05,690
+Second test: the console sign-in, back in the fortigate pipeline.
+
+432
+00:28:05,690 --> 00:28:11,960
+Find the row where ui is console, and show ui, admin_from, and the exception column.
+
+433
+00:28:19,680 --> 00:28:23,130
+Lock it, and name it console sign-in has no address.
+
+434
+00:28:23,130 --> 00:28:26,110
+That's the case your try and catch exist for.
+
+435
+00:28:26,110 --> 00:28:30,690
+Take the try away, and this row gets an exception, so the test fails.
+
+436
+00:28:31,000 --> 00:28:34,440
+Third: the line cut short, from chapter three.
+
+437
+00:28:34,440 --> 00:28:39,900
+Show only the rows with an exception, with the exception column and _raw,
+
+438
+00:28:39,900 --> 00:28:41,630
+the line as it arrived.
+
+439
+00:28:47,160 --> 00:28:50,060
+It should keep its exception, and keep going.
+
+440
+00:28:50,060 --> 00:28:55,340
+Lock that, and name it a cut line is kept, so nobody quietly turns it into a drop.
+
+441
+00:28:55,680 --> 00:28:57,620
+And one on the panos side.
+
+442
+00:28:57,620 --> 00:29:02,470
+The system line is the one the CSV step skips, so it has no type.
+
+443
+00:29:02,470 --> 00:29:07,470
+Find the rows where type is null, and show message, type and dport.
+
+444
+00:29:17,920 --> 00:29:21,840
+Lock it, and name it system lines skip the traffic columns.
+
+445
+00:29:21,840 --> 00:29:27,220
+If someone removes the filter, the CSV step reads that line, and this test fails.
+
+446
+00:29:27,560 --> 00:29:32,210
+Every test is listed under Resources, Tests, under the pipeline it checks,
+
+447
+00:29:32,210 --> 00:29:34,780
+with its sample and the fields it checks.
+
+448
+00:29:37,280 --> 00:29:38,480
+Now watch one fail.
+
+449
+00:29:38,480 --> 00:29:41,150
+Say a colleague tidies the direction rule.
+
+450
+00:29:41,150 --> 00:29:46,600
+Anything from the lan is internal, they reason, so check that first and keep it short.
+
+451
+00:29:55,400 --> 00:29:59,150
+So they move that branch to the top, above the outbound one.
+
+452
+00:29:59,150 --> 00:30:02,270
+It's a small edit, the kind nobody looks at twice.
+
+453
+00:30:08,160 --> 00:30:08,810
+It saves.
+
+454
+00:30:08,810 --> 00:30:09,680
+It compiles.
+
+455
+00:30:09,680 --> 00:30:12,300
+The direction column still fills in.
+
+456
+00:30:12,300 --> 00:30:14,690
+Nothing in the steps looks wrong.
+
+457
+00:30:15,000 --> 00:30:18,910
+But the sample menu above the output now reads one failing.
+
+458
+00:30:18,910 --> 00:30:23,220
+Every save runs the pipeline's tests, so you find out right here.
+
+459
+00:30:23,220 --> 00:30:28,320
+To see why, go to Pipelines, and click fortigate's tests in the Tests column.
+
+460
+00:30:28,640 --> 00:30:31,530
+direction from interface roles fails.
+
+461
+00:30:31,530 --> 00:30:38,000
+Under it, the page says why: the row, the field, what it expected, and what it got.
+
+462
+00:30:38,000 --> 00:30:40,500
+Outbound expected, internal got.
+
+463
+00:30:40,840 --> 00:30:44,410
+Row zero is an ordinary visit to a website, lan to wan.
+
+464
+00:30:44,410 --> 00:30:46,690
+The first branch that matches wins,
+
+465
+00:30:46,690 --> 00:30:50,840
+and now the first branch says anything from the lan is internal.
+
+466
+00:30:50,840 --> 00:30:53,310
+The outbound branch never gets a turn.
+
+467
+00:30:53,640 --> 00:30:56,640
+And notice fortigate's other two tests still pass.
+
+468
+00:30:56,640 --> 00:31:01,430
+Each one checks its own behaviour, so the red one points straight at the change.
+
+469
+00:31:01,760 --> 00:31:03,890
+Put the branches back in order.
+
+470
+00:31:03,890 --> 00:31:07,750
+The narrowest branch goes first: lan to wan is outbound,
+
+471
+00:31:07,750 --> 00:31:10,910
+and only then is the rest of the lan internal.
+
+472
+00:31:10,910 --> 00:31:11,260
+Save.
+
+473
+00:31:20,120 --> 00:31:23,280
+The sample menu no longer reads failing.
+
+474
+00:31:23,280 --> 00:31:25,170
+On Tests, all four pass.
+
+475
+00:31:28,160 --> 00:31:30,350
+So the review is where tests count.
+
+476
+00:31:30,350 --> 00:31:33,220
+The reviewer sees each result beside the diff,
+
+477
+00:31:33,220 --> 00:31:36,590
+and a failing test is the cue to send the change back.
+
+478
+00:31:36,590 --> 00:31:40,710
+It doesn't stop a deploy by itself, so read it before you approve.
+
+479
+00:31:41,040 --> 00:31:44,490
+So, a test for each behaviour, locked on real lines.
+
+480
+00:31:44,490 --> 00:31:49,130
+It costs a minute to write, and it catches the change that looks fine.
+
+481
+00:31:50,680 --> 00:31:51,800
+Check on learning.
+
+482
+00:31:52,120 --> 00:31:56,530
+Why lock a few fields on a few rows, instead of the whole output?
+
+483
+00:32:01,920 --> 00:32:07,280
+So the test fails only when its behaviour breaks, and its name says which one.
+
+484
+00:32:08,640 --> 00:32:09,710
+A test fails.
+
+485
+00:32:09,710 --> 00:32:11,520
+What does it tell you?
+
+486
+00:32:16,920 --> 00:32:21,130
+The row and the field, what it expected, and what it got.
+
+487
+00:32:24,040 --> 00:32:25,140
+Chapter seven.
+
+488
+00:32:25,140 --> 00:32:28,830
+Two firewalls, one way of saying what they saw.
+
+489
+00:32:29,120 --> 00:32:35,060
+Right now the FortiGate calls the source address srcip, and the PA-440 calls it src.
+
+490
+00:32:35,060 --> 00:32:40,570
+An analyst who wants every connection from one machine has to know both names,
+
+491
+00:32:40,570 --> 00:32:43,540
+and every firewall you add brings another.
+
+492
+00:32:43,880 --> 00:32:45,320
+A schema fixes that.
+
+493
+00:32:45,320 --> 00:32:49,500
+It names each field once, with its type, for every source.
+
+494
+00:32:49,500 --> 00:32:55,770
+Map both firewalls onto it, and one search, one dashboard and one detection cover both.
+
+495
+00:32:56,080 --> 00:33:01,270
+You're sending to Elasticsearch, so use ECS, the Elastic Common Schema.
+
+496
+00:33:01,270 --> 00:33:06,320
+You met a few of its names in Beginner: source dot ip, user dot name.
+
+497
+00:33:06,640 --> 00:33:11,230
+Both groups' pipelines will be held to it, so it belongs in shared.
+
+498
+00:33:11,230 --> 00:33:12,390
+Switch to shared.
+
+499
+00:33:12,390 --> 00:33:13,970
+The rail turns magenta.
+
+500
+00:33:14,280 --> 00:33:18,560
+Under Resources, Schemas, add a schema, from ECS.
+
+501
+00:33:18,560 --> 00:33:20,650
+The release is built in.
+
+502
+00:33:22,920 --> 00:33:28,410
+For requirements, choose Elastic Security, since these records feed security searches.
+
+503
+00:33:28,410 --> 00:33:31,020
+It requires a timestamp, the ECS version,
+
+504
+00:33:31,020 --> 00:33:34,850
+and three event fields that say what kind of record this is.
+
+505
+00:33:35,160 --> 00:33:41,720
+Back in firewalls, open the fortigate pipeline on its sample, and show every field again.
+
+506
+00:33:41,720 --> 00:33:46,870
+In the Produces bar, add ecs: this pipeline promises rows that fit it.
+
+507
+00:33:53,400 --> 00:33:55,260
+The bar counts one finding,
+
+508
+00:33:55,260 --> 00:34:01,130
+below the steps: every row lacks five fields the requirements you chose call for: the
+
+509
+00:34:01,130 --> 00:34:04,930
+timestamp, the ECS version, and the three event fields.
+
+510
+00:34:04,930 --> 00:34:07,420
+The FortiGate's own keys raise none.
+
+511
+00:34:07,420 --> 00:34:11,210
+Chapter five put them under fortinet, out of ECS's way.
+
+512
+00:34:11,520 --> 00:34:13,910
+That's the schema working as a contract.
+
+513
+00:34:13,910 --> 00:34:17,560
+It tells you what's wrong here, before a dashboard finds out.
+
+514
+00:34:17,880 --> 00:34:20,460
+Most of the mapping is renaming.
+
+515
+00:34:20,460 --> 00:34:22,800
+Add a Rename step at the end.
+
+516
+00:34:22,800 --> 00:34:29,810
+srcip becomes source dot ip, srcport source dot port, and the same for the destination.
+
+517
+00:34:30,120 --> 00:34:34,850
+Notice the name box offers ECS's fields as you type, with each one's type.
+
+518
+00:34:34,850 --> 00:34:37,720
+You don't need the reference open beside you.
+
+519
+00:34:42,680 --> 00:34:48,320
+bytes becomes network dot bytes, action becomes event dot action,
+
+520
+00:34:48,320 --> 00:34:53,610
+policy becomes rule dot id, and eventtime becomes @timestamp.
+
+521
+00:34:53,610 --> 00:34:58,110
+And _raw becomes event dot original, as in Beginner.
+
+522
+00:35:02,880 --> 00:35:06,810
+The direction field from chapter four maps straight across.
+
+523
+00:35:06,810 --> 00:35:12,460
+network dot direction takes inbound, outbound and internal, the very words you chose.
+
+524
+00:35:12,760 --> 00:35:15,480
+The interface roles have a home too.
+
+525
+00:35:15,480 --> 00:35:17,070
+ECS calls them zones,
+
+526
+00:35:17,070 --> 00:35:22,370
+as the firewall sees them: srcintfrole is the observer's ingress zone,
+
+527
+00:35:22,370 --> 00:35:24,790
+and dstintfrole its egress zone.
+
+528
+00:35:25,120 --> 00:35:28,520
+Two of the vendor's keys have ECS homes, though.
+
+529
+00:35:28,520 --> 00:35:34,670
+fortinet dot url becomes url dot original, and fortinet dot user becomes user dot name.
+
+530
+00:35:34,670 --> 00:35:40,760
+The console fields from chapter four go with them: admin_from is the source's address,
+
+531
+00:35:40,760 --> 00:35:44,020
+and ui joins the vendor's keys under fortinet.
+
+532
+00:35:44,360 --> 00:35:47,560
+Then the rest of what Elastic Security requires.
+
+533
+00:35:47,560 --> 00:35:50,230
+The rename gave every row its timestamp,
+
+534
+00:35:50,230 --> 00:35:55,830
+so the line below the steps now asks for the ECS version and the three event fields.
+
+535
+00:35:55,830 --> 00:36:00,890
+An Eval step: the ECS version, event kind is event, its category is network,
+
+536
+00:36:00,890 --> 00:36:05,230
+and its type is connection, plus denied or allowed by the action.
+
+537
+00:36:05,230 --> 00:36:09,690
+That calls every row a network connection, admin sign-ins included,
+
+538
+00:36:09,690 --> 00:36:14,630
+which is a shortcut: a fuller mapping sets the category from the log type.
+
+539
+00:36:14,960 --> 00:36:18,390
+And who saw it: the observer is the FortiGate.
+
+540
+00:36:18,390 --> 00:36:22,800
+Vendor, product, and its name, from devname under fortinet.
+
+541
+00:36:31,120 --> 00:36:32,930
+The bar says the rows fit.
+
+542
+00:36:32,930 --> 00:36:34,810
+service stays the vendor's,
+
+543
+00:36:34,810 --> 00:36:39,690
+under fortinet: the FortiGate's service names have no exact ECS field.
+
+544
+00:36:40,040 --> 00:36:41,170
+And scroll right.
+
+545
+00:36:41,170 --> 00:36:46,150
+A few fields of your own are still at the top: the zones from chapter five,
+
+546
+00:36:46,150 --> 00:36:48,880
+the syslog priority, and the byte counts.
+
+547
+00:36:48,880 --> 00:36:53,270
+None of those names is in ECS, so to Elasticsearch they're strays.
+
+548
+00:36:53,600 --> 00:36:56,380
+Take them out with a Remove step at the end.
+
+549
+00:36:56,380 --> 00:37:00,540
+It lists each field as it reaches the step, ticked while it stays.
+
+550
+00:37:00,540 --> 00:37:05,340
+Untick the strays: the three zones, the syslog priority and the byte counts.
+
+551
+00:37:09,560 --> 00:37:11,950
+Removing can't lose a row's exceptions.
+
+552
+00:37:11,950 --> 00:37:14,460
+They travel beside the record, not in it,
+
+553
+00:37:14,460 --> 00:37:17,770
+so the rows that raised exceptions still carry theirs.
+
+554
+00:37:18,080 --> 00:37:23,590
+Now each record has the ECS fields at the top, and the vendor's keys under fortinet.
+
+555
+00:37:23,590 --> 00:37:27,920
+A field a later step adds goes out too, unless you remove it here.
+
+556
+00:37:27,920 --> 00:37:28,250
+Save.
+
+557
+00:37:28,250 --> 00:37:33,040
+The sample menu now reads three failing: those tests check the old names.
+
+558
+00:37:33,040 --> 00:37:37,300
+Once both firewalls are mapped, you'll lock all four tests again.
+
+559
+00:37:37,640 --> 00:37:42,620
+The PA-440 gets the same treatment, with its own names on the left.
+
+560
+00:37:42,620 --> 00:37:47,520
+Open it, produce ecs, and add a Rename step: src to source dot ip,
+
+561
+00:37:47,520 --> 00:37:51,910
+sport to source dot port, and the same for the destination.
+
+562
+00:38:11,720 --> 00:38:15,760
+bytes, action and the raw line go where the FortiGate's went,
+
+563
+00:38:15,760 --> 00:38:18,480
+and the header's time becomes @timestamp.
+
+564
+00:38:18,480 --> 00:38:21,660
+Its zones are already called zones, from and to,
+
+565
+00:38:21,660 --> 00:38:24,570
+so they become the ingress and egress zones.
+
+566
+00:38:32,600 --> 00:38:35,060
+Its clashes differ: host and rule.
+
+567
+00:38:35,060 --> 00:38:39,900
+host is the firewall's own name, so it becomes the observer's name,
+
+568
+00:38:39,900 --> 00:38:42,130
+and rule becomes rule dot name.
+
+569
+00:38:43,320 --> 00:38:46,510
+Its Eval is the FortiGate's, with two changes.
+
+570
+00:38:46,510 --> 00:38:50,040
+The observer is Palo Alto Networks, running PAN-OS.
+
+571
+00:38:50,040 --> 00:38:55,790
+And the type reads its own action words: allow is allowed, anything else is denied.
+
+572
+00:39:08,560 --> 00:39:10,080
+One more difference.
+
+573
+00:39:10,080 --> 00:39:14,040
+The PA-440's CSV step put its own fields at the top.
+
+574
+00:39:14,040 --> 00:39:19,360
+File them under panos in its Rename step: type becomes panos dot type,
+
+575
+00:39:19,360 --> 00:39:23,850
+and the same for subtype, app, natsrc, proto and sessionid.
+
+576
+00:39:23,850 --> 00:39:27,730
+Then a Remove step takes out its strays, as before.
+
+577
+00:39:44,080 --> 00:39:46,340
+Put the two records side by side.
+
+578
+00:39:46,340 --> 00:39:50,170
+Different firewalls, different formats, the same fields.
+
+579
+00:39:50,480 --> 00:39:52,910
+Now the tests, under Resources, Tests.
+
+580
+00:39:52,910 --> 00:39:57,310
+fortigate's three fail, because they check fields by their old names.
+
+581
+00:39:57,310 --> 00:40:00,190
+That's expected: you renamed them on purpose.
+
+582
+00:40:00,190 --> 00:40:03,440
+panos's one test passes, but it proves nothing now.
+
+583
+00:40:03,440 --> 00:40:09,130
+It checks that a system line has no traffic columns, and no row has the old names at all.
+
+584
+00:40:09,440 --> 00:40:13,190
+So lock all four again on the new names, the passing one too.
+
+585
+00:40:13,190 --> 00:40:17,430
+A test keeps the names it was locked on, so it can't follow a rename.
+
+586
+00:40:17,760 --> 00:40:20,760
+Press Open beside direction from interface roles.
+
+587
+00:40:20,760 --> 00:40:26,030
+It opens the test's pipeline on its own sample, showing only the rows the test checks,
+
+588
+00:40:26,030 --> 00:40:28,660
+and names the fields no longer in the rows.
+
+589
+00:40:28,660 --> 00:40:33,440
+Show network dot direction and the two zones, then press Lock this test again.
+
+590
+00:40:33,440 --> 00:40:35,400
+The other three go the same way.
+
+591
+00:40:41,880 --> 00:40:45,220
+So, one schema in shared, every pipeline producing it,
+
+592
+00:40:45,220 --> 00:40:48,070
+findings that say what's wrong while you work,
+
+593
+00:40:48,070 --> 00:40:51,340
+and the vendor's detail kept under the vendor's name.
+
+594
+00:40:52,920 --> 00:40:54,030
+Check on learning.
+
+595
+00:40:54,360 --> 00:40:58,510
+Where does a schema that both worker groups' pipelines produce belong?
+
+596
+00:41:03,920 --> 00:41:08,370
+In shared, so there's one copy every group holds its pipelines to.
+
+597
+00:41:09,760 --> 00:41:12,640
+When do you see a pipeline's schema findings?
+
+598
+00:41:18,000 --> 00:41:21,470
+As you run a sample in the editor, and again in review.
+
+599
+00:41:24,320 --> 00:41:25,350
+Chapter eight.
+
+600
+00:41:25,350 --> 00:41:28,220
+An address on its own says very little.
+
+601
+00:41:28,220 --> 00:41:29,990
+Let's add what it means.
+
+602
+00:41:30,280 --> 00:41:34,180
+95.101.0.1 means nothing to most people.
+
+603
+00:41:34,180 --> 00:41:38,870
+Akamai, in the United Kingdom, means a lot more.
+
+604
+00:41:38,870 --> 00:41:45,510
+And 10.1.20.15 is far more useful as the finance team's workstation.
+
+605
+00:41:45,840 --> 00:41:48,580
+You could look that up when someone searches.
+
+606
+00:41:48,580 --> 00:41:49,990
+But the answers change.
+
+607
+00:41:49,990 --> 00:41:53,770
+Address blocks move between owners, and machines change hands.
+
+608
+00:41:53,770 --> 00:41:57,480
+Looked up later, last month's connection gets today's answer.
+
+609
+00:41:57,800 --> 00:42:03,290
+Looked up here, as the record passes, it keeps the answer that was true when it happened.
+
+610
+00:42:03,290 --> 00:42:06,250
+And every search after that costs nothing extra.
+
+611
+00:42:06,560 --> 00:42:12,740
+For the internet side, use IPLocate's free databases: one maps an address to its country,
+
+612
+00:42:12,740 --> 00:42:15,450
+the other to the network that holds it.
+
+613
+00:42:15,450 --> 00:42:19,960
+They come as MMDB files, a format built for fast address lookups.
+
+614
+00:42:20,280 --> 00:42:24,810
+Tables are one copy every group reads, so add them in shared.
+
+615
+00:42:24,810 --> 00:42:26,510
+The rail turns magenta.
+
+616
+00:42:26,840 --> 00:42:33,080
+Under Resources, Lookup tables, add a table from a MaxMind DB file, call it ip-country,
+
+617
+00:42:33,080 --> 00:42:35,370
+and upload the country database.
+
+618
+00:42:39,120 --> 00:42:45,720
+Then the network database as ip-asn, and your assets CSV as assets.
+
+619
+00:42:45,720 --> 00:42:51,920
+A CSV's first line names its columns: ip, host, owner and team.
+
+620
+00:42:51,920 --> 00:42:52,410
+Save.
+
+621
+00:43:01,480 --> 00:43:04,510
+You can try an address right on the table.
+
+622
+00:43:04,510 --> 00:43:06,160
+1.1.1.1 says Australia.
+
+623
+00:43:06,160 --> 00:43:09,410
+That's where the database places the address,
+
+624
+00:43:09,410 --> 00:43:13,730
+but 1.1.1.1 answers from data centres in hundreds of cities.
+
+625
+00:43:13,730 --> 00:43:19,720
+Read a country as where the database places an address, not where your packet went.
+
+626
+00:43:20,040 --> 00:43:24,010
+Both firewalls need the same lookups, on the same ECS fields.
+
+627
+00:43:24,010 --> 00:43:29,860
+So build them once, in a pipeline of their own in shared, and have both pipelines call it.
+
+628
+00:43:30,160 --> 00:43:33,620
+A pipeline is built against sample records.
+
+629
+00:43:33,620 --> 00:43:40,700
+Back in firewalls, open fortigate: its output is ECS now, exactly what the lookups read.
+
+630
+00:43:40,700 --> 00:43:44,080
+Save it as a sample, call it firewall-ecs.
+
+631
+00:43:50,200 --> 00:43:55,010
+The sample is saved in firewalls, but enrich will live in shared.
+
+632
+00:43:55,010 --> 00:44:00,400
+Under Resources, Samples, open its menu, choose Move to, and pick shared.
+
+633
+00:44:00,720 --> 00:44:06,370
+Switch to shared, add a pipeline called enrich, and pick the firewall-ecs sample.
+
+634
+00:44:12,520 --> 00:44:18,040
+Its first step is a Code step that states the type of each field it reads.
+
+635
+00:44:18,040 --> 00:44:21,100
+source.ip and destination.ip are strings.
+
+636
+00:44:21,440 --> 00:44:22,110
+Here's why.
+
+637
+00:44:22,110 --> 00:44:26,650
+enrich doesn't know who will call it, so it can't borrow a caller's types.
+
+638
+00:44:26,650 --> 00:44:29,290
+Stating them lets it be checked on its own,
+
+639
+00:44:29,290 --> 00:44:32,670
+and a caller whose fields have another type is refused.
+
+640
+00:44:33,000 --> 00:44:34,740
+Now add a Lookup step.
+
+641
+00:44:34,740 --> 00:44:41,300
+Its input is destination dot ip, its table ip-country, matched as an address range.
+
+642
+00:44:41,300 --> 00:44:46,280
+Write country_code to destination dot geo dot country_iso_code,
+
+643
+00:44:46,280 --> 00:44:49,210
+and country_name to its country_name.
+
+644
+00:44:52,360 --> 00:44:58,600
+A second Lookup on ip-asn: the network's number to destination dot as dot number,
+
+645
+00:44:58,600 --> 00:45:05,070
+as an integer, and its organization to destination dot as dot organization dot name.
+
+646
+00:45:12,840 --> 00:45:14,170
+And there they are.
+
+647
+00:45:14,170 --> 00:45:20,070
+Akamai in the United Kingdom, Apple in the United States, the WIDE Project in Japan.
+
+648
+00:45:24,920 --> 00:45:27,410
+The scans from outside have no answer.
+
+649
+00:45:27,410 --> 00:45:33,110
+Their addresses come from a range set aside for documentation, which no database knows.
+
+650
+00:45:33,110 --> 00:45:34,810
+A miss isn't an exception.
+
+651
+00:45:34,810 --> 00:45:38,810
+The field is simply left empty, or set to a default you give.
+
+652
+00:45:39,120 --> 00:45:42,720
+For inbound scans the interesting address is the source,
+
+653
+00:45:42,720 --> 00:45:45,610
+so add the same two lookups on source dot ip.
+
+654
+00:45:45,610 --> 00:45:50,370
+These scanners use documentation addresses, so their rows stay empty here.
+
+655
+00:45:50,370 --> 00:45:52,680
+A real scanner's address would fill.
+
+656
+00:46:17,600 --> 00:46:18,840
+Now the inside.
+
+657
+00:46:18,840 --> 00:46:25,400
+A Lookup on assets, input source dot ip, matched exactly against the ip column.
+
+658
+00:46:25,400 --> 00:46:31,290
+The host column goes to host dot name, and the team to labels dot team.
+
+659
+00:46:36,040 --> 00:46:38,050
+Give team a default of unknown.
+
+660
+00:46:38,050 --> 00:46:40,780
+A machine nobody listed is worth spotting,
+
+661
+00:46:40,780 --> 00:46:44,420
+and unknown is easier to search for than an empty field.
+
+662
+00:46:44,760 --> 00:46:45,300
+Save it.
+
+663
+00:46:45,300 --> 00:46:51,000
+The bar says it's saving to shared, on the firewalls branch, and the rail is magenta.
+
+664
+00:46:51,360 --> 00:46:56,630
+Back in firewalls, open fortigate, and add a Call step before the Remove step.
+
+665
+00:46:56,630 --> 00:46:57,570
+Choose enrich.
+
+666
+00:46:57,570 --> 00:47:03,110
+A Call runs another pipeline's steps right here, as if they were written in place.
+
+667
+00:47:10,800 --> 00:47:14,880
+A row from an inside machine now says which machine, which team,
+
+668
+00:47:14,880 --> 00:47:17,060
+and where on the internet it went.
+
+669
+00:47:21,840 --> 00:47:23,620
+panos gets the same Call.
+
+670
+00:47:23,620 --> 00:47:26,310
+One step, and it has all five lookups.
+
+671
+00:47:26,310 --> 00:47:31,070
+Each pipeline keeps what is its own, and the enrichment lives once.
+
+672
+00:47:44,960 --> 00:47:46,460
+Keep the tables fresh.
+
+673
+00:47:46,460 --> 00:47:49,380
+IPLocate publishes new databases regularly.
+
+674
+00:47:49,380 --> 00:47:53,260
+Upload the new file to the same table, review and deploy,
+
+675
+00:47:53,260 --> 00:47:56,110
+and every worker that uses it picks it up.
+
+676
+00:47:56,110 --> 00:47:59,240
+Records already sent keep the answer they had.
+
+677
+00:47:59,560 --> 00:48:01,480
+And credit the data.
+
+678
+00:48:01,480 --> 00:48:10,010
+IPLocate's free databases ask for a line wherever the data shows: IP address data powered
+
+679
+00:48:10,010 --> 00:48:11,830
+by IPLocate dot io.
+
+680
+00:48:12,160 --> 00:48:17,490
+So, tables in shared, the lookups once, in a shared pipeline both firewalls call,
+
+681
+00:48:17,490 --> 00:48:20,050
+a default where a miss means something,
+
+682
+00:48:20,050 --> 00:48:24,070
+and every record stamped with what was true when it happened.
+
+683
+00:48:28,840 --> 00:48:30,060
+Check on learning.
+
+684
+00:48:30,360 --> 00:48:35,430
+Why look up an address's owner as the record passes, rather than when someone searches?
+
+685
+00:48:40,920 --> 00:48:42,240
+The owner can change.
+
+686
+00:48:42,240 --> 00:48:47,450
+Looked up as it passes, the record keeps the answer that was true when it happened.
+
+687
+00:48:48,840 --> 00:48:50,530
+A Lookup finds no match.
+
+688
+00:48:50,530 --> 00:48:52,440
+What happens to the record?
+
+689
+00:48:57,840 --> 00:48:59,050
+Nothing goes wrong.
+
+690
+00:48:59,050 --> 00:49:02,750
+Its fields are left empty, or set to the default you gave.
+
+691
+00:49:05,680 --> 00:49:06,670
+Chapter nine.
+
+692
+00:49:06,670 --> 00:49:09,330
+Not every line deserves to be kept.
+
+693
+00:49:09,640 --> 00:49:14,400
+Remember from Beginner: many tools charge by how much you send them each day.
+
+694
+00:49:14,400 --> 00:49:19,100
+Firewalls are among the loudest sources you have, and much of what they say,
+
+695
+00:49:19,100 --> 00:49:20,400
+nobody ever searches.
+
+696
+00:49:20,720 --> 00:49:22,670
+There are three ways to cut.
+
+697
+00:49:22,670 --> 00:49:24,540
+Drop a record nobody needs.
+
+698
+00:49:24,540 --> 00:49:26,560
+Trim the fields nobody reads.
+
+699
+00:49:26,560 --> 00:49:29,900
+And sample a kind that's only useful as a count.
+
+700
+00:49:30,200 --> 00:49:35,810
+Decide each one by asking what question those records answer, and who asks it.
+
+701
+00:49:35,810 --> 00:49:38,110
+If the answer is nobody, cut it.
+
+702
+00:49:38,110 --> 00:49:41,050
+If it's an investigation, keep every one.
+
+703
+00:49:41,360 --> 00:49:42,640
+Start by looking.
+
+704
+00:49:42,640 --> 00:49:49,070
+In the fortigate pipeline, the sample's forty lines: sixteen are allowed DNS lookups.
+
+705
+00:49:49,070 --> 00:49:52,770
+Two are broadcasts the firewall denied to itself.
+
+706
+00:49:52,770 --> 00:49:56,170
+The rest are web traffic, scans and sign-ins.
+
+707
+00:49:59,440 --> 00:50:04,240
+Those broadcasts are machines announcing their names to the local network.
+
+708
+00:50:04,240 --> 00:50:07,880
+The firewall drops them by design, and logs that it did.
+
+709
+00:50:07,880 --> 00:50:10,220
+They answer no question anyone asks.
+
+710
+00:50:10,520 --> 00:50:15,110
+Add a Drop step right after the parser, so every step after it skips the record.
+
+711
+00:50:15,110 --> 00:50:19,530
+There's no point looking up the country of a line you're about to throw away.
+
+712
+00:50:19,840 --> 00:50:23,290
+Drop where subtype is local and the action is deny.
+
+713
+00:50:23,290 --> 00:50:27,620
+Right after the parser the fields still have the parser's names,
+
+714
+00:50:27,620 --> 00:50:30,730
+so it's subtype and action, not the ECS names.
+
+715
+00:50:31,040 --> 00:50:33,530
+The step says subtype has no type yet.
+
+716
+00:50:33,530 --> 00:50:38,120
+The key/value parser keeps a key it wasn't told about just as it came.
+
+717
+00:50:38,120 --> 00:50:42,260
+So give it one: in the key/value step, add subtype as a string.
+
+718
+00:50:42,260 --> 00:50:44,750
+Add sessionid too, while you're there.
+
+719
+00:50:44,750 --> 00:50:46,520
+You'll hash it in a minute.
+
+720
+00:50:46,840 --> 00:50:47,550
+Next, trim.
+
+721
+00:50:47,550 --> 00:50:49,750
+Open the fortinet object on a row.
+
+722
+00:50:49,750 --> 00:50:54,990
+Some of these keys never change, like the device's serial and its virtual domain,
+
+723
+00:50:54,990 --> 00:50:59,140
+and some repeat what you already mapped, like the date and time.
+
+724
+00:50:59,440 --> 00:51:01,480
+Take them out where they come in.
+
+725
+00:51:01,480 --> 00:51:05,480
+In the key/value step, add each of those keys with the type skip,
+
+726
+00:51:05,480 --> 00:51:07,400
+as you did for the CSV columns.
+
+727
+00:51:07,400 --> 00:51:11,900
+The parser reads past them, and no step after it spends any work on them.
+
+728
+00:51:33,040 --> 00:51:36,240
+The line as it arrived stays in event dot original.
+
+729
+00:51:36,240 --> 00:51:40,200
+That's the evidence, and it's the one thing you shouldn't trim.
+
+730
+00:51:40,200 --> 00:51:45,600
+It still holds every key you skipped, so trimming saves the parsed copy, not the line.
+
+731
+00:51:45,920 --> 00:51:47,320
+Now the DNS lookups.
+
+732
+00:51:47,320 --> 00:51:49,780
+Every machine makes hundreds a day.
+
+733
+00:51:49,780 --> 00:51:54,120
+One allowed lookup to a public resolver, seen at the firewall,
+
+734
+00:51:54,120 --> 00:51:57,000
+is rarely what an investigation turns on.
+
+735
+00:51:57,000 --> 00:51:59,380
+How many, and to where, is useful.
+
+736
+00:51:59,380 --> 00:52:02,250
+A DNS server's own log is another matter.
+
+737
+00:52:02,560 --> 00:52:03,890
+So keep one in ten.
+
+738
+00:52:03,890 --> 00:52:06,900
+Not at random: by a hash of the session ID.
+
+739
+00:52:06,900 --> 00:52:10,470
+The same session is always kept, or always dropped,
+
+740
+00:52:10,470 --> 00:52:14,320
+and the kept ones spread evenly over time and machines.
+
+741
+00:52:14,640 --> 00:52:16,750
+Another Drop step after the first.
+
+742
+00:52:16,750 --> 00:52:22,260
+It drops the DNS lookups the firewall allowed, unless they're in the one in ten you keep.
+
+743
+00:52:27,800 --> 00:52:32,730
+A lookup is in the ten when its session's hash, read as a number, divides by ten.
+
+744
+00:52:32,730 --> 00:52:36,020
+The code takes the first eight characters of the hash.
+
+745
+00:52:36,320 --> 00:52:38,100
+Then mark the ones you keep.
+
+746
+00:52:38,100 --> 00:52:43,000
+Right after that Drop step, add an Eval step, filtered to the same DNS lines,
+
+747
+00:52:43,000 --> 00:52:45,550
+that sets labels dot sample_rate to ten.
+
+748
+00:52:45,550 --> 00:52:50,130
+Anyone counting lookups multiplies by it, and the totals come out right.
+
+749
+00:52:50,440 --> 00:52:54,670
+Never sample denies, sign-ins, or anything a detection reads.
+
+750
+00:52:54,670 --> 00:52:59,530
+A detection that sees one in ten attempts misses nine in ten attempts.
+
+751
+00:52:59,840 --> 00:53:01,390
+Check what was kept.
+
+752
+00:53:01,390 --> 00:53:07,290
+Of forty lines, the sample now sends twenty-five: every scan, every sign-in,
+
+753
+00:53:07,290 --> 00:53:11,480
+every web visit, and three of the sixteen DNS lookups.
+
+754
+00:53:11,480 --> 00:53:17,910
+One in ten of sixteen would be one or two: a hash keeps one in ten only on average.
+
+755
+00:53:17,910 --> 00:53:20,630
+Over a day's lookups, it evens out.
+
+756
+00:53:20,960 --> 00:53:26,550
+Save, and the sample menu reads one failing, and it's direction from interface roles.
+
+757
+00:53:26,550 --> 00:53:31,800
+It checked rows this chapter now drops on purpose, so the test is doing its job.
+
+758
+00:53:31,800 --> 00:53:33,180
+Pick it in that menu.
+
+759
+00:53:33,180 --> 00:53:38,570
+It opens on the rows it checked, so take the Checked by tag out of the search box,
+
+760
+00:53:38,570 --> 00:53:44,490
+show network dot direction and the two zones again, and lock this test again on every row.
+
+761
+00:53:44,490 --> 00:53:47,840
+The rows now dropped become part of what it checks.
+
+762
+00:53:51,800 --> 00:53:55,590
+Back in the pipeline, lock the new cuts as tests.
+
+763
+00:53:55,590 --> 00:53:58,060
+One: the broadcasts are dropped.
+
+764
+00:53:58,060 --> 00:54:00,760
+Two: no deny of traffic is dropped.
+
+765
+00:54:00,760 --> 00:54:04,550
+So a later change can't quietly cut what matters.
+
+766
+00:54:35,440 --> 00:54:41,140
+The PA-440's DNS lookups get the same two steps, on its own field names.
+
+767
+00:54:47,520 --> 00:54:50,630
+So, drop what nobody asks about, early.
+
+768
+00:54:50,630 --> 00:54:54,370
+Trim what nobody reads, but never the original.
+
+769
+00:54:54,370 --> 00:54:59,710
+Sample only what counts, by a stable hash, and write down the rate.
+
+770
+00:54:59,710 --> 00:55:01,860
+And lock it all with tests.
+
+771
+00:55:03,400 --> 00:55:04,630
+Check on learning.
+
+772
+00:55:04,960 --> 00:55:09,180
+Why sample by a hash of the session ID, rather than at random?
+
+773
+00:55:14,600 --> 00:55:19,840
+A session is always kept or always dropped, and the kept ones spread evenly.
+
+774
+00:55:21,240 --> 00:55:24,030
+Why put a Drop step early in the pipeline?
+
+775
+00:55:29,480 --> 00:55:33,570
+So the steps after it don't spend work on a record that's thrown away.
+
+776
+00:55:36,480 --> 00:55:38,190
+Chapter ten, the last one.
+
+777
+00:55:38,190 --> 00:55:43,460
+Both firewalls now call one enrich pipeline, and their records still go nowhere.
+
+778
+00:55:43,460 --> 00:55:45,890
+Let's send them where they're needed.
+
+779
+00:55:46,200 --> 00:55:49,160
+So far the firewall routes deliver nowhere.
+
+780
+00:55:49,160 --> 00:55:52,130
+Every row ends at Unmatched and is dropped.
+
+781
+00:55:52,440 --> 00:55:55,210
+An administrator has added two destinations.
+
+782
+00:55:55,210 --> 00:55:59,790
+firewall-logs takes every record the pipeline keeps, for searching later.
+
+783
+00:55:59,790 --> 00:56:03,190
+security is the destination the security team watches.
+
+784
+00:56:03,520 --> 00:56:06,350
+Send every row to firewall-logs.
+
+785
+00:56:06,680 --> 00:56:12,300
+Then add security, with a condition: only rows where event.action is deny.
+
+786
+00:56:12,300 --> 00:56:15,560
+A row that matches both rules goes to both.
+
+787
+00:56:15,880 --> 00:56:20,490
+The condition runs after the pipeline, so it reads the ECS fields you mapped.
+
+788
+00:56:20,490 --> 00:56:23,480
+That's why one condition works for both firewalls.
+
+789
+00:56:23,800 --> 00:56:25,780
+Route a sample shows the split.
+
+790
+00:56:25,780 --> 00:56:30,260
+Twenty-five go to firewall-logs, and two of those also go to security.
+
+791
+00:56:30,260 --> 00:56:32,630
+Fifteen were dropped by the pipeline.
+
+792
+00:56:32,960 --> 00:56:39,150
+Wire panos the same way: every row to firewall-logs, and the denied ones to security too.
+
+793
+00:56:47,480 --> 00:56:49,490
+Open the change for review.
+
+794
+00:56:49,490 --> 00:56:50,840
+Every test passes.
+
+795
+00:56:54,160 --> 00:56:55,630
+Approve and deploy.
+
+796
+00:56:55,630 --> 00:57:00,200
+In a few seconds, firewall records reach both destinations.
+
+797
+00:57:09,040 --> 00:57:11,190
+Now see what sharing buys you.
+
+798
+00:57:11,190 --> 00:57:13,760
+On a new branch, change enrich once.
+
+799
+00:57:13,760 --> 00:57:19,120
+Give the network owner a default, unknown, for addresses no network claims.
+
+800
+00:57:27,520 --> 00:57:28,960
+Open it for review.
+
+801
+00:57:28,960 --> 00:57:34,180
+The Tests tab lists what the change reaches: enrich, edited directly,
+
+802
+00:57:34,180 --> 00:57:37,660
+and fortigate and panos, because they call it.
+
+803
+00:57:37,660 --> 00:57:39,170
+Their tests ran too.
+
+804
+00:57:39,480 --> 00:57:42,350
+One edit, and every caller has it.
+
+805
+00:57:42,350 --> 00:57:44,800
+That's one rule in one place.
+
+806
+00:57:45,120 --> 00:57:49,670
+So, a change to a shared pipeline reaches every pipeline that calls it,
+
+807
+00:57:49,670 --> 00:57:51,590
+and the review shows each one.
+
+808
+00:57:51,590 --> 00:57:55,880
+And routes send records where they're needed, by what they contain.
+
+809
+00:57:57,400 --> 00:57:58,650
+Check on learning.
+
+810
+00:57:58,960 --> 00:58:00,800
+Two pipelines call enrich.
+
+811
+00:58:00,800 --> 00:58:02,790
+You change one of its steps.
+
+812
+00:58:02,790 --> 00:58:05,060
+Which of the two run the change?
+
+813
+00:58:10,440 --> 00:58:10,800
+Both.
+
+814
+00:58:10,800 --> 00:58:16,540
+Every pipeline that calls enrich runs its steps, and the review lists each one.
+
+815
+00:58:17,880 --> 00:58:21,840
+A route sends rows where event.action == "deny" to security.
+
+816
+00:58:21,840 --> 00:58:25,150
+Can that condition read fields the pipeline wrote?
+
+817
+00:58:30,560 --> 00:58:30,840
+Yes.
+
+818
+00:58:30,840 --> 00:58:35,100
+It runs after the pipeline, so it reads the pipeline's output.
+
+819
+00:58:36,480 --> 00:58:39,810
+You started with two firewalls speaking two formats.
+
+820
+00:58:39,810 --> 00:58:42,040
+Now their records share one schema,
+
+821
+00:58:42,040 --> 00:58:47,540
+carry a country and a network owner for the addresses the databases know and a machine
+
+822
+00:58:47,540 --> 00:58:52,210
+and a team for your own, drop the noise, run their tests on every change,
+
+823
+00:58:52,210 --> 00:58:54,000
+and go where they're needed.
+
+824
+00:58:54,320 --> 00:58:58,900
+Test yourself on everything in this course with the self-test on the Learn page.
+
+825
+00:58:59,240 --> 00:59:04,080
+IP address data in this course is powered by IPLocate.io.

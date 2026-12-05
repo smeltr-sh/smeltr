@@ -1,0 +1,5 @@
+{
+  "sites": {"type": "mmdb", "path": "/etc/engine/lookups/sites.mmdb"},
+  "users": {"type": "file", "file": {"path": "/etc/engine/lookups/directory.csv", "encoding": {"type": "csv"}}},
+  "apps": {"type": "file", "file": {"path": "/etc/engine/lookups/apps.csv", "encoding": {"type": "csv"}}}
+}

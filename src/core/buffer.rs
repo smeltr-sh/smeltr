@@ -201,11 +201,29 @@ thread_local! {
 
 static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
 
+/// The most memory an allocation of `bytes` takes. jemalloc rounds a small size up to a multiple of 16, 8 at the
+/// least, and a larger one to one of four sizes between each power of two and the next, so by less than a quarter.
+pub(crate) fn allocated(bytes: usize) -> usize {
+    match bytes {
+        0 => 0,
+        1..=8 => 8,
+        9..=128 => bytes.next_multiple_of(16),
+        _ => bytes + bytes / 4,
+    }
+}
+
 /// What the process's own allocations hold now: what it allocated and has not freed, whatever the allocator keeps of
 /// what was freed. Memory a C library allocates itself is not in it.
 pub(crate) fn allocated_bytes() -> usize {
     let sum: isize = ALLOCATED.iter().map(|s| s.0.load(Ordering::Relaxed)).sum();
     sum.max(0) as usize
+}
+
+/// What this thread allocated less what it freed. The tests that measure what one thing holds read it, because other
+/// threads, the test harness's among them, allocate while they run.
+#[cfg(test)]
+pub(crate) fn thread_allocated_bytes() -> isize {
+    LIVE.get()
 }
 
 #[cfg(windows)]
@@ -288,7 +306,7 @@ pub(crate) fn release_idle() {
 /// Hands every page the process has freed back to the OS now, rather than once it has gone unused for jemalloc's
 /// `dirty_decay_ms`. Until then those pages count against a container's memory limit as if they were still held.
 /// Whether the allocator did it.
-pub(crate) fn purge_freed() -> bool {
+pub fn purge_freed() -> bool {
     // `4096` is jemalloc's `MALLCTL_ARENAS_ALL`: every arena at once.
     // SAFETY: the name is NUL-terminated, and `arena.<i>.purge` reads and writes nothing through the pointers.
     #[cfg(unix)]
@@ -429,6 +447,11 @@ impl std::fmt::Debug for Buffer {
 const MIN_ALLOC: usize = 8;
 
 impl Buffer {
+    /// The bytes its allocation holds, which is what a budget is charged for it: the next power of two of `capacity`.
+    pub(crate) fn charged(&self) -> usize {
+        self.charged
+    }
+
     /// Panics if `capacity` is not a multiple of `size_of::<T>()`.
     pub(crate) fn as_slice<T: AnyBitPattern>(&self) -> &[T] {
         let full_bytes: &[u8] = bytemuck::cast_slice(&self.data);
@@ -475,8 +498,9 @@ impl Buffer {
         }
         let mut bigger = buffer_pool.take(new_capacity);
         bigger.as_mut_slice::<u8>()[..self.capacity].copy_from_slice(self.as_slice::<u8>());
-        let old = std::mem::replace(self, bigger);
-        buffer_pool.give(old);
+        // Dropped, not given back: a pool keeps what it is given, and the buffers a column outgrew at each size class
+        // would together stay in it, holding up to as much again as the column.
+        drop(std::mem::replace(self, bigger));
     }
 }
 
@@ -553,6 +577,17 @@ impl BufferPool {
         self
     }
 
+    /// Sets the most it keeps idle to `bytes`. It frees what it holds past that at its next `shed` or `trim`, not at
+    /// once.
+    pub(crate) fn cap_idle(&mut self, bytes: usize) {
+        self.idle_cap = bytes;
+    }
+
+    /// The bytes its free buffers' allocations hold.
+    pub(crate) fn idle(&self) -> usize {
+        self.classes.iter().flat_map(|c| &c.free).map(|b| b.charged).sum()
+    }
+
     pub(crate) fn budget(&self) -> &MemoryBudget {
         &self.budget
     }
@@ -627,8 +662,12 @@ impl BufferPool {
             class.peak = 0;
         }
         self.batch = (self.batch + 1) % TRIM_WINDOW;
-        // Over the cap, the largest buffers go first: the fewest frees bring it under.
-        let mut idle: usize = self.classes.iter().flat_map(|c| &c.free).map(|b| b.charged).sum();
+        self.shed();
+    }
+
+    /// Frees idle buffers until it holds no more than its cap, the largest first: the fewest frees bring it under.
+    pub(crate) fn shed(&mut self) {
+        let mut idle = self.idle();
         for class in self.classes.iter_mut().rev() {
             while idle > self.idle_cap
                 && let Some(b) = class.free.pop()
@@ -642,6 +681,15 @@ impl BufferPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// jemalloc's smallest size is 8, then multiples of 16 up to 128, then four sizes to each power of two.
+    #[test]
+    fn an_allocation_takes_at_least_its_size_class() {
+        assert_eq!(
+            [0, 1, 9, 17, 128, 129, 4096].map(allocated),
+            [0, 8, 16, 32, 128, 161, 5120]
+        );
+    }
 
     #[test]
     fn purge_freed_hands_back_what_was_freed() {
@@ -888,6 +936,18 @@ mod tests {
         p.give(b);
         p.trim();
         assert_eq!(budget.used(), 4096);
+    }
+
+    /// A column that grew holds only the buffer it grew into: the pool keeps none of the ones it outgrew.
+    #[test]
+    fn growing_frees_the_outgrown_buffer() {
+        let budget = MemoryBudget::new(1 << 20);
+        let mut p = BufferPool::with_budget(budget.clone());
+        let mut column = p.take(1024);
+        column.grow(&mut p, 4096);
+        column.grow(&mut p, 16384);
+        assert_eq!(budget.used(), 16384);
+        assert!(!p.holds_idle());
     }
 
     #[test]

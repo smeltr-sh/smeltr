@@ -182,7 +182,11 @@ fn content_type(config: &HttpDestinationConfig) -> &'static str {
 impl Protocol for Post {
     type Item = Item;
 
-    const COPIES: usize = 3;
+    const COPIES: usize = 2;
+
+    fn item_heap(&self, item: &Item) -> usize {
+        crate::core::buffer::allocated(item.bytes.capacity())
+    }
 
     fn name(&self) -> &'static str {
         self.name

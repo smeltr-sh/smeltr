@@ -35,7 +35,7 @@ use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
     Acks, DestinationConfig, DestinationKind, KafkaDelivery, KafkaDestinationConfig, KafkaService, SecretRef,
 };
-use smeltr::io::{Destination, Dispatched, IoError, OutgoingRecord, OwnedRecord, Rejection};
+use smeltr::io::{Destination, IoError, OutgoingRecord, OwnedRecord, Rejection};
 use smeltr::plan::config::Payload;
 
 use crate::harness::destination::{self, Broken, ClientTls, Pki, Reached, set_tls, unknown_key_taken};
@@ -49,7 +49,6 @@ const LIVE_SEEDS: u64 = 24;
 const UNSET_VARIABLE: &str = "SMELTR_FUZZ_NEVER_SET";
 
 const KIB: usize = 1024;
-const MIB: usize = 1024 * KIB;
 
 /// Past the largest message the producer sends to the mock (librdkafka's default request ceiling) and to a broker
 /// left at its own default, so the producer refuses it before sending.
@@ -83,8 +82,6 @@ const OPTIONS: &[&str] = &[
     "acks.none",
     "idempotent",
     "stallAfterSecs",
-    "bufferBytes",
-    "bufferBytes.text",
     "tls.trustedAuthorities",
     "tls.certificate",
     "properties",
@@ -122,7 +119,6 @@ const OPTIONS: &[&str] = &[
     "broken.sasl.login",
     "broken.sasl.case",
     "broken.stallAfterSecs",
-    "broken.bufferBytes",
     "broken.compressionLevel",
     "mangled",
 ];
@@ -247,15 +243,6 @@ fn draw(rng: &mut Rng, cov: &mut Reached, target: Target) -> Draw {
         cov.reach("stallAfterSecs");
         d.insert("stallAfterSecs".into(), json!(rng.pick(&[1, 5, 30, 120])));
     }
-    if rng.chance(2) {
-        if rng.chance(2) {
-            cov.reach("bufferBytes.text");
-            d.insert("bufferBytes".into(), json!(rng.pick(&["4 MiB", "16MiB", "1 GiB"])));
-        } else {
-            cov.reach("bufferBytes");
-            d.insert("bufferBytes".into(), json!(rng.pick(&[4 * MIB, 64 * MIB, 1024 * MIB])));
-        }
-    }
 
     let mut properties = Map::new();
     if rng.chance(2) {
@@ -376,7 +363,6 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> &'static str 
         "sasl.login",
         "sasl.case",
         "stallAfterSecs",
-        "bufferBytes",
         "compressionLevel",
     ]);
     cov.reach(format!("broken.{what}"));
@@ -533,10 +519,6 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> &'static str 
             d.insert("stallAfterSecs".into(), json!(rng.pick(&[0, 3601, 86_400])));
             "stallAfterSecs"
         }
-        "bufferBytes" => {
-            d.insert("bufferBytes".into(), json!(rng.pick(&[0, 4 * MIB - 1, 1024 * MIB + 1])));
-            "bufferBytes"
-        }
         // Past the top of the codec's levels, or any level for a codec that takes none.
         "compressionLevel" => {
             let level = match d.get("compression").and_then(Value::as_str) {
@@ -676,11 +658,6 @@ fn check_loaded(draw: &Draw, loaded: &DestinationConfig) -> Result<(), String> {
         stall.to_string(),
         loaded.stall_after.as_secs().to_string(),
     );
-    let buffer = d.get("bufferBytes").map_or(64 * MIB, |v| match v {
-        Value::String(s) => smeltr::config_file::bytes::parse(s).unwrap(),
-        v => v.as_u64().unwrap() as usize,
-    });
-    expect("bufferBytes", buffer.to_string(), loaded.buffer_bytes.to_string());
     let tls = loaded.tls.as_ref().map(|t| match t.certificate {
         Some(_) => ClientTls::Presents,
         None => ClientTls::Trusts,
@@ -800,11 +777,8 @@ fn deliver(d: &mut dyn Destination, batches: &[Vec<Sent>]) -> Result<(Vec<Vec<Re
     let mut pending = Vec::new();
     for (batch, rows) in batches.iter().enumerate() {
         let owned: Vec<OwnedRecord> = rows.iter().map(|s| s.row.clone()).collect();
-        let (dispatched, now) = d.send(batch as u64, Cow::Owned(owned))?;
-        refused[batch].extend(now);
-        if dispatched == Dispatched::InFlight {
-            pending.push(batch as u64);
-        }
+        refused[batch].extend(crate::harness::fake::hand_over(d, batch as u64, &owned)?);
+        pending.push(batch as u64);
     }
     Ok((refused, pending))
 }
@@ -834,12 +808,10 @@ fn write(
             let again: Vec<usize> = u.rows.iter().map(|&i| rows[i]).collect();
             let owned: Vec<OwnedRecord> = again.iter().map(|&i| batches[batch][i].row.clone()).collect();
             sent_again += again.len();
-            let (dispatched, now) = (d.send(next, Cow::Owned(owned)))
+            let now = crate::harness::fake::hand_over(d, next, &owned)
                 .map_err(|e| format!("rows {again:?} of batch {batch} not sent again: {e:?}"))?;
             refused[batch].extend(now.into_iter().map(|r| Rejection { doc: again[r.doc], ..r }));
-            if dispatched == Dispatched::InFlight {
-                pending.insert(next, (batch, again));
-            }
+            pending.insert(next, (batch, again));
             next += 1;
         }
         if Instant::now() > until {
@@ -1089,7 +1061,7 @@ fn offline_seed(seed: u64, reached: &mut Reached, pki: &Pki) -> Result<(), Strin
     let secrets = secrets_held(&draw, pki);
     let build = || {
         let metrics = smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "fuzz");
-        smeltr::io::build_destination(&config, metrics, &secrets, None)
+        smeltr::io::build_destination(&config, crate::harness::tick::QUEUE_BYTES, metrics, &secrets, None)
     };
     if draw.unheld {
         // Refused before it reaches for a broker, naming where the credential was to come from.
@@ -1323,7 +1295,7 @@ fn live_seed(seed: u64, brokers: &str, reached: &mut Reached, pki: &Pki) -> Resu
     let checked = (|| {
         let secrets = secrets_held(&draw, pki);
         let metrics = smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "fuzz");
-        let mut d = smeltr::io::build_destination(&config, metrics, &secrets, None)
+        let mut d = smeltr::io::build_destination(&config, crate::harness::tick::QUEUE_BYTES, metrics, &secrets, None)
             .map_err(|e| format!("does not build: {e:?}"))?;
         let marker = format!("{run}:");
         let sent = batches(&mut rng, reached, c, &marker, &other_topic);

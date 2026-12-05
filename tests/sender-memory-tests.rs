@@ -3,7 +3,6 @@
 //! `/proc/self/status`, which is this test's alone because nextest runs each test in a process of its own.
 #![cfg(target_os = "linux")]
 
-use std::borrow::Cow;
 use std::io::{BufRead, BufReader, Read};
 use std::net::TcpListener;
 use std::sync::Arc;
@@ -103,7 +102,8 @@ fn holds_what_it_is_counted_at(destination: impl Fn(&str) -> String, row: impl F
     let metrics = smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "test");
     let mut secrets = HeldSecrets::default();
     secrets.set_stored([("hec".to_string(), 1, "token".to_string())]);
-    let mut d = smeltr::io::build_destination(destination, metrics, &secrets, None).unwrap();
+    let d =
+        smeltr::io::build_destination(destination, crate::harness::tick::QUEUE_BYTES, metrics, &secrets, None).unwrap();
     let mut seed = 0x9e37_79b9_7f4a_7c15;
     let mut rows = Vec::new();
     let mut bytes = 0;
@@ -121,9 +121,14 @@ fn holds_what_it_is_counted_at(destination: impl Fn(&str) -> String, row: impl F
         bytes += counted_at(kind, rows.last().expect("a row was pushed"));
     }
     // The rows are egress's, counted in the destination's buffer.
+    // Pages freed while the rows were made would be taken again unseen, so the send is measured from none.
+    assert!(
+        smeltr::core::buffer::purge_freed(),
+        "the allocator hands back what was freed"
+    );
     let before = kib("VmRSS:");
     std::fs::write("/proc/self/clear_refs", "5").expect("the peak resets");
-    d.send(1, Cow::Borrowed(&rows)).unwrap();
+    d.send(1, &rows).unwrap();
     let deadline = Instant::now() + ARRIVE_WITHIN;
     while read.load(Ordering::SeqCst) < SENDERS {
         assert!(
@@ -170,10 +175,7 @@ fn sized(url: &str, kind: &str, extra: &str) -> String {
     } else {
         "maxRequestBytes"
     };
-    format!(
-        r#"{{"id":"d","type":"{kind}","url":"{url}","{field}":{REQUEST},"bufferBytes":{},"inFlight":{SENDERS}{extra}}}"#,
-        SENDERS * REQUEST
-    )
+    format!(r#"{{"id":"d","type":"{kind}","url":"{url}","{field}":{REQUEST},"inFlight":{SENDERS}{extra}}}"#)
 }
 
 #[test]

@@ -92,7 +92,6 @@ const OPTIONS: &[&str] = &[
     "inFlight",
     "maxBulkBytes",
     "bytes.text",
-    "bufferBytes",
     "stallAfterSecs",
     "row.placement",
     "row.docId",
@@ -120,8 +119,6 @@ const OPTIONS: &[&str] = &[
     "broken.certificate",
     "broken.inFlight",
     "broken.maxBulkBytes",
-    "broken.bufferBytes",
-    "broken.bufferBytes.request",
     "broken.stallAfterSecs",
     "broken.auth",
     "broken.username",
@@ -387,26 +384,13 @@ fn bytes_value(rng: &mut Rng, cov: &mut Reached, n: usize) -> Value {
     }
 }
 
-/// `maxBulkBytes`, `bufferBytes` and `inFlight`, each within what the others allow.
+/// `maxBulkBytes` and `inFlight`.
 fn draw_sizes(rng: &mut Rng, cov: &mut Reached, d: &mut Map<String, Value>) {
-    let bulk = if rng.chance(2) {
+    if rng.chance(2) {
         cov.reach("maxBulkBytes");
         let bulk = *rng.pick(&[64 * KIB, 64 * KIB, 64 * KIB, MIB, 5 * MIB, 100 * MIB, 100_000_000]);
         let value = bytes_value(rng, cov, bulk);
         d.insert("maxBulkBytes".into(), value);
-        bulk
-    } else {
-        5 * MIB
-    };
-    if rng.chance(2) {
-        let fits: Vec<usize> = [4 * MIB, 64 * MIB, 256 * MIB, 1024 * MIB]
-            .into_iter()
-            .filter(|b| *b >= bulk)
-            .collect();
-        let buffer = *rng.pick(&fits);
-        cov.reach("bufferBytes");
-        let value = bytes_value(rng, cov, buffer);
-        d.insert("bufferBytes".into(), value);
     }
     if rng.chance(2) {
         cov.reach("inFlight");
@@ -425,8 +409,6 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> Option<&'stat
         "certificate",
         "inFlight",
         "maxBulkBytes",
-        "bufferBytes",
-        "bufferBytes.request",
         "stallAfterSecs",
         "auth",
         "username",
@@ -481,16 +463,6 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> Option<&'stat
                 json!(rng.pick(&[0, 64 * KIB - 1, 100 * MIB + 1])),
             );
             Some("maxBulkBytes")
-        }
-        "bufferBytes" => {
-            d.insert("bufferBytes".into(), json!(rng.pick(&[0, 4 * MIB - 1, 1024 * MIB + 1])));
-            Some("bufferBytes")
-        }
-        "bufferBytes.request" => {
-            d.insert("maxBulkBytes".into(), json!("100 MiB"));
-            d.insert("bufferBytes".into(), json!("64 MiB"));
-            d.insert("inFlight".into(), json!(1));
-            Some("bufferBytes")
         }
         "stallAfterSecs" => {
             d.insert("stallAfterSecs".into(), json!(rng.pick(&[0, 3601, 86_400])));
@@ -679,8 +651,6 @@ fn check_loaded(draw: &Draw, loaded: &DestinationConfig, named: &[SecretRef]) ->
     expect("idField", format!("{:?}", s("idField")), format!("{:?}", c.id_field));
     let bulk = drawn_bytes(d, "maxBulkBytes").unwrap_or(5 * MIB);
     expect("maxBulkBytes", bulk.to_string(), c.max_bulk_bytes.to_string());
-    let buffer = drawn_bytes(d, "bufferBytes").unwrap_or((64 * MIB).max(bulk));
-    expect("bufferBytes", buffer.to_string(), loaded.buffer_bytes.to_string());
     let in_flight = d.get("inFlight").map_or(4, |v| v.as_u64().unwrap());
     expect("inFlight", in_flight.to_string(), c.in_flight.to_string());
     let stall = d.get("stallAfterSecs").map_or(30, |v| v.as_u64().unwrap());
@@ -1386,7 +1356,7 @@ fn offline_seed(seed: u64, reached: &mut Reached, pki: &Pki) -> Result<(), Strin
     let (secrets, unheld) = secrets_held(&draw, pki);
     let registry = Arc::new(smeltr::metrics::Metrics::new());
     let metrics = smeltr::metrics::MetricsHandle::new(registry.clone(), "fuzz");
-    let built = smeltr::io::build_destination(&config, metrics, &secrets, None);
+    let built = smeltr::io::build_destination(&config, crate::harness::tick::QUEUE_BYTES, metrics, &secrets, None);
     if let Some(value) = draw.held.as_ref().filter(|v| v.ends_with('\n')) {
         // Refused where it is built, naming the reference and never the value.
         let why = match built {
@@ -1964,7 +1934,7 @@ fn live_seed(seed: u64, url: &str, reached: &mut Reached, pki: &Pki) -> Result<(
 
     let (secrets, _) = secrets_held(&draw, pki);
     let metrics = smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "fuzz");
-    let mut d = smeltr::io::build_destination(&config, metrics, &secrets, None)
+    let mut d = smeltr::io::build_destination(&config, crate::harness::tick::QUEUE_BYTES, metrics, &secrets, None)
         .map_err(|e| fail(format!("does not build: {e:?}")))?;
     let rows = Rows {
         default_index: &c.default_index,

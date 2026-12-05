@@ -1556,7 +1556,13 @@ fn a_missing_credential_environment_variable_is_refused_at_construction() {
     });
     let destination = crate::harness::destination(kind);
     let metrics = smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "test");
-    let Err(e) = smeltr::io::build_destination(&destination, metrics, &Default::default(), None) else {
+    let Err(e) = smeltr::io::build_destination(
+        &destination,
+        crate::harness::tick::QUEUE_BYTES,
+        metrics,
+        &Default::default(),
+        None,
+    ) else {
         panic!("an unset credential variable must not construct one");
     };
     assert!(e.to_string().contains("SMELTR_ES_AUTH_DEFINITELY_NOT_SET"), "{e}");
@@ -1764,29 +1770,14 @@ fn an_offset_is_no_start_or_stop() {
     }
 }
 
-/// Every bounded setting refuses a value outside its range: `inFlight`
-/// (zero can never deliver), `bufferBytes`, `fetchBytes`.
+/// `inFlight` refuses a value outside its range: zero can never deliver.
 #[test]
 fn out_of_range_bounds_are_load_errors() {
-    let big = 4usize * 1024 * 1024 * 1024;
     let cases: Vec<(String, &str)> = vec![
         (bounded_cfg("", &elastic_out(r#","inFlight":0"#)), "concurrent requests"),
         (
             bounded_cfg("", &elastic_out(r#","inFlight":1000"#)),
             "concurrent requests",
-        ),
-        (
-            bounded_cfg("", &kafka_out(r#","bufferBytes":1024"#)),
-            "lets egress and its producer each hold",
-        ),
-        (
-            bounded_cfg("", &kafka_out(&format!(r#","bufferBytes":{big}"#))),
-            "lets egress and its producer each hold",
-        ),
-        (bounded_cfg(r#","fetchBytes":1024"#, &kafka_out("")), "fetched records"),
-        (
-            bounded_cfg(&format!(r#","fetchBytes":{big}"#), &kafka_out("")),
-            "fetched records",
         ),
     ];
     for (json, expected) in cases {
@@ -1796,69 +1787,44 @@ fn out_of_range_bounds_are_load_errors() {
     }
 }
 
-/// A non-default bounded value round-trips; the default is not written.
+/// A bounded value inside its range loads.
 #[test]
-fn bounded_values_round_trip_and_defaults_stay_out_of_the_file() {
-    use smeltr::io::settings::DestinationKind;
-    use smeltr::io::settings::SourceKind;
-    let mib = 1024 * 1024;
-
+fn bounded_values_load() {
     let json = bounded_cfg("", &elastic_out(r#","inFlight":9"#));
     let system = load_str(&json).expect("loads");
     assert_eq!(elastic(&system, 0).in_flight, 9);
-
-    // 16 MiB is a set value; 64 MiB is the default, and loads to the same number either way.
-    for value in [16 * mib, 64 * mib] {
-        let json = bounded_cfg("", &kafka_out(&format!(r#","bufferBytes":{value}"#)));
-        let system = load_str(&json).expect("loads");
-        match &system.topology.destinations[0].kind {
-            DestinationKind::Kafka(_) => assert_eq!(system.topology.destinations[0].buffer_bytes, value),
-            other => panic!("expected a Kafka destination, got {other:?}"),
-        }
-
-        let json = bounded_cfg(&format!(r#","fetchBytes":{value}"#), &kafka_out(""));
-        let system = load_str(&json).expect("loads");
-        match &system.topology.sources[0].kind {
-            SourceKind::Kafka(k) => assert_eq!(k.fetch_bytes, value),
-            other => panic!("expected a Kafka source, got {other:?}"),
-        }
-    }
 }
 
 /// A byte figure is stated as a size or a number and comes back as the exact
 /// binary size, so `"4 GB"` loads and `67108864` is written `"64 MiB"`.
 #[test]
 fn byte_figures_read_in_units_and_are_written_in_exact_binary_units() {
-    use smeltr::io::settings::DestinationKind;
-    let json = bounded_cfg("", &kafka_out(r#","bufferBytes":"16 MiB""#));
+    let json = bounded_cfg("", &elastic_out(r#","maxBulkBytes":"16 MiB""#));
     let system = load_str(&json).expect("loads");
-    match &system.topology.destinations[0].kind {
-        DestinationKind::Kafka(_) => assert_eq!(system.topology.destinations[0].buffer_bytes, 16 * 1024 * 1024),
-        other => panic!("expected a Kafka destination, got {other:?}"),
-    }
+    assert_eq!(elastic(&system, 0).max_bulk_bytes, 16 * 1024 * 1024);
 
-    let json = bounded_cfg("", &kafka_out(r#","bufferBytes":"1 GB""#));
+    let json = bounded_cfg("", &elastic_out(r#","maxBulkBytes":"1 GB""#));
     let file: smeltr::config_file::FileConfig = serde_json::from_str(&json).expect("parses");
     let written = serde_json::to_string(&file).unwrap();
     assert!(
-        written.contains(r#""bufferBytes":"1000000000 B""#),
+        written.contains(r#""maxBulkBytes":"1000000000 B""#),
         "a decimal gigabyte divides no binary unit, so it is written in bytes: {written}"
     );
 
-    let json = bounded_cfg("", &kafka_out(r#","bufferBytes":16777216"#));
+    let json = bounded_cfg("", &elastic_out(r#","maxBulkBytes":16777216"#));
     let file: smeltr::config_file::FileConfig = serde_json::from_str(&json).expect("parses");
     let written = serde_json::to_string(&file).unwrap();
-    assert!(written.contains(r#""bufferBytes":"16 MiB""#), "{written}");
+    assert!(written.contains(r#""maxBulkBytes":"16 MiB""#), "{written}");
 
-    let json = bounded_cfg("", &kafka_out(r#","bufferBytes":"16 parsecs""#));
+    let json = bounded_cfg("", &elastic_out(r#","maxBulkBytes":"16 parsecs""#));
     let err = serde_json::from_str::<smeltr::config_file::FileConfig>(&json).unwrap_err();
     assert!(err.to_string().contains("unit must be"), "{err}");
 
-    let json = bounded_cfg("", &kafka_out(r#","bufferBytes":"1 KiB""#));
+    let json = bounded_cfg("", &elastic_out(r#","maxBulkBytes":"1 KiB""#));
     let file: smeltr::config_file::FileConfig = serde_json::from_str(&json).expect("parses");
     let errors = smeltr::config_file::validation_errors(file);
     assert!(
-        errors.iter().any(|e| e.contains("hold 1 KiB") && e.contains("4 MiB")),
+        errors.iter().any(|e| e.contains("of 1 KiB") && e.contains("64 KiB")),
         "the error speaks in units: {errors:?}"
     );
 }
@@ -1925,28 +1891,6 @@ fn a_source_that_decodes_none_has_no_raw_to_read() {
     assert!(parsed.is_empty(), "{parsed}");
 }
 
-/// Every destination states its memory ceiling in bytes, whatever
-/// enforces it, so a worker's totals add up.
-#[test]
-fn every_destination_states_its_buffer_ceiling_in_bytes() {
-    let mib = 1024 * 1024;
-    let json = format!(
-        r#"{{"version":1,
-            "sources":[{{"id":"in","type":"kafka","brokers":"b:9092","topics":["t"],"groupId":"g"}}],
-            "destinations":[
-              {{"id":"k","type":"kafka","brokers":"b:9092","defaultTopic":"t","bufferBytes":{}}},
-              {{"id":"e","type":"elasticsearch","url":"http://es:9200","defaultIndex":"i","inFlight":3,"maxBulkBytes":{},"bufferBytes":{}}}],
-            "pipelines":[{{"id":"p","name":"P","steps":[]}}],
-            "routes":[{{"id":"r","source":"in","pipeline":"p","deliver":[{{"to":["k","e"]}}]}}]}}"#,
-        8 * mib,
-        2 * mib,
-        32 * mib
-    );
-    let loaded = load_str(&json).expect("loads");
-    let ceilings: Vec<usize> = loaded.topology.destinations.iter().map(|d| d.buffer_bytes).collect();
-    assert_eq!(ceilings, vec![8 * mib, 32 * mib]);
-}
-
 /// An HTTP destination loads its URL as the save parsed it, percent-encoded, a user or password in it included.
 #[test]
 fn an_http_destination_url_loads_encoded() {
@@ -1971,17 +1915,16 @@ fn an_http_destination_url_loads_encoded() {
     }
 }
 
-/// `inFlight` is where pacing starts, from 1 to the most senders one destination may own, whatever the buffer or the
-/// request size. The destination's memory account bounds what its requests hold, as they are sent.
+/// `inFlight` is where pacing starts, from 1 to the most senders one destination may own, whatever the request size.
+/// The destination's memory account bounds what its requests hold, as they are sent.
 #[test]
-fn a_start_loads_whatever_the_buffer_and_the_request_size() {
+fn a_start_loads_whatever_the_request_size() {
     let mib = 1024 * 1024;
     let json = |in_flight: usize| {
         format!(
             r#"{{"version":1,
                 "destinations":[{{"id":"h","type":"http","url":"https://intake.example.test",
-                  "maxRequestBytes":{},"bufferBytes":{},"inFlight":{in_flight}}}]}}"#,
-            32 * mib,
+                  "maxRequestBytes":{},"inFlight":{in_flight}}}]}}"#,
             32 * mib
         )
     };
@@ -1995,24 +1938,6 @@ fn a_start_loads_whatever_the_buffer_and_the_request_size() {
         refused_at(&json(most + 1), "inFlight", "it must be between 1 and 64"),
         "{}",
         refusal(&json(most + 1))
-    );
-}
-
-/// A destination that states no buffer gets the default rather than one derived from its other settings: the figure
-/// the memory formula adds up has to be the same one the operator can read off the config.
-#[test]
-fn a_destination_that_states_no_buffer_takes_the_default() {
-    let json = r#"{"version":1,
-            "sources":[{"id":"in","type":"kafka","brokers":"b:9092","topics":["t"],"groupId":"g"}],
-            "destinations":[
-              {"id":"e","type":"elasticsearch","url":"http://es:9200","defaultIndex":"i","inFlight":1}],
-            "pipelines":[{"id":"p","name":"P","steps":[]}],
-            "routes":[{"id":"r","source":"in","pipeline":"p","deliver":[{"to":["e"]}]}]}"#;
-    let loaded = load_str(json).expect("loads");
-    assert_eq!(
-        loaded.topology.destinations[0].buffer_bytes,
-        64 * 1024 * 1024,
-        "one request in flight does not shrink the buffer"
     );
 }
 
@@ -2406,7 +2331,6 @@ fn a_minimal_splunk_hec_destination_loads_with_the_defaults() {
     assert_eq!(h.endpoint, smeltr::io::settings::Endpoint::Event);
     assert_eq!(h.index.as_deref(), None);
     assert_eq!(h.max_request_bytes, 1024 * 1024);
-    assert_eq!(system.topology.destinations[0].buffer_bytes, 64 * 1024 * 1024);
     assert_eq!(h.in_flight, 4);
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
 }
@@ -2736,8 +2660,7 @@ fn a_minimal_iceberg_destination_loads_with_the_defaults() {
     assert!(system.topology.destinations[0].tls.is_none());
     assert_eq!(c.compression, Compression::Zstd(3));
     assert_eq!(c.in_flight, 4);
-    assert_eq!(c.max_object_bytes, 64 * 1024 * 1024);
-    assert_eq!(system.topology.destinations[0].buffer_bytes, 256 * 1024 * 1024);
+    assert_eq!(c.max_object_bytes, 512 * 1024 * 1024);
     assert_eq!(system.topology.destinations[0].stall_after, Duration::from_secs(30));
     assert_eq!(c.file_interval, Duration::from_secs(300));
     let dest = &system.topology.destinations[0];
@@ -2760,7 +2683,7 @@ fn an_iceberg_destination_loads_with_every_field() {
            "clientId":"smeltr","clientSecret":{"secret":"catalog","version":2},
            "tokenUrl":"https://idp.example/token","scope":"catalog",
            "region":"eu-west-1","accessKeyId":"AWS_KEY","secretAccessKey":"AWS_SECRET",
-           "compression":"snappy","inFlight":2,"maxObjectBytes":"128 MiB","bufferBytes":"512 MiB",
+           "compression":"snappy","inFlight":2,"maxObjectBytes":"128 MiB",
            "stallAfterSecs":60,"fileIntervalSecs":15"#,
     );
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
@@ -2796,7 +2719,6 @@ fn an_iceberg_destination_loads_with_every_field() {
     assert_eq!(c.compression, Compression::Snappy);
     assert_eq!(c.in_flight, 2);
     assert_eq!(c.max_object_bytes, 128 * 1024 * 1024);
-    assert_eq!(system.topology.destinations[0].buffer_bytes, 512 * 1024 * 1024);
     assert_eq!(system.topology.destinations[0].stall_after, Duration::from_secs(60));
     assert_eq!(c.file_interval, Duration::from_secs(15));
     let named = &system.topology.named_secrets;
@@ -2820,14 +2742,7 @@ fn an_iceberg_destination_round_trips_and_its_defaults_stay_out_of_the_file() {
     let json = iceberg_config(r#","partitionBy":["host"],"token":"CATALOG_TOKEN","fileIntervalSecs":10"#);
     let file: smeltr::config_file::FileConfig = serde_json::from_str(&json).expect("parses");
     let written = serde_json::to_string(&file).unwrap();
-    for absent in [
-        "compression",
-        "inFlight",
-        "maxObjectBytes",
-        "bufferBytes",
-        "stallAfterSecs",
-        "region",
-    ] {
+    for absent in ["compression", "inFlight", "maxObjectBytes", "stallAfterSecs", "region"] {
         assert!(!written.contains(absent), "{absent}: {written}");
     }
     let again: smeltr::config_file::FileConfig = serde_json::from_str(&written).expect("parses");
@@ -3138,25 +3053,14 @@ fn an_object_destinations_file_interval_defaults_and_is_bounded() {
     );
 }
 
-/// An object destination's files default to 64 MiB and its memory to 256 MiB, which holds such a file's records before
-/// compression; memory reaches as far as the largest machine holds, and need not hold a whole file, which uploads in parts.
+/// An object destination's files default to 512 MiB.
 #[test]
-fn an_object_destinations_buffer_and_file_size_defaults() {
-    let (mib, tib) = (1024 * 1024, 1024usize.pow(4));
+fn an_object_destinations_file_size_defaults() {
+    let mib = 1024 * 1024;
     let system = load_str(&s3_config("")).expect("must load");
-    assert_eq!(system.topology.destinations[0].buffer_bytes, 256 * mib);
-    assert_eq!(objects(&system).max_object_bytes, 64 * mib);
-    let json = s3_config(r#","bufferBytes":"32 TiB","maxObjectBytes":"64 GiB""#);
+    assert_eq!(objects(&system).max_object_bytes, 512 * mib);
+    let json = s3_config(r#","maxObjectBytes":"64 GiB""#);
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
-    assert_eq!(load_str(&json).unwrap().topology.destinations[0].buffer_bytes, 32 * tib);
-    let json = s3_config(r#","bufferBytes":"64 MiB","maxObjectBytes":"1 GiB""#);
-    assert!(refusal(&json).is_empty(), "{}", refusal(&json));
-    let json = s3_config(r#","bufferBytes":"33 TiB""#);
-    assert!(
-        refused_at(&json, "bufferBytes", "it must be between"),
-        "{}",
-        refusal(&json)
-    );
     let json = s3_config(r#","maxObjectBytes":"65 GiB""#);
     assert!(
         refused_at(&json, "maxObjectBytes", "it must be between"),
@@ -5385,7 +5289,7 @@ fn a_minimal_http_receiver_loads_with_the_defaults() {
     assert_eq!(h.framing, Framing::Object);
     assert_eq!(r.listen, "[::]:8088".parse().unwrap());
     assert_eq!(r.tokens.len(), 1);
-    assert_eq!(r.max_request_bytes, 10 * 1024 * 1024);
+    assert_eq!(r.max_request_bytes, 64 * 1024 * 1024);
     assert!(!r.answer_after_delivery, "a request is answered once received");
     assert_eq!(source.meta(), SourceMeta::HTTP_RECEIVER.with_encoding(source.encoding));
     assert_eq!(kind.single_worker(), None, "every worker of the group listens");
@@ -5447,7 +5351,7 @@ fn an_http_receiver_with_a_bad_address_path_or_size_is_refused() {
         8088,
         &format!(r#"{RECEIVER_TOKEN},"maxRequestBytes":1"#),
     ));
-    assert!(e.contains("maxRequestBytes is between"), "{e}");
+    assert!(e.contains("maxRequestBytes is at least 2048"), "{e}");
     let e = refusal(&http_receiver_config(
         8088,
         &format!(r#"{RECEIVER_TOKEN},"fixedBytes":4"#),
@@ -5868,7 +5772,7 @@ fn an_s2s_receiver_is_held_to_what_every_receiver_is() {
     assert!(refused_at(
         &s2s_receiver_config(&format!(r#"{S2S_TOKEN},"maxRequestBytes":1"#)),
         "maxRequestBytes",
-        "maxRequestBytes is between"
+        "maxRequestBytes is at least 2048"
     ));
     assert!(refused_at(
         &s2s_receiver_config(r#","tokens":{" ":"S2S_TOKEN"}"#),
@@ -6304,7 +6208,8 @@ fn syslog_receivers_share_a_port_only_across_transports() {
     );
 }
 
-/// A receiver reads no less than 2048 bytes: RFC 5425 has a syslog receiver take messages of 2048 octets.
+/// A receiver reads no less than 2048 bytes: RFC 5425 has a syslog receiver take messages of 2048 octets. It may
+/// read as many as it is set to.
 #[test]
 fn a_receiver_below_2048_bytes_is_refused() {
     let json = |bytes: u64| {
@@ -6315,7 +6220,8 @@ fn a_receiver_below_2048_bytes_is_refused() {
     };
     assert!(refusal(&json(2048)).is_empty(), "{}", refusal(&json(2048)));
     let e = refusal(&json(2047));
-    assert!(e.contains("maxRequestBytes is between 2048 and 67108864"), "{e}");
+    assert!(e.contains("maxRequestBytes is at least 2048"), "{e}");
+    assert!(refusal(&json(u64::MAX)).is_empty(), "{}", refusal(&json(u64::MAX)));
 }
 
 /// One PostgreSQL source reading `auth.events` by `mode`, its password in the leader's store, with `extra` spliced

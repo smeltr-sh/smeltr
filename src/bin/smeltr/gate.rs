@@ -1073,7 +1073,7 @@ mod tests {
                 .route(
                     "/api/careful",
                     put(move |axum::Extension(actor): axum::Extension<Actor>| async move {
-                        accounts::record(recording.as_ref(), &actor, "careful", "", "ok");
+                        accounts::record_async(recording.clone(), &actor, "careful", "", "ok").await;
                         "changed"
                     }),
                 )

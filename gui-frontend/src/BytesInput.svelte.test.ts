@@ -10,7 +10,7 @@ let field: ReturnType<typeof mount> | undefined;
 let target: HTMLDivElement;
 const held = $state<{ value: ByteCount | undefined }>({ value: undefined });
 
-function show(auto = false) {
+function show() {
   field = mount(BytesInput, {
     target,
     props: {
@@ -18,7 +18,6 @@ function show(auto = false) {
         return held.value;
       },
       fallback: 64 * MIB,
-      auto,
       onchange: (n: number | undefined) => (held.value = n),
     },
   });
@@ -51,14 +50,8 @@ describe('a byte field', () => {
     expect(input.placeholder).toBe('64 MiB');
   });
 
-  it('hints auto for a figure the worker sizes', () => {
-    const input = show(true);
-    expect(input.value).toBe('');
-    expect(input.placeholder).toBe('auto');
-  });
-
   it('writes nothing until typed in, and unsets again when emptied', () => {
-    const input = show(true);
+    const input = show();
     expect(held.value).toBeUndefined();
     type(input, '128 MiB');
     expect(held.value).toBe(128 * MIB);
@@ -67,32 +60,18 @@ describe('a byte field', () => {
     expect(input.value).toBe('');
   });
 
-  it('takes auto, typed where the hint says it, as unset', () => {
-    held.value = 32 * MIB;
-    const input = show(true);
-    type(input, 'Auto');
-    expect(held.value).toBeUndefined();
-    expect(target.querySelector('.refused')).toBeNull();
-  });
-
-  it('refuses what is not a size, saying what empty means here', () => {
-    const fixed = show();
-    type(fixed, 'lots');
-    expect(target.querySelector('.refused')?.textContent).toContain('Empty is the default.');
-    type(fixed, 'auto');
+  it('refuses what is not a size, saying what empty means', () => {
+    const input = show();
+    type(input, 'lots');
+    const refused = target.querySelector('.refused')?.textContent?.replace(/\s+/g, ' ');
+    expect(refused).toContain('Empty is the default.');
+    type(input, 'auto');
     expect(target.querySelector('.refused')).not.toBeNull();
-    unmount(field!);
-    field = undefined;
-    const auto = show(true);
-    type(auto, 'lots');
-    expect(target.querySelector('.refused')?.textContent).toContain(
-      'Leave it empty to let the worker size it.',
-    );
   });
 
   it('shows a stated value, and follows the store when it moves', () => {
     held.value = 32 * MIB;
-    const input = show(true);
+    const input = show();
     expect(input.value).toBe('32 MiB');
     held.value = undefined;
     flushSync();

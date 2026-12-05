@@ -2643,7 +2643,7 @@ fn a_reader_that_can_take_no_work_keeps_its_sources_membership() {
         let handoff = Handoff::new();
         let (_reports, acks) = reports(
             smeltr::core::id::SourceId::new(0),
-            Arc::new(smeltr::runtime::handoff::Ready::new()),
+            Arc::new(smeltr::runtime::handoff::Ready::new()).lane(),
         );
 
         let mut full = 0;
@@ -3311,6 +3311,7 @@ fn a_new_egress_reports_its_rows_delivered_at_zero() {
         Box::new(AsyncDestination::new()),
         Duration::from_secs(5),
         16_000_000,
+        crate::harness::account(16_000_000),
         MetricsHandle::new(registry.clone(), "egress-3"),
     );
     let read = registry.take_delta(&mut smeltr::metrics::Cursor::default());
@@ -3333,6 +3334,7 @@ fn a_failed_delivery_is_re_sent_and_only_then_committed() {
         Box::new(dest.clone()),
         Duration::from_secs(5),
         16_000_000,
+        crate::harness::account(16_000_000),
         MetricsHandle::new(Arc::new(Metrics::new()), "test"),
     );
     let mut w = worker(plain_route(), vec![pipeline(0, vec![])], &src);
@@ -3786,6 +3788,7 @@ fn salvaged_unit_bytes(raw: &str) -> usize {
         Box::new(dlq.clone()),
         Duration::from_secs(5),
         16_000_000,
+        crate::harness::account(16_000_000),
         MetricsHandle::new(registry.clone(), "egress-1"),
     );
     w.add_destination(Target::of(DestId::new(1), probe));
@@ -3821,6 +3824,7 @@ fn a_dlq_without_room_holds_the_refusing_destinations_acknowledgment() {
         Box::new(dlq2.clone()),
         Duration::from_secs(5),
         salvaged_unit_bytes("a"),
+        crate::harness::account(salvaged_unit_bytes("a")),
         MetricsHandle::new(Arc::new(Metrics::new()), "test"),
     );
     w.add_destination(Target::of(DestId::new(2), one_row));
@@ -3897,6 +3901,7 @@ fn a_blocking_destination_blocks_the_source_until_its_refused_row_lands() {
         Box::new(dest.clone()),
         Duration::from_secs(5),
         16_000_000,
+        crate::harness::account(16_000_000),
         w.metrics().clone(),
     )
     .holding_refusals();
@@ -3937,6 +3942,7 @@ fn a_batch_waiting_for_room_is_handed_over_without_running_again() {
         Box::new(dest.clone()),
         Duration::from_secs(5),
         unit_bytes(&["a"]),
+        crate::harness::account(unit_bytes(&["a"])),
         MetricsHandle::new(Arc::new(Metrics::new()), "test"),
     );
     let mut w = worker(plain_route(), vec![pipeline(0, vec![])], &src);
@@ -3982,6 +3988,7 @@ fn a_batch_handed_over_in_parts_waits_for_room_for_its_next_part() {
         Box::new(dest.clone()),
         Duration::from_secs(5),
         2 * unit_bytes(&["a"]),
+        crate::harness::account(2 * unit_bytes(&["a"])),
         MetricsHandle::new(Arc::new(Metrics::new()), "test"),
     );
     let mut w = worker(plain_route(), vec![pipeline(0, vec![])], &src);
@@ -4016,6 +4023,7 @@ fn unit_bytes(raws: &[&str]) -> usize {
         Box::new(dest.clone()),
         Duration::from_secs(5),
         16_000_000,
+        crate::harness::account(16_000_000),
         MetricsHandle::new(registry.clone(), "egress-0"),
     );
     w.add_destination(Target::of(DestId::new(0), stage));
@@ -4041,6 +4049,7 @@ fn drain_sends_a_batch_parked_for_room() {
         Box::new(dest.clone()),
         Duration::from_secs(5),
         room,
+        crate::harness::account(room),
         MetricsHandle::new(Arc::new(Metrics::new()), "egress-0"),
     );
     w.add_destination(Target::of(DestId::new(0), stage));
@@ -4072,6 +4081,7 @@ fn drain_reads_on_past_a_turn_that_only_waits_on_acknowledgments() {
         Box::new(dest.clone()),
         Duration::from_secs(5),
         1 << 20,
+        crate::harness::account(1 << 20),
         MetricsHandle::new(Arc::new(Metrics::new()), "egress-0"),
     );
     w.add_destination(Target::of(DestId::new(0), stage));
@@ -4096,6 +4106,7 @@ fn a_delivery_unit_too_large_to_hold_whole_goes_in_parts_and_commits_once_all_la
         Box::new(dest.clone()),
         Duration::from_secs(5),
         unit_bytes(&["a"]),
+        crate::harness::account(unit_bytes(&["a"])),
         MetricsHandle::new(Arc::new(Metrics::new()), "test"),
     );
     let mut w = worker(plain_route(), vec![pipeline(0, vec![])], &src);
@@ -4145,6 +4156,7 @@ fn a_row_too_large_for_its_destination_alone_meets_the_unprocessable_answer() {
             Box::new(dest.clone()),
             Duration::from_secs(5),
             2 * unit_bytes(&["a"]),
+            crate::harness::account(2 * unit_bytes(&["a"])),
             MetricsHandle::new(Arc::new(Metrics::new()), "test"),
         );
         let mut w = worker(plain_route(), vec![pipeline(0, vec![])], &src);

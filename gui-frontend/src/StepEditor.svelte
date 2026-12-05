@@ -79,7 +79,13 @@
   import StepGlyph from './StepGlyph.svelte';
   import StateMark from './StateMark.svelte';
   import Ticked from './Ticked.svelte';
-  import type { GrokPatternDto, LookupTableDto, PreviewResult } from './api';
+  import {
+    getLookupColumns,
+    SHARED_SCOPE,
+    type GrokPatternDto,
+    type LookupTableDto,
+    type PreviewResult,
+  } from './api';
   import { sharedGrokSuggestions } from './grokPatterns';
   import { unfinishedRows } from './unfinished.svelte';
   import { editable } from './access';
@@ -93,6 +99,7 @@
     pipelineNames = {},
     sharedPipelineIds = new Set(),
     lookupTables = [],
+    sharedLookupTableIds = new Set(),
     grokPatterns = [],
     parsedFields,
     fixes = [],
@@ -117,6 +124,8 @@
     /** The pipelines among `pipelineIds` that `shared/` declares, marked so where a Call picks one. */
     sharedPipelineIds?: Set<string>;
     lookupTables?: LookupTableDto[];
+    /** The tables among `lookupTables` that `shared/` declares, whose files are read from `shared/`. */
+    sharedLookupTableIds?: Set<string>;
     /** The bundle's grok patterns, `shared/`'s and the scope's own, which a grok step may name. */
     grokPatterns?: GrokPatternDto[];
     /** Each grok step's fields as the pipeline types them, by step id (`PreviewResult.parsed_fields`). */
@@ -219,21 +228,43 @@
 
   // -- lookup: column pickers ----------------------------------------------
   //
-  // A step picks a shared table by id. A csv/inline table's `headers` feed
-  // the column pickers; an mmdb table, or an unknown one, gets free text.
+  // A step picks a shared table by id. An inline table's headers are its
+  // columns; a file's are read from the file once the step names it. Until
+  // they are read, and for an unknown table, a column is typed.
   function tableOf(tableId: string): LookupTableDto | undefined {
     return lookupTables.find((t) => t.id === tableId);
   }
+
+  /** The columns read from a table's file, and the table they were read for: null where they could not be. */
+  let fileColumns: { table: LookupTableDto; columns: string[] | null } | null = $state(null);
+  $effect(() => {
+    if (step.type !== 'lookup') return;
+    const t = tableOf(step.table);
+    if (!t || t.type === 'inline' || !t.path || fileColumns?.table === t) return;
+    getLookupColumns(t, sharedLookupTableIds.has(t.id) ? SHARED_SCOPE : undefined).then(
+      (r) => (fileColumns = { table: t, columns: r.ok ? (r.columns ?? []) : null }),
+      () => (fileColumns = { table: t, columns: null }),
+    );
+  });
+
   function knownColumns(tableId: string): string[] | null {
     const t = tableOf(tableId);
-    return t && t.type !== 'mmdb' ? t.headers : null;
+    if (t?.type === 'inline') return t.headers;
+    return t && fileColumns?.table === t ? fileColumns.columns : null;
   }
 
-  /** The table's columns with the key column first, so its row can be told apart. */
-  function orderedColumns(columns: string[], keyColumn: string): string[] {
-    return columns.includes(keyColumn)
+  /** The table's columns with the key column first, where the grid tags it "key", then each output's column that
+   * the file does not have, which the grid marks "(not in this file!)". */
+  function gridColumns(
+    columns: string[],
+    keyColumn: string,
+    outputs: { source: string }[],
+  ): string[] {
+    const missing = outputs.map((o) => o.source).filter((h) => h !== '' && !columns.includes(h));
+    const ordered = columns.includes(keyColumn)
       ? [keyColumn, ...columns.filter((h) => h !== keyColumn)]
       : columns;
+    return [...ordered, ...new Set(missing)];
   }
 
   /** A lookup output as `key` types it. */
@@ -606,6 +637,7 @@
           {pipelineIds}
           {pipelineNames}
           {sharedPipelineIds}
+          {sharedLookupTableIds}
           {lookupTables}
           {grokPatterns}
           {parsedFields}
@@ -631,6 +663,7 @@
           {pipelineIds}
           {pipelineNames}
           {sharedPipelineIds}
+          {sharedLookupTableIds}
           {lookupTables}
           {grokPatterns}
           {parsedFields}
@@ -1354,8 +1387,14 @@
 
               {#if columns}
                 <Field label="key / match column">
-                  <select bind:value={step.keyColumn}>
+                  <select
+                    bind:value={step.keyColumn}
+                    class:field-error={step.keyColumn !== '' && !columns.includes(step.keyColumn)}
+                  >
                     <option value="">(choose a column)</option>
+                    {#if step.keyColumn !== '' && !columns.includes(step.keyColumn)}
+                      <option value={step.keyColumn}>{step.keyColumn} (not in this file!)</option>
+                    {/if}
                     {#each columns as h}
                       <option value={h}>{h}</option>
                     {/each}
@@ -1368,7 +1407,7 @@
               {/if}
             {/if}
 
-            {#if columns}
+            {#if columns && !isMmdb}
               <div class="rows">
                 <div class="rows-label">
                   <span class="field-name"
@@ -1385,12 +1424,15 @@
                   <span>type</span>
                   <span>default on miss</span>
                 </div>
-                {#each orderedColumns(columns, step.keyColumn) as h, ci (ci)}
+                {#each gridColumns(columns, step.keyColumn, step.outputs) as h, ci (ci)}
                   {@const existing = step.outputs.find((o) => o.source === h)}
                   {@const isKey = h === step.keyColumn}
+                  {@const missing = !columns.includes(h)}
                   <div class="output-row" class:skipped={!existing}>
-                    <span class="output-col-name"
-                      >{h}{#if isKey}<span class="key-tag uppercase-label">key</span>{/if}</span
+                    <span class="output-col-name" class:field-error={missing}
+                      >{h}{#if missing}&nbsp;(not in this file!){/if}{#if isKey}<span
+                          class="key-tag uppercase-label">key</span
+                        >{/if}</span
                     >
                     {#if existing}
                       <Locked>
@@ -1449,12 +1491,29 @@
                 </div>
                 {#each step.outputs as o, i}
                   <div class="row-pair">
-                    <input
-                      disabled={readOnly}
-                      type="text"
-                      placeholder={isMmdb ? 'country.iso_code' : 'column name'}
-                      bind:value={step.outputs[i].source}
-                    />
+                    {#if columns}
+                      <select
+                        disabled={readOnly}
+                        aria-label="path"
+                        class:field-error={o.source !== '' && !columns.includes(o.source)}
+                        bind:value={step.outputs[i].source}
+                      >
+                        <option value="">(choose a path)</option>
+                        {#if o.source !== '' && !columns.includes(o.source)}
+                          <option value={o.source}>{o.source} (not in this file!)</option>
+                        {/if}
+                        {#each columns as p (p)}
+                          <option value={p}>{p}</option>
+                        {/each}
+                      </select>
+                    {:else}
+                      <input
+                        disabled={readOnly}
+                        type="text"
+                        placeholder={isMmdb ? 'country.iso_code' : 'column name'}
+                        bind:value={step.outputs[i].source}
+                      />
+                    {/if}
                     <span class="eq">→︎</span>
                     <Locked>
                       <ValidatedField
@@ -2032,6 +2091,10 @@
     font-family: var(--mono);
     font-size: var(--text-label);
     overflow-wrap: anywhere;
+  }
+
+  .output-col-name.field-error {
+    color: var(--error);
   }
 
   .eq {

@@ -45,8 +45,8 @@ use std::sync::Arc;
 use crate::core::column::DataType;
 use crate::core::error::ExceptionKind;
 use crate::core::id::{DestId, FunctionId};
-use crate::io::settings::{Compression, DestinationKind, RecordOf, Records};
-use crate::plan::config::{Answer, CompileError, OtherKeys, PipelineConfig};
+use crate::io::settings::{DestinationKind, RecordOf, Records};
+use crate::plan::config::{Answer, CompileError, PipelineConfig};
 use crate::topology::{CompiledTopology, TopologyConfig};
 
 pub use bundle::{
@@ -57,11 +57,11 @@ pub use bundle::{
 };
 pub(crate) use bundle::{LOOKUP_TABLES_FILE, is_safe_secret_name, unsafe_secret_name};
 pub use dto::{
-    AnswerDto, AssignmentDto, BufferBytes, DeliverRuleDto, DestinationDto, DestinationKindDto,
-    ElasticsearchDestinationDto, FetchBytes, FileConfig, GrokPatternDto, KafkaDestinationDto, KafkaSourceDto,
-    LeaderSecretDto, LogsSourceDto, LookupOutputDto, LookupSourceDto, LookupTableDto, MatchKindDto, MetricsSourceDto,
-    NoUnknownKeys, OnExceptionDto, ParserKindDto, PipelineDto, RouteDto, S3ListSourceDto, SchemaDto, SecretRefDto,
-    SourceDto, SourceKindDto, SqlKind, SqlSourceDto, StartPositionDto, StepDto,
+    AnswerDto, AssignmentDto, DeliverRuleDto, DestinationDto, DestinationKindDto, ElasticsearchDestinationDto,
+    FileConfig, GrokPatternDto, KafkaDestinationDto, KafkaSourceDto, LeaderSecretDto, LogsSourceDto, LookupOutputDto,
+    LookupSourceDto, LookupTableDto, MatchKindDto, MetricsSourceDto, NoUnknownKeys, OnExceptionDto, ParserKindDto,
+    PipelineDto, RouteDto, S3ListSourceDto, SchemaDto, SecretRefDto, SourceDto, SourceKindDto, SqlKind, SqlSourceDto,
+    StartPositionDto, StepDto,
 };
 pub(crate) use dto::{CompoundTypeDto, DataTypeDto, EventHubsSourceDto, FieldDto, Requirement, SchemaFieldDto};
 pub use export::{Export, export};
@@ -73,7 +73,9 @@ pub use load::{
     load_str, load_str_at, refuse_outside_lookups, sql_connection, to_byte, validation_errors, validation_errors_at,
 };
 pub(crate) use load::{RESERVED_KAFKA_PROPS, TLS_KAFKA_PROPS, line_breaker_refusal, plain_off_this_host, web_url};
-pub(crate) use merge::{SectionMerge, Side, is_section_file, merge_section, text_merge_keeps_each_side};
+pub(crate) use merge::{
+    SectionMerge, Side, is_object_file, is_section_file, merge_section, text_merge_keeps_each_side,
+};
 pub use moving::{MoveRow, Moving};
 pub(crate) use sample::{MAX_SAMPLE_BYTES, put_path};
 pub use sample::{
@@ -88,7 +90,7 @@ pub use test::{
 
 /// The `"version"` this build writes and reads. A change to the format bumps it and adds a converter from the
 /// version before it, so a file nobody has saved since still loads (`docs/architecture/control-plane.md`, Upgrades).
-pub const CURRENT_VERSION: u32 = 4;
+pub const CURRENT_VERSION: u32 = 5;
 
 /// Structural resolution, then compilation. The one check every write path runs. `declared_at` says where each lookup
 /// table was declared, which is what a relative lookup path resolves against.
@@ -183,44 +185,6 @@ impl LoadedSystem {
             .collect();
         errors.extend(refused);
         if errors.is_empty() { Ok(compiled) } else { Err(errors) }
-    }
-
-    /// What a save refuses in a configuration that loads and compiles as `compiled`, though a committed one still
-    /// loads: each file destination whose buffer is under twice what one file's codecs hold. A worker refuses to
-    /// deploy a committed configuration with such a buffer when the destination starts
-    /// (`io::files::CodecBytes::check`), and keeps running what it ran.
-    ///
-    /// For Iceberg and Delta this is a lower bound. The destination also counts the table's own columns and, for
-    /// Iceberg, the table's codec, which neither the record nor the configuration gives.
-    pub(crate) fn refused_on_save(&self, compiled: &CompiledTopology) -> Vec<load::ValidationError> {
-        use crate::io::files::{FileFormat, ParquetFormat};
-        let table = |record: Option<&Records>, compression: Compression, keys: &OtherKeys| -> Result<_, String> {
-            let schemas = (record.into_iter().flat_map(|r| r.values()))
-                .map(|r| crate::io::parquet::Schema::route(r)?.with_other_keys(keys))
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(ParquetFormat::new(schemas, compression.into()).codec_bytes())
-        };
-        (self.topology.destinations.iter())
-            .filter_map(|d| {
-                let records = compiled.records.get(&d.id);
-                let (codecs, buffer) = match &d.kind {
-                    DestinationKind::Objects(o) => (crate::io::objects::codec_bytes(o, records), d.buffer_bytes),
-                    DestinationKind::Iceberg(i) => (table(records, i.compression, &i.other_keys), d.buffer_bytes),
-                    DestinationKind::Delta(t) => (table(records, t.compression, &t.other_keys), d.buffer_bytes),
-                    _ => return None,
-                };
-                // A record that cannot be written has no codecs to check: `parquet_records` refuses it.
-                let why = codecs.ok()?.check(buffer).err()?;
-                Some(load::ValidationError {
-                    item: Some(load::ItemRef {
-                        section: "destinations",
-                        id: d.name.clone(),
-                    }),
-                    field: Some("bufferBytes"),
-                    ..load::ValidationError::from(format!("destination `{}`: {why}", d.name))
-                })
-            })
-            .collect()
     }
 
     /// A `CompileError`'s `pipeline` and `function` are the compiler's indices; this is what a caller reports, keyed
@@ -1083,24 +1047,42 @@ mod tests {
     }
 
     #[test]
-    fn a_buffer_too_small_for_its_codecs_is_refused_by_a_save_and_still_loads() {
+    fn a_buffer_its_codecs_outgrow_saves_and_loads() {
         let json = serde_json::json!({
             "version": CURRENT_VERSION,
             "sources": [{"id": "s", "type": "kafka", "brokers": "b:9092", "topics": ["t"], "groupId": "g"}],
             "destinations": [{"id": "lake", "type": "s3", "bucket": "logs", "region": "us-east-1",
-                              "format": "ndjson", "compression": "zstd", "compressionLevel": 22,
-                              "bufferBytes": "256 MiB"}],
+                              "format": "ndjson", "compression": "zstd", "compressionLevel": 22}],
             "pipelines": [{"id": "p", "name": "p", "steps": []}],
             "routes": [{"id": "r", "source": "s", "pipeline": "p", "deliver": [{"to": ["lake"]}]}],
         });
         let file: FileConfig = serde_json::from_value(json).unwrap();
-        let errors = validation_errors(file.clone());
-        assert!(
-            matches!(&errors[..], [e] if e.item.as_ref().is_some_and(|i| i.id == "lake")
-                && e.field == Some("bufferBytes")),
-            "{errors:?}"
-        );
-        // A committed configuration with such a buffer still loads; a worker refuses it when the destination starts.
+        assert_eq!(validation_errors(file.clone()), []);
         assert!(validate(file, &load::DeclaredAt::new()).is_ok());
+    }
+
+    /// A bundle saved before the worker sized every buffer and fetch loads without them; one of this version that
+    /// names either is refused, as any unknown field is.
+    #[test]
+    fn only_a_version_4_bundle_may_name_buffer_or_fetch_bytes() {
+        let bundle = |version: u32| {
+            serde_json::json!({
+                "version": version,
+                "sources": [{"id": "s", "type": "kafka", "brokers": "b:9092", "topics": ["t"], "groupId": "g",
+                             "fetchBytes": "128 MiB"}],
+                "destinations": [{"id": "es", "type": "elasticsearch", "url": "http://es:9200", "defaultIndex": "i",
+                                  "bufferBytes": "1 GiB"}],
+                "pipelines": [{"id": "p", "name": "p", "steps": []}],
+                "routes": [{"id": "r", "source": "s", "pipeline": "p", "deliver": [{"to": ["es"]}]}],
+            })
+            .to_string()
+        };
+        let system = load_str(&bundle(4)).expect("a version 4 bundle loads");
+        let crate::io::settings::SourceKind::Kafka(k) = &system.topology.sources[0].kind else {
+            panic!("a Kafka source")
+        };
+        assert_eq!(k.fetch_bytes, crate::io::settings::DEFAULT_FETCH_BYTES);
+        let refused = load_str(&bundle(CURRENT_VERSION)).expect_err("this version names neither");
+        assert!(refused.to_string().contains("unknown field"), "{refused}");
     }
 }

@@ -17,6 +17,7 @@ import {
 } from '../fleet';
 import { pasted, recordsOf } from '../samples';
 import { openRowMenu } from '../moves/admin';
+import { REPO } from '../demo';
 import type { Download, Page } from '@playwright/test';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -24,6 +25,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 
 const ON = '?branch=work';
+const MMDB_FIXTURE = path.join(REPO, 'src/lookup/test-data/test-city.mmdb');
 
 /** Captures three records in the open capture dialog and saves them as the sample `name`. */
 async function captureThree(page: Page, name: string, enter = false) {
@@ -2871,12 +2873,133 @@ test('A9: an uploaded CSV lookup table enriches the records of a pipeline that n
   await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
 
   const saved = await api.get(`/api/areas/shared${ON}`);
-  expect(saved.config.lookupTables).toMatchObject([
-    { id: 'store-regions', type: 'csv', headers: ['store', 'region'] },
-  ]);
+  expect(saved.config.lookupTables).toMatchObject([{ id: 'store-regions', type: 'csv' }]);
 
   await storesPipeline(api, 'store-regions', 'store', 'region');
   await expectRegions(admin, leader);
+  // The table saves no copy of the file's columns: the step reads them from the file.
+  await openLookupStep(admin);
+  const key = admin.getByRole('combobox', { name: 'key / match column' });
+  await expect(key).toHaveValue('store');
+  await expect(key.getByRole('option')).toHaveText(['(choose a column)', 'store', 'region']);
+
+  // A group's pipeline may name the shared table, whose file is read from `shared/`.
+  await api.post(`/api/worker-groups${ON}`, { id: 'west', name: 'west', hue: null });
+  await api.put(`/api/areas/west/pipelines/west-stores${ON}`, {
+    id: 'west-stores',
+    name: 'west-stores',
+    steps: [
+      {
+        type: 'parser',
+        id: 'body',
+        input: '_raw',
+        kind: { type: 'json' },
+        declared: [{ name: 'store', type: 'str' }],
+      },
+      {
+        type: 'lookup',
+        id: 'west-region',
+        input: 'store',
+        table: 'store-regions',
+        matchKind: 'exact',
+        multiplicity: 'first',
+        keyColumn: 'store',
+        outputs: [{ source: 'region', field: 'region' }],
+      },
+    ],
+  });
+  await admin.evaluate(() => localStorage.setItem('smeltr-scope', 'west'));
+  await goto(admin, leader, '#/build/pipelines/west-stores');
+  await admin.reload();
+  await openLookupStep(admin);
+  await expect(key.getByRole('option')).toHaveText(['(choose a column)', 'store', 'region']);
+});
+
+/** Opens the pipeline's lookup step, on the page the pipeline is open on. */
+async function openLookupStep(page: Page) {
+  const card = page.locator('.card', {
+    has: page.locator('.card-head', { hasText: /^\s*lookup/i }),
+  });
+  await card.locator(':scope > .card-head > .expander').click({ position: { x: 8, y: 8 } });
+}
+
+// A9, reference data. An MMDB lookup's outputs pick from the paths the file's records hold, and one the file does
+// not hold says so.
+test('A9: an MMDB lookup output picks its path from the paths the file holds', async ({
+  admin,
+  leader,
+  api,
+}) => {
+  await goto(admin, leader, '#/build/lookups');
+  await admin.getByRole('button', { name: '+ Add table' }).click();
+  const dialog = admin.getByRole('dialog');
+  await dialog.getByRole('button', { name: 'MaxMind DB (MMDB) file' }).click();
+  await dialog.getByLabel('id').fill('geo');
+  await dialog.getByRole('button', { name: 'Add' }).click();
+  await expect(dialog).toBeHidden();
+  await admin.getByRole('tab', { name: 'File' }).click();
+  await admin.getByLabel(/^MMDB file/).setInputFiles(MMDB_FIXTURE);
+  await expect(admin.getByText('already committed to the branch')).toBeVisible();
+  await admin.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(admin.getByText('Unsaved', { exact: true })).toHaveCount(0, { timeout: 15_000 });
+
+  await api.put(`/api/areas/shared/pipelines/geoip${ON}`, {
+    id: 'geoip',
+    name: 'geoip',
+    steps: [
+      {
+        type: 'parser',
+        id: 'body',
+        input: '_raw',
+        kind: { type: 'json' },
+        declared: [{ name: 'ip', type: 'str' }],
+      },
+      {
+        type: 'lookup',
+        id: 'geo',
+        input: 'ip',
+        table: 'geo',
+        matchKind: 'cidr',
+        multiplicity: 'best',
+        keyColumn: '',
+        outputs: [
+          { source: 'country.iso_code', field: 'country' },
+          { source: 'country.nosuch', field: 'other' },
+        ],
+      },
+    ],
+  });
+  await api.put(`/api/areas/shared/samples/geo-sample${ON}`, {
+    id: 'geo-sample',
+    name: 'addresses',
+    ...pasted([{ _raw: '{"ip":"10.1.5.5"}' }]),
+  });
+  await goto(admin, leader, '#/build/pipelines/geoip/for/geo-sample');
+  await openLookupStep(admin);
+  const paths = admin.getByRole('combobox', { name: 'path' });
+  await expect(paths.first()).toHaveValue('country.iso_code');
+  // Every path the fixture's records give a value at.
+  await expect(paths.first().getByRole('option')).toHaveText([
+    '(choose a path)',
+    'city.names.en',
+    'country.iso_code',
+    'country.names.en',
+  ]);
+  await expect(
+    paths.nth(1).getByRole('option', { name: 'country.nosuch (not in this file!)' }),
+  ).toHaveCount(1);
+
+  const row = admin
+    .getByRole('table')
+    .filter({ hasText: 'country' })
+    .last()
+    .getByRole('row', { name: /^row 0 / });
+  await expect(row).toContainText('US', { timeout: 15_000 });
+  await expect(row).not.toContainText(/US.*US/);
+  // `other` now reads the country's code too.
+  await paths.nth(1).selectOption('country.iso_code');
+  await expect(row).toContainText(/US.*US/, { timeout: 15_000 });
+  await expect(paths.nth(1).getByRole('option', { name: /not in this file/ })).toHaveCount(0);
 });
 
 // A10, sources and destinations from a form.
