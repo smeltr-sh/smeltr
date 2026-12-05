@@ -84,16 +84,10 @@ impl AssignTarget {
     /// language is pure, so this costs work rather than changing meaning.
     fn read(&self, span: Span) -> Expr {
         match self {
-            AssignTarget::Field(name) => Expr {
-                kind: ExprKind::Field(name.clone()),
-                span,
-            },
+            AssignTarget::Field(name) => Expr::new(span, ExprKind::Field(name.clone())),
             AssignTarget::Index { target, index } => Expr {
                 kind: ExprKind::Index {
-                    base: Box::new(Expr {
-                        kind: ExprKind::Field(target.clone()),
-                        span,
-                    }),
+                    base: Box::new(Expr::new(span, ExprKind::Field(target.clone()))),
                     index: Box::new(index.clone()),
                 },
                 span,
@@ -495,14 +489,7 @@ impl<'s> Parser<'s> {
             };
             acc = Some(match acc {
                 None => piece,
-                Some(lhs) => Expr::new(
-                    sp,
-                    ExprKind::Binary {
-                        op: BinOp::Add,
-                        lhs: Box::new(lhs),
-                        rhs: Box::new(piece),
-                    },
-                ),
+                Some(lhs) => Expr::binary(sp, BinOp::Add, lhs, piece),
             });
         }
         Ok(acc.expect("parts is non-empty"))
@@ -691,17 +678,8 @@ impl<'s> Parser<'s> {
         if let Some(op) = self.eat_incdec() {
             let span = e.span;
             let (target, target_span) = self.assign_target(e, start, "`++`/`--`")?;
-            let value = Expr {
-                kind: ExprKind::Binary {
-                    op,
-                    lhs: Box::new(target.read(span)),
-                    rhs: Box::new(Expr {
-                        kind: ExprKind::Literal(Value::I64(1)),
-                        span,
-                    }),
-                },
-                span,
-            };
+            let one = Expr::new(span, ExprKind::Literal(Value::I64(1)));
+            let value = Expr::binary(span, op, target.read(span), one);
             return Ok(target.assign(target_span, value));
         }
 
@@ -710,14 +688,7 @@ impl<'s> Parser<'s> {
             let span = e.span;
             let (target, target_span) = self.assign_target(e, start, "a compound assignment")?;
             let rhs = self.expr_bp(0)?;
-            let value = Expr {
-                kind: ExprKind::Binary {
-                    op,
-                    lhs: Box::new(target.read(span)),
-                    rhs: Box::new(rhs),
-                },
-                span,
-            };
+            let value = Expr::binary(span, op, target.read(span), rhs);
             return Ok(target.assign(target_span, value));
         }
 
@@ -1025,16 +996,7 @@ impl<'s> Parser<'s> {
         let taken = format!("#case{}", self.temps);
         let span = subject.span;
         let number = |n: i64| Expr::new(span, ExprKind::Literal(Value::I64(n)));
-        let binary = |op, lhs, rhs| {
-            Expr::new(
-                span,
-                ExprKind::Binary {
-                    op,
-                    lhs: Box::new(lhs),
-                    rhs: Box::new(rhs),
-                },
-            )
-        };
+        let binary = |op, lhs, rhs| Expr::binary(span, op, lhs, rhs);
         let taken_is = |op, n| binary(op, Expr::new(span, ExprKind::Field(taken.clone())), number(n));
         let when = |cond, then| Stmt::If {
             cond,
@@ -1607,15 +1569,7 @@ impl<'s> Parser<'s> {
             lhs = match infix {
                 Some(op) => {
                     let rhs = self.expr_bp(infix_bp(op).1)?;
-                    let span = lhs.span.join(rhs.span);
-                    Expr::new(
-                        span,
-                        ExprKind::Binary {
-                            op,
-                            lhs: Box::new(lhs),
-                            rhs: Box::new(rhs),
-                        },
-                    )
+                    Expr::binary(lhs.span.join(rhs.span), op, lhs, rhs)
                 }
                 None => {
                     let then = self.expr_bp(0)?;
@@ -1681,13 +1635,7 @@ impl<'s> Parser<'s> {
                 self.advance();
                 let operand = self.expr_bp(UNARY_BP)?;
                 let span = start.join(operand.span);
-                return Ok(Expr::new(
-                    span,
-                    ExprKind::Unary {
-                        op,
-                        operand: Box::new(operand),
-                    },
-                ));
+                return Ok(Expr::unary(span, op, operand));
             }
         }
 
