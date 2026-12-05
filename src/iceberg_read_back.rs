@@ -355,7 +355,7 @@ mod tests {
         })
     }
 
-    /// `datum` as `iceberg` transforms it, or `None` where it fails or panics.
+    /// `datum` as `iceberg` transforms it, or `None` when it fails or panics.
     fn made(transform: &Transform, datum: Datum) -> Option<Datum> {
         let make = || create_transform_function(transform).unwrap().transform_literal(&datum);
         // Nothing a panic leaves behind is used again.
