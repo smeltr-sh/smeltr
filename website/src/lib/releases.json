@@ -8,7 +8,7 @@
         "items": [
           {
             "text": "Object, SFTP, Delta and Iceberg destinations that do not set `maxObjectBytes`: they now write files of up to 512 MiB. Before, the default was 64 MiB. To keep the old limit, set `maxObjectBytes` to 64 MiB. A Delta or Iceberg table that sets its own target file size keeps it.",
-            "prs": []
+            "prs": [1259]
           },
           {
             "text": "`bufferBytes` on a destination, or `fetchBytes` on a Kafka or Event Hubs source: smeltr now sizes each to its share of the worker's memory, and a value you set is dropped when the configuration loads. To give them more memory, give the worker more, or set `worker.runtime.memory`. A worker that can read neither its container's memory limit nor its host's memory uses fixed sizes until `worker.runtime.memory` is set. Each Object, Delta or Iceberg destination gets 256 MiB. Each other destination gets 64 MiB, or one request when that is larger. Each fetch gets 64 MiB.",
