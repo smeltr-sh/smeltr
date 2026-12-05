@@ -63,7 +63,7 @@ export function headerRefusal(
         : OWNED_HEADERS;
   if (owned.has(lower)) return 'smeltr sets this header itself';
   if (maps.type === 'httpApi' && httpSignIn(maps) !== 'none' && lower === 'authorization')
-    return 'the app sign-in sends its token in this header';
+    return 'the app sign-in sends its token in this header; remove this one or the sign-in';
   const names = [...Object.keys(maps.headers ?? {}), ...Object.keys(maps.credentials ?? {})];
   if (names.filter((k) => k.toLowerCase() === lower).length > 1)
     return 'set twice; give it one value';

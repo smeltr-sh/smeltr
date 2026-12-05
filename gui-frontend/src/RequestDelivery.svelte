@@ -39,7 +39,7 @@
   import BytesInput from './BytesInput.svelte';
   import Field from './Field.svelte';
   import { exactBytes } from './bytes';
-  import { wholeNumber } from './page';
+  import WholeNumberInput from './WholeNumberInput.svelte';
 
   let {
     value: d,
@@ -67,13 +67,7 @@
   {#snippet help()}
     {requests} in flight at once when the destination starts, per worker; it adapts from there.
   {/snippet}
-  <input
-    type="number"
-    min={LIMITS.inFlight.min}
-    max={LIMITS.inFlight.max}
-    value={d.inFlight ?? LIMITS.inFlight.default}
-    onchange={(e) => (d.inFlight = wholeNumber(e.currentTarget, LIMITS.inFlight))}
-  />
+  <WholeNumberInput value={d.inFlight} limit={LIMITS.inFlight} onchange={(n) => (d.inFlight = n)} />
 </Field>
 <Field optional field={size} label={sizeLabel} help={sizeHelp}>
   <BytesInput value={d[size]} limit={sizeLimit} onchange={(n) => (d[size] = n)} />
@@ -82,17 +76,9 @@
   {#snippet help()}
     How long one batch may take to deliver, {including}, before this destination counts as stalled.
   {/snippet}
-  <input
-    type="number"
-    min={LIMITS.stallAfterSecs.min}
-    max={LIMITS.stallAfterSecs.max}
-    value={d.stallAfterSecs ?? LIMITS.stallAfterSecs.default}
-    onchange={(e) => (d.stallAfterSecs = wholeNumber(e.currentTarget, LIMITS.stallAfterSecs))}
+  <WholeNumberInput
+    value={d.stallAfterSecs}
+    limit={LIMITS.stallAfterSecs}
+    onchange={(n) => (d.stallAfterSecs = n)}
   />
 </Field>
-
-<style>
-  input {
-    font-family: var(--mono);
-  }
-</style>

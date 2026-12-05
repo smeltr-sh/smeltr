@@ -47,7 +47,8 @@
   } from './api';
   import { brokersWarning, SECTION_PROPS } from './kafka';
   import { fromLocalInput, toLocalInput } from './time';
-  import { numberOrUnset, wholeNumber } from './page';
+  import { numberOrUnset } from './page';
+  import WholeNumberInput from './WholeNumberInput.svelte';
   import { exactBytes } from './bytes';
   import {
     DEFAULT_LEVEL,
@@ -510,12 +511,10 @@
     {#snippet help()}
       Seconds from the start of one poll to the start of the next.
     {/snippet}
-    <input
-      type="number"
-      min={LIMITS.pollIntervalSecs.min}
-      value={source.pollIntervalSecs ?? LIMITS.pollIntervalSecs.default}
-      onchange={(e) =>
-        (source.pollIntervalSecs = wholeNumber(e.currentTarget, LIMITS.pollIntervalSecs))}
+    <WholeNumberInput
+      value={source.pollIntervalSecs}
+      limit={LIMITS.pollIntervalSecs}
+      onchange={(n) => (source.pollIntervalSecs = n)}
     />
   </Field>
 {/snippet}
@@ -992,15 +991,10 @@
       The port it listens on. Every worker of the group binds it, so no two receivers share one, but
       OTLP receivers of different signals may, and a UDP port is not the TCP port of that number.
     {/snippet}
-    <input
-      type="number"
-      min="1"
-      max="65535"
+    <WholeNumberInput
       value={source.port}
-      onchange={(e) => {
-        const n = wholeNumber(e.currentTarget, { min: 1, max: 65535 });
-        if (n !== undefined) source.port = n;
-      }}
+      limit={{ min: 1, max: 65535 }}
+      onchange={(n) => n !== undefined && (source.port = n)}
     />
   </Field>
   {#if source.type === 'otlpReceiver'}
@@ -1231,14 +1225,11 @@
       one is closed. Empty, it may hold as many as the worker's open-file limit leaves room for,
       shared with the worker's other receivers.
     {/snippet}
-    <input
-      type="number"
-      min={LIMITS.maxConnections.min}
-      max={LIMITS.maxConnections.max}
-      value={source.maxConnections ?? ''}
+    <WholeNumberInput
+      value={source.maxConnections}
+      limit={LIMITS.maxConnections}
       placeholder="as the worker allows"
-      onchange={(e) =>
-        (source.maxConnections = wholeNumber(e.currentTarget, LIMITS.maxConnections))}
+      onchange={(n) => (source.maxConnections = n)}
     />
   </Field>
   <Field optional field="maxConnectionsPerSender" label="max connections per sender">
@@ -1249,17 +1240,11 @@
       comes from one address, so this limits them all together: set it only against a sender that
       takes the room others need.
     {/snippet}
-    <input
-      type="number"
-      min="1"
-      max={source.maxConnections ?? LIMITS.maxConnections.max}
-      value={source.maxConnectionsPerSender ?? ''}
+    <WholeNumberInput
+      value={source.maxConnectionsPerSender}
+      limit={{ min: 1, max: source.maxConnections ?? LIMITS.maxConnections.max }}
       placeholder="no limit"
-      onchange={(e) =>
-        (source.maxConnectionsPerSender = wholeNumber(e.currentTarget, {
-          min: 1,
-          max: source.maxConnections ?? LIMITS.maxConnections.max,
-        }))}
+      onchange={(n) => (source.maxConnectionsPerSender = n)}
     />
   </Field>
   <Field optional field="idleTimeoutSecs" label="idle timeout seconds">
@@ -1268,16 +1253,11 @@
       idle connection stays open as long as there is room. Some senders lose the first message they
       write to a connection the receiver closed.
     {/snippet}
-    <input
-      type="number"
-      min="1"
-      value={source.idleTimeoutSecs ?? ''}
+    <WholeNumberInput
+      value={source.idleTimeoutSecs}
+      limit={{ min: 1 }}
       placeholder="none"
-      onchange={(e) =>
-        (source.idleTimeoutSecs = wholeNumber(e.currentTarget, {
-          min: 1,
-          max: Number.MAX_SAFE_INTEGER,
-        }))}
+      onchange={(n) => (source.idleTimeoutSecs = n)}
     />
   </Field>
 {/snippet}
@@ -1387,12 +1367,10 @@
           How long a received message stays hidden from every other worker. A worker that dies
           holding one hands it on after this long. At most {limit.max}.
         {/snippet}
-        <input
-          type="number"
-          min={limit.min}
-          max={limit.max}
-          value={source.visibilitySecs ?? limit.default}
-          onchange={(e) => (source.visibilitySecs = wholeNumber(e.currentTarget, limit))}
+        <WholeNumberInput
+          value={source.visibilitySecs}
+          {limit}
+          onchange={(n) => (source.visibilitySecs = n)}
         />
       </Field>
       {#if source.type === 'azureBlobQueue'}
@@ -1401,15 +1379,10 @@
             Times a message is received before it is moved to the queue named after this one with
             <code>-poison</code> added.
           {/snippet}
-          <input
-            type="number"
-            min={LIMITS.maxDeliveries.min}
-            max={LIMITS.maxDeliveries.max}
-            value={source.maxDeliveries ?? LIMITS.maxDeliveries.default}
-            onchange={(e) => {
-              if (source.type === 'azureBlobQueue')
-                source.maxDeliveries = wholeNumber(e.currentTarget, LIMITS.maxDeliveries);
-            }}
+          <WholeNumberInput
+            value={source.maxDeliveries}
+            limit={LIMITS.maxDeliveries}
+            onchange={(n) => source.type === 'azureBlobQueue' && (source.maxDeliveries = n)}
           />
         </Field>
       {/if}
@@ -1429,17 +1402,10 @@
       {#snippet help()}
         How many seconds of each worker's own metrics go into one row.
       {/snippet}
-      <input
-        type="number"
-        min="1"
+      <WholeNumberInput
         value={source.bucketSeconds}
-        onchange={(e) => {
-          if (source.type !== 'metrics') return;
-          // It is required, so an emptied field keeps what it held.
-          const n = wholeNumber(e.currentTarget, { min: 1, max: Number.MAX_SAFE_INTEGER });
-          if (n !== undefined) source.bucketSeconds = n;
-          else e.currentTarget.valueAsNumber = source.bucketSeconds;
-        }}
+        limit={{ min: 1 }}
+        onchange={(n) => source.type === 'metrics' && n !== undefined && (source.bucketSeconds = n)}
       />
     </Field>
   {:else}

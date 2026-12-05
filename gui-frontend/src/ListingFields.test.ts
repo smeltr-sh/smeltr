@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { ListingSettings } from './api';
-import {
-  canMove,
+import { render } from 'svelte/server';
+import ListingFields, {
   canStartNew,
   listingModified,
   setAfterCommit,
@@ -30,10 +30,15 @@ describe('what a listing source does after commit', () => {
     expect(canStartNew(d)).toBe(false);
   });
 
-  it('moves only beside a prefix, since every key is under an empty one', () => {
-    expect(canMove({})).toBe(false);
-    expect(canMove({ prefix: '' })).toBe(false);
-    expect(canMove({ prefix: 'incoming/' })).toBe(true);
+  it('offers move only beside a prefix, since every key is under an empty one', () => {
+    const offered = (value: ListingSettings) => {
+      const { body } = render(ListingFields, {
+        props: { value, noun: 'object', within: 'bucket', show: 'main' },
+      });
+      return !/<option value="move" disabled/.test(body);
+    };
+    expect(offered({})).toBe(false);
+    expect(offered({ prefix: 'incoming/' })).toBe(true);
   });
 
   it('writes nothing for a start at everything, the default', () => {

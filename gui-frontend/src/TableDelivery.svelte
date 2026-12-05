@@ -38,7 +38,7 @@
   import Field from './Field.svelte';
   import CompressionLevel from './CompressionLevel.svelte';
   import { exactBytes } from './bytes';
-  import { wholeNumber } from './page';
+  import WholeNumberInput from './WholeNumberInput.svelte';
   import { COMPRESSIONS } from './api';
 
   let {
@@ -78,12 +78,10 @@
     {#snippet help()}
       How many parts of one file upload at once.
     {/snippet}
-    <input
-      type="number"
-      min={LIMITS.inFlight.min}
-      max={LIMITS.inFlight.max}
-      value={d.inFlight ?? LIMITS.inFlight.default}
-      onchange={(e) => (d.inFlight = wholeNumber(e.currentTarget, LIMITS.inFlight))}
+    <WholeNumberInput
+      value={d.inFlight}
+      limit={LIMITS.inFlight}
+      onchange={(n) => (d.inFlight = n)}
     />
   </Field>
   <Field optional field="maxObjectBytes" label="largest file">
@@ -100,12 +98,10 @@
     {#snippet help()}
       How long one call to {calls}, or one commit, may take before it counts as stalled.
     {/snippet}
-    <input
-      type="number"
-      min={LIMITS.stallAfterSecs.min}
-      max={LIMITS.stallAfterSecs.max}
-      value={d.stallAfterSecs ?? LIMITS.stallAfterSecs.default}
-      onchange={(e) => (d.stallAfterSecs = wholeNumber(e.currentTarget, LIMITS.stallAfterSecs))}
+    <WholeNumberInput
+      value={d.stallAfterSecs}
+      limit={LIMITS.stallAfterSecs}
+      onchange={(n) => (d.stallAfterSecs = n)}
     />
   </Field>
   <Field optional field="fileIntervalSecs" label="file interval (seconds)">
@@ -115,18 +111,15 @@
       their records are committed, for up to this long. Between {LIMITS.fileIntervalSecs.min} and
       {LIMITS.fileIntervalSecs.max} seconds.
     {/snippet}
-    <input
-      type="number"
-      min={LIMITS.fileIntervalSecs.min}
-      max={LIMITS.fileIntervalSecs.max}
-      value={d.fileIntervalSecs ?? LIMITS.fileIntervalSecs.default}
-      onchange={(e) => (d.fileIntervalSecs = wholeNumber(e.currentTarget, LIMITS.fileIntervalSecs))}
+    <WholeNumberInput
+      value={d.fileIntervalSecs}
+      limit={LIMITS.fileIntervalSecs}
+      onchange={(n) => (d.fileIntervalSecs = n)}
     />
   </Field>
 </Advanced>
 
 <style>
-  input,
   select {
     font-family: var(--mono);
   }

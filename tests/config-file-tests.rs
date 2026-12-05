@@ -3617,7 +3617,7 @@ fn an_s3_list_source_moving_across_a_trailing_slash_is_refused() {
         let e = refusal(&s3_list_config(&format!(
             r#","prefix":"{prefix}","afterCommit":"move","movePrefix":"{to}""#
         )));
-        assert!(e.contains("End both in \"/\" or neither"), "{prefix} -> {to}: {e}");
+        assert!(e.contains("End prefix and movePrefix both in \"/\" or neither"), "{prefix} -> {to}: {e}");
     }
     let e = refusal(&s3_list_config(
         r#","prefix":"incoming","afterCommit":"move","movePrefix":"processed""#,

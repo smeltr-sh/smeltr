@@ -50,7 +50,7 @@
     STORAGE_CLASSES,
     SFTP_MIN_STALL_AFTER,
   } from './api';
-  import { wholeNumber } from './page';
+  import WholeNumberInput from './WholeNumberInput.svelte';
   import BytesInput from './BytesInput.svelte';
   import { exactBytes } from './bytes';
   import {
@@ -131,12 +131,6 @@
       requestDeliveryModified(d, 'maxRequestBytes', LIMITS.maxRequestBytes.default)
     );
   }
-
-  /** How long an object destination's store call may take: an SFTP sign-in takes longer. */
-  const stallLimit = (o: DestinationDto) =>
-    o.type === 'sftp'
-      ? { ...LIMITS.stallAfterSecs, min: SFTP_MIN_STALL_AFTER }
-      : LIMITS.stallAfterSecs;
 
   const STREAM_FORMATS = ['json', 'text', 'bytes'] as const;
   /** A Kafka or Event Hubs destination's: Avro registers its schema in a schema registry. */
@@ -248,15 +242,10 @@
         {#snippet help()}
           How long one batch may take to deliver before this destination counts as stalled.
         {/snippet}
-        <input
-          type="number"
-          min={LIMITS.stallAfterSecs.min}
-          max={LIMITS.stallAfterSecs.max}
-          value={destination.stallAfterSecs ?? LIMITS.stallAfterSecs.default}
-          onchange={(e) => {
-            if (destination.type === 'kafka')
-              destination.stallAfterSecs = wholeNumber(e.currentTarget, LIMITS.stallAfterSecs);
-          }}
+        <WholeNumberInput
+          value={destination.stallAfterSecs}
+          limit={LIMITS.stallAfterSecs}
+          onchange={(n) => destination.type === 'kafka' && (destination.stallAfterSecs = n)}
         />
       </Field>
       <KafkaPropsEditor value={destination} {secrets} {kafka} hasTls={tlsSet(destination)} />
@@ -315,15 +304,10 @@
         {#snippet help()}
           How long one batch may take to deliver before this destination counts as stalled.
         {/snippet}
-        <input
-          type="number"
-          min={LIMITS.stallAfterSecs.min}
-          max={LIMITS.stallAfterSecs.max}
-          value={destination.stallAfterSecs ?? LIMITS.stallAfterSecs.default}
-          onchange={(e) => {
-            if (destination.type === 'eventHubs')
-              destination.stallAfterSecs = wholeNumber(e.currentTarget, LIMITS.stallAfterSecs);
-          }}
+        <WholeNumberInput
+          value={destination.stallAfterSecs}
+          limit={LIMITS.stallAfterSecs}
+          onchange={(n) => destination.type === 'eventHubs' && (destination.stallAfterSecs = n)}
         />
       </Field>
     </Advanced>
@@ -901,12 +885,10 @@
         {#snippet help()}
           How many parts of one file upload at once.
         {/snippet}
-        <input
-          type="number"
-          min={LIMITS.inFlight.min}
-          max={LIMITS.inFlight.max}
-          value={o.inFlight ?? LIMITS.inFlight.default}
-          onchange={(e) => (o.inFlight = wholeNumber(e.currentTarget, LIMITS.inFlight))}
+        <WholeNumberInput
+          value={o.inFlight}
+          limit={LIMITS.inFlight}
+          onchange={(n) => (o.inFlight = n)}
         />
       </Field>
       <Field optional field="maxObjectBytes" label="largest file">
@@ -926,12 +908,12 @@
           stall. {#if o.type === 'sftp'}At least {SFTP_MIN_STALL_AFTER} on SFTP, so a sign-in finishes
             within it.{/if}
         {/snippet}
-        <input
-          type="number"
-          min={stallLimit(o).min}
-          max={stallLimit(o).max}
-          value={o.stallAfterSecs ?? LIMITS.stallAfterSecs.default}
-          onchange={(e) => (o.stallAfterSecs = wholeNumber(e.currentTarget, stallLimit(o)))}
+        <WholeNumberInput
+          value={o.stallAfterSecs}
+          limit={o.type === 'sftp'
+            ? { ...LIMITS.stallAfterSecs, min: SFTP_MIN_STALL_AFTER }
+            : LIMITS.stallAfterSecs}
+          onchange={(n) => (o.stallAfterSecs = n)}
         />
       </Field>
       <Field
@@ -949,13 +931,10 @@
           destination is held open for up to this long, and after a crash reads up to this long of
           records again.
         {/snippet}
-        <input
-          type="number"
-          min={LIMITS.fileIntervalSecs.min}
-          max={LIMITS.fileIntervalSecs.max}
-          value={o.fileIntervalSecs ?? LIMITS.fileIntervalSecs.default}
-          onchange={(e) =>
-            (o.fileIntervalSecs = wholeNumber(e.currentTarget, LIMITS.fileIntervalSecs))}
+        <WholeNumberInput
+          value={o.fileIntervalSecs}
+          limit={LIMITS.fileIntervalSecs}
+          onchange={(n) => (o.fileIntervalSecs = n)}
         />
       </Field>
     </Advanced>

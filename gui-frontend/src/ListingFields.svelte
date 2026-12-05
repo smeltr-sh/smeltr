@@ -47,7 +47,7 @@
 <script lang="ts">
   import Field from './Field.svelte';
   import Nested from './Nested.svelte';
-  import { wholeNumber } from './page';
+  import WholeNumberInput from './WholeNumberInput.svelte';
 
   let {
     value,
@@ -133,12 +133,10 @@
       Seconds from the start of one listing to the start of the next. At least {LIMITS
         .pollIntervalSecs.min}.
     {/snippet}
-    <input
-      type="number"
-      min={LIMITS.pollIntervalSecs.min}
-      value={value.pollIntervalSecs ?? LIMITS.pollIntervalSecs.default}
-      onchange={(e) =>
-        (value.pollIntervalSecs = wholeNumber(e.currentTarget, LIMITS.pollIntervalSecs))}
+    <WholeNumberInput
+      value={value.pollIntervalSecs}
+      limit={LIMITS.pollIntervalSecs}
+      onchange={(n) => (value.pollIntervalSecs = n)}
     />
   </Field>
 {/if}

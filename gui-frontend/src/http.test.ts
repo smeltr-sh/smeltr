@@ -42,10 +42,10 @@ describe('an HTTP API source’s header row', () => {
   it('refuses Authorization while it signs in as an app, and takes it when it does not', () => {
     expect(headerRefusal('Authorization', api())).toBeUndefined();
     expect(headerRefusal('authorization', api({ clientId: 'c', clientSecret: 'S' }))).toBe(
-      'the app sign-in sends its token in this header',
+      'the app sign-in sends its token in this header; remove this one or the sign-in',
     );
     expect(headerRefusal('Authorization', api({ clientId: 'c', privateKey: 'K' }))).toBe(
-      'the app sign-in sends its token in this header',
+      'the app sign-in sends its token in this header; remove this one or the sign-in',
     );
   });
 });

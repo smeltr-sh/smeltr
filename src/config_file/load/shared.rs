@@ -583,7 +583,7 @@ pub(super) fn check_listing(listing: &ListingDto, what: &str, errors: &mut ItemE
         (AfterCommitDto::Move, Some(to)) if !prefix.is_empty() && prefix.ends_with('/') != to.ends_with('/') => {
             errors.at("movePrefix").push(format!(
                 "{what} lists the prefix {prefix:?} and moves what it reads under {to:?}, so a moved key gains or \
-                 loses a \"/\". End both in \"/\" or neither"
+                 loses a \"/\". End prefix and movePrefix both in \"/\" or neither"
             ));
         }
         // `Path::parse` takes `done//` by dropping both `/`s, yet refuses the key `done//x`, so a stem it rewrites
