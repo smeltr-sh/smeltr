@@ -70,6 +70,7 @@ const UNDATED_LIFE: Duration = Duration::from_secs(15 * 60);
 pub(crate) fn destination(
     config: &IcebergDestinationConfig,
     d: &DestinationConfig,
+    queue_budget: usize,
     records: Option<&Records>,
     secrets: &HeldSecrets,
 ) -> Result<FileDestination, IoError> {
@@ -110,13 +111,15 @@ pub(crate) fn destination(
         runtime.clone(),
     )
     .map_err(refused)?;
-    assemble(config, d, record, committer, store, runtime)
+    assemble(config, d, queue_budget, record, committer, store, runtime)
 }
 
-/// The destination writing `record` into the table `committer` commits to, its files into `store`.
+/// The destination writing `record` into the table `committer` commits to, its files into `store`, its egress queue
+/// holding at most `queue_budget`.
 fn assemble(
     config: &IcebergDestinationConfig,
     d: &DestinationConfig,
+    queue_budget: usize,
     record: &DataType,
     committer: IcebergCommitter,
     store: Arc<dyn ObjectStore>,
@@ -145,7 +148,7 @@ fn assemble(
         commit_interval: config.file_interval,
         max_file_bytes: settings.file_bytes,
         take_bytes: settings.row_group_bytes,
-        buffer_bytes: crate::io::settings::FILE_BUFFER_BYTES,
+        buffer_bytes: queue_budget,
         stall_after: d.stall_after,
         attributes: Attributes::new(),
         parts_in_flight: config.in_flight,

@@ -515,7 +515,9 @@ pub struct FileConfig {
     /// Bytes an encoder buffers before its output goes to the upload: for Parquet, a row group's size. Less where
     /// every open file's together reach the buffer.
     pub take_bytes: usize,
-    /// What the destination holds before a commit is forced (`commit_at`), unless its codecs need more
+    /// The destination's queue budget (`io::build_destination`), counted as its queue's account counts it, a row's
+    /// bytes twice: what it holds before a commit is forced (`commit_at`). Once its queue is lent
+    /// (`Destination::lend`), the queue's share of memory bounds that where it is less; its codecs may need more
     /// (`Shared::buffer`). Its open files' takes and codecs are held within it too (`Encoder::make_room`).
     pub buffer_bytes: usize,
     /// How long a commit may take, retries included, before the destination fails.
@@ -534,8 +536,9 @@ pub struct FileConfig {
 struct Job {
     batch: BatchId,
     groups: Vec<(Partition, Vec<FileRow>)>,
-    /// What the egress queue holds for the batch while it is in flight (`held_bytes`): the refused rows and the
-    /// chunk whole included, since the queue lets none of it go before the batch completes.
+    /// What the egress queue's account holds for the batch while it is in flight: its rows (`held_bytes`), the refused
+    /// rows and the whole chunk included, since the queue lets none of it go before the batch completes, and as much
+    /// again for the files that encode them (`sending_cost`).
     bytes: usize,
     /// The destination's generation when the job was handed over. A failure ends a generation: egress hands every
     /// batch of it over again, so a job of that generation still in the inbox is one the writer must not write.
@@ -558,6 +561,8 @@ pub struct FileDestination {
     open_bytes: Arc<AtomicUsize>,
     /// Set by `finish`: the writer commits what it holds from then on, without waiting for its interval.
     finishing: Arc<AtomicBool>,
+    /// The egress queue, once it lends itself: the writer holds to its share.
+    lender: Lent,
 }
 
 impl FileDestination {
@@ -579,6 +584,8 @@ impl FileDestination {
         let measured = open_bytes.clone();
         let finishing = Arc::new(AtomicBool::new(false));
         let told = finishing.clone();
+        let lender = Lent::default();
+        let lent = lender.clone();
         let subject = subject.to_string();
         let thread = crate::sync::spawn(format!("{name}-file-writer"), move || {
             let shared = Shared {
@@ -592,6 +599,7 @@ impl FileDestination {
                 started: AtomicUsize::new(0),
                 fault: Mutex::new(None),
                 open_bytes: measured,
+                lender: lent,
             };
             let mut writer = Writer {
                 shared: Arc::new(shared),
@@ -622,6 +630,7 @@ impl FileDestination {
             generation: AtomicU64::new(0),
             open_bytes,
             finishing,
+            lender,
         }
     }
 
@@ -651,7 +660,7 @@ impl Destination for FileDestination {
         let mut refused = Vec::new();
         let mut groups: Vec<(Partition, Vec<FileRow>)> = Vec::new();
         let mut at: HashMap<Partition, usize> = HashMap::new();
-        let bytes = super::held_bytes(rows);
+        let bytes = 2 * super::held_bytes(rows);
         for (i, row) in rows.iter().enumerate() {
             if let Some(why) = &row.unfit {
                 refused.push(Rejection::of(rows, i, why.clone()));
@@ -701,6 +710,10 @@ impl Destination for FileDestination {
 
     fn open_bytes(&self) -> Option<usize> {
         Some(self.open_bytes.load(Ordering::Relaxed))
+    }
+
+    fn lend(&self, lender: Arc<dyn crate::io::Lender>) {
+        let _ = self.lender.set(lender);
     }
 
     /// The open files hold as much again as the rows they encode, until the files commit.
@@ -780,13 +793,22 @@ struct Shared {
     fault: Mutex<Option<String>>,
     /// What every encoder's open files buffer, as each last measured.
     open_bytes: Arc<AtomicUsize>,
+    /// The destination's egress queue, once it lends itself: its share of memory bounds the buffer.
+    lender: Lent,
 }
 
+/// A destination's egress queue, set once the queue lends itself (`Destination::lend`).
+type Lent = Arc<std::sync::OnceLock<Arc<dyn crate::io::Lender>>>;
+
 impl Shared {
-    /// The destination's queue budget: its `buffer_bytes`, or more where its codecs need it (`CodecBytes::buffer`). A
-    /// widening Parquet part raises it as its columns arrive.
+    /// What the destination may hold now: its `buffer_bytes`, or its queue's share of memory where that is less, or
+    /// more where its codecs need it (`CodecBytes::buffer`). A widening Parquet part raises it as its columns arrive.
     fn buffer(&self) -> usize {
-        self.config.format.codec_bytes().buffer(self.config.buffer_bytes)
+        let share = (self.lender.get()).map_or(self.config.buffer_bytes, |queue| queue.share());
+        self.config
+            .format
+            .codec_bytes()
+            .buffer(share.min(self.config.buffer_bytes))
     }
 }
 

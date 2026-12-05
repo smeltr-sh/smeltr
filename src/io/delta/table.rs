@@ -102,6 +102,7 @@ const NULL_PARTITION: &str = "__HIVE_DEFAULT_PARTITION__";
 pub(crate) fn destination(
     config: &DeltaDestinationConfig,
     d: &DestinationConfig,
+    queue_budget: usize,
     records: Option<&Records>,
     secrets: &HeldSecrets,
 ) -> Result<FileDestination, IoError> {
@@ -152,7 +153,7 @@ pub(crate) fn destination(
         commit_interval: config.file_interval,
         max_file_bytes: file_bytes,
         take_bytes: ROW_GROUP_BYTES,
-        buffer_bytes: crate::io::settings::FILE_BUFFER_BYTES,
+        buffer_bytes: queue_budget,
         stall_after: d.stall_after,
         attributes: Attributes::new(),
         parts_in_flight: config.in_flight,

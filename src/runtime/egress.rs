@@ -335,6 +335,10 @@ impl crate::io::Lender for Queue {
         join(&self.senders, grant);
         true
     }
+
+    fn share(&self) -> usize {
+        Queue::share(self)
+    }
 }
 
 /// What `grant` holds, if anything.
@@ -518,6 +522,7 @@ fn run(queue: &Arc<Queue>, metrics: &MetricsHandle, id: DestId, name: &str) {
     // Held while any are kept, so a capture at this destination waits to be shown them.
     let mut holding: Option<crate::worker::capture::session::Holding> = None;
     let mut finishing = false;
+    destination.lend(queue.clone());
 
     loop {
         if !finishing && queue.finishing.load(Ordering::Relaxed) {
@@ -529,7 +534,6 @@ fn run(queue: &Arc<Queue>, metrics: &MetricsHandle, id: DestId, name: &str) {
             if ledger.pacer.is_none()
                 && let Some(&floor) = queue.paced.get()
             {
-                destination.lend(queue.clone());
                 ledger.pacer = Some(Pacer::new(floor, queue, metrics, id));
             }
             (std::mem::take(&mut ledger.failed), std::mem::take(&mut ledger.waits))

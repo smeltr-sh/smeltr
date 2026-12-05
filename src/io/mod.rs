@@ -130,6 +130,9 @@ pub trait Lender: Send + Sync {
     /// Take what one more sender holds, past those the destination started with. Held for as long as the destination
     /// lives.
     fn take_sender(&self) -> bool;
+
+    /// The most the queue's delivery units may hold now: its share of its memory bank, less what its senders hold.
+    fn share(&self) -> usize;
 }
 
 /// What sending a delivery unit's rows holds beside the rows themselves until they are acknowledged, measured from the
@@ -137,9 +140,9 @@ pub trait Lender: Send + Sync {
 pub type SendingCost = std::sync::Arc<dyn Fn(&[OwnedRecord]) -> usize + Send + Sync>;
 
 /// Opens `destination` as a live destination, whose egress queue holds at most `queue_budget`, the bound a Kafka
-/// producer's own queue takes. `records` is what it writes, route by route, which only a Parquet
-/// destination needs (`CompiledTopology::records`). Every kind is compiled into every build, so any binary can run any
-/// bundle.
+/// producer's own queue and a file destination's buffer take. `records` is what it writes, route by route, which only
+/// a Parquet destination needs (`CompiledTopology::records`). Every kind is compiled into every build, so any binary
+/// can run any bundle.
 ///
 /// `metrics` reaches a transport that reports on itself: librdkafka's statistics arrive on its own thread, and an HTTP
 /// destination's senders each run on one, not on the egress thread that owns this client. What an Elasticsearch or
@@ -167,9 +170,21 @@ pub fn build_destination(
         DestinationKind::LogAnalytics(c) => http_post::open_log_analytics(c, d, metrics, secrets),
         DestinationKind::Otlp(c) => otlp::export::open(c, d, metrics, secrets),
         DestinationKind::Prometheus(c) => remote_write::open(c, d, metrics, secrets),
-        DestinationKind::Objects(c) => objects::open(c, d, records, secrets),
-        DestinationKind::Iceberg(c) => Ok(Box::new(iceberg::table::destination(c, d, records, secrets)?)),
-        DestinationKind::Delta(c) => Ok(Box::new(delta::table::destination(c, d, records, secrets)?)),
+        DestinationKind::Objects(c) => objects::open(c, d, queue_budget, records, secrets),
+        DestinationKind::Iceberg(c) => Ok(Box::new(iceberg::table::destination(
+            c,
+            d,
+            queue_budget,
+            records,
+            secrets,
+        )?)),
+        DestinationKind::Delta(c) => Ok(Box::new(delta::table::destination(
+            c,
+            d,
+            queue_budget,
+            records,
+            secrets,
+        )?)),
     }
 }
 
@@ -1412,9 +1427,9 @@ pub trait Destination: Send + Sync {
     /// committed.
     fn poll_completions(&self) -> Result<Vec<BatchCompletion>, IoError>;
 
-    /// Where a destination takes what a sender it spawns past those it started with holds. Given once, before the
-    /// first delivery unit is sent, and only when its queue borrows from a memory bank. One that spawns none ignores
-    /// it.
+    /// Gives the destination its egress queue, once, before the first delivery unit is sent. A sender it spawns past
+    /// those it started with takes what it holds from the queue, and the queue says what share of memory the
+    /// destination may hold. One that needs neither ignores it.
     fn lend(&self, _lender: std::sync::Arc<dyn Lender>) {}
 
     /// What sending a delivery unit's rows holds beside them, such as the copies Kafka's client keeps until they are

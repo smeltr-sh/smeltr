@@ -1911,3 +1911,60 @@ fn a_delivery_unit_answered_before_its_send_returns_is_answered_once() {
     assert_eq!(batches, (0..n).collect::<Vec<_>>());
     assert!(completions_within(&mut h, SETTLED).is_empty(), "each answered once");
 }
+
+/// Keeps the queue it is lent, and delivers nothing.
+#[derive(Default)]
+struct KeepsLender(smeltr::sync::Mutex<Option<Arc<dyn smeltr::io::Lender>>>);
+
+impl Destination for KeepsLender {
+    fn send(&self, _: BatchId, _: &[OwnedRecord]) -> Result<Vec<smeltr::io::Rejection>, smeltr::io::Unsent> {
+        Ok(Vec::new())
+    }
+
+    fn poll_completions(&self) -> Result<Vec<BatchCompletion>, IoError> {
+        Ok(Vec::new())
+    }
+
+    fn lend(&self, lender: Arc<dyn smeltr::io::Lender>) {
+        *self.0.lock() = Some(lender);
+    }
+}
+
+/// Every queue lends itself to its destination, paced or not, so a destination that writes files can hold to its
+/// share: on a bank of its own, the share is all the bank holds.
+#[test]
+fn an_unpaced_queue_lends_its_share_to_its_destination() {
+    let dest = Arc::new(KeepsLender::default());
+    let bank = MemoryBank::new(4 + 60);
+    let _egress = Egress::start(
+        DestId::new(0),
+        "d",
+        Box::new(Shared(dest.clone())),
+        timeout(),
+        64,
+        bank.open(4),
+        MetricsHandle::new(Arc::new(Metrics::new()), "test"),
+    );
+    let share = wait_for("the queue to lend itself", Duration::from_secs(5), || {
+        dest.0.lock().as_ref().map(|lender| lender.share())
+    })
+    .unwrap_or_else(|late| panic!("{late}"));
+    assert_eq!(share, 64);
+}
+
+/// Hands the egress thread a destination the test keeps a handle on.
+struct Shared(Arc<KeepsLender>);
+
+impl Destination for Shared {
+    fn send(&self, batch: BatchId, rows: &[OwnedRecord]) -> Result<Vec<smeltr::io::Rejection>, smeltr::io::Unsent> {
+        self.0.send(batch, rows)
+    }
+
+    fn poll_completions(&self) -> Result<Vec<BatchCompletion>, IoError> {
+        self.0.poll_completions()
+    }
+
+    fn lend(&self, lender: Arc<dyn smeltr::io::Lender>) {
+        self.0.lend(lender)
+    }
+}

@@ -57,6 +57,9 @@ use crate::plan::config::OtherKeys;
 /// The seeds a run takes.
 const SEEDS: std::ops::Range<u64> = 1..241;
 
+/// The egress queue budget each run's destination is built with: room for every batch a run sends.
+const QUEUE_BYTES: usize = 256 * 1024 * 1024;
+
 /// What a run must reach over its seeds.
 const COVERED: &[&str] = &[
     "open record, other keys Column(\"rest\")",
@@ -754,7 +757,15 @@ fn writer(
         runtime.clone(),
     )
     .map_err(refused)?;
-    assemble(config, d, record, committer, store.clone(), runtime.clone())
+    assemble(
+        config,
+        d,
+        QUEUE_BYTES,
+        record,
+        committer,
+        store.clone(),
+        runtime.clone(),
+    )
 }
 
 fn stored(name: &str) -> SecretRef {

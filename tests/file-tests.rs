@@ -523,12 +523,13 @@ fn the_interval_fires_with_no_new_batch() {
 #[test]
 fn bytes_held_near_the_buffer_force_a_commit_before_the_interval() {
     let schema = raw_schema();
-    // The budget is three times what the first batch holds, as the egress queue counts it. A budget this small is
-    // committed at half of it, so the first batch waits for the interval.
+    // The budget is three times what the first batch holds, its rows and as much again for their files, as the egress
+    // queue's account counts it. A budget this small is committed at half of it, so the first batch waits for the
+    // interval.
     let small = rows(&schema, &["a"]);
     let mut c = config(&schema, Arc::new(Unpartitioned));
     c.commit_interval = LONG;
-    c.buffer_bytes = held_bytes(&small) * 3;
+    c.buffer_bytes = 2 * held_bytes(&small) * 3;
     let mut t = table(c, &[]);
     assert!(t.deliver(1, &small).is_empty());
     assert!(t.completions_within(Duration::from_millis(500)).unwrap().is_empty());
@@ -542,6 +543,42 @@ fn bytes_held_near_the_buffer_force_a_commit_before_the_interval() {
     let commits = t.commits();
     assert_eq!(commits.len(), 1);
     assert_eq!(commits[0].iter().map(|f| f.record_count).sum::<u64>(), 2);
+}
+
+/// Lends a share of memory, and no senders.
+struct Share(usize);
+
+impl smeltr::io::Lender for Share {
+    fn take_sender(&self) -> bool {
+        false
+    }
+
+    fn share(&self) -> usize {
+        self.0
+    }
+}
+
+/// Once its queue is lent, the destination commits at the queue's share of memory less `COMMIT_ROOM`, and at no less
+/// than half the share, however large its budget.
+#[test]
+fn a_lent_share_under_the_budget_forces_the_commit_sooner() {
+    let schema = raw_schema();
+    let small = rows(&schema, &["a"]);
+    let mut c = config(&schema, Arc::new(Unpartitioned));
+    c.commit_interval = LONG;
+    c.buffer_bytes = 1024 * 1024 * 1024;
+    let mut t = table(c, &[]);
+    // Three times what the first batch holds, its rows and as much again for their files.
+    t.d.lend(Arc::new(Share(2 * held_bytes(&small) * 3)));
+    assert!(t.deliver(1, &small).is_empty());
+    assert!(t.completions_within(Duration::from_millis(500)).unwrap().is_empty());
+    assert!(t.commits().is_empty());
+
+    let big: String = "x".repeat(held_bytes(&small) * 2);
+    let large = rows(&schema, &[big.as_str()]);
+    assert!(t.deliver(2, &large).is_empty());
+    assert_eq!(t.completed(2), vec![1, 2]);
+    assert_eq!(t.commits().len(), 1);
 }
 
 #[test]

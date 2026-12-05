@@ -56,8 +56,15 @@ fn delivered(raws: &[&str]) -> Vec<(String, Vec<u8>)> {
                 ..config.clone()
             };
             let records = compiled.records.get(&d.id);
-            let dest = smeltr::io::objects::destination(&config, d, records, store.clone(), runtime.clone())
-                .unwrap_or_else(|e| panic!("{}: {e}", d.name));
+            let dest = smeltr::io::objects::destination(
+                &config,
+                d,
+                crate::harness::tick::QUEUE_BYTES,
+                records,
+                store.clone(),
+                runtime.clone(),
+            )
+            .unwrap_or_else(|e| panic!("{}: {e}", d.name));
             Target::new(d.id, dest)
         })
         .collect();

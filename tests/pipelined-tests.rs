@@ -299,7 +299,7 @@ fn a_sender_that_has_answered_is_not_counted_busy() {
     assert_eq!(pool.poll().unwrap().len(), 4, "every answer is still reported");
 }
 
-/// Lends this many senders, and nothing else.
+/// Lends this many senders, and a share of nothing.
 struct Senders(AtomicUsize);
 
 impl Lender for Senders {
@@ -307,6 +307,10 @@ impl Lender for Senders {
         self.0
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
             .is_ok()
+    }
+
+    fn share(&self) -> usize {
+        0
     }
 }
 
