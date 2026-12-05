@@ -4,7 +4,8 @@
   hash (`metricsView.ts`), so a view is a link, and the agent hands one over.
 -->
 <script lang="ts">
-  import { onDestroy, untrack } from 'svelte';
+  import { untrack } from 'svelte';
+  import { poll } from './poll';
   import SectionShell from './SectionShell.svelte';
   import PageHeader from './PageHeader.svelte';
   import Segmented from './Segmented.svelte';
@@ -133,37 +134,36 @@
     const listed = readMetrics();
     // Untracked: the list arriving must not set the effect that calls this asking again.
     if (untrack(() => metrics) === null) await listed;
-    try {
-      const offset = -new Date().getTimezoneOffset();
-      const each = (ago: number) =>
-        Promise.all(
-          drawnOf(asked).map((m) =>
-            getSeries(seriesQuery(asked, m, offset, ago, stored(m)?.labels)),
-          ),
-        ).then((answers) => together(answers, asked.by));
-      const [got, then, marks] = await Promise.all([
-        each(0),
-        asked.weekBefore ? each(WEEK_MINUTES) : null,
-        asked.marks ? readMarks(asked.windowMinutes).catch(() => []) : [],
-      ]);
-      // A slow answer to an older question must not land over the newer one's.
-      if (asked === view) {
-        answer = got[0];
-        // A series only last week has a metric too; this week's names win.
-        metricOf = new Map([...(then?.[1] ?? []), ...got[1]]);
-        before = then?.[0] ?? null;
-        happened = marks;
-        fetchedAt = Date.now();
-        failed = null;
-      }
-    } catch (e) {
-      if (asked === view) failed = (e as Error).message;
-    }
+    const offset = -new Date().getTimezoneOffset();
+    const each = (ago: number) =>
+      Promise.all(
+        drawnOf(asked).map((m) => getSeries(seriesQuery(asked, m, offset, ago, stored(m)?.labels))),
+      ).then((answers) => together(answers, asked.by));
+    const [got, then, marks] = await Promise.all([
+      each(0),
+      asked.weekBefore ? each(WEEK_MINUTES) : null,
+      asked.marks ? readMarks(asked.windowMinutes).catch(() => []) : [],
+    ]);
+    return { got, then, marks };
+  }
+
+  function adopt({ got, then, marks }: Awaited<ReturnType<typeof read>>) {
+    answer = got[0];
+    // A series only last week has a metric too; this week's names win.
+    metricOf = new Map([...(then?.[1] ?? []), ...got[1]]);
+    before = then?.[0] ?? null;
+    happened = marks;
+    fetchedAt = Date.now();
+    failed = null;
   }
   $effect(() => {
     // Asked again once the split's names are read: a series is named as it is read.
     for (const v of metric?.labels[view.by] ?? []) valueName(view.by, v);
-    read(view);
+    const asked = view;
+    // A chart in a reply is read once: a long conversation would otherwise keep asking for each of its charts.
+    const every = untrack(() => inline) ? () => null : () => REFRESH_MS;
+    return poll(() => read(asked), adopt, { every, failed: (e) => (failed = (e as Error).message) })
+      .stop;
   });
 
   /** The deploys on `main` over the last `minutes`, and the issues that held in them, each from when it began until
@@ -235,9 +235,6 @@
   function issueName(condition: WarningCondition, subject: string): string {
     return `${conditionLabel(condition)}${subject ? `: ${subject}` : ''}`;
   }
-  // A chart in a reply is read once: a long conversation would otherwise keep asking for each of its charts.
-  const timer = untrack(() => inline) ? undefined : setInterval(() => read(view), REFRESH_MS);
-  onDestroy(() => clearInterval(timer));
 
   function go(next: Partial<MetricsView>) {
     location.hash = toHash({ ...view, ...next });
