@@ -3810,10 +3810,7 @@ impl Compiler<'_> {
     /// `__live` false on the rows `dropped` is true on.
     fn drop_where(&mut self, dropped: Ir, id: FunctionId) {
         let span = dropped.span;
-        let live = self
-            .syms
-            .field_lookup("__live")
-            .expect("`delete` refuses a reserved name");
+        let live = self.syms.field_lookup("__live").unwrap();
         let ir = Ir::new(
             DataType::Bool,
             span,
@@ -3863,10 +3860,7 @@ impl Compiler<'_> {
         let out_slot = self
             .syms
             .alloc(field.to_string(), element_ty.clone(), Origin::Function(id));
-        let live_slot = self
-            .syms
-            .field_lookup("__live")
-            .expect("`delete` refuses a reserved name");
+        let live_slot = self.syms.field_lookup("__live").unwrap();
 
         // `__`-prefixed names are control state, and a local is the step's own: neither is a parent field. A field a
         // local hides is one, though the block's end puts the name back.
