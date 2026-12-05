@@ -142,11 +142,16 @@ fn a_destination_under_a_certificate_delivers_to_a_broker_that_demands_one() {
     };
     let destination = DestinationConfig {
         tls: Some(tls),
-        buffer_bytes: 16 * 1024 * 1024,
         ..crate::harness::destination(DestinationKind::Kafka(config))
     };
-    let mut dest =
-        smeltr::io::kafka::KafkaDestination::new(&destination, metrics(), &secrets, None).expect("open a destination");
+    let mut dest = smeltr::io::kafka::KafkaDestination::new(
+        &destination,
+        crate::harness::tick::QUEUE_BYTES,
+        metrics(),
+        &secrets,
+        None,
+    )
+    .expect("open a destination");
     hand(&mut dest, &[OutgoingRecord::new(b"under-a-certificate")]);
     let done = crate::harness::fake::answered(&dest, 1).expect("the destination answers");
     assert!(

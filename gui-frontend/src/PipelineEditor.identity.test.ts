@@ -219,9 +219,7 @@ describe('a group pipeline drawing on shared', () => {
     setScope('west');
     sharedConfig = {
       pipelines: [{ id: 'enrich', name: 'Enrich', steps: [] }],
-      lookupTables: [
-        { id: 'geo', type: 'csv', path: 'lookups/geo.csv', delimiter: ',', headers: [] },
-      ],
+      lookupTables: [{ id: 'geo', type: 'csv', path: 'lookups/geo.csv', delimiter: ',' }],
     };
     pipelines.set('audit', {
       id: 'audit',

@@ -2932,12 +2932,6 @@ impl RequestCompressionDto {
     }
 }
 
-/// What egress may hold for an HTTP destination on a worker that does not know its memory: the default, or one whole
-/// request if that is larger, so a destination can always hand a request over.
-pub(super) fn effective_buffer_bytes(request_bytes: usize) -> usize {
-    crate::io::settings::DEFAULT_BUFFER_BYTES.max(request_bytes)
-}
-
 /// What `newlines` names, where absent is `escape`.
 pub(super) fn to_newlines(newlines: Option<NewlinesDto>) -> Newlines {
     match newlines {

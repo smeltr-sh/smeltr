@@ -4742,7 +4742,7 @@
       {
         "name": "maxObjectBytes",
         "type": "size",
-        "default": "64 MiB",
+        "default": "512 MiB",
         "examples": ["128 MiB", "2 GiB", "32 MB"],
         "what": "The largest file it writes, compressed. Set it to what the tools that read the files handle best. 64 KiB to 64 GiB."
       },
@@ -7109,8 +7109,8 @@
           {
             "name": "maxObjectBytes",
             "type": "size",
-            "default": "64 MiB",
-            "examples": ["256 MiB", "512 MiB"],
+            "default": "512 MiB",
+            "examples": ["256 MiB", "1 GiB"],
             "what": "The largest data file it writes, compressed. 64 KiB to 64 GiB."
           },
           {
@@ -7381,8 +7381,8 @@
           {
             "name": "maxObjectBytes",
             "type": "size",
-            "default": "64 MiB",
-            "examples": ["256 MiB", "512 MiB"],
+            "default": "512 MiB",
+            "examples": ["256 MiB", "1 GiB"],
             "what": "The largest data file it writes, compressed. 64 KiB to 64 GiB."
           },
           {

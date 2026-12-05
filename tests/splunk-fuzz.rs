@@ -688,8 +688,6 @@ fn check_loaded(draw: &Draw, loaded: &DestinationConfig, named: &[SecretRef]) ->
     );
     let request = d.get("maxRequestBytes").map_or(MIB, bytes_of);
     expect("maxRequestBytes", request.to_string(), c.max_request_bytes.to_string());
-    let buffer = (64 * MIB).max(request);
-    expect("buffer", buffer.to_string(), loaded.buffer_bytes.to_string());
     let in_flight = d.get("inFlight").map_or(4, |v| v.as_u64().unwrap());
     expect("inFlight", in_flight.to_string(), c.in_flight.to_string());
     let stall = d.get("stallAfterSecs").map_or(30, |v| v.as_u64().unwrap());
@@ -1152,7 +1150,8 @@ fn mismatch_option(c: &SplunkHecDestinationConfig) -> &'static str {
 
 fn build(d: &DestinationConfig, secrets: &HeldSecrets) -> Result<Box<dyn Destination>, String> {
     let metrics = smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "fuzz");
-    smeltr::io::build_destination(d, metrics, secrets, None).map_err(|e| e.to_string())
+    smeltr::io::build_destination(d, crate::harness::tick::QUEUE_BYTES, metrics, secrets, None)
+        .map_err(|e| e.to_string())
 }
 
 // -- the collector in this process -------------------------------------------------------------------------------

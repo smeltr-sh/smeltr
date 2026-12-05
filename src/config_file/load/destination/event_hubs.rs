@@ -161,8 +161,4 @@ impl DestinationSpec for EventHubsDestinationDto {
     fn stall_after(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.stall_after_secs.0)
     }
-
-    fn buffer_bytes(&self) -> usize {
-        crate::io::settings::DEFAULT_BUFFER_BYTES
-    }
 }

@@ -529,7 +529,6 @@ fn check_loaded(draw: &Draw, loaded: &DestinationConfig, named: &[SecretRef]) ->
     let size = |key: &str, default: usize| d.get(key).map_or(default, |v| v.as_u64().unwrap() as usize);
     let request = size("maxRequestBytes", MIB);
     expect("maxRequestBytes", request.to_string(), h.max_request_bytes.to_string());
-    expect("buffer", (64 * MIB).to_string(), loaded.buffer_bytes.to_string());
     expect("inFlight", size("inFlight", 4).to_string(), h.in_flight.to_string());
     expect(
         "stallAfterSecs",
@@ -712,7 +711,7 @@ impl Script {
 
 fn build(d: &DestinationConfig, secrets: &HeldSecrets) -> Result<Box<dyn Destination>, IoError> {
     let metrics = smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "fuzz");
-    smeltr::io::build_destination(d, metrics, secrets, None)
+    smeltr::io::build_destination(d, crate::harness::tick::QUEUE_BYTES, metrics, secrets, None)
 }
 
 /// The rows each request carried, by how many requests landed each, and how many requests carried each batch.

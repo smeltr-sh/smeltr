@@ -112,10 +112,7 @@ impl Bundle {
 
     /// The merged bundle, and the first pipeline that is the group's own.
     fn merged(self) -> Result<(FileConfig, Option<String>), String> {
-        let raw = |file: FileConfig| RawBundle {
-            file,
-            unreadable: Vec::new(),
-        };
+        let raw = |file: FileConfig| RawBundle::current(file);
         match (self.shared, self.group, self.group_id) {
             (Some(shared), Some(group), Some(id)) => {
                 let first = group.pipelines.first().map(|p| p.id.clone());
@@ -391,10 +388,7 @@ async fn map(State(service): State<Service>, Json(fleet): Json<Fleet>) -> Envelo
         return Envelope::refused(e);
     }
     let at = BundleAt::Dir(service.bundle.clone());
-    let raw = |file: FileConfig| RawBundle {
-        file,
-        unreadable: Vec::new(),
-    };
+    let raw = |file: FileConfig| RawBundle::current(file);
     service
         .run(unavailable, move || {
             let groups = fleet
@@ -431,10 +425,7 @@ async fn connections(
         return Envelope::refused(e);
     }
     let at = BundleAt::Dir(service.bundle.clone());
-    let raw = |file: FileConfig| RawBundle {
-        file,
-        unreadable: Vec::new(),
-    };
+    let raw = |file: FileConfig| RawBundle::current(file);
     service
         .run(unavailable, move || {
             let groups: Vec<_> = body

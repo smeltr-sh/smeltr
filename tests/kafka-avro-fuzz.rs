@@ -805,8 +805,14 @@ fn seed(
     let records = std::collections::HashMap::from([(smeltr::io::RecordOf::Route(0), harness::record(&plan))]);
     let secrets = secrets();
     let metrics = smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "fuzz");
-    let mut d = smeltr::io::build_destination(&destination_config, metrics, &secrets, Some(&records))
-        .map_err(|e| fail(format!("does not build: {e:?}")))?;
+    let mut d = smeltr::io::build_destination(
+        &destination_config,
+        crate::harness::tick::QUEUE_BYTES,
+        metrics,
+        &secrets,
+        Some(&records),
+    )
+    .map_err(|e| fail(format!("does not build: {e:?}")))?;
     if faults.busy_destination {
         registry.unwrap().fail(1);
         match crate::harness::fake::hand_over(d.as_ref(), 99, &rows) {

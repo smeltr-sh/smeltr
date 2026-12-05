@@ -59,7 +59,7 @@ use crate::format::json::write_json_string;
 use crate::format::json_scan::{Next, Reader};
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{ConnectionLimits, Listen, Receiver, ReceiverConfig, Tls, Transport};
-use crate::memory_bank::{MemoryAccount, MemoryBank, MemoryGrant};
+use crate::memory_bank::{MemoryAccount, MemoryBank, MemoryGrant, TooLarge};
 use crate::plan::fields::Signal;
 
 /// Where a receiver answers whether it takes requests: 200 while it does, 503 while it is busy, blocked or stopping.
@@ -87,12 +87,6 @@ pub(crate) fn reserve(config: &ReceiverConfig) -> usize {
     holds(config, config.max_request_bytes.min(INBOX_BYTES))
 }
 
-/// The most one request of a receiver started from `config` borrows above its [`reserve`]: what a request of its
-/// `max_request_bytes` holds beyond it.
-pub(crate) fn borrows(config: &ReceiverConfig) -> usize {
-    holds(config, config.max_request_bytes) - reserve(config)
-}
-
 /// What one request of `request` bytes holds in a receiver started from `config`.
 fn holds(config: &ReceiverConfig, request: usize) -> usize {
     let held = match config.receiver {
@@ -100,7 +94,8 @@ fn holds(config: &ReceiverConfig, request: usize) -> usize {
         Receiver::Otlp(_) | Receiver::Prometheus | Receiver::Elastic | Receiver::Hec(_) => request.max(INBOX_BYTES),
         // A stream holds its unframed rest twice while it frames it, and again for the read that follows.
         Receiver::S2s(_) | Receiver::Socket(_) => request.saturating_mul(2).saturating_add(STREAM_STEP),
-        Receiver::Http(_) => request,
+        // Its records' column, whose allocation is the next power of two of their bytes.
+        Receiver::Http(_) => request.checked_next_power_of_two().unwrap_or(usize::MAX),
     };
     held.saturating_add(crate::io::gzip::INFLATE_STATE_BYTES)
 }
@@ -1069,7 +1064,7 @@ impl Rest {
             .iter()
             .enumerate()
             .filter(|(i, under)| *i == 0 || !Arc::ptr_eq(under, &filed[i - 1]));
-        let size = out.size() + shared.map(|(_, under)| filed_size(under)).sum::<usize>();
+        let size = out.held() + shared.map(|(_, under)| filed_size(under)).sum::<usize>();
         let rows = ChunkRows::new(out.into_records().into_chunk());
         Some((Rest { rows, filed }, size))
     }
@@ -1107,6 +1102,9 @@ enum Admitted {
     Acked(u64),
     /// No room, or the source is blocked or stopping. The sender is told to send it again.
     Busy,
+    /// The request holds more than the receiver could ever hold, however much room is given back, so its sender is
+    /// told it is too large.
+    TooLarge,
 }
 
 impl Shared {
@@ -1171,9 +1169,13 @@ impl Shared {
         if !inbox.open() {
             return Admitted::Busy;
         }
-        if !resize(&mut charge, bytes.max(cut)) {
-            self.note_full();
-            return Admitted::Busy;
+        match resize(&mut charge, bytes.max(cut)) {
+            Ok(true) => {}
+            Ok(false) => {
+                self.note_full();
+                return Admitted::Busy;
+            }
+            Err(_) => return Admitted::TooLarge,
         }
         let (answer, admitted) = match channel {
             None if !waits => (None, Admitted::Now),
@@ -1403,12 +1405,12 @@ impl Shared {
 }
 
 /// Holds `bytes` in all, taking or giving back the difference. Returns whether it could.
-fn resize(grant: &mut MemoryGrant, bytes: usize) -> bool {
+fn resize(grant: &mut MemoryGrant, bytes: usize) -> Result<bool, TooLarge> {
     match bytes.checked_sub(grant.bytes()) {
-        Some(more) => grant.try_grow(more).unwrap_or(false),
+        Some(more) => grant.try_grow(more),
         None => {
             drop(grant.split(grant.bytes() - bytes));
-            true
+            Ok(true)
         }
     }
 }
@@ -1613,7 +1615,11 @@ impl Server {
     }
 
     fn too_large(&self) -> String {
-        format!("a request body is read whole up to {} bytes", self.max_request_bytes)
+        format!(
+            "the request is too large: its body may be at most {} bytes, and its records, which can hold more than \
+             the body, must fit in the memory the receiver may hold; send fewer records in each request",
+            self.max_request_bytes
+        )
     }
 }
 
@@ -2414,6 +2420,7 @@ async fn answer_request(
         },
         Admitted::Acked(id) => Outcome::Acked(id),
         Admitted::Busy => Outcome::Busy,
+        Admitted::TooLarge => Outcome::TooLarge,
     })
 }
 
@@ -2592,7 +2599,7 @@ async fn read_into(
             ));
         }
         drop(inflater);
-        resize(&mut taken.reading, taken.body.len());
+        let _ = resize(&mut taken.reading, taken.body.len());
     }
     Ok((taken.body, taken.reading))
 }
@@ -2904,7 +2911,9 @@ impl Shared {
         // Nothing waits on delivery: there is no one to tell.
         let charge = self.account.grant();
         let remote = Arc::from(peer.to_string());
-        if let Admitted::Busy = self.admit(records, length + DATAGRAM_COST, remote, None, false, charge) {
+        if let Admitted::Busy | Admitted::TooLarge =
+            self.admit(records, length + DATAGRAM_COST, remote, None, false, charge)
+        {
             self.dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
@@ -3622,10 +3631,11 @@ mod tests {
         let Admitted::Later(mut held) = admit(&shared, records(3)) else {
             panic!()
         };
+        let queued = shared.state.lock().queued_bytes;
         assert_eq!(shared.take(1, 2, 1 << 20, Duration::ZERO).len(), 2);
         assert_eq!(
             shared.state.lock().queued_bytes,
-            9,
+            queued,
             "its body is held until its last record is taken"
         );
         shared.answer_done(&[1]);
@@ -3668,7 +3678,9 @@ mod tests {
             shared.admit(Cutter::Filed(lines, Arc::new(filed)), 6, remote(), None, true, charge),
             Admitted::Later(_)
         ));
-        assert!(shared.state.lock().queued_bytes < 1100);
+        // The filed host is held once, beside the column of its three lines: three copies would be 3,000 bytes.
+        let queued = shared.state.lock().queued_bytes;
+        assert!(queued < 2000, "{queued}");
     }
 
     #[test]
@@ -3678,17 +3690,33 @@ mod tests {
 
     #[test]
     fn a_full_inbox_answers_busy_and_takes_one_again_once_drained() {
-        let shared = Shared::default();
-        let big = Cutter::Framed(frame_whole(Framing::Object, INBOX_BYTES, vec![b'x'; INBOX_BYTES]).unwrap());
-        assert!(matches!(admit(&shared, (big, INBOX_BYTES)), Admitted::Later(_)));
+        let big = || {
+            let framed = frame_whole(Framing::Object, INBOX_BYTES, vec![b'x'; INBOX_BYTES / 2]).unwrap();
+            (Cutter::Framed(framed), INBOX_BYTES / 2)
+        };
+        // An inbox with room for one big request: the request is charged its column's allocation.
+        let probe = Shared::default();
+        assert!(matches!(admit(&probe, big()), Admitted::Later(_)));
+        let shared = Shared::new(MemoryBank::new(probe.account.held()).open(0));
+        assert!(matches!(admit(&shared, big()), Admitted::Later(_)));
         assert!(matches!(admit(&shared, records(1)), Admitted::Busy));
-        assert!(!shared.ready());
         assert_eq!(
             shared.take(BATCH, 10, 1, Duration::ZERO).len(),
             1,
             "one record comes back whatever its size"
         );
         assert!(matches!(admit(&shared, records(1)), Admitted::Later(_)));
+    }
+
+    /// A request whose records hold more than the receiver's reserve and everything its bank can lend could never be
+    /// taken, so its sender is told it is too large, not to send it again; one that fits in the reserve and what the
+    /// bank lends is taken.
+    #[test]
+    fn a_request_that_could_never_fit_is_too_large() {
+        let blank = |n: usize| (lines(vec![b'\n'; n]), n);
+        let shared = Shared::new(MemoryBank::new(64 * 1024).open(1024));
+        assert!(matches!(admit(&shared, blank(4096)), Admitted::Later(_)));
+        assert!(matches!(admit(&shared, blank(64 * 1024)), Admitted::TooLarge));
     }
 
     /// A connection takes the receiver's reserve first while no other connection holds it, then borrows past it, so
@@ -4214,7 +4242,7 @@ mod tests {
         let mut charge = shared.account.grant();
         assert!(charge.try_grow(300).unwrap());
         assert_eq!(source.held_bytes(), Some(300));
-        assert!(resize(&mut charge, 100));
+        assert!(resize(&mut charge, 100).unwrap());
         assert_eq!(source.held_bytes(), Some(100));
         drop(charge);
         assert_eq!(source.held_bytes(), Some(0));
@@ -4377,13 +4405,11 @@ mod tests {
     }
 
     #[test]
-    fn a_receiver_keeps_at_most_the_inbox_and_borrows_the_rest_of_its_largest_request() {
+    fn a_receiver_keeps_at_most_the_inbox() {
         let inflate = crate::io::gzip::INFLATE_STATE_BYTES;
         let small = http_config(1 << 20);
         assert_eq!(reserve(&small), (1 << 20) + inflate);
-        assert_eq!(borrows(&small), 0);
         let large = http_config(4 * INBOX_BYTES);
         assert_eq!(reserve(&large), INBOX_BYTES + inflate);
-        assert_eq!(borrows(&large), 3 * INBOX_BYTES);
     }
 }

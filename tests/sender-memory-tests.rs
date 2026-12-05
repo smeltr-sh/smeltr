@@ -102,7 +102,8 @@ fn holds_what_it_is_counted_at(destination: impl Fn(&str) -> String, row: impl F
     let metrics = smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "test");
     let mut secrets = HeldSecrets::default();
     secrets.set_stored([("hec".to_string(), 1, "token".to_string())]);
-    let d = smeltr::io::build_destination(destination, metrics, &secrets, None).unwrap();
+    let d =
+        smeltr::io::build_destination(destination, crate::harness::tick::QUEUE_BYTES, metrics, &secrets, None).unwrap();
     let mut seed = 0x9e37_79b9_7f4a_7c15;
     let mut rows = Vec::new();
     let mut bytes = 0;
