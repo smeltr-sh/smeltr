@@ -6,8 +6,8 @@
 //! this host. Every request that service reads is checked against the config: its method and target, the type and
 //! encoding its body says it is, each committed header and credential, and its body, decompressed, item for item. The
 //! service answers each request at random as an intake would: a 2xx lands every row the request carried, a failure
-//! asking to wait is sent again whole, a refusal naming no row is split until the row at fault is alone, and anything
-//! else stalls the destination naming the status. Every row lands exactly once or comes back refused. One the save
+//! asking to wait is sent again whole, a refusal naming no row is split until the row at fault is alone, any other 4xx
+//! refuses every row, and anything else stalls the destination naming the status. Every row lands exactly once or comes back refused. One the save
 //! refuses is refused on the setting that was broken. Any other change to its JSON may be refused, and never panics.
 //!
 //! Live, the same draws, pointed at Splunk's HEC raw endpoint and signed with its token, land there and are searched
@@ -136,6 +136,7 @@ const OPTIONS: &[&str] = &[
     "answer.retryAfter",
     "answer.split",
     "answer.stall",
+    "answer.refusedWhole",
     "answer.cookie",
     "answer.close",
     "broken.url.blank",
@@ -977,7 +978,7 @@ struct Script {
     retry: bool,
     /// Each body asked for again.
     retried: BTreeSet<Vec<u8>>,
-    /// The status that stalls the destination, given to every request.
+    /// The status that stalls the destination, or with a 4xx refuses every row, given to every request.
     stall: Option<u16>,
     cookies: bool,
     close: bool,
@@ -1369,18 +1370,37 @@ fn offline_seed(seed: u64, reached: &mut Reached) -> Result<(), String> {
     let script = script.lock();
     if let Some(status) = stall {
         check_requests(c, &credentials, &sent, &script).map_err(context)?;
-        reached.reach("answer.stall");
-        let e = match delivered {
+        // A 4xx stays refused until someone changes the destination or the service, so it refuses every row; any
+        // other status stalls the destination.
+        let refuses = (400..500).contains(&status);
+        let said = match delivered {
+            Ok(refused) if refuses => {
+                reached.reach("answer.refusedWhole");
+                if refused.iter().map(Vec::len).ne(sent.iter().map(Vec::len)) {
+                    return Err(context(format!("answered {status}, and refused only {refused:?}")));
+                }
+                // A row refused before it went says why it was.
+                let reasons: Vec<String> = refused.concat().into_iter().map(|r| r.reason).collect();
+                reasons.into_iter().filter(|r| r.contains("HTTP ")).collect()
+            }
+            Err(e) if !refuses => {
+                reached.reach("answer.stall");
+                vec![e]
+            }
             Ok(_) => return Err(context(format!("answered {status}, and did not stall"))),
-            Err(e) => e,
+            Err(e) => return Err(context(format!("answered {status}, and stalled: {e}"))),
         };
-        if !e.contains(&format!("HTTP {status}")) {
-            return Err(context(format!("answered {status}, stalled saying {e:?}")));
-        }
-        // A value of a letter or two is in any message; one longer is the credential.
-        let shown = (credentials.iter()).find(|(_, v)| v.len() > 3 && e.contains(v.as_str()));
-        if let Some((name, _)) = shown {
-            return Err(context(format!("the stall shows the {name} credential: {e}")));
+        for e in said {
+            if !e.contains(&format!("HTTP {status}")) {
+                return Err(context(format!("answered {status}, saying {e:?}")));
+            }
+            // A value of a letter or two is in any message; one longer is the credential.
+            let shown = (credentials.iter()).find(|(_, v)| v.len() > 3 && e.contains(v.as_str()));
+            if let Some((name, _)) = shown {
+                return Err(context(format!(
+                    "answered {status}, showing the {name} credential: {e}"
+                )));
+            }
         }
         return Ok(());
     }

@@ -3129,15 +3129,7 @@ fn a_late_rejection_for_an_older_batch_is_counted_and_both_commit() {
     };
     assert_eq!(dest.sent(), 6, "every row through both routes");
     // Refuse a document of the first batch after the second is in flight.
-    dest.complete_with(
-        first,
-        vec![Rejection {
-            doc: 1,
-            reason: "mapping conflict".into(),
-            kind: smeltr::io::RejectionKind::Refused,
-            record: None,
-        }],
-    );
+    dest.complete_with(first, vec![Rejection::of(&[], 1, "mapping conflict")]);
     dest.complete(second);
     w.settle().unwrap();
 
@@ -3630,12 +3622,7 @@ fn salvaging_worker(src: &FakeSource) -> (TickDriver, AsyncDestination, AsyncDes
 }
 
 fn refusal(doc: usize) -> Rejection {
-    Rejection {
-        doc,
-        reason: "mapping conflict".into(),
-        kind: smeltr::io::RejectionKind::Refused,
-        record: None,
-    }
+    Rejection::of(&[], doc, "mapping conflict")
 }
 
 /// A refusal that comes back with the acknowledgment goes to every DLQ, sealed under the same batch, and the batch
@@ -4545,18 +4532,8 @@ fn a_row_too_large_for_its_destination_meets_the_unprocessable_answer() {
     main.complete_with(
         batch,
         vec![
-            Rejection {
-                doc: 0,
-                reason: "refused".into(),
-                kind: smeltr::io::RejectionKind::Refused,
-                record: None,
-            },
-            Rejection {
-                doc: 1,
-                reason: "too large".into(),
-                kind: smeltr::io::RejectionKind::TooLarge,
-                record: None,
-            },
+            Rejection::of(&[], 0, "refused"),
+            Rejection::too_large(&[], 1, "too large"),
         ],
     );
     settle_until(&mut w, "each row to meet its answer", || {

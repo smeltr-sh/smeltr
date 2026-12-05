@@ -163,13 +163,13 @@ impl<T: Transport> Transport for Collector<T> {
             let off = answer.status == 400 && HecAnswer::read(&answer.body).code == Some(14);
             match self.acknowledgement {
                 Acknowledgement::Indexer if off => {
-                    return Err(IoError::transient(
+                    return Err(IoError::rejected(
                         "this token has indexer acknowledgement off. Turn it on for the token, or set \
                          acknowledgement to \"receipt\" to count a receipt as delivered",
                     ));
                 }
                 Acknowledgement::Receipt if answer.status == 200 => {
-                    return Err(IoError::transient(
+                    return Err(IoError::rejected(
                         "this token has indexer acknowledgement on, and receipt polls no acknowledgement. Set \
                          acknowledgement to \"indexer\", or turn acknowledgement off for the token",
                     ));
@@ -547,14 +547,14 @@ impl Protocol for Hec {
                 ..Outcome::default()
             }),
             // A token with indexer acknowledgement on asks every request for a channel; receipt sends none.
-            (400, _, Some(10)) if self.acknowledgement == Acknowledgement::Receipt => Err(IoError::transient(format!(
-                "splunk asked for a request channel, so this token has indexer acknowledgement on. Set \
+            (400, _, Some(10)) if self.acknowledgement == Acknowledgement::Receipt => Err(IoError::rejected(format!(
+                "HEC asked for a request channel, so this token has indexer acknowledgement on. Set \
                  acknowledgement to \"indexer\", or turn acknowledgement off for the token: {}",
                 answer.reason(response)
             ))),
             // Data channel missing or invalid: this destination's own setup, fixed there.
-            (400, _, Some(10 | 11)) => Err(IoError::transient(format!(
-                "splunk refused the request channel: {}",
+            (400, _, Some(10 | 11)) => Err(IoError::rejected(format!(
+                "HEC refused the request channel: {}",
                 answer.reason(response)
             ))),
             // A refusal naming no event, or a request larger than the collector takes: split to find the events at fault.
@@ -562,15 +562,11 @@ impl Protocol for Hec {
                 split: Some(answer.reason(response)),
                 ..Outcome::default()
             }),
-            (401 | 403, _, _) => Err(IoError::transient(format!(
-                "splunk refused the token: {}",
-                answer.reason(response)
-            ))),
             // Only HEC's own success lands a request. A 2xx from anything else in front of it -- a login page, a
             // proxy's placeholder, a misrouted path -- took nothing.
             (200..=299, _, Some(0)) => Ok(Outcome::default()),
-            (200..=299, _, _) => Err(IoError::transient(format!(
-                "splunk answered {} without HEC's success; is the URL the collector's?",
+            (200..=299, _, _) => Err(IoError::rejected(format!(
+                "answered {} without HEC's success; is the URL the collector's?",
                 response.describe()
             ))),
             (429 | 503, _, _) => Ok(Outcome {
@@ -578,10 +574,10 @@ impl Protocol for Hec {
                 throttled: true,
                 ..Outcome::default()
             }),
-            _ => Err(IoError::transient(format!(
-                "splunk returned {}",
-                answer.reason(response)
-            ))),
+            _ => Err(IoError::of_status(
+                response.status,
+                format!("HEC answered {}", answer.reason(response)),
+            )),
         }
     }
 
@@ -596,7 +592,7 @@ impl Protocol for Hec {
             return Ok(false);
         }
         let Some(id) = HecAnswer::read(&response.body).ack_id else {
-            return Err(IoError::transient(
+            return Err(IoError::rejected(
                 "the answer has no ackId: this token has indexer acknowledgement off. Turn it on for the token, or \
                  set acknowledgement to \"receipt\" to count a receipt as delivered",
             ));
@@ -621,10 +617,9 @@ impl Protocol for Hec {
                 // Busy: ask again after the wait.
                 429 | 503 => busy = true,
                 _ => {
-                    return Err(IoError::transient(format!(
-                        "would not say whether ackId {id} is indexed: {}",
-                        HecAnswer::read(&polled.body).reason(&polled)
-                    )));
+                    let why = HecAnswer::read(&polled.body).reason(&polled);
+                    let why = format!("would not say whether ackId {id} is indexed: {why}");
+                    return Err(IoError::of_status(polled.status, why));
                 }
             }
             let nap = wait.min(deadline.saturating_duration_since(Instant::now()));

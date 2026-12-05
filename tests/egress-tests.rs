@@ -1481,12 +1481,7 @@ fn only_the_rows_that_did_not_land_are_sent_again() {
     assert_eq!(units.len(), 2, "both batches reached the destination");
     let (first, beside) = (units[0].0, units[1].0);
 
-    let refused = smeltr::io::Rejection {
-        doc: 0,
-        reason: "refused it".into(),
-        kind: smeltr::io::RejectionKind::Refused,
-        record: None,
-    };
+    let refused = smeltr::io::Rejection::of(&[], 0, "refused it");
     dest.fail_rows(first, vec![1], vec![refused], "the connection was reset");
     dest.complete(beside);
     let units = units_within(3);

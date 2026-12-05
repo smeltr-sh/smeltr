@@ -103,7 +103,7 @@ fn classify(body: &[u8], count: usize, action: BulkAction) -> Result<(Outcome, u
             // twice: the outcome the action exists to produce. Under `Index` nothing smeltr sent can conflict, so a 409
             // means something else is versioning the document.
             (409, Some("version_conflict_engine_exception")) if action == BulkAction::Create => {}
-            (429, _) | (503, _) => out.retryable.push(i),
+            (429 | 500..=599, _) => out.retryable.push(i),
             (_, Some(t))
                 if t == "es_rejected_execution_exception"
                     || t == "circuit_breaking_exception"
@@ -353,10 +353,7 @@ impl Protocol for Elastic {
                 throttled: true,
                 ..Outcome::default()
             }),
-            _ => Err(IoError::transient(format!(
-                "elasticsearch bulk returned {}",
-                response.describe()
-            ))),
+            _ => Err(response.failure("the cluster")),
         }
     }
 }

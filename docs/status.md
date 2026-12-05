@@ -74,7 +74,7 @@ document's systems.
 
 | area | status |
 |---|---|
-| Delivery: routes, exception answers, `Unmatched`/`Unprocessable`/`Refused` (Runtime stages) | built |
+| Delivery: routes, exception answers, `Unmatched`/`Unprocessable`/`Refused` (Runtime stages) | built. Not built: a refused credential at a destination writing files or tables, and a failed SASL sign-in at a Kafka destination, stall the destination rather than refusing its records |
 | Only transform touches a record (Runtime stages) | not built. A reader reads each record's offset and size. Egress sends record by record on its own thread. Avro and CSV with `otherKeys: each` write each key's column at the destination. Every other destination takes each payload as transform wrote it and only frames it |
 | Reader/transform split, `Lane`s (Runtime stages) | built |
 | Egress: one thread per destination behind a queue sized to the worker's memory (Runtime stages) | built |

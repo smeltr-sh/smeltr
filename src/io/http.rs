@@ -142,6 +142,16 @@ impl Response {
         let start: String = String::from_utf8_lossy(&self.body).chars().take(400).collect();
         format!("HTTP {}: {start}", self.status)
     }
+
+    /// The error for an answer a protocol reads nothing more from, `who` naming the service that gave it.
+    pub(crate) fn failure(&self, who: &str) -> IoError {
+        let said = if matches!(self.status, 401 | 403) {
+            "refused this destination's credentials:"
+        } else {
+            "answered"
+        };
+        IoError::of_status(self.status, format!("{who} {said} {}", self.describe()))
+    }
 }
 
 /// Writes `s` as a JSON string. A value that can come from a pipeline expression (`__destination.topic`) is escaped as
@@ -448,6 +458,23 @@ struct Round {
 }
 
 impl Round {
+    /// Ends a request that failed with `e`, naming `service` here, so no transport has to know the service's name and no
+    /// error carries a URL's credentials. A rejection refuses every item `group` holds, since the service answers alike
+    /// however often they are sent, and leaves it empty; any other error fails the request, with `group` holding what is
+    /// sent again.
+    fn failed<I>(&mut self, service: &str, group: &mut Group<I>, mut e: IoError) -> Result<(), IoError> {
+        e.message = format!("{service}: {}", e.message);
+        if !e.is_rejection() {
+            return Err(e);
+        }
+        // `group` holds items, not rows: egress holds the rows, so refusing the items is all that is done here.
+        for doc in group.sent_index.drain(..) {
+            self.rejections.push(Rejection::of(&[], doc, e.message.clone()));
+        }
+        group.pending.clear();
+        Ok(())
+    }
+
     fn new(stall_after: Duration, subject: Arc<str>, said: Arc<Said>) -> Round {
         Round {
             stall_after,
@@ -512,36 +539,22 @@ fn deliver<P: Protocol, T: Transport>(
             )));
         }
 
-        // Named for the service here, so no transport has to know it, and no error carries a URL's credentials.
-        let named = |mut e: IoError| {
-            e.message = format!("{}: {}", protocol.name(), e.message);
-            e
-        };
-        let response = match transport.post(&group.route, &protocol.body(&group.pending), budget) {
-            Ok(response) => response,
+        let answered = (transport.post(&group.route, &protocol.body(&group.pending), budget))
+            .and_then(|response| Ok((protocol.read(&response, &group.pending)?, response)));
+        let (mut outcome, response) = match answered {
+            Ok(answered) => answered,
             Err(e) if e.is_oversized() => {
                 if let Some(halves) = in_halves(protocol, transport, group, round) {
                     return halves;
                 }
                 // One document whose answer alone is past the bound: refused, since asking again reads the same answer.
                 tracing::debug!(name: "answer_too_large", target: "destinations", subject = %round.subject, service = protocol.name(), limit_mib = MAX_ANSWER_BYTES >> 20, "the answer to one document was larger than the worker holds, so the worker rejects the document and the destination's Refused answer decides what happens to it");
-                round.rejections.push(Rejection {
-                    doc: group.sent_index[0],
-                    reason: format!(
-                        "{}: the answer to one document was larger than {} MiB",
-                        protocol.name(),
-                        MAX_ANSWER_BYTES >> 20
-                    ),
-                    kind: crate::io::RejectionKind::Refused,
-                    record: None,
-                });
-                group.pending.clear();
-                group.sent_index.clear();
-                return Ok(());
+                let mib = MAX_ANSWER_BYTES >> 20;
+                let why = format!("the answer to one document was larger than {mib} MiB");
+                return round.failed(protocol.name(), group, IoError::rejected(why));
             }
-            Err(e) => return Err(named(e)),
+            Err(e) => return round.failed(protocol.name(), group, e),
         };
-        let mut outcome = protocol.read(&response, &group.pending)?;
         if let Some(why) = outcome.split.take() {
             if let Some(halves) = in_halves(protocol, transport, group, round) {
                 return halves;
@@ -549,21 +562,18 @@ fn deliver<P: Protocol, T: Transport>(
             outcome.permanent.push((0, why));
         }
         if outcome.permanent.len() + outcome.retryable.len() < group.pending.len() {
-            round.throttled |= protocol
-                .confirm(&response, transport, deadline, &mut round.waited)
-                .map_err(named)?;
+            match protocol.confirm(&response, transport, deadline, &mut round.waited) {
+                Ok(throttled) => round.throttled |= throttled,
+                Err(e) => return round.failed(protocol.name(), group, e),
+            }
         }
 
         // A row the service refused is not a failed request: it would fail identically forever, and failing the
         // request would leave the whole batch uncommitted behind it. It comes back as a rejection, for the
         // destination's answer to `Refused` to decide.
         for (i, why) in &outcome.permanent {
-            round.rejections.push(Rejection {
-                doc: group.sent_index[*i],
-                reason: format!("{} refused it: {why}", protocol.name()),
-                kind: crate::io::RejectionKind::Refused,
-                record: None,
-            });
+            let reason = format!("{} refused it: {why}", protocol.name());
+            round.rejections.push(Rejection::of(&[], group.sent_index[*i], reason));
         }
         if outcome.retryable.is_empty() {
             group.pending.clear();

@@ -283,11 +283,11 @@ fn a_failed_request_names_the_rows_it_did_not_land() {
     // [a,b,c,d] refused whole, so split.
     for (statuses, undelivered, refused) in [
         // [a,b] lands; [c,d] stalls.
-        (&[400, 200, 404][..], vec![2, 3], vec![]),
+        (&[400, 200, 501][..], vec![2, 3], vec![]),
         // [a,b] stalls; [c,d] is never sent.
-        (&[400, 404][..], vec![0, 1, 2, 3], vec![]),
+        (&[400, 501][..], vec![0, 1, 2, 3], vec![]),
         // [a,b] lands; [c,d] refused, so split; [c] refused alone; [d] stalls.
-        (&[400, 200, 400, 400, 404][..], vec![3], vec![2]),
+        (&[400, 200, 400, 400, 501][..], vec![3], vec![2]),
     ] {
         let c = config("http://unused", RequestBody::Lines);
         let (sender, sent) = scripted(statuses);
@@ -303,7 +303,7 @@ fn a_failed_request_names_the_rows_it_did_not_land() {
             crate::harness::fake::answered(&d, 1).expect("a failed request is its batch's answer, not the pool's");
         assert_eq!(done.len(), 1, "{statuses:?}");
         let failed = done[0].undelivered.as_ref().expect("the batch did not land whole");
-        assert!(failed.error.message.contains("HTTP 404"), "{}", failed.error.message);
+        assert!(failed.error.message.contains("HTTP 501"), "{}", failed.error.message);
         let mut rows = failed.rows.clone();
         rows.sort_unstable();
         assert_eq!(rows, undelivered, "{statuses:?}");
@@ -372,17 +372,24 @@ fn an_oversized_answer_is_split_to_the_document_it_answers() {
 }
 
 #[test]
-fn a_refused_credential_or_an_unknown_answer_stalls_naming_the_status() {
-    for (status, says) in [
-        (401, "credentials"),
-        (403, "credentials"),
-        (404, "HTTP 404"),
-        (501, "HTTP 501"),
-    ] {
-        let (mut d, _) = destination(&config("http://unused", RequestBody::Lines), &[status]);
-        let err = deliver(&mut d, vec![row(b"{}")]).unwrap_err();
-        assert!(err.message.contains(says), "{status}: {}", err.message);
+fn a_refused_credential_or_any_4xx_refuses_every_row_naming_the_status() {
+    for status in [401, 403, 404, 405, 415] {
+        let (mut d, sent) = destination(&config("http://unused", RequestBody::Lines), &[status]);
+        let refused = deliver(&mut d, vec![row(b"{\"n\":0}"), row(b"{\"n\":1}")]).unwrap();
+        let docs: Vec<usize> = refused.iter().map(|r| r.doc).collect();
+        assert_eq!(docs, [0, 1], "{status} refuses every row of the request");
+        for r in &refused {
+            assert!(r.reason.contains(&format!("HTTP {status}")), "{status}: {}", r.reason);
+        }
+        assert_eq!(bodies(&sent).len(), 1, "{status} is not sent again, nor split");
     }
+}
+
+#[test]
+fn an_unknown_5xx_stalls_naming_the_status() {
+    let (mut d, _) = destination(&config("http://unused", RequestBody::Lines), &[501]);
+    let err = deliver(&mut d, vec![row(b"{}")]).unwrap_err();
+    assert!(err.message.contains("HTTP 501"), "{}", err.message);
 }
 
 // --- the wire ------------------------------------------------------------

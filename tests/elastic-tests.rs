@@ -116,6 +116,21 @@ fn a_busy_cluster_is_retryable_and_a_bad_document_is_not() {
     assert_eq!(out.permanent[0].0, 1);
 }
 
+/// A document the cluster failed on with a 5xx is sent again, as the failure clears on its own; only the cluster's own
+/// refusal of the document refuses it.
+#[test]
+fn a_document_the_cluster_failed_on_is_sent_again() {
+    let body = br#"{"errors":true,"items":[
+        {"create":{"status":500,"error":{"type":"illegal_state_exception","reason":"failed"}}},
+        {"create":{"status":502,"error":{"type":"node_disconnected_exception","reason":"gone"}}},
+        {"create":{"status":404,"error":{"type":"index_not_found_exception","reason":"no such index"}}}
+    ]}"#;
+    let out = classify_response(body, 3, BulkAction::Create).unwrap();
+    assert_eq!(out.retryable, vec![0, 1]);
+    assert_eq!(out.permanent.len(), 1);
+    assert!(out.permanent[0].1.contains("index_not_found_exception"));
+}
+
 /// A version conflict under `Create` is the at-least-once re-send arriving
 /// twice -- which is the whole outcome that action exists to produce.
 /// Counting it as an error would turn it into a stall.
@@ -163,11 +178,11 @@ fn a_busy_cluster_sends_every_document_again() {
 /// Every document has to be accounted for. A response that answers fewer
 /// than it was asked about is a failure rather than a partial success --
 /// assuming the rest were fine is exactly the silent loss this is for.
-/// A status that says the cluster is down or refusing the credential answers no document, so the whole request
-/// fails and is sent again; the error says why. Each body
+/// A cluster that refuses the credential refuses the whole request, as it will until someone changes the credential;
+/// one that is down fails it, to be sent again. The error says why. Each body
 /// is what Elasticsearch 8.15 sent for that status, or its shape.
 #[test]
-fn a_down_or_unauthorized_cluster_fails_the_whole_request_and_quotes_the_answer() {
+fn an_unauthorized_cluster_refuses_the_whole_request_a_down_one_fails_it_and_each_quotes_the_answer() {
     let answers: &[(u16, &str)] = &[
         (
             401,
@@ -187,9 +202,10 @@ fn a_down_or_unauthorized_cluster_fails_the_whole_request_and_quotes_the_answer(
             body: body.as_bytes().to_vec(),
         };
         let e = Elastic::new("logs").read(&answer, &[doc("logs", "{}")]).unwrap_err();
-        assert!(
-            !e.is_rejection(),
-            "{status} answers no document, so it refuses none: {e}"
+        assert_eq!(
+            e.is_rejection(),
+            status < 500,
+            "{status}: a refused credential refuses the request, a cluster that is down fails it: {e}"
         );
         let quoted: String = body.chars().take(40).collect();
         assert!(
