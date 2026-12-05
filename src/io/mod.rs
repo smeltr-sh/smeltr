@@ -125,28 +125,31 @@ pub fn build_source(
 }
 
 /// Where a destination takes the memory a sender it spawns holds, from its egress queue's memory account: see
-/// [`Destination::lend`].
-pub trait Lender: Send + Sync {
+/// [`Destination::account`].
+pub trait QueueAccount: Send + Sync {
     /// Take what one more sender holds, past those the destination started with. Held for as long as the destination
     /// lives.
     fn take_sender(&self) -> bool;
+
+    /// The most the queue's delivery units may hold now: its share of its memory bank, less what its senders hold.
+    fn share(&self) -> usize;
 }
 
 /// What sending a delivery unit's rows holds beside the rows themselves until they are acknowledged, measured from the
 /// rows: see [`Destination::sending_cost`].
 pub type SendingCost = std::sync::Arc<dyn Fn(&[OwnedRecord]) -> usize + Send + Sync>;
 
-/// Opens `destination` as a live destination, whose egress queue holds at most `queue_budget`, the bound a Kafka
-/// producer's own queue takes. `records` is what it writes, route by route, which only a Parquet
-/// destination needs (`CompiledTopology::records`). Every kind is compiled into every build, so any binary can run any
-/// bundle.
+/// Opens `destination` as a live destination, whose egress queue's memory account holds at most `queue_most`
+/// (`MemoryAccount::largest`), the bound a Kafka producer's own queue takes. `records` is what it writes, route by
+/// route, which only a Parquet destination needs (`CompiledTopology::records`). Every kind is compiled into every
+/// build, so any binary can run any bundle.
 ///
 /// `metrics` reaches a transport that reports on itself: librdkafka's statistics arrive on its own thread, and an HTTP
 /// destination's senders each run on one, not on the egress thread that owns this client. What an Elasticsearch or
 /// Prometheus store says it did not write is in its answer, which only the protocol reads.
 pub fn build_destination(
     destination: &crate::io::settings::DestinationConfig,
-    queue_budget: usize,
+    queue_most: usize,
     metrics: crate::metrics::MetricsHandle,
     secrets: &crate::io::secrets::HeldSecrets,
     records: Option<&crate::io::settings::Records>,
@@ -155,11 +158,7 @@ pub fn build_destination(
     let d = destination;
     match &d.kind {
         DestinationKind::Kafka(_) => Ok(Box::new(kafka::KafkaDestination::new(
-            d,
-            queue_budget,
-            metrics,
-            secrets,
-            records,
+            d, queue_most, metrics, secrets, records,
         )?)),
         DestinationKind::Elasticsearch(c) => elastic::open(c, d, metrics, secrets),
         DestinationKind::SplunkHec(c) => splunk::open(c, d, metrics, secrets),
@@ -1417,10 +1416,12 @@ pub trait Destination: Send + Sync {
     /// committed.
     fn poll_completions(&self) -> Result<Vec<BatchCompletion>, IoError>;
 
-    /// Where a destination takes what a sender it spawns past those it started with holds. Given once, before the
-    /// first delivery unit is sent, and only when its queue borrows from a memory bank. One that spawns none ignores
-    /// it.
-    fn lend(&self, _lender: std::sync::Arc<dyn Lender>) {}
+    /// Gives the destination its egress queue's account, once, before the first delivery unit is sent. A sender the
+    /// destination spawns past those it started with takes its memory from the account, and the account says what share
+    /// of memory the destination may hold. A destination that needs neither ignores the account. It is given weakly,
+    /// since the queue owns the destination: an account the destination held whole would keep the queue, and so the
+    /// destination, alive. Once the queue is dropped, the destination finds the account gone.
+    fn account(&self, _account: std::sync::Weak<dyn QueueAccount>) {}
 
     /// What sending a delivery unit's rows holds beside them, such as the copies Kafka's client keeps until they are
     /// acknowledged, or the open files a file destination encodes them into. Its egress queue takes it with the rows, in

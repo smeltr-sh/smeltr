@@ -181,6 +181,10 @@
             "prs": [1146]
           },
           {
+            "text": "Object, SFTP, Delta and Iceberg destinations write larger files, up to `maxObjectBytes`, on a worker with more memory. Each commits when its records and open files come within 40 MiB of its part of the shared memory for destinations, or when `fileIntervalSecs` has passed. Before, each committed once its records held its `bufferBytes` less 20 MiB, 236 MiB by default.",
+            "prs": [1260]
+          },
+          {
             "text": "Receivers accept requests of up to 64 MiB by default. Before, the default was 10 MiB. `maxRequestBytes` now has no upper limit. Before, it was at most 64 MiB. A request over 64 MiB borrows from the shared memory for sources, and one the shared memory can never hold is refused with 413. At the default, a receiver now keeps room for a 64 MiB request, up from 10 MiB. A syslog or S2S receiver keeps twice that, 128 MiB, up from 20 MiB. The increase comes off the memory the worker shares among everything else.",
             "prs": [1213]
           }

@@ -112,7 +112,7 @@ struct PoolState<S: Sender> {
     unspawned: usize,
     /// What the pool asks before it makes a sender past those spawned at the start. A refusal leaves that sender
     /// unspawned, and a batch waits for a spawned sender to come free. `None` spawns freely.
-    lend: Option<std::sync::Arc<dyn crate::io::Lender>>,
+    account: Option<std::sync::Weak<dyn crate::io::QueueAccount>>,
     /// Senders spawned at the start, which nothing is asked for.
     started: usize,
     /// Requests submitted and not yet answered, waiting for a sender or with one.
@@ -156,7 +156,7 @@ impl<S: Sender> Pool<S> {
             handles: Vec::new(),
             make: Box::new(make),
             unspawned: most,
-            lend: None,
+            account: None,
             started: 0,
             outstanding: 0,
             batches: HashMap::new(),
@@ -172,9 +172,9 @@ impl<S: Sender> Pool<S> {
         }
     }
 
-    /// Ask `lend` before each sender spawned past those spawned at the start.
-    pub fn lend_senders(&self, lend: std::sync::Arc<dyn crate::io::Lender>) {
-        self.state.lock().lend = Some(lend);
+    /// Ask `account` whether it has room before each sender spawned past those spawned at the start.
+    pub fn take_senders_from(&self, account: std::sync::Weak<dyn crate::io::QueueAccount>) {
+        self.state.lock().account = Some(account);
     }
 
     /// Senders given a thread so far.
@@ -223,11 +223,10 @@ impl<S: Sender> Pool<S> {
 
 impl<S: Sender> PoolState<S> {
     /// Make one more sender and give it its thread, taking from `jobs`, if the pool has room for one and, past those
-    /// spawned at the start, `lend` allows it.
+    /// spawned at the start, `account` allows it.
     fn spawn_one(&mut self, jobs: &Arc<Jobs<S::Job>>) {
-        if self.unspawned == 0
-            || (self.handles.len() >= self.started && self.lend.as_ref().is_some_and(|lend| !lend.take_sender()))
-        {
+        let refused = |a: &std::sync::Weak<dyn crate::io::QueueAccount>| !a.upgrade().is_some_and(|q| q.take_sender());
+        if self.unspawned == 0 || (self.handles.len() >= self.started && self.account.as_ref().is_some_and(refused)) {
             return;
         }
         if let Some(done_tx) = self.done_tx.clone() {

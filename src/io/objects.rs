@@ -247,7 +247,6 @@ pub fn destination(
         commit_interval: config.file_interval,
         max_file_bytes: config.max_object_bytes,
         take_bytes: crate::io::files::TAKE_BYTES,
-        buffer_bytes: crate::io::settings::FILE_BUFFER_BYTES,
         stall_after: d.stall_after,
         attributes: attributes(
             content_type(&config.format, config.compression),

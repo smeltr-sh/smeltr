@@ -109,8 +109,8 @@ pub(crate) struct Deployment {
     /// That this deployment's memory ceilings add up to more than the worker's limit, logged again while it runs
     /// ([`Deployment::relog_memory_warning`]). `None` when they fit.
     memory_warning: Option<memory::Overcommit>,
-    /// The banks sized to the worker's memory, the destination queues' and the sources', and where what they have
-    /// lent is reported ([`Deployment::note_banks`]).
+    /// The banks sized to the worker's memory, the destination queues' and the sources', and where what their accounts
+    /// have borrowed is reported ([`Deployment::note_banks`]).
     banks: (Arc<MemoryBank>, Arc<MemoryBank>),
     registry: Arc<Metrics>,
 }
@@ -140,16 +140,16 @@ impl Deployment {
         }
     }
 
-    /// Reports what each bank has lent and what the process's allocations hold, for the runtime's report loop to call
-    /// each pass. A bank lent to its capacity is what limits the pace, not a destination or a sender.
+    /// Reports what each bank's accounts borrowed and the process's allocations, for the runtime's report loop to call
+    /// each pass. A bank whose accounts have borrowed all of it limits the pace, not a destination or a sender.
     pub(crate) fn note_banks(&self) {
         let ((destinations, sources), registry) = (&self.banks, &self.registry);
         registry_gauge(
             registry,
             "smeltr_destination_shared_memory_bytes",
-            destinations.lent() as f64,
+            destinations.borrowed() as f64,
         );
-        registry_gauge(registry, "smeltr_source_shared_memory_bytes", sources.lent() as f64);
+        registry_gauge(registry, "smeltr_source_shared_memory_bytes", sources.borrowed() as f64);
         let allocated = crate::core::buffer::allocated_bytes();
         registry_gauge(registry, "smeltr_memory_allocated_bytes", allocated as f64);
     }
@@ -309,7 +309,7 @@ pub(crate) fn lane_depth(threads: usize, lanes: usize) -> usize {
     1 + threads / lanes.max(1)
 }
 
-/// Bytes a reader may have outstanding for the acknowledgment round trip: one egress queue's `queue_budget`, so every
+/// Bytes a reader may have outstanding for the acknowledgment round trip: the most one egress queue may hold, so every
 /// queue binds before the reader does. The queues are the designed backpressure, each on its own. A destination that
 /// acknowledges only when it has buffered enough, or its interval ends, needs its whole queue outstanding to fill it.
 /// Bytes, not batches: a source's batches are as small as what arrives within one poll, and such a destination holds
@@ -317,14 +317,10 @@ pub(crate) fn lane_depth(threads: usize, lanes: usize) -> usize {
 ///
 /// A source whose routes deliver nowhere has no flow to size for: its depth is 0, and the reader's batch floor
 /// (`runtime::MAX_IN_FLIGHT`) alone binds.
-pub(crate) fn reader_depth(
-    topology: &crate::topology::CompiledTopology,
-    source: SourceId,
-    queue_budget: usize,
-) -> usize {
+pub(crate) fn reader_depth(topology: &crate::topology::CompiledTopology, source: SourceId, queue_most: usize) -> usize {
     match topology.delivery_destinations_from(source).is_empty() {
         true => 0,
-        false => queue_budget,
+        false => queue_most,
     }
 }
 
@@ -461,14 +457,14 @@ pub(crate) fn deploy(
     // is never connected.
     let mut egress = Vec::new();
     let wanted = delivered(system, &topology);
-    // The destinations share a bank, which holds their reserves and lends the rest (`memory::fit`).
+    // The destinations share a bank, which holds their reserves and lets them borrow the rest (`memory::fit`).
     // Each delivered destination reserves one batch.
     let egress_reserves = (system.topology.destinations.iter())
         .filter(|d| wanted.contains(&d.id))
         .count()
         * fit.batch_bytes;
     let egress_bank = MemoryBank::new(egress_reserves.saturating_add(fit.egress));
-    // The sources share a bank of their own, which holds their reserves and lends the rest.
+    // The sources share a bank of their own, which holds their reserves and lets them borrow the rest.
     let reserves: usize = system
         .topology
         .sources
@@ -483,20 +479,24 @@ pub(crate) fn deploy(
             .saturating_add(fit.sources),
     );
     captures.charge_to(&source_bank, memory::CAPTURE_RESERVE);
-    // A destination may borrow up to the whole egress bank above its reserve, so the bank is the most its queue may hold
-    // and what a reader may have outstanding toward it; its pacing holds it to what its throughput asks.
-    let queue_budget = fit.batch_bytes.max(fit.egress);
     let batch_bytes = fit.batch_bytes;
-    for d in system.topology.destinations.iter().filter(|d| wanted.contains(&d.id)) {
+    // Every account is open before any is asked the most it may hold, since each reserve is taken out of what the
+    // others may borrow.
+    let accounts: Vec<_> = (system.topology.destinations.iter())
+        .filter(|d| wanted.contains(&d.id))
+        .map(|d| (d, egress_bank.open(fit.batch_bytes)))
+        .collect();
+    // A queue may borrow the whole bank above its reserve, so that is what a reader may have outstanding toward it;
+    // its pacing holds it to what its throughput asks.
+    let queue_most = accounts.first().map_or(0, |(_, account)| account.largest());
+    for (d, account) in accounts {
         let handle = MetricsHandle::new(registry.clone(), format!("egress-{}", d.id));
         // A paced Kafka producer is sized at build for the most its queue may hold, since librdkafka fixes its
         // queue's bound then; the egress queue holds it to the target from the first send.
-        let client =
-            crate::io::build_destination(d, queue_budget, handle.clone(), secrets, topology.records.get(&d.id))
-                .map_err(|e| format!("destination {:?} could not be built: {e}", d.name))?;
-        let account = egress_bank.open(fit.batch_bytes);
+        let client = crate::io::build_destination(d, queue_most, handle.clone(), secrets, topology.records.get(&d.id))
+            .map_err(|e| format!("destination {:?} could not be built: {e}", d.name))?;
         // Each sender a destination spawns past those it starts with takes its own share of its queue's account.
-        let stage = Egress::start(d.id, &d.name, client, d.stall_after, queue_budget, account, handle)
+        let stage = Egress::start(d.id, &d.name, client, d.stall_after, queue_most, account, handle)
             .with_pool(ready.clone())
             .with_captures(captures.clone())
             .with_refusals(refusals.clone())
@@ -572,7 +572,7 @@ pub(crate) fn deploy(
             Depth {
                 lane: depth,
                 batch_bytes,
-                ack: reader_depth(&topology, source_cfg.id, queue_budget),
+                ack: reader_depth(&topology, source_cfg.id, queue_most),
             },
             secrets,
         ) {

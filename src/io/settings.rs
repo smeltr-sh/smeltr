@@ -303,10 +303,6 @@ pub enum StopPosition {
     Timestamp(i64),
 }
 
-/// What a destination that writes files holds before it forces a commit, unless its compression needs more
-/// (`io::files::CodecBytes::buffer`). Its files are finished early when it fills, so it bounds them too.
-pub(crate) const FILE_BUFFER_BYTES: usize = 256 * 1024 * 1024;
-
 /// What a Kafka source's client may hold outside a deployment, as a cold capture reads it: librdkafka's own default.
 pub const DEFAULT_FETCH_BYTES: usize = 64 * 1024 * 1024;
 

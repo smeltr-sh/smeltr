@@ -3,7 +3,7 @@
 
 use crate::harness::{wait_for, wait_until};
 use smeltr::io::pipelined::{Delivered, Pool, Sender};
-use smeltr::io::{BatchCompletion, IoError, Lender, Rejection, Undelivered};
+use smeltr::io::{BatchCompletion, IoError, QueueAccount, Rejection, Undelivered};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -299,33 +299,38 @@ fn a_sender_that_has_answered_is_not_counted_busy() {
     assert_eq!(pool.poll().unwrap().len(), 4, "every answer is still reported");
 }
 
-/// Lends this many senders, and nothing else.
+/// Gives this many senders, and a share of nothing.
 struct Senders(AtomicUsize);
 
-impl Lender for Senders {
+impl QueueAccount for Senders {
     fn take_sender(&self) -> bool {
         self.0
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
             .is_ok()
     }
+
+    fn share(&self) -> usize {
+        0
+    }
 }
 
-/// A sender past the start is spawned only when it is lent its memory; refused, a batch waits for a spawned sender
-/// to come free.
+/// A sender past the start is spawned only when the queue's account has room for it. If the account refuses, a batch
+/// waits until a sender already spawned is free.
 #[test]
-fn a_sender_past_the_start_waits_to_be_lent_its_memory() {
+fn a_sender_past_the_start_waits_for_room_in_the_queues_account() {
     let gate = Arc::new(AtomicBool::new(false));
     let pool = Pool::new((0..8).map(|_| Blocked(gate.clone())).collect(), 2);
-    pool.lend_senders(Arc::new(Senders(AtomicUsize::new(1))));
+    let senders: Arc<dyn smeltr::io::QueueAccount> = Arc::new(Senders(AtomicUsize::new(1)));
+    pool.take_senders_from(Arc::downgrade(&senders));
     for b in 0..3u64 {
         pool.submit(b, vec![()]);
     }
-    assert_eq!(pool.spawned(), 3, "the two it started with, and the one lent");
+    assert_eq!(pool.spawned(), 3, "the two it started with, and the one given");
     pool.submit(3, vec![()]);
     assert_eq!(
         pool.spawned(),
         3,
-        "no sender was lent, so the fourth waits for one to come free"
+        "no sender was given, so the fourth waits for one to come free"
     );
     std::thread::sleep(SUBMIT_RETURNS);
     assert!(

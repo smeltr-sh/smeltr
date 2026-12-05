@@ -233,12 +233,14 @@ with room for its own sending.
 `memory_bank` states the bank's rules. Pacing keeps each queue to its share of
 its bank, so a busy destination takes what idle ones leave. A delivery
 unit too large for its account goes in parts that fit; a record too large alone
-meets the `Unprocessable` answer. A file destination's open files hold their
-encoded records and their codecs' state within its buffer. While they fill it,
+meets the `Unprocessable` answer. A file destination is not paced: it commits
+its files when what it holds reaches its share less `COMMIT_ROOM`, and never
+under half its share. Its open files hold their encoded records and their
+codecs' state in half its share, the half its account charges for them, and that
+room is always at least twice what one file's codecs hold. While they fill it,
 the open file holding the most bytes uploads what it has encoded so far, and
 with nothing to upload it is closed early. So many partitions behind a codec
-with a large state are written as more, smaller files. A file destination's
-queue budget is always at least twice what one file's codecs hold.
+with a large state are written as more, smaller files.
 
 Transform has one budget of its own, checked on allocation: the memory it
 takes to turn one batch into another, which no queue cap can see. The logs

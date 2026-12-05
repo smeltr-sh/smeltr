@@ -458,7 +458,7 @@ impl Captures {
     }
 
     /// Charges the rows of every session admitted from now on to `bank`, on an account that keeps `reserve`: captures
-    /// hold their reserve, then what the bank lends while it has room, and a capture ends when there is none. A
+    /// hold their reserve, then what they borrow while the bank has room, and a capture ends when there is none. A
     /// session admitted before keeps the memory it was admitted with (none, if the captures were never charged).
     pub fn charge_to(&self, bank: &Arc<MemoryBank>, reserve: usize) {
         *self.memory.lock() = Some(bank.open(reserve));
@@ -1106,8 +1106,8 @@ pub(crate) mod tests {
         assert_eq!(report.finished, Some(CaptureEnd::Bytes));
     }
 
-    /// A capture holds what the worker's memory lends it. A row past what the memory has room for ends it as its byte
-    /// limit would, and what it held is given back once it is gone.
+    /// A capture holds what it borrows from the worker's memory. A row past what the memory has room for ends it as its
+    /// byte limit would, and what it held is given back once it is gone.
     #[test]
     fn a_session_stops_where_the_workers_memory_has_no_room() {
         let one = captured(&["12345"], Some(Vec::new()));
@@ -1116,13 +1116,13 @@ pub(crate) mod tests {
         captures.charge_to(&bank, 0);
         let s1 = captures.admit(&[invitation("s1", 1000, 1_000_000, 60)]).remove(0);
         offer(&captures, &s1, &records(0, &["12345", "67890"]), &["12345", "67890"]);
-        assert_eq!(bank.lent(), 2 * one.size(), "the session holds what it took");
+        assert_eq!(bank.borrowed(), 2 * one.size(), "the session holds what it took");
 
         let reports = captures.finished("w1");
         assert_eq!(rows(&reports[0].batches), 1, "the second had no room");
         assert_eq!(reports[0].finished, Some(CaptureEnd::Bytes));
         captures.sent("s1");
-        assert_eq!(bank.lent(), 0, "a session gone holds nothing");
+        assert_eq!(bank.borrowed(), 0, "a session gone holds nothing");
     }
 
     /// A session takes room for each row twice: for the row, and for the copy of it a report makes. So a capture
@@ -1135,12 +1135,12 @@ pub(crate) mod tests {
         captures.charge_to(&bank, 0);
         let s1 = captures.admit(&[invitation("s1", 1000, 1_000_000, 60)]).remove(0);
         offer(&captures, &s1, &records(0, &["12345", "67890"]), &["12345", "67890"]);
-        assert_eq!(bank.lent(), 2 * one.size(), "the row and room for its copy");
+        assert_eq!(bank.borrowed(), 2 * one.size(), "the row and room for its copy");
 
         let report = captures.finished("w1").remove(0);
         assert_eq!(rows(&report.batches), 1, "the second had no room");
         assert_eq!(report.finished, Some(CaptureEnd::Bytes));
-        assert_eq!(bank.lent(), 2 * one.size(), "the copy took no more");
+        assert_eq!(bank.borrowed(), 2 * one.size(), "the copy took no more");
     }
 
     /// Within its reserve a capture takes rows whatever else the bank is doing: it does not end while a source's
