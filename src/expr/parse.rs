@@ -982,10 +982,7 @@ impl<'s> Parser<'s> {
             ));
         }
         let open = self.expect_punct(Punct::LBrace, "`{` to open the `switch` body")?;
-        let depth = self.depth;
-        let cases = self.switch_cases();
-        self.depth = depth;
-        let cases = cases?;
+        let cases = self.switch_cases()?;
         self.shape.blocks.push((open.start, self.last_span().start));
         // Labels still waiting at the end fall through to nothing, as a row no case takes does.
         if cases.is_empty() {
@@ -1060,7 +1057,7 @@ impl<'s> Parser<'s> {
     fn switch_cases(&mut self) -> Result<Vec<Case>, ParseError> {
         let mut cases: Vec<Case> = Vec::new();
         // The first run's link and the test inside it.
-        self.depth += 2;
+        let mut levels = 2;
         // Labels with no statements of their own, waiting for the case they share.
         let mut pending: Vec<Expr> = Vec::new();
         let mut seen_default = false;
@@ -1081,7 +1078,7 @@ impl<'s> Parser<'s> {
             }
             let label = if self.at_case_label() {
                 self.advance(); // `case`
-                Some(self.expr_bp(0)?)
+                Some(self.deeper_by(levels, |p| p.expr_bp(0))?)
             } else if self.at_default_label() {
                 self.advance(); // `default`
                 seen_default = true;
@@ -1095,7 +1092,7 @@ impl<'s> Parser<'s> {
             let colon = self.expect_punct(Punct::Colon, "`:` after the case label")?;
             // A label ends like a statement does, without a `;`.
             self.shape.statements.push((colon.end, false));
-            let (body, breaks) = self.case_body()?;
+            let (body, breaks) = self.deeper_by(levels, Self::case_body)?;
             if !body.is_empty() && !breaks && !ends_the_row(&body) {
                 running_on = Some(Span::new(label_span.start as usize, colon.start as usize));
             }
@@ -1119,12 +1116,7 @@ impl<'s> Parser<'s> {
                     });
                 }
             }
-            if breaks {
-                if self.depth >= MAX_DEPTH {
-                    return Err(self.too_deep());
-                }
-                self.depth += 1;
-            }
+            levels += u32::from(breaks);
         }
         Ok(cases)
     }
