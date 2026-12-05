@@ -97,15 +97,82 @@ fn a_framed_payload_is_its_id_and_its_value() {
     assert!(unframe(b"\0\0\0").unwrap_err().contains("3 bytes"));
 }
 
+/// The text of the decimal whose unscaled value is `unscaled` (two's complement, big-endian) over ten to the `scale`,
+/// with up to `precision` digits.
+fn text(unscaled: &[u8], precision: usize, scale: usize) -> Result<String, String> {
+    decimal(num_bigint::BigInt::from_signed_bytes_be(unscaled), precision, scale)
+}
+
 #[test]
 fn a_decimal_reads_exactly() {
-    assert_eq!(decimal(&[0x01, 0x00], 2), "2.56");
-    assert_eq!(decimal(&[0xff], 0), "-1");
-    assert_eq!(decimal(&[0xff], 3), "-0.001");
-    assert_eq!(decimal(&[], 0), "0");
-    assert_eq!(decimal(&[0x00], 2), "0.00");
+    assert_eq!(text(&[0x01, 0x00], 3, 2).unwrap(), "2.56");
+    assert_eq!(text(&[0xff], 1, 0).unwrap(), "-1");
+    assert_eq!(text(&[0xff], 3, 3).unwrap(), "-0.001");
+    assert_eq!(text(&[], 1, 0).unwrap(), "0");
+    assert_eq!(text(&[0x00], 2, 2).unwrap(), "0.00");
     // 2^64, past any machine integer.
-    assert_eq!(decimal(&[0x01, 0, 0, 0, 0, 0, 0, 0, 0], 1), "1844674407370955161.6");
+    let two_to_the_64 = [0x01, 0, 0, 0, 0, 0, 0, 0, 0];
+    assert_eq!(text(&two_to_the_64, 20, 1).unwrap(), "1844674407370955161.6");
+}
+
+/// A decimal of more digits than its precision is refused as its digits, and one too long to spell is refused as its
+/// size without spelling it: a megabyte of it takes 0.7 s to spell in a release build.
+#[test]
+fn a_decimal_past_its_precision_is_refused() {
+    assert_eq!(text(&[0x30, 0x39], 4, 2).unwrap_err(), "123.45");
+    assert_eq!(text(&[0x30, 0x39], 5, 2).unwrap(), "123.45");
+    assert_eq!(text(&[0xcf, 0xc7], 4, 0).unwrap_err(), "-12345");
+    let long = vec![0x7f; 1 << 20];
+    assert_eq!(text(&long, MAX_PRECISION, 0).unwrap_err(), "a decimal of 8388607 bits");
+}
+
+#[test]
+fn a_decimal_schema_past_the_most_digits_is_refused() {
+    let of =
+        |precision: usize| format!(r#"{{"type":"bytes","logicalType":"decimal","precision":{precision},"scale":2}}"#);
+    assert!(Parsed::new(&of(MAX_PRECISION), &[]).is_ok());
+    let past = of(MAX_PRECISION + 1);
+    assert!(Parsed::new(&past, &[]).err().unwrap().contains("precision 1001"));
+    let record = format!(
+        r#"{{"type":"record","name":"R","fields":[{{"name":"p","type":["null",{{"type":"array","items":{{"type":"map","values":{past}}}}}]}}]}}"#
+    );
+    assert!(
+        Parsed::new(&record, &[]).err().unwrap().contains("precision 1001"),
+        "found at any depth"
+    );
+    let referenced = format!(r#"{{"type":"record","name":"x.A","fields":[{{"name":"p","type":{past}}}]}}"#);
+    let using = r#"{"type":"record","name":"R","fields":[{"name":"a","type":"x.A"}]}"#;
+    assert!(
+        Parsed::new(using, &[referenced])
+            .err()
+            .unwrap()
+            .contains("precision 1001"),
+        "and in what it references"
+    );
+}
+
+/// A decoded decimal past its precision is its field's failed value, and the row's other fields read.
+#[test]
+fn a_decimal_past_its_precision_fails_its_field() {
+    let fake = Fake::default();
+    let schema = r#"{"type":"record","name":"R","fields":[
+        {"name":"price","type":{"type":"bytes","logicalType":"decimal","precision":4,"scale":2}},
+        {"name":"id","type":"long"}]}"#;
+    let id = fake.hold("r-value", schema, serde_json::json!([]));
+    let (mut reader, meta) = reader(&fake.serve(), &[("price", DataType::Str), ("id", DataType::I64)]);
+    reader.ask(id).unwrap();
+    // By hand: a writer may hold a decimal to its precision. Two bytes of unscaled value, then 7.
+    let price = |unscaled: [u8; 2]| frame(id, &[&[0x04][..], &unscaled, &[0x0e]].concat());
+    let read = read(&reader, &meta, &[price([0x04, 0xd2]), price([0x30, 0x39])]);
+    assert!(read.unread.is_empty());
+    assert_eq!(read.failed, [(1, 0, "123.45".to_string())]);
+    assert_eq!(
+        rows(&meta, read),
+        [
+            serde_json::json!({"price": "12.34", "id": 7}),
+            serde_json::json!({"id": 7})
+        ]
+    );
 }
 
 #[test]

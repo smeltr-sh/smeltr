@@ -216,6 +216,9 @@ arrow-select = "60"
 # Iceberg's manifests and manifest lists. Its deflate codec, the one they are written with, is `miniz_oxide`, Rust
 # only; every other codec is a feature left off.
 apache-avro = { version = "0.22", default-features = false }
+# Spells an Avro decimal's digits: apache-avro's decimal is a num-bigint integer, whose spelling takes time that grows
+# slower than the square of its length.
+num-bigint = "0.4.8"
 # OTLP/HTTP's protobuf bodies, decoded into the few log messages `io::otlp` declares by hand.
 prost = { version = "0.14", default-features = false, features = ["derive", "std"] }
 lettre = { version = "0.11.24", default-features = false, features = ["smtp-transport", "tokio1", "tokio1-rustls", "rustls-no-provider", "rustls-native-certs", "builder"] }
