@@ -392,6 +392,10 @@
             "prs": [954]
           },
           {
+            "text": "Inside `try`, a parse function that fails on a record leaves each field it declares as it was, including a field that held a value before.",
+            "prs": [1191]
+          },
+          {
             "text": "On the Map, Escape in an open dialog closes only the dialog.",
             "prs": [1060]
           },

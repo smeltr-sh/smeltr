@@ -379,6 +379,10 @@ cases! {
         [r#"{"a": "x", "v": NaN}"#], Rows(&[(r#"{"k": "NaN"}"#, Some(r#"_raw.a is "x", which could not parse as i64 in a"#))]);
     a_typed_catch_binds_the_first_kind_it_names: r#"k: str = null; b: bool = false; try { Object.assign($, json(_raw)) } catch (e: KeyContradiction) { k = e.kind; b = test(e.message, /^_raw\.a contradicts/); }"#,
         [r#"{"a": 1, "a": 2, "v": NaN}"#], Rows(&[(r#"{"a": 2, "k": "KeyContradiction", "b": true}"#, Some("_raw held a number no f64 holds"))]);
+    a_failed_parse_writes_no_declared_field: r#"a: i64; try { Object.assign($, json(_raw)) } catch (e) { c = 1; }"#,
+        [r#"{"a": 5,"#], Rows(&[(r#"{"c": 1}"#, None)]);
+    a_failed_parse_leaves_a_declared_field_its_prior: r#"a: i64 = 0; try { Object.assign($, json(_raw)) } catch (e) { c = 1; }"#,
+        [r#"{"a": 5,"#, r#"{"a": 5}"#], Rows(&[(r#"{"a": 0, "c": 1}"#, None), (r#"{"a": 5}"#, None)]);
     a_caught_exception_is_not_written: r#"s: str; Object.assign($, json(_raw)) try { n: i64 = parseInt(s); } catch (e) { e.kind = "x"; }"#,
         [r#"{}"#], Error(&["`e.kind`"]);
     a_name_that_shadows_a_caught_exception_is_written: r#"s: str; Object.assign($, json(_raw)) m: i64 = 0; try { n: i64 = parseInt(s); } catch (e) { m = map([1], (e) => { e = e + 1; e })[0]; }"#,
