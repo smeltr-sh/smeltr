@@ -14,6 +14,7 @@
 //! replaces that section; a pipeline file that failed to parse is touched only by the PUT or DELETE naming its id.
 
 use std::collections::{HashMap, HashSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use axum::Json;
@@ -23,8 +24,8 @@ use axum::extract::Query;
 use axum::extract::State;
 use axum::extract::{FromRequestParts, RawPathParams};
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, StatusCode};
-use axum::response::IntoResponse;
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 
 use smeltr::config_file::{
     self, DestinationDto, FileConfig, FileSet, LookupSourceDto, LookupTableDto, PipelineDto, RawBundle, RouteDto,
@@ -1619,23 +1620,73 @@ async fn lookup_read(
     blocking_answer(move || read(&leader_data_dir(), &area, &q).into()).await
 }
 
-/// A CSV lookup file's text, for the editor to page, search and change, and the commit it was read at.
-pub async fn get_lookup_file(
-    AxPath(area): AxPath<String>,
-    Query(q): Query<LookupFileQuery>,
-) -> Envelope<serde_json::Value> {
-    lookup_read(area, q, lookup_text_in).await
+/// A CSV lookup file's text, for the editor to page, search and change, and the commit it was read at. The text is
+/// written into the answer from the mapped file as it is sent, so the leader holds no copy of it.
+pub async fn get_lookup_file(AxPath(area): AxPath<String>, Query(q): Query<LookupFileQuery>) -> Response {
+    let (text, commit) = match blocking(move || lookup_text_in(&leader_data_dir(), &area, &q)).await {
+        Ok(found) => found,
+        Err(e) => return Envelope::<()>::refused(e).into_response(),
+    };
+    let body = crate::export_api::streamed(move |mut out| {
+        write_lookup_text(&text, &commit, TEXT_CHUNK, &mut out)?;
+        out.flush()
+    });
+    ([(header::CONTENT_TYPE, "application/json")], body).into_response()
 }
 
-fn lookup_text_in(data_dir: &Path, area: &str, q: &LookupFileQuery) -> Result<serde_json::Value, Refusal> {
+/// How much of a lookup file's text is escaped at once.
+const TEXT_CHUNK: usize = 64 * 1024;
+
+/// A CSV lookup file, checked to be UTF-8, and the commit it was read at.
+fn lookup_text_in(data_dir: &Path, area: &str, q: &LookupFileQuery) -> Result<(LookupText, String), Refusal> {
     let (file, commit) = read_lookup_file_in(data_dir, area, q)?;
-    let text = String::from_utf8(file.map().map_err(|e| Refusal::internal(e.to_string()))?.to_vec()).map_err(|e| {
+    let map = file.map().map_err(|e| Refusal::internal(e.to_string()))?;
+    LookupText::new(map).map(|text| (text, commit)).map_err(|e| {
         Refusal::invalid(format!(
             "`{}` is not UTF-8 text, so it cannot be edited as a table: {e}",
             q.path
         ))
-    })?;
-    Ok(serde_json::json!({ "text": text, "commit": commit }))
+    })
+}
+
+/// A mapped lookup file whose bytes are UTF-8.
+#[derive(Debug)]
+struct LookupText(memmap2::Mmap);
+
+impl LookupText {
+    fn new(map: memmap2::Mmap) -> Result<LookupText, std::str::Utf8Error> {
+        std::str::from_utf8(&map)?;
+        Ok(LookupText(map))
+    }
+
+    fn as_str(&self) -> &str {
+        // SAFETY: `new` checked these bytes are UTF-8, and they do not change while mapped: a stored lookup file is
+        // never rewritten, and a file outside the store is mapped from a copy.
+        unsafe { std::str::from_utf8_unchecked(&self.0) }
+    }
+}
+
+/// The answer `{ok, errors, commit, text}` into `out`, `text` escaped `chunk` bytes at a time, or the few bytes more
+/// that end a character.
+fn write_lookup_text(text: &LookupText, commit: &str, chunk: usize, out: &mut impl Write) -> std::io::Result<()> {
+    let head = Envelope::ok(serde_json::json!({ "commit": commit }))
+        .to_json()
+        .to_string();
+    // The envelope is a closed object; `text` goes in before its closing brace.
+    out.write_all(&head.as_bytes()[..head.len() - 1])?;
+    out.write_all(b",\"text\":\"")?;
+    let mut rest = text.as_str();
+    while !rest.is_empty() {
+        let mut cut = chunk.min(rest.len());
+        while !rest.is_char_boundary(cut) {
+            cut += 1;
+        }
+        let (piece, after) = rest.split_at(cut);
+        let quoted = serde_json::to_string(piece)?;
+        out.write_all(&quoted.as_bytes()[1..quoted.len() - 1])?;
+        rest = after;
+    }
+    out.write_all(b"\"}")
 }
 
 /// A lookup file at the branch's current commit or at `at`, and that commit. Only a path in `lookups/` is read.
@@ -4311,10 +4362,29 @@ mod tests {
         };
         lookup_text_in(&data, config_file::SHARED_DIR, &work(None)).expect_err("gone at the tip");
         assert_eq!(
-            lookup_text_in(&data, config_file::SHARED_DIR, &work(Some(&held))).unwrap()["text"],
+            lookup_text_in(&data, config_file::SHARED_DIR, &work(Some(&held)))
+                .unwrap()
+                .0
+                .as_str(),
             "ip,host\n"
         );
         std::fs::remove_dir_all(&data).ok();
+    }
+
+    /// The answer is one JSON envelope however the text is cut, every character escaped whole.
+    #[test]
+    fn a_lookup_file_s_text_is_escaped_into_its_answer_a_chunk_at_a_time() {
+        let text = "ip,\"note\"\r\na\\b,\u{1}é€😀\n";
+        let mut map = memmap2::MmapMut::map_anon(text.len()).unwrap();
+        map.copy_from_slice(text.as_bytes());
+        let mapped = LookupText::new(map.make_read_only().unwrap()).unwrap();
+        for chunk in 1..=text.len() + 1 {
+            let mut out = Vec::new();
+            write_lookup_text(&mapped, "c0ffee", chunk, &mut out).unwrap();
+            let answer: serde_json::Value = serde_json::from_slice(&out).unwrap();
+            let expected = serde_json::json!({ "ok": true, "errors": [], "commit": "c0ffee", "text": text });
+            assert_eq!(answer, expected, "cut every {chunk} bytes");
+        }
     }
 
     #[test]
@@ -4324,7 +4394,10 @@ mod tests {
             &[("lookups/a.csv", b"ip,host\n"), ("lookups/b.bin", b"\xff")],
         );
         assert_eq!(
-            lookup_text_in(&data, config_file::SHARED_DIR, &query("lookups/a.csv", None)).unwrap()["text"],
+            lookup_text_in(&data, config_file::SHARED_DIR, &query("lookups/a.csv", None))
+                .unwrap()
+                .0
+                .as_str(),
             "ip,host\n"
         );
         for refused in ["system.json", "lookups/../system.json", "/etc/passwd", "lookups/b.bin"] {
