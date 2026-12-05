@@ -118,6 +118,10 @@
           {
             "text": "`decode(b, encoding)` now marks the row `InvalidUtf8` when it replaces a byte that does not decode, and `GuessedEncoding` when `\"auto\"` guesses the text encoding, as a source's `encoding` does.",
             "prs": [1028]
+          },
+          {
+            "text": "A lookup step on an MMDB table lets you pick each output's path from a list of the paths the file holds. Before, you typed it.",
+            "prs": [1182]
           }
         ]
       },

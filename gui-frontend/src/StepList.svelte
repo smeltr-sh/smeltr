@@ -30,6 +30,7 @@
     pipelineNames = {},
     sharedPipelineIds = new Set(),
     lookupTables = [],
+    sharedLookupTableIds = new Set(),
     grokPatterns = [],
     parsedFields,
     fixes,
@@ -53,6 +54,8 @@
     /** The pipelines among `pipelineIds` that `shared/` declares, marked so where a Call picks one. */
     sharedPipelineIds?: Set<string>;
     lookupTables?: LookupTableDto[];
+    /** The tables among `lookupTables` that `shared/` declares, whose files are read from `shared/`. */
+    sharedLookupTableIds?: Set<string>;
     /** The bundle's grok patterns, `shared/`'s and the scope's own, which a grok step may name. */
     grokPatterns?: GrokPatternDto[];
     /** Each grok step's fields as the pipeline types them, by step id (`PreviewResult.parsed_fields`). */
@@ -141,6 +144,7 @@
         {pipelineIds}
         {pipelineNames}
         {sharedPipelineIds}
+        {sharedLookupTableIds}
         {lookupTables}
         {grokPatterns}
         {parsedFields}

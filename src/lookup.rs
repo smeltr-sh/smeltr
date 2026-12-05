@@ -791,7 +791,8 @@ pub fn csv_headers(shown: &str, bytes: &[u8], delimiter: u8) -> Result<Vec<Strin
 
 /// A lookup file's headers, from its first line that is not blank, and where the rest begins. Only that line is read.
 fn csv_header(shown: &str, bytes: &[u8], delimiter: u8) -> Result<(Vec<String>, usize), LookupError> {
-    let mut at = 0;
+    // A spreadsheet's "CSV UTF-8" export starts with a byte order mark, which is not part of the first column's name.
+    let mut at = if bytes.starts_with(b"\xEF\xBB\xBF") { 3 } else { 0 };
     while at < bytes.len() {
         let end = bytes[at..]
             .iter()
@@ -1189,6 +1190,17 @@ mod tests {
         let t = csv("t.csv", b"code,message\n200,ok\n404,not found\n").unwrap();
         assert_eq!(t.headers, vec!["code", "message"]);
         assert_eq!(rows_of(&t), vec![vec!["200", "ok"], vec!["404", "not found"]]);
+    }
+
+    #[test]
+    fn a_csv_s_byte_order_mark_is_not_part_of_its_first_column() {
+        let text = b"\xEF\xBB\xBFip,region\n10.0.0.1,east\n";
+        let t = RowTable::from_csv("t.csv", mapped(text), None, b',', "ip", MatchKind::Exact).unwrap();
+        assert_eq!(t.headers, vec!["ip", "region"]);
+        assert_eq!(
+            csv_headers("t.csv", b"\xEF\xBB\xBFip,region\n", b',').unwrap(),
+            vec!["ip", "region"]
+        );
     }
 
     #[test]
