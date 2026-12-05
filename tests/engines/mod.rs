@@ -794,33 +794,38 @@ fn env_or<T: std::str::FromStr>(name: &str, default: T) -> T {
     std::env::var(name).map_or(default, |v| v.parse().unwrap_or_else(|_| panic!("{name} is not {v}")))
 }
 
-/// How many records the corpus a run shares holds, `FINITE` times over: the Kafka topic [`Broker::ceiling`] reads as
-/// fast as the brokers allow, and the S3 bucket.
+/// How many records the corpus a run shares holds: for Kafka the topic [`Broker::ceiling`] reads as fast as the brokers
+/// allow, and for S3 the bucket, of which no run reads more.
 fn rows() -> u64 {
-    env_or("ENGINE_ROWS", 2_000_000)
+    env_or("ENGINE_ROWS", 4_000_000)
 }
 
-/// Seconds a run is timed for: a run times as many records as the engine's last run of the same case, scaled to its
-/// cores, delivered in that time.
-const TIMED_SECS: f64 = 30.0;
+/// How long a run is timed, from the end of its warm-up.
+const TIMED: Duration = Duration::from_secs(30);
 
-/// Records the first run of a case and an engine times, with no run before it to foretell its speed: few enough that
-/// the slowest engine, Logstash's cloudtrail on two threads at 4,200 records a second, is timed for more than
-/// `SHORT_SECS` seconds. An engine faster than 5,000 records a second is timed for fewer, and runs again on its own
-/// speed.
+/// Records a finite input holds for the first run of a case and an engine, with no run before it to foretell its speed.
+/// An engine fast enough to deliver them all before its clock stops runs again on its own speed ([`again`]).
 const FIRST_ROWS: u64 = 100_000;
 
-/// The records a run on `cores` times: `TIMED_SECS` of what the engine's last run of the case made, scaled to these
-/// cores. A run from S3 times at most `rows()`, all the bucket holds.
+/// The records a finite input holds for a run on `cores`: the speed the engine's last run of the case delivered, scaled
+/// to these cores, times the longest warm-up plus the timed run ([`seeded`]). A run from S3 reads at most `rows()`, all
+/// the bucket holds.
 fn rows_for(timed: &[(Case, Engine, usize, Result<Timed, String>)], case: Case, engine: Engine, cores: usize) -> u64 {
     let last = timed.iter().rev().find_map(|t| match &t.3 {
         Ok(r) if same(t.0, case) && t.1 == engine => Some(r.rows_per_sec * cores as f64 / t.2 as f64),
         _ => None,
     });
-    sized(case, last.map_or(FIRST_ROWS, |speed| (speed * TIMED_SECS) as u64))
+    sized(case, last.map_or(FIRST_ROWS, seeded))
 }
 
-/// The records a run times: `rows`, but never fewer than the check sends, and from S3 never more than the bucket holds.
+/// The records an engine reads at `speed` input records a second over `MOST_WARM` and `TIMED`, so that its finite
+/// input lasts until its clock stops.
+fn seeded(speed: f64) -> u64 {
+    (speed * (MOST_WARM + TIMED).as_secs_f64()) as u64
+}
+
+/// The records a finite input holds: `rows`, but never fewer than the check sends, and from S3 never more than the
+/// bucket holds.
 fn sized(case: Case, rows: u64) -> u64 {
     let rows = rows.max(CHECK_ROWS);
     if case.1.from == In::S3Sqs {
@@ -830,14 +835,17 @@ fn sized(case: Case, rows: u64) -> u64 {
     }
 }
 
-/// The last run's `result`, which fails naming `run` if it timed no records, since no speed can be read from it, or if
-/// it swung ([`swung`]), since its speed was not one speed.
+/// The last run's `result`, which fails naming `run` if its input ran out before its clock stopped, if it timed no
+/// records, or if it swung ([`swung`]): none of these gives one speed.
 fn counted(run: &str, result: Result<Timed, String>) -> Result<Timed, String> {
-    result.and_then(|r| match (r.documents, &r.swung) {
-        (0, _) => Err(format!(
-            "{run} timed no records: the engine delivered them all while it warmed, so no speed can be read from it"
+    result.and_then(|r| match (r.ran_out, r.documents, &r.swung) {
+        (true, ..) => Err(format!(
+            "{run}'s input ran out before its clock stopped: it was already a rerun, or it read all of the S3 bucket's {} \
+             records, which ENGINE_ROWS raises",
+            rows()
         )),
-        (_, Some(s)) => Err(format!(
+        (_, 0, _) => Err(format!("{run} timed no records")),
+        (_, _, Some(s)) => Err(format!(
             "{run} is invalid: its timed slice {} ran at {:.0} records/s, {:.0}% of the median slice's {:.0} records/s",
             s.slice,
             s.speed,
@@ -848,85 +856,48 @@ fn counted(run: &str, result: Result<Timed, String>) -> Result<Timed, String> {
     })
 }
 
-/// How many times its records a short run runs again on when its speed gives no more records than it had. Its engine
-/// then delivered so many of them while it warmed that the speed it timed is not the engine's.
-const AGAIN_GROWS: u64 = 10;
-
-/// The fewest seconds a run may be timed for. A shorter one was sized from a speed that did not foretell its own: a
-/// case's first run, or a run that sped up by more than its cores scale.
-const SHORT_SECS: f64 = 20.0;
-
-/// How many records a run times again when its `timed` was under `SHORT_SECS`: `TIMED_SECS` of its own speed, when
-/// that is more than the `rows` it had, and otherwise `AGAIN_GROWS` times `rows`. A run whose input ran short before
-/// its engine's speed was steady runs again instead of on 30 seconds of its speed, however long it was timed: on as
-/// many records as its speed gives a warm-up of `MOST_WARM_SECS`, and no fewer than `AGAIN_UNSTEADY` times `rows`.
+/// The records a run whose finite input ran out before its clock stopped runs again on: as many as [`seeded`] gives
+/// at the fastest speed it reached, when that is more than the `rows` it had.
 fn again(timed: &Timed, case: Case, rows: u64) -> Option<u64> {
-    // A run that swung is invalid as it ran: another would hide it.
-    if timed.swung.is_some() {
+    if !timed.ran_out {
         return None;
     }
-    let speed = (timed.rows_per_sec * TIMED_SECS) as u64;
-    let more = if !timed.warmed {
-        // A finite input holds `FINITE - 1` times the rows a run times, for the warm-up.
-        let warm = timed.rows_per_sec * MOST_WARM_SECS as f64 / (FINITE - 1) as f64;
-        (warm as u64).max(rows.saturating_mul(AGAIN_UNSTEADY))
-    } else if timed.seconds < SHORT_SECS {
-        if speed > rows {
-            speed
-        } else {
-            rows.saturating_mul(AGAIN_GROWS)
-        }
-    } else {
-        return None;
-    };
-    Some(sized(case, more)).filter(|&more| more > rows)
+    Some(sized(case, seeded(timed.reached))).filter(|&more| more > rows)
 }
-
-/// The multiple of its records that a run whose input ran short before its engine's speed was steady runs again on.
-const AGAIN_UNSTEADY: u64 = 2;
 
 /// The multiple of its `rows` of records that a run over `transport` adds to the brokers' logs, counting its output as
 /// `grows` times its records' bytes, when the corpus's input topic holds `holds` records. A run from Kafka reads the
-/// last `FINITE` times its `rows` records of that topic, adding the records it lacks, and delivers output for every
-/// record it reads. A run from elsewhere delivers output for its warm-up, as many records as its rows' speed gives in
-/// `MOST_WARM_SECS`, and for its rows.
+/// last `rows` records of that topic, adding those it lacks. Every run's output counts as `rows` records: a run from a
+/// finite input delivers each record it holds, and one from HTTP what its speed gives over at most `MOST_WARM` and
+/// `TIMED`, which `rows` holds at its last run's speed.
 fn adds(transport: Transport, rows: u64, holds: u64, grows: f64) -> f64 {
-    let (seeded, taken) = match transport.from {
-        In::Kafka => (
-            (FINITE * rows).saturating_sub(holds) as f64 / rows as f64,
-            FINITE as f64,
-        ),
-        _ => (0.0, 1.0 + MOST_WARM_SECS as f64 / TIMED_SECS),
+    let seeded = match transport.from {
+        In::Kafka => rows.saturating_sub(holds) as f64 / rows as f64,
+        _ => 0.0,
     };
-    seeded + if transport.to == Out::Kafka { taken * grows } else { 0.0 }
+    seeded + if transport.to == Out::Kafka { grows } else { 0.0 }
 }
 
-/// Each engine warms for at least this many seconds, and for a tenth of its rows if that takes longer: the JVM engines
-/// compile their hot paths as they run.
-const WARM_SECS: u64 = 20;
+/// Each engine warms for at least this long, and for a tenth of its records if that takes longer: the JVM engines compile
+/// their hot paths as they run.
+const WARM: Duration = Duration::from_secs(20);
 
-/// After `WARM_SECS`, an engine warms on until its last `STEADY_WINDOWS` windows of `STEADY_SECS` each deliver within
-/// `STEADY_WITHIN` of the first of them, or for `MOST_WARM_SECS` in all: a JVM engine on few cores compiles while it
-/// competes for them. A plateau the engine leaves while it is timed makes its run invalid (`SLICE_WITHIN`).
-const STEADY_SECS: f64 = 5.0;
-const STEADY_WINDOWS: usize = 2;
+/// After `WARM`, an engine warms on until a `STEADY` window delivers within `STEADY_WITHIN` of the window before, or
+/// for `MOST_WARM` in all: a JVM engine on few cores compiles while it competes for them. A plateau the engine leaves
+/// while it is timed makes its run invalid (`SLICE_WITHIN`).
+const STEADY: Duration = Duration::from_secs(5);
 const STEADY_WITHIN: f64 = 0.05;
-const MOST_WARM_SECS: u64 = 120;
+const MOST_WARM: Duration = Duration::from_secs(120);
 
-/// Whether the last `STEADY_WINDOWS` of `speeds`, each the speed of one `STEADY_SECS` window, are all within
-/// `STEADY_WITHIN` of the first of them.
-fn steady(speeds: &[f64]) -> bool {
-    let Some(last) = speeds.len().checked_sub(STEADY_WINDOWS).map(|from| &speeds[from..]) else {
-        return false;
-    };
-    last[0] > 0.0 && last.iter().all(|s| (s - last[0]).abs() <= STEADY_WITHIN * last[0])
+/// Whether `now`, the speed of one `STEADY` window, is within `STEADY_WITHIN` of `before`, the window before it.
+fn steady(before: f64, now: f64) -> bool {
+    before > 0.0 && (now - before).abs() <= STEADY_WITHIN * before
 }
 
-/// A run is timed in slices of this many seconds, and is invalid when one is more than `SLICE_WITHIN` above or below
-/// the median slice: a stall or a swing would otherwise only lower the run's average. A slice spans two `STORE_SECS`,
-/// so each writer of an object destination writes into it twice, or once or three times where a write falls on
-/// its edge.
-const SLICE_SECS: f64 = 2.0 * STORE_SECS as f64;
+/// A run is timed in slices this long, and is invalid when one is more than `SLICE_WITHIN` above or below the median
+/// slice: a stall or a swing would otherwise only lower the run's average. A slice spans two `STORE_SECS`, so each
+/// writer of an object destination writes into it twice, or once or three times where a write falls on its edge.
+const SLICE: Duration = Duration::from_secs(2 * STORE_SECS);
 const SLICE_WITHIN: f64 = 0.2;
 
 /// A timed slice past `SLICE_WITHIN` of the median slice.
@@ -2182,7 +2153,7 @@ fn made(
     delivered.read()
 }
 
-/// What a run that pulls reads: the first `CHECK_ROWS` records to be checked, or `FINITE` times the rows to be timed.
+/// What a run that pulls reads: the first `CHECK_ROWS` records to be checked, or the records a finite input holds.
 #[derive(Clone, Copy)]
 enum Corpus {
     Check,
@@ -2201,7 +2172,7 @@ impl Corpus {
     fn rows(self) -> u64 {
         match self {
             Corpus::Check => CHECK_ROWS,
-            Corpus::Input(rows) => FINITE * rows,
+            Corpus::Input(rows) => rows,
         }
     }
 }
@@ -2215,13 +2186,9 @@ struct Services {
 /// The topics every Kafka check reads, one for each corpus, seeded with its first `CHECK_ROWS` records.
 const CHECK_TOPIC: &str = "engine-speed-check";
 
-/// The topics timed Kafka runs read, one for each corpus: seeded with `FINITE` times `rows()` records for the harness's
-/// ceiling, and grown to the most any run reads, each run reading its end (`Broker::tail`).
+/// The topics timed Kafka runs read, one for each corpus: seeded with `rows()` records for the harness's ceiling, and
+/// grown to the most any run reads, each run reading its end (`Broker::tail`).
 const INPUT_TOPIC: &str = "engine-speed-input";
-
-/// How many rows' worth of records a finite input holds, the input topic or a stream of syslog lines: enough for the
-/// warm-up and the timed rows of the fastest engine.
-const FINITE: u64 = 2;
 
 /// The documents every engine must make of the first `CHECK_ROWS` records sent over `transport`: the records as sent,
 /// when `w` forwards them, and otherwise the documents smeltr makes of them in `run`. Smeltr's pipeline is the one
@@ -2371,9 +2338,13 @@ struct Timed {
     documents: u64,
     /// How long the clock ran.
     seconds: f64,
-    /// Whether the engine's speed was steady when the clock started, rather than its input running short first.
+    /// Whether its finite input ran out before its clock stopped, which leaves no speed to report.
     #[serde(skip)]
-    warmed: bool,
+    ran_out: bool,
+    /// The fastest a warm-up window or a timed slice delivered, in input records a second: what a run whose input
+    /// ran out runs again on.
+    #[serde(skip)]
+    reached: f64,
     /// The timed slice whose speed was furthest from the median slice's, past `SLICE_WITHIN` of it.
     #[serde(skip)]
     swung: Option<Swung>,
@@ -2468,7 +2439,8 @@ fn syslog_ceiling(apart: &[usize], rest: &[usize]) -> f64 {
     rate
 }
 
-/// Times `rows` records of `engine` running `case`'s workload over its transport on `cpus`, the harness on `rest`.
+/// Times `engine` for `TIMED` running `case`'s workload over its transport on `cpus`, the harness on `rest`, a finite
+/// input holding `rows` records.
 fn time(
     engine: Engine,
     (w, transport): Case,
@@ -2482,9 +2454,7 @@ fn time(
     // Every run from Kafka reads the end of the corpus's one input topic, which grows to the most any run reads, so
     // records are seeded once rather than for each run.
     let first = match transport.from {
-        In::Kafka => {
-            (broker.expect("a broker")).tail(&Corpus::Input(rows).topic(w.records), run, FINITE * rows, w.records)
-        }
+        In::Kafka => (broker.expect("a broker")).tail(&Corpus::Input(rows).topic(w.records), run, rows, w.records),
         _ => 0,
     };
     // Under HTTP the sender cycles through its bodies; under Kafka the engine reads the seeded topic.
@@ -2496,8 +2466,8 @@ fn time(
     // A stream of lines, like a topic, is as long as a topic is seeded.
     let (kept, most) = match ends.take {
         Take::Listen { from: In::Syslog, .. } | Take::Kafka { .. } | Take::Queue { .. } => {
-            let kept = kept_of(first, FINITE * rows);
-            (kept as f64 / (FINITE * rows) as f64, kept)
+            let kept = kept_of(first, rows);
+            (kept as f64 / rows as f64, kept)
         }
         Take::Listen { .. } => (keeps(bodies_count() * per_request()), u64::MAX),
     };
@@ -2514,7 +2484,7 @@ fn time(
         )
     });
     if let Take::Listen { port, from: In::Syslog } = ends.take {
-        stream_syslog(port, 0, FINITE * rows);
+        stream_syslog(port, 0, rows);
     }
     let count = || delivered.count();
     let began = Instant::now();
@@ -2531,32 +2501,35 @@ fn time(
         }
         std::thread::sleep(delivered.pause());
     };
-    let window = (rows as f64 * kept) as u64;
     wait_for(
         &format!("{run} warming"),
         (warm(rows) as f64 * kept) as u64,
         count,
         &mut each,
     );
-    // A finite input ends the warm-up once no more than the run's rows are left, steady or not.
-    let left = || count() + window < most;
-    let mut speeds: Vec<f64> = Vec::new();
-    let warmed = loop {
-        if began.elapsed() >= Duration::from_secs(WARM_SECS) && steady(&speeds) {
-            break true;
-        }
-        if began.elapsed() >= Duration::from_secs(MOST_WARM_SECS) {
-            break true;
-        }
+    // A finite input has run out once the engine has delivered all it holds.
+    let left = || count() < most;
+    // The speed `count` grew at over `during`, in input records a second, ending early once the input ran out.
+    let mut speed = |during: Duration| {
         let (from, at) = (count(), Instant::now());
-        while at.elapsed().as_secs_f64() < STEADY_SECS && left() {
+        while at.elapsed() < during && left() {
             std::thread::sleep(Duration::from_millis(100));
             each();
         }
+        (count() - from) as f64 / kept / at.elapsed().as_secs_f64()
+    };
+    let (mut reached, mut before) = (0.0_f64, None);
+    let mut ran_out = loop {
+        let now = speed(STEADY);
+        reached = reached.max(now);
         if !left() {
+            break true;
+        }
+        let warmed = began.elapsed() >= WARM && before.is_some_and(|b| steady(b, now));
+        if warmed || began.elapsed() >= MOST_WARM {
             break false;
         }
-        speeds.push((count() - from) as f64 / at.elapsed().as_secs_f64());
+        before = Some(now);
     };
     // The service at the other end, the broker or the store, whose cores the harness's are.
     let peer = |b: Option<&Broker>| match (&ends.take, &ends.give) {
@@ -2572,21 +2545,11 @@ fn time(
         idle(rest),
     );
     let mut slices: Vec<f64> = Vec::new();
-    let mut slice = (docs, Instant::now());
-    let sliced = |slices: &mut Vec<f64>, slice: &mut (u64, Instant)| {
-        let n = count();
-        slices.push((n - slice.0) as f64 / kept / slice.1.elapsed().as_secs_f64());
-        *slice = (n, Instant::now());
-    };
-    wait_for(run, (docs + window).min(most), count, || {
-        each();
-        if slice.1.elapsed().as_secs_f64() >= SLICE_SECS {
-            sliced(&mut slices, &mut slice);
-        }
-    });
-    // The last slice counts once it spans a `STORE_SECS`, the step in which an object destination's count moves.
-    if slice.1.elapsed().as_secs_f64() >= STORE_SECS as f64 {
-        sliced(&mut slices, &mut slice);
+    while !ran_out && at.elapsed() < TIMED {
+        let now = speed(SLICE);
+        reached = reached.max(now);
+        ran_out = !left();
+        slices.push(now);
     }
     let wall = at.elapsed().as_secs_f64();
     let (docs, (cpu_after, peak)) = (count() - docs, running.container.usage());
@@ -2598,8 +2561,10 @@ fn time(
         harness: 1.0 - (idle(rest) - idle_before) / wall / rest.len() as f64,
         documents: docs,
         seconds: wall,
-        warmed,
-        swung: swung(&slices),
+        ran_out,
+        reached,
+        // A run that ran out ends on a slice cut short, and runs again.
+        swung: if ran_out { None } else { swung(&slices) },
         delivered: 0,
     };
     // Every record the engine took is delivered once: the count holds no loss and no duplicate.
@@ -2702,7 +2667,7 @@ fn speed() {
                 continue;
             }
             seeded.push(w.records.name);
-            for (corpus, rows) in [(Corpus::Check, CHECK_ROWS), (Corpus::Input(rows()), FINITE * rows())] {
+            for (corpus, rows) in [(Corpus::Check, CHECK_ROWS), (Corpus::Input(rows()), rows())] {
                 let topic = corpus.topic(w.records);
                 broker.create(&topic);
                 broker.seed(&topic, 0..rows, w.records);
@@ -2843,15 +2808,16 @@ fn speed() {
                             time(e, (w, t), &run, &on(n), &rest, &services, rows)
                         }))
                         .map_err(|p| panic_message(&p));
-                        match result.as_ref().ok().and_then(|r| Some((r, again(r, (w, t), rows)?))) {
-                            Some((r, more)) => {
+                        // A run whose input ran out runs again once, on its own speed.
+                        let rerun = result.as_ref().ok().filter(|_| tries == 1);
+                        match rerun.and_then(|r| again(r, (w, t), rows)) {
+                            Some(more) => {
                                 println!(
-                                    "{:<12} {:<6} {:<9} {:>2} threads timed {:.1} s of {rows} records, again on {more}",
+                                    "{:<12} {:<6} {:<9} {:>2} threads ran out of {rows} records, again on {more}",
                                     w.name,
                                     t.label(),
                                     e.label(),
                                     n * threads_per_core(),
-                                    r.seconds
                                 );
                                 rows = more;
                             }
@@ -3480,7 +3446,7 @@ mod announced {
                 std::thread::sleep(Duration::from_millis(500));
             }
             // On one thread for each hardware thread, since making and compressing the records is most of the work.
-            let files = (FINITE * rows()).div_ceil(FILE_ROWS);
+            let files = rows().div_ceil(FILE_ROWS);
             let cpus = every_cpu();
             let writers = cpus.len() as u64;
             std::thread::scope(|scope| {
@@ -3538,7 +3504,7 @@ mod announced {
         /// that takes the announcements of its own queue, fetches each object and deletes the announcement, eight at a
         /// time for each of its hyperthreads, and does nothing with what it fetched.
         pub fn ceiling(&self, apart: &[usize], rest: &[usize]) -> f64 {
-            let queue = self.announce("engine-speed-ceiling", FINITE * rows());
+            let queue = self.announce("engine-speed-ceiling", rows());
             let (fetched, stop) = (
                 Arc::new(AtomicU64::new(0)),
                 Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -3840,48 +3806,36 @@ mod stores {
 mod tests {
     use super::*;
 
-    /// A run times `TIMED_SECS` of what the engine's last run of its case made, scaled to its cores, and the first
-    /// `FIRST_ROWS`; a run from S3 times at most `rows()`.
+    /// A finite input holds what the engine's last run of its case delivered over `MOST_WARM` and `TIMED`, scaled to
+    /// its cores, and the first `FIRST_ROWS`; one from S3 holds at most `rows()`.
     #[test]
-    fn a_row_times_what_its_engine_made_in_timed_secs_at_its_last_row() {
+    fn a_finite_input_holds_what_its_engine_reads_over_the_longest_warm_up_and_the_timed_run() {
         let (one, other) = ((&WORKLOADS[0], TRANSPORTS[0]), (&WORKLOADS[1], TRANSPORTS[0]));
         let at = |speed: f64| Timed {
             rows_per_sec: speed,
-            cpu: 0.0,
-            peak: 0,
-            broker: 0.0,
-            harness: 0.0,
-            documents: 0,
-            seconds: 0.0,
-            warmed: true,
-            swung: None,
-            delivered: 0,
+            ..Default::default()
         };
-        let first = FIRST_ROWS;
-        assert_eq!(rows_for(&[], one, Engine::Smeltr, 2), first);
+        assert_eq!(rows_for(&[], one, Engine::Smeltr, 2), FIRST_ROWS);
         let slow = 1_000.0;
         let timed = vec![
             (one, Engine::Logstash, 2, Ok(at(slow))),
             (one, Engine::Smeltr, 2, Err("failed".into())),
             (other, Engine::Logstash, 2, Ok(at(slow * 10.0))),
         ];
-        assert_eq!(
-            rows_for(&timed, one, Engine::Logstash, 4),
-            (slow * 2.0 * TIMED_SECS) as u64
-        );
-        assert_eq!(rows_for(&timed, one, Engine::Smeltr, 4), first);
-        let fast = rows() as f64; // records a second
+        assert_eq!(rows_for(&timed, one, Engine::Logstash, 4), 300_000);
+        assert_eq!(rows_for(&timed, one, Engine::Smeltr, 4), FIRST_ROWS);
+        let fast = rows() as f64;
         let s3 = *TRANSPORTS.iter().find(|t| t.from == In::S3Sqs).unwrap();
         let timed = vec![
             (one, Engine::Smeltr, 2, Ok(at(fast))),
             ((one.0, s3), Engine::Smeltr, 2, Ok(at(fast))),
         ];
-        assert_eq!(rows_for(&timed, one, Engine::Smeltr, 2), (fast * TIMED_SECS) as u64);
+        assert_eq!(rows_for(&timed, one, Engine::Smeltr, 2), seeded(fast));
         assert_eq!(rows_for(&timed, (one.0, s3), Engine::Smeltr, 2), rows());
     }
 
     /// A timed run swung when one slice is past `SLICE_WITHIN` of the median slice, whether it stalled, climbed or
-    /// jumped; such a run is invalid and is not run again.
+    /// jumped; such a run is invalid.
     #[test]
     fn a_run_with_a_slice_past_slice_within_of_the_median_is_invalid() {
         assert_eq!(swung(&[1_000.0, 1_100.0, 900.0, 1_050.0]), None);
@@ -3903,12 +3857,6 @@ mod tests {
             swung: swung(&[1_000.0, 30.0, 1_020.0]),
             ..Default::default()
         };
-        // Not warmed, which alone would run it again.
-        assert_eq!(
-            again(&run, (&WORKLOADS[0], TRANSPORTS[0]), 1_000),
-            None,
-            "a run that swung is not run again"
-        );
         let why = counted("r", Ok(run)).unwrap_err();
         assert!(
             why.contains("r is invalid: its timed slice 2 ran at 30 records/s"),
@@ -3916,109 +3864,66 @@ mod tests {
         );
     }
 
-    /// Speeds are steady when each of the last `STEADY_WINDOWS` is within `STEADY_WITHIN` of the first of them; fewer
-    /// speeds than that, or a first speed of zero, are never steady.
+    /// A window's speed is steady when it is within `STEADY_WITHIN` of the window's before it, and never after a window
+    /// that delivered nothing.
     #[test]
-    fn an_engine_is_warm_once_its_last_windows_deliver_within_steady_within_of_the_first() {
-        assert!(steady(&[5_000.0, 10_000.0, 10_400.0]));
-        assert!(!steady(&[10_000.0]));
-        assert!(!steady(&[10_000.0, 10_600.0]));
-        assert!(!steady(&[0.0, 0.0]));
+    fn an_engine_is_warm_once_a_window_delivers_within_steady_within_of_the_window_before() {
+        assert!(steady(10_000.0, 10_400.0));
+        assert!(steady(10_000.0, 9_600.0));
+        assert!(!steady(10_000.0, 10_600.0));
+        assert!(!steady(0.0, 0.0));
     }
 
-    /// A run whose input ran short before its engine's speed was steady runs again, however long it was timed, on
-    /// enough records to warm for `MOST_WARM_SECS` at the speed it timed, and on at least `AGAIN_UNSTEADY` times its
-    /// records; one reading from S3 is not given more records than the bucket holds.
+    /// A run whose finite input ran out before its clock stopped runs again on what `seeded` gives at the fastest speed
+    /// it reached, unless that is no more than it had, as from a full S3 bucket; it is invalid if it does not run again.
+    /// A run that timed every slice does not run again.
     #[test]
-    fn a_run_whose_input_ran_short_while_it_warmed_runs_again_on_more() {
+    fn a_run_whose_input_ran_out_runs_again_on_its_own_speed() {
         let one = (&WORKLOADS[0], TRANSPORTS[0]);
         let s3 = (&WORKLOADS[0], *TRANSPORTS.iter().find(|t| t.from == In::S3Sqs).unwrap());
-        let unsteady = Timed {
-            rows_per_sec: 10_000.0,
-            documents: 300_000,
-            seconds: 30.0,
+        let ran_out = Timed {
+            ran_out: true,
+            reached: 10_000.0,
             ..Default::default()
         };
-        let warm = (10_000.0 * MOST_WARM_SECS as f64 / (FINITE - 1) as f64) as u64;
-        assert_eq!(again(&unsteady, one, 300_000), Some(warm));
-        assert_eq!(again(&unsteady, one, warm), Some(warm * AGAIN_UNSTEADY));
-        assert_eq!(again(&unsteady, s3, rows()), None);
+        assert_eq!(again(&ran_out, one, FIRST_ROWS), Some(1_500_000));
+        assert_eq!(again(&ran_out, one, 1_500_000), None);
         assert_eq!(
             again(
                 &Timed {
-                    warmed: true,
-                    ..unsteady
+                    reached: 1e9,
+                    ..ran_out.clone()
                 },
-                one,
-                300_000
+                s3,
+                rows()
             ),
             None
         );
+        let why = counted("es-test-out", Ok(ran_out.clone())).unwrap_err();
+        assert!(why.starts_with("es-test-out's input ran out"), "{why}");
+        let timed = Timed {
+            ran_out: false,
+            documents: 300_000,
+            ..ran_out
+        };
+        assert_eq!(again(&timed, one, FIRST_ROWS), None);
+        assert!(counted("es-test-timed", Ok(timed.clone())).is_ok());
+        let why = counted("es-test-none", Ok(Timed { documents: 0, ..timed })).unwrap_err();
+        assert_eq!(why, "es-test-none timed no records");
     }
 
-    /// A run timed for less than `SHORT_SECS` runs again on `TIMED_SECS` of its own speed; one timed long enough, or
-    /// one from S3 that already took all the bucket holds, does not.
-    #[test]
-    fn a_row_timed_too_briefly_runs_again_on_its_own_speed() {
-        let one = (&WORKLOADS[0], TRANSPORTS[0]);
-        let s3 = (&WORKLOADS[0], *TRANSPORTS.iter().find(|t| t.from == In::S3Sqs).unwrap());
-        let ran = |speed: f64, seconds: f64| Timed {
-            rows_per_sec: speed,
-            cpu: 0.0,
-            peak: 0,
-            broker: 0.0,
-            harness: 0.0,
-            documents: (speed * seconds) as u64,
-            seconds,
-            warmed: true,
-            swung: None,
-            delivered: 0,
-        };
-        let fast = 500_000.0;
-        assert_eq!(
-            again(&ran(fast, 2.0), one, FIRST_ROWS),
-            Some((fast * TIMED_SECS) as u64)
-        );
-        assert_eq!(again(&ran(fast, SHORT_SECS), one, FIRST_ROWS), None);
-        // A run whose engine delivered every record while it warmed timed none, and runs again on more records.
-        let untimed = Timed {
-            documents: 0,
-            ..ran(0.0, 0.1)
-        };
-        assert_eq!(again(&untimed, one, FIRST_ROWS), Some(FIRST_ROWS * AGAIN_GROWS));
-        // A run whose engine delivered most records while it warmed timed a speed that gives no more records than it
-        // had, and is repeated on more records too.
-        let drained = Timed {
-            documents: 1_030,
-            ..ran(15_900.0, 0.065)
-        };
-        assert_eq!(again(&drained, one, 536_000), Some(536_000 * AGAIN_GROWS));
-        assert_eq!(again(&untimed, s3, rows()), None);
-        let why = counted("es-test-untimed", Ok(untimed)).expect_err("a run that timed no records fails");
-        assert!(why.starts_with("es-test-untimed timed no records"), "{why}");
-        assert!(counted("es-test-timed", Ok(ran(fast, 2.0))).is_ok());
-        assert_eq!(again(&ran(fast, 2.0), s3, rows()), None);
-    }
-
-    /// A run from Kafka adds the records the input topic lacks of those it reads, and output for every record it reads;
-    /// a run from elsewhere adds output for its warm-up and its rows; a run to elsewhere adds no output.
+    /// A run from Kafka adds the records the input topic lacks of those it reads; a run to Kafka adds output for its
+    /// records; a run to elsewhere adds no output.
     #[test]
     fn a_run_adds_its_seeded_input_and_its_kafka_output_to_the_brokers() {
         let over = |from, to| Transport { from, to };
-        let (few, finite, warmed) = (1_000, FINITE as f64, 1.0 + MOST_WARM_SECS as f64 / TIMED_SECS);
-        let (empty, half, full) = (0, FINITE * few / 2, FINITE * few);
-        assert_eq!(
-            adds(over(In::Kafka, Out::Kafka), few, empty, 0.5),
-            finite + finite * 0.5
-        );
-        assert_eq!(
-            adds(over(In::Kafka, Out::Kafka), few, half, 0.5),
-            finite / 2.0 + finite * 0.5
-        );
-        assert_eq!(adds(over(In::Kafka, Out::Kafka), few, full, 0.5), finite * 0.5);
-        assert_eq!(adds(over(In::Kafka, Out::Http), few, empty, 0.5), finite);
+        let (few, empty, half, full) = (1_000, 0, 500, 1_000);
+        assert_eq!(adds(over(In::Kafka, Out::Kafka), few, empty, 0.5), 1.5);
+        assert_eq!(adds(over(In::Kafka, Out::Kafka), few, half, 0.5), 1.0);
+        assert_eq!(adds(over(In::Kafka, Out::Kafka), few, full, 0.5), 0.5);
+        assert_eq!(adds(over(In::Kafka, Out::Http), few, empty, 0.5), 1.0);
         assert_eq!(adds(over(In::Kafka, Out::Http), few, full, 0.5), 0.0);
-        assert_eq!(adds(over(In::Http, Out::Kafka), few, empty, 0.5), warmed * 0.5);
+        assert_eq!(adds(over(In::Http, Out::Kafka), few, empty, 0.5), 0.5);
         assert_eq!(adds(over(In::Http, Out::Http), few, empty, 0.5), 0.0);
     }
 
@@ -4114,7 +4019,7 @@ mod tests {
         let broker = Broker::start(&format!("es-test-fits-{}", std::process::id()), &cpus);
         let shared = Corpus::Input(rows()).topic(records);
         broker.create(&shared);
-        broker.seed(&shared, 0..FINITE * rows(), records);
+        broker.seed(&shared, 0..rows(), records);
         broker.fits("es-test-fits-small", records, 1_000, 3.0);
         let overflow = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             broker.fits("es-test-fits-huge", records, u64::MAX / 4, 3.0)
