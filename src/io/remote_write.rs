@@ -542,7 +542,7 @@ fn labels_hash(labels: &[Label]) -> u64 {
 /// A count in `field`: a number, not negative.
 fn count(value: RowValue<'_>, field: &str) -> Result<f64, String> {
     match number(value) {
-        Some(count) if count >= 0.0 => Ok(count),
+        Some(count) if count >= 0.0 && count.is_finite() => Ok(count),
         Some(count) => Err(format!(
             "a histogram's {field} is {count}, and a count is a number of zero or more"
         )),
@@ -703,7 +703,7 @@ fn classic(fields: &Fields) -> Result<(Vec<ClassicSample>, Vec<f64>), String> {
             .ok_or("a histogram's explicitBounds are numbers")?,
         _ => return Err("a histogram's bounds are an array in the field explicitBounds".into()),
     };
-    if bounds.iter().any(|b| b.is_nan()) || bounds.windows(2).any(|pair| pair[0] >= pair[1]) {
+    if bounds.iter().any(|b| !b.is_finite()) || bounds.windows(2).any(|pair| pair[0] >= pair[1]) {
         return Err("a histogram's explicitBounds increase, each past the one before".into());
     }
     let counts = counts(fields.bucket_counts, "bucketCounts")?;
@@ -863,7 +863,10 @@ fn row(record: RowValue) -> Result<Row, String> {
         None => sample_shape(&fields)?,
         Some(Some(kind)) => match &*kind {
             "gauge" => sample_shape(&fields)?,
-            "sum" => cumulative(&fields).and_then(|_| sample_shape(&fields))?,
+            "sum" => {
+                cumulative(&fields)?;
+                sample_shape(&fields)?
+            }
             "exponentialHistogram" => Shape::Histogram(Box::new(exponential(&fields)?)),
             "histogram" => {
                 let (samples, bounds) = classic(&fields)?;
@@ -1617,37 +1620,45 @@ mod tests {
         }
     }
 
-    /// A NaN bound is refused, as bounds that do not increase are: no bucket is below or above it.
+    /// A NaN or infinite bound is refused, as bounds that do not increase are: the last bucket is +Inf's alone. An
+    /// infinite count is refused too.
     #[test]
-    fn a_nan_bound_is_refused() {
+    fn a_bound_or_count_that_is_not_finite_is_refused() {
         use crate::core::variant::{Encoded, begin_array, begin_object, end, put_datetime, put_f64, put_key, put_str};
-        let mut record = Vec::new();
-        let open = begin_object(&mut record);
-        put_key(&mut record, "name");
-        put_str(&mut record, "x");
-        put_key(&mut record, "type");
-        put_str(&mut record, "histogram");
-        put_key(&mut record, "time");
-        put_datetime(&mut record, 1_000);
-        for (key, value) in [("count", 1.0), ("sum", 1.0)] {
-            put_key(&mut record, key);
-            put_f64(&mut record, value);
+        let refused = |count: f64, bound: f64| {
+            let mut record = Vec::new();
+            let open = begin_object(&mut record);
+            put_key(&mut record, "name");
+            put_str(&mut record, "x");
+            put_key(&mut record, "type");
+            put_str(&mut record, "histogram");
+            put_key(&mut record, "time");
+            put_datetime(&mut record, 1_000);
+            for (key, value) in [("count", count), ("sum", 1.0)] {
+                put_key(&mut record, key);
+                put_f64(&mut record, value);
+            }
+            put_key(&mut record, "explicitBounds");
+            let bounds = begin_array(&mut record);
+            for bound in [1.0, bound] {
+                put_f64(&mut record, bound);
+            }
+            end(&mut record, bounds, 2);
+            put_key(&mut record, "bucketCounts");
+            let counts = begin_array(&mut record);
+            for count in [0.0, 0.0, 1.0] {
+                put_f64(&mut record, count);
+            }
+            end(&mut record, counts, 3);
+            end(&mut record, open, 7);
+            super::row(RowValue::Variant(Encoded::check(&record))).unwrap_err()
+        };
+        for bound in [f64::NAN, f64::INFINITY] {
+            let why = refused(1.0, bound);
+            assert!(why.contains("explicitBounds increase"), "{bound}: {why}");
         }
-        put_key(&mut record, "explicitBounds");
-        let bounds = begin_array(&mut record);
-        for bound in [2.0, f64::NAN, 1.0] {
-            put_f64(&mut record, bound);
-        }
-        end(&mut record, bounds, 3);
-        put_key(&mut record, "bucketCounts");
-        let counts = begin_array(&mut record);
-        for count in [0.0, 0.0, 0.0, 1.0] {
-            put_f64(&mut record, count);
-        }
-        end(&mut record, counts, 4);
-        end(&mut record, open, 7);
-        let refused = super::row(RowValue::Variant(Encoded::check(&record))).unwrap_err();
-        assert!(refused.contains("explicitBounds increase"), "{refused}");
+        let why = refused(f64::INFINITY, 2.0);
+        assert!(why.contains("count"), "{why}");
     }
 
     fn histogram(json: &str) -> Histogram {
