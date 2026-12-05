@@ -1799,17 +1799,16 @@ mod tests {
     /// A typed parameter's argument stands under its type check, beside the statement the call stands in.
     #[test]
     fn a_typed_argument_counts_its_check() {
-        let call = |n: usize| {
+        let call = |ty: &str, n: usize| {
             let minus = "- ".repeat(n);
-            format!(
-                "function h(v: i64): i64 {{ return {minus}v; }} function g(v: i64): i64 {{ return v; }} y = g(h(x));"
-            )
+            format!("function h(v: i64): i64 {{ return {minus}v; }} function g(v{ty}): i64 {{ return v; }} y = g(h(x));")
         };
-        assert!(expand(&parse::parse_block(&call(124)).unwrap()).is_ok());
-        let Err(e) = expand(&parse::parse_block(&call(125)).unwrap()) else {
-            panic!("an argument past the bound expanded");
+        let deepest = |ty: &str| {
+            (0..=parse::MAX_DEPTH as usize)
+                .rev()
+                .find(|&n| parse::parse_block(&call(ty, n)).is_ok_and(|b| expand(&b).is_ok()))
         };
-        assert!(e.message.contains("nests more than"), "{}", e.message);
+        assert_eq!(deepest(": i64"), deepest("").map(|n| n - 1));
     }
 
     /// A function that calls itself last becomes a loop, and its body stands two levels below the loop.
@@ -1831,9 +1830,10 @@ mod tests {
     /// Code at the parser's bound expands: only a call's value standing where the call was adds depth.
     #[test]
     fn code_at_the_parsers_bound_expands() {
-        let shapes: [fn(usize) -> String; 2] = [
+        let shapes: [fn(usize) -> String; 3] = [
             |n| format!("x = 1{};", " + 1".repeat(n)),
             |n| format!("{}x = 1;{}", "if (a) {".repeat(n), "}".repeat(n)),
+            |n| format!("function h(v: i64): i64 {{ return {}v; }} y = h(x);", "- ".repeat(n)),
         ];
         for shape in shapes {
             let deepest = (0..=parse::MAX_DEPTH as usize)
