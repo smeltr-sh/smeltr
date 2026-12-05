@@ -15,7 +15,7 @@ export type Polling<T> = {
   repeat?: () => boolean;
   /** The first read waits `every` too, for a page that already holds a fresh answer. */
   wait?: boolean;
-  /** What the read asks for: a change to what it reads starts the poll again. */
+  /** What the read asks for. A change to what `follow` reads starts the poll again. */
   follow?: () => unknown;
   /** Takes each answer as well as `value`, for a page that keeps it in state of its own. */
   apply?: (answer: T) => void;
@@ -32,7 +32,7 @@ export class Polled<T> {
   error: unknown = $state.raw();
   #now = () => {};
   #repeating = false;
-  /** Whether the last read began has not yet answered or failed. */
+  /** Whether the last read begun has neither answered nor failed. */
   #owed = false;
 
   constructor(
