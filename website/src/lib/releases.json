@@ -181,7 +181,7 @@
             "prs": [1146]
           },
           {
-            "text": "Object, SFTP, Delta and Iceberg destinations write larger files, up to `maxObjectBytes`, on a worker with more memory. Each commits when its records and open files come within 20 MiB of its part of the shared memory for destinations, or when `fileIntervalSecs` has passed. Before, each committed once its records held its `bufferBytes` less 20 MiB, 236 MiB by default.",
+            "text": "Object, SFTP, Delta and Iceberg destinations write larger files, up to `maxObjectBytes`, on a worker with more memory. Each commits when its records and open files come within 40 MiB of its part of the shared memory for destinations, or when `fileIntervalSecs` has passed. Before, each committed once its records held its `bufferBytes` less 20 MiB, 236 MiB by default.",
             "prs": [1260]
           },
           {
