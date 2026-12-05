@@ -2005,12 +2005,8 @@ pub(super) fn to_payload(format: FormatDto, field: &Option<String>) -> Payload {
     match format {
         // An Avro destination writes its record by its own encoder, which `KafkaDestinationConfig::avro` holds.
         FormatDto::Json | FormatDto::Avro => Payload::Record,
-        FormatDto::Text => Payload::Text {
-            field: text_field(field).into(),
-        },
-        FormatDto::Bytes => Payload::Bytes {
-            field: bytes_field(field).into(),
-        },
+        FormatDto::Text => Payload::text(&text_field(field)),
+        FormatDto::Bytes => Payload::bytes(&bytes_field(field)),
     }
 }
 
