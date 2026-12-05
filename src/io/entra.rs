@@ -203,7 +203,13 @@ fn imds_token(
     if !(200..300).contains(&status) {
         let why = why_refused(&body, &answer);
         let why = format!("the host's metadata service refused a managed identity's token ({status}): {why}");
-        return Err(IoError::of_status(status, why));
+        // The metadata service answers 404 or 410 while it updates, and Azure says to retry those, so they are waited
+        // for, not refused like another 4xx.
+        return Err(if matches!(status, 404 | 410) {
+            IoError::transient(why)
+        } else {
+            IoError::of_status(status, why)
+        });
     }
     granted(imds, &answer)
 }
@@ -436,6 +442,24 @@ mod tests {
             err.to_string().contains("(400): invalid_request: Identity not found"),
             "{err}"
         );
+        assert!(err.is_rejection(), "an identity the host lacks stays lacking: {err}");
+    }
+
+    /// A metadata service that is updating answers 404 or 410, and Azure says to wait it out
+    /// (https://learn.microsoft.com/en-us/entra/identity/managed-identities-azure-resources/how-to-use-vm-token#retry-guidance).
+    #[test]
+    fn a_metadata_service_that_is_updating_is_waited_for() {
+        for status in [404, 410] {
+            let (url, _) = imds(vec![(status, json!({"error": "updating"}).to_string())]);
+            let sign_in = EntraSignIn::ManagedIdentity { client_id: None };
+            let mut entra = Entra::new(&sign_in, "https://monitor.azure.com", &secrets(), "test")
+                .unwrap()
+                .at_imds(&url);
+            let err = entra
+                .authorize(&agent(), Duration::from_secs(5), "https://x")
+                .unwrap_err();
+            assert!(!err.is_rejection(), "{status}: {err}");
+        }
     }
 
     #[test]
