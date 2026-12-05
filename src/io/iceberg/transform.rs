@@ -96,7 +96,8 @@ pub(crate) fn result_type(transform: &Transform, source: &Primitive) -> Result<P
                     P::Int | P::Long | P::Date | P::Timestamp | P::Timestamptz | P::String | P::Binary
                 )
         }
-        // An `int` is truncated by an `int` width, as Iceberg's Java and Rust transforms take it.
+        // An `int` column takes only a width that fits an `int`, as Iceberg's Java and Rust transforms do; a wider one is
+        // refused.
         Transform::Truncate(w) if matches!(source, P::Int) => i32::try_from(*w).is_ok_and(|w| w > 0),
         Transform::Truncate(w) => *w > 0 && matches!(source, P::Long | P::String | P::Binary),
         Transform::Void => true,
