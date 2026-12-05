@@ -90,6 +90,7 @@ impl Target {
                 destination,
                 STALL_AFTER,
                 QUEUE_BYTES,
+                crate::harness::account(QUEUE_BYTES),
                 metrics,
             ));
         }

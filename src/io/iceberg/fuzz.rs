@@ -1128,7 +1128,13 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
     } else {
         "inFlight several".into()
     });
-    let max_object_bytes = *rng.pick(&[64 << 10, 100 << 10, 1 << 20, 64 << 20]);
+    // Every seventh seed writes wide rows to small files, so its files roll at their size. Chosen by the seed, not by a
+    // draw, so the seeds' other draws stay as they were.
+    let rolls = seed.is_multiple_of(7);
+    let max_object_bytes = match *rng.pick(&[64 << 10, 100 << 10, 1 << 20, 64 << 20]) {
+        _ if rolls => 64 << 10,
+        drawn => drawn,
+    };
     if max_object_bytes < 1 << 20 {
         reached.push("maxObjectBytes small".into());
     }
@@ -1177,12 +1183,6 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
         kind: crate::io::settings::DestinationKind::Iceberg(config.clone()),
         on_reject: crate::plan::config::Answer::Block,
         tls: None,
-        // Each zstd column keeps a context of up to about 11 MiB, so a small buffer is often raised to what a zstd
-        // table's codecs hold (`CodecBytes::buffer`).
-        buffer_bytes: match codec == "zstd" && rng.below(4) > 0 {
-            true => (512 << 20) + rng.below(4 << 20),
-            false => (4 << 20) + rng.below(4 << 20),
-        },
         stall_after: Duration::from_secs(5 + rng.below(6) as u64),
     };
 
@@ -1464,7 +1464,7 @@ fn run(seed: u64, reached: &mut Vec<String>) -> Result<(), String> {
     let mut taken: BTreeMap<i64, BTreeMap<String, Val>> = BTreeMap::new();
     let mut plans: Vec<Vec<Batch>> = Vec::new();
     let mut batch_id = 0;
-    let wide = rng.chance(3);
+    let wide = rng.chance(3) || rolls;
     for _ in 0..writers {
         let count = 1 + rng.below(4);
         if count > 1 {

@@ -740,7 +740,6 @@ fn to_destination(dto: &DestinationDto, id: DestId) -> DestinationConfig {
         on_reject: Answer::Block,
         tls: spec.loaded_tls(&of),
         stall_after: spec.stall_after(),
-        buffer_bytes: spec.buffer_bytes(),
     }
 }
 
@@ -3510,8 +3509,7 @@ mod tests {
         assert!(c.storage.access_key.is_none() && c.storage.role.is_none());
         assert_eq!(c.compression, crate::io::settings::Compression::Zstd(3));
         assert_eq!(c.in_flight, InFlight::default().0);
-        assert_eq!(c.max_object_bytes, 512 * 1024 * 1024);
-        assert_eq!(dest.buffer_bytes, crate::io::settings::FILE_BUFFER_BYTES);
+        assert_eq!(c.max_object_bytes, ObjectBytes::default().0);
         assert_eq!(
             dest.stall_after,
             std::time::Duration::from_secs(StallAfter::default().0)

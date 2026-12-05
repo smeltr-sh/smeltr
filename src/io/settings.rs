@@ -249,7 +249,7 @@ pub struct KafkaSourceConfig {
     /// Bytes its client may hold fetched and not yet processed, the largest part of a reader's footprint: half for the
     /// source's queue in the client and half for the client's fetches in flight to its brokers, which the sources of
     /// one client share (`io::kafka::ClientSizing`); the source's inbox holds up to that much again. Sized to the
-    /// worker's memory (`worker::memory::fit`), else [`DEFAULT_FETCH_BYTES`].
+    /// worker's memory (`worker::memory::fit`), and [`DEFAULT_FETCH_BYTES`] outside a deployment.
     pub fetch_bytes: usize,
     pub brokers: String,
     pub topics: Vec<String>,
@@ -303,15 +303,11 @@ pub enum StopPosition {
     Timestamp(i64),
 }
 
-/// What a destination's egress queue holds on a worker that does not know its memory.
-pub(crate) const DEFAULT_BUFFER_BYTES: usize = 64 * 1024 * 1024;
-
-/// What a destination that writes files holds before it forces a commit, on a worker that does not know its memory,
-/// unless its compression needs more (`io::files::CodecBytes::buffer`). Its files are finished early when it fills,
-/// so it bounds them too.
+/// What a destination that writes files holds before it forces a commit, unless its compression needs more
+/// (`io::files::CodecBytes::buffer`). Its files are finished early when it fills, so it bounds them too.
 pub(crate) const FILE_BUFFER_BYTES: usize = 256 * 1024 * 1024;
 
-/// What a Kafka source's client may hold on a worker that does not know its memory: librdkafka's own default.
+/// What a Kafka source's client may hold outside a deployment, as a cold capture reads it: librdkafka's own default.
 pub const DEFAULT_FETCH_BYTES: usize = 64 * 1024 * 1024;
 
 /// The least a worker sizes a Kafka source's client to: one batch (`worker::deploy::TICK_MAX_BYTES`).
@@ -336,10 +332,6 @@ pub struct DestinationConfig {
     /// How long one batch may take to deliver, its acknowledgement included, before it is a stall. For a destination
     /// that writes files, how long one store or catalog call may take, and one commit of its files.
     pub stall_after: std::time::Duration,
-    /// Its egress queue's budget on a worker that does not know its memory: [`DEFAULT_BUFFER_BYTES`], or for a
-    /// destination that writes files, [`FILE_BUFFER_BYTES`]. A worker that knows its memory sizes the queue to it
-    /// (`worker::memory::fit`). A destination that writes files also forces a commit short of it (`io::files`).
-    pub buffer_bytes: usize,
 }
 
 /// Every DLQ a refusal at `dest` can reach, given each destination's own list: its DLQs, theirs, and so on, each once,

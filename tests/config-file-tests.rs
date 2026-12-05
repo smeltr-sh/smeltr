@@ -1556,7 +1556,13 @@ fn a_missing_credential_environment_variable_is_refused_at_construction() {
     });
     let destination = crate::harness::destination(kind);
     let metrics = smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "test");
-    let Err(e) = smeltr::io::build_destination(&destination, metrics, &Default::default(), None) else {
+    let Err(e) = smeltr::io::build_destination(
+        &destination,
+        crate::harness::tick::QUEUE_BYTES,
+        metrics,
+        &Default::default(),
+        None,
+    ) else {
         panic!("an unset credential variable must not construct one");
     };
     assert!(e.to_string().contains("SMELTR_ES_AUTH_DEFINITELY_NOT_SET"), "{e}");
@@ -1885,26 +1891,6 @@ fn a_source_that_decodes_none_has_no_raw_to_read() {
     assert!(parsed.is_empty(), "{parsed}");
 }
 
-/// On a worker that does not know its memory, a destination's buffer holds at least one whole request.
-#[test]
-fn a_destinations_buffer_holds_one_request() {
-    let mib = 1024 * 1024;
-    let json = format!(
-        r#"{{"version":{},
-            "sources":[{{"id":"in","type":"kafka","brokers":"b:9092","topics":["t"],"groupId":"g"}}],
-            "destinations":[
-              {{"id":"k","type":"kafka","brokers":"b:9092","defaultTopic":"t"}},
-              {{"id":"e","type":"elasticsearch","url":"http://es:9200","defaultIndex":"i","maxBulkBytes":{}}}],
-            "pipelines":[{{"id":"p","name":"P","steps":[]}}],
-            "routes":[{{"id":"r","source":"in","pipeline":"p","deliver":[{{"to":["k","e"]}}]}}]}}"#,
-        smeltr::config_file::CURRENT_VERSION,
-        100 * mib,
-    );
-    let loaded = load_str(&json).expect("loads");
-    let buffers: Vec<usize> = loaded.topology.destinations.iter().map(|d| d.buffer_bytes).collect();
-    assert_eq!(buffers, vec![64 * mib, 100 * mib]);
-}
-
 /// An HTTP destination loads its URL as the save parsed it, percent-encoded, a user or password in it included.
 #[test]
 fn an_http_destination_url_loads_encoded() {
@@ -1952,24 +1938,6 @@ fn a_start_loads_whatever_the_request_size() {
         refused_at(&json(most + 1), "inFlight", "it must be between 1 and 64"),
         "{}",
         refusal(&json(most + 1))
-    );
-}
-
-/// A destination that states no buffer gets the default rather than one derived from its other settings: the figure
-/// the memory formula adds up has to be the same one the operator can read off the config.
-#[test]
-fn a_destination_that_states_no_buffer_takes_the_default() {
-    let json = r#"{"version":1,
-            "sources":[{"id":"in","type":"kafka","brokers":"b:9092","topics":["t"],"groupId":"g"}],
-            "destinations":[
-              {"id":"e","type":"elasticsearch","url":"http://es:9200","defaultIndex":"i","inFlight":1}],
-            "pipelines":[{"id":"p","name":"P","steps":[]}],
-            "routes":[{"id":"r","source":"in","pipeline":"p","deliver":[{"to":["e"]}]}]}"#;
-    let loaded = load_str(json).expect("loads");
-    assert_eq!(
-        loaded.topology.destinations[0].buffer_bytes,
-        64 * 1024 * 1024,
-        "one request in flight does not shrink the buffer"
     );
 }
 
@@ -2363,7 +2331,6 @@ fn a_minimal_splunk_hec_destination_loads_with_the_defaults() {
     assert_eq!(h.endpoint, smeltr::io::settings::Endpoint::Event);
     assert_eq!(h.index.as_deref(), None);
     assert_eq!(h.max_request_bytes, 1024 * 1024);
-    assert_eq!(system.topology.destinations[0].buffer_bytes, 64 * 1024 * 1024);
     assert_eq!(h.in_flight, 4);
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));
 }
@@ -2694,7 +2661,6 @@ fn a_minimal_iceberg_destination_loads_with_the_defaults() {
     assert_eq!(c.compression, Compression::Zstd(3));
     assert_eq!(c.in_flight, 4);
     assert_eq!(c.max_object_bytes, 512 * 1024 * 1024);
-    assert_eq!(system.topology.destinations[0].buffer_bytes, 256 * 1024 * 1024);
     assert_eq!(system.topology.destinations[0].stall_after, Duration::from_secs(30));
     assert_eq!(c.file_interval, Duration::from_secs(300));
     let dest = &system.topology.destinations[0];
@@ -3087,13 +3053,11 @@ fn an_object_destinations_file_interval_defaults_and_is_bounded() {
     );
 }
 
-/// An object destination's files default to 512 MiB and its queue budget, on a worker that does not know its memory,
-/// to 256 MiB; the queue budget need not hold a whole file, which uploads in parts.
+/// An object destination's files default to 512 MiB.
 #[test]
-fn an_object_destinations_buffer_and_file_size_defaults() {
+fn an_object_destinations_file_size_defaults() {
     let mib = 1024 * 1024;
     let system = load_str(&s3_config("")).expect("must load");
-    assert_eq!(system.topology.destinations[0].buffer_bytes, 256 * mib);
     assert_eq!(objects(&system).max_object_bytes, 512 * mib);
     let json = s3_config(r#","maxObjectBytes":"64 GiB""#);
     assert!(refusal(&json).is_empty(), "{}", refusal(&json));

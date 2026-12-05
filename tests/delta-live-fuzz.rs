@@ -279,7 +279,6 @@ struct Case {
     unity: bool,
     compression: Compression,
     max_object_bytes: usize,
-    buffer_bytes: usize,
     file_interval: Duration,
     /// The `delta.checkpointInterval` another writer sets right after the table is made, or the default's.
     checkpoint_interval: Option<u32>,
@@ -308,14 +307,13 @@ impl Case {
             })
             .collect();
         format!(
-            "fields [{}], partitionBy {:?}, unity {}, {:?}, maxObjectBytes {}, buffer {}, fileInterval {:?}, \
+            "fields [{}], partitionBy {:?}, unity {}, {:?}, maxObjectBytes {}, fileInterval {:?}, \
              checkpointInterval {:?}, identity {:?}, inCommitTimestamps {}, batches {writers:?}",
             fields.join("; "),
             self.partition_by,
             self.unity,
             self.compression,
             self.max_object_bytes,
-            self.buffer_bytes,
             self.file_interval,
             self.checkpoint_interval,
             self.identity,
@@ -324,7 +322,7 @@ impl Case {
     }
 }
 
-/// The case of `seed`. Every eighth is big, since each costs a dozen megabytes, and their buffers alternate.
+/// The case of `seed`. Every eighth is big, since each costs a dozen megabytes.
 fn case(seed: u64, rng: &mut Rng, coverage: &mut Coverage) -> Case {
     // A big case writes files past a multipart part; a wide one rolls files at their size.
     let size = if seed.is_multiple_of(8) {
@@ -387,19 +385,10 @@ fn case(seed: u64, rng: &mut Rng, coverage: &mut Coverage) -> Case {
         }
         _ => compression,
     };
-    let (max_object_bytes, buffer_bytes) = if size == "big" {
-        let buffer = if (seed / 8).is_multiple_of(2) {
-            4 << 20
-        } else {
-            64 << 20
-        };
-        coverage.reach(format!("big buffer {}MiB", buffer >> 20));
-        (64 << 20, buffer)
+    let max_object_bytes = if size == "big" {
+        64 << 20
     } else {
-        (
-            *rng.pick(&[64 << 10, 80 << 10, 128 << 10, 1 << 20]),
-            (4 << 20) + rng.below(4 << 20),
-        )
+        *rng.pick(&[64 << 10, 80 << 10, 128 << 10, 1 << 20])
     };
     let file_interval = Duration::from_secs(5 + rng.below(3) as u64);
     let checkpoint_interval = (!rng.chance(2)).then(|| 2 + rng.below(3) as u32);
@@ -488,7 +477,6 @@ fn case(seed: u64, rng: &mut Rng, coverage: &mut Coverage) -> Case {
         unity,
         compression,
         max_object_bytes,
-        buffer_bytes,
         file_interval,
         checkpoint_interval,
         identity,
@@ -534,8 +522,6 @@ fn live_generated_tables_hold_every_row_once_in_a_consistent_log() {
             "rows big",
             "rows wide",
             "rows narrow",
-            "big buffer 4MiB",
-            "big buffer 64MiB",
             "unity catalog",
             "location",
             "compression none",
@@ -647,18 +633,14 @@ fn run(s3: &str, seed: u64, case: &Case) -> Seen {
     let metrics = smeltr::metrics::MetricsHandle::new(std::sync::Arc::new(smeltr::metrics::Metrics::new()), "live");
     let records = smeltr::io::settings::Records::from([(smeltr::io::RecordOf::Route(0), record)]);
     let build = || {
-        let build = |buffer_bytes| {
-            smeltr::io::build_destination(
-                &smeltr::io::settings::DestinationConfig {
-                    buffer_bytes,
-                    ..crate::harness::destination(DestinationKind::Delta(config.clone()))
-                },
-                metrics.clone(),
-                &secrets,
-                Some(&records),
-            )
-        };
-        build(case.buffer_bytes).expect("built")
+        smeltr::io::build_destination(
+            &crate::harness::destination(DestinationKind::Delta(config.clone())),
+            crate::harness::tick::QUEUE_BYTES,
+            metrics.clone(),
+            &secrets,
+            Some(&records),
+        )
+        .expect("built")
     };
     let writers: Vec<Vec<(u64, Vec<OwnedRecord>, Then)>> = (case.writers.iter())
         .map(|batches| {

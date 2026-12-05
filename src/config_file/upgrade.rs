@@ -143,8 +143,8 @@ fn columns_come_from_the_file(table: &mut Value) {
     }
 }
 
-/// Version 5: a worker sizes every destination's queue budget and every Kafka source's fetches to its memory, or to a
-/// default where it does not know it (`worker::memory::fit`), so `bufferBytes` and `fetchBytes` are removed.
+/// Version 5: a worker sizes every destination's queue budget and every Kafka source's fetches to its memory
+/// (`worker::memory::fit`), so `bufferBytes` and `fetchBytes` are removed.
 fn sized_by_the_worker(item: &mut Value, field: &str) {
     if let Some(item) = item.as_object_mut() {
         item.remove(field);

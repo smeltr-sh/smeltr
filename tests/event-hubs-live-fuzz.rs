@@ -175,8 +175,14 @@ fn write(
         return Err(format!("loaded as {:?}", config.service));
     }
     let metrics = smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "fuzz");
-    let dest = smeltr::io::kafka::KafkaDestination::new(&system.topology.destinations[0], metrics, secrets, None)
-        .map_err(|e| format!("building: {e}"))?;
+    let dest = smeltr::io::kafka::KafkaDestination::new(
+        &system.topology.destinations[0],
+        crate::harness::tick::QUEUE_BYTES,
+        metrics,
+        secrets,
+        None,
+    )
+    .map_err(|e| format!("building: {e}"))?;
 
     let marker = format!("{}-{seed}:", std::process::id());
     // Every row taken, by value, with the hub it must be on.

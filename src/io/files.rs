@@ -123,12 +123,6 @@ pub(crate) const MAX_CONFLICT_RETRIES: usize = 8;
 /// Bytes of one multipart part. A file that ends within one goes up as a single put.
 const PART_BYTES: usize = 8 * 1024 * 1024;
 
-/// What one open file may hold: the take its encoder buffers, the part its upload is filling, and `parts_in_flight`
-/// parts on their way.
-pub(crate) fn open_file_bytes(parts_in_flight: usize) -> usize {
-    TAKE_BYTES + (parts_in_flight + 1) * PART_BYTES
-}
-
 /// Bounds of the wait between retries of a `Transient` commit failure.
 pub const BACKOFF_MIN: Duration = Duration::from_millis(200);
 const BACKOFF_MAX: Duration = Duration::from_secs(5);

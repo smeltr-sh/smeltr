@@ -87,12 +87,6 @@ pub(crate) fn reserve(config: &ReceiverConfig) -> usize {
     holds(config, config.max_request_bytes.min(INBOX_BYTES))
 }
 
-/// The most one request of a receiver started from `config` borrows above its [`reserve`]: what a request of its
-/// `max_request_bytes` holds beyond it.
-pub(crate) fn borrows(config: &ReceiverConfig) -> usize {
-    holds(config, config.max_request_bytes) - reserve(config)
-}
-
 /// What one request of `request` bytes holds in a receiver started from `config`.
 fn holds(config: &ReceiverConfig, request: usize) -> usize {
     let held = match config.receiver {
@@ -4411,13 +4405,11 @@ mod tests {
     }
 
     #[test]
-    fn a_receiver_keeps_at_most_the_inbox_and_borrows_the_rest_of_its_largest_request() {
+    fn a_receiver_keeps_at_most_the_inbox() {
         let inflate = crate::io::gzip::INFLATE_STATE_BYTES;
         let small = http_config(1 << 20);
         assert_eq!(reserve(&small), (1 << 20) + inflate);
-        assert_eq!(borrows(&small), 0);
         let large = http_config(4 * INBOX_BYTES);
         assert_eq!(reserve(&large), INBOX_BYTES + inflate);
-        assert_eq!(borrows(&large), 3 * INBOX_BYTES);
     }
 }

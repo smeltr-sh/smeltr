@@ -136,7 +136,8 @@ pub trait Lender: Send + Sync {
 /// rows: see [`Destination::sending_cost`].
 pub type SendingCost = std::sync::Arc<dyn Fn(&[OwnedRecord]) -> usize + Send + Sync>;
 
-/// Opens `destination` as a live destination. `records` is what it writes, route by route, which only a Parquet
+/// Opens `destination` as a live destination, whose egress queue holds at most `queue_budget`, the bound a Kafka
+/// producer's own queue takes. `records` is what it writes, route by route, which only a Parquet
 /// destination needs (`CompiledTopology::records`). Every kind is compiled into every build, so any binary can run any
 /// bundle.
 ///
@@ -145,6 +146,7 @@ pub type SendingCost = std::sync::Arc<dyn Fn(&[OwnedRecord]) -> usize + Send + S
 /// Prometheus store says it did not write is in its answer, which only the protocol reads.
 pub fn build_destination(
     destination: &crate::io::settings::DestinationConfig,
+    queue_budget: usize,
     metrics: crate::metrics::MetricsHandle,
     secrets: &crate::io::secrets::HeldSecrets,
     records: Option<&crate::io::settings::Records>,
@@ -152,7 +154,13 @@ pub fn build_destination(
     use crate::io::settings::DestinationKind;
     let d = destination;
     match &d.kind {
-        DestinationKind::Kafka(_) => Ok(Box::new(kafka::KafkaDestination::new(d, metrics, secrets, records)?)),
+        DestinationKind::Kafka(_) => Ok(Box::new(kafka::KafkaDestination::new(
+            d,
+            queue_budget,
+            metrics,
+            secrets,
+            records,
+        )?)),
         DestinationKind::Elasticsearch(c) => elastic::open(c, d, metrics, secrets),
         DestinationKind::SplunkHec(c) => splunk::open(c, d, metrics, secrets),
         DestinationKind::Http(c) => http_post::open(c, d, metrics, secrets),

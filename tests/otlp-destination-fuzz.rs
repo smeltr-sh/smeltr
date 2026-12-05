@@ -1229,8 +1229,14 @@ fn live_a_collector_passes_on_what_the_fuzzed_destination_sends() {
         );
         let system = smeltr::config_file::load_str(&json).map_err(|e| format!("does not load: {e}\n{json}"))?;
         let metrics = smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "otlp-live");
-        let mut d = smeltr::io::build_destination(&system.topology.destinations[0], metrics, &secrets, None)
-            .map_err(|e| format!("does not build: {e}\n{json}"))?;
+        let mut d = smeltr::io::build_destination(
+            &system.topology.destinations[0],
+            crate::harness::tick::QUEUE_BYTES,
+            metrics,
+            &secrets,
+            None,
+        )
+        .map_err(|e| format!("does not build: {e}\n{json}"))?;
         let rows = given.clone();
         // The collector answers each request once the receiver has committed what it passed on, so the receiver is
         // polled while the destination delivers.
