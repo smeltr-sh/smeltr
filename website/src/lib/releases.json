@@ -237,10 +237,6 @@
           {
             "text": "A Kafka destination keeps more of its batches in flight. On our Suricata pipeline from Kafka to Kafka, with smeltr given 16 hardware threads, it delivers 34% more records a second than before.",
             "prs": [1157]
-          },
-          {
-            "text": "The Status page does less work on each 2-second refresh. In our test of 1,000 workers with 20 threads each and 500 warnings, matching each worker to its threads and issues takes 4 ms. Before, it took 370 ms.",
-            "prs": [1268]
           }
         ]
       }
