@@ -388,6 +388,10 @@
             "prs": [1187]
           },
           {
+            "text": "Removing `__live` is now a compile error at the step that removes it, whether `delete`, `move`, a Remove step or a Rename step. Before, dropping or unrolling records after it made saving or previewing the pipeline fail, and no compile error said why.",
+            "prs": [1189]
+          },
+          {
             "text": "The sample chip shows its failing-test count while a test is open.",
             "prs": [945]
           },

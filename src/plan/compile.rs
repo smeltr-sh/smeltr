@@ -664,19 +664,6 @@ pub fn compile(p: &PipelineConfig, meta: &SourceMeta) -> Result<Plan, Vec<Compil
 
     c.block(&p.body, None);
 
-    // Whatever removed or rebound one on the way -- a `delete`, a Rename, a `move` -- the runtime reads it here.
-    for (name, held) in reserved_names() {
-        let kept = c.syms.lookup(name).is_some_and(|slot| *c.syms.type_of(slot) == held);
-        if !kept {
-            c.errors.push(CompileError::new(
-                None,
-                format!(
-                    "`{name}` is smeltr's own and must stay {} to the end of the pipeline",
-                    held.spell()
-                ),
-            ));
-        }
-    }
     if !c.errors.is_empty() {
         tracing::trace!(name: "compile_failed", target: "pipelines", errors = c.errors.len(), "a pipeline did not compile");
         return Err(c.errors);
@@ -3329,6 +3316,15 @@ impl Compiler<'_> {
         if let Some(e) = self.syms.write_refused(name) {
             return self.err(Some(id), e.message);
         }
+        if let Some((_, held)) = reserved_names().find(|(n, _)| *n == name)
+            && !self.syms.is_local(name)
+        {
+            let held = held.spell();
+            return self.err(
+                Some(id),
+                format!("`{name}` is smeltr's own and must stay {held} to the end of the pipeline"),
+            );
+        }
         let bound = self.syms.node(name).is_some();
         let held = bound || self.record_key(name, Span::default()).is_some();
         if !held {
@@ -5257,8 +5253,9 @@ mod tests {
         }
     }
 
-    /// The runtime reads each reserved slot back at its layout's type, so a pipeline that ends with one removed or
-    /// at another type is refused, however it got there, for every reserved slot there is.
+    /// The runtime reads each reserved slot at its layout's type, so a step that would remove a reserved slot or give
+    /// it another type is refused at that step, for every reserved slot. A later drop or unroll, which reads the slot,
+    /// never finds it missing.
     #[test]
     fn a_reserved_slot_stays_at_its_type() {
         for (name, held) in reserved_names() {
@@ -5270,8 +5267,13 @@ mod tests {
                 format!("{name}: {other} = {value}"),
                 format!("delete({name})"),
                 format!("delete({name}); {name} = {value}"),
+                format!("delete({name}); drop()"),
+                format!("a = [1]; delete({name}); unroll(a, false)"),
                 format!("move({name}, x)"),
+                format!("move({name}, x); drop()"),
                 format!("x = {value}; move(x, {name})"),
+                format!("x = {value}; move(x, {name}); drop()"),
+                format!("if (_raw == \"x\") {{ delete({name}); }} drop()"),
             ] {
                 let errors = compile(&code_pipeline(&body), &SourceMeta::KAFKA).unwrap_err();
                 assert!(
@@ -5281,8 +5283,32 @@ mod tests {
                     "{body}: {errors:?}"
                 );
             }
+            for kind in [
+                FunctionKind::Remove {
+                    fields: vec![name.to_string()],
+                },
+                FunctionKind::Rename {
+                    pairs: vec![(name.to_string(), "x".to_string())],
+                },
+                FunctionKind::Rename {
+                    pairs: vec![("_raw".to_string(), name.to_string())],
+                },
+            ] {
+                let mut p = code_pipeline("drop()");
+                p.body
+                    .insert(0, Step::Function(FunctionConfig::new(FunctionId::new(1), kind.clone())));
+                p.step_ids.push("step-1".into());
+                let errors = compile(&p, &SourceMeta::KAFKA).unwrap_err();
+                assert!(
+                    errors
+                        .iter()
+                        .any(|e| e.message.contains(&format!("`{name}` is smeltr's own"))),
+                    "{kind:?}: {errors:?}"
+                );
+            }
             for body in [
                 format!("{name}: {} = {name}", held.spell()),
+                format!("let {name} = true; delete({name}); drop()"),
                 format!("let {name}: {other} = {value}"),
             ] {
                 assert!(compile(&code_pipeline(&body), &SourceMeta::KAFKA).is_ok(), "{body}");
