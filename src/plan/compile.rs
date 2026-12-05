@@ -4406,17 +4406,20 @@ impl Compiler<'_> {
 
     /// The compiler as it stands, for `restore` to return to. The instructions are only ever appended, so the
     /// snapshot keeps how many there are, not a copy of them.
-    fn snapshot(&mut self) -> (Self, usize) {
-        let instrs = std::mem::take(&mut self.instrs);
+    fn snapshot(&mut self) -> (Self, Vec<usize>) {
+        let (instrs, outer) = (std::mem::take(&mut self.instrs), std::mem::take(&mut self.outer));
         let compiler = self.clone();
-        self.instrs = instrs;
-        (compiler, self.instrs.len())
+        let lens = outer.iter().chain([&instrs]).map(Vec::len).collect();
+        (self.instrs, self.outer) = (instrs, outer);
+        (compiler, lens)
     }
 
-    fn restore(&mut self, (compiler, len): (Self, usize)) {
-        let mut instrs = std::mem::replace(self, compiler).instrs;
-        instrs.truncate(len);
-        self.instrs = instrs;
+    fn restore(&mut self, (compiler, lens): (Self, Vec<usize>)) {
+        let mut current = std::mem::replace(self, compiler);
+        for (list, len) in current.outer.iter_mut().chain([&mut current.instrs]).zip(lens) {
+            list.truncate(len);
+        }
+        (self.instrs, self.outer) = (current.instrs, current.outer);
     }
 
     fn compile_isolated(&mut self, f: impl FnOnce(&mut Self)) -> Vec<Instr> {
