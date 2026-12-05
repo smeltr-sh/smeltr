@@ -91,7 +91,7 @@
   let picked = false;
   const running = $derived(!!shown?.running);
 
-  // A conversation's next answer starts from what made its last one.
+  // A conversation's next answer starts from what made its last one; the models arriving reset nothing.
   $effect(() => {
     void open;
     shown = null;
@@ -104,21 +104,21 @@
   // from every turn.
   const conversation = new Polled(
     () => {
-      const since = untrack(() => (running ? held : 0));
-      return open
-        ? getConversation(open, since).then((got) => ({ got, since }))
-        : Promise.resolve(null);
+      const since = running ? held : 0;
+      return getConversation(open!, since).then((got) => ({ got, since }));
     },
-    { every: POLL_MS, repeat: () => !!open && running, apply: take },
+    { every: POLL_MS, repeat: () => !!open && running, wait: true, apply: take },
   );
+  // Whole, once a conversation opens and once its turn ends.
+  $effect(() => {
+    if (open && !running) untrack(() => conversation.now());
+  });
   $effect(() => {
     if (conversation.error) reported(conversation.error);
   });
 
-  function take(
-    answer: { got: Awaited<ReturnType<typeof getConversation>>; since: number } | null,
-  ) {
-    if (!answer || refused(answer.got)) return;
+  function take(answer: { got: Awaited<ReturnType<typeof getConversation>>; since: number }) {
+    if (refused(answer.got)) return;
     const latest = answer.got.conversation;
     if (running && !latest.running) onchanged?.();
     shown =
