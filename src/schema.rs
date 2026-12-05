@@ -48,25 +48,31 @@ fn example_of(value: Option<&serde_json::Value>) -> String {
     }
 }
 
-/// The fields a reader makes from a file, at most 1 GiB of them together. A file names one object from many places,
-/// and each place copies its fields, so a short file can make more than the leader has room for.
-#[derive(Default)]
+/// The most bytes the fields a reader makes from a file may hold on the leader. A file names one object from many
+/// places, and each place copies its fields, so a short file can make more than the leader has room for.
+pub(crate) const MOST_SCHEMA_BYTES: usize = 1 << 30;
+
+/// The fields a reader makes from a file, and how many more bytes they may hold.
 struct Fields {
     fields: Vec<SchemaFieldDto>,
-    bytes: usize,
-    refusal: &'static str,
+    left: usize,
+    refusal: String,
 }
 
 impl Fields {
-    fn push(&mut self, row: SchemaFieldDto) -> Result<(), String> {
-        self.bytes += std::mem::size_of::<SchemaFieldDto>()
-            + row.field.len()
-            + row.ty.len()
-            + row.description.len()
-            + row.example.len();
-        if self.bytes > 1 << 30 {
-            return Err(self.refusal.to_string());
+    /// No fields yet. A push past `most` bytes is refused with `refusal`.
+    fn new(most: usize, refusal: String) -> Self {
+        Fields {
+            fields: Vec::new(),
+            left: most,
+            refusal,
         }
+    }
+
+    fn push(&mut self, row: SchemaFieldDto) -> Result<(), String> {
+        let bytes =
+            size_of::<SchemaFieldDto>() + row.field.len() + row.ty.len() + row.description.len() + row.example.len();
+        self.left = self.left.checked_sub(bytes).ok_or_else(|| self.refusal.clone())?;
         self.fields.push(row);
         Ok(())
     }

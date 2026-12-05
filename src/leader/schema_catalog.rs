@@ -9,7 +9,7 @@ use serde_json::Value;
 use crate::config_file::SchemaDto;
 use crate::io::line_breaker::{LineBreaker, PER_LINE};
 use crate::io::raw_object;
-use crate::schema::{json_schema, standard};
+use crate::schema::{MOST_SCHEMA_BYTES, json_schema, standard};
 
 /// What a schema is read from: a file in a format a standard publishes.
 #[derive(Clone, Copy, Debug, serde::Deserialize)]
@@ -78,7 +78,7 @@ pub struct ReadSchema {
 pub fn read(req: &ReadRequest) -> Result<ReadSchema, String> {
     let json = || serde_json::from_str::<Value>(&req.text).map_err(|e| format!("the file is not JSON: {e}"));
     let fields = match req.format {
-        ReadFormat::JsonSchema => return declared(json_schema::read(&req.id, &json()?)?),
+        ReadFormat::JsonSchema => return declared(json_schema::read(&req.id, &json()?, MOST_SCHEMA_BYTES)?),
         ReadFormat::Ecs => {
             let text = if req.built_in {
                 carried("ECS", &req.release, [standard::ecs_version()])?;
@@ -99,7 +99,7 @@ pub fn read(req: &ReadRequest) -> Result<ReadSchema, String> {
             return declared(SchemaDto {
                 id: req.id.clone(),
                 description: crate::schema::ocsf::described(&doc, &req.class, &req.cut),
-                fields: crate::schema::ocsf::read(&doc, &req.class, &req.cut)?,
+                fields: crate::schema::ocsf::read(&doc, &req.class, &req.cut, MOST_SCHEMA_BYTES)?,
                 ..SchemaDto::default()
             });
         }

@@ -17,19 +17,23 @@ const DIALECT: &str = "https://json-schema.org/draft/2020-12/schema";
 /// How deep `read` follows objects before it takes one whole, as a `variant`.
 const NESTED: usize = 64;
 
-/// The unchecked rows of the schema `doc` declares, as `id`; `schema::read` checks them. `doc`'s root is an object.
-pub(crate) fn read(id: &str, doc: &Value) -> Result<SchemaDto, String> {
+/// The unchecked rows of the schema `doc` declares, as `id`, holding at most `most` bytes; `schema::read` checks them.
+/// `doc`'s root must be an object.
+pub(crate) fn read(id: &str, doc: &Value, most: usize) -> Result<SchemaDto, String> {
     let root = doc
         .as_object()
         .filter(|node| is_object(node))
         .ok_or_else(|| "a schema's root is an object: `\"type\": \"object\"` with its `properties`".to_string())?;
     let mut reader = Reader {
         doc,
-        fields: Fields {
-            refusal: "the schema's fields would hold more than 1 GiB: one definition named from many places is copied \
-                      into each place; name it from fewer places",
-            ..Fields::default()
-        },
+        fields: Fields::new(
+            most,
+            format!(
+                "the schema's fields would hold more than {}: one definition named from many places is copied into \
+                 each place; name it from fewer places",
+                crate::config_file::bytes::exact(most)
+            ),
+        ),
         within: Vec::new(),
     };
     reader.fields_of(root, "")?;
@@ -274,6 +278,10 @@ impl Node<'_> {
 mod tests {
     use super::*;
 
+    fn read(id: &str, doc: &Value) -> Result<SchemaDto, String> {
+        super::read(id, doc, crate::schema::MOST_SCHEMA_BYTES)
+    }
+
     /// The schema `doc` declares, checked as the leader checks a read.
     fn checked(id: &str, doc: &Value) -> Result<Schema, String> {
         crate::schema::read(&read(id, doc)?)
@@ -389,16 +397,16 @@ mod tests {
     }
 
     #[test]
-    fn a_schema_reads_until_its_fields_hold_a_gib() {
-        let read = |levels, description: &str| read("x", &doubling(levels, description));
+    fn a_schema_reads_until_its_fields_hold_the_most_it_may() {
+        let read = |levels, description: &str| super::read("x", &doubling(levels, description), 1 << 20);
         assert_eq!(
-            read(13, "").unwrap().fields.len(),
-            (1 << 14) - 1,
+            read(10, "").unwrap().fields.len(),
+            (1 << 11) - 1,
             "every path is a field"
         );
         assert_eq!(
-            read(16, &"d".repeat(64 << 10)).unwrap_err(),
-            "the schema's fields would hold more than 1 GiB: one definition named from many places is copied into each \
+            read(10, &"d".repeat(1 << 10)).unwrap_err(),
+            "the schema's fields would hold more than 1 MiB: one definition named from many places is copied into each \
              place; name it from fewer places"
         );
     }
