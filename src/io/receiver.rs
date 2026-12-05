@@ -59,7 +59,7 @@ use crate::format::json::write_json_string;
 use crate::format::json_scan::{Next, Reader};
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{ConnectionLimits, Listen, Receiver, ReceiverConfig, Tls, Transport};
-use crate::memory_bank::{MemoryAccount, MemoryBank, MemoryGrant};
+use crate::memory_bank::{MemoryAccount, MemoryBank, MemoryGrant, TooLarge};
 use crate::plan::fields::Signal;
 
 /// Where a receiver answers whether it takes requests: 200 while it does, 503 while it is busy, blocked or stopping.
@@ -1108,6 +1108,9 @@ enum Admitted {
     Acked(u64),
     /// No room, or the source is blocked or stopping. The sender is told to send it again.
     Busy,
+    /// The request holds more than the receiver could ever hold, however much room is given back, so its sender is
+    /// told it is too large.
+    TooLarge,
 }
 
 impl Shared {
@@ -1172,9 +1175,13 @@ impl Shared {
         if !inbox.open() {
             return Admitted::Busy;
         }
-        if !resize(&mut charge, bytes.max(cut)) {
-            self.note_full();
-            return Admitted::Busy;
+        match resize(&mut charge, bytes.max(cut)) {
+            Ok(true) => {}
+            Ok(false) => {
+                self.note_full();
+                return Admitted::Busy;
+            }
+            Err(_) => return Admitted::TooLarge,
         }
         let (answer, admitted) = match channel {
             None if !waits => (None, Admitted::Now),
@@ -1404,12 +1411,12 @@ impl Shared {
 }
 
 /// Holds `bytes` in all, taking or giving back the difference. Returns whether it could.
-fn resize(grant: &mut MemoryGrant, bytes: usize) -> bool {
+fn resize(grant: &mut MemoryGrant, bytes: usize) -> Result<bool, TooLarge> {
     match bytes.checked_sub(grant.bytes()) {
-        Some(more) => grant.try_grow(more).unwrap_or(false),
+        Some(more) => grant.try_grow(more),
         None => {
             drop(grant.split(grant.bytes() - bytes));
-            true
+            Ok(true)
         }
     }
 }
@@ -1614,7 +1621,11 @@ impl Server {
     }
 
     fn too_large(&self) -> String {
-        format!("a request body is read whole up to {} bytes", self.max_request_bytes)
+        format!(
+            "the request is too large: its body may be at most {} bytes, and its records, which can hold more than \
+             the body, must fit in the memory the receiver may hold; send fewer records in each request",
+            self.max_request_bytes
+        )
     }
 }
 
@@ -2415,6 +2426,7 @@ async fn answer_request(
         },
         Admitted::Acked(id) => Outcome::Acked(id),
         Admitted::Busy => Outcome::Busy,
+        Admitted::TooLarge => Outcome::TooLarge,
     })
 }
 
@@ -2593,7 +2605,7 @@ async fn read_into(
             ));
         }
         drop(inflater);
-        resize(&mut taken.reading, taken.body.len());
+        let _ = resize(&mut taken.reading, taken.body.len());
     }
     Ok((taken.body, taken.reading))
 }
@@ -2905,7 +2917,9 @@ impl Shared {
         // Nothing waits on delivery: there is no one to tell.
         let charge = self.account.grant();
         let remote = Arc::from(peer.to_string());
-        if let Admitted::Busy = self.admit(records, length + DATAGRAM_COST, remote, None, false, charge) {
+        if let Admitted::Busy | Admitted::TooLarge =
+            self.admit(records, length + DATAGRAM_COST, remote, None, false, charge)
+        {
             self.dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
@@ -3700,6 +3714,17 @@ mod tests {
         assert!(matches!(admit(&shared, records(1)), Admitted::Later(_)));
     }
 
+    /// A request whose records hold more than the receiver's reserve and everything its bank can lend could never be
+    /// taken, so its sender is told it is too large, not to send it again; one that fits in the reserve and what the
+    /// bank lends is taken.
+    #[test]
+    fn a_request_that_could_never_fit_is_too_large() {
+        let blank = |n: usize| (lines(vec![b'\n'; n]), n);
+        let shared = Shared::new(MemoryBank::new(64 * 1024).open(1024));
+        assert!(matches!(admit(&shared, blank(4096)), Admitted::Later(_)));
+        assert!(matches!(admit(&shared, blank(64 * 1024)), Admitted::TooLarge));
+    }
+
     /// A connection takes the receiver's reserve first while no other connection holds it, then borrows past it, so
     /// one connection always reads on whatever the others hold.
     #[tokio::test]
@@ -4223,7 +4248,7 @@ mod tests {
         let mut charge = shared.account.grant();
         assert!(charge.try_grow(300).unwrap());
         assert_eq!(source.held_bytes(), Some(300));
-        assert!(resize(&mut charge, 100));
+        assert!(resize(&mut charge, 100).unwrap());
         assert_eq!(source.held_bytes(), Some(100));
         drop(charge);
         assert_eq!(source.held_bytes(), Some(0));
