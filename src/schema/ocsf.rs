@@ -8,7 +8,7 @@
 
 use serde_json::{Map, Value, json};
 
-use super::{Fields, TooLarge};
+use super::Fields;
 use crate::config_file::{Requirement, SchemaFieldDto};
 
 /// How much of a class becomes the schema.
@@ -83,7 +83,10 @@ pub(crate) fn read(doc: &Value, class: &str, cut: &Cut) -> Result<Vec<SchemaFiel
         objects: doc.get("objects").and_then(Value::as_object),
         cut,
     };
-    let mut out = Fields::default();
+    let mut out = Fields {
+        refusal: "the cut's fields would hold more than 1 GiB: take less depth or fewer requirements",
+        ..Fields::default()
+    };
     reader.attributes(attributes, "", 1, &mut out)?;
     if out.fields.is_empty() {
         return Err(format!("`{class}` has no attribute of the levels taken"));
@@ -174,9 +177,6 @@ impl Reader<'_> {
                     "json_t" => json!({ "type": "flattened" }).as_object().cloned(),
                     _ => None,
                 },
-            })
-            .map_err(|TooLarge| {
-                "the cut's fields would hold more than 1 GiB: take less depth or fewer requirements".to_string()
             })?;
             if ty == "object_t" && (depth < self.cut.depth || listed) {
                 let name = a.get("object_type").and_then(Value::as_str).unwrap_or_default();

@@ -286,8 +286,8 @@ pub fn from_rows(id: &str, title: &str, rows: &[crate::leader::preview::RowOut])
     declared(SchemaDto {
         id: id.to_string(),
         title: title.to_string(),
-        description: String::new(),
         fields,
+        ..SchemaDto::default()
     })
 }
 

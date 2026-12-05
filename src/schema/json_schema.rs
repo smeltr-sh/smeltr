@@ -8,7 +8,7 @@
 
 use serde_json::{Map, Value, json};
 
-use super::{Fields, Node, Schema, TooLarge};
+use super::{Fields, Node, Schema};
 use crate::config_file::{Requirement, SchemaDto, SchemaFieldDto};
 use crate::core::column::DataType;
 
@@ -25,7 +25,11 @@ pub(crate) fn read(id: &str, doc: &Value) -> Result<SchemaDto, String> {
         .ok_or_else(|| "a schema's root is an object: `\"type\": \"object\"` with its `properties`".to_string())?;
     let mut reader = Reader {
         doc,
-        fields: Fields::default(),
+        fields: Fields {
+            refusal: "the schema's fields would hold more than 1 GiB: one definition named from many places is copied \
+                      into each place; name it from fewer places",
+            ..Fields::default()
+        },
         within: Vec::new(),
     };
     reader.fields_of(root, "")?;
@@ -72,23 +76,17 @@ impl<'d> Reader<'d> {
                 format!("{prefix}.{name}")
             };
             let typed = self.ty(property, &path)?;
-            self.fields
-                .push(SchemaFieldDto {
-                    field: path.clone(),
-                    ty: typed.ty.spell(),
-                    requirement: match required.contains(&name.as_str()) {
-                        true => Requirement::Required,
-                        false => Requirement::Optional,
-                    },
-                    description: text(property, "description"),
-                    example: super::example_of(property.get("examples").and_then(|e| e.get(0))),
-                    elasticsearch: None,
-                })
-                .map_err(|TooLarge| {
-                    "the schema's fields would hold more than 1 GiB: one definition named from many places is copied \
-                     into each place; name it from fewer places"
-                        .to_string()
-                })?;
+            self.fields.push(SchemaFieldDto {
+                field: path.clone(),
+                ty: typed.ty.spell(),
+                requirement: match required.contains(&name.as_str()) {
+                    true => Requirement::Required,
+                    false => Requirement::Optional,
+                },
+                description: text(property, "description"),
+                example: super::example_of(property.get("examples").and_then(|e| e.get(0))),
+                elasticsearch: None,
+            })?;
             let read = match typed.holds {
                 Some(object) => self.fields_of(object, &path),
                 None => Ok(()),
