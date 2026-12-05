@@ -55,6 +55,7 @@ struct Bound {
 /// The functions a block's names hold.
 type Scope = HashMap<String, Bound>;
 
+#[derive(Default)]
 struct Inliner {
     /// The declared functions, the prelude's among them, then a scope for each block being expanded.
     scopes: Vec<Scope>,
@@ -268,13 +269,7 @@ pub(crate) fn expand(stmts: &[Stmt]) -> Result<Vec<Stmt>, InlineError> {
     collect(stmts, &mut declared, true)?;
     let mut inliner = Inliner {
         scopes: vec![declared],
-        active: Vec::new(),
-        next_tmp: 0,
-        next_arrow: 0,
-        arrow_written: HashSet::new(),
-        inlined: 0,
-        depth: 0,
-        out_depth: 0,
+        ..Default::default()
     };
     inliner.block(stmts)
 }
@@ -1832,14 +1827,8 @@ mod tests {
     #[test]
     fn a_depth_past_the_bound_is_refused() {
         let mut inliner = Inliner {
-            scopes: Vec::new(),
-            active: Vec::new(),
-            next_tmp: 0,
-            next_arrow: 0,
-            arrow_written: HashSet::new(),
-            inlined: 0,
             depth: parse::MAX_DEPTH + 1,
-            out_depth: 0,
+            ..Default::default()
         };
         assert!(inliner.deeper(Span::default(), 1, |_| Ok(())).is_err());
     }
