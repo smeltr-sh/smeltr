@@ -327,8 +327,8 @@ impl<P: Protocol> HttpDestinationBuilder<P> {
     }
 
     /// The destination, delivering through up to `io::settings::MAX_SENDERS` senders, each over a transport `make`
-    /// makes when the sender is first spawned. `start` is where the loop begins; each sender spawned past it takes what
-    /// it holds from `account` first.
+    /// makes when the sender is first spawned. It starts with `start` senders; each spawned past those takes what it
+    /// holds from `account` first.
     pub fn with_senders_from<T: Transport + 'static>(
         self,
         make: impl FnMut() -> T + Send + 'static,
