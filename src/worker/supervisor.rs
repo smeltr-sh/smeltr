@@ -4850,11 +4850,7 @@ mod tests {
             captures.admit(&[crate::worker::capture::tests::at_destination("s1", "es", 10)]);
             let at = captures.at_destinations().remove(0);
             captures.offer_sent(&at, row());
-            let report = captures
-                .finished("w1")
-                .into_iter()
-                .chain(captures.progress("w1"))
-                .next();
+            let report = captures.reports("w1").into_iter().next();
             report.map_or(0, |r| r.batches.iter().map(|b| b.rows.len()).sum::<usize>())
         };
         assert_eq!(
