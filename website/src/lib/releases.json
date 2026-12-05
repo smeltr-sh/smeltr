@@ -402,6 +402,10 @@
           {
             "text": "A CSV lookup table's cell can hold a line break inside quotes. Before, the file was refused as malformed.",
             "prs": [1239]
+          },
+          {
+            "text": "Opening a CSV lookup table on the Lookup tables page sends it from its file, without copying it into the leader's memory. Before, the leader held two copies of the whole file while it was sent, 4 GiB for a 2 GiB table.",
+            "prs": [1263]
           }
         ]
       },
