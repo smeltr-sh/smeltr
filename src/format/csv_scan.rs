@@ -30,9 +30,22 @@ pub fn split_line(line: &[u8], delimiter: u8) -> Option<Vec<Field<'_>>> {
 /// `trusted_utf8` says the line is already known to be UTF-8 (it came out of a `Str` column), so an unquoted field is
 /// not validated again; a quoted field always is, since unescaping reads it as text anyway.
 pub fn split_line_into<'d>(line: &'d [u8], c: &CsvConfig, trusted_utf8: bool, fields: &mut Vec<Field<'d>>) -> bool {
-    let line = trim_trailing_newline(line);
+    split_record::<false>(trim_trailing_newline(line), 0, c, trusted_utf8, fields).0
+}
+
+/// Splits the record that starts at `start` into `fields`, as [`split_line_into`] does, and returns whether it split
+/// (what that `bool` means for `split_line_into`) with the index where the record ends. `DOCUMENT` is as on
+/// [`scan_field`]: a line end outside quotes ends the record.
+#[inline(always)]
+fn split_record<'d, const DOCUMENT: bool>(
+    line: &'d [u8],
+    start: usize,
+    c: &CsvConfig,
+    trusted_utf8: bool,
+    fields: &mut Vec<Field<'d>>,
+) -> (bool, usize) {
     fields.clear();
-    let mut i = 0;
+    let mut i = start;
     let mut whole = true;
 
     loop {
@@ -42,17 +55,17 @@ pub fn split_line_into<'d>(line: &'d [u8], c: &CsvConfig, trusted_utf8: bool, fi
             }
             // A run at the end ends the record, not one more empty field.
             if i == line.len() && !fields.is_empty() {
-                return true;
+                return (true, i);
             }
         }
-        let Some((field, end)) = scan_field::<false>(line, i, c, trusted_utf8, &mut whole) else {
-            return false;
+        let Some((field, end)) = scan_field::<DOCUMENT>(line, i, c, trusted_utf8, &mut whole) else {
+            return (false, line.len());
         };
         fields.push(field);
         crate::core::buffer::check();
         match end {
             End::Delimiter(next) => i = next,
-            End::Record(_) => return whole,
+            End::Record(end) => return (whole, end),
         }
     }
 }
@@ -144,22 +157,15 @@ fn scan_unquoted_field<'d, const DOCUMENT: bool>(
     c: &CsvConfig,
     trusted_utf8: bool,
 ) -> Option<(Field<'d>, End)> {
-    let (i, end) = if DOCUMENT {
-        let i = memchr::memchr2(c.delimiter, b'\n', &line[start..]).map_or(line.len(), |n| start + n);
-        match line.get(i) {
-            Some(&b) if b == c.delimiter => (i, End::Delimiter(i + 1)),
-            // A `\r` before the line end, or before the end of the text, is not part of the field.
-            _ if i > start && line[i - 1] == b'\r' => (i - 1, End::Record(i - 1)),
-            _ => (i, End::Record(i)),
-        }
-    } else {
-        let i = find_byte(line, start, c.delimiter);
-        let end = if i < line.len() {
-            End::Delimiter(i + 1)
-        } else {
-            End::Record(i)
-        };
-        (i, end)
+    let i = match DOCUMENT {
+        true => memchr::memchr2(c.delimiter, b'\n', &line[start..]).map_or(line.len(), |n| start + n),
+        false => find_byte(line, start, c.delimiter),
+    };
+    let (i, end) = match line.get(i) {
+        Some(&b) if b == c.delimiter => (i, End::Delimiter(i + 1)),
+        // A `\r` before the line end, or before the end of the text, is not part of the field.
+        _ if DOCUMENT && i > start && line[i - 1] == b'\r' => (i - 1, End::Record(i - 1)),
+        _ => (i, End::Record(i)),
     };
     let raw = match c.trim {
         true => trim_end(&line[start..i]),
@@ -324,34 +330,21 @@ impl<'t> Iterator for Records<'t> {
 
     fn next(&mut self) -> Option<Self::Item> {
         let text = self.text;
-        loop {
-            if self.at >= text.len() {
-                return None;
-            }
-            let (start, line) = (self.at, self.line);
-            let (mut fields, mut whole, mut i) = (Vec::new(), true, start);
-            let end = loop {
-                let Some((field, end)) = scan_field::<true>(text, i, &self.config, self.trusted_utf8, &mut whole)
-                else {
-                    whole = false;
-                    break text.len();
-                };
-                fields.push(field);
-                match end {
-                    End::Delimiter(next) => i = next,
-                    End::Record(end) => break end,
-                }
-            };
-            let past = end + if text.get(end) == Some(&b'\r') { 2 } else { 1 };
-            self.line += memchr::memchr_iter(b'\n', &text[start..past.min(text.len())]).count();
-            self.at = if whole { past } else { text.len() };
+        while self.at < text.len() {
+            let (start, line, mut fields) = (self.at, self.line, Vec::new());
+            let (whole, end) = split_record::<true>(text, start, &self.config, self.trusted_utf8, &mut fields);
+            // Past the line end: one byte for a `\n`, two when the record ended at the `\r` of a `\r\n`.
+            self.at = (end + 1 + usize::from(text.get(end) == Some(&b'\r'))).min(text.len());
+            self.line += memchr::memchr_iter(b'\n', &text[start..self.at]).count();
             if !whole {
+                self.at = text.len();
                 return Some((line, None));
             }
             if !text[start..end].trim_ascii().is_empty() {
                 return Some((line, Some(fields)));
             }
         }
+        None
     }
 }
 
