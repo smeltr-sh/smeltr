@@ -1185,7 +1185,7 @@ fn dropping_an_egress_ends_the_capture_at_its_destination() {
 
     drop(egress);
     assert!(!captures.sends_to("es"));
-    let report = captures.finished("w1").remove(0).report;
+    let report = captures.finished("w1").remove(0);
     assert!(
         matches!(report.finished, Some(smeltr::heartbeat::CaptureEnd::Failed(_))),
         "{report:?}"
@@ -1247,7 +1247,7 @@ fn a_capture_at_a_blocking_destination_sees_its_held_rows_once() {
     assert_eq!(done.len(), 1, "done once the refused row landed");
     // Written later in the pass that reported the batch done.
     wait_until("no row to be held once it landed", timeout(), || kept() == Some(0.0));
-    let report = captures.progress("w1").remove(0).report;
+    let report = captures.progress("w1").remove(0);
     let [batch] = &report.batches[..] else {
         panic!("one batch, got {:?}", report.batches)
     };

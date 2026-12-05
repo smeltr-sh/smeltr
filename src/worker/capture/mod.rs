@@ -28,18 +28,13 @@ pub(crate) mod tests {
     use crate::config_file::{SourceDto, SourceKindDto};
     use crate::core::buffer::BufferPool;
     use crate::core::column::DataType;
-    use crate::heartbeat::{CaptureBatch, CaptureColumn, CaptureInvitation, CaptureReport};
+    use crate::heartbeat::{CaptureBatch, CaptureColumn, CaptureInvitation};
     use crate::io::{DecodedBatch, SourceRecord};
     use crate::plan::fields::SourceMeta;
 
     use super::rows::{noted_by_row, source_row};
     use super::session::{Admitted, Captures, Filter};
     use crate::heartbeat::CapturedRow;
-
-    /// The reports alone, for a test that is not about the memory their lines are charged to.
-    pub(crate) fn capture_reports(reports: Vec<super::session::Report>) -> Vec<CaptureReport> {
-        reports.into_iter().map(|r| r.report).collect()
-    }
 
     /// Captures charged to a bank that always has room, for a test that is not about memory.
     pub(crate) fn with_room() -> Captures {
