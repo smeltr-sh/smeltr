@@ -430,6 +430,10 @@
           {
             "text": "A JSON Schema file that gives one field path twice, such as a property `a.b` beside an object `a` that holds `b`, is refused when read. Before, it was accepted.",
             "prs": [1222]
+          },
+          {
+            "text": "Opening a CSV lookup table on the Lookup tables page sends it from its file, without copying it into the leader's memory. Before, the leader held two copies of the whole file while it was sent, 4 GiB for a 2 GiB table.",
+            "prs": [1263]
           }
         ]
       },
