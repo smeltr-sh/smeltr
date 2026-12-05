@@ -1272,15 +1272,6 @@ impl<'s> Parser<'s> {
         }
     }
 
-    /// A type that stands `keys` levels deeper than where it is written, as a field's type stands under each key of
-    /// its path after the first.
-    fn type_under(&mut self, keys: usize) -> Result<DataType, ParseError> {
-        match keys {
-            0 => self.type_expr(),
-            _ => self.deeper(|p| p.type_under(keys - 1)),
-        }
-    }
-
     /// A type exception: one of the engine's types by name, `array<T>`, or `{name: T}`, open where it ends in `...`.
     fn type_expr(&mut self) -> Result<DataType, ParseError> {
         let start = self.peek_span().start;
@@ -1358,7 +1349,8 @@ impl<'s> Parser<'s> {
                     }
                 };
                 p.expect_punct(Punct::Colon, "`:` after the field name")?;
-                let ty = p.type_under(path.len() - 1)?;
+                let keys = u32::try_from(path.len() - 1).expect("tree::segments yields at most MAX_NESTING keys");
+                let ty = p.deeper_by(keys, Self::type_expr)?;
                 entries.push((span, path, ty));
                 Ok(())
             })?;
