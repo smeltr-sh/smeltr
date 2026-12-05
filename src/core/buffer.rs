@@ -570,6 +570,17 @@ impl BufferPool {
         self
     }
 
+    /// Sets the most it keeps idle to `bytes`. It frees what it holds past that at its next `shed` or `trim`, not at
+    /// once.
+    pub(crate) fn cap_idle(&mut self, bytes: usize) {
+        self.idle_cap = bytes;
+    }
+
+    /// The bytes its free buffers' allocations hold.
+    pub(crate) fn idle(&self) -> usize {
+        self.classes.iter().flat_map(|c| &c.free).map(|b| b.charged).sum()
+    }
+
     pub(crate) fn budget(&self) -> &MemoryBudget {
         &self.budget
     }
@@ -644,8 +655,12 @@ impl BufferPool {
             class.peak = 0;
         }
         self.batch = (self.batch + 1) % TRIM_WINDOW;
-        // Over the cap, the largest buffers go first: the fewest frees bring it under.
-        let mut idle: usize = self.classes.iter().flat_map(|c| &c.free).map(|b| b.charged).sum();
+        self.shed();
+    }
+
+    /// Frees idle buffers until it holds no more than its cap, the largest first: the fewest frees bring it under.
+    pub(crate) fn shed(&mut self) {
+        let mut idle = self.idle();
         for class in self.classes.iter_mut().rev() {
             while idle > self.idle_cap
                 && let Some(b) = class.free.pop()
