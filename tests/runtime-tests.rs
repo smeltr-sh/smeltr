@@ -228,7 +228,7 @@ fn writes(w: &mut TickDriver, dest: DestId, payload: Payload) {
 
 /// `_raw` as text.
 fn raw_text() -> Payload {
-    Payload::Text { field: "_raw".into() }
+    Payload::text("_raw")
 }
 
 /// Answer unprocessable rows with `answer`. Set after the worker is built: a test worker's topology is its own.
@@ -1958,7 +1958,11 @@ fn a_delivered_row_reaches_its_target_and_not_the_deliver_rules() {
             Payload::Bytes { .. } | Payload::Text { .. } => {
                 assert_eq!(failed[0].value, br#"{"status": 0}"#, "verbatim")
             }
-            Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro { .. } | Payload::Csv { .. } => {
+            Payload::Otlp { .. }
+            | Payload::RemoteWrite
+            | Payload::Avro { .. }
+            | Payload::Csv { .. }
+            | Payload::Hec { .. } => {
                 unreachable!("the test delivers no such form")
             }
         }
@@ -2007,7 +2011,7 @@ fn a_text_destination_writes_its_field_and_refuses_a_row_without_it() {
     let p = pipeline(0, vec![code(0, r#"msg: str; Object.assign($, json(_raw));"#)]);
     let src = FakeSource::new([record(r#"{"msg":"hello"}"#, 0, 0), record(r#"{"other":1}"#, 1, 0)]);
     let mut w = worker_with_dlqs(plain_route(), vec![p], &src, &[(DestId::new(0), vec![DestId::new(1)])]);
-    writes(&mut w, DestId::new(0), Payload::Text { field: "msg".into() });
+    writes(&mut w, DestId::new(0), Payload::text("msg"));
     let (main, dlq) = (FakeDestination::new(), FakeDestination::new());
     w.add_destination(target_with(DestId::new(0), main.clone(), salvage_to(&[DestId::new(1)])));
     w.add_destination(target_with(DestId::new(1), dlq.clone(), Answer::Drop));

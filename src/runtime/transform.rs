@@ -9,11 +9,12 @@ use crate::core::ctx::Ctx;
 use crate::core::error::{ErrorSink, ExceptionKind};
 use crate::core::id::{ById, DestId, Id};
 use crate::core::time::DateTime;
+use crate::io::forms::Forms;
 use crate::io::parquet::{Chunk, Columns};
 use crate::io::{BatchId, IoError, OwnedRecord, Rejection, RejectionKind, SalvageTarget, SourceRecord};
 use crate::memory_bank::{MemoryGrant, TooLarge};
 use crate::metrics::MetricsHandle;
-use crate::plan::config::{Answer, Payload};
+use crate::plan::config::{Answer, Payload, Wrap};
 use crate::runtime::handoff::{BlockCause, Ready, Report, Returned, Taken};
 use crate::topology::{CompiledTopology, route_masks};
 
@@ -29,6 +30,9 @@ use super::{
 };
 use crate::io::{DecodedBatch, RecordOf};
 use crate::plan::fields::SOURCE_BYTES;
+
+/// By the row's record and the field read, the bytes it holds there, `None` where it holds none.
+type SourceBytes = HashMap<(usize, Arc<str>), Option<Arc<[u8]>>>;
 
 impl Transform {
     /// One thread of the transform pool, draining `lanes`, each a lane of `ready`.
@@ -925,7 +929,6 @@ impl Transform {
             // Each record and source bytes destination it was written to, over every route of the batch: a record's bytes
             // go once.
             let mut delivered: HashSet<(usize, DestId)> = HashSet::new();
-            let fields = self.topology.text_fields();
             let kept = self.topology.kept_bytes(&lane.meta);
             let at_destinations = self.captures.as_ref().map_or_else(Vec::new, |c| c.at_destinations());
             self.capture_filters.retain(|(session, admission, _), _| {
@@ -1003,11 +1006,7 @@ impl Transform {
                             route: &self.topology.routes[route_idx],
                             id_fields,
                             dlq_of: &self.topology.dlq_of,
-                            columns: Some(self.columnar.route(
-                                RecordOf::Route(route_idx as u32),
-                                &self.topology,
-                                &fields,
-                            )),
+                            columns: Some(self.columnar.route(RecordOf::Route(route_idx as u32), &self.topology)),
                             taps: &taps,
                         },
                     )
@@ -1219,12 +1218,7 @@ impl Transform {
         let kept_at: Vec<Vec<Payload>> = self.destinations.iter().map(|t| self.kept(t.id)).collect();
         // Each record's bytes once, shared by every row and destination that keeps them: a record unrolled into many
         // rows would otherwise copy its whole source once for each.
-        let mut source_bytes_of: HashMap<(usize, &str), Option<Arc<[u8]>>> = HashMap::new();
-        let fields = &self.topology.text_fields();
-        fn text_of<'t>(fields: &[String], texts: &'t [Option<String>], field: &str) -> Option<&'t str> {
-            let at = fields.iter().position(|f| f == field)?;
-            texts.get(at)?.as_deref()
-        }
+        let mut source_bytes_of = SourceBytes::new();
 
         let Encoded { rows, sets, .. } = docs;
         for mut row in rows {
@@ -1262,46 +1256,49 @@ impl Transform {
                         })
                         .collect()
                 });
-                let mut field_bytes = |field| {
+                let mut field_bytes = |field: &Arc<str>| {
                     source_bytes_of
-                        .entry((origin, field))
+                        .entry((origin, field.clone()))
                         .or_insert_with(|| arrived.bytes(origin, field).map(Into::into))
                         .clone()
+                };
+                // A payload of the source record's bytes, held as its wrap says, sharing the record's one copy where
+                // it is held as it is.
+                let mut bytes_form = |payload: &Payload| -> Option<Result<Arc<[u8]>, String>> {
+                    let Payload::Bytes { field, wrap } = payload else {
+                        return None;
+                    };
+                    Some(match (field_bytes(field), wrap) {
+                        (Some(bytes), Wrap::AsIs) => Ok(bytes),
+                        (Some(bytes), wrap) => crate::io::forms::wrap(wrap, bytes.to_vec()).map(Into::into),
+                        (None, _) => Err(crate::io::no_form(payload)),
+                    })
                 };
                 let kept: Vec<(Payload, Arc<[u8]>)> = kept_at[slot]
                     .iter()
                     .filter_map(|p| {
-                        let form = match p {
-                            Payload::Record => row.bytes.as_slice().into(),
-                            Payload::Text { field } => text_of(fields, &row.texts, field)?.as_bytes().into(),
-                            Payload::Bytes { field } => field_bytes(&**field)?,
-                            Payload::Otlp { .. }
-                            | Payload::RemoteWrite
-                            | Payload::Avro { .. }
-                            | Payload::Csv { .. } => row.fields_as(p)?.as_ref().ok()?.as_slice().into(),
+                        let form = match bytes_form(p) {
+                            Some(form) => form.ok()?,
+                            None => row.form(p)?.as_ref().ok()?.as_slice().into(),
                         };
                         Some((p.clone(), form))
                     })
                     .collect();
-                let (value, unfit) = match payload {
-                    // The last destination takes the payload; only a row bound for several is copied.
-                    Payload::Record if i + 1 == dests.len() => (std::mem::take(&mut row.bytes), None),
-                    Payload::Record => (row.bytes.clone(), None),
-                    Payload::Text { field } => match text_of(fields, &row.texts, field) {
-                        Some(text) => (text.as_bytes().to_vec(), None),
-                        None => (Vec::new(), Some(crate::io::no_form(payload))),
+                // The last destination takes the form; only a row bound for several is copied.
+                let last = i + 1 == dests.len();
+                let form = match bytes_form(payload) {
+                    Some(form) => form.map(|bytes| bytes.to_vec()),
+                    None => match row.form(payload) {
+                        Some(Ok(form)) if last => Ok(std::mem::take(form)),
+                        Some(form) => form.clone(),
+                        // Not written: the destination writes columns, which the row carries instead.
+                        None if *payload == Payload::Record => Ok(Vec::new()),
+                        None => Err(crate::io::no_form(payload)),
                     },
-                    Payload::Bytes { field } => match field_bytes(&**field) {
-                        Some(bytes) => (bytes.to_vec(), None),
-                        None => (Vec::new(), Some(crate::io::no_form(payload))),
-                    },
-                    Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro { .. } | Payload::Csv { .. } => {
-                        match row.fields_as(payload) {
-                            Some(Ok(bytes)) => (bytes.clone(), None),
-                            Some(Err(why)) => (Vec::new(), Some(why.clone())),
-                            None => (Vec::new(), Some(crate::io::no_form(payload))),
-                        }
-                    }
+                };
+                let (value, unfit) = match form {
+                    Ok(value) => (value, None),
+                    Err(why) => (Vec::new(), Some(why)),
                 };
                 out.push(
                     target.id,
@@ -1446,7 +1443,7 @@ impl Transform {
     /// for a form that reads the decoded record, within the memory budget like the rest of transform's work: a range
     /// the budget refuses is halved and decoded again, and a record it refuses alone has only its `__source.bytes`.
     fn place_arrived(&mut self, out: &mut Output, targets: &[DestId], records: &[SourceRecord], lane: &Lane) {
-        let decodes = |p: &Payload| !matches!(p, Payload::Bytes { field } if **field == *SOURCE_BYTES);
+        let decodes = |p: &Payload| !matches!(p, Payload::Bytes { field, .. } if **field == *SOURCE_BYTES);
         let read = targets
             .iter()
             .any(|&to| decodes(&self.topology.payload(to)) || self.kept(to).iter().any(decodes));
@@ -1497,7 +1494,7 @@ impl Transform {
         }
     }
 
-    /// Puts `rows` of `arrived` in `out` for each of `targets`, each in that destination's form (`Arrived::form`): rows
+    /// Puts `rows` of `arrived` in `out` for each of `targets`, each in that destination's form: rows
     /// no route or pipeline answered for, unmatched or unprocessable. They count as sent at hand-off, like any row; a
     /// destination that refuses one answers as it does for any row.
     ///
@@ -1516,6 +1513,10 @@ impl Transform {
         // its `__source.bytes` and no columns, so a Parquet target refuses it.
         let of = RecordOf::Source(lane.source_id);
         let mut cut: Option<Arc<Chunk>> = None;
+        let columns = self.columnar.route(of, &self.topology);
+        let view = arrived.view();
+        let mut forms = (view.as_ref().zip(arrived.decoded))
+            .map(|(view, decoded)| Forms::new(view, decoded.rows(), columns.rows.map(|rows| &**rows), 0));
         for &to in targets {
             if !self.destinations.iter().any(|d| d.id == to) {
                 out.outcomes.drop_rows(dropped, rows.len() as u64);
@@ -1523,8 +1524,6 @@ impl Transform {
             }
             let payload = self.topology.payload(to);
             let kept = self.kept(to);
-            let fields = self.topology.text_fields();
-            let columns = self.columnar.route(of, &self.topology, &fields);
             let chunk = match (columns.reads(&[to], &self.topology.dlq_of).columns, columns.schema) {
                 (true, Some(schema)) => arrived.decoded.map(|decoded| {
                     cut.get_or_insert_with(|| {
@@ -1535,8 +1534,9 @@ impl Transform {
                 }),
                 _ => None,
             };
+            let mut form = |payload: &Payload, row: usize| arrived.form(forms.as_mut(), payload, row);
             for (i, &row) in rows.iter().enumerate() {
-                let (value, unfit) = match arrived.form(&payload, row, columns.rows.map(|a| &**a)) {
+                let (value, unfit) = match form(&payload, row) {
                     Ok(value) => (value, None),
                     Err(why) => (Vec::new(), Some(why)),
                 };
@@ -1548,9 +1548,7 @@ impl Transform {
                         unfit,
                         kept: kept
                             .iter()
-                            .filter_map(|p| {
-                                Some((p.clone(), arrived.form(p, row, columns.rows.map(|a| &**a)).ok()?.into()))
-                            })
+                            .filter_map(|p| Some((p.clone(), form(p, row).ok()?.into())))
                             .collect(),
                         record_of: Some(of),
                         columns: chunk.clone().map(|chunk| Columns { chunk, row: i as u32 }),

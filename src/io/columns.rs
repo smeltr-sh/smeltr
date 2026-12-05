@@ -490,7 +490,7 @@ impl DecodedBatch {
     }
 
     /// The record's fields, as columns under the names `meta` declares for them.
-    fn record<'a>(&'a self, meta: &'a SourceMeta) -> crate::format::record::RecordView<'a> {
+    pub(crate) fn record<'a>(&'a self, meta: &'a SourceMeta) -> crate::format::record::RecordView<'a> {
         crate::format::record::RecordView::from_places(meta.record.iter().enumerate().map(|(field, (entry, _))| {
             let slot = record_slot(field);
             (entry.place(), self.batch.peek(slot))
@@ -517,25 +517,6 @@ impl DecodedBatch {
     /// Row `row` as its record object. A null field is left out, as a document leaves it out.
     pub fn record_object(&self, meta: &SourceMeta, row: usize) -> crate::io::RecordObject {
         serde_json::from_slice(&self.record_json(meta, row)).expect("a serialized row is a JSON object")
-    }
-
-    /// Row `row` encoded as `payload`, a format with its own fields, or why the format cannot hold it. `schemas` is
-    /// the route's `RowSchemas`, which Avro and CSV write with (`Columnar`).
-    pub(crate) fn record_fields(
-        &self,
-        meta: &SourceMeta,
-        row: usize,
-        payload: &crate::plan::config::Payload,
-        schemas: Option<&crate::io::RowSchemas>,
-    ) -> Result<Vec<u8>, String> {
-        let view = self.record(meta);
-        crate::io::encode_fields(payload, view.row_value(row), schemas, 0).expect("a format with its own fields")
-    }
-
-    /// The text of row `row`'s field `field`, as a destination writing one field's text takes it. `None` for a
-    /// field the record does not have, or a null.
-    pub(crate) fn record_text(&self, meta: &SourceMeta, row: usize, field: &str) -> Option<Vec<u8>> {
-        self.record(meta).text(field, row).map(String::into_bytes)
     }
 
     /// The bytes of row `row`'s field `field`, a `bytes` field of its record, as a destination writing that field's
@@ -896,7 +877,7 @@ mod tests {
 
         assert_eq!(meta.record_json(&records[0]), b"{}");
         let decoded = meta.decode(&records, None::<&[&str]>, None, None, &mut pool);
-        assert_eq!(decoded.record_text(&meta, 0, "_raw"), None);
+        assert_eq!(decoded.record(&meta).text("_raw", 0), None);
         assert_eq!(meta.read_bytes(&records[0]), Some(&read[..]));
         decoded.batch.reclaim(&mut pool);
     }
