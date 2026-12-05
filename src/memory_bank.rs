@@ -432,7 +432,7 @@ mod tests {
 
     /// Rule 1: a reserve is its account's alone, and the rest may be borrowed.
     #[test]
-    fn a_reserve_is_its_accounts_alone_and_the_bank_lends_the_rest() {
+    fn a_reserve_is_its_accounts_alone_and_the_rest_may_be_borrowed() {
         let bank = MemoryBank::new(100);
         let (a, b) = (bank.open(30), bank.open(30));
         let grant = a.try_take(70).unwrap().expect("its own 30 and the 40 it may borrow");

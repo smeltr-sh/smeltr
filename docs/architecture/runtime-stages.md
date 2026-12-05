@@ -236,8 +236,9 @@ unit too large for its account goes in parts that fit; a record too large alone
 meets the `Unprocessable` answer. A file destination is not paced: it commits
 its files when what it holds reaches its share less `COMMIT_ROOM`, and never
 under half its share. Its open files hold their encoded records and their
-codecs' state in half its share, the half its account charges for them, and that
-room is always at least twice what one file's codecs hold. While they fill it,
+codecs' state in half its share, the half its account charges for them, or in
+twice what one file's codecs hold where that is more. Past half its share, they
+hold memory no account charges. While they fill it,
 the open file holding the most bytes uploads what it has encoded so far, and
 with nothing to upload it is closed early. So many partitions behind a codec
 with a large state are written as more, smaller files.

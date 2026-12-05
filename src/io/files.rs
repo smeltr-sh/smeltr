@@ -320,8 +320,8 @@ impl CodecBytes {
         2 * (self.file + self.encoder) <= share
     }
 
-    /// The queue budget of a destination that writes files and is given `least`: `least`, or twice what one file's
-    /// codecs hold where that is more, so the queue budget always holds the codecs of the file an encoder is writing.
+    /// The room for a destination's open files given `least`: `least`, or twice what one file's codecs hold where that
+    /// is more, so the room always holds the codecs of the file an encoder is writing.
     pub fn buffer(self, least: usize) -> usize {
         least.max(2 * (self.file + self.encoder))
     }
@@ -917,7 +917,7 @@ impl Writer {
             }
             let bound = self.shared.bound();
             let full = self.held >= commit_at(bound);
-            if full && !self.holds_nothing() {
+            if full && !finishing && Instant::now() < self.next_commit && !self.holds_nothing() {
                 tracing::debug!(name: "committed_for_room", target: "destinations", subject = %self.shared.subject, held = self.held, bound, "the records held reached the commit point, below what the destination may hold, so its files were committed before the interval");
             }
             let mut due = full || finishing || Instant::now() >= self.next_commit;

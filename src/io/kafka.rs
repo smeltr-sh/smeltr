@@ -3619,11 +3619,11 @@ mod tests {
 
     use crate::metrics::{MetricValue, Metrics};
 
-    /// A Kafka destination of `topic` on `mock` with a queue budget of `buffer_bytes`, its metrics in `registry`.
+    /// A Kafka destination of `topic` on `mock`, its queue bounded at `queue_most`, its metrics in `registry`.
     fn full_queue_destination(
         mock: &rdkafka::mocking::MockCluster<'static, rdkafka::producer::DefaultProducerContext>,
         topic: &str,
-        buffer_bytes: usize,
+        queue_most: usize,
         registry: &Arc<Metrics>,
     ) -> KafkaDestination {
         KafkaDestination::new(
@@ -3637,7 +3637,7 @@ mod tests {
                 props: Default::default(),
                 avro: None,
             }),
-            buffer_bytes,
+            queue_most,
             MetricsHandle::new(registry.clone(), "egress-7"),
             &Default::default(),
             None,
