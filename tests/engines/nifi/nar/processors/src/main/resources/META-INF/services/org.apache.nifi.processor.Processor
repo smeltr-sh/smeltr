@@ -1,2 +1,8 @@
 sh.smeltr.bench.NormalizeJsonApp
 sh.smeltr.bench.NormalizeSuricata
+sh.smeltr.bench.NormalizeK8s
+sh.smeltr.bench.NormalizeNginx
+sh.smeltr.bench.NormalizeFortigate
+sh.smeltr.bench.NormalizeCloudTrail
+sh.smeltr.bench.NormalizeAsa
+sh.smeltr.bench.NormalizePanos

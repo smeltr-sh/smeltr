@@ -487,7 +487,8 @@
     onsubmit={(e) => {
       e.preventDefault();
       const picked = fromLocalInput(cutOverBy);
-      if (picked !== undefined) rotationAct(() => setRotationDeadline(picked), '');
+      const incoming = rotation.incoming.fingerprint;
+      if (picked !== undefined) rotationAct(() => setRotationDeadline(incoming, picked), '');
     }}
   >
     <p class="deadline">
@@ -663,6 +664,8 @@
               type="button"
               disabled={rotationBusy ? BUSY : ''}
               onclick={async () => {
+                // Read when pressed: the rotation the administrator was looking at.
+                const incoming = switching.incoming.fingerprint;
                 const ok = await ask({
                   title: 'cut over',
                   body: 'A worker that does not hold the incoming authority can no longer connect.',
@@ -671,7 +674,7 @@
                 });
                 if (ok)
                   rotationAct(
-                    () => cutOverRotation(),
+                    () => cutOverRotation(incoming),
                     newRoot ? 'serving under the new root' : `switched to ${switchingTo}`,
                   );
               }}
@@ -682,13 +685,14 @@
               type="button"
               disabled={rotationBusy ? BUSY : ''}
               onclick={async () => {
+                const incoming = switching.incoming.fingerprint;
                 const ok = await ask({
                   title: 'abandon the switch',
                   body: 'This leader keeps serving the current certificate and drops the switch. To switch later, start it again.',
                   action: 'Abandon switch',
                   danger: true,
                 });
-                if (ok) rotationAct(() => abandonRotation(), 'switch abandoned');
+                if (ok) rotationAct(() => abandonRotation(incoming), 'switch abandoned');
               }}
             >
               Abandon switch
@@ -726,6 +730,7 @@
           </div>
         {/if}
         {#if certificates.rotation}
+          {@const rotation = certificates.rotation}
           <div class="setting">
             <h3>
               Authority rotation in progress
@@ -737,13 +742,10 @@
           </div>
 
           <div class="setting">
-            {@render who(
-              certificates.rotation.incoming,
-              `expires ${on(certificates.rotation.incoming.notAfterMillis)}`,
-            )}
+            {@render who(rotation.incoming, `expires ${on(rotation.incoming.notAfterMillis)}`)}
           </div>
 
-          {@render progress(certificates.rotation)}
+          {@render progress(rotation)}
 
           <div class="setting actions">
             <p class="critical">
@@ -756,6 +758,7 @@
                 type="button"
                 disabled={rotationBusy ? BUSY : ''}
                 onclick={async () => {
+                  const incoming = rotation.incoming.fingerprint;
                   const ok = await ask({
                     title: 'cut over',
                     body: 'A worker that does not hold the incoming authority can no longer connect.',
@@ -763,7 +766,10 @@
                     danger: true,
                   });
                   if (ok)
-                    rotationAct(() => cutOverRotation(), 'signing under the incoming authority');
+                    rotationAct(
+                      () => cutOverRotation(incoming),
+                      'signing under the incoming authority',
+                    );
                 }}
               >
                 Cut over now
@@ -772,13 +778,14 @@
                 type="button"
                 disabled={rotationBusy ? BUSY : ''}
                 onclick={async () => {
+                  const incoming = rotation.incoming.fingerprint;
                   const ok = await ask({
                     title: 'abandon the rotation',
                     body: 'This leader keeps signing under the current authority and deletes the incoming one. Rotating again makes a new authority, which every worker must be given again.',
                     action: 'Abandon rotation',
                     danger: true,
                   });
-                  if (ok) rotationAct(() => abandonRotation(), 'rotation abandoned');
+                  if (ok) rotationAct(() => abandonRotation(incoming), 'rotation abandoned');
                 }}
               >
                 Abandon rotation

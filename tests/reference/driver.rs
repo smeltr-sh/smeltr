@@ -4,7 +4,6 @@
 //! side with its own copy of this file.
 
 use smeltr::sync::Mutex;
-use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -12,7 +11,7 @@ use crate::harness::tick::{Target, TickDriver};
 use smeltr::config_file::{BundleAt, DeclaredAt};
 use smeltr::core::buffer::MemoryBudget;
 use smeltr::io::{
-    BatchCompletion, BatchId, Destination, Dispatched, IoError, OwnedRecord, Rejection, Source, SourceRecord,
+    BatchCompletion, BatchId, Destination, IoError, OwnedRecord, Rejection, Source, SourceRecord, Unsent,
 };
 use smeltr::metrics::{MetricValue, Metrics, MetricsHandle};
 
@@ -220,6 +219,8 @@ impl Source for Generator {
 
 #[derive(Default)]
 struct Counts {
+    /// Handed over and not yet polled.
+    answered: Vec<BatchId>,
     records: u64,
     bytes: u64,
     kept: Vec<Vec<u8>>,
@@ -252,8 +253,9 @@ impl Counter {
 }
 
 impl Destination for Counter {
-    fn send(&mut self, _batch: BatchId, rows: Cow<'_, [OwnedRecord]>) -> Result<(Dispatched, Vec<Rejection>), IoError> {
+    fn send(&self, batch: BatchId, rows: &[OwnedRecord]) -> Result<Vec<Rejection>, Unsent> {
         let mut c = self.0.lock();
+        c.answered.push(batch);
         for row in rows.iter() {
             c.records += 1;
             c.bytes += row.value.len() as u64;
@@ -261,10 +263,14 @@ impl Destination for Counter {
                 c.kept.push(row.value.clone());
             }
         }
-        Ok((Dispatched::Complete, Vec::new()))
+        Ok(Vec::new())
     }
 
-    fn poll_completions(&mut self) -> Result<Vec<BatchCompletion>, IoError> {
-        Ok(Vec::new())
+    fn poll_completions(&self) -> Result<Vec<BatchCompletion>, IoError> {
+        let answered = std::mem::take(&mut self.0.lock().answered);
+        Ok(answered
+            .into_iter()
+            .map(|b| BatchCompletion::answered(b, Vec::new()))
+            .collect())
     }
 }

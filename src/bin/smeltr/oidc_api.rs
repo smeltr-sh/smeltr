@@ -481,19 +481,20 @@ pub async fn callback(State(auth): State<Auth>, headers: HeaderMap, Query(query)
     }
     // Said only for a flow this browser started. Anyone can start one, so a refusal here costs what any refused
     // request costs: a log line.
-    let refused = |target: &str| {
-        accounts::record(
-            auth.store.as_ref(),
+    let refused = async |target: &str| {
+        accounts::record_async(
+            auth.store.clone(),
             &Actor::anonymous(),
             "login",
             &bounded(target),
             "refused",
-        );
+        )
+        .await;
         back_to_gui(&auth, Ended::Refused, Some(state))
     };
     if let Some(error) = query.error {
         tracing::warn!(name: "sign_in_refused", target: "accounts", provider_error = %bounded(&error), "the OIDC provider refused a sign-in");
-        return refused("oidc");
+        return refused("oidc").await;
     }
     let Some(code) = query.code else {
         return back_to_gui(&auth, Ended::Expired, Some(state));
@@ -546,7 +547,7 @@ pub async fn callback(State(auth): State<Auth>, headers: HeaderMap, Query(query)
         Ok(claims) => claims,
         Err(e) => {
             tracing::warn!(name: "sign_in_refused", target: "accounts", error = %e, "an OIDC ID token was refused");
-            return refused(&settings.issuer);
+            return refused(&settings.issuer).await;
         }
     };
     let store = auth.store.clone();
@@ -567,7 +568,7 @@ pub async fn callback(State(auth): State<Auth>, headers: HeaderMap, Query(query)
             groups = %bounded(&claims.groups.join(", ")),
             "an OIDC sign-in is in no group that has a role"
         );
-        return refused(&claims.subject);
+        return refused(&claims.subject).await;
     }
 
     let store = auth.store.clone();
@@ -603,7 +604,7 @@ pub async fn callback(State(auth): State<Auth>, headers: HeaderMap, Query(query)
     // Let in whatever its roles give, nothing included: the required group decided who may sign in, and what
     // they may do is the gate's to decide on every request.
     if !user.enabled {
-        return refused(&user.id);
+        return refused(&user.id).await;
     }
     let Some(issued) = auth.sessions.issue(&user.id, user.generation, false, Instant::now()) else {
         tracing::warn!(name: "sign_in_refused", target: "accounts", "too many sessions are open for an OIDC sign-in");
@@ -617,13 +618,14 @@ pub async fn callback(State(auth): State<Auth>, headers: HeaderMap, Query(query)
         };
         auth.sessions.give_grant(&issued.token, grant, Instant::now());
     }
-    accounts::record(
-        auth.store.as_ref(),
+    accounts::record_async(
+        auth.store.clone(),
         &Actor::account(&user.id, &user.display_name),
         "login",
         &user.id,
         "ok",
-    );
+    )
+    .await;
     let mut response = see_other("/");
     append_cookie(&mut response, &binding_cookie(&auth, state, "", 0));
     append_cookie(&mut response, &auth.origin.set_cookie(&issued.token));
@@ -687,7 +689,7 @@ pub async fn refresh_due(auth: &Auth, every: Duration) {
         .await;
         match refreshed {
             Ok(refreshed) => refreshed_one(auth, &settings, &roles, &known, d, refreshed).await,
-            Err(RefreshFailure::Refused(why)) => end_session(auth, &d, &why),
+            Err(RefreshFailure::Refused(why)) => end_session(auth, &d, &why).await,
             Err(RefreshFailure::Unavailable(why)) => {
                 // Every grant goes to the same provider, so the rest would wait out the same failure in turn.
                 tracing::warn!(name: "provider", target: "accounts", issuer = %settings.issuer, error = %why, "OIDC sessions could not be refreshed");
@@ -721,7 +723,7 @@ async fn refreshed_one(
     let claims = match auth.oidc.verify(known, &token, &expect, &settings.groups_claim).await {
         Ok(claims) => claims,
         Err(Unverified::Refused(why)) => {
-            return end_session(auth, &d, &format!("its refreshed ID token was refused: {why}"));
+            return end_session(auth, &d, &format!("its refreshed ID token was refused: {why}")).await;
         }
         Err(Unverified::KeysUnavailable(why)) => {
             tracing::warn!(name: "provider", target: "accounts", issuer = %settings.issuer, error = %why, "the OIDC provider's keys could not be read");
@@ -730,7 +732,7 @@ async fn refreshed_one(
         }
     };
     if !admitted(roles, &claims.groups) {
-        return end_session(auth, &d, "it is no longer in any group that has a role");
+        return end_session(auth, &d, "it is no longer in any group that has a role").await;
     }
     let store = auth.store.clone();
     let user_id = d.user_id.clone();
@@ -748,7 +750,7 @@ async fn refreshed_one(
     .await;
     match recorded {
         Ok(true) => auth.sessions.renewed(&d.key, refreshed.refresh_token, Instant::now()),
-        Ok(false) => end_session(auth, &d, "its refreshed ID token names somebody else"),
+        Ok(false) => end_session(auth, &d, "its refreshed ID token names somebody else").await,
         Err(e) => {
             tracing::error!(name: "identity_unavailable", target: "accounts", error = %e, "a refreshed OIDC sign-in could not be recorded");
             // Renewed rather than retried, so a refresh token the provider rotated is the one spent next time.
@@ -758,10 +760,10 @@ async fn refreshed_one(
 }
 
 /// End `d`'s session because of what its provider said, and say so in the audit.
-fn end_session(auth: &Auth, d: &Due, why: &str) {
+async fn end_session(auth: &Auth, d: &Due, why: &str) {
     if auth.sessions.end(&d.key) {
         tracing::info!(name: "session_ended", target: "accounts", user = %d.user_id, reason = %bounded(why), "an OIDC session ended at its provider");
-        accounts::record(auth.store.as_ref(), &Actor::system(), "logout", &d.user_id, "ok");
+        accounts::record_async(auth.store.clone(), &Actor::system(), "logout", &d.user_id, "ok").await;
     }
 }
 

@@ -180,8 +180,7 @@ pub(crate) struct StartSpec {
     pub(crate) group_id: String,
     pub(crate) thread_limit: usize,
     /// `WorkerConfig::memory`.
-    #[serde(default)]
-    pub(crate) memory: Option<usize>,
+    pub(crate) memory: usize,
     /// How often the leader has this worker beat, which the runtime tallies its streams at.
     pub(crate) heartbeat_interval: Duration,
     pub(crate) worker_id: String,
@@ -604,7 +603,7 @@ pub fn run_runtime_child() -> ! {
         deployment.relog_memory_warning();
         deployment.note_banks();
         let mut locked = out.lock();
-        let pending = collect_report(&facts, registry, held);
+        let pending = collect_report(&facts, registry, held, spec.memory);
         let owed = Pending {
             report: RuntimeReport::default(),
             peeked: pending.peeked,
@@ -694,7 +693,7 @@ pub fn run_runtime_child() -> ! {
     // more as the progress it yielded needs.
     // A report that does not go hands its progress back, so a last report too large for its logs leaves the
     // progress to the reports that carry nothing else.
-    let pending = collect_report(&facts, registry, held);
+    let pending = collect_report(&facts, registry, held, spec.memory);
     let _ = send_report(&mut locked, incarnation, pending.report, held);
     loop {
         let progress = held.take_progress(LEDGER_PER_REPORT, PROGRESS_BYTES_PER_REPORT);
@@ -776,17 +775,19 @@ impl Pending {
 }
 
 /// What this runtime is doing, as of now. Nothing is committed here; see [`Pending`]. The progress it carries is
-/// taken from `held`, and the caller hands it back if the report does not go.
+/// taken from `held`, and the caller hands it back if the report does not go. `memory` is what the deployment was
+/// sized to.
 fn collect_report(
     facts: &super::deploy::DeployedFacts,
     registry: &Arc<crate::metrics::Metrics>,
     held: &super::held::Held,
+    memory: usize,
 ) -> Pending {
     super::report::record_log_counts(registry, "runtime");
     let resident = super::report::record_memory_gauge(registry, "runtime");
     // The deployment was sized to fill the worker's memory, so pages freed and not yet handed back can carry the
     // runtime past its limit. Past its size, they are handed back now.
-    if super::deploy::memory_to_fit().is_some_and(|fit| resident > fit as u64) {
+    if resident > memory as u64 {
         crate::core::buffer::purge_freed();
     }
     let peeked = registry.peek_delta(crate::metrics::SUBSCRIBER_HEARTBEAT);
@@ -1264,7 +1265,7 @@ mod tests {
             commit: "c0ffee".to_string(),
             group_id: "g".to_string(),
             thread_limit: 1,
-            memory: None,
+            memory: 4 << 30,
             heartbeat_interval: Duration::from_secs(1),
             worker_id: "w1".to_string(),
             secrets: vec![],
@@ -1304,8 +1305,11 @@ mod tests {
         let inbox = Arc::new(RuntimeInbox::default());
         let mut cmd = std::process::Command::new("sh");
         // `setsid` puts the sleep in a session -- and so a process group -- of its own; the group kill this
-        // worker sends is a signal to *its* group, and never reaches one.
-        cmd.arg("-c").arg("read -r _; setsid sleep 30 & exit 0");
+        // worker sends is a signal to *its* group, and never reaches one. The shell exits only once the descendant
+        // says, through a fifo, that it has left: a kill before then would still reach it.
+        cmd.arg("-c").arg(
+            r#"read -r _; f=$(mktemp -u); mkfifo "$f"; setsid sh -c ': > "$1"; exec sleep 30' _ "$f" & read -r _ < "$f"; rm "$f"; exit 0"#,
+        );
         let mut handle = RuntimeHandle::start_as(cmd, spec(), &inbox).expect("a runtime stands up");
 
         let unconfirmed = (0..500).any(|_| {

@@ -16,6 +16,7 @@
 //! Point it at `ES_TEST_URL`. Under `SMELTR_LIVE_TESTS=required` a
 //! missing one fails rather than skips -- see `tests/live/mod.rs`.
 
+use crate::harness::destination;
 use crate::live;
 
 use std::time::Duration;
@@ -23,15 +24,10 @@ use std::time::Duration;
 use smeltr::io::elastic::{self, Elastic};
 use smeltr::io::http::{HttpDestination, HttpDestinationBuilder, HttpTransport};
 use smeltr::io::{Destination, IoError, OutgoingRecord, OwnedRecord, Rejection};
-use std::borrow::Cow;
 
-/// Hand `rows` over as one batch, posted and answered before this returns.
-fn deliver(
-    d: &mut HttpDestination<Elastic, HttpTransport>,
-    rows: &[OutgoingRecord<'_>],
-) -> Result<Vec<Rejection>, IoError> {
-    let rows: Vec<OwnedRecord> = rows.iter().map(OwnedRecord::from).collect();
-    Ok(d.send(0, Cow::Owned(rows))?.1)
+/// Hands `rows` over as one batch and waits for its outcome.
+fn deliver(d: &mut dyn Destination, rows: &[OutgoingRecord<'_>]) -> Result<Vec<Rejection>, IoError> {
+    destination::deliver(d, rows.iter().map(OwnedRecord::from).collect())
 }
 use smeltr::io::settings::BulkAction;
 

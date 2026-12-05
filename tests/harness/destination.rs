@@ -5,7 +5,7 @@
 //! Each fuzzer keeps its own draw, its breaks, the check that what loaded is what was drawn, its fake service and its
 //! live half.
 
-use std::borrow::Cow;
+use crate::harness::wait_for;
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::ops::Range;
@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use smeltr::config_file::{FileConfig, load_str, validation_errors};
-use smeltr::io::{Destination, Dispatched, OwnedRecord, Rejection};
+use smeltr::io::{Destination, IoError, OwnedRecord, Rejection};
 
 use crate::certs;
 use crate::harness::fuzz::{self, Coverage, Rng};
@@ -219,22 +219,21 @@ pub fn drawn_request_compression(
     }
 }
 
-/// Runs each of `seeds` with a fresh [`Reached`], credits what a passing seed reached, and fails naming every seed
-/// that did not pass or any of `options` no seed reached.
+/// Runs each of `seeds` with a fresh [`Reached`], on every hardware thread at once, so the seeds must share nothing.
+/// Credits what each seed reached and fails naming every seed that did not pass or any of `options` no seed reached.
 pub fn run(
     seeds: Range<u64>,
     options: impl IntoIterator<Item = &'static str>,
-    mut seed: impl FnMut(u64, &mut Reached) -> Result<(), String>,
+    seed: impl Fn(u64, &mut Reached) -> Result<(), String> + Sync,
 ) {
     let mut cov = Coverage::new(options);
-    fuzz::run(seeds, |n| {
+    let reached = fuzz::run_parallel(seeds, |n| {
         let mut reached = Reached::default();
-        let checked = seed(n, &mut reached);
-        if checked.is_ok() {
-            reached.credit(&mut cov);
-        }
-        checked
+        seed(n, &mut reached).map(|()| reached)
     });
+    for r in reached {
+        r.credit(&mut cov);
+    }
     cov.assert_complete();
 }
 
@@ -377,6 +376,24 @@ impl Pki {
 
 // -- delivering ---------------------------------------------------------------------------------------------------
 
+/// Long enough for a live service to answer one batch.
+const DELIVERED_WITHIN: Duration = Duration::from_secs(90);
+
+/// Hands `rows` over as one batch and waits for its outcome.
+pub fn deliver(d: &mut dyn Destination, rows: Vec<OwnedRecord>) -> Result<Vec<Rejection>, IoError> {
+    let mut refused = crate::harness::fake::hand_over(d, 1, &rows)?;
+    let done = wait_for("the batch to finish", DELIVERED_WITHIN, || match d.poll_completions() {
+        Ok(done) => done.into_iter().find(|c| c.batch == 1).map(Ok),
+        Err(e) => Some(Err(e)),
+    })
+    .unwrap_or_else(|late| panic!("{late}"))?;
+    if let Some(undelivered) = done.undelivered {
+        return Err(undelivered.error);
+    }
+    refused.extend(done.rejections);
+    Ok(refused)
+}
+
 /// Hands `batches` to `d` one after another, tells it to finish, waits for every one, and answers what each refused,
 /// by batch. Rows the destination answered with a wait go again after that wait, as egress sends them; a batch with any
 /// other row not delivered is an error.
@@ -442,13 +459,10 @@ fn hand_over(
     refused: &mut [Vec<Rejection>],
 ) -> Result<(), String> {
     let owned: Vec<OwnedRecord> = rows.iter().map(|&i| batches[batch][i].clone()).collect();
-    let (dispatched, now) = d
-        .send(id, Cow::Owned(owned))
-        .map_err(|e| format!("batch {batch} not delivered: {e}"))?;
+    let now =
+        crate::harness::fake::hand_over(d, id, &owned).map_err(|e| format!("batch {batch} not delivered: {e}"))?;
     refused[batch].extend(now.into_iter().map(|r| Rejection { doc: rows[r.doc], ..r }));
-    if dispatched == Dispatched::InFlight {
-        pending.insert(id, (batch, rows));
-    }
+    pending.insert(id, (batch, rows));
     Ok(())
 }
 
@@ -598,14 +612,12 @@ pub fn send_and_answer(
     batch: smeltr::io::BatchId,
     rows: Vec<OwnedRecord>,
 ) -> Result<Answer, smeltr::io::IoError> {
-    let (dispatched, mut refused) = d.send(batch, Cow::Borrowed(&rows))?;
+    let mut refused = crate::harness::fake::hand_over(d, batch, &rows)?;
     let mut undelivered = None;
-    if dispatched == Dispatched::InFlight {
-        d.finish();
-        for c in crate::harness::fake::answered(d, 1)? {
-            refused.extend(c.rejections);
-            undelivered = undelivered.or(c.undelivered);
-        }
+    d.finish();
+    for c in crate::harness::fake::answered(d, 1)? {
+        refused.extend(c.rejections);
+        undelivered = undelivered.or(c.undelivered);
     }
     for r in &mut refused {
         if r.record.is_none() {

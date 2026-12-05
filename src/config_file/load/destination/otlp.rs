@@ -27,9 +27,6 @@ pub struct OtlpDestinationDto {
     pub(crate) in_flight: InFlight,
     #[serde(default, skip_serializing_if = "RequestBytes::is_default")]
     pub(crate) max_request_bytes: RequestBytes,
-    /// Unset means the default, or one whole request if that is larger.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    buffer_bytes: Option<BufferBytes>,
     /// Seconds one batch may take to deliver before it is a stall.
     #[serde(default, skip_serializing_if = "StallAfter::is_default")]
     pub(crate) stall_after_secs: StallAfter,
@@ -48,7 +45,6 @@ impl DestinationSpec for OtlpDestinationDto {
             tls,
             in_flight,
             max_request_bytes,
-            buffer_bytes,
             stall_after_secs,
             unknown: _,
         } = self;
@@ -63,7 +59,6 @@ impl DestinationSpec for OtlpDestinationDto {
                 request_limits: (RequestBytes::MIN, RequestBytes::MAX),
                 request_what: "a request size",
                 limit_why: "a request is held whole in memory until the service answers it",
-                buffer_bytes: *buffer_bytes,
                 stall_after: *stall_after_secs,
             },
             errors,
@@ -108,7 +103,6 @@ impl DestinationSpec for OtlpDestinationDto {
             tls: _,
             in_flight,
             max_request_bytes,
-            buffer_bytes: _,
             stall_after_secs: _,
         } = self;
         DestinationKind::Otlp(OtlpDestinationConfig {
@@ -138,15 +132,7 @@ impl DestinationSpec for OtlpDestinationDto {
         Some(self.tls.clone())
     }
 
-    fn states_buffer(&self) -> bool {
-        self.buffer_bytes.is_some()
-    }
-
     fn stall_after(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.stall_after_secs.0)
-    }
-
-    fn buffer_bytes(&self) -> usize {
-        effective_buffer_bytes(self.buffer_bytes, self.max_request_bytes.0)
     }
 }

@@ -31,9 +31,6 @@ pub struct EventHubsDestinationDto {
     pub(crate) stall_after_secs: StallAfter,
     /// As a Kafka destination's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    buffer_bytes: Option<BufferBytes>,
-    /// As a Kafka destination's.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     schema_registry: Option<SchemaRegistryDto>,
     /// As a Kafka destination's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -63,7 +60,6 @@ impl DestinationSpec for EventHubsDestinationDto {
             errors,
         );
         check_stall_after(self.stall_after_secs, &d.id, errors);
-        check_kafka_buffer(self.buffer_bytes, &d.id, errors);
         check_event_hubs_namespace(&self.namespace, &format!("destination {:?}", d.id), errors);
         check_event_hubs_sign_in(
             self.connection_string.as_ref(),
@@ -105,7 +101,6 @@ impl DestinationSpec for EventHubsDestinationDto {
             compression,
             compression_level,
             stall_after_secs: _,
-            buffer_bytes: _,
             schema_registry,
             other_keys,
             other_keys_column,
@@ -163,15 +158,7 @@ impl DestinationSpec for EventHubsDestinationDto {
         None
     }
 
-    fn states_buffer(&self) -> bool {
-        self.buffer_bytes.is_some()
-    }
-
     fn stall_after(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.stall_after_secs.0)
-    }
-
-    fn buffer_bytes(&self) -> usize {
-        self.buffer_bytes.map_or(BufferBytes::DEFAULT, |b| b.0)
     }
 }

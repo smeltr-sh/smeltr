@@ -3,8 +3,8 @@
 //! partitioner by the row's text.
 
 use smeltr::sync::Mutex;
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
@@ -26,7 +26,7 @@ use smeltr::io::files::{
 };
 use smeltr::io::parquet::{Chunk, Columns, Schema};
 use smeltr::io::settings::Compression;
-use smeltr::io::{BatchCompletion, Destination, Dispatched, IoError, OwnedRecord, Rejection, held_bytes};
+use smeltr::io::{BatchCompletion, Destination, IoError, OwnedRecord, Rejection, held_bytes};
 use smeltr::plan::config::Payload;
 
 const INTERVAL: Duration = Duration::from_millis(300);
@@ -211,11 +211,13 @@ enum Put {
     Hang,
 }
 
-/// An in-memory store whose puts go as scripted, one by one, then fine.
+/// An in-memory store whose puts go as scripted, one by one, then fine. Once `deletes_hang` is set, its deletes never
+/// answer.
 #[derive(Debug, Default)]
 struct Unsteady {
     inner: InMemory,
     puts: Mutex<VecDeque<Put>>,
+    deletes_hang: AtomicBool,
 }
 
 impl std::fmt::Display for Unsteady {
@@ -259,6 +261,9 @@ impl ObjectStore for Unsteady {
         &self,
         locations: BoxStream<'static, object_store::Result<Path>>,
     ) -> BoxStream<'static, object_store::Result<Path>> {
+        if self.deletes_hang.load(Ordering::Relaxed) {
+            return Box::pin(futures_util::stream::pending());
+        }
         self.inner.delete_stream(locations)
     }
 
@@ -311,8 +316,7 @@ fn table(config: FileConfig, answers: &[Answer]) -> Table {
             answers: answers.iter().copied().collect(),
             record: record.clone(),
         }),
-    )
-    .unwrap();
+    );
     Table {
         d,
         store,
@@ -324,9 +328,7 @@ fn table(config: FileConfig, answers: &[Answer]) -> Table {
 impl Table {
     /// Hands `rows` over as `batch`, which the destination takes in flight.
     fn deliver(&mut self, batch: u64, rows: &[OwnedRecord]) -> Vec<Rejection> {
-        let (dispatched, refused) = self.d.send(batch, Cow::Borrowed(rows)).unwrap();
-        assert_eq!(dispatched, Dispatched::InFlight);
-        refused
+        self.d.send(batch, rows).unwrap()
     }
 
     /// Polls, as egress does, until a completion comes or `within` passes: what came.
@@ -703,6 +705,27 @@ fn a_commit_transient_past_stall_after_fails_the_destination_and_leaves_no_finis
     // The failure is reported once; egress hands the batch over again.
     assert!(t.completions_within(INTERVAL * 2).unwrap().is_empty());
     assert_eq!(t.objects(), Vec::<String>::new(), "the uncommitted data left a file");
+}
+
+#[test]
+fn a_destination_that_fails_deletes_its_closed_files_side_by_side() {
+    let schema = raw_schema();
+    let mut c = config(&schema, Arc::new(ByFirstChar));
+    c.stall_after = Duration::from_secs(1);
+    let mut t = table(c, &[Answer::Transient]);
+    t.store.deletes_hang.store(true, Ordering::Relaxed);
+    let rows = partitioned_rows(&schema, &["apple", "banana", "cherry", "date", "elderberry", "fig"]);
+    assert!(t.deliver(1, &rows).is_empty());
+
+    let started = Instant::now();
+    t.error_within(DEADLINE).expect("the destination fails");
+    // The commit is retried for `stall_after`, then the six deletes wait `stall_after` together, not one after another.
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "failed after {:?}",
+        started.elapsed()
+    );
+    assert_eq!(t.objects().len(), 6, "no delete answered, so every file is left");
 }
 
 #[test]
@@ -1111,28 +1134,17 @@ fn the_codec_of_the_file_being_written_counts_against_the_buffer() {
     assert!(commits[0].len() > 4, "{} files", commits[0].len());
 }
 
-/// A buffer under twice one file's codecs is refused, with the size it would need.
+/// A buffer under twice one file's codecs grows to hold them, so the destination writes and commits every row.
 #[test]
-fn a_buffer_too_small_for_its_codec_is_refused() {
+fn a_buffer_under_its_codecs_grows_to_hold_them() {
     let schema = raw_schema();
     let mut c = config(&schema, Arc::new(Unpartitioned));
     c.format = Arc::new(HeavyCodecLines(c.buffer_bytes / 2 + 1));
-    let need = c.buffer_bytes + 2;
-    let buffer = c.buffer_bytes;
-    let refused = FileDestination::new(
-        "table",
-        "d",
-        c,
-        Arc::new(Unsteady::default()),
-        smeltr::io::objects::runtime().unwrap(),
-        Box::new(Recording {
-            answers: Default::default(),
-            record: Arc::default(),
-        }),
-    )
-    .err()
-    .expect("refused");
-    assert_eq!(refused, smeltr::io::files::BufferUnderCodecs { buffer, need });
+    let mut t = table(c, &[]);
+    assert!(t.deliver(1, &partitioned_rows(&schema, &["a-1"])).is_empty());
+    t.d.finish();
+    assert_eq!(t.completed(1), [1]);
+    assert_eq!(t.commits().concat().len(), 1, "one file");
 }
 
 /// No further encoder starts once its share could not hold a file's codec twice: with each codec two fifths of the

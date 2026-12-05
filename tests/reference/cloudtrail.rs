@@ -487,7 +487,7 @@ fn parse_step() -> Value {
 
 /// The mapping: derived fields by `eval`, the declared ones taken out of
 /// the event, and what is left moved whole under `aws.cloudtrail`.
-fn steps() -> Vec<Value> {
+pub fn steps() -> Vec<Value> {
     let evals = [
         ("@timestamp", "parseTime(Records.eventTime)"),
         ("event.action", "Records.eventName"),

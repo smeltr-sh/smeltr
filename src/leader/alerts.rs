@@ -1058,13 +1058,13 @@ pub(crate) async fn post_test(
     if let Err(e) = check_channel(&channel) {
         return Envelope::refused(Refusal::invalid(e));
     }
-    match test(&state, &channel, request.secret).await {
-        Ok(tested) => {
-            // A message left the leader, so who sent it is recorded.
-            let actor = actor.map_or_else(Actor::system, |a| a.0);
-            super::accounts::record_async(state.store.clone(), &actor, "alerts-test", &channel.name, "ok").await;
-            Envelope::ok(tested)
-        }
+    // A message left the leader, so who sent it is recorded.
+    let actor = actor.map_or_else(Actor::system, |a| a.0);
+    let event = super::accounts::event_for(&actor, "alerts-test", &channel.name, "ok");
+    let (sending, sent) = (state.clone(), channel.clone());
+    let send = async move { test(&sending, &sent, request.secret).await };
+    match super::accounts::audited(state.store.clone(), send, move |_| Some(event)).await {
+        Ok(tested) => Envelope::ok(tested),
         Err(why) => {
             tracing::warn!(name: "test_failed", target: "alerts", channel = %channel.name, "the test send to the alert channel failed: {why}");
             Envelope::refused(Refusal::invalid(why))
