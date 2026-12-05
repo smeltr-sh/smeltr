@@ -13,7 +13,7 @@ use smeltr::io::settings::SourceMetas;
 use smeltr::io::{BatchId, Destination, IoError, PartitionLag, Rejection, Source, SourceRecord, TopicPartition};
 use smeltr::metrics::{MetricValue, Metrics, MetricsHandle};
 use smeltr::plan::compile::compile;
-use smeltr::plan::config::{Answer, OnException, Payload, PipelineConfig, Step};
+use smeltr::plan::config::{Answer, OnException, Payload, PipelineConfig, Step, Wrap};
 use smeltr::plan::fields::SourceMeta;
 use smeltr::runtime::egress::Egress;
 use smeltr::runtime::handoff::{BlockCause, Handoff, reports};
@@ -228,7 +228,7 @@ fn writes(w: &mut TickDriver, dest: DestId, payload: Payload) {
 
 /// `_raw` as text.
 fn raw_text() -> Payload {
-    Payload::Text { field: "_raw".into() }
+    Payload::text("_raw")
 }
 
 /// Answer unprocessable rows with `answer`. Set after the worker is built: a test worker's topology is its own.
@@ -1958,7 +1958,11 @@ fn a_delivered_row_reaches_its_target_and_not_the_deliver_rules() {
             Payload::Bytes { .. } | Payload::Text { .. } => {
                 assert_eq!(failed[0].value, br#"{"status": 0}"#, "verbatim")
             }
-            Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro { .. } | Payload::Csv { .. } => {
+            Payload::Otlp { .. }
+            | Payload::RemoteWrite
+            | Payload::Avro { .. }
+            | Payload::Csv { .. }
+            | Payload::Hec { .. } => {
                 unreachable!("the test delivers no such form")
             }
         }
@@ -2007,7 +2011,7 @@ fn a_text_destination_writes_its_field_and_refuses_a_row_without_it() {
     let p = pipeline(0, vec![code(0, r#"msg: str; Object.assign($, json(_raw));"#)]);
     let src = FakeSource::new([record(r#"{"msg":"hello"}"#, 0, 0), record(r#"{"other":1}"#, 1, 0)]);
     let mut w = worker_with_dlqs(plain_route(), vec![p], &src, &[(DestId::new(0), vec![DestId::new(1)])]);
-    writes(&mut w, DestId::new(0), Payload::Text { field: "msg".into() });
+    writes(&mut w, DestId::new(0), Payload::text("msg"));
     let (main, dlq) = (FakeDestination::new(), FakeDestination::new());
     w.add_destination(target_with(DestId::new(0), main.clone(), salvage_to(&[DestId::new(1)])));
     w.add_destination(target_with(DestId::new(1), dlq.clone(), Answer::Drop));
@@ -2869,11 +2873,12 @@ fn a_row_keeps_its_own_form_through_a_dlq_that_writes_another() {
     );
 }
 
-/// A record unrolled into rows that are all refused reaches a DLQ writing source bytes once. Refused there too, every
-/// row goes on to the next DLQ as itself.
+/// A record unrolled into rows that are all refused reaches a DLQ that writes source bytes, which it writes once, as
+/// they are or on one line. If that DLQ refuses them too, every row goes on to the next DLQ unchanged.
 #[test]
 fn a_refused_unroll_reaches_a_source_bytes_dlq_once_and_goes_on_whole() {
-    for bytes_refuses in [false, true] {
+    let wraps = [Wrap::AsIs, Wrap::Line(smeltr::io::settings::Newlines::Escape)];
+    for (bytes_refuses, wrap) in [false, true].into_iter().flat_map(|r| wraps.clone().map(|w| (r, w))) {
         let record_text = r#"{"tags":[1,2,3]}"#;
         let src = FakeSource::new([record(record_text, 0, 0)]);
         let (main, bytes, last) = (FakeDestination::new(), FakeDestination::new(), FakeDestination::new());
@@ -2897,7 +2902,7 @@ fn a_refused_unroll_reaches_a_source_bytes_dlq_once_and_goes_on_whole() {
                 (DestId::new(1), vec![DestId::new(2)]),
             ],
         );
-        writes(&mut w, DestId::new(1), Payload::source_bytes());
+        writes(&mut w, DestId::new(1), Payload::source_bytes().wrapped(wrap.clone()));
         w.add_destination(target_with(DestId::new(0), main.clone(), salvage_to(&[DestId::new(1)])));
         w.add_destination(target_with(
             DestId::new(1),
@@ -2915,7 +2920,7 @@ fn a_refused_unroll_reaches_a_source_bytes_dlq_once_and_goes_on_whole() {
             let tags: Vec<_> = last.iter().map(|r| body(&r.value)["tags"].as_i64()).collect();
             assert_eq!(tags, [Some(1), Some(2), Some(3)], "every row, as itself");
         } else {
-            assert_eq!(bytes.len(), 1, "the record once");
+            assert_eq!(bytes.len(), 1, "the record once, {wrap:?}");
             assert_eq!(bytes[0].value, record_text.as_bytes());
             assert!(last.is_empty());
         }
@@ -3124,15 +3129,7 @@ fn a_late_rejection_for_an_older_batch_is_counted_and_both_commit() {
     };
     assert_eq!(dest.sent(), 6, "every row through both routes");
     // Refuse a document of the first batch after the second is in flight.
-    dest.complete_with(
-        first,
-        vec![Rejection {
-            doc: 1,
-            reason: "mapping conflict".into(),
-            kind: smeltr::io::RejectionKind::Refused,
-            record: None,
-        }],
-    );
+    dest.complete_with(first, vec![Rejection::of(&[], 1, "mapping conflict")]);
     dest.complete(second);
     w.settle().unwrap();
 
@@ -3625,12 +3622,7 @@ fn salvaging_worker(src: &FakeSource) -> (TickDriver, AsyncDestination, AsyncDes
 }
 
 fn refusal(doc: usize) -> Rejection {
-    Rejection {
-        doc,
-        reason: "mapping conflict".into(),
-        kind: smeltr::io::RejectionKind::Refused,
-        record: None,
-    }
+    Rejection::of(&[], doc, "mapping conflict")
 }
 
 /// A refusal that comes back with the acknowledgment goes to every DLQ, sealed under the same batch, and the batch
@@ -4540,18 +4532,8 @@ fn a_row_too_large_for_its_destination_meets_the_unprocessable_answer() {
     main.complete_with(
         batch,
         vec![
-            Rejection {
-                doc: 0,
-                reason: "refused".into(),
-                kind: smeltr::io::RejectionKind::Refused,
-                record: None,
-            },
-            Rejection {
-                doc: 1,
-                reason: "too large".into(),
-                kind: smeltr::io::RejectionKind::TooLarge,
-                record: None,
-            },
+            Rejection::of(&[], 0, "refused"),
+            Rejection::too_large(&[], 1, "too large"),
         ],
     );
     settle_until(&mut w, "each row to meet its answer", || {

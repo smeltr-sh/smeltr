@@ -67,12 +67,12 @@ use std::sync::Arc;
 use bytes::Bytes;
 use prost::Message;
 
-use super::http::{HttpTransport, Outcome, Protocol, Response, Unwritten};
+use super::IoError;
+use super::http::{HttpTransport, Outcome, Protocol, Response, Sent, Unwritten};
 use super::prometheus::{
     BucketSpan, Exemplar, ExemplarV2, Histogram, HistogramCount, HistogramZeroCount, Label, MetadataV2, MetricMetadata,
     MetricType, NAME_LABEL, ResetHint, Sample, TimeSeries, TimeSeriesV2,
 };
-use super::{IoError, OwnedRecord};
 use crate::format::row_value::{Read, RowValue};
 use crate::io::settings::{PrometheusDestinationConfig, RemoteWriteVersion};
 
@@ -1310,11 +1310,11 @@ impl Protocol for RemoteWrite {
         &self.path
     }
 
-    fn item(&self, row: &OwnedRecord) -> Result<Item, String> {
-        let decoded = Row::decode(row.value.as_slice())
-            .map_err(|_| "a Prometheus destination's payload is no record it encoded")?;
+    fn item(&self, row: Sent<'_>) -> Result<Item, String> {
+        let decoded =
+            Row::decode(row.payload).map_err(|_| "a Prometheus destination's payload is no record it encoded")?;
         Ok(Item {
-            payload: Bytes::copy_from_slice(&row.value),
+            payload: Bytes::copy_from_slice(row.payload),
             size: size(&decoded),
             sent: sent(&decoded),
         })
@@ -1348,7 +1348,7 @@ impl Protocol for RemoteWrite {
                     && response.status != 202
                     && !WRITTEN.iter().any(|h| response.header(h).is_some()) =>
             {
-                Err(IoError::transient(format!(
+                Err(IoError::rejected(format!(
                     "the store took a remote_write 2.0 request without saying what it wrote, as a store of only 1.0 \
                      does; set this destination's version to 1.0: {}",
                     response.describe()
@@ -1388,18 +1388,11 @@ impl Protocol for RemoteWrite {
                 split: Some(response.describe()),
                 ..Outcome::default()
             }),
-            415 if self.version == RemoteWriteVersion::V2 => Err(IoError::transient(format!(
+            415 if self.version == RemoteWriteVersion::V2 => Err(IoError::rejected(format!(
                 "the store does not take remote_write 2.0; set this destination's version to 1.0: {}",
                 response.describe()
             ))),
-            401 | 403 => Err(IoError::transient(format!(
-                "the store refused this destination's credentials: {}",
-                response.describe()
-            ))),
-            _ => Err(IoError::transient(format!(
-                "the store answered {}",
-                response.describe()
-            ))),
+            _ => Err(response.failure("the store")),
         }
     }
 }
@@ -1409,6 +1402,7 @@ mod tests {
     use super::*;
     use crate::core::id::DestId;
     use crate::format::row_value::variant_of;
+    use crate::io::OwnedRecord;
     use crate::io::Payload;
 
     fn protocol() -> RemoteWrite {
@@ -1440,7 +1434,9 @@ mod tests {
             payload: Payload::RemoteWrite,
             ..OwnedRecord::default()
         };
-        protocol().item(&record).expect("a payload this destination encoded")
+        protocol()
+            .item(Sent::of(&record))
+            .expect("a payload this destination encoded")
     }
 
     /// A point's labels, each its name and value.
@@ -1554,7 +1550,7 @@ mod tests {
             payload: Payload::RemoteWrite,
             ..OwnedRecord::default()
         };
-        let refused = protocol().item(&record).err().unwrap_or_default();
+        let refused = protocol().item(Sent::of(&record)).err().unwrap_or_default();
         assert!(refused.contains("no record it encoded"), "{refused}");
     }
 
@@ -2351,8 +2347,8 @@ mod tests {
             payload: Payload::RemoteWrite,
             ..OwnedRecord::default()
         };
-        let held = protocol().held(&row);
-        let item = protocol().item(&row).unwrap();
+        let held = protocol().held(Sent::of(&row));
+        let item = protocol().item(Sent::of(&row)).unwrap();
         assert_eq!(
             held,
             2 * std::mem::size_of::<Item>()
@@ -2402,8 +2398,12 @@ mod tests {
         for status in [400, 409, 413, 422] {
             assert!(read(status).unwrap().split.is_some(), "{status}");
         }
-        for status in [401, 403, 404] {
-            assert!(read(status).is_err(), "{status}");
+        // Each holds until someone changes the credential or the destination, so the request is refused.
+        for status in [401, 403, 404, 415] {
+            assert!(read(status).unwrap_err().is_rejection(), "{status}");
+        }
+        for status in [0, 301, 600] {
+            assert!(!read(status).unwrap_err().is_rejection(), "{status}");
         }
     }
 
@@ -2583,15 +2583,19 @@ mod tests {
     }
 
     #[test]
-    fn a_2_0_answer_other_than_202_that_says_nothing_written_stalls_the_destination_naming_1_0() {
+    fn a_2_0_answer_other_than_202_that_says_nothing_written_refuses_the_request_naming_1_0() {
         let answer = |headers: &[(&str, &str)]| Response {
             status: 204,
             headers: (headers.iter()).map(|(n, v)| (n.to_string(), v.to_string())).collect(),
             body: Vec::new(),
         };
         let v2 = protocol_of(RemoteWriteVersion::V2);
-        let why = v2.read(&answer(&[]), &samples(1)).err().unwrap().to_string();
-        assert!(why.contains("set this destination's version to 1.0"), "{why}");
+        let why = v2.read(&answer(&[]), &samples(1)).err().unwrap();
+        assert!(why.is_rejection(), "{why}");
+        assert!(
+            why.to_string().contains("set this destination's version to 1.0"),
+            "{why}"
+        );
         for header in WRITTEN {
             assert!(
                 v2.read(&answer(&[(header, "0")]), &samples(1)).unwrap().is_clean(),
@@ -2652,7 +2656,7 @@ mod tests {
     }
 
     #[test]
-    fn a_store_refusing_2_0_stalls_the_destination_naming_1_0() {
+    fn a_store_refusing_2_0_refuses_the_request_naming_1_0() {
         let response = Response {
             status: 415,
             headers: Vec::new(),
@@ -2661,9 +2665,12 @@ mod tests {
         let why = protocol_of(RemoteWriteVersion::V2)
             .read(&response, &samples(1))
             .err()
-            .unwrap()
-            .to_string();
-        assert!(why.contains("set this destination's version to 1.0"), "{why}");
+            .unwrap();
+        assert!(why.is_rejection(), "{why}");
+        assert!(
+            why.to_string().contains("set this destination's version to 1.0"),
+            "{why}"
+        );
         let why = protocol().read(&response, &samples(1)).err().unwrap().to_string();
         assert!(!why.contains("2.0"), "{why}");
     }

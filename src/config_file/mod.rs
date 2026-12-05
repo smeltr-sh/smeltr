@@ -503,7 +503,7 @@ impl LoadedSystem {
                 let Some(dest) = self.topology.destinations.iter().find(|d| d.id == to) else {
                     continue;
                 };
-                let crate::plan::config::Payload::Bytes { field } = dest.kind.payload() else {
+                let crate::plan::config::Payload::Bytes { field, .. } = dest.kind.payload() else {
                     continue;
                 };
                 let (name, dest_name) = (&source.name, &dest.name);
