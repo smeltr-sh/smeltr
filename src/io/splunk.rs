@@ -66,9 +66,7 @@ impl Hec {
             path,
         }
     }
-}
 
-impl Hec {
     /// The `"index":…,` member that files an event of `row` under its placement's index, or the destination's, where
     /// either names one.
     fn index_field(&self, row: Sent<'_>) -> Option<Vec<u8>> {
