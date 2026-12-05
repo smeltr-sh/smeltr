@@ -1186,7 +1186,9 @@ pub(crate) async fn overwrite(
     };
     let repo = git::repo_path(&state.data_dir);
     let name = branch.clone();
-    let pushed = tokio::task::spawn_blocking(move || {
+    // The host's branch was replaced, which no commit of ours records.
+    let event = super::accounts::event_for(&actor, "branch-overwrite", &branch, "ok");
+    let push = super::blocking(move || {
         if git::branch_tip(&repo, &name).as_deref() != Some(request.tip.as_str()) {
             return Err(Refusal::conflict(format!(
                 "{name} was saved again since it was shown: look at it again before overwriting"
@@ -1200,14 +1202,13 @@ pub(crate) async fn overwrite(
                 .map(|host_tip| Some((request.tip, host_tip)))
                 .map_err(Refusal::internal),
         }
-    })
-    .await
-    .unwrap_or_else(|e| Err(Refusal::internal(e.to_string())));
-    match pushed {
+    });
+    let pushed = super::accounts::audited(state.store.clone(), push, move |refused| {
+        refused.is_none().then_some(event)
+    });
+    match pushed.await {
         Ok(None) => {
             state.remote.pushes.lock().remove(&branch);
-            // The host's branch was replaced, which no commit of ours records.
-            super::accounts::record_async(state.store.clone(), &actor, "branch-overwrite", &branch, "ok").await;
             Envelope::done()
         }
         Ok(Some((tip, host_tip))) => {
@@ -1421,12 +1422,14 @@ pub(crate) async fn post_sync(
     State(state): State<AppState>,
     actor: Option<axum::Extension<Actor>>,
 ) -> Envelope<RemoteSettings> {
-    if let Err(e) = sync_now(&state).await {
-        return RemoteSettings::answer(&state, Err(e));
-    }
     // A sync that moves nothing signs nothing, so who asked for it is recorded here.
     let actor = actor.map_or_else(Actor::system, |a| a.0);
-    super::accounts::record_async(state.store.clone(), &actor, "git-sync", "", "ok").await;
+    let event = super::accounts::event_for(&actor, "git-sync", "", "ok");
+    let syncing = state.clone();
+    let sync = async move { sync_now(&syncing).await };
+    if let Err(e) = super::accounts::audited(state.store.clone(), sync, move |_| Some(event)).await {
+        return RemoteSettings::answer(&state, Err(e));
+    }
     get_settings(State(state)).await
 }
 
