@@ -368,6 +368,26 @@ fn send<T: Frame>(out: &mut impl Write, frame: &T) -> std::io::Result<()> {
     }
 }
 
+/// Sends each capture's next report ([`Captures::reports`](super::capture::session::Captures::reports)). A final
+/// report the pipe takes lets its session go, and one it refuses is offered again on the next tick. A progress report
+/// the pipe refuses is lost with its rows. At shutdown there is no next tick, so a report the pipe refused is lost.
+fn send_captures(
+    out: &mut impl Write,
+    incarnation: u64,
+    captures: &super::capture::session::Captures,
+    worker_id: &str,
+) {
+    for report in captures.reports(worker_id) {
+        let (session, last) = (report.session.clone(), report.finished.is_some());
+        let report = Box::new(report);
+        match (send(out, &FromRuntime::Captured { incarnation, report }).is_ok(), last) {
+            (true, true) => captures.sent(&session),
+            (false, true) => captures.unsent(&session),
+            _ => {}
+        }
+    }
+}
+
 /// Why a frame did not go, told apart because the answers differ: a frame too large will be too large every time
 /// it is built, and one the pipe refused may not be.
 enum Refused {
@@ -638,33 +658,8 @@ pub fn run_runtime_child() -> ! {
                 )
             }
         }
-        for report in captures.finished(&spec.worker_id) {
-            let session = report.session.clone();
-            if send(
-                &mut locked,
-                &FromRuntime::Captured {
-                    incarnation,
-                    report: Box::new(report),
-                },
-            )
-            .is_ok()
-            {
-                captures.sent(&session);
-            }
-        }
-        // A session still filling, offered as it grows. Best effort, on the same pipe and the same interval as
-        // everything else here: a frame this write loses is not retried, since the next tick's larger growth --
-        // or the eventual final report, which always carries everything -- covers it. Nothing a progress report
-        // ends by not reaching the supervisor is unrecoverable.
-        for report in captures.progress(&spec.worker_id) {
-            let _ = send(
-                &mut locked,
-                &FromRuntime::Captured {
-                    incarnation,
-                    report: Box::new(report),
-                },
-            );
-        }
+        // Each capture's rows since its last report, on the same pipe and the same interval as everything else here.
+        send_captures(&mut locked, incarnation, captures, &spec.worker_id);
         drop(locked);
         std::thread::sleep(REPORT_INTERVAL);
     }
@@ -680,15 +675,7 @@ pub fn run_runtime_child() -> ! {
     // session in the replacement and never the records this one already held.
     captures.end_all("the runtime serving this capture stopped");
     let mut locked = out.lock();
-    for report in captures.finished(&spec.worker_id) {
-        let _ = send(
-            &mut locked,
-            &FromRuntime::Captured {
-                incarnation,
-                report: Box::new(report),
-            },
-        );
-    }
+    send_captures(&mut locked, incarnation, captures, &spec.worker_id);
     // One last report, so what the drain committed is not lost with the process that committed it, and as many
     // more as the progress it yielded needs.
     // A report that does not go hands its progress back, so a last report too large for its logs leaves the
@@ -1373,10 +1360,8 @@ mod tests {
             report: Box::new(crate::heartbeat::CaptureReport {
                 session: "s1".to_string(),
                 worker_id: "w1".to_string(),
-                batches: vec![],
                 finished: Some(crate::heartbeat::CaptureEnd::Bytes),
-                sql: None,
-                avro: Vec::new(),
+                ..Default::default()
             }),
         })
         .expect("a frame encodes");
@@ -1592,8 +1577,7 @@ mod tests {
                 }],
             }],
             finished: Some(crate::heartbeat::CaptureEnd::Bytes),
-            sql: None,
-            avro: Vec::new(),
+            ..Default::default()
         };
         let mut written = Vec::new();
         send(

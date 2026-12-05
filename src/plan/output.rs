@@ -45,13 +45,11 @@ pub fn run_to_payloads<'a>(
     let record = crate::plan::dictionary::record_type(plan, crate::plan::config::DEFAULT_TAG_FIELD);
     let schemas = crate::io::RowSchemas::of(&record, std::slice::from_ref(payload));
     let view = RecordView::new(&plan.tree, |slot| batch.peek(slot));
+    let mut forms = crate::io::forms::Forms::new(&view, batch.rows(), Some(&schemas), 0);
     let live = batch.peek(plan.live_slot).bool().unwrap();
     (0..batch.rows())
         .filter(|&row| live.validity.is_valid(row) && bits::get_row(live.values, row))
-        .map(|row| {
-            (crate::io::encode_fields(payload, view.row_value(row), Some(&schemas), 0))
-                .expect("a format with its own fields")
-        })
+        .map(|row| forms.write(payload, row).expect("a payload a record is written as"))
         .collect()
 }
 
