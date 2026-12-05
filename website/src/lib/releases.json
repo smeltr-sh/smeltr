@@ -7,6 +7,10 @@
         "title": "Before you upgrade",
         "items": [
           {
+            "text": "Avro decimals of precision over 1,000: 1.4.0 refuses a schema that has one. A Kafka source's record framed with that schema gets an `Unparsable` exception, and an object source does not read a file whose header holds it. Give the decimal a precision of 1,000 or less.",
+            "prs": [1278]
+          },
+          {
             "text": "HTTP, Log Analytics, OTLP, Prometheus, Splunk HEC and Elasticsearch destinations: a refused credential or sign-in, or another 4xx answer only a change of setup fixes, such as a 404, now refuses the records of the request instead of stalling the destination. The destination's answer to refused records decides what happens to them; under the default, block, they are kept and sent again. A Kafka or Event Hubs destination refuses a record the broker does not let it write.",
             "prs": [1271]
           },
@@ -290,6 +294,10 @@
       {
         "title": "Sources and destinations",
         "items": [
+          {
+            "text": "A Kafka source or object source reading Avro now reads a long decimal faster. A decimal of 100 KB takes 29 ms. Before, it took 80 s. A decimal with more digits than its schema's [precision](https://avro.apache.org/docs/1.12.0/specification/#decimal) gets an `UnparsableField` exception, and Routes → Exceptions → `UnparsableField` decides what happens to it.",
+            "prs": [1278]
+          },
           {
             "text": "An SFTP destination whose write fails partway, such as on a full disk, removes the partial file it was writing. Before, each failed attempt left a hidden file on the server that smeltr never removed. Its name was the file's name with a leading dot and `.tmp` at the end.",
             "prs": [1202]
