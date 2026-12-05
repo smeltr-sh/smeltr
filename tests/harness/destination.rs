@@ -219,22 +219,21 @@ pub fn drawn_request_compression(
     }
 }
 
-/// Runs each of `seeds` with a fresh [`Reached`], credits what a passing seed reached, and fails naming every seed
-/// that did not pass or any of `options` no seed reached.
+/// Runs each of `seeds` with a fresh [`Reached`], on every hardware thread at once, so the seeds must share nothing.
+/// Credits what each seed reached and fails naming every seed that did not pass or any of `options` no seed reached.
 pub fn run(
     seeds: Range<u64>,
     options: impl IntoIterator<Item = &'static str>,
-    mut seed: impl FnMut(u64, &mut Reached) -> Result<(), String>,
+    seed: impl Fn(u64, &mut Reached) -> Result<(), String> + Sync,
 ) {
     let mut cov = Coverage::new(options);
-    fuzz::run(seeds, |n| {
+    let reached = fuzz::run_parallel(seeds, |n| {
         let mut reached = Reached::default();
-        let checked = seed(n, &mut reached);
-        if checked.is_ok() {
-            reached.credit(&mut cov);
-        }
-        checked
+        seed(n, &mut reached).map(|()| reached)
     });
+    for r in reached {
+        r.credit(&mut cov);
+    }
     cov.assert_complete();
 }
 
@@ -379,21 +378,6 @@ impl Pki {
 
 /// Long enough for a live service to answer one batch.
 const DELIVERED_WITHIN: Duration = Duration::from_secs(90);
-
-/// What `build` makes with a buffer of `buffer_bytes`, or of the least its codecs take where that is more. A live test
-/// is about what reaches the service; the offline fuzzers cover a buffer refused for its codecs.
-pub fn built_to_fit(
-    build: impl Fn(usize) -> Result<Box<dyn Destination>, IoError>,
-    buffer_bytes: usize,
-) -> Result<Box<dyn Destination>, IoError> {
-    // A table's own columns and codec count only once the table is read, so only its refusal names the least.
-    build(buffer_bytes).or_else(|e| {
-        match (e.message.split_once("bufferBytes must be at least ")).and_then(|(_, n)| n.parse().ok()) {
-            Some(least) => build(least),
-            None => Err(e),
-        }
-    })
-}
 
 /// Hands `rows` over as one batch and waits for its outcome.
 pub fn deliver(d: &mut dyn Destination, rows: Vec<OwnedRecord>) -> Result<Vec<Rejection>, IoError> {

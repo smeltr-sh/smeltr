@@ -81,8 +81,6 @@ fn open(config: &ObjectsDestinationConfig, records: Option<&Records>) -> Fixture
     let runtime = smeltr::io::objects::runtime().unwrap();
     let d = smeltr::io::settings::DestinationConfig {
         stall_after: Duration::from_secs(5),
-        // Twice what a zstd stream at level 3 holds.
-        buffer_bytes: 8 * 1024 * 1024,
         ..crate::harness::destination(smeltr::io::settings::DestinationKind::Objects(config.clone()))
     };
     let destination = smeltr::io::objects::destination(config, &d, records, store.clone(), runtime.clone()).unwrap();

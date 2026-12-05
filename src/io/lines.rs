@@ -350,7 +350,7 @@ mod tests {
             Compression::Snappy,
             Compression::Lz4(0),
         ] {
-            let before = crate::core::buffer::allocated_bytes();
+            let before = crate::core::buffer::thread_allocated_bytes();
             let mut encoder = LineEncoder::open(Joiner::Lines, codec);
             // A first line longer than any lz4 block: lz4_flex, left to size its block by the first write, would take
             // 4 MiB.
@@ -368,7 +368,8 @@ mod tests {
                 Stream::Lz4(out) => out.get_ref().capacity(),
                 Stream::None(_) | Stream::Zstd(_) => unreachable!("not measured"),
             };
-            let held = crate::core::buffer::allocated_bytes() - before - output;
+            let grew = crate::core::buffer::thread_allocated_bytes() - before;
+            let held = usize::try_from(grew).expect("the encoder holds what it allocated") - output;
             let said = encoder.codec_bytes();
             assert!(
                 (said / 2..=said).contains(&held),

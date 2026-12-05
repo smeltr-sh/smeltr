@@ -99,6 +99,35 @@ pub fn lookup_file(name: &str, contents: &[u8]) -> String {
     path
 }
 
+/// A CSV file of `header` and `rows`. A field with a comma in it, as a regex's `{12,}`, is quoted.
+pub fn csv(header: &str, rows: impl Iterator<Item = Vec<String>>) -> String {
+    let mut out = format!("{header}\n");
+    for r in rows {
+        let quoted: Vec<String> = r
+            .into_iter()
+            .map(|f| if f.contains(',') { format!("\"{f}\"") } else { f })
+            .collect();
+        out.push_str(&quoted.join(","));
+        out.push('\n');
+    }
+    out
+}
+
+/// The rows of a table whose columns are `headers` as the JSON object Logstash's `translate` filter reads, since its
+/// CSV holds two columns: each row keyed by its first column, the others by name.
+pub fn keyed(headers: &[&str], rows: &[Vec<String>]) -> Vec<u8> {
+    let keyed: serde_json::Map<String, serde_json::Value> = (rows.iter())
+        .map(|r| {
+            let named = headers[1..]
+                .iter()
+                .zip(&r[1..])
+                .map(|(h, v)| (h.to_string(), v.as_str().into()));
+            (r[0].clone(), serde_json::Value::Object(named.collect()))
+        })
+        .collect();
+    serde_json::Value::Object(keyed).to_string().into_bytes()
+}
+
 /// `10^9`, the unit vendors publish daily volume in.
 pub const GB: f64 = 1e9;
 
