@@ -279,13 +279,23 @@ fills its buffer only while the leader still wants the capture from it. A
 credential lent for a capture stays only while the capture is wanted from that
 worker or the worker's answer to it is still owed. What the leader holds for
 one capture has a fixed ceiling, however many workers answer. Records a block
-holds fill it before any other, and a capture does not end on its total
+holds fill it before any other, the rest fill it in the order they arrive,
+and once the byte ceiling has cut a record the capture takes no more, except
+records a block holds.
+A capture does not end on its total
 before every worker that held such records when it opened has reported. A worker
 holding them takes no other record for the capture, and reports nothing, until it
 has shown them. Once a capture
 is over at the leader, what the leader holds of it is final. What it holds,
 saved, is a **sample**: a bundle file on the branch it was saved to, which
-reaches `main` when that branch deploys (`config-plane.md`).
+reaches `main` when that branch deploys (`config-plane.md`). The leader reads
+worker reports within a bank of their own, and answers busy to a report that
+finds no room; the worker sends it again. While a capture fills, a worker
+reports the records it caught since its last report. Its reports are numbered,
+and the leader takes each number once, in whatever order it arrives: a report
+sent again adds nothing, and a report that never arrives, arrives after the
+worker's last, or comes from a worker that restarted and numbered again, leaves
+only its own records out of the sample.
 
 A capture belongs to whoever opened it, and a person holds one at a time:
 opening another drops the last, running or not. Its owner may preview over it

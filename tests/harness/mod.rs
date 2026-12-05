@@ -95,6 +95,13 @@ pub fn account(bytes: usize) -> std::sync::Arc<smeltr::memory_bank::MemoryAccoun
     smeltr::memory_bank::MemoryBank::new(bytes).open(bytes)
 }
 
+/// Captures charged to a bank that always has room, for a test that is not about memory.
+pub fn captures() -> std::sync::Arc<smeltr::worker::capture::session::Captures> {
+    let captures = smeltr::worker::capture::session::Captures::default();
+    captures.charge_to(&smeltr::memory_bank::MemoryBank::new(usize::MAX), 0);
+    std::sync::Arc::new(captures)
+}
+
 /// `kind` as destination 0, `d`, with no TLS and a 30-second stall. A test that needs other shared
 /// settings sets them over this one.
 pub fn destination(kind: DestinationKind) -> DestinationConfig {
@@ -260,10 +267,38 @@ pub fn payloads(payload: &plan::config::Payload, documents: &[&str]) -> Vec<Resu
     })
 }
 
+/// The row transform hands a destination writing `payload` for the record that is `document` and nothing else: its
+/// payload, or no value and why it has none. Unlike [`encoded`]'s record, it keeps no `_raw` the document lacks.
+pub fn written(payload: &plan::config::Payload, document: &str) -> io::OwnedRecord {
+    thread_local! {
+        static DOCUMENT: Plan = compile_ok(vec![code(0, "let d = json(_raw); _raw = null; Object.assign($, d);")]);
+    }
+    DOCUMENT.with(|plan| {
+        let mut env = Env::new();
+        let mut batch = raw_batch(plan, &[document], &mut env.pool);
+        let mut ctx = Ctx::new(&mut env.pool, &mut env.errors);
+        let encoded = smeltr::plan::output::run_to_payloads(plan, &mut batch, &mut ctx, payload).remove(0);
+        batch.reclaim(&mut env.pool);
+        handed(payload, encoded)
+    })
+}
+
 /// The row transform hands a destination writing `payload`, a format with its own fields, for the record `document`
 /// is: its payload, or no value and why the format cannot hold it.
 pub fn encoded(payload: &plan::config::Payload, document: &str) -> io::OwnedRecord {
     handed(payload, payloads(payload, &[document]).remove(0))
+}
+
+/// The row transform hands a destination writing `payload` of `value`: for text or bytes, `value` held as the payload's
+/// wrap says, or no value and why it cannot be; for any other payload, `value` as it is, the record already written in
+/// that form.
+pub fn wrapped(payload: &plan::config::Payload, value: &[u8]) -> io::OwnedRecord {
+    use plan::config::Payload;
+    let form = match payload {
+        Payload::Text { wrap, .. } | Payload::Bytes { wrap, .. } => smeltr::io::forms::wrap(wrap, value.to_vec()),
+        _ => Ok(value.to_vec()),
+    };
+    handed(payload, form)
 }
 
 /// The row transform hands a destination writing `payload` of a record `encoded` into it: its payload, or no value
