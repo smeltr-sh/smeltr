@@ -404,7 +404,7 @@ pub(super) fn listed(queue: ObjectQueue, framing: &FramingSettingsDto) -> Source
 pub(super) fn to_list(place: ListPlace, listing: &ListingDto) -> ObjectQueue {
     ObjectQueue::List {
         place,
-        prefix: listing.prefix.to_string(),
+        prefix: listed_prefix(&listing.prefix).to_string(),
         poll_interval: Duration::from_secs(listing.poll_interval_secs.0),
         start: match listing.start {
             ListStartDto::Everything => ListStart::Everything,
@@ -415,9 +415,28 @@ pub(super) fn to_list(place: ListPlace, listing: &ListingDto) -> ObjectQueue {
             AfterCommitDto::Delete => AfterCommit::Delete,
             // Validation refused a move with no prefix before any of this ran.
             AfterCommitDto::Move => AfterCommit::Move {
-                prefix: listing.move_prefix.clone().unwrap_or_default(),
+                prefix: move_target(
+                    listed_prefix(&listing.prefix),
+                    listing.move_prefix.as_deref().unwrap_or_default(),
+                ),
             },
         },
+    }
+}
+
+/// The prefix a listing matches keys by. A key never starts with `/`, so a leading one is dropped.
+fn listed_prefix(prefix: &str) -> &str {
+    prefix.trim_start_matches('/')
+}
+
+/// Where a move puts what follows `prefix` in a key: `to` with no leading `/`, ending in `/` exactly when `prefix`
+/// does, so the `/` between the prefix and the rest of a key is kept in the moved key.
+fn move_target(prefix: &str, to: &str) -> String {
+    let stem = to.trim_matches('/');
+    if prefix.ends_with('/') {
+        format!("{stem}/")
+    } else {
+        stem.to_string()
     }
 }
 
@@ -557,40 +576,23 @@ pub(super) fn check_listing(listing: &ListingDto, what: &str, errors: &mut ItemE
              again"
         ));
     }
-    if prefix.starts_with('/') {
-        errors.at("prefix").push(format!(
-            "{what} has the prefix {prefix:?}, which starts with \"/\" and so matches no key; drop the leading \"/\""
-        ));
-    }
-    match (after_commit, move_prefix) {
+    let prefix = listed_prefix(prefix);
+    match (after_commit, move_prefix.as_deref().map(|to| move_target(prefix, to))) {
         (AfterCommitDto::Move, None) => {
             errors.at("movePrefix").push(format!(
                 "{what} moves what it reads and names no movePrefix to move it under"
             ));
         }
-        (AfterCommitDto::Move, Some(to)) if to.trim().is_empty() => {
+        (AfterCommitDto::Move, Some(to)) if to.trim_end_matches('/').trim().is_empty() => {
             errors
                 .at("movePrefix")
                 .push(format!("{what} has an empty movePrefix; name where a read object goes"));
         }
-        (AfterCommitDto::Move, Some(to)) if to.starts_with('/') => {
-            errors.at("movePrefix").push(format!(
-                "{what} moves what it reads under {to:?}, which starts with \"/\"; drop the leading \"/\""
-            ));
-        }
-        // A moved key is `movePrefix` + what follows `prefix` in it, so a `/` on one and not the other doubles or
-        // drops the `/` between them. Every key is under an empty prefix, which the overlap below refuses.
-        (AfterCommitDto::Move, Some(to)) if !prefix.is_empty() && prefix.ends_with('/') != to.ends_with('/') => {
-            errors.at("movePrefix").push(format!(
-                "{what} lists the prefix {prefix:?} and moves what it reads under {to:?}, so a moved key gains or \
-                 loses a \"/\". End prefix and movePrefix both in \"/\" or neither"
-            ));
-        }
-        // `Path::parse` takes `done//` by dropping both `/`s, yet refuses the key `done//x`, so a stem it rewrites
-        // is refused.
+        // `Path::parse` takes some stems by rewriting them, yet refuses the keys under the stem as written, so a stem
+        // it rewrites is refused.
         (AfterCommitDto::Move, Some(to))
             if {
-                let stem = to.strip_suffix('/').unwrap_or(to);
+                let stem = to.strip_suffix('/').unwrap_or(&to);
                 !object_store::path::Path::parse(stem).is_ok_and(|p| p.as_ref() == stem)
             } =>
         {
@@ -2967,4 +2969,23 @@ pub(super) fn to_objects(cloud: Cloud, o: &ObjectSettingsDto, settings: &CloudSe
         max_object_bytes: o.max_object_bytes.0,
         file_interval: std::time::Duration::from_secs(o.file_interval_secs.0),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::move_target;
+
+    #[test]
+    fn a_move_keeps_the_slash_the_listed_key_had_whatever_slashes_the_move_prefix_carries() {
+        for (prefix, to, moved) in [
+            ("in/", "done/", "done/"),
+            ("in/", "done", "done/"),
+            ("in/", "/done/", "done/"),
+            ("in", "done/", "done"),
+            ("in", "done", "done"),
+            ("app/", "archive/app/", "archive/app/"),
+        ] {
+            assert_eq!(move_target(prefix, to), moved, "{prefix} -> {to}");
+        }
+    }
 }

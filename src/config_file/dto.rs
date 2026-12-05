@@ -869,8 +869,8 @@ pub struct ListingDto {
     pub(crate) start: ListStartDto,
     #[serde(default, skip_serializing_if = "AfterCommitDto::is_default")]
     pub(crate) after_commit: AfterCommitDto,
-    /// Where `"move"` puts an object, in place of `prefix`. Named with `"move"` and only then.
-    /// Ends in `/` when `prefix` does or is empty, and only then, so a moved key keeps one `/` between them.
+    /// Where `"move"` puts an object, in place of `prefix`. Allowed only with `"move"`. Its leading `/` is dropped, and
+    /// it ends in `/` exactly when `prefix` does (`load::shared::move_target`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) move_prefix: Option<String>,
 }

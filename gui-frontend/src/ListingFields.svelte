@@ -70,8 +70,7 @@
 {#if show === 'main'}
   <Field optional field="prefix" label="prefix">
     {#snippet help()}
-      Only {noun}s whose name in the {within} starts with it. It does not start with <code>/</code>.
-      Empty is the whole {within}.
+      Only {noun}s whose name in the {within} starts with it. Empty is the whole {within}.
     {/snippet}
     <input
       type="text"
@@ -101,9 +100,12 @@
     <Nested>
       <Field required field="movePrefix" label="move prefix">
         {#snippet help()}
-          Where <code>move</code> puts {noun === 'object' ? 'an' : 'a'}
-          {noun}, in place of the prefix, and outside it. It does not start with <code>/</code>, and
-          ends in <code>/</code> when the prefix does or is empty, and only then.
+          Where {noun === 'object' ? 'an' : 'a'}
+          {noun} goes once it is read, when after commit is <code>move</code>: its name with the
+          prefix replaced by this. It does not start with the prefix, or the {noun} would be listed again.
+          For example, with the prefix <code>incoming/</code> and the move prefix
+          <code>done/</code>,
+          <code>incoming/a.log</code> moves to <code>done/a.log</code>.
         {/snippet}
         <input
           type="text"
