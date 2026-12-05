@@ -562,18 +562,17 @@ fn counts(value: Option<RowValue<'_>>, field: &str) -> Result<Vec<f64>, String> 
     }
 }
 
-/// Whether a histogram is cumulative, as its `aggregationTemporality` says: 2 for a cumulative one, none for a gauge
-/// histogram.
+/// Whether a sum or histogram is cumulative, as its `aggregationTemporality` says: it is when that is 2. A gauge
+/// histogram, or a sum that does not say, has none, and is not cumulative.
 fn cumulative(fields: &Fields) -> Result<bool, String> {
     match fields.aggregation_temporality.map(whole) {
         None => Ok(false),
         Some(Some(2)) => Ok(true),
         Some(Some(1)) => Err(
-            "this histogram is a delta, and the destination sends no delta histogram; a cumulative one has \
-             aggregationTemporality 2"
+            "this point is a delta, and the destination sends no delta; a cumulative one has aggregationTemporality 2"
                 .into(),
         ),
-        Some(_) => Err("a histogram's aggregationTemporality is 2, cumulative, or none, a gauge histogram's".into()),
+        Some(_) => Err("a point's aggregationTemporality is 2 (cumulative) or absent".into()),
     }
 }
 
@@ -863,14 +862,8 @@ fn row(record: RowValue) -> Result<Row, String> {
     let shape = match fields.kind.map(string) {
         None => sample_shape(&fields)?,
         Some(Some(kind)) => match &*kind {
-            "sum" if fields.aggregation_temporality.and_then(whole) == Some(1) => {
-                return Err(
-                    "this sum is a delta, and the destination sends no delta sum; a cumulative one has \
-                            aggregationTemporality 2"
-                        .into(),
-                );
-            }
-            "gauge" | "sum" => sample_shape(&fields)?,
+            "gauge" => sample_shape(&fields)?,
+            "sum" => cumulative(&fields).and_then(|_| sample_shape(&fields))?,
             "exponentialHistogram" => Shape::Histogram(Box::new(exponential(&fields)?)),
             "histogram" => {
                 let (samples, bounds) = classic(&fields)?;
@@ -1570,7 +1563,7 @@ mod tests {
             (format!(r#"{{{t},"name":"x"}}"#), "value"),
             (
                 format!(r#"{{{t},"name":"x","type":"sum","aggregationTemporality":1,"value":1}}"#),
-                "delta sum",
+                "delta",
             ),
             (
                 r#"{"name":"x","type":"exponentialHistogram","aggregationTemporality":2,"count":1,"sum":1,"scale":0}"#

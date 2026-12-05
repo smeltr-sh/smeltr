@@ -263,7 +263,6 @@ fn write_json(
         DataType::Struct(fields, open) => {
             let members = value.members(path)?;
             out.push(b'{');
-            let mut first = true;
             for (name, t) in fields {
                 let Some(v) = members.get(name) else {
                     continue;
@@ -272,7 +271,7 @@ fn write_json(
                     continue;
                 }
                 let before = out.len();
-                if !first {
+                if out.last() != Some(&b'{') {
                     out.push(b',');
                 }
                 write_json_string(name.as_bytes(), out);
@@ -281,8 +280,6 @@ fn write_json(
                 // A NaN or infinity member is written as null, then left out as a null one is.
                 if out.ends_with(b":null") {
                     out.truncate(before);
-                } else {
-                    first = false;
                 }
             }
             // The unclaimed keys join the struct's own members.
@@ -290,7 +287,7 @@ fn write_json(
                 && other_keys
                 && let Some(rest) = members.rest(fields)
             {
-                if !first {
+                if out.last() != Some(&b'{') {
                     out.push(b',');
                 }
                 out.extend_from_slice(&rest[1..rest.len() - 1]);
