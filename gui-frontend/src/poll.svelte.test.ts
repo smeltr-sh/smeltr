@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { flushSync } from 'svelte';
 import { poll } from './poll';
 
 /** A read whose answers the test settles by hand, in any order. */
@@ -105,5 +106,20 @@ describe('poll', () => {
     await vi.advanceTimersByTimeAsync(1000);
     expect(read).toHaveBeenCalledOnce();
     p.stop();
+  });
+
+  it('is not started again by state its read touches', async () => {
+    let counted = $state(0);
+    const read = vi.fn(async () => counted++);
+    const apply = vi.fn();
+    const cleanup = $effect.root(() => {
+      $effect(() => poll(read, apply, { every: () => 1000 }).stop);
+    });
+    flushSync();
+    await vi.advanceTimersByTimeAsync(0);
+    flushSync();
+    expect(read).toHaveBeenCalledOnce();
+    expect(apply).toHaveBeenCalledWith(0);
+    cleanup();
   });
 });

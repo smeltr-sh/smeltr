@@ -2,6 +2,8 @@
 // has begun, the next read after the answer, and no reads while the tab is hidden or after the page
 // is gone.
 
+import { untrack } from 'svelte';
+
 /** A running poll. `stop` ends it, and an answer still in flight is dropped. `now` reads at once,
  * and the answer to a read already in flight is dropped. */
 export type Poll = { stop(): void; now(): void };
@@ -38,7 +40,8 @@ export function poll<T>(
     }
     const mine = ++round;
     const current = () => !stopped && mine === round;
-    read()
+    // Untracked: what a read touches, such as the requests under way, must not start its poll again.
+    untrack(read)
       .then(
         (answer) => current() && apply(answer),
         (error: unknown) => current() && failed(error),
