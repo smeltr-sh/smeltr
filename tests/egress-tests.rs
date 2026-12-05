@@ -1940,7 +1940,7 @@ fn an_unpaced_queue_lends_its_share_to_its_destination() {
         "d",
         Box::new(Shared(dest.clone())),
         timeout(),
-        64,
+        100,
         bank.open(4),
         MetricsHandle::new(Arc::new(Metrics::new()), "test"),
     );

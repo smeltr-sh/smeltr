@@ -520,22 +520,23 @@ fn the_interval_fires_with_no_new_batch() {
     assert_eq!(t.commits().len(), 1);
 }
 
-#[test]
-fn bytes_held_near_the_buffer_force_a_commit_before_the_interval() {
+/// Delivers a batch, then one that holds twice as much, to a destination whose interval never comes, lent `share`
+/// where given. The first waits and the second forces the one commit, provided the budget, or the share, is three
+/// times what the first batch holds as the egress queue's account counts it: its rows and as much again for their
+/// files. A budget that small is committed at half of it.
+fn the_second_batch_forces_the_commit(mut c: FileConfig, share: Option<usize>) {
     let schema = raw_schema();
-    // The budget is three times what the first batch holds, its rows and as much again for their files, as the egress
-    // queue's account counts it. A budget this small is committed at half of it, so the first batch waits for the
-    // interval.
     let small = rows(&schema, &["a"]);
-    let mut c = config(&schema, Arc::new(Unpartitioned));
     c.commit_interval = LONG;
-    c.buffer_bytes = 2 * held_bytes(&small) * 3;
     let mut t = table(c, &[]);
+    let share = share.map(|bytes| Arc::new(Share(bytes)) as Arc<dyn smeltr::io::Lender>);
+    if let Some(share) = &share {
+        t.d.lend(Arc::downgrade(share));
+    }
     assert!(t.deliver(1, &small).is_empty());
     assert!(t.completions_within(Duration::from_millis(500)).unwrap().is_empty());
     assert!(t.commits().is_empty());
 
-    // The second takes what is held past half the budget, and forces the commit.
     let big: String = "x".repeat(held_bytes(&small) * 2);
     let large = rows(&schema, &[big.as_str()]);
     assert!(t.deliver(2, &large).is_empty());
@@ -543,6 +544,18 @@ fn bytes_held_near_the_buffer_force_a_commit_before_the_interval() {
     let commits = t.commits();
     assert_eq!(commits.len(), 1);
     assert_eq!(commits[0].iter().map(|f| f.record_count).sum::<u64>(), 2);
+}
+
+/// Three times what the first batch of `the_second_batch_forces_the_commit` holds, as the account counts it.
+fn three_first_batches() -> usize {
+    2 * held_bytes(&rows(&raw_schema(), &["a"])) * 3
+}
+
+#[test]
+fn bytes_held_near_the_buffer_force_a_commit_before_the_interval() {
+    let mut c = config(&raw_schema(), Arc::new(Unpartitioned));
+    c.buffer_bytes = three_first_batches();
+    the_second_batch_forces_the_commit(c, None);
 }
 
 /// Lends a share of memory, and no senders.
@@ -562,24 +575,27 @@ impl smeltr::io::Lender for Share {
 /// than half the share, however large its budget.
 #[test]
 fn a_lent_share_under_the_budget_forces_the_commit_sooner() {
-    let schema = raw_schema();
-    let small = rows(&schema, &["a"]);
-    let mut c = config(&schema, Arc::new(Unpartitioned));
-    c.commit_interval = LONG;
+    let mut c = config(&raw_schema(), Arc::new(Unpartitioned));
     c.buffer_bytes = 1024 * 1024 * 1024;
-    let mut t = table(c, &[]);
-    // Three times what the first batch holds, its rows and as much again for their files.
-    let share: Arc<dyn smeltr::io::Lender> = Arc::new(Share(2 * held_bytes(&small) * 3));
-    t.d.lend(Arc::downgrade(&share));
-    assert!(t.deliver(1, &small).is_empty());
-    assert!(t.completions_within(Duration::from_millis(500)).unwrap().is_empty());
-    assert!(t.commits().is_empty());
+    the_second_batch_forces_the_commit(c, Some(three_first_batches()));
+}
 
-    let big: String = "x".repeat(held_bytes(&small) * 2);
-    let large = rows(&schema, &[big.as_str()]);
-    assert!(t.deliver(2, &large).is_empty());
-    assert_eq!(t.completed(2), vec![1, 2]);
-    assert_eq!(t.commits().len(), 1);
+/// A lent share above the budget leaves the commit at the budget.
+#[test]
+fn a_lent_share_over_the_budget_leaves_the_commit_at_the_budget() {
+    let mut c = config(&raw_schema(), Arc::new(Unpartitioned));
+    c.buffer_bytes = three_first_batches();
+    the_second_batch_forces_the_commit(c, Some(1024 * 1024 * 1024));
+}
+
+/// Codecs larger than the budget raise only the room for open files, not the commit: egress hands over no more than
+/// the budget, so a commit past it would wait for the interval.
+#[test]
+fn codecs_larger_than_the_budget_leave_the_commit_at_the_budget() {
+    let mut c = config(&raw_schema(), Arc::new(Unpartitioned));
+    c.buffer_bytes = three_first_batches();
+    c.format = Arc::new(HeavyCodecLines(10 * c.buffer_bytes));
+    the_second_batch_forces_the_commit(c, None);
 }
 
 #[test]

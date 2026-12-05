@@ -127,10 +127,10 @@ const PART_BYTES: usize = 8 * 1024 * 1024;
 pub const BACKOFF_MIN: Duration = Duration::from_millis(200);
 const BACKOFF_MAX: Duration = Duration::from_secs(5);
 
-/// What a commit leaves free of the egress budget, in batches. Egress refuses a batch past the budget, so a writer that
-/// waited for the budget to fill would never see the batch that fills it, and its sources would wait out the commit
-/// interval.
-const COMMIT_ROOM: usize = 5 * crate::worker::deploy::TICK_MAX_BYTES;
+/// What a commit leaves free of the egress budget: five batches, each counted as the queue's account counts it: its
+/// rows and `encoded`. Egress refuses a batch past the budget, so a writer that waited for the budget to fill would
+/// never see the batch that fills it, and its sources would wait out the commit interval.
+const COMMIT_ROOM: usize = 5 * 2 * crate::worker::deploy::TICK_MAX_BYTES;
 
 /// How often the writer measures its open files when no batch comes.
 const MEASURE_EVERY: Duration = Duration::from_secs(1);
@@ -138,6 +138,12 @@ const MEASURE_EVERY: Duration = Duration::from_secs(1);
 /// The bytes held at which a commit is forced: all of `buffer_bytes` but [`COMMIT_ROOM`], and never under half of it.
 fn commit_at(buffer_bytes: usize) -> usize {
     buffer_bytes.saturating_sub(COMMIT_ROOM).max(buffer_bytes / 2)
+}
+
+/// What the open files that encode `rows` hold until they commit, as the egress queue's account counts it: as much as
+/// the rows themselves.
+fn encoded(rows: &[OwnedRecord]) -> usize {
+    super::held_bytes(rows)
 }
 
 /// A table's partition for one row: the schema its file holds, the directory its file goes under, and the values a
@@ -517,8 +523,9 @@ pub struct FileConfig {
     pub take_bytes: usize,
     /// The destination's queue budget (`io::build_destination`), counted as its queue's account counts it, a row's
     /// bytes twice: what it holds before a commit is forced (`commit_at`). Once its queue is lent
-    /// (`Destination::lend`), the queue's share of memory bounds that where it is less; its codecs may need more
-    /// (`Shared::buffer`). Its open files' takes and codecs are held within it too (`Encoder::make_room`).
+    /// (`Destination::lend`), the queue's share of memory bounds that where it is less (`Shared::bound`). Its open
+    /// files' takes and codecs are held within half of that bound, or more where their codecs need it
+    /// (`Shared::files_room`).
     pub buffer_bytes: usize,
     /// How long a commit may take, retries included, before the destination fails.
     pub stall_after: Duration,
@@ -660,7 +667,7 @@ impl Destination for FileDestination {
         let mut refused = Vec::new();
         let mut groups: Vec<(Partition, Vec<FileRow>)> = Vec::new();
         let mut at: HashMap<Partition, usize> = HashMap::new();
-        let bytes = 2 * super::held_bytes(rows);
+        let bytes = super::held_bytes(rows) + encoded(rows);
         for (i, row) in rows.iter().enumerate() {
             if let Some(why) = &row.unfit {
                 refused.push(Rejection::of(rows, i, why.clone()));
@@ -718,7 +725,7 @@ impl Destination for FileDestination {
 
     /// The open files hold as much again as the rows they encode, until the files commit.
     fn sending_cost(&self) -> Option<crate::io::SendingCost> {
-        Some(Arc::new(|rows: &[OwnedRecord]| crate::io::held_bytes(rows)))
+        Some(Arc::new(encoded))
     }
 
     /// The writer sees it within `MEASURE_EVERY`. A flag rather than a message, so it never waits on a full queue.
@@ -793,7 +800,8 @@ struct Shared {
     fault: Mutex<Option<String>>,
     /// What every encoder's open files buffer, as each last measured.
     open_bytes: Arc<AtomicUsize>,
-    /// The destination's egress queue, once it lends itself: its share of memory bounds the buffer.
+    /// The destination's egress queue, once it lends itself: its share of memory bounds what it holds
+    /// (`Shared::bound`).
     lender: Lent,
 }
 
@@ -801,15 +809,18 @@ struct Shared {
 type Lent = Arc<std::sync::OnceLock<std::sync::Weak<dyn crate::io::Lender>>>;
 
 impl Shared {
-    /// What the destination may hold now: its `buffer_bytes`, or its queue's share of memory where that is less, or
-    /// more where its codecs need it (`CodecBytes::buffer`). A widening Parquet part raises it as its columns arrive.
-    fn buffer(&self) -> usize {
+    /// What the destination may hold now, as its queue's account counts it: its `buffer_bytes`, or its queue's share of
+    /// memory where that is less. Egress hands over no more, so a commit is forced within it (`commit_at`).
+    fn bound(&self) -> usize {
         let queue = self.lender.get().and_then(std::sync::Weak::upgrade);
         let share = queue.map_or(self.config.buffer_bytes, |queue| queue.share());
-        self.config
-            .format
-            .codec_bytes()
-            .buffer(share.min(self.config.buffer_bytes))
+        share.min(self.config.buffer_bytes)
+    }
+
+    /// What the open files may hold now: half of `bound`, which is what the account charges for them (`encoded`), or
+    /// more where their codecs need it (`CodecBytes::buffer`). A widening Parquet part raises it as its columns arrive.
+    fn files_room(&self) -> usize {
+        self.config.format.codec_bytes().buffer(self.bound() / 2)
     }
 }
 
@@ -910,7 +921,7 @@ impl Writer {
                     break;
                 }
             }
-            let full = self.held >= commit_at(self.shared.buffer());
+            let full = self.held >= commit_at(self.shared.bound());
             let mut due = full || finishing || Instant::now() >= self.next_commit;
             if due && !full && finishing {
                 // A finishing writer takes what is queued before it commits, so the queue lands as one commit rather
@@ -969,7 +980,7 @@ impl Writer {
                 if queued(&self.encoders[i]) < BEHIND_BYTES
                     || self.encoders.len() >= self.shared.config.encoders.max(1)
                     || !(self.shared.config.format.codec_bytes())
-                        .fit(self.shared.buffer() / (self.encoders.len() + 1))
+                        .fit(self.shared.files_room() / (self.encoders.len() + 1))
                     || !self.core_free() =>
             {
                 i
@@ -1329,13 +1340,14 @@ impl Encoder {
         Ok(())
     }
 
-    /// How much more this encoder's open files may hold, within its share of the destination's buffer. A file holds its
-    /// take and its codec's state, and the encoder holds its own codec's. While they hold all of the share, the file
-    /// that holds most gives back: its take is uploaded, or with none to upload, it is closed. The file `writing` is
-    /// never closed here, so each encoder always keeps the file it is writing, and the share always holds that file's
-    /// codecs (`CodecBytes::fit`), since an encoder starts only while the share can.
+    /// How much more this encoder's open files may hold, within its share of the destination's room for open files
+    /// (`Shared::files_room`). A file holds its take and its codec's state, and the encoder holds its own codec's.
+    /// While they hold all of the share, the file that holds most gives back: its take is uploaded, or with none to
+    /// upload, it is closed. The file `writing` is never closed here, so each encoder always keeps the file it is
+    /// writing, and the share always holds that file's codecs (`CodecBytes::fit`), since an encoder starts only while
+    /// the share can.
     fn make_room(&mut self, writing: &Partition) -> Result<usize, String> {
-        let share = self.shared.buffer() / self.shared.started.load(Ordering::Relaxed).max(1);
+        let share = self.shared.files_room() / self.shared.started.load(Ordering::Relaxed).max(1);
         let encoder = self.shared.config.format.codec_bytes().encoder;
         let held = |file: &OpenFile| file.encoder.in_progress_bytes() + file.encoder.codec_bytes();
         loop {
