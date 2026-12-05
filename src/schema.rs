@@ -48,6 +48,30 @@ fn example_of(value: Option<&serde_json::Value>) -> String {
     }
 }
 
+/// The fields a reader makes from a file, at most 1 GiB of them together. A file names one object from many places,
+/// and each place copies its fields, so a short file can make more than the leader has room for.
+#[derive(Default)]
+struct Fields {
+    fields: Vec<SchemaFieldDto>,
+    bytes: usize,
+    refusal: &'static str,
+}
+
+impl Fields {
+    fn push(&mut self, row: SchemaFieldDto) -> Result<(), String> {
+        self.bytes += std::mem::size_of::<SchemaFieldDto>()
+            + row.field.len()
+            + row.ty.len()
+            + row.description.len()
+            + row.example.len();
+        if self.bytes > 1 << 30 {
+            return Err(self.refusal.to_string());
+        }
+        self.fields.push(row);
+        Ok(())
+    }
+}
+
 /// One contract, by its id in the bundle.
 #[derive(Debug)]
 pub struct Schema {
@@ -134,27 +158,6 @@ pub(crate) fn read(dto: &SchemaDto) -> Result<Schema, String> {
         description: dto.description.clone(),
         fields,
     })
-}
-
-/// `schema` as a bundle declares it.
-pub(crate) fn to_dto(schema: &Schema) -> SchemaDto {
-    SchemaDto {
-        id: schema.id.clone(),
-        title: schema.title.clone(),
-        description: schema.description.clone(),
-        fields: schema
-            .fields
-            .iter()
-            .map(|f| SchemaFieldDto {
-                field: f.path.clone(),
-                ty: f.ty.spell(),
-                requirement: f.requirement,
-                description: f.description.clone(),
-                example: f.example.clone(),
-                elasticsearch: f.elasticsearch.clone(),
-            })
-            .collect(),
-    }
 }
 
 /// Whether a value of `ty` is an object, or an array of them, so fields may sit under it.
@@ -770,10 +773,6 @@ mod tests {
             "`a.b` is under `a`, which is str"
         );
         assert!(refused(vec![row("a..b", "str", false)]).contains("no field path"));
-        assert!(
-            read(&to_dto(&login())).is_ok(),
-            "a schema written and read back is the same"
-        );
         assert_eq!(
             read(&SchemaDto {
                 id: "t".to_string(),

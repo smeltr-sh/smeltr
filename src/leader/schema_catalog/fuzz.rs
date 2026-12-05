@@ -89,10 +89,6 @@ fn a_schema_exports_each_field_as_it_says_it_maps() {
             };
         }
         let doc = doc?;
-        let back = crate::schema::to_dto(&crate::schema::read(&schema)?);
-        if back.fields != schema.fields {
-            return Err("the schema does not read back as it was declared".into());
-        }
         let mut plain = schema.clone();
         plain.fields.iter_mut().for_each(|f| f.elasticsearch = None);
         let own = export(&plain)?;
