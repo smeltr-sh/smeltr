@@ -558,6 +558,39 @@ fn bytes_held_near_the_buffer_force_a_commit_before_the_interval() {
     the_second_batch_forces_the_commit(c, None);
 }
 
+/// Collects the names of the events destinations log, from every thread, once installed as the global subscriber.
+struct Named(Arc<Mutex<Vec<String>>>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Named {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        if event.metadata().target() == "destinations" {
+            self.0.lock().push(event.metadata().name().to_string());
+        }
+    }
+}
+
+/// A commit forced by the records held is logged, so an administrator can see why a destination's files come out small.
+#[test]
+fn a_commit_forced_by_the_records_held_is_logged() {
+    let names = Arc::new(Mutex::new(Vec::new()));
+    // The writer logs on its own thread, which only a global subscriber hears.
+    let installed = tracing::subscriber::set_global_default(tracing_subscriber::layer::SubscriberExt::with(
+        tracing_subscriber::registry(),
+        Named(names.clone()),
+    ));
+    assert!(
+        installed.is_ok(),
+        "another test set the global subscriber: run this test by itself"
+    );
+    let mut c = config(&raw_schema(), Arc::new(Unpartitioned));
+    c.buffer_bytes = three_first_batches();
+    the_second_batch_forces_the_commit(c, None);
+    assert_eq!(
+        names.lock().iter().filter(|name| *name == "committed_for_room").count(),
+        1
+    );
+}
+
 /// Lends a share of memory, and no senders.
 struct Share(usize);
 

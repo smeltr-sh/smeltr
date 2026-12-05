@@ -921,7 +921,8 @@ impl Writer {
                     break;
                 }
             }
-            let full = self.held >= commit_at(self.shared.bound());
+            let bound = self.shared.bound();
+            let full = self.held >= commit_at(bound);
             let mut due = full || finishing || Instant::now() >= self.next_commit;
             if due && !full && finishing {
                 // A finishing writer takes what is queued before it commits, so the queue lands as one commit rather
@@ -935,8 +936,13 @@ impl Writer {
                 if self.holds_nothing() {
                     // Nothing to commit: the interval runs from now.
                     self.next_commit = Instant::now() + self.shared.config.commit_interval;
-                } else if reports.send(self.commit()).is_err() {
-                    break;
+                } else {
+                    if full {
+                        tracing::debug!(name: "committed_for_room", target: "destinations", subject = %self.shared.subject, held = self.held, bound, "the records held reached the commit point, below what the destination may hold, so its files were committed before the interval");
+                    }
+                    if reports.send(self.commit()).is_err() {
+                        break;
+                    }
                 }
             }
         }
