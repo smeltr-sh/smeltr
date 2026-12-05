@@ -1266,12 +1266,12 @@ mod tests {
         let bank = MemoryBank::new(4 + 10);
         let queue = queue(100, &bank, 4);
         queued(&queue, 6);
-        assert_eq!(bank.lent(), 2, "the reserve first, then the bank");
+        assert_eq!(bank.borrowed(), 2, "the reserve first, then the bank");
         queued(&queue, 8);
-        assert_eq!(bank.lent(), 10);
+        assert_eq!(bank.borrowed(), 10);
         assert!(!room(&queue, 1), "the account holds all it may");
         acknowledge(&queue);
-        assert_eq!(bank.lent(), 8, "the first unit's reserve and 2 borrowed went back");
+        assert_eq!(bank.borrowed(), 8, "the first unit's reserve and 2 borrowed went back");
         assert!(room(&queue, 6));
     }
 
@@ -1283,15 +1283,15 @@ mod tests {
         queued(&stalled, 6);
         queued(&stalled, 6);
         assert!(!room(&stalled, 1), "at its budget");
-        assert_eq!(bank.lent(), 10);
+        assert_eq!(bank.borrowed(), 10);
         queued(&other, 2 + 10);
-        assert_eq!(bank.lent(), 20, "the rest of the bank is the other's");
+        assert_eq!(bank.borrowed(), 20, "the rest of the bank is the other's");
     }
 
-    /// A queue's share is its reserve and an equal part of what the bank lends among the queues that borrow. It paces
+    /// A queue's share is its reserve and an equal part of what may be borrowed among the queues that borrow. It paces
     /// the budget; a take is decided by room alone.
     #[test]
-    fn a_queues_share_is_an_equal_part_of_what_the_bank_lends_among_those_that_borrow() {
+    fn a_queues_share_is_an_equal_part_of_what_may_be_borrowed_among_those_that_borrow() {
         let bank = MemoryBank::new(20);
         let greedy = queue(100, &bank, 0);
         let other = queue(100, &bank, 0);
@@ -1353,7 +1353,7 @@ mod tests {
         assert_eq!(queue.share(), 20);
         assert!(queue.take_sender());
         assert!(queue.take_sender());
-        assert_eq!(bank.lent(), 12 - 4, "the reserve first");
+        assert_eq!(bank.borrowed(), 12 - 4, "the reserve first");
         assert_eq!(
             queue.share(),
             20 - 12,
@@ -1363,7 +1363,7 @@ mod tests {
         assert!(!queue.take_sender(), "the account has no room for a third");
         queue.close();
         assert_eq!(
-            bank.lent(),
+            bank.borrowed(),
             8,
             "the senders end with the queue; the unit still borrows its 8"
         );
@@ -1383,7 +1383,7 @@ mod tests {
             "its 3 bytes and the 3 that sending them holds are more than the account's 5"
         );
         queued(&queue, 2);
-        assert_eq!(bank.lent(), 0, "its 2 and their sending's 2, of the reserve");
+        assert_eq!(bank.borrowed(), 0, "its 2 and their sending's 2, of the reserve");
         assert!(!room(&queue, 1), "a second needs 2, and 1 is left");
         acknowledge(&queue);
         assert!(
@@ -1421,7 +1421,7 @@ mod tests {
         assert_eq!(
             queue.try_take(&rows(11)).map(|g| g.is_some()),
             Err(TooLarge { bytes: 11, most: 10 }),
-            "more than its reserve and all the bank lends"
+            "more than its reserve and all it may borrow"
         );
         queued(&queue, 5);
         assert_eq!(
@@ -1445,6 +1445,6 @@ mod tests {
             "the sender's 6 is never there for a unit"
         );
         queued(&queue, 14);
-        assert_eq!(bank.lent(), 16, "the unit took what the sender left");
+        assert_eq!(bank.borrowed(), 16, "the unit took what the sender left");
     }
 }

@@ -185,11 +185,11 @@ pub const FETCH_BYTES_PER_THREAD: usize = 16 * 1024 * 1024;
 pub(crate) struct Fit {
     /// The columnar budget.
     pub(crate) columnar: usize,
-    /// What the egress bank lends above the destinations' reserves, together. 0 when no destination is delivered to.
+    /// What the destinations may borrow above their reserves, together. 0 when no destination is delivered to.
     pub(crate) egress: usize,
     /// The most raw bytes one batch holds. A lane holds its batches, and each destination's queue reserves one.
     pub(crate) batch_bytes: usize,
-    /// What the sources' memory bank lends above their reserves, together. 0 when no source holds an account.
+    /// What the sources may borrow from their bank above their reserves, together. 0 when no source holds an account.
     pub(crate) sources: usize,
 }
 
@@ -319,7 +319,7 @@ fn is_kafka(source: &SourceConfig) -> bool {
 }
 
 /// What `destination` keeps for itself when it borrows from the egress bank: its reserve of one batch of
-/// `batch_bytes`, never lent to another, and the senders it starts with.
+/// `batch_bytes`, never borrowed by another, and the senders it starts with.
 pub(super) fn reserve_parts(destination: &DestinationConfig, batch_bytes: usize) -> Vec<Part> {
     let mut parts = vec![Part::destination(destination, "reserve", batch_bytes)];
     let senders = starting_senders_bytes(destination);
@@ -721,7 +721,7 @@ mod tests {
         assert_eq!(
             fitted.egress,
             4096 * MIB - FIXED - 4 * MIB - fitted.columnar,
-            "the delivered destination's batch is set aside as its reserve, and the bank lends the rest"
+            "the delivered destination's batch is set aside as its reserve, and the rest may be borrowed"
         );
     }
 
@@ -735,7 +735,7 @@ mod tests {
     }
 
     #[test]
-    fn too_little_memory_leaves_the_columnar_budget_at_its_least_and_nothing_to_lend() {
+    fn too_little_memory_leaves_the_columnar_budget_at_its_least_and_nothing_to_borrow() {
         let mut topology = bundle();
         let delivered = every(&topology);
         let fitted = fit(&mut topology, &delivered, 0, 256 * MIB, 8, None);

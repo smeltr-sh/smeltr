@@ -109,8 +109,8 @@ pub(crate) struct Deployment {
     /// That this deployment's memory ceilings add up to more than the worker's limit, logged again while it runs
     /// ([`Deployment::relog_memory_warning`]). `None` when they fit.
     memory_warning: Option<memory::Overcommit>,
-    /// The banks sized to the worker's memory, the destination queues' and the sources', and where what they have
-    /// lent is reported ([`Deployment::note_banks`]).
+    /// The banks sized to the worker's memory, the destination queues' and the sources', and where what their accounts
+    /// have borrowed is reported ([`Deployment::note_banks`]).
     banks: (Arc<MemoryBank>, Arc<MemoryBank>),
     registry: Arc<Metrics>,
 }
@@ -140,16 +140,16 @@ impl Deployment {
         }
     }
 
-    /// Reports what each bank has lent and what the process's allocations hold, for the runtime's report loop to call
-    /// each pass. A bank lent to its capacity is what limits the pace, not a destination or a sender.
+    /// Reports what each bank's accounts borrowed and the process's allocations, for the runtime's report loop to call
+    /// each pass. A bank whose accounts have borrowed all of it limits the pace, not a destination or a sender.
     pub(crate) fn note_banks(&self) {
         let ((destinations, sources), registry) = (&self.banks, &self.registry);
         registry_gauge(
             registry,
             "smeltr_destination_shared_memory_bytes",
-            destinations.lent() as f64,
+            destinations.borrowed() as f64,
         );
-        registry_gauge(registry, "smeltr_source_shared_memory_bytes", sources.lent() as f64);
+        registry_gauge(registry, "smeltr_source_shared_memory_bytes", sources.borrowed() as f64);
         let allocated = crate::core::buffer::allocated_bytes();
         registry_gauge(registry, "smeltr_memory_allocated_bytes", allocated as f64);
     }
@@ -457,14 +457,14 @@ pub(crate) fn deploy(
     // is never connected.
     let mut egress = Vec::new();
     let wanted = delivered(system, &topology);
-    // The destinations share a bank, which holds their reserves and lends the rest (`memory::fit`).
+    // The destinations share a bank, which holds their reserves and lets them borrow the rest (`memory::fit`).
     // Each delivered destination reserves one batch.
     let egress_reserves = (system.topology.destinations.iter())
         .filter(|d| wanted.contains(&d.id))
         .count()
         * fit.batch_bytes;
     let egress_bank = MemoryBank::new(egress_reserves.saturating_add(fit.egress));
-    // The sources share a bank of their own, which holds their reserves and lends the rest.
+    // The sources share a bank of their own, which holds their reserves and lets them borrow the rest.
     let reserves: usize = system
         .topology
         .sources
