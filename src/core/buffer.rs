@@ -219,6 +219,13 @@ pub(crate) fn allocated_bytes() -> usize {
     sum.max(0) as usize
 }
 
+/// What this thread allocated less what it freed. The tests that measure what one thing holds read it, because other
+/// threads, the test harness's among them, allocate while they run.
+#[cfg(test)]
+pub(crate) fn thread_allocated_bytes() -> isize {
+    LIVE.get()
+}
+
 #[cfg(windows)]
 use mimalloc::MiMalloc as Underlying;
 #[cfg(unix)]
