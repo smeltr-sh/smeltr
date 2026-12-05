@@ -387,6 +387,9 @@ impl RecordChunkBuilder {
             let mut home = self.home.lock();
             let bytes = self.size - self.at.iter().map(|at| headers_size(&at.3)).sum::<usize>();
             (home.rows, home.bytes) = (self.at.len(), bytes);
+            // The next poll reserves as much as this one held, so buffers its chunks give back past that are freed, not
+            // kept for a poll that would not take them.
+            home.pool.cap_idle(self.raw.charged());
             let column = self.raw.finish_growing();
             // Frees what the polls before outgrew: the next poll reserves its room up front.
             home.pool.trim();
@@ -612,6 +615,8 @@ impl Drop for RecordChunk {
                 for column in self.columns.drain(..) {
                     column.reclaim(&mut home.pool);
                 }
+                // A reader that goes quiet builds no next chunk, so it would otherwise keep these until it polls again.
+                home.pool.shed();
             }
             None => {
                 let mut pool = crate::core::buffer::BufferPool::new();
@@ -1553,6 +1558,31 @@ mod tests {
             records.iter().map(SourceRecord::read_size).collect::<Vec<_>>(),
             [1, 2, 0]
         );
+    }
+
+    /// A reader whose chunks all let go keeps idle no more than its last poll held, which is what its next one
+    /// reserves.
+    #[test]
+    fn a_drained_reader_keeps_only_what_its_next_poll_takes() {
+        std::thread::spawn(|| {
+            let mut held = 0;
+            let chunks: Vec<RecordChunk> = (0..20)
+                .map(|_| {
+                    let mut b = RecordChunkBuilder::new();
+                    for _ in 0..9 {
+                        b.push(&[b'x'; 1000], 0, 0, Arc::from("t"), None);
+                    }
+                    held = b.raw.charged();
+                    b.into_chunk()
+                })
+                .collect();
+            drop(chunks);
+            let idle = HOME.with(|home| home.lock().pool.idle());
+            assert!(idle <= held, "{idle} idle, past the {held} a poll holds");
+            assert!(idle > 0, "the next poll's buffers are kept");
+        })
+        .join()
+        .unwrap();
     }
 
     /// A record taken back leaves the chunk as if it was never pushed, and comes back whole.

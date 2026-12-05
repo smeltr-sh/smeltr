@@ -2284,12 +2284,11 @@ pub(super) fn check_listener(
              the list"
         ));
     }
-    if !(MaxRequestBytes::MIN..=MaxRequestBytes::MAX).contains(&max_request_bytes.0) {
+    if max_request_bytes.0 < MaxRequestBytes::MIN {
         errors.at("maxRequestBytes").push(format!(
-            "{what} reads requests of up to {} bytes; maxRequestBytes is between {} and {}",
+            "{what} reads requests of up to {} bytes; maxRequestBytes is at least {}",
             max_request_bytes.0,
-            MaxRequestBytes::MIN,
-            MaxRequestBytes::MAX
+            MaxRequestBytes::MIN
         ));
     }
     for fingerprint in &tls.sender_fingerprints {

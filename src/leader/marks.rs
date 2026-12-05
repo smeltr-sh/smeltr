@@ -143,26 +143,23 @@ impl Marks {
     /// The marks as stored, a warning lowered before answers as answered Outage. None when they cannot be read, which
     /// is logged: every warning is then a warning, and every normal learned from all it can be.
     pub fn read(store: &Store) -> Marks {
-        let text = match store.setting(MARKS_KEY) {
-            Ok(text) => text,
-            Err(e) => {
-                tracing::warn!(name: "marks_unreadable", target: "status", error = %e, "could not read which rows warnings were answered or had their history reset, so none is");
-                return Marks::default();
-            }
+        Marks::stored(store)
+            .inspect_err(|e| {
+                tracing::warn!(name: "marks_unreadable", target: "status", error = %e.message(), "the stored marks on rows warnings cannot be read, so none is applied");
+            })
+            .unwrap_or_default()
+    }
+
+    /// The marks as stored, or why they cannot be read. A change starts from these, so marks that cannot be read are
+    /// never written over.
+    fn stored(store: &Store) -> Result<Marks, Refusal> {
+        let Some(text) = store.setting(MARKS_KEY)? else {
+            return Ok(Marks::default());
         };
-        text.and_then(|text| {
-            serde_json::from_str(&text)
-                .inspect_err(|e| {
-                    tracing::warn!(name: "marks_unreadable", target: "status", error = %e, "the stored marks on rows warnings are not readable, so none is applied");
-                })
-                .ok()
-        })
-        .map(|mut marks: Marks| {
-            let lowered = std::mem::take(&mut marks.lowered);
-            marks.answers.extend(lowered);
-            marks
-        })
-        .unwrap_or_default()
+        let mut marks: Marks = serde_json::from_str(&text).map_err(|e| Refusal::internal(e.to_string()))?;
+        let lowered = std::mem::take(&mut marks.lowered);
+        marks.answers.extend(lowered);
+        Ok(marks)
     }
 
     /// The answer to `group`'s `source`'s rows warning, or its `sender`'s, that began at `since_millis`, if an editor
@@ -282,7 +279,10 @@ impl Marking {
         let written = super::blocking(move || -> Result<(), Refusal> {
             let _changing = CHANGING.lock();
             let now_ms = warnings::now_millis();
-            let mut marks = Marks::read(&state.store);
+            let mut marks = Marks::stored(&state.store).map_err(|cause| {
+                let why = "the stored marks on rows warnings cannot be read, so the change was not made";
+                Refusal::new(cause.status, format!("{why}: {}", cause.message()))
+            })?;
             change(&mut marks, &self, &actor, now_ms)?;
             let target = match &self.sender {
                 Some(sender) => format!("{}/{}/{}={}", self.group, self.source, sender.field, sender.value),
@@ -750,6 +750,34 @@ mod tests {
         let back = Presets::default();
         marks.pick("g", "s", pick(Some(back.rows), Some(back.senders)), "John");
         assert_eq!(marks.presets, []);
+    }
+
+    /// A change made while the stored marks cannot be read is refused and leaves them as they are, since a change
+    /// starts from them.
+    #[tokio::test]
+    async fn a_change_to_marks_that_cannot_be_read_is_refused_and_writes_nothing() {
+        let state = crate::leader::secrets_delivery_tests::state("marks-unreadable-write");
+        let pick = || {
+            Json(Picking {
+                rows: Some(Preset::Quiet),
+                senders: None,
+            })
+        };
+        let path = || Path(("g".to_string(), "s".to_string()));
+        state
+            .store
+            .put_settings(&[(MARKS_KEY, "not json".into())], None)
+            .unwrap();
+        let refused = put_preset(State(state.clone()), None, path(), pick()).await;
+        assert!(
+            refused.why_failed().unwrap().contains("the change was not made"),
+            "{refused:?}"
+        );
+        assert_eq!(state.store.setting(MARKS_KEY).unwrap().as_deref(), Some("not json"));
+
+        state.store.put_settings(&[(MARKS_KEY, "{}".into())], None).unwrap();
+        assert!(put_preset(State(state.clone()), None, path(), pick()).await.succeeded());
+        assert_eq!(Marks::read(&state.store).presets_of("g", "s").rows, Preset::Quiet);
     }
 
     #[test]

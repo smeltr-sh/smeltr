@@ -13,7 +13,7 @@
 use base64::Engine as _;
 use serde_json::{Value, json};
 
-use super::{Clock, Pipeline, mix, people, pick};
+use super::{Clock, Pipeline, csv, mix, people, pick};
 
 pub const PIPELINE: Pipeline = Pipeline {
     name: "suricata",
@@ -101,20 +101,6 @@ fn server(domain: &str, r: u64) -> String {
 
 // -- the lookup files ---------------------------------------------------------
 
-fn csv(header: &str, rows: impl Iterator<Item = Vec<String>>) -> String {
-    let mut out = format!("{header}\n");
-    for r in rows {
-        // A field with a comma in it, as a regex's `{12,}`, is quoted.
-        let quoted: Vec<String> = r
-            .into_iter()
-            .map(|f| if f.contains(',') { format!("\"{f}\"") } else { f })
-            .collect();
-        out.push_str(&quoted.join(","));
-        out.push('\n');
-    }
-    out
-}
-
 /// Where the GeoIP database places addresses: the networks MaxMind's own test database answers for, and each
 /// internet address's /24, in the country `people::PUBLIC` names, at a city there.
 const PLACES: &[(&str, u8, &str, &str, &str, f64, f64)] = &[
@@ -144,22 +130,6 @@ fn city() -> Vec<u8> {
     super::mmdb::write("GeoIP2-City", "The Suricata corpus's places", &networks)
 }
 
-/// The company's networks, each a CIDR's record of its site, city, tier and business unit.
-fn networks() -> Vec<u8> {
-    let (_, rows) = people::networks();
-    let networks: Vec<_> = (rows.into_iter())
-        .map(|row| {
-            let (net, len) = row[0].split_once('/').expect("a CIDR");
-            (
-                net.parse().expect("a network address"),
-                len.parse().expect("a prefix length"),
-                json!({"site": row[1], "city": row[2], "tier": row[3], "business_unit": row[4]}),
-            )
-        })
-        .collect();
-    super::mmdb::write("Smeltr-Networks", "The company's networks", &networks)
-}
-
 /// The lookup files, each by its name under `lookups/`: the GeoIP database, the company's networks, and the domain
 /// lists.
 pub fn files() -> Vec<(&'static str, Vec<u8>)> {
@@ -177,7 +147,10 @@ pub fn files() -> Vec<(&'static str, Vec<u8>)> {
     );
     vec![
         ("city.mmdb", city()),
-        ("networks.mmdb", networks()),
+        (
+            "networks.mmdb",
+            super::mmdb::of_table("Smeltr-Networks", "The company's networks", people::networks()),
+        ),
         ("domains.csv", domains.into_bytes()),
         ("domain-patterns.csv", patterns.into_bytes()),
     ]

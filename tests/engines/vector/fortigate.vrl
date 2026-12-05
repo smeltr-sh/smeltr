@@ -1,0 +1,42 @@
+# tests/reference/fortigate.rs's mapping to ECS, and the source host from the asset inventory. The keys the mapping
+# does not read go under `fortinet`.
+header = parse_regex!(.message, r'^<(?P<pri>\d+)>(?P<body>.*)$')
+f = parse_key_value!(header.body)
+. = {
+  "@timestamp": parse_timestamp!(string!(del(f.date)) + " " + string!(del(f.time)), "%Y-%m-%d %H:%M:%S", timezone: "UTC"),
+  "event": {
+    "dataset": "fortinet." + string!(del(f.type)),
+    "action": del(f.action),
+    "severity": del(f.level)
+  },
+  "source": {"ip": del(f.srcip)},
+  "destination": {"ip": del(f.dstip)},
+  "network": {"application": del(f.app)},
+  "observer": {"name": del(f.devname), "vendor": "Fortinet", "product": "FortiGate"},
+  "rule": {"id": del(f.policyid)}
+}
+# Numbers, where the record has them.
+seconds = del(f.duration)
+if seconds != null { .event.duration = to_int!(seconds) * 1000000000 }
+port = del(f.srcport)
+if port != null { .source.port = to_int!(port) }
+port = del(f.dstport)
+if port != null { .destination.port = to_int!(port) }
+bytes = del(f.sentbyte)
+if bytes != null { .source.bytes = to_int!(bytes) }
+bytes = del(f.rcvdbyte)
+if bytes != null { .destination.bytes = to_int!(bytes) }
+proto = del(f.proto)
+if proto != null { .network.transport = get!({"6": "tcp", "17": "udp", "1": "icmp"}, [string!(proto)]) || proto }
+asset, err = get_enrichment_table_record("assets", {"ip": .source.ip})
+if err == null {
+  .source.asset = {
+    "hostname": asset.hostname,
+    "owner": asset.owner,
+    "criticality": asset.criticality,
+    "os": asset.os
+  }
+}
+.fortinet = f
+# A field the record did not have is left out, as it is from every other engine's document.
+. = compact(., string: false, object: true, array: false)

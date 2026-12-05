@@ -219,22 +219,21 @@ pub fn drawn_request_compression(
     }
 }
 
-/// Runs each of `seeds` with a fresh [`Reached`], credits what a passing seed reached, and fails naming every seed
-/// that did not pass or any of `options` no seed reached.
+/// Runs each of `seeds` with a fresh [`Reached`], on every hardware thread at once, so the seeds must share nothing.
+/// Credits what each seed reached and fails naming every seed that did not pass or any of `options` no seed reached.
 pub fn run(
     seeds: Range<u64>,
     options: impl IntoIterator<Item = &'static str>,
-    mut seed: impl FnMut(u64, &mut Reached) -> Result<(), String>,
+    seed: impl Fn(u64, &mut Reached) -> Result<(), String> + Sync,
 ) {
     let mut cov = Coverage::new(options);
-    fuzz::run(seeds, |n| {
+    let reached = fuzz::run_parallel(seeds, |n| {
         let mut reached = Reached::default();
-        let checked = seed(n, &mut reached);
-        if checked.is_ok() {
-            reached.credit(&mut cov);
-        }
-        checked
+        seed(n, &mut reached).map(|()| reached)
     });
+    for r in reached {
+        r.credit(&mut cov);
+    }
     cov.assert_complete();
 }
 

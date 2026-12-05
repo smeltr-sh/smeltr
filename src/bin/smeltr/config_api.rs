@@ -1772,24 +1772,20 @@ pub struct Pipelines {
     commit: Option<String>,
 }
 
-pub async fn list_pipelines(AxPath(area): AxPath<String>, Query(q): Query<BranchQuery>) -> Envelope<Pipelines> {
-    let branch = q.name().to_string();
-    let reading = match blocking(move || open_for_read(&branch, &area)).await {
-        Ok(reading) => reading,
-        Err(e) => return Envelope::refused(e),
+pub async fn list_pipelines(AxPath(area): AxPath<String>, Query(branch): Query<BranchQuery>) -> Envelope<Pipelines> {
+    let q = ConfigQuery { branch, at: None };
+    blocking_answer(move || pipelines_in(&leader_data_dir(), &area, &q)).await
+}
+
+/// The area's pipelines, read as [`config_in`] reads the whole area, with the same problems beside them, at the same
+/// status.
+fn pipelines_in(data_dir: &Path, area: &str, q: &ConfigQuery) -> Envelope<Pipelines> {
+    let read = config_in(data_dir, area, q);
+    let body = Pipelines {
+        pipelines: read.body.config.map(|file| file.pipelines).unwrap_or_default(),
+        commit: read.body.commit,
     };
-    let raw = reading.raw();
-    let mut errors = unreadable_errors(&raw);
-    errors.extend(errors_of_read(&reading, &raw).iter().map(ApiError::from_validation));
-    let status = read_status(&raw.unreadable);
-    Envelope::with(
-        Pipelines {
-            pipelines: raw.file.pipelines,
-            commit: Some(reading.commit),
-        },
-        status,
-        errors,
-    )
+    Envelope::with(body, read.status, read.errors)
 }
 
 #[derive(Default, serde::Serialize)]
@@ -2911,6 +2907,28 @@ mod tests {
         assert!(files[1].why.starts_with("invalid JSON:"), "{}", files[1].why);
 
         assert_eq!(listed(&data, "shared"), vec![("shared/system.json".to_string(), true)]);
+        std::fs::remove_dir_all(&data).ok();
+    }
+
+    /// The pipeline list answers what a read of the whole area answers: its pipelines, its commit, and every problem
+    /// beside them at the same status.
+    #[test]
+    fn a_pipeline_list_answers_as_the_area_s_read_does() {
+        let data = a_repo_with_files_that_do_not_load("pipelines-listed");
+        let work = read_of("work", None);
+        let area = config_in(&data, "west", &work);
+        let listed = pipelines_in(&data, "west", &work);
+        assert_eq!(listed.status, area.status);
+        assert!(!listed.errors.is_empty());
+        assert_eq!(listed.errors, area.errors);
+        assert_eq!(listed.body.commit, area.body.commit);
+        assert_eq!(
+            as_json(&listed.body.pipelines),
+            as_json(&area.body.config.as_ref().map(|file| &file.pipelines))
+        );
+
+        let refused = pipelines_in(&data, ".hidden", &work);
+        assert!(!refused.succeeded() && refused.body.commit.is_none() && refused.body.pipelines.is_empty());
         std::fs::remove_dir_all(&data).ok();
     }
 

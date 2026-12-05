@@ -97,7 +97,7 @@ pub async fn delete_role(
     Path(name): Path<String>,
 ) -> Response {
     if name == ADMINISTRATOR {
-        accounts::record(auth.store.as_ref(), &actor, "role-delete", &name, "refused");
+        accounts::record_async(auth.store.clone(), &actor, "role-delete", &name, "refused").await;
         return refuse(
             StatusCode::CONFLICT,
             "the administrator role is built in and cannot be deleted",
@@ -109,7 +109,7 @@ pub async fn delete_role(
     match store_call(move || store.delete_role(&target, &event)).await {
         Ok(true) => Envelope::done().into_response(),
         Ok(false) => {
-            accounts::record(auth.store.as_ref(), &actor, "role-delete", &name, "refused");
+            accounts::record_async(auth.store.clone(), &actor, "role-delete", &name, "refused").await;
             refuse(StatusCode::NOT_FOUND, "there is no role by that name")
         }
         Err(response) => *response,
