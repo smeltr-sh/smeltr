@@ -137,6 +137,21 @@ describe('Polled', () => {
     stop();
   });
 
+  it('reads nothing when it is paused, and at once when it is unpaused', async () => {
+    const { read, pending } = reads();
+    let on = $state(true);
+    const { stop } = polled(read, { every: 1000, repeat: () => on });
+    pending[0].resolve(1);
+    await settle(0);
+    on = false;
+    await settle(10_000);
+    expect(read, 'pausing reads nothing').toHaveBeenCalledTimes(1);
+    on = true;
+    await settle(0);
+    expect(read).toHaveBeenCalledTimes(2);
+    stop();
+  });
+
   it('with wait, reads first after every, and not while repeat is false', async () => {
     const { read } = reads();
     let on = $state(false);

@@ -29,6 +29,7 @@ export class Polled<T> {
   /** The last read's failure, until an answer clears it. */
   error: unknown = $state.raw();
   #now = () => {};
+  #repeating = false;
 
   constructor(
     read: () => Promise<T>,
@@ -36,7 +37,10 @@ export class Polled<T> {
   ) {
     const ms = typeof every === 'number' ? () => every : every;
     $effect(() => {
-      repeat();
+      const again = repeat();
+      // `repeat` has just gone false: the poll stops, and this run reads nothing.
+      const paused = this.#repeating && !again;
+      this.#repeating = again;
       // While the tab is hidden the poll reads nothing. Showing it runs this effect again, which starts the poll
       // afresh and tracks the first read's inputs again.
       if (!tab.shown) return;
@@ -65,7 +69,7 @@ export class Polled<T> {
           });
       };
       this.#now = tick;
-      if (wait) later();
+      if (wait || paused) later();
       else tick();
       return () => {
         round++;
