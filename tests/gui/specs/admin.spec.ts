@@ -942,7 +942,7 @@ test('a read that a newer one overtook does not hide the turn the person just st
     await admin.getByRole('button', { name: 'Send', exact: true }).click();
     await expect.poll(() => sliced).toBe(true);
     first();
-    await expect(admin.getByText('First.')).toBeVisible();
+    await expect(admin.getByText('First.', { exact: true })).toBeVisible();
     await expect.poll(() => !!stale).toBe(true);
 
     const release = model.hold(1);
@@ -951,7 +951,7 @@ test('a read that a newer one overtook does not hide the turn the person just st
     await expect(admin.getByRole('button', { name: 'Stop', exact: true })).toBeVisible();
     stale!();
     release();
-    await expect(admin.getByText('Second.')).toBeVisible();
+    await expect(admin.getByText('Second.', { exact: true })).toBeVisible();
   } finally {
     await model.stop();
   }
