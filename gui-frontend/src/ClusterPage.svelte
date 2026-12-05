@@ -1,14 +1,14 @@
 <!--
   Cluster status (`gui-design.md`, "Worker health status"), polled from the
-  heartbeats (`/api/health`), the roster (`/api/workers`) and the groups the
-  fleet runs (`/api/worker-groups`). Nothing here is edited.
+  roster (`/api/workers`), each worker with its status and threads, and the
+  groups the fleet runs (`/api/worker-groups`). Nothing here is edited.
 
   The Workers table is one row per worker with its threads folded away:
   a worker runs a reader per source, a transform pool sized by cores and
   an egress thread per destination, so a flat thread table stops reading
-  at a handful of workers. The rollup (`workers.ts`) is the union of the
-  credential roster and the live threads, so a worker that never
-  heartbeated, or was revoked, still gets a row.
+  at a handful of workers. The roster lists a worker that never
+  heartbeated, or was revoked, so it still gets a row (an administrator
+  sees every worker).
 
   Groups lead with transform threads: that is the count `thread_limit`
   sizes, and the only one an operator sets.

@@ -1026,13 +1026,19 @@ fn build_name(commit: &str, release: Option<&str>) -> String {
 #[serde(rename_all = "camelCase")]
 struct HealthResponse {
     threads: Vec<ThreadHealth>,
+    /// How long a worker may go without a heartbeat before it is silent: the window `workerSilent` is raised on, so
+    /// a page counting silent workers agrees with it.
+    silent_after_ms: u64,
 }
 
 /// The threads heartbeating in the groups `access` views.
 fn health_snapshot(state: &AppState, access: &access::Access) -> HealthResponse {
     let mut threads = state.registry.snapshot();
     threads.retain(|t| access.allows(&t.report.group_id, access::Level::Viewer));
-    HealthResponse { threads }
+    HealthResponse {
+        threads,
+        silent_after_ms: heartbeat_window().as_millis() as u64,
+    }
 }
 
 /// What `GET /api/system` serves: this leader process's own build, for Admin -> System -> General, and what
@@ -3486,9 +3492,9 @@ pub struct WorkerOut {
     /// a worker heartbeating with no roster entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
-    pub status: registry::WorkerStatus,
+    pub(crate) status: registry::WorkerStatus,
     /// Its threads in the groups the caller views, by thread id.
-    pub threads: Vec<ThreadHealth>,
+    pub(crate) threads: Vec<ThreadHealth>,
     /// What it can be asked now: empty unless it is online.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     accepts: Vec<crate::heartbeat::DirectiveAction>,
@@ -3522,8 +3528,7 @@ async fn worker_list(state: &AppState, access: &access::Access) -> Result<Worker
             threads.sort_by(|a, b| a.report.thread_id.cmp(&b.report.thread_id));
             let revoked = credential.as_ref().is_some_and(|c| c.revoked);
             let freshest = threads.iter().min_by_key(|t| t.last_seen_millis_ago);
-            let status =
-                registry::WorkerStatus::of(revoked, freshest, crate::startup_config::leader_heartbeat_interval());
+            let status = registry::WorkerStatus::of(revoked, freshest, heartbeat_window());
             Some(WorkerOut {
                 accepts: if status == registry::WorkerStatus::Online {
                     state.directives.accepts(&worker_id)

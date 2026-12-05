@@ -5,6 +5,7 @@
 // stay with their callers.
 
 import { settled } from './capture';
+import { rowsOf } from './workers';
 import {
   errorText,
   captureStatus,
@@ -32,7 +33,7 @@ export function groupToAsk(set: (group: string) => void) {
   Promise.all([liveGroups(), listWorkers()])
     .then(([groups, { workers }]) => {
       const live = (id: string) =>
-        workers.some((w) => w.status === 'online' && w.threads.some((t) => t.groupId === id));
+        rowsOf(workers).some((r) => r.status === 'online' && r.groupId === id);
       set((groups.find((g) => live(g.id)) ?? groups[0])?.id ?? '');
     })
     .catch(() => {});

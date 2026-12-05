@@ -1510,7 +1510,11 @@ fn worker_silent(
     let mut out: Vec<Warning> = freshest_per_worker(snapshot)
         .into_iter()
         .filter(|(worker_id, t)| {
-            WorkerStatus::of(revoked.contains(worker_id), Some(t), heartbeat_interval) == WorkerStatus::Silent
+            WorkerStatus::of(
+                revoked.contains(worker_id),
+                Some(t),
+                heartbeat_interval * STALE_AFTER_INTERVALS,
+            ) == WorkerStatus::Silent
         })
         .map(|(worker_id, t)| {
             let ago = t.last_seen_millis_ago;
@@ -5639,7 +5643,7 @@ mod tests {
     /// Each status from the worker's freshest thread, revoked before all of them.
     #[test]
     fn a_worker_stands_where_its_freshest_thread_puts_it() {
-        let status = |revoked, t: Option<&ThreadHealth>| WorkerStatus::of(revoked, t, INTERVAL);
+        let status = |revoked, t: Option<&ThreadHealth>| WorkerStatus::of(revoked, t, INTERVAL * STALE_AFTER_INTERVALS);
         let fresh = thread_health("w1", "t0", 500, vec![]);
         let quiet = thread_health("w1", "t0", stale_after_ms(INTERVAL) as u64 + 1, vec![]);
         let mut stopped = thread_health("w1", "t0", stale_after_ms(INTERVAL) as u64 + 1, vec![]);
