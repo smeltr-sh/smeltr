@@ -21,8 +21,9 @@ object is keyed by a string id, unique in its scope.
 
 One rule governs the plane: **a save or a deploy never makes the
 configuration worse than it was**. A save is refused, with a reason, when it
-adds an error; a deploy, when it breaks a group the fleet runs. Configuration
-moves in one direction,
+adds an error; a deploy, when it leaves a group not loading that loads in the
+fleet now, or that is new. A person rolling back may confirm a deploy past
+that. Configuration moves in one direction,
 from the wire format through validation into a resolved topology and then into
 live objects, and no runtime concern reaches back into the file format. A
 save edits the files it read and writes them back; nothing reconstructs a file

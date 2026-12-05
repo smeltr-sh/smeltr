@@ -573,7 +573,7 @@ flowchart TD
     R -->|yes| RS[registry.db's steps]
     aside --> RS
     RS --> G{config.git reads back whole}
-    G -->|no| refuseG[refuse to start, naming the git host]
+    G -->|no| refuseG[refuse to start, saying how to restore it]
     G -->|yes| F[remove each damaged lookup file]
     F --> GS[config.git's steps, then serve]
 ```
@@ -590,12 +590,13 @@ A worker removes a damaged clone or lookup file and fetches it again.
 - **`leader.db` takes its steps before `config.git` is checked.** A start
   refused for a damaged `config.git` has already moved `leader.db` to this
   build, so an earlier build may refuse it. Going back to an earlier build
-  means restoring the copy kept before the steps.
+  means restoring the copy kept before the steps, before any build starts
+  again, because each start that finds `leader.db` sound replaces that copy.
 - **`registry.db` is set aside, not rebuilt.** The next heartbeats fill the
   empty one with what workers report now. These are not sent again, so they
   start over: the leader's own log lines, the security events among them; the
-  series each source's normal is learned from; and each source's warnings and
-  quiet spells of the past year, which teach how long it may go without a
+  series each source's normal is learned from; and each source's past warnings
+  and quiet spells, which teach how long it may go without a
   record. The damaged file stays beside it, named with the time it was set
   aside.
 - **`config.git` is not rebuilt.** A git host holds its `main` and pushed

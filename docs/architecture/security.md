@@ -247,8 +247,7 @@ that presents one of its tokens, each a credential like any other, or, served
 under a certificate, a sender whose certificate chains to one of its trusted
 authorities or is one it names by fingerprint, whoever issued it (RFC 5425,
 5.1), and, when it names hosts, only those of them issued to one of the named
-hosts (RFC 5425, 5.2). A socket receiver also admits a sender from a network it
-names. A receiver that names no token, authority, fingerprint or network is
+hosts (RFC 5425, 5.2). A receiver that names no token, authority, fingerprint or network is
 refused at load. A sender it refuses by its certificate is refused in the handshake. A token
 crosses the network in every request; without a certificate it crosses in the
 clear, which suits a receiver behind a balancer that ends TLS for it. A
@@ -259,8 +258,9 @@ receiver's request limit. The health path needs no token, and says only
 whether the receiver takes requests; a receiver that names trusted authorities
 admits no connection without a certificate that chains to them, the health
 path's included. The syslog protocol and a socket receiver's protocols carry
-no token, so these receivers admit a sender by the networks it connects from,
-or by its certificate. Over UDP there is no certificate to check, and a
+no token, so these receivers admit a sender by the networks it connects from
+and by its certificate, each where the receiver names it, and only one that
+passes every check named. Over UDP there is no certificate to check, and a
 datagram's source address can be forged, so a UDP receiver's networks admit
 whoever can send from inside them or claim to.
 
