@@ -225,10 +225,13 @@ on purpose.
 A worker sets aside every reserve, and shares the rest through two memory banks
 ([definitions](../definitions.md#memory)), one for sources and one for egress
 queues, so a source never stops a queue from draining. A destination reserves
-one batch, and its queue borrows above it. A delivery unit takes one grant for
-its rows and what sending them holds, so it is queued only with room for its own
-sending. `memory_bank` states the bank's rules. Pacing keeps each queue to its
-share of its bank, so a busy destination takes what idle ones leave. A delivery
+one batch, and its queue borrows above it. The records the captures a worker
+serves hold are charged to the sources' bank, above a reserve of the most one
+capture may hold. A delivery unit
+takes one grant for its rows and what sending them holds, so it is queued only
+with room for its own sending.
+`memory_bank` states the bank's rules. Pacing keeps each queue to its share of
+its bank, so a busy destination takes what idle ones leave. A delivery
 unit too large for its account goes in parts that fit; a record too large alone
 meets the `Unprocessable` answer. A file destination is not paced: it commits
 its files when what it holds reaches its share less `COMMIT_ROOM`, and never

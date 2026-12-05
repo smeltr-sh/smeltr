@@ -465,7 +465,7 @@ impl Supervisor {
             repo_dir: repo_dir(&config.state_dir),
             // The process's, not a deployment's: a capture in flight when a redeploy lands is one somebody is still
             // watching, and losing it would be losing their records rather than restarting their session.
-            captures: Arc::new(capture::session::Captures::default()),
+            captures: own_captures(config.memory),
             // The supervisor's own, for the life of the process. Its heartbeat reports from it, and a capture this
             // process serves reads it and reports into it under its own label, so a worker running nothing still has
             // somewhere to report from. A runtime builds a registry of its own.
@@ -1108,9 +1108,10 @@ impl Supervisor {
     /// keeps an answer that crossed the confirmation from doing the same. A session still filling stays admitted
     /// regardless; a progress report never closes one.
     fn hand_back_captures(&self) {
-        let mut reports = self.captures.finished(&self.worker_id);
-        reports.extend(self.captures.progress(&self.worker_id));
-        self.owe_captures(reports);
+        // Only the reports go to the outbox, which holds at most `CAPTURES_WAITING` of them, uncharged.
+        let reports = self.captures.finished(&self.worker_id).into_iter();
+        let reports = reports.chain(self.captures.progress(&self.worker_id));
+        self.owe_captures(reports.collect());
     }
 
     /// Leave finished captures for the upload thread, newest last.
@@ -2701,6 +2702,17 @@ pub(crate) fn start_deployment(spec: &child::StartSpec, runtime: &child::Runtime
         runtime,
     )
     .map_err(|e| e.to_string())
+}
+
+/// The captures the supervisor serves itself, while no runtime runs. They are charged to the memory a runtime would
+/// otherwise be sized to, which is idle while none runs.
+fn own_captures(memory: usize) -> Arc<capture::session::Captures> {
+    let captures = capture::session::Captures::default();
+    captures.charge_to(
+        &crate::memory_bank::MemoryBank::new(memory.saturating_sub(2 * memory::BASELINE_BYTES)),
+        0,
+    );
+    Arc::new(captures)
 }
 
 /// Serve one capture invitation. A source this deployment already reads is tapped by the transform threads with
@@ -4771,6 +4783,7 @@ mod tests {
         let mut expected = vec![
             label(&[("part", "supervisor")]),
             label(&[("part", "runtime")]),
+            label(&[("part", "captures")]),
             label(&[("part", "reserve"), ("source", source)]),
             label(&[("part", "lanes")]),
             label(&[("part", "reserve"), ("destination", destination)]),
@@ -4935,6 +4948,47 @@ mod tests {
         assert_ne!(
             super::without_timings("the requested URL returned error: 409"),
             super::without_timings("the requested URL returned error: 403"),
+        );
+    }
+
+    /// The supervisor's own captures are charged to the memory a runtime would otherwise be sized to, less the baseline
+    /// the supervisor and a runtime each hold. With nothing above those two baselines a capture holds no row; a
+    /// mebibyte more holds one.
+    #[test]
+    fn the_supervisors_captures_are_charged_to_the_workers_memory() {
+        let row = || {
+            vec![(
+                vec![crate::heartbeat::CaptureColumn {
+                    name: "n".to_string(),
+                    ty: "i64".to_string(),
+                }],
+                crate::heartbeat::CapturedRow {
+                    values: vec![serde_json::json!(1)],
+                    ..Default::default()
+                },
+            )]
+        };
+        let held = |memory: usize| {
+            let captures = own_captures(memory);
+            captures.admit(&[crate::worker::capture::tests::at_destination("s1", "es", 10)]);
+            let at = captures.at_destinations().remove(0);
+            captures.offer_sent(&at, row());
+            let report = captures
+                .finished("w1")
+                .into_iter()
+                .chain(captures.progress("w1"))
+                .next();
+            report.map_or(0, |r| r.batches.iter().map(|b| b.rows.len()).sum::<usize>())
+        };
+        assert_eq!(
+            held(2 * memory::BASELINE_BYTES),
+            0,
+            "no memory past the baselines holds no row"
+        );
+        assert_eq!(
+            held(2 * memory::BASELINE_BYTES + (1 << 20)),
+            1,
+            "a MiB past them holds one"
         );
     }
 

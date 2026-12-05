@@ -471,7 +471,14 @@ pub(crate) fn deploy(
         .iter()
         .filter_map(|s| memory::source_reserve(&s.kind))
         .sum();
-    let source_bank = MemoryBank::new(reserves.saturating_add(fit.sources));
+    // The captures' reserve is part of the sources' bank: what a capture holds is records read, as a source's payloads
+    // are.
+    let source_bank = MemoryBank::new(
+        reserves
+            .saturating_add(memory::CAPTURE_RESERVE)
+            .saturating_add(fit.sources),
+    );
+    captures.charge_to(&source_bank, memory::CAPTURE_RESERVE);
     let batch_bytes = fit.batch_bytes;
     // Every account is open before any is asked the most it may hold, since each reserve is taken out of what the
     // others may borrow.
@@ -665,6 +672,7 @@ pub(crate) fn deploy(
     let mut ceilings: Vec<memory::Part> = ["supervisor", "runtime"]
         .map(|process| memory::Part::worker(format!("{process} process"), process, memory::BASELINE_BYTES))
         .into();
+    ceilings.push(memory::Part::worker("captures", "captures", memory::CAPTURE_RESERVE));
     for s in &system.topology.sources {
         if let Some(reserve) = memory::source_reserve(&s.kind) {
             ceilings.push(memory::Part::source(s, "reserve", reserve));

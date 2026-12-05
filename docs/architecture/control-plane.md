@@ -285,7 +285,9 @@ holding them takes no other record for the capture, and reports nothing, until i
 has shown them. Once a capture
 is over at the leader, what the leader holds of it is final. What it holds,
 saved, is a **sample**: a bundle file on the branch it was saved to, which
-reaches `main` when that branch deploys (`config-plane.md`).
+reaches `main` when that branch deploys (`config-plane.md`). The leader reads
+worker reports within a bank of their own, and answers busy to a report that
+finds no room; the worker sends it again.
 
 A capture belongs to whoever opened it, and a person holds one at a time:
 opening another drops the last, running or not. Its owner may preview over it

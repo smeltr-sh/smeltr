@@ -321,6 +321,19 @@ impl MemoryGrant {
         Ok(true)
     }
 
+    /// Takes `bytes` more if the bank has room now, whole, as [`MemoryAccount::try_take`] does, and answers whether it
+    /// did; `false` takes nothing. It holds no turn, so grants that grow piece by piece for as long as they are held
+    /// grow side by side.
+    pub(crate) fn try_add(&mut self, bytes: usize) -> Result<bool, TooLarge> {
+        Ok(match self.account.try_take(bytes)? {
+            Some(more) => {
+                self.join(more);
+                true
+            }
+            None => false,
+        })
+    }
+
     /// Adds `other`, which is done growing: its turns are let go.
     ///
     /// # Panics
@@ -432,6 +445,32 @@ mod tests {
             a.try_take(70).unwrap().is_some(),
             "a closed account's reserve goes back to the bank"
         );
+    }
+
+    /// Grants that grow with `try_add` hold no turn, so two that grow piece by piece past their reserves grow side by
+    /// side; with `try_grow` the second would wait on the first.
+    #[test]
+    fn grants_that_add_whole_takes_grow_side_by_side() {
+        let bank = MemoryBank::new(100);
+        let account = bank.open(0);
+        let (mut a, mut b) = (account.grant(), account.grant());
+        for _ in 0..3 {
+            assert!(a.try_add(10).unwrap(), "a has room");
+            assert!(b.try_add(10).unwrap(), "b has room beside a");
+        }
+        assert_eq!((a.bytes(), b.bytes(), bank.borrowed()), (30, 30, 60));
+        assert!(!a.try_add(41).unwrap(), "nor more than the bank has left");
+        drop(a);
+        assert_eq!(bank.borrowed(), 30, "a gives back all it added");
+
+        let mut growing = account.grant();
+        assert!(growing.try_grow(10).unwrap());
+        assert!(
+            !b.try_add(10).unwrap(),
+            "a whole take waits on a grant that holds the bank's turn (rule 4)"
+        );
+        drop(growing);
+        assert!(b.try_add(10).unwrap());
     }
 
     /// Rule 2: a grant takes its account's reserve first, then borrows.

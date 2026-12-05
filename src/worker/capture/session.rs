@@ -7,6 +7,7 @@ use crate::expr::eval::eval;
 use crate::expr::ir::{Ir, flatten};
 use crate::heartbeat::{CaptureBatch, CaptureColumn, CaptureEnd, CaptureInvitation, CaptureReport, CapturedRow};
 use crate::io::{DecodedBatch, SourceRecord};
+use crate::memory_bank::{MemoryAccount, MemoryBank, MemoryGrant};
 use crate::plan::compile::parse;
 use crate::plan::compile::{compile_patterns, ingest_fields};
 use crate::plan::fields::SourceMeta;
@@ -105,6 +106,9 @@ struct Session {
     /// How many rows `batches` holds in all.
     rows: usize,
     bytes: usize,
+    /// Twice `bytes`, taken from the memory this worker's captures are charged to ([`Captures::charge_to`]): its rows,
+    /// and the copy of them a report makes ([`Session::report`]), so a report never waits for room for its copy.
+    memory: MemoryGrant,
     /// What this session already holds, where the source stamps a record with an identity. A source can be read
     /// twice at once -- a cold capture whose source a redeploy makes hot is tapped by the transform threads while
     /// its own consumer is still polling -- and the same record must appear in the sample once.
@@ -186,6 +190,7 @@ impl Session {
             batches: Vec::new(),
             rows: 0,
             bytes: 0,
+            memory: MemoryGrant::nothing(),
             seen,
             end,
             reported: 0,
@@ -269,7 +274,10 @@ impl Session {
             None => CaptureBatch::new(columns.to_vec()).header_size(),
         };
         let cost = header + row.size();
-        if self.bytes + cost > self.invitation.max_bytes {
+        // A row the worker has no memory left for ends the capture as its byte limit would: both are bytes it may
+        // not hold.
+        let room = self.bytes + cost <= self.invitation.max_bytes && self.memory.try_add(2 * cost).unwrap_or(false);
+        if !room {
             self.end = Some(CaptureEnd::Bytes);
             return false;
         }
@@ -300,18 +308,25 @@ impl Session {
         if self.reported_once && self.rows <= self.reported && self.sql_reported && self.avro_reported {
             return None;
         }
+        let report = self.report(session, worker_id, None);
         self.reported_once = true;
         self.reported = self.rows;
         self.sql_reported = true;
         self.avro_reported = true;
-        Some(CaptureReport {
+        Some(report)
+    }
+
+    /// A report of everything it holds: `finished` says why it ended, `None` while it is still filling. The copy of
+    /// the rows it makes lies in the room the session took for it.
+    fn report(&self, session: &str, worker_id: &str, finished: Option<CaptureEnd>) -> CaptureReport {
+        CaptureReport {
             session: session.to_string(),
             worker_id: worker_id.to_string(),
             batches: self.batches.clone(),
-            finished: None,
+            finished,
             sql: self.sql.clone(),
             avro: self.avro.clone(),
-        })
+        }
     }
 
     /// Takes `writer` as the newest Avro writer's schema the session was offered records of.
@@ -364,6 +379,8 @@ pub struct Captures {
     /// How many things here hold rows a block keeps, by where a capture is shown them. Taken inside the sessions lock
     /// wherever both are, so a session admitted as a holder lets go is never left awaiting it.
     holders: Mutex<HashMap<HeldAt, usize>>,
+    /// The memory a session admitted from now on charges its rows to ([`Captures::charge_to`]).
+    memory: Mutex<Option<Arc<MemoryAccount>>>,
 }
 
 /// Where a worker holds rows a block keeps: a source whose block keeps records, or a destination that keeps rows it
@@ -423,6 +440,9 @@ impl Captures {
             if !sessions.contains_key(&invitation.session) {
                 let admission = self.admissions.fetch_add(1, Ordering::Relaxed);
                 let mut session = Session::new(invitation.clone(), admission);
+                if let Some(account) = &*self.memory.lock() {
+                    session.memory = account.grant();
+                }
                 session.awaiting_held = session
                     .held_at()
                     .is_some_and(|at| self.holders.lock().contains_key(&at));
@@ -435,6 +455,13 @@ impl Captures {
         }
         self.recount(&sessions);
         started
+    }
+
+    /// Charges the rows of every session admitted from now on to `bank`, on an account that keeps `reserve`: captures
+    /// hold their reserve, then what they borrow while the bank has room, and a capture ends when there is none. A
+    /// session admitted before keeps the memory it was admitted with (none, if the captures were never charged).
+    pub fn charge_to(&self, bank: &Arc<MemoryBank>, reserve: usize) {
+        *self.memory.lock() = Some(bank.open(reserve));
     }
 
     /// Record what this worker's deployment reads, as `deploy` left it.
@@ -885,14 +912,7 @@ impl Captures {
             .iter_mut()
             .filter_map(|(id, s)| {
                 let done = !s.open();
-                done.then(|| CaptureReport {
-                    session: id.clone(),
-                    worker_id: worker_id.to_string(),
-                    batches: s.batches.clone(),
-                    finished: Some(s.end.clone().unwrap_or(CaptureEnd::Deadline)),
-                    sql: s.sql.clone(),
-                    avro: s.avro.clone(),
-                })
+                done.then(|| s.report(id, worker_id, Some(s.end.clone().unwrap_or(CaptureEnd::Deadline))))
             })
             .collect()
     }
@@ -994,6 +1014,7 @@ impl crate::io::raw::RawTap for RawCapture {
 pub(crate) mod tests {
     use super::*;
     use crate::worker::capture::rows::tests::sent;
+    use crate::worker::capture::tests::with_room;
 
     use std::collections::HashSet;
     use std::sync::Arc;
@@ -1035,7 +1056,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_session_stops_at_its_match_count() {
-        let captures = Arc::new(Captures::default());
+        let captures = Arc::new(with_room());
         let s1 = captures.admit(&[invitation("s1", 2, 1_000_000, 60)]).remove(0);
         let recs = records(0, &["one", "two", "three"]);
         offer(&captures, &s1, &recs, &["one", "two", "three"]);
@@ -1048,7 +1069,7 @@ pub(crate) mod tests {
 
     /// What `raws` cost a capture with no bound but its count: its batch's names once, and each row.
     fn captured(raws: &[&str], headers: Option<Vec<(String, Vec<u8>)>>) -> CaptureBatch {
-        let captures = Arc::new(Captures::default());
+        let captures = Arc::new(with_room());
         let s0 = captures.admit(&[invitation("s0", raws.len(), 1_000_000, 60)]).remove(0);
         let mut recs = records(0, raws);
         recs.iter_mut().for_each(|r| r.headers = headers.clone());
@@ -1064,7 +1085,7 @@ pub(crate) mod tests {
         let one = captured(&["12345"], Some(Vec::new()));
         let ceiling = one.size() + one.rows[0].size() - 1;
 
-        let captures = Arc::new(Captures::default());
+        let captures = Arc::new(with_room());
         let s1 = captures.admit(&[invitation("s1", 1000, ceiling, 60)]).remove(0);
         offer(&captures, &s1, &recs, &["12345", "67890"]);
 
@@ -1073,11 +1094,78 @@ pub(crate) mod tests {
         assert_eq!(reports[0].finished, Some(CaptureEnd::Bytes));
     }
 
+    /// Captures not yet charged to a bank hold no row: a session admitted before the charge ends as if it had reached
+    /// its byte limit.
+    #[test]
+    fn a_session_admitted_before_captures_are_charged_holds_no_row() {
+        let captures = Arc::new(Captures::default());
+        let s1 = captures.admit(&[invitation("s1", 1000, 1_000_000, 60)]).remove(0);
+        offer(&captures, &s1, &records(0, &["12345"]), &["12345"]);
+        let report = captures.finished("w1").remove(0);
+        assert_eq!(rows(&report.batches), 0, "no room, no row");
+        assert_eq!(report.finished, Some(CaptureEnd::Bytes));
+    }
+
+    /// A capture holds what it borrows from the worker's memory. A row past what the memory has room for ends it as its
+    /// byte limit would, and what it held is given back once it is gone.
+    #[test]
+    fn a_session_stops_where_the_workers_memory_has_no_room() {
+        let one = captured(&["12345"], Some(Vec::new()));
+        let bank = MemoryBank::new(2 * (one.size() + one.rows[0].size()) - 1);
+        let captures = Arc::new(with_room());
+        captures.charge_to(&bank, 0);
+        let s1 = captures.admit(&[invitation("s1", 1000, 1_000_000, 60)]).remove(0);
+        offer(&captures, &s1, &records(0, &["12345", "67890"]), &["12345", "67890"]);
+        assert_eq!(bank.borrowed(), 2 * one.size(), "the session holds what it took");
+
+        let reports = captures.finished("w1");
+        assert_eq!(rows(&reports[0].batches), 1, "the second had no room");
+        assert_eq!(reports[0].finished, Some(CaptureEnd::Bytes));
+        captures.sent("s1");
+        assert_eq!(bank.borrowed(), 0, "a session gone holds nothing");
+    }
+
+    /// A session takes room for each row twice: for the row, and for the copy of it a report makes. So a capture
+    /// that ran out of memory still has the room its report's copy needs.
+    #[test]
+    fn a_session_takes_room_for_its_reports_copy() {
+        let one = captured(&["12345"], Some(Vec::new()));
+        let bank = MemoryBank::new(2 * one.size());
+        let captures = Arc::new(with_room());
+        captures.charge_to(&bank, 0);
+        let s1 = captures.admit(&[invitation("s1", 1000, 1_000_000, 60)]).remove(0);
+        offer(&captures, &s1, &records(0, &["12345", "67890"]), &["12345", "67890"]);
+        assert_eq!(bank.borrowed(), 2 * one.size(), "the row and room for its copy");
+
+        let report = captures.finished("w1").remove(0);
+        assert_eq!(rows(&report.batches), 1, "the second had no room");
+        assert_eq!(report.finished, Some(CaptureEnd::Bytes));
+        assert_eq!(bank.borrowed(), 2 * one.size(), "the copy took no more");
+    }
+
+    /// Within its reserve a capture takes rows whatever else the bank is doing: it does not end while a source's
+    /// payload, growing past its own reserve, holds the bank's turn.
+    #[test]
+    fn a_session_takes_its_reserve_while_a_source_grows_a_payload() {
+        let one = captured(&["12345"], Some(Vec::new()));
+        let bank = MemoryBank::new(4 * one.size() + 100);
+        let source = bank.open(0);
+        let mut payload = source.grant();
+        assert!(payload.try_grow(100).unwrap(), "the payload holds the bank's turn");
+        let captures = Arc::new(with_room());
+        captures.charge_to(&bank, 4 * one.size());
+        let s1 = captures.admit(&[invitation("s1", 2, 1_000_000, 60)]).remove(0);
+        offer(&captures, &s1, &records(0, &["12345", "67890"]), &["12345", "67890"]);
+
+        let reports = captures.finished("w1");
+        assert_eq!(rows(&reports[0].batches), 2, "both fit its reserve");
+    }
+
     /// A batch's names travel with it, so they weigh against the ceiling as its values do.
     #[test]
     fn a_batch_s_names_count_against_the_byte_ceiling() {
         let one = captured(&["12345"], Some(Vec::new()));
-        let captures = Arc::new(Captures::default());
+        let captures = Arc::new(with_room());
         let s1 = captures.admit(&[invitation("s1", 1000, one.size() - 1, 60)]).remove(0);
         offer(&captures, &s1, &records(0, &["12345"]), &["12345"]);
 
@@ -1090,7 +1178,7 @@ pub(crate) mod tests {
     #[test]
     fn a_records_headers_count_against_the_byte_ceiling() {
         let bare = captured(&["1"], Some(Vec::new()));
-        let captures = Arc::new(Captures::default());
+        let captures = Arc::new(with_room());
         let s1 = captures
             .admit(&[invitation("s1", 1000, bare.size() + 100, 60)])
             .remove(0);
@@ -1107,7 +1195,7 @@ pub(crate) mod tests {
     /// restart it and lose what it has.
     #[test]
     fn admitting_the_same_session_twice_starts_it_once() {
-        let captures = Arc::new(Captures::default());
+        let captures = Arc::new(with_room());
         let mut admitted = captures.admit(&[invitation("s1", 10, 1_000_000, 60)]);
         assert_eq!(admitted.len(), 1);
         let s1 = admitted.remove(0);
@@ -1130,7 +1218,7 @@ pub(crate) mod tests {
         use crate::io::raw::RawRead;
         use crate::io::settings::Transport;
 
-        let captures = Arc::new(Captures::default());
+        let captures = Arc::new(with_room());
         let mut inv = invitation("s1", 10, 1_000_000, 60);
         inv.source = Some(syslog_receiver(1514));
         inv.raw = true;
@@ -1187,7 +1275,7 @@ pub(crate) mod tests {
     /// afterward: a progress report is not a finished one.
     #[test]
     fn an_open_session_reports_its_growth_as_progress() {
-        let captures = Arc::new(Captures::default());
+        let captures = Arc::new(with_room());
         let s1 = captures.admit(&[invitation("s1", 10, 1_000_000, 60)]).remove(0);
         offer(&captures, &s1, &records(0, &["one"]), &["one"]);
 
@@ -1203,7 +1291,7 @@ pub(crate) mod tests {
     /// would be a frame spent on records the leader already has.
     #[test]
     fn a_session_with_nothing_new_reports_no_progress() {
-        let captures = Arc::new(Captures::default());
+        let captures = Arc::new(with_room());
         let s1 = captures.admit(&[invitation("s1", 10, 1_000_000, 60)]).remove(0);
         offer(&captures, &s1, &records(0, &["one"]), &["one"]);
 
@@ -1224,7 +1312,7 @@ pub(crate) mod tests {
     /// caught on the way.
     #[test]
     fn a_finished_session_reports_no_further_progress() {
-        let captures = Arc::new(Captures::default());
+        let captures = Arc::new(with_room());
         let s1 = captures.admit(&[invitation("s1", 1, 1_000_000, 60)]).remove(0);
         offer(&captures, &s1, &records(0, &["one"]), &["one"]);
         assert!(!captures.open(&s1), "hit its match count");
@@ -1237,7 +1325,7 @@ pub(crate) mod tests {
     /// lose the records to a dropped connection, and let the leader's next invitation start the capture over.
     #[test]
     fn a_finished_capture_is_offered_until_the_leader_has_it() {
-        let captures = Arc::new(Captures::default());
+        let captures = Arc::new(with_room());
         let s1 = captures.admit(&[invitation("s1", 1, 1_000_000, 60)]).remove(0);
         offer(&captures, &s1, &records(0, &["one"]), &["one"]);
 
@@ -1255,7 +1343,7 @@ pub(crate) mod tests {
     /// threads read the same partition. A record is one record however many readers saw it.
     #[test]
     fn a_record_already_held_is_not_captured_twice() {
-        let captures = Arc::new(Captures::default());
+        let captures = Arc::new(with_room());
         let s1 = captures.admit(&[invitation("s1", 10, 1_000_000, 60)]).remove(0);
         let recs = records(7, &["one", "two"]);
 
@@ -1270,7 +1358,7 @@ pub(crate) mod tests {
     /// A record polled before the reader knew of the capture has no headers to show, so it is not kept.
     #[test]
     fn a_record_polled_without_its_headers_is_not_captured() {
-        let captures = Arc::new(Captures::default());
+        let captures = Arc::new(with_room());
         captures.admit(&[invitation("s1", 10, 1_000_000, 60)]);
         let mut recs = records(7, &["before", "after"]);
         recs[0].headers = None;
@@ -1284,7 +1372,7 @@ pub(crate) mod tests {
     /// every batch.
     #[test]
     fn a_worker_running_no_capture_is_watching_nothing() {
-        let captures = Arc::new(Captures::default());
+        let captures = Arc::new(with_room());
         assert!(!captures.watching("orders"));
 
         captures.admit(&[invitation("s1", 10, 1_000_000, 60)]);
@@ -1297,7 +1385,7 @@ pub(crate) mod tests {
     /// still filling. A finished one stays until its report is sent: the leader still takes its reason.
     #[test]
     fn a_session_the_leader_no_longer_lists_is_let_go() {
-        let captures = Arc::new(Captures::default());
+        let captures = Arc::new(with_room());
         let s1 = captures.admit(&[invitation("s1", 10, 1_000_000, 60)]).remove(0);
         let mut payments = invitation("s2", 10, 1_000_000, 60);
         payments.source = Some(kafka_source("payments"));
@@ -1333,7 +1421,7 @@ pub(crate) mod tests {
     /// nothing until it is shown them; then it holds them first, takes ordinary rows after, and reports.
     #[test]
     fn a_capture_waits_for_the_rows_held_for_it_before_anything_else() {
-        let captures = Arc::new(Captures::default());
+        let captures = Arc::new(with_room());
         let holding = captures.holding(HeldAt::Destination("es".to_string()));
         captures.admit(&[at_destination("s1", "es", 10)]);
         let at = captures.at_destinations().remove(0);
@@ -1363,7 +1451,7 @@ pub(crate) mod tests {
     /// report, and a worker whose rows went before they were shown has nothing else to send.
     #[test]
     fn a_capture_reports_once_at_once_when_nothing_is_held_for_it() {
-        let captures = Arc::new(Captures::default());
+        let captures = Arc::new(with_room());
         let holding = captures.holding(HeldAt::Destination("es".to_string()));
         captures.admit(&[at_destination("s1", "es", 10)]);
         assert!(captures.progress("w1").is_empty(), "awaiting what is held");
@@ -1379,7 +1467,7 @@ pub(crate) mod tests {
     /// takes; a worker running none answers from its count.
     #[test]
     fn an_open_capture_at_a_destination_is_served_with_its_filter() {
-        let captures = Arc::new(Captures::default());
+        let captures = Arc::new(with_room());
         assert!(captures.at_destinations().is_empty());
         captures.admit(&[
             CaptureInvitation {
@@ -1401,7 +1489,7 @@ pub(crate) mod tests {
     /// A capture asks for a number of rows and is done when it has them, however many more are offered.
     #[test]
     fn a_destination_capture_stops_at_its_match_count() {
-        let captures = Arc::new(Captures::default());
+        let captures = Arc::new(with_room());
         captures.send_to("es");
         captures.admit(&[at_destination("s1", "es", 2)]);
         let at = captures.at_destinations().remove(0);
@@ -1421,7 +1509,7 @@ pub(crate) mod tests {
     /// A filter that will not compile against a route ends the capture with why.
     #[test]
     fn a_capture_failed_at_its_destination_says_why() {
-        let captures = Arc::new(Captures::default());
+        let captures = Arc::new(with_room());
         captures.admit(&[at_destination("s1", "es", 10)]);
         let at = captures.at_destinations().remove(0);
         captures.fail_at(&at, "no field `b`".to_string());
@@ -1434,7 +1522,7 @@ pub(crate) mod tests {
     /// A capture at a destination this worker does not send to opens nothing, and says so.
     #[test]
     fn a_capture_at_a_destination_not_sent_to_here_answers_so() {
-        let captures = std::sync::Arc::new(Captures::default());
+        let captures = std::sync::Arc::new(with_room());
         let registry = std::sync::Arc::new(crate::metrics::Metrics::default());
         crate::worker::supervisor::serve_capture(
             &captures,
@@ -1453,7 +1541,7 @@ pub(crate) mod tests {
     /// it to wait out its deadline.
     #[test]
     fn a_destination_capture_ends_when_its_destination_stops() {
-        let captures = Arc::new(Captures::default());
+        let captures = Arc::new(with_room());
         captures.send_to("es");
         captures.admit(&[at_destination("s1", "es", 10)]);
         let at = captures.at_destinations().remove(0);
@@ -1468,7 +1556,7 @@ pub(crate) mod tests {
     /// An invitation naming neither a source nor a destination is answered as such, not left to its deadline.
     #[test]
     fn a_capture_naming_nothing_is_finished_before_it_starts() {
-        let captures = Arc::new(Captures::default());
+        let captures = Arc::new(with_room());
         captures.admit(&[CaptureInvitation {
             source: None,
             ..invitation("s1", 10, 1_000_000, 60)

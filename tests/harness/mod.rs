@@ -95,6 +95,13 @@ pub fn account(bytes: usize) -> std::sync::Arc<smeltr::memory_bank::MemoryAccoun
     smeltr::memory_bank::MemoryBank::new(bytes).open(bytes)
 }
 
+/// Captures charged to a bank that always has room, for a test that is not about memory.
+pub fn captures() -> std::sync::Arc<smeltr::worker::capture::session::Captures> {
+    let captures = smeltr::worker::capture::session::Captures::default();
+    captures.charge_to(&smeltr::memory_bank::MemoryBank::new(usize::MAX), 0);
+    std::sync::Arc::new(captures)
+}
+
 /// `kind` as destination 0, `d`, with no TLS and a 30-second stall. A test that needs other shared
 /// settings sets them over this one.
 pub fn destination(kind: DestinationKind) -> DestinationConfig {
