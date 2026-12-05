@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync } from 'svelte';
-import { poll } from './poll';
+import { Polled, type Polling } from './poll.svelte';
 
 /** A read whose answers the test settles by hand, in any order. */
 function reads() {
@@ -17,7 +17,23 @@ function setHidden(hidden: boolean) {
   document.dispatchEvent(new Event('visibilitychange'));
 }
 
-describe('poll', () => {
+/** A poll made as a component would make it; `stop` is the component going. */
+function polled(read: () => Promise<number>, polling: Polling<number>) {
+  let p!: Polled<number>;
+  const stop = $effect.root(() => {
+    p = new Polled(read, polling);
+  });
+  flushSync();
+  return { p, stop };
+}
+
+/** Lets settled reads land and the effects they set run. */
+async function settle(ms = 0) {
+  await vi.advanceTimersByTimeAsync(ms);
+  flushSync();
+}
+
+describe('Polled', () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => {
     vi.useRealTimers();
@@ -26,117 +42,140 @@ describe('poll', () => {
 
   it('reads at once, then again only after the answer lands', async () => {
     const { read, pending } = reads();
-    const p = poll(read, () => {}, { every: () => 1000 });
+    const { p, stop } = polled(read, { every: 1000 });
     expect(read).toHaveBeenCalledTimes(1);
-    await vi.advanceTimersByTimeAsync(5000);
+    await settle(5000);
     expect(read, 'no read piles on one still out').toHaveBeenCalledTimes(1);
     pending[0].resolve(1);
-    await vi.advanceTimersByTimeAsync(999);
+    await settle(999);
+    expect(p.value).toBe(1);
     expect(read).toHaveBeenCalledTimes(1);
-    await vi.advanceTimersByTimeAsync(1);
+    await settle(1);
     expect(read).toHaveBeenCalledTimes(2);
-    p.stop();
+    stop();
   });
 
-  it('reads again after a failure, which goes to failed and not apply', async () => {
+  it('keeps the last answer through a failure, and reads again after it', async () => {
     const { read, pending } = reads();
-    const apply = vi.fn();
-    const failed = vi.fn();
-    const p = poll(read, apply, { every: () => 1000, failed });
-    pending[0].reject(new Error('down'));
-    await vi.advanceTimersByTimeAsync(1000);
-    expect(failed).toHaveBeenCalledOnce();
-    expect(apply).not.toHaveBeenCalled();
-    expect(read).toHaveBeenCalledTimes(2);
-    p.stop();
-  });
-
-  it('applies nothing and reads no more once stopped', async () => {
-    const { read, pending } = reads();
-    const apply = vi.fn();
-    const p = poll(read, apply, { every: () => 1000 });
-    p.stop();
+    const { p, stop } = polled(read, { every: 1000 });
     pending[0].resolve(1);
-    await vi.advanceTimersByTimeAsync(10_000);
+    await settle(1000);
+    pending[1].reject(new Error('down'));
+    await settle(0);
+    expect(p.value).toBe(1);
+    expect((p.error as Error).message).toBe('down');
+    await settle(1000);
+    pending[2].resolve(3);
+    await settle(0);
+    expect(p.value).toBe(3);
+    expect(p.error, 'an answer clears the failure').toBeUndefined();
+    stop();
+  });
+
+  it('takes nothing and reads no more once its component is gone', async () => {
+    const { read, pending } = reads();
+    const apply = vi.fn();
+    const { p, stop } = polled(read, { every: 1000, apply });
+    stop();
+    pending[0].resolve(1);
+    await settle(10_000);
     expect(apply).not.toHaveBeenCalled();
+    expect(p.value).toBeUndefined();
     expect(read).toHaveBeenCalledTimes(1);
   });
 
   it('now drops the answer to the read in flight, so an older answer never lands over a newer one', async () => {
     const { read, pending } = reads();
     const apply = vi.fn();
-    const p = poll(read, apply, { every: () => 1000 });
+    const { p, stop } = polled(read, { every: 1000, apply });
     p.now();
     pending[1].resolve(2);
-    await vi.advanceTimersByTimeAsync(0);
+    await settle(0);
     pending[0].resolve(1);
-    await vi.advanceTimersByTimeAsync(0);
+    await settle(0);
     expect(apply.mock.calls).toEqual([[2]]);
-    p.stop();
+    expect(p.value).toBe(2);
+    stop();
   });
 
-  it('stops after an answer when every says null', async () => {
+  it('asks repeat after each answer, and reads once while it is false', async () => {
     const { read, pending } = reads();
-    let left = 1;
-    const p = poll(read, () => {}, { every: () => (left-- > 0 ? 1000 : null) });
+    let more = true;
+    const { stop } = polled(read, { every: 1000, repeat: () => more });
     pending[0].resolve(1);
-    await vi.advanceTimersByTimeAsync(1000);
+    await settle(1000);
+    more = false;
     pending[1].resolve(2);
-    await vi.advanceTimersByTimeAsync(10_000);
+    await settle(10_000);
     expect(read).toHaveBeenCalledTimes(2);
-    p.stop();
+    stop();
+  });
+
+  it('starts again when what repeat reads changes, reading at once', async () => {
+    const { read, pending } = reads();
+    let on = $state(false);
+    const { stop } = polled(read, { every: 1000, repeat: () => on });
+    pending[0].resolve(1);
+    await settle(10_000);
+    expect(read).toHaveBeenCalledTimes(1);
+    on = true;
+    await settle(0);
+    expect(read).toHaveBeenCalledTimes(2);
+    stop();
+  });
+
+  it('starts again when what its first read reads changes', async () => {
+    let asked = $state('a');
+    const read = vi.fn((q: string) => Promise.resolve(q.length));
+    const { p, stop } = polled(() => read(asked), { every: 60_000 });
+    await settle(0);
+    asked = 'abc';
+    await settle(0);
+    expect(read.mock.calls).toEqual([['a'], ['abc']]);
+    expect(p.value).toBe(3);
+    stop();
+  });
+
+  it('with wait, reads first after every, and not while repeat is false', async () => {
+    const { read } = reads();
+    let on = $state(false);
+    const { stop } = polled(read, { every: 1000, repeat: () => on, wait: true });
+    await settle(5000);
+    expect(read).not.toHaveBeenCalled();
+    on = true;
+    await settle(999);
+    expect(read).not.toHaveBeenCalled();
+    await settle(1);
+    expect(read).toHaveBeenCalledOnce();
+    stop();
   });
 
   it('waits while the tab is hidden and reads once it is shown', async () => {
     const { read, pending } = reads();
-    const p = poll(read, () => {}, { every: () => 1000 });
+    const { stop } = polled(read, { every: 1000 });
     setHidden(true);
     pending[0].resolve(1);
-    await vi.advanceTimersByTimeAsync(10_000);
+    await settle(10_000);
     expect(read).toHaveBeenCalledTimes(1);
     setHidden(false);
     expect(read).toHaveBeenCalledTimes(2);
-    p.stop();
-  });
-
-  it('with wait, reads first after every', async () => {
-    const { read } = reads();
-    const p = poll(read, () => {}, { every: () => 1000, wait: true });
-    expect(read).not.toHaveBeenCalled();
-    await vi.advanceTimersByTimeAsync(1000);
-    expect(read).toHaveBeenCalledOnce();
-    p.stop();
-  });
-
-  it('is not started again by state its read touches', async () => {
-    let counted = $state(0);
-    const read = vi.fn(async () => counted++);
-    const apply = vi.fn();
-    const cleanup = $effect.root(() => {
-      $effect(() => poll(read, apply, { every: () => 1000 }).stop);
-    });
-    flushSync();
-    await vi.advanceTimersByTimeAsync(0);
-    flushSync();
-    expect(read).toHaveBeenCalledOnce();
-    expect(apply).toHaveBeenCalledWith(0);
-    cleanup();
+    stop();
   });
 
   it('now while the tab is hidden drops the read in flight, and reads once when shown', async () => {
     const { read, pending } = reads();
     const apply = vi.fn();
-    const p = poll(read, apply, { every: () => 1000 });
+    const { p, stop } = polled(read, { every: 1000, apply });
     setHidden(true);
     p.now();
     pending[0].resolve(1);
-    await vi.advanceTimersByTimeAsync(5000);
+    await settle(5000);
     expect(apply).not.toHaveBeenCalled();
     setHidden(false);
     expect(read).toHaveBeenCalledTimes(2);
     pending[1].resolve(2);
-    await vi.advanceTimersByTimeAsync(0);
+    await settle(0);
     expect(apply.mock.calls).toEqual([[2]]);
-    p.stop();
+    stop();
   });
 });

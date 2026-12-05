@@ -105,7 +105,7 @@
   import type { State } from './stateGlyphs';
   import { canEdit, mayCapture } from './access';
   import { newRouteHash } from './nav';
-  import { poll } from './poll';
+  import { Polled } from './poll.svelte';
 
   /** The selected node and which tab of its panel shows. Read from the route (`App.svelte`)
    * rather than held here, so selecting one is a link and the back button undoes it. */
@@ -271,9 +271,7 @@
   }
 
   // A failed read keeps the last readings on screen, with their age shown.
-  $effect(
-    () => poll(readMeasurements, adoptMeasurements, { every: () => pollMs, wait: true }).stop,
-  );
+  new Polled(readMeasurements, { every: () => pollMs, wait: true, apply: adoptMeasurements });
   $effect(() => {
     const tick = setInterval(() => (now = Date.now()), 1000);
     return () => clearInterval(tick);

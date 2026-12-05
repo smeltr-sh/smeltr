@@ -34,29 +34,33 @@ function serve() {
         rosterReads += 1;
         const asked = askedFor > 0 ? { asked: 'restart' } : {};
         if (askedFor > 0) askedFor -= 1;
+        const thread = {
+          workerId: 'w1',
+          threadId: 't0',
+          groupId: 'g',
+          kind: 'reader',
+          partitionsOwned: [],
+          lastSeenMillisAgo: 100,
+          stopAfterUnreachableSecs: null,
+          commit: null,
+          metrics: [],
+        };
         return json({
-          workers: [{ workerId: 'w1', revoked: false, accepts: ['restart'], ...asked }],
+          silentAfterMs: 60_000,
+          workers: [
+            {
+              workerId: 'w1',
+              revoked: false,
+              status: 'online',
+              threads: [thread],
+              accepts: ['restart'],
+              ...asked,
+            },
+          ],
         });
       }
       if (url.startsWith('/api/worker-groups'))
         return json({ ok: true, errors: [], groups: [], commit: null });
-      if (url.startsWith('/api/health'))
-        return json({
-          silentAfterMs: 60_000,
-          threads: [
-            {
-              workerId: 'w1',
-              threadId: 't0',
-              groupId: 'g',
-              kind: 'reader',
-              partitionsOwned: [],
-              lastSeenMillisAgo: 100,
-              stopAfterUnreachableSecs: null,
-              commit: null,
-              metrics: [],
-            },
-          ],
-        });
       if (url.startsWith('/api/enrollment-codes')) return json({ ok: true, errors: [], codes: [] });
       if (url.startsWith('/api/settings/workers'))
         return json({

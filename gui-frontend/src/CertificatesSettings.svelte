@@ -64,7 +64,7 @@
     toLocalInput,
   } from './time';
   import { NOT_IN_DEMO } from './access';
-  import { poll } from './poll';
+  import { Polled } from './poll.svelte';
 
   let certificates = $state<CertificatesDto | null>(null);
   let loadFailed = $state(false);
@@ -239,12 +239,11 @@
   const choseAnother = $derived(!!certificates?.entry && certificates.entry !== OWN_CERTIFICATE);
 
   // A failed read keeps what the page last knew, and the next read follows as usual.
-  $effect(() => {
-    if (!rotationOpen) return;
-    return poll(getCertificates, (c) => (certificates = c), {
-      every: () => ROTATION_POLL_MS,
-      wait: true,
-    }).stop;
+  new Polled(getCertificates, {
+    every: ROTATION_POLL_MS,
+    repeat: () => rotationOpen,
+    wait: true,
+    apply: (c) => (certificates = c),
   });
   $effect(() => {
     if (!rotationOpen) return;
@@ -401,14 +400,16 @@
   const ORDER_POLL_MS = 2000;
   const orderRunning = $derived(acme?.ordering != null);
   // A failed read keeps what the page last knew, and the next read follows as usual.
-  $effect(() => {
-    if (!orderRunning) return;
-    return poll(
-      async () => {
-        const a = await getAcme();
-        return { a, c: a.ordering ? null : await getCertificates() };
-      },
-      ({ a, c }) => {
+  new Polled(
+    async () => {
+      const a = await getAcme();
+      return { a, c: a.ordering ? null : await getCertificates() };
+    },
+    {
+      every: ORDER_POLL_MS,
+      repeat: () => orderRunning,
+      wait: true,
+      apply: ({ a, c }) => {
         if (!c) {
           acme = a;
           return;
@@ -418,9 +419,8 @@
         chosen = c.entry ?? undefined;
         showAcme(a);
       },
-      { every: () => ORDER_POLL_MS, wait: true },
-    ).stop;
-  });
+    },
+  );
 
   /** Saves the ACME form while ACME is in force. Other names or another directory no longer fit what is served,
    * so they are ordered at once, where the page shows how it went. */

@@ -42,7 +42,7 @@
     type Effort,
   } from './api';
   import { session } from './session';
-  import { poll } from './poll';
+  import { Polled } from './poll.svelte';
 
   let {
     open,
@@ -107,18 +107,15 @@
   });
 
   const running = $derived(!!shown?.running);
-  $effect(() => {
-    if (!open || !running) return;
-    const id = open;
-    return poll(
-      () => getConversation(id),
-      (got) => {
-        if (refused(got)) return;
-        shown = got.conversation;
-        if (!shown?.running) onchanged?.();
-      },
-      { every: () => POLL_MS, failed: reported, wait: true },
-    ).stop;
+  new Polled(() => getConversation(open!), {
+    every: POLL_MS,
+    repeat: () => !!open && running,
+    wait: true,
+    apply: (got) => {
+      if (refused(got)) return;
+      shown = got.conversation;
+      if (!shown?.running) onchanged?.();
+    },
   });
 
   async function send(e: SubmitEvent) {

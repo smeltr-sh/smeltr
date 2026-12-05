@@ -31,10 +31,10 @@
   import Button, { BUSY } from './Button.svelte';
   import WorkerGroupIcon from './WorkerGroupIcon.svelte';
   import ChevronIcon from './ChevronIcon.svelte';
-  import { reported, unreported } from './errors.svelte';
+  import { unreported } from './errors.svelte';
   import InlineError from './InlineError.svelte';
   import { store, storedJson } from './stored';
-  import { poll, type Poll } from './poll';
+  import { Polled } from './poll.svelte';
   import Locked from './Locked.svelte';
   import SectionShell from './SectionShell.svelte';
   import { ask } from './Confirm.svelte';
@@ -70,7 +70,6 @@
     type WorkerStatus,
     type WorkerGroupDto,
     type FlowKind,
-    type FlowResponseDto,
     type SeriesAnswerDto,
     type WarningDto,
   } from './api';
@@ -104,15 +103,22 @@
     workers: Workers;
     workerGroups: WorkerGroupDto[] | null;
   };
-  let status: Fleet | null = $state(null);
-  let loading = $state(true);
-  // The status page begins live. Pausing stops every existing poll without changing their cadence.
+  // The status page begins live. Pausing stops every poll below; what one reads starting it again still reads once.
   let autoRefresh = $state(true);
+  const POLL_MS = 2000;
+  const live = { every: POLL_MS, repeat: () => autoRefresh, apply: () => (now = Date.now()) };
+  const fleet = new Polled(async (): Promise<Fleet> => {
+    const [workers, workerGroups] = await Promise.all([
+      listWorkers(),
+      liveGroups().catch(() => null),
+    ]);
+    return { workers, workerGroups };
+  }, live);
+  let status = $derived(fleet.value ?? null);
+  let loading = $derived(fleet.value === undefined && fleet.error === undefined);
 
   // Keyed by worker id, not row index: the list changes between polls.
   let expanded: Record<string, boolean> = $state({});
-
-  const POLL_MS = 2000;
 
   let selectedGroupId = $state<string | null>(null);
   let selectedWorkerId = $state<string | null>(null);
@@ -138,7 +144,6 @@
 
   let exceptionsMinutes = $state(lastChartRange().minutes);
   type ExceptionsRead = { at: number; total: SeriesAnswerDto; split: SeriesAnswerDto };
-  let exceptions = $state<ExceptionsRead | null>(null);
 
   async function readExceptions(ask: string): Promise<ExceptionsRead> {
     const by = new URLSearchParams(ask);
@@ -146,6 +151,22 @@
     const [total, split] = await Promise.all([getSeries(ask), getSeries(by.toString())]);
     return { at: Date.now(), total, split };
   }
+
+  const exceptionsRead = new Polled(
+    () =>
+      readExceptions(
+        seriesQuery(
+          { ...DEFAULT_VIEW, filter: selectionFilter(), windowMinutes: exceptionsMinutes },
+          EXCEPTIONS_METRIC,
+          0,
+        ),
+      ),
+    {
+      every: (): number => exceptionsRead.value?.total.pointMillis ?? POLL_MS,
+      repeat: () => autoRefresh,
+    },
+  );
+  let exceptions = $derived(exceptionsRead.value ?? null);
 
   /** The exceptions' line, per second, up to the last complete point. */
   let exceptionsTo = $derived(
@@ -198,7 +219,9 @@
 
   let windowMinutes = $state(lastChartRange().minutes);
   /** The sources' normals. */
-  let flow: FlowResponseDto | null = $state(null);
+  // A failed read keeps the last normals rather than blanking a working panel over one bad poll.
+  const normalsRead = new Polled(getFlow, live);
+  let flow = $derived(normalsRead.value ?? null);
 
   /** What the chart and the table count. */
   let unit: 'rows' | 'bytes' = $state('rows');
@@ -227,7 +250,6 @@
     kind: SeriesAnswerDto[];
     of: FlowKind;
   };
-  let reads = $state<FlowReads | null>(null);
   async function readFlow(ask: typeof flowAsk): Promise<FlowReads> {
     const read = (metric: string, by: string) =>
       getSeries(
@@ -244,35 +266,13 @@
     return { at: Date.now(), fleet, kind, of: ask.kind };
   }
 
-  // Each poll below is started again by what it reads: a new range, selection or kind reads at
-  // once, paused or not. A series gains a point every `pointMillis`, which its last answer gives, so
-  // it is read at that rate.
-  let flowPoll: Poll | undefined;
-  $effect(() => {
-    const ask = flowAsk;
-    const live = autoRefresh;
-    flowPoll = poll(
-      () => readFlow(ask),
-      (r) => (reads = r),
-      { every: () => (live ? (reads?.fleet[0].pointMillis ?? POLL_MS) : null) },
-    );
-    return flowPoll.stop;
+  // A new range, selection or kind reads at once, paused or not. A series gains a point every
+  // `pointMillis`, which its last answer gives, so it is read at that rate.
+  const flowRead = new Polled(() => readFlow(flowAsk), {
+    every: (): number => flowRead.value?.fleet[0].pointMillis ?? POLL_MS,
+    repeat: () => autoRefresh,
   });
-  let exceptionsPoll: Poll | undefined;
-  $effect(() => {
-    const ask = seriesQuery(
-      { ...DEFAULT_VIEW, filter: selectionFilter(), windowMinutes: exceptionsMinutes },
-      EXCEPTIONS_METRIC,
-      0,
-    );
-    const live = autoRefresh;
-    exceptionsPoll = poll(
-      () => readExceptions(ask),
-      (e) => (exceptions = e),
-      { every: () => (live ? (exceptions?.total.pointMillis ?? POLL_MS) : null) },
-    );
-    return exceptionsPoll.stop;
-  });
+  let reads = $derived(flowRead.value ?? null);
 
   function pick(row: { group: string; subjectId: string } | null) {
     picked = row;
@@ -443,7 +443,18 @@
 
   // Derived fresh by the leader on every request and cleared when its fact stops, so these
   // are replaced wholesale each poll and never merged with what was showing.
-  let warnings: WarningDto[] = $state([]);
+  const issues = new Polled(listWarnings, live);
+  // A warning read depends on the durable store, while cluster status can still answer from memory: a failed one
+  // shows no conditions the latest answer did not confirm, and fails nothing else. Failed first: the ribbon names
+  // only the first few, and a broken thing must never sit behind an advisory one just because the catalog derived
+  // it later.
+  let warnings: WarningDto[] = $derived(
+    issues.error === undefined
+      ? (issues.value ?? []).toSorted(
+          (a, b) => Number(b.severity === 'failed') - Number(a.severity === 'failed'),
+        )
+      : [],
+  );
   // Stamped with the answer, so an age reads as of the poll that produced it rather than
   // creeping upward between polls -- the same discipline as `lastSeenMillisAgo`.
   let now = $state(Date.now());
@@ -454,56 +465,6 @@
     if (w.sinceMillis === null) return 'unknown';
     return formatAgo(Math.max(0, now - w.sinceMillis)).replace(' ago', '');
   }
-
-  let fleetPoll: Poll | undefined;
-  let warningsPoll: Poll | undefined;
-  let normalsPoll: Poll | undefined;
-  $effect(() => {
-    const every = autoRefresh ? () => POLL_MS : () => null;
-    const read = <T,>(p: Promise<T>) => p.catch(() => null);
-    fleetPoll = poll(
-      () => Promise.all([listWorkers(), read(liveGroups())]),
-      ([workers, workerGroups]) => {
-        status = { workers, workerGroups };
-        now = Date.now();
-        loading = false;
-      },
-      {
-        every,
-        failed: (e) => {
-          reported(e);
-          loading = false;
-        },
-      },
-    );
-    warningsPoll = poll(
-      listWarnings,
-      (w) => {
-        // Failed first: the ribbon names only the first few, and a broken thing must never sit
-        // behind an advisory one just because the catalog derived it later.
-        warnings = w.toSorted(
-          (a, b) => Number(b.severity === 'failed') - Number(a.severity === 'failed'),
-        );
-        now = Date.now();
-      },
-      {
-        every,
-        failed: () => {
-          // A warning read depends on the durable store, while cluster status can still
-          // answer from memory. Do not turn this failure into a failed cluster poll or
-          // leave conditions on screen that the latest response did not confirm.
-          warnings = [];
-        },
-      },
-    );
-    // A failed read keeps the last normals rather than blanking a working panel over one bad poll.
-    normalsPoll = poll(getFlow, (f) => (flow = f), { every });
-    return () => {
-      fleetPoll?.stop();
-      warningsPoll?.stop();
-      normalsPoll?.stop();
-    };
-  });
 
   function formatAgo(ms: number): string {
     if (ms < 1000) return `${ms}ms ago`;
@@ -748,8 +709,8 @@
     try {
       const res = await restartWorker(workerId);
       if (!res.ok) restartError = errorText(res.errors) || 'could not restart the worker';
-      fleetPoll?.now();
-      warningsPoll?.now();
+      fleet.now();
+      issues.now();
     } catch (e) {
       restartError = unreported(e);
     } finally {
@@ -758,7 +719,7 @@
   }
 
   function refreshNow() {
-    for (const p of [fleetPoll, warningsPoll, normalsPoll, flowPoll, exceptionsPoll]) p?.now();
+    for (const p of [fleet, issues, normalsRead, flowRead, exceptionsRead]) p.now();
   }
 
   function chooseWindow(minutes: number) {

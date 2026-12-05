@@ -31,13 +31,14 @@
   import { ago } from './time';
   import StateMark from './StateMark.svelte';
   import { severityState } from './stateGlyphs';
-  import { poll, type Poll } from './poll';
+  import { Polled } from './poll.svelte';
 
   const POLL_MS = 2000;
 
-  let warnings: WarningDto[] = $state([]);
-  let loading = $state(true);
-  let loadFailed = $state(false);
+  const issues = new Polled(() => listWarnings({ info: true }), { every: POLL_MS });
+  let warnings: WarningDto[] = $derived(issues.value ?? []);
+  let loading = $derived(issues.value === undefined && issues.error === undefined);
+  let loadFailed = $derived(issues.error !== undefined);
   // Null is All.
   let severityFilter: WarningSeverity | null = $state(null);
   // A condition seen for the first time opens by default -- a fleet with a
@@ -45,26 +46,6 @@
   // can be folded by hand, and stays folded across polls since this only
   // ever adds keys, never resets one a reader already chose.
   let expanded: Partial<Record<WarningCondition, boolean>> = $state({});
-
-  let warningsPoll: Poll | undefined;
-  $effect(() => {
-    warningsPoll = poll(
-      () => listWarnings({ info: true }),
-      (w) => {
-        warnings = w;
-        loadFailed = false;
-        loading = false;
-      },
-      {
-        every: () => POLL_MS,
-        failed: () => {
-          loadFailed = true;
-          loading = false;
-        },
-      },
-    );
-    return warningsPoll.stop;
-  });
 
   /** Whether `w` is a source's rows against its normal that the reader may mark: an editor in its group. */
   const markable = (w: WarningDto) =>
@@ -92,7 +73,7 @@
   async function mark(call: () => Promise<unknown>) {
     await marking.run(async () => {
       await call();
-      warningsPoll?.now();
+      issues.now();
     });
   }
 

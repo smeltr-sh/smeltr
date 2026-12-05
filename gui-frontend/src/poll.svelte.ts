@@ -1,0 +1,83 @@
+// What a page shows of something the leader keeps changing: read again and again while the page is open.
+
+import { untrack } from 'svelte';
+
+/** How often a `Polled` reads, and what else takes its answers. */
+export type Polling<T> = {
+  /** Milliseconds from an answer or a failure to the next read, taken when that read is scheduled. */
+  every: number | (() => number);
+  /** Whether to read again, asked after each answer or failure; false reads once. */
+  repeat?: () => boolean;
+  /** The first read waits `every` too, for a page that already holds a fresh answer. */
+  wait?: boolean;
+  /** Takes each answer as well as `value`, for a page that keeps it in state of its own. */
+  apply?: (answer: T) => void;
+};
+
+/** One read at a time, the next `every` after an answer or a failure, while `repeat` holds and the tab is shown.
+ * Made while a component starts, it stops with the component. A change to what `repeat` reads, or what the first
+ * read reads before it awaits, starts it again, reading at once unless `wait`. An answer is dropped once a newer
+ * read has begun. */
+export class Polled<T> {
+  /** The latest answer: `undefined` until the first, and kept through a failure. */
+  value: T | undefined = $state.raw();
+  /** The last read's failure, until an answer clears it. */
+  error: unknown = $state.raw();
+  #now = () => {};
+
+  constructor(
+    read: () => Promise<T>,
+    { every, repeat = () => true, wait = false, apply }: Polling<T>,
+  ) {
+    const ms = typeof every === 'number' ? () => every : every;
+    $effect(() => {
+      repeat();
+      let round = 0;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      // A read came due while the tab was hidden.
+      let due = false;
+      const later = () => {
+        if (untrack(repeat)) timer = setTimeout(tick, untrack(ms));
+      };
+      const tick = () => {
+        clearTimeout(timer);
+        const mine = ++round;
+        due = document.hidden;
+        if (due) return;
+        read()
+          .then(
+            (answer) => {
+              if (mine !== round) return;
+              this.value = answer;
+              this.error = undefined;
+              apply?.(answer);
+            },
+            (e: unknown) => {
+              if (mine === round) this.error = e;
+            },
+          )
+          .finally(() => {
+            if (mine === round) later();
+          });
+      };
+      const shown = () => {
+        if (!document.hidden && due) tick();
+      };
+      this.#now = tick;
+      document.addEventListener('visibilitychange', shown);
+      if (wait) later();
+      else tick();
+      return () => {
+        round++;
+        clearTimeout(timer);
+        document.removeEventListener('visibilitychange', shown);
+        this.#now = () => {};
+      };
+    });
+  }
+
+  /** Reads at once, dropping the answer to a read in flight. */
+  now(): void {
+    this.#now();
+  }
+}

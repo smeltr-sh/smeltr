@@ -19,7 +19,6 @@ import {
   stopCapture,
   type CaptureStatus,
 } from './api';
-import { poll, type Poll } from './poll';
 
 /** The group a capture of the source being edited asks: its scope's own. Under `shared/` the source runs in every
  * group, so it asks the first that has a worker heard from lately, else the first, and `set` takes it once the
@@ -52,9 +51,12 @@ export class CaptureSession {
   /** `null` until the leader has answered the first poll. */
   status = $state<CaptureStatus | null>(null);
 
-  /** Stopped by `stopPolling`, so it never reads into a dead component or a discarded capture,
-   * and a read already in flight drops its answer. */
-  #poll: Poll | undefined;
+  // The poll loop's own timer, so it can be canceled instead of firing into
+  // a dead component or a discarded capture.
+  #timer: ReturnType<typeof setTimeout> | undefined;
+  /** Moved on by `stopPolling`, so a poll already in flight when polling stops
+   * finds it moved and drops its answer. */
+  #round = 0;
   #failures = 0;
   /** Set once the owner is destroyed. A poll never starts after it: a stop
    * still in flight at that moment fails into a poll of its own. A capture that
@@ -96,13 +98,14 @@ export class CaptureSession {
     this.#held = session;
     this.status = null;
     this.#failures = 0;
-    this.#follow();
+    void this.poll();
     return true;
   }
 
   stopPolling() {
-    this.#poll?.stop();
-    this.#poll = undefined;
+    clearTimeout(this.#timer);
+    this.#timer = undefined;
+    this.#round += 1;
   }
 
   /** Poll until nothing about the capture can change (`settled`). It is done
@@ -113,49 +116,41 @@ export class CaptureSession {
    * forgets it. On a running capture a network error retries with backoff
    * rather than freezing the dialog on stale progress; it gives up only after
    * several in a row. */
-  #follow(wait = false) {
+  async poll() {
     if (!this.session || this.#destroyed) return;
     const polling = this.session;
-    this.#poll = poll(
-      () => captureStatus(polling, this.status),
-      (res) => {
-        if (!res.ok || !res.capture) {
-          // Nothing to stop, save or discard any more.
-          this.#report(errorText(res.errors) || 'the capture is gone');
-          this.#forget();
-          return;
-        }
-        this.#failures = 0;
-        this.status = res.capture;
-      },
-      {
-        every: () => {
-          if (this.session !== polling) return null;
-          if (this.#failures > 0) return POLL_RETRY_MS[this.#failures - 1];
-          return this.status && settled(this.status) ? null : 1000;
-        },
-        failed: (e) => {
-          // A finished capture still holds what it ended with. Losing the leader
-          // costs only the reasons still to come, so polling stops and the dialog
-          // stays.
-          if (this.status?.done) {
-            this.stopPolling();
-          } else if (this.#failures >= POLL_RETRY_MS.length) {
-            this.#report(`lost contact with the leader: ${errorMessage(e)}`);
-            this.#forget();
-          } else {
-            this.#failures += 1;
-          }
-        },
-        wait,
-      },
-    );
-  }
-
-  #forget() {
-    this.session = '';
-    this.#held = '';
-    this.status = null;
+    const round = this.#round;
+    try {
+      const res = await captureStatus(polling, this.status);
+      // Discarded, replaced or stopped while in flight.
+      if (this.session !== polling || round !== this.#round) return;
+      if (!res.ok || !res.capture) {
+        // Nothing to stop, save or discard any more.
+        this.#report(errorText(res.errors) || 'the capture is gone');
+        this.session = '';
+        this.#held = '';
+        this.status = null;
+        return;
+      }
+      this.#failures = 0;
+      this.status = res.capture;
+      if (!settled(res.capture)) this.#timer = setTimeout(() => void this.poll(), 1000);
+    } catch (e) {
+      if (this.session !== polling || round !== this.#round) return;
+      // A finished capture still holds what it ended with. Losing the leader
+      // costs only the reasons still to come, so polling stops and the dialog
+      // stays.
+      if (this.status?.done) return;
+      if (this.#failures >= POLL_RETRY_MS.length) {
+        this.#report(`lost contact with the leader: ${errorMessage(e)}`);
+        this.session = '';
+        this.#held = '';
+        this.status = null;
+        return;
+      }
+      this.#timer = setTimeout(() => void this.poll(), POLL_RETRY_MS[this.#failures]);
+      this.#failures += 1;
+    }
   }
 
   /** End the capture where it stands. The dialog then offers what it holds. */
@@ -168,14 +163,14 @@ export class CaptureSession {
       const res = await stopCapture(this.session, this.status);
       if (!res.ok || !res.capture) {
         this.#report(errorText(res.errors) || 'could not stop the capture');
-        this.#follow();
+        void this.poll();
         return;
       }
       this.status = res.capture;
-      if (!settled(res.capture)) this.#follow(true);
+      if (!settled(res.capture)) this.#timer = setTimeout(() => void this.poll(), 1000);
     } catch (e) {
       this.#report(errorMessage(e));
-      this.#follow();
+      void this.poll();
     }
   }
 
@@ -191,7 +186,9 @@ export class CaptureSession {
   release(): string {
     this.stopPolling();
     const session = this.#held;
-    this.#forget();
+    this.session = '';
+    this.#held = '';
+    this.status = null;
     return session;
   }
 

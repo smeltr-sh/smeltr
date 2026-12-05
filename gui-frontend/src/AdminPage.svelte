@@ -11,8 +11,8 @@
   import { slugify } from './slugify';
   import { bareError, errors, reported, unreported } from './errors.svelte';
   import InlineError from './InlineError.svelte';
-  import { onDestroy, untrack } from 'svelte';
-  import { poll, type Poll } from './poll';
+  import { untrack } from 'svelte';
+  import { Polled } from './poll.svelte';
   import SectionShell from './SectionShell.svelte';
   import PageHeader from './PageHeader.svelte';
   import Help from './Help.svelte';
@@ -535,7 +535,6 @@
   let workerActionsFor: string | null = $state(null);
   let actingOn = $state('');
   let workerError = $state('');
-  let lookingAgain: Poll | undefined;
 
   const ASKED_LABEL = { restart: 'Restarting…', shutdown: 'Shutting down…' } as const;
 
@@ -556,8 +555,8 @@
           errorText(res.errors) || `could not ${question.action.toLowerCase()} the worker`;
         return;
       }
+      looksLeft = 20;
       adoptRoster(await readRoster());
-      lookAgainWhileAsked();
     } catch (e) {
       workerError = unreported(e);
     } finally {
@@ -567,17 +566,20 @@
 
   /** Reads the roster every 2 s, up to 20 times, while a worker has been asked to act and has not yet. Only
    * the roster: the page around the table, and a form being typed in, stay as they are. */
-  function lookAgainWhileAsked() {
-    lookingAgain?.stop();
-    if (!workerRows.some((w) => w.asked)) return;
-    let tries = 20;
-    lookingAgain = poll(readRoster, adoptRoster, {
-      every: () => (tries-- > 0 && workerRows.some((w) => w.asked) ? 2000 : null),
-      failed: reported,
+  let looksLeft = 0;
+  new Polled(
+    () => {
+      looksLeft--;
+      return readRoster();
+    },
+    {
+      every: 2000,
+      // The rows first: a roster that says a worker was asked is what starts it again.
+      repeat: () => workerRows.some((w) => w.asked) && looksLeft > 0,
       wait: true,
-    });
-  }
-  onDestroy(() => lookingAgain?.stop());
+      apply: adoptRoster,
+    },
+  );
 
   const restart = (id: string) =>
     act(id, { title: 'restart worker', body: `Restart ${id}?`, action: 'Restart' }, restartWorker);
