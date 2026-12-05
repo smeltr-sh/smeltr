@@ -73,10 +73,18 @@ const ALLOWED: &[(&str, &str)] = &[
     ("src/schema.rs", "a field's Elasticsearch mapping, once per load"),
 ];
 
-/// The lines of `text` that name `serde_json`, 1-based, outside comments and `#[cfg(test)]` items, and the names of
-/// the `#[cfg(test)]` modules it declares in files of their own. An item ends at the first line that closes a brace
-/// at its attribute's indent, as rustfmt writes it.
-fn naming(text: &str) -> (Vec<usize>, Vec<&str>) {
+/// A `#[cfg(test)]` module declared in a file of its own.
+#[derive(Debug, PartialEq)]
+struct TestModule<'a> {
+    name: &'a str,
+    /// Its `#[path]`, where it has one.
+    path: Option<&'a str>,
+}
+
+/// The lines of `text` that name `serde_json`, 1-based, outside comments and `#[cfg(test)]` items, and the
+/// `#[cfg(test)]` modules it declares in files of their own. An item ends at the first line that closes a brace at its
+/// attribute's indent, as rustfmt writes it.
+fn naming(text: &str) -> (Vec<usize>, Vec<TestModule<'_>>) {
     let lines: Vec<&str> = text.lines().collect();
     let mut found = Vec::new();
     let mut test_modules = Vec::new();
@@ -90,7 +98,11 @@ fn naming(text: &str) -> (Vec<usize>, Vec<&str>) {
                 j += 1;
             }
             if let Some(name) = lines.get(j).and_then(|l| file_module(l)) {
-                test_modules.push(name);
+                let path = lines[i + 1..j].iter().find_map(|l| {
+                    let path = l.trim().strip_prefix("#[path = \"")?;
+                    path.strip_suffix("\"]")
+                });
+                test_modules.push(TestModule { name, path });
             } else if lines.get(j).is_some_and(|l| !l.trim_end().ends_with(';')) {
                 let close = format!("{indent}}}");
                 while lines.get(j).is_some_and(|l| !l.starts_with(&close)) {
@@ -117,14 +129,27 @@ fn file_module(line: &str) -> Option<&str> {
     declared.strip_prefix("mod ")
 }
 
-/// The directory holding the files of the modules `file` declares: the directory of `file` itself for a crate root or
-/// a `mod.rs`, otherwise a directory named for `file`.
-fn module_dir(file: &str) -> String {
+/// The files and directories, as `covers` takes them, of the module `file` declares as `module`. Without a `#[path]`
+/// they are in the directory of `file` itself for a crate root or a `mod.rs`, otherwise in a directory named for
+/// `file`. A `#[path]` is from the directory of `file`.
+fn module_files(file: &str, module: &TestModule) -> Vec<String> {
     let (dir, name) = file.rsplit_once('/').unwrap_or(("", file));
-    match name {
+    if let Some(path) = module.path {
+        let mut parts: Vec<&str> = dir.split('/').collect();
+        for part in path.split('/') {
+            match part {
+                ".." => _ = parts.pop(),
+                "." => {}
+                part => parts.push(part),
+            }
+        }
+        return vec![parts.join("/")];
+    }
+    let dir = match name {
         "lib.rs" | "main.rs" | "mod.rs" => format!("{dir}/"),
         _ => format!("{dir}/{}/", name.trim_end_matches(".rs")),
-    }
+    };
+    vec![format!("{dir}{}.rs", module.name), format!("{dir}{}/", module.name)]
 }
 
 #[test]
@@ -142,9 +167,8 @@ fn serde_json_stays_off_the_hot_path() {
             .replace('\\', "/");
         let Ok(text) = fs::read_to_string(path) else { continue };
         let (lines, test_modules) = naming(&text);
-        let dir = module_dir(&shown);
-        for name in test_modules {
-            test_only.extend([format!("{dir}{name}.rs"), format!("{dir}{name}/")]);
+        for module in &test_modules {
+            test_only.extend(module_files(&shown, module));
         }
         read.push((shown, lines));
     }
@@ -217,8 +241,32 @@ fn a_test_item_and_a_comment_name_nothing() {
 fn a_test_module_in_a_file_of_its_own_is_not_read() {
     let text = "#[cfg(test)]\nmod fuzz;\n#[cfg(test)]\n#[doc(hidden)]\npub(crate) mod helpers;\nmod live;\n\
                 #[cfg(test)]\nmod tests {\n    use super::*;\n}\n";
-    assert_eq!(naming(text), (vec![], vec!["fuzz", "helpers"]));
-    assert_eq!(module_dir("src/lib.rs"), "src/");
-    assert_eq!(module_dir("src/config_file/mod.rs"), "src/config_file/");
-    assert_eq!(module_dir("src/io/logs.rs"), "src/io/logs/");
+    let (found, modules) = naming(text);
+    assert!(found.is_empty());
+    assert_eq!(modules.iter().map(|m| m.name).collect::<Vec<_>>(), ["fuzz", "helpers"]);
+    let named = |name| TestModule { name, path: None };
+    assert_eq!(module_files("src/lib.rs", &named("fuzz")), ["src/fuzz.rs", "src/fuzz/"]);
+    assert_eq!(
+        module_files("src/config_file/mod.rs", &named("fuzz_delta")),
+        ["src/config_file/fuzz_delta.rs", "src/config_file/fuzz_delta/"]
+    );
+    assert_eq!(
+        module_files("src/io/logs.rs", &named("fuzz")),
+        ["src/io/logs/fuzz.rs", "src/io/logs/fuzz/"]
+    );
+    let text = "#[cfg(test)]\n#[path = \"../../fuzz.rs\"]\nmod fuzz;\n";
+    let modules = naming(text).1;
+    assert_eq!(
+        modules,
+        [TestModule {
+            name: "fuzz",
+            path: Some("../../fuzz.rs")
+        }]
+    );
+    assert_eq!(module_files("src/bin/smeltr/main.rs", &modules[0]), ["src/fuzz.rs"]);
+    let beside = TestModule {
+        name: "fuzz",
+        path: Some("fuzz.rs"),
+    };
+    assert_eq!(module_files("src/io/delta/table.rs", &beside), ["src/io/delta/fuzz.rs"]);
 }
