@@ -372,13 +372,17 @@ impl<P: Protocol> HttpDestinationBuilder<P> {
     }
 
     /// The destination, delivering through up to `io::settings::MAX_SENDERS` senders, each over a transport `make`
-    /// makes when the sender is first spawned. `start` is where the loop begins.
+    /// makes when the sender is first spawned. It starts with `start` senders; each spawned past those takes what it
+    /// holds from `account` first.
     pub fn with_senders_from<T: Transport + 'static>(
         self,
         make: impl FnMut() -> T + Send + 'static,
         start: usize,
+        account: &Arc<crate::memory_bank::MemoryAccount>,
     ) -> HttpDestination<P, T> {
-        self.with_senders_made(crate::io::settings::MAX_SENDERS, make, start)
+        let mut d = self.with_senders_made(crate::io::settings::MAX_SENDERS, make, start);
+        d.pool = d.pool.charging(account.clone(), crate::worker::SENDER_BYTES);
+        d
     }
 
     /// The destination, delivering through `senders`, at least one. One connection per sender, so `senders.len()`
@@ -736,8 +740,8 @@ impl<P: Protocol, T: Transport> Destination for HttpDestination<P, T> {
         Some(self.pool.outstanding())
     }
 
-    fn lend(&self, lender: std::sync::Arc<dyn crate::io::Lender>) {
-        self.pool.lend_senders(lender);
+    fn senders_held(&self) -> usize {
+        self.pool.senders_held()
     }
 
     /// The copies a request makes of its rows.
