@@ -1181,8 +1181,8 @@ impl<'de> Deserialize<'de> for Invited {
 
 /// What one worker captured. Posted to the leader, which merges every worker's answer into one sample.
 ///
-/// Posted more than once. A worker's reports of one run of a session are a numbered stream ([`Stream`]): each carries
-/// the rows no earlier report of its stream carried. A worker still filling posts one on the same schedule it checks in
+/// Posted more than once. A worker numbers its reports of a session, and each carries the rows no earlier one
+/// carried. A worker still filling posts one on the same schedule it checks in
 /// on everything else, with `finished: None`. `finished: Some(reason)` is the last one -- why it stopped, for the
 /// leader to show beside the count -- and the leader stops waiting on this worker once it sees one. A report the leader
 /// has not answered is posted again under its number, and the leader takes each number once, in whatever order it
@@ -1192,13 +1192,10 @@ impl<'de> Deserialize<'de> for Invited {
 pub struct CaptureReport {
     pub session: String,
     pub worker_id: String,
-    /// The rows no earlier report of its stream carried, as batches: one at a source, one per route at a
+    /// The rows no earlier report of its session carried, as batches: one at a source, one per route at a
     /// destination.
     pub batches: Vec<CaptureBatch>,
-    /// Which run of the session on the worker the rows come from.
-    #[serde(default)]
-    pub stream: Stream,
-    /// The report's number in its stream, from 1. `None` until the worker's supervisor numbers it, and from a worker
+    /// The report's number among its worker's reports of its session, from 1. `None` until the worker's supervisor numbers it, and from a worker
     /// older than this field, whose rows the leader does not take.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seq: Option<u64>,
@@ -1211,15 +1208,6 @@ pub struct CaptureReport {
     /// not, in its order. Empty from a source that reads no Avro, or before one has read.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub avro: Vec<AvroField>,
-}
-
-/// One run of a capture session on a worker: the process that ran it, by its `boot_id`, and the admission of the
-/// session it ran for. A runtime that restarts runs the session again as a new stream.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Stream {
-    pub boot_id: u64,
-    pub admission: u64,
 }
 
 /// Adds each batch of `more` to the batch of `held` that has its columns, or to the end of `held` when none does: a

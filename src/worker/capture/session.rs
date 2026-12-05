@@ -112,8 +112,6 @@ struct Session {
     /// What `batches` and `columns` weigh, taken from the memory this worker's captures are charged to
     /// ([`Captures::charge_to`]). A report takes its rows' share with it ([`Session::report`]).
     memory: MemoryGrant,
-    /// Which run of the session this is, as its reports name it.
-    stream: crate::heartbeat::Stream,
     /// What this session already holds, where the source stamps a record with an identity. A source can be read
     /// twice at once -- a cold capture whose source a redeploy makes hot is tapped by the transform threads while
     /// its own consumer is still polling -- and the same record must appear in the sample once.
@@ -195,10 +193,6 @@ impl Session {
             rows: 0,
             bytes: 0,
             memory: MemoryGrant::nothing(),
-            stream: crate::heartbeat::Stream {
-                boot_id: crate::logs::boot_id(),
-                admission,
-            },
             seen,
             end,
             final_out: false,
@@ -335,7 +329,6 @@ impl Session {
                 session: session.to_string(),
                 worker_id: worker_id.to_string(),
                 batches,
-                stream: self.stream,
                 seq: None,
                 finished,
                 sql: self.sql.clone(),

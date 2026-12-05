@@ -185,8 +185,8 @@ struct Session {
     kept: Vec<Kept>,
     /// Moves when `kept` changes other than by rows added at its end.
     order: u64,
-    /// Where each worker's stream of reports stands at the leader ([`Heard`]).
-    heard: HashMap<String, Heard>,
+    /// The numbers of the reports taken from each worker.
+    heard: HashMap<String, HashSet<u64>>,
     /// `rows` and `bytes`, counted from `kept` against the session's own ceilings.
     rows: usize,
     bytes: usize,
@@ -214,13 +214,6 @@ pub struct RowsAfter {
     pub from: usize,
     /// The order they are in, for the reader to send back.
     pub order: u64,
-}
-
-/// Where one worker's stream of reports stands at the leader.
-struct Heard {
-    stream: crate::heartbeat::Stream,
-    /// The numbers of the reports taken from it.
-    taken: HashSet<u64>,
 }
 
 /// Rows of one worker that arrived together, under one column list.
@@ -357,7 +350,7 @@ impl Session {
 
     /// Whether a report of `worker` has been taken.
     fn reported(&self, worker: &str) -> bool {
-        self.heard.get(worker).is_some_and(|h| !h.taken.is_empty())
+        self.heard.get(worker).is_some_and(|taken| !taken.is_empty())
     }
 
     /// A capture is over when it holds what it asked for and has heard from every worker in `holding`, when its
@@ -808,18 +801,13 @@ impl Captures {
         // Checked before this report's own answer is noted, so the final that completes the capture is folded.
         // Once over, what it holds is what whoever watched it was last shown, and what a save commits.
         if !session.done() {
-            // A worker's reports of a session are numbered in a stream, and each carries the rows no other one of its
-            // stream does. The leader takes the rows of each number once, in whatever order they arrive, from the
-            // first stream it hears from the worker: a number it has had is a report sent again after its answer was
-            // lost; a second stream is a runtime that restarted and ran the session again, and its reports must not
-            // add to what the leader holds from the first (`Stream`). A report's reason for stopping is taken whatever
-            // its number.
+            // A worker numbers its reports of a session, and each carries the rows no other one does. The leader takes
+            // the rows of each number once, in whatever order they arrive: a number it has had is a report sent again
+            // after its answer was lost, or one a restarted worker numbered again, whose rows are not in the sample. A
+            // report's reason for stopping is taken whatever its number.
             let worker = report.worker_id.clone();
-            let heard = (session.heard.entry(worker.clone())).or_insert(Heard {
-                stream: report.stream,
-                taken: HashSet::new(),
-            });
-            let new = heard.stream == report.stream && report.seq.is_some_and(|seq| heard.taken.insert(seq));
+            let taken = session.heard.entry(worker.clone()).or_default();
+            let new = report.seq.is_some_and(|seq| taken.insert(seq));
             if new && !report.batches.is_empty() {
                 session.take(&worker, report.batches);
                 session.revision += 1;
@@ -985,7 +973,6 @@ mod tests {
     use super::*;
     use crate::config_file::KafkaSourceDto;
     use crate::config_file::{SourceDto, SourceKindDto};
-    use crate::heartbeat::Stream;
 
     /// A fresh `Captures` holding the capture `s1`, owned by `s1`, opened as `open_by` opens it.
     fn opened(request: CaptureRequest, expected: &[&str], holding: &[&str]) -> Captures {
@@ -1062,7 +1049,6 @@ mod tests {
         CaptureReport {
             session: session.to_string(),
             worker_id: worker.to_string(),
-            stream: Stream::default(),
             seq: Some(1),
             batches: vec![CaptureBatch {
                 columns: vec![crate::heartbeat::CaptureColumn {
@@ -1736,22 +1722,6 @@ mod tests {
         });
         assert_eq!(raws(&captures), vec!["a", "c", "b", "e"], "report 4 never came");
         assert!(captures.status("s1").unwrap().done);
-    }
-
-    /// A worker's rows come from the first stream the leader hears from it: a restarted runtime's session, a second
-    /// stream, adds nothing to them.
-    #[test]
-    fn a_second_stream_adds_no_rows() {
-        let captures = one_worker_capture();
-        captures.record(numbered("s1", "w1", 1, &["a", "b"]));
-        captures.record(CaptureReport {
-            stream: Stream {
-                boot_id: 2,
-                admission: 0,
-            },
-            ..numbered("s1", "w1", 1, &["x"])
-        });
-        assert_eq!(raws(&captures), vec!["a", "b"]);
     }
 
     /// A report with no number, from a supervisor that answers for a capture it could not serve, adds no rows; its

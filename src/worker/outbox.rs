@@ -1,4 +1,4 @@
-//! The capture reports a worker owes the leader, numbered in each session's stream.
+//! The capture reports a worker owes the leader, numbered in each session.
 //!
 //! ```mermaid
 //! flowchart LR
@@ -8,7 +8,7 @@
 //!   sending -->|not answered| waiting
 //! ```
 //!
-//! 1. A report is numbered when it is owed: one more than the number last given in its session's stream, from 1.
+//! 1. A report is numbered when it is owed: one more than the number last given in its session, from 1.
 //! 2. Reports go oldest first, several at once, a session's side by side. One the leader did not answer goes back
 //!    first, under its number: the leader may have taken it, and takes each number once.
 //! 3. Past [`CAPTURES_WAITING`] reports, the oldest session with a report that is not final loses every report that
@@ -17,7 +17,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::heartbeat::{CaptureReport, Stream};
+use crate::heartbeat::CaptureReport;
 
 /// How many capture uploads may be in flight. Each is allowed a budget far past a heartbeat's, so one that spends
 /// it must not be what a session behind it waits on.
@@ -30,8 +30,8 @@ pub(crate) const CAPTURES_WAITING: usize = 32;
 #[derive(Default)]
 pub(crate) struct Outbox {
     pub(super) waiting: Vec<CaptureReport>,
-    /// The number each session's stream gave its newest report.
-    numbered: HashMap<String, (Stream, u64)>,
+    /// The number each session gave its newest report.
+    numbered: HashMap<String, u64>,
     /// The session of each report being sent.
     sending: Vec<String>,
 }
@@ -39,15 +39,9 @@ pub(crate) struct Outbox {
 impl Outbox {
     /// Owes the leader `report`, numbered (rule 1), and drops what is past the bound (rule 3).
     pub(crate) fn owe(&mut self, mut report: CaptureReport) {
-        let numbered = self
-            .numbered
-            .entry(report.session.clone())
-            .or_insert((report.stream, 0));
-        if numbered.0 != report.stream {
-            *numbered = (report.stream, 0);
-        }
-        numbered.1 += 1;
-        report.seq = Some(numbered.1);
+        let numbered = self.numbered.entry(report.session.clone()).or_insert(0);
+        *numbered += 1;
+        report.seq = Some(*numbered);
         self.waiting.push(report);
         self.trim();
     }
@@ -127,7 +121,7 @@ mod tests {
     use super::*;
     use crate::heartbeat::{CaptureBatch, CaptureColumn, CaptureEnd, CapturedRow};
 
-    fn report(session: &str, boot_id: u64, raws: &[&str], finished: Option<CaptureEnd>) -> CaptureReport {
+    fn report(session: &str, raws: &[&str], finished: Option<CaptureEnd>) -> CaptureReport {
         CaptureReport {
             session: session.to_string(),
             worker_id: "w1".to_string(),
@@ -143,7 +137,6 @@ mod tests {
                     })
                     .collect(),
             }],
-            stream: Stream { boot_id, admission: 0 },
             seq: None,
             finished,
             sql: None,
@@ -157,28 +150,27 @@ mod tests {
             .collect()
     }
 
-    /// Rule 1: each stream numbers its reports from 1, and a new stream starts over from 1.
+    /// Rule 1: each session numbers its reports from 1.
     #[test]
     fn a_report_is_numbered_in_its_stream() {
         let mut outbox = Outbox::default();
-        outbox.owe(report("s1", 1, &["a"], None));
+        outbox.owe(report("s1", &["a"], None));
         let first = outbox.next().remove(0);
         outbox.answered(&first);
-        outbox.owe(report("s1", 1, &["b"], None));
-        outbox.owe(report("s2", 1, &["x"], None));
-        outbox.owe(report("s1", 2, &["c"], None));
+        outbox.owe(report("s1", &["b"], None));
+        outbox.owe(report("s2", &["x"], None));
         let numbers: Vec<_> = outbox.waiting.iter().map(|o| (o.session.as_str(), o.seq)).collect();
         assert_eq!(first.seq, Some(1));
-        assert_eq!(numbers, [("s1", Some(2)), ("s2", Some(1)), ("s1", Some(1))]);
+        assert_eq!(numbers, [("s1", Some(2)), ("s2", Some(1))]);
     }
 
     /// Rule 2: a report not answered goes back first, under its number.
     #[test]
     fn a_report_not_answered_goes_again_as_it_was() {
         let mut outbox = Outbox::default();
-        outbox.owe(report("s1", 1, &["a"], None));
+        outbox.owe(report("s1", &["a"], None));
         let sent = outbox.next().remove(0);
-        outbox.owe(report("s1", 1, &["b"], None));
+        outbox.owe(report("s1", &["b"], None));
         outbox.unanswered(sent);
         let again: Vec<_> = outbox.next().iter().map(|r| (r.seq, raws(r))).collect();
         assert_eq!(
@@ -192,11 +184,11 @@ mod tests {
     fn reports_go_side_by_side() {
         let mut outbox = Outbox::default();
         for session in ["s1", "s2", "s3", "s4", "s5"] {
-            outbox.owe(report(session, 1, &["a"], None));
+            outbox.owe(report(session, &["a"], None));
         }
         let first: Vec<_> = outbox.next().into_iter().map(|r| r.session).collect();
         assert_eq!(first, ["s1", "s2", "s3", "s4"]);
-        outbox.owe(report("s1", 1, &["b"], None));
+        outbox.owe(report("s1", &["b"], None));
         let then: Vec<_> = outbox.next().into_iter().map(|r| (r.session, r.seq)).collect();
         assert_eq!(then, [("s5".to_string(), Some(1)), ("s1".to_string(), Some(2))]);
     }
@@ -205,14 +197,14 @@ mod tests {
     #[test]
     fn past_the_bound_the_oldest_session_loses_its_progress() {
         let mut outbox = Outbox::default();
-        outbox.owe(report("old", 1, &["a"], None));
+        outbox.owe(report("old", &["a"], None));
         outbox.next();
-        outbox.unanswered(report("old", 1, &["a"], None));
-        outbox.owe(report("done", 1, &["z"], Some(CaptureEnd::Matches)));
-        outbox.owe(report("old", 1, &["b"], None));
-        outbox.owe(report("old", 2, &["c"], Some(CaptureEnd::Deadline)));
+        outbox.unanswered(report("old", &["a"], None));
+        outbox.owe(report("done", &["z"], Some(CaptureEnd::Matches)));
+        outbox.owe(report("old", &["b"], None));
+        outbox.owe(report("old", &["c"], Some(CaptureEnd::Deadline)));
         for n in 0..CAPTURES_WAITING - 3 {
-            outbox.owe(report(&format!("s{n}"), 1, &["x"], None));
+            outbox.owe(report(&format!("s{n}"), &["x"], None));
         }
         let left = |outbox: &Outbox, session: &str| {
             (outbox.waiting.iter())
@@ -230,7 +222,7 @@ mod tests {
     fn past_the_bound_with_only_finals_the_oldest_goes() {
         let mut outbox = Outbox::default();
         for n in 0..CAPTURES_WAITING + 1 {
-            outbox.owe(report(&format!("s{n}"), 1, &["x"], Some(CaptureEnd::Matches)));
+            outbox.owe(report(&format!("s{n}"), &["x"], Some(CaptureEnd::Matches)));
         }
         assert_eq!(outbox.waiting.len(), CAPTURES_WAITING);
         assert_eq!(outbox.waiting[0].session, "s1");
@@ -240,9 +232,9 @@ mod tests {
     #[test]
     fn a_session_with_a_report_out_is_held() {
         let mut outbox = Outbox::default();
-        outbox.owe(report("s1", 1, &["a"], None));
+        outbox.owe(report("s1", &["a"], None));
         let first = outbox.next().remove(0);
-        outbox.owe(report("s1", 1, &["b"], None));
+        outbox.owe(report("s1", &["b"], None));
         let second = outbox.next().remove(0);
         outbox.answered(&first);
         assert!(outbox.holds("s1"), "the second is being sent");
@@ -254,8 +246,8 @@ mod tests {
     #[test]
     fn an_unlisted_session_keeps_only_its_final() {
         let mut outbox = Outbox::default();
-        outbox.owe(report("s1", 1, &["a"], None));
-        outbox.owe(report("s2", 1, &["b"], Some(CaptureEnd::Matches)));
+        outbox.owe(report("s1", &["a"], None));
+        outbox.owe(report("s2", &["b"], Some(CaptureEnd::Matches)));
         outbox.keep_listed(&HashSet::new());
         let left: Vec<&str> = outbox.waiting.iter().map(|o| o.session.as_str()).collect();
         assert_eq!(left, ["s2"]);
