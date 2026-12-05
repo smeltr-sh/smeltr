@@ -29,9 +29,9 @@ const sftp = (): Extract<ObjectDestination, { type: 'sftp' }> => ({
 describe('the object Advanced marker', () => {
   it('is off at the defaults', () => {
     expect(objectModified(s3())).toBe(false);
-    expect(objectModified({ ...s3(), compression: 'gzip', maxObjectBytes: 512 * 1024 * 1024 })).toBe(
-      false,
-    );
+    expect(
+      objectModified({ ...s3(), compression: 'gzip', maxObjectBytes: 512 * 1024 * 1024 }),
+    ).toBe(false);
   });
 
   it('is on for an access field, the KMS key or a shared setting it hides', () => {
