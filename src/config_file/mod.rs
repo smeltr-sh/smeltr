@@ -59,9 +59,9 @@ pub(crate) use bundle::{LOOKUP_TABLES_FILE, is_safe_secret_name, unsafe_secret_n
 pub use dto::{
     AnswerDto, AssignmentDto, DeliverRuleDto, DestinationDto, DestinationKindDto, ElasticsearchDestinationDto,
     FileConfig, GrokPatternDto, KafkaDestinationDto, KafkaSourceDto, LeaderSecretDto, LogsSourceDto, LookupOutputDto,
-    LookupSourceDto, LookupTableDto, MatchKindDto, MetricsSourceDto, NoUnknownKeys, OnExceptionDto, ParserKindDto,
-    PipelineDto, RouteDto, S3ListSourceDto, SchemaDto, SecretRefDto, SourceDto, SourceKindDto, SqlKind, SqlSourceDto,
-    StartPositionDto, StepDto,
+    LookupPath, LookupSourceDto, LookupTableDto, MatchKindDto, MetricsSourceDto, NoUnknownKeys, OnExceptionDto,
+    ParserKindDto, PipelineDto, RouteDto, S3ListSourceDto, SchemaDto, SecretRefDto, SourceDto, SourceKindDto, SqlKind,
+    SqlSourceDto, StartPositionDto, StepDto,
 };
 pub(crate) use dto::{CompoundTypeDto, DataTypeDto, EventHubsSourceDto, FieldDto, Requirement, SchemaFieldDto};
 pub use export::{Export, export};
@@ -70,7 +70,7 @@ pub use import::{Credential, Keep, Listed, Objects, Part, PartId, Standing, desc
 pub use links::{Connections, Kind, Links, Object};
 pub use load::{
     BundleAt, DeclaredAt, ItemRef, LoadError, ValidationError, check_shared_group_starts, fill_default_group_ids,
-    load_str, load_str_at, refuse_outside_lookups, sql_connection, to_byte, validation_errors, validation_errors_at,
+    load_str, load_str_at, sql_connection, to_byte, validation_errors, validation_errors_at,
 };
 pub(crate) use load::{RESERVED_KAFKA_PROPS, TLS_KAFKA_PROPS, line_breaker_refusal, plain_off_this_host, web_url};
 pub(crate) use merge::{

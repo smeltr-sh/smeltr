@@ -724,8 +724,8 @@ fn edits_for(file: &FileConfig, old: &RawBundle, touches: Touches) -> Result<Vec
             let mut edits = section("lookup-tables.json", json_bytes(&file.lookup_tables))?;
             // Only a table names a lookup file, so one the old tables named and the new ones do not is named by
             // nothing. A commit that still names it keeps its own copy of the pointer, so a rollback is unharmed.
-            let named: HashSet<&str> = file.lookup_tables.iter().filter_map(lookup_file_of).collect();
-            let unnamed: HashSet<&str> = old.file.lookup_tables.iter().filter_map(lookup_file_of).collect();
+            let named: HashSet<_> = file.lookup_tables.iter().filter_map(|t| t.source.file()).collect();
+            let unnamed: HashSet<_> = old.file.lookup_tables.iter().filter_map(|t| t.source.file()).collect();
             edits.extend(unnamed.difference(&named).map(|path| git::FileEdit {
                 path: path.to_string(),
                 content: None,
@@ -1083,7 +1083,7 @@ impl Writing {
         // read the tables against it.
         let mut files = self.files();
         let mut lookups = Vec::new();
-        for path in written.file.lookup_tables.iter().filter_map(lookup_file_of) {
+        for path in written.file.lookup_tables.iter().filter_map(|t| t.source.file()) {
             match files.read(path) {
                 Ok(Some(content)) => lookups.push(git::FileEdit {
                     path: path.to_string(),
@@ -1471,7 +1471,10 @@ fn save_lookup_tables(mut writing: Writing, edits: Vec<LookupTableEdit>, author:
             // Another table naming that path, or a file under it, would have its rows changed under it.
             Some(own)
                 if !tables.iter().enumerate().any(|(j, t)| {
-                    j != i && lookup_file_of(t).is_some_and(|p| p == own || p.starts_with(&format!("{own}/")))
+                    j != i
+                        && t.source
+                            .file()
+                            .is_some_and(|p| **p == *own || p.starts_with(&format!("{own}/")))
                 }) =>
             {
                 Naming::AsGiven
@@ -1518,14 +1521,14 @@ fn with_contents(
     let mut incoming = smeltr::lookup::store::Incoming::new(repo).map_err(stored_error)?;
     std::io::Write::write_all(&mut incoming, text.as_bytes()).map_err(stored_error)?;
     let stored = store_lookup_file(repo, prefix, &format!("{}.csv", table.id), incoming, delimiter, naming)?;
-    *path = stored.path;
+    *path = Some(stored.path);
     Ok(stored.edit)
 }
 
 /// A lookup file named in the store, ready for the save that points a table at it.
 pub struct StoredLookup {
     /// Where a table names it: `lookups/<name>`, relative to its bundle.
-    pub path: String,
+    pub path: config_file::LookupPath,
     /// The pointer to commit at `path`.
     pub edit: git::FileEdit,
 }
@@ -1572,9 +1575,10 @@ pub fn store_lookup_file(
 
     // Relative to the bundle that will name it: the same commit is checked out at a different absolute path on the
     // leader and on every worker, so an absolute path here would resolve nowhere on a worker.
-    let path = format!("{}/{unique_name}", config_file::LOOKUPS_DIR);
+    let path = config_file::LookupPath::try_from(format!("{}/{unique_name}", config_file::LOOKUPS_DIR))
+        .map_err(Refusal::internal)?;
     let edit = git::FileEdit {
-        path: path.clone(),
+        path: path.to_string(),
         content: Some(pointer.text().into_bytes()),
     };
     Ok(StoredLookup { path, edit })
@@ -1640,24 +1644,17 @@ fn lookup_text_in(data_dir: &Path, area: &str, q: &LookupFileQuery) -> Result<se
 
 /// A lookup file at the branch's current commit or at `at`, and that commit. Only a path in `lookups/` is read.
 fn read_lookup_file_in(data_dir: &Path, area: &str, q: &LookupFileQuery) -> Result<(LookupFile, String), Refusal> {
-    let path = q.path.as_str();
-    config_file::refuse_outside_lookups(path).map_err(Refusal::invalid)?;
+    let path = &config_file::LookupPath::try_from(q.path.clone()).map_err(Refusal::invalid)?;
     let branch = q.branch.name();
     let reading = match &q.at {
         Some(at) => Reading::open_commit_in(data_dir, branch, area, at)?,
         None => Reading::open_in(data_dir, branch, area)?,
     };
-    let at = reading
+    let file = reading
         .at()
         .lookup(path)
         .map_err(|e| Refusal::not_found(e.to_string()))?;
-    Ok((
-        LookupFile {
-            text: path.to_string(),
-            at,
-        },
-        reading.commit,
-    ))
+    Ok((file, reading.commit))
 }
 
 /// What an MMDB file says about itself, and the record for `ip` when one is named: null when no network holds it.
@@ -1999,16 +1996,6 @@ fn put_back_into<T: serde::Serialize + Clone>(
     Some((p.same, p.name))
 }
 
-/// The file a lookup table names under `lookups/`, relative to its bundle.
-fn lookup_file_of(table: &LookupTableDto) -> Option<&str> {
-    match &table.source {
-        LookupSourceDto::Csv { path, .. } | LookupSourceDto::Mmdb { path } => {
-            config_file::refuse_outside_lookups(path).ok().map(|_| path.as_str())
-        }
-        LookupSourceDto::Inline { .. } => None,
-    }
-}
-
 fn undo_in(
     data_dir: &Path,
     branch: &str,
@@ -2064,7 +2051,7 @@ fn undo_in(
         Section::LookupTables => match put_back(&was.lookup_tables, &file.lookup_tables, id, |o| &o.id) {
             Some(p) => {
                 // The table names its file, and the branch may have changed the bytes under the same name.
-                if let Some(path) = p.restored.as_ref().and_then(lookup_file_of) {
+                if let Some(path) = p.restored.as_ref().and_then(|t| t.source.file()) {
                     let in_repo = format!("{}/{path}", writing.prefix());
                     let read = |commit: &str| blob_at(&repo, commit, &in_repo);
                     match (read(&left_at), read(&writing.parent)) {
@@ -4455,10 +4442,8 @@ mod tests {
         let log = git::log(&git::repo_path(&data), "work", 10).unwrap();
         assert_eq!(log.len(), 3, "main's first commit, the seed, and this save");
         let raw = Reading::open_in(&data, "work", "shared").unwrap().raw();
-        let LookupSourceDto::Csv { path, .. } = &raw.file.lookup_tables[0].source else {
-            panic!()
-        };
-        assert_eq!(path, "lookups/hosts.csv");
+        let path = raw.file.lookup_tables[0].source.file().unwrap();
+        assert_eq!(&**path, "lookups/hosts.csv");
         for file in [
             "shared/lookup-tables.json",
             "shared/lookups/hosts.csv",
@@ -4549,8 +4534,8 @@ mod tests {
         assert!(saved.succeeded(), "{saved:?}");
 
         let raw = Reading::open_in(&data, "work", "shared").unwrap().raw();
-        let paths: Vec<&str> = raw.file.lookup_tables.iter().filter_map(lookup_file_of).collect();
-        assert_eq!(paths[0], "lookups/b.csv/rows.csv");
+        let paths: Vec<_> = raw.file.lookup_tables.iter().filter_map(|t| t.source.file()).collect();
+        assert_eq!(&**paths[0], "lookups/b.csv/rows.csv");
         assert!(paths[1].ends_with("-a_b.csv"), "{paths:?}");
         assert!(paths[2].ends_with("-b.csv"), "{paths:?}");
         std::fs::remove_dir_all(&data).ok();
@@ -4584,8 +4569,8 @@ mod tests {
         assert!(saved.succeeded(), "{saved:?}");
 
         let raw = Reading::open_in(&data, "work", "shared").unwrap().raw();
-        let paths: Vec<&str> = raw.file.lookup_tables.iter().filter_map(lookup_file_of).collect();
-        assert_eq!(paths[0], "lookups/hosts.csv");
+        let paths: Vec<_> = raw.file.lookup_tables.iter().filter_map(|t| t.source.file()).collect();
+        assert_eq!(&**paths[0], "lookups/hosts.csv");
         assert!(paths[1].ends_with("-hosts.csv"), "{paths:?}");
         std::fs::remove_dir_all(&data).ok();
     }
