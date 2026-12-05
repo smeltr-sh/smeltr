@@ -19,9 +19,10 @@ object is keyed by a string id, unique in its scope.
 
 ## Validation
 
-One rule governs the plane: **what is stored is always valid and runnable**.
-Validation happens at save time and refuses a change that would produce a
-broken configuration, with a reason. Configuration moves in one direction,
+One rule governs the plane: **a save or a deploy never makes the
+configuration worse than it was**. A save is refused, with a reason, when it
+adds an error; a deploy, when it breaks a group the fleet runs. Configuration
+moves in one direction,
 from the wire format through validation into a resolved topology and then into
 live objects, and no runtime concern reaches back into the file format. A
 save edits the files it read and writes them back; nothing reconstructs a file
