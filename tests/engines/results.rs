@@ -310,6 +310,7 @@ mod tests {
             documents: 1_000,
             seconds: 2.0,
             warmed: true,
+            swung: None,
             delivered: 3_000,
         }
     }

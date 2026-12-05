@@ -830,11 +830,19 @@ fn sized(case: Case, rows: u64) -> u64 {
     }
 }
 
-/// The last run's `result`, which fails naming `run` if it timed no records, since no speed can be read from it.
+/// The last run's `result`, which fails naming `run` if it timed no records, since no speed can be read from it, or if
+/// it swung ([`swung`]), since its speed was not one speed.
 fn counted(run: &str, result: Result<Timed, String>) -> Result<Timed, String> {
-    result.and_then(|r| match r.documents {
-        0 => Err(format!(
+    result.and_then(|r| match (r.documents, &r.swung) {
+        (0, _) => Err(format!(
             "{run} timed no records: the engine delivered them all while it warmed, so no speed can be read from it"
+        )),
+        (_, Some(s)) => Err(format!(
+            "{run} is invalid: its timed slice {} ran at {:.0} records/s, {:.0}% of the median slice's {:.0} records/s",
+            s.slice,
+            s.speed,
+            s.speed / s.median * 100.0,
+            s.median
         )),
         _ => Ok(r),
     })
@@ -853,6 +861,10 @@ const SHORT_SECS: f64 = 20.0;
 /// its engine's speed was steady runs again instead of on 30 seconds of its speed, however long it was timed: on as
 /// many records as its speed gives a warm-up of `MOST_WARM_SECS`, and no fewer than `AGAIN_UNSTEADY` times `rows`.
 fn again(timed: &Timed, case: Case, rows: u64) -> Option<u64> {
+    // A run that swung is invalid as it ran: another would hide it.
+    if timed.swung.is_some() {
+        return None;
+    }
     let speed = (timed.rows_per_sec * TIMED_SECS) as u64;
     let more = if !timed.warmed {
         // A finite input holds `FINITE - 1` times the rows a run times, for the warm-up.
@@ -914,6 +926,40 @@ fn steady(speeds: &[f64]) -> bool {
     last[0] > 0.0
         && last.iter().all(|s| within(s, STEADY_WITHIN))
         && last.last().is_some_and(|s| within(s, STEADY_CLIMB))
+}
+
+/// A run is timed in slices of this many seconds, and is invalid when one is more than `SLICE_WITHIN` above or below
+/// the median slice: a stall or a swing would otherwise only lower the run's average. A slice spans two `STORE_SECS`,
+/// so each writer of an object destination writes into it twice, or once or three times where a write falls on
+/// its edge.
+const SLICE_SECS: f64 = 2.0 * STORE_SECS as f64;
+const SLICE_WITHIN: f64 = 0.2;
+
+/// A timed slice past `SLICE_WITHIN` of the median slice.
+#[derive(Clone, Debug, PartialEq)]
+struct Swung {
+    /// Which slice of the timed run, from 1.
+    slice: usize,
+    /// Its speed and the median slice's, in input records a second.
+    speed: f64,
+    median: f64,
+}
+
+/// The slice of `slices`, each a timed slice's speed, furthest from their median, if it is past `SLICE_WITHIN` of it.
+fn swung(slices: &[f64]) -> Option<Swung> {
+    let mut sorted = slices.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let median = *sorted.get(sorted.len() / 2)?;
+    let off = |s: f64| (s - median).abs() / median;
+    let (i, &speed) = slices
+        .iter()
+        .enumerate()
+        .max_by(|a, b| off(*a.1).total_cmp(&off(*b.1)))?;
+    (median > 0.0 && off(speed) > SLICE_WITHIN).then_some(Swung {
+        slice: i + 1,
+        speed,
+        median,
+    })
 }
 
 /// The zstd level of every Kafka producer: the seeded input, the ceiling and each engine's Kafka destination. 3 is the
@@ -2334,6 +2380,9 @@ struct Timed {
     /// Whether the engine's speed was steady when the clock started, rather than its input running short first.
     #[serde(skip)]
     warmed: bool,
+    /// The timed slice whose speed was furthest from the median slice's, past `SLICE_WITHIN` of it.
+    #[serde(skip)]
+    swung: Option<Swung>,
     /// Documents delivered in the whole run, each once: every one the pipeline makes of the records the engine took.
     delivered: u64,
 }
@@ -2528,7 +2577,23 @@ fn time(
         peer(broker),
         idle(rest),
     );
-    wait_for(run, (docs + window).min(most), count, &mut each);
+    let mut slices: Vec<f64> = Vec::new();
+    let mut slice = (docs, Instant::now());
+    let sliced = |slices: &mut Vec<f64>, slice: &mut (u64, Instant)| {
+        let n = count();
+        slices.push((n - slice.0) as f64 / kept / slice.1.elapsed().as_secs_f64());
+        *slice = (n, Instant::now());
+    };
+    wait_for(run, (docs + window).min(most), count, || {
+        each();
+        if slice.1.elapsed().as_secs_f64() >= SLICE_SECS {
+            sliced(&mut slices, &mut slice);
+        }
+    });
+    // The last slice counts once it spans a `STORE_SECS`, the step in which an object destination's count moves.
+    if slice.1.elapsed().as_secs_f64() >= STORE_SECS as f64 {
+        sliced(&mut slices, &mut slice);
+    }
     let wall = at.elapsed().as_secs_f64();
     let (docs, (cpu_after, peak)) = (count() - docs, running.container.usage());
     let mut timed = Timed {
@@ -2540,6 +2605,7 @@ fn time(
         documents: docs,
         seconds: wall,
         warmed,
+        swung: swung(&slices),
         delivered: 0,
     };
     // Every record the engine took is delivered once: the count holds no loss and no duplicate.
@@ -3794,6 +3860,7 @@ mod tests {
             documents: 0,
             seconds: 0.0,
             warmed: true,
+            swung: None,
             delivered: 0,
         };
         let first = FIRST_ROWS;
@@ -3817,6 +3884,42 @@ mod tests {
         ];
         assert_eq!(rows_for(&timed, one, Engine::Smeltr, 2), (fast * TIMED_SECS) as u64);
         assert_eq!(rows_for(&timed, (one.0, s3), Engine::Smeltr, 2), rows());
+    }
+
+    /// A timed run swung when one slice is past `SLICE_WITHIN` of the median slice, whether it stalled, climbed or
+    /// jumped; such a run is invalid and is not run again.
+    #[test]
+    fn a_run_with_a_slice_past_slice_within_of_the_median_is_invalid() {
+        assert_eq!(swung(&[1_000.0, 1_100.0, 900.0, 1_050.0]), None);
+        assert_eq!(
+            swung(&[1_000.0, 30.0, 1_020.0]),
+            Some(Swung {
+                slice: 2,
+                speed: 30.0,
+                median: 1_000.0
+            })
+        );
+        assert_eq!(swung(&[900.0, 1_000.0, 1_280.0]).map(|s| s.slice), Some(3));
+        assert_eq!(swung(&[]), None);
+        assert_eq!(swung(&[0.0, 0.0, 0.0]), None);
+        let run = Timed {
+            rows_per_sec: 1_000.0,
+            documents: 30_000,
+            seconds: 30.0,
+            swung: swung(&[1_000.0, 30.0, 1_020.0]),
+            ..Default::default()
+        };
+        // Not warmed, which alone would run it again.
+        assert_eq!(
+            again(&run, (&WORKLOADS[0], TRANSPORTS[0]), 1_000),
+            None,
+            "a run that swung is not run again"
+        );
+        let why = counted("r", Ok(run)).unwrap_err();
+        assert!(
+            why.contains("r is invalid: its timed slice 2 ran at 30 records/s"),
+            "{why}"
+        );
     }
 
     /// Speeds are steady when each of the last `STEADY_WINDOWS` is within `STEADY_WITHIN` of the first of them and the
@@ -3875,6 +3978,7 @@ mod tests {
             documents: (speed * seconds) as u64,
             seconds,
             warmed: true,
+            swung: None,
             delivered: 0,
         };
         let fast = 500_000.0;
