@@ -561,6 +561,7 @@ export const LIMITS = {
   maxDeliveries: { min: 1, max: 1000, default: 5 },
   /** The load bounds it only from below. */
   pollIntervalSecs: { min: 1, max: Number.MAX_SAFE_INTEGER, default: 60 },
+  sqlBatch: { min: 1, max: 100_000, default: 5000 },
 } as const;
 
 /** What the HTTP, Prometheus and OTLP destinations share: each POSTs to its url over the HTTP destination core. */

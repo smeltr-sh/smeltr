@@ -22,6 +22,18 @@ export const httpSignIn = (s: HttpApiSource): HttpSignIn =>
       ? 'secret'
       : 'none';
 
+/** The fields of an HTTP API source's app sign-in; any one set sends a token. `AppSignInDto::is_empty` reads the
+ * same fields. */
+const APP_SIGN_IN = [
+  'clientId',
+  'clientSecret',
+  'privateKey',
+  'keyId',
+  'tokenUrl',
+  'issuer',
+  'scope',
+] as const;
+
 /** Headers an HTTP API source's client sets on every request. Mirrors `config_file::load::SOURCE_HEADERS`. */
 const SOURCE_OWNED_HEADERS = new Set(['content-length', 'transfer-encoding', 'host']);
 
@@ -62,7 +74,11 @@ export function headerRefusal(
         ? PROMETHEUS_OWNED_HEADERS
         : OWNED_HEADERS;
   if (owned.has(lower)) return 'smeltr sets this header itself';
-  if (maps.type === 'httpApi' && httpSignIn(maps) !== 'none' && lower === 'authorization')
+  if (
+    maps.type === 'httpApi' &&
+    APP_SIGN_IN.some((k) => maps[k] !== undefined) &&
+    lower === 'authorization'
+  )
     return 'the app sign-in sends its token in this header; remove this one or the sign-in';
   const names = [...Object.keys(maps.headers ?? {}), ...Object.keys(maps.credentials ?? {})];
   if (names.filter((k) => k.toLowerCase() === lower).length > 1)

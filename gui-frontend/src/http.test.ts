@@ -42,6 +42,17 @@ describe('an HTTP API source’s header row', () => {
       'the app sign-in sends its token in this header; remove this one or the sign-in',
     );
   });
+
+  it('refuses Authorization beside any part of an app sign-in, as the save does', () => {
+    for (const part of [
+      { tokenUrl: 'https://idp/token' },
+      { issuer: 'https://idp' },
+      { scope: 'read' },
+    ])
+      expect(headerRefusal('Authorization', api(part))).toBe(
+        'the app sign-in sends its token in this header; remove this one or the sign-in',
+      );
+  });
 });
 
 describe('a header row', () => {

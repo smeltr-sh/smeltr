@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
-import BytesInput from './BytesInput.svelte';
+import LimitedInput from './LimitedInput.svelte';
 import type { ByteCount } from './bytes';
 
 const MIB = 1024 * 1024;
@@ -10,14 +10,21 @@ let field: ReturnType<typeof mount> | undefined;
 let target: HTMLDivElement;
 const held = $state<{ value: ByteCount | undefined }>({ value: undefined });
 
-function show(limit = { min: 2048, max: Number.MAX_SAFE_INTEGER, default: 64 * MIB }) {
-  field = mount(BytesInput, {
+type Limit = { min: number; max: number; default?: number };
+
+function show(
+  limit: Limit = { min: 2048, max: Number.MAX_SAFE_INTEGER, default: 64 * MIB },
+  { bytes = true, required = false } = {},
+) {
+  field = mount(LimitedInput, {
     target,
     props: {
       get value() {
         return held.value;
       },
       limit,
+      bytes,
+      required,
       onchange: (n: number | undefined) => (held.value = n),
     },
   });
@@ -101,5 +108,39 @@ describe('a byte field', () => {
     held.value = 256 * MIB;
     flushSync();
     expect(input.value).toBe('256 MiB');
+  });
+});
+
+describe('a count field', () => {
+  const ports = { min: 1, max: 65535, default: 22 };
+  const refusal = () => target.querySelector('.refused')?.textContent;
+
+  it('keeps a count outside its limit, or a fraction, out of the store, saying why', () => {
+    const input = show(ports, { bytes: false });
+    type(input, '2222');
+    expect(held.value).toBe(2222);
+    type(input, '70000');
+    expect(refusal()).toBe('From 1 to 65535.');
+    type(input, '1e20');
+    expect(refusal()).toBe('From 1 to 65535.');
+    type(input, '22.5');
+    expect(refusal()).toBe('Not a whole number.');
+    expect(held.value).toBe(2222);
+  });
+
+  it('puts an emptied optional count back to the default', () => {
+    held.value = 2222;
+    const input = show(ports, { bytes: false });
+    type(input, '');
+    expect(held.value).toBeUndefined();
+    expect(refusal()).toBeUndefined();
+  });
+
+  it('refuses to empty a required count, keeping what it held', () => {
+    held.value = 2222;
+    const input = show(ports, { bytes: false, required: true });
+    type(input, '');
+    expect(held.value).toBe(2222);
+    expect(refusal()).toBe('Required.');
   });
 });

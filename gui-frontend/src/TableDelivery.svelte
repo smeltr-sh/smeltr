@@ -34,11 +34,10 @@
 
 <script lang="ts">
   import Advanced from './Advanced.svelte';
-  import BytesInput from './BytesInput.svelte';
+  import LimitedInput from './LimitedInput.svelte';
   import Field from './Field.svelte';
   import CompressionLevel from './CompressionLevel.svelte';
   import { exactBytes } from './bytes';
-  import WholeNumberInput from './WholeNumberInput.svelte';
   import { COMPRESSIONS } from './api';
 
   let {
@@ -78,17 +77,14 @@
     {#snippet help()}
       How many parts of one file upload at once.
     {/snippet}
-    <WholeNumberInput
-      value={d.inFlight}
-      limit={LIMITS.inFlight}
-      onchange={(n) => (d.inFlight = n)}
-    />
+    <LimitedInput value={d.inFlight} limit={LIMITS.inFlight} onchange={(n) => (d.inFlight = n)} />
   </Field>
   <Field optional field="maxObjectBytes" label="largest file">
     {#snippet help()}
       The largest data file it writes, compressed.
     {/snippet}
-    <BytesInput
+    <LimitedInput
+      bytes
       value={d.maxObjectBytes}
       limit={LIMITS.maxObjectBytes}
       onchange={(n) => (d.maxObjectBytes = n)}
@@ -98,7 +94,7 @@
     {#snippet help()}
       How long one call to {calls}, or one commit, may take before it counts as stalled.
     {/snippet}
-    <WholeNumberInput
+    <LimitedInput
       value={d.stallAfterSecs}
       limit={LIMITS.stallAfterSecs}
       onchange={(n) => (d.stallAfterSecs = n)}
@@ -111,7 +107,7 @@
       their records are committed, for up to this long. Between {LIMITS.fileIntervalSecs.min} and
       {LIMITS.fileIntervalSecs.max} seconds.
     {/snippet}
-    <WholeNumberInput
+    <LimitedInput
       value={d.fileIntervalSecs}
       limit={LIMITS.fileIntervalSecs}
       onchange={(n) => (d.fileIntervalSecs = n)}

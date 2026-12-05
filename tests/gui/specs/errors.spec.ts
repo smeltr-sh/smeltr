@@ -233,8 +233,8 @@ test('a refused receiver setting is counted on the fold that holds it, folded or
   await advanced.click();
   const limits = admin.getByRole('button', { name: /^Limits\b/ });
   await limits.click();
-  // The form bounds each field as it is typed, so the test puts a per-sender limit above the total by lowering the
-  // total after it.
+  // The form refuses a per-sender limit above the total as it is typed and keeps it out of the source, so the test
+  // puts one there by lowering the total after it.
   const most = admin.getByRole('spinbutton', { name: 'max connections', exact: true });
   await most.fill('100');
   await admin

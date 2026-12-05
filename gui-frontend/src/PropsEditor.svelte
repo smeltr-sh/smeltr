@@ -97,12 +97,6 @@
     if (Object.keys(c).length > 0) value.credentials = c;
     else delete value.credentials;
   }
-
-  /** Why `rows[i]` cannot be saved: a name an earlier row gives, or what the caller refuses. */
-  const refused = (rows: { key: string }[], i: number, credential: boolean, val?: string) =>
-    shadowed(rows, i)
-      ? `Another ${labels.noun} above has this name, so this one is not saved.`
-      : refusal(rows[i].key, credential, val);
 </script>
 
 <div class="props">
@@ -115,7 +109,8 @@
     add="+ {labels.noun}"
     blank={() => ({ key: '', val: '' })}
     help={literalHelp}
-    refusal={(i) => refused(literal, i, false, literal[i].val)}
+    noun={labels.noun}
+    refusal={(i) => refusal(literal[i].key, false, literal[i].val)}
     onchange={sync}
   >
     {#snippet cells(row)}
@@ -138,7 +133,8 @@
     add="+ credential"
     blank={() => ({ key: '', ref: undefined })}
     help={credentialsHelp}
-    refusal={(i) => refused(credentials, i, true)}
+    noun={labels.noun}
+    refusal={(i) => refusal(credentials[i].key, true, undefined)}
     onchange={sync}
   >
     {#snippet cells(row)}

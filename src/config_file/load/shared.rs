@@ -2969,7 +2969,45 @@ pub(super) fn to_objects(cloud: Cloud, o: &ObjectSettingsDto, settings: &CloudSe
 
 #[cfg(test)]
 mod tests {
-    use super::move_target;
+    use super::{SOURCE_HEADERS, move_target, to_list};
+    use crate::config_file::dto::{AfterCommitDto, ListingDto};
+    use crate::io::settings::{AfterCommit, ListPlace, ObjectQueue, S3Access};
+
+    #[test]
+    fn a_listing_drops_the_leading_slash_from_both_its_prefixes() {
+        let listing = ListingDto {
+            prefix: "/in/".into(),
+            after_commit: AfterCommitDto::Move,
+            move_prefix: Some("/done/".into()),
+            ..ListingDto::default()
+        };
+        let place = ListPlace::S3 {
+            bucket: "archive".into(),
+            access: S3Access::default(),
+        };
+        let ObjectQueue::List {
+            prefix,
+            after_commit: AfterCommit::Move { prefix: to },
+            ..
+        } = to_list(place, &listing)
+        else {
+            panic!("a listing that moves what it reads");
+        };
+        assert_eq!((prefix.as_str(), to.as_str()), ("in/", "done/"));
+    }
+
+    /// The GUI's `SOURCE_OWNED_HEADERS` (`gui-frontend/src/http.ts`) refuses, in the row, the headers the load
+    /// refuses.
+    #[test]
+    fn the_gui_refuses_the_headers_an_api_source_sets_itself() {
+        let source = include_str!("../../../gui-frontend/src/http.ts");
+        let set = &source[source
+            .find("SOURCE_OWNED_HEADERS = new Set([")
+            .expect("SOURCE_OWNED_HEADERS")..];
+        let set = &set[set.find('[').expect("its list") + 1..set.find(']').expect("its end")];
+        let offered: Vec<&str> = set.split(',').map(|h| h.trim().trim_matches('\'')).collect();
+        assert_eq!(offered, SOURCE_HEADERS);
+    }
 
     #[test]
     fn a_move_keeps_the_slash_the_listed_key_had_whatever_slashes_the_move_prefix_carries() {

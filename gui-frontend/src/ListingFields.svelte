@@ -16,9 +16,10 @@
     return (d.afterCommit ?? 'keep') === 'keep';
   }
 
-  /** `move` only beside a prefix: every key is under an empty one, so a moved key would be listed again. */
+  /** `move` only beside a prefix: every key is under an empty one, so a moved key would be listed again. The load
+   * drops a leading `/`, so `/` is empty too. */
   export function canMove(d: ListingSettings): boolean {
-    return (d.prefix ?? '') !== '';
+    return (d.prefix ?? '').replace(/^\/+/, '') !== '';
   }
 
   /** Absent is `everything`, so choosing it writes nothing. */
@@ -47,7 +48,7 @@
 <script lang="ts">
   import Field from './Field.svelte';
   import Nested from './Nested.svelte';
-  import WholeNumberInput from './WholeNumberInput.svelte';
+  import LimitedInput from './LimitedInput.svelte';
 
   let {
     value,
@@ -136,7 +137,7 @@
       Seconds from the start of one listing to the start of the next. At least {LIMITS
         .pollIntervalSecs.min}.
     {/snippet}
-    <WholeNumberInput
+    <LimitedInput
       value={value.pollIntervalSecs}
       limit={LIMITS.pollIntervalSecs}
       onchange={(n) => (value.pollIntervalSecs = n)}

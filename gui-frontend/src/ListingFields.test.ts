@@ -38,6 +38,7 @@ describe('what a listing source does after commit', () => {
       return !/<option value="move" disabled/.test(body);
     };
     expect(offered({})).toBe(false);
+    expect(offered({ prefix: '/' })).toBe(false);
     expect(offered({ prefix: 'incoming/' })).toBe(true);
   });
 

@@ -1326,7 +1326,7 @@ impl SqlFieldDto {
 pub struct SqlBatch(pub u32);
 
 impl SqlBatch {
-    const DEFAULT: u32 = 5_000;
+    pub(crate) const DEFAULT: u32 = 5_000;
     pub(crate) const MAX: u32 = 100_000;
 
     fn is_default(&self) -> bool {

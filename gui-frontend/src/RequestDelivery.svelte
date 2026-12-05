@@ -36,10 +36,9 @@
 
 <script lang="ts">
   import type { Snippet } from 'svelte';
-  import BytesInput from './BytesInput.svelte';
+  import LimitedInput from './LimitedInput.svelte';
   import Field from './Field.svelte';
   import { exactBytes } from './bytes';
-  import WholeNumberInput from './WholeNumberInput.svelte';
 
   let {
     value: d,
@@ -67,16 +66,16 @@
   {#snippet help()}
     {requests} in flight at once when the destination starts, per worker; it adapts from there.
   {/snippet}
-  <WholeNumberInput value={d.inFlight} limit={LIMITS.inFlight} onchange={(n) => (d.inFlight = n)} />
+  <LimitedInput value={d.inFlight} limit={LIMITS.inFlight} onchange={(n) => (d.inFlight = n)} />
 </Field>
 <Field optional field={size} label={sizeLabel} help={sizeHelp}>
-  <BytesInput value={d[size]} limit={sizeLimit} onchange={(n) => (d[size] = n)} />
+  <LimitedInput bytes value={d[size]} limit={sizeLimit} onchange={(n) => (d[size] = n)} />
 </Field>
 <Field optional field="stallAfterSecs" label="stall after (seconds)">
   {#snippet help()}
     How long one batch may take to deliver, {including}, before this destination counts as stalled.
   {/snippet}
-  <WholeNumberInput
+  <LimitedInput
     value={d.stallAfterSecs}
     limit={LIMITS.stallAfterSecs}
     onchange={(n) => (d.stallAfterSecs = n)}

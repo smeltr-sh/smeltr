@@ -50,8 +50,7 @@
     STORAGE_CLASSES,
     SFTP_MIN_STALL_AFTER,
   } from './api';
-  import WholeNumberInput from './WholeNumberInput.svelte';
-  import BytesInput from './BytesInput.svelte';
+  import LimitedInput from './LimitedInput.svelte';
   import { exactBytes } from './bytes';
   import {
     httpModified,
@@ -242,7 +241,7 @@
         {#snippet help()}
           How long one batch may take to deliver before this destination counts as stalled.
         {/snippet}
-        <WholeNumberInput
+        <LimitedInput
           value={destination.stallAfterSecs}
           limit={LIMITS.stallAfterSecs}
           onchange={(n) => destination.type === 'kafka' && (destination.stallAfterSecs = n)}
@@ -304,7 +303,7 @@
         {#snippet help()}
           How long one batch may take to deliver before this destination counts as stalled.
         {/snippet}
-        <WholeNumberInput
+        <LimitedInput
           value={destination.stallAfterSecs}
           limit={LIMITS.stallAfterSecs}
           onchange={(n) => destination.type === 'eventHubs' && (destination.stallAfterSecs = n)}
@@ -885,7 +884,7 @@
         {#snippet help()}
           How many parts of one file upload at once.
         {/snippet}
-        <WholeNumberInput
+        <LimitedInput
           value={o.inFlight}
           limit={LIMITS.inFlight}
           onchange={(n) => (o.inFlight = n)}
@@ -896,7 +895,8 @@
           The largest file this destination writes, compressed. Set it to what the tools that read
           the files handle best.
         {/snippet}
-        <BytesInput
+        <LimitedInput
+          bytes
           value={o.maxObjectBytes}
           limit={LIMITS.maxObjectBytes}
           onchange={(n) => (o.maxObjectBytes = n)}
@@ -908,7 +908,7 @@
           stall. {#if o.type === 'sftp'}At least {SFTP_MIN_STALL_AFTER} on SFTP, so a sign-in finishes
             within it.{/if}
         {/snippet}
-        <WholeNumberInput
+        <LimitedInput
           value={o.stallAfterSecs}
           limit={o.type === 'sftp'
             ? { ...LIMITS.stallAfterSecs, min: SFTP_MIN_STALL_AFTER }
@@ -931,7 +931,7 @@
           destination is held open for up to this long, and after a crash reads up to this long of
           records again.
         {/snippet}
-        <WholeNumberInput
+        <LimitedInput
           value={o.fileIntervalSecs}
           limit={LIMITS.fileIntervalSecs}
           onchange={(n) => (o.fileIntervalSecs = n)}

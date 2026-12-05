@@ -23,7 +23,7 @@
   import LineBreakerField from './LineBreakerField.svelte';
   import SqlSourceFields from './SqlSourceFields.svelte';
   import AvroRead from './AvroRead.svelte';
-  import BytesInput from './BytesInput.svelte';
+  import LimitedInput from './LimitedInput.svelte';
   import {
     headerRefusal,
     headerValueRefusal,
@@ -47,8 +47,6 @@
   } from './api';
   import { brokersWarning, SECTION_PROPS } from './kafka';
   import { fromLocalInput, toLocalInput } from './time';
-  import { numberOrUnset } from './page';
-  import WholeNumberInput from './WholeNumberInput.svelte';
   import { exactBytes } from './bytes';
   import {
     DEFAULT_LEVEL,
@@ -363,15 +361,10 @@
         {#snippet help()}
           How many bytes of each message come before its length.
         {/snippet}
-        <input
-          type="number"
-          min="0"
-          placeholder="0"
-          value={prefix.offset ?? ''}
-          oninput={(e) => {
-            const n = numberOrUnset(e.currentTarget);
-            prefix.offset = n === undefined || n <= 0 ? undefined : Math.round(n);
-          }}
+        <LimitedInput
+          value={prefix.offset}
+          limit={{ min: 0, max: Number.MAX_SAFE_INTEGER, default: 0 }}
+          onchange={(n) => (prefix.offset = n)}
         />
       </Field>
       <Field field="lengthPrefix" label="byte order">
@@ -414,14 +407,11 @@
         {#snippet help()}
           How many bytes every record is.
         {/snippet}
-        <input
-          type="number"
-          min="1"
-          value={source.fixedBytes ?? ''}
-          oninput={(e) => {
-            const n = numberOrUnset(e.currentTarget);
-            source.fixedBytes = n !== undefined && n >= 1 ? Math.round(n) : undefined;
-          }}
+        <LimitedInput
+          required
+          value={source.fixedBytes}
+          limit={{ min: 1, max: Number.MAX_SAFE_INTEGER }}
+          onchange={(n) => (source.fixedBytes = n)}
         />
       </Field>
     </Nested>
@@ -511,7 +501,7 @@
     {#snippet help()}
       Seconds from the start of one poll to the start of the next.
     {/snippet}
-    <WholeNumberInput
+    <LimitedInput
       value={source.pollIntervalSecs}
       limit={LIMITS.pollIntervalSecs}
       onchange={(n) => (source.pollIntervalSecs = n)}
@@ -662,15 +652,10 @@
           How far before the last poll's start the since parameter asks from, for an API that
           records events late. What falls in the overlap is read twice.
         {/snippet}
-        <input
-          type="number"
-          min="0"
-          value={source.sinceOverlapSecs ?? 0}
-          oninput={(e) => {
-            if (source.type !== 'httpApi') return;
-            const n = numberOrUnset(e.currentTarget);
-            source.sinceOverlapSecs = n === undefined || n <= 0 ? undefined : Math.round(n);
-          }}
+        <LimitedInput
+          value={source.sinceOverlapSecs}
+          limit={{ min: 0, max: Number.MAX_SAFE_INTEGER, default: 0 }}
+          onchange={(n) => source.type === 'httpApi' && (source.sinceOverlapSecs = n)}
         />
       </Field>
     {/if}
@@ -991,9 +976,10 @@
       The port it listens on. Every worker of the group binds it, so no two receivers share one, but
       OTLP receivers of different signals may, and a UDP port is not the TCP port of that number.
     {/snippet}
-    <WholeNumberInput
+    <LimitedInput
       value={source.port}
       limit={{ min: 1, max: 65535 }}
+      required
       onchange={(n) => n !== undefined && (source.port = n)}
     />
   </Field>
@@ -1159,7 +1145,8 @@
           held to it as it inflates.
         {/if}
       {/snippet}
-      <BytesInput
+      <LimitedInput
+        bytes
         value={source.maxRequestBytes}
         limit={LIMITS.receiverRequestBytes}
         onchange={(n) => (source.maxRequestBytes = n)}
@@ -1225,7 +1212,7 @@
       one is closed. Empty, it may hold as many as the worker's open-file limit leaves room for,
       shared with the worker's other receivers.
     {/snippet}
-    <WholeNumberInput
+    <LimitedInput
       value={source.maxConnections}
       limit={LIMITS.maxConnections}
       placeholder="as the worker allows"
@@ -1240,7 +1227,7 @@
       comes from one address, so this limits them all together: set it only against a sender that
       takes the room others need.
     {/snippet}
-    <WholeNumberInput
+    <LimitedInput
       value={source.maxConnectionsPerSender}
       limit={{ min: 1, max: source.maxConnections ?? LIMITS.maxConnections.max }}
       placeholder="no limit"
@@ -1253,9 +1240,9 @@
       idle connection stays open as long as there is room. Some senders lose the first message they
       write to a connection the receiver closed.
     {/snippet}
-    <WholeNumberInput
+    <LimitedInput
       value={source.idleTimeoutSecs}
-      limit={{ min: 1 }}
+      limit={{ min: 1, max: Number.MAX_SAFE_INTEGER }}
       placeholder="none"
       onchange={(n) => (source.idleTimeoutSecs = n)}
     />
@@ -1367,7 +1354,7 @@
           How long a received message stays hidden from every other worker. A worker that dies
           holding one hands it on after this long. At most {limit.max}.
         {/snippet}
-        <WholeNumberInput
+        <LimitedInput
           value={source.visibilitySecs}
           {limit}
           onchange={(n) => (source.visibilitySecs = n)}
@@ -1379,7 +1366,7 @@
             Times a message is received before it is moved to the queue named after this one with
             <code>-poison</code> added.
           {/snippet}
-          <WholeNumberInput
+          <LimitedInput
             value={source.maxDeliveries}
             limit={LIMITS.maxDeliveries}
             onchange={(n) => source.type === 'azureBlobQueue' && (source.maxDeliveries = n)}
@@ -1402,9 +1389,10 @@
       {#snippet help()}
         How many seconds of each worker's own metrics go into one row.
       {/snippet}
-      <WholeNumberInput
+      <LimitedInput
         value={source.bucketSeconds}
-        limit={{ min: 1 }}
+        required
+        limit={{ min: 1, max: Number.MAX_SAFE_INTEGER }}
         onchange={(n) => source.type === 'metrics' && n !== undefined && (source.bucketSeconds = n)}
       />
     </Field>

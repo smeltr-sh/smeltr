@@ -93,7 +93,7 @@ it('drops an object destination’s lz4 and its level when it writes Avro, which
   expect(destination).not.toHaveProperty('compressionLevel');
 });
 
-it('holds an SFTP destination’s stall to the least a sign-in takes, once the number is typed', () => {
+it('refuses an SFTP destination’s stall under the least a sign-in takes', () => {
   const destination = $state<DestinationDto>({
     id: 'f',
     type: 'sftp',
@@ -112,12 +112,12 @@ it('holds an SFTP destination’s stall to the least a sign-in takes, once the n
   flushSync();
   const stall = target.querySelector<HTMLInputElement>('input[type="number"][min="15"]')!;
   stall.value = '2';
-  stall.dispatchEvent(new Event('change', { bubbles: true }));
+  stall.dispatchEvent(new Event('input', { bubbles: true }));
   flushSync();
-  expect(destination).toMatchObject({ stallAfterSecs: 15 });
-  expect(stall.value).toBe('15');
-  stall.value = '90.4';
-  stall.dispatchEvent(new Event('change', { bubbles: true }));
+  expect(destination).toMatchObject({ stallAfterSecs: 60 });
+  expect(target.querySelector('.refused')?.textContent).toBe('From 15 to 3600.');
+  stall.value = '90';
+  stall.dispatchEvent(new Event('input', { bubbles: true }));
   flushSync();
   expect(destination).toMatchObject({ stallAfterSecs: 90 });
 });

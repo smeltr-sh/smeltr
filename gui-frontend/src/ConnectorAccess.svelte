@@ -293,7 +293,7 @@
   import Nested from './Nested.svelte';
   import UrlField from './UrlField.svelte';
   import SecretRefInput from './SecretRefInput.svelte';
-  import WholeNumberInput from './WholeNumberInput.svelte';
+  import LimitedInput from './LimitedInput.svelte';
   import type { SecretDto, SecretRef } from './api';
 
   let {
@@ -341,7 +341,7 @@
       <Field optional field="port" label="port">
         {#snippet help()}The server's SSH port.{/snippet}
         <!-- Absent is the default port, so choosing it writes nothing. -->
-        <WholeNumberInput
+        <LimitedInput
           value={fields(value).port as number | undefined}
           limit={{ min: 1, max: 65535, default: SFTP_PORT }}
           onchange={(n) => setField(store, value, 'port', n === SFTP_PORT ? undefined : n)}
