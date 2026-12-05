@@ -128,7 +128,6 @@ const OPTIONS: &[&str] = &[
     "stallAfterSecs",
     "batches.several",
     "requests.several",
-    "row.padded",
     "row.unfit",
     "row.lineBreak",
     "row.lineBreakRefused",
@@ -725,12 +724,8 @@ fn check_loaded(draw: &Draw, loaded: &DestinationConfig, named: &[SecretRef]) ->
     let field = s("field").map(str::to_string);
     let payload = match s("format").unwrap_or("json") {
         "json" => Payload::Record,
-        "text" => Payload::Text {
-            field: field.unwrap_or("_raw".to_string()).into(),
-        },
-        _ => Payload::Bytes {
-            field: field.unwrap_or("__source.bytes".to_string()).into(),
-        },
+        "text" => Payload::text(&field.unwrap_or("_raw".to_string())),
+        _ => Payload::bytes(&field.unwrap_or("__source.bytes".to_string())),
     };
     expect("format", format!("{payload:?}"), format!("{:?}", c.payload));
     let newlines = match s("newlines") {
@@ -834,7 +829,7 @@ fn text(rng: &mut Rng, cov: &mut Reached, len: usize, live: bool) -> String {
 fn item(c: &HttpDestinationConfig, row: &OwnedRecord) -> Vec<u8> {
     let b64 = |v: &[u8]| base64::engine::general_purpose::STANDARD.encode(v);
     match (&row.payload, c.body) {
-        (Payload::Record, _) => row.value.trim_ascii().to_vec(),
+        (Payload::Record, _) => row.value.clone(),
         (Payload::Text { .. }, RequestBody::Lines) if c.newlines == Newlines::Refuse => row.value.clone(),
         (Payload::Text { .. }, RequestBody::Lines) => String::from_utf8(row.value.clone())
             .unwrap()
@@ -848,10 +843,26 @@ fn item(c: &HttpDestinationConfig, row: &OwnedRecord) -> Vec<u8> {
         (Payload::Bytes { .. }, RequestBody::Lines) => b64(&row.value).into_bytes(),
         (Payload::Bytes { .. }, RequestBody::JsonArray) => format!("\"{}\"", b64(&row.value)).into_bytes(),
         (_, RequestBody::Single) => row.value.clone(),
-        (Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro { .. } | Payload::Csv { .. }, _) => {
+        (
+            Payload::Otlp { .. }
+            | Payload::RemoteWrite
+            | Payload::Avro { .. }
+            | Payload::Csv { .. }
+            | Payload::Hec { .. },
+            _,
+        ) => {
             unreachable!("an HTTP destination writes a record, text or bytes")
         }
     }
+}
+
+/// `row` as transform hands it to `c`'s destination: its value held as `c`'s body holds it, or refused for why it
+/// cannot be, where nothing refused it already.
+fn handed(c: &HttpDestinationConfig, row: OwnedRecord) -> OwnedRecord {
+    if row.unfit.is_some() {
+        return row;
+    }
+    crate::harness::wrapped(&c.sent_payload(), &row.value)
 }
 
 /// Why `c` refuses `row` for a line break, if it does: text under `lines` with `newlines` refusing.
@@ -879,23 +890,13 @@ fn row(
     let (value, payload) = match &c.payload {
         Payload::Record => {
             let body = serde_json::to_string(&json!({"tag": tag, "msg": text(rng, cov, len, live)})).unwrap();
-            let value = if rng.chance(4) {
-                cov.reach("row.padded");
-                format!(
-                    "{}{body}{}",
-                    rng.pick(&[" ", "\n", "\t "]),
-                    rng.pick(&["\n", "\r\n", " "])
-                )
-            } else {
-                body
-            };
-            (value.into_bytes(), Payload::Record)
+            (body.into_bytes(), Payload::Record)
         }
-        Payload::Text { field } => (
+        Payload::Text { field, .. } => (
             format!("{tag} {}", text(rng, cov, len, live)).into_bytes(),
-            Payload::Text { field: field.clone() },
+            Payload::text(field),
         ),
-        Payload::Bytes { field } => {
+        Payload::Bytes { field, .. } => {
             let mut v = format!("{tag} ").into_bytes();
             if live && c.body == RequestBody::Single {
                 // Sent as they are, so Splunk reads them as text.
@@ -903,9 +904,13 @@ fn row(
             } else {
                 v.extend((0..len).map(|_| *rng.pick(&[b'a', b'\n', b'\r', 0x00, 0xe9, 0xff, b'"', b'\\'])));
             }
-            (v, Payload::Bytes { field: field.clone() })
+            (v, Payload::bytes(field))
         }
-        Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro { .. } | Payload::Csv { .. } => {
+        Payload::Otlp { .. }
+        | Payload::RemoteWrite
+        | Payload::Avro { .. }
+        | Payload::Csv { .. }
+        | Payload::Hec { .. } => {
             unreachable!("an HTTP destination writes a record, text or bytes")
         }
     };
@@ -947,7 +952,7 @@ fn batches_for(
                     Sent {
                         item: item(c, &row),
                         refused,
-                        row,
+                        row: handed(c, row),
                         poison,
                     }
                 })
@@ -1125,7 +1130,14 @@ fn content_type(c: &HttpDestinationConfig) -> &'static str {
         (_, Payload::Text { .. }) => "text/plain; charset=utf-8",
         (RequestBody::Single, Payload::Bytes { .. }) => "application/octet-stream",
         (RequestBody::Lines, Payload::Bytes { .. }) => "text/plain",
-        (_, Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro { .. } | Payload::Csv { .. }) => {
+        (
+            _,
+            Payload::Otlp { .. }
+            | Payload::RemoteWrite
+            | Payload::Avro { .. }
+            | Payload::Csv { .. }
+            | Payload::Hec { .. },
+        ) => {
             unreachable!("an HTTP destination writes a record, text or bytes")
         }
     }
