@@ -939,12 +939,7 @@ pub fn refuse_outside_lookups(path: &str) -> Result<(), String> {
 
 fn to_lookup_source(dto: &LookupSourceDto, at: Option<&BundleAt>) -> Result<LookupSource, String> {
     Ok(match dto {
-        // `headers` is a GUI hint; the compiler reads the file.
-        LookupSourceDto::Csv {
-            path,
-            delimiter,
-            headers: _,
-        } => LookupSource::Csv {
+        LookupSourceDto::Csv { path, delimiter } => LookupSource::Csv {
             file: resolve_lookup_file(path, at, "lookup csv source")?,
             delimiter: to_byte(delimiter, "lookup csv delimiter")?,
         },

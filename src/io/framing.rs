@@ -147,6 +147,12 @@ impl Framed {
         self.records.size()
     }
 
+    /// What its payloads hold in memory, as a receiver charges them: their column's allocations. A payload carries no
+    /// headers and no time.
+    pub(super) fn held(&self) -> usize {
+        self.records.raw.charged()
+    }
+
     pub(super) fn into_records(self) -> RecordChunkBuilder {
         self.records
     }
