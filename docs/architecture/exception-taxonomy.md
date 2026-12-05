@@ -88,19 +88,21 @@ no mark and is not counted; every other is counted, whatever its answer.
 
 ## Refused or unreachable
 
-The line between the first two is whether the destination looked at the
-record. Unreachable is transient and waited for; refused is refused
-identically for as long as nothing changes, so retrying it in a loop wedges
-the partition. Only the operator knows whether the record or the destination
-is wrong, so refusal is answered rather than decided by a predicate.
-Classification is by allowlist and deliberately narrow: a wrong "refused"
-loses a record, a wrong "transient" costs a visible stall.
+The line between the first two is whether the failure clears without anyone
+acting. Unreachable is transient and waited for; refused is refused
+identically until someone changes the record, the destination or its setup,
+so retrying it in a loop wedges the partition. Only the operator knows whether
+the record or the destination is wrong, so refusal is answered rather than
+decided by a predicate. An answer that says neither is transient: a wrong
+"refused" can lose a record, a wrong "transient" costs a visible stall.
 
-A connector draws that line with one question: would the same bytes, sent
-again to a healthy destination, succeed? Yes is unreachable. So a failed
-credential is unreachable, since the credential gets fixed, and so is
-throttling. A malformed document, a mapping conflict and a record over the
-destination's own limit are refused. A destination that acknowledges a batch
+A connector draws that line with one question: would the same request, sent
+again unchanged, succeed once time has passed? Yes is unreachable: a
+destination that is down or failing for now, and throttling. No is refused: a
+failed credential or sign-in, an address or setting the destination says is
+wrong, a malformed record, a mapping conflict and a record over the
+destination's own limit. A refusal of a whole request refuses every record in
+it. A destination that acknowledges a batch
 at once reports each refused record beside that acknowledgment, never as the
 batch's failure: a failed batch commits nothing, so one bad record would hold
 the stream. A refused record delivered elsewhere goes once to each

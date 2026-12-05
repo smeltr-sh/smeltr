@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use smeltr::config_file::load_str;
 use smeltr::io::OwnedRecord;
-use smeltr::io::http::Protocol;
+use smeltr::io::http::{Protocol, Sent};
 use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::DestinationKind;
 use smeltr::plan::config::Payload;
@@ -159,11 +159,11 @@ fn counted_at(kind: &DestinationKind, row: &OwnedRecord) -> usize {
     match kind {
         DestinationKind::Prometheus(p) => {
             let protocol = smeltr::io::remote_write::RemoteWrite::new(p);
-            protocol.size(&protocol.item(row).expect("a sample"), None)
+            protocol.size(&protocol.item(Sent::of(row)).expect("a sample"), None)
         }
         DestinationKind::Otlp(o) => {
             let protocol = smeltr::io::otlp::export::Otlp::new(o);
-            protocol.size(&protocol.item(row).expect("a record"), None)
+            protocol.size(&protocol.item(Sent::of(row)).expect("a record"), None)
         }
         _ => row.value.len(),
     }

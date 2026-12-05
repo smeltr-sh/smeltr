@@ -227,6 +227,8 @@ fn is_rejection(e: &KafkaError) -> bool {
             | RDKafkaErrorCode::InvalidMessage
             | RDKafkaErrorCode::InvalidMessageSize
             | RDKafkaErrorCode::InvalidRecord
+            | RDKafkaErrorCode::TopicAuthorizationFailed
+            | RDKafkaErrorCode::ClusterAuthorizationFailed
     )
 }
 
@@ -1103,12 +1105,7 @@ impl Completion {
                     })
                     .rows
                     .push(row),
-                Failure::Refused(reason) => failed.refused.push(Rejection {
-                    doc: row,
-                    reason,
-                    kind: crate::io::RejectionKind::Refused,
-                    record: None,
-                }),
+                Failure::Refused(reason) => failed.refused.push(Rejection::of(&[], row, reason)),
             }
         }
     }
@@ -4570,6 +4567,20 @@ mod tests {
             KafkaError::MessageProduction(RDKafkaErrorCode::MessageSizeTooLarge),
         ] {
             assert!(!is_stale_commit(&e), "{e} should stay an error");
+        }
+    }
+
+    /// A producer the broker does not let write to the topic stays refused until someone changes its ACLs, so the
+    /// record is refused; a broker it cannot reach, or that is busy, is waited for.
+    #[test]
+    fn a_record_the_broker_does_not_authorize_is_refused() {
+        for (code, refused) in [
+            (RDKafkaErrorCode::TopicAuthorizationFailed, true),
+            (RDKafkaErrorCode::ClusterAuthorizationFailed, true),
+            (RDKafkaErrorCode::MessageTimedOut, false),
+            (RDKafkaErrorCode::NotEnoughReplicas, false),
+        ] {
+            assert_eq!(is_rejection(&KafkaError::MessageProduction(code)), refused, "{code:?}");
         }
     }
 

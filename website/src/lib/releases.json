@@ -7,6 +7,14 @@
         "title": "Before you upgrade",
         "items": [
           {
+            "text": "HTTP, Log Analytics, OTLP, Prometheus, Splunk HEC and Elasticsearch destinations: a refused credential or sign-in, or another 4xx answer only a change of setup fixes, such as a 404, now refuses the records of the request instead of stalling the destination. The destination's answer to refused records decides what happens to them; under the default, block, they are kept and sent again. A Kafka or Event Hubs destination refuses a record the broker does not let it write.",
+            "prs": [1271]
+          },
+          {
+            "text": "Elasticsearch destinations: a document the cluster failed with a 5xx is now sent again, instead of refused.",
+            "prs": [1271]
+          },
+          {
             "text": "Object, SFTP, Delta and Iceberg destinations that do not set `maxObjectBytes`: they now write files of up to 512 MiB. Before, the default was 64 MiB. To keep the old limit, set `maxObjectBytes` to 64 MiB. A Delta or Iceberg table that sets its own target file size keeps it.",
             "prs": [1259]
           },
@@ -237,6 +245,10 @@
           {
             "text": "A Kafka destination keeps more of its batches in flight. On our Suricata pipeline from Kafka to Kafka, with smeltr given 16 hardware threads, it delivers 34% more records a second than before.",
             "prs": [1157]
+          },
+          {
+            "text": "A running capture's workers now send the leader only the records the leader does not hold yet, and the capture window downloads only new records. Capturing 1,000 records averaging 338 bytes over 30 seconds, with a report every 500 ms, a worker sends 338,198 bytes. Before, it resent the whole capture in each report: 10,315,039 bytes.",
+            "prs": [1252]
           }
         ]
       }
@@ -380,6 +392,14 @@
         "title": "Build pipelines",
         "items": [
           {
+            "text": "When several workers fill a capture, it keeps the records that arrive first. Before, it filled its last places with records from the worker whose id sorted first.",
+            "prs": [1252]
+          },
+          {
+            "text": "The memory a capture's records take now counts toward its worker's memory. Before, a capture counted only their text, so a record of 20 text fields of 6 bytes each took 7.5 times what was counted. A capture of records with short fields can now stop with fewer records than before. A worker that sizes itself to its memory sets aside 64 MiB for captures, and that comes off the memory it shares among everything else.",
+            "prs": [1220]
+          },
+          {
             "text": "When a change and main both edited the same pipeline or schema, Bring current asks which version to keep. Before, it could merge the two edits and put main's edit into the change's copy of the step, without asking.",
             "prs": [1187]
           },
@@ -402,6 +422,18 @@
           {
             "text": "A CSV lookup table's cell can hold a line break inside quotes. Before, the file was refused as malformed.",
             "prs": [1239]
+          },
+          {
+            "text": "Reading a schema from a JSON Schema file or an OCSF class is refused when its fields would take more than 1 GiB of the leader's memory. The 10,000-field limit on OCSF classes is gone. Before, a small JSON Schema file whose definitions each named another twice could take all of the leader's memory.",
+            "prs": [1222]
+          },
+          {
+            "text": "A JSON Schema file that gives one field path twice, such as a property `a.b` beside an object `a` that holds `b`, is refused when read. Before, it was accepted.",
+            "prs": [1222]
+          },
+          {
+            "text": "Opening a CSV lookup table on the Lookup tables page sends it from its file, without copying it into the leader's memory. Before, the leader held two copies of the whole file while it was sent, 4 GiB for a 2 GiB table.",
+            "prs": [1263]
           }
         ]
       },

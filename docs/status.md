@@ -74,8 +74,8 @@ document's systems.
 
 | area | status |
 |---|---|
-| Delivery: routes, exception answers, `Unmatched`/`Unprocessable`/`Refused` (Runtime stages) | built |
-| Only transform touches a record (Runtime stages) | not built. A reader reads each record's offset and size. Egress sends record by record on its own thread |
+| Delivery: routes, exception answers, `Unmatched`/`Unprocessable`/`Refused` (Runtime stages) | built. Not built: a refused credential at a destination writing files or tables, and a failed SASL sign-in at a Kafka destination, stall the destination rather than refusing its records |
+| Only transform touches a record (Runtime stages) | not built. A reader reads each record's offset and size. Egress sends record by record on its own thread. Avro and CSV with `otherKeys: each` write each key's column at the destination. Every other destination takes each payload as transform wrote it and only frames it |
 | Reader/transform split, `Lane`s (Runtime stages) | built |
 | Egress: one thread per destination behind a queue sized to the worker's memory (Runtime stages) | built |
 | A destination paced to its link, `runtime::egress::pacing`, each queue to its share of its memory bank (Runtime stages) | built |
@@ -175,7 +175,6 @@ catalog's volume entry both wait on it.
 - **A heartbeat's state has no share of the body limit.** Each part of a window does, and counters past theirs spread over beats, but a beat's state -- its threads, their gauges and facts -- grows with the sources and destinations deployed, which have no ceiling.
 - **Capture sessions are retained without a cap; only the outbox (`CAPTURES_WAITING`) is capped.**
 - **The deployment warning's grace does not cover the stop it waits through.** The stop and startup budgets add up to exactly `NOT_DEPLOYING_AFTER_MS`, leaving no slack.
-- **A capture queued while its own upload is in flight is uploaded twice.**
 - **A capture with a start other than the latest can hold a record twice.** Workers join its consumer group a beat apart, and nothing commits, so a partition the rebalance moves is read again from the start. The leader does not drop a record two workers sent.
 - **A queued capture invitation can be served while the worker cannot reach its leader.**
 - **An offline stop is not queued while a runtime is starting.**
