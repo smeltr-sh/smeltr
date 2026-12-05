@@ -14,16 +14,11 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use super::http::{
-    HttpDestination, HttpDestinationBuilder, HttpTransport, Outcome, Protocol, Response, push_json_string,
-};
-use super::lines::{Joiner, one_line};
-use super::{IoError, OwnedRecord, Payload};
-use crate::format::bytes_text::BytesForm;
+use super::http::{HttpDestination, HttpDestinationBuilder, HttpTransport, Outcome, Protocol, Response, Sent};
+use super::lines::Joiner;
+use super::{IoError, Payload};
 use crate::io::secrets::HeldSecrets;
-use crate::io::settings::{
-    DestinationConfig, HttpDestinationConfig, LogAnalyticsDestinationConfig, Newlines, RequestBody,
-};
+use crate::io::settings::{DestinationConfig, HttpDestinationConfig, LogAnalyticsDestinationConfig, RequestBody};
 
 /// One row as its request carries it.
 #[derive(Clone, Debug)]
@@ -38,8 +33,6 @@ pub struct Item {
 pub struct Post {
     /// How rows make a request's body.
     shape: RequestBody,
-    /// What is done with a text row holding a line break under [`RequestBody::Lines`]: it is escaped or refused.
-    newlines: Newlines,
     /// The URL's trailing slashes, which the transport trims off its base address and this puts back.
     path: String,
     /// Where the next row's part is taken from under [`RequestBody::Single`]. Shared by every clone, though only the
@@ -55,7 +48,6 @@ impl Post {
         Post {
             name: "http",
             shape: config.body,
-            newlines: config.newlines,
             path: url[url.trim_end_matches('/').len()..].to_string(),
             next_part: Arc::new(AtomicUsize::new(0)),
         }
@@ -159,23 +151,9 @@ fn content_type(config: &HttpDestinationConfig) -> &'static str {
         (RequestBody::JsonArray, _) | (RequestBody::Single, Payload::Record) => "application/json",
         (RequestBody::Lines, Payload::Record) => "application/x-ndjson",
         (_, Payload::Text { .. }) => "text/plain; charset=utf-8",
-        (
-            RequestBody::Single,
-            Payload::Bytes { .. }
-            | Payload::Otlp { .. }
-            | Payload::RemoteWrite
-            | Payload::Avro { .. }
-            | Payload::Csv { .. },
-        ) => "application/octet-stream",
+        (RequestBody::Single, _) => "application/octet-stream",
         // Base64 lines.
-        (
-            RequestBody::Lines,
-            Payload::Bytes { .. }
-            | Payload::Otlp { .. }
-            | Payload::RemoteWrite
-            | Payload::Avro { .. }
-            | Payload::Csv { .. },
-        ) => "text/plain",
+        (RequestBody::Lines, _) => "text/plain",
     }
 }
 
@@ -200,47 +178,20 @@ impl Protocol for Post {
         item.part
     }
 
-    /// The record as JSON, or the text or bytes as they are. Under `lines` each line is one row, so text is kept to
-    /// one line as `newlines` says. In a JSON array text is a JSON string. Bytes that share a request with other rows
-    /// are base64, as JSON holds bytes: a JSON string in an array, a line of their own in `lines`.
-    fn item(&self, row: &OwnedRecord) -> Result<Item, String> {
-        let bytes = match (&row.payload, self.shape) {
-            (Payload::Record, _) => row.value.trim_ascii().to_vec(),
-            (
-                Payload::Bytes { .. }
-                | Payload::Otlp { .. }
-                | Payload::RemoteWrite
-                | Payload::Avro { .. }
-                | Payload::Csv { .. },
-                RequestBody::JsonArray,
-            ) => {
-                let mut out = Vec::with_capacity(row.value.len() * 4 / 3 + 6);
-                out.push(b'"');
-                BytesForm::Base64.write(&row.value, &mut out);
-                out.push(b'"');
-                out
-            }
-            (
-                Payload::Bytes { .. }
-                | Payload::Otlp { .. }
-                | Payload::RemoteWrite
-                | Payload::Avro { .. }
-                | Payload::Csv { .. },
-                RequestBody::Lines,
-            ) => BytesForm::Base64.text(&row.value).into_bytes(),
-            (Payload::Text { .. }, RequestBody::JsonArray) => {
-                let mut out = Vec::with_capacity(row.value.len() + 2);
-                push_json_string(&mut out, &String::from_utf8_lossy(&row.value));
-                out
-            }
-            (Payload::Text { .. }, RequestBody::Lines) => one_line(&row.value, self.newlines)?,
-            (_, RequestBody::Single) => row.value.clone(),
-        };
+    /// The row as transform wrote it for this body (`HttpDestinationConfig::sent_payload`).
+    fn item(&self, row: Sent<'_>) -> Result<Item, String> {
         let part = match self.shape {
             RequestBody::Single => self.next_part.fetch_add(1, Ordering::Relaxed),
             RequestBody::Lines | RequestBody::JsonArray => 0,
         };
-        Ok(Item { part, bytes })
+        Ok(Item {
+            part,
+            bytes: row.payload.to_vec(),
+        })
+    }
+
+    fn held(&self, row: Sent<'_>) -> usize {
+        super::http::held_bytes::<Item>(row.payload.len(), 1, Self::COPIES)
     }
 
     /// The row and its separator.
@@ -289,5 +240,38 @@ pub(crate) fn answered(response: &Response, count: usize) -> Result<Outcome, IoE
             ..Outcome::default()
         }),
         _ => Err(response.failure("the service")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::io::http::held_by_item;
+    use crate::io::settings::{Address, Newlines};
+
+    /// What `held` says a row holds is what its item holds, in every shape of body.
+    #[test]
+    fn a_row_holds_what_its_item_holds() {
+        for body in [RequestBody::Lines, RequestBody::JsonArray, RequestBody::Single] {
+            let post = Post::new(&HttpDestinationConfig {
+                address: Address::new("http://collector/in"),
+                body,
+                payload: Payload::Record,
+                newlines: Newlines::Escape,
+                gzip: None,
+                headers: Vec::new(),
+                credentials: Vec::new(),
+                in_flight: 1,
+                max_request_bytes: 1024 * 1024,
+            });
+            for payload in [&b""[..], br#"{"a":1}"#, &[b'x'; 1000]] {
+                let row = Sent {
+                    payload,
+                    placement: None,
+                    doc_id: None,
+                };
+                assert_eq!(post.held(row), held_by_item(&post, row), "{body:?} {}", payload.len());
+            }
+        }
     }
 }

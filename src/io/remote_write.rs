@@ -67,12 +67,12 @@ use std::sync::Arc;
 use bytes::Bytes;
 use prost::Message;
 
-use super::http::{HttpTransport, Outcome, Protocol, Response, Unwritten};
+use super::IoError;
+use super::http::{HttpTransport, Outcome, Protocol, Response, Sent, Unwritten};
 use super::prometheus::{
     BucketSpan, Exemplar, ExemplarV2, Histogram, HistogramCount, HistogramZeroCount, Label, MetadataV2, MetricMetadata,
     MetricType, NAME_LABEL, ResetHint, Sample, TimeSeries, TimeSeriesV2,
 };
-use super::{IoError, OwnedRecord};
 use crate::format::row_value::{Read, RowValue};
 use crate::io::settings::{PrometheusDestinationConfig, RemoteWriteVersion};
 
@@ -1310,11 +1310,11 @@ impl Protocol for RemoteWrite {
         &self.path
     }
 
-    fn item(&self, row: &OwnedRecord) -> Result<Item, String> {
-        let decoded = Row::decode(row.value.as_slice())
-            .map_err(|_| "a Prometheus destination's payload is no record it encoded")?;
+    fn item(&self, row: Sent<'_>) -> Result<Item, String> {
+        let decoded =
+            Row::decode(row.payload).map_err(|_| "a Prometheus destination's payload is no record it encoded")?;
         Ok(Item {
-            payload: Bytes::copy_from_slice(&row.value),
+            payload: Bytes::copy_from_slice(row.payload),
             size: size(&decoded),
             sent: sent(&decoded),
         })
@@ -1402,6 +1402,7 @@ mod tests {
     use super::*;
     use crate::core::id::DestId;
     use crate::format::row_value::variant_of;
+    use crate::io::OwnedRecord;
     use crate::io::Payload;
 
     fn protocol() -> RemoteWrite {
@@ -1433,7 +1434,9 @@ mod tests {
             payload: Payload::RemoteWrite,
             ..OwnedRecord::default()
         };
-        protocol().item(&record).expect("a payload this destination encoded")
+        protocol()
+            .item(Sent::of(&record))
+            .expect("a payload this destination encoded")
     }
 
     /// A point's labels, each its name and value.
@@ -1547,7 +1550,7 @@ mod tests {
             payload: Payload::RemoteWrite,
             ..OwnedRecord::default()
         };
-        let refused = protocol().item(&record).err().unwrap_or_default();
+        let refused = protocol().item(Sent::of(&record)).err().unwrap_or_default();
         assert!(refused.contains("no record it encoded"), "{refused}");
     }
 
@@ -2344,8 +2347,8 @@ mod tests {
             payload: Payload::RemoteWrite,
             ..OwnedRecord::default()
         };
-        let held = protocol().held(&row);
-        let item = protocol().item(&row).unwrap();
+        let held = protocol().held(Sent::of(&row));
+        let item = protocol().item(Sent::of(&row)).unwrap();
         assert_eq!(
             held,
             2 * std::mem::size_of::<Item>()

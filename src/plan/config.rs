@@ -144,17 +144,18 @@ impl Answer {
     }
 }
 
-/// What a destination writes of each row, as its `format` names it.
+/// What a destination writes of each row, as its `format` names it, finished as the destination's stream holds it:
+/// transform writes it, and the destination only frames it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Payload {
     /// One `bytes` field of the source record as it was read, byte for byte, once per source record: by default
     /// `__source.bytes`, the payload as the source read it.
-    Bytes { field: std::sync::Arc<str> },
+    Bytes { field: std::sync::Arc<str>, wrap: Wrap },
     /// The record as far as it got: the pipeline's output, or, where no pipeline ran, the record as decoded (`_raw` for
     /// a text source); a record too big to decode within the memory budget is not decoded, so this form refuses it.
     Record,
     /// One field's text.
-    Text { field: std::sync::Arc<str> },
+    Text { field: std::sync::Arc<str>, wrap: Wrap },
     /// The record as an OTLP export of `signal` carries it, encoded from its fields.
     Otlp { signal: crate::plan::fields::Signal },
     /// The record as remote_write's series, encoded from its fields.
@@ -163,6 +164,35 @@ pub enum Payload {
     Avro { other_keys: OtherKeys },
     /// The record as one line of CSV, a cell for each leaf of its route's record (`io::csv`).
     Csv { other_keys: OtherKeys },
+    /// The record as a Splunk HEC event (`io::splunk::event`), filed by these where it names none of its own. The
+    /// destination adds the index, which the row's placement names.
+    Hec { defaults: std::sync::Arc<HecDefaults> },
+}
+
+/// How a destination's stream holds one text or bytes payload.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Wrap {
+    /// As it is.
+    #[default]
+    AsIs,
+    /// On one line: a line break is escaped or refuses the row, as `Newlines` says (`io::lines::one_line`).
+    Line(crate::io::settings::Newlines),
+    /// As a JSON string, its text read as UTF-8 with any invalid sequence replaced.
+    JsonString,
+    /// As base64, in a JSON string.
+    Base64String,
+    /// As base64 on a line of its own.
+    Base64Line,
+    /// As a Splunk HEC event's text, filed by these.
+    Hec(std::sync::Arc<HecDefaults>),
+}
+
+/// What files a HEC event that names nothing of its own.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct HecDefaults {
+    pub sourcetype: Option<String>,
+    pub source: Option<String>,
+    pub host: Option<String>,
 }
 
 /// What a format that writes the route's record type writes of an object's other keys: the keys an open struct holds
@@ -192,8 +222,31 @@ impl Default for OtherKeys {
 impl Payload {
     /// Each source record's payload as the source read it: `Bytes` of `__source.bytes`.
     pub fn source_bytes() -> Payload {
+        Payload::bytes(crate::plan::fields::SOURCE_BYTES)
+    }
+
+    /// `field`'s text, as it is.
+    pub fn text(field: &str) -> Payload {
+        Payload::Text {
+            field: field.into(),
+            wrap: Wrap::AsIs,
+        }
+    }
+
+    /// `field`'s bytes, as they are.
+    pub fn bytes(field: &str) -> Payload {
         Payload::Bytes {
-            field: crate::plan::fields::SOURCE_BYTES.into(),
+            field: field.into(),
+            wrap: Wrap::AsIs,
+        }
+    }
+
+    /// This payload held as `wrap` says, where it is text or bytes; any other is written whole by its format.
+    pub fn wrapped(self, wrap: Wrap) -> Payload {
+        match self {
+            Payload::Text { field, .. } => Payload::Text { field, wrap },
+            Payload::Bytes { field, .. } => Payload::Bytes { field, wrap },
+            other => other,
         }
     }
 }

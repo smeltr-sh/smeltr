@@ -183,11 +183,11 @@ pub trait Protocol: Clone + Send + Sync + 'static {
 
     /// What `row` holds while its request is in flight: its item, as allocated, and what it adds to each copy of the
     /// body. A row the service could never take holds nothing.
-    fn held(&self, row: &OwnedRecord) -> usize {
-        self.item(row).map_or(0, |item| {
-            // Its slot in its request's list of items, which grows by doubling, so it holds up to twice its items.
-            2 * std::mem::size_of::<Self::Item>() + self.item_heap(&item) + Self::COPIES * self.size(&item, None)
-        })
+    ///
+    /// A protocol whose item is costly to build may work out what its items hold without building them, to the same
+    /// sum as `held_by_item`.
+    fn held(&self, row: Sent<'_>) -> usize {
+        held_by_item(self, row)
     }
 
     /// What `item` allocates beside itself, as the allocator takes it.
@@ -210,7 +210,7 @@ pub trait Protocol: Clone + Send + Sync + 'static {
     }
 
     /// The item for `row`, or why the service could never take it.
-    fn item(&self, row: &OwnedRecord) -> Result<Self::Item, String>;
+    fn item(&self, row: Sent<'_>) -> Result<Self::Item, String>;
 
     /// What `item` adds to a request body after `previous`, the item before it in the same request, or as the
     /// request's first item where `previous` is `None`. Counted against the request size limit, so never less than
@@ -235,6 +235,41 @@ pub trait Protocol: Clone + Send + Sync + 'static {
     ) -> Result<bool, IoError> {
         Ok(false)
     }
+}
+
+/// What a protocol is sent of one row: its payload as transform finished it, and the placement and identity it is
+/// delivered under. A protocol frames the payload and reads nothing inside it.
+#[derive(Clone, Copy, Debug)]
+pub struct Sent<'a> {
+    pub payload: &'a [u8],
+    pub placement: Option<&'a str>,
+    pub doc_id: Option<&'a str>,
+}
+
+impl<'a> Sent<'a> {
+    pub fn of(row: &'a OwnedRecord) -> Sent<'a> {
+        Sent {
+            payload: &row.value,
+            placement: row.placement.as_deref(),
+            doc_id: row.doc_id.as_deref(),
+        }
+    }
+}
+
+/// What `row` holds while its request is in flight, worked out from its item as `protocol` builds it.
+pub(crate) fn held_by_item<P: Protocol>(protocol: &P, row: Sent<'_>) -> usize {
+    protocol.item(row).map_or(0, |item| {
+        // Its slot in its request's list of items, which grows by doubling, so that list holds up to twice its items.
+        2 * std::mem::size_of::<P::Item>() + protocol.item_heap(&item) + P::COPIES * protocol.size(&item, None)
+    })
+}
+
+/// What a row whose item is `item_bytes` long holds while its request is in flight: its slot in its request's list of
+/// items, which grows by doubling, the item as allocated, and each of `copies` of the body.
+///
+/// This is the sum for a protocol whose item is a `Vec` of those bytes, with `separator` after each in a body.
+pub(crate) fn held_bytes<I>(item_bytes: usize, separator: usize, copies: usize) -> usize {
+    2 * std::mem::size_of::<I>() + crate::core::buffer::allocated(item_bytes) + copies * (item_bytes + separator)
 }
 
 /// The HTTP round trip, behind a trait so the retry and accounting loop can be tested without a socket. `'static`
@@ -646,7 +681,7 @@ impl<P: Protocol, T: Transport> Destination for HttpDestination<P, T> {
                 refused.push(Rejection::of(rows, i, why.clone()));
                 continue;
             }
-            let item = match self.protocol.item(row) {
+            let item = match self.protocol.item(Sent::of(row)) {
                 Ok(item) => item,
                 Err(why) => {
                     refused.push(Rejection::of(rows, i, why));
@@ -709,7 +744,7 @@ impl<P: Protocol, T: Transport> Destination for HttpDestination<P, T> {
     fn sending_cost(&self) -> Option<crate::io::SendingCost> {
         let protocol = self.protocol.clone();
         Some(Arc::new(move |rows: &[OwnedRecord]| {
-            rows.iter().map(|row| protocol.held(row)).sum::<usize>()
+            rows.iter().map(|row| protocol.held(Sent::of(row))).sum::<usize>()
         }))
     }
 

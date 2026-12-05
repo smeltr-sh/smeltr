@@ -5,8 +5,8 @@
 //! malformed document) is a rejection.
 
 use super::elastic_nodes::{Nodes, Sniffing};
-use super::http::{self, HttpTransport, Outcome, Protocol, Response, Transport, Unwritten, push_json_string};
-use super::{Destination, IoError, OwnedRecord};
+use super::http::{self, HttpTransport, Outcome, Protocol, Response, Sent, Transport, Unwritten, push_json_string};
+use super::{Destination, IoError};
 
 use crate::format::json_scan::{Malformed, Next, Reader};
 use crate::io::secrets::HeldSecrets;
@@ -298,26 +298,26 @@ impl Protocol for Elastic {
         "/_bulk?filter_path=errors,items.*.status,items.*.error.type,items.*.error.reason,items.*.failure_store"
     }
 
-    /// The placement is the index name.
-    fn item(&self, row: &OwnedRecord) -> Result<PendingDoc, String> {
-        // A bulk request is newline-delimited, so a document holding one would end the line early and every
-        // action/document pair after it in the request would be read against the wrong partner. Refused rather than
-        // escaped: the body is the document Elasticsearch indexes, and nothing may rewrite it. A document that is
-        // merely not JSON needs no check here -- Elasticsearch reports that one per item, which arrives as an
-        // ordinary rejection.
-        if row.value.contains(&b'\n') {
-            return Err(
-                "record contains a newline; Elasticsearch's bulk API is newline-delimited and cannot carry one \
-                        inside a document"
-                    .into(),
-            );
-        }
+    /// The placement is the index name. The document is the record as transform's JSON writer wrote it, which
+    /// escapes every line break, so it is one line of the newline-delimited bulk body.
+    fn item(&self, row: Sent<'_>) -> Result<PendingDoc, String> {
         Ok(PendingDoc {
-            index: row.placement.clone().unwrap_or_else(|| self.default_index.clone()),
+            index: row.placement.unwrap_or(&self.default_index).to_string(),
             // A null id leaves Elasticsearch to generate one.
-            id: row.doc_id.clone(),
-            body: row.value.clone(),
+            id: row.doc_id.map(str::to_string),
+            body: row.payload.to_vec(),
         })
+    }
+
+    fn held(&self, row: Sent<'_>) -> usize {
+        let index = row.placement.unwrap_or(&self.default_index).len();
+        let id = row.doc_id.map_or(0, |id| crate::core::buffer::allocated(id.len()));
+        let body = row.payload.len();
+        2 * std::mem::size_of::<PendingDoc>()
+            + crate::core::buffer::allocated(index)
+            + id
+            + crate::core::buffer::allocated(body)
+            + Self::COPIES * body
     }
 
     fn size(&self, doc: &PendingDoc, _previous: Option<&PendingDoc>) -> usize {
@@ -452,5 +452,22 @@ mod tests {
         );
         assert_eq!(authorization("ApiKey abc".into()), "ApiKey abc");
         assert_eq!(authorization("Basic dXNlcjpwYXNz".into()), "Basic dXNlcjpwYXNz");
+    }
+
+    /// What `held` says a row holds is what its item holds, wherever it is filed.
+    #[test]
+    fn a_row_holds_what_its_item_holds() {
+        let elastic = Elastic::new("logs");
+        for placement in [None, Some("other-index")] {
+            for doc_id in [None, Some("id-1")] {
+                let row = Sent {
+                    payload: br#"{"a":1}"#,
+                    placement,
+                    doc_id,
+                };
+                let measured = http::held_by_item(&elastic, row);
+                assert_eq!(elastic.held(row), measured, "{placement:?} {doc_id:?}");
+            }
+        }
     }
 }

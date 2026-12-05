@@ -449,66 +449,6 @@ fn a_refused_and_a_busy_document_keep_their_positions() {
     assert_eq!(answer.undelivered.map(|u| u.rows), Some(vec![0]), "the first, busy");
 }
 
-/// A bulk request is newline-delimited, so a document holding a newline would end its line early and every
-/// action/document pair after it would be read against the wrong partner -- a whole request misfiled, from one
-/// record. Refused at hand-over, which is where the destination gets to look at it.
-///
-/// Reachable because a row can be delivered without a pipeline: an unmatched destination and the poison DLQ hand over
-/// the record's own bytes, and a multi-line record is ordinary.
-#[test]
-fn a_document_holding_a_newline_is_refused_rather_than_breaking_the_request() {
-    let (t, sent) = scripted(&[Ok(r#"{"errors":false}"#)]);
-    let mut d = HttpDestinationBuilder::new(Elastic::new("logs")).with_senders(vec![t], 1);
-    let rejections = deliver(
-        &mut d,
-        &[
-            OutgoingRecord::new(br#"{"a":1}"#),
-            OutgoingRecord::new(b"line one\nline two"),
-            OutgoingRecord::new(br#"{"a":3}"#),
-        ],
-    )
-    .unwrap();
-    assert_eq!(
-        rejections.len(),
-        1,
-        "refused, not failed: the same bytes would be refused forever"
-    );
-    assert_eq!(rejections[0].doc, 1);
-    assert!(rejections[0].reason.contains("newline"), "{}", rejections[0].reason);
-
-    let body = sent.lock()[0].clone();
-    assert_eq!(
-        body, "{\"create\":{\"_index\":\"logs\"}}\n{\"a\":1}\n{\"create\":{\"_index\":\"logs\"}}\n{\"a\":3}\n",
-        "the refused document is absent and the pairs around it are intact"
-    );
-}
-
-/// A refused document still counts as handed over: `Rejection` reports against its position in the rows handed over.
-#[test]
-fn a_newline_refusal_does_not_shift_a_later_rejection_s_index() {
-    let (t, _sent) = scripted(&[Ok(r#"{"errors":true,"items":[
-        {"create":{"status":201}},
-        {"create":{"status":400,"error":{"type":"mapper_parsing_exception","reason":"bad"}}}
-    ]}"#)]);
-    let mut d = HttpDestinationBuilder::new(Elastic::new("logs")).with_senders(vec![t], 1);
-    let rejections = deliver(
-        &mut d,
-        &[
-            OutgoingRecord::new(br#"{"a":0}"#),
-            OutgoingRecord::new(b"two\nlines"),
-            OutgoingRecord::new(br#"{"a":2}"#),
-        ],
-    )
-    .unwrap();
-
-    let docs: Vec<usize> = rejections.iter().map(|r| r.doc).collect();
-    assert_eq!(
-        docs,
-        vec![1, 2],
-        "the newline, then the third document handed over rather than the second posted"
-    );
-}
-
 /// A row's `__destination.index` picks its index; a row without one goes to the
 /// default.
 #[test]

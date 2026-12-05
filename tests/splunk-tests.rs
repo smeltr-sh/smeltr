@@ -97,18 +97,27 @@ fn destination(t: ScriptedTransport, acknowledgement: Acknowledgement) -> HttpDe
     builder(acknowledgement).with_senders(vec![t], 1)
 }
 
-fn row(value: &[u8]) -> OwnedRecord {
+/// The event transform writes of the record `document` is, for [`config`]'s destination.
+fn row(document: &[u8]) -> OwnedRecord {
+    let payload = config("http://unused", Acknowledgement::Receipt).sent_payload();
+    crate::harness::written(&payload, std::str::from_utf8(document).unwrap())
+}
+
+/// The event transform writes of the text `value`, for [`config`]'s destination writing text.
+fn text(value: &[u8]) -> OwnedRecord {
+    let c = SplunkHecDestinationConfig {
+        payload: Payload::text("_raw"),
+        ..config("http://unused", Acknowledgement::Receipt)
+    };
+    crate::harness::wrapped(&c.sent_payload(), value)
+}
+
+/// `value` as it is, as transform hands it to the raw endpoint.
+fn line(value: &[u8]) -> OwnedRecord {
     OwnedRecord {
         value: value.to_vec(),
         payload: Payload::Record,
         ..OwnedRecord::default()
-    }
-}
-
-fn text(value: &[u8]) -> OwnedRecord {
-    OwnedRecord {
-        payload: Payload::Text { field: "_raw".into() },
-        ..row(value)
     }
 }
 
@@ -236,11 +245,11 @@ fn the_raw_endpoint_sends_lines_under_the_destination_s_fields() {
     let mut d = HttpDestinationBuilder::new(Hec::new(&c)).with_senders(vec![t], 1);
     // A row naming the destination's own index goes as any other; one naming another is refused alone, since the
     // request's index is the destination's.
-    let mut r = row(br#"{"_time":1,"a":1}"#);
+    let mut r = line(br#"{"_time":1,"a":1}"#);
     r.placement = Some("main".to_string());
-    let mut elsewhere = row(b"elsewhere");
+    let mut elsewhere = line(b"elsewhere");
     elsewhere.placement = Some("audit".to_string());
-    let refused = deliver(&mut d, vec![r, elsewhere, row(b"[12:00] ERROR")]).unwrap();
+    let refused = deliver(&mut d, vec![r, elsewhere, line(b"[12:00] ERROR")]).unwrap();
     assert_eq!(refused.len(), 1, "{refused:?}");
     assert!(refused[0].reason.contains("\"audit\""), "{refused:?}");
     assert_eq!(sent.lock()[0].body, "{\"_time\":1,\"a\":1}\n[12:00] ERROR\n");
@@ -298,8 +307,8 @@ fn an_invalid_event_is_refused_alone_and_the_rest_go_again() {
 
     let sent = sent.lock();
     assert_eq!(sent.len(), 2);
-    assert!(sent[1].body.contains(r#"{"n":0}"#) && sent[1].body.contains(r#"{"n":2}"#));
-    assert!(!sent[1].body.contains(r#"{"n":1}"#));
+    assert!(sent[1].body.contains(r#""n":0"#) && sent[1].body.contains(r#""n":2"#));
+    assert!(!sent[1].body.contains(r#""n":1"#));
 }
 
 /// Several bad events in one request cost one round trip each, and each is refused under its own row.
