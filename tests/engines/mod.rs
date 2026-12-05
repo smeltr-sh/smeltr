@@ -807,26 +807,31 @@ const TIMED: Duration = Duration::from_secs(30);
 /// An engine fast enough to deliver them all before its clock stops runs again on its own speed ([`again`]).
 const FIRST_ROWS: u64 = 100_000;
 
-/// The records a finite input holds for a run on `cores`: the speed the engine's last run of the case delivered,
-/// scaled to these cores, times that run's warm-up plus the timed run ([`seeded`]). A run from S3 reads at most
-/// `rows()`, all the bucket holds. With no such run, it holds what [`again`] gives at the speed the last run that
-/// `ran_out` reached, so that a case whose first runs ran out starts its next round on more than `FIRST_ROWS`.
-fn rows_for(timed: &[Timing], ran_out: &[(Case, Engine, usize, f64)], case: Case, engine: Engine, cores: usize) -> u64 {
-    let scaled = |speed: f64, on: usize| speed * cores as f64 / on as f64;
-    let last = timed.iter().rev().find_map(|t| match &t.3 {
-        Ok(r) if same(t.0, case) && t.1 == engine => Some(seeded(scaled(r.rows_per_sec, t.2), r.warm)),
-        _ => None,
+/// The records a finite input holds for a run on `cores`: what [`seeded`] gives at the speed of the engine's last run
+/// of the case, timed or out of input, scaled to these cores, and `FIRST_ROWS` for its first run. A run from S3 reads
+/// at most `rows()`, all the bucket holds.
+fn rows_for(speeds: &[Paced], case: Case, engine: Engine, cores: usize) -> u64 {
+    let last = speeds.iter().rev().find(|s| same(s.0, case) && s.1 == engine).map(|s| {
+        let scaled = |speed: f64| speed * cores as f64 / s.2 as f64;
+        match s.3 {
+            Speed::Timed { rate, warm } => seeded(scaled(rate), warm),
+            Speed::RanOut { reached } => seeded(scaled(reached), MOST_WARM),
+        }
     });
-    let out = || {
-        (ran_out.iter().rev())
-            .find(|r| same(r.0, case) && r.1 == engine)
-            .map(|r| seeded(scaled(r.3, r.2), MOST_WARM))
-    };
-    sized(case, last.or_else(out).unwrap_or(FIRST_ROWS))
+    sized(case, last.unwrap_or(FIRST_ROWS))
 }
 
-/// A case's run of an engine on a given number of cores, and how it ended.
-type Timing<'a> = (Case<'a>, Engine, usize, Result<Timed, String>);
+/// What a run gives the next run of its case and engine to size its input by.
+#[derive(Clone, Copy)]
+enum Speed {
+    /// It was timed at `rate` input records a second, after a warm-up of `warm`.
+    Timed { rate: f64, warm: Duration },
+    /// Its input ran out before its clock stopped, at the fastest speed it `reached`, whose warm-up is not known.
+    RanOut { reached: f64 },
+}
+
+/// A case's run of an engine on a given number of cores, and its [`Speed`].
+type Paced<'a> = (Case<'a>, Engine, usize, Speed);
 
 /// The records an engine reads at `speed` input records a second over a warm-up of `warm` plus one `STEADY` window and
 /// `TIMED`, with `SEEDED_MARGIN` more, so that its finite input lasts until its clock stops.
@@ -866,10 +871,21 @@ fn counted(run: &str, r: Timed) -> Result<Timed, String> {
     }
 }
 
-/// The records a run whose finite input ran out before its clock stopped runs again on: as many as [`seeded`] gives
-/// at the fastest speed it `reached` over the longest warm-up, `MOST_WARM`, when that is more than the `rows` it had.
-fn again(reached: f64, case: Case, rows: u64) -> Option<u64> {
-    Some(sized(case, seeded(reached, MOST_WARM))).filter(|&more| more > rows)
+/// The records `run` runs again on, once, after its finite input of `rows` ran out before its clock stopped on try
+/// `tries`: what [`seeded`] gives at the fastest speed it `reached` over the longest warm-up, `MOST_WARM`. It fails on a
+/// second try, or when that many records are no more than `rows`, as from a full S3 bucket.
+fn again(run: &str, tries: usize, reached: f64, case: Case, rows: u64) -> Result<u64, String> {
+    let more = sized(case, seeded(reached, MOST_WARM));
+    match tries {
+        1 if more > rows => Ok(more),
+        1 => Err(format!(
+            "{run}'s input of {rows} records ran out before its clock stopped, and the speed it reached, \
+             {reached:.0} records/s, would not hold more records; from S3, raise ENGINE_ROWS"
+        )),
+        _ => Err(format!(
+            "{run}'s input of {rows} records ran out again before its clock stopped"
+        )),
+    }
 }
 
 /// How a run ended: timed for `TIMED`, or out of input before its clock stopped, which leaves no speed to report.
@@ -2790,8 +2806,8 @@ fn speed() {
     }
 
     let hosts = results::hosts(&engines);
-    let mut timed: Vec<Timing> = Vec::new();
-    let mut ran_out: Vec<(Case, Engine, usize, f64)> = Vec::new();
+    let mut timed: Vec<(Case, Engine, usize, Result<Timed, String>)> = Vec::new();
+    let mut speeds: Vec<Paced> = Vec::new();
     for round in 0..rounds {
         // Each round starts with another engine and runs the core counts the other way, so a host that slows as it
         // warms costs every engine alike.
@@ -2808,7 +2824,7 @@ fn speed() {
                         continue;
                     }
                     let named = format!("es-{}-{}-{}-{n}c-{round}-{id}", w.name, t.label(), e.label());
-                    let mut rows = rows_for(&timed, &ran_out, (w, t), e, n);
+                    let mut rows = rows_for(&speeds, (w, t), e, n);
                     let mut tries = 0;
                     let result = loop {
                         // Each run has a group of its own, a rerun included: the last run's engine was stopped
@@ -2833,18 +2849,10 @@ fn speed() {
                             Ok(Ran::Timed(timed)) => break counted(&run, timed),
                             Err(why) => break Err(why),
                         };
-                        ran_out.push(((w, t), e, n, reached));
-                        // A run whose input ran out runs again once, on its own speed.
-                        if tries > 1 {
-                            break Err(format!(
-                                "{run}'s input of {rows} records ran out again before its clock stopped"
-                            ));
-                        }
-                        let Some(more) = again(reached, (w, t), rows) else {
-                            break Err(format!(
-                                "{run}'s input of {rows} records ran out before its clock stopped, and the speed it \
-                                 reached, {reached:.0} records/s, would not hold more records; from S3, raise ENGINE_ROWS"
-                            ));
+                        speeds.push(((w, t), e, n, Speed::RanOut { reached }));
+                        let more = match again(&run, tries, reached, (w, t), rows) {
+                            Ok(more) => more,
+                            Err(why) => break Err(why),
                         };
                         println!(
                             "{:<12} {:<6} {:<9} {:>2} threads ran out of {rows} records, again on {more}",
@@ -2881,6 +2889,17 @@ fn speed() {
                             e.label(),
                             n * threads_per_core()
                         ),
+                    }
+                    if let Ok(r) = &result {
+                        speeds.push((
+                            (w, t),
+                            e,
+                            n,
+                            Speed::Timed {
+                                rate: r.rows_per_sec,
+                                warm: r.warm,
+                            },
+                        ));
                     }
                     timed.push(((w, t), e, n, result));
                     results::write(&results::collect(
@@ -3837,39 +3856,42 @@ mod stores {
 mod tests {
     use super::*;
 
-    /// A finite input holds what the engine's last run of its case delivered over that run's warm-up and `TIMED`,
-    /// scaled to its cores. With no such run it holds what the last run that ran out reached gives over `MOST_WARM`,
-    /// and with none of those, `FIRST_ROWS`. One from S3 holds at most `rows()`.
+    /// A finite input holds what the engine's last run of its case gives, scaled to its cores: a timed run's speed
+    /// times its warm-up plus `TIMED`, or the speed one that ran out reached times `MOST_WARM`. Its first run holds
+    /// `FIRST_ROWS`. One from S3 holds at most `rows()`.
     #[test]
-    fn a_finite_input_holds_what_its_engine_reads_over_its_last_warm_up_and_the_timed_run() {
+    fn a_finite_input_holds_what_its_engines_last_run_gives() {
         let (one, other) = ((&WORKLOADS[0], TRANSPORTS[0]), (&WORKLOADS[1], TRANSPORTS[0]));
-        let at = |speed: f64| Timed {
-            rows_per_sec: speed,
+        let at = |rate: f64| Speed::Timed {
+            rate,
             warm: Duration::from_secs(60),
-            ..Default::default()
         };
-        assert_eq!(rows_for(&[], &[], one, Engine::Smeltr, 2), FIRST_ROWS);
-        let out = [(one, Engine::Smeltr, 4, 10_000.0)];
-        assert_eq!(rows_for(&[], &out, one, Engine::Smeltr, 2), seeded(5_000.0, MOST_WARM));
+        assert_eq!(rows_for(&[], one, Engine::Smeltr, 2), FIRST_ROWS);
         let slow = 1_000.0;
-        let timed = vec![
-            (one, Engine::Logstash, 2, Ok(at(slow))),
-            (one, Engine::Smeltr, 2, Err("failed".into())),
-            (other, Engine::Logstash, 2, Ok(at(slow * 10.0))),
+        let speeds = vec![
+            (one, Engine::Logstash, 2, at(slow)),
+            (other, Engine::Logstash, 2, at(slow * 10.0)),
+            (one, Engine::Smeltr, 4, Speed::RanOut { reached: 10_000.0 }),
         ];
-        assert_eq!(rows_for(&timed, &[], one, Engine::Logstash, 4), 237_500);
-        assert_eq!(rows_for(&timed, &[], one, Engine::Smeltr, 4), FIRST_ROWS);
+        assert_eq!(rows_for(&speeds, one, Engine::Logstash, 4), 237_500);
+        assert_eq!(rows_for(&speeds, one, Engine::Smeltr, 2), seeded(5_000.0, MOST_WARM));
+        assert_eq!(rows_for(&speeds, one, Engine::Vector, 2), FIRST_ROWS);
+        // The latest run counts, whether it was timed or ran out.
         let fast = rows() as f64;
         let s3 = *TRANSPORTS.iter().find(|t| t.from == In::S3Sqs).unwrap();
-        let timed = vec![
-            (one, Engine::Smeltr, 2, Ok(at(fast))),
-            ((one.0, s3), Engine::Smeltr, 2, Ok(at(fast))),
-        ];
+        let speeds = [
+            speeds.as_slice(),
+            &[
+                (one, Engine::Smeltr, 2, at(fast)),
+                ((one.0, s3), Engine::Smeltr, 2, at(fast)),
+            ],
+        ]
+        .concat();
         assert_eq!(
-            rows_for(&timed, &out, one, Engine::Smeltr, 2),
+            rows_for(&speeds, one, Engine::Smeltr, 2),
             seeded(fast, Duration::from_secs(60))
         );
-        assert_eq!(rows_for(&timed, &[], (one.0, s3), Engine::Smeltr, 2), rows());
+        assert_eq!(rows_for(&speeds, (one.0, s3), Engine::Smeltr, 2), rows());
     }
 
     /// A timed run swung when one slice is past `SLICE_WITHIN` of the median slice, whether it stalled, climbed or
@@ -3912,15 +3934,25 @@ mod tests {
         assert!(!steady(0.0, 0.0));
     }
 
-    /// A run whose finite input ran out before its clock stopped runs again on what `seeded` gives at the fastest speed
-    /// it reached, unless that is no more than it had, as from a full S3 bucket. A run that timed no records is invalid.
+    /// A run whose finite input ran out before its clock stopped runs again, once, on what `seeded` gives at the
+    /// fastest speed it reached; it fails when that many records are no more than it had, as from a full S3 bucket, or
+    /// when it ran out on its rerun. A run that timed no records is invalid.
     #[test]
-    fn a_run_whose_input_ran_out_runs_again_on_its_own_speed() {
+    fn a_run_whose_input_ran_out_runs_again_once_on_its_own_speed() {
         let one = (&WORKLOADS[0], TRANSPORTS[0]);
         let s3 = (&WORKLOADS[0], *TRANSPORTS.iter().find(|t| t.from == In::S3Sqs).unwrap());
-        assert_eq!(again(10_000.0, one, FIRST_ROWS), Some(1_937_500));
-        assert_eq!(again(10_000.0, one, 1_937_500), None);
-        assert_eq!(again(1e9, s3, rows()), None);
+        assert_eq!(again("r", 1, 10_000.0, one, FIRST_ROWS), Ok(1_937_500));
+        let why = again("r", 1, 10_000.0, one, 1_937_500).unwrap_err();
+        assert!(
+            why.starts_with("r's input of 1937500 records ran out before its clock stopped"),
+            "{why}"
+        );
+        assert!(again("r", 1, 1e9, s3, rows()).is_err());
+        let why = again("r", 2, 10_000.0, one, FIRST_ROWS).unwrap_err();
+        assert_eq!(
+            why,
+            "r's input of 100000 records ran out again before its clock stopped"
+        );
         let timed = Timed {
             documents: 300_000,
             ..Default::default()
