@@ -148,8 +148,8 @@ keeps. More is a duplicate and less is a loss, and either fails the run.
 - **Disk.** A run fails when less than 5 GB of the disk is free, before or while it runs: NiFi keeps its queues on the
   disk and slows as it fills.
 - **The clock** starts when the engine has warmed: it has delivered a tenth of the run's records, has run for at least
-  20 seconds, and has delivered in each of its last three 5-second windows a number of records within 5% of the first
-  window's, and the last within 2% of it. An engine not steady after 120 seconds starts the clock anyway. This lets
+  20 seconds, and has delivered in its last 5-second window a number of records within 5% of the window before. An
+  engine not steady after 120 seconds starts the clock anyway. This lets
   the JVM engines compile their hot paths first. Under Kafka, the clock starts when no more than the records the run
   times are left in the input topic, steady or not, and a run whose engine was not steady by then is repeated with
   enough records to warm for 120 seconds at the speed it timed, and never fewer than twice the records it had. A run
