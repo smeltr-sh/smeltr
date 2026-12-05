@@ -83,11 +83,25 @@
     });
   });
 
-  async function read(id: string) {
+  /** How many turns `shown` holds, so a read while a turn runs asks only for the turns after them. */
+  let held = 0;
+
+  /** Reads the conversation whole, or with `since` only the turns after those `shown` holds and adds them. */
+  async function read(id: string, since = 0) {
     try {
-      const got = await getConversation(id);
-      if (refused(got) || id !== open) return;
-      shown = got.conversation;
+      const got = await getConversation(id, since);
+      // A read for turns `shown` already took, or one that a whole read overtook, adds nothing.
+      if (refused(got) || id !== open || (since > 0 && since !== held)) return;
+      const latest = got.conversation;
+      const before = since ? shown : null;
+      shown = before
+        ? {
+            ...latest,
+            items: [...before.items, ...latest.items],
+            context: latest.context ?? before.context,
+          }
+        : latest;
+      held = latest.turns;
     } catch (e) {
       reported(e);
     }
@@ -96,6 +110,7 @@
   // A conversation's next answer starts from what made its last one.
   $effect(() => {
     shown = null;
+    held = 0;
     model = fallback;
     effort = '';
     if (open)
@@ -109,8 +124,11 @@
     if (!open || !shown?.running) return;
     const id = open;
     const timer = setInterval(() => {
-      void read(id).then(() => {
-        if (!shown?.running) onchanged?.();
+      void read(id, held).then(async () => {
+        if (shown?.running) return;
+        // Once, whole: the context the last turn filled counts from every turn, not only the new ones.
+        await read(id);
+        onchanged?.();
       });
     }, POLL_MS);
     return () => clearInterval(timer);

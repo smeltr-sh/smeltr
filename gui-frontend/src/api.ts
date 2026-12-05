@@ -6038,6 +6038,8 @@ export interface ConversationDto extends ConversationSummaryDto {
   context?: { used: number; window: number };
   /** While a turn runs, the answer its model is writing, so far. */
   writing?: string;
+  /** How many turns the conversation holds. */
+  turns: number;
 }
 
 /** How hard the model works at an answer. Unset, the provider's default. */
@@ -6076,10 +6078,12 @@ export function listConversations(): Promise<
   return accountCall('/api/agent/conversations', { method: 'GET' });
 }
 
+/** The conversation with the items of its turns after the first `since`, and how many turns it holds. */
 export function getConversation(
   id: string,
+  since: number,
 ): Promise<{ conversation: ConversationDto } | AccountRefusal> {
-  return accountCall(conversationPath(id), { method: 'GET' });
+  return accountCall(conversationPath(id, `?since=${since}`), { method: 'GET' });
 }
 
 export function startConversation(

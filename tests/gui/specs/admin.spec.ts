@@ -875,6 +875,41 @@ test('a summary the model writes part way through a turn is shown, and the agent
   }
 });
 
+test('while the agent answers, the page reads only the turns it does not hold yet', async ({
+  admin,
+  api,
+}) => {
+  const model = await FakeModel.start();
+  try {
+    await agentsOn(api, model);
+    model.answer([request('GET', '/api/areas/shared/pipelines')], [say('Done looking.')]);
+    // The first round's turns are kept while the second waits on the model.
+    const release = model.hold(2);
+    const since: number[] = [];
+    admin.on('request', (r) => {
+      const url = new URL(r.url());
+      if (/^\/api\/agent\/conversations\/[^/]+$/.test(url.pathname))
+        since.push(Number(url.searchParams.get('since')));
+    });
+    await admin.reload();
+    await openAgent(admin);
+
+    await admin.getByRole('textbox', { name: 'Message' }).fill('What pipelines do I have?');
+    await admin.getByRole('button', { name: 'Send', exact: true }).click();
+    const call = admin.getByRole('button', { name: /GET \/api\/areas\/shared\/pipelines/ });
+    await expect(call).toContainText('200');
+    await expect.poll(() => since.some((n) => n > 0)).toBe(true);
+
+    release();
+    await expect(admin.getByText('Done looking.')).toBeVisible();
+    // Each turn is shown once, however many reads it took.
+    await expect(call).toHaveCount(1);
+    await expect(admin.getByText('Done looking.')).toHaveCount(1);
+  } finally {
+    await model.stop();
+  }
+});
+
 test('a person asks their agent, sees what it asked the leader, and deletes the conversation', async ({
   admin,
   api,
