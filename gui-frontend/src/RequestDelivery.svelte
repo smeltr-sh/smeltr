@@ -39,13 +39,13 @@
   import BytesInput from './BytesInput.svelte';
   import Field from './Field.svelte';
   import { exactBytes } from './bytes';
-  import { numberOrUnset } from './page';
+  import { wholeNumber } from './page';
 
   let {
     value: d,
     size = 'maxRequestBytes',
     sizeLabel = 'request size',
-    sizeDefault,
+    sizeLimit,
     sizeHelp,
     requests = 'Requests',
     including = 'retries included',
@@ -53,7 +53,8 @@
     value: RequestDelivery;
     size?: SizeKey;
     sizeLabel?: string;
-    sizeDefault: number;
+    /** The size's least, most and default: a `LIMITS` entry. */
+    sizeLimit: { min: number; max: number; default: number };
     sizeHelp: Snippet;
     /** What is in flight, as "Requests" or "Bulk requests". */
     requests?: string;
@@ -71,11 +72,11 @@
     min={LIMITS.inFlight.min}
     max={LIMITS.inFlight.max}
     value={d.inFlight ?? LIMITS.inFlight.default}
-    oninput={(e) => (d.inFlight = numberOrUnset(e.currentTarget))}
+    onchange={(e) => (d.inFlight = wholeNumber(e.currentTarget, LIMITS.inFlight))}
   />
 </Field>
 <Field optional field={size} label={sizeLabel} help={sizeHelp}>
-  <BytesInput value={d[size]} fallback={sizeDefault} onchange={(n) => (d[size] = n)} />
+  <BytesInput value={d[size]} limit={sizeLimit} onchange={(n) => (d[size] = n)} />
 </Field>
 <Field optional field="stallAfterSecs" label="stall after (seconds)">
   {#snippet help()}
@@ -86,7 +87,7 @@
     min={LIMITS.stallAfterSecs.min}
     max={LIMITS.stallAfterSecs.max}
     value={d.stallAfterSecs ?? LIMITS.stallAfterSecs.default}
-    oninput={(e) => (d.stallAfterSecs = numberOrUnset(e.currentTarget))}
+    onchange={(e) => (d.stallAfterSecs = wholeNumber(e.currentTarget, LIMITS.stallAfterSecs))}
   />
 </Field>
 

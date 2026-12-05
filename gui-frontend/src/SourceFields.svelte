@@ -24,7 +24,14 @@
   import SqlSourceFields from './SqlSourceFields.svelte';
   import AvroRead from './AvroRead.svelte';
   import BytesInput from './BytesInput.svelte';
-  import { headerValueRefusal, tlsSet } from './http';
+  import {
+    headerRefusal,
+    headerValueRefusal,
+    httpSignIn,
+    tlsSet,
+    type HttpApiSource,
+    type HttpSignIn,
+  } from './http';
   import { validationContext } from './validation.svelte';
   import {
     currentScope,
@@ -40,7 +47,7 @@
   } from './api';
   import { brokersWarning, SECTION_PROPS } from './kafka';
   import { fromLocalInput, toLocalInput } from './time';
-  import { numberOrUnset } from './page';
+  import { numberOrUnset, wholeNumber } from './page';
   import { exactBytes } from './bytes';
   import {
     DEFAULT_LEVEL,
@@ -197,15 +204,6 @@
     }
   }
 
-  /** How an HTTP API source signs in: with only its headers, or as an OAuth app proven by a secret or a key. */
-  type HttpSignIn = 'none' | 'secret' | 'key';
-  type HttpApiSource = Extract<SourceDto, { type: 'httpApi' }>;
-  const httpSignIn = (s: HttpApiSource): HttpSignIn =>
-    s.privateKey !== undefined
-      ? 'key'
-      : s.clientId !== undefined || s.clientSecret !== undefined
-        ? 'secret'
-        : 'none';
   /** Switching keeps only what both ways take, so the load never sees a secret beside a key. */
   function setHttpSignIn(s: SourceDto, how: HttpSignIn) {
     if (s.type !== 'httpApi') return;
@@ -257,15 +255,6 @@
       (s.encoding ?? 'auto') !== 'auto' ||
       (s.visibilitySecs ?? LIMITS.visibilitySecs.default) !== LIMITS.visibilitySecs.default
     );
-  }
-
-  /** A whole number within `limit`'s bounds, or unset when the input is empty. */
-  function bounded(
-    input: HTMLInputElement,
-    limit: { min: number; max: number },
-  ): number | undefined {
-    const n = numberOrUnset(input);
-    return n === undefined ? undefined : Math.min(limit.max, Math.max(limit.min, Math.round(n)));
   }
 
   /** The consumer group a Kafka source with a blank group id reads as. */
@@ -525,7 +514,8 @@
       type="number"
       min={LIMITS.pollIntervalSecs.min}
       value={source.pollIntervalSecs ?? LIMITS.pollIntervalSecs.default}
-      oninput={(e) => (source.pollIntervalSecs = bounded(e.currentTarget, LIMITS.pollIntervalSecs))}
+      onchange={(e) =>
+        (source.pollIntervalSecs = wholeNumber(e.currentTarget, LIMITS.pollIntervalSecs))}
     />
   </Field>
 {/snippet}
@@ -591,7 +581,8 @@
       credentialName: 'Authorization',
     }}
     {secrets}
-    refusal={(_key, _credential, val) => (val === undefined ? undefined : headerValueRefusal(val))}
+    refusal={(key, _credential, val) =>
+      headerRefusal(key, source) ?? (val === undefined ? undefined : headerValueRefusal(val))}
   >
     {#snippet literalHelp()}
       Sent with every request, by name and value, committed to the config repo.
@@ -1006,8 +997,8 @@
       min="1"
       max="65535"
       value={source.port}
-      oninput={(e) => {
-        const n = bounded(e.currentTarget, { min: 1, max: 65535 });
+      onchange={(e) => {
+        const n = wholeNumber(e.currentTarget, { min: 1, max: 65535 });
         if (n !== undefined) source.port = n;
       }}
     />
@@ -1176,7 +1167,7 @@
       {/snippet}
       <BytesInput
         value={source.maxRequestBytes}
-        fallback={LIMITS.receiverRequestBytes.default}
+        limit={LIMITS.receiverRequestBytes}
         onchange={(n) => (source.maxRequestBytes = n)}
       />
     </Field>
@@ -1246,7 +1237,8 @@
       max={LIMITS.maxConnections.max}
       value={source.maxConnections ?? ''}
       placeholder="as the worker allows"
-      oninput={(e) => (source.maxConnections = bounded(e.currentTarget, LIMITS.maxConnections))}
+      onchange={(e) =>
+        (source.maxConnections = wholeNumber(e.currentTarget, LIMITS.maxConnections))}
     />
   </Field>
   <Field optional field="maxConnectionsPerSender" label="max connections per sender">
@@ -1263,8 +1255,8 @@
       max={source.maxConnections ?? LIMITS.maxConnections.max}
       value={source.maxConnectionsPerSender ?? ''}
       placeholder="no limit"
-      oninput={(e) =>
-        (source.maxConnectionsPerSender = bounded(e.currentTarget, {
+      onchange={(e) =>
+        (source.maxConnectionsPerSender = wholeNumber(e.currentTarget, {
           min: 1,
           max: source.maxConnections ?? LIMITS.maxConnections.max,
         }))}
@@ -1281,8 +1273,8 @@
       min="1"
       value={source.idleTimeoutSecs ?? ''}
       placeholder="none"
-      oninput={(e) =>
-        (source.idleTimeoutSecs = bounded(e.currentTarget, {
+      onchange={(e) =>
+        (source.idleTimeoutSecs = wholeNumber(e.currentTarget, {
           min: 1,
           max: Number.MAX_SAFE_INTEGER,
         }))}
@@ -1400,7 +1392,7 @@
           min={limit.min}
           max={limit.max}
           value={source.visibilitySecs ?? limit.default}
-          oninput={(e) => (source.visibilitySecs = bounded(e.currentTarget, limit))}
+          onchange={(e) => (source.visibilitySecs = wholeNumber(e.currentTarget, limit))}
         />
       </Field>
       {#if source.type === 'azureBlobQueue'}
@@ -1414,9 +1406,9 @@
             min={LIMITS.maxDeliveries.min}
             max={LIMITS.maxDeliveries.max}
             value={source.maxDeliveries ?? LIMITS.maxDeliveries.default}
-            oninput={(e) => {
+            onchange={(e) => {
               if (source.type === 'azureBlobQueue')
-                source.maxDeliveries = bounded(e.currentTarget, LIMITS.maxDeliveries);
+                source.maxDeliveries = wholeNumber(e.currentTarget, LIMITS.maxDeliveries);
             }}
           />
         </Field>
@@ -1437,7 +1429,18 @@
       {#snippet help()}
         How many seconds of each worker's own metrics go into one row.
       {/snippet}
-      <input type="number" min="1" bind:value={source.bucketSeconds} />
+      <input
+        type="number"
+        min="1"
+        value={source.bucketSeconds}
+        onchange={(e) => {
+          if (source.type !== 'metrics') return;
+          // It is required, so an emptied field keeps what it held.
+          const n = wholeNumber(e.currentTarget, { min: 1, max: Number.MAX_SAFE_INTEGER });
+          if (n !== undefined) source.bucketSeconds = n;
+          else e.currentTarget.valueAsNumber = source.bucketSeconds;
+        }}
+      />
     </Field>
   {:else}
     <Field field="minLevel" label="min level">

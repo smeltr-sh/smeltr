@@ -36,3 +36,17 @@ export function numberOrUnset(input: HTMLInputElement): number | undefined {
   const n = input.valueAsNumber;
   return Number.isNaN(n) ? undefined : n;
 }
+
+/** A whole-number input's value, rounded and held to `limit`, or `undefined` when it is empty. The input shows what
+ * is kept. Read it on `change`, once the number is typed: held to a least above 1 at each keystroke, a field could
+ * not be typed into. */
+export function wholeNumber(
+  input: HTMLInputElement,
+  limit: { min: number; max: number },
+): number | undefined {
+  const n = numberOrUnset(input);
+  if (n === undefined) return undefined;
+  const kept = Math.min(limit.max, Math.max(limit.min, Math.round(n)));
+  if (kept !== n) input.valueAsNumber = kept;
+  return kept;
+}

@@ -10,14 +10,14 @@ let field: ReturnType<typeof mount> | undefined;
 let target: HTMLDivElement;
 const held = $state<{ value: ByteCount | undefined }>({ value: undefined });
 
-function show() {
+function show(limit = { min: 2048, max: Number.MAX_SAFE_INTEGER, default: 64 * MIB }) {
   field = mount(BytesInput, {
     target,
     props: {
       get value() {
         return held.value;
       },
-      fallback: 64 * MIB,
+      limit,
       onchange: (n: number | undefined) => (held.value = n),
     },
   });
@@ -67,6 +67,28 @@ describe('a byte field', () => {
     expect(refused).toContain('Empty is the default.');
     type(input, 'auto');
     expect(target.querySelector('.refused')).not.toBeNull();
+  });
+
+  it('keeps a size outside its limit out of the store, saying the limit', () => {
+    const input = show({ min: 64 * 1024, max: 64 * MIB, default: 8 * MIB });
+    type(input, '16 MiB');
+    expect(held.value).toBe(16 * MIB);
+    type(input, '10 KiB');
+    expect(held.value).toBe(16 * MIB);
+    expect(input.getAttribute('aria-invalid')).toBe('true');
+    expect(target.querySelector('.refused')?.textContent).toBe('From 64 KiB to 64 MiB.');
+    type(input, '65 MiB');
+    expect(held.value).toBe(16 * MIB);
+    type(input, '64 MiB');
+    expect(held.value).toBe(64 * MIB);
+    expect(target.querySelector('.refused')).toBeNull();
+  });
+
+  it('says only the least where the limit has no most', () => {
+    const input = show();
+    type(input, '1 KiB');
+    expect(held.value).toBeUndefined();
+    expect(target.querySelector('.refused')?.textContent).toBe('At least 2 KiB.');
   });
 
   it('shows a stated value, and follows the store when it moves', () => {

@@ -3599,8 +3599,11 @@ fn an_s3_list_source_moving_into_what_it_lists_is_refused() {
             "{prefix} -> {to}: {e}"
         );
     }
-    let e = refusal(&s3_list_config(r#","afterCommit":"move","movePrefix":"done/""#));
-    assert!(e.contains("overlaps the whole bucket"), "{e}");
+    // Every key is under an empty prefix, with a `/` or without.
+    for to in ["done/", "done"] {
+        let e = refusal(&s3_list_config(&format!(r#","afterCommit":"move","movePrefix":"{to}""#)));
+        assert!(e.contains("overlaps the whole bucket"), "{to}: {e}");
+    }
     let e = refusal(&s3_list_config(
         r#","prefix":"app/","afterCommit":"move","movePrefix":"done/app/""#,
     ));
@@ -3610,7 +3613,7 @@ fn an_s3_list_source_moving_into_what_it_lists_is_refused() {
 /// A moved key is `movePrefix` + what follows `prefix` in it, so the two agree on a trailing `/`.
 #[test]
 fn an_s3_list_source_moving_across_a_trailing_slash_is_refused() {
-    for (prefix, to) in [("incoming", "processed/"), ("in/", "done"), ("", "done")] {
+    for (prefix, to) in [("incoming", "processed/"), ("in/", "done")] {
         let e = refusal(&s3_list_config(&format!(
             r#","prefix":"{prefix}","afterCommit":"move","movePrefix":"{to}""#
         )));

@@ -579,16 +579,11 @@ pub(super) fn check_listing(listing: &ListingDto, what: &str, errors: &mut ItemE
             ));
         }
         // A moved key is `movePrefix` + what follows `prefix` in it, so a `/` on one and not the other doubles or
-        // drops the `/` between them.
-        (AfterCommitDto::Move, Some(to)) if (prefix.is_empty() || prefix.ends_with('/')) != to.ends_with('/') => {
-            let listed = if prefix.is_empty() {
-                "the whole bucket".to_string()
-            } else {
-                format!("the prefix {prefix:?}")
-            };
+        // drops the `/` between them. Every key is under an empty prefix, which the overlap below refuses.
+        (AfterCommitDto::Move, Some(to)) if !prefix.is_empty() && prefix.ends_with('/') != to.ends_with('/') => {
             errors.at("movePrefix").push(format!(
-                "{what} lists {listed} and moves what it reads under {to:?}, so a moved key gains or loses a \"/\". \
-                 End both in \"/\" or neither; an empty prefix ends in \"/\""
+                "{what} lists the prefix {prefix:?} and moves what it reads under {to:?}, so a moved key gains or \
+                 loses a \"/\". End both in \"/\" or neither"
             ));
         }
         // `Path::parse` takes `done//` by dropping both `/`s, yet refuses the key `done//x`, so a stem it rewrites

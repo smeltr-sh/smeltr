@@ -38,7 +38,7 @@
   import Field from './Field.svelte';
   import CompressionLevel from './CompressionLevel.svelte';
   import { exactBytes } from './bytes';
-  import { numberOrUnset } from './page';
+  import { wholeNumber } from './page';
   import { COMPRESSIONS } from './api';
 
   let {
@@ -83,7 +83,7 @@
       min={LIMITS.inFlight.min}
       max={LIMITS.inFlight.max}
       value={d.inFlight ?? LIMITS.inFlight.default}
-      oninput={(e) => (d.inFlight = numberOrUnset(e.currentTarget))}
+      onchange={(e) => (d.inFlight = wholeNumber(e.currentTarget, LIMITS.inFlight))}
     />
   </Field>
   <Field optional field="maxObjectBytes" label="largest file">
@@ -92,7 +92,7 @@
     {/snippet}
     <BytesInput
       value={d.maxObjectBytes}
-      fallback={LIMITS.maxObjectBytes.default}
+      limit={LIMITS.maxObjectBytes}
       onchange={(n) => (d.maxObjectBytes = n)}
     />
   </Field>
@@ -105,7 +105,7 @@
       min={LIMITS.stallAfterSecs.min}
       max={LIMITS.stallAfterSecs.max}
       value={d.stallAfterSecs ?? LIMITS.stallAfterSecs.default}
-      oninput={(e) => (d.stallAfterSecs = numberOrUnset(e.currentTarget))}
+      onchange={(e) => (d.stallAfterSecs = wholeNumber(e.currentTarget, LIMITS.stallAfterSecs))}
     />
   </Field>
   <Field optional field="fileIntervalSecs" label="file interval (seconds)">
@@ -120,7 +120,7 @@
       min={LIMITS.fileIntervalSecs.min}
       max={LIMITS.fileIntervalSecs.max}
       value={d.fileIntervalSecs ?? LIMITS.fileIntervalSecs.default}
-      oninput={(e) => (d.fileIntervalSecs = numberOrUnset(e.currentTarget))}
+      onchange={(e) => (d.fileIntervalSecs = wholeNumber(e.currentTarget, LIMITS.fileIntervalSecs))}
     />
   </Field>
 </Advanced>

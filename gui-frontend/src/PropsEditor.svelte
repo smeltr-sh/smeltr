@@ -24,11 +24,9 @@
 </script>
 
 <script lang="ts" generics="K extends string">
-  import Field from './Field.svelte';
-  import CrossButton from './CrossButton.svelte';
+  import KeyedRows, { shadowed } from './KeyedRows.svelte';
   import { untrack, type Snippet } from 'svelte';
   import SecretRefInput from './SecretRefInput.svelte';
-  import { editable } from './access';
   import type { SecretDto, SecretRef } from './api';
 
   // `value` is a plain prop: this mutates the `$state` element it is handed
@@ -57,136 +55,103 @@
     refusal: (key: string, credential: boolean, val: string | undefined) => string | undefined;
   } = $props();
 
-  const readOnly = !editable();
-
-  // Rows are the editing state and the maps are rebuilt from them: a key
-  // mid-edit is briefly blank or duplicated, and must not lose its row.
   type Row = { key: string; val: string };
-  const toRows = (m: Record<string, string> | undefined): Row[] =>
-    Object.entries(m ?? {})
-      .filter(([key]) => !hidden(key))
-      .map(([key, val]) => ({ key, val }));
-
   /** A credential row's value is a reference, not text: `undefined` while
    * it is still being named. */
   type CredentialRow = { key: string; ref: SecretRef | undefined };
-  const toCredentialRows = (m: Record<string, SecretRef> | undefined): CredentialRow[] =>
-    Object.entries(m ?? {})
-      .filter(([key]) => !hidden(key))
-      .map(([key, ref]) => ({ key, ref }));
 
-  let literal = $state(untrack(() => toRows(value[literalKey])));
-  let credentials = $state(untrack(() => toCredentialRows(value.credentials)));
+  const shown = <T,>(m: Record<string, T> | undefined) =>
+    Object.entries(m ?? {}).filter(([key]) => !hidden(key));
+  let literal: Row[] = $state(
+    untrack(() => shown(value[literalKey]).map(([key, val]) => ({ key, val }))),
+  );
+  let credentials: CredentialRow[] = $state(
+    untrack(() => shown(value.credentials).map(([key, ref]) => ({ key, ref }))),
+  );
 
   /** The entries these tables neither show nor own. Read from `value` each
    * time, so the owner's latest answer survives an edit here. */
   const kept = <T,>(m: Record<string, T> | undefined): Record<string, T> =>
     Object.fromEntries(Object.entries(m ?? {}).filter(([key]) => hidden(key)));
 
+  /** `m` with each row of `rows` that names a key and a value, the first of a name given twice. */
+  function write<T>(
+    m: Record<string, T>,
+    rows: { key: string }[],
+    val: (i: number) => T | undefined,
+  ) {
+    rows.forEach((r, i) => {
+      const v = val(i);
+      if (r.key.trim() !== '' && v !== undefined && !hidden(r.key) && !shadowed(rows, i))
+        m[r.key.trim()] = v;
+    });
+    return m;
+  }
+
   function sync() {
-    const p: Record<string, string> = kept(value[literalKey]);
-    for (const r of literal) if (r.key.trim() !== '' && !hidden(r.key)) p[r.key.trim()] = r.val;
-    const c: Record<string, SecretRef> = kept(value.credentials);
-    for (const r of credentials) {
-      if (r.key.trim() !== '' && r.ref !== undefined && !hidden(r.key)) c[r.key.trim()] = r.ref;
-    }
+    const p = write(kept(value[literalKey]), literal, (i) => literal[i].val);
+    const c = write(kept(value.credentials), credentials, (i) => credentials[i].ref);
     // An empty map is omitted, as the DTO serializes it.
     if (Object.keys(p).length > 0) value[literalKey] = p as (typeof value)[K];
     else delete value[literalKey];
     if (Object.keys(c).length > 0) value.credentials = c;
     else delete value.credentials;
   }
+
+  /** Why `rows[i]` cannot be saved: a name an earlier row gives, or what the caller refuses. */
+  const refused = (rows: { key: string }[], i: number, credential: boolean, val?: string) =>
+    shadowed(rows, i)
+      ? `Another ${labels.noun} above has this name, so this one is not saved.`
+      : refusal(rows[i].key, credential, val);
 </script>
 
-{#snippet name(key: string, placeholder: string, set: (v: string) => void)}
-  <input
-    type="text"
-    {placeholder}
-    value={key}
-    oninput={(e) => {
-      set(e.currentTarget.value);
-      sync();
-    }}
-    aria-label="{labels.noun} name"
-  />
-{/snippet}
-
-{#snippet remove(drop: () => void)}
-  {#if !readOnly}<CrossButton
-      removes
-      label="remove"
-      onclick={() => {
-        drop();
-        sync();
-      }}
-    />{/if}
-{/snippet}
-
-{#snippet refused(reason: string | undefined)}
-  {#if reason}
-    <div class="refused">{reason}</div>
-  {/if}
-{/snippet}
-
-{#snippet literalTable()}
-  <div class="rows">
-    {#each literal as row, i (i)}
-      <div class="row">
-        {@render name(row.key, labels.literalName, (v) => (row.key = v))}
-        <input
-          type="text"
-          placeholder={labels.literalValue}
-          bind:value={row.val}
-          oninput={sync}
-          aria-label="{labels.noun} value"
-        />
-        {@render remove(() => literal.splice(i, 1))}
-      </div>
-      {@render refused(refusal(row.key, false, row.val))}
-    {/each}
-  </div>
-{/snippet}
-
-{#snippet credentialTable()}
-  <div class="rows">
-    {#each credentials as row, i (i)}
-      <div class="row">
-        {@render name(row.key, labels.credentialName, (v) => (row.key = v))}
-        <SecretRefInput
-          value={row.ref}
-          {secrets}
-          onchange={(v) => {
-            row.ref = v;
-            sync();
-          }}
-        />
-        {@render remove(() => credentials.splice(i, 1))}
-      </div>
-      {@render refused(refusal(row.key, true, undefined))}
-    {/each}
-  </div>
-{/snippet}
-
 <div class="props">
-  <Field optional field={literalKey} label={labels.literal} group help={literalHelp}>
-    {@render literalTable()}
-    {#if !readOnly}
-      <button type="button" class="add-small" onclick={() => literal.push({ key: '', val: '' })}
-        >+ {labels.noun}</button
-      >
-    {/if}
-  </Field>
+  <KeyedRows
+    rows={literal}
+    field={literalKey}
+    label={labels.literal}
+    keyLabel="{labels.noun} name"
+    keyPlaceholder={labels.literalName}
+    add="+ {labels.noun}"
+    blank={() => ({ key: '', val: '' })}
+    help={literalHelp}
+    refusal={(i) => refused(literal, i, false, literal[i].val)}
+    onchange={sync}
+  >
+    {#snippet cells(row)}
+      <input
+        type="text"
+        placeholder={labels.literalValue}
+        bind:value={row.val}
+        oninput={sync}
+        aria-label="{labels.noun} value"
+      />
+    {/snippet}
+  </KeyedRows>
 
-  <Field optional field="credentials" label={labels.credentials} group help={credentialsHelp}>
-    {@render credentialTable()}
-    {#if !readOnly}
-      <button
-        type="button"
-        class="add-small"
-        onclick={() => credentials.push({ key: '', ref: undefined })}>+ credential</button
-      >
-    {/if}
-  </Field>
+  <KeyedRows
+    rows={credentials}
+    field="credentials"
+    label={labels.credentials}
+    keyLabel="{labels.noun} name"
+    keyPlaceholder={labels.credentialName}
+    add="+ credential"
+    blank={() => ({ key: '', ref: undefined })}
+    help={credentialsHelp}
+    refusal={(i) => refused(credentials, i, true)}
+    onchange={sync}
+  >
+    {#snippet cells(row)}
+      <SecretRefInput
+        value={row.ref}
+        {secrets}
+        onchange={(v) => {
+          row.ref = v;
+          sync();
+        }}
+      />
+    {/snippet}
+  </KeyedRows>
 </div>
 
 <style>
@@ -194,42 +159,5 @@
     display: flex;
     flex-direction: column;
     gap: 0.9rem;
-  }
-
-  /* What the save would refuse, said in the row that caused it. */
-  .refused {
-    color: var(--error);
-    font-size: var(--text-note);
-    line-height: 1.4;
-    max-width: 34rem;
-  }
-
-  .rows {
-    display: flex;
-    flex-direction: column;
-    gap: 0.3rem;
-    max-width: 100%;
-    overflow-x: auto;
-  }
-
-  .row {
-    display: flex;
-    gap: 0.35rem;
-    align-items: center;
-    width: max-content;
-  }
-
-  .row input {
-    flex: none;
-    font-family: var(--mono);
-  }
-
-  /* Dashed to read as adding rather than acting on what is already there. */
-  .add-small {
-    align-self: flex-start;
-    background: none;
-    border: 1px dashed var(--dim);
-    padding: 0.2rem 0.55rem;
-    font-size: var(--text-note);
   }
 </style>

@@ -293,7 +293,7 @@
   import Nested from './Nested.svelte';
   import UrlField from './UrlField.svelte';
   import SecretRefInput from './SecretRefInput.svelte';
-  import { numberOrUnset } from './page';
+  import { wholeNumber } from './page';
   import type { SecretDto, SecretRef } from './api';
 
   let {
@@ -320,7 +320,7 @@
 
   /** Absent is the default port, so choosing it writes nothing. */
   function setPort(input: HTMLInputElement) {
-    const port = numberOrUnset(input);
+    const port = wholeNumber(input, { min: 1, max: 65535 });
     setField(store, value, 'port', port === SFTP_PORT ? undefined : port);
   }
 </script>
@@ -351,7 +351,7 @@
           min="1"
           max="65535"
           value={(fields(value).port as number | undefined) ?? SFTP_PORT}
-          oninput={(e) => setPort(e.currentTarget)}
+          onchange={(e) => setPort(e.currentTarget)}
         />
       </Field>
     </div>

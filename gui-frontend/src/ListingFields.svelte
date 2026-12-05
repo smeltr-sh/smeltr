@@ -16,6 +16,11 @@
     return (d.afterCommit ?? 'keep') === 'keep';
   }
 
+  /** `move` only beside a prefix: every key is under an empty one, so a moved key would be listed again. */
+  export function canMove(d: ListingSettings): boolean {
+    return (d.prefix ?? '') !== '';
+  }
+
   /** Absent is `everything`, so choosing it writes nothing. */
   export function setStart(d: ListingSettings, start: ListStart) {
     if (start === 'everything') delete d.start;
@@ -42,7 +47,7 @@
 <script lang="ts">
   import Field from './Field.svelte';
   import Nested from './Nested.svelte';
-  import { numberOrUnset } from './page';
+  import { wholeNumber } from './page';
 
   let {
     value,
@@ -89,7 +94,7 @@
     >
       <option value="keep">keep</option>
       <option value="delete">delete</option>
-      <option value="move">move</option>
+      <option value="move" disabled={!canMove(value)}>move</option>
     </select>
   </Field>
   {#if value.afterCommit === 'move'}
@@ -132,7 +137,8 @@
       type="number"
       min={LIMITS.pollIntervalSecs.min}
       value={value.pollIntervalSecs ?? LIMITS.pollIntervalSecs.default}
-      oninput={(e) => (value.pollIntervalSecs = numberOrUnset(e.currentTarget))}
+      onchange={(e) =>
+        (value.pollIntervalSecs = wholeNumber(e.currentTarget, LIMITS.pollIntervalSecs))}
     />
   </Field>
 {/if}

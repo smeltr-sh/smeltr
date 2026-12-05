@@ -49,3 +49,75 @@ it('locks acks at all while a Kafka destination is idempotent, and frees it afte
   expect(acks().disabled).toBe(false);
   expect(acks().value).toBe('all');
 });
+
+/** Mounts the form on `destination` and picks `format` in its format select. */
+function pickFormat(destination: DestinationDto, format: string) {
+  const target = document.body.appendChild(document.createElement('div'));
+  shown = mount(DestinationFields, {
+    target,
+    props: { destination, secrets: [], kafka: NO_KAFKA_FACTS },
+  });
+  flushSync();
+  const select = [...target.querySelectorAll('select')].find((s) =>
+    [...s.options].some((o) => o.value === format),
+  )!;
+  select.value = format;
+  select.dispatchEvent(new Event('change', { bubbles: true }));
+  flushSync();
+}
+
+it('keeps a Kafka destination’s lz4 and its level when it writes Avro', () => {
+  const destination = $state<DestinationDto>({
+    id: 'out',
+    type: 'kafka',
+    brokers: 'k:9092',
+    defaultTopic: 't',
+    compression: 'lz4',
+    compressionLevel: 9,
+  });
+  pickFormat(destination, 'avro');
+  expect(destination).toMatchObject({ format: 'avro', compression: 'lz4', compressionLevel: 9 });
+});
+
+it('drops an object destination’s lz4 and its level when it writes Avro, which has no lz4', () => {
+  const destination = $state<DestinationDto>({
+    id: 'out',
+    type: 's3',
+    bucket: 'b',
+    compression: 'lz4',
+    compressionLevel: 9,
+  });
+  pickFormat(destination, 'avro');
+  expect(destination).toMatchObject({ format: 'avro' });
+  expect(destination).not.toHaveProperty('compression');
+  expect(destination).not.toHaveProperty('compressionLevel');
+});
+
+it('holds an SFTP destination’s stall to the least a sign-in takes, once the number is typed', () => {
+  const destination = $state<DestinationDto>({
+    id: 'f',
+    type: 'sftp',
+    host: 'sftp.example.com',
+    username: 'smeltr',
+    password: 'SFTP_PASSWORD',
+    hostKey: 'ssh-ed25519 AAAA',
+    // Set, so Advanced starts open.
+    stallAfterSecs: 60,
+  });
+  const target = document.body.appendChild(document.createElement('div'));
+  shown = mount(DestinationFields, {
+    target,
+    props: { destination, secrets: [], kafka: NO_KAFKA_FACTS },
+  });
+  flushSync();
+  const stall = target.querySelector<HTMLInputElement>('input[type="number"][min="15"]')!;
+  stall.value = '2';
+  stall.dispatchEvent(new Event('change', { bubbles: true }));
+  flushSync();
+  expect(destination).toMatchObject({ stallAfterSecs: 15 });
+  expect(stall.value).toBe('15');
+  stall.value = '90.4';
+  stall.dispatchEvent(new Event('change', { bubbles: true }));
+  flushSync();
+  expect(destination).toMatchObject({ stallAfterSecs: 90 });
+});

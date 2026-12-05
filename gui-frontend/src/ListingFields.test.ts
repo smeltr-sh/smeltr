@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import type { ListingSettings } from './api';
-import { canStartNew, listingModified, setAfterCommit, setStart } from './ListingFields.svelte';
+import {
+  canMove,
+  canStartNew,
+  listingModified,
+  setAfterCommit,
+  setStart,
+} from './ListingFields.svelte';
 
 describe('what a listing source does after commit', () => {
   it('writes nothing for keep, the default', () => {
@@ -22,6 +28,12 @@ describe('what a listing source does after commit', () => {
     setAfterCommit(d, 'move');
     expect(d).toEqual({ afterCommit: 'move' });
     expect(canStartNew(d)).toBe(false);
+  });
+
+  it('moves only beside a prefix, since every key is under an empty one', () => {
+    expect(canMove({})).toBe(false);
+    expect(canMove({ prefix: '' })).toBe(false);
+    expect(canMove({ prefix: 'incoming/' })).toBe(true);
   });
 
   it('writes nothing for a start at everything, the default', () => {

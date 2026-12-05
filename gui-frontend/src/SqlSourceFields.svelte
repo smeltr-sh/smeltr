@@ -40,7 +40,7 @@
     highlightSql,
     uniqueInResult,
     MODES,
-    positionFor,
+    setPosition,
     roleOf,
     suggestMode,
     switchMode,
@@ -508,7 +508,7 @@
                 >
                   <select
                     value={mode.position[0] ?? ''}
-                    onchange={(e) => (mode.position = positionFor(shown, e.currentTarget.value))}
+                    onchange={(e) => setPosition(mode, shown, e.currentTarget.value)}
                   >
                     {#if mode.position[0] === undefined}<option value="">choose a column</option
                       >{/if}
