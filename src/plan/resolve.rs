@@ -319,26 +319,30 @@ impl SymbolTable {
 
     /// Every slot an open local hides, which its block's end puts back.
     pub(crate) fn hidden_slots(&self) -> Vec<SlotId> {
-        let mut out = Vec::new();
-        for scope in &self.open {
-            match &scope.saved {
-                Some(Node::Leaf(s)) => out.push(*s),
-                Some(Node::Object(o)) => out.extend(o.slots()),
-                None => {}
-            }
-        }
-        out
+        self.hidden(0..self.open.len())
     }
 
-    /// The slots of the record's fields an open local hides, less smeltr's own `__` fields. A local that hides a
+    /// Forgets the record's fields the open locals hide, so the blocks' ends put none back.
+    pub(crate) fn forget_hidden_fields(&mut self) {
+        for i in self.field_hiders().collect::<Vec<_>>() {
+            self.open[i].saved = None;
+        }
+    }
+
+    /// The open locals that hide a field of the record other than smeltr's own `__` fields. A local that hides a
     /// local outside it hides no field.
-    pub(crate) fn hidden_field_slots(&self) -> Vec<SlotId> {
+    pub(crate) fn field_hiders(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.open.len()).filter(|&i| {
+            let name = &self.open[i].name;
+            !name.starts_with("__") && !self.open[..i].iter().any(|outer| outer.name == *name)
+        })
+    }
+
+    /// The slots the open locals at `scopes` hide.
+    pub(crate) fn hidden(&self, scopes: impl Iterator<Item = usize>) -> Vec<SlotId> {
         let mut out = Vec::new();
-        for (i, scope) in self.open.iter().enumerate() {
-            if scope.name.starts_with("__") || self.open[..i].iter().any(|outer| outer.name == scope.name) {
-                continue;
-            }
-            match &scope.saved {
+        for i in scopes {
+            match &self.open[i].saved {
                 Some(Node::Leaf(s)) => out.push(*s),
                 Some(Node::Object(o)) => out.extend(o.slots()),
                 None => {}

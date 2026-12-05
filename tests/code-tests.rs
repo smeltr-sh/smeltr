@@ -6744,16 +6744,19 @@ fn a_field_a_let_hides_survives_an_unroll() {
     assert_eq!(cols(&rows, &["a", "y"]), rows![[1, 7], [2, 7]]);
 }
 
-/// An unroll that keeps no parent field releases a field a `let` hides as it releases the rest: the block's end puts
-/// the name back, empty.
+/// An unroll that keeps no parent field releases a field a `let` hides as it releases the rest: the block's end does
+/// not put the name back, so a later step may bind it at another type and cannot read the field.
 #[test]
 fn an_unroll_releases_a_field_a_let_hides() {
-    let plan = ok(vec![
-        code(0, "y = 7; z = 8; a = [1, 2];"),
-        code(1, "let y = 0; unroll(a, false);"),
-    ]);
+    let made = code(0, "y = 7; z = 8; a = [1, 2];");
+    let unroll = code(1, "let y = 0; unroll(a, false);");
+    let plan = ok(vec![made.clone(), unroll.clone()]);
     let rows = run(&plan, &["{}"]);
     assert_eq!(cols(&rows, &["a", "y", "z"]), rows![[1, null, null], [2, null, null]]);
+    let plan = ok(vec![made.clone(), unroll.clone(), code(2, r#"y = "s";"#)]);
+    assert_eq!(cols(&run(&plan, &["{}"]), &["y"]), rows![["s"], ["s"]]);
+    let e = err(vec![made, unroll, code(2, "r = y;")]);
+    assert!(e.contains("not a field"), "{e}");
 }
 
 /// An unroll that keeps no parent field takes each one out of the record, the object over the unrolled field too: a
