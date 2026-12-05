@@ -106,7 +106,7 @@
   void fieldCatalogs(holdsSomewhere('editor')).then((c) => ({ secrets, kafka } = c));
 
   const measured = new Polled(getMapMeasurements, {
-    // As the map does: once per bucket the leader reports in.
+    // As the map does: once per bucket the leader reports (`bucketMillis`).
     every: (): number => measured.value?.bucketMillis ?? 10_000,
   });
   /** Each source's current readings, by id, for the worker holding a listing source: this scope's group's, or under

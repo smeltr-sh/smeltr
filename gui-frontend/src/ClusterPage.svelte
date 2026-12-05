@@ -103,7 +103,7 @@
     workers: Workers;
     workerGroups: WorkerGroupDto[] | null;
   };
-  // The status page begins live. Pausing stops every poll below; what one reads starting it again still reads once.
+  // The status page begins live. Pausing stops every poll below, but a change to what a poll reads still makes it read once.
   let autoRefresh = $state(true);
   const POLL_MS = 2000;
   const live = { every: POLL_MS, repeat: () => autoRefresh, apply: () => (now = Date.now()) };

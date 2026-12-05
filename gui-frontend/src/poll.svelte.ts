@@ -4,7 +4,7 @@ import { untrack } from 'svelte';
 
 /** How often a `Polled` reads, and what else takes its answers. */
 export type Polling<T> = {
-  /** Milliseconds from an answer or a failure to the next read, taken when that read is scheduled. */
+  /** Milliseconds from an answer or a failure to the next read; a function is called when that read is scheduled. */
   every: number | (() => number);
   /** Whether to read again, asked after each answer or failure; false reads once. */
   repeat?: () => boolean;

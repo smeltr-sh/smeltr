@@ -27,7 +27,7 @@ function polled(read: () => Promise<number>, polling: Polling<number>) {
   return { p, stop };
 }
 
-/** Lets settled reads land and the effects they set run. */
+/** Lets settled reads finish and the effects they set run. */
 async function settle(ms = 0) {
   await vi.advanceTimersByTimeAsync(ms);
   flushSync();

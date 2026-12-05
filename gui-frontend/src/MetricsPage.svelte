@@ -158,7 +158,7 @@
   }
   const chart = new Polled(
     () => {
-      // Asked again once the split's names are read: a series is named as it is read.
+      // The loop reads the split's names first, so a change in them (known to the page only once read) asks again.
       for (const v of metric?.labels[view.by] ?? []) valueName(view.by, v);
       return read(view);
     },
