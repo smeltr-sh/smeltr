@@ -318,8 +318,12 @@ fn our_files(
                 first_row_id: entry.first_row_id,
                 partition,
             };
-            if files.insert(entry.file_path, file).is_some() {
-                return Err(format!("a file is live twice in snapshot {}", snapshot.snapshot_id()));
+            if let Some(twice) = files.insert(entry.file_path, file) {
+                return Err(format!(
+                    "{} is live twice in snapshot {}",
+                    twice.path,
+                    snapshot.snapshot_id()
+                ));
             }
         }
     }
