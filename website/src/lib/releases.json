@@ -237,10 +237,6 @@
           {
             "text": "A Kafka destination keeps more of its batches in flight. On our Suricata pipeline from Kafka to Kafka, with smeltr given 16 hardware threads, it delivers 34% more records a second than before.",
             "prs": [1157]
-          },
-          {
-            "text": "Pages that refresh themselves ask the leader again only once it has answered, and stop asking while the browser tab is hidden. Status now sends 5 requests every 2 seconds, and asks for its charts' data once per new point: every 10 seconds over the last hour, every 6 hours over 30 days. Before, it sent 15 requests every 2 seconds, whether or not the last ones had been answered.",
-            "prs": [1269]
           }
         ]
       }
@@ -276,10 +272,6 @@
           {
             "text": "In Admin › System › Leader certificate, Cut over now, Abandon rotation, Abandon switch and a new Cut over by time act only on the rotation the page shows. Before, they acted on whichever rotation was open. Pressing Cut over now on a page that still showed a replaced rotation could put in force an authority no worker held yet. Every worker then had to be enrolled again.",
             "prs": [1216]
-          },
-          {
-            "text": "After you restart, shut down or revoke a worker in Admin › Workers, the table stays on screen while the worker carries it out. Before, the table was replaced by Loading… every 2 seconds for up to 40 seconds. A value typed in \"Forget one after it has been silent for (minutes)\" is now kept. Before, it was reset to the saved one.",
-            "prs": [1269]
           }
         ]
       },
