@@ -1348,7 +1348,7 @@ impl Protocol for RemoteWrite {
                     && response.status != 202
                     && !WRITTEN.iter().any(|h| response.header(h).is_some()) =>
             {
-                Err(IoError::transient(format!(
+                Err(IoError::rejected(format!(
                     "the store took a remote_write 2.0 request without saying what it wrote, as a store of only 1.0 \
                      does; set this destination's version to 1.0: {}",
                     response.describe()
@@ -1388,18 +1388,11 @@ impl Protocol for RemoteWrite {
                 split: Some(response.describe()),
                 ..Outcome::default()
             }),
-            415 if self.version == RemoteWriteVersion::V2 => Err(IoError::transient(format!(
+            415 if self.version == RemoteWriteVersion::V2 => Err(IoError::rejected(format!(
                 "the store does not take remote_write 2.0; set this destination's version to 1.0: {}",
                 response.describe()
             ))),
-            401 | 403 => Err(IoError::transient(format!(
-                "the store refused this destination's credentials: {}",
-                response.describe()
-            ))),
-            _ => Err(IoError::transient(format!(
-                "the store answered {}",
-                response.describe()
-            ))),
+            _ => Err(response.failure("the store")),
         }
     }
 }
@@ -2402,8 +2395,12 @@ mod tests {
         for status in [400, 409, 413, 422] {
             assert!(read(status).unwrap().split.is_some(), "{status}");
         }
-        for status in [401, 403, 404] {
-            assert!(read(status).is_err(), "{status}");
+        // Each holds until someone changes the credential or the destination, so the request is refused.
+        for status in [401, 403, 404, 415] {
+            assert!(read(status).unwrap_err().is_rejection(), "{status}");
+        }
+        for status in [0, 301, 600] {
+            assert!(!read(status).unwrap_err().is_rejection(), "{status}");
         }
     }
 
@@ -2583,15 +2580,19 @@ mod tests {
     }
 
     #[test]
-    fn a_2_0_answer_other_than_202_that_says_nothing_written_stalls_the_destination_naming_1_0() {
+    fn a_2_0_answer_other_than_202_that_says_nothing_written_refuses_the_request_naming_1_0() {
         let answer = |headers: &[(&str, &str)]| Response {
             status: 204,
             headers: (headers.iter()).map(|(n, v)| (n.to_string(), v.to_string())).collect(),
             body: Vec::new(),
         };
         let v2 = protocol_of(RemoteWriteVersion::V2);
-        let why = v2.read(&answer(&[]), &samples(1)).err().unwrap().to_string();
-        assert!(why.contains("set this destination's version to 1.0"), "{why}");
+        let why = v2.read(&answer(&[]), &samples(1)).err().unwrap();
+        assert!(why.is_rejection(), "{why}");
+        assert!(
+            why.to_string().contains("set this destination's version to 1.0"),
+            "{why}"
+        );
         for header in WRITTEN {
             assert!(
                 v2.read(&answer(&[(header, "0")]), &samples(1)).unwrap().is_clean(),
@@ -2652,7 +2653,7 @@ mod tests {
     }
 
     #[test]
-    fn a_store_refusing_2_0_stalls_the_destination_naming_1_0() {
+    fn a_store_refusing_2_0_refuses_the_request_naming_1_0() {
         let response = Response {
             status: 415,
             headers: Vec::new(),
@@ -2661,9 +2662,12 @@ mod tests {
         let why = protocol_of(RemoteWriteVersion::V2)
             .read(&response, &samples(1))
             .err()
-            .unwrap()
-            .to_string();
-        assert!(why.contains("set this destination's version to 1.0"), "{why}");
+            .unwrap();
+        assert!(why.is_rejection(), "{why}");
+        assert!(
+            why.to_string().contains("set this destination's version to 1.0"),
+            "{why}"
+        );
         let why = protocol().read(&response, &samples(1)).err().unwrap().to_string();
         assert!(!why.contains("2.0"), "{why}");
     }

@@ -745,6 +745,17 @@ impl IoError {
         }
     }
 
+    /// What a service's answer of `status` means, when nothing else in the answer says: a 4xx is a rejection, since the
+    /// service answers alike until someone changes what the request is sent with; any other status, and a 408 or 429,
+    /// which say to wait, is transient.
+    pub(crate) fn of_status(status: u16, message: String) -> IoError {
+        match status {
+            408 | 429 => IoError::transient(message),
+            400..=499 => IoError::rejected(message),
+            _ => IoError::transient(message),
+        }
+    }
+
     pub fn is_rejection(&self) -> bool {
         self.kind == IoErrorKind::Rejected
     }
