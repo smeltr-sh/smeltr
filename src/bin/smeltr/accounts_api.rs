@@ -109,7 +109,7 @@ pub fn account_error(e: AccountError) -> Response {
     refuse(status, &e.to_string())
 }
 
-fn unavailable(e: StoreError) -> Response {
+pub(crate) fn unavailable(e: StoreError) -> Response {
     store_unavailable_because("an account operation could not be completed", &e)
 }
 
@@ -236,13 +236,14 @@ async fn create_user(auth: &Auth, actor: &Actor, username: &str, display_name: &
         Err(response) => return *response,
     };
     if let Err(e) = outcome {
-        accounts::record(
-            auth.store.as_ref(),
+        accounts::record_async(
+            auth.store.clone(),
             actor,
             "account-create",
             &created_username,
             "refused",
-        );
+        )
+        .await;
         return account_error(e);
     }
     (
@@ -319,7 +320,7 @@ pub async fn patch_account(
         match store_call(move || store.change_access(&target, &roles, &event)).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
-                accounts::record(auth.store.as_ref(), &actor, "account-access", &id, "refused");
+                accounts::record_async(auth.store.clone(), &actor, "account-access", &id, "refused").await;
                 return account_error(e);
             }
             Err(response) => return *response,
@@ -349,7 +350,7 @@ pub async fn patch_account(
         match store_call(move || store.set_user_enabled(&target, enabled, &event)).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
-                accounts::record(auth.store.as_ref(), &actor, action, &id, "refused");
+                accounts::record_async(auth.store.clone(), &actor, action, &id, "refused").await;
                 return account_error(e);
             }
             Err(response) => return *response,
@@ -491,6 +492,111 @@ pub(crate) fn unprintable(c: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// How long a test waits for what it expects to happen.
+    const DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
+    fn audit_store(label: &str) -> std::sync::Arc<smeltr::leader::store::Store> {
+        let key = std::env::temp_dir().join(format!("smeltr-audited-{label}-{}.key", std::process::id()));
+        std::sync::Arc::new(smeltr::leader::store::Store::open(std::path::Path::new(":memory:"), &key).unwrap())
+    }
+
+    /// Waits until `tap` has heard the security event `action` on `subject`, and returns every event it has heard by
+    /// then.
+    async fn heard_until(tap: &smeltr::logs::Tap, action: &str, subject: &str) -> Vec<(String, String, String)> {
+        let deadline = std::time::Instant::now() + DEADLINE;
+        let mut heard = Vec::new();
+        while !heard.iter().any(|(_, a, s)| a == action && s == subject) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no {action} on {subject}: {heard:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            heard.extend(crate::accounts_fuzz::recorded(tap));
+        }
+        heard
+    }
+
+    /// A change's security event is still said when its request is dropped while the change runs on the blocking pool.
+    #[tokio::test]
+    async fn a_blocking_change_whose_request_was_dropped_is_still_audited() {
+        smeltr::logs::start();
+        let tap = smeltr::logs::tap();
+        let store = audit_store("blocking");
+        let (started, running) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let request = tokio::spawn(async move {
+            let change = blocking(move || {
+                started.send(()).unwrap();
+                released.recv().unwrap();
+                Ok::<_, StoreError>(())
+            });
+            let event = accounts::event_for(&Actor::system(), "branch-delete", "dropped", "ok");
+            accounts::audited(store, change, move |_| Some(event)).await
+        });
+        let started = tokio::task::spawn_blocking(move || running.recv_timeout(DEADLINE));
+        started.await.unwrap().unwrap();
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        release.send(()).unwrap();
+        heard_until(&tap, "branch-delete", "dropped").await;
+    }
+
+    /// A change's security event is still said when its request is dropped while the change awaits something.
+    #[tokio::test]
+    async fn an_async_change_whose_request_was_dropped_is_still_audited() {
+        smeltr::logs::start();
+        let tap = smeltr::logs::tap();
+        let store = audit_store("async");
+        let (started, running) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let request = tokio::spawn(async move {
+            let change = async move {
+                started.send(()).unwrap();
+                released.await.unwrap();
+                Ok::<_, StoreError>(())
+            };
+            let event = accounts::event_for(&Actor::system(), "git-sync", "dropped", "ok");
+            accounts::audited(store, change, move |_| Some(event)).await
+        });
+        tokio::time::timeout(DEADLINE, running).await.unwrap().unwrap();
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        release.send(()).unwrap();
+        heard_until(&tap, "git-sync", "dropped").await;
+    }
+
+    /// A change that fails says nothing, and neither does one whose result calls for no event.
+    #[tokio::test]
+    async fn a_failed_change_or_one_that_calls_for_no_event_says_nothing() {
+        smeltr::logs::start();
+        let tap = smeltr::logs::tap();
+        let store = audit_store("nothing");
+        let event = |subject: &str| accounts::event_for(&Actor::system(), "branch-overwrite", subject, "ok");
+        let (failed, refused) = (event("failed"), event("refused"));
+        let failing = async { Err::<(), String>("the change failed".into()) };
+        assert!(
+            accounts::audited(store.clone(), failing, move |_| Some(failed))
+                .await
+                .is_err()
+        );
+        let refusing = async { Ok::<_, StoreError>(true) };
+        let asked = accounts::audited(store.clone(), refusing, move |refused_by_host| {
+            (!refused_by_host).then_some(refused)
+        });
+        assert!(asked.await.unwrap());
+        let done = async { Ok::<_, StoreError>(()) };
+        let marker = event("marker");
+        accounts::audited(store, done, move |_| Some(marker)).await.unwrap();
+
+        let heard = heard_until(&tap, "branch-overwrite", "marker").await;
+        assert!(
+            heard
+                .iter()
+                .all(|(_, _, subject)| subject != "failed" && subject != "refused"),
+            "{heard:?}"
+        );
+    }
 
     #[test]
     fn a_display_name_takes_any_script() {

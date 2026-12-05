@@ -202,7 +202,7 @@ pub async fn login(
     // it, and trusting one unconditionally would let an attacker spend somebody else's bucket -- or, worse, a
     // fresh one per guess. Behind a proxy the peer is the proxy, so there the address bucket is not counted.
     let address = peer.ip().to_string();
-    let per_address = (!auth.origin.proxied).then_some(address.as_str());
+    let per_address = (!auth.origin.proxied).then_some(peer.ip());
     let canonical = accounts::canonical_username(&request.username).unwrap_or_else(|| request.username.clone());
     if let Err(wait) = auth.throttle.allow(&canonical, per_address, Instant::now()) {
         return too_many(wait, "too many sign-in attempts");
@@ -234,7 +234,7 @@ pub async fn login(
         // leader's disk through the throttle.
         let subject = bounded(&canonical);
         tracing::warn!(name: "sign_in_refused", target: "accounts", subject = %subject, source = %address, "a sign-in was refused");
-        accounts::record(auth.store.as_ref(), &Actor::anonymous(), "login", &subject, "refused");
+        accounts::record_async(auth.store.clone(), &Actor::anonymous(), "login", &subject, "refused").await;
         return refuse(StatusCode::UNAUTHORIZED, GENERIC_REFUSAL);
     };
 
@@ -280,7 +280,7 @@ pub async fn login(
     if current.generation != verified {
         let subject = bounded(&canonical);
         tracing::warn!(name: "sign_in_refused", target: "accounts", subject = %subject, source = %address, "a sign-in was refused");
-        accounts::record(auth.store.as_ref(), &Actor::anonymous(), "login", &subject, "refused");
+        accounts::record_async(auth.store.clone(), &Actor::anonymous(), "login", &subject, "refused").await;
         return refuse(StatusCode::UNAUTHORIZED, GENERIC_REFUSAL);
     }
 
@@ -294,13 +294,14 @@ pub async fn login(
         );
     };
 
-    accounts::record(
-        auth.store.as_ref(),
+    accounts::record_async(
+        auth.store.clone(),
         &Actor::account(&current.id, &current.display_name),
         "login",
         &current.id,
         "ok",
-    );
+    )
+    .await;
     (
         [(header::SET_COOKIE, auth.origin.set_cookie(&issued.token))],
         Envelope::ok(SessionDto {
@@ -354,13 +355,14 @@ pub async fn logout(State(auth): State<Auth>, headers: HeaderMap) -> Response {
         return *response;
     }
     auth.sessions.remove(&token);
-    accounts::record(
-        auth.store.as_ref(),
+    accounts::record_async(
+        auth.store.clone(),
         &Actor::account(&session.user_id, ""),
         "logout",
         &session.user_id,
         "ok",
-    );
+    )
+    .await;
     cleared(&auth, StatusCode::OK, "signed out")
 }
 
