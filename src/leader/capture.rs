@@ -219,8 +219,8 @@ pub struct RowsAfter {
 /// Where one worker's stream of reports stands at the leader.
 struct Heard {
     stream: crate::heartbeat::Stream,
-    /// The number of the last report taken from it.
-    seq: u64,
+    /// The numbers of the reports taken from it.
+    taken: HashSet<u64>,
 }
 
 /// Rows of one worker that arrived together, under one column list.
@@ -357,7 +357,7 @@ impl Session {
 
     /// Whether a report of `worker` has been taken.
     fn reported(&self, worker: &str) -> bool {
-        self.heard.get(worker).is_some_and(|h| h.seq > 0)
+        self.heard.get(worker).is_some_and(|h| !h.taken.is_empty())
     }
 
     /// A capture is over when it holds what it asked for and has heard from every worker in `holding`, when its
@@ -808,23 +808,21 @@ impl Captures {
         // Checked before this report's own answer is noted, so the final that completes the capture is folded.
         // Once over, what it holds is what whoever watched it was last shown, and what a save commits.
         if !session.done() {
-            // A worker's reports of a session are numbered in a stream from 1, and each carries the rows no earlier one
-            // of its stream did. The leader takes the rows of the next number in the first stream it hears from the
-            // worker, and no others: a number it has had is a report sent again after its answer was lost; a number
-            // past the next follows a report the worker dropped; a second stream is a runtime that restarted and ran
-            // the session again, and its reports must not add to what the leader holds from the first (`Stream`). A
-            // report's reason for stopping is taken whatever its number.
+            // A worker's reports of a session are numbered in a stream, and each carries the rows no other one of its
+            // stream does. The leader takes the rows of each number once, in whatever order they arrive, from the
+            // first stream it hears from the worker: a number it has had is a report sent again after its answer was
+            // lost; a second stream is a runtime that restarted and ran the session again, and its reports must not
+            // add to what the leader holds from the first (`Stream`). A report's reason for stopping is taken whatever
+            // its number.
             let worker = report.worker_id.clone();
             let heard = (session.heard.entry(worker.clone())).or_insert(Heard {
                 stream: report.stream,
-                seq: 0,
+                taken: HashSet::new(),
             });
-            if heard.stream == report.stream && report.seq == Some(heard.seq + 1) {
-                heard.seq += 1;
-                if !report.batches.is_empty() {
-                    session.take(&worker, report.batches);
-                    session.revision += 1;
-                }
+            let new = heard.stream == report.stream && report.seq.is_some_and(|seq| heard.taken.insert(seq));
+            if new && !report.batches.is_empty() {
+                session.take(&worker, report.batches);
+                session.revision += 1;
             }
             if report.sql.is_some() {
                 session.sql = report.sql;
@@ -1702,10 +1700,9 @@ mod tests {
         assert_eq!(workers(&status), vec![("w1", WorkerState::Filling)]);
     }
 
-    /// Each worker's reports are taken in number order: the next number adds its rows, and the capture's revision
-    /// moves.
+    /// Each new number adds its rows, and the capture's revision moves.
     #[test]
-    fn the_next_report_adds_its_rows() {
+    fn a_new_report_adds_its_rows() {
         let captures = one_worker_capture();
         captures.record(numbered("s1", "w1", 1, &["a"]));
         let first = captures.status("s1").unwrap().revision;
@@ -1725,19 +1722,19 @@ mod tests {
         assert_eq!(raws(&captures), vec!["a"]);
     }
 
-    /// After a gap in a worker's numbers, its reports add no rows, but its final one still says why it stopped.
+    /// A report adds its rows whatever order it arrives in, and a gap in the numbers costs only the missing
+    /// report's rows.
     #[test]
-    fn after_a_gap_a_report_adds_no_rows_but_its_reason_is_taken() {
+    fn a_report_adds_its_rows_in_any_order() {
         let captures = one_worker_capture();
         captures.record(numbered("s1", "w1", 1, &["a"]));
         captures.record(numbered("s1", "w1", 3, &["c"]));
-        assert_eq!(raws(&captures), vec!["a"], "report 2 never came");
-
+        captures.record(numbered("s1", "w1", 2, &["b"]));
         captures.record(CaptureReport {
             finished: Some(CaptureEnd::Matches),
-            ..numbered("s1", "w1", 4, &["d"])
+            ..numbered("s1", "w1", 5, &["e"])
         });
-        assert_eq!(raws(&captures), vec!["a"]);
+        assert_eq!(raws(&captures), vec!["a", "c", "b", "e"], "report 4 never came");
         assert!(captures.status("s1").unwrap().done);
     }
 

@@ -292,9 +292,9 @@ reaches `main` when that branch deploys (`config-plane.md`). The leader reads
 worker reports within a bank of their own, and answers busy to a report that
 finds no room; the worker sends it again. While a capture fills, a worker
 reports the records it caught since its last report. Its reports are numbered,
-and the leader takes each number once, in order: a report sent again adds
-nothing, and after a missing number the leader takes only why the worker
-stopped, so the rows from then on are not in the sample.
+and the leader takes each number once, in whatever order it arrives: a report
+sent again adds nothing, and a report that never arrives, or arrives after
+the worker's last, leaves only its own records out of the sample.
 
 A capture belongs to whoever opened it, and a person holds one at a time:
 opening another drops the last, running or not. Its owner may preview over it

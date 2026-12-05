@@ -1185,8 +1185,8 @@ impl<'de> Deserialize<'de> for Invited {
 /// the rows no earlier report of its stream carried. A worker still filling posts one on the same schedule it checks in
 /// on everything else, with `finished: None`. `finished: Some(reason)` is the last one -- why it stopped, for the
 /// leader to show beside the count -- and the leader stops waiting on this worker once it sees one. A report the leader
-/// has not answered is posted again under its number, and the leader takes each number once, in order, as it takes a
-/// heartbeat's window ([`HeartbeatRequest::streams_window`]).
+/// has not answered is posted again under its number, and the leader takes each number once, in whatever order it
+/// arrives.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CaptureReport {
