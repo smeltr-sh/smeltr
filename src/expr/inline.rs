@@ -636,7 +636,7 @@ impl Inliner {
         levels: u32,
         f: impl FnOnce(&mut Self) -> Result<T, InlineError>,
     ) -> Result<T, InlineError> {
-        if levels > parse::MAX_DEPTH - self.depth {
+        if levels > parse::MAX_DEPTH.saturating_sub(self.depth) {
             let message = parse::too_deep_message();
             return Err(InlineError { span, message });
         }
@@ -1827,6 +1827,21 @@ mod tests {
             panic!("a loop body past the bound expanded");
         };
         assert!(e.message.contains("nests more than"), "{}", e.message);
+    }
+
+    #[test]
+    fn a_depth_past_the_bound_is_refused() {
+        let mut inliner = Inliner {
+            scopes: Vec::new(),
+            active: Vec::new(),
+            next_tmp: 0,
+            next_arrow: 0,
+            arrow_written: HashSet::new(),
+            inlined: 0,
+            depth: parse::MAX_DEPTH + 1,
+            out_depth: 0,
+        };
+        assert!(inliner.deeper(Span::default(), 1, |_| Ok(())).is_err());
     }
 
     /// Code at the parser's bound expands: only a call's value standing where the call was adds depth.
