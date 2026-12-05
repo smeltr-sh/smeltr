@@ -465,11 +465,11 @@ impl<'s> Parser<'s> {
             return Ok(Expr::new(sp, ExprKind::Literal(Value::Str(String::new()))));
         }
         // The pieces fold into a left-nested `+` chain, one level per piece.
-        self.fits(parts.len() as u32)?;
+        // The first piece stands under every `+` of the chain, and each piece after it under one fewer.
+        let mut chain = u32::try_from(parts.len()).unwrap_or(u32::MAX);
+        self.fits(chain)?;
 
         let mut acc: Option<Expr> = None;
-        // The first piece stands under every `+` of the chain, and each piece after it under one fewer.
-        let mut chain = parts.len() as u32;
         for part in parts {
             chain -= u32::from(acc.is_some());
             let piece = match part {
@@ -563,7 +563,7 @@ impl<'s> Parser<'s> {
     /// Refuses when `levels` more would be past `MAX_DEPTH`, for a loop that builds levels of tree without recursing (a
     /// fold, a wrap, template pieces).
     fn fits(&self, levels: u32) -> Result<(), ParseError> {
-        match self.depth + levels > MAX_DEPTH {
+        match levels > MAX_DEPTH - self.depth {
             true => Err(self.error(too_deep_message())),
             false => Ok(()),
         }
@@ -628,7 +628,7 @@ impl<'s> Parser<'s> {
             None
         };
         self.expect_punct(Punct::Assign, "`=` after `let` binding")?;
-        let value = self.expr_bp(0)?;
+        let value = self.deeper_by(u32::from(ty.is_some()), |p| p.expr_bp(0))?;
         let value = declared(&name, ty, value);
         Ok(Stmt::Let { name, name_span, value })
     }
@@ -666,7 +666,7 @@ impl<'s> Parser<'s> {
             let ExprKind::Field(name) = e.kind else { unreachable!() };
             let ty = self.type_expr()?;
             if self.eat_punct(Punct::Assign) {
-                let value = declared(&name, Some(ty), self.expr_bp(0)?);
+                let value = declared(&name, Some(ty), self.deeper_by(1, |p| p.expr_bp(0))?);
                 return Ok(Stmt::Assign {
                     target: name,
                     target_span: e.span,
@@ -694,7 +694,7 @@ impl<'s> Parser<'s> {
         if let Some(op) = self.eat_assign_op() {
             let span = e.span;
             let (target, target_span) = self.assign_target(e, start, "a compound assignment")?;
-            let rhs = self.expr_bp(0)?;
+            let rhs = self.deeper_by(1, |p| p.expr_bp(0))?;
             let value = Expr::binary(span, op, target.read(span), rhs);
             return Ok(target.assign(target_span, value));
         }
@@ -1063,8 +1063,8 @@ impl<'s> Parser<'s> {
     /// run before, as its link of the chain will stand.
     fn switch_cases(&mut self) -> Result<Vec<Case>, ParseError> {
         let mut cases: Vec<Case> = Vec::new();
-        // The first run's link and the test inside it.
-        let mut levels = 2;
+        // The first run's link and the guard inside it.
+        let mut levels = 1;
         // Labels with no statements of their own, waiting for the case they share.
         let mut pending: Vec<Expr> = Vec::new();
         let mut seen_default = false;
@@ -1085,7 +1085,7 @@ impl<'s> Parser<'s> {
             }
             let label = if self.at_case_label() {
                 self.advance(); // `case`
-                Some(self.deeper_by(levels, |p| p.expr_bp(0))?)
+                Some(self.deeper_by(2, |p| p.expr_bp(0))?)
             } else if self.at_default_label() {
                 self.advance(); // `default`
                 seen_default = true;
@@ -1123,6 +1123,8 @@ impl<'s> Parser<'s> {
                     });
                 }
             }
+            // The link's test, `#case >= from && #case <= n`, stands two levels below the link.
+            self.fits(levels + 2)?;
             levels += u32::from(breaks);
         }
         Ok(cases)
@@ -2922,6 +2924,33 @@ mod tests {
         let rest = "${y}".repeat(70);
         assert!(parse_expr(&format!("`{rest}{hole}`")).is_ok());
         let err = parse_expr(&format!("`{hole}{rest}`")).expect_err("a hole past the bound");
+        assert!(err.message.contains("nests more than"), "{:?}", err.message);
+    }
+
+    /// A value wrapped by a type check or a compound assignment stands one level deeper than the same value alone, so
+    /// the limit counts its wrapper.
+    #[test]
+    fn a_wrapped_value_counts_its_wrapper() {
+        let at = |prefix: &str, n: usize| format!("{prefix}{}1;", "- ".repeat(n));
+        for prefix in ["let x: i64 = ", "x: i64 = ", "x += "] {
+            assert!(parse_block(&at(prefix, 125)).is_ok(), "{prefix}");
+            let err = parse_block(&at(prefix, 126)).expect_err(prefix);
+            assert!(err.message.contains("nests more than"), "{:?}", err.message);
+        }
+    }
+
+    /// Each run of cases up to a `break` is one link of the chain, and its test stands two levels below it, so a long
+    /// switch is refused as a long `else if` chain is, empty cases among them.
+    #[test]
+    fn a_switch_is_bounded_by_its_runs() {
+        let cases = |n: usize| {
+            format!(
+                "switch (k) {{ {} }}",
+                (0..n).map(|i| format!("case {i}: break; ")).collect::<String>()
+            )
+        };
+        assert!(parse_block(&cases(125)).is_ok());
+        let err = parse_block(&cases(126)).expect_err("a switch past the bound");
         assert!(err.message.contains("nests more than"), "{:?}", err.message);
     }
 

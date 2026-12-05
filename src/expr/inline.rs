@@ -628,30 +628,38 @@ impl Inliner {
         expanded.map(|()| out)
     }
 
-    /// Runs `f` one level deeper in the tree being made, or refuses past the parser's bound. Each body is within that
+    /// Runs `f` `levels` deeper in the tree being made, or refuses past the parser's bound. Each body is within that
     /// bound alone, but a call's value stands where the call was, so the bodies of calls nested in one another add up.
-    fn deeper<T>(&mut self, span: Span, f: impl FnOnce(&mut Self) -> Result<T, InlineError>) -> Result<T, InlineError> {
-        if self.depth >= parse::MAX_DEPTH {
-            return Err(InlineError {
-                span,
-                message: parse::too_deep_message(),
-            });
+    fn deeper<T>(
+        &mut self,
+        span: Span,
+        levels: u32,
+        f: impl FnOnce(&mut Self) -> Result<T, InlineError>,
+    ) -> Result<T, InlineError> {
+        if levels > parse::MAX_DEPTH - self.depth {
+            let message = parse::too_deep_message();
+            return Err(InlineError { span, message });
         }
-        self.depth += 1;
+        self.depth += levels;
         let r = f(self);
-        self.depth -= 1;
+        self.depth -= levels;
         r
     }
 
     fn stmt(&mut self, stmt: &Stmt, out: &mut Vec<Stmt>) -> Result<(), InlineError> {
         let span = stmt.head_span().unwrap_or_default();
-        self.at_statement(|i| i.deeper(span, |i| i.stmt_inner(stmt, out)))
+        self.statement(span, 1, |i| i.stmt_inner(stmt, out))
     }
 
-    /// Runs `f` where a statement pushed onto `out` stands, wherever the expression being expanded is.
-    fn at_statement<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+    /// Runs `f` `levels` below where a statement pushed onto `out` stands, wherever the expression being expanded is.
+    fn statement<T>(
+        &mut self,
+        span: Span,
+        levels: u32,
+        f: impl FnOnce(&mut Self) -> Result<T, InlineError>,
+    ) -> Result<T, InlineError> {
         let at = std::mem::replace(&mut self.depth, self.out_depth - 1);
-        let r = f(self);
+        let r = self.deeper(span, levels, f);
         self.depth = at;
         r
     }
@@ -753,7 +761,15 @@ impl Inliner {
 
     /// Rewrite an expression in place, hoisting statements onto `out`.
     fn rewrite(&mut self, e: &mut Expr, out: &mut Vec<Stmt>) -> Result<(), InlineError> {
-        self.deeper(e.span, |i| i.rewrite_inner(e, out))
+        self.deeper(e.span, 1, |i| i.rewrite_inner(e, out))
+    }
+
+    /// Runs `f`, whose value replaces the expression being rewritten, at that expression's own level.
+    fn in_place<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        self.depth -= 1;
+        let r = f(self);
+        self.depth += 1;
+        r
     }
 
     fn rewrite_inner(&mut self, e: &mut Expr, out: &mut Vec<Stmt>) -> Result<(), InlineError> {
@@ -761,11 +777,11 @@ impl Inliner {
         match &e.kind {
             ExprKind::Call { name, args } => {
                 if let Some((f, args)) = layout_call(name, args, span) {
-                    *e = self.layout_value(f, &args, span, out)?;
+                    *e = self.in_place(|i| i.layout_value(f, &args, span, out))?;
                     return Ok(());
                 }
                 if let Some((name, args)) = self.callee(name, args, span) {
-                    *e = self.call_value(&name, &args, span, out)?;
+                    *e = self.in_place(|i| i.call_value(&name, &args, span, out))?;
                     return Ok(());
                 }
             }
@@ -998,7 +1014,7 @@ impl Inliner {
                 params.insert(param.clone(), value);
                 continue;
             }
-            let arg = self.at_statement(|i| i.deeper(span, |i| i.expr(arg, out)))?;
+            let arg = self.statement(span, 1 + u32::from(ty.is_some()), |i| i.expr(arg, out))?;
             // A local the inliner made is one nothing in this call can write, unless an arrow written beside it does: a
             // parameter the body leaves alone is it.
             if let (None, ExprKind::Field(n)) = (ty, &arg.kind)
@@ -1176,7 +1192,7 @@ impl Inliner {
                 functions.insert(param.clone(), value);
                 continue;
             }
-            let arg = self.at_statement(|i| i.deeper(span, |i| i.expr(arg, out)))?;
+            let arg = self.statement(span, 1 + u32::from(ty.is_some()), |i| i.expr(arg, out))?;
             out.push(Stmt::local(
                 local.clone(),
                 check_optional(ty.as_ref(), arg, argument(name, param)),
@@ -1243,7 +1259,10 @@ impl Inliner {
         let caller = std::mem::replace(&mut self.scopes, scopes);
         self.scopes.push(functions);
         self.active.push((name.to_string(), name.to_string()));
+        // The body stands in a `Body` inside the `while`'s block: two levels below the loop.
+        self.out_depth += 1;
         let r = self.block(&body);
+        self.out_depth -= 1;
         self.leave(caller);
         let mut body = r?;
         if let Some(ret_ty) = &ret_ty {
@@ -1285,7 +1304,7 @@ impl Inliner {
 
         match last {
             Stmt::Return(e) => self.expr(e, out),
-            Stmt::If { cond, then, else_ } if !else_.is_empty() => self.deeper(span, |i| {
+            Stmt::If { cond, then, else_ } if !else_.is_empty() => self.deeper(span, 1, |i| {
                 let cond = i.expr(cond, out)?;
                 let then = i.body_value(name, then, ret, span, out)?;
                 let else_ = i.body_value(name, else_, ret, span, out)?;
@@ -1775,6 +1794,38 @@ mod tests {
         if let Err(e) = expand(&parse::parse_block(&src).unwrap()) {
             panic!("{}", e.message);
         }
+    }
+
+    /// A typed parameter's argument stands under its type check, beside the statement the call stands in.
+    #[test]
+    fn a_typed_argument_counts_its_check() {
+        let call = |n: usize| {
+            let minus = "- ".repeat(n);
+            format!(
+                "function h(v: i64): i64 {{ return {minus}v; }} function g(v: i64): i64 {{ return v; }} y = g(h(x));"
+            )
+        };
+        assert!(expand(&parse::parse_block(&call(124)).unwrap()).is_ok());
+        let Err(e) = expand(&parse::parse_block(&call(125)).unwrap()) else {
+            panic!("an argument past the bound expanded");
+        };
+        assert!(e.message.contains("nests more than"), "{}", e.message);
+    }
+
+    /// A function that calls itself last becomes a loop, and its body stands two levels below the loop.
+    #[test]
+    fn a_tail_recursive_body_counts_its_loop() {
+        let rec = |k: usize| {
+            let (open, close) = ("if (a) {".repeat(k), "}".repeat(k));
+            format!(
+                "function r(n: i64): i64 {{ if (n <= 0) return 0; {open}z = 1;{close} return r(n - 1); }} y = r(x);"
+            )
+        };
+        assert!(expand(&parse::parse_block(&rec(124)).unwrap()).is_ok());
+        let Err(e) = expand(&parse::parse_block(&rec(125)).unwrap()) else {
+            panic!("a loop body past the bound expanded");
+        };
+        assert!(e.message.contains("nests more than"), "{}", e.message);
     }
 
     /// Code at the parser's bound expands: only a call's value standing where the call was adds depth.
