@@ -69,6 +69,9 @@ struct Inliner {
     inlined: usize,
     /// How deep in the tree being made the inliner is, bounded by `parse::MAX_DEPTH`.
     depth: u32,
+    /// How deep the statements pushed onto the `out` being filled stand: a statement hoisted out of an expression
+    /// stands there, not where the expression does.
+    out_depth: u32,
 }
 
 /// The prefixes this pass mints temporaries under. A bare `__` cannot be reserved: `__destination.topic` is a user-set control
@@ -271,6 +274,7 @@ pub(crate) fn expand(stmts: &[Stmt]) -> Result<Vec<Stmt>, InlineError> {
         arrow_written: HashSet::new(),
         inlined: 0,
         depth: 0,
+        out_depth: 0,
     };
     inliner.block(stmts)
 }
@@ -609,6 +613,7 @@ impl Inliner {
     /// `stmts`, expanded in a scope of their own.
     fn block(&mut self, stmts: &[Stmt]) -> Result<Vec<Stmt>, InlineError> {
         self.scopes.push(Scope::new());
+        self.out_depth += 1;
         let mut out = Vec::with_capacity(stmts.len());
         let expanded = stmts.iter().try_for_each(|stmt| match stmt {
             Stmt::Function { .. } => Ok(()),
@@ -619,6 +624,7 @@ impl Inliner {
             _ => self.stmt(stmt, &mut out),
         });
         self.scopes.pop();
+        self.out_depth -= 1;
         expanded.map(|()| out)
     }
 
@@ -638,7 +644,24 @@ impl Inliner {
     }
 
     fn stmt(&mut self, stmt: &Stmt, out: &mut Vec<Stmt>) -> Result<(), InlineError> {
-        self.deeper(stmt.head_span().unwrap_or_default(), |i| i.stmt_inner(stmt, out))
+        let span = stmt.head_span().unwrap_or_default();
+        self.at_statement(|i| i.deeper(span, |i| i.stmt_inner(stmt, out)))
+    }
+
+    /// Runs `f` where a statement pushed onto `out` stands, wherever the expression being expanded is.
+    fn at_statement<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let at = std::mem::replace(&mut self.depth, self.out_depth - 1);
+        let r = f(self);
+        self.depth = at;
+        r
+    }
+
+    /// Rewrites `e`, hoisting its statements onto `list`, which stands one level below `out`'s statements.
+    fn branch(&mut self, e: &mut Expr, list: &mut Vec<Stmt>) -> Result<(), InlineError> {
+        self.out_depth += 1;
+        let r = self.rewrite(e, list);
+        self.out_depth -= 1;
+        r
     }
 
     fn stmt_inner(&mut self, stmt: &Stmt, out: &mut Vec<Stmt>) -> Result<(), InlineError> {
@@ -780,8 +803,8 @@ impl Inliner {
         };
         self.rewrite(cond, out)?;
         let (mut taken, mut not) = (Vec::new(), Vec::new());
-        self.rewrite(then, &mut taken)?;
-        self.rewrite(else_, &mut not)?;
+        self.branch(then, &mut taken)?;
+        self.branch(else_, &mut not)?;
         if !taken.is_empty() || !not.is_empty() {
             let span = e.span;
             let (cond, then, else_) = (take(cond), take(then), take(else_));
@@ -799,7 +822,7 @@ impl Inliner {
         let op = *op;
         self.rewrite(lhs, out)?;
         let mut taken = Vec::new();
-        self.rewrite(rhs, &mut taken)?;
+        self.branch(rhs, &mut taken)?;
         if taken.is_empty() {
             return Ok(());
         }
@@ -975,7 +998,7 @@ impl Inliner {
                 params.insert(param.clone(), value);
                 continue;
             }
-            let arg = self.expr(arg, out)?;
+            let arg = self.at_statement(|i| i.deeper(span, |i| i.expr(arg, out)))?;
             // A local the inliner made is one nothing in this call can write, unless an arrow written beside it does: a
             // parameter the body leaves alone is it.
             if let (None, ExprKind::Field(n)) = (ty, &arg.kind)
@@ -1153,7 +1176,7 @@ impl Inliner {
                 functions.insert(param.clone(), value);
                 continue;
             }
-            let arg = self.expr(arg, out)?;
+            let arg = self.at_statement(|i| i.deeper(span, |i| i.expr(arg, out)))?;
             out.push(Stmt::local(
                 local.clone(),
                 check_optional(ty.as_ref(), arg, argument(name, param)),
@@ -1262,19 +1285,13 @@ impl Inliner {
 
         match last {
             Stmt::Return(e) => self.expr(e, out),
-            Stmt::If { cond, then, else_ } if !else_.is_empty() => {
-                let cond = self.expr(cond, out)?;
-                let then = self.body_value(name, then, ret, span, out)?;
-                let else_ = self.body_value(name, else_, ret, span, out)?;
-                Ok(Expr {
-                    kind: ExprKind::Ternary {
-                        cond: Box::new(cond),
-                        then: Box::new(then),
-                        else_: Box::new(else_),
-                    },
-                    span,
-                })
-            }
+            Stmt::If { cond, then, else_ } if !else_.is_empty() => self.deeper(span, |i| {
+                let cond = i.expr(cond, out)?;
+                let then = i.body_value(name, then, ret, span, out)?;
+                let else_ = i.body_value(name, else_, ret, span, out)?;
+                let (cond, then, else_) = (Box::new(cond), Box::new(then), Box::new(else_));
+                Ok(Expr::new(span, ExprKind::Ternary { cond, then, else_ }))
+            }),
             _ => Err(InlineError {
                 span,
                 message: format!(
@@ -1339,8 +1356,8 @@ impl Inliner {
         let flag = self.tmp("cond");
         out.extend(head);
         out.push(Stmt::local(flag.clone(), first));
-        let mut next = Vec::new();
-        let again = self.expr(cond, &mut next)?;
+        let (mut next, mut again) = (Vec::new(), cond.clone());
+        self.branch(&mut again, &mut next)?;
         next.push(Stmt::write(flag.clone(), again));
         out.push(Stmt::While {
             cond: Expr::new(span, ExprKind::Field(flag)),
@@ -1723,11 +1740,41 @@ mod tests {
                 .collect();
             format!("{fs}function f{calls}(v: i64): i64 {{ return v; }} y = f1(x);")
         };
-        assert!(expand(&parse::parse_block(&chain(1)).unwrap()).is_ok());
-        let Err(e) = expand(&parse::parse_block(&chain(32)).unwrap()) else {
+        assert!(expand(&parse::parse_block(&chain(2)).unwrap()).is_ok());
+        let Err(e) = expand(&parse::parse_block(&chain(3)).unwrap()) else {
             panic!("calls past the bound expanded");
         };
         assert!(e.message.contains("nests more than"), "{}", e.message);
+    }
+
+    /// An `if`/`else` a call folds into its value nests that value one level deeper for each `else if`.
+    #[test]
+    fn a_folded_body_counts_its_branches() {
+        let arms: String = (0..120).map(|i| format!("if (v == {i}) return {i}; else ")).collect();
+        let call = |under: usize| {
+            format!(
+                "function g(v: i64): i64 {{ {arms}return 0; }} y = {}g(x);",
+                "- ".repeat(under)
+            )
+        };
+        assert!(expand(&parse::parse_block(&call(1)).unwrap()).is_ok());
+        let Err(e) = expand(&parse::parse_block(&call(100)).unwrap()) else {
+            panic!("a value past the bound expanded");
+        };
+        assert!(e.message.contains("nests more than"), "{}", e.message);
+    }
+
+    /// The statements a call hoists stand beside the statement it stands in, however deep in an expression the call is.
+    #[test]
+    fn hoisted_statements_count_from_their_statement() {
+        let ifs = format!("{}z = 1;{}", "if (a) {".repeat(100), "}".repeat(100));
+        let src = format!(
+            "function g(v: i64): i64 {{ {ifs} return v; }} y = g(x){};",
+            " + 1".repeat(40)
+        );
+        if let Err(e) = expand(&parse::parse_block(&src).unwrap()) {
+            panic!("{}", e.message);
+        }
     }
 
     /// Code at the parser's bound expands: only a call's value standing where the call was adds depth.
