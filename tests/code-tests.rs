@@ -6774,6 +6774,18 @@ fn a_local_named_for_a_control_field_leaves_the_field_alone() {
     }
 }
 
+/// A local named `__live` decides no row's liveness: every later step runs on every row, and only a drop counts as
+/// dropping one.
+#[test]
+fn a_local_named_live_leaves_every_row_to_later_steps() {
+    let body = format!("let __live = false; {} if (k == 2) drop();", json("k: i64;"));
+    let plan = ok(vec![code(0, &body)]);
+    let docs = [r#"{"k":1}"#, r#"{"k":2}"#];
+    assert_eq!(run(&plan, &docs), [json!({"_raw": docs[0], "k": 1})]);
+    let m = run_with_metrics(&plan, &docs);
+    assert_eq!(function_metric(&m, "smeltr_rows_dropped_total", 0), 1);
+}
+
 /// A local is the step's own, not a parent field: it keeps its value on every row an unroll makes, as does a copy of
 /// it.
 #[test]

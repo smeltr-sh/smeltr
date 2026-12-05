@@ -58,9 +58,9 @@ pub fn run_scoped<'a>(
     // ingest's decode notes share these rows, but belong to the record, not to each route that delivers it.
     let own_start = ctx.errors.len();
 
+    let mut next_live = plan.instrs.iter().skip(1).map(|next| next.live);
     for instr in &plan.instrs {
-        // A `Drop` step's instruction is the one whose output slot is named `__live`.
-        let redefines_live = metrics.is_some() && plan.provenance.get(instr.out).is_some_and(|o| o.name == "__live");
+        let redefines_live = next_live.next().unwrap_or(Some(plan.live_slot)) == Some(instr.out) && metrics.is_some();
         let live_before = match (redefines_live, instr.live) {
             (true, Some(live)) => live_popcount(batch, live),
             _ => 0,

@@ -392,6 +392,10 @@
             "prs": [945]
           },
           {
+            "text": "In a Code step, the parse functions, `lookup` calls and loops after `let __live = …` now run. Before, it stopped them.",
+            "prs": [1190]
+          },
+          {
             "text": "A menu stays inside the window when what opened it scrolls out of view.",
             "prs": [954]
           },
