@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { copyButtons } from '#lib/copy-buttons.ts';
   import { highlight } from '#lib/highlight/highlight.ts';
   import {
     at,
@@ -22,7 +23,6 @@
   let tab: 'config' | 'data' | 'rerun' = $state('config');
   let file = $state('steps');
   let nth = $state(0);
-  let copied = $state('');
 
   const isSmeltr = $derived(row.engine === 'smeltr');
   const files = $derived(
@@ -41,15 +41,6 @@
   );
   const pretty = (v: unknown) => JSON.stringify(v, null, 2);
   const nameOf = (f: string) => deployed(row).find((d) => d.file === f)?.name ?? f;
-
-  async function copy(name: string, text: string) {
-    try {
-      await navigator.clipboard.writeText(text);
-      copied = name;
-    } catch {
-      copied = '';
-    }
-  }
 </script>
 
 <div class="run">
@@ -72,7 +63,7 @@
       >
     {/if}
   </header>
-  <div class="tabs" role="tablist">
+  <div class="choices" role="tablist">
     <button
       role="tab"
       aria-selected={tab === 'config'}
@@ -94,21 +85,15 @@
   </div>
 
   {#if tab === 'config'}
-    <div class="files">
+    <div class="choices">
       {#each files as f (f)}
         <button class:on={shown === f} onclick={() => (file = f)}
           >{f === 'steps' ? 'Steps' : f === 'lookups' ? 'Lookup files' : nameOf(f)}</button
         >
       {/each}
-      {#if isSmeltr}
-        <a
-          rel="external"
-          href="/demo/try/#/build/pipelines/benchmark-{row.pipeline.replaceAll('_', '-')}"
-          >Open in the demo ↗</a
-        >
-      {:else}
-        <a href={at(`tests/engines/${row.engine.split('-')[0]}`)}>Its source on GitHub ↗</a>
-      {/if}
+      {#if !isSmeltr}<a href={at(`tests/engines/${row.engine.split('-')[0]}`)}
+          >Its source on GitHub ↗</a
+        >{/if}
     </div>
     {#if shown === 'steps'}
       <div class="cards">
@@ -141,16 +126,15 @@
           >{#if paste}Paste into <b>{paste.pasteInto}</b>{:else}{text.split('\n').length} lines{/if}</span
         >
       </div>
-      <div class="copy-bar">
-        <button type="button" class="compact" onclick={() => copy(shown, text)}
-          >{copied === shown ? 'Copied' : 'Copy'}</button
-        >
-      </div>
-      <pre class="code">{#if shown.endsWith('.json')}{@html highlight(text)}{:else}{text}{/if}</pre>
+      {#key shown}<div use:copyButtons>
+          <pre class="code">{#if shown.endsWith('.json')}{@html highlight(
+                text,
+              )}{:else}{text}{/if}</pre>
+        </div>{/key}
     {/if}
   {:else if tab === 'data'}
     {#if record}
-      <div class="files">
+      <div class="choices">
         <button onclick={() => (nth = (nth + sample.length - 1) % sample.length)}>‹ Previous</button
         >
         <button onclick={() => (nth = (nth + 1) % sample.length)}>Next ›</button>
@@ -181,12 +165,7 @@
       <span>On the harness host, with the engine host's Docker reachable at ENGINE_DOCKER_HOST</span
       >
     </div>
-    <div class="copy-bar">
-      <button type="button" class="compact" onclick={() => copy('rerun', rerun(line, threads))}
-        >{copied === 'rerun' ? 'Copied' : 'Copy'}</button
-      >
-    </div>
-    <pre>{rerun(line, threads)}</pre>
+    {#key rerun(line, threads)}<div use:copyButtons><pre>{rerun(line, threads)}</pre></div>{/key}
     <p class="hint">
       It runs the thread counts before this one too, because each run times what the engine's run
       before it made in 30 seconds. What each setting does is in <a
@@ -218,36 +197,7 @@
     color: var(--accent);
     font-size: 0.9rem;
   }
-  .dim,
-  .hint {
-    color: var(--dim);
-    font-size: 0.88rem;
-  }
-  .tabs,
-  .files {
-    display: flex;
-    gap: 0.3rem;
-    align-items: center;
-    flex-wrap: wrap;
-    margin-bottom: 0.8rem;
-  }
-  .tabs button,
-  .files button {
-    border: 1px solid var(--border);
-    background: var(--field);
-    color: var(--ink);
-    padding: 0.35rem 0.7rem;
-    font: inherit;
-    font-size: 0.88rem;
-    cursor: pointer;
-    border-radius: var(--radius);
-  }
-  .tabs button.on,
-  .files button.on {
-    background: var(--ink);
-    color: var(--bg);
-  }
-  .files a {
+  .choices a {
     margin-left: auto;
     font-size: 0.88rem;
   }
@@ -275,33 +225,6 @@
     gap: 1rem;
     margin-bottom: 0.5rem;
     font-size: 0.9rem;
-  }
-  pre {
-    overflow-x: auto;
-    border: 1px solid var(--border);
-    background: var(--panel);
-    padding: 1rem;
-    border-radius: var(--radius);
-    font-size: 0.82rem;
-  }
-  pre.code {
-    max-height: 34rem;
-    overflow: auto;
-  }
-  .two {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-    gap: 1.5rem;
-  }
-  @media (max-width: 50rem) {
-    .two {
-      grid-template-columns: minmax(0, 1fr);
-    }
-  }
-  /* Side by side, so neither takes the site's space between stacked figures. */
-  .two figure {
-    margin: 0;
-    min-width: 0;
   }
   figcaption {
     color: var(--dim);

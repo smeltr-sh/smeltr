@@ -320,15 +320,58 @@
   #explore {
     padding-top: 1rem;
   }
-  .two {
+  /* What the page and its parts share: two columns, a row of choices, a code block, a hint. */
+  .bench :global(.two) {
     display: grid;
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
     gap: 1.5rem;
   }
   @media (max-width: 50rem) {
-    .two {
+    .bench :global(.two) {
       grid-template-columns: minmax(0, 1fr);
     }
+  }
+  /* Side by side, so neither takes the site's space between stacked figures. */
+  .bench :global(.two figure) {
+    margin: 0;
+    min-width: 0;
+  }
+  .bench :global(.choices) {
+    display: flex;
+    gap: 0.3rem;
+    align-items: center;
+    flex-wrap: wrap;
+    margin-bottom: 0.8rem;
+  }
+  .bench :global(.choices button) {
+    border: 1px solid var(--border);
+    background: var(--field);
+    color: var(--ink);
+    padding: 0.35rem 0.7rem;
+    font: inherit;
+    font-size: 0.88rem;
+    cursor: pointer;
+    border-radius: var(--radius);
+  }
+  .bench :global(.choices button.on) {
+    background: var(--ink);
+    color: var(--bg);
+  }
+  .bench :global(pre) {
+    overflow: auto;
+    border: 1px solid var(--border);
+    background: var(--panel);
+    padding: 1rem;
+    border-radius: var(--radius);
+    font-size: 0.82rem;
+  }
+  .bench :global(pre.code) {
+    max-height: 34rem;
+  }
+  .bench :global(.hint),
+  .bench :global(.dim) {
+    color: var(--dim);
+    font-size: 0.88rem;
   }
   .box {
     border: 1px solid var(--border);

@@ -9,7 +9,6 @@
     type Line,
     type Picked,
     type Point,
-    type Row,
   } from '#lib/benchmarks.ts';
 
   let {
@@ -30,51 +29,39 @@
     'oklch(45% 0.02 250)',
   ];
 
-  // The first measure drawn takes the left axis, the second the right, and a line of a third is not drawn.
-  const axes = $derived([...new Set(lines.map((l) => l.measure))].slice(0, 2));
+  // A view shows one measure, on one axis.
+  const measure = $derived(MEASURES[lines[0]?.measure ?? 'rps']);
   const series = $derived(
     lines.map((l, i) => {
       const row = rowOf(l);
-      return {
-        l,
-        i,
-        row,
-        color: palette[i % palette.length],
-        axis: axes.indexOf(l.measure),
-        points: row ? points(row) : [],
-      };
+      return { l, i, row, color: palette[i % palette.length], points: row ? points(row) : [] };
     }),
   );
   const threads = $derived(
     [...new Set(series.flatMap((s) => s.points.map((p) => p.threads)))].sort((a, b) => a - b),
   );
 
-  const value = (row: Row, p: Point, measure: string) => MEASURES[measure].of(p.median, row);
-  const range = (row: Row, p: Point, measure: string) => {
-    const all = p.rounds.map((r) => MEASURES[measure].of(r, row));
+  const value = (p: Point) => measure.of(p.median);
+  const range = (p: Point) => {
+    const all = p.rounds.map((r) => measure.of(r));
     return [Math.min(...all), Math.max(...all)];
   };
-  // Each axis is logarithmic and spans whole powers of ten, from the one at or below its least value to the one at or
-  // above its greatest, so a line that rises by the same ratio each time the threads double is straight.
-  const bounds = $derived(
-    axes.map((m) => {
-      const vs = series
-        .filter((s) => s.l.measure === m && s.row)
-        .flatMap((s) =>
-          s.points.flatMap((p) =>
-            MEASURES[m].spread ? range(s.row!, p, m) : [value(s.row!, p, m)],
-          ),
-        )
-        .filter((v) => v > 0);
-      const lo = 10 ** Math.floor(Math.log10(vs.length ? Math.min(...vs) : 1));
-      const hi = 10 ** Math.ceil(Math.log10(vs.length ? Math.max(...vs) : 10));
-      return { lo, hi: hi > lo ? hi : lo * 10 };
-    }),
+  // The axis is logarithmic and spans whole powers of ten, from the one at or below the least value to the one at or
+  // above the greatest, so a line that rises by the same ratio each time the threads double is straight.
+  const bounds = $derived.by(() => {
+    const vs = series
+      .flatMap((s) => s.points.flatMap((p) => (measure.spread ? range(p) : [value(p)])))
+      .filter((v) => v > 0);
+    const lo = 10 ** Math.floor(Math.log10(vs.length ? Math.min(...vs) : 1));
+    const hi = 10 ** Math.ceil(Math.log10(vs.length ? Math.max(...vs) : 10));
+    return { lo, hi: hi > lo ? hi : lo * 10 };
+  });
+  const decades = $derived(
+    Array.from(
+      { length: Math.round(Math.log10(bounds.hi / bounds.lo)) + 1 },
+      (_, k) => bounds.lo * 10 ** k,
+    ),
   );
-  const decades = (axis: number) => {
-    const { lo, hi } = bounds[axis];
-    return Array.from({ length: Math.round(Math.log10(hi / lo)) + 1 }, (_, k) => lo * 10 ** k);
-  };
 
   const W = 1000;
   const H = 360;
@@ -83,10 +70,8 @@
     threads.length < 2
       ? W / 2
       : LEFT + (threads.indexOf(t) * (W - 2 * LEFT)) / (threads.length - 1);
-  const y = (axis: number, v: number) =>
-    H -
-    34 -
-    (Math.log10(v / bounds[axis].lo) / Math.log10(bounds[axis].hi / bounds[axis].lo)) * (H - 60);
+  const y = (v: number) =>
+    H - 34 - (Math.log10(v / bounds.lo) / Math.log10(bounds.hi / bounds.lo)) * (H - 60);
   const fmt = (n: number) =>
     Math.abs(n) < 20 && n % 1 ? n.toFixed(1) : Math.round(n).toLocaleString('en-US');
 
@@ -98,7 +83,7 @@
 </script>
 
 <div>
-  <div class="presets" role="tablist" aria-label="Views">
+  <div class="choices" role="tablist" aria-label="Views">
     {#each Object.keys(presets) as name (name)}<button
         role="tab"
         aria-selected={view === name}
@@ -109,66 +94,45 @@
 
   <div>
     <svg viewBox="0 0 {W} {H}" role="img" aria-label="The chosen lines by threads">
-      {#each axes as _, axis (axis)}
-        {#each decades(axis) as d (d)}
-          {#if axis === 0}<line
-              x1={LEFT}
-              x2={W - LEFT}
-              y1={y(0, d)}
-              y2={y(0, d)}
-              class="grid"
-            />{/if}
-          <text
-            x={axis === 0 ? LEFT - 8 : W - LEFT + 8}
-            y={y(axis, d) + 4}
-            text-anchor={axis === 0 ? 'end' : 'start'}>{fmt(d)}</text
-          >
-        {/each}
+      {#each decades as d (d)}
+        <line x1={LEFT} x2={W - LEFT} y1={y(d)} y2={y(d)} class="grid" />
+        <text x={LEFT - 8} y={y(d) + 4} text-anchor="end">{fmt(d)}</text>
       {/each}
-      {#if axes[0]}<text x={LEFT} y="12" class="axis">{MEASURES[axes[0]].label}</text>{/if}
-      {#if axes[1]}<text x={W - LEFT} y="12" text-anchor="end" class="axis"
-          >- - {MEASURES[axes[1]].label}</text
-        >{/if}
+      <text x={LEFT} y="12" class="axis">{measure.label}</text>
       {#each threads as t (t)}<text x={x(t)} y={H - 12} text-anchor="middle">{t} threads</text
         >{/each}
-      {#each series.filter((s) => s.row && s.axis >= 0) as s (s.i)}
-        {@const row = s.row!}
-        {@const m = s.l.measure}
+      {#each series.filter((s) => s.row) as s (s.i)}
         <path
-          d={s.points
-            .map((p, k) => `${k ? 'L' : 'M'}${x(p.threads)},${y(s.axis, value(row, p, m))}`)
-            .join(' ')}
+          d={s.points.map((p, k) => `${k ? 'L' : 'M'}${x(p.threads)},${y(value(p))}`).join(' ')}
           style:stroke={s.color}
           class="line"
-          stroke-dasharray={s.axis === 1 ? '7 5' : ''}
         />
         {#each s.points as p (p.threads)}
-          {@const v = value(row, p, m)}
-          {#if MEASURES[m].spread}
-            {@const [lo, hi] = range(row, p, m)}
+          {@const v = value(p)}
+          {#if measure.spread}
+            {@const [lo, hi] = range(p)}
             <line
               x1={x(p.threads)}
               x2={x(p.threads)}
-              y1={y(s.axis, lo)}
-              y2={y(s.axis, hi)}
+              y1={y(lo)}
+              y2={y(hi)}
               style:stroke={s.color}
               class="whisker"
             />
           {/if}
           <circle
             cx={x(p.threads)}
-            cy={y(s.axis, v)}
+            cy={y(v)}
             r={picked.line === s.i && picked.threads === p.threads ? 8 : 5}
-            style:fill={harnessBound(row, p) ? 'var(--bg)' : s.color}
+            style:fill={harnessBound(s.row!, p) ? 'var(--bg)' : s.color}
             style:stroke={s.color}
             class="pt"
             role="button"
             tabindex="0"
-            aria-label="{describe(s.l)}, {p.threads} threads, {fmt(v)} {MEASURES[m].label}"
+            aria-label="{describe(s.l)}, {p.threads} threads, {fmt(v)} {measure.label}"
             onclick={() => pick(s.i, p.threads)}
             onkeydown={(ev) => ev.key === 'Enter' && pick(s.i, p.threads)}
-            ><title>{describe(s.l)} · {p.threads} threads · {fmt(v)} {MEASURES[m].label}</title
-            ></circle
+            ><title>{describe(s.l)} · {p.threads} threads · {fmt(v)} {measure.label}</title></circle
           >
         {/each}
       {/each}
@@ -193,7 +157,7 @@
           {#each series as s (s.i)}
             <tr>
               <td><i style:background={s.color}></i>{describe(s.l)}</td>
-              <td class="dim">{MEASURES[s.l.measure].label}</td>
+              <td class="dim">{measure.label}</td>
               {#each threads as t (t)}
                 {@const p = s.points.find((p) => p.threads === t)}
                 <td>
@@ -203,7 +167,7 @@
                       class:on={picked.line === s.i && picked.threads === t}
                       onclick={() => pick(s.i, t)}
                     >
-                      {fmt(value(s.row, p, s.l.measure))}{harnessBound(s.row, p) ? '*' : ''}
+                      {fmt(value(p))}{harnessBound(s.row, p) ? '*' : ''}
                     </button>
                   {:else if s.row?.runs.some((r) => r.threads === t && r.failed)}
                     <span
@@ -223,26 +187,6 @@
 </div>
 
 <style>
-  .presets {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0.3rem;
-    margin-bottom: 1rem;
-  }
-  .presets button.on {
-    background: var(--ink);
-    color: var(--bg);
-  }
-  .presets button {
-    border: 1px solid var(--border);
-    background: var(--field);
-    color: var(--ink);
-    padding: 0.3rem 0.6rem;
-    font: inherit;
-    font-size: 0.82rem;
-    cursor: pointer;
-    border-radius: var(--radius);
-  }
   svg {
     width: 100%;
   }
@@ -268,11 +212,6 @@
   .pt {
     cursor: pointer;
     stroke-width: 2;
-  }
-  .hint,
-  .dim {
-    color: var(--dim);
-    font-size: 0.88rem;
   }
   .scroll {
     overflow-x: auto;

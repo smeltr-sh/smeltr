@@ -89,47 +89,23 @@ export function points(row: Row): Point[] {
 /** What a line can show of a point. A measure with a spread draws the slowest and fastest rounds as a whisker. */
 export interface Measure {
   label: string;
-  group: 'Speed' | 'Resources' | 'Harness';
-  of: (r: Round, row: Row) => number;
+  of: (r: Round) => number;
   spread?: boolean;
 }
 
-const recordBytes = (row: Row) =>
-  RESULTS.pipelines.find((p) => p.name === row.pipeline)?.record_bytes ?? 0;
 const ceiling = (row: Row) =>
   RESULTS.ceilings.find((c) => c.pipeline === row.pipeline && c.input === row.transport)
     ?.records_per_sec;
 
 export const MEASURES: Record<string, Measure> = {
-  rps: { label: 'records/s', group: 'Speed', of: (r) => r.records_per_sec!, spread: true },
+  rps: { label: 'records/s', of: (r) => r.records_per_sec!, spread: true },
   perThread: {
     label: 'records/s per thread used',
-    group: 'Speed',
     of: (r) => r.records_per_sec! / r.threads_used!,
     spread: true,
   },
-  mbps: {
-    label: 'MiB/s of records',
-    group: 'Speed',
-    of: (r, row) => (r.records_per_sec! * recordBytes(row)) / 2 ** 20,
-    spread: true,
-  },
-  threadsUsed: { label: 'threads used (mean)', group: 'Resources', of: (r) => r.threads_used! },
-  memory: { label: 'peak memory (MiB)', group: 'Resources', of: (r) => r.peak_bytes! / 2 ** 20 },
-  service: { label: 'broker cores used', group: 'Harness', of: (r) => r.service_cores! },
-  busy: { label: 'harness busy (%)', group: 'Harness', of: (r) => r.harness_busy! * 100 },
-  ceiling: {
-    label: 'of harness ceiling (%)',
-    group: 'Harness',
-    of: (r, row) => (r.records_per_sec! / (ceiling(row) ?? Infinity)) * 100,
-  },
+  memory: { label: 'peak memory (MiB)', of: (r) => r.peak_bytes! / 2 ** 20 },
 };
-
-/** The fastest round minus the slowest, over the median, as a share. */
-export function spread(p: Point): number {
-  const rps = p.rounds.map((r) => r.records_per_sec!);
-  return (Math.max(...rps) - Math.min(...rps)) / p.median.records_per_sec!;
-}
 
 /** A line: one engine running one pipeline over one transport, showing one measure. */
 export interface Line {
@@ -151,19 +127,14 @@ export const rowOf = (l: Pick<Line, 'engine' | 'pipeline' | 'transport'>) =>
 export const FEATURED = { engine: 'smeltr', pipeline: 'suricata', transport: 'kafka' };
 
 export const engines = () => [...new Set(RESULTS.rows.map((r) => r.engine))];
-export const pipelines = () => [...new Set(RESULTS.rows.map((r) => r.pipeline))];
 export const transports = () => [...new Set(RESULTS.rows.map((r) => r.transport))];
 
-/** The share of a harness ceiling above which a point may be the harness's speed, not the engine's (`HEADROOM`). */
-export const HARNESS_BOUND = 0.7;
-
-/** Whether a point ran so near the harness's ceiling that the harness may have set its speed. */
+/** Whether a point ran above 70% of the harness's ceiling (`HEADROOM`), so the harness may have set its speed. */
 export function harnessBound(row: Row, p: Point): boolean {
   const c = ceiling(row);
-  return c !== undefined && p.median.records_per_sec! > HARNESS_BOUND * c;
+  return c !== undefined && p.median.records_per_sec! > 0.7 * c;
 }
 
-/** An engine as the page names it: its name and the version its image carries, or smeltr's commit. */
 /** The commits smeltr ran at, over `transport` or over any. */
 export function smeltrCommits(transport?: string): string[] {
   const sources = (RESULTS.sources ?? [RESULTS]).filter(

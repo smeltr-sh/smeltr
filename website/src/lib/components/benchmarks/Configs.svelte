@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { copyButtons } from '#lib/copy-buttons.ts';
   import { highlight } from '#lib/highlight/highlight.ts';
   import { ENGINE_NAMES, PIPELINE_NAMES, RESULTS, SOURCE } from '#lib/benchmarks.ts';
 
@@ -50,48 +51,33 @@
   });
   const file = $derived(shown.find((f) => f.path === chosen) ?? shown[0]);
   const blob = (path: string) => `${SOURCE}/blob/main/${path}`;
-
-  let copied = $state('');
-  async function copy(f: File) {
-    try {
-      await navigator.clipboard.writeText(f.text);
-      copied = f.path;
-    } catch {
-      copied = '';
-    }
-  }
 </script>
 
 <div class="configs">
-  <div class="row">
+  <div class="choices">
     {#each pipelines as p (p)}
       <button class:on={pipeline === p} onclick={() => (pipeline = p)}>{PIPELINE_NAMES[p]}</button>
     {/each}
   </div>
-  <div class="row">
+  <div class="choices">
     {#each engines as e (e)}
       <button class:on={engine === e} onclick={() => (engine = e)}>{ENGINE_NAMES[e]}</button>
     {/each}
   </div>
-  <div class="row">
+  <div class="choices">
     {#each shown as f (f.path)}
       <button class:on={file?.path === f.path} onclick={() => (chosen = f.path)}
         >{f.path.split('/').at(-1)}</button
       >
     {/each}
-    {#if file}
-      {#if engine !== 'smeltr'}<a href={blob(file.path)}>{file.path} on GitHub ↗</a>{/if}
-    {/if}
+    {#if file && engine !== 'smeltr'}<a href={blob(file.path)}>{file.path} on GitHub ↗</a>{/if}
   </div>
   {#if file}
-    <div class="copy-bar">
-      <button type="button" class="compact" onclick={() => copy(file)}
-        >{copied === file.path ? 'Copied' : 'Copy'}</button
-      >
-    </div>
-    <pre class="code">{#if file.path.endsWith('.json')}{@html highlight(
-          file.text,
-        )}{:else}{file.text}{/if}</pre>
+    {#key file.path}<div use:copyButtons>
+        <pre class="code">{#if file.path.endsWith('.json')}{@html highlight(
+              file.text,
+            )}{:else}{file.text}{/if}</pre>
+      </div>{/key}
   {:else}
     <p class="hint">
       smeltr's steps for this pipeline are in <a href={blob(`tests/reference/${pipeline}.rs`)}
@@ -111,42 +97,8 @@
   .configs {
     margin-top: 1rem;
   }
-  .row {
-    display: flex;
-    gap: 0.3rem;
-    align-items: center;
-    flex-wrap: wrap;
-    margin-bottom: 0.6rem;
-  }
-  .row button {
-    border: 1px solid var(--border);
-    background: var(--field);
-    color: var(--ink);
-    padding: 0.35rem 0.7rem;
-    font: inherit;
-    font-size: 0.88rem;
-    cursor: pointer;
-    border-radius: var(--radius);
-  }
-  .row button.on {
-    background: var(--ink);
-    color: var(--bg);
-  }
-  .row a {
+  .choices a {
     margin-left: auto;
-    font-size: 0.88rem;
-  }
-  pre {
-    overflow: auto;
-    max-height: 34rem;
-    border: 1px solid var(--border);
-    background: var(--panel);
-    padding: 1rem;
-    border-radius: var(--radius);
-    font-size: 0.82rem;
-  }
-  .hint {
-    color: var(--dim);
     font-size: 0.88rem;
   }
 </style>
