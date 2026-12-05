@@ -2683,10 +2683,12 @@ pub(crate) fn start_deployment(spec: &child::StartSpec, runtime: &child::Runtime
 /// The captures the supervisor serves itself, while no runtime runs. They are charged to the memory a runtime would
 /// otherwise be sized to, which is idle while none runs.
 fn own_captures(memory: usize) -> Arc<capture::session::Captures> {
-    Arc::new(capture::session::Captures::new(
+    let captures = capture::session::Captures::default();
+    captures.charge_to(
         &crate::memory_bank::MemoryBank::new(memory.saturating_sub(2 * memory::BASELINE_BYTES)),
         0,
-    ))
+    );
+    Arc::new(captures)
 }
 
 /// Serve one capture invitation. A source this deployment already reads is tapped by the transform threads with

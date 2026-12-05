@@ -816,10 +816,7 @@ fn run_describes_the_query_and_reads_before_any_field_is_declared() {
             "query": query, "mode": mode, "fields": fields, "batch": batch
         }))
         .unwrap();
-        let captures = std::sync::Arc::new(smeltr::worker::capture::session::Captures::new(
-            &smeltr::memory_bank::MemoryBank::new(usize::MAX),
-            0,
-        ));
+        let captures = crate::harness::captures();
         let admitted = captures.admit(&[smeltr::heartbeat::CaptureInvitation {
             raw: false,
             session: "s1".to_string(),
