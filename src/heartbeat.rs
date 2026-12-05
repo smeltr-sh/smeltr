@@ -1181,22 +1181,27 @@ impl<'de> Deserialize<'de> for Invited {
 
 /// What one worker captured. Posted to the leader, which merges every worker's answer into one sample.
 ///
-/// Posted more than once: a worker still filling posts the rows it caught since its last report, with `finished:
-/// None`, on the same schedule it checks in on everything else. `finished: Some(reason)` is the last one -- every row
-/// it caught, and why it stopped, for the leader to show beside the count -- and the leader stops waiting on this
-/// worker once it sees one.
+/// Posted more than once. A worker's reports of one run of a session are a numbered stream ([`Stream`]): each carries
+/// the rows no earlier report of its stream carried. A worker still filling posts one on the same schedule it checks in
+/// on everything else, with `finished: None`. `finished: Some(reason)` is the last one -- why it stopped, for the
+/// leader to show beside the count -- and the leader stops waiting on this worker once it sees one. A report the leader
+/// has not answered is posted again under its number, and the leader takes each number once, in order, as it takes a
+/// heartbeat's window ([`HeartbeatRequest::streams_window`]).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CaptureReport {
     pub session: String,
     pub worker_id: String,
-    /// What the worker holds for the session, as batches: one at a source, one per route at a destination. When
-    /// `from` is set, only the rows after the first `from` the worker holds.
+    /// The rows no earlier report of its stream carried, as batches: one at a source, one per route at a
+    /// destination.
     pub batches: Vec<CaptureBatch>,
-    /// How many rows the worker's earlier reports carried, when this one carries only the rows after them. `None`
-    /// when it carries every row the worker holds.
+    /// Which run of the session on the worker the rows come from.
+    #[serde(default)]
+    pub stream: Stream,
+    /// The report's number in its stream, from 1. `None` until the worker's supervisor numbers it, and from a worker
+    /// older than this field, whose rows the leader does not take.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub from: Option<usize>,
+    pub seq: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished: Option<CaptureEnd>,
     /// What Run found out about an SQL source's query, beyond its rows. `None` from any other source.
@@ -1209,25 +1214,29 @@ pub struct CaptureReport {
 }
 
 impl CaptureReport {
-    /// Joins `next`, this worker's later report, onto this one. A `next` that carries every row replaces this one; one
-    /// that carries the rows after this one's is added to it; one that does not start where this one ends is handed
-    /// back as `Err`, and this one stays as it was.
-    pub(crate) fn join(&mut self, next: CaptureReport) -> Result<(), Box<CaptureReport>> {
-        match next.from {
-            None => *self = next,
-            Some(from) if from == self.from.unwrap_or(0) + rows_in(&self.batches) => {
-                append(&mut self.batches, next.batches);
-                if next.sql.is_some() {
-                    self.sql = next.sql;
-                }
-                if !next.avro.is_empty() {
-                    self.avro = next.avro;
-                }
-            }
-            Some(_) => return Err(Box::new(next)),
+    /// Adds `later`, the next report of the same stream, to this one: its rows after these, its reason for stopping
+    /// when it has one, and its SQL and Avro fields when it has them.
+    pub(crate) fn join(&mut self, later: CaptureReport) {
+        append(&mut self.batches, later.batches);
+        if later.finished.is_some() {
+            self.finished = later.finished;
         }
-        Ok(())
+        if later.sql.is_some() {
+            self.sql = later.sql;
+        }
+        if !later.avro.is_empty() {
+            self.avro = later.avro;
+        }
     }
+}
+
+/// One run of a capture session on a worker: the process that ran it, by its `boot_id`, and the admission of the
+/// session it ran for. A runtime that restarts runs the session again as a new stream.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Stream {
+    pub boot_id: u64,
+    pub admission: u64,
 }
 
 /// How many rows `batches` hold.
@@ -2652,16 +2661,17 @@ mod tests {
         }
     }
 
-    /// Rows that follow on join the batch with their columns, or are a batch of their own; a report of every row
-    /// replaces what was joined; a report that does not follow on is handed back and changes nothing.
+    /// A later report's rows join the batch with their columns, or are a batch of their own; its reason, query and
+    /// Avro fields, when it has them, are the joined report's.
     #[test]
-    fn a_report_joins_the_rows_that_follow_on() {
-        let report = |from: Option<usize>, batches: Vec<CaptureBatch>| CaptureReport {
+    fn a_report_joins_a_later_one() {
+        let report = |batches: Vec<CaptureBatch>, finished: Option<CaptureEnd>| CaptureReport {
             session: "s1".to_string(),
             worker_id: "w1".to_string(),
-            from,
             batches,
-            finished: None,
+            stream: Stream::default(),
+            seq: Some(1),
+            finished,
             sql: None,
             avro: Vec::new(),
         };
@@ -2673,21 +2683,14 @@ mod tests {
             columns: vec![column("b", "i64")],
             rows: vec![row(serde_json::json!([1]))],
         };
-        let mut held = report(Some(0), vec![a(serde_json::json!([["x"]]))]);
-        held.join(report(Some(1), vec![a(serde_json::json!([["y"]])), b.clone()]))
-            .unwrap();
-        assert_eq!(held.batches, [a(serde_json::json!([["x"], ["y"]])), b.clone()]);
-
-        let gap = report(Some(5), vec![b.clone()]);
-        assert!(held.join(gap).is_err());
-        assert_eq!(
-            rows_in(&held.batches),
-            3,
-            "a report that does not follow on changed nothing"
-        );
-
-        held.join(report(None, vec![b.clone()])).unwrap();
-        assert_eq!((held.from, held.batches.clone()), (None, vec![b]), "every row replaces");
+        let mut held = report(vec![a(serde_json::json!([["x"]]))], None);
+        held.join(report(
+            vec![a(serde_json::json!([["y"]])), b.clone()],
+            Some(CaptureEnd::Matches),
+        ));
+        assert_eq!(held.batches, [a(serde_json::json!([["x"], ["y"]])), b]);
+        assert_eq!((held.seq, held.finished), (Some(1), Some(CaptureEnd::Matches)));
+        assert_eq!(rows_in(&held.batches), 3);
     }
 
     /// Workers and leaders one release apart still trade heartbeats, and a field the newer one adds is one the

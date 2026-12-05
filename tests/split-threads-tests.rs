@@ -794,7 +794,7 @@ fn a_destination_capture_keeps_the_finished_rows_its_filter_matches() {
         let _ = transform.step(Duration::ZERO);
     }
 
-    let report = captures.progress("w1").remove(0);
+    let report = captures.reports("w1").remove(0);
     let [batch] = &report.batches[..] else {
         panic!("one route, one batch: {report:?}")
     };
@@ -824,7 +824,7 @@ fn a_destination_filter_a_route_cannot_read_ends_the_capture() {
     push(&lane, 1, br#"{"n":1}"#);
     let _ = transform.step(Duration::ZERO);
 
-    let report = captures.finished("w1").remove(0);
+    let report = captures.reports("w1").remove(0);
     assert!(
         matches!(&report.finished, Some(smeltr::heartbeat::CaptureEnd::Failed(why)) if why.contains("on route orders:")),
         "{report:?}"
@@ -862,7 +862,7 @@ fn a_destination_filter_reads_the_routes_it_compiles_on() {
         let _ = transform.step(Duration::ZERO);
     }
 
-    let report = captures.progress("w1").remove(0);
+    let report = captures.reports("w1").remove(0);
     assert_eq!(report.finished, None, "{report:?}");
     let rows: Vec<_> = report.batches.iter().flat_map(|b| &b.rows).collect();
     assert_eq!(rows.len(), 1, "{report:?}");
@@ -883,7 +883,7 @@ fn a_destination_filter_reads_the_source_s_fields() {
     push(&lane, 1, br#"{"n":1}"#);
     let _ = transform.step(Duration::ZERO);
 
-    let report = captures.progress("w1").remove(0);
+    let report = captures.reports("w1").remove(0);
     assert_eq!(report.batches[0].rows.len(), 1, "{report:?}");
 }
 
@@ -898,7 +898,7 @@ fn a_destination_capture_carries_the_row_s_internal_fields() {
     push(&lane, 1, br#"{"n":1}"#);
     let _ = transform.step(Duration::ZERO);
 
-    let report = captures.progress("w1").remove(0);
+    let report = captures.reports("w1").remove(0);
     let batch = &report.batches[0];
     let column = |name: &str| batch.column(name).unwrap_or_else(|| panic!("no {name}: {report:?}"));
     assert_eq!(batch.rows[0].values[column("__source.topic")], serde_json::json!("t"));
@@ -921,7 +921,7 @@ fn a_destination_capture_copies_no_more_than_its_bytes_allow() {
     push(&lane, 1, br#"{"n":1}"#);
     let _ = transform.step(Duration::ZERO);
 
-    let report = captures.finished("w1").remove(0);
+    let report = captures.reports("w1").remove(0);
     assert_eq!(report.finished, Some(smeltr::heartbeat::CaptureEnd::Bytes));
     assert!(report.batches.iter().all(|b| b.rows.is_empty()), "{report:?}");
 }
@@ -1004,7 +1004,7 @@ fn a_capture_of_a_blocked_source_is_shown_the_records_that_blocked() {
         transform.step(Duration::ZERO).expect("a held batch is not run again");
     }
 
-    let report = captures.progress("w1").remove(0);
+    let report = captures.reports("w1").remove(0);
     let why = held_column(&report, smeltr::worker::capture::rows::EXCEPTION_MESSAGE);
     assert_eq!(why.len(), 1, "the one record that blocked, once: {report:?}");
     assert!(why[0].as_str().unwrap().contains("json"), "{why:?}");
@@ -1033,7 +1033,7 @@ fn a_capture_of_a_source_blocked_on_unmatched_records_is_shown_them() {
     captures.admit(&[at_source()]);
     transform.step(Duration::ZERO).expect("a held batch is not run again");
 
-    let report = captures.progress("w1").remove(0);
+    let report = captures.reports("w1").remove(0);
     assert_eq!(
         held_column(&report, smeltr::worker::capture::rows::EXCEPTION_MESSAGE),
         [serde_json::json!("matched no route")]

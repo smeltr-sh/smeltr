@@ -174,8 +174,7 @@ struct Session {
     /// answered: that is what a progress report is.
     invited: HashSet<String>,
     answered: HashSet<String>,
-    /// What each worker's reports carried, as batches: a report of the rows after the last one's adds them, and a
-    /// report of every row the worker holds replaces them ([`Captures::record`]).
+    /// What each worker's reports carried, as batches ([`Captures::record`]).
     ///
     /// Trimmed by [`Session::recompute`] to what it actually folded in, so a worker's entry never outgrows its
     /// own share of the session's ceilings -- unbounded here would let a capture's fleet, not its ceilings, set
@@ -183,9 +182,8 @@ struct Session {
     ///
     /// The only copy of a capture's records: [`Session::batches`] folds them for whoever reads them.
     per_worker: HashMap<String, Vec<CaptureBatch>>,
-    /// How many rows each worker's reports have carried, trimmed or not: the `from` its next growth report must have to
-    /// be added.
-    received: HashMap<String, usize>,
+    /// Where each worker's stream of reports stands at the leader ([`Heard`]).
+    heard: HashMap<String, Heard>,
     /// `rows` and `bytes`, counted from `per_worker` against the session's own ceilings.
     rows: usize,
     bytes: usize,
@@ -203,6 +201,15 @@ struct Session {
     /// What it holds of the leader's capture memory: all it may grow to while it runs, then what it holds
     /// ([`Session::settle`]).
     memory: MemoryGrant,
+}
+
+/// Where one worker's stream of reports stands at the leader.
+struct Heard {
+    stream: crate::heartbeat::Stream,
+    /// The number of the last report taken from it.
+    seq: u64,
+    /// How many rows the reports taken carried, whether the session's ceilings kept them or not.
+    rows: usize,
 }
 
 /// Records a person pasted, held as a capture is so that every preview runs over them and they save as one does. They
@@ -229,7 +236,7 @@ impl Session {
             invited: HashSet::new(),
             answered: HashSet::new(),
             per_worker: HashMap::new(),
-            received: HashMap::new(),
+            heard: HashMap::new(),
             rows: 0,
             bytes: 0,
             truncated: false,
@@ -249,8 +256,8 @@ impl Session {
     /// time costs nothing a capture would notice.
     ///
     /// Also trims `per_worker` itself to what it kept: what a worker's entry loses here is what no reader is shown,
-    /// so total memory stays bounded by the session's own ceilings rather than growing with the fleet. A row a later
-    /// report adds is counted after every row already kept, so what this trims stays trimmed.
+    /// so total memory stays bounded by the session's own ceilings rather than growing with the fleet. A worker's rows
+    /// after a row this trims are not taken ([`Captures::record`]), so what this trims stays trimmed.
     ///
     /// `truncated` only ever turns on, never off, because that trim is the reason a later count can no longer
     /// see what an earlier one dropped: a worker sorted after the one that filled the ceiling is trimmed to
@@ -794,42 +801,29 @@ impl Captures {
         // Checked before this report's own answer is noted, so the final that completes the capture is folded.
         // Once over, what it holds is what whoever watched it was last shown, and what a save commits.
         if !session.done() {
-            // A report of every row the worker holds replaces what it sent before, unless it holds fewer. A runtime
-            // releases its session once it writes a report to its own pipe, not once the leader has it
-            // (`docs/status.md`), so a crash between the two can see the leader re-invite a worker that already
-            // answered in part; the replacement starts filling from nothing, and its reports must not erase what the
-            // leader already holds from the attempt before it. A report of the rows after the rows its earlier reports
-            // carried adds them only when it follows on from them: one that does not, after a report lost on the way,
-            // is ignored, and its rows reach the leader in the final report, which carries every row.
+            // A worker's reports of a session are numbered in a stream from 1, and each carries the rows no earlier one
+            // of its stream did. The leader takes the rows of the next number in the first stream it hears from the
+            // worker, and no others: a number it has had is a report sent again after its answer was lost; a number
+            // past the next follows a report the worker dropped; a second stream is a runtime that restarted and ran
+            // the session again, and its reports must not add to what the leader holds from the first (`Stream`). A
+            // report's reason for stopping is taken whatever its number.
             let worker = report.worker_id.clone();
-            let received = session.received.get(&worker).copied().unwrap_or(0);
-            let rows = rows_in(&report.batches);
-            let changed = match report.from {
-                None if rows >= received => {
-                    session.received.insert(worker.clone(), rows);
-                    let before = session.per_worker.insert(worker.clone(), report.batches);
+            let heard = (session.heard.entry(worker.clone())).or_insert(Heard {
+                stream: report.stream,
+                seq: 0,
+                rows: 0,
+            });
+            if heard.stream == report.stream && report.seq == Some(heard.seq + 1) {
+                heard.seq += 1;
+                let carried = heard.rows;
+                heard.rows += rows_in(&report.batches);
+                let held = session.per_worker.entry(worker).or_default();
+                // Rows after a row the ceiling trimmed are trimmed too.
+                if rows_in(held) == carried && !report.batches.is_empty() {
+                    crate::heartbeat::append(held, report.batches);
                     session.recompute();
-                    before.unwrap_or_default().as_slice() != session.per_worker[&worker].as_slice()
+                    session.revision += 1;
                 }
-                Some(from) if from == received => {
-                    session.received.insert(worker.clone(), received + rows);
-                    let held = session.per_worker.entry(worker.clone()).or_default();
-                    let before = rows_in(held);
-                    // Rows after a row the ceiling trimmed are trimmed too, as in a report of every row.
-                    if before < received {
-                        false
-                    } else {
-                        crate::heartbeat::append(held, report.batches);
-                        session.recompute();
-                        rows_in(&session.per_worker[&worker]) != before
-                    }
-                }
-                _ => false,
-            };
-            // What a reader is shown changes only through this worker's entry: the trim takes from the others only
-            // what this entry now holds instead.
-            if changed {
-                session.revision += 1;
             }
             if report.sql.is_some() {
                 session.sql = report.sql;
@@ -973,6 +967,7 @@ mod tests {
     use super::*;
     use crate::config_file::KafkaSourceDto;
     use crate::config_file::{SourceDto, SourceKindDto};
+    use crate::heartbeat::Stream;
 
     fn expect(workers: &[&str]) -> HashSet<String> {
         workers.iter().map(|w| w.to_string()).collect()
@@ -1019,7 +1014,8 @@ mod tests {
         CaptureReport {
             session: session.to_string(),
             worker_id: worker.to_string(),
-            from: None,
+            stream: Stream::default(),
+            seq: Some(1),
             batches: vec![CaptureBatch {
                 columns: vec![crate::heartbeat::CaptureColumn {
                     name: "_raw".to_string(),
@@ -1096,11 +1092,14 @@ mod tests {
             "the same records again"
         );
 
-        captures.record(progress_report("s1", "w2", &["c1", "c2"]));
-        let replaced = captures.status("s1").unwrap();
-        assert_eq!(replaced.records, 2);
-        assert_eq!(held(&captures.batches("s1").unwrap()), [("w2", "c1"), ("w2", "c2")]);
-        assert!(replaced.revision > first.revision);
+        captures.record(numbered("s1", "w2", 2, &["c1"]));
+        let grown = captures.status("s1").unwrap();
+        assert_eq!(grown.records, 3);
+        assert_eq!(
+            held(&captures.batches("s1").unwrap()),
+            [("w2", "b1"), ("w2", "b2"), ("w2", "c1")]
+        );
+        assert!(grown.revision > first.revision);
     }
 
     /// A sample saved from a capture records how it was taken: what it read, in which group, under which filter, on
@@ -1766,83 +1765,77 @@ mod tests {
         assert_eq!(workers(&status), vec![("w1", WorkerState::Filling)]);
     }
 
-    /// A report of every row a worker holds replaces what its reports carried before rather than adding to it: two
-    /// reports of a growing list must not double what it already had.
+    /// Each worker's reports are taken in number order: the next number adds its rows, and the capture's revision
+    /// moves.
     #[test]
-    fn a_later_report_replaces_a_workers_earlier_one_rather_than_adding_to_it() {
-        let captures = Captures::default();
-        captures.open(
-            "s1".to_string(),
-            request(Some(60)),
-            expect(&["w1", "w2"]),
-            Default::default(),
-            Vec::new(),
-            Opened {
-                owner: "s1".to_string(),
-                config: None,
-            },
-        );
-        captures.invitations_for("w1", "prod-west", |_| None);
-        captures.invitations_for("w2", "prod-west", |_| None);
-
-        captures.record(progress_report("s1", "w1", &["a"]));
-        captures.record(progress_report("s1", "w2", &["x"]));
-        captures.record(progress_report("s1", "w1", &["a", "b", "c"]));
-        assert_eq!(
-            count(&captures.status("s1").unwrap()),
-            4,
-            "w1's three plus w2's one, not w1's four counted twice"
-        );
-
-        captures.record(report("s1", "w1", &["a", "b", "c"]));
-        let status = captures.status("s1").unwrap();
-        assert_eq!(count(&status), 4, "the final report named the same records again");
-        assert!(!status.done, "w2 has not answered yet");
-        assert_eq!(status.waiting_on, vec!["w2".to_string()]);
-    }
-
-    /// The rows after the ones a worker's reports carried are added to them, and the capture's revision moves.
-    #[test]
-    fn a_report_of_the_rows_after_the_last_adds_them() {
+    fn the_next_report_adds_its_rows() {
         let captures = one_worker_capture();
-        captures.record(growth("s1", "w1", 0, &["a"]));
+        captures.record(numbered("s1", "w1", 1, &["a"]));
         let first = captures.status("s1").unwrap().revision;
-        captures.record(growth("s1", "w1", 1, &["b", "c"]));
+        captures.record(numbered("s1", "w1", 2, &["b", "c"]));
         let status = captures.status("s1").unwrap();
         assert_eq!(raws(&captures), vec!["a", "b", "c"]);
         assert!(status.revision > first, "what a reader is shown changed");
-        assert!(!status.done, "growth is not an answer");
+        assert!(!status.done, "a progress report is not an answer");
     }
 
-    /// A report that does not follow on from what the worker's reports carried, after one was lost on the way, adds
-    /// nothing, and neither does any after it; the final report carries every row.
+    /// A report posted again, after its answer was lost on the way, adds nothing: the leader takes each number once.
     #[test]
-    fn a_report_that_does_not_follow_on_waits_for_the_final_one() {
+    fn a_report_posted_again_adds_nothing() {
         let captures = one_worker_capture();
-        captures.record(growth("s1", "w1", 0, &["a"]));
-        captures.record(growth("s1", "w1", 2, &["c"]));
-        captures.record(growth("s1", "w1", 3, &["d"]));
-        assert_eq!(raws(&captures), vec!["a"], "the report of `b` never came");
+        captures.record(numbered("s1", "w1", 1, &["a"]));
+        captures.record(numbered("s1", "w1", 1, &["a"]));
+        assert_eq!(raws(&captures), vec!["a"]);
+    }
 
-        captures.record(report("s1", "w1", &["a", "b", "c", "d"]));
-        assert_eq!(raws(&captures), vec!["a", "b", "c", "d"]);
+    /// After a gap in a worker's numbers, its reports add no rows, but its final one still says why it stopped.
+    #[test]
+    fn after_a_gap_a_report_adds_no_rows_but_its_reason_is_taken() {
+        let captures = one_worker_capture();
+        captures.record(numbered("s1", "w1", 1, &["a"]));
+        captures.record(numbered("s1", "w1", 3, &["c"]));
+        assert_eq!(raws(&captures), vec!["a"], "report 2 never came");
+
+        captures.record(CaptureReport {
+            finished: Some(CaptureEnd::Matches),
+            ..numbered("s1", "w1", 4, &["d"])
+        });
+        assert_eq!(raws(&captures), vec!["a"]);
         assert!(captures.status("s1").unwrap().done);
     }
 
-    /// A restarted runtime's session starts over from no rows: its growth does not follow on from what the leader
-    /// holds from the attempt before, so it adds nothing to it.
+    /// A worker's rows come from the first stream the leader hears from it: a restarted runtime's session, a second
+    /// stream, adds nothing to them.
     #[test]
-    fn growth_from_a_session_started_over_adds_nothing() {
+    fn a_second_stream_adds_no_rows() {
         let captures = one_worker_capture();
-        captures.record(growth("s1", "w1", 0, &["a", "b"]));
-        captures.record(growth("s1", "w1", 0, &["x"]));
+        captures.record(numbered("s1", "w1", 1, &["a", "b"]));
+        captures.record(CaptureReport {
+            stream: Stream {
+                boot_id: 2,
+                admission: 0,
+            },
+            ..numbered("s1", "w1", 1, &["x"])
+        });
         assert_eq!(raws(&captures), vec!["a", "b"]);
     }
 
-    /// Rows the session's byte ceiling trims are still counted as carried, so the worker's next report follows on.
-    /// What it adds is past the trimmed row, so it is trimmed too, as in a report of every row.
+    /// A report with no number, from a supervisor that answers for a capture it could not serve, adds no rows; its
+    /// reason is taken.
     #[test]
-    fn rows_the_ceiling_trims_still_count_as_carried() {
+    fn a_report_with_no_number_adds_no_rows() {
+        let captures = one_worker_capture();
+        captures.record(CaptureReport {
+            seq: None,
+            ..report("s1", "w1", &["a"])
+        });
+        assert!(raws(&captures).is_empty());
+        assert!(captures.status("s1").unwrap().done);
+    }
+
+    /// A worker's rows after a row the session's byte ceiling trims are not taken: what the ceiling trims stays trimmed.
+    #[test]
+    fn rows_after_a_trimmed_one_are_not_taken() {
         let captures = Captures::default();
         captures.open(
             "s1".to_string(),
@@ -1858,14 +1851,14 @@ mod tests {
         captures.invitations_for("w1", "prod-west", |_| None);
         captures.invitations_for("w2", "prod-west", |_| None);
         let over_half = "x".repeat(SESSION_BYTES_CEILING / 2 + 1);
-        captures.record(growth("s1", "w1", 0, &[&over_half]));
-        captures.record(growth("s1", "w2", 0, &[&over_half]));
-        captures.record(growth("s1", "w2", 1, &["y"]));
+        captures.record(numbered("s1", "w1", 1, &[&over_half]));
+        captures.record(numbered("s1", "w2", 1, &[&over_half]));
+        captures.record(numbered("s1", "w2", 2, &["y"]));
 
         let sessions = captures.sessions.lock();
         let session = &sessions["s1"];
         assert!(session.truncated, "w2's first row was past the ceiling");
-        assert_eq!(session.received["w2"], 2, "the report of `y` followed on");
+        assert_eq!(session.heard["w2"].seq, 2, "report 2 was the next");
         assert_eq!(rows_in(&session.per_worker["w2"]), 0, "`y` came after the trimmed row");
     }
 
@@ -1887,10 +1880,10 @@ mod tests {
         captures
     }
 
-    /// A worker still filling, reporting the rows `raws` after the `from` its reports carried before.
-    fn growth(session: &str, worker: &str, from: usize, raws: &[&str]) -> CaptureReport {
+    /// A worker still filling, reporting the rows `raws` under the number `seq`.
+    fn numbered(session: &str, worker: &str, seq: u64, raws: &[&str]) -> CaptureReport {
         CaptureReport {
-            from: Some(from),
+            seq: Some(seq),
             ..progress_report(session, worker, raws)
         }
     }
