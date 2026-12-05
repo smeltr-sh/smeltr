@@ -8,7 +8,9 @@
         "items": [
           {
             "text": "Pipelines that write `__live`: writing it no longer drops rows. It is now a field like any other, and like every field whose name starts with `__`, it is left out of the records smeltr sends. To drop rows, use a Drop step.",
-            "prs": []
+            "prs": [
+              1279
+            ]
           },
           {
             "text": "HTTP, Log Analytics, OTLP, Prometheus, Splunk HEC and Elasticsearch destinations: a refused credential or sign-in, or another 4xx answer only a change of setup fixes, such as a 404, now refuses the records of the request instead of stalling the destination. The destination's answer to refused records decides what happens to them; under the default, block, they are kept and sent again. A Kafka or Event Hubs destination refuses a record the broker does not let it write.",
