@@ -87,7 +87,13 @@
   } from './workers';
   import { isOver, workerMemory, type MemoryPart } from './memoryParts';
   import { formatSample, sampleKey } from './metrics';
-  import { FLOW_METRICS, denseAnswer, furthestFromNormal, lastClosedBucket } from './flow';
+  import {
+    FLOW_METRICS,
+    denseAnswer,
+    furthestFromNormal,
+    lastClosedBucket,
+    untilBucketCloses,
+  } from './flow';
   import { DEFAULT_VIEW, seriesQuery } from './metricsView';
   import { clockTime, count, shortCommit } from './time';
 
@@ -160,7 +166,10 @@
     ),
   );
   const exceptionsRead = new Polled(() => readExceptions(exceptionsAsk), {
-    every: (): number => exceptionsRead.value?.total.pointMillis ?? POLL_MS,
+    every: (): number =>
+      exceptionsRead.value
+        ? untilBucketCloses(exceptionsRead.value.total.pointMillis, Date.now())
+        : POLL_MS,
     repeat: () => autoRefresh,
     follow: () => exceptionsAsk,
   });
@@ -265,9 +274,10 @@
   }
 
   // A new range, selection or kind reads at once, paused or not. A series gains a point every
-  // `pointMillis`, which its last answer gives, so it is read at that rate.
+  // `pointMillis`, which its last answer gives, so it is read as each point closes.
   const flowRead = new Polled(() => readFlow(flowAsk), {
-    every: (): number => flowRead.value?.fleet[0].pointMillis ?? POLL_MS,
+    every: (): number =>
+      flowRead.value ? untilBucketCloses(flowRead.value.fleet[0].pointMillis, Date.now()) : POLL_MS,
     repeat: () => autoRefresh,
     follow: () => flowAsk,
   });
