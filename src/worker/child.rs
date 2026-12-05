@@ -1305,8 +1305,11 @@ mod tests {
         let inbox = Arc::new(RuntimeInbox::default());
         let mut cmd = std::process::Command::new("sh");
         // `setsid` puts the sleep in a session -- and so a process group -- of its own; the group kill this
-        // worker sends is a signal to *its* group, and never reaches one.
-        cmd.arg("-c").arg("read -r _; setsid sleep 30 & exit 0");
+        // worker sends is a signal to *its* group, and never reaches one. The shell exits only once the descendant
+        // says, through a fifo, that it has left: a kill before then would still reach it.
+        cmd.arg("-c").arg(
+            r#"read -r _; f=$(mktemp -u); mkfifo "$f"; setsid sh -c ': > "$1"; exec sleep 30' _ "$f" & read -r _ < "$f"; rm "$f"; exit 0"#,
+        );
         let mut handle = RuntimeHandle::start_as(cmd, spec(), &inbox).expect("a runtime stands up");
 
         let unconfirmed = (0..500).any(|_| {

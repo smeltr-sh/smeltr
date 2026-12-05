@@ -1414,11 +1414,13 @@ fn live_options() -> Vec<&'static str> {
 }
 
 /// A name no earlier run used, in letters alone: Splunk reads a long run of digits as a time.
-fn unique() -> String {
-    let mut n = std::time::SystemTime::now()
+fn unique(seed: u64) -> String {
+    let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
+    // The seed in the name keeps the names of two seeds that start within one tick of the clock apart.
+    let mut n = (nanos << 64) | u128::from(seed);
     let mut out = String::from("hf");
     while n > 0 {
         out.push((b'a' + (n % 26) as u8) as char);
@@ -1490,7 +1492,7 @@ fn live_http_fuzz() {
     };
     destination::run(0..LIVE_SEEDS, live_options(), |seed, reached| {
         let mut rng = Rng::seeded(seed);
-        let run = unique();
+        let run = unique(seed);
         let sourcetype = format!("smeltr:fuzz:{run}");
         let target = Target::Live {
             hec: &s.hec,

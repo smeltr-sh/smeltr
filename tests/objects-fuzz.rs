@@ -32,7 +32,7 @@ use smeltr::plan::config::{OtherKeys, Payload};
 
 use crate::harness::destination;
 use crate::harness::fuzz::Rng;
-use crate::harness::{self};
+use crate::harness::{self, unique};
 use crate::live;
 use crate::store_access::{
     self, ACCESS_OPTIONS, AZURE_SAS, Broken, Compare, GCS_KEY, Reached, SFTP_HOST_KEY, SFTP_PASSWORD, Store, Target,
@@ -1254,22 +1254,13 @@ fn several_under_one_prefix(c: &ObjectsDestinationConfig, objects: &[(String, Ve
 
 // -- the live fuzzers -------------------------------------------------------------------------------------------
 
-/// A name no earlier run used.
-fn unique(prefix: &str) -> String {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    format!("{prefix}-{nanos}")
-}
-
 /// Runs the live seeds on `store` at `address`: each draws a destination, makes its bucket with `make`, writes there,
 /// and reads it back with `reader`.
 fn live_fuzz(
     store: Store,
     address: &str,
-    make: impl Fn(&mut Map<String, Value>),
-    reader: impl Fn(&Map<String, Value>) -> Arc<dyn ObjectStore>,
+    make: impl Fn(&mut Map<String, Value>) + Sync,
+    reader: impl Fn(&Map<String, Value>) -> Arc<dyn ObjectStore> + Sync,
 ) {
     crate::certs::install_provider();
     let runtime = smeltr::io::objects::runtime().unwrap();

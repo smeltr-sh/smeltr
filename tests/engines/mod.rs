@@ -59,9 +59,14 @@ impl Engine {
         }
     }
 
-    /// The JVM engines' heap: half the container, as their documentation advises.
-    fn heap(gb: u64) -> String {
-        format!("{}m", gb * 1024 / 2)
+    /// The JVM engines' heap: half the container's memory, as their documentation advises, and for Logstash no more than
+    /// 8 GB, the most Elastic advises.
+    fn heap(self, gb: u64) -> String {
+        let half = gb * 1024 / 2;
+        match self {
+            Engine::Logstash => format!("{}m", half.min(LOGSTASH_HEAP_MB)),
+            _ => format!("{half}m"),
+        }
     }
 
     /// `tests/engines/{engine}/{pipeline}.{extension}`, when the pipeline needs one for this engine.
@@ -482,7 +487,7 @@ const WORKLOADS: &[Workload] = &[
         normal: |doc| doc,
         forwards: true,
         // And each source delivering to the sink, each protocol of its own records to itself, and each store of lines.
-        over: |t| !matches!(t.to, Out::Elasticsearch | Out::SplunkHec | Out::LogAnalytics),
+        over: |t| !matches!(t.to, Out::Elasticsearch | Out::LogAnalytics),
     },
     Workload {
         name: "json",
@@ -496,8 +501,8 @@ const WORKLOADS: &[Workload] = &[
         documents: |_| 1,
         normal: |doc| doc,
         forwards: false,
-        // Each destination of documents, a document each record, taken from the sender.
-        over: |t| matches!(t.to, Out::Elasticsearch | Out::SplunkHec),
+        // Elasticsearch, a document each record, taken from the sender.
+        over: |t| t.to == Out::Elasticsearch,
     },
     Workload {
         name: "json_timed",
@@ -804,8 +809,11 @@ fn rows() -> u64 {
 /// cores, delivered in that time.
 const TIMED_SECS: f64 = 30.0;
 
-/// Records the first row of a case and an engine times, with no row before it to foretell its speed.
-const FIRST_ROWS: u64 = 1_000_000;
+/// Records the first run of a case and an engine times, with no run before it to foretell its speed: few enough that
+/// the slowest engine, Logstash's cloudtrail on two threads at 4,200 records a second, is timed for more than
+/// `SHORT_SECS` seconds. An engine faster than 5,000 records a second is timed for fewer, and runs again on its own
+/// speed.
+const FIRST_ROWS: u64 = 100_000;
 
 /// The records a run on `cores` times: `TIMED_SECS` of what the engine's last run of the case made, scaled to these
 /// cores. A run from S3 times at most `rows()`, all the bucket holds.
@@ -839,13 +847,16 @@ fn again(timed: &Timed, case: Case, rows: u64) -> Option<u64> {
 }
 
 /// The multiple of its `rows` of records that a run over `transport` adds to the brokers' logs, counting its output as
-/// `grows` times its records' bytes. A run from Kafka seeds `FINITE` times its rows in a topic of its own, unless it
-/// reads the corpus's shared topic, and delivers output for every record it reads. A run from elsewhere delivers
-/// output for its warm-up, as many records as its rows' speed gives in `WARM_SECS`, and for its rows.
-fn adds(transport: Transport, rows: u64, grows: f64) -> f64 {
+/// `grows` times its records' bytes, when the corpus's input topic holds `holds` records. A run from Kafka reads the
+/// last `FINITE` times its `rows` records of that topic, adding the records it lacks, and delivers output for every
+/// record it reads. A run from elsewhere delivers output for its warm-up, as many records as its rows' speed gives in
+/// `WARM_SECS`, and for its rows.
+fn adds(transport: Transport, rows: u64, holds: u64, grows: f64) -> f64 {
     let (seeded, taken) = match transport.from {
-        In::Kafka if rows == self::rows() => (0.0, FINITE as f64),
-        In::Kafka => (FINITE as f64, FINITE as f64),
+        In::Kafka => (
+            (FINITE * rows).saturating_sub(holds) as f64 / rows as f64,
+            FINITE as f64,
+        ),
         _ => (0.0, 1.0 + WARM_SECS as f64 / TIMED_SECS),
     };
     seeded + if transport.to == Out::Kafka { taken * grows } else { 0.0 }
@@ -1151,12 +1162,10 @@ impl Broker {
                         "-e",
                         "KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT",
                     ])
-                    .args([
-                        "-e",
-                        "KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1",
-                        "-e",
-                        "KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS=0",
-                    ])
+                    // The brokers keep Kafka's default initial rebalance delay, 3 s: consumers that join within it
+                    // of the first are assigned their partitions together, not one rebalance after another while
+                    // they read.
+                    .args(["-e", "KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1"])
                     .args([
                         "-e",
                         "KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1",
@@ -1246,6 +1255,7 @@ impl Broker {
     fn fits(&self, run: &str, records: Records, rows: u64, adds: f64) {
         let log = "/var/lib/kafka/data";
         let shared = Corpus::Input(self::rows()).topic(records);
+        let holds = self.holds(&shared);
         let held: u64 = (self.containers.iter())
             .map(|c| {
                 c.number(&format!(
@@ -1253,7 +1263,7 @@ impl Broker {
                 ))
             })
             .sum();
-        let per_record = (held * 1024) as f64 / (FINITE * self::rows()) as f64;
+        let per_record = (held * 1024) as f64 / holds as f64;
         let need = (rows as f64 * per_record * adds) as u64;
         // Partitions spread evenly, so the busiest broker holds the partition count divided by the brokers, rounded up.
         let (parts, count) = (partitions() as u64, self.containers.len() as u64);
@@ -1276,17 +1286,17 @@ impl Broker {
             .block_on(admin.delete_topics(&[topic], &rdkafka::admin::AdminOptions::new()));
     }
 
-    /// Writes records `0..rows` of `records` to `topic`, on one thread for each hardware thread, since making the
-    /// records is most of the work. Each thread writes whole partitions, so a partition holds its records in the order
-    /// of their numbers.
-    fn seed(&self, topic: &str, rows: u64, records: Records) {
+    /// Writes the records of `records` numbered in `rows` to `topic`, on one thread for each hardware thread, since
+    /// making the records is most of the work. Record `i` goes to partition `i` modulo the partition count, and each
+    /// thread writes whole partitions, so a partition holds its records in the order of their numbers.
+    fn seed(&self, topic: &str, rows: std::ops::Range<u64>, records: Records) {
         use rdkafka::producer::{BaseProducer, BaseRecord, Producer};
         let partitions = partitions();
         let cpus = every_cpu();
         let writers = cpus.len().min(partitions as usize);
         std::thread::scope(|scope| {
             for writer in 0..writers {
-                let cpus = &cpus;
+                let (cpus, rows) = (&cpus, rows.clone());
                 scope.spawn(move || {
                     set_affinity(0, cpus);
                     let producer: BaseProducer = rdkafka::ClientConfig::new()
@@ -1299,7 +1309,7 @@ impl Broker {
                         .expect("a Kafka producer");
                     // Spread evenly, so no partition is left to drain alone at the end.
                     let partition_of = |i: u64| (i % partitions as u64) as i32;
-                    for i in (0..rows).filter(|&i| partition_of(i) as usize % writers == writer) {
+                    for i in rows.filter(|&i| partition_of(i) as usize % writers == writer) {
                         let line = (records.line)(i);
                         let mut record = BaseRecord::<(), String>::to(topic)
                             .payload(&line)
@@ -1323,6 +1333,54 @@ impl Broker {
         });
     }
 
+    /// Has `group` start at the last `rows` records of `topic`, which holds `records` from record 0, and returns the
+    /// number of the first of them. The records the topic lacks are added first. Each partition's offset is committed
+    /// for `group`, so an engine in `group` reads from there to the topic's end.
+    fn tail(&self, topic: &str, group: &str, rows: u64, records: Records) -> u64 {
+        use rdkafka::consumer::{CommitMode, Consumer};
+        use rdkafka::types::RDKafkaErrorCode::{CoordinatorLoadInProgress, CoordinatorNotAvailable, NotCoordinator};
+        let holds = self.holds(topic);
+        if holds < rows {
+            self.seed(topic, holds..rows, records);
+        }
+        let first = holds.max(rows) - rows;
+        let consumer: rdkafka::consumer::BaseConsumer = rdkafka::ClientConfig::new()
+            .set("bootstrap.servers", &self.brokers)
+            .set("group.id", group)
+            .set("enable.auto.commit", "false")
+            .create()
+            .expect("a Kafka consumer");
+        let parts = partitions() as u64;
+        let mut starts = rdkafka::TopicPartitionList::new();
+        for p in 0..parts {
+            // How many of the records before `first` partition `p` holds: `first` divided by `parts`, rounded down,
+            // plus one when `p` is below the remainder.
+            let offset = first / parts + u64::from(p < first % parts);
+            let offset = i64::try_from(offset).expect("a topic holds fewer than 2^63 records");
+            starts
+                .add_partition_offset(topic, p as i32, rdkafka::Offset::Offset(offset))
+                .expect("a partition of the topic");
+        }
+        // A group's coordinator may still be moving or loading just after the brokers start, and Kafka marks the
+        // errors this gives as retriable: the commit is tried again until the deadline.
+        let committed = || match consumer.commit(&starts, CommitMode::Sync) {
+            Ok(()) => Some(Ok(())),
+            Err(e)
+                if matches!(
+                    e.rdkafka_error_code(),
+                    Some(NotCoordinator | CoordinatorLoadInProgress | CoordinatorNotAvailable)
+                ) =>
+            {
+                None
+            }
+            Err(e) => Some(Err(e)),
+        };
+        crate::harness::wait_for(&format!("{group}'s offsets in {topic} committed"), PATIENCE, committed)
+            .unwrap_or_else(|why| panic!("{why}"))
+            .unwrap_or_else(|e| panic!("{group}: its offsets in {topic} could not be committed: {e}"));
+        first
+    }
+
     fn consumer(&self) -> rdkafka::consumer::BaseConsumer {
         rdkafka::ClientConfig::new()
             .set("bootstrap.servers", &self.brokers)
@@ -1330,6 +1388,21 @@ impl Broker {
             .set("enable.auto.commit", "false")
             .create()
             .expect("a Kafka consumer")
+    }
+
+    /// The records in `topic`: the sum of every partition's end offset. Panics when an end cannot be read, since a
+    /// count short of what the topic holds would give new records numbers already used.
+    fn holds(&self, topic: &str) -> u64 {
+        use rdkafka::consumer::Consumer;
+        let consumer = self.consumer();
+        (0..partitions())
+            .map(|p| {
+                let (_, high) = consumer
+                    .fetch_watermarks(topic, p, Duration::from_secs(10))
+                    .unwrap_or_else(|e| panic!("{topic}: partition {p}'s end could not be read: {e}"));
+                u64::try_from(high).expect("an end offset is never negative")
+            })
+            .sum()
     }
 
     /// Records in `topic`, every partition's end added up.
@@ -1453,9 +1526,18 @@ struct Running {
 /// Where every engine's container holds the workload's lookup files.
 const LOOKUPS: &str = "/etc/engine/lookups";
 
+/// The most heap Elastic advises Logstash be given.
+const LOGSTASH_HEAP_MB: u64 = 8 * 1024;
+/// The least memory a container is given, so that half of it is the least heap Elastic advises Logstash be given.
+const LEAST_MEMORY_GB: u64 = 8;
+
 /// Starts `engine` running `workload` on `cpus` between `ends`, and waits until it takes records.
 fn start(engine: Engine, w: &Workload, run: &str, cpus: &[usize], ends: &Ends) -> Running {
-    let gb = env_or("ENGINE_MEMORY_GB", 4);
+    let gb = env_or("ENGINE_MEMORY_GB", LEAST_MEMORY_GB);
+    assert!(
+        gb >= LEAST_MEMORY_GB,
+        "ENGINE_MEMORY_GB is {gb}: each engine needs at least {LEAST_MEMORY_GB}"
+    );
     let cores = cpus.len();
     let dir = repo().join("target/engine-speed").join(run);
     let _ = std::fs::remove_dir_all(&dir);
@@ -1504,14 +1586,13 @@ fn start(engine: Engine, w: &Workload, run: &str, cpus: &[usize], ends: &Ends) -
                     "-e",
                     &format!("SMELTR_GUI_PORT={}", free_port()),
                 ])
-                .args(["-e", &format!("SMELTR_WORKER_THREAD_LIMIT={cores}")])
                 .args(SECRETS.iter().flat_map(|(k, v)| ["-e".to_string(), format!("{k}={v}")]))
                 .args([engine.image(), "/usr/local/bin/smeltr"]);
         }
         Engine::Logstash => {
             std::fs::create_dir_all(dir.join("pipeline")).unwrap();
             std::fs::write(dir.join("pipeline/p.conf"), logstash::pipeline(w, ends, cores)).unwrap();
-            std::fs::write(dir.join("logstash.yml"), logstash::settings(cores)).unwrap();
+            std::fs::write(dir.join("logstash.yml"), logstash::SETTINGS).unwrap();
             docker
                 .args([
                     "-v",
@@ -1524,7 +1605,7 @@ fn start(engine: Engine, w: &Workload, run: &str, cpus: &[usize], ends: &Ends) -
                         dir.join("logstash.yml").display()
                     ),
                 ])
-                .args(["-e", &format!("LS_JAVA_OPTS=-Xms{0} -Xmx{0}", Engine::heap(gb))])
+                .args(["-e", &format!("LS_JAVA_OPTS=-Xms{0} -Xmx{0}", engine.heap(gb))])
                 .arg(engine.image());
         }
         Engine::Vector => {
@@ -1563,15 +1644,9 @@ fn start(engine: Engine, w: &Workload, run: &str, cpus: &[usize], ends: &Ends) -
                 .args(["-e", &format!("NIFI_WEB_HTTPS_HOST={}", engine_address())])
                 .args(["-e", "SINGLE_USER_CREDENTIALS_USERNAME=bench"])
                 .args(["-e", &format!("SINGLE_USER_CREDENTIALS_PASSWORD={}", nifi::PASSWORD)])
-                .args(["-e", &format!("NIFI_JVM_HEAP_INIT={}", Engine::heap(gb))])
-                .args(["-e", &format!("NIFI_JVM_HEAP_MAX={}", Engine::heap(gb))])
-                // NiFi archives the content it has sent, and stops taking more while the disk is over half full,
-                // which says how full the host's disk is rather than how fast NiFi is.
-                .args(["--entrypoint", "sh", engine.image(), "-c"])
-                .arg(
-                    "sed -i 's/^nifi.content.repository.archive.enabled=.*/nifi.content.repository.archive.enabled=false/' \
-                     conf/nifi.properties && exec ../scripts/start.sh",
-                );
+                .args(["-e", &format!("NIFI_JVM_HEAP_INIT={}", engine.heap(gb))])
+                .args(["-e", &format!("NIFI_JVM_HEAP_MAX={}", engine.heap(gb))])
+                .arg(engine.image());
         }
     }
     // What the engine runs with, published with the row (`publish`).
@@ -1610,7 +1685,7 @@ fn start(engine: Engine, w: &Workload, run: &str, cpus: &[usize], ends: &Ends) -
                         json!({"id": "out", "type": "elasticsearch", "url": url, "defaultIndex": "bench"})
                     }
                     Out::SplunkHec => json!({"id": "out", "type": "splunkHec", "url": url, "token": "SM_HEC_TOKEN",
-                            "acknowledgement": "receipt", "index": "main"}),
+                            "index": "main"}),
                     Out::Prometheus => json!({"id": "out", "type": "prometheus", "url": format!("{url}/api/v1/write")}),
                     Out::Otlp => json!({"id": "out", "type": "otlp", "url": url}),
                     Out::LogAnalytics => json!({"id": "out", "type": "logAnalytics", "endpoint": url,
@@ -1651,6 +1726,11 @@ fn start(engine: Engine, w: &Workload, run: &str, cpus: &[usize], ends: &Ends) -
                         destination["field"] = json!("body");
                     }
                     _ => destination["format"] = json!("text"),
+                }
+                // Each record was read as one line, so it holds no line break for `refuse` to refuse, and it is sent as it
+                // came; with `escape` its backslashes would be doubled.
+                if destination["format"] == "text" && !matches!(ends.give, Give::Kafka { .. }) {
+                    destination["newlines"] = json!("refuse");
                 }
             }
             deploy(&dir, source, destination, w.name, (w.steps)(), &(w.tables)(), &lookups);
@@ -1707,20 +1787,21 @@ mod logstash {
                 } else {
                     "line"
                 };
+                // Up to 1,024 requests wait, more than the sender's 256 open: at the default 200, Logstash answers the
+                // rest busy, and the sender backs off.
                 (
                     format!(
                         "http {{ port => {port} user => \"bench\" password => \"{PASSWORD}\" codec => {codec} \
                          additional_codecs => {{}} max_pending_requests => 1024 }}"
                     ),
                     format!(
-                        "http {{ url => \"{sink}\" http_method => \"post\" format => \"json_batch\" pool_max => 64 \
+                        "http {{ url => \"{sink}\" http_method => \"post\" format => \"json_batch\" \
                          http_compression => true }}"
                     ),
                 )
             }
-            // A consumer thread for each core. The producer batches as the Kafka clients of the other engines do
-            // by default: up to a megabyte, waiting up to 5 ms to fill one. Every broker acknowledges a write, as
-            // the other engines' producers ask.
+            // A consumer thread for each core, up to the number of partitions it reads. Every replica acknowledges
+            // a write (`acks=all`), as the other engines' producers ask.
             (Take::Kafka { brokers, topic, group }, Give::Kafka { topic: to, .. }) => {
                 let codec = if w.forwards {
                     "plain { format => \"%{message}\" }"
@@ -1734,7 +1815,7 @@ mod logstash {
                     ),
                     format!(
                         "kafka {{ bootstrap_servers => \"{brokers}\" topic_id => \"{to}\" codec => {codec} \
-                         acks => \"all\" linger_ms => 5 batch_size => 1000000 compression_type => \"zstd\" }}"
+                         acks => \"all\" compression_type => \"zstd\" }}"
                     ),
                 )
             }
@@ -1743,11 +1824,8 @@ mod logstash {
         format!("input {{ {input} }}\n{filter}\noutput {{ {output} }}\n")
     }
 
-    /// A worker for each core, batches larger than the default 125, and no ordering, which only one worker would
-    /// keep.
-    pub fn settings(cores: usize) -> String {
-        format!("pipeline.workers: {cores}\npipeline.batch.size: 1000\npipeline.ordered: false\napi.enabled: false\n")
-    }
+    /// Batches larger than the default 125, as Elastic's tuning guide advises.
+    pub const SETTINGS: &str = "pipeline.batch.size: 1000\n";
 }
 
 /// Vector's configuration, as JSON, which Vector reads as it reads YAML.
@@ -1795,25 +1873,23 @@ mod vector {
                 json!({"type": "kafka", "bootstrap_servers": brokers, "group_id": group, "topics": [topic],
                        "auto_offset_reset": "earliest", "decoding": {"codec": codec}})
             }
-            // Each object's lines, ungzipped as its name says. A client holds its message until the sink delivers
-            // what it read, so the default of a client a core waits out each batch: 23k records/s on one core. 32
-            // clients keep the core busy (8: 204k, 32: 230k, 128: 224k).
+            // Each object's lines, ungzipped as its name says.
             Take::Queue { url, queue } => json!({"type": "aws_s3", "region": "us-east-1", "endpoint": url,
                    "auth": {"access_key_id": "test", "secret_access_key": "test"},
-                   "sqs": {"queue_url": queue, "client_concurrency": 32},
+                   "sqs": {"queue_url": queue},
                    "decoding": {"codec": codec}}),
         };
         let sink = match &ends.give {
             Give::Sink { url, to } => match to {
                 Out::Http => json!({"type": "http", "uri": format!("{url}/"), "encoding": {"codec": encoding},
                        "framing": {"method": "newline_delimited"}, "compression": "gzip",
-                       "batch": {"max_bytes": 10_000_000, "timeout_secs": 0.2}}),
+                       "batch": {"max_bytes": 10_000_000}}),
                 // The sink is no cluster to ask its version or health.
                 Out::Elasticsearch => json!({"type": "elasticsearch", "endpoints": [url], "api_version": "v8",
                        "mode": "bulk", "bulk": {"index": "bench", "action": "create"},
                        "healthcheck": {"enabled": false}}),
                 Out::SplunkHec => json!({"type": "splunk_hec_logs", "endpoint": url, "default_token": RECEIVER_TOKEN,
-                       "index": "main", "encoding": {"codec": "json"}, "healthcheck": {"enabled": false}}),
+                       "index": "main", "encoding": {"codec": encoding}, "healthcheck": {"enabled": false}}),
                 Out::Prometheus => json!({"type": "prometheus_remote_write", "endpoint": format!("{url}/api/v1/write"),
                        "healthcheck": {"enabled": false}}),
                 Out::Otlp => {
@@ -1973,6 +2049,15 @@ impl<'a> Delivered<'a> {
         }
     }
 
+    /// How many times smaller gzip made what the engine delivered, or `None` when it delivered nothing gzipped.
+    fn compression(&self) -> Option<f64> {
+        match self.give {
+            Give::Sink { .. } => self.sink.compression(),
+            Give::Kafka { .. } => None,
+            Give::Store(store) => store.compression(),
+        }
+    }
+
     /// How long to wait between counts: a broker or a store is asked over the network, and a store's objects are
     /// read whole.
     fn pause(&self) -> Duration {
@@ -2044,7 +2129,7 @@ impl Corpus {
     fn topic(self, records: Records) -> String {
         match self {
             Corpus::Check => format!("{CHECK_TOPIC}-{}", records.name),
-            Corpus::Input(rows) => format!("{INPUT_TOPIC}-{}-{rows}", records.name),
+            Corpus::Input(_) => format!("{INPUT_TOPIC}-{}", records.name),
         }
     }
 
@@ -2065,8 +2150,8 @@ struct Services {
 /// The topics every Kafka check reads, one for each corpus, seeded with its first `CHECK_ROWS` records.
 const CHECK_TOPIC: &str = "engine-speed-check";
 
-/// The topics timed Kafka runs read, one for each corpus and number of records timed, seeded with `FINITE` times those
-/// records: the one of `rows()` for the harness's ceiling, the others for one run each.
+/// The topics timed Kafka runs read, one for each corpus: seeded with `FINITE` times `rows()` records for the harness's
+/// ceiling, and grown to the most any run reads, each run reading its end (`Broker::tail`).
 const INPUT_TOPIC: &str = "engine-speed-input";
 
 /// How many rows' worth of records a finite input holds, the input topic or a stream of syslog lines: enough for the
@@ -2223,6 +2308,10 @@ struct Timed {
     seconds: f64,
     /// Documents delivered in the whole run, each once: every one the pipeline makes of the records the engine took.
     delivered: u64,
+    /// How many times smaller the engine's gzip, at its default level, made what it delivered; `None` when it does not
+    /// gzip it.
+    #[serde(rename = "compression_ratio", skip_serializing_if = "Option::is_none")]
+    compression: Option<f64>,
 }
 
 /// A row faster than this share of the harness's ceiling ([`ceiling`]) may be the harness's speed rather than the
@@ -2323,13 +2412,14 @@ fn time(
     rows: u64,
 ) -> Timed {
     let broker = services.broker.as_ref();
-    // A topic of its own for each run, gone with the run, unless the ceiling's holds the same records.
-    let _seeded = (transport.from == In::Kafka && rows != self::rows()).then(|| {
-        let (broker, topic) = (broker.expect("a broker"), Corpus::Input(rows).topic(w.records));
-        broker.create(&topic);
-        broker.seed(&topic, FINITE * rows, w.records);
-        Seeded(broker, topic)
-    });
+    // Every run from Kafka reads the end of the corpus's one input topic, which grows to the most any run reads, so
+    // records are seeded once rather than for each run.
+    let first = match transport.from {
+        In::Kafka => {
+            (broker.expect("a broker")).tail(&Corpus::Input(rows).topic(w.records), run, FINITE * rows, w.records)
+        }
+        _ => 0,
+    };
     // Under HTTP the sender cycles through its bodies; under Kafka the engine reads the seeded topic.
     let kept_of = |from: u64, n: u64| kept(w, from, n);
     let keeps = |n: u64| kept_of(0, n) as f64 / n as f64;
@@ -2339,7 +2429,7 @@ fn time(
     // A stream of lines, like a topic, is as long as a topic is seeded.
     let (kept, most) = match ends.take {
         Take::Listen { from: In::Syslog, .. } | Take::Kafka { .. } | Take::Queue { .. } => {
-            let kept = kept_of(0, FINITE * rows);
+            let kept = kept_of(first, FINITE * rows);
             (kept as f64 / (FINITE * rows) as f64, kept)
         }
         Take::Listen { .. } => (keeps(bodies_count() * per_request()), u64::MAX),
@@ -2411,6 +2501,7 @@ fn time(
         documents: docs,
         seconds: wall,
         delivered: 0,
+        compression: None,
     };
     // Every record the engine took is delivered once: the count holds no loss and no duplicate.
     let want = match &sender {
@@ -2434,16 +2525,8 @@ fn time(
     std::thread::sleep(Duration::from_secs(2));
     assert_eq!(count(), want, "{run}: records delivered, against records taken");
     timed.delivered = want;
+    timed.compression = delivered.compression();
     timed
-}
-
-/// A topic seeded for one row, deleted when the row ends.
-struct Seeded<'a>(&'a Broker, String);
-
-impl Drop for Seeded<'_> {
-    fn drop(&mut self) {
-        self.0.delete(&self.1);
-    }
 }
 
 /// One row: which pipeline, over which transport.
@@ -2524,7 +2607,7 @@ fn speed() {
             for (corpus, rows) in [(Corpus::Check, CHECK_ROWS), (Corpus::Input(rows()), FINITE * rows())] {
                 let topic = corpus.topic(w.records);
                 broker.create(&topic);
-                broker.seed(&topic, rows, w.records);
+                broker.seed(&topic, 0..rows, w.records);
             }
         }
         broker
@@ -2641,13 +2724,23 @@ fn speed() {
                     if refused.iter().any(|r| same(r.0, (w, t)) && r.1 == e) {
                         continue;
                     }
-                    let run = format!("es-{}-{}-{}-{n}c-{round}-{id}", w.name, t.label(), e.label());
+                    let named = format!("es-{}-{}-{}-{n}c-{round}-{id}", w.name, t.label(), e.label());
                     let mut rows = rows_for(&timed, (w, t), e, n);
+                    let mut tries = 0;
                     let result = loop {
+                        // Each run has a group of its own, a rerun included: the last run's engine was stopped
+                        // without leaving its group, and Kafka refuses a commit to a group that still has members.
+                        let run = if tries == 0 {
+                            named.clone()
+                        } else {
+                            format!("{named}-{tries}")
+                        };
+                        tries += 1;
                         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             if let (Some(broker), true) = (&services.broker, t.kafka()) {
                                 let grown = grows.iter().find(|g| same(g.0, (w, t))).map_or(1.0, |g| g.1);
-                                broker.fits(&run, w.records, rows, adds(t, rows, grown));
+                                let holds = broker.holds(&Corpus::Input(rows).topic(w.records));
+                                broker.fits(&run, w.records, rows, adds(t, rows, holds, grown));
                             }
                             time(e, (w, t), &run, &on(n), &rest, &services, rows)
                         }))
@@ -2670,7 +2763,7 @@ fn speed() {
                     match &result {
                         Ok(r) => println!(
                             "{:<12} {:<6} {:<9} {:>2} threads {:>9.0} records/s {:>6.0} MB/s in  cpu {:>5.2}  peak {:>6.0} MB  \
-                             service {:>5.2}  harness {:>3.0}%{}",
+                             service {:>5.2}  harness {:>3.0}%{}{}",
                             w.name,
                             t.label(),
                             e.label(),
@@ -2684,7 +2777,8 @@ fn speed() {
                             ceiling_of(w, t).map_or(String::new(), |c| format!(
                                 "  of ceiling {:>3.0}%",
                                 r.rows_per_sec / c * 100.0
-                            ))
+                            )),
+                            r.compression.map_or(String::new(), |c| format!("  gzip {c:.1}x"))
                         ),
                         Err(why) => println!(
                             "{:<12} {:<6} {:<9} {:>2} threads failed: {why}",
@@ -3421,6 +3515,8 @@ mod stores {
         pub bucket: String,
         /// The objects counted, and the records in them.
         counted: std::sync::Mutex<(std::collections::HashSet<String>, u64)>,
+        /// The bytes of the objects counted, as stored and once decompressed.
+        gzipped: [AtomicU64; 2],
     }
 
     /// Azure's account in its emulator.
@@ -3483,6 +3579,7 @@ mod stores {
                 url,
                 bucket: "bench".into(),
                 counted: Default::default(),
+                gzipped: Default::default(),
             };
             let deadline = Instant::now() + PATIENCE;
             loop {
@@ -3558,8 +3655,9 @@ mod stores {
             }
         }
 
-        /// Object `name`'s lines, ungzipped: every engine gzips what it writes, as each does by default.
-        fn lines(&self, name: &str) -> Vec<u8> {
+        /// Object `name`'s lines once decompressed, and its bytes as stored. Every engine gzips what it writes to the
+        /// store, at its default level.
+        fn lines(&self, name: &str) -> (Vec<u8>, usize) {
             let url = match self.to {
                 Out::S3 => format!("{}/{}/{name}", self.url, self.bucket),
                 _ => format!("{}/{}/{name}?{}", self.url, self.bucket, azure::SAS),
@@ -3571,7 +3669,7 @@ mod stores {
             flate2::read::MultiGzDecoder::new(body.as_slice())
                 .read_to_end(&mut lines)
                 .expect("gzip");
-            lines
+            (lines, body.len())
         }
 
         /// Records in the objects written so far: each object is read once, when it is first listed.
@@ -3580,7 +3678,9 @@ mod stores {
             let mut counted = self.counted.lock().unwrap();
             for name in names {
                 if !counted.0.contains(&name) {
-                    let lines = self.lines(&name);
+                    let (lines, stored) = self.lines(&name);
+                    self.gzipped[0].fetch_add(stored as u64, Ordering::Relaxed);
+                    self.gzipped[1].fetch_add(lines.len() as u64, Ordering::Relaxed);
                     counted.1 += lines.iter().filter(|&&b| b == b'\n').count() as u64;
                     counted.0.insert(name);
                 }
@@ -3588,11 +3688,18 @@ mod stores {
             counted.1
         }
 
+        /// How many times smaller gzip made the objects counted, or `None` before any object was counted.
+        pub fn compression(&self) -> Option<f64> {
+            let [stored, plain] = &self.gzipped;
+            let stored = stored.load(Ordering::Relaxed);
+            (stored > 0).then(|| plain.load(Ordering::Relaxed) as f64 / stored as f64)
+        }
+
         /// Every record written, each line read as JSON, or as its text where it is not.
         pub fn read(&self) -> Vec<Value> {
             let mut docs = Vec::new();
             for name in self.names() {
-                let lines = self.lines(&name);
+                let (lines, _) = self.lines(&name);
                 docs.extend(lines.split(|&b| b == b'\n').filter(|l| !l.is_empty()).map(|l| {
                     serde_json::from_slice(l).unwrap_or_else(|_| Value::String(String::from_utf8_lossy(l).into_owned()))
                 }));
@@ -3649,6 +3756,54 @@ mod stores {
 mod tests {
     use super::*;
 
+    /// Logstash's heap is half its container's memory, and no more than the 8 GB Elastic advises; NiFi's is half its
+    /// container's memory.
+    #[test]
+    fn a_jvm_engine_has_half_its_container_and_logstash_no_more_than_8_gb() {
+        assert_eq!(Engine::Logstash.heap(LEAST_MEMORY_GB), "4096m");
+        assert_eq!(Engine::Logstash.heap(32), "8192m");
+        assert_eq!(Engine::Nifi.heap(32), "16384m");
+    }
+
+    /// The sink gives each HEC request an `ackId`, and says every id it is asked about is indexed.
+    #[test]
+    fn the_sink_acknowledges_each_hec_request_as_indexed() {
+        let id = |answer: &str| {
+            serde_json::from_str::<Value>(answer).unwrap()["ackId"]
+                .as_u64()
+                .expect("an ackId")
+        };
+        let (docs, first) = Sink::take("/services/collector/event", br#"{"event":"a"}{"event":"b"}"#);
+        assert_eq!(docs.len(), 2);
+        let (_, second) = Sink::take("/services/collector/event", br#"{"event":"c"}"#);
+        let (first, second) = (id(&first), id(&second));
+        assert_ne!(first, second);
+        let asked = format!(r#"{{"acks":[{first},{second}]}}"#);
+        let (docs, acks) = Sink::take("/services/collector/ack", asked.as_bytes());
+        assert!(docs.is_empty());
+        assert_eq!(
+            serde_json::from_str::<Value>(&acks).unwrap(),
+            json!({"acks": {first.to_string(): true, second.to_string(): true}})
+        );
+    }
+
+    /// The sink measures how much smaller gzip made the requests that came gzipped, and measures nothing when none came
+    /// gzipped.
+    #[test]
+    fn the_sink_measures_the_gzip_ratio_of_what_it_takes() {
+        let sink = Sink::start();
+        let url = format!("http://{}:{}/", harness_address(), sink.port);
+        assert!(stores::fetch("POST", &url, &[], b"{}\n".to_vec()).is_some());
+        assert_eq!(sink.compression(), None);
+        let plain = "{\"n\":1}\n".repeat(10_000);
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut gz, plain.as_bytes()).unwrap();
+        let gzipped = gz.finish().unwrap();
+        let ratio = plain.len() as f64 / gzipped.len() as f64;
+        assert!(stores::fetch("POST", &url, &[("content-encoding", "gzip")], gzipped).is_some());
+        assert_eq!(sink.compression(), Some(ratio));
+    }
+
     /// A run times `TIMED_SECS` of what the engine's last run of its case made, scaled to its cores, and the first
     /// `FIRST_ROWS`; a run from S3 times at most `rows()`.
     #[test]
@@ -3663,6 +3818,7 @@ mod tests {
             documents: 0,
             seconds: 0.0,
             delivered: 0,
+            compression: None,
         };
         let first = FIRST_ROWS;
         assert_eq!(rows_for(&[], one, Engine::Smeltr, 2), first);
@@ -3702,6 +3858,7 @@ mod tests {
             documents: 0,
             seconds,
             delivered: 0,
+            compression: None,
         };
         let fast = 500_000.0;
         assert_eq!(
@@ -3712,18 +3869,26 @@ mod tests {
         assert_eq!(again(&ran(fast, 2.0), s3, rows()), None);
     }
 
-    /// A run from Kafka adds its seeded topic, unless it reads the shared one, and output for every record it reads; a
-    /// run from elsewhere adds output for its warm-up and its rows; a run to elsewhere adds no output.
+    /// A run from Kafka adds the records the input topic lacks of those it reads, and output for every record it reads;
+    /// a run from elsewhere adds output for its warm-up and its rows; a run to elsewhere adds no output.
     #[test]
     fn a_run_adds_its_seeded_input_and_its_kafka_output_to_the_brokers() {
         let over = |from, to| Transport { from, to };
         let (few, finite, warmed) = (1_000, FINITE as f64, 1.0 + WARM_SECS as f64 / TIMED_SECS);
-        assert_eq!(adds(over(In::Kafka, Out::Kafka), few, 0.5), finite + finite * 0.5);
-        assert_eq!(adds(over(In::Kafka, Out::Kafka), rows(), 0.5), finite * 0.5);
-        assert_eq!(adds(over(In::Kafka, Out::Http), few, 0.5), finite);
-        assert_eq!(adds(over(In::Kafka, Out::Http), rows(), 0.5), 0.0);
-        assert_eq!(adds(over(In::Http, Out::Kafka), few, 0.5), warmed * 0.5);
-        assert_eq!(adds(over(In::Http, Out::Http), few, 0.5), 0.0);
+        let (empty, half, full) = (0, FINITE * few / 2, FINITE * few);
+        assert_eq!(
+            adds(over(In::Kafka, Out::Kafka), few, empty, 0.5),
+            finite + finite * 0.5
+        );
+        assert_eq!(
+            adds(over(In::Kafka, Out::Kafka), few, half, 0.5),
+            finite / 2.0 + finite * 0.5
+        );
+        assert_eq!(adds(over(In::Kafka, Out::Kafka), few, full, 0.5), finite * 0.5);
+        assert_eq!(adds(over(In::Kafka, Out::Http), few, empty, 0.5), finite);
+        assert_eq!(adds(over(In::Kafka, Out::Http), few, full, 0.5), 0.0);
+        assert_eq!(adds(over(In::Http, Out::Kafka), few, empty, 0.5), warmed * 0.5);
+        assert_eq!(adds(over(In::Http, Out::Http), few, empty, 0.5), 0.0);
     }
 
     /// A host's cores are groups of hyperthreads, as each CPU's siblings list names them, and only CPUs that are online
@@ -3818,7 +3983,7 @@ mod tests {
         let broker = Broker::start(&format!("es-test-fits-{}", std::process::id()), &cpus);
         let shared = Corpus::Input(rows()).topic(records);
         broker.create(&shared);
-        broker.seed(&shared, FINITE * rows(), records);
+        broker.seed(&shared, 0..FINITE * rows(), records);
         broker.fits("es-test-fits-small", records, 1_000, 3.0);
         let overflow = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             broker.fits("es-test-fits-huge", records, u64::MAX / 4, 3.0)
@@ -3845,7 +4010,7 @@ mod tests {
         let broker = Broker::start(&format!("es-test-seed-{}", std::process::id()), &cpus);
         let topic = "es-test-seed-order";
         broker.create(topic);
-        broker.seed(topic, ROWS, records);
+        broker.seed(topic, 0..ROWS, records);
         let consumer = broker.consumer();
         let mut assignment = rdkafka::TopicPartitionList::new();
         for p in 0..partitions() {
@@ -3868,6 +4033,59 @@ mod tests {
             let want: Vec<u64> = (0..ROWS).filter(|i| i % partitions() as u64 == p as u64).collect();
             assert_eq!(got, &want, "partition {p}");
         }
+    }
+
+    /// A group started at the tail of a topic reads exactly its last records to the end, and a tail longer than the
+    /// topic adds the records it lacks first.
+    #[test]
+    fn a_group_started_at_a_tail_reads_the_last_records_of_the_topic() {
+        use rdkafka::Message;
+        use rdkafka::consumer::Consumer;
+        let records = Records {
+            name: "tail",
+            line: |i| i.to_string(),
+            json: false,
+        };
+        let cpus: Vec<usize> = cores_by_cpu().concat();
+        let broker = Broker::start(&format!("es-test-tail-{}", std::process::id()), &cpus);
+        let topic = "es-test-tail";
+        broker.create(topic);
+        broker.seed(topic, 0..1_000, records);
+        let read = |group: &str| {
+            let consumer: rdkafka::consumer::BaseConsumer = rdkafka::ClientConfig::new()
+                .set("bootstrap.servers", &broker.brokers)
+                .set("group.id", group)
+                .set("enable.auto.commit", "false")
+                .set("enable.partition.eof", "true")
+                .create()
+                .unwrap();
+            consumer.subscribe(&[topic]).unwrap();
+            let (mut got, mut ended) = (Vec::new(), std::collections::HashSet::new());
+            crate::harness::wait_until("every partition read to its end", Duration::from_secs(60), || {
+                while let Some(m) = consumer.poll(Duration::from_millis(100)) {
+                    match m {
+                        Ok(m) => got.push(
+                            std::str::from_utf8(m.payload().unwrap())
+                                .unwrap()
+                                .parse::<u64>()
+                                .unwrap(),
+                        ),
+                        Err(rdkafka::error::KafkaError::PartitionEOF(p)) => {
+                            ended.insert(p);
+                        }
+                        Err(e) => panic!("{e}"),
+                    }
+                }
+                ended.len() == partitions() as usize
+            });
+            got.sort_unstable();
+            got
+        };
+        assert_eq!(broker.tail(topic, "es-test-tail-short", 300, records), 700);
+        assert_eq!(read("es-test-tail-short"), (700..1_000).collect::<Vec<_>>());
+        assert_eq!(broker.tail(topic, "es-test-tail-long", 1_500, records), 0);
+        assert_eq!(broker.holds(topic), 1_500);
+        assert_eq!(read("es-test-tail-long"), (0..1_500).collect::<Vec<_>>());
     }
 
     /// A null field or an empty object reads as an absent one, at any depth; a null in an array stays, since it holds
