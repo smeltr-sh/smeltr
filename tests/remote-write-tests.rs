@@ -475,7 +475,7 @@ fn a_histogram_prometheus_does_not_store_is_refused() {
         (0, "summary"),
         (1, "delta"),
         (2, "-5"),
-        (3, "NaN"),
+        (3, "field sum"),
         (4, "gauge histogram"),
         (5, "resetHint"),
         (6, "attribute le"),

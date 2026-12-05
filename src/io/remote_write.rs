@@ -283,8 +283,7 @@ pub(crate) fn open(
     ))
 }
 
-/// A number, as the record's JSON shows one: an int, a double, or a duration's microseconds. A NaN or an
-/// infinity reads as none, as JSON has none.
+/// A number: an int, a double, or a duration's microseconds. A NaN keeps its bits, so a staleness marker stays one.
 fn number(v: RowValue) -> Option<f64> {
     match v.read() {
         Read::F64(f) => Some(f),
@@ -444,8 +443,7 @@ fn metadata(fields: &Fields, name: &str) -> Result<MetricMetadata, String> {
 
 /// A sample's value.
 fn sample(fields: &Fields) -> Result<f64, String> {
-    (fields.value.and_then(number))
-        .ok_or_else(|| "a sample's value is a number in the field value; a NaN or an infinity arrives as none".into())
+    (fields.value.and_then(number)).ok_or_else(|| "a sample's value is a number in the field value".into())
 }
 
 /// The label value of an attribute, none when it is null or the empty string, as Prometheus reads a label with no
@@ -481,7 +479,6 @@ fn exemplar(item: RowValue<'_>, time: i64) -> Option<Exemplar> {
         None => time,
         Some(at) => datetime(at)?,
     };
-    // A NaN value, which Prometheus holds, arrives as none.
     let value = member(&item, "value").and_then(number)?;
     let mut ids = Vec::new();
     for (field, name) in [("traceId", "trace_id"), ("spanId", "span_id")] {
@@ -546,10 +543,10 @@ fn labels_hash(labels: &[Label]) -> u64 {
 fn count(value: RowValue<'_>, field: &str) -> Result<f64, String> {
     match number(value) {
         Some(count) if count >= 0.0 => Ok(count),
-        Some(_) => Err(format!("a histogram's {field} is negative, and a count is not")),
-        None => Err(format!(
-            "a histogram's {field} is a number; a NaN or an infinity arrives as none"
+        Some(count) => Err(format!(
+            "a histogram's {field} is {count}, and a count is a number of zero or more"
         )),
+        None => Err(format!("a histogram's {field} is a number")),
     }
 }
 
@@ -565,18 +562,17 @@ fn counts(value: Option<RowValue<'_>>, field: &str) -> Result<Vec<f64>, String> 
     }
 }
 
-/// Whether a histogram is cumulative, as its `aggregationTemporality` says: 2 for a cumulative one, none for a gauge
-/// histogram.
+/// Whether a sum or histogram is cumulative, as its `aggregationTemporality` says: it is when that is 2. A gauge
+/// histogram, or a sum that does not say, has none, and is not cumulative.
 fn cumulative(fields: &Fields) -> Result<bool, String> {
     match fields.aggregation_temporality.map(whole) {
         None => Ok(false),
         Some(Some(2)) => Ok(true),
         Some(Some(1)) => Err(
-            "this histogram is a delta, and the destination sends no delta histogram; a cumulative one has \
-             aggregationTemporality 2"
+            "this point is a delta, and the destination sends no delta; a cumulative one has aggregationTemporality 2"
                 .into(),
         ),
-        Some(_) => Err("a histogram's aggregationTemporality is 2, cumulative, or none, a gauge histogram's".into()),
+        Some(_) => Err("a point's aggregationTemporality is 2 (cumulative) or absent".into()),
     }
 }
 
@@ -588,9 +584,7 @@ fn count_and_sum(fields: &Fields) -> Result<(f64, f64), String> {
             .ok_or("a histogram's count is a number in the field count")?,
         "count",
     )?;
-    // A staleness marker's sum is a NaN, which arrives as none.
-    let sum = (fields.sum.and_then(number))
-        .ok_or("a histogram's sum is a number in the field sum; a NaN or an infinity arrives as none")?;
+    let sum = (fields.sum.and_then(number)).ok_or("a histogram's sum is a number in the field sum")?;
     Ok((count, sum))
 }
 
@@ -706,10 +700,10 @@ fn classic(fields: &Fields) -> Result<(Vec<ClassicSample>, Vec<f64>), String> {
             .into_iter()
             .map(number)
             .collect::<Option<Vec<f64>>>()
-            .ok_or("a histogram's explicitBounds are numbers; a NaN or an infinity arrives as none")?,
+            .ok_or("a histogram's explicitBounds are numbers")?,
         _ => return Err("a histogram's bounds are an array in the field explicitBounds".into()),
     };
-    if bounds.windows(2).any(|pair| pair[0] >= pair[1]) {
+    if bounds.iter().any(|b| b.is_nan()) || bounds.windows(2).any(|pair| pair[0] >= pair[1]) {
         return Err("a histogram's explicitBounds increase, each past the one before".into());
     }
     let counts = counts(fields.bucket_counts, "bucketCounts")?;
@@ -799,7 +793,7 @@ fn integral(mut h: Histogram) -> Histogram {
 ///
 /// `name` a non-empty string, `time` a datetime, and `attributes` absent, null, or an object whose values are
 /// scalars. An attribute that is null or the empty string is no label, as Prometheus reads a label with no value. A
-/// NaN or an infinity reads as none, as the record's JSON has none.
+/// NaN or an infinity is sent as it is, and a NaN keeps its bits.
 ///
 /// A sample has `value` a number. A histogram has `count` and `sum` numbers, and `aggregationTemporality` 2 for a
 /// cumulative histogram or none for a gauge histogram.
@@ -816,7 +810,7 @@ fn integral(mut h: Histogram) -> Histogram {
 /// scalars. What is not is left out, as [`exemplars`] says, and never refuses the record. A record of no `type`,
 /// `gauge` or `sum` with `value` none and some exemplars sends those alone.
 ///
-/// A record of `time`, `value` and `exemplars` all none or empty is its family's metadata alone, and sends no
+/// A record of `time`, `value`, `count` and `exemplars` all none or empty is its family's metadata alone, and sends no
 /// series. Its `type` is none or one the module's table names. A point's record whose `description` or `unit` is a
 /// non-empty string carries its family's metadata too. Each of `description` and `unit` is none or a string; one
 /// that is no string reads as none.
@@ -835,8 +829,9 @@ fn row(record: RowValue) -> Result<Row, String> {
         _ => return Err("a record's name is a non-empty string in the field name".into()),
     };
     let exemplar_items = fields.exemplars.and_then(items).unwrap_or_default();
-    // Only a record of no time is metadata: one with a time and nothing at it is a point missing its value.
-    if fields.time.is_none() && fields.value.is_none() && exemplar_items.is_empty() {
+    // Only a record of no time and no data is metadata: one with a time and nothing at it is a point missing its value,
+    // and a histogram with no time is a point missing its time.
+    if fields.time.is_none() && fields.value.is_none() && fields.count.is_none() && exemplar_items.is_empty() {
         return Ok(Row {
             points: Vec::new(),
             time: METADATA_TIME,
@@ -867,7 +862,8 @@ fn row(record: RowValue) -> Result<Row, String> {
     let shape = match fields.kind.map(string) {
         None => sample_shape(&fields)?,
         Some(Some(kind)) => match &*kind {
-            "gauge" | "sum" => sample_shape(&fields)?,
+            "gauge" => sample_shape(&fields)?,
+            "sum" => cumulative(&fields).and_then(|_| sample_shape(&fields))?,
             "exponentialHistogram" => Shape::Histogram(Box::new(exponential(&fields)?)),
             "histogram" => {
                 let (samples, bounds) = classic(&fields)?;
@@ -1564,7 +1560,16 @@ mod tests {
         for (json, why) in [
             (format!(r#"{{{t},"value":1}}"#), "name"),
             (format!(r#"{{{t},"name":"","value":1}}"#), "name"),
-            (format!(r#"{{{t},"name":"x"}}"#), "NaN"),
+            (format!(r#"{{{t},"name":"x"}}"#), "value"),
+            (
+                format!(r#"{{{t},"name":"x","type":"sum","aggregationTemporality":1,"value":1}}"#),
+                "delta",
+            ),
+            (
+                r#"{"name":"x","type":"exponentialHistogram","aggregationTemporality":2,"count":1,"sum":1,"scale":0}"#
+                    .to_string(),
+                "field time",
+            ),
             (format!(r#"{{{t},"name":"x","value":"1"}}"#), "value"),
             (r#"{"name":"x","value":1,"time":17}"#.to_string(), "time"),
             (
@@ -1587,6 +1592,63 @@ mod tests {
     }
 
     const T: &str = r#""time":"2026-10-11T18:00:00Z""#;
+
+    /// A NaN or an infinity is sent as it is, and a staleness marker keeps its bits, as Prometheus reads it by them.
+    #[test]
+    fn a_staleness_marker_and_an_infinity_are_sent_as_they_are() {
+        use crate::core::variant::{Encoded, begin_object, end, put_datetime, put_f64, put_key, put_str};
+        let stale = f64::from_bits(0x7ff0_0000_0000_0002);
+        for value in [stale, f64::INFINITY] {
+            let mut record = Vec::new();
+            let open = begin_object(&mut record);
+            put_key(&mut record, "name");
+            put_str(&mut record, "up");
+            put_key(&mut record, "time");
+            put_datetime(&mut record, 1_000);
+            put_key(&mut record, "value");
+            put_f64(&mut record, value);
+            end(&mut record, open, 3);
+            let row = super::row(RowValue::Variant(Encoded::check(&record))).unwrap();
+            let sent = match row.points[0].point {
+                Some(Point::Sample(sent)) => sent,
+                _ => panic!("{row:?} is no sample"),
+            };
+            assert_eq!(sent.to_bits(), value.to_bits());
+        }
+    }
+
+    /// A NaN bound is refused, as bounds that do not increase are: no bucket is below or above it.
+    #[test]
+    fn a_nan_bound_is_refused() {
+        use crate::core::variant::{Encoded, begin_array, begin_object, end, put_datetime, put_f64, put_key, put_str};
+        let mut record = Vec::new();
+        let open = begin_object(&mut record);
+        put_key(&mut record, "name");
+        put_str(&mut record, "x");
+        put_key(&mut record, "type");
+        put_str(&mut record, "histogram");
+        put_key(&mut record, "time");
+        put_datetime(&mut record, 1_000);
+        for (key, value) in [("count", 1.0), ("sum", 1.0)] {
+            put_key(&mut record, key);
+            put_f64(&mut record, value);
+        }
+        put_key(&mut record, "explicitBounds");
+        let bounds = begin_array(&mut record);
+        for bound in [2.0, f64::NAN, 1.0] {
+            put_f64(&mut record, bound);
+        }
+        end(&mut record, bounds, 3);
+        put_key(&mut record, "bucketCounts");
+        let counts = begin_array(&mut record);
+        for count in [0.0, 0.0, 0.0, 1.0] {
+            put_f64(&mut record, count);
+        }
+        end(&mut record, counts, 4);
+        end(&mut record, open, 7);
+        let refused = super::row(RowValue::Variant(Encoded::check(&record))).unwrap_err();
+        assert!(refused.contains("explicitBounds increase"), "{refused}");
+    }
 
     fn histogram(json: &str) -> Histogram {
         match read(json).unwrap().points.remove(0).point {
@@ -1905,9 +1967,9 @@ mod tests {
             (format!(r#"{{{T},"name":"x","type":1,"value":1}}"#), "type"),
             (e(r#","aggregationTemporality":1"#), "delta"),
             (e(r#","aggregationTemporality":0"#), "aggregationTemporality"),
-            (e(r#","sum":null"#), "NaN"),
+            (e(r#","sum":null"#), "field sum"),
             (e(r#","count":null"#), "count"),
-            (e(r#","count":-1"#), "negative"),
+            (e(r#","count":-1"#), "zero or more"),
             (e(r#","scale":-5"#), "-5"),
             (e(r#","scale":null"#), "scale"),
             (
@@ -1927,7 +1989,10 @@ mod tests {
                 c(r#","aggregationTemporality":1,"explicitBounds":[1],"bucketCounts":[0,1]"#),
                 "delta",
             ),
-            (c(r#","explicitBounds":[1],"bucketCounts":[0,1],"sum":null"#), "NaN"),
+            (
+                c(r#","explicitBounds":[1],"bucketCounts":[0,1],"sum":null"#),
+                "field sum",
+            ),
             (c(r#","explicitBounds":[1],"bucketCounts":[0,1],"count":null"#), "count"),
             (e(r#","resetHint":"maybe""#), "resetHint"),
             (e(r#","resetHint":true"#), "resetHint"),
@@ -2218,7 +2283,7 @@ mod tests {
     fn a_row_of_no_value_and_no_exemplar_is_refused() {
         for exemplars in ["[]", "null", r#"[{"value":null}]"#] {
             let json = format!(r#"{{{T},"name":"x","exemplars":{exemplars}}}"#);
-            assert!(item(&json).unwrap_err().contains("NaN"), "{json}");
+            assert!(item(&json).unwrap_err().contains("field value"), "{json}");
         }
     }
 
@@ -2324,7 +2389,7 @@ mod tests {
     #[test]
     fn a_row_of_a_time_and_no_value_is_no_metadata() {
         let refused = item(&format!(r#"{{{T},"name":"x","description":"d"}}"#)).unwrap_err();
-        assert!(refused.contains("NaN"), "{refused}");
+        assert!(refused.contains("field value"), "{refused}");
     }
 
     #[test]

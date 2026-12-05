@@ -1,7 +1,8 @@
 //! One value of a row, read where the batch holds it: for a destination that encodes a record into its own format
 //! straight from the batch, rather than from the JSON `format::json` writes of it. A value reads as the record's JSON
-//! shows it: a null field is no member, an object of nulls is none, and a float JSON cannot hold is none. Each value
-//! keeps its type, where JSON has only its own: an int, a double, a datetime and bytes stay themselves.
+//! shows it: a null field is no member, and an object of nulls is none. Each value keeps its type, where JSON has only
+//! its own: an int, a double, a datetime and bytes stay themselves, and a double JSON cannot hold, NaN or an infinity,
+//! is that double.
 
 use std::borrow::Cow;
 
@@ -301,22 +302,17 @@ impl<'r> RowValue<'r> {
                 }
                 match col.data_type() {
                     DataType::Null => true,
-                    DataType::F64 => !col.f64().expect("an f64 column").values[row].is_finite(),
                     DataType::Struct(..) | DataType::Variant => matches!(read_cell(col, row), Read::Null),
                     _ => false,
                 }
             }
             RowValue::Variant(v) => match variant::read(v) {
                 Value::Null => true,
-                Value::F64(f) => !f.is_finite(),
                 Value::Object(mut entries) => !entries.any(|(_, v)| !RowValue::Variant(v).is_null()),
                 _ => false,
             },
-            RowValue::Scalar(s) => match s {
-                Scalar::F64(f) => !f.is_finite(),
-                Scalar::Variant(v) => RowValue::Variant(v.get()).is_null(),
-                _ => false,
-            },
+            RowValue::Scalar(Scalar::Variant(v)) => RowValue::Variant(v.get()).is_null(),
+            RowValue::Scalar(_) => false,
         }
     }
 }
@@ -376,7 +372,7 @@ fn read_cell(col: &Column, row: usize) -> Read<'_> {
         DataType::Null => Read::Null,
         DataType::Bool => Read::Bool(bits::get_row(col.bool().expect("a bool column").values, row)),
         DataType::I64 => Read::I64(col.i64().expect("an i64 column").values[row]),
-        DataType::F64 => float(col.f64().expect("an f64 column").values[row]),
+        DataType::F64 => Read::F64(col.f64().expect("an f64 column").values[row]),
         DataType::DateTime => Read::DateTime(col.datetime().expect("a datetime column").values[row]),
         DataType::Duration => Read::Duration(col.duration().expect("a duration column").values[row]),
         DataType::Str => Read::Str(String::from_utf8_lossy(col.var().expect("a str column").get(row))),
@@ -432,7 +428,7 @@ fn read_variant(v: Encoded<'_>) -> Read<'_> {
         Value::Null => Read::Null,
         Value::Bool(b) => Read::Bool(b),
         Value::I64(i) => Read::I64(i),
-        Value::F64(f) => float(f),
+        Value::F64(f) => Read::F64(f),
         Value::Str(s) => Read::Str(Cow::Borrowed(s)),
         Value::DateTime(t) => Read::DateTime(t),
         Value::Duration(d) => Read::Duration(d),
@@ -455,18 +451,13 @@ fn read_scalar(value: &Scalar) -> Read<'_> {
     match value {
         Scalar::Bool(b) => Read::Bool(*b),
         Scalar::I64(i) => Read::I64(*i),
-        Scalar::F64(f) => float(*f),
+        Scalar::F64(f) => Read::F64(*f),
         Scalar::DateTime(t) => Read::DateTime(*t),
         Scalar::Duration(d) => Read::Duration(*d),
         Scalar::Str(s) => Read::Str(Cow::Borrowed(s)),
         Scalar::Bytes(b) => Read::Bytes(b),
         Scalar::Variant(v) => read_variant(v.get()),
     }
-}
-
-/// A float as the record's JSON shows it: none where JSON cannot hold it.
-fn float(f: f64) -> Read<'static> {
-    if f.is_finite() { Read::F64(f) } else { Read::Null }
 }
 
 /// `json` as a variant, for a test to read through [`RowValue::Variant`].
