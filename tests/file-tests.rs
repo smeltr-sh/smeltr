@@ -282,7 +282,7 @@ impl ObjectStore for Unsteady {
 
 struct Table {
     d: FileDestination,
-    /// The share of memory the destination is lent, which a test may change.
+    /// The share of memory the destination is given, which a test may change.
     share: Arc<Share>,
     store: Arc<Unsteady>,
     runtime: Arc<tokio::runtime::Runtime>,
@@ -303,10 +303,10 @@ fn config(schema: &Schema, partitioner: Arc<dyn Partitioner>) -> FileConfig {
     }
 }
 
-/// The share of memory a test's destination is lent, unless the test sets another (`Table::set_share`).
+/// The share of memory a test's destination is given, unless the test sets another (`Table::set_share`).
 const SHARE: usize = 64 * 1024 * 1024;
 
-/// A destination of `config` whose committer gives `answers`, lent a share of [`SHARE`].
+/// A destination of `config` whose committer gives `answers`, given a share of [`SHARE`].
 fn table(config: FileConfig, answers: &[Answer]) -> Table {
     let store = Arc::new(Unsteady::default());
     let runtime = smeltr::io::objects::runtime().unwrap();
@@ -323,7 +323,7 @@ fn table(config: FileConfig, answers: &[Answer]) -> Table {
         }),
     );
     let share = Arc::new(Share(AtomicUsize::new(SHARE)));
-    d.lend(Arc::downgrade(&(share.clone() as Arc<dyn smeltr::io::Lender>)));
+    d.account(Arc::downgrade(&(share.clone() as Arc<dyn smeltr::io::QueueAccount>)));
     Table {
         d,
         share,
@@ -334,7 +334,7 @@ fn table(config: FileConfig, answers: &[Answer]) -> Table {
 }
 
 impl Table {
-    /// Lends the destination a share of `bytes` from now on.
+    /// Gives the destination a share of `bytes` from now on.
     fn set_share(&self, bytes: usize) {
         self.share.0.store(bytes, Ordering::Relaxed);
     }
@@ -533,7 +533,7 @@ fn the_interval_fires_with_no_new_batch() {
     assert_eq!(t.commits().len(), 1);
 }
 
-/// Delivers a batch, then one that holds twice as much, to a destination whose interval never comes, lent a share of
+/// Delivers a batch, then one that holds twice as much, to a destination whose interval never comes, given a share of
 /// three times what the first batch holds as the egress queue's account counts it: its rows and as much again for their
 /// files. A share that small is committed at half of it, so the first waits and the second forces the one commit.
 fn the_second_batch_forces_the_commit(mut c: FileConfig) {
@@ -597,10 +597,10 @@ fn a_commit_forced_by_the_records_held_is_logged() {
     );
 }
 
-/// Lends a share of memory that a test may change, and no senders.
+/// Gives a share of memory that a test may change, and no senders.
 struct Share(AtomicUsize);
 
-impl smeltr::io::Lender for Share {
+impl smeltr::io::QueueAccount for Share {
     fn take_sender(&self) -> bool {
         false
     }

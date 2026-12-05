@@ -1911,11 +1911,11 @@ fn a_delivery_unit_answered_before_its_send_returns_is_answered_once() {
     assert!(completions_within(&mut h, SETTLED).is_empty(), "each answered once");
 }
 
-/// Keeps the queue it is lent, and delivers nothing.
+/// Keeps the queue's account it is given, and delivers nothing.
 #[derive(Default)]
-struct KeepsLender(smeltr::sync::Mutex<Option<std::sync::Weak<dyn smeltr::io::Lender>>>);
+struct KeepsAccount(smeltr::sync::Mutex<Option<std::sync::Weak<dyn smeltr::io::QueueAccount>>>);
 
-impl Destination for KeepsLender {
+impl Destination for KeepsAccount {
     fn send(&self, _: BatchId, _: &[OwnedRecord]) -> Result<Vec<smeltr::io::Rejection>, smeltr::io::Unsent> {
         Ok(Vec::new())
     }
@@ -1924,16 +1924,16 @@ impl Destination for KeepsLender {
         Ok(Vec::new())
     }
 
-    fn lend(&self, lender: std::sync::Weak<dyn smeltr::io::Lender>) {
-        *self.0.lock() = Some(lender);
+    fn account(&self, account: std::sync::Weak<dyn smeltr::io::QueueAccount>) {
+        *self.0.lock() = Some(account);
     }
 }
 
-/// Every queue lends itself to its destination, paced or not, so a destination that writes files can hold to its
-/// share: on a bank of its own, the share is all the bank holds.
+/// Every queue gives its account to its destination, paced or not, so a destination that writes files can hold to its
+/// share: given a bank of its own, its share is the whole bank.
 #[test]
-fn an_unpaced_queue_lends_its_share_to_its_destination() {
-    let dest = Arc::new(KeepsLender::default());
+fn an_unpaced_queue_gives_its_account_to_its_destination() {
+    let dest = Arc::new(KeepsAccount::default());
     let bank = MemoryBank::new(4 + 60);
     let _egress = Egress::start(
         DestId::new(0),
@@ -1944,22 +1944,22 @@ fn an_unpaced_queue_lends_its_share_to_its_destination() {
         bank.open(4),
         MetricsHandle::new(Arc::new(Metrics::new()), "test"),
     );
-    let share = wait_for("the queue to lend itself", Duration::from_secs(5), || {
+    let share = wait_for("the queue to give its account", Duration::from_secs(5), || {
         dest.0
             .lock()
             .as_ref()
             .and_then(std::sync::Weak::upgrade)
-            .map(|lender| lender.share())
+            .map(|account| account.share())
     })
     .unwrap_or_else(|late| panic!("{late}"));
     assert_eq!(share, 64);
 }
 
-/// A destination lent its queue is dropped with it: dropping the egress drops the queue, and with it the destination,
-/// though the destination holds what it was lent.
+/// A destination given its queue's account is dropped with it: dropping the egress drops the queue, and with it the
+/// destination, though the destination keeps its weak hold on the account.
 #[test]
-fn a_destination_lent_its_queue_is_dropped_with_the_egress() {
-    let dest = Arc::new(KeepsLender::default());
+fn a_destination_given_its_queues_account_is_dropped_with_the_egress() {
+    let dest = Arc::new(KeepsAccount::default());
     let bank = MemoryBank::new(4 + 60);
     let egress = Egress::start(
         DestId::new(0),
@@ -1970,7 +1970,7 @@ fn a_destination_lent_its_queue_is_dropped_with_the_egress() {
         bank.open(4),
         MetricsHandle::new(Arc::new(Metrics::new()), "test"),
     );
-    wait_until("the queue to lend itself", Duration::from_secs(5), || {
+    wait_until("the queue to give its account", Duration::from_secs(5), || {
         dest.0.lock().is_some()
     });
     drop(egress);
@@ -1983,7 +1983,7 @@ fn a_destination_lent_its_queue_is_dropped_with_the_egress() {
 }
 
 /// Hands the egress thread a destination the test keeps a handle on.
-struct Shared(Arc<KeepsLender>);
+struct Shared(Arc<KeepsAccount>);
 
 impl Destination for Shared {
     fn send(&self, batch: BatchId, rows: &[OwnedRecord]) -> Result<Vec<smeltr::io::Rejection>, smeltr::io::Unsent> {
@@ -1994,7 +1994,7 @@ impl Destination for Shared {
         self.0.poll_completions()
     }
 
-    fn lend(&self, lender: std::sync::Weak<dyn smeltr::io::Lender>) {
-        self.0.lend(lender)
+    fn account(&self, account: std::sync::Weak<dyn smeltr::io::QueueAccount>) {
+        self.0.account(account)
     }
 }

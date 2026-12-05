@@ -125,8 +125,8 @@ pub fn build_source(
 }
 
 /// Where a destination takes the memory a sender it spawns holds, from its egress queue's memory account: see
-/// [`Destination::lend`].
-pub trait Lender: Send + Sync {
+/// [`Destination::account`].
+pub trait QueueAccount: Send + Sync {
     /// Take what one more sender holds, past those the destination started with. Held for as long as the destination
     /// lives.
     fn take_sender(&self) -> bool;
@@ -1416,12 +1416,12 @@ pub trait Destination: Send + Sync {
     /// committed.
     fn poll_completions(&self) -> Result<Vec<BatchCompletion>, IoError>;
 
-    /// Gives the destination its egress queue, once, before the first delivery unit is sent. A sender it spawns past
-    /// those it started with takes what it holds from the queue, and the queue says what share of memory the
-    /// destination may hold. One that needs neither ignores it. The queue is given weakly, since it owns the
-    /// destination: one the destination held whole would keep the queue, and so the destination, alive. Once the queue
-    /// is dropped, the destination finds it gone.
-    fn lend(&self, _lender: std::sync::Weak<dyn Lender>) {}
+    /// Gives the destination its egress queue's account, once, before the first delivery unit is sent. A sender the
+    /// destination spawns past those it started with takes its memory from the account, and the account says what share
+    /// of memory the destination may hold. A destination that needs neither ignores the account. It is given weakly,
+    /// since the queue owns the destination: an account the destination held whole would keep the queue, and so the
+    /// destination, alive. Once the queue is dropped, the destination finds the account gone.
+    fn account(&self, _account: std::sync::Weak<dyn QueueAccount>) {}
 
     /// What sending a delivery unit's rows holds beside them, such as the copies Kafka's client keeps until they are
     /// acknowledged, or the open files a file destination encodes them into. Its egress queue takes it with the rows, in

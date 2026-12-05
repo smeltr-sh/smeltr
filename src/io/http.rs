@@ -691,8 +691,8 @@ impl<P: Protocol, T: Transport> Destination for HttpDestination<P, T> {
         Some(self.pool.outstanding())
     }
 
-    fn lend(&self, lender: std::sync::Weak<dyn crate::io::Lender>) {
-        self.pool.lend_senders(lender);
+    fn account(&self, account: std::sync::Weak<dyn crate::io::QueueAccount>) {
+        self.pool.take_senders_from(account);
     }
 
     /// The copies a request makes of its rows.

@@ -323,7 +323,7 @@ impl Queue {
 
 /// The senders a destination spawns past those it started with take their room of this queue's account, beside the
 /// rows. One that finds no room is not spawned.
-impl crate::io::Lender for Queue {
+impl crate::io::QueueAccount for Queue {
     /// Take what one more sender holds: the destination asks before it spawns one past those it started with.
     fn take_sender(&self) -> bool {
         let Some(&bytes) = self.sender_bytes.get() else {
@@ -522,7 +522,7 @@ fn run(queue: &Arc<Queue>, metrics: &MetricsHandle, id: DestId, name: &str) {
     // Held while any are kept, so a capture at this destination waits to be shown them.
     let mut holding: Option<crate::worker::capture::session::Holding> = None;
     let mut finishing = false;
-    destination.lend(Arc::downgrade(queue) as std::sync::Weak<dyn crate::io::Lender>);
+    destination.account(Arc::downgrade(queue) as std::sync::Weak<dyn crate::io::QueueAccount>);
 
     loop {
         if !finishing && queue.finishing.load(Ordering::Relaxed) {
@@ -1169,7 +1169,7 @@ impl EgressHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::io::Lender;
+    use crate::io::QueueAccount;
     use crate::memory_bank::MemoryBank;
 
     /// One row holding `bytes`.

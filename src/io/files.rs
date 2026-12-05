@@ -562,8 +562,8 @@ pub struct FileDestination {
     open_bytes: Arc<AtomicUsize>,
     /// Set by `finish`: the writer commits what it holds from then on, without waiting for its interval.
     finishing: Arc<AtomicBool>,
-    /// The egress queue, once it lends itself: the writer holds to its share.
-    lender: Lent,
+    /// The egress queue's account, once the queue gives it: the writer holds to its share.
+    account: Account,
 }
 
 impl FileDestination {
@@ -585,8 +585,8 @@ impl FileDestination {
         let measured = open_bytes.clone();
         let finishing = Arc::new(AtomicBool::new(false));
         let told = finishing.clone();
-        let lender = Lent::default();
-        let lent = lender.clone();
+        let account = Account::default();
+        let given = account.clone();
         let subject = subject.to_string();
         let thread = crate::sync::spawn(format!("{name}-file-writer"), move || {
             let shared = Shared {
@@ -600,7 +600,7 @@ impl FileDestination {
                 started: AtomicUsize::new(0),
                 fault: Mutex::new(None),
                 open_bytes: measured,
-                lender: lent,
+                account: given,
             };
             let mut writer = Writer {
                 shared: Arc::new(shared),
@@ -631,7 +631,7 @@ impl FileDestination {
             generation: AtomicU64::new(0),
             open_bytes,
             finishing,
-            lender,
+            account,
         }
     }
 
@@ -713,8 +713,8 @@ impl Destination for FileDestination {
         Some(self.open_bytes.load(Ordering::Relaxed))
     }
 
-    fn lend(&self, lender: std::sync::Weak<dyn crate::io::Lender>) {
-        let _ = self.lender.set(lender);
+    fn account(&self, account: std::sync::Weak<dyn crate::io::QueueAccount>) {
+        let _ = self.account.set(account);
     }
 
     /// The open files hold as much again as the rows they encode, until the files commit.
@@ -794,19 +794,19 @@ struct Shared {
     fault: Mutex<Option<String>>,
     /// What every encoder's open files buffer, as each last measured.
     open_bytes: Arc<AtomicUsize>,
-    /// The destination's egress queue, once it lends itself: its share of memory bounds what it holds
+    /// The destination's egress queue's account, once the queue gives it: its share of memory bounds what it holds
     /// (`Shared::bound`).
-    lender: Lent,
+    account: Account,
 }
 
-/// A destination's egress queue, set once the queue lends itself (`Destination::lend`).
-type Lent = Arc<std::sync::OnceLock<std::sync::Weak<dyn crate::io::Lender>>>;
+/// A destination's egress queue's account, set once the queue gives it (`Destination::account`).
+type Account = Arc<std::sync::OnceLock<std::sync::Weak<dyn crate::io::QueueAccount>>>;
 
 impl Shared {
-    /// The most the destination may hold: its queue's share of memory, or no limit before `Destination::lend`, which
+    /// The most the destination may hold: its queue's share of memory, or no limit before `Destination::account`, which
     /// comes before the first delivery unit. A commit is forced before it is reached (`commit_at`).
     fn bound(&self) -> usize {
-        let queue = self.lender.get().and_then(std::sync::Weak::upgrade);
+        let queue = self.account.get().and_then(std::sync::Weak::upgrade);
         queue.map_or(usize::MAX, |queue| queue.share())
     }
 
