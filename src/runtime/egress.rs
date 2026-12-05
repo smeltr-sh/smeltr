@@ -266,12 +266,6 @@ impl Queue {
         self.account.held().saturating_sub(held(&self.senders))
     }
 
-    /// The most a paced budget may be: what its account may hold now, less what its senders hold. A hint: only a take
-    /// decides.
-    fn share(&self) -> usize {
-        self.account.most().saturating_sub(held(&self.senders))
-    }
-
     /// Bytes this queue may hold now.
     fn budget(&self) -> usize {
         self.budget.load(Ordering::Relaxed)
@@ -336,8 +330,10 @@ impl crate::io::Lender for Queue {
         true
     }
 
+    /// The most a paced budget may be: what its account may hold now, less what its senders hold. A hint: only a take
+    /// decides.
     fn share(&self) -> usize {
-        Queue::share(self)
+        self.account.most().saturating_sub(held(&self.senders))
     }
 }
 
