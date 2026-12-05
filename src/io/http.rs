@@ -327,13 +327,17 @@ impl<P: Protocol> HttpDestinationBuilder<P> {
     }
 
     /// The destination, delivering through up to `io::settings::MAX_SENDERS` senders, each over a transport `make`
-    /// makes when the sender is first spawned. `start` is where the loop begins.
+    /// makes when the sender is first spawned. `start` is where the loop begins; each sender spawned past it takes what
+    /// it holds from `account` first.
     pub fn with_senders_from<T: Transport + 'static>(
         self,
         make: impl FnMut() -> T + Send + 'static,
         start: usize,
+        account: &Arc<crate::memory_bank::MemoryAccount>,
     ) -> HttpDestination<P, T> {
-        self.with_senders_made(crate::io::settings::MAX_SENDERS, make, start)
+        let mut d = self.with_senders_made(crate::io::settings::MAX_SENDERS, make, start);
+        d.pool = d.pool.charging(account.clone(), crate::worker::SENDER_BYTES);
+        d
     }
 
     /// The destination, delivering through `senders`, at least one. One connection per sender, so `senders.len()`
@@ -383,12 +387,6 @@ impl<P: Protocol> HttpDestinationBuilder<P> {
 }
 
 impl<P: Protocol, T: Transport> HttpDestination<P, T> {
-    /// The destination, each sender it spawns past those it starts with taking what it holds from `account` first.
-    pub(crate) fn charging_senders(mut self, account: &Arc<crate::memory_bank::MemoryAccount>) -> Self {
-        self.pool = self.pool.charging(account.clone(), crate::worker::SENDER_BYTES);
-        self
-    }
-
     /// What `item` adds to `group` as its next item.
     fn sized(&self, group: &Group<P::Item>, item: &P::Item) -> usize {
         self.protocol.size(item, group.pending.last())

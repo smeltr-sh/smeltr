@@ -131,8 +131,7 @@ pub(crate) fn destination_of<P: Protocol>(
         .with_metrics(metrics, d.id)
         .with_max_request_bytes(config.max_request_bytes)
         .with_stall_after(d.stall_after)
-        .with_senders_from(make, config.in_flight)
-        .charging_senders(account)
+        .with_senders_from(make, config.in_flight, account)
 }
 
 /// A transport to `config.url`, carrying its committed headers and `credentials`, each a header's name and its

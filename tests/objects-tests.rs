@@ -86,7 +86,7 @@ fn open(config: &ObjectsDestinationConfig, records: Option<&Records>) -> Fixture
     let destination = smeltr::io::objects::destination(
         config,
         &d,
-        &crate::harness::account(crate::harness::tick::QUEUE_BYTES),
+        &crate::harness::queue_account(),
         records,
         store.clone(),
         runtime.clone(),

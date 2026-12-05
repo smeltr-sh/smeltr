@@ -138,7 +138,7 @@ pub(super) fn source_reserve(kind: &SourceKind) -> Option<usize> {
 pub const SENDER_BYTES: usize = 6 * 1024 * 1024;
 
 /// What the senders a destination starts with hold, whatever the traffic. Each it spawns past them takes its own share
-/// of its queue's account (`io::http::HttpDestination::charging_senders`).
+/// of its queue's account (`io::http::HttpDestinationBuilder::with_senders_from`).
 pub(super) fn starting_senders_bytes(destination: &DestinationConfig) -> usize {
     starting_senders(&destination.kind).map_or(0, |start| start * SENDER_BYTES)
 }

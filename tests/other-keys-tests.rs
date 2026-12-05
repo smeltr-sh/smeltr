@@ -59,7 +59,7 @@ fn delivered(raws: &[&str]) -> Vec<(String, Vec<u8>)> {
             let dest = smeltr::io::objects::destination(
                 &config,
                 d,
-                &crate::harness::account(crate::harness::tick::QUEUE_BYTES),
+                &crate::harness::queue_account(),
                 records,
                 store.clone(),
                 runtime.clone(),

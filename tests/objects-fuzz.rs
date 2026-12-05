@@ -1231,7 +1231,7 @@ fn offline_seed(
     let mut d = smeltr::io::objects::destination(
         c,
         &config,
-        &crate::harness::account(crate::harness::tick::QUEUE_BYTES),
+        &crate::harness::queue_account(),
         parquet.then_some(records),
         store.clone(),
         runtime.clone(),
@@ -1284,7 +1284,7 @@ fn live_fuzz(
         let parquet = c.format.writes_columns();
         let mut d = smeltr::io::build_destination(
             &config,
-            &crate::harness::account(crate::harness::tick::QUEUE_BYTES),
+            &crate::harness::queue_account(),
             metrics,
             &secrets,
             parquet.then_some(&records),

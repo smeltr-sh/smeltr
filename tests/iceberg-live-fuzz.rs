@@ -532,7 +532,7 @@ fn run(catalog: &str, s3: &str, seed: u64, case: &Case) -> Seen {
         let records = smeltr::io::settings::Records::from([(smeltr::io::RecordOf::Route(0), harness::record(&plan))]);
         let destination = smeltr::io::build_destination(
             &crate::harness::destination(DestinationKind::Iceberg(config.clone())),
-            &crate::harness::account(crate::harness::tick::QUEUE_BYTES),
+            &crate::harness::queue_account(),
             metrics.clone(),
             &secrets,
             Some(&records),

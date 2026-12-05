@@ -280,8 +280,7 @@ pub(crate) fn open(
             .with_metrics(metrics, d.id)
             .with_max_request_bytes(c.max_request_bytes)
             .with_stall_after(d.stall_after)
-            .with_senders_from(make, c.in_flight)
-            .charging_senders(account),
+            .with_senders_from(make, c.in_flight, account),
     ))
 }
 
