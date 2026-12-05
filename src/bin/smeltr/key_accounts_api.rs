@@ -143,7 +143,7 @@ pub async fn create_key(
     match outcome {
         Ok(Ok(())) => {}
         Ok(Err(e)) => {
-            accounts::record(auth.store.as_ref(), &actor, "key-create", &id, "refused");
+            accounts::record_async(auth.store.clone(), &actor, "key-create", &id, "refused").await;
             return account_error(e);
         }
         Err(response) => return *response,
@@ -173,7 +173,7 @@ pub async fn revoke_key(
     match store_call(move || store.revoke_api_key(&target, &revoked, now_millis(), &event)).await {
         Ok(true) => Envelope::done().into_response(),
         Ok(false) => {
-            accounts::record(auth.store.as_ref(), &actor, "key-revoke", &key_id, "refused");
+            accounts::record_async(auth.store.clone(), &actor, "key-revoke", &key_id, "refused").await;
             refuse(StatusCode::NOT_FOUND, "that account holds no such key")
         }
         Err(response) => *response,

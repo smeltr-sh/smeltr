@@ -428,7 +428,11 @@ impl Protocol for Hec {
     /// An envelope, or on the raw endpoint a line, without its newline.
     type Item = Vec<u8>;
 
-    const COPIES: usize = 3;
+    const COPIES: usize = 2;
+
+    fn item_heap(&self, item: &Vec<u8>) -> usize {
+        crate::core::buffer::allocated(item.capacity())
+    }
 
     fn name(&self) -> &'static str {
         "splunk"

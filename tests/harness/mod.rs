@@ -10,6 +10,8 @@
 pub mod fake;
 #[path = "../../src/fuzz.rs"]
 pub mod fuzz;
+#[path = "../../src/iceberg_read_back.rs"]
+pub mod iceberg_read_back;
 
 pub mod destination;
 pub mod docker;
@@ -57,6 +59,18 @@ pub fn wait_for<T>(what: &str, within: Duration, mut look: impl FnMut() -> Optio
     }
 }
 
+/// A name no earlier run used, fit for a bucket, a queue or a directory: lowercase letters, digits and `-`.
+pub fn unique(prefix: &str) -> String {
+    // The count keeps apart two names asked for within one tick of a coarse clock.
+    static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    format!("{prefix}-{nanos}-{n}")
+}
+
 /// Waits until `holds`, as [`wait_for`] does, and panics naming `what` once `within` has passed.
 pub fn wait_until(what: &str, within: Duration, mut holds: impl FnMut() -> bool) {
     if let Err(late) = wait_for(what, within, || holds().then_some(())) {
@@ -76,7 +90,12 @@ pub fn source(kind: SourceKind) -> SourceConfig {
     }
 }
 
-/// `kind` as destination 0, `d`, with no TLS, a 30-second stall and a 64 MiB buffer. A test that needs other shared
+/// An account of `bytes` alone on its bank: one egress queue's memory, with no other destination on the worker.
+pub fn account(bytes: usize) -> std::sync::Arc<smeltr::memory_bank::MemoryAccount> {
+    smeltr::memory_bank::MemoryBank::new(bytes).open(bytes)
+}
+
+/// `kind` as destination 0, `d`, with no TLS and a 30-second stall. A test that needs other shared
 /// settings sets them over this one.
 pub fn destination(kind: DestinationKind) -> DestinationConfig {
     DestinationConfig {
@@ -86,7 +105,6 @@ pub fn destination(kind: DestinationKind) -> DestinationConfig {
         on_reject: Answer::Block,
         tls: None,
         stall_after: Duration::from_secs(30),
-        buffer_bytes: 64 * 1024 * 1024,
     }
 }
 

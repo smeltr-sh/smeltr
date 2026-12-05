@@ -96,7 +96,10 @@ pub(crate) fn result_type(transform: &Transform, source: &Primitive) -> Result<P
                     P::Int | P::Long | P::Date | P::Timestamp | P::Timestamptz | P::String | P::Binary
                 )
         }
-        Transform::Truncate(w) => *w > 0 && matches!(source, P::Int | P::Long | P::String | P::Binary),
+        // An `int` column takes only a width that fits an `int`, as Iceberg's Java and Rust transforms do; a wider one is
+        // refused.
+        Transform::Truncate(w) if matches!(source, P::Int) => i32::try_from(*w).is_ok_and(|w| w > 0),
+        Transform::Truncate(w) => *w > 0 && matches!(source, P::Long | P::String | P::Binary),
         Transform::Void => true,
         Transform::Other(_) => false,
     };
@@ -113,7 +116,8 @@ pub(crate) fn result_type(transform: &Transform, source: &Primitive) -> Result<P
 }
 
 /// `value` transformed, as the spec defines it. None for void, and for a pair `result_type` refuses. A time too far
-/// from 1970 for an `int` of hours is None too.
+/// from 1970 for an `int` of hours wraps, as Iceberg's own transform computes it, and so does a truncated number whose
+/// floor is below its type's minimum.
 pub fn apply(transform: &Transform, value: &Literal) -> Option<Literal> {
     match transform {
         Transform::Identity => Some(value.clone()),
@@ -126,7 +130,9 @@ pub fn apply(transform: &Transform, value: &Literal) -> Option<Literal> {
         }
         Transform::Day => Some(Literal::Date(i32::try_from(days_of(value)?).ok()?)),
         Transform::Hour => match value {
-            Literal::Micros(us) => Some(Literal::Int(i32::try_from(us.div_euclid(MICROS_PER_HOUR)).ok()?)),
+            // Truncated to 32 bits as Iceberg's Java and Rust transforms truncate it, so a reader that prunes by the
+            // hour of a time it is asked for finds the row.
+            Literal::Micros(us) => Some(Literal::Int(us.div_euclid(MICROS_PER_HOUR) as i32)),
             _ => None,
         },
         Transform::Bucket(n) if *n > 0 => {
@@ -140,13 +146,17 @@ pub fn apply(transform: &Transform, value: &Literal) -> Option<Literal> {
             Some(Literal::Int(((hash & i32::MAX) as i64 % *n as i64) as i32))
         }
         Transform::Truncate(w) if *w > 0 => match value {
+            // Iceberg's Java transform wraps in the width of its type, so a value whose floor is below the minimum
+            // wraps too, and a reader that prunes by it finds the row.
             Literal::Int(v) => {
-                let (v, w) = (*v as i64, *w as i64);
-                Some(Literal::Int(i32::try_from(v - (v % w + w) % w).ok()?))
+                let w = i32::try_from(*w).ok()?;
+                Some(Literal::Int(
+                    v.wrapping_sub(v.wrapping_rem(w).wrapping_add(w).wrapping_rem(w)),
+                ))
             }
             Literal::Long(v) => {
-                let (v, w) = (*v as i128, *w as i128);
-                Some(Literal::Long(i64::try_from(v - (v % w + w) % w).ok()?))
+                let w = *w as i64;
+                Some(Literal::Long(v.wrapping_sub((v % w + w) % w)))
             }
             Literal::String(s) => Some(Literal::String(s.chars().take(*w as usize).collect())),
             Literal::Binary(b) => Some(Literal::Binary(b[..b.len().min(*w as usize)].to_vec())),
@@ -607,6 +617,14 @@ mod tests {
         assert_eq!(apply(&Transform::Month, &before), Some(Literal::Int(-1)));
         assert_eq!(apply(&Transform::Day, &before), Some(Literal::Date(-1)));
         assert_eq!(apply(&Transform::Hour, &before), Some(Literal::Int(-1)));
+        // Too far for an `int` of hours: the hours' low 32 bits, as Iceberg's transform makes them.
+        let far = |us: i64| apply(&Transform::Hour, &Literal::Micros(us));
+        assert_eq!(far(i64::MAX), Some(Literal::Int(-1_732_919_508)));
+        assert_eq!(far(i64::MIN), Some(Literal::Int(1_732_919_507)));
+        assert_eq!(
+            far((i32::MAX as i64 + 1) * MICROS_PER_HOUR),
+            Some(Literal::Int(i32::MIN))
+        );
     }
 
     #[test]
@@ -615,7 +633,9 @@ mod tests {
         assert_eq!(t(10, Literal::Int(1)), Some(Literal::Int(0)));
         assert_eq!(t(10, Literal::Int(-1)), Some(Literal::Int(-10)));
         assert_eq!(t(10, Literal::Long(-10)), Some(Literal::Long(-10)));
-        assert_eq!(t(10, Literal::Long(i64::MIN)), None);
+        // Its floor is below the minimum: it wraps, as Iceberg's Java transform makes it.
+        assert_eq!(t(10, Literal::Long(i64::MIN)), Some(Literal::Long(i64::MAX - 1)));
+        assert_eq!(t(10, Literal::Int(i32::MIN)), Some(Literal::Int(i32::MAX - 1)));
         assert_eq!(
             t(3, Literal::String("iceberg".into())),
             Some(Literal::String("ice".into()))
@@ -646,6 +666,7 @@ mod tests {
         assert_eq!(ok(Transform::Month, P::Date), P::Int);
         assert_eq!(ok(Transform::Bucket(8), P::String), P::Int);
         assert_eq!(ok(Transform::Truncate(8), P::Long), P::Long);
+        assert_eq!(ok(Transform::Truncate(i32::MAX as u32 + 1), P::Long), P::Long);
         assert_eq!(ok(Transform::Void, P::Double), P::Double);
         assert_eq!(ok(Transform::Identity, P::Float), P::Float);
         assert_eq!(ok(Transform::Day, P::Timestamp), P::Date);
@@ -657,6 +678,7 @@ mod tests {
             (Transform::Bucket(0), P::Long),
             (Transform::Truncate(4), P::Boolean),
             (Transform::Truncate(4), P::Timestamp),
+            (Transform::Truncate(i32::MAX as u32 + 1), P::Int),
             (Transform::Other("zorder".into()), P::Long),
             (Transform::Identity, P::Other("decimal(9,2)".into())),
         ] {

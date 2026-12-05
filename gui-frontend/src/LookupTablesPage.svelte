@@ -249,7 +249,7 @@
   }
   function blankOf(kind: Kind, id: string): LookupTableDto {
     return kind === 'csv'
-      ? { id, type: 'csv', path: '', delimiter: ',', headers: [] }
+      ? { id, type: 'csv', path: '', delimiter: ',' }
       : kind === 'inline'
         ? { id, type: 'inline', headers: ['key', 'value'], rows: [] }
         : { id, type: 'mmdb', path: '' };
@@ -273,9 +273,6 @@
   }
 
   // -- CSV/MMDB upload ------------------------------------------------------
-  //
-  // `headers` from a CSV upload is persisted on the table so a step's
-  // column pickers work after a reload.
   let uploading = $state(false);
   let uploadError = $state('');
 
@@ -297,7 +294,6 @@
       editor.readAtCommit = data.commit ?? editor.readAtCommit;
       t.path = data.path;
       if (t.type === 'csv') {
-        t.headers = data.headers ?? [];
         // The file replaces any edited rows, so they are read again from it.
         delete t.contents;
         grids.delete(t);

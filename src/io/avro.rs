@@ -204,8 +204,27 @@ impl Writers {
 pub struct AvroReader {
     registry: Option<Registry>,
     writers: Arc<Writers>,
-    /// The ids `writers` has an entry for, as this reader last saw: read for every payload, so without its lock.
-    known: std::collections::HashSet<SchemaId>,
+}
+
+/// The schema ids a reader of payloads has seen `Writers` hold an entry for: read for every payload, so without the
+/// writers' lock.
+#[derive(Default)]
+pub(crate) struct Known(std::collections::HashSet<SchemaId>);
+
+impl Known {
+    /// The schema id `payload` names that `writers` holds no entry for yet. `None` for a payload whose schema is
+    /// known, or that names none.
+    pub(crate) fn unasked(&mut self, writers: &Writers, payload: &[u8]) -> Option<SchemaId> {
+        let (id, _) = unframe(payload).ok()?;
+        if self.0.contains(&id) {
+            return None;
+        }
+        if !writers.knows(id) {
+            return Some(id);
+        }
+        self.0.insert(id);
+        None
+    }
 }
 
 impl AvroReader {
@@ -215,25 +234,10 @@ impl AvroReader {
                 .map(|r| Registry::new(r, tls, secrets))
                 .transpose()?,
             writers: config.writers.clone(),
-            known: std::collections::HashSet::new(),
         })
     }
 
-    /// The schema id `payload` names that this reader has not asked for yet. `None` for a payload whose schema is
-    /// known, or that names none.
-    pub(crate) fn unasked(&mut self, payload: &[u8]) -> Option<SchemaId> {
-        let (id, _) = unframe(payload).ok()?;
-        if self.known.contains(&id) {
-            return None;
-        }
-        if !self.writers.knows(id) {
-            return Some(id);
-        }
-        self.known.insert(id);
-        None
-    }
-
-    /// Asks the registry for schema `id`. Err is a registry that may answer later, and leaves the schema unasked; a
+    /// Asks the registry for schema `id`. An error means the registry may answer later, and leaves the schema unasked; a
     /// refusal is kept, and every payload naming it is read as one that does not read.
     pub(crate) fn ask(&mut self, id: SchemaId) -> Result<(), IoError> {
         let answer = match self.registry.as_ref().map(|r| fetch(r, id)) {
@@ -927,7 +931,12 @@ impl AvroWriter {
         Ok((at, std::borrow::Cow::Owned(written)))
     }
 
-    /// Makes sure the schema at `at` is registered for `topic`. Err is a registry that may answer later; a refusal is
+    /// Whether the schema at `at` is registered for `topic`, or refused there, so `register` would not ask the registry.
+    pub(crate) fn registered(&self, topic: &str, at: usize) -> bool {
+        self.ids.contains_key(&(at, topic.to_string()))
+    }
+
+    /// Makes sure the schema at `at` is registered for `topic`. An error means the registry may answer later; a refusal is
     /// kept, and every row of that schema to that topic is refused for it.
     pub(crate) fn register(&mut self, topic: &str, at: usize) -> Result<(), IoError> {
         let key = (at, topic.to_string());

@@ -805,11 +805,17 @@ fn seed(
     let records = std::collections::HashMap::from([(smeltr::io::RecordOf::Route(0), harness::record(&plan))]);
     let secrets = secrets();
     let metrics = smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "fuzz");
-    let mut d = smeltr::io::build_destination(&destination_config, metrics, &secrets, Some(&records))
-        .map_err(|e| fail(format!("does not build: {e:?}")))?;
+    let mut d = smeltr::io::build_destination(
+        &destination_config,
+        crate::harness::tick::QUEUE_BYTES,
+        metrics,
+        &secrets,
+        Some(&records),
+    )
+    .map_err(|e| fail(format!("does not build: {e:?}")))?;
     if faults.busy_destination {
         registry.unwrap().fail(1);
-        match d.send(99, std::borrow::Cow::Borrowed(&rows)) {
+        match crate::harness::fake::hand_over(d.as_ref(), 99, &rows) {
             Err(e) if e.message.contains("busy") => {}
             other => return Err(fail(format!("delivered to a registry that did not answer: {other:?}"))),
         }
@@ -1026,16 +1032,22 @@ fn live_event_hubs_avro_fuzz() {
         .iter()
         .copied()
         .filter(|o| !o.starts_with("break.") && !OFFLINE_ONLY.contains(o));
-    destination::run(0..LIVE_SEEDS, options, |n, cov| {
+    // Every seed reads the emulator's two fixed hubs, so the seeds run one at a time.
+    let mut cov = Coverage::new(options);
+    fuzz::run(0..LIVE_SEEDS, |n| {
         let mut rng = Rng::seeded(n);
+        let mut reached = Reached::default();
         seed(
             &mut rng,
-            cov,
+            &mut reached,
             Service::EventHubs(&namespace),
             &url,
             HUBS,
             "smeltr-avro-fuzz",
             None,
-        )
+        )?;
+        reached.credit(&mut cov);
+        Ok(())
     });
+    cov.assert_complete();
 }

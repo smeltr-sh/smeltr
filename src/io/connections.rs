@@ -421,8 +421,15 @@ impl Connections {
     }
 }
 
+/// How long a connection's shutdown reads what its sender still sends, until the sender closes too.
+pub(super) const LINGER: Duration = Duration::from_secs(1);
+
 /// A connection's stream, which marks when its reader began to wait on it and that it is busy once a read returns.
 /// It fails once the receiver closes the connection, and dropping it gives up the connection's place.
+///
+/// Its shutdown closes the receiver's side, then reads and drops what the sender sends until the sender closes too,
+/// for [`LINGER`] at most. A close with the sender's bytes unread resets the connection, and a reset may discard the
+/// answer before the sender reads it: Windows does. So a sender reads the answer to a request refused unread.
 pub(super) struct Marked<S> {
     stream: S,
     id: u64,
@@ -431,6 +438,7 @@ pub(super) struct Marked<S> {
     shut: Arc<Shut>,
     epoch: Instant,
     waiting: bool,
+    lingering: Option<Pin<Box<tokio::time::Sleep>>>,
 }
 
 impl<S> Marked<S> {
@@ -444,6 +452,7 @@ impl<S> Marked<S> {
             shut: place.shut.clone(),
             epoch: place.epoch,
             waiting: false,
+            lingering: None,
         }
     }
 
@@ -496,7 +505,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for Marked<S> {
     }
 }
 
-impl<S: AsyncWrite + Unpin> AsyncWrite for Marked<S> {
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Marked<S> {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
         if let Some(e) = self.closed() {
             return Poll::Ready(Err(e));
@@ -512,7 +521,26 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Marked<S> {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.stream).poll_shutdown(cx)
+        if self.lingering.is_none() {
+            std::task::ready!(Pin::new(&mut self.stream).poll_shutdown(cx))?;
+            self.lingering = Some(Box::pin(tokio::time::sleep(LINGER)));
+        }
+        let mut dropped = [0u8; 4096];
+        loop {
+            if self.closed().is_some()
+                || self
+                    .lingering
+                    .as_mut()
+                    .is_some_and(|l| std::future::Future::poll(l.as_mut(), cx).is_ready())
+            {
+                return Poll::Ready(Ok(()));
+            }
+            let mut buf = ReadBuf::new(&mut dropped);
+            match std::task::ready!(Pin::new(&mut self.stream).poll_read(cx, &mut buf)) {
+                Ok(()) if !buf.filled().is_empty() => continue,
+                _ => return Poll::Ready(Ok(())),
+            }
+        }
     }
 }
 

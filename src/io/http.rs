@@ -10,13 +10,12 @@
 //! as a stall rather than waited on.
 
 use crate::sync::Mutex;
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::pipelined::{self, Pool};
-use super::{BatchCompletion, BatchId, Destination, Dispatched, IoError, OwnedRecord, Rejection};
+use super::{BatchCompletion, BatchId, Destination, IoError, OwnedRecord, Rejection, Unsent};
 use crate::core::id::DestId;
 use crate::io::secrets::HeldSecrets;
 use crate::io::settings::{IgzipLevel, Tls};
@@ -168,16 +167,21 @@ pub trait Protocol: Clone + Send + Sync + 'static {
     /// What one row becomes, kept until the service confirms it: a retry is rebuilt from the items that failed.
     type Item: Clone + Send + 'static;
 
-    /// How many copies of its rows a request holds while it is in flight, each up to what the rows add to it: the
-    /// items a retry is built from, the body made of them, and what the body becomes on the way, compressed or framed.
-    /// `tests/sender-memory-tests.rs` measures it.
+    /// How many copies of its rows' bytes a request holds while it is in flight, beside its items: the body made of
+    /// them, and what the body becomes on the way, compressed or framed. `tests/sender-memory-tests.rs` measures it.
     const COPIES: usize;
 
-    /// What `row` adds to a request that holds it alone: the size of its item. A row the service could never take adds
-    /// nothing.
+    /// What `row` holds while its request is in flight: its item, as allocated, and what it adds to each copy of the
+    /// body. A row the service could never take holds nothing.
     fn held(&self, row: &OwnedRecord) -> usize {
-        self.item(row).map_or(0, |item| self.size(&item, None))
+        self.item(row).map_or(0, |item| {
+            // Its slot in its request's list of items, which grows by doubling, so it holds up to twice its items.
+            2 * std::mem::size_of::<Self::Item>() + self.item_heap(&item) + Self::COPIES * self.size(&item, None)
+        })
     }
+
+    /// What `item` allocates beside itself, as the allocator takes it.
+    fn item_heap(&self, item: &Self::Item) -> usize;
 
     /// Names the service in errors and refusals.
     fn name(&self) -> &'static str;
@@ -236,6 +240,8 @@ pub struct HttpDestination<P: Protocol, T: Transport> {
     protocol: P,
     max_request_bytes: usize,
     pool: Pool<HttpSender<P, T>>,
+    /// Batches with nothing to send, answered at the next poll.
+    ready: crate::sync::Mutex<Vec<BatchCompletion>>,
 }
 
 /// What an [`HttpDestination`]'s senders are built with, until [`HttpDestinationBuilder::with_senders`] builds it.
@@ -371,6 +377,7 @@ impl<P: Protocol> HttpDestinationBuilder<P> {
             protocol: self.protocol,
             max_request_bytes: self.max_request_bytes,
             pool,
+            ready: Default::default(),
         }
     }
 }
@@ -617,7 +624,7 @@ impl<P: Protocol, T: Transport> pipelined::Sender for HttpSender<P, T> {
 impl<P: Protocol, T: Transport> Destination for HttpDestination<P, T> {
     /// Rows are grouped by route and cut into requests within `max_request_bytes`. Every request goes to the pool, each
     /// to a sender of its own, and the batch completes when the last is answered.
-    fn send(&mut self, batch: BatchId, rows: Cow<'_, [OwnedRecord]>) -> Result<(Dispatched, Vec<Rejection>), IoError> {
+    fn send(&self, batch: BatchId, rows: &[OwnedRecord]) -> Result<Vec<Rejection>, Unsent> {
         let mut refused = Vec::new();
         let mut groups: Vec<Group<P::Item>> = Vec::new();
         let mut full: Vec<Group<P::Item>> = Vec::new();
@@ -626,13 +633,13 @@ impl<P: Protocol, T: Transport> Destination for HttpDestination<P, T> {
         let mut by_route: HashMap<String, HashMap<usize, usize>> = HashMap::new();
         for (i, row) in rows.iter().enumerate() {
             if let Some(why) = &row.unfit {
-                refused.push(Rejection::of(&rows, i, why.clone()));
+                refused.push(Rejection::of(rows, i, why.clone()));
                 continue;
             }
             let item = match self.protocol.item(row) {
                 Ok(item) => item,
                 Err(why) => {
-                    refused.push(Rejection::of(&rows, i, why));
+                    refused.push(Rejection::of(rows, i, why));
                     continue;
                 }
             };
@@ -670,20 +677,21 @@ impl<P: Protocol, T: Transport> Destination for HttpDestination<P, T> {
             group.pending.push(item);
         }
         full.extend(groups.into_iter().filter(|g| !g.pending.is_empty()));
-        // A batch with nothing to send is done: no answer will come for it.
+        // A batch with nothing to send is answered at the next poll.
         if full.is_empty() {
-            return Ok((Dispatched::Complete, refused));
+            self.ready.lock().push(BatchCompletion::answered(batch, Vec::new()));
+            return Ok(refused);
         }
-        self.pool.submit(batch, full)?;
-        Ok((Dispatched::InFlight, refused))
+        self.pool.submit(batch, full);
+        Ok(refused)
     }
 
     /// Requests the pool has open.
-    fn concurrency(&mut self) -> Option<usize> {
+    fn concurrency(&self) -> Option<usize> {
         Some(self.pool.outstanding())
     }
 
-    fn lend(&mut self, lender: std::sync::Arc<dyn crate::io::Lender>) {
+    fn lend(&self, lender: std::sync::Arc<dyn crate::io::Lender>) {
         self.pool.lend_senders(lender);
     }
 
@@ -691,12 +699,14 @@ impl<P: Protocol, T: Transport> Destination for HttpDestination<P, T> {
     fn sending_cost(&self) -> Option<crate::io::SendingCost> {
         let protocol = self.protocol.clone();
         Some(Arc::new(move |rows: &[OwnedRecord]| {
-            P::COPIES * rows.iter().map(|row| protocol.held(row)).sum::<usize>()
+            rows.iter().map(|row| protocol.held(row)).sum::<usize>()
         }))
     }
 
-    fn poll_completions(&mut self) -> Result<Vec<BatchCompletion>, IoError> {
-        self.pool.poll()
+    fn poll_completions(&self) -> Result<Vec<BatchCompletion>, IoError> {
+        let mut done = std::mem::take(&mut *self.ready.lock());
+        done.extend(self.pool.poll()?);
+        Ok(done)
     }
 }
 

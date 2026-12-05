@@ -136,7 +136,8 @@ pub trait Lender: Send + Sync {
 /// rows: see [`Destination::sending_cost`].
 pub type SendingCost = std::sync::Arc<dyn Fn(&[OwnedRecord]) -> usize + Send + Sync>;
 
-/// Opens `destination` as a live destination. `records` is what it writes, route by route, which only a Parquet
+/// Opens `destination` as a live destination, whose egress queue holds at most `queue_budget`, the bound a Kafka
+/// producer's own queue takes. `records` is what it writes, route by route, which only a Parquet
 /// destination needs (`CompiledTopology::records`). Every kind is compiled into every build, so any binary can run any
 /// bundle.
 ///
@@ -145,6 +146,7 @@ pub type SendingCost = std::sync::Arc<dyn Fn(&[OwnedRecord]) -> usize + Send + S
 /// Prometheus store says it did not write is in its answer, which only the protocol reads.
 pub fn build_destination(
     destination: &crate::io::settings::DestinationConfig,
+    queue_budget: usize,
     metrics: crate::metrics::MetricsHandle,
     secrets: &crate::io::secrets::HeldSecrets,
     records: Option<&crate::io::settings::Records>,
@@ -152,7 +154,13 @@ pub fn build_destination(
     use crate::io::settings::DestinationKind;
     let d = destination;
     match &d.kind {
-        DestinationKind::Kafka(_) => Ok(Box::new(kafka::KafkaDestination::new(d, metrics, secrets, records)?)),
+        DestinationKind::Kafka(_) => Ok(Box::new(kafka::KafkaDestination::new(
+            d,
+            queue_budget,
+            metrics,
+            secrets,
+            records,
+        )?)),
         DestinationKind::Elasticsearch(c) => elastic::open(c, d, metrics, secrets),
         DestinationKind::SplunkHec(c) => splunk::open(c, d, metrics, secrets),
         DestinationKind::Http(c) => http_post::open(c, d, metrics, secrets),
@@ -229,7 +237,7 @@ pub(crate) fn own_rows(records: &mut [SourceRecord]) {
 }
 
 /// The bytes `headers` hold, as `SourceRecord::size` counts them.
-fn headers_size(headers: &Option<Vec<(String, Vec<u8>)>>) -> usize {
+pub(crate) fn headers_size(headers: &Option<Vec<(String, Vec<u8>)>>) -> usize {
     headers.iter().flatten().map(|(k, v)| k.len() + v.len()).sum()
 }
 
@@ -387,6 +395,9 @@ impl RecordChunkBuilder {
             let mut home = self.home.lock();
             let bytes = self.size - self.at.iter().map(|at| headers_size(&at.3)).sum::<usize>();
             (home.rows, home.bytes) = (self.at.len(), bytes);
+            // The next poll reserves as much as this one held, so buffers its chunks give back past that are freed, not
+            // kept for a poll that would not take them.
+            home.pool.cap_idle(self.raw.charged());
             let column = self.raw.finish_growing();
             // Frees what the polls before outgrew: the next poll reserves its room up front.
             home.pool.trim();
@@ -612,6 +623,8 @@ impl Drop for RecordChunk {
                 for column in self.columns.drain(..) {
                     column.reclaim(&mut home.pool);
                 }
+                // A reader that goes quiet builds no next chunk, so it would otherwise keep these until it polls again.
+                home.pool.shed();
             }
             None => {
                 let mut pool = crate::core::buffer::BufferPool::new();
@@ -902,7 +915,7 @@ pub trait Source: Send {
     }
 
     /// The bytes it holds now that its reader has not taken: what senders sent a receiver, its reserve's and what it
-    /// shares, what a shared client routed to its inbox, or what a poll or an object read and has not handed out.
+    /// shares, or what a poll or an object read and has not handed out.
     /// `None` for a source that holds nothing of its own.
     fn held_bytes(&self) -> Option<u64> {
         None
@@ -986,6 +999,36 @@ pub trait Source: Send {
     /// The name the bundle gives this source, for the lines it logs itself. The default keeps none: a source that
     /// logs nothing of its own has no use for it.
     fn named(&mut self, _name: &str) {}
+
+    /// How transform threads fill this source's batches themselves, in place of its reader polling them. Asked once,
+    /// before the first `poll_batch`. The default is none: its reader polls every batch.
+    fn filler(&self) -> Option<std::sync::Arc<dyn Fill>> {
+        None
+    }
+
+    /// The reader's turn for a source whose batches transform threads fill ([`Source::filler`]): what only the thread
+    /// that holds the source may do, such as a rebalance, a placement or a schema to ask for. Takes no record.
+    fn serve(&mut self) -> Result<(), IoError> {
+        Ok(())
+    }
+}
+
+/// Fills a source's batches on transform threads (`design doc, Runtime stages`). Each batch is its id's: the source
+/// records what the batch read under it, as `poll_batch` would, and commits it once the reader hands the id back.
+pub trait Fill: Send + Sync {
+    /// Takes up to `max_rows` records, and up to `max_bytes` past the first, into batch `batch`, without waiting.
+    fn fill(&self, batch: BatchId, max_rows: usize, max_bytes: usize) -> Filled;
+
+    /// Has the source call `wake` when it has records to fill a batch with.
+    fn wake_with(&self, wake: Box<dyn Fn() + Send + Sync>);
+}
+
+/// What one fill took.
+#[derive(Default)]
+pub struct Filled {
+    pub records: Vec<SourceRecord>,
+    /// The source needs its reader's turn ([`Source::serve`]) before it can fill on.
+    pub serve: bool,
 }
 
 /// One record on its way out. `key` and `doc_id` are separate channels: a partition key changes how every record on a
@@ -1320,6 +1363,18 @@ pub struct BatchCompletion {
     pub undelivered: Option<Undelivered>,
 }
 
+impl BatchCompletion {
+    /// `batch` answered for: every record delivered, or refused as `rejections` say.
+    pub fn answered(batch: BatchId, rejections: Vec<Rejection>) -> BatchCompletion {
+        BatchCompletion {
+            batch,
+            rejections,
+            throttled: false,
+            undelivered: None,
+        }
+    }
+}
+
 /// What of a batch was not delivered, and why.
 #[derive(Debug)]
 pub struct Undelivered {
@@ -1328,61 +1383,49 @@ pub struct Undelivered {
     pub rows: Vec<usize>,
 }
 
-/// What [`Destination::send`] did with a batch.
-#[derive(Debug, PartialEq)]
-pub enum Dispatched {
-    /// Acknowledged before `send` returned; no completion follows.
-    Complete,
-    /// Handed to the transport. The batch's id comes back from [`Destination::poll_completions`] once it is
-    /// acknowledged.
-    InFlight,
-}
-
-/// A destination for payloads, driven by one egress thread. `Send` so it may be built on one thread and run
-/// on another.
+/// A destination for payloads. Any thread may hand it a batch; one egress thread polls it for what was answered.
 ///
 /// # Hand over, report
 ///
-/// `send` takes one batch's records whole and starts sending them without waiting, and `poll_completions` reports
-/// the batches that were delivered, in any order. A transport with no asynchronous report of its own answers
-/// `Dispatched::Complete` and waits inside `send`. A record the destination examined and refused is not a
-/// failed send: it comes back against its position in the records sent, from `send` if it is known then
-/// and with the batch's completion if not.
+/// `send` takes one batch's records whole and returns without waiting on the network, and `poll_completions` reports
+/// every batch it took once it is answered, in any order: one with nothing to send is answered at the next poll. A
+/// record the destination examined and refused is not a failed send: it comes back against its position in the
+/// records sent, from `send` if it is known then and with the batch's completion if not.
 ///
 /// A failed send loses no record: whatever was not acknowledged goes again, and where a completion names the
 /// records that were not delivered, only they do. The re-send can carry a record the destination already holds, so a
 /// record may arrive more than once -- at-least-once.
-pub trait Destination: Send {
-    /// Hand over `batch`'s records here and start sending them without waiting. A destination ignores whichever of
-    /// `OwnedRecord`'s fields it has no notion of. `records` is owned by a caller that has no further use for them, and
-    /// borrowed by one that keeps them to send again: a destination that queues them takes them without a copy.
+pub trait Destination: Send + Sync {
+    /// Hand over `batch`'s records and start sending them, without waiting on the network: a hand-over that would
+    /// wait returns [`Unsent::Waits`] having handed over nothing, and `prepare` is what it waits for. A destination
+    /// ignores whichever of `OwnedRecord`'s fields it has no notion of; the caller keeps `records` to send again.
     ///
-    /// Answers the refusals known now, each carrying its record. Under `Complete` that is every one; under `InFlight`
-    /// the rest come with the completion. `Err` is a failed send of this batch alone: nothing of it may be
-    /// committed, and the caller hands it over again. What is already in flight is still answered for by
-    /// `poll_completions`, by a completion or by its `Err`.
-    fn send(
-        &mut self,
-        batch: BatchId,
-        records: Cow<'_, [OwnedRecord]>,
-    ) -> Result<(Dispatched, Vec<Rejection>), IoError>;
+    /// Answers the refusals known now, each carrying its record; the rest come with the completion. `Failed` is a
+    /// failed send of this batch alone: nothing of it may be committed, and the caller hands it over again. What is
+    /// already in flight is still answered for by `poll_completions`, by a completion or by its `Err`.
+    fn send(&self, batch: BatchId, records: &[OwnedRecord]) -> Result<Vec<Rejection>, Unsent>;
+
+    /// Does what a hand-over of `records` would wait on the network for, so the next `send` of them need not, such as
+    /// registering a new Avro schema. Run by the egress thread. The default does nothing: a destination whose `send`
+    /// never waits has nothing to prepare.
+    fn prepare(&self, _records: &[OwnedRecord]) -> Result<(), IoError> {
+        Ok(())
+    }
 
     /// Batches answered for since the last call, in any order. A completion naming `undelivered` records says the
     /// destination delivered the rest: only those go again. `Err` means a send failed: nothing in flight may be
     /// committed.
-    fn poll_completions(&mut self) -> Result<Vec<BatchCompletion>, IoError> {
-        Ok(Vec::new())
-    }
+    fn poll_completions(&self) -> Result<Vec<BatchCompletion>, IoError>;
 
     /// Where a destination takes what a sender it spawns past those it started with holds. Given once, before the
     /// first delivery unit is sent, and only when its queue borrows from a memory bank. One that spawns none ignores
     /// it.
-    fn lend(&mut self, _lender: std::sync::Arc<dyn Lender>) {}
+    fn lend(&self, _lender: std::sync::Arc<dyn Lender>) {}
 
     /// What sending a delivery unit's rows holds beside them, such as the copies Kafka's client keeps until they are
     /// acknowledged, or the open files a file destination encodes them into. Its egress queue takes it with the rows, in
-    /// the delivery unit's one grant, so a delivery unit is queued only with room for its own sending. `None` from one
-    /// that holds nothing beside its rows.
+    /// the delivery unit's one grant, so a delivery unit is handed over only with room for its own sending. `None` from
+    /// one that holds nothing beside its rows.
     fn sending_cost(&self) -> Option<SendingCost> {
         None
     }
@@ -1390,11 +1433,11 @@ pub trait Destination: Send {
     /// Its deployment is stopping: from now on, finish what it holds as soon as it can, rather than when its own
     /// interval says. Returns at once; what is delivered is reported by `poll_completions`. The default does nothing: a
     /// destination that acknowledges as it delivers has nothing to finish sooner.
-    fn finish(&mut self) {}
+    fn finish(&self) {}
 
     /// How many requests this destination has open, for a transport that opens them itself. `None` from one whose
     /// requests are not its own to report -- librdkafka's are inside librdkafka.
-    fn concurrency(&mut self) -> Option<usize> {
+    fn concurrency(&self) -> Option<usize> {
         None
     }
 
@@ -1409,6 +1452,22 @@ pub trait Destination: Send {
     /// kind that learns it only from a send. Asked by the egress thread on every pass.
     fn connection_error(&self) -> Option<String> {
         None
+    }
+}
+
+/// Why [`Destination::send`] did not hand a batch over.
+#[derive(Debug)]
+pub enum Unsent {
+    /// It would wait on the network, as a new Avro schema waits on its registry. The egress thread runs
+    /// [`Destination::prepare`] and hands it over again.
+    Waits,
+    /// It failed: nothing of it may be committed, and it goes again.
+    Failed(IoError),
+}
+
+impl From<IoError> for Unsent {
+    fn from(e: IoError) -> Unsent {
+        Unsent::Failed(e)
     }
 }
 
@@ -1507,6 +1566,31 @@ mod tests {
             records.iter().map(SourceRecord::read_size).collect::<Vec<_>>(),
             [1, 2, 0]
         );
+    }
+
+    /// A reader whose chunks all let go keeps idle no more than its last poll held, which is what its next one
+    /// reserves.
+    #[test]
+    fn a_drained_reader_keeps_only_what_its_next_poll_takes() {
+        std::thread::spawn(|| {
+            let mut held = 0;
+            let chunks: Vec<RecordChunk> = (0..20)
+                .map(|_| {
+                    let mut b = RecordChunkBuilder::new();
+                    for _ in 0..9 {
+                        b.push(&[b'x'; 1000], 0, 0, Arc::from("t"), None);
+                    }
+                    held = b.raw.charged();
+                    b.into_chunk()
+                })
+                .collect();
+            drop(chunks);
+            let idle = HOME.with(|home| home.lock().pool.idle());
+            assert!(idle <= held, "{idle} idle, past the {held} a poll holds");
+            assert!(idle > 0, "the next poll's buffers are kept");
+        })
+        .join()
+        .unwrap();
     }
 
     /// A record taken back leaves the chunk as if it was never pushed, and comes back whole.

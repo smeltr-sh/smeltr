@@ -39,6 +39,7 @@ use smeltr::memory_bank::MemoryBank;
 use crate::harness::destination::{self, loads};
 use crate::harness::fake::{self, Batches};
 use crate::harness::fuzz::{self, Coverage, Rng};
+use crate::harness::unique;
 use crate::live;
 use crate::store_access::{
     self, ACCESS_OPTIONS, AZURE_SAS, Broken, Compare, Reached, SFTP_HOST_KEY, SFTP_PASSWORD, Store, Target,
@@ -2082,19 +2083,7 @@ fn reading(source: ObjectSource, avro: Option<&smeltr::io::settings::AvroRead>) 
 
 // -- the live fuzzers -------------------------------------------------------------------------------------------
 
-const LIVE_SEEDS: u64 = 30;
-
-/// A name no earlier run used, fit for a bucket, a queue or a directory: lowercase letters, digits and `-`.
-fn unique(prefix: &str) -> String {
-    // The count keeps apart two names asked for within one tick of a coarse clock.
-    static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    format!("{prefix}-{nanos}-{n}")
-}
+const LIVE_SEEDS: u64 = 100;
 
 /// What a live seed made fresh for its draw: the buckets a queue kind's objects go in, and its queue.
 struct Made {
@@ -2107,12 +2096,13 @@ struct Made {
 fn live_fuzz(
     kind: Kind,
     address: &str,
-    mut make: impl FnMut(&mut Rng, &mut Map<String, Value>) -> Result<Made, String>,
+    make: impl Fn(&mut Rng, &mut Map<String, Value>) -> Result<Made, String> + Sync,
 ) {
     crate::certs::install_provider();
     let runtime = smeltr::io::objects::runtime().unwrap();
     let mut cov = Coverage::new(live_options(kind));
-    fuzz::run(0..LIVE_SEEDS, |seed| {
+    // Each seed makes its own buckets and queue, and waits on the emulator rather than computing.
+    let reached = fuzz::run_parallel(0..LIVE_SEEDS, |seed| {
         let mut reached = Reached::default();
         let mut rng = Rng::seeded(seed);
         let mut draw = draw(&mut rng, &mut reached, Target::Live(address), Some(kind));
@@ -2143,9 +2133,11 @@ fn live_fuzz(
             None => read_listing(&mut rng, &mut reached, c, backend, open),
         }
         .map_err(|e| format!("{e}\n{json}"))?;
-        reached.credit(&mut cov);
-        Ok(())
+        Ok(reached)
     });
+    for r in reached {
+        r.credit(&mut cov);
+    }
     cov.assert_complete();
 }
 
