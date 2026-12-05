@@ -569,7 +569,8 @@ fn a_lent_share_under_the_budget_forces_the_commit_sooner() {
     c.buffer_bytes = 1024 * 1024 * 1024;
     let mut t = table(c, &[]);
     // Three times what the first batch holds, its rows and as much again for their files.
-    t.d.lend(Arc::new(Share(2 * held_bytes(&small) * 3)));
+    let share: Arc<dyn smeltr::io::Lender> = Arc::new(Share(2 * held_bytes(&small) * 3));
+    t.d.lend(Arc::downgrade(&share));
     assert!(t.deliver(1, &small).is_empty());
     assert!(t.completions_within(Duration::from_millis(500)).unwrap().is_empty());
     assert!(t.commits().is_empty());

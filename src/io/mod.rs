@@ -1429,8 +1429,10 @@ pub trait Destination: Send + Sync {
 
     /// Gives the destination its egress queue, once, before the first delivery unit is sent. A sender it spawns past
     /// those it started with takes what it holds from the queue, and the queue says what share of memory the
-    /// destination may hold. One that needs neither ignores it.
-    fn lend(&self, _lender: std::sync::Arc<dyn Lender>) {}
+    /// destination may hold. One that needs neither ignores it. The queue is given weakly, since it owns the
+    /// destination: one the destination held whole would keep the queue, and so the destination, alive. Once the queue
+    /// is dropped, the destination finds it gone.
+    fn lend(&self, _lender: std::sync::Weak<dyn Lender>) {}
 
     /// What sending a delivery unit's rows holds beside them, such as the copies Kafka's client keeps until they are
     /// acknowledged, or the open files a file destination encodes them into. Its egress queue takes it with the rows, in

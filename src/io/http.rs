@@ -691,7 +691,7 @@ impl<P: Protocol, T: Transport> Destination for HttpDestination<P, T> {
         Some(self.pool.outstanding())
     }
 
-    fn lend(&self, lender: std::sync::Arc<dyn crate::io::Lender>) {
+    fn lend(&self, lender: std::sync::Weak<dyn crate::io::Lender>) {
         self.pool.lend_senders(lender);
     }
 

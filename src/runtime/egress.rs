@@ -522,7 +522,7 @@ fn run(queue: &Arc<Queue>, metrics: &MetricsHandle, id: DestId, name: &str) {
     // Held while any are kept, so a capture at this destination waits to be shown them.
     let mut holding: Option<crate::worker::capture::session::Holding> = None;
     let mut finishing = false;
-    destination.lend(queue.clone());
+    destination.lend(Arc::downgrade(queue) as std::sync::Weak<dyn crate::io::Lender>);
 
     loop {
         if !finishing && queue.finishing.load(Ordering::Relaxed) {

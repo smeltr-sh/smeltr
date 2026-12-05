@@ -1914,7 +1914,7 @@ fn a_delivery_unit_answered_before_its_send_returns_is_answered_once() {
 
 /// Keeps the queue it is lent, and delivers nothing.
 #[derive(Default)]
-struct KeepsLender(smeltr::sync::Mutex<Option<Arc<dyn smeltr::io::Lender>>>);
+struct KeepsLender(smeltr::sync::Mutex<Option<std::sync::Weak<dyn smeltr::io::Lender>>>);
 
 impl Destination for KeepsLender {
     fn send(&self, _: BatchId, _: &[OwnedRecord]) -> Result<Vec<smeltr::io::Rejection>, smeltr::io::Unsent> {
@@ -1925,7 +1925,7 @@ impl Destination for KeepsLender {
         Ok(Vec::new())
     }
 
-    fn lend(&self, lender: Arc<dyn smeltr::io::Lender>) {
+    fn lend(&self, lender: std::sync::Weak<dyn smeltr::io::Lender>) {
         *self.0.lock() = Some(lender);
     }
 }
@@ -1946,10 +1946,41 @@ fn an_unpaced_queue_lends_its_share_to_its_destination() {
         MetricsHandle::new(Arc::new(Metrics::new()), "test"),
     );
     let share = wait_for("the queue to lend itself", Duration::from_secs(5), || {
-        dest.0.lock().as_ref().map(|lender| lender.share())
+        dest.0
+            .lock()
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .map(|lender| lender.share())
     })
     .unwrap_or_else(|late| panic!("{late}"));
     assert_eq!(share, 64);
+}
+
+/// A destination lent its queue is dropped with it: dropping the egress drops the queue, and with it the destination,
+/// though the destination holds what it was lent.
+#[test]
+fn a_destination_lent_its_queue_is_dropped_with_the_egress() {
+    let dest = Arc::new(KeepsLender::default());
+    let bank = MemoryBank::new(4 + 60);
+    let egress = Egress::start(
+        DestId::new(0),
+        "d",
+        Box::new(Shared(dest.clone())),
+        timeout(),
+        64,
+        bank.open(4),
+        MetricsHandle::new(Arc::new(Metrics::new()), "test"),
+    );
+    wait_until("the queue to lend itself", Duration::from_secs(5), || {
+        dest.0.lock().is_some()
+    });
+    drop(egress);
+    assert_eq!(
+        Arc::strong_count(&dest),
+        1,
+        "the destination was dropped with its queue"
+    );
+    assert!(dest.0.lock().as_ref().and_then(std::sync::Weak::upgrade).is_none());
 }
 
 /// Hands the egress thread a destination the test keeps a handle on.
@@ -1964,7 +1995,7 @@ impl Destination for Shared {
         self.0.poll_completions()
     }
 
-    fn lend(&self, lender: Arc<dyn smeltr::io::Lender>) {
+    fn lend(&self, lender: std::sync::Weak<dyn smeltr::io::Lender>) {
         self.0.lend(lender)
     }
 }

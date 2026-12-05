@@ -320,7 +320,8 @@ impl Lender for Senders {
 fn a_sender_past_the_start_waits_to_be_lent_its_memory() {
     let gate = Arc::new(AtomicBool::new(false));
     let pool = Pool::new((0..8).map(|_| Blocked(gate.clone())).collect(), 2);
-    pool.lend_senders(Arc::new(Senders(AtomicUsize::new(1))));
+    let senders: Arc<dyn smeltr::io::Lender> = Arc::new(Senders(AtomicUsize::new(1)));
+    pool.lend_senders(Arc::downgrade(&senders));
     for b in 0..3u64 {
         pool.submit(b, vec![()]);
     }

@@ -712,7 +712,7 @@ impl Destination for FileDestination {
         Some(self.open_bytes.load(Ordering::Relaxed))
     }
 
-    fn lend(&self, lender: Arc<dyn crate::io::Lender>) {
+    fn lend(&self, lender: std::sync::Weak<dyn crate::io::Lender>) {
         let _ = self.lender.set(lender);
     }
 
@@ -798,13 +798,14 @@ struct Shared {
 }
 
 /// A destination's egress queue, set once the queue lends itself (`Destination::lend`).
-type Lent = Arc<std::sync::OnceLock<Arc<dyn crate::io::Lender>>>;
+type Lent = Arc<std::sync::OnceLock<std::sync::Weak<dyn crate::io::Lender>>>;
 
 impl Shared {
     /// What the destination may hold now: its `buffer_bytes`, or its queue's share of memory where that is less, or
     /// more where its codecs need it (`CodecBytes::buffer`). A widening Parquet part raises it as its columns arrive.
     fn buffer(&self) -> usize {
-        let share = (self.lender.get()).map_or(self.config.buffer_bytes, |queue| queue.share());
+        let queue = self.lender.get().and_then(std::sync::Weak::upgrade);
+        let share = queue.map_or(self.config.buffer_bytes, |queue| queue.share());
         self.config
             .format
             .codec_bytes()
