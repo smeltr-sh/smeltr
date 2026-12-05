@@ -68,9 +68,9 @@
 
   <h2 id="troubleshooting">Troubleshooting</h2>
   <dl>
-    <dt><strong>The destination stalls, saying its credentials were refused</strong></dt>
+    <dt><strong>Records are refused with a 401 or 403, or the sign-in is refused</strong></dt>
     <dd>Check that the identity it signs in as has the role the rule needs.</dd>
-    <dt><strong>The destination stalls on a 404</strong></dt>
+    <dt><strong>Records are refused with a 404</strong></dt>
     <dd>Check the rule id, the stream, and that the endpoint is the rule's.</dd>
   </dl>
 

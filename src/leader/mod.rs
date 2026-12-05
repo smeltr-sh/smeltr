@@ -592,11 +592,25 @@ async fn to_run(
 /// A worker handing back what it captured. Gated by the same worker token the heartbeat is, and the body's
 /// `worker_id` has to be the one that token was issued to -- otherwise one credential could answer for every worker
 /// in a session and fill a sample with records nobody can attribute.
+///
+/// Read under a grant of the leader's capture memory ([`capture::Captures::read_report`]): a report that finds no
+/// room is answered busy, and the worker offers it again.
 async fn capture_report(
     State(state): State<AppState>,
     Extension(AuthenticatedWorker(worker_id)): Extension<AuthenticatedWorker>,
-    Json(report): Json<crate::heartbeat::CaptureReport>,
+    body: axum::body::Body,
 ) -> Result<axum::http::StatusCode, (axum::http::StatusCode, String)> {
+    let (report, _reading) = state.captures.read_report(body).await.map_err(|refused| {
+        use axum::http::StatusCode;
+        match refused {
+            capture::ReportRefused::Busy => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "the leader is reading other capture reports, so this one has to be sent again".to_string(),
+            ),
+            capture::ReportRefused::TooLarge(why) => (StatusCode::PAYLOAD_TOO_LARGE, why),
+            capture::ReportRefused::Unreadable(why) => (StatusCode::BAD_REQUEST, why),
+        }
+    })?;
     if report.worker_id != worker_id {
         return Err((
             axum::http::StatusCode::FORBIDDEN,
@@ -3634,10 +3648,7 @@ fn worker_router(state: AppState) -> Router<AppState> {
                 crate::heartbeat::HEARTBEAT_BODY_LIMIT,
             )),
         )
-        .route(
-            "/api/worker/capture-report",
-            post(capture_report).layer(axum::extract::DefaultBodyLimit::max(capture::REPORT_BODY_LIMIT)),
-        )
+        .route("/api/worker/capture-report", post(capture_report))
         .route("/api/worker/repo/*path", get(git_http).post(git_http))
         .route("/api/worker/lookup-store/:oid", get(lookup_file))
         .route("/api/worker/ledger", get(ledger))

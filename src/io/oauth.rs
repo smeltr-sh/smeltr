@@ -223,9 +223,7 @@ impl SignIn {
                     ),
                     _ => why,
                 };
-                return Err(IoError::transient(format!(
-                    "{url} refused the sign-in ({status}): {why}"
-                )));
+                return Err(super::client_credentials::sign_in_refused(&url, status, &why));
             }
             self.token = Some(Token {
                 granted: super::client_credentials::granted(&url, &answer)?,

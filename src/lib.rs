@@ -20,6 +20,8 @@ pub mod format;
 #[cfg(test)]
 mod fuzz;
 pub mod heartbeat;
+#[cfg(test)]
+mod iceberg_read_back;
 pub mod io;
 pub mod leader;
 pub mod logs;
