@@ -1102,8 +1102,7 @@ impl Supervisor {
     /// [`Supervisor::answered`] keeps an answer that crossed the confirmation from doing the same.
     fn hand_back_captures(&self) {
         // Only the reports go to the outbox, which holds at most `CAPTURES_WAITING` of them, uncharged.
-        let reports = self.captures.reports(&self.worker_id);
-        self.owe_captures(reports.into_iter().map(|r| r.report).collect());
+        self.owe_captures(self.captures.reports(&self.worker_id));
     }
 
     /// Leave capture reports for the upload thread (`Outbox::owe`).
@@ -4833,7 +4832,7 @@ mod tests {
             let at = captures.at_destinations().remove(0);
             captures.offer_sent(&at, row());
             let report = captures.reports("w1").into_iter().next();
-            report.map_or(0, |r| r.report.batches.iter().map(|b| b.rows.len()).sum::<usize>())
+            report.map_or(0, |r| r.batches.iter().map(|b| b.rows.len()).sum::<usize>())
         };
         assert_eq!(
             held(2 * memory::BASELINE_BYTES),

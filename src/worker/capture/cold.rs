@@ -532,7 +532,7 @@ mod tests {
 
         let reports = captures.reports("w1");
         assert_eq!(reports.len(), 1);
-        match &reports[0].report.finished {
+        match &reports[0].finished {
             Some(CaptureEnd::Failed(reason)) => {
                 assert!(
                     reason.contains("orders") && reason.contains("client authentication"),
@@ -553,8 +553,8 @@ mod tests {
 
         let reports = captures.reports("w1");
         assert_eq!(reports.len(), 1);
-        assert!(reports[0].report.batches.is_empty());
-        assert_eq!(reports[0].report.finished, Some(CaptureEnd::Deadline));
+        assert!(reports[0].batches.is_empty());
+        assert_eq!(reports[0].finished, Some(CaptureEnd::Deadline));
     }
 
     /// The source-open failure `run_cold_capture` meets when the source itself refuses to build, carried as
@@ -574,7 +574,7 @@ mod tests {
 
         let reports = captures.reports("w1");
         assert_eq!(reports.len(), 1);
-        match &reports[0].report.finished {
+        match &reports[0].finished {
             Some(CaptureEnd::Failed(reason)) => assert!(reason.contains("topic"), "{reason}"),
             other => panic!("expected Failed to name the reason, got {other:?}"),
         }
@@ -598,13 +598,9 @@ mod tests {
 
         let reports = captures.reports("w1");
         assert_eq!(reports.len(), 1);
-        assert_eq!(
-            reports[0].report.finished,
-            Some(CaptureEnd::Matches),
-            "one wanted, one caught"
-        );
+        assert_eq!(reports[0].finished, Some(CaptureEnd::Matches), "one wanted, one caught");
         let parsed: serde_json::Value =
-            serde_json::from_str(column(&reports[0].report.batches, "_raw")[0].as_str().unwrap()).unwrap();
+            serde_json::from_str(column(&reports[0].batches, "_raw")[0].as_str().unwrap()).unwrap();
         assert_eq!(parsed["metric"], "smeltr_rows_in_total");
         assert_eq!(parsed["value"], 5);
 
@@ -619,16 +615,12 @@ mod tests {
         let reports = captures.reports("w1");
         let report = reports
             .iter()
-            .find(|r| r.report.session == "s2")
+            .find(|r| r.session == "s2")
             .expect("the second capture answered");
-        assert_eq!(
-            report.report.finished,
-            Some(CaptureEnd::Matches),
-            "one wanted, one caught"
-        );
-        assert_eq!(rows(&report.report.batches), 1);
+        assert_eq!(report.finished, Some(CaptureEnd::Matches), "one wanted, one caught");
+        assert_eq!(rows(&report.batches), 1);
         let parsed: serde_json::Value =
-            serde_json::from_str(column(&report.report.batches, "_raw")[0].as_str().unwrap()).unwrap();
+            serde_json::from_str(column(&report.batches, "_raw")[0].as_str().unwrap()).unwrap();
         assert_eq!(parsed["metric"], "smeltr_rows_in_total");
         assert_eq!(
             parsed["value"], 5,
@@ -658,7 +650,7 @@ mod tests {
 
         let deadline = Instant::now() + Duration::from_secs(10);
         let report = loop {
-            if let Some(report) = captures.reports("w1").into_iter().find(|r| r.report.finished.is_some()) {
+            if let Some(report) = captures.reports("w1").into_iter().find(|r| r.finished.is_some()) {
                 break report;
             }
             assert!(Instant::now() < deadline, "nothing arrived");
@@ -669,8 +661,8 @@ mod tests {
             std::thread::sleep(Duration::from_millis(100));
         };
         driver.join().unwrap();
-        assert_eq!(report.report.finished, Some(CaptureEnd::Matches));
-        assert_eq!(column(&report.report.batches, "_raw")[0], "not syslog at all");
+        assert_eq!(report.finished, Some(CaptureEnd::Matches));
+        assert_eq!(column(&report.batches, "_raw")[0], "not syslog at all");
     }
 
     /// A cold capture never joins the group the configuration names: doing so would rebalance production the moment
@@ -865,7 +857,7 @@ mod tests {
             "the old driver's failure ended the later admission"
         );
         assert!(
-            captures.reports("w1").iter().all(|r| rows(&r.report.batches) == 0),
+            captures.reports("w1").iter().all(|r| rows(&r.batches) == 0),
             "the old driver's records reached the later admission"
         );
     }

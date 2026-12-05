@@ -836,7 +836,7 @@ fn run_describes_the_query_and_reads_before_any_field_is_declared() {
             &Arc::new(smeltr::metrics::Metrics::new()),
             &secrets,
         );
-        captures.reports("w1").pop().expect("a report").report
+        captures.reports("w1").pop().expect("a report")
     };
     let whole = format!("SELECT id, name, doc FROM {table}");
     let run = |mode, fields, batch| run_query(&whole, mode, fields, batch);

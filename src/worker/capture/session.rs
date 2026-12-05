@@ -117,7 +117,7 @@ struct Session {
     /// its own consumer is still polling -- and the same record must appear in the sample once.
     seen: Option<HashSet<String>>,
     end: Option<CaptureEnd>,
-    /// Whether its final report has been made and not given back ([`Captures::give_back`]).
+    /// Whether its final report is out: made, and not since found unsent ([`Captures::unsent`]).
     final_out: bool,
     /// What Run found out about an SQL source's query, and whether a report has carried it since it changed.
     sql: Option<crate::heartbeat::SqlRun>,
@@ -304,11 +304,11 @@ impl Session {
     }
 
     /// Its next report: the rows no report has carried yet, with what Run and the newest Avro writer's schema told it,
-    /// and why it stopped once it has. The rows move into the report, with their share of its memory. Nothing is
+    /// and why it stopped once it has. The rows move into the report, and their share of its memory goes back. Nothing is
     /// reported while it awaits rows a block holds and is still filling, after its final report is out, or while it is
     /// filling with nothing new since its last report; its first report goes as soon as nothing is awaited, rows or
     /// none.
-    fn report(&mut self, session: &str, worker_id: &str) -> Option<Report> {
+    fn report(&mut self, session: &str, worker_id: &str) -> Option<CaptureReport> {
         let finished = (!self.open()).then(|| self.end.clone().unwrap_or(CaptureEnd::Deadline));
         if self.final_out || (finished.is_none() && self.awaiting_held) {
             return None;
@@ -319,35 +319,20 @@ impl Session {
         }
         let batches = std::mem::take(&mut self.batches);
         let rows: usize = batches.iter().flat_map(|b| &b.rows).map(CapturedRow::size).sum();
-        let memory = self.memory.split(rows.min(self.memory.bytes()));
+        drop(self.memory.split(rows.min(self.memory.bytes())));
         self.reported_once = true;
         self.sql_reported = true;
         self.avro_reported = true;
         self.final_out = finished.is_some();
-        Some(Report {
-            report: CaptureReport {
-                session: session.to_string(),
-                worker_id: worker_id.to_string(),
-                batches,
-                seq: None,
-                finished,
-                sql: self.sql.clone(),
-                avro: self.avro.clone(),
-            },
-            memory,
+        Some(CaptureReport {
+            session: session.to_string(),
+            worker_id: worker_id.to_string(),
+            batches,
+            seq: None,
+            finished,
+            sql: self.sql.clone(),
+            avro: self.avro.clone(),
         })
-    }
-
-    /// Takes back `report`, its last report, which did not go: its rows go first in the next report, which says its
-    /// reason, query and Avro fields again.
-    fn give_back(&mut self, report: Report) {
-        let Report { report, memory } = report;
-        let mut batches = report.batches;
-        crate::heartbeat::append(&mut batches, std::mem::take(&mut self.batches));
-        self.batches = batches;
-        self.memory.join(memory);
-        self.final_out = false;
-        self.reported_once = false;
     }
 
     /// Takes `writer` as the newest Avro writer's schema the session was offered records of.
@@ -369,13 +354,6 @@ impl Session {
 pub struct Admitted {
     pub(crate) invitation: CaptureInvitation,
     pub(crate) admission: u64,
-}
-
-/// A session's report, with the grant its line is charged to while it is sent.
-#[derive(Debug)]
-pub struct Report {
-    pub report: CaptureReport,
-    pub(crate) memory: MemoryGrant,
 }
 
 /// How long a worker keeps offering a finished capture to the leader before dropping it. Several heartbeats: a
@@ -928,7 +906,7 @@ impl Captures {
     /// has. A session whose final report is out stays until [`Captures::sent`] says it is delivered: to the
     /// supervisor from a runtime, or to the leader from a capture the supervisor runs itself. A session still held
     /// [`REPORT_GRACE`] past its deadline is dropped.
-    pub fn reports(&self, worker_id: &str) -> Vec<Report> {
+    pub fn reports(&self, worker_id: &str) -> Vec<CaptureReport> {
         let mut sessions = self.sessions.lock();
         sessions.retain(|_, s| s.started.elapsed() < Duration::from_secs(s.invitation.deadline_secs) + REPORT_GRACE);
         self.recount(&sessions);
@@ -938,10 +916,10 @@ impl Captures {
             .collect()
     }
 
-    /// Takes back `report`, which did not go, so its session's next report carries its rows.
-    pub(crate) fn give_back(&self, report: Report) {
-        if let Some(s) = self.sessions.lock().get_mut(&report.report.session) {
-            s.give_back(report);
+    /// The final report of `session` was not sent, so its next report says again why it stopped.
+    pub(crate) fn unsent(&self, session: &str) {
+        if let Some(s) = self.sessions.lock().get_mut(session) {
+            s.final_out = false;
         }
     }
 
@@ -1080,8 +1058,8 @@ pub(crate) mod tests {
 
         let reports = captures.reports("w1");
         assert_eq!(reports.len(), 1);
-        assert_eq!(rows(&reports[0].report.batches), 2, "the third was past the bound");
-        assert_eq!(reports[0].report.finished, Some(CaptureEnd::Matches));
+        assert_eq!(rows(&reports[0].batches), 2, "the third was past the bound");
+        assert_eq!(reports[0].finished, Some(CaptureEnd::Matches));
     }
 
     /// What `raws` cost a capture with no bound but its count: its batch's names once, and each row.
@@ -1091,7 +1069,7 @@ pub(crate) mod tests {
         let mut recs = records(0, raws);
         recs.iter_mut().for_each(|r| r.headers = headers.clone());
         offer(&captures, &s0, &recs, raws);
-        captures.reports("w1").remove(0).report.batches.remove(0)
+        captures.reports("w1").remove(0).batches.remove(0)
     }
 
     /// Bytes bound the buffer whatever the records weigh: a hundred small records and one huge one are the same
@@ -1107,12 +1085,8 @@ pub(crate) mod tests {
         offer(&captures, &s1, &recs, &["12345", "67890"]);
 
         let reports = captures.reports("w1");
-        assert_eq!(
-            rows(&reports[0].report.batches),
-            1,
-            "the second would have passed the ceiling"
-        );
-        assert_eq!(reports[0].report.finished, Some(CaptureEnd::Bytes));
+        assert_eq!(rows(&reports[0].batches), 1, "the second would have passed the ceiling");
+        assert_eq!(reports[0].finished, Some(CaptureEnd::Bytes));
     }
 
     /// Captures not yet charged to a bank hold no row: a session admitted before the charge ends as if it had reached
@@ -1123,8 +1097,8 @@ pub(crate) mod tests {
         let s1 = captures.admit(&[invitation("s1", 1000, 1_000_000, 60)]).remove(0);
         offer(&captures, &s1, &records(0, &["12345"]), &["12345"]);
         let report = captures.reports("w1").remove(0);
-        assert_eq!(rows(&report.report.batches), 0, "no room, no row");
-        assert_eq!(report.report.finished, Some(CaptureEnd::Bytes));
+        assert_eq!(rows(&report.batches), 0, "no room, no row");
+        assert_eq!(report.finished, Some(CaptureEnd::Bytes));
     }
 
     /// A capture holds what the worker's memory lends it. A row past what the memory has room for ends it as its byte
@@ -1140,17 +1114,16 @@ pub(crate) mod tests {
         assert_eq!(bank.lent(), one.size(), "the session holds what it took");
 
         let reports = captures.reports("w1");
-        assert_eq!(rows(&reports[0].report.batches), 1, "the second had no room");
-        assert_eq!(reports[0].report.finished, Some(CaptureEnd::Bytes));
+        assert_eq!(rows(&reports[0].batches), 1, "the second had no room");
+        assert_eq!(reports[0].finished, Some(CaptureEnd::Bytes));
         drop(reports);
         captures.sent("s1");
         assert_eq!(bank.lent(), 0, "a session gone and its report sent hold nothing");
     }
 
-    /// A report takes its rows' share of the session's memory with it, and gives it back once it is gone; the
-    /// session keeps what its column list weighs.
+    /// A report gives back its rows' share of the session's memory; the session keeps what its column list weighs.
     #[test]
-    fn a_report_takes_its_rows_memory_with_it() {
+    fn a_report_gives_back_its_rows_memory() {
         let one = captured(&["12345"], Some(Vec::new()));
         let bank = MemoryBank::new(1 << 20);
         let captures = Arc::new(with_room());
@@ -1159,10 +1132,7 @@ pub(crate) mod tests {
         offer(&captures, &s1, &records(0, &["12345"]), &["12345"]);
         assert_eq!(bank.lent(), one.size(), "the row and its column list, once");
 
-        let report = captures.reports("w1").remove(0);
-        assert_eq!(report.memory.bytes(), one.rows[0].size());
-        assert_eq!(bank.lent(), one.size(), "the report holds the row's share");
-        drop(report);
+        captures.reports("w1");
         assert_eq!(
             bank.lent(),
             one.size() - one.rows[0].size(),
@@ -1185,7 +1155,7 @@ pub(crate) mod tests {
         offer(&captures, &s1, &records(0, &["12345", "67890"]), &["12345", "67890"]);
 
         let reports = captures.reports("w1");
-        assert_eq!(rows(&reports[0].report.batches), 2, "both fit its reserve");
+        assert_eq!(rows(&reports[0].batches), 2, "both fit its reserve");
     }
 
     /// A batch's names travel with it, so they weigh against the ceiling as its values do.
@@ -1197,8 +1167,8 @@ pub(crate) mod tests {
         offer(&captures, &s1, &records(0, &["12345"]), &["12345"]);
 
         let reports = captures.reports("w1");
-        assert!(reports[0].report.batches.is_empty(), "{:?}", reports[0].report.batches);
-        assert_eq!(reports[0].report.finished, Some(CaptureEnd::Bytes));
+        assert!(reports[0].batches.is_empty(), "{:?}", reports[0].batches);
+        assert_eq!(reports[0].finished, Some(CaptureEnd::Bytes));
     }
 
     /// A record's headers travel with it, so they weigh against the ceiling as its text does.
@@ -1214,8 +1184,8 @@ pub(crate) mod tests {
         offer(&captures, &s1, &recs, &["1"]);
 
         let reports = captures.reports("w1");
-        assert!(reports[0].report.batches.is_empty(), "{:?}", reports[0].report.batches);
-        assert_eq!(reports[0].report.finished, Some(CaptureEnd::Bytes));
+        assert!(reports[0].batches.is_empty(), "{:?}", reports[0].batches);
+        assert_eq!(reports[0].finished, Some(CaptureEnd::Bytes));
     }
 
     /// An invitation repeats on every heartbeat until the leader has the report, so admitting one twice must not
@@ -1308,8 +1278,8 @@ pub(crate) mod tests {
 
         let progress = captures.reports("w1");
         assert_eq!(progress.len(), 1);
-        assert_eq!(rows(&progress[0].report.batches), 1);
-        assert_eq!(progress[0].report.finished, None);
+        assert_eq!(rows(&progress[0].batches), 1);
+        assert_eq!(progress[0].finished, None);
         assert!(captures.open(&s1), "a progress report does not close the session");
     }
 
@@ -1325,28 +1295,11 @@ pub(crate) mod tests {
 
         offer(&captures, &s1, &records(1, &["two", "three"]), &["two", "three"]);
         let second = captures.reports("w1").remove(0);
-        assert_eq!(second.report.batches.len(), 1);
-        assert_eq!(second.report.batches[0].columns, first.report.batches[0].columns);
+        assert_eq!(second.batches.len(), 1);
+        assert_eq!(second.batches[0].columns, first.batches[0].columns);
         assert_eq!(
-            column(&second.report.batches, "_raw"),
+            column(&second.batches, "_raw"),
             [serde_json::json!("two"), serde_json::json!("three")]
-        );
-    }
-
-    /// A report given back, one that did not go, leaves its rows to the next, ahead of what arrived since.
-    #[test]
-    fn a_report_given_back_leaves_its_rows_to_the_next() {
-        let captures = Arc::new(with_room());
-        let s1 = captures.admit(&[invitation("s1", 10, 1_000_000, 60)]).remove(0);
-        offer(&captures, &s1, &records(0, &["one"]), &["one"]);
-        let first = captures.reports("w1").remove(0);
-        offer(&captures, &s1, &records(1, &["two"]), &["two"]);
-        captures.give_back(first);
-
-        let next = captures.reports("w1").remove(0);
-        assert_eq!(
-            column(&next.report.batches, "_raw"),
-            [serde_json::json!("one"), serde_json::json!("two")]
         );
     }
 
@@ -1360,11 +1313,11 @@ pub(crate) mod tests {
         offer(&captures, &s1, &records(1, &["two"]), &["two"]);
 
         let report = captures.reports("w1").remove(0);
-        assert_eq!(report.report.finished, Some(CaptureEnd::Matches));
-        assert_eq!(column(&report.report.batches, "_raw"), [serde_json::json!("two")]);
+        assert_eq!(report.finished, Some(CaptureEnd::Matches));
+        assert_eq!(column(&report.batches, "_raw"), [serde_json::json!("two")]);
     }
 
-    /// A finished session reports once: its final report is out until it is given back or the leader has it.
+    /// A finished session reports once: its final report is out until it is found unsent or the leader has it.
     #[test]
     fn a_finished_session_reports_once() {
         let captures = Arc::new(with_room());
@@ -1376,8 +1329,8 @@ pub(crate) mod tests {
         assert!(captures.reports("w1").is_empty(), "its final report is out");
     }
 
-    /// A final report that does not reach the leader is offered again. Removing the session as the report was built
-    /// would lose the records to a dropped connection, and let the leader's next invitation start the capture over.
+    /// A final report that does not go is offered again, with why the session stopped. Removing the session as the
+    /// report was built would let the leader's next invitation start the capture over.
     #[test]
     fn a_finished_capture_is_offered_until_the_leader_has_it() {
         let captures = Arc::new(with_room());
@@ -1385,11 +1338,11 @@ pub(crate) mod tests {
         offer(&captures, &s1, &records(0, &["one"]), &["one"]);
 
         let first = captures.reports("w1").remove(0);
-        assert_eq!(rows(&first.report.batches), 1);
-        captures.give_back(first);
+        assert_eq!(rows(&first.batches), 1);
+        captures.unsent("s1");
         let again = captures.reports("w1");
         assert_eq!(again.len(), 1, "the send failed, so it is still owed");
-        assert_eq!(rows(&again[0].report.batches), 1, "with the records it caught");
+        assert_eq!(again[0].finished, Some(CaptureEnd::Matches));
 
         captures.sent("s1");
         assert!(captures.reports("w1").is_empty(), "the leader has it");
@@ -1463,11 +1416,11 @@ pub(crate) mod tests {
         assert!(captures.watching("payments"));
         let reports = captures.reports("w1");
         assert!(
-            reports.iter().all(|r| r.report.session != "s1"),
+            reports.iter().all(|r| r.session != "s1"),
             "a session let go still reports"
         );
         assert!(
-            reports.iter().any(|r| r.report.session == "s3"),
+            reports.iter().any(|r| r.session == "s3"),
             "a finished session lost its report"
         );
     }
@@ -1493,7 +1446,7 @@ pub(crate) mod tests {
         assert_eq!(shown, HashSet::from([at.admission]));
         captures.offer_sent(&at, ordinary());
         let report = captures.reports("w1").remove(0);
-        let values: Vec<&serde_json::Value> = report.report.batches.iter().map(|b| &b.rows[0].values[0]).collect();
+        let values: Vec<&serde_json::Value> = report.batches.iter().map(|b| &b.rows[0].values[0]).collect();
         assert_eq!(
             values,
             [&serde_json::json!("refused"), &serde_json::json!(9)],
@@ -1514,7 +1467,7 @@ pub(crate) mod tests {
         drop(holding);
         let report = captures.reports("w1");
         assert_eq!(report.len(), 1, "the rows went, so it reports what it has");
-        assert_eq!(rows(&report[0].report.batches), 0);
+        assert_eq!(rows(&report[0].batches), 0);
         assert!(captures.reports("w1").is_empty(), "one report, not one a beat");
     }
 
@@ -1553,8 +1506,8 @@ pub(crate) mod tests {
             .collect();
         captures.offer_sent(&at, rows);
         let done = captures.reports("w1");
-        assert_eq!(done[0].report.finished, Some(CaptureEnd::Matches));
-        assert_eq!(column(&done[0].report.batches, "n"), [0, 1]);
+        assert_eq!(done[0].finished, Some(CaptureEnd::Matches));
+        assert_eq!(column(&done[0].batches, "n"), [0, 1]);
         assert!(
             captures.at_destinations().is_empty(),
             "a finished capture copies nothing more"
@@ -1569,7 +1522,7 @@ pub(crate) mod tests {
         let at = captures.at_destinations().remove(0);
         captures.fail_at(&at, "no field `b`".to_string());
         assert_eq!(
-            captures.reports("w1")[0].report.finished,
+            captures.reports("w1")[0].finished,
             Some(CaptureEnd::Failed("no field `b`".to_string()))
         );
     }
@@ -1587,7 +1540,7 @@ pub(crate) mod tests {
         );
         let done = captures.reports("w1");
         assert!(
-            matches!(&done[0].report.finished, Some(CaptureEnd::Failed(why)) if why.contains("\"es\"")),
+            matches!(&done[0].finished, Some(CaptureEnd::Failed(why)) if why.contains("\"es\"")),
             "{done:?}"
         );
     }
@@ -1604,8 +1557,8 @@ pub(crate) mod tests {
         captures.stop_sending_to("es");
         assert!(!captures.sends_to("es"));
         let done = captures.reports("w1");
-        assert!(matches!(&done[0].report.finished, Some(CaptureEnd::Failed(_))));
-        assert_eq!(rows(&done[0].report.batches), 1, "what it caught stays");
+        assert!(matches!(&done[0].finished, Some(CaptureEnd::Failed(_))));
+        assert_eq!(rows(&done[0].batches), 1, "what it caught stays");
     }
 
     /// An invitation naming neither a source nor a destination is answered as such, not left to its deadline.
@@ -1617,7 +1570,7 @@ pub(crate) mod tests {
             ..invitation("s1", 10, 1_000_000, 60)
         }]);
         assert!(matches!(
-            captures.reports("w1")[0].report.finished,
+            captures.reports("w1")[0].finished,
             Some(CaptureEnd::Failed(_))
         ));
     }

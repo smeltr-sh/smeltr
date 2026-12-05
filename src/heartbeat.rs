@@ -1210,17 +1210,6 @@ pub struct CaptureReport {
     pub avro: Vec<AvroField>,
 }
 
-/// Adds each batch of `more` to the batch of `held` that has its columns, or to the end of `held` when none does: a
-/// worker keeps one batch per distinct column list.
-pub(crate) fn append(held: &mut Vec<CaptureBatch>, more: Vec<CaptureBatch>) {
-    for batch in more {
-        match held.iter_mut().find(|h| h.columns == batch.columns) {
-            Some(h) => h.rows.extend(batch.rows),
-            None => held.push(batch),
-        }
-    }
-}
-
 /// One field an Avro writer's schema declares: a leaf, a nested record's named with dots.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

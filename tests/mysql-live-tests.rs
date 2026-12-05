@@ -929,7 +929,7 @@ fn run_describes_the_query_and_reads_before_any_field_is_declared() {
                 &Arc::new(smeltr::metrics::Metrics::new()),
                 &secrets,
             );
-            captures.reports("w1").pop().expect("a report").report
+            captures.reports("w1").pop().expect("a report")
         };
 
         let report = run(serde_json::json!({"type": "everyPoll"}), serde_json::json!([]));

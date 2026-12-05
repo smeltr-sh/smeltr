@@ -369,64 +369,22 @@ fn send<T: Frame>(out: &mut impl Write, frame: &T) -> std::io::Result<()> {
 }
 
 /// Sends each capture's next report ([`Captures::reports`](super::capture::session::Captures::reports)). A final
-/// report that goes lets its session go; a report that does not is given back, so its session's next report carries its
-/// rows. At shutdown there is no next tick, and a report that did not go is lost.
+/// report the pipe takes lets its session go, and one it refuses is offered again on the next tick. A progress report
+/// the pipe refuses is lost with its rows. At shutdown there is no next tick, so a report the pipe refused is lost.
 fn send_captures(
     out: &mut impl Write,
     incarnation: u64,
     captures: &super::capture::session::Captures,
     worker_id: &str,
 ) {
-    for mut report in captures.reports(worker_id) {
-        if !send_captured(out, incarnation, &mut report) {
-            captures.give_back(report);
-        } else if report.report.finished.is_some() {
-            captures.sent(&report.report.session);
+    for report in captures.reports(worker_id) {
+        let (session, last) = (report.session.clone(), report.finished.is_some());
+        let report = Box::new(report);
+        match (send(out, &FromRuntime::Captured { incarnation, report }).is_ok(), last) {
+            (true, true) => captures.sent(&session),
+            (false, true) => captures.unsent(&session),
+            _ => {}
         }
-    }
-}
-
-/// Sends a capture's report. Its line is charged to the report's memory before it is written, and given back after,
-/// written or not. `false` when that memory has no room for the line or the pipe refused it.
-fn send_captured(out: &mut impl Write, incarnation: u64, report: &mut super::capture::session::Report) -> bool {
-    let frame = CapturedFrame {
-        incarnation,
-        report: &report.report,
-    };
-    let mut line = Counted(0);
-    if serde_json::to_writer(&mut line, &frame).is_err() || !report.memory.try_add(line.0).unwrap_or(false) {
-        return false;
-    }
-    let sent = send(out, &frame).is_ok();
-    drop(report.memory.split(line.0));
-    sent
-}
-
-/// [`FromRuntime::Captured`] written from a borrowed report, so one the pipe did not take is still here to give back.
-#[derive(Serialize)]
-#[serde(tag = "kind", rename = "captured")]
-struct CapturedFrame<'a> {
-    incarnation: u64,
-    report: &'a CaptureReport,
-}
-
-impl Frame for CapturedFrame<'_> {
-    fn limit(&self) -> usize {
-        MAX_CAPTURE_FRAME
-    }
-}
-
-/// Counts the bytes written to it, and keeps none.
-struct Counted(usize);
-
-impl Write for Counted {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0 += bytes.len();
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
     }
 }
 
@@ -1597,47 +1555,6 @@ mod tests {
         std::fs::write(&named, b"x").unwrap();
         assert_eq!(without_deleted_suffix(named.clone()), named);
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A report's line is charged to its memory before it is written: with no room for it nothing is written, and
-    /// once it is written the memory is given back, and the line reads back as the report it came from.
-    #[test]
-    fn a_reports_line_is_charged_before_it_is_written() {
-        let report = || crate::heartbeat::CaptureReport {
-            session: "s".to_string(),
-            worker_id: "w".to_string(),
-            finished: Some(crate::heartbeat::CaptureEnd::Matches),
-            ..Default::default()
-        };
-        let frame = FromRuntime::Captured {
-            incarnation: 1,
-            report: Box::new(report()),
-        };
-        let line = serde_json::to_string(&frame).unwrap().len();
-        let account = crate::memory_bank::MemoryBank::new(line).open(0);
-        let other = account.try_take(1).unwrap().expect("room");
-        let mut written = Vec::new();
-        let mut short = super::super::capture::session::Report {
-            report: report(),
-            memory: account.grant(),
-        };
-        assert!(!send_captured(&mut written, 1, &mut short), "no room for its line");
-        assert!(written.is_empty());
-
-        drop(other);
-        let mut fits = super::super::capture::session::Report {
-            report: report(),
-            memory: account.grant(),
-        };
-        assert!(send_captured(&mut written, 1, &mut fits));
-        assert_eq!(written.len(), line + 1, "the line and its newline");
-        assert_eq!(account.held(), 0, "written, its memory is given back");
-        let read: FromRuntime = serde_json::from_slice(&written).unwrap();
-        assert!(
-            matches!(read, FromRuntime::Captured { incarnation: 1, report }
-                if serde_json::to_value(&*report).unwrap() == serde_json::to_value(&fits.report).unwrap()),
-            "the line reads as the report it was written from"
-        );
     }
 
     /// The leader may invite a capture of its whole ceiling, and what it invited has to fit the pipe home.
