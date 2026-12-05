@@ -15,7 +15,7 @@ use smeltr::config_file::{
     sample_path, slugify, test_path,
 };
 use smeltr::leader::envelope::{Envelope, Refusal};
-use smeltr::leader::{blocking, blocking_answer};
+use smeltr::leader::{blocking, blocking_answer, streamed};
 use smeltr::startup_config::leader_data_dir;
 
 use crate::config_api::{ConfigQuery, Reading, merged_file};
@@ -61,38 +61,6 @@ pub async fn export_pipeline(AxPath((area, id)): AxPath<(String, String)>, Query
         (header::CONTENT_DISPOSITION, disposition),
     ];
     (headers, streamed(move |out| zipped(&files, out))).into_response()
-}
-
-/// A response body that `write` fills on a blocking thread as the body is sent, so it is never held whole.
-pub(crate) fn streamed(
-    write: impl FnOnce(std::io::BufWriter<Sending>) -> std::io::Result<()> + Send + 'static,
-) -> axum::body::Body {
-    let (tx, rx) = tokio::sync::mpsc::channel(4);
-    tokio::task::spawn_blocking(move || {
-        // Once the headers are sent, a failure can only end the body early.
-        if let Err(e) = write(std::io::BufWriter::with_capacity(64 * 1024, Sending(tx.clone()))) {
-            let _ = tx.blocking_send(Err(e));
-        }
-    });
-    // A fused stream: it answers 'ended' again when asked after its end, because the compression layer asks once more.
-    let body = futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|chunk| (chunk, rx)) });
-    axum::body::Body::from_stream(futures_util::StreamExt::fuse(body))
-}
-
-/// A writer that hands what it is given to the response body, waiting while the body is behind.
-pub(crate) struct Sending(tokio::sync::mpsc::Sender<std::io::Result<bytes::Bytes>>);
-
-impl Write for Sending {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0
-            .blocking_send(Ok(bytes::Bytes::copy_from_slice(buf)))
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "the download was cancelled"))?;
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
 }
 
 /// What pipeline `id`'s export from `area` holds, by kind and id, for a person to see before downloading it.

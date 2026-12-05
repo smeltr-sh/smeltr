@@ -75,6 +75,7 @@ pub mod warnings;
 
 use crate::core::time::millis;
 use crate::sync::Mutex;
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -621,6 +622,39 @@ where
         .unwrap_or_else(|e| Err(E::from(Panicked(format!("internal error: {e}")))))
 }
 
+/// A response body that `write` fills on a blocking thread as the body is sent, so it is never held whole: `write`
+/// waits while the reader is behind. An error from `write` breaks the body off rather than ending it.
+pub fn streamed(
+    write: impl FnOnce(&mut std::io::BufWriter<Sending>) -> std::io::Result<()> + Send + 'static,
+) -> axum::body::Body {
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    tokio::task::spawn_blocking(move || {
+        let mut out = std::io::BufWriter::with_capacity(64 * 1024, Sending(tx.clone()));
+        if let Err(e) = write(&mut out).and_then(|()| out.flush()) {
+            let _ = tx.blocking_send(Err(e));
+        }
+    });
+    // A fused stream: it answers 'ended' again when asked after its end, because the compression layer asks once more.
+    let body = futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|chunk| (chunk, rx)) });
+    axum::body::Body::from_stream(futures_util::StreamExt::fuse(body))
+}
+
+/// A writer that hands what it is given to a [`streamed`] body, waiting while the body is behind.
+pub struct Sending(tokio::sync::mpsc::Sender<std::io::Result<bytes::Bytes>>);
+
+impl std::io::Write for Sending {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .blocking_send(Ok(bytes::Bytes::copy_from_slice(buf)))
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "the reader went away"))?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// [`blocking`] for work that answers for itself.
 pub async fn blocking_answer<T: Default + Send + 'static>(
     f: impl FnOnce() -> Envelope<T> + Send + 'static,
@@ -707,74 +741,27 @@ async fn ledger(
         Err(e) => return (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response(),
     };
 
-    // Two pages in flight at most: a slow reader holds back the store reads rather than the leader's memory.
-    let (pages, rx) = tokio::sync::mpsc::channel(2);
     let store = state.store.clone();
-    tokio::task::spawn_blocking(move || {
+    let body = streamed(move |out| {
         let mut after: Option<String> = None;
         loop {
-            let page = match store.ledger_page(&group, &key, after.as_deref(), LEDGER_PAGE) {
-                Ok(page) => page,
-                Err(e) => {
-                    if let Some(error) = relog(&LEDGER_UNREADABLE, e.to_string()) {
-                        tracing::warn!(name: "ledger_unreadable", target: "store", %group, source = %key.source, place = %key.place, error, "what a source has already read could not be listed in full, so the worker may read some of it again");
-                    }
-                    let _ = pages.blocking_send(Err(std::io::Error::other(e.to_string())));
-                    return;
+            let page = store.ledger_page(&group, &key, after.as_deref(), LEDGER_PAGE).map_err(|e| {
+                if let Some(error) = relog(&LEDGER_UNREADABLE, e.to_string()) {
+                    tracing::warn!(name: "ledger_unreadable", target: "store", %group, source = %key.source, place = %key.place, error, "what a source has already read could not be listed in full, so the worker may read some of it again");
                 }
-            };
-            let mut body = Vec::new();
+                std::io::Error::other(e.to_string())
+            })?;
             for entry in &page {
-                // A struct of two strings always serializes.
-                serde_json::to_writer(&mut body, entry).expect("a ledger entry serializes");
-                body.push(b'\n');
+                serde_json::to_writer(&mut *out, entry)?;
+                out.write_all(b"\n")?;
             }
-            // A send that fails is a reader that went away.
-            if (!body.is_empty() && pages.blocking_send(Ok(body)).is_err()) || page.len() < LEDGER_PAGE {
-                return;
+            if page.len() < LEDGER_PAGE {
+                return Ok(());
             }
             after = page.last().map(|entry| entry.item.clone());
         }
     });
-    let body = axum::body::Body::from_stream(tokio_util::io::ReaderStream::new(Pages {
-        rx,
-        chunk: Vec::new(),
-        at: 0,
-    }));
     ([(header::CONTENT_TYPE, "application/x-ndjson")], body).into_response()
-}
-
-/// A ledger's pages as one byte stream, for a response body. An error from the pages is an error from the read, which
-/// breaks the body off rather than ending it.
-struct Pages {
-    rx: tokio::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
-    chunk: Vec<u8>,
-    at: usize,
-}
-
-impl tokio::io::AsyncRead for Pages {
-    fn poll_read(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        loop {
-            if self.at < self.chunk.len() {
-                let n = buf.remaining().min(self.chunk.len() - self.at);
-                buf.put_slice(&self.chunk[self.at..self.at + n]);
-                self.at += n;
-                return std::task::Poll::Ready(Ok(()));
-            }
-            match std::task::ready!(self.rx.poll_recv(cx)) {
-                Some(Ok(chunk)) => {
-                    self.chunk = chunk;
-                    self.at = 0;
-                }
-                Some(Err(e)) => return std::task::Poll::Ready(Err(e)),
-                None => return std::task::Poll::Ready(Ok(())),
-            }
-        }
-    }
 }
 
 /// Every `(group, commit)` a live worker reports running. Without the roster no worker counts as revoked, so a
@@ -1744,6 +1731,26 @@ struct LogsResponse {
     /// Every class and service a line can name, for a reader to narrow by.
     classes: &'static [&'static str],
     services: Vec<&'static str>,
+}
+
+#[cfg(test)]
+mod streamed_tests {
+    use super::*;
+
+    /// A body holds every byte `write` wrote, its last ones too, and an error breaks it off.
+    #[tokio::test]
+    async fn a_streamed_body_holds_what_was_written_and_breaks_off_on_an_error() {
+        let whole = streamed(|out| out.write_all(b"under one buffer"));
+        let got = axum::body::to_bytes(whole, usize::MAX).await.unwrap();
+        assert_eq!(&got[..], b"under one buffer");
+        let broken = streamed(|out| {
+            out.write_all(b"partial")?;
+            Err(std::io::Error::other("the store failed"))
+        });
+        axum::body::to_bytes(broken, usize::MAX)
+            .await
+            .expect_err("a broken body");
+    }
 }
 
 #[cfg(test)]
