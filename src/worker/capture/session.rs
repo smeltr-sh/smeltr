@@ -464,11 +464,9 @@ impl Captures {
             if !sessions.contains_key(&invitation.session) {
                 let admission = self.admissions.fetch_add(1, Ordering::Relaxed);
                 let mut session = Session::new(invitation.clone(), admission);
-                session.memory = self
-                    .memory
-                    .lock()
-                    .as_ref()
-                    .map_or_else(MemoryGrant::nothing, |a| a.grant());
+                if let Some(account) = &*self.memory.lock() {
+                    session.memory = account.grant();
+                }
                 session.awaiting_held = session
                     .held_at()
                     .is_some_and(|at| self.holders.lock().contains_key(&at));
