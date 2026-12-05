@@ -103,7 +103,7 @@ pub(crate) fn user_names(text: &str) -> std::borrow::Cow<'_, str> {
 }
 
 /// `null` typed as `ty`: the seed of a function's result, and a field a returned object lacks.
-fn typed_null(ty: &DataType, span: Span) -> Expr {
+pub(crate) fn typed_null(ty: &DataType, span: Span) -> Expr {
     let null = Expr {
         span,
         kind: ExprKind::Literal(Value::Null),
