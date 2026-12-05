@@ -60,7 +60,7 @@ const TERNARY_BP: u8 = 2;
 /// but each wrap deepens the tree that type checking, lowering, evaluation and `Drop` all walk, so `postfix` counts
 /// its wraps against the same budget, and so do the folds of a left-associative chain (`a + b + c + ...`) and the
 /// pieces of a template, which fold the same way.
-const MAX_DEPTH: u32 = 128;
+pub(crate) const MAX_DEPTH: u32 = 128;
 
 /// The head of the name of the temporary `move(from, to)` desugars through: `let #move1 = from; delete(from);
 /// to = #move1;`. Code cannot spell it.
@@ -185,6 +185,10 @@ fn ends_the_row(body: &[Stmt]) -> bool {
         Some(Stmt::If { then, else_, .. }) => ends_the_row(then) && ends_the_row(else_),
         _ => false,
     }
+}
+
+pub(crate) fn too_deep_message() -> String {
+    format!("expression nests more than {MAX_DEPTH} levels deep")
 }
 
 /// A `switch` case as read: its labels, `None` for `default`, its statements, and whether they end in `break`.
@@ -466,14 +470,17 @@ impl<'s> Parser<'s> {
         }
 
         let mut acc: Option<Expr> = None;
+        // The first piece stands under every `+` of the chain, and each piece after it under one fewer.
+        let mut chain = self.depth + parts.len() as u32;
         for part in parts {
+            chain -= u32::from(acc.is_some());
             let piece = match part {
                 TemplatePart::Lit(text) => Expr::new(sp, ExprKind::Literal(Value::Str(text))),
                 TemplatePart::Hole { src, offset } => {
-                    if self.depth + HOLE_DEPTH > MAX_DEPTH {
+                    if chain + HOLE_DEPTH > MAX_DEPTH {
                         return Err(self.too_deep());
                     }
-                    let mut e = parse_expr_within(&src, self.depth + HOLE_DEPTH).map_err(|mut e| {
+                    let mut e = parse_expr_within(&src, chain + HOLE_DEPTH).map_err(|mut e| {
                         e.span = shift_span(e.span, offset);
                         e
                     })?;
@@ -558,7 +565,7 @@ impl<'s> Parser<'s> {
     fn too_deep(&self) -> ParseError {
         ParseError {
             span: self.peek_span(),
-            message: format!("expression nests more than {MAX_DEPTH} levels deep"),
+            message: too_deep_message(),
         }
     }
 
@@ -2926,6 +2933,17 @@ mod tests {
             let err = parse_block(&src).expect_err("should be rejected");
             assert!(err.message.contains("nests more than"), "{:?}", err.message);
         }
+    }
+
+    /// A template's first piece stands under every `+` of its chain, so a hole there has fewer levels left than one
+    /// at the end.
+    #[test]
+    fn a_template_hole_counts_the_chain_above_it() {
+        let hole = format!("${{{}x{}}}", "(".repeat(60), ")".repeat(60));
+        let rest = "${y}".repeat(70);
+        assert!(parse_expr(&format!("`{rest}{hole}`")).is_ok());
+        let err = parse_expr(&format!("`{hole}{rest}`")).expect_err("a hole past the bound");
+        assert!(err.message.contains("nests more than"), "{:?}", err.message);
     }
 
     /// Each `else if` nests its `if` one level deeper, so a long chain is refused as deep nesting is.
