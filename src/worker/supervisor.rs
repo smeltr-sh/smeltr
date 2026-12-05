@@ -465,7 +465,7 @@ impl Supervisor {
             repo_dir: repo_dir(&config.state_dir),
             // The process's, not a deployment's: a capture in flight when a redeploy lands is one somebody is still
             // watching, and losing it would be losing their records rather than restarting their session.
-            captures: Arc::new(capture::session::Captures::default()),
+            captures: own_captures(config.memory),
             // The supervisor's own, for the life of the process. Its heartbeat reports from it, and a capture this
             // process serves reads it and reports into it under its own label, so a worker running nothing still has
             // somewhere to report from. A runtime builds a registry of its own.
@@ -1108,9 +1108,10 @@ impl Supervisor {
     /// keeps an answer that crossed the confirmation from doing the same. A session still filling stays admitted
     /// regardless; a progress report never closes one.
     fn hand_back_captures(&self) {
-        let mut reports = self.captures.finished(&self.worker_id);
-        reports.extend(self.captures.progress(&self.worker_id));
-        self.owe_captures(reports);
+        // Only the reports go to the outbox, which holds at most `CAPTURES_WAITING` of them, uncharged.
+        let reports = self.captures.finished(&self.worker_id).into_iter();
+        let reports = reports.chain(self.captures.progress(&self.worker_id));
+        self.owe_captures(reports.collect());
     }
 
     /// Leave finished captures for the upload thread, newest last.
@@ -2680,25 +2681,18 @@ pub(crate) fn start_deployment(spec: &child::StartSpec, runtime: &child::Runtime
     for destination in &mut system.topology.destinations {
         destination.kind.take_zone(zone.as_deref());
     }
-    let fitted = match spec.memory {
-        Some(bytes) => {
-            let sources = system.topology.sources.len();
-            let delivered = delivered(&system, &topology);
-            Some(memory::fit(
-                &mut system.topology,
-                &delivered,
-                sources * lane_depth(spec.thread_limit, sources),
-                bytes,
-                spec.thread_limit,
-                crate::startup_config::stated_memory_budget_bytes(),
-            ))
-        }
-        None => None,
-    };
-    if let Some(fit) = &fitted {
-        tracing::debug!(name: "memory_fitted", target: "processes", columnar_bytes = fit.columnar, "the deployment was sized to this worker's memory");
-    }
-    process_memory_budget().set_limit(fitted.map_or_else(crate::startup_config::memory_budget_bytes, |f| f.columnar));
+    let sources = system.topology.sources.len();
+    let delivered = delivered(&system, &topology);
+    let fitted = memory::fit(
+        &mut system.topology,
+        &delivered,
+        sources * lane_depth(spec.thread_limit, sources),
+        spec.memory,
+        spec.thread_limit,
+        crate::startup_config::stated_memory_budget_bytes(),
+    );
+    tracing::debug!(name: "memory_fitted", target: "processes", columnar_bytes = fitted.columnar, "the deployment was sized to this worker's memory");
+    process_memory_budget().set_limit(fitted.columnar);
     deploy(
         &system,
         topology,
@@ -2708,6 +2702,17 @@ pub(crate) fn start_deployment(spec: &child::StartSpec, runtime: &child::Runtime
         runtime,
     )
     .map_err(|e| e.to_string())
+}
+
+/// The captures the supervisor serves itself, while no runtime runs. They are charged to the memory a runtime would
+/// otherwise be sized to, which is idle while none runs.
+fn own_captures(memory: usize) -> Arc<capture::session::Captures> {
+    let captures = capture::session::Captures::default();
+    captures.charge_to(
+        &crate::memory_bank::MemoryBank::new(memory.saturating_sub(2 * memory::BASELINE_BYTES)),
+        0,
+    );
+    Arc::new(captures)
 }
 
 /// Serve one capture invitation. A source this deployment already reads is tapped by the transform threads with
@@ -2983,49 +2988,7 @@ mod tests {
         use crate::core::error::ExceptionKind;
         use crate::plan::config::{Answer, OnException};
         let to_kafka = || Answer::Deliver(vec![DestId::new(2)]);
-        use crate::io::settings::*;
         use crate::topology::{CompiledDeliverRule, CompiledRoute, CompiledTopology};
-        let elastic = DestinationConfig {
-            id: DestId::new(1),
-            name: "es".into(),
-            kind: DestinationKind::Elasticsearch(ElasticDestinationConfig {
-                address: crate::io::settings::Address::new("http://es:9200"),
-                sniff: None,
-                default_index: "i".into(),
-                auth: None,
-                basic: None,
-                action: BulkAction::default(),
-                gzip: None,
-                in_flight: 4,
-                max_bulk_bytes: 5 * 1024 * 1024,
-                id_field: None,
-            }),
-            on_reject: to_kafka(),
-            tls: None,
-            stall_after: Duration::from_secs(30),
-            buffer_bytes: 64 * 1024 * 1024,
-        };
-        let kafka_dlq = DestinationConfig {
-            id: DestId::new(2),
-            name: "dlq".into(),
-            kind: DestinationKind::Kafka(KafkaDestinationConfig {
-                payload: crate::plan::config::Payload::Record,
-                compression: crate::io::settings::Compression::None,
-                delivery: crate::io::settings::KafkaDelivery::Acks(crate::io::settings::Acks::All),
-                brokers: "k:9092".into(),
-                default_topic: "dlq".into(),
-                service: crate::io::settings::KafkaService::Kafka,
-                props: KafkaProps {
-                    literal: Vec::new(),
-                    credentials: Vec::new(),
-                },
-                avro: None,
-            }),
-            on_reject: Answer::Block,
-            tls: None,
-            stall_after: Duration::from_secs(30),
-            buffer_bytes: 16_000_000,
-        };
         let route = |to: Vec<crate::core::id::DestId>| CompiledRoute {
             id: "r".into(),
             name: "r".into(),
@@ -3043,7 +3006,7 @@ mod tests {
         let mut topology = CompiledTopology {
             routes: vec![route(vec![DestId::new(1)])],
             pipelines: std::collections::HashMap::new(),
-            metas: SourceMetas::new(),
+            metas: crate::io::settings::SourceMetas::new(),
             on_exception: {
                 let mut group = OnException::default();
                 for kind in [ExceptionKind::Unmatched, ExceptionKind::Unprocessable] {
@@ -3057,28 +3020,16 @@ mod tests {
             payloads: std::collections::HashMap::new(),
             id_fields: Vec::new(),
         };
-        let destinations = [elastic, kafka_dlq];
+        const QUEUE: usize = 64 * 1024 * 1024;
 
-        // The Kafka destination is the unprocessable destination, the unmatched destination and Elasticsearch's DLQ. The reader waits on
-        // it for every batch, and its buffer holds four polls, but the flow goes to Elasticsearch and that queue is
-        // what sizes the reader.
-        assert_eq!(
-            reader_depth(&topology, &destinations, SourceId::new(0), |d| d.buffer_bytes),
-            64 * 1024 * 1024
-        );
-        // Deliver to it as well and it is a destination like any other: the largest queue rules, so a destination
-        // that acknowledges late can fill before the reader stops, and the smaller queue still binds on its own.
+        // The Kafka destination is the unprocessable destination, the unmatched destination and Elasticsearch's DLQ.
+        // The flow goes to Elasticsearch, so the reader may have one queue outstanding.
+        assert_eq!(reader_depth(&topology, SourceId::new(0), QUEUE), QUEUE);
+        // Delivering to both still leaves one queue outstanding: each queue binds on its own.
         topology.routes = vec![route(vec![DestId::new(1), DestId::new(2)])];
-        assert!(destinations[1].buffer_bytes < 64 * 1024 * 1024);
-        assert_eq!(
-            reader_depth(&topology, &destinations, SourceId::new(0), |d| d.buffer_bytes),
-            64 * 1024 * 1024
-        );
+        assert_eq!(reader_depth(&topology, SourceId::new(0), QUEUE), QUEUE);
         // A source with no routes has no flow to size for: its batch floor alone binds.
-        assert_eq!(
-            reader_depth(&topology, &destinations, SourceId::new(5), |d| d.buffer_bytes),
-            0
-        );
+        assert_eq!(reader_depth(&topology, SourceId::new(5), QUEUE), 0);
     }
 
     /// A fact goes to the leader under its subject's name, as every sample does: its owner labels it by position,
@@ -3471,7 +3422,6 @@ mod tests {
                     tls: Default::default(),
                     start: Default::default(),
                     stop: None,
-                    fetch_bytes: Default::default(),
                     encoding: Default::default(),
                     props: Default::default(),
                 }),
@@ -4794,7 +4744,7 @@ mod tests {
             commit: head,
             group_id: "west".to_string(),
             thread_limit: 1,
-            memory: Some(1024 * 1024 * 1024),
+            memory: 1024 * 1024 * 1024,
             heartbeat_interval: Duration::from_secs(1),
             worker_id: "w1".to_string(),
             secrets: vec![],
@@ -4833,6 +4783,7 @@ mod tests {
         let mut expected = vec![
             label(&[("part", "supervisor")]),
             label(&[("part", "runtime")]),
+            label(&[("part", "captures")]),
             label(&[("part", "reserve"), ("source", source)]),
             label(&[("part", "lanes")]),
             label(&[("part", "reserve"), ("destination", destination)]),
@@ -4910,7 +4861,7 @@ mod tests {
             commit: commit.to_string(),
             group_id: "west".to_string(),
             thread_limit: 1,
-            memory: None,
+            memory: 4 << 30,
             heartbeat_interval: Duration::from_secs(1),
             worker_id: "w1".to_string(),
             secrets: vec![],
@@ -4967,7 +4918,7 @@ mod tests {
                 commit: head,
                 group_id: "west".to_string(),
                 thread_limit: 1,
-                memory: None,
+                memory: 4 << 30,
                 heartbeat_interval: Duration::from_secs(1),
                 worker_id: "w1".to_string(),
                 secrets: vec![],
@@ -4997,6 +4948,47 @@ mod tests {
         assert_ne!(
             super::without_timings("the requested URL returned error: 409"),
             super::without_timings("the requested URL returned error: 403"),
+        );
+    }
+
+    /// The supervisor's own captures are charged to the memory a runtime would otherwise be sized to, less the baseline
+    /// the supervisor and a runtime each hold. With nothing above those two baselines a capture holds no row; a
+    /// mebibyte more holds one.
+    #[test]
+    fn the_supervisors_captures_are_charged_to_the_workers_memory() {
+        let row = || {
+            vec![(
+                vec![crate::heartbeat::CaptureColumn {
+                    name: "n".to_string(),
+                    ty: "i64".to_string(),
+                }],
+                crate::heartbeat::CapturedRow {
+                    values: vec![serde_json::json!(1)],
+                    ..Default::default()
+                },
+            )]
+        };
+        let held = |memory: usize| {
+            let captures = own_captures(memory);
+            captures.admit(&[crate::worker::capture::tests::at_destination("s1", "es", 10)]);
+            let at = captures.at_destinations().remove(0);
+            captures.offer_sent(&at, row());
+            let report = captures
+                .finished("w1")
+                .into_iter()
+                .chain(captures.progress("w1"))
+                .next();
+            report.map_or(0, |r| r.batches.iter().map(|b| b.rows.len()).sum::<usize>())
+        };
+        assert_eq!(
+            held(2 * memory::BASELINE_BYTES),
+            0,
+            "no memory past the baselines holds no row"
+        );
+        assert_eq!(
+            held(2 * memory::BASELINE_BYTES + (1 << 20)),
+            1,
+            "a MiB past them holds one"
         );
     }
 
@@ -5220,7 +5212,7 @@ mod tests {
                 leader_authority_dir: None,
                 group_id: "g".to_string(),
                 thread_limit: 1,
-                memory: None,
+                memory: 4 << 30,
                 state_dir,
                 enrollment_code: None,
                 stop_after_unreachable_secs: None,

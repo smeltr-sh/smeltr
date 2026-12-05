@@ -92,7 +92,6 @@ const OPTIONS: &[&str] = &[
     "tls.certificate",
     "inFlight",
     "maxRequestBytes",
-    "bufferBytes",
     "stallAfterSecs",
     "size.text",
     "row.blank",
@@ -139,8 +138,6 @@ const OPTIONS: &[&str] = &[
     "broken.tls.plainHttp",
     "broken.stallAfterSecs",
     "broken.maxRequestBytes",
-    "broken.bufferBytes.range",
-    "broken.bufferBytes.belowRequest",
     "broken.inFlight.range",
     "broken.endpoint",
     "broken.acknowledgement",
@@ -376,16 +373,6 @@ fn draw_limits(rng: &mut Rng, cov: &mut Reached, target: Target, d: &mut Map<Str
         cov.reach("maxRequestBytes");
         d.insert("maxRequestBytes".into(), size(rng, cov, r));
     }
-    let request = request.unwrap_or(MIB);
-    if rng.chance(3) {
-        let fits: Vec<u64> = [4 * MIB, 8 * MIB, 64 * MIB, GIB]
-            .into_iter()
-            .filter(|b| *b >= request)
-            .collect();
-        let buffer = *rng.pick(&fits);
-        cov.reach("bufferBytes");
-        d.insert("bufferBytes".into(), size(rng, cov, buffer));
-    }
     if rng.chance(2) {
         cov.reach("inFlight");
         d.insert("inFlight".into(), json!(rng.pick(&[1, 2, 3, 8, 64])));
@@ -419,8 +406,6 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> Broken {
         "tls.plainHttp",
         "stallAfterSecs",
         "maxRequestBytes",
-        "bufferBytes.range",
-        "bufferBytes.belowRequest",
         "inFlight.range",
         "endpoint",
         "acknowledgement",
@@ -502,19 +487,9 @@ fn break_one(rng: &mut Rng, cov: &mut Reached, draw: &mut Draw) -> Broken {
         }
         "maxRequestBytes" => {
             let n = *rng.pick(&[0, 4 * KIB - 1, 100 * MIB + 1, GIB]);
-            d.remove("bufferBytes");
             d.insert("inFlight".into(), json!(1));
             d.insert("maxRequestBytes".into(), json!(n));
             Broken::Field(Some("maxRequestBytes"))
-        }
-        "bufferBytes.range" => {
-            set("bufferBytes", json!(rng.pick(&[0, 4 * MIB - 1, GIB + 1])));
-            Broken::Field(Some("bufferBytes"))
-        }
-        "bufferBytes.belowRequest" => {
-            set("maxRequestBytes", json!(16 * MIB));
-            set("bufferBytes", json!(8 * MIB));
-            Broken::Field(Some("bufferBytes"))
         }
         "inFlight.range" => {
             set("inFlight", json!(rng.pick(&[0, 65, 1000])));
@@ -713,8 +688,6 @@ fn check_loaded(draw: &Draw, loaded: &DestinationConfig, named: &[SecretRef]) ->
     );
     let request = d.get("maxRequestBytes").map_or(MIB, bytes_of);
     expect("maxRequestBytes", request.to_string(), c.max_request_bytes.to_string());
-    let buffer = d.get("bufferBytes").map_or((64 * MIB).max(request), bytes_of);
-    expect("bufferBytes", buffer.to_string(), loaded.buffer_bytes.to_string());
     let in_flight = d.get("inFlight").map_or(4, |v| v.as_u64().unwrap());
     expect("inFlight", in_flight.to_string(), c.in_flight.to_string());
     let stall = d.get("stallAfterSecs").map_or(30, |v| v.as_u64().unwrap());
@@ -1177,7 +1150,8 @@ fn mismatch_option(c: &SplunkHecDestinationConfig) -> &'static str {
 
 fn build(d: &DestinationConfig, secrets: &HeldSecrets) -> Result<Box<dyn Destination>, String> {
     let metrics = smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "fuzz");
-    smeltr::io::build_destination(d, metrics, secrets, None).map_err(|e| e.to_string())
+    smeltr::io::build_destination(d, crate::harness::tick::QUEUE_BYTES, metrics, secrets, None)
+        .map_err(|e| e.to_string())
 }
 
 // -- the collector in this process -------------------------------------------------------------------------------

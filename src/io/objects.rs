@@ -44,8 +44,7 @@ use tokio_util::sync::CancellationToken;
 use super::avro::container::AvroFormat;
 use super::csv::CsvFormat;
 use super::files::{
-    CodecBytes, CommitError, Committer, DataFile, FileConfig, FileDestination, FileFormat, ParquetFormat, Partition,
-    Partitioner,
+    CommitError, Committer, DataFile, FileConfig, FileDestination, FileFormat, ParquetFormat, Partition, Partitioner,
 };
 use super::http::percent_encode;
 use super::lines::LineFormat;
@@ -238,7 +237,7 @@ pub fn destination(
     store: Arc<dyn ObjectStore>,
     runtime: Arc<tokio::runtime::Runtime>,
 ) -> Result<FileDestination, String> {
-    let (format, part_of) = format(config, records, d.buffer_bytes)?;
+    let (format, part_of) = format(config, records)?;
     let files = FileConfig {
         format,
         partitioner: Arc::new(ObjectsPartitioner {
@@ -248,7 +247,7 @@ pub fn destination(
         commit_interval: config.file_interval,
         max_file_bytes: config.max_object_bytes,
         take_bytes: crate::io::files::TAKE_BYTES,
-        buffer_bytes: d.buffer_bytes,
+        buffer_bytes: crate::io::settings::FILE_BUFFER_BYTES,
         stall_after: d.stall_after,
         attributes: attributes(
             content_type(&config.format, config.compression),
@@ -257,7 +256,7 @@ pub fn destination(
         parts_in_flight: config.in_flight,
         encoders: crate::startup_config::worker_thread_limit(),
     };
-    FileDestination::new(
+    Ok(FileDestination::new(
         cloud_name(&config.cloud),
         &d.name,
         files,
@@ -266,24 +265,14 @@ pub fn destination(
         Box::new(ObjectsCommitter {
             extension: extension(&config.format, config.compression),
         }),
-    )
-    .map_err(|e| e.to_string())
-}
-
-/// The bytes the codecs of `config`'s files hold. The leader checks the destination's buffer against them before it
-/// deploys.
-pub fn codec_bytes(config: &ObjectsDestinationConfig, records: Option<&Records>) -> Result<CodecBytes, String> {
-    // The leader checks the buffer against the record as it starts; a widening is checked when it arrives.
-    Ok(format(config, records, usize::MAX)?.0.codec_bytes())
+    ))
 }
 
 /// The format `config`'s files are written in, and for Parquet, Avro and CSV each route's record as its index in the
-/// format's schemas (`ObjectsPartitioner::part_of`). A Parquet file under `each` widens only as far as its columns'
-/// codecs fit `buffer_bytes`.
+/// format's schemas (`ObjectsPartitioner::part_of`).
 fn format(
     config: &ObjectsDestinationConfig,
     records: Option<&Records>,
-    buffer_bytes: usize,
 ) -> Result<(Arc<dyn FileFormat>, Option<PartOf>), String> {
     // Records of one record type share its files.
     let mut types: Vec<&DataType> = Vec::new();
@@ -309,7 +298,7 @@ fn format(
                 Ok(if native { schema.with_native_variants() } else { schema })
             };
             let options = config.compression.into();
-            Arc::new(ParquetFormat::widening(&types, Box::new(widen), options, buffer_bytes))
+            Arc::new(ParquetFormat::widening(&types, Box::new(widen), options))
         }
         ObjectFormat::Parquet {
             native_variants,

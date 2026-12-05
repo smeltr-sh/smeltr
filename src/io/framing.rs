@@ -14,8 +14,8 @@
 //! ```
 //!
 //! A frame longer than the largest keeps its first bytes, up to the largest, and the rest of it is discarded as it
-//! arrives: the stream reads on. A frame whose length is over [`INBOX_BYTES`], the most any receiver takes, is a
-//! misframed stream, and cutting refuses it.
+//! arrives: the stream reads on. A frame whose length is over what the receiver takes ([`INBOX_BYTES`], or its
+//! largest frame when that is larger) is a misframed stream, and cutting refuses it.
 
 use super::line_breaker::{BREAK_SLACK, LineBreaker, Searched};
 use super::lines::unescape_line;
@@ -145,6 +145,12 @@ impl Framed {
     /// What its payloads hold, as the inbox counts them.
     pub(super) fn size(&self) -> usize {
         self.records.size()
+    }
+
+    /// What its payloads hold in memory, as a receiver charges them: their column's allocations. A payload carries no
+    /// headers and no time.
+    pub(super) fn held(&self) -> usize {
+        self.records.raw.charged()
     }
 
     pub(super) fn into_records(self) -> RecordChunkBuilder {
@@ -699,14 +705,18 @@ impl Framer {
         Ok(self.counted(start, len))
     }
 
-    /// Refuses a frame at `start` of `len` bytes, over what any receiver takes: a misframed stream, not a frame to
-    /// truncate.
+    /// Refuses a frame at `start` of `len` bytes, over what this receiver takes: a misframed stream, not a frame to
+    /// truncate. A receiver takes [`INBOX_BYTES`], or its largest message when that is larger.
     fn within_inbox(&self, start: usize, len: u64) -> Result<(), Malformed> {
-        match len > INBOX_BYTES as u64 {
+        let takes = match self.truncates {
+            true => self.max.max(INBOX_BYTES),
+            false => INBOX_BYTES,
+        };
+        match len > takes as u64 {
             true => Err(self.malformed(
                 start,
                 match self.truncates {
-                    true => "a message's length is over 64 MiB, the most any receiver takes".into(),
+                    true => format!("a message's length is over {takes} bytes, the most this receiver takes"),
                     false => "a record's length is over 64 MiB, the most a record holds".into(),
                 },
             )),
@@ -897,12 +907,23 @@ mod tests {
         // A length too long for any message is refused as its digits arrive, before the space.
         assert!(cut_each(&[b"99999999999999999999999"]).is_err());
         assert_eq!(cut_each(&[b"64 "]).unwrap(), [Vec::<String>::new()]);
-        // A length over what any receiver takes is a misframed stream, which would otherwise discard all that follows.
+        // A length over what the receiver takes is a misframed stream, which would otherwise discard all that follows.
         assert!(cut_each(&[format!("{} ", INBOX_BYTES + 1).as_bytes()]).is_err());
         assert_eq!(
             cut_each(&[format!("{INBOX_BYTES} ").as_bytes()]).unwrap(),
             [Vec::<String>::new()]
         );
+    }
+
+    #[test]
+    fn a_receiver_whose_largest_message_is_over_the_inbox_takes_a_length_up_to_it() {
+        let largest = 2 * INBOX_BYTES;
+        let mut framer = Framer::new(Framing::Syslog(None), largest);
+        framer.push(format!("{largest} ").as_bytes());
+        assert!(framer.cut(&mut Framed::default()).is_ok());
+        let mut framer = Framer::new(Framing::Syslog(None), largest);
+        framer.push(format!("{} ", largest + 1).as_bytes());
+        assert!(framer.cut(&mut Framed::default()).is_err());
     }
 
     #[test]

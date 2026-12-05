@@ -10,13 +10,13 @@ targets = ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"]
 # RUSTSEC advisories are denied by default; list an id here, with the reason
 # and the date, only when the fix is not yet available.
 ignore = [
-    # 2026-10-09: the Marvin timing attack on `rsa`, through russh's RSA host and user keys for SFTP. No fixed
-    # release exists. Recovering a key needs many timed decryptions; an SSH client only signs, once per sign-in.
-    { id = "RUSTSEC-2023-0071", reason = "no fixed rsa release; SFTP's RSA keys need it" },
     # 2026-11-17: chrono is unmaintained, and humantime with it. Neither has a bug filed, and smeltr uses neither
     # itself: arrow, parquet, object_store and russh-sftp bring them. Each entry leaves once those move off chrono.
     { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; arrow, parquet, object_store and russh-sftp need it" },
     { id = "RUSTSEC-2026-0542", reason = "humantime unmaintained with chrono; object_store needs it" },
+    # 2026-12-05: paste is unmaintained. Only parquet 58, through iceberg in the tests, brings it; it leaves when
+    # iceberg moves to parquet 60.
+    { id = "RUSTSEC-2024-0436", reason = "paste unmaintained; parquet 58, through iceberg in the tests, needs it" },
 ]
 
 [licenses]
@@ -66,6 +66,8 @@ skip = [
     { crate = "spin@0.9.9", reason = "multer, through axum" },
     { crate = "untrusted@0.7.1", reason = "aws-lc-rs" },
     { crate = "fallible-iterator@0.2.0", reason = "postgres-protocol, through tokio-postgres" },
+    { crate = "getrandom@0.2.17", reason = "rand_core 0.6, through aes-gcm and iceberg in the tests" },
+    { crate = "rand_core@0.6.4", reason = "crypto-common 0.1, through aes-gcm and iceberg in the tests" },
 ]
 wildcards = "deny"
 # One cryptographic provider, and this is what holds it to one. `ring` is an
@@ -75,7 +77,9 @@ wildcards = "deny"
 # rather than asserted: a second provider is otherwise found by reading a
 # lockfile, and a lockfile lists what is optional beside what is built.
 deny = [
-    { crate = "ring", reason = "smeltr's one provider is AWS-LC; see the design document's Cryptography section" },
+    # Allowed only where parquet brings it, for its encryption, which only iceberg turns on: iceberg is a
+    # dev-dependency, and a dev-dependency's features reach no build but the tests'.
+    { crate = "ring", wrappers = ["parquet"], reason = "smeltr's one provider is AWS-LC; see the design document's Cryptography section" },
     { crate = "openssl-src", reason = "librdkafka builds against AWS-LC (openssl-sys's aws-lc-fips); see the same section" },
 ]
 

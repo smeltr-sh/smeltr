@@ -222,13 +222,12 @@ on purpose.
 
 ## Queues are the memory budget
 
-Where the worker does not know its memory, each queue's account is its buffer,
-so flow memory is linear in the number of sources and destinations. A worker
-that knows its memory sets aside what the bundle fixes and every reserve, and
-shares the rest through two memory banks
+A worker sets aside every reserve, and shares the rest through two memory banks
 ([definitions](../definitions.md#memory)), one for sources and one for egress
-queues, so a source never stops a queue from draining. A destination's
-`bufferBytes` is its reserve, and its queue borrows above it. A delivery unit
+queues, so a source never stops a queue from draining. A destination reserves
+one batch, and its queue borrows above it. The records the captures a worker
+serves hold are charged to the sources' bank, above a reserve of the most one
+capture may hold. A delivery unit
 takes one grant for its rows and what sending them holds, so it is queued only
 with room for its own sending.
 `memory_bank` states the bank's rules. Pacing keeps each queue to its share of
@@ -238,12 +237,8 @@ meets the `Unprocessable` answer. A file destination's open files hold their
 encoded records and their codecs' state within its buffer. While they fill it,
 the open file holding the most bytes uploads what it has encoded so far, and
 with nothing to upload it is closed early. So many partitions behind a codec
-with a large state are written as more, smaller files. A save refuses a buffer
-under twice what one file's codecs hold. A configuration already committed with
-such a buffer still loads on the leader, and a worker refuses to deploy it when
-the destination starts, so the worker keeps running what it ran. The
-destination also counts its table's own columns and, for Iceberg, the table's
-codec, so it can refuse a buffer a save accepted.
+with a large state are written as more, smaller files. A file destination's
+queue budget is always at least twice what one file's codecs hold.
 
 Transform has one budget of its own, checked on allocation: the memory it
 takes to turn one batch into another, which no queue cap can see. The logs

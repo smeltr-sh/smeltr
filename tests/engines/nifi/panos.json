@@ -1,0 +1,8 @@
+{
+  "type": "sh.smeltr.bench.NormalizePanos",
+  "properties": {
+    "Sites Database": "/etc/engine/lookups/sites.mmdb",
+    "Directory": "/etc/engine/lookups/directory.csv",
+    "Applications": "/etc/engine/lookups/apps.csv"
+  }
+}

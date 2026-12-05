@@ -907,7 +907,9 @@ pub async fn delete(
         return *refused;
     }
     let (chats, store, gone) = (auth.chats.clone(), auth.store.clone(), id.clone());
-    let deleted = store_call(move || {
+    // That it was deleted is recorded; what it said is not kept.
+    let event = smeltr::leader::accounts::event_for(&actor, "conversation-delete", &gone, "ok");
+    let deleted = blocking(move || {
         let slot = chats.slot(&id);
         let mut run = hold(&slot);
         if let Some(run) = run.take() {
@@ -916,16 +918,11 @@ pub async fn delete(
         let deleted = store.delete_conversation(&id)?;
         // A turn still holding this slot finds the conversation gone; a later one starts from a new slot.
         chats.slots().remove(&id);
-        Ok(deleted)
+        Ok::<_, StoreError>(deleted)
     });
-    match deleted.await {
-        // That it was deleted is recorded; what it said is not kept.
-        Ok(_) => {
-            smeltr::leader::accounts::record_async(auth.store.clone(), &actor, "conversation-delete", &gone, "ok")
-                .await;
-            Envelope::done().into_response()
-        }
-        Err(response) => *response,
+    match smeltr::leader::accounts::audited(auth.store.clone(), deleted, move |_| Some(event)).await {
+        Ok(_) => Envelope::done().into_response(),
+        Err(e) => crate::accounts_api::unavailable(e),
     }
 }
 
