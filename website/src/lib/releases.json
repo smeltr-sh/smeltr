@@ -7,7 +7,7 @@
         "title": "Before you upgrade",
         "items": [
           {
-            "text": "Pipelines that write `__live`: writing it no longer drops rows. It is now a field like any other, and like every field whose name starts with `__`, it is left out of the records smeltr sends. To drop rows, use a Drop step.",
+            "text": "Pipelines that write `__live`: writing it no longer drops rows. It is now a field like any other. Like every field whose name starts with `__`, it is left out of the records smeltr sends. To drop rows, use a Drop step.",
             "prs": [
               1279
             ]

@@ -181,7 +181,8 @@ impl SymbolTable {
         for (i, (place, ty)) in ingest.iter().enumerate() {
             let slot = t.layout.push(ty.clone());
             match place {
-                // The prefix is the runtime's own: laid out, named for a reader of the plan, and bound to no name.
+                // The prefix is the runtime's own: laid out and named in the plan's origins, but bound to no name in
+                // any scope.
                 _ if i < crate::core::batch::PREFIX_SLOTS => {}
                 Place::Unclaimed(object) => t.set_unclaimed(object, Some(slot)),
                 Place::Leaf(name) => {
@@ -264,7 +265,7 @@ impl SymbolTable {
         scope
     }
 
-    /// Close `scope`, putting back what its name was: what the scope saved.
+    /// Close `scope`, putting back what its name was before the scope opened.
     pub(crate) fn close_scope(&mut self, scope: &Scope) {
         let saved = match self.open.iter().rposition(|s| s.name == scope.name) {
             Some(i) => self.open.remove(i).saved,

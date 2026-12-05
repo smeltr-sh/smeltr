@@ -728,7 +728,7 @@ pub fn compile(p: &PipelineConfig, meta: &SourceMeta) -> Result<Plan, Vec<Compil
     Ok(plan)
 }
 
-/// Each top-level instruction's `Instr::live`.
+/// Sets each top-level instruction's `Instr::live` to the pipeline's mask.
 fn stamp_live(plan: &mut Plan) {
     for instr in &mut plan.instrs {
         instr.live = Some(SLOT_LIVE);
@@ -5218,8 +5218,8 @@ mod tests {
         }
     }
 
-    /// The pipeline's mask is the runtime's own: a pipeline's `__live` is an ordinary field, which leaves every row in
-    /// the pipeline and keeps a literal as its value.
+    /// The pipeline's mask is the runtime's own: a pipeline's `__live` is an ordinary field, so it drops no row and
+    /// keeps a literal as its value.
     #[test]
     fn a_pipelines_own_live_is_an_ordinary_field() {
         for body in [
