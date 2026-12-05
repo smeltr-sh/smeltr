@@ -106,10 +106,7 @@ pub(crate) fn user_names(text: &str) -> std::borrow::Cow<'_, str> {
 
 /// `null` typed as `ty`: the seed of a function's result, and a field a returned object lacks.
 fn typed_null(ty: &DataType, span: Span) -> Expr {
-    let null = Expr {
-        span,
-        kind: ExprKind::Literal(Value::Null),
-    };
+    let null = Expr::new(span, ExprKind::Literal(Value::Null));
     Expr {
         span,
         kind: ExprKind::Coerce {
@@ -211,10 +208,7 @@ fn check_fields(ty: &DataType, value: Expr, site: &str, prefix: &str) -> Result<
         unreachable!("called on an object literal")
     };
     if pairs.iter().any(|(k, _)| k.is_none()) {
-        let value = Expr {
-            span,
-            kind: ExprKind::Object(pairs),
-        };
+        let value = Expr::new(span, ExprKind::Object(pairs));
         return Ok(checked(ty, value, Site::Return(site.to_string())));
     }
     let mut checked_pairs = Vec::with_capacity(fields.len());
@@ -240,20 +234,14 @@ fn check_fields(ty: &DataType, value: Expr, site: &str, prefix: &str) -> Result<
         }
         let v = match t {
             DataType::Struct(..) => {
-                let empty = Expr {
-                    span,
-                    kind: ExprKind::Object(Vec::new()),
-                };
+                let empty = Expr::new(span, ExprKind::Object(Vec::new()));
                 check_fields(t, empty, site, &tree::join(prefix, &k))?
             }
             t => typed_null(t, span),
         };
         checked_pairs.push((Some(k), v));
     }
-    Ok(Expr {
-        span,
-        kind: ExprKind::Object(checked_pairs),
-    })
+    Ok(Expr::new(span, ExprKind::Object(checked_pairs)))
 }
 
 /// The first `name: type;` in `stmts` whose name is one of `locals`, a function's parameters and body locals: a
@@ -825,25 +813,8 @@ impl Inliner {
         let left = self.tmp("left");
         out.push(Stmt::local(left.clone(), take(lhs)));
         let read = Expr::new(span, ExprKind::Field(left));
-        let not = |e: Expr| {
-            Expr::new(
-                span,
-                ExprKind::Unary {
-                    op: UnOp::Not,
-                    operand: Box::new(e),
-                },
-            )
-        };
-        let unless_null = || {
-            Expr::new(
-                span,
-                ExprKind::Binary {
-                    op: BinOp::Coalesce,
-                    lhs: Box::new(read.clone()),
-                    rhs: Box::new(lit_bool(false, span)),
-                },
-            )
-        };
+        let not = |e| Expr::unary(span, UnOp::Not, e);
+        let unless_null = || Expr::binary(span, BinOp::Coalesce, read.clone(), lit_bool(false, span));
         // The rows `lhs` leaves undecided: null reads as false.
         let undecided = match op {
             BinOp::And => unless_null(),
@@ -1257,14 +1228,11 @@ impl Inliner {
         }
 
         out.push(Stmt::While {
-            cond: not_expr(&done, span),
+            cond: Expr::unary(span, UnOp::Not, Expr::new(span, ExprKind::Field(done))),
             body: vec![Stmt::Body(body)],
             next: Vec::new(),
         });
-        Ok(Expr {
-            kind: ExprKind::Field(ret),
-            span,
-        })
+        Ok(Expr::new(span, ExprKind::Field(ret)))
     }
 
     /// The value a body returns, hoisting its statements onto `out`. A trailing `return`, or an `if`/`else` whose
@@ -1351,10 +1319,7 @@ impl Inliner {
         out.push(Stmt::local(ret.clone(), seed));
         let body = leave_at_return(body, &mut |e| vec![Stmt::write(ret.clone(), e.clone())]);
         out.push(Stmt::Body(self.block(&body)?));
-        Ok(Expr {
-            kind: ExprKind::Field(ret),
-            span,
-        })
+        Ok(Expr::new(span, ExprKind::Field(ret)))
     }
 
     /// Emits a `while`. A condition that hoists statements is computed into a flag, before the loop and again in
@@ -1466,26 +1431,17 @@ fn null_shape(shapes: &[&Expr], ty: &DataType, span: Span) -> Expr {
                 .collect();
             let value = match (nested.is_empty(), field_ty(&k)) {
                 (true, Some(t)) => typed_null(&t, span),
-                (true, None) => Expr {
-                    kind: ExprKind::Literal(Value::Null),
-                    span,
-                },
+                (true, None) => Expr::new(span, ExprKind::Literal(Value::Null)),
                 (false, t) => null_shape(&nested, &t.unwrap_or(DataType::Null), span),
             };
             (Some(k), value)
         })
         .collect();
-    Expr {
-        kind: ExprKind::Object(fields),
-        span,
-    }
+    Expr::new(span, ExprKind::Object(fields))
 }
 
 fn lit_bool(v: bool, span: Span) -> Expr {
-    Expr {
-        kind: ExprKind::Literal(Value::Bool(v)),
-        span,
-    }
+    Expr::new(span, ExprKind::Literal(Value::Bool(v)))
 }
 
 fn tail_shaped(body: &[Stmt]) -> bool {
@@ -1566,19 +1522,6 @@ fn tail_calls<'a>(body: &'a [Stmt], name: &str) -> Vec<&'a [Expr]> {
         None
     });
     out
-}
-
-fn not_expr(name: &str, span: Span) -> Expr {
-    Expr {
-        kind: ExprKind::Unary {
-            op: UnOp::Not,
-            operand: Box::new(Expr {
-                kind: ExprKind::Field(name.to_string()),
-                span,
-            }),
-        },
-        span,
-    }
 }
 
 fn contains_return(stmt: &Stmt) -> bool {
