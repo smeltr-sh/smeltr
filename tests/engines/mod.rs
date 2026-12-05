@@ -807,22 +807,27 @@ const TIMED: Duration = Duration::from_secs(30);
 /// An engine fast enough to deliver them all before its clock stops runs again on its own speed ([`again`]).
 const FIRST_ROWS: u64 = 100_000;
 
-/// The records a finite input holds for a run on `cores`: the speed the engine's last run of the case delivered, scaled
-/// to these cores, times the longest warm-up plus the timed run ([`seeded`]). A run from S3 reads at most `rows()`, all
-/// the bucket holds.
+/// The records a finite input holds for a run on `cores`: the speed the engine's last run of the case delivered,
+/// scaled to these cores, times that run's warm-up plus the timed run ([`seeded`]). A run from S3 reads at most
+/// `rows()`, all the bucket holds.
 fn rows_for(timed: &[(Case, Engine, usize, Result<Timed, String>)], case: Case, engine: Engine, cores: usize) -> u64 {
     let last = timed.iter().rev().find_map(|t| match &t.3 {
-        Ok(r) if same(t.0, case) && t.1 == engine => Some(r.rows_per_sec * cores as f64 / t.2 as f64),
+        Ok(r) if same(t.0, case) && t.1 == engine => Some(seeded(r.rows_per_sec * cores as f64 / t.2 as f64, r.warm)),
         _ => None,
     });
-    sized(case, last.map_or(FIRST_ROWS, seeded))
+    sized(case, last.unwrap_or(FIRST_ROWS))
 }
 
-/// The records an engine reads at `speed` input records a second over `MOST_WARM` and `TIMED`, so that its finite
-/// input lasts until its clock stops.
-fn seeded(speed: f64) -> u64 {
-    (speed * (MOST_WARM + TIMED).as_secs_f64()) as u64
+/// The records an engine reads at `speed` input records a second over a warm-up of `warm` plus one `STEADY` window and
+/// `TIMED`, with `SEEDED_MARGIN` more, so that its finite input lasts until its clock stops.
+fn seeded(speed: f64, warm: Duration) -> u64 {
+    (speed * SEEDED_MARGIN * (warm + STEADY + TIMED).as_secs_f64()) as u64
 }
+
+/// The extra share of records a finite input holds beyond what its speed gives over its run, since a run can outlast
+/// or outpace that: each slice ends on the first poll after `SLICE`, and a run on fewer cores than the run it was
+/// scaled from does more on each core than scaling by cores gives.
+const SEEDED_MARGIN: f64 = 1.25;
 
 /// The records a finite input holds: `rows`, but never fewer than the check sends, and from S3 never more than the
 /// bucket holds.
@@ -835,17 +840,12 @@ fn sized(case: Case, rows: u64) -> u64 {
     }
 }
 
-/// The last run's `result`, which fails naming `run` if its input ran out before its clock stopped, if it timed no
-/// records, or if it swung ([`swung`]): none of these gives one speed.
+/// The last run's `result`, which fails naming `run` if it timed no records or if it swung ([`swung`]): neither gives
+/// one speed.
 fn counted(run: &str, result: Result<Timed, String>) -> Result<Timed, String> {
-    result.and_then(|r| match (r.ran_out, r.documents, &r.swung) {
-        (true, ..) => Err(format!(
-            "{run}'s input ran out before its clock stopped: it was already a rerun, or it read all of the S3 bucket's {} \
-             records, which ENGINE_ROWS raises",
-            rows()
-        )),
-        (_, 0, _) => Err(format!("{run} timed no records")),
-        (_, _, Some(s)) => Err(format!(
+    result.and_then(|r| match (r.documents, &r.swung) {
+        (0, _) => Err(format!("{run} timed no records")),
+        (_, Some(s)) => Err(format!(
             "{run} is invalid: its timed slice {} ran at {:.0} records/s, {:.0}% of the median slice's {:.0} records/s",
             s.slice,
             s.speed,
@@ -857,12 +857,18 @@ fn counted(run: &str, result: Result<Timed, String>) -> Result<Timed, String> {
 }
 
 /// The records a run whose finite input ran out before its clock stopped runs again on: as many as [`seeded`] gives
-/// at the fastest speed it reached, when that is more than the `rows` it had.
-fn again(timed: &Timed, case: Case, rows: u64) -> Option<u64> {
-    if !timed.ran_out {
-        return None;
-    }
-    Some(sized(case, seeded(timed.reached))).filter(|&more| more > rows)
+/// at the fastest speed it `reached` over the longest warm-up, `MOST_WARM`, when that is more than the `rows` it had.
+fn again(reached: f64, case: Case, rows: u64) -> Option<u64> {
+    Some(sized(case, seeded(reached, MOST_WARM))).filter(|&more| more > rows)
+}
+
+/// How a run ended: timed for `TIMED`, or out of input before its clock stopped, which leaves no speed to report.
+enum Ran {
+    Timed(Timed),
+    /// The fastest a warm-up window or a timed slice delivered, in input records a second.
+    RanOut {
+        reached: f64,
+    },
 }
 
 /// The multiple of its `rows` of records that a run over `transport` adds to the brokers' logs, counting its output as
@@ -2338,13 +2344,9 @@ struct Timed {
     documents: u64,
     /// How long the clock ran.
     seconds: f64,
-    /// Whether its finite input ran out before its clock stopped, which leaves no speed to report.
+    /// How long the engine warmed before the clock started.
     #[serde(skip)]
-    ran_out: bool,
-    /// The fastest a warm-up window or a timed slice delivered, in input records a second: what a run whose input
-    /// ran out runs again on.
-    #[serde(skip)]
-    reached: f64,
+    warm: Duration,
     /// The timed slice whose speed was furthest from the median slice's, past `SLICE_WITHIN` of it.
     #[serde(skip)]
     swung: Option<Swung>,
@@ -2449,7 +2451,7 @@ fn time(
     rest: &[usize],
     services: &Services,
     rows: u64,
-) -> Timed {
+) -> Ran {
     let broker = services.broker.as_ref();
     // Every run from Kafka reads the end of the corpus's one input topic, which grows to the most any run reads, so
     // records are seeded once rather than for each run.
@@ -2518,6 +2520,10 @@ fn time(
         }
         (count() - from) as f64 / kept / at.elapsed().as_secs_f64()
     };
+    // An object destination's count moves a whole object at a time, every `STORE_SECS`, and is read once a second, so a
+    // window or a slice of it is no speed to compare: its run warms for `WARM` and is timed without the steady and
+    // slice checks.
+    let stepped = matches!(ends.give, Give::Store(_));
     let (mut reached, mut before) = (0.0_f64, None);
     let mut ran_out = loop {
         let now = speed(STEADY);
@@ -2525,7 +2531,7 @@ fn time(
         if !left() {
             break true;
         }
-        let warmed = began.elapsed() >= WARM && before.is_some_and(|b| steady(b, now));
+        let warmed = began.elapsed() >= WARM && (stepped || before.is_some_and(|b| steady(b, now)));
         if warmed || began.elapsed() >= MOST_WARM {
             break false;
         }
@@ -2553,7 +2559,7 @@ fn time(
     }
     let wall = at.elapsed().as_secs_f64();
     let (docs, (cpu_after, peak)) = (count() - docs, running.container.usage());
-    let mut timed = Timed {
+    let timed = Timed {
         rows_per_sec: docs as f64 / kept / wall,
         cpu: (cpu_after - cpu) / wall,
         peak,
@@ -2561,10 +2567,8 @@ fn time(
         harness: 1.0 - (idle(rest) - idle_before) / wall / rest.len() as f64,
         documents: docs,
         seconds: wall,
-        ran_out,
-        reached,
-        // A run that ran out ends on a slice cut short, and runs again.
-        swung: if ran_out { None } else { swung(&slices) },
+        warm: at - began,
+        swung: if stepped { None } else { swung(&slices) },
         delivered: 0,
     };
     // Every record the engine took is delivered once: the count holds no loss and no duplicate.
@@ -2588,8 +2592,14 @@ fn time(
     wait_for(&format!("{run} delivering the rest"), want, count, &mut each);
     std::thread::sleep(Duration::from_secs(2));
     assert_eq!(count(), want, "{run}: records delivered, against records taken");
-    timed.delivered = want;
-    timed
+    if ran_out {
+        Ran::RanOut { reached }
+    } else {
+        Ran::Timed(Timed {
+            delivered: want,
+            ..timed
+        })
+    }
 }
 
 /// One row: which pipeline, over which transport.
@@ -2808,21 +2818,31 @@ fn speed() {
                             time(e, (w, t), &run, &on(n), &rest, &services, rows)
                         }))
                         .map_err(|p| panic_message(&p));
+                        let reached = match result {
+                            Ok(Ran::RanOut { reached }) => reached,
+                            Ok(Ran::Timed(timed)) => break counted(&run, Ok(timed)),
+                            Err(why) => break Err(why),
+                        };
                         // A run whose input ran out runs again once, on its own speed.
-                        let rerun = result.as_ref().ok().filter(|_| tries == 1);
-                        match rerun.and_then(|r| again(r, (w, t), rows)) {
-                            Some(more) => {
-                                println!(
-                                    "{:<12} {:<6} {:<9} {:>2} threads ran out of {rows} records, again on {more}",
-                                    w.name,
-                                    t.label(),
-                                    e.label(),
-                                    n * threads_per_core(),
-                                );
-                                rows = more;
-                            }
-                            None => break counted(&run, result),
+                        if tries > 1 {
+                            break Err(format!(
+                                "{run}'s input of {rows} records ran out again before its clock stopped"
+                            ));
                         }
+                        let Some(more) = again(reached, (w, t), rows) else {
+                            break Err(format!(
+                                "{run}'s input of {rows} records ran out before its clock stopped, and the speed it \
+                                 reached, {reached:.0} records/s, would not hold more records; from S3, raise ENGINE_ROWS"
+                            ));
+                        };
+                        println!(
+                            "{:<12} {:<6} {:<9} {:>2} threads ran out of {rows} records, again on {more}",
+                            w.name,
+                            t.label(),
+                            e.label(),
+                            n * threads_per_core(),
+                        );
+                        rows = more;
                     };
                     match &result {
                         Ok(r) => println!(
@@ -3806,13 +3826,14 @@ mod stores {
 mod tests {
     use super::*;
 
-    /// A finite input holds what the engine's last run of its case delivered over `MOST_WARM` and `TIMED`, scaled to
-    /// its cores, and the first `FIRST_ROWS`; one from S3 holds at most `rows()`.
+    /// A finite input holds what the engine's last run of its case delivered over that run's warm-up and `TIMED`,
+    /// scaled to its cores, and the first `FIRST_ROWS`; one from S3 holds at most `rows()`.
     #[test]
-    fn a_finite_input_holds_what_its_engine_reads_over_the_longest_warm_up_and_the_timed_run() {
+    fn a_finite_input_holds_what_its_engine_reads_over_its_last_warm_up_and_the_timed_run() {
         let (one, other) = ((&WORKLOADS[0], TRANSPORTS[0]), (&WORKLOADS[1], TRANSPORTS[0]));
         let at = |speed: f64| Timed {
             rows_per_sec: speed,
+            warm: WARM,
             ..Default::default()
         };
         assert_eq!(rows_for(&[], one, Engine::Smeltr, 2), FIRST_ROWS);
@@ -3822,7 +3843,7 @@ mod tests {
             (one, Engine::Smeltr, 2, Err("failed".into())),
             (other, Engine::Logstash, 2, Ok(at(slow * 10.0))),
         ];
-        assert_eq!(rows_for(&timed, one, Engine::Logstash, 4), 300_000);
+        assert_eq!(rows_for(&timed, one, Engine::Logstash, 4), 137_500);
         assert_eq!(rows_for(&timed, one, Engine::Smeltr, 4), FIRST_ROWS);
         let fast = rows() as f64;
         let s3 = *TRANSPORTS.iter().find(|t| t.from == In::S3Sqs).unwrap();
@@ -3830,7 +3851,7 @@ mod tests {
             (one, Engine::Smeltr, 2, Ok(at(fast))),
             ((one.0, s3), Engine::Smeltr, 2, Ok(at(fast))),
         ];
-        assert_eq!(rows_for(&timed, one, Engine::Smeltr, 2), seeded(fast));
+        assert_eq!(rows_for(&timed, one, Engine::Smeltr, 2), seeded(fast, WARM));
         assert_eq!(rows_for(&timed, (one.0, s3), Engine::Smeltr, 2), rows());
     }
 
@@ -3875,38 +3896,18 @@ mod tests {
     }
 
     /// A run whose finite input ran out before its clock stopped runs again on what `seeded` gives at the fastest speed
-    /// it reached, unless that is no more than it had, as from a full S3 bucket; it is invalid if it does not run again.
-    /// A run that timed every slice does not run again.
+    /// it reached, unless that is no more than it had, as from a full S3 bucket. A run that timed no records is invalid.
     #[test]
     fn a_run_whose_input_ran_out_runs_again_on_its_own_speed() {
         let one = (&WORKLOADS[0], TRANSPORTS[0]);
         let s3 = (&WORKLOADS[0], *TRANSPORTS.iter().find(|t| t.from == In::S3Sqs).unwrap());
-        let ran_out = Timed {
-            ran_out: true,
-            reached: 10_000.0,
+        assert_eq!(again(10_000.0, one, FIRST_ROWS), Some(1_937_500));
+        assert_eq!(again(10_000.0, one, 1_937_500), None);
+        assert_eq!(again(1e9, s3, rows()), None);
+        let timed = Timed {
+            documents: 300_000,
             ..Default::default()
         };
-        assert_eq!(again(&ran_out, one, FIRST_ROWS), Some(1_500_000));
-        assert_eq!(again(&ran_out, one, 1_500_000), None);
-        assert_eq!(
-            again(
-                &Timed {
-                    reached: 1e9,
-                    ..ran_out.clone()
-                },
-                s3,
-                rows()
-            ),
-            None
-        );
-        let why = counted("es-test-out", Ok(ran_out.clone())).unwrap_err();
-        assert!(why.starts_with("es-test-out's input ran out"), "{why}");
-        let timed = Timed {
-            ran_out: false,
-            documents: 300_000,
-            ..ran_out
-        };
-        assert_eq!(again(&timed, one, FIRST_ROWS), None);
         assert!(counted("es-test-timed", Ok(timed.clone())).is_ok());
         let why = counted("es-test-none", Ok(Timed { documents: 0, ..timed })).unwrap_err();
         assert_eq!(why, "es-test-none timed no records");

@@ -787,7 +787,7 @@ connector-speed: live-up
 # records over HTTP and from Kafka, its output checked before it is timed. `ENGINES`, `ENGINE_PIPELINES` and
 # `ENGINE_TRANSPORTS` (http, kafka) pick by name,
 # `ENGINE_THREADS=2,4,8` sets the hardware threads each row gives the engine, in whole cores (one core's, then two's, when unset), `ENGINE_ROWS` (4,000,000) is how
-# many records the harness's Kafka ceiling and the S3 bucket each hold; a run reads what its engine delivered in 150 seconds at its last run, `ENGINE_ROUNDS` (3) how often each row runs, and `ENGINE_MEMORY_GB` (4) the container's
+# many records the harness's Kafka ceiling and the S3 bucket each hold (a run reads a quarter more than its engine's last run delivered over its warm-up and 35 seconds), `ENGINE_ROUNDS` (3) how often each row runs, and `ENGINE_MEMORY_GB` (4) the container's
 # memory.
 [doc("Smeltr, Logstash, Vector and NiFi timed on the same cores, memory and records.")]
 [group("dev")]
