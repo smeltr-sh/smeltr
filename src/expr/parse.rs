@@ -432,6 +432,19 @@ impl<'s> Parser<'s> {
         }
     }
 
+    fn expect_name(&mut self, what: &str) -> Result<(String, Span), ParseError> {
+        match self.advance() {
+            Spanned {
+                token: Token::Ident(n),
+                span,
+            } => Ok((n, span)),
+            s => Err(ParseError {
+                span: s.span,
+                message: format!("expected {what}"),
+            }),
+        }
+    }
+
     fn expect_eof(&self) -> Result<(), ParseError> {
         if self.at_eof() {
             Ok(())
@@ -606,18 +619,7 @@ impl<'s> Parser<'s> {
 
     fn let_stmt(&mut self) -> Result<Stmt, ParseError> {
         self.advance(); // `let`
-        let (name, name_span) = match self.advance() {
-            Spanned {
-                token: Token::Ident(n),
-                span,
-            } => (n, span),
-            s => {
-                return Err(ParseError {
-                    span: s.span,
-                    message: "expected a name after `let`".into(),
-                });
-            }
-        };
+        let (name, name_span) = self.expect_name("a name after `let`")?;
         if name.contains('.') {
             return Err(self.error(format!("a local's name cannot be dotted: `{name}`")));
         }
@@ -1176,18 +1178,7 @@ impl<'s> Parser<'s> {
     /// that type, and every `return` coerces to it.
     fn function_decl(&mut self) -> Result<Stmt, ParseError> {
         self.advance(); // `function`
-        let (name, name_span) = match self.advance() {
-            Spanned {
-                token: Token::Ident(n),
-                span,
-            } => (n, span),
-            s => {
-                return Err(ParseError {
-                    span: s.span,
-                    message: "expected a name after `function`".into(),
-                });
-            }
-        };
+        let (name, name_span) = self.expect_name("a name after `function`")?;
         if name.contains('.') {
             return Err(self.error("a function name cannot be dotted"));
         }
@@ -1281,6 +1272,15 @@ impl<'s> Parser<'s> {
         }
     }
 
+    /// A type that stands `keys` levels deeper than where it is written, as a field's type stands under each key of
+    /// its path after the first.
+    fn type_under(&mut self, keys: usize) -> Result<DataType, ParseError> {
+        match keys {
+            0 => self.type_expr(),
+            _ => self.deeper(|p| p.type_under(keys - 1)),
+        }
+    }
+
     /// A type exception: one of the engine's types by name, `array<T>`, or `{name: T}`, open where it ends in `...`.
     fn type_expr(&mut self) -> Result<DataType, ParseError> {
         self.depth += 1;
@@ -1348,7 +1348,7 @@ impl<'s> Parser<'s> {
                         token: Token::Ident(n),
                         span,
                     } if span.slice(p.src) == n && n.split('.').all(tree::is_plain) => {
-                        (span, n.split('.').map(String::from).collect())
+                        (span, tree::segments(&n).map(|key| key.into_owned()).collect())
                     }
                     Spanned {
                         token: Token::Str(n),
@@ -1364,7 +1364,7 @@ impl<'s> Parser<'s> {
                     }
                 };
                 p.expect_punct(Punct::Colon, "`:` after the field name")?;
-                let ty = p.type_expr()?;
+                let ty = p.type_under(path.len() - 1)?;
                 entries.push((span, path, ty));
                 Ok(())
             })?;
@@ -1465,18 +1465,7 @@ impl<'s> Parser<'s> {
             return Err(self.error("expected `let` after `for (`"));
         }
         self.advance();
-        let (var, var_span) = match self.advance() {
-            Spanned {
-                token: Token::Ident(n),
-                span,
-            } => (n, span),
-            s => {
-                return Err(ParseError {
-                    span: s.span,
-                    message: "expected a loop variable name after `let`".into(),
-                });
-            }
-        };
+        let (var, var_span) = self.expect_name("a loop variable name after `let`")?;
         if var.contains('.') {
             return Err(self.error(format!("a loop variable's name cannot be dotted: `{var}`")));
         }
@@ -1670,18 +1659,7 @@ impl<'s> Parser<'s> {
             // A dot here follows an expression, never a bare identifier chain (the lexer collapsed those).
             if self.peek() == &Token::Punct(Punct::Dot) {
                 self.advance();
-                let (name, name_span) = match self.advance() {
-                    Spanned {
-                        token: Token::Ident(n),
-                        span,
-                    } => (n, span),
-                    s => {
-                        return Err(ParseError {
-                            span: s.span,
-                            message: "expected a field or method name after `.`".into(),
-                        });
-                    }
-                };
+                let (name, name_span) = self.expect_name("a field or method name after `.`")?;
                 // Member access desugars to the bracket form, one level per segment: `tags[0].geo.city` is
                 // `tags[0]["geo"]["city"]`.
                 if self.peek() != &Token::Punct(Punct::LParen) {
@@ -3063,6 +3041,23 @@ mod tests {
             let e = parse_block(src).unwrap_err();
             assert_eq!(e.message, message, "{src}");
         }
+        // A path splits into keys as a name does: past the nesting bound, the rest is one key. Each key after the first
+        // nests the field's type one level deeper, so paths written inside one another count toward the bound together.
+        let path = |keys: usize| vec!["a"; keys].join(".");
+        let mut ty = open(&format!("x: {{{}: i64}};", path(20_000)));
+        let mut keys = Vec::new();
+        while let DataType::Struct(fields, _) = ty {
+            let [(key, inner)] = <[_; 1]>::try_from(fields).expect("one field");
+            keys.push(key);
+            ty = inner;
+        }
+        assert_eq!(keys.len(), crate::format::json::MAX_NESTING);
+        assert_eq!(keys.last(), Some(&path(20_000 - keys.len() + 1)));
+        let sixty = path(60);
+        assert!(parse_block(&format!("x: {{{sixty}: {{{sixty}: i64}}}};")).is_ok());
+        let err =
+            parse_block(&format!("x: {{{sixty}: {{{sixty}: {{{sixty}: i64}}}}}};")).expect_err("paths past the bound");
+        assert!(err.message.contains("nests more than"), "{:?}", err.message);
         // A `>` the lexer glued to the next token still closes a type argument.
         let nested = |depth: usize| {
             let mut t = DataType::I64;
