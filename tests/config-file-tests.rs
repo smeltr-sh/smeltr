@@ -865,7 +865,10 @@ fn a_relative_lookup_path_with_no_bundle_says_so() {
     assert!(err.contains("came from no bundle"), "got: {err}");
     // A table whose file is not uploaded yet is refused where a pipeline uses it, and says what to do.
     let err = refusal(&json.replace("lookups/geo.csv", ""));
-    assert!(err.contains("no file is uploaded for this table: upload one"), "got: {err}");
+    assert!(
+        err.contains("no file is uploaded for this table: upload one"),
+        "got: {err}"
+    );
 }
 
 const ROUTE: &str = r#"{"id":"r","source":"s","pipeline":"p"}"#;
