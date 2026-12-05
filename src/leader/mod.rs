@@ -600,12 +600,15 @@ async fn capture_report(
     body: axum::body::Body,
 ) -> Result<axum::http::StatusCode, (axum::http::StatusCode, String)> {
     let (report, _reading) = state.captures.read_report(body).await.map_err(|refused| {
-        let status = match refused {
-            capture::ReportRefused::Busy => axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            capture::ReportRefused::TooLarge(_) => axum::http::StatusCode::PAYLOAD_TOO_LARGE,
-            capture::ReportRefused::Unreadable(_) => axum::http::StatusCode::BAD_REQUEST,
-        };
-        (status, refused.to_string())
+        use axum::http::StatusCode;
+        match refused {
+            capture::ReportRefused::Busy => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "the leader is reading other capture reports, so this one has to be sent again".to_string(),
+            ),
+            capture::ReportRefused::TooLarge(why) => (StatusCode::PAYLOAD_TOO_LARGE, why),
+            capture::ReportRefused::Unreadable(why) => (StatusCode::BAD_REQUEST, why),
+        }
     })?;
     if report.worker_id != worker_id {
         return Err((

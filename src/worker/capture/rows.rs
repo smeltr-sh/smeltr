@@ -335,6 +335,7 @@ pub(crate) mod tests {
     use crate::core::buffer::BufferPool;
     use crate::worker::capture::session::Admitted;
     use crate::worker::capture::session::tests::held;
+    use crate::worker::capture::tests::capture_reports;
     use crate::worker::capture::tests::with_room;
 
     use std::collections::HashSet;
@@ -370,18 +371,22 @@ pub(crate) mod tests {
         let s1 = captures.admit(&[invitation("s1", 3, 1_000_000, 60)]).remove(0);
 
         offer(&captures, &s1, 0, &a);
-        assert_eq!(names(&captures.progress("w1")[0]), ["id"]);
-        assert!(captures.progress("w1").is_empty(), "nothing new");
+        assert_eq!(names(&capture_reports(captures.progress("w1"))[0]), ["id"]);
+        assert!(capture_reports(captures.progress("w1")).is_empty(), "nothing new");
         offer(&captures, &s1, 1, &a);
         assert_eq!(
-            names(&captures.progress("w1")[0]),
+            names(&capture_reports(captures.progress("w1"))[0]),
             ["id"],
             "a report carries the fields it holds"
         );
 
         offer(&captures, &s1, 2, &b);
         assert!(!captures.open(&s1), "hit its match count");
-        assert_eq!(names(&captures.finished("w1")[0]), ["n"], "the newest schema's");
+        assert_eq!(
+            names(&capture_reports(captures.finished("w1"))[0]),
+            ["n"],
+            "the newest schema's"
+        );
     }
 
     /// A payload that did not read is captured with why, in its record's first field.

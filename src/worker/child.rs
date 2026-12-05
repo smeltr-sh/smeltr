@@ -673,7 +673,7 @@ pub fn run_runtime_child() -> ! {
             }
         }
         for report in captures.finished(&spec.worker_id) {
-            let session = report.session.clone();
+            let session = report.report.session.clone();
             if send_captured(&mut locked, incarnation, report) {
                 captures.sent(&session);
             }

@@ -2894,6 +2894,7 @@ const BLOCKED_EXIT: i32 = 75;
 
 #[cfg(test)]
 mod tests {
+    use crate::worker::capture::tests::capture_reports;
 
     use crate::core::id::DestId;
     use crate::worker::deploy::reader_depth;
@@ -4973,10 +4974,9 @@ mod tests {
             captures.admit(&[crate::worker::capture::tests::at_destination("s1", "es", 10)]);
             let at = captures.at_destinations().remove(0);
             captures.offer_sent(&at, row());
-            let report = captures
-                .finished("w1")
+            let report = capture_reports(captures.finished("w1"))
                 .into_iter()
-                .chain(captures.progress("w1"))
+                .chain(capture_reports(captures.progress("w1")))
                 .next();
             report.map_or(0, |r| r.batches.iter().map(|b| b.rows.len()).sum::<usize>())
         };

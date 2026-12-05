@@ -259,7 +259,7 @@ impl Session {
         let mut bytes = 0usize;
         let mut truncated = false;
         // How many rows of each worker's batch, by its place in that worker's entry, the session keeps.
-        let mut kept: HashMap<(&str, usize), usize> = HashMap::new();
+        let mut kept: HashMap<(String, usize), usize> = HashMap::new();
         for (worker, at, sent) in in_order(&self.per_worker) {
             if truncated || rows >= self.invitation.max_matches {
                 break;
@@ -279,12 +279,8 @@ impl Session {
                 taken += 1;
                 rows += 1;
             }
-            kept.insert((worker, at), taken);
+            kept.insert((worker.to_string(), at), taken);
         }
-        let kept: HashMap<(String, usize), usize> = kept
-            .into_iter()
-            .map(|((worker, at), taken)| ((worker.to_string(), at), taken))
-            .collect();
         for (worker, batches) in &mut self.per_worker {
             for (at, batch) in batches.iter_mut().enumerate() {
                 batch
@@ -536,17 +532,6 @@ pub(crate) enum ReportRefused {
     Busy,
     TooLarge(String),
     Unreadable(String),
-}
-
-impl std::fmt::Display for ReportRefused {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            ReportRefused::Busy => {
-                f.write_str("the leader is reading other capture reports, so this one has to be sent again")
-            }
-            ReportRefused::TooLarge(why) | ReportRefused::Unreadable(why) => f.write_str(why),
-        }
-    }
 }
 
 /// Every capture the leader is running.

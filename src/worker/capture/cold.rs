@@ -481,6 +481,7 @@ pub fn source_config_of(dto: crate::config_file::SourceDto) -> Result<crate::io:
 mod tests {
     use super::*;
     use crate::worker::capture::session::tests::{deployed_here, held};
+    use crate::worker::capture::tests::capture_reports;
     use crate::worker::capture::tests::with_room;
 
     use std::collections::HashSet;
@@ -530,7 +531,7 @@ mod tests {
             &Default::default(),
         );
 
-        let reports = captures.finished("w1");
+        let reports = capture_reports(captures.finished("w1"));
         assert_eq!(reports.len(), 1);
         match &reports[0].finished {
             Some(CaptureEnd::Failed(reason)) => {
@@ -551,7 +552,7 @@ mod tests {
         captures.admit(&[invitation("s1", 100, 1_000_000, 0)]);
         assert!(!captures.watching("orders"), "already past its deadline");
 
-        let reports = captures.finished("w1");
+        let reports = capture_reports(captures.finished("w1"));
         assert_eq!(reports.len(), 1);
         assert!(reports[0].batches.is_empty());
         assert_eq!(reports[0].finished, Some(CaptureEnd::Deadline));
@@ -572,7 +573,7 @@ mod tests {
         let registry = Arc::new(crate::metrics::Metrics::new());
         run_cold_capture(&captures, &admitted, &registry, &Default::default());
 
-        let reports = captures.finished("w1");
+        let reports = capture_reports(captures.finished("w1"));
         assert_eq!(reports.len(), 1);
         match &reports[0].finished {
             Some(CaptureEnd::Failed(reason)) => assert!(reason.contains("topic"), "{reason}"),
@@ -596,7 +597,7 @@ mod tests {
         registry.incr("smeltr_rows_in_total", &[("thread", "reader-0")], 5);
         run_cold_capture(&captures, &first, &registry, &Default::default());
 
-        let reports = captures.finished("w1");
+        let reports = capture_reports(captures.finished("w1"));
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].finished, Some(CaptureEnd::Matches), "one wanted, one caught");
         let parsed: serde_json::Value =
@@ -612,7 +613,7 @@ mod tests {
         let second = captures.admit(&[second]).remove(0);
         run_cold_capture(&captures, &second, &registry, &Default::default());
 
-        let reports = captures.finished("w1");
+        let reports = capture_reports(captures.finished("w1"));
         let report = reports
             .iter()
             .find(|r| r.session == "s2")
@@ -650,8 +651,8 @@ mod tests {
 
         let deadline = Instant::now() + Duration::from_secs(10);
         let finished = loop {
-            if let Some(report) = captures.finished("w1").pop() {
-                break report.report.finished;
+            if let Some(report) = capture_reports(captures.finished("w1")).pop() {
+                break report.finished;
             }
             assert!(Instant::now() < deadline, "nothing arrived");
             if let Ok(mut sender) = std::net::TcpStream::connect(("127.0.0.1", port)) {
@@ -720,7 +721,7 @@ mod tests {
             "the cold session outlived the source it was reading"
         );
         assert!(
-            captures.finished("w1").is_empty(),
+            capture_reports(captures.finished("w1")).is_empty(),
             "the cold session would still have answered for this worker"
         );
         assert!(
@@ -740,7 +741,7 @@ mod tests {
 
         captures.set_deployed(&deployed(&["orders"]));
         assert_eq!(
-            captures.finished("w1").len(),
+            capture_reports(captures.finished("w1")).len(),
             1,
             "a finished capture was dropped instead of handed back"
         );
@@ -858,7 +859,9 @@ mod tests {
             "the old driver's failure ended the later admission"
         );
         assert!(
-            captures.progress("w1").iter().all(|r| rows(&r.batches) == 0),
+            capture_reports(captures.progress("w1"))
+                .iter()
+                .all(|r| rows(&r.batches) == 0),
             "the old driver's records reached the later admission"
         );
     }
