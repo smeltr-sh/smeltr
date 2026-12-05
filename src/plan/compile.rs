@@ -4416,6 +4416,11 @@ impl Compiler<'_> {
 
     fn restore(&mut self, (compiler, lens): (Self, Vec<usize>)) {
         let mut current = std::mem::replace(self, compiler);
+        debug_assert_eq!(
+            lens.len(),
+            current.outer.len() + 1,
+            "a level was entered or left between the two"
+        );
         for (list, len) in current.outer.iter_mut().chain([&mut current.instrs]).zip(lens) {
             list.truncate(len);
         }
