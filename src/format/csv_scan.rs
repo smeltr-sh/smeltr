@@ -286,6 +286,7 @@ fn unescape(raw: &[u8], c: &CsvConfig) -> Option<String> {
 pub(crate) struct Records<'t> {
     text: &'t [u8],
     config: CsvConfig,
+    trusted_utf8: bool,
     /// Where the next record starts.
     pub(crate) at: usize,
     /// The line the next record starts on.
@@ -301,8 +302,17 @@ impl<'t> Records<'t> {
                 delimiter,
                 ..CsvConfig::default()
             },
+            trusted_utf8: false,
             at: 0,
             line,
+        }
+    }
+
+    /// As [`Records::new`], for text that is already a `str`: it is UTF-8, so no field is checked for it.
+    pub(crate) fn of_text(text: &'t str, line: usize, delimiter: u8) -> Records<'t> {
+        Records {
+            trusted_utf8: true,
+            ..Records::new(text.as_bytes(), line, delimiter)
         }
     }
 }
@@ -321,7 +331,8 @@ impl<'t> Iterator for Records<'t> {
             let (start, line) = (self.at, self.line);
             let (mut fields, mut whole, mut i) = (Vec::new(), true, start);
             let end = loop {
-                let Some((field, end)) = scan_field::<true>(text, i, &self.config, false, &mut whole) else {
+                let Some((field, end)) = scan_field::<true>(text, i, &self.config, self.trusted_utf8, &mut whole)
+                else {
                     whole = false;
                     break text.len();
                 };
@@ -349,7 +360,7 @@ mod tests {
     use super::*;
 
     fn records(text: &str, line: usize, delimiter: u8) -> Vec<(usize, Option<Vec<String>>)> {
-        let records = Records::new(text.as_bytes(), line, delimiter);
+        let records = Records::of_text(text, line, delimiter);
         let texts = |fields: Vec<Field>| fields.into_iter().map(|f| f.text.into_owned()).collect();
         records.map(|(line, fields)| (line, fields.map(texts))).collect()
     }

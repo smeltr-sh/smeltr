@@ -827,9 +827,10 @@ fn csv_rows<'b>(
     delimiter: u8,
 ) -> Result<impl Iterator<Item = Result<Vec<csv_scan::Field<'b>>, LookupError>>, LookupError> {
     let rows = &bytes[rest.at..];
-    std::str::from_utf8(rows).map_err(|e| LookupError(format!("lookup file `{shown}` is not valid UTF-8: {e}")))?;
+    let rows =
+        std::str::from_utf8(rows).map_err(|e| LookupError(format!("lookup file `{shown}` is not valid UTF-8: {e}")))?;
     let shown = shown.to_string();
-    let records = csv_scan::Records::new(rows, rest.line, delimiter);
+    let records = csv_scan::Records::of_text(rows, rest.line, delimiter);
     Ok(records.map(move |(line, fields)| {
         fields.ok_or_else(|| LookupError(format!("lookup file `{shown}` line {line}: malformed quoting")))
     }))
