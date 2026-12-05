@@ -2306,7 +2306,8 @@ pub struct LookupTableDto {
 #[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
 pub enum LookupSourceDto {
     Csv {
-        path: String,
+        #[serde(with = "no_file_yet")]
+        path: Option<LookupPath>,
         /// One ASCII character, as a 1-character string.
         delimiter: String,
     },
@@ -2315,8 +2316,76 @@ pub enum LookupSourceDto {
         rows: Vec<Vec<String>>,
     },
     Mmdb {
-        path: String,
+        #[serde(with = "no_file_yet")]
+        path: Option<LookupPath>,
     },
+}
+
+impl LookupSourceDto {
+    /// The file the table reads. An inline table reads none, and neither does one whose file is not uploaded yet.
+    pub fn file(&self) -> Option<&LookupPath> {
+        match self {
+            LookupSourceDto::Csv { path, .. } | LookupSourceDto::Mmdb { path } => path.as_ref(),
+            LookupSourceDto::Inline { .. } => None,
+        }
+    }
+}
+
+/// A lookup file's path, relative to the bundle that names it: `lookups/<name>`, where an upload puts it. A table's
+/// contents can be read through its output fields, so a path outside `lookups/` is refused where it is parsed, and a
+/// link on disk is refused where the file is resolved.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct LookupPath(String);
+
+impl TryFrom<String> for LookupPath {
+    type Error = String;
+    fn try_from(path: String) -> Result<Self, String> {
+        use std::path::Component;
+        let mut parts = std::path::Path::new(&path).components();
+        let in_lookups = matches!(parts.next(), Some(Component::Normal(first)) if first == super::LOOKUPS_DIR)
+            && parts.clone().next().is_some()
+            && parts.all(|c| matches!(c, Component::Normal(_)));
+        match in_lookups {
+            true => Ok(LookupPath(path)),
+            false => Err(format!(
+                "lookup file `{path}` is not in `{dir}/`, where a bundle keeps its lookup files -- name it `{dir}/<name>`",
+                dir = super::LOOKUPS_DIR
+            )),
+        }
+    }
+}
+
+impl std::ops::Deref for LookupPath {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+/// A table whose file is not uploaded yet has the path `""`.
+pub(crate) mod no_file_yet {
+    use super::LookupPath;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(path: &Option<LookupPath>, to: S) -> Result<S::Ok, S::Error> {
+        to.serialize_str(path.as_deref().unwrap_or(""))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<Option<LookupPath>, D::Error> {
+        parse(&String::deserialize(from)?).map_err(serde::de::Error::custom)
+    }
+
+    pub(crate) fn parse(path: &str) -> Result<Option<LookupPath>, String> {
+        (!path.is_empty())
+            .then(|| LookupPath::try_from(path.to_string()))
+            .transpose()
+    }
+}
+
+impl std::fmt::Display for LookupPath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]

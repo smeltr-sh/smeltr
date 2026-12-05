@@ -11,8 +11,8 @@ use axum::http::header;
 use axum::response::{IntoResponse, Response};
 
 use smeltr::config_file::{
-    self, Credential, FileConfig, FileSet, LookupSourceDto, Objects, Part, PartId, TestSummary, list_tests,
-    sample_path, slugify, test_path,
+    self, Credential, FileConfig, FileSet, Objects, Part, PartId, TestSummary, list_tests, sample_path, slugify,
+    test_path,
 };
 use smeltr::leader::envelope::{Envelope, Refusal};
 use smeltr::leader::{blocking, blocking_answer};
@@ -149,7 +149,7 @@ fn contents_in(data_dir: &Path, area: &str, id: &str, q: &ExportQuery) -> Result
         pipelines: named(file.pipelines.iter().map(|p| &p.id), &file.pipeline_names()),
         lookup_tables: (file.lookup_tables.iter())
             .map(|t| {
-                let path = table_file(&t.source).map(str::to_string);
+                let path = t.source.file().map(|p| p.to_string());
                 TableContents {
                     id: t.id.clone(),
                     bytes: path.as_ref().and_then(|p| files.get(p)).map(|held| held.len()),
@@ -185,14 +185,6 @@ fn named<'a>(ids: impl Iterator<Item = &'a String>, names: &BTreeMap<String, Str
         name: names.get(id).cloned().unwrap_or_else(|| id.clone()),
     })
     .collect()
-}
-
-/// The file a lookup table reads, relative to its bundle. An inline table reads none.
-pub(crate) fn table_file(source: &LookupSourceDto) -> Option<&str> {
-    match source {
-        LookupSourceDto::Csv { path, .. } | LookupSourceDto::Mmdb { path } => Some(path),
-        LookupSourceDto::Inline { .. } => None,
-    }
 }
 
 /// A file of the export: its bytes, or a stored lookup file mapped where the store keeps it, so that even a large
@@ -245,7 +237,7 @@ fn exported(
         .map(|(path, bytes)| (path, Held::Bytes(bytes)))
         .collect();
     for table in &export.file.lookup_tables {
-        let Some(path) = table_file(&table.source) else {
+        let Some(path) = table.source.file() else {
             continue;
         };
         let from = declared_in(&scopes, |file| file.lookup_tables.iter().any(|t| t.id == table.id));
@@ -267,11 +259,8 @@ fn declared_in<'a>(scopes: &[(&'a Reading, FileConfig)], declares: impl Fn(&File
 }
 
 /// The lookup file at `path` in `scope`, mapped where the store holds it.
-fn lookup_bytes(scope: &Reading, path: &str) -> Result<Held, Refusal> {
-    let file = smeltr::plan::config::LookupFile {
-        text: path.to_string(),
-        at: scope.at().lookup(path).map_err(|e| Refusal::not_found(e.to_string()))?,
-    };
+fn lookup_bytes(scope: &Reading, path: &config_file::LookupPath) -> Result<Held, Refusal> {
+    let file = scope.at().lookup(path).map_err(|e| Refusal::not_found(e.to_string()))?;
     Ok(Held::Mapped(file.map().map_err(|e| Refusal::internal(e.to_string()))?))
 }
 
