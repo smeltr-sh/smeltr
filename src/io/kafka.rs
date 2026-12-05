@@ -1105,12 +1105,7 @@ impl Completion {
                     })
                     .rows
                     .push(row),
-                Failure::Refused(reason) => failed.refused.push(Rejection {
-                    doc: row,
-                    reason,
-                    kind: crate::io::RejectionKind::Refused,
-                    record: None,
-                }),
+                Failure::Refused(reason) => failed.refused.push(Rejection::of(&[], row, reason)),
             }
         }
     }
