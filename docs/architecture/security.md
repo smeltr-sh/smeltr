@@ -247,8 +247,9 @@ that presents one of its tokens, each a credential like any other, or, served
 under a certificate, a sender whose certificate chains to one of its trusted
 authorities or is one it names by fingerprint, whoever issued it (RFC 5425,
 5.1), and, when it names hosts, only those of them issued to one of the named
-hosts (RFC 5425, 5.2). A receiver that would admit anyone is refused at load. A
-sender it refuses by its certificate is refused in the handshake. A token
+hosts (RFC 5425, 5.2). A socket receiver also admits a sender from a network it
+names. A receiver that names no token, authority, fingerprint or network is
+refused at load. A sender it refuses by its certificate is refused in the handshake. A token
 crosses the network in every request; without a certificate it crosses in the
 clear, which suits a receiver behind a balancer that ends TLS for it. A
 token is checked before any of the body is read, and the bodies being read
@@ -341,8 +342,9 @@ version is exact: a deployment runs the version its bundle quotes or does not
 run, so rotation is two steps, storing a value and then committing the bundle
 that quotes it, reviewed like any other change. A value is never readable
 back; an admin may ask whether a candidate matches, bounded and logged. The
-secrets encryption key lives outside the data directory so one backup cannot
-carry both.
+secrets encryption key's default place is outside the data directory, so one
+backup cannot carry both. A key given another place belongs outside the data
+directory too; the leader does not check.
 
 **The git host's token, the OIDC client secret and the model endpoint's API
 key are sealed leader settings.** Only the leader uses them. They are sealed under the same key,
