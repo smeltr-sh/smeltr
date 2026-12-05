@@ -125,15 +125,61 @@ describe('Polled', () => {
     stop();
   });
 
-  it('starts again when what its first read reads changes', async () => {
+  it('starts again when what follow reads changes', async () => {
     let asked = $state('a');
     const read = vi.fn((q: string) => Promise.resolve(q.length));
-    const { p, stop } = polled(() => read(asked), { every: 60_000 });
+    const { p, stop } = polled(() => read(asked), { every: 60_000, follow: () => asked });
     await settle(0);
     asked = 'abc';
     await settle(0);
     expect(read.mock.calls).toEqual([['a'], ['abc']]);
     expect(p.value).toBe(3);
+    stop();
+  });
+
+  it('does not start again when what its read reads changes, without follow', async () => {
+    let asked = $state('a');
+    const read = vi.fn((q: string) => Promise.resolve(q.length));
+    const { stop } = polled(() => read(asked), { every: 60_000 });
+    await settle(0);
+    asked = 'abc';
+    await settle(0);
+    expect(read.mock.calls).toEqual([['a']]);
+    stop();
+  });
+
+  it('paused, still reads at once when what follow reads changes', async () => {
+    let asked = $state('a');
+    let on = $state(true);
+    const read = vi.fn((q: string) => Promise.resolve(q.length));
+    const { p, stop } = polled(() => read(asked), {
+      every: 1000,
+      repeat: () => on,
+      follow: () => asked,
+    });
+    await settle(0);
+    on = false;
+    await settle(0);
+    asked = 'abc';
+    await settle(10_000);
+    expect(read.mock.calls).toEqual([['a'], ['abc']]);
+    expect(p.value).toBe(3);
+    stop();
+  });
+
+  it('with wait, reads again at once when shown if hiding dropped a read', async () => {
+    const { read, pending } = reads();
+    const { p, stop } = polled(read, { every: 1000, wait: true });
+    await settle(1000);
+    expect(read).toHaveBeenCalledTimes(1);
+    setHidden(true);
+    pending[0].resolve(1);
+    await settle(0);
+    setHidden(false);
+    expect(read).toHaveBeenCalledTimes(2);
+    pending[1].resolve(2);
+    await settle(0);
+    expect(p.value).toBe(2);
     stop();
   });
 
@@ -183,11 +229,11 @@ describe('Polled', () => {
     stop();
   });
 
-  it('made in a hidden tab, follows what its read reads once the tab is shown', async () => {
+  it('made in a hidden tab, follows what follow reads once the tab is shown', async () => {
     setHidden(true);
     let asked = $state('a');
     const read = vi.fn((q: string) => Promise.resolve(q.length));
-    const { p, stop } = polled(() => read(asked), { every: 60_000 });
+    const { p, stop } = polled(() => read(asked), { every: 60_000, follow: () => asked });
     expect(read).not.toHaveBeenCalled();
     setHidden(false);
     await settle(0);

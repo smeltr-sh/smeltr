@@ -15,14 +15,16 @@ export type Polling<T> = {
   repeat?: () => boolean;
   /** The first read waits `every` too, for a page that already holds a fresh answer. */
   wait?: boolean;
+  /** What the read asks for: a change to what it reads starts the poll again. */
+  follow?: () => unknown;
   /** Takes each answer as well as `value`, for a page that keeps it in state of its own. */
   apply?: (answer: T) => void;
 };
 
 /** One read at a time, the next `every` after an answer or a failure, while `repeat` holds and the tab is shown.
- * Made while a component starts, it stops with the component. A change to what `repeat` reads, or what the first
- * read reads before it awaits, starts it again, reading at once unless `wait`. An answer is dropped once a newer
- * read has begun. */
+ * Made while a component starts, it stops with the component. A change to what `repeat` or `follow` reads starts it
+ * again, reading at once unless `wait`. An answer is dropped once a newer read has begun, and a read dropped before
+ * its answer is read again at once when the poll starts again, unless it is paused. */
 export class Polled<T> {
   /** The latest answer: `undefined` until the first, and kept through a failure. */
   value: T | undefined = $state.raw();
@@ -30,19 +32,21 @@ export class Polled<T> {
   error: unknown = $state.raw();
   #now = () => {};
   #repeating = false;
+  /** Whether the last read began has not yet answered or failed. */
+  #owed = false;
 
   constructor(
     read: () => Promise<T>,
-    { every, repeat = () => true, wait = false, apply }: Polling<T>,
+    { every, repeat = () => true, follow, wait = false, apply }: Polling<T>,
   ) {
     const ms = typeof every === 'number' ? () => every : every;
     $effect(() => {
+      follow?.();
       const again = repeat();
       // `repeat` has just gone false: the poll stops, and this run reads nothing.
       const paused = this.#repeating && !again;
       this.#repeating = again;
-      // While the tab is hidden the poll reads nothing. Showing it runs this effect again, which starts the poll
-      // afresh and tracks the first read's inputs again.
+      // While the tab is hidden the poll reads nothing. Showing it runs this effect again, which starts the poll afresh.
       if (!tab.shown) return;
       let round = 0;
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -52,7 +56,8 @@ export class Polled<T> {
       const tick = () => {
         clearTimeout(timer);
         const mine = ++round;
-        read()
+        this.#owed = true;
+        untrack(read)
           .then(
             (answer) => {
               if (mine !== round) return;
@@ -65,11 +70,13 @@ export class Polled<T> {
             },
           )
           .finally(() => {
-            if (mine === round) later();
+            if (mine !== round) return;
+            this.#owed = false;
+            later();
           });
       };
       this.#now = tick;
-      if (wait || paused) later();
+      if (paused || (wait && !this.#owed)) later();
       else tick();
       return () => {
         round++;
