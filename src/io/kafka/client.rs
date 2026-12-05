@@ -25,7 +25,7 @@
 //! what librdkafka fetched and fetches no more.
 //!
 //! One client has one `group.id`, so sources share a client only when they share a group, brokers, TLS,
-//! properties, `fetchBytes` and whether a fresh partition starts at the earliest or the latest record. Topics, the
+//! properties, `fetch_bytes` and whether a fresh partition starts at the earliest or the latest record. Topics, the
 //! start a source places a fresh partition at, and its stop are each source's own. Two sources may not read one
 //! topic in one group: the group would split its partitions between them.
 //!
@@ -1947,7 +1947,7 @@ impl ClientContext for Routes {
             took as f64 / fetched as f64,
             sizing.expansion
         )) {
-            tracing::warn!(name: "fetch_expansion", target: "sources", group = %self.group(), error, "a Kafka source's records decompress to more than its memory is sized for, so its worker may run out of memory; lower its `fetchBytes` or give the worker more memory");
+            tracing::warn!(name: "fetch_expansion", target: "sources", group = %self.group(), error, "a Kafka source's records decompress to more than its memory is sized for, so its worker may run out of memory; give the worker more memory");
         }
     }
 

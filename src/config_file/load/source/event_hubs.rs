@@ -21,10 +21,6 @@ pub struct EventHubsSourceDto {
     /// `None` is an unbounded streaming source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) stop: Option<StopPositionDto>,
-    /// Unset means the worker sizes it to its memory (`worker::memory::fit`), `FetchBytes::DEFAULT` without a memory
-    /// figure.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) fetch_bytes: Option<FetchBytes>,
     /// How this source's record bytes become text. See [`EncodingLabel`].
     #[serde(default, skip_serializing_if = "EncodingLabel::is_default")]
     encoding: EncodingLabel,
@@ -40,7 +36,6 @@ pub struct EventHubsSourceDto {
 impl SourceSpec for EventHubsSourceDto {
     fn check(&self, s: &SourceDto, errors: &mut ItemErrors<'_>) {
         check_encoding(&self.encoding, &s.id, errors);
-        check_fetch_bytes(self.fetch_bytes, &s.id, errors);
         check_event_hubs_namespace(&self.namespace, &format!("source {:?}", s.id), errors);
         check_event_hubs_sign_in(
             self.connection_string.as_ref(),
@@ -78,14 +73,13 @@ impl SourceSpec for EventHubsSourceDto {
             sign_in,
             start,
             stop,
-            fetch_bytes,
             encoding: _,
             schema_registry: _,
             read: _,
         } = self;
         let brokers = event_hubs_brokers(namespace);
         SourceKind::Kafka(KafkaSourceConfig {
-            fetch_bytes: fetch_bytes.map_or(FetchBytes::DEFAULT, |f| f.0),
+            fetch_bytes: crate::io::settings::DEFAULT_FETCH_BYTES,
             props: event_hubs_props(&brokers, connection_string.as_ref(), sign_in),
             brokers,
             topics: event_hubs.clone(),

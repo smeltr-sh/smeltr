@@ -246,7 +246,7 @@ pub struct CreateWorkerGroupRequest {
 /// seeded on a fresh install gives none -- `group_manifest_at` already answers with the id when a manifest names
 /// nothing, and an invented name would be a name nobody chose.
 pub fn group_manifest(name: Option<String>) -> Vec<u8> {
-    config_file::manifest_bytes(&new_manifest(name))
+    config_file::manifest_bytes(&new_manifest(name), config_file::CURRENT_VERSION)
 }
 
 fn new_manifest(name: Option<String>) -> FileConfig {
@@ -422,7 +422,7 @@ fn update_group_in(
     };
     let edit = git::FileEdit {
         path: "system.json".to_string(),
-        content: Some(config_file::manifest_bytes(&amended)),
+        content: Some(config_file::manifest_bytes(&amended, writing.read().files_at)),
     };
     match writing.commit(vec![edit], &format!("worker group {id}"), author) {
         Ok(commit) => Save::done(commit),
@@ -791,7 +791,7 @@ mod tests {
         };
         let edit = git::FileEdit {
             path: "groups/west/system.json".to_string(),
-            content: Some(config_file::manifest_bytes(&file)),
+            content: Some(config_file::manifest_bytes(&file, config_file::CURRENT_VERSION)),
         };
         git::commit_edits(
             &repo,
@@ -846,7 +846,7 @@ mod tests {
         };
         let edit = git::FileEdit {
             path: format!("groups/{id}/system.json"),
-            content: Some(config_file::manifest_bytes(&file)),
+            content: Some(config_file::manifest_bytes(&file, config_file::CURRENT_VERSION)),
         };
         git::commit_edits(
             &repo,
@@ -1025,7 +1025,7 @@ mod tests {
         };
         let edit = git::FileEdit {
             path: "groups/east/system.json".to_string(),
-            content: Some(config_file::manifest_bytes(&file)),
+            content: Some(config_file::manifest_bytes(&file, config_file::CURRENT_VERSION)),
         };
         git::commit_edits(
             &repo,
@@ -1208,6 +1208,29 @@ mod tests {
             .map(|g| g.name)
             .collect();
         assert_eq!(names, ["Eastern"]);
+    }
+
+    /// A rename writes `system.json` alone, so it keeps the version the group's other files were written at.
+    #[test]
+    fn a_rename_keeps_the_version_the_groups_files_were_written_at() {
+        let data = temp_dir("rename-keeps-version");
+        deploy_to_main(&data, "west", "West");
+        let older = br#"{"version":4,"name":"West"}"#.to_vec();
+        let edit = git::FileEdit {
+            path: "system.json".to_string(),
+            content: Some(older),
+        };
+        let writing = Writing::open_in(&data, "work", None, "west").unwrap();
+        writing.commit(vec![edit], "an older group", &Actor::system()).unwrap();
+
+        let rename = UpdateWorkerGroupRequest {
+            name: "Western".to_string(),
+        };
+        let renamed = update_group_in(&data, "work", None, "west", rename, &Actor::system());
+        assert!(renamed.succeeded(), "{:?}", renamed.errors);
+        let after = Writing::open_in(&data, "work", None, "west").unwrap().read();
+        assert_eq!(after.file.name.as_deref(), Some("Western"));
+        assert_eq!(after.files_at, 4);
     }
 
     /// A branch descends straight from the commit it forked from. It already holds everything `main` did then.

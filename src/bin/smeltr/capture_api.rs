@@ -72,11 +72,12 @@ pub async fn start_capture(
         .map(config_file::SourceDto::dials)
         .unwrap_or_default();
     // A capture reads live records out of a group, so who opened one, and on what, is recorded.
-    let started = open_capture(state, request, actor.id.clone(), config).await;
-    if let Ok((_, lent)) = &started {
+    let open = open_capture(state, request, actor.id.clone(), config);
+    let event = move |(_, lent): &(StartedCapture, Vec<String>)| {
         let what = with_lent(what, lent, &dials);
-        accounts::record_async(store, &actor, "capture-start", &what, "ok").await;
-    }
+        Some(accounts::event_for(&actor, "capture-start", &what, "ok"))
+    };
+    let started = accounts::audited(store, open, event).await;
     Envelope::from(started.map(|(started, _)| started)).into_response()
 }
 
@@ -564,7 +565,7 @@ fn savable(captures: &Captures, access: &Access, session: &str) -> Result<Captur
             "this capture is still running{waiting}. Stop it first to save what it holds"
         )));
     }
-    if status.batches.iter().all(|b| b.rows.is_empty()) {
+    if status.records == 0 {
         return Err(Refusal::conflict(
             "this capture caught nothing, and a sample of no records would preview as an empty pipeline \
              rather than as the problem it is",
@@ -577,7 +578,7 @@ fn savable(captures: &Captures, access: &Access, session: &str) -> Result<Captur
 /// (`config_file::sample_table`), each naming the worker that sent it, with how the capture was taken in every row,
 /// as its `__source` fields are. Pasted records were not captured, so they say nothing of it.
 fn held_table(captures: &Captures, session: &str, status: &CaptureStatus) -> smeltr::heartbeat::CaptureBatch {
-    let mut table = config_file::sample_table(&status.batches);
+    let mut table = config_file::sample_table(&captures.batches(session).unwrap_or_default());
     if status.pasted {
         return table;
     }

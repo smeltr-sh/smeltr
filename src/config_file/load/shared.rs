@@ -275,17 +275,11 @@ pub(crate) const RESERVED_KAFKA_PROPS: &[(&str, &str)] = &[
         "request.required.acks",
         "another name for acks, which is set from this destination's `acks` field",
     ),
-    // That field makes a reader's memory footprint a number this deployment chose.
-    (
-        "queued.max.messages.kbytes",
-        "set from this source's `fetchBytes` field",
-    ),
-    ("queued.min.messages", "set from this source's `fetchBytes` field"),
-    // That field bounds the producer's queue.
-    (
-        "queue.buffering.max.kbytes",
-        "set from this destination's `bufferBytes` field",
-    ),
+    // The worker sizes a reader's queue to its memory (`worker::memory::fit`).
+    ("queued.max.messages.kbytes", "sized to the worker's memory"),
+    ("queued.min.messages", "sized to the worker's memory"),
+    // The worker sizes the producer's queue to its memory.
+    ("queue.buffering.max.kbytes", "sized to the worker's memory"),
     // smeltr reports librdkafka's own statistics as `smeltr_destination_throttled_seconds_total` and
     // `smeltr_destination_buffered_bytes`, which is the only way broker-enforced quota throttling is visible at all;
     // setting it to 0 would switch those series off with nothing to say they had stopped.
@@ -295,17 +289,18 @@ pub(crate) const RESERVED_KAFKA_PROPS: &[(&str, &str)] = &[
     ),
     (
         "queue.buffering.max.messages",
-        "set to its maximum, so this destination's `bufferBytes` field bounds the queue",
+        "set to its maximum, so the worker's memory bounds the queue",
     ),
-    // Each broker's fetch is sized so what it holds once it arrives stays within that field (`io::kafka::ClientSizing::ceiling`).
-    ("fetch.max.bytes", "set from this source's `fetchBytes` field"),
+    // Each broker's fetch is sized so what it holds once it arrives stays within the source's share of the worker's
+    // memory (`io::kafka::ClientSizing`).
+    ("fetch.max.bytes", "sized to the worker's memory"),
     // librdkafka refuses a fetch larger than the message that carries it.
     (
         "receive.message.max.bytes",
-        "kept above the fetch size, as librdkafka requires; the fetch size is set from this source's `fetchBytes` field",
+        "kept above the fetch size, as librdkafka requires; the fetch size follows the worker's memory",
     ),
     // The same as `fetch.max.bytes`, so one hot partition may fill a fetch.
-    ("fetch.message.max.bytes", "set from this source's `fetchBytes` field"),
+    ("fetch.message.max.bytes", "sized to the worker's memory"),
     ("enable.idempotence", "set from this destination's `idempotent` field"),
     (
         "transactional.id",
@@ -1344,21 +1339,6 @@ pub(crate) fn line_breaker_refusal(what: &str, pattern: &str) -> Option<String> 
     }
 }
 
-/// Refuses a Kafka consumer's fetch size outside what one reader may hold.
-pub(super) fn check_fetch_bytes(fetch_bytes: Option<FetchBytes>, id: &str, errors: &mut ItemErrors<'_>) {
-    if let Some(fetch_bytes) = fetch_bytes.filter(|f| f.0 < FetchBytes::MIN || f.0 > FetchBytes::MAX) {
-        errors.at("fetchBytes").push(format!(
-            "source {id:?} lets its consumer hold {} of fetched records; it must \
-             be between {} and {}. Below the floor a reader waits on fetches rather \
-             than working; above the ceiling one reader's queue outweighs every other \
-             buffer the worker holds put together",
-            bytes::exact(fetch_bytes.0),
-            bytes::exact(FetchBytes::MIN),
-            bytes::exact(FetchBytes::MAX)
-        ));
-    }
-}
-
 /// The bootstrap address of an Event Hubs namespace: a bare name is in Azure's public cloud, and a host without a port
 /// is reached on 9093, Event Hubs' Kafka port.
 pub(crate) fn event_hubs_brokers(namespace: &str) -> String {
@@ -1626,21 +1606,6 @@ pub(super) fn to_entra_sign_in(sign_in: &EntraSignInDto) -> EntraSignIn {
     }
 }
 
-/// Refuses a Kafka producer's `bufferBytes` outside the range a worker can hold.
-pub(super) fn check_kafka_buffer(buffer_bytes: Option<BufferBytes>, id: &str, errors: &mut ItemErrors<'_>) {
-    if let Some(buffer_bytes) = buffer_bytes.filter(|b| b.0 < BufferBytes::MIN || b.0 > BufferBytes::MAX) {
-        errors.at("bufferBytes").push(format!(
-            "destination {id:?} lets egress and its producer each hold {}; it must be between {} \
-             and {}. Below the floor an ordinary batch fills the queue and reports a \
-             stall it is not in; above the ceiling a destination that stops draining \
-             costs more memory than the rest of the worker put together",
-            bytes::exact(buffer_bytes.0),
-            bytes::exact(BufferBytes::MIN),
-            bytes::exact(BufferBytes::MAX)
-        ));
-    }
-}
-
 /// Whether `url` names this host: `localhost` or a loopback address. `url` may be a bare `host:port`.
 pub(crate) fn on_loopback(url: &str) -> bool {
     let url = url.trim();
@@ -1807,13 +1772,11 @@ pub(super) fn check_objects(id: &str, o: &ObjectSettingsDto, url: &str, tls: &Tl
             request_limits: (ObjectBytes::MIN, ObjectBytes::MAX),
             request_what: "an object size",
             limit_why: "a file is finished early at this size",
-            // Bounded below, against the object's own limits: files upload in parts, so it need not hold one.
-            buffer_bytes: None,
             stall_after: o.stall_after_secs,
         },
         errors,
     );
-    check_file_limits(id, o.in_flight, o.buffer_bytes, errors);
+    check_file_limits(id, o.in_flight, errors);
     if let Err(why) = crate::io::objects::check_prefix(&o.prefix.0) {
         errors
             .at("prefix")
@@ -1849,25 +1812,8 @@ pub(super) fn check_objects(id: &str, o: &ObjectSettingsDto, url: &str, tls: &Tl
     check_file_interval(o.file_interval_secs, &format!("destination {id:?}"), "written", errors);
 }
 
-/// The buffer and upload concurrency of a destination that writes files: one that uploads them in parts, so its
-/// buffer need not hold a whole file.
-pub(super) fn check_file_limits(
-    id: &str,
-    in_flight: InFlight,
-    buffer_bytes: Option<BufferBytes>,
-    errors: &mut ItemErrors<'_>,
-) {
-    if let Some(stated) = buffer_bytes
-        && (stated.0 < BufferBytes::MIN || stated.0 > BufferBytes::OBJECT_MAX)
-    {
-        errors.at("bufferBytes").push(format!(
-            "destination {id:?} lets egress hold {} for it; it must be between {} and {}. A file is finished once \
-             the rows it holds reach 3/4 of this, so it sizes the files, and egress holds those rows until then",
-            bytes::exact(stated.0),
-            bytes::exact(BufferBytes::MIN),
-            bytes::exact(BufferBytes::OBJECT_MAX)
-        ));
-    }
+/// The upload concurrency of a destination that writes files.
+pub(super) fn check_file_limits(id: &str, in_flight: InFlight, errors: &mut ItemErrors<'_>) {
     if in_flight.0 == 0 || in_flight.0 > crate::io::settings::MAX_SENDERS {
         errors.at("inFlight").push(format!(
             "destination {id:?} uploads {} parts of a file at once; it must be between 1 and {}",
@@ -2159,7 +2105,6 @@ pub(super) struct HttpDelivery<'a> {
     pub(super) request_limits: (usize, usize),
     pub(super) request_what: &'a str,
     pub(super) limit_why: &'a str,
-    pub(super) buffer_bytes: Option<BufferBytes>,
     pub(super) stall_after: StallAfter,
 }
 
@@ -2187,28 +2132,6 @@ pub(super) fn check_http_delivery(d: &HttpDelivery<'_>, errors: &mut ItemErrors<
             bytes::exact(max),
             d.limit_why
         ));
-    }
-    if let Some(stated) = d.buffer_bytes {
-        if stated.0 < BufferBytes::MIN || stated.0 > BufferBytes::MAX {
-            errors.at("bufferBytes").push(format!(
-                "destination {id:?} lets egress hold {} for it; it must be between \
-                 {} and {}. Egress holds a batch from acceptance until the service \
-                 answers for it, so this bounds both the queue and the requests \
-                 outstanding against it",
-                bytes::exact(stated.0),
-                bytes::exact(BufferBytes::MIN),
-                bytes::exact(BufferBytes::MAX)
-            ));
-        }
-        if stated.0 < d.request_bytes {
-            errors.at("bufferBytes").push(format!(
-                "destination {id:?} lets egress hold {} but sends requests of up to \
-                 {}. The buffer must fit a whole request, or there is never room to \
-                 hand one over",
-                bytes::exact(stated.0),
-                bytes::exact(d.request_bytes)
-            ));
-        }
     }
     let Some(in_flight) = d.in_flight else {
         return;
@@ -2361,12 +2284,11 @@ pub(super) fn check_listener(
              the list"
         ));
     }
-    if !(MaxRequestBytes::MIN..=MaxRequestBytes::MAX).contains(&max_request_bytes.0) {
+    if max_request_bytes.0 < MaxRequestBytes::MIN {
         errors.at("maxRequestBytes").push(format!(
-            "{what} reads requests of up to {} bytes; maxRequestBytes is between {} and {}",
+            "{what} reads requests of up to {} bytes; maxRequestBytes is at least {}",
             max_request_bytes.0,
-            MaxRequestBytes::MIN,
-            MaxRequestBytes::MAX
+            MaxRequestBytes::MIN
         ));
     }
     for fingerprint in &tls.sender_fingerprints {
@@ -3007,15 +2929,6 @@ impl RequestCompressionDto {
             Compression::None => None,
             other => unreachable!("check refused a request compressed with {other:?}"),
         }
-    }
-}
-
-/// What egress may hold for an HTTP destination. Unset takes the default, or one whole request if that is larger:
-/// raising the request size alone must never leave a destination unable to hand a request over.
-pub(super) fn effective_buffer_bytes(stated: Option<BufferBytes>, request_bytes: usize) -> usize {
-    match stated {
-        Some(b) => b.0,
-        None => BufferBytes::DEFAULT.max(request_bytes),
     }
 }
 

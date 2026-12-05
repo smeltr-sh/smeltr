@@ -36,6 +36,13 @@ pub(crate) mod tests {
     use super::session::{Admitted, Captures, Filter};
     use crate::heartbeat::CapturedRow;
 
+    /// Captures charged to a bank that always has room, for a test that is not about memory.
+    pub(crate) fn with_room() -> Captures {
+        let captures = Captures::default();
+        captures.charge_to(&crate::memory_bank::MemoryBank::new(usize::MAX), 0);
+        captures
+    }
+
     /// Runs `read` over `records` decoded as those of a Kafka source named `orders`, each with its text of `text`.
     pub(crate) fn decoded<T>(records: &[SourceRecord], text: &[&str], read: impl FnOnce(&DecodedBatch) -> T) -> T {
         let mut pool = BufferPool::new();
@@ -90,7 +97,6 @@ pub(crate) mod tests {
                 tls: Default::default(),
                 start: Default::default(),
                 stop: None,
-                fetch_bytes: Default::default(),
                 encoding: Default::default(),
                 props: Default::default(),
             }),

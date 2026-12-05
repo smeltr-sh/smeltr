@@ -27,10 +27,6 @@ pub struct KafkaDestinationDto {
     /// Seconds one batch may take to deliver before it is a stall.
     #[serde(default, skip_serializing_if = "StallAfter::is_default")]
     pub(crate) stall_after_secs: StallAfter,
-    /// Unset means the worker sizes it to its memory (`worker::memory::fit`), `BufferBytes::DEFAULT` without a
-    /// memory figure.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) buffer_bytes: Option<BufferBytes>,
     /// Where `format` is `"avro"`: the registry each route's record is registered with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) schema_registry: Option<SchemaRegistryDto>,
@@ -72,7 +68,6 @@ impl DestinationSpec for KafkaDestinationDto {
         );
         validate_kafka_props(&self.props, &format!("destination {:?}", d.id), errors);
         check_kafka_tls(&self.tls, &self.props, &format!("destination {:?}", d.id), errors);
-        check_kafka_buffer(self.buffer_bytes, &d.id, errors);
         if self.idempotent && self.acks != AcksDto::All {
             errors
                 .at("acks")
@@ -109,7 +104,6 @@ impl DestinationSpec for KafkaDestinationDto {
             acks,
             idempotent,
             stall_after_secs: _,
-            buffer_bytes: _,
             format,
             field,
             schema_registry,
@@ -157,16 +151,8 @@ impl DestinationSpec for KafkaDestinationDto {
         Some(self.tls.clone())
     }
 
-    fn states_buffer(&self) -> bool {
-        self.buffer_bytes.is_some()
-    }
-
     fn stall_after(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.stall_after_secs.0)
-    }
-
-    fn buffer_bytes(&self) -> usize {
-        self.buffer_bytes.map_or(BufferBytes::DEFAULT, |b| b.0)
     }
 }
 

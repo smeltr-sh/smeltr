@@ -26,7 +26,8 @@ mod memory;
 mod slot;
 // What the sizing guide states of how a deployment is sized (`website/src/lib/worker-sizing.json`).
 pub use memory::{
-    BASELINE_BYTES, COLUMNAR_BYTES_PER_THREAD, LEAST_BATCH_BYTES, LEAST_COLUMNAR_BYTES, SENDER_BYTES, sender_bytes,
+    BASELINE_BYTES, COLUMNAR_BYTES_PER_THREAD, FETCH_BYTES_PER_THREAD, LEAST_BATCH_BYTES, LEAST_COLUMNAR_BYTES,
+    SENDER_BYTES, sender_bytes,
 };
 pub mod deploy;
 pub mod enroll;
@@ -59,8 +60,8 @@ pub struct WorkerConfig {
     pub leader_authority_dir: Option<PathBuf>,
     pub group_id: String,
     pub thread_limit: usize,
-    /// The bytes this worker sizes each deployment to (`memory::fit`). `None` gives every unset part its default.
-    pub memory: Option<usize>,
+    /// The bytes this worker sizes each deployment to (`memory::fit`).
+    pub memory: usize,
     /// Identity, credential and git clone. Must survive a restart.
     pub state_dir: PathBuf,
     /// The enrollment code the operator gave this worker, as they pasted it. Spent for a credential on the first run,
@@ -498,7 +499,7 @@ pub(crate) mod tests {
             leader_authority_dir: None,
             group_id: group.to_string(),
             thread_limit: 1,
-            memory: None,
+            memory: 4 << 30,
             state_dir: dir.to_path_buf(),
             enrollment_code: None,
             stop_after_unreachable_secs: None,
@@ -564,7 +565,7 @@ pub(crate) mod tests {
             commit: head,
             group_id: "west".to_string(),
             thread_limit: 1,
-            memory: None,
+            memory: 4 << 30,
             heartbeat_interval: Duration::from_secs(1),
             worker_id: "w1".to_string(),
             secrets: vec![],
@@ -593,7 +594,6 @@ pub(crate) mod tests {
                     tls: Default::default(),
                     start: Default::default(),
                     stop: None,
-                    fetch_bytes: Default::default(),
                     encoding: Default::default(),
                     props: Default::default(),
                 }),
@@ -636,7 +636,7 @@ pub(crate) mod tests {
                 commit: "c0ffee".to_string(),
                 group_id: "g".to_string(),
                 thread_limit: 1,
-                memory: None,
+                memory: 4 << 30,
                 heartbeat_interval: Duration::from_secs(1),
                 worker_id: "w1".to_string(),
                 secrets: vec![],
@@ -705,7 +705,7 @@ pub(crate) mod tests {
                 commit: "c0ffee".to_string(),
                 group_id: "g".to_string(),
                 thread_limit: 1,
-                memory: None,
+                memory: 4 << 30,
                 heartbeat_interval: Duration::from_secs(1),
                 worker_id: "w1".to_string(),
                 secrets: vec![],

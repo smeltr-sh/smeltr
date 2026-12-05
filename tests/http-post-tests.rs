@@ -483,9 +483,9 @@ fn a_credential_holding_a_line_break_is_refused_when_built() {
     let Err(e) = smeltr::io::build_destination(
         &smeltr::io::settings::DestinationConfig {
             stall_after: Duration::from_secs(5),
-            buffer_bytes: 1024 * 1024,
             ..crate::harness::destination(DestinationKind::Http(c))
         },
+        crate::harness::tick::QUEUE_BYTES,
         metrics,
         &secrets,
         None,

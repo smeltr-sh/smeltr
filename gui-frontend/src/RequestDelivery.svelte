@@ -1,12 +1,11 @@
 <!--
   The delivery fields a request destination's Advanced section holds: how many
-  requests start in flight, how large one grows, how much a worker holds and
-  how long a batch may take. Each form gives its own words for the size.
+  requests start in flight, how large one grows and how long a batch may take. Each form gives its own words for the size.
   Mutates `value` in place.
 -->
 <script lang="ts" module>
   import { byteCount } from './bytes';
-  import { LIMITS, BUFFER_HELP } from './api';
+  import { LIMITS } from './api';
   import type { ByteCount } from './bytes';
 
   /** The settings the fields hold, as every request destination names them; a size is `maxRequestBytes` or
@@ -15,7 +14,6 @@
     inFlight?: number;
     maxRequestBytes?: ByteCount;
     maxBulkBytes?: ByteCount;
-    bufferBytes?: ByteCount;
     stallAfterSecs?: number;
   };
 
@@ -31,7 +29,6 @@
     return (
       (d.inFlight ?? LIMITS.inFlight.default) !== LIMITS.inFlight.default ||
       byteCount(d[size], sizeDefault) !== sizeDefault ||
-      byteCount(d.bufferBytes, LIMITS.bufferBytes.default) !== LIMITS.bufferBytes.default ||
       (d.stallAfterSecs ?? LIMITS.stallAfterSecs.default) !== LIMITS.stallAfterSecs.default
     );
   }
@@ -79,17 +76,6 @@
 </Field>
 <Field optional field={size} label={sizeLabel} help={sizeHelp}>
   <BytesInput value={d[size]} fallback={sizeDefault} onchange={(n) => (d[size] = n)} />
-</Field>
-<Field optional field="bufferBytes" label="buffer">
-  {#snippet help()}
-    {BUFFER_HELP}
-  {/snippet}
-  <BytesInput
-    value={d.bufferBytes}
-    fallback={LIMITS.bufferBytes.default}
-    auto
-    onchange={(n) => (d.bufferBytes = n)}
-  />
 </Field>
 <Field optional field="stallAfterSecs" label="stall after (seconds)">
   {#snippet help()}

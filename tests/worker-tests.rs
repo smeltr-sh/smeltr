@@ -471,6 +471,7 @@ fn standalone_leader_runs_its_own_embedded_worker() {
                 avro: None,
             }))
         },
+        crate::harness::tick::QUEUE_BYTES,
         kafka_metrics(),
         &Default::default(),
         None,
@@ -601,6 +602,7 @@ fn a_restarted_worker_runs_nothing_until_the_leader_answers() {
                 avro: None,
             }))
         },
+        crate::harness::tick::QUEUE_BYTES,
         kafka_metrics(),
         &Default::default(),
         None,
@@ -785,6 +787,7 @@ fn a_revoked_worker_keeps_processing_records_after_revocation() {
                 avro: None,
             }))
         },
+        crate::harness::tick::QUEUE_BYTES,
         kafka_metrics(),
         &Default::default(),
         None,

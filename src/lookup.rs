@@ -358,7 +358,7 @@ impl RowTable {
         {
             return RowTable::open(headers, Some(file), index, match_kind, key);
         }
-        let lines = csv_rows(shown, &file[rest..], delimiter)?;
+        let lines = csv_rows(shown, &file, rest, delimiter)?;
         let mut cells = CellsBuilder::default();
         for (i, fields) in lines.enumerate() {
             let fields = fields?;
@@ -783,45 +783,56 @@ pub(crate) fn check_relative(path: &str) -> Result<(), LookupError> {
 /// be gigabytes.
 pub fn csv_headers(shown: &str, bytes: &[u8], delimiter: u8) -> Result<Vec<String>, LookupError> {
     let (headers, rest) = csv_header(shown, bytes, delimiter)?;
-    for line in csv_rows(shown, &bytes[rest..], delimiter)? {
+    for line in csv_rows(shown, bytes, rest, delimiter)? {
         line?;
     }
     Ok(headers)
 }
 
-/// A lookup file's headers, from its first line that is not blank, and where the rest begins. Only that line is read.
-fn csv_header(shown: &str, bytes: &[u8], delimiter: u8) -> Result<(Vec<String>, usize), LookupError> {
-    let mut at = 0;
-    while at < bytes.len() {
-        let end = bytes[at..]
-            .iter()
-            .position(|&b| b == b'\n')
-            .map_or(bytes.len(), |n| at + n + 1);
-        let line = std::str::from_utf8(&bytes[at..end])
+/// A lookup file's headers, from its first record that is not blank, and where the rest begins: the byte, and the
+/// line it is on. Only that record is read.
+fn csv_header(shown: &str, bytes: &[u8], delimiter: u8) -> Result<(Vec<String>, Rest), LookupError> {
+    // A spreadsheet's "CSV UTF-8" export starts with a byte order mark, which is not part of the first column's name.
+    let bom = if bytes.starts_with(b"\xEF\xBB\xBF") { 3 } else { 0 };
+    let mut records = csv_scan::Records::new(&bytes[bom..], 1, delimiter);
+    let Some((line, fields)) = records.next() else {
+        return Err(LookupError(format!("lookup file `{shown}` is empty")));
+    };
+    let Some(fields) = fields else {
+        std::str::from_utf8(&bytes[bom..])
             .map_err(|e| LookupError(format!("lookup file `{shown}` is not valid UTF-8: {e}")))?;
-        if !line.trim().is_empty() {
-            let fields = csv_scan::split_line(line.as_bytes(), delimiter)
-                .ok_or_else(|| LookupError(format!("lookup file `{shown}` line 1: malformed quoting")))?;
-            return Ok((fields.iter().map(|f| f.text.to_string()).collect(), end));
-        }
-        at = end;
-    }
-    Err(LookupError(format!("lookup file `{shown}` is empty")))
+        return Err(LookupError(format!(
+            "lookup file `{shown}` line {line}: malformed quoting"
+        )));
+    };
+    let rest = Rest {
+        at: (bom + records.at).min(bytes.len()),
+        line: records.line,
+    };
+    Ok((fields.iter().map(|f| f.text.to_string()).collect(), rest))
 }
 
-/// A lookup file's lines after its header, `rows`, each split into its fields. Blank lines are skipped.
+/// Where a lookup file's rows begin: the byte, and the line it is on.
+#[derive(Clone, Copy)]
+struct Rest {
+    at: usize,
+    line: usize,
+}
+
+/// A lookup file's records from `rest`, each split into its fields. Blank records are skipped.
 fn csv_rows<'b>(
     shown: &str,
-    rows: &'b [u8],
+    bytes: &'b [u8],
+    rest: Rest,
     delimiter: u8,
 ) -> Result<impl Iterator<Item = Result<Vec<csv_scan::Field<'b>>, LookupError>>, LookupError> {
-    let text =
+    let rows = &bytes[rest.at..];
+    let rows =
         std::str::from_utf8(rows).map_err(|e| LookupError(format!("lookup file `{shown}` is not valid UTF-8: {e}")))?;
     let shown = shown.to_string();
-    let lines = text.lines().filter(|l| !l.trim().is_empty()).enumerate();
-    Ok(lines.map(move |(n, line)| {
-        csv_scan::split_line(line.as_bytes(), delimiter)
-            .ok_or_else(|| LookupError(format!("lookup file `{shown}` line {}: malformed quoting", n + 2)))
+    let records = csv_scan::Records::of_text(rows, rest.line, delimiter);
+    Ok(records.map(move |(line, fields)| {
+        fields.ok_or_else(|| LookupError(format!("lookup file `{shown}` line {line}: malformed quoting")))
     }))
 }
 
@@ -898,15 +909,14 @@ fn stringify_key(col: &Column, row: usize) -> Option<Cow<'_, str>> {
 }
 
 /// Accumulates one output field's column, in whichever shape `Multiplicity` calls for: `Scalar` pushes at most one
-/// value per row (`Str`), `Array` pushes every matched row's value per row (`Array (Str)`). An array's elements are
-/// held as text until `finish`, since a batch can match more rows than it has and the child column is sized by its
-/// element count.
+/// value per row (`Str`), `Array` pushes every matched row's value per row (`Array (Str)`). An array's elements go
+/// into a child column that grows with them, since a row can match several rows of the table, so a batch can yield
+/// more elements than it has rows.
 enum OutBuilder {
     Scalar(StrBuilder),
     Array {
-        /// Every element's bytes, back to back, and where each ends.
-        data: Vec<u8>,
-        ends: Vec<u32>,
+        elements: StrBuilder,
+        /// Where each row's elements start in `elements`, then where the last row's end.
         offsets: Vec<u32>,
     },
 }
@@ -915,8 +925,7 @@ impl OutBuilder {
     fn new(pool: &mut BufferPool, rows: usize, all: bool) -> OutBuilder {
         if all {
             OutBuilder::Array {
-                data: Vec::new(),
-                ends: Vec::new(),
+                elements: StrBuilder::growing_with(pool, VarType::Str, rows, 0),
                 offsets: vec![0u32; rows + 1],
             }
         } else {
@@ -933,46 +942,34 @@ impl OutBuilder {
     }
 
     /// Ends one row for an `Array` builder: `values` is every matched row's text for this field, in match order
-    /// (already `Best`/`First`/ `All`-filtered by the caller); an empty slice with `default` set pushes that one value
-    /// instead, matching `Scalar`'s own miss behavior — otherwise the row's array is simply empty (present, not null:
-    /// "an absent value is unremarkable," this engine's usual stance, `ops::arrayops::array_push`'s doc).
-    fn push_array_row(&mut self, row: usize, values: &[&[u8]], default: Option<&[u8]>) {
-        let OutBuilder::Array { data, ends, offsets } = self else {
+    /// (already `Best`/`First`/`All`-filtered by the caller); with no values and `default` set, it pushes that one
+    /// value instead, as `Scalar` does on a miss; otherwise the row's array is empty (present, not null: "an absent
+    /// value is unremarkable," this engine's usual stance, `ops::arrayops::array_push`'s doc).
+    fn push_array_row<'v>(
+        &mut self,
+        pool: &mut BufferPool,
+        row: usize,
+        values: impl ExactSizeIterator<Item = &'v [u8]>,
+        default: Option<&'v [u8]>,
+    ) {
+        let OutBuilder::Array { elements, offsets } = self else {
             unreachable!("Array/Scalar never mixed for one field");
         };
-        let mut push = |v: &[u8]| {
-            data.extend_from_slice(v);
-            ends.push(data.len() as u32);
-        };
-        if values.is_empty() {
-            if let Some(d) = default {
-                push(d);
-            }
-        } else {
-            for v in values {
-                push(v);
-            }
+        let miss = default.filter(|_| values.len() == 0);
+        let count = u32::try_from(values.len() + usize::from(miss.is_some())).ok();
+        for v in values.chain(miss) {
+            elements.push_grow(pool, v);
         }
-        offsets[row + 1] = offsets[row]
-            + if values.is_empty() {
-                u32::from(default.is_some())
-            } else {
-                values.len() as u32
-            };
+        offsets[row + 1] = count
+            .and_then(|n| offsets[row].checked_add(n))
+            .expect("a list column holds at most u32::MAX elements");
     }
 
     /// `live[r]` false makes row `r` null: a row the guard masks takes nothing, not an empty array.
     fn finish(self, pool: &mut BufferPool, live: &[bool]) -> Column {
         match self {
             OutBuilder::Scalar(b) => b.finish(),
-            OutBuilder::Array { data, ends, offsets } => {
-                let mut child = StrBuilder::new(pool, VarType::Str, ends.len());
-                child.reserve(pool, data.len());
-                let mut start = 0;
-                for &end in &ends {
-                    child.push(&data[start..end as usize]);
-                    start = end as usize;
-                }
+            OutBuilder::Array { elements, offsets } => {
                 let rows = offsets.len() - 1;
                 let mut buf = pool.take(offsets.len() * 4);
                 buf.as_mut_slice::<u32>().copy_from_slice(&offsets);
@@ -980,7 +977,7 @@ impl OutBuilder {
                 for (r, &l) in live.iter().enumerate() {
                     validity.set_valid(r, l);
                 }
-                Column::list_from_parts(buf, child.finish(), validity, rows)
+                Column::list_from_parts(buf, elements.finish_growing(), validity, rows)
             }
         }
     }
@@ -1036,7 +1033,7 @@ pub(crate) fn run(
         if !live {
             for builder in &mut builders {
                 match all {
-                    true => builder.push_array_row(row, &[], None),
+                    true => builder.push_array_row(pool, row, std::iter::empty(), None),
                     false => builder.push_scalar(pool, None),
                 }
             }
@@ -1057,8 +1054,8 @@ pub(crate) fn run(
                     };
                     let default = defaults[i].as_deref().map(str::as_bytes);
                     if all {
-                        let values: Vec<&[u8]> = indices.iter().map(|&r| t.cells.get(r, col_idx)).collect();
-                        builder.push_array_row(row, &values, default);
+                        let values = indices.iter().map(|&r| t.cells.get(r, col_idx));
+                        builder.push_array_row(pool, row, values, default);
                     } else {
                         let value = indices.first().map(|&r| t.cells.get(r, col_idx)).or(default);
                         builder.push_scalar(pool, value);
@@ -1082,8 +1079,7 @@ pub(crate) fn run(
                         // Multiplicity is moot for Mmdb (its trie finds at most one record) -- `plan::compile` rejects
                         // `All` for this source as a compile error, so this arm is unreachable in practice; kept
                         // exhaustive rather than assumed away.
-                        let texts: Vec<&[u8]> = value.into_iter().collect();
-                        builder.push_array_row(row, &texts, default);
+                        builder.push_array_row(pool, row, value.into_iter(), default);
                     } else {
                         builder.push_scalar(pool, value.or(default));
                     }
@@ -1189,6 +1185,26 @@ mod tests {
         let t = csv("t.csv", b"code,message\n200,ok\n404,not found\n").unwrap();
         assert_eq!(t.headers, vec!["code", "message"]);
         assert_eq!(rows_of(&t), vec![vec!["200", "ok"], vec!["404", "not found"]]);
+    }
+
+    #[test]
+    fn a_csv_s_byte_order_mark_is_not_part_of_its_first_column() {
+        let text = b"\xEF\xBB\xBFip,region\n10.0.0.1,east\n";
+        let t = RowTable::from_csv("t.csv", mapped(text), None, b',', "ip", MatchKind::Exact).unwrap();
+        assert_eq!(t.headers, vec!["ip", "region"]);
+        assert_eq!(
+            csv_headers("t.csv", b"\xEF\xBB\xBFip,region\n", b',').unwrap(),
+            vec!["ip", "region"]
+        );
+    }
+
+    /// A quoted cell may hold a line end, and an error names the line its record starts on, blank lines counted.
+    #[test]
+    fn a_quoted_cell_may_hold_a_line_end() {
+        let t = csv("t.csv", b"k,note\r\na,\"line one\r\nline two\"\r\nb,x\r\n").unwrap();
+        assert_eq!(rows_of(&t), vec![vec!["a", "line one\r\nline two"], vec!["b", "x"]]);
+        let err = csv_headers("t.csv", b"k,v\n\n\"a\nb\",1\n\nc,\"open\n", b',').unwrap_err();
+        assert_eq!(err.0, "lookup file `t.csv` line 6: malformed quoting");
     }
 
     #[test]
@@ -1404,6 +1420,24 @@ mod tests {
         );
         assert_eq!(list_row(col, 1), Vec::<String>::new());
         batch.reclaim(&mut pool);
+    }
+
+    /// An `All` output's elements are charged to the pool's budget as they are pushed, not only once the column is
+    /// done.
+    #[test]
+    fn an_all_output_s_elements_are_charged_as_they_are_pushed() {
+        let budget = crate::core::buffer::MemoryBudget::new(64 << 20);
+        let mut pool = BufferPool::with_budget(budget.clone());
+        let mut out = OutBuilder::new(&mut pool, 2, true);
+        let cell = [b'x'; 1024];
+        let values = vec![&cell[..]; 1024];
+        out.push_array_row(&mut pool, 0, values.into_iter(), None);
+        assert!(budget.used() >= 1 << 20, "{} bytes charged", budget.used());
+        out.push_array_row(&mut pool, 1, std::iter::empty(), Some(b"miss"));
+        let col = out.finish(&mut pool, &[true, true]);
+        assert_eq!(list_row(&col, 0).len(), 1024);
+        assert_eq!(list_row(&col, 1), ["miss"]);
+        col.reclaim(&mut pool);
     }
 
     /// Row `row` of an `Array(Str)` column as text.
