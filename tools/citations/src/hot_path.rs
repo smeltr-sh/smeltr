@@ -77,7 +77,7 @@ const ALLOWED: &[(&str, &str)] = &[
 #[derive(Debug, PartialEq)]
 struct TestModule<'a> {
     name: &'a str,
-    /// Its `#[path]`, where it has one.
+    /// Its `#[path]`, when it has one.
     path: Option<&'a str>,
 }
 
@@ -130,8 +130,8 @@ fn file_module(line: &str) -> Option<&str> {
 }
 
 /// The files and directories, as `covers` takes them, of the module `file` declares as `module`. Without a `#[path]`
-/// they are in the directory of `file` itself for a crate root or a `mod.rs`, otherwise in a directory named for
-/// `file`. A `#[path]` is from the directory of `file`.
+/// they are in the directory holding `file` for a crate root or a `mod.rs`, otherwise in the directory named like
+/// `file` without its `.rs`. A `#[path]` is from the directory holding `file`.
 fn module_files(file: &str, module: &TestModule) -> Vec<String> {
     let (dir, name) = file.rsplit_once('/').unwrap_or(("", file));
     if let Some(path) = module.path {
