@@ -23,6 +23,7 @@ pub mod capture;
 pub mod child;
 pub mod held;
 mod memory;
+mod outbox;
 mod slot;
 // What the sizing guide states of how a deployment is sized (`website/src/lib/worker-sizing.json`).
 pub use memory::{

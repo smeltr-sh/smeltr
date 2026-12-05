@@ -1652,7 +1652,8 @@ fn a_destination_writes_the_format_its_kind_offers() {
     let kafka = r#""type":"kafka","brokers":"b:9092","defaultTopic":"o""#;
     let event = r#""type":"splunkHec","url":"https://hec:8088","token":{"secret":"t","version":1}"#;
     let raw = r#""type":"splunkHec","url":"https://hec:8088","token":{"secret":"t","version":1},"endpoint":"raw""#;
-    let text = |field: &str| Payload::Text { field: field.into() };
+    let text = Payload::text;
+    let hec = smeltr::plan::config::Wrap::Hec(Default::default());
     for (destination, format, writes) in [
         (kafka, "", Ok(Payload::Record)),
         (kafka, r#","format":"text""#, Ok(text("_raw"))),
@@ -1664,7 +1665,14 @@ fn a_destination_writes_the_format_its_kind_offers() {
             r#","field":"msg""#,
             Err(r#"names a field, which only the "text" and "bytes" formats read"#),
         ),
-        (event, r#","format":"text""#, Ok(text("_raw"))),
+        (event, r#","format":"text""#, Ok(text("_raw").wrapped(hec.clone()))),
+        (
+            event,
+            "",
+            Ok(Payload::Hec {
+                defaults: Default::default(),
+            }),
+        ),
         (
             event,
             r#","format":"bytes""#,

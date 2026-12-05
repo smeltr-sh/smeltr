@@ -370,18 +370,18 @@ pub(crate) mod tests {
         let s1 = captures.admit(&[invitation("s1", 3, 1_000_000, 60)]).remove(0);
 
         offer(&captures, &s1, 0, &a);
-        assert_eq!(names(&captures.progress("w1")[0]), ["id"]);
-        assert!(captures.progress("w1").is_empty(), "nothing new");
+        assert_eq!(names(&captures.reports("w1")[0]), ["id"]);
+        assert!(captures.reports("w1").is_empty(), "nothing new");
         offer(&captures, &s1, 1, &a);
         assert_eq!(
-            names(&captures.progress("w1")[0]),
+            names(&captures.reports("w1")[0]),
             ["id"],
             "a report carries the fields it holds"
         );
 
         offer(&captures, &s1, 2, &b);
         assert!(!captures.open(&s1), "hit its match count");
-        assert_eq!(names(&captures.finished("w1")[0]), ["n"], "the newest schema's");
+        assert_eq!(names(&captures.reports("w1")[0]), ["n"], "the newest schema's");
     }
 
     /// A payload that did not read is captured with why, in its record's first field.

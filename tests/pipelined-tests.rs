@@ -203,12 +203,7 @@ impl Sender for Failing {
             failed()
         } else {
             Delivered {
-                rejections: vec![Rejection {
-                    doc: 2,
-                    reason: "mapping conflict".into(),
-                    kind: smeltr::io::RejectionKind::Refused,
-                    record: None,
-                }],
+                rejections: vec![Rejection::of(&[], 2, "mapping conflict")],
                 throttled: false,
                 undelivered: None,
             }
@@ -391,12 +386,7 @@ impl Sender for Part {
             return failed();
         };
         Delivered {
-            rejections: vec![Rejection {
-                doc,
-                reason: "mapping conflict".into(),
-                kind: smeltr::io::RejectionKind::Refused,
-                record: None,
-            }],
+            rejections: vec![Rejection::of(&[], doc, "mapping conflict")],
             throttled: doc == 1,
             undelivered: None,
         }

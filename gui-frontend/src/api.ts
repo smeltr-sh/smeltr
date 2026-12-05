@@ -3175,6 +3175,8 @@ export interface AvroField {
 export interface CaptureStatus extends Omit<CaptureStatusDto, 'records'> {
   columns: { name: string; type: string }[];
   records: HeldRecord[];
+  /** The order its records are in, as the leader last said: sent back to read only the records after these. */
+  order?: number;
 }
 
 export interface StartCaptureResult {
@@ -3193,30 +3195,47 @@ export interface CaptureStatusResult {
   capture?: CaptureStatus;
 }
 
-/** `res`'s capture with what it holds: `prior`'s records while its revision stands, read again once it moves. */
+type Held = Pick<CaptureStatus, 'columns' | 'records' | 'order'>;
+
+/** `res`'s capture with what it holds: `prior`'s records while its revision stands, and once it moves, `prior`'s
+ * records with the ones after them. */
 async function withRecords(
   res: Promise<Omit<CaptureStatusResult, 'capture'> & { capture?: CaptureStatusDto }>,
   prior?: CaptureStatus | null,
 ): Promise<CaptureStatusResult> {
   const { capture, ...rest } = await res;
   if (!capture) return rest;
-  const same = prior?.session === capture.session && prior.revision === capture.revision;
-  const held = same
-    ? { columns: prior.columns, records: prior.records }
-    : await heldRecords(capture.session);
+  const had = prior?.session === capture.session ? prior : undefined;
+  const held: Held =
+    had?.revision === capture.revision
+      ? { columns: had.columns, records: had.records, order: had.order }
+      : await heldRecords(capture.session, had);
   return { ...rest, capture: { ...capture, ...held } };
 }
 
-/** What `session` holds so far, running or over. */
-async function heldRecords(session: string): Promise<Pick<CaptureStatus, 'columns' | 'records'>> {
-  const res: { ok: boolean; errors: ApiError[] } & Partial<CaptureBatchDto> = await apiJson(
-    `/api/captures/${encodeURIComponent(session)}/records`,
+/** What `session` holds so far, running or over: as many of `had`'s records as the leader says still stand (its
+ * `from`), with the ones after them. When their order moved, that is none, and these are all of them. */
+async function heldRecords(session: string, had?: Held): Promise<Held> {
+  const after = had?.order === undefined ? '' : `?after=${had.records.length}&order=${had.order}`;
+  const res: {
+    ok: boolean;
+    errors: ApiError[];
+    from?: number;
+    order?: number;
+  } & Partial<CaptureBatchDto> = await apiJson(
+    `/api/captures/${encodeURIComponent(session)}/records${after}`,
     undefined,
     'quiet',
   );
   if (!res.ok) throw new Error(errorText(res.errors) || "the capture's records could not be read");
   const table = { columns: res.columns ?? [], rows: res.rows ?? [] };
-  return { columns: table.columns, records: tableRecords(table) };
+  const records = tableRecords(table);
+  const from = res.from ?? 0;
+  return {
+    columns: table.columns,
+    records: had && from > 0 ? [...had.records.slice(0, from), ...records] : records,
+    order: res.order,
+  };
 }
 
 export interface SaveCaptureResult {

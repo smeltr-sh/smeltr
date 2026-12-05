@@ -174,7 +174,8 @@ propagation time), as the IETF draft
 specifies it, with a batch for a packet and for the send quantum.
 The destination's budget is the congestion window: a delivery unit is handed
 over once the window has room for it, or nothing is in flight. The window is
-never over the destination's limit and never under four batches. A delivery
+four batches or more when the destination's limit allows, and never over the
+limit; a limit under one batch still gives one batch. A delivery
 unit is made before it takes room, so the next one is ready while the last is
 on the wire. An answer that asks to be
 sent less (429, 503, or a full queue) counts as loss. Its rows come back to

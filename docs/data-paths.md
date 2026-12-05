@@ -189,4 +189,4 @@ flowchart TD
 - A stalled destination stops only the sources that feed it.
 - Room is asked for before records are handed over, since a full queue drops what it refuses. When room is taken between the asking and the handing, the records are gone, and the batch runs again from the start once there is room; destinations that already took it get duplicates: at-least-once.
 - A reader whose batches stop coming back reaches its in-flight limit, or its lane's handoff queue fills, and it takes no more work. Past `MEMBERSHIP_AFTER` of that it keeps its source's membership in place of polling: `keep_membership` polls with every partition paused, so the group's rebalances do not wait on it and it is not evicted.
-- A failed credential and throttling count as unreachable: they get fixed, then retried.
+- Throttling counts as unreachable: it clears on its own, and the records are sent again. A failed credential is refused: it holds until someone changes it, and the destination's `Refused` answer takes the records.

@@ -51,7 +51,7 @@ fn row(value: &str, prefix: Option<&str>) -> OwnedRecord {
 
 fn text(value: &str, prefix: Option<&str>) -> OwnedRecord {
     OwnedRecord {
-        payload: smeltr::plan::config::Payload::Text { field: "_raw".into() },
+        payload: Payload::text("_raw"),
         ..row(value, prefix)
     }
 }
@@ -60,6 +60,8 @@ struct Fixture {
     store: Arc<InMemory>,
     runtime: Arc<tokio::runtime::Runtime>,
     destination: Box<dyn Destination>,
+    /// What the destination writes of each row, which transform hands it in.
+    payload: Payload,
     /// Batches handed over since the last `finish`.
     handed: usize,
 }
@@ -96,6 +98,7 @@ fn open(config: &ObjectsDestinationConfig, records: Option<&Records>) -> Fixture
         store,
         runtime,
         destination: Box::new(destination),
+        payload: d.kind.payload(),
         handed: 0,
     }
 }
@@ -152,9 +155,27 @@ impl Fixture {
         refused
     }
 
-    /// Hands `rows` over as batch `batch`, which stays in flight until its file is finished.
+    /// Hands `rows` over as batch `batch`, which stays in flight until its file is finished: each text or bytes row
+    /// held on one line as the destination's format says, as transform hands it over.
     fn hand_over(&mut self, batch: BatchId, rows: Vec<OwnedRecord>) -> Vec<smeltr::io::Rejection> {
         self.handed += 1;
+        let rows: Vec<OwnedRecord> = (rows.into_iter())
+            .map(|row| match (&self.payload, &row.payload) {
+                (Payload::Text { .. }, Payload::Text { .. }) | (Payload::Bytes { .. }, Payload::Bytes { .. }) => {
+                    match row.unfit {
+                        None => OwnedRecord {
+                            placement: row.placement,
+                            ..harness::wrapped(&self.payload, &row.value)
+                        },
+                        Some(_) => OwnedRecord {
+                            payload: self.payload.clone(),
+                            ..row
+                        },
+                    }
+                }
+                _ => row,
+            })
+            .collect();
         self.destination.send(batch, &rows).unwrap()
     }
 
@@ -252,7 +273,7 @@ fn whole_body(format: &ObjectFormat, lines: &[&[u8]]) -> Vec<u8> {
 type LineCase<'a> = (ObjectFormat, &'a str, &'a str, Vec<OwnedRecord>, Vec<&'a [u8]>);
 
 /// Each format and codec names its object and types it for what it holds, and the object decodes to the body a
-/// whole put of the same rows held: NDJSON and JSON trimmed, JSON one array, text as it is, bytes escaped.
+/// whole put of the same rows held: JSON one array, text as it is, bytes escaped.
 #[test]
 fn every_line_format_and_codec_names_types_and_reads_back() {
     let bytes = ObjectFormat::Bytes {
@@ -264,14 +285,14 @@ fn every_line_format_and_codec_names_types_and_reads_back() {
             ObjectFormat::Ndjson,
             "ndjson",
             "application/x-ndjson",
-            vec![row(" {\"n\":1}\n", None), row(r#"{"n":2}"#, None)],
+            vec![row(r#"{"n":1}"#, None), row(r#"{"n":2}"#, None)],
             vec![br#"{"n":1}"#, br#"{"n":2}"#],
         ),
         (
             ObjectFormat::Json,
             "json",
             "application/json",
-            vec![row(r#"{"n":1}"#, None), row("{\"n\":2}\r\n", None)],
+            vec![row(r#"{"n":1}"#, None), row(r#"{"n":2}"#, None)],
             vec![br#"{"n":1}"#, br#"{"n":2}"#],
         ),
         (

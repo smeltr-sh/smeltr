@@ -33,6 +33,7 @@ pub mod elastic_nodes;
 mod elastic_receiver;
 pub(crate) mod entra;
 pub mod files;
+pub mod forms;
 pub mod framing;
 mod gzip;
 pub(crate) mod hec;
@@ -738,6 +739,17 @@ impl IoError {
         }
     }
 
+    /// What a service's answer of `status` means, when nothing else in the answer says: a 4xx is a rejection, since the
+    /// service answers alike until someone changes what the request is sent with; any other status, and a 408 or 429,
+    /// which say to wait, is transient.
+    pub(crate) fn of_status(status: u16, message: String) -> IoError {
+        match status {
+            408 | 429 => IoError::transient(message),
+            400..=499 => IoError::rejected(message),
+            _ => IoError::transient(message),
+        }
+    }
+
     pub fn is_rejection(&self) -> bool {
         self.kind == IoErrorKind::Rejected
     }
@@ -1230,11 +1242,14 @@ impl OwnedRecord {
 /// Why a row has no `payload` form to write. Only a text field the row lacks is missing from a row egress made.
 pub(crate) fn no_form(payload: &Payload) -> String {
     match payload {
-        Payload::Text { field } => format!("it has no {field} to write as text"),
-        Payload::Record | Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro { .. } | Payload::Csv { .. } => {
-            "it carries no record".to_string()
-        }
-        Payload::Bytes { field } => format!("it has no {field} to write as bytes"),
+        Payload::Text { field, .. } => format!("it has no {field} to write as text"),
+        Payload::Record
+        | Payload::Otlp { .. }
+        | Payload::RemoteWrite
+        | Payload::Avro { .. }
+        | Payload::Csv { .. }
+        | Payload::Hec { .. } => "it carries no record".to_string(),
+        Payload::Bytes { field, .. } => format!("it has no {field} to write as bytes"),
     }
 }
 
@@ -1270,43 +1285,6 @@ impl RowSchemas {
             }
         }
         schemas
-    }
-}
-
-/// `record` encoded as `payload`, a format with its own fields, or why its destination could never send it. `None`
-/// for a payload of another kind. `schemas` is the route's `RowSchemas`, which Avro and CSV write with (`Columnar`). A
-/// time in text with no year takes its year from `now`.
-pub(crate) fn encode_fields(
-    payload: &Payload,
-    record: crate::format::row_value::RowValue,
-    schemas: Option<&RowSchemas>,
-    now: i64,
-) -> Option<Result<Vec<u8>, String>> {
-    match payload {
-        Payload::Otlp { signal } => Some(otlp::export::payload(*signal, record)),
-        Payload::RemoteWrite => Some(remote_write::payload(record)),
-        // Its keys are written where it is delivered, each a column of the destination's (`other_keys::RowParts`).
-        Payload::Avro {
-            other_keys: OtherKeys::Each,
-        }
-        | Payload::Csv {
-            other_keys: OtherKeys::Each,
-        } => {
-            let mut out = Vec::new();
-            record.write_variant(&mut out);
-            Some(Ok(out))
-        }
-        Payload::Avro { other_keys } => Some(match schemas.and_then(|s| s.avro.get(other_keys)) {
-            Some(Ok(schema)) => schema.write(record, now),
-            Some(Err(why)) => Err(why.clone()),
-            None => Err("this row's record type cannot be written as Avro".to_string()),
-        }),
-        Payload::Csv { other_keys } => Some(match schemas.and_then(|s| s.csv.get(other_keys)) {
-            Some(Ok(schema)) => schema.write(record, now),
-            Some(Err(why)) => Err(why.clone()),
-            None => Err("this row's record type cannot be written as CSV".to_string()),
-        }),
-        Payload::Record | Payload::Text { .. } | Payload::Bytes { .. } => None,
     }
 }
 

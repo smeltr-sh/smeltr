@@ -6,7 +6,7 @@ use crate::core::id::{DestId, SourceId};
 use crate::format::encoding::Encoding;
 use crate::io::framing::Framing;
 use crate::metrics::MetricsSourceConfig;
-use crate::plan::config::{Answer, OtherKeys, Payload};
+use crate::plan::config::{Answer, HecDefaults, OtherKeys, Payload, Wrap};
 use crate::plan::fields::{DOC_ID, Placement, Signal, SourceMeta};
 
 #[derive(Clone, Debug)]
@@ -421,7 +421,7 @@ impl DestinationKind {
         }
     }
 
-    /// What this destination writes of each row.
+    /// What this destination writes of each row, as its stream holds it.
     pub fn payload(&self) -> Payload {
         match self {
             DestinationKind::Kafka(KafkaDestinationConfig { avro: Some(a), .. }) => Payload::Avro {
@@ -429,8 +429,8 @@ impl DestinationKind {
             },
             DestinationKind::Kafka(c) => c.payload.clone(),
             DestinationKind::Elasticsearch(_) => Payload::Record,
-            DestinationKind::SplunkHec(c) => c.payload.clone(),
-            DestinationKind::Http(c) => c.payload.clone(),
+            DestinationKind::SplunkHec(c) => c.sent_payload(),
+            DestinationKind::Http(c) => c.sent_payload(),
             DestinationKind::Objects(c) => match &c.format {
                 ObjectFormat::Ndjson | ObjectFormat::Json | ObjectFormat::Parquet { .. } => Payload::Record,
                 ObjectFormat::Avro { other_keys } => Payload::Avro {
@@ -439,8 +439,8 @@ impl DestinationKind {
                 ObjectFormat::Csv { other_keys } => Payload::Csv {
                     other_keys: other_keys.clone(),
                 },
-                ObjectFormat::Text { field, .. } => Payload::Text { field: field.clone() },
-                ObjectFormat::Bytes { field, .. } => Payload::Bytes { field: field.clone() },
+                ObjectFormat::Text { field, newlines } => Payload::text(field).wrapped(Wrap::Line(*newlines)),
+                ObjectFormat::Bytes { field, newlines } => Payload::bytes(field).wrapped(Wrap::Line(*newlines)),
             },
             DestinationKind::Prometheus(_) => Payload::RemoteWrite,
             DestinationKind::Otlp(c) => Payload::Otlp { signal: c.signal },
@@ -607,6 +607,25 @@ pub struct SplunkHecDestinationConfig {
     pub max_request_bytes: usize,
 }
 
+impl SplunkHecDestinationConfig {
+    /// What it sends of each row: on the event endpoint, an event filed by its defaults; on the raw endpoint, the row
+    /// as it is.
+    pub fn sent_payload(&self) -> Payload {
+        if self.endpoint == Endpoint::Raw {
+            return self.payload.clone();
+        }
+        let defaults = std::sync::Arc::new(HecDefaults {
+            sourcetype: self.sourcetype.clone(),
+            source: self.source.clone(),
+            host: self.host.clone(),
+        });
+        match &self.payload {
+            Payload::Record => Payload::Hec { defaults },
+            other => other.clone().wrapped(Wrap::Hec(defaults)),
+        }
+    }
+}
+
 /// An Iceberg table in a REST catalog. The route's record is the table's schema; a missing table is created.
 #[derive(Clone, Debug)]
 pub struct IcebergDestinationConfig {
@@ -710,6 +729,21 @@ pub struct HttpDestinationConfig {
     pub in_flight: usize,
     /// Bytes of rows one request may carry, before compression, before the destination sends early.
     pub max_request_bytes: usize,
+}
+
+impl HttpDestinationConfig {
+    /// What it sends of each row, as its body holds it: text as a JSON string in a JSON array and on one line in
+    /// lines; bytes as base64 wherever they share a request with other rows.
+    pub fn sent_payload(&self) -> Payload {
+        let wrap = match (&self.payload, self.body) {
+            (_, RequestBody::Single) | (Payload::Record, _) => Wrap::AsIs,
+            (Payload::Text { .. }, RequestBody::JsonArray) => Wrap::JsonString,
+            (Payload::Text { .. }, RequestBody::Lines) => Wrap::Line(self.newlines),
+            (_, RequestBody::JsonArray) => Wrap::Base64String,
+            (_, RequestBody::Lines) => Wrap::Base64Line,
+        };
+        self.payload.clone().wrapped(wrap)
+    }
 }
 
 /// Where a Log Analytics destination sends rows: a stream of a data collection rule, through Azure Monitor's Logs
@@ -1412,7 +1446,7 @@ impl ObjectFormat {
 }
 
 /// What a row written as one line does when its text or bytes hold a line break.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Newlines {
     /// `\` becomes `\\`, a newline `\n` and a carriage return `\r`. `Framing::EscapedLines` reverses it.
     #[default]

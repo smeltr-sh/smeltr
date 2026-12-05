@@ -625,12 +625,8 @@ fn check_loaded(draw: &Draw, loaded: &DestinationConfig) -> Result<(), String> {
     let field = s("field");
     let payload = match s("format").as_deref() {
         None | Some("json") => Payload::Record,
-        Some("text") => Payload::Text {
-            field: field.unwrap_or_else(|| "_raw".into()).into(),
-        },
-        _ => Payload::Bytes {
-            field: field.unwrap_or_else(|| "__source.bytes".into()).into(),
-        },
+        Some("text") => Payload::text(&field.unwrap_or_else(|| "_raw".into())),
+        _ => Payload::bytes(&field.unwrap_or_else(|| "__source.bytes".into())),
     };
     expect("format", format!("{payload:?}"), format!("{:?}", c.payload));
     let compression = s("compression").unwrap_or_else(|| "none".into());

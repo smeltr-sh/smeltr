@@ -63,7 +63,7 @@ fn rows_of(schema: &Schema, field: &str, texts: &[&str]) -> Vec<OwnedRecord> {
         .enumerate()
         .map(|(row, text)| OwnedRecord {
             value: text.as_bytes().to_vec(),
-            payload: Payload::Text { field: "_raw".into() },
+            payload: Payload::text("_raw"),
             columns: Some(Columns {
                 chunk: chunk.clone(),
                 row: row as u32,

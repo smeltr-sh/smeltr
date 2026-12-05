@@ -25,18 +25,9 @@ impl LineFormat {
 }
 
 impl FileFormat for LineFormat {
+    /// Transform wrote the row as this destination's line (`DestinationKind::payload`).
     fn admit(&self, row: &OwnedRecord, _partition: &mut Partition) -> Result<FileRow, String> {
-        // Egress made the row in this destination's form.
-        let line = match &self.format {
-            ObjectFormat::Parquet { .. } | ObjectFormat::Avro { .. } | ObjectFormat::Csv { .. } => {
-                unreachable!("`LineFormat::new` refuses {:?}", self.format)
-            }
-            ObjectFormat::Ndjson | ObjectFormat::Json => row.value.trim_ascii().to_vec(),
-            ObjectFormat::Text { newlines, .. } | ObjectFormat::Bytes { newlines, .. } => {
-                one_line(&row.value, *newlines)?
-            }
-        };
-        Ok(FileRow::Line(line))
+        Ok(FileRow::Line(row.value.clone()))
     }
 
     fn open(&self, _partition: &Partition) -> Box<dyn FileEncoder> {
@@ -422,13 +413,23 @@ mod tests {
         plain
     }
 
+    /// `value` as transform hands it to `format`: text and bytes kept to one line (`DestinationKind::payload`).
+    fn handed(format: &ObjectFormat, value: &[u8]) -> Vec<u8> {
+        match format {
+            ObjectFormat::Text { newlines, .. } | ObjectFormat::Bytes { newlines, .. } => {
+                one_line(value, *newlines).unwrap()
+            }
+            _ => value.to_vec(),
+        }
+    }
+
     /// Writes `values` admitted by `format` in two writes with a take between, and returns the file's bytes
     /// decompressed, checking the encoder's counts on the way.
     fn written(format: &ObjectFormat, compression: Compression, values: &[&[u8]]) -> Vec<u8> {
         let lines = LineFormat::new(format.clone(), compression);
         let rows: Vec<FileRow> = values
             .iter()
-            .map(|v| lines.admit(&record(v), &mut partition()).unwrap())
+            .map(|v| lines.admit(&record(&handed(format, v)), &mut partition()).unwrap())
             .collect();
         let (first, second) = rows.split_at(rows.len() / 2);
         let mut encoder = lines.open(&partition());
@@ -462,7 +463,7 @@ mod tests {
 
     #[test]
     fn every_format_frames_its_lines_through_every_codec() {
-        let values: [&[u8]; 4] = [b" {\"a\":1}\n", b"{\"b\":2}", b"{\"c\":\"x y\"}\t", b"{}"];
+        let values: [&[u8]; 4] = [b"{\"a\":1}", b"{\"b\":2}", b"{\"c\":\"x y\"}", b"{}"];
         let text: [&[u8]; 4] = [b" one", b"two\nlines ", b"", b"c:\\four"];
         let bytes: [&[u8]; 4] = [b"a\nb", b"c\\d", b"\r", b"\xff\x00"];
         let field: std::sync::Arc<str> = "f".into();
@@ -532,23 +533,9 @@ mod tests {
 
     #[test]
     fn a_row_with_a_line_break_is_refused_when_newlines_refuse() {
-        let field: std::sync::Arc<str> = "f".into();
-        let formats = [
-            ObjectFormat::Text {
-                field: field.clone(),
-                newlines: Newlines::Refuse,
-            },
-            ObjectFormat::Bytes {
-                field,
-                newlines: Newlines::Refuse,
-            },
-        ];
-        for format in formats {
-            let lines = LineFormat::new(format, Compression::None);
-            for value in [&b"a\nb"[..], b"a\rb"] {
-                let refused = lines.admit(&record(value), &mut partition()).unwrap_err();
-                assert_eq!(refused, "it holds a line break, which this destination refuses");
-            }
+        for value in [&b"a\nb"[..], b"a\rb"] {
+            let refused = one_line(value, Newlines::Refuse).unwrap_err();
+            assert_eq!(refused, "it holds a line break, which this destination refuses");
         }
     }
 

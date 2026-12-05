@@ -142,6 +142,16 @@ impl Response {
         let start: String = String::from_utf8_lossy(&self.body).chars().take(400).collect();
         format!("HTTP {}: {start}", self.status)
     }
+
+    /// The error for an answer a protocol reads nothing more from, `who` naming the service that gave it.
+    pub(crate) fn failure(&self, who: &str) -> IoError {
+        let said = if matches!(self.status, 401 | 403) {
+            "refused this destination's credentials:"
+        } else {
+            "answered"
+        };
+        IoError::of_status(self.status, format!("{who} {said} {}", self.describe()))
+    }
 }
 
 /// Writes `s` as a JSON string. A value that can come from a pipeline expression (`__destination.topic`) is escaped as
@@ -173,11 +183,11 @@ pub trait Protocol: Clone + Send + Sync + 'static {
 
     /// What `row` holds while its request is in flight: its item, as allocated, and what it adds to each copy of the
     /// body. A row the service could never take holds nothing.
-    fn held(&self, row: &OwnedRecord) -> usize {
-        self.item(row).map_or(0, |item| {
-            // Its slot in its request's list of items, which grows by doubling, so it holds up to twice its items.
-            2 * std::mem::size_of::<Self::Item>() + self.item_heap(&item) + Self::COPIES * self.size(&item, None)
-        })
+    ///
+    /// A protocol whose item is costly to build may work out what its items hold without building them, to the same
+    /// sum as `held_by_item`.
+    fn held(&self, row: Sent<'_>) -> usize {
+        held_by_item(self, row)
     }
 
     /// What `item` allocates beside itself, as the allocator takes it.
@@ -200,7 +210,7 @@ pub trait Protocol: Clone + Send + Sync + 'static {
     }
 
     /// The item for `row`, or why the service could never take it.
-    fn item(&self, row: &OwnedRecord) -> Result<Self::Item, String>;
+    fn item(&self, row: Sent<'_>) -> Result<Self::Item, String>;
 
     /// What `item` adds to a request body after `previous`, the item before it in the same request, or as the
     /// request's first item where `previous` is `None`. Counted against the request size limit, so never less than
@@ -225,6 +235,41 @@ pub trait Protocol: Clone + Send + Sync + 'static {
     ) -> Result<bool, IoError> {
         Ok(false)
     }
+}
+
+/// What a protocol is sent of one row: its payload as transform finished it, and the placement and identity it is
+/// delivered under. A protocol frames the payload and reads nothing inside it.
+#[derive(Clone, Copy, Debug)]
+pub struct Sent<'a> {
+    pub payload: &'a [u8],
+    pub placement: Option<&'a str>,
+    pub doc_id: Option<&'a str>,
+}
+
+impl<'a> Sent<'a> {
+    pub fn of(row: &'a OwnedRecord) -> Sent<'a> {
+        Sent {
+            payload: &row.value,
+            placement: row.placement.as_deref(),
+            doc_id: row.doc_id.as_deref(),
+        }
+    }
+}
+
+/// What `row` holds while its request is in flight, worked out from its item as `protocol` builds it.
+pub(crate) fn held_by_item<P: Protocol>(protocol: &P, row: Sent<'_>) -> usize {
+    protocol.item(row).map_or(0, |item| {
+        // Its slot in its request's list of items, which grows by doubling, so that list holds up to twice its items.
+        2 * std::mem::size_of::<P::Item>() + protocol.item_heap(&item) + P::COPIES * protocol.size(&item, None)
+    })
+}
+
+/// What a row whose item is `item_bytes` long holds while its request is in flight: its slot in its request's list of
+/// items, which grows by doubling, the item as allocated, and each of `copies` of the body.
+///
+/// This is the sum for a protocol whose item is a `Vec` of those bytes, with `separator` after each in a body.
+pub(crate) fn held_bytes<I>(item_bytes: usize, separator: usize, copies: usize) -> usize {
+    2 * std::mem::size_of::<I>() + crate::core::buffer::allocated(item_bytes) + copies * (item_bytes + separator)
 }
 
 /// The HTTP round trip, behind a trait so the retry and accounting loop can be tested without a socket. `'static`
@@ -417,6 +462,23 @@ struct Round {
 }
 
 impl Round {
+    /// Ends a request that failed with `e`, naming `service` here, so no transport has to know the service's name and no
+    /// error carries a URL's credentials. A rejection refuses every item `group` holds, since the service answers alike
+    /// however often they are sent, and leaves it empty; any other error fails the request, with `group` holding what is
+    /// sent again.
+    fn failed<I>(&mut self, service: &str, group: &mut Group<I>, mut e: IoError) -> Result<(), IoError> {
+        e.message = format!("{service}: {}", e.message);
+        if !e.is_rejection() {
+            return Err(e);
+        }
+        // `group` holds items, not rows: egress holds the rows, so refusing the items is all that is done here.
+        for doc in group.sent_index.drain(..) {
+            self.rejections.push(Rejection::of(&[], doc, e.message.clone()));
+        }
+        group.pending.clear();
+        Ok(())
+    }
+
     fn new(stall_after: Duration, subject: Arc<str>, said: Arc<Said>) -> Round {
         Round {
             stall_after,
@@ -481,36 +543,22 @@ fn deliver<P: Protocol, T: Transport>(
             )));
         }
 
-        // Named for the service here, so no transport has to know it, and no error carries a URL's credentials.
-        let named = |mut e: IoError| {
-            e.message = format!("{}: {}", protocol.name(), e.message);
-            e
-        };
-        let response = match transport.post(&group.route, &protocol.body(&group.pending), budget) {
-            Ok(response) => response,
+        let answered = (transport.post(&group.route, &protocol.body(&group.pending), budget))
+            .and_then(|response| Ok((protocol.read(&response, &group.pending)?, response)));
+        let (mut outcome, response) = match answered {
+            Ok(answered) => answered,
             Err(e) if e.is_oversized() => {
                 if let Some(halves) = in_halves(protocol, transport, group, round) {
                     return halves;
                 }
                 // One document whose answer alone is past the bound: refused, since asking again reads the same answer.
                 tracing::debug!(name: "answer_too_large", target: "destinations", subject = %round.subject, service = protocol.name(), limit_mib = MAX_ANSWER_BYTES >> 20, "the answer to one document was larger than the worker holds, so the worker rejects the document and the destination's Refused answer decides what happens to it");
-                round.rejections.push(Rejection {
-                    doc: group.sent_index[0],
-                    reason: format!(
-                        "{}: the answer to one document was larger than {} MiB",
-                        protocol.name(),
-                        MAX_ANSWER_BYTES >> 20
-                    ),
-                    kind: crate::io::RejectionKind::Refused,
-                    record: None,
-                });
-                group.pending.clear();
-                group.sent_index.clear();
-                return Ok(());
+                let mib = MAX_ANSWER_BYTES >> 20;
+                let why = format!("the answer to one document was larger than {mib} MiB");
+                return round.failed(protocol.name(), group, IoError::rejected(why));
             }
-            Err(e) => return Err(named(e)),
+            Err(e) => return round.failed(protocol.name(), group, e),
         };
-        let mut outcome = protocol.read(&response, &group.pending)?;
         if let Some(why) = outcome.split.take() {
             if let Some(halves) = in_halves(protocol, transport, group, round) {
                 return halves;
@@ -518,21 +566,18 @@ fn deliver<P: Protocol, T: Transport>(
             outcome.permanent.push((0, why));
         }
         if outcome.permanent.len() + outcome.retryable.len() < group.pending.len() {
-            round.throttled |= protocol
-                .confirm(&response, transport, deadline, &mut round.waited)
-                .map_err(named)?;
+            match protocol.confirm(&response, transport, deadline, &mut round.waited) {
+                Ok(throttled) => round.throttled |= throttled,
+                Err(e) => return round.failed(protocol.name(), group, e),
+            }
         }
 
         // A row the service refused is not a failed request: it would fail identically forever, and failing the
         // request would leave the whole batch uncommitted behind it. It comes back as a rejection, for the
         // destination's answer to `Refused` to decide.
         for (i, why) in &outcome.permanent {
-            round.rejections.push(Rejection {
-                doc: group.sent_index[*i],
-                reason: format!("{} refused it: {why}", protocol.name()),
-                kind: crate::io::RejectionKind::Refused,
-                record: None,
-            });
+            let reason = format!("{} refused it: {why}", protocol.name());
+            round.rejections.push(Rejection::of(&[], group.sent_index[*i], reason));
         }
         if outcome.retryable.is_empty() {
             group.pending.clear();
@@ -640,7 +685,7 @@ impl<P: Protocol, T: Transport> Destination for HttpDestination<P, T> {
                 refused.push(Rejection::of(rows, i, why.clone()));
                 continue;
             }
-            let item = match self.protocol.item(row) {
+            let item = match self.protocol.item(Sent::of(row)) {
                 Ok(item) => item,
                 Err(why) => {
                     refused.push(Rejection::of(rows, i, why));
@@ -703,7 +748,7 @@ impl<P: Protocol, T: Transport> Destination for HttpDestination<P, T> {
     fn sending_cost(&self) -> Option<crate::io::SendingCost> {
         let protocol = self.protocol.clone();
         Some(Arc::new(move |rows: &[OwnedRecord]| {
-            rows.iter().map(|row| protocol.held(row)).sum::<usize>()
+            rows.iter().map(|row| protocol.held(Sent::of(row))).sum::<usize>()
         }))
     }
 
