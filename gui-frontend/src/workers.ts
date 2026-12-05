@@ -177,35 +177,28 @@ export function workerHealths(
   const onWorker = new Map<string, WorkerHealth>();
   const onGroup = new Map<string, WorkerHealth>();
   for (const w of warnings) {
-    if (w.subjectKind === 'worker') raise(onWorker, w.subjectId, w.severity);
-    else if (GROUP_OBJECTS.has(w.subjectKind) && w.group !== null)
-      raise(onGroup, w.group, w.severity);
+    const [worst, key] =
+      w.subjectKind === 'worker'
+        ? [onWorker, w.subjectId]
+        : [onGroup, GROUP_OBJECTS.has(w.subjectKind) ? w.group : null];
+    if (key !== null && worst.get(key) !== 'failed')
+      worst.set(key, w.severity === 'failed' ? 'failed' : 'warning');
   }
   return new Map(
     rows.map((row) => {
-      if (
-        row.status === 'silent' ||
-        row.status === 'neverHeartbeated' ||
-        row.status === 'revoked'
-      ) {
+      if (row.status === 'silent' || row.status === 'neverHeartbeated' || row.status === 'revoked')
         return [row.workerId, 'failed'];
-      }
       // A stopped worker runs nothing in its group.
-      const group =
-        row.status === 'online' && row.groupId !== null ? onGroup.get(row.groupId) : undefined;
-      return [row.workerId, worse(onWorker.get(row.workerId) ?? 'healthy', group ?? 'healthy')];
+      const found = [
+        onWorker.get(row.workerId),
+        row.status === 'online' && row.groupId !== null ? onGroup.get(row.groupId) : undefined,
+      ];
+      return [
+        row.workerId,
+        found.includes('failed') ? 'failed' : found.some(Boolean) ? 'warning' : 'healthy',
+      ];
     }),
   );
-}
-
-/** The worse of two healths: any warning outranks none, and a failed one outranks the rest. */
-function worse(a: WorkerHealth, b: WorkerHealth): WorkerHealth {
-  if (a === 'failed' || b === 'failed') return 'failed';
-  return a === 'healthy' && b === 'healthy' ? 'healthy' : 'warning';
-}
-
-function raise(worst: Map<string, WorkerHealth>, key: string, severity: WarningSeverity) {
-  worst.set(key, worse(worst.get(key) ?? 'healthy', severity === 'failed' ? 'failed' : 'warning'));
 }
 
 const GROUP_OBJECTS: ReadonlySet<WarningDto['subjectKind']> = new Set([
