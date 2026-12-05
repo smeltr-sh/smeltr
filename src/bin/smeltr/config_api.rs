@@ -1613,7 +1613,11 @@ pub struct LookupFileQuery {
 /// A CSV lookup file's text, for the editor to page, search and change, and the commit it was read at. The text is
 /// written into the answer from the mapped file as it is sent, so the leader holds no copy of it.
 pub async fn get_lookup_file(AxPath(area): AxPath<String>, Query(q): Query<LookupFileQuery>) -> Response {
-    let (map, commit) = match blocking(move || lookup_text_in(&leader_data_dir(), &area, &q)).await {
+    lookup_file_in(leader_data_dir(), area, q).await
+}
+
+async fn lookup_file_in(data_dir: PathBuf, area: String, q: LookupFileQuery) -> Response {
+    let (map, commit) = match blocking(move || lookup_text_in(&data_dir, &area, &q)).await {
         Ok(found) => found,
         Err(e) => return Envelope::<()>::refused(e).into_response(),
     };
@@ -4321,6 +4325,44 @@ mod tests {
                 .unwrap()
                 .0[..],
             *b"ip,host\n"
+        );
+        std::fs::remove_dir_all(&data).ok();
+    }
+
+    /// The answer is the whole file's text and the commit it was read at, with `ok` and `errors` as every answer has;
+    /// a file that is not text is refused with 422 instead of answered 200.
+    #[tokio::test]
+    async fn a_lookup_file_answers_its_text_and_commit() {
+        let data = a_repo_holding(
+            "lookup-answer",
+            &[
+                ("lookups/a.csv", b"ip,host\n10.0.0.1,\"a \\\"b\\\"\"\n"),
+                ("lookups/b.bin", b"\xff"),
+            ],
+        );
+        let commit = Reading::open_in(&data, "work", "shared").unwrap().commit;
+        let answer = lookup_file_in(
+            data.clone(),
+            config_file::SHARED_DIR.to_string(),
+            query("lookups/a.csv", None),
+        )
+        .await;
+        assert_eq!(answer.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(answer.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            serde_json::json!({"ok": true, "errors": [], "text": "ip,host\n10.0.0.1,\"a \\\"b\\\"\"\n", "commit": commit})
+        );
+        let refused = lookup_file_in(
+            data.clone(),
+            config_file::SHARED_DIR.to_string(),
+            query("lookups/b.bin", None),
+        )
+        .await;
+        assert_eq!(
+            refused.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "refused before the answer starts"
         );
         std::fs::remove_dir_all(&data).ok();
     }

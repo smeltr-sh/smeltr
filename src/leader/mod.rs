@@ -639,12 +639,15 @@ where
 /// A response body that `write` fills on a blocking thread as the body is sent, so it is never held whole: `write`
 /// waits while the reader is behind. An error from `write` breaks the body off rather than ending it.
 pub fn streamed(
-    write: impl FnOnce(&mut std::io::BufWriter<Sending>) -> std::io::Result<()> + Send + 'static,
+    write: impl FnOnce(&mut dyn std::io::Write) -> std::io::Result<()> + Send + 'static,
 ) -> axum::body::Body {
     let (tx, rx) = tokio::sync::mpsc::channel(4);
     tokio::task::spawn_blocking(move || {
         let mut out = std::io::BufWriter::with_capacity(64 * 1024, Sending(tx.clone()));
         if let Err(e) = write(&mut out).and_then(|()| out.flush()) {
+            // Taken apart, so its buffer is dropped unflushed: dropping the writer whole would flush those bytes
+            // after the error.
+            let _ = out.into_parts();
             let _ = tx.blocking_send(Err(e));
         }
     });
@@ -654,7 +657,7 @@ pub fn streamed(
 }
 
 /// A writer that hands what it is given to a [`streamed`] body, waiting while the body is behind.
-pub struct Sending(tokio::sync::mpsc::Sender<std::io::Result<bytes::Bytes>>);
+struct Sending(tokio::sync::mpsc::Sender<std::io::Result<bytes::Bytes>>);
 
 impl std::io::Write for Sending {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
