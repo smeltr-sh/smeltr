@@ -514,7 +514,7 @@ pub const CATALOG: &[Route] = &[
     Route {
         method: "GET",
         path: "/api/health",
-        what: "Each worker thread's last heartbeat, as `threads`, in the groups the caller views, and `silentAfterMs`, how long a worker may go unheard before it is silent. No query.",
+        what: "Each worker thread's last heartbeat, as `threads`, in the groups the caller views, and `silentAfterMs`, how long a worker may go without a heartbeat before it is silent. No query.",
         body: "",
     },
     Route {
@@ -557,7 +557,7 @@ pub const CATALOG: &[Route] = &[
     Route {
         method: "GET",
         path: "/api/workers",
-        what: "The worker roster, as `workers`: every worker for an administrator, and for anyone else those heartbeating in a group they view. No query.",
+        what: "The worker roster, as `workers`, each with its `status` and its `threads`: every worker for an administrator, and for anyone else those heartbeating in a group they view; and `silentAfterMs`, how long a worker may go without a heartbeat before it is silent. No query.",
         body: "",
     },
     Route {

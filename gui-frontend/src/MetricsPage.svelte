@@ -4,7 +4,8 @@
   hash (`metricsView.ts`), so a view is a link, and the agent hands one over.
 -->
 <script lang="ts">
-  import { onDestroy, untrack } from 'svelte';
+  import { untrack } from 'svelte';
+  import { Polled } from './poll.svelte';
   import SectionShell from './SectionShell.svelte';
   import PageHeader from './PageHeader.svelte';
   import Segmented from './Segmented.svelte';
@@ -73,7 +74,7 @@
   /** Deploys and issue beginnings since the window's start, at their times, while the view asks for them. */
   let happened = $state<{ at: number; until?: number; kind: Mark['kind']; text: string }[]>([]);
   let fetchedAt = $state(Date.now());
-  let failed = $state<string | null>(null);
+  let listFailed = $state<string | null>(null);
 
   /** The list grows as workers report metrics they had not before, so it is read with every answer. It is set only
    * when it changed: the effect that reads it asks again when it is set. */
@@ -82,7 +83,7 @@
       .then((m) => {
         if (JSON.stringify(m) !== JSON.stringify(metrics)) metrics = m;
       })
-      .catch((e: Error) => (failed = e.message));
+      .catch((e: Error) => (listFailed = e.message));
   }
 
   const stored = (name: string) => metrics?.find((m) => m.name === name);
@@ -133,38 +134,38 @@
     const listed = readMetrics();
     // Untracked: the list arriving must not set the effect that calls this asking again.
     if (untrack(() => metrics) === null) await listed;
-    try {
-      const offset = -new Date().getTimezoneOffset();
-      const each = (ago: number) =>
-        Promise.all(
-          drawnOf(asked).map((m) =>
-            getSeries(seriesQuery(asked, m, offset, ago, stored(m)?.labels)),
-          ),
-        ).then((answers) => together(answers, asked.by));
-      const [got, then, marks] = await Promise.all([
-        each(0),
-        asked.weekBefore ? each(WEEK_MINUTES) : null,
-        asked.marks ? readMarks(asked.windowMinutes).catch(() => []) : [],
-      ]);
-      // A slow answer to an older question must not land over the newer one's.
-      if (asked === view) {
-        answer = got[0];
-        // A series only last week has a metric too; this week's names win.
-        metricOf = new Map([...(then?.[1] ?? []), ...got[1]]);
-        before = then?.[0] ?? null;
-        happened = marks;
-        fetchedAt = Date.now();
-        failed = null;
-      }
-    } catch (e) {
-      if (asked === view) failed = (e as Error).message;
-    }
+    const offset = -new Date().getTimezoneOffset();
+    const each = (ago: number) =>
+      Promise.all(
+        drawnOf(asked).map((m) => getSeries(seriesQuery(asked, m, offset, ago, stored(m)?.labels))),
+      ).then((answers) => together(answers, asked.by));
+    const [got, then, marks] = await Promise.all([
+      each(0),
+      asked.weekBefore ? each(WEEK_MINUTES) : null,
+      asked.marks ? readMarks(asked.windowMinutes).catch(() => []) : [],
+    ]);
+    return { got, then, marks };
   }
-  $effect(() => {
-    // Asked again once the split's names are read: a series is named as it is read.
-    for (const v of metric?.labels[view.by] ?? []) valueName(view.by, v);
-    read(view);
-  });
+
+  function adopt({ got, then, marks }: Awaited<ReturnType<typeof read>>) {
+    answer = got[0];
+    // A series only last week has a metric too; this week's names win.
+    metricOf = new Map([...(then?.[1] ?? []), ...got[1]]);
+    before = then?.[0] ?? null;
+    happened = marks;
+    fetchedAt = Date.now();
+    listFailed = null;
+  }
+  const chart = new Polled(
+    () => {
+      // The loop reads the split's names first, so a change in them (known to the page only once read) asks again.
+      for (const v of metric?.labels[view.by] ?? []) valueName(view.by, v);
+      return read(view);
+    },
+    // A chart in a reply is read once: a long conversation would otherwise keep asking for each of its charts.
+    { every: REFRESH_MS, repeat: () => !inline, apply: adopt },
+  );
+  let failed = $derived(chart.error instanceof Error ? chart.error.message : listFailed);
 
   /** The deploys on `main` over the last `minutes`, and the issues that held in them, each from when it began until
    * it cleared or until now. The open ones are on the Issues page; the cleared ones are in the log. Both show only
@@ -235,9 +236,6 @@
   function issueName(condition: WarningCondition, subject: string): string {
     return `${conditionLabel(condition)}${subject ? `: ${subject}` : ''}`;
   }
-  // A chart in a reply is read once: a long conversation would otherwise keep asking for each of its charts.
-  const timer = untrack(() => inline) ? undefined : setInterval(() => read(view), REFRESH_MS);
-  onDestroy(() => clearInterval(timer));
 
   function go(next: Partial<MetricsView>) {
     location.hash = toHash({ ...view, ...next });

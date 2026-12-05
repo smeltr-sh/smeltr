@@ -1,0 +1,181 @@
+// @vitest-environment happy-dom
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { flushSync } from 'svelte';
+import { Polled, type Polling } from './poll.svelte';
+
+/** A read whose answers the test settles by hand, in any order. */
+function reads() {
+  const pending: { resolve: (n: number) => void; reject: (e: unknown) => void }[] = [];
+  const read = vi.fn(
+    () => new Promise<number>((resolve, reject) => pending.push({ resolve, reject })),
+  );
+  return { read, pending };
+}
+
+function setHidden(hidden: boolean) {
+  Object.defineProperty(document, 'hidden', { configurable: true, get: () => hidden });
+  document.dispatchEvent(new Event('visibilitychange'));
+}
+
+/** A poll made as a component would make it; `stop` is the component going. */
+function polled(read: () => Promise<number>, polling: Polling<number>) {
+  let p!: Polled<number>;
+  const stop = $effect.root(() => {
+    p = new Polled(read, polling);
+  });
+  flushSync();
+  return { p, stop };
+}
+
+/** Lets settled reads finish and the effects they set run. */
+async function settle(ms = 0) {
+  await vi.advanceTimersByTimeAsync(ms);
+  flushSync();
+}
+
+describe('Polled', () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => {
+    vi.useRealTimers();
+    setHidden(false);
+  });
+
+  it('reads at once, then again only after the answer lands', async () => {
+    const { read, pending } = reads();
+    const { p, stop } = polled(read, { every: 1000 });
+    expect(read).toHaveBeenCalledTimes(1);
+    await settle(5000);
+    expect(read, 'no read piles on one still out').toHaveBeenCalledTimes(1);
+    pending[0].resolve(1);
+    await settle(999);
+    expect(p.value).toBe(1);
+    expect(read).toHaveBeenCalledTimes(1);
+    await settle(1);
+    expect(read).toHaveBeenCalledTimes(2);
+    stop();
+  });
+
+  it('keeps the last answer through a failure, and reads again after it', async () => {
+    const { read, pending } = reads();
+    const { p, stop } = polled(read, { every: 1000 });
+    pending[0].resolve(1);
+    await settle(1000);
+    pending[1].reject(new Error('down'));
+    await settle(0);
+    expect(p.value).toBe(1);
+    expect((p.error as Error).message).toBe('down');
+    await settle(1000);
+    pending[2].resolve(3);
+    await settle(0);
+    expect(p.value).toBe(3);
+    expect(p.error, 'an answer clears the failure').toBeUndefined();
+    stop();
+  });
+
+  it('takes nothing and reads no more once its component is gone', async () => {
+    const { read, pending } = reads();
+    const apply = vi.fn();
+    const { p, stop } = polled(read, { every: 1000, apply });
+    stop();
+    pending[0].resolve(1);
+    await settle(10_000);
+    expect(apply).not.toHaveBeenCalled();
+    expect(p.value).toBeUndefined();
+    expect(read).toHaveBeenCalledTimes(1);
+  });
+
+  it('now drops the answer to the read in flight, so an older answer never lands over a newer one', async () => {
+    const { read, pending } = reads();
+    const apply = vi.fn();
+    const { p, stop } = polled(read, { every: 1000, apply });
+    p.now();
+    pending[1].resolve(2);
+    await settle(0);
+    pending[0].resolve(1);
+    await settle(0);
+    expect(apply.mock.calls).toEqual([[2]]);
+    expect(p.value).toBe(2);
+    stop();
+  });
+
+  it('asks repeat after each answer, and reads once while it is false', async () => {
+    const { read, pending } = reads();
+    let more = true;
+    const { stop } = polled(read, { every: 1000, repeat: () => more });
+    pending[0].resolve(1);
+    await settle(1000);
+    more = false;
+    pending[1].resolve(2);
+    await settle(10_000);
+    expect(read).toHaveBeenCalledTimes(2);
+    stop();
+  });
+
+  it('starts again when what repeat reads changes, reading at once', async () => {
+    const { read, pending } = reads();
+    let on = $state(false);
+    const { stop } = polled(read, { every: 1000, repeat: () => on });
+    pending[0].resolve(1);
+    await settle(10_000);
+    expect(read).toHaveBeenCalledTimes(1);
+    on = true;
+    await settle(0);
+    expect(read).toHaveBeenCalledTimes(2);
+    stop();
+  });
+
+  it('starts again when what its first read reads changes', async () => {
+    let asked = $state('a');
+    const read = vi.fn((q: string) => Promise.resolve(q.length));
+    const { p, stop } = polled(() => read(asked), { every: 60_000 });
+    await settle(0);
+    asked = 'abc';
+    await settle(0);
+    expect(read.mock.calls).toEqual([['a'], ['abc']]);
+    expect(p.value).toBe(3);
+    stop();
+  });
+
+  it('with wait, reads first after every, and not while repeat is false', async () => {
+    const { read } = reads();
+    let on = $state(false);
+    const { stop } = polled(read, { every: 1000, repeat: () => on, wait: true });
+    await settle(5000);
+    expect(read).not.toHaveBeenCalled();
+    on = true;
+    await settle(999);
+    expect(read).not.toHaveBeenCalled();
+    await settle(1);
+    expect(read).toHaveBeenCalledOnce();
+    stop();
+  });
+
+  it('waits while the tab is hidden and reads once it is shown', async () => {
+    const { read, pending } = reads();
+    const { stop } = polled(read, { every: 1000 });
+    setHidden(true);
+    pending[0].resolve(1);
+    await settle(10_000);
+    expect(read).toHaveBeenCalledTimes(1);
+    setHidden(false);
+    expect(read).toHaveBeenCalledTimes(2);
+    stop();
+  });
+
+  it('now while the tab is hidden drops the read in flight, and reads once when shown', async () => {
+    const { read, pending } = reads();
+    const apply = vi.fn();
+    const { p, stop } = polled(read, { every: 1000, apply });
+    setHidden(true);
+    p.now();
+    pending[0].resolve(1);
+    await settle(5000);
+    expect(apply).not.toHaveBeenCalled();
+    setHidden(false);
+    expect(read).toHaveBeenCalledTimes(2);
+    pending[1].resolve(2);
+    await settle(0);
+    expect(apply.mock.calls).toEqual([[2]]);
+    stop();
+  });
+});

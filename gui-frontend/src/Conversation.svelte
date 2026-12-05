@@ -42,6 +42,8 @@
     type Effort,
   } from './api';
   import { session } from './session';
+  import { Polled } from './poll.svelte';
+  import { untrack } from 'svelte';
 
   let {
     open,
@@ -85,54 +87,54 @@
 
   /** How many turns `shown` holds, so a read while a turn runs asks only for the turns after them. */
   let held = 0;
-
-  /** Reads the conversation whole, or with `since` only the turns after those `shown` holds and adds them. */
-  async function read(id: string, since = 0) {
-    try {
-      const got = await getConversation(id, since);
-      // A read for turns `shown` already took, or one that a whole read overtook, adds nothing.
-      if (refused(got) || id !== open || (since > 0 && since !== held)) return;
-      const latest = got.conversation;
-      const before = since ? shown : null;
-      shown = before
-        ? {
-            ...latest,
-            items: [...before.items, ...latest.items],
-            context: latest.context ?? before.context,
-          }
-        : latest;
-      held = latest.turns;
-    } catch (e) {
-      reported(e);
-    }
-  }
+  /** Whether the open conversation's model and effort were taken yet. */
+  let picked = false;
+  const running = $derived(!!shown?.running);
 
   // A conversation's next answer starts from what made its last one.
   $effect(() => {
+    void open;
     shown = null;
-    held = 0;
-    model = fallback;
+    picked = false;
+    model = untrack(() => fallback);
     effort = '';
-    if (open)
-      void read(open).then(() => {
-        if (shown?.model) model = shown.model;
-        effort = shown?.effort ?? '';
-      });
   });
 
+  // While a turn runs, only the turns after those held; otherwise whole, so the context the last turn filled counts
+  // from every turn.
+  const conversation = new Polled(
+    () => {
+      const since = untrack(() => (running ? held : 0));
+      return open
+        ? getConversation(open, since).then((got) => ({ got, since }))
+        : Promise.resolve(null);
+    },
+    { every: POLL_MS, repeat: () => !!open && running, apply: take },
+  );
   $effect(() => {
-    if (!open || !shown?.running) return;
-    const id = open;
-    const timer = setInterval(() => {
-      void read(id, held).then(async () => {
-        if (shown?.running) return;
-        // Once, whole: the context the last turn filled counts from every turn, not only the new ones.
-        await read(id);
-        onchanged?.();
-      });
-    }, POLL_MS);
-    return () => clearInterval(timer);
+    if (conversation.error) reported(conversation.error);
   });
+
+  function take(
+    answer: { got: Awaited<ReturnType<typeof getConversation>>; since: number } | null,
+  ) {
+    if (!answer || refused(answer.got)) return;
+    const latest = answer.got.conversation;
+    if (running && !latest.running) onchanged?.();
+    shown =
+      answer.since && shown
+        ? {
+            ...latest,
+            items: [...shown.items, ...latest.items],
+            context: latest.context ?? shown.context,
+          }
+        : latest;
+    held = latest.turns;
+    if (picked) return;
+    picked = true;
+    if (latest.model) model = latest.model;
+    effort = latest.effort ?? '';
+  }
 
   async function send(e: SubmitEvent) {
     e.preventDefault();
@@ -144,7 +146,7 @@
         const sent = await sendToConversation(open, text, asked);
         if (refused(sent)) return;
         message = '';
-        await read(open);
+        conversation.now();
       } else {
         const started = await startConversation(text, asked);
         if (refused(started)) return;
@@ -188,7 +190,7 @@
     }
     try {
       if (refused(await restartConversation(open, summarize))) return;
-      await read(open);
+      conversation.now();
     } catch (e) {
       reported(e);
     }
