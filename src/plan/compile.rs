@@ -3839,25 +3839,22 @@ impl Compiler<'_> {
             );
         }
         if guard.is_some() || self.in_loop() {
-            self.err(
+            return self.err(
                 Some(id),
                 "Unroll cannot appear inside a conditional or a loop: it changes how many rows there are, and a \
                  row the condition does not take would have no value for the field it unrolls. Unroll first, \
                  then filter or drop the rows",
             );
-            return;
         }
         let Some(array_slot) = self.syms.lookup(field) else {
-            self.err(Some(id), format!("unroll field `{field}` is not bound"));
-            return;
+            return self.err(Some(id), format!("unroll field `{field}` is not bound"));
         };
         let array_ty = self.syms.layout[array_slot].clone();
         let DataType::Array(element_ty) = array_ty else {
-            self.err(
+            return self.err(
                 Some(id),
                 format!("unroll field `{field}` has type {array_ty:?}, expected Array(_)"),
             );
-            return;
         };
         let element_ty = *element_ty;
 
@@ -3867,32 +3864,22 @@ impl Compiler<'_> {
         let live_slot = self.syms.field_lookup("__live").unwrap();
 
         // `__`-prefixed names are control state, and a local is the step's own: neither is a parent field. A field a
-        // local hides is one, though the block's end puts the name back.
+        // local hides is a parent field too, and the block's end does not put it back.
         let syms = &self.syms;
-        let kept = |p: &Place| keep_parent_fields || p.name().starts_with("__") || syms.is_local(p.name());
+        let hidden = syms.hidden(syms.field_hiders().filter(|_| !keep_parent_fields));
         let places = syms.root().places();
-        let parent: Vec<SlotId> = match keep_parent_fields {
-            true => Vec::new(),
-            false => places
-                .iter()
-                .filter(|(p, _)| !kept(p))
-                .map(|(_, s)| *s)
-                .chain(syms.hidden_field_slots())
-                .collect(),
-        };
-        let kept: Vec<Place> = places.iter().filter(|(p, _)| kept(p)).map(|(p, _)| p.clone()).collect();
+        let (kept, leaving): (Vec<_>, Vec<_>) = places
+            .iter()
+            .cloned()
+            .partition(|(p, _)| keep_parent_fields || p.name().starts_with("__") || syms.is_local(p.name()));
+        let mut clear: Vec<SlotId> = leaving.iter().map(|(_, s)| *s).chain(hidden).collect();
+        clear.sort();
+        clear.dedup();
         // A name the unroll keeps takes a slot of its own where it shares one the unroll empties: the array
         // it consumes, or a parent field it clears.
-        let emptied: HashSet<SlotId> = parent.iter().copied().chain([array_slot]).collect();
-        for (place, slot) in &places {
-            if kept.contains(place) && emptied.contains(slot) && *place != Place::Leaf(field.to_string()) {
+        for (place, slot) in &kept {
+            if (*slot == array_slot || clear.contains(slot)) && *place != Place::Leaf(field.to_string()) {
                 self.unshare(place, id);
-            }
-        }
-        let mut clear: Vec<SlotId> = Vec::new();
-        for slot in parent {
-            if !clear.contains(&slot) {
-                clear.push(slot);
             }
         }
         // A slot no name holds, nor a local hides, is dead, so no row copies it: a staging slot a parse wrote, a
@@ -3914,7 +3901,18 @@ impl Compiler<'_> {
             element_ty,
             id,
         );
-        // `field` is rebound to the element.
+        // Every other field leaves the record, the object over `field` too, and `field` is bound afresh. The record's
+        // own unclaimed fields, at `""`, stay open, emptied: a key a row does not hold reads null.
+        for head in leaving
+            .iter()
+            .map(|(p, _)| tree::head(p.name()))
+            .filter(|h| !h.is_empty())
+        {
+            self.syms.unbind(head);
+        }
+        if !keep_parent_fields {
+            self.syms.forget_hidden_fields();
+        }
         let write = vec![(Place::Leaf(field.to_string()), Resolved::Slot(out_slot))];
         self.bind_writes(field, write, false, Here { guard: None, ..here });
     }
