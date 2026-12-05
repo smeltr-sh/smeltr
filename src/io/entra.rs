@@ -201,10 +201,9 @@ fn imds_token(
         })?;
     let (status, body, answer) = read_answer(imds, &mut response)?;
     if !(200..300).contains(&status) {
-        return Err(IoError::transient(format!(
-            "the host's metadata service refused a managed identity's token ({status}): {}",
-            why_refused(&body, &answer)
-        )));
+        let why = why_refused(&body, &answer);
+        let why = format!("the host's metadata service refused a managed identity's token ({status}): {why}");
+        return Err(IoError::of_status(status, why));
     }
     granted(imds, &answer)
 }

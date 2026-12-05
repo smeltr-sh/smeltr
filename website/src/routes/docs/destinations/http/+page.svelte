@@ -164,8 +164,10 @@
           ></tr
         >
         <tr
-          ><th scope="row">401, 403</th><td
-            >stalls, and reports that the service refused its credentials.</td
+          ><th scope="row">any other 4xx, such as 401 or 403</th><td
+            >refuses every record the request carried, naming the status. <a
+              href="/docs/delivery#refused">Choose what happens to them →</a
+            ></td
           ></tr
         >
         <tr

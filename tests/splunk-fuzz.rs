@@ -1131,7 +1131,15 @@ fn none_sent(sent: &[Vec<Sent>]) -> bool {
     sent.iter().flatten().all(|s| s.refused_for.is_some())
 }
 
-/// What the error says when the token's acknowledgement is not the destination's.
+/// Whether `refused` holds every row of `sent`: each refused before it went, or refused saying `says`.
+fn refused_saying(sent: &[Vec<Sent>], refused: &[Vec<Rejection>], says: &str) -> bool {
+    sent.iter().zip(refused).all(|(rows, refused)| {
+        refused.len() == rows.len()
+            && (refused.iter()).all(|r| rows[r.doc].refused_for.is_some() || r.reason.contains(says))
+    })
+}
+
+/// What a refusal says when the token's acknowledgement is not the destination's.
 fn mismatch_says(token_acks: bool) -> &'static str {
     if token_acks {
         "indexer acknowledgement on"
@@ -1791,7 +1799,7 @@ fn offline_seed(seed: u64, reached: &mut Reached) -> Result<(), String> {
         reached.forget_where(|n| n.starts_with("row.") || n == "batches.several");
         let says = mismatch_says(token_acks);
         return match written {
-            Err(e) if e.contains(says) && seen.landed.is_empty() => {
+            Ok(refused) if !none_sent(&sent) && refused_saying(&sent, &refused, says) && seen.landed.is_empty() => {
                 reached.reach(mismatch_option(c));
                 Ok(())
             }
@@ -2043,7 +2051,7 @@ fn live_seed(seed: u64, s: &live::Splunk, reached: &mut Reached) -> Result<(), S
         reached.forget_where(|n| n.starts_with("row.") || n == "batches.several" || overwritten(n));
         let says = mismatch_says(token_acks);
         return match written {
-            Err(e) if e.contains(says) => {
+            Ok(refused) if !none_sent(&sent) && refused_saying(&sent, &refused, says) => {
                 // Nothing went out, so nothing turns up in the time a sent event takes to be searchable.
                 let found = search(s, &marker, |f| !f.is_empty(), Duration::from_secs(10))?;
                 if !found.is_empty() {

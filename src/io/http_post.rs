@@ -288,13 +288,6 @@ pub(crate) fn answered(response: &Response, count: usize) -> Result<Outcome, IoE
             split: Some(response.describe()),
             ..Outcome::default()
         }),
-        401 | 403 => Err(IoError::transient(format!(
-            "the service refused this destination's credentials: {}",
-            response.describe()
-        ))),
-        _ => Err(IoError::transient(format!(
-            "the service answered {}",
-            response.describe()
-        ))),
+        _ => Err(response.failure("the service")),
     }
 }
