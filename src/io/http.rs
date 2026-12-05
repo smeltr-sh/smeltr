@@ -384,7 +384,7 @@ impl<P: Protocol> HttpDestinationBuilder<P> {
 
 impl<P: Protocol, T: Transport> HttpDestination<P, T> {
     /// The destination, each sender it spawns past those it starts with taking what it holds from `account` first.
-    pub fn charging_senders(mut self, account: &Arc<crate::memory_bank::MemoryAccount>) -> Self {
+    pub(crate) fn charging_senders(mut self, account: &Arc<crate::memory_bank::MemoryAccount>) -> Self {
         self.pool = self.pool.charging(account.clone(), crate::worker::SENDER_BYTES);
         self
     }

@@ -1291,7 +1291,7 @@ mod tests {
         );
     }
 
-    /// A destination whose senders hold `0` of its queue's account.
+    /// A destination whose senders hold the given bytes of its queue's account.
     struct Senders(usize);
 
     impl Destination for Senders {

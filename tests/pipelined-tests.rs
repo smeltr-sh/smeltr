@@ -306,7 +306,8 @@ fn a_sender_that_has_answered_is_not_counted_busy() {
 fn a_sender_past_the_start_waits_for_room_in_the_queues_account() {
     let gate = Arc::new(AtomicBool::new(false));
     // Room in the account for one sender of 6 bytes.
-    let pool = Pool::new((0..8).map(|_| Blocked(gate.clone())).collect(), 2).charging(MemoryBank::new(6).open(0), 6);
+    let bank = MemoryBank::new(6);
+    let pool = Pool::new((0..8).map(|_| Blocked(gate.clone())).collect(), 2).charging(bank.open(0), 6);
     for b in 0..3u64 {
         pool.submit(b, vec![()]);
     }
@@ -326,6 +327,11 @@ fn a_sender_past_the_start_waits_for_room_in_the_queues_account() {
     gate.store(true, Ordering::SeqCst);
     answered(&pool, 4).unwrap();
     assert_eq!(pool.spawned(), 3);
+    drop(pool);
+    assert!(
+        bank.open(0).try_take(6).unwrap().is_some(),
+        "the pool gave back the 6 bytes its sender held"
+    );
 }
 
 #[test]
