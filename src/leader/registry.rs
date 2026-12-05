@@ -77,7 +77,7 @@ struct ThreadState {
 
 /// One thread as `GET /api/health` serves it: the thread's own report, plus what is about the worker process behind
 /// it rather than the thread -- which worker sent it, how long ago, what it was started with, and what it runs.
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadHealth {
     pub(crate) worker_id: String,
@@ -118,6 +118,35 @@ pub struct ThreadHealth {
     pub(crate) stopped_at_millis: Option<i64>,
     #[serde(flatten)]
     pub(crate) report: ThreadHeartbeat,
+}
+
+/// Where a worker stands, as `GET /api/workers` serves it and `workerSilent` raises it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WorkerStatus {
+    Revoked,
+    Online,
+    Silent,
+    /// Enrolled but never started, or heartbeating before the leader last restarted: the registry starts empty, so
+    /// it cannot tell the two apart.
+    NeverHeartbeated,
+    /// Its last heartbeat said it was stopping, so its quiet since is what it announced.
+    Stopped,
+}
+
+impl WorkerStatus {
+    /// Revoked beats everything; then `freshest`, the thread of the worker's most recent heartbeat, decides.
+    pub(crate) fn of(revoked: bool, freshest: Option<&ThreadHealth>, heartbeat_interval: Duration) -> WorkerStatus {
+        match freshest {
+            _ if revoked => WorkerStatus::Revoked,
+            None => WorkerStatus::NeverHeartbeated,
+            Some(t) if t.stopped_at_millis.is_some() => WorkerStatus::Stopped,
+            Some(t) if t.last_seen_millis_ago as i64 > warnings::stale_after_ms(heartbeat_interval) => {
+                WorkerStatus::Silent
+            }
+            Some(_) => WorkerStatus::Online,
+        }
+    }
 }
 
 /// One instance of a fixed catalog entry (`leader::warnings::Warning`'s underlying condition): which entry, about

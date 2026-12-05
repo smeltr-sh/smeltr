@@ -56,7 +56,6 @@
   import { TableSort } from './sort.svelte';
   import {
     errorText,
-    getHealth,
     listWorkers,
     liveGroups,
     getFlow,
@@ -66,8 +65,8 @@
     restartWorker,
     conditionLabel,
     MAIN_BRANCH,
-    type Health,
-    type WorkerCredentialDto,
+    type Workers,
+    type WorkerStatus,
     type WorkerGroupDto,
     type FlowKind,
     type FlowResponseDto,
@@ -79,11 +78,10 @@
     countWorkers,
     listensAt,
     filterWorkers,
-    rollupWorkers,
+    rowsOf,
     runningThreads,
     workerHealths,
     type WorkerRow,
-    type WorkerStatus,
     onCommit,
     rollout,
   } from './workers';
@@ -99,11 +97,10 @@
   // A panel is a region named by its heading.
   const uid = $props.id();
 
-  /** The fleet as the last poll read it. A roster or group list that could not be read is `null`, not empty: the
-   * error bar says why, and an unread roster must not render as no workers. */
+  /** The fleet as the last poll read it. A group list that could not be read is `null`, not empty: the error bar
+   * says why. */
   type Fleet = {
-    health: Health;
-    workers: WorkerCredentialDto[] | null;
+    workers: Workers;
     workerGroups: WorkerGroupDto[] | null;
   };
   let status: Fleet | null = $state(null);
@@ -463,9 +460,9 @@
 
   function refresh() {
     const read = <T,>(p: Promise<T>) => p.catch(() => null);
-    Promise.all([getHealth(), read(listWorkers()), read(liveGroups())])
-      .then(([health, workers, workerGroups]) => {
-        status = { health, workers, workerGroups };
+    Promise.all([listWorkers(), read(liveGroups())])
+      .then(([workers, workerGroups]) => {
+        status = { workers, workerGroups };
         now = Date.now();
       })
       .catch(reported)
@@ -608,7 +605,7 @@
     worker: 'the worker itself',
   };
 
-  let silentSeconds = $derived.by(() => (status?.health.silentAfterMs ?? 0) / 1000);
+  let silentSeconds = $derived.by(() => (status?.workers.silentAfterMs ?? 0) / 1000);
 
   const STATUS_LABEL: Record<WorkerStatus, string> = {
     revoked: 'Revoked',
@@ -620,13 +617,7 @@
 
   // `$derived.by`: in the expression form TypeScript narrows `status` to
   // its `null` initializer.
-  let workerRows = $derived.by(() =>
-    rollupWorkers(
-      status?.workers ?? null,
-      status?.health.threads ?? [],
-      status?.health.silentAfterMs ?? 0,
-    ),
-  );
+  let workerRows = $derived.by(() => rowsOf(status?.workers.workers ?? []));
   const EXPANDED_GROUPS_KEY = 'smeltr-status-expanded-groups';
   function loadExpandedGroups(): Record<string, boolean> {
     const saved = storedJson<unknown>(EXPANDED_GROUPS_KEY, {});

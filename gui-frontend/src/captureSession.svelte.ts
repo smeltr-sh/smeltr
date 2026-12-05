@@ -11,7 +11,7 @@ import {
   currentScope,
   discardCapture,
   errorMessage,
-  getHealth,
+  listWorkers,
   liveGroups,
   SHARED_SCOPE,
   startCapture,
@@ -28,10 +28,10 @@ export function groupToAsk(set: (group: string) => void) {
     set(scope);
     return;
   }
-  Promise.all([liveGroups(), getHealth()])
-    .then(([groups, health]) => {
+  Promise.all([liveGroups(), listWorkers()])
+    .then(([groups, { workers }]) => {
       const live = (id: string) =>
-        health.threads.some((t) => t.groupId === id && t.lastSeenMillisAgo <= health.silentAfterMs);
+        workers.some((w) => w.status === 'online' && w.threads.some((t) => t.groupId === id));
       set((groups.find((g) => live(g.id)) ?? groups[0])?.id ?? '');
     })
     .catch(() => {});

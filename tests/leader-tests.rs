@@ -938,7 +938,7 @@ fn an_ephemeral_enrollment_code_has_no_cap_and_no_expiry() {
     }
     let workers = roster(&base);
     assert_eq!(workers.len(), 60);
-    assert!(workers.iter().all(|w| w.kind == "ephemeral"));
+    assert!(workers.iter().all(|w| w.kind.as_deref() == Some("ephemeral")));
 }
 
 /// A heartbeat from `worker_id`, saying it is stopping or not, answered with its status.
