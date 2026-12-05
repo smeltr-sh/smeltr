@@ -87,15 +87,13 @@
 
   /** How many turns `shown` holds, so a read while a turn runs asks only for the turns after them. */
   let held = 0;
-  /** Whether the open conversation's model and effort were taken yet. */
-  let picked = false;
   const running = $derived(!!shown?.running);
 
-  // A conversation's next answer starts from what made its last one; the models arriving reset nothing.
+  // Opening a conversation clears what is shown. Its next answer starts from the model and effort that made its last,
+  // set from the first read; the models list arriving later resets nothing.
   $effect(() => {
     void open;
     shown = null;
-    picked = false;
     model = untrack(() => fallback);
     effort = '';
   });
@@ -120,6 +118,7 @@
   function take(answer: { got: Awaited<ReturnType<typeof getConversation>>; since: number }) {
     if (refused(answer.got)) return;
     const latest = answer.got.conversation;
+    const opened = !shown;
     if (running && !latest.running) onchanged?.();
     shown =
       answer.since && shown
@@ -130,8 +129,7 @@
           }
         : latest;
     held = latest.turns;
-    if (picked) return;
-    picked = true;
+    if (!opened) return;
     if (latest.model) model = latest.model;
     effort = latest.effort ?? '';
   }
