@@ -1247,14 +1247,8 @@ mod tests {
     /// `Gap::TwoTimes` goes.
     #[test]
     fn iceberg_cannot_yet_read_a_manifest_of_two_times_of_one_column() {
-        let spec: PartitionSpec = serde_json::from_value(json!({"spec-id": 0, "fields": [
-            {"name": "ts_day", "transform": "day", "source-id": 1, "field-id": 1000},
-            {"name": "ts_hour", "transform": "hour", "source-id": 1, "field-id": 1001}
-        ]}))
-        .unwrap();
-        let mut entry = added_entry();
-        entry.partition = vec![Some(Literal::Date(19000)), Some(Literal::Int(456_000))];
-        let entries = [entry];
+        let spec = two_times();
+        let entries = [two_times_entry()];
         let manifest = write_manifest(2, &table_schema(), &spec, &[Primitive::Date, Primitive::Int], &entries).unwrap();
         let refused = iceberg::spec::Manifest::parse_avro(&manifest).err();
         assert!(
@@ -1268,6 +1262,63 @@ mod tests {
         )
         .unwrap()[0];
         assert_eq!(ours.partition, entries[0].partition);
+    }
+
+    /// A spec of the day and the hour of `ts`.
+    fn two_times() -> PartitionSpec {
+        serde_json::from_value(json!({"spec-id": 0, "fields": [
+            {"name": "ts_day", "transform": "day", "source-id": 1, "field-id": 1000},
+            {"name": "ts_hour", "transform": "hour", "source-id": 1, "field-id": 1001}
+        ]}))
+        .unwrap()
+    }
+
+    /// `added_entry()`, partitioned by `two_times()`.
+    fn two_times_entry() -> DataFileEntry {
+        let mut entry = added_entry();
+        entry.partition = vec![Some(Literal::Date(19000)), Some(Literal::Int(456_000))];
+        entry
+    }
+
+    /// Where smeltr's own reader stands in for `iceberg`, a file the snapshot lists twice is still refused.
+    #[test]
+    fn the_read_back_refuses_a_file_live_twice() {
+        let spec = two_times();
+        let read = |entries: &[DataFileEntry]| {
+            let manifest =
+                write_manifest(2, &table_schema(), &spec, &[Primitive::Date, Primitive::Int], entries).unwrap();
+            let summary = summarize(
+                "s3://b/t/metadata/m.avro".into(),
+                manifest.len() as u64,
+                &table_schema(),
+                &spec,
+                9,
+                entries,
+            );
+            let list = write_manifest_list(2, 9, None, 1, &[summary]).unwrap();
+            let metadata = json!({
+                "format-version": 2, "table-uuid": "6f1c3c2e-8d4a-4b7e-9f1d-2a5b8c7e4d10", "location": "s3://b/t",
+                "last-sequence-number": 1, "last-updated-ms": 0, "last-column-id": 7,
+                "current-schema-id": 0, "schemas": [table_schema()],
+                "default-spec-id": 0, "partition-specs": [spec], "last-partition-id": 1001,
+                "default-sort-order-id": 0, "sort-orders": [{"order-id": 0, "fields": []}],
+                "current-snapshot-id": 9, "snapshots": [{
+                    "snapshot-id": 9, "sequence-number": 1, "timestamp-ms": 0, "schema-id": 0,
+                    "manifest-list": "s3://b/t/metadata/list.avro", "summary": {"operation": "append"}
+                }],
+            });
+            crate::iceberg_read_back::read(
+                &metadata,
+                [
+                    ("s3://b/t/metadata/m.avro".into(), manifest),
+                    ("s3://b/t/metadata/list.avro".into(), list),
+                ],
+            )
+        };
+        let once = read(&[two_times_entry()]).unwrap();
+        assert_eq!(once.gaps, [crate::iceberg_read_back::Gap::TwoTimes]);
+        assert_eq!(once.files.len(), 1);
+        assert!(read(&[two_times_entry(), two_times_entry()]).is_err());
     }
 
     fn existing_entry() -> DataFileEntry {

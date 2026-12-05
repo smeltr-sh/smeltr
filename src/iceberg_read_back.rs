@@ -318,7 +318,9 @@ fn our_files(
                 first_row_id: entry.first_row_id,
                 partition,
             };
-            files.insert(entry.file_path, file);
+            if files.insert(entry.file_path, file).is_some() {
+                return Err(format!("a file is live twice in snapshot {}", snapshot.snapshot_id()));
+            }
         }
     }
     Ok(files)
