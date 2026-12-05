@@ -15,6 +15,7 @@ function reads() {
 function setHidden(hidden: boolean) {
   Object.defineProperty(document, 'hidden', { configurable: true, get: () => hidden });
   document.dispatchEvent(new Event('visibilitychange'));
+  flushSync();
 }
 
 /** A poll made as a component would make it; `stop` is the component going. */
@@ -150,32 +151,35 @@ describe('Polled', () => {
     stop();
   });
 
-  it('waits while the tab is hidden and reads once it is shown', async () => {
+  it('reads nothing while the tab is hidden, drops the read in flight, and reads once shown', async () => {
     const { read, pending } = reads();
-    const { stop } = polled(read, { every: 1000 });
+    const apply = vi.fn();
+    const { stop } = polled(read, { every: 1000, apply });
     setHidden(true);
     pending[0].resolve(1);
     await settle(10_000);
-    expect(read).toHaveBeenCalledTimes(1);
-    setHidden(false);
-    expect(read).toHaveBeenCalledTimes(2);
-    stop();
-  });
-
-  it('now while the tab is hidden drops the read in flight, and reads once when shown', async () => {
-    const { read, pending } = reads();
-    const apply = vi.fn();
-    const { p, stop } = polled(read, { every: 1000, apply });
-    setHidden(true);
-    p.now();
-    pending[0].resolve(1);
-    await settle(5000);
     expect(apply).not.toHaveBeenCalled();
+    expect(read).toHaveBeenCalledTimes(1);
     setHidden(false);
     expect(read).toHaveBeenCalledTimes(2);
     pending[1].resolve(2);
     await settle(0);
     expect(apply.mock.calls).toEqual([[2]]);
+    stop();
+  });
+
+  it('made in a hidden tab, follows what its read reads once the tab is shown', async () => {
+    setHidden(true);
+    let asked = $state('a');
+    const read = vi.fn((q: string) => Promise.resolve(q.length));
+    const { p, stop } = polled(() => read(asked), { every: 60_000 });
+    expect(read).not.toHaveBeenCalled();
+    setHidden(false);
+    await settle(0);
+    asked = 'abc';
+    await settle(0);
+    expect(read.mock.calls).toEqual([['a'], ['abc']]);
+    expect(p.value).toBe(3);
     stop();
   });
 });
