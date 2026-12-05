@@ -11,7 +11,6 @@
     points,
     rerun,
     samples,
-    cards,
     TRANSPORT_NAMES,
     type Line,
     type Row,
@@ -21,16 +20,21 @@
 
   const point = $derived(points(row).find((p) => p.threads === threads));
   let tab: 'config' | 'data' | 'rerun' = $state('config');
-  let file = $state('steps');
+  let file = $state('');
   let nth = $state(0);
 
   const isSmeltr = $derived(row.engine === 'smeltr');
   const files = $derived(
     isSmeltr
-      ? ['steps', ...deployed(row).map((d) => d.file), 'lookups', 'docker-run.txt']
+      ? [...deployed(row).map((d) => d.file), 'lookups', 'docker-run.txt']
       : configFiles(row),
   );
-  const shown = $derived(files.includes(file) ? file : files[0]);
+  // smeltr's pipeline first: it is what a reader came to see.
+  const shown = $derived(
+    files.includes(file)
+      ? file
+      : (files.find((f) => f.startsWith('deployed-pipelines-')) ?? files[0]),
+  );
   const paste = $derived(deployed(row).find((d) => d.file === shown));
   const sample = $derived(samples(row));
   const record = $derived(sample[nth % Math.max(1, sample.length)]);
@@ -88,31 +92,14 @@
     <div class="choices">
       {#each files as f (f)}
         <button class:on={shown === f} onclick={() => (file = f)}
-          >{f === 'steps' ? 'Steps' : f === 'lookups' ? 'Lookup files' : nameOf(f)}</button
+          >{f === 'lookups' ? 'Lookup files' : nameOf(f)}</button
         >
       {/each}
       {#if !isSmeltr}<a href={at(`tests/engines/${row.engine.split('-')[0]}`)}
           >Its source on GitHub ↗</a
         >{/if}
     </div>
-    {#if shown === 'steps'}
-      <div class="cards">
-        {#each cards(row) as st, k (k)}
-          <details open={k === 0} style:margin-left="{st.depth * 1.5}rem">
-            <summary><b>{k + 1}.</b> {st.type} <code>{st.id}</code></summary>
-            {#each ['light', 'dark'] as theme (theme)}
-              <img
-                class:shot-light={theme === 'light'}
-                class:shot-dark={theme === 'dark'}
-                src="/benchmarks/{row.pipeline}-{k}-{theme}.png"
-                alt="Step {k + 1}, {st.id}, in the pipeline editor"
-                loading="lazy"
-              />
-            {/each}
-          </details>
-        {/each}
-      </div>
-    {:else if shown === 'lookups'}
+    {#if shown === 'lookups'}
       <ul class="dl">
         {#each lookups as f (f)}<li>
             <a href="/benchmarks/lookups/{row.pipeline}/{f}" download>{f}</a>
@@ -200,21 +187,6 @@
   .choices a {
     margin-left: auto;
     font-size: 0.88rem;
-  }
-  .cards details {
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    margin-bottom: 0.4rem;
-    padding: 0.4rem 0.8rem;
-  }
-  .cards summary {
-    cursor: pointer;
-  }
-  /* Display is app.css's, which shows only the shot of the page's theme. */
-  .cards img {
-    max-width: 560px;
-    width: 100%;
-    margin: 0.6rem 0;
   }
   .dl {
     columns: 2;

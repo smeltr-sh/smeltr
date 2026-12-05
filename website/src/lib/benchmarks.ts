@@ -233,32 +233,6 @@ export function deployed(row: Row): Deployed[] {
   ].filter((d) => d.file in row.published);
 }
 
-/** A step as the pipeline editor draws it, a card of its own; an If step's branches follow it, a level deeper. */
-export interface Card {
-  id: string;
-  type: string;
-  depth: number;
-}
-
-interface Step {
-  id: string;
-  type: string;
-  then?: Step[];
-  else?: Step[];
-}
-
-/** The cards of smeltr's deployed pipeline for a row, in the order `tools/screenshots/examples.py` shoots them. */
-export function cards(row: Row): Card[] {
-  const text = row.published[`deployed-pipelines-${row.pipeline}.json`];
-  const walk = (steps: Step[], depth: number): Card[] =>
-    steps.flatMap((s) => [
-      { id: s.id, type: s.type, depth },
-      ...walk(s.then ?? [], depth + 1),
-      ...walk(s.else ?? [], depth + 1),
-    ]);
-  return text ? walk(JSON.parse(text).steps, 0) : [];
-}
-
 /** The published files that are an engine's own configuration, not samples of what it took and made. */
 export function configFiles(row: Row): string[] {
   const samples = new Set(['sent.ndjson', 'expected.ndjson', 'made.ndjson']);
