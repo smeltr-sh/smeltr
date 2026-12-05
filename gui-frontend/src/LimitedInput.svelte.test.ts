@@ -14,7 +14,7 @@ type Limit = { min: number; max: number; default?: number };
 
 function show(
   limit: Limit = { min: 2048, max: Number.MAX_SAFE_INTEGER, default: 64 * MIB },
-  { bytes = true, required = false } = {},
+  { bytes = true, required = false, write = (n: number | undefined) => n } = {},
 ) {
   field = mount(LimitedInput, {
     target,
@@ -25,7 +25,7 @@ function show(
       limit,
       bytes,
       required,
-      onchange: (n: number | undefined) => (held.value = n),
+      onchange: (n: number | undefined) => (held.value = write(n)),
     },
   });
   flushSync();
@@ -117,6 +117,8 @@ describe('a count field', () => {
 
   it('keeps a count outside its limit, or a fraction, out of the store, saying why', () => {
     const input = show(ports, { bytes: false });
+    // A browser reads `1e20` as a number but happy-dom calls it bad input, so the test tells the input it is valid.
+    Object.defineProperty(input, 'validity', { value: { badInput: false } });
     type(input, '2222');
     expect(held.value).toBe(2222);
     type(input, '70000');
@@ -126,6 +128,28 @@ describe('a count field', () => {
     type(input, '22.5');
     expect(refusal()).toBe('Not a whole number.');
     expect(held.value).toBe(2222);
+  });
+
+  it('keeps typing past the default where the caller stores the default as absent', () => {
+    held.value = 3000;
+    const input = show(ports, {
+      bytes: false,
+      write: (n) => (n === ports.default ? undefined : n),
+    });
+    for (const text of ['2', '22', '222', '2222']) {
+      type(input, text);
+      expect(input.value).toBe(text);
+    }
+    expect(held.value).toBe(2222);
+  });
+
+  it('writes nothing for text a number input cannot read', () => {
+    held.value = 30;
+    const input = show({ min: 0, max: 100, default: 30 }, { bytes: false });
+    Object.defineProperty(input, 'validity', { value: { badInput: true } });
+    type(input, '');
+    expect(held.value).toBe(30);
+    expect(refusal()).toBe('Not a whole number.');
   });
 
   it('puts an emptied optional count back to the default', () => {

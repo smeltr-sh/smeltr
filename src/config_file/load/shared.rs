@@ -2970,7 +2970,7 @@ pub(super) fn to_objects(cloud: Cloud, o: &ObjectSettingsDto, settings: &CloudSe
 #[cfg(test)]
 mod tests {
     use super::{SOURCE_HEADERS, move_target, to_list};
-    use crate::config_file::dto::{AfterCommitDto, ListingDto};
+    use crate::config_file::dto::{AfterCommitDto, AppSignInDto, ListingDto, SecretRefDto};
     use crate::io::settings::{AfterCommit, ListPlace, ObjectQueue, S3Access};
 
     #[test]
@@ -2994,6 +2994,39 @@ mod tests {
             panic!("a listing that moves what it reads");
         };
         assert_eq!((prefix.as_str(), to.as_str()), ("in/", "done/"));
+    }
+
+    /// The GUI's `APP_SIGN_IN` (`gui-frontend/src/http.ts`) names every field of an app sign-in, as the load reads them.
+    #[test]
+    fn the_gui_knows_every_field_of_an_app_sign_in() {
+        let source = include_str!("../../../gui-frontend/src/http.ts");
+        let list = &source[source.find("APP_SIGN_IN = [").expect("APP_SIGN_IN")..];
+        let list = &list[list.find('[').expect("its list") + 1..list.find(']').expect("its end")];
+        // Prettier may end the list with a comma.
+        let mut offered: Vec<&str> = list
+            .split(',')
+            .map(|f| f.trim().trim_matches('\''))
+            .filter(|f| !f.is_empty())
+            .collect();
+        let fields = serde_json::to_value(AppSignInDto {
+            client_id: Some(String::new()),
+            client_secret: Some(SecretRefDto::WorkerLocal(String::new())),
+            private_key: Some(SecretRefDto::WorkerLocal(String::new())),
+            key_id: Some(String::new()),
+            token_url: Some(String::new()),
+            issuer: Some(String::new()),
+            scope: Some(String::new()),
+        })
+        .expect("a sign-in serializes");
+        let mut want: Vec<&str> = fields
+            .as_object()
+            .expect("an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        want.sort_unstable();
+        offered.sort_unstable();
+        assert_eq!(offered, want);
     }
 
     /// The GUI's `SOURCE_OWNED_HEADERS` (`gui-frontend/src/http.ts`) refuses, in the row, the headers the load

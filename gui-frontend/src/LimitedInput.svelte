@@ -48,7 +48,7 @@
   /** A number input gives no text for what it cannot read, so this flag records that. */
   let garbled = $state(false);
   let cleared = $derived(!garbled && text.trim() === '');
-  let n = $derived(cleared ? undefined : read(text));
+  let n = $derived(cleared || garbled ? undefined : read(text));
   let refusal = $derived(
     cleared
       ? required
@@ -73,7 +73,7 @@
     const typed = untrack(() =>
       garbled ? undefined : text.trim() === '' ? undefined : read(text),
     );
-    if (typed !== v) {
+    if ((typed ?? limit.default) !== (v ?? limit.default)) {
       garbled = false;
       text = v === undefined ? '' : show(v);
     }
