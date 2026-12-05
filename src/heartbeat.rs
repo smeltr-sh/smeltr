@@ -1187,7 +1187,7 @@ impl<'de> Deserialize<'de> for Invited {
 /// leader to show beside the count -- and the leader stops waiting on this worker once it sees one. A report the leader
 /// has not answered is posted again under its number, and the leader takes each number once, in order, as it takes a
 /// heartbeat's window ([`HeartbeatRequest::streams_window`]).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CaptureReport {
     pub session: String,
@@ -2664,11 +2664,9 @@ mod tests {
             session: "s1".to_string(),
             worker_id: "w1".to_string(),
             batches,
-            stream: Stream::default(),
             seq: Some(1),
             finished,
-            sql: None,
-            avro: Vec::new(),
+            ..Default::default()
         };
         let a = |rows: serde_json::Value| CaptureBatch {
             columns: vec![column("a", "str")],

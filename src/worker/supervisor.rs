@@ -1050,17 +1050,13 @@ impl Supervisor {
                     unreadable.push(crate::heartbeat::CaptureReport {
                         session,
                         worker_id: self.worker_id.clone(),
-                        batches: Vec::new(),
-                        stream: Default::default(),
-                        seq: None,
                         // Not the parser's own words: they can quote a value from the entry, and an entry carries
                         // its source's credentials.
                         finished: Some(crate::heartbeat::CaptureEnd::Failed(format!(
                             "this worker's build ({}) cannot read this capture; a newer build can",
                             crate::version::RELEASE.unwrap_or(crate::version::VERSION)
                         ))),
-                        sql: None,
-                        avro: Vec::new(),
+                        ..Default::default()
                     });
                 }
                 crate::heartbeat::Invited::Unreadable { .. } => {}
@@ -3226,12 +3222,8 @@ mod tests {
         let report = |session: &str| crate::heartbeat::CaptureReport {
             session: session.to_string(),
             worker_id: "w1".to_string(),
-            stream: Default::default(),
-            seq: None,
-            batches: vec![],
             finished: Some(crate::heartbeat::CaptureEnd::Bytes),
-            sql: None,
-            avro: Vec::new(),
+            ..Default::default()
         };
 
         // What a runtime finished, arriving on its pipe.
@@ -3349,12 +3341,8 @@ mod tests {
         let report = |session: &str, finished: Option<crate::heartbeat::CaptureEnd>| crate::heartbeat::CaptureReport {
             session: session.to_string(),
             worker_id: "w1".to_string(),
-            stream: Default::default(),
-            seq: None,
-            batches: Vec::new(),
             finished,
-            sql: None,
-            avro: Vec::new(),
+            ..Default::default()
         };
         supervisor.owe_captures(vec![
             report("s1", None),
@@ -3712,12 +3700,8 @@ mod tests {
             supervisor.owe_captures(vec![crate::heartbeat::CaptureReport {
                 session: format!("s{i}"),
                 worker_id: "w1".to_string(),
-                stream: Default::default(),
-                seq: None,
-                batches: vec![],
                 finished: Some(crate::heartbeat::CaptureEnd::Bytes),
-                sql: None,
-                avro: Vec::new(),
+                ..Default::default()
             }]);
         }
         let outbox = supervisor.outbox.lock();

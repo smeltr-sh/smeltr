@@ -989,6 +989,36 @@ mod tests {
     use crate::config_file::{SourceDto, SourceKindDto};
     use crate::heartbeat::Stream;
 
+    /// A fresh `Captures` holding the capture `s1`, owned by `s1`, opened as `open_by` opens it.
+    fn opened(request: CaptureRequest, expected: &[&str], holding: &[&str]) -> Captures {
+        let captures = Captures::default();
+        open_by(&captures, "s1", "s1", request, expected, holding);
+        captures
+    }
+
+    /// Opens the capture `id`, owned by `owner`, in `captures`, for `request`, and returns its invitation. `expected`
+    /// names the workers asked to capture it; `holding` names the workers whose blocks hold rows for it.
+    fn open_by(
+        captures: &Captures,
+        id: &str,
+        owner: &str,
+        request: CaptureRequest,
+        expected: &[&str],
+        holding: &[&str],
+    ) -> CaptureInvitation {
+        captures.open(
+            id.to_string(),
+            request,
+            expect(expected),
+            expect(holding),
+            Vec::new(),
+            Opened {
+                owner: owner.to_string(),
+                config: None,
+            },
+        )
+    }
+
     fn expect(workers: &[&str]) -> HashSet<String> {
         workers.iter().map(|w| w.to_string()).collect()
     }
@@ -1078,20 +1108,13 @@ mod tests {
     /// whenever they change, even where the count does not: a worker's newest report replaces its last whole.
     #[test]
     fn a_status_counts_its_records_and_its_revision_moves_when_they_change() {
-        let captures = Captures::default();
-        captures.open(
-            "s1".to_string(),
+        let captures = opened(
             CaptureRequest {
                 max_matches: Some(3),
                 ..request(Some(60))
             },
-            expect(&["w1", "w2"]),
-            Default::default(),
-            Vec::new(),
-            Opened {
-                owner: "s1".to_string(),
-                config: None,
-            },
+            &["w1", "w2"],
+            &[],
         );
         captures.invitations_for("w1", "prod-west", |_| None);
         captures.invitations_for("w2", "prod-west", |_| None);
@@ -1183,19 +1206,16 @@ mod tests {
     #[test]
     fn a_capture_holds_what_it_asked_for_and_is_done() {
         let captures = Captures::default();
-        let invitation = captures.open(
-            "s1".to_string(),
+        let invitation = open_by(
+            &captures,
+            "s1",
+            "s1",
             CaptureRequest {
                 max_matches: Some(3),
                 ..request(Some(60))
             },
-            expect(&["w1", "w2", "w3"]),
-            Default::default(),
-            Vec::new(),
-            Opened {
-                owner: "s1".to_string(),
-                config: None,
-            },
+            &["w1", "w2", "w3"],
+            &[],
         );
         assert_eq!(invitation.max_matches, 3, "each worker may fill it alone");
         captures.invitations_for("w1", "prod-west", |_| None);
@@ -1228,18 +1248,7 @@ mod tests {
     /// those already shown.
     #[test]
     fn a_capture_shows_the_fields_of_the_avro_schema_read() {
-        let captures = Captures::default();
-        captures.open(
-            "s1".to_string(),
-            request(Some(60)),
-            expect(&["w1", "w2"]),
-            Default::default(),
-            Vec::new(),
-            Opened {
-                owner: "s1".to_string(),
-                config: None,
-            },
-        );
+        let captures = opened(request(Some(60)), &["w1", "w2"], &[]);
         captures.invitations_for("w1", "prod-west", |_| None);
         captures.invitations_for("w2", "prod-west", |_| None);
         let fields = vec![crate::heartbeat::AvroField {
@@ -1265,19 +1274,16 @@ mod tests {
             "query": "SELECT id FROM t", "mode": {"type": "everyPoll"}, "fields": []
         }))
         .unwrap();
-        captures.open(
-            "s1".to_string(),
+        open_by(
+            &captures,
+            "s1",
+            "s1",
             CaptureRequest {
                 source: Some(source),
                 ..request(Some(60))
             },
-            expect(&["w1", "w2"]),
-            Default::default(),
-            Vec::new(),
-            Opened {
-                owner: "s1".to_string(),
-                config: None,
-            },
+            &["w1", "w2"],
+            &[],
         );
         assert_eq!(captures.invitations_for("w2", "prod-west", |_| None).len(), 1);
         assert!(
@@ -1315,19 +1321,16 @@ mod tests {
             "query": "SELECT id FROM t", "mode": {"type": "everyPoll"}, "fields": []
         }))
         .unwrap();
-        captures.open(
-            "s1".to_string(),
+        open_by(
+            &captures,
+            "s1",
+            "s1",
             CaptureRequest {
                 source: Some(source),
                 ..request(Some(60))
             },
-            expect(&["w1", "w2"]),
-            Default::default(),
-            Vec::new(),
-            Opened {
-                owner: "s1".to_string(),
-                config: None,
-            },
+            &["w1", "w2"],
+            &[],
         );
         let held_by_w1 = |source: &str| (source == "pg").then(|| "w1".to_string());
         assert!(
@@ -1342,18 +1345,7 @@ mod tests {
     /// worker stopped, and a worker that had not been invited yet never is.
     #[test]
     fn a_stopped_capture_keeps_what_it_had_and_drops_what_comes_after() {
-        let captures = Captures::default();
-        captures.open(
-            "s1".to_string(),
-            request(Some(60)),
-            expect(&["w1", "w2"]),
-            Default::default(),
-            Vec::new(),
-            Opened {
-                owner: "s1".to_string(),
-                config: None,
-            },
-        );
+        let captures = opened(request(Some(60)), &["w1", "w2"], &[]);
         captures.invitations_for("w1", "prod-west", |_| None);
         captures.record(progress_report("s1", "w1", &["a"]));
         assert!(!captures.status("s1").unwrap().done);
@@ -1387,20 +1379,13 @@ mod tests {
     /// from a worker that sorts first, and a final only says why its worker stopped.
     #[test]
     fn a_capture_that_holds_its_total_takes_nothing_more() {
-        let captures = Captures::default();
-        captures.open(
-            "s1".to_string(),
+        let captures = opened(
             CaptureRequest {
                 max_matches: Some(2),
                 ..request(Some(60))
             },
-            expect(&["w1", "w2", "w3"]),
-            Default::default(),
-            Vec::new(),
-            Opened {
-                owner: "s1".to_string(),
-                config: None,
-            },
+            &["w1", "w2", "w3"],
+            &[],
         );
         for worker in ["w1", "w2", "w3"] {
             captures.invitations_for(worker, "prod-west", |_| None);
@@ -1446,20 +1431,13 @@ mod tests {
     /// capture of something blocked is opened to see.
     #[test]
     fn held_rows_take_the_total_first() {
-        let captures = Captures::default();
-        captures.open(
-            "s1".to_string(),
+        let captures = opened(
             CaptureRequest {
                 max_matches: Some(2),
                 ..request(Some(60))
             },
-            expect(&["w1", "w2"]),
-            expect(&["w2"]),
-            Vec::new(),
-            Opened {
-                owner: "s1".to_string(),
-                config: None,
-            },
+            &["w1", "w2"],
+            &["w2"],
         );
         for worker in ["w1", "w2"] {
             captures.invitations_for(worker, "prod-west", |_| None);
@@ -1479,18 +1457,7 @@ mod tests {
     /// after others go before them, which moves the order, and a reader with the old one reads them all.
     #[test]
     fn a_reader_reads_only_the_rows_after_those_it_has() {
-        let captures = Captures::default();
-        captures.open(
-            "s1".to_string(),
-            request(Some(60)),
-            expect(&["w1", "w2"]),
-            expect(&["w2"]),
-            Vec::new(),
-            Opened {
-                owner: "s1".to_string(),
-                config: None,
-            },
-        );
+        let captures = opened(request(Some(60)), &["w1", "w2"], &["w2"]);
         for worker in ["w1", "w2"] {
             captures.invitations_for(worker, "prod-west", |_| None);
         }
@@ -1521,20 +1488,13 @@ mod tests {
     /// heartbeat lands first would otherwise fill it.
     #[test]
     fn a_capture_waits_for_the_workers_holding_rows_before_its_total_ends_it() {
-        let captures = Captures::default();
-        captures.open(
-            "s1".to_string(),
+        let captures = opened(
             CaptureRequest {
                 max_matches: Some(2),
                 ..request(Some(60))
             },
-            expect(&["w1", "w2"]),
-            expect(&["w2"]),
-            Vec::new(),
-            Opened {
-                owner: "s1".to_string(),
-                config: None,
-            },
+            &["w1", "w2"],
+            &["w2"],
         );
         for worker in ["w1", "w2"] {
             captures.invitations_for(worker, "prod-west", |_| None);
@@ -1559,20 +1519,13 @@ mod tests {
     /// of its total is not taken, so the capture never reads as running again and invites nobody.
     #[test]
     fn a_finished_capture_stays_finished_when_a_later_report_would_cross_the_byte_ceiling() {
-        let captures = Captures::default();
-        captures.open(
-            "s1".to_string(),
+        let captures = opened(
             CaptureRequest {
                 max_matches: Some(2),
                 ..request(Some(60))
             },
-            expect(&["w1", "w2"]),
-            Default::default(),
-            Vec::new(),
-            Opened {
-                owner: "s1".to_string(),
-                config: None,
-            },
+            &["w1", "w2"],
+            &[],
         );
         captures.invitations_for("w1", "prod-west", |_| None);
         captures.invitations_for("w2", "prod-west", |_| None);
@@ -1596,20 +1549,13 @@ mod tests {
     /// still says why its worker stopped.
     #[test]
     fn stopping_a_finished_capture_leaves_it_finished() {
-        let captures = Captures::default();
-        captures.open(
-            "s1".to_string(),
+        let captures = opened(
             CaptureRequest {
                 max_matches: Some(1),
                 ..request(Some(60))
             },
-            expect(&["w1", "w2"]),
-            Default::default(),
-            Vec::new(),
-            Opened {
-                owner: "s1".to_string(),
-                config: None,
-            },
+            &["w1", "w2"],
+            &[],
         );
         captures.invitations_for("w1", "prod-west", |_| None);
         captures.invitations_for("w2", "prod-west", |_| None);
@@ -1629,20 +1575,13 @@ mod tests {
     /// total is still filling, and a worker invited after the capture opened is named too.
     #[test]
     fn every_worker_in_a_capture_is_named_with_where_it_stands() {
-        let captures = Captures::default();
-        captures.open(
-            "s1".to_string(),
+        let captures = opened(
             CaptureRequest {
                 max_matches: Some(3),
                 ..request(Some(60))
             },
-            expect(&["w1", "w2"]),
-            Default::default(),
-            Vec::new(),
-            Opened {
-                owner: "s1".to_string(),
-                config: None,
-            },
+            &["w1", "w2"],
+            &[],
         );
         for worker in ["w2", "w1", "w3"] {
             captures.invitations_for(worker, "prod-west", |_| None);
@@ -1682,18 +1621,7 @@ mod tests {
     /// worker to let go.
     #[test]
     fn a_capture_that_is_over_is_listed_to_nobody() {
-        let captures = Captures::default();
-        captures.open(
-            "s1".to_string(),
-            request(Some(60)),
-            expect(&["w1"]),
-            Default::default(),
-            Vec::new(),
-            Opened {
-                owner: "s1".to_string(),
-                config: None,
-            },
-        );
+        let captures = opened(request(Some(60)), &["w1"], &[]);
         assert_eq!(captures.invitations_for("w1", "prod-west", |_| None).len(), 1);
         captures.stop("s1");
         assert!(
@@ -1705,17 +1633,7 @@ mod tests {
             "and nobody new is asked"
         );
 
-        captures.open(
-            "s2".to_string(),
-            request(Some(60)),
-            expect(&["w1"]),
-            Default::default(),
-            Vec::new(),
-            Opened {
-                owner: "s2".to_string(),
-                config: None,
-            },
-        );
+        open_by(&captures, "s2", "s2", request(Some(60)), &["w1"], &[]);
         let listed: Vec<String> = captures
             .invitations_for("w1", "prod-west", |_| None)
             .into_iter()
@@ -1730,18 +1648,7 @@ mod tests {
     /// Every worker answers, and the leader merges them into one set of records.
     #[test]
     fn a_capture_merges_every_workers_answer() {
-        let captures = Captures::default();
-        captures.open(
-            "s1".to_string(),
-            request(Some(60)),
-            expect(&["w1", "w2"]),
-            Default::default(),
-            Vec::new(),
-            Opened {
-                owner: "s1".to_string(),
-                config: None,
-            },
-        );
+        let captures = opened(request(Some(60)), &["w1", "w2"], &[]);
 
         assert_eq!(captures.invitations_for("w1", "prod-west", |_| None).len(), 1);
         assert_eq!(captures.invitations_for("w2", "prod-west", |_| None).len(), 1);
@@ -1762,18 +1669,7 @@ mod tests {
     /// would start a second capture under the same id.
     #[test]
     fn a_worker_that_answered_is_not_invited_again() {
-        let captures = Captures::default();
-        captures.open(
-            "s1".to_string(),
-            request(Some(60)),
-            expect(&["w1", "w2"]),
-            Default::default(),
-            Vec::new(),
-            Opened {
-                owner: "s1".to_string(),
-                config: None,
-            },
-        );
+        let captures = opened(request(Some(60)), &["w1", "w2"], &[]);
         captures.invitations_for("w1", "prod-west", |_| None);
         captures.record(report("s1", "w1", &["a"]));
         assert!(captures.invitations_for("w1", "prod-west", |_| None).is_empty());
@@ -1783,18 +1679,7 @@ mod tests {
     /// heartbeat, so a report crossing one in flight is ordinary.
     #[test]
     fn a_repeated_report_is_not_merged_twice() {
-        let captures = Captures::default();
-        captures.open(
-            "s1".to_string(),
-            request(Some(60)),
-            expect(&["w1", "w2"]),
-            Default::default(),
-            Vec::new(),
-            Opened {
-                owner: "s1".to_string(),
-                config: None,
-            },
-        );
+        let captures = opened(request(Some(60)), &["w1", "w2"], &[]);
         captures.invitations_for("w1", "prod-west", |_| None);
         captures.record(report("s1", "w1", &["a"]));
         captures.record(report("s1", "w1", &["a"]));
@@ -1807,18 +1692,7 @@ mod tests {
     /// one does, and does not answer the capture.
     #[test]
     fn a_progress_report_grows_the_sample_without_finishing_it() {
-        let captures = Captures::default();
-        captures.open(
-            "s1".to_string(),
-            request(Some(60)),
-            expect(&["w1"]),
-            Default::default(),
-            Vec::new(),
-            Opened {
-                owner: "s1".to_string(),
-                config: None,
-            },
-        );
+        let captures = opened(request(Some(60)), &["w1"], &[]);
         captures.invitations_for("w1", "prod-west", |_| None);
 
         captures.record(progress_report("s1", "w1", &["a"]));
@@ -1899,18 +1773,7 @@ mod tests {
     /// Once the byte ceiling cuts a row, no more rows are taken, from any worker, except rows a block holds.
     #[test]
     fn after_the_ceiling_cuts_a_row_no_more_are_taken() {
-        let captures = Captures::default();
-        captures.open(
-            "s1".to_string(),
-            request(Some(60)),
-            expect(&["w1", "w2"]),
-            Default::default(),
-            Vec::new(),
-            Opened {
-                owner: "s1".to_string(),
-                config: None,
-            },
-        );
+        let captures = opened(request(Some(60)), &["w1", "w2"], &[]);
         captures.invitations_for("w1", "prod-west", |_| None);
         captures.invitations_for("w2", "prod-west", |_| None);
         let over_half = "x".repeat(SESSION_BYTES_CEILING / 2 + 1);
@@ -1925,18 +1788,7 @@ mod tests {
 
     /// A capture of one worker, `w1`, invited.
     fn one_worker_capture() -> Captures {
-        let captures = Captures::default();
-        captures.open(
-            "s1".to_string(),
-            request(Some(60)),
-            expect(&["w1"]),
-            Default::default(),
-            Vec::new(),
-            Opened {
-                owner: "s1".to_string(),
-                config: None,
-            },
-        );
+        let captures = opened(request(Some(60)), &["w1"], &[]);
         captures.invitations_for("w1", "prod-west", |_| None);
         captures
     }
@@ -1960,18 +1812,7 @@ mod tests {
     /// or crossing it in flight -- changes nothing.
     #[test]
     fn a_progress_report_after_a_worker_has_answered_is_ignored() {
-        let captures = Captures::default();
-        captures.open(
-            "s1".to_string(),
-            request(Some(60)),
-            expect(&["w1"]),
-            Default::default(),
-            Vec::new(),
-            Opened {
-                owner: "s1".to_string(),
-                config: None,
-            },
-        );
+        let captures = opened(request(Some(60)), &["w1"], &[]);
         captures.invitations_for("w1", "prod-west", |_| None);
 
         captures.record(report("s1", "w1", &["a", "b"]));
@@ -1990,18 +1831,7 @@ mod tests {
     /// must not erase what an earlier attempt already gave the leader before it crashed.
     #[test]
     fn a_smaller_report_never_erases_what_a_worker_already_gave() {
-        let captures = Captures::default();
-        captures.open(
-            "s1".to_string(),
-            request(Some(60)),
-            expect(&["w1"]),
-            Default::default(),
-            Vec::new(),
-            Opened {
-                owner: "s1".to_string(),
-                config: None,
-            },
-        );
+        let captures = opened(request(Some(60)), &["w1"], &[]);
         captures.invitations_for("w1", "prod-west", |_| None);
 
         captures.record(progress_report("s1", "w1", &["a", "b", "c"]));
@@ -2019,20 +1849,13 @@ mod tests {
     /// however many workers send them.
     #[test]
     fn rows_past_the_total_are_not_kept() {
-        let captures = Captures::default();
-        captures.open(
-            "s1".to_string(),
+        let captures = opened(
             CaptureRequest {
                 max_matches: Some(3),
                 ..request(Some(60))
             },
-            expect(&["w1", "w2"]),
-            Default::default(),
-            Vec::new(),
-            Opened {
-                owner: "s1".to_string(),
-                config: None,
-            },
+            &["w1", "w2"],
+            &[],
         );
         captures.invitations_for("w1", "prod-west", |_| None);
         captures.invitations_for("w2", "prod-west", |_| None);
@@ -2096,18 +1919,7 @@ mod tests {
     /// `truncated` stays on once the byte ceiling cut a row: the row is gone, so a later count would not find it.
     #[test]
     fn truncated_stays_true_after_a_later_report_from_an_unrelated_worker() {
-        let captures = Captures::default();
-        captures.open(
-            "s1".to_string(),
-            request(Some(60)),
-            expect(&["w1", "w2"]),
-            Default::default(),
-            Vec::new(),
-            Opened {
-                owner: "s1".to_string(),
-                config: None,
-            },
-        );
+        let captures = opened(request(Some(60)), &["w1", "w2"], &[]);
         captures.invitations_for("w1", "prod-west", |_| None);
         captures.invitations_for("w2", "prod-west", |_| None);
 
@@ -2138,18 +1950,7 @@ mod tests {
     /// against the ceiling, not once.
     #[test]
     fn each_workers_copy_of_a_shared_header_counts_against_the_ceiling() {
-        let captures = Captures::default();
-        captures.open(
-            "s1".to_string(),
-            request(Some(60)),
-            expect(&["w1", "w2"]),
-            Default::default(),
-            Vec::new(),
-            Opened {
-                owner: "s1".to_string(),
-                config: None,
-            },
-        );
+        let captures = opened(request(Some(60)), &["w1", "w2"], &[]);
         captures.invitations_for("w1", "prod-west", |_| None);
         captures.invitations_for("w2", "prod-west", |_| None);
         let wide = |worker: &str| {
@@ -2167,18 +1968,7 @@ mod tests {
     /// A fleet where some worker never answers still finishes, on the deadline.
     #[test]
     fn a_capture_finishes_on_its_deadline_with_a_silent_worker() {
-        let captures = Captures::default();
-        captures.open(
-            "s1".to_string(),
-            request(Some(1)),
-            expect(&["w1", "w2"]),
-            Default::default(),
-            Vec::new(),
-            Opened {
-                owner: "s1".to_string(),
-                config: None,
-            },
-        );
+        let captures = opened(request(Some(1)), &["w1", "w2"], &[]);
         captures.invitations_for("w1", "prod-west", |_| None);
         captures.invitations_for("w2", "prod-west", |_| None);
         captures.record(report("s1", "w1", &["a"]));
@@ -2197,18 +1987,7 @@ mod tests {
     /// would silently be one worker's.
     #[test]
     fn a_capture_is_not_finished_by_the_first_worker_to_answer() {
-        let captures = Captures::default();
-        captures.open(
-            "s1".to_string(),
-            request(Some(60)),
-            expect(&["w1", "w2"]),
-            Default::default(),
-            Vec::new(),
-            Opened {
-                owner: "s1".to_string(),
-                config: None,
-            },
-        );
+        let captures = opened(request(Some(60)), &["w1", "w2"], &[]);
 
         // Only w1 has heartbeated so far, and it answers immediately.
         captures.invitations_for("w1", "prod-west", |_| None);
@@ -2234,18 +2013,7 @@ mod tests {
     /// A worker is handed only the captures opened against its own group.
     #[test]
     fn a_worker_is_not_invited_to_another_groups_capture() {
-        let captures = Captures::default();
-        captures.open(
-            "s1".to_string(),
-            request(Some(60)),
-            expect(&["w1"]),
-            Default::default(),
-            Vec::new(),
-            Opened {
-                owner: "s1".to_string(),
-                config: None,
-            },
-        );
+        let captures = opened(request(Some(60)), &["w1"], &[]);
 
         assert!(
             captures
@@ -2259,18 +2027,7 @@ mod tests {
     /// A capture keeps the group it was opened against for its whole life, and a closed one names none.
     #[test]
     fn a_capture_keeps_its_group() {
-        let captures = Captures::default();
-        captures.open(
-            "s1".to_string(),
-            request(Some(60)),
-            expect(&["w1"]),
-            Default::default(),
-            Vec::new(),
-            Opened {
-                owner: "s1".to_string(),
-                config: None,
-            },
-        );
+        let captures = opened(request(Some(60)), &["w1"], &[]);
         assert_eq!(captures.group("s1").as_deref(), Some("prod-west"));
         captures.stop("s1");
         assert_eq!(captures.group("s1").as_deref(), Some("prod-west"));
@@ -2283,18 +2040,7 @@ mod tests {
     /// answer -- it is records the leader never asked for.
     #[test]
     fn a_report_from_a_worker_that_was_never_invited_is_refused() {
-        let captures = Captures::default();
-        captures.open(
-            "s1".to_string(),
-            request(Some(60)),
-            expect(&["w1"]),
-            Default::default(),
-            Vec::new(),
-            Opened {
-                owner: "s1".to_string(),
-                config: None,
-            },
-        );
+        let captures = opened(request(Some(60)), &["w1"], &[]);
         captures.record(report("s1", "impostor", &["forged", "forged"]));
 
         let status = captures.status("s1").unwrap();
@@ -2310,21 +2056,18 @@ mod tests {
     #[test]
     fn a_request_past_a_ceiling_is_clamped() {
         let captures = Captures::default();
-        let invitation = captures.open(
-            "s1".to_string(),
+        let invitation = open_by(
+            &captures,
+            "s1",
+            "s1",
             CaptureRequest {
                 max_matches: Some(usize::MAX),
                 max_bytes: Some(usize::MAX),
                 deadline_secs: Some(u64::MAX),
                 ..request(None)
             },
-            expect(&["w1"]),
-            Default::default(),
-            Vec::new(),
-            Opened {
-                owner: "s1".to_string(),
-                config: None,
-            },
+            &["w1"],
+            &[],
         );
         assert_eq!(invitation.max_matches, crate::config_file::MAX_SAMPLE_RECORDS);
         assert_eq!(invitation.max_bytes, MAX_BYTES_CEILING);
@@ -2338,16 +2081,13 @@ mod tests {
         use crate::config_file::StartPositionDto;
         let captures = Captures::default();
         let open = |id: &str, start| {
-            captures.open(
-                id.to_string(),
+            open_by(
+                &captures,
+                id,
+                id,
                 CaptureRequest { start, ..request(None) },
-                expect(&["w1"]),
-                Default::default(),
-                Vec::new(),
-                Opened {
-                    owner: id.to_string(),
-                    config: None,
-                },
+                &["w1"],
+                &[],
             )
         };
         assert_eq!(open("s1", Some(StartPositionDto::Latest)).start, None);
@@ -2363,17 +2103,7 @@ mod tests {
     fn the_sweep_drops_a_finished_session_nobody_read_and_any_held_too_long() {
         let captures = Captures::default();
         // One expected worker, which answers: the session is finished and nobody ever collects it.
-        captures.open(
-            "s1".to_string(),
-            request(Some(60)),
-            expect(&["w1"]),
-            Default::default(),
-            Vec::new(),
-            Opened {
-                owner: "alice".to_string(),
-                config: None,
-            },
-        );
+        open_by(&captures, "s1", "alice", request(Some(60)), &["w1"], &[]);
         captures.invitations_for("w1", "prod-west", |_| None);
         captures.record(report("s1", "w1", &["a"]));
         assert!(captures.status("s1").unwrap().done);
@@ -2389,17 +2119,7 @@ mod tests {
         );
 
         // A running capture is never idle, but is held no longer than the most.
-        captures.open(
-            "s2".to_string(),
-            request(Some(60)),
-            expect(&["w1"]),
-            Default::default(),
-            Vec::new(),
-            Opened {
-                owner: "bob".to_string(),
-                config: None,
-            },
-        );
+        open_by(&captures, "s2", "bob", request(Some(60)), &["w1"], &[]);
         std::thread::sleep(Duration::from_millis(50));
         captures.sweep(Duration::from_millis(40), Duration::from_secs(3600));
         assert!(captures.status("s2").is_some(), "still running");
@@ -2412,17 +2132,7 @@ mod tests {
     fn a_new_capture_replaces_its_owners_last() {
         let captures = Captures::default();
         for (id, owner) in [("s1", "alice"), ("s2", "bob"), ("s3", "alice")] {
-            captures.open(
-                id.to_string(),
-                request(Some(60)),
-                expect(&["w1"]),
-                Default::default(),
-                Vec::new(),
-                Opened {
-                    owner: owner.to_string(),
-                    config: None,
-                },
-            );
+            open_by(&captures, id, owner, request(Some(60)), &["w1"], &[]);
         }
         assert!(captures.status("s1").is_none(), "alice's first, replaced");
         assert!(captures.status("s2").is_some(), "bob's own");
@@ -2436,16 +2146,13 @@ mod tests {
         let captures = Captures::default();
         let fit = HELD_BYTES_CEILING / SESSION_BYTES_CEILING;
         for i in 0..=fit {
-            captures.open(
-                format!("s{i}"),
+            open_by(
+                &captures,
+                &format!("s{i}"),
+                &format!("owner{i}"),
                 request(Some(60)),
-                expect(&["w1"]),
-                Default::default(),
-                Vec::new(),
-                Opened {
-                    owner: format!("owner{i}"),
-                    config: None,
-                },
+                &["w1"],
+                &[],
             );
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -2454,17 +2161,7 @@ mod tests {
 
         // A finished capture gives back all but what its records hold, so it leaves room for running ones.
         captures.stop("s1");
-        captures.open(
-            "late".to_string(),
-            request(Some(60)),
-            expect(&["w1"]),
-            Default::default(),
-            Vec::new(),
-            Opened {
-                owner: "late".to_string(),
-                config: None,
-            },
-        );
+        open_by(&captures, "late", "late", request(Some(60)), &["w1"], &[]);
         assert!(
             (1..=fit).all(|i| captures.status(&format!("s{i}")).is_some()),
             "an empty finished capture took no room"
@@ -2487,20 +2184,17 @@ mod tests {
     #[test]
     fn a_destination_capture_names_its_destination() {
         let captures = Captures::default();
-        let invitation = captures.open(
-            "s1".to_string(),
+        let invitation = open_by(
+            &captures,
+            "s1",
+            "s1",
             CaptureRequest {
                 source: None,
                 destination: Some("es".to_string()),
                 ..request(Some(60))
             },
-            expect(&["w1"]),
-            Default::default(),
-            Vec::new(),
-            Opened {
-                owner: "s1".to_string(),
-                config: None,
-            },
+            &["w1"],
+            &[],
         );
         assert_eq!(invitation.destination.as_deref(), Some("es"));
         assert!(invitation.source.is_none());
@@ -2512,18 +2206,7 @@ mod tests {
     /// A source's capture names the source, so a sample saved from it later stands for that source.
     #[test]
     fn a_source_capture_names_its_source() {
-        let captures = Captures::default();
-        captures.open(
-            "s1".to_string(),
-            request(Some(60)),
-            expect(&["w1"]),
-            Default::default(),
-            Vec::new(),
-            Opened {
-                owner: "s1".to_string(),
-                config: None,
-            },
-        );
+        let captures = opened(request(Some(60)), &["w1"], &[]);
         let status = captures.status("s1").unwrap();
         assert_eq!(status.source.as_deref(), Some("orders"));
         assert!(status.destination.is_none());

@@ -1402,12 +1402,8 @@ mod tests {
             report: Box::new(crate::heartbeat::CaptureReport {
                 session: "s1".to_string(),
                 worker_id: "w1".to_string(),
-                stream: Default::default(),
-                seq: None,
-                batches: vec![],
                 finished: Some(crate::heartbeat::CaptureEnd::Bytes),
-                sql: None,
-                avro: Vec::new(),
+                ..Default::default()
             }),
         })
         .expect("a frame encodes");
@@ -1610,12 +1606,8 @@ mod tests {
         let report = || crate::heartbeat::CaptureReport {
             session: "s".to_string(),
             worker_id: "w".to_string(),
-            stream: Default::default(),
-            seq: None,
-            batches: Vec::new(),
             finished: Some(crate::heartbeat::CaptureEnd::Matches),
-            sql: None,
-            avro: Vec::new(),
+            ..Default::default()
         };
         let frame = FromRuntime::Captured {
             incarnation: 1,
@@ -1654,8 +1646,6 @@ mod tests {
         let report = crate::heartbeat::CaptureReport {
             session: "s".to_string(),
             worker_id: "w".to_string(),
-            stream: Default::default(),
-            seq: None,
             batches: vec![crate::heartbeat::CaptureBatch {
                 columns: vec![crate::heartbeat::CaptureColumn {
                     name: "_raw".to_string(),
@@ -1670,8 +1660,7 @@ mod tests {
                 }],
             }],
             finished: Some(crate::heartbeat::CaptureEnd::Bytes),
-            sql: None,
-            avro: Vec::new(),
+            ..Default::default()
         };
         let mut written = Vec::new();
         send(

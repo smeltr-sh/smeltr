@@ -524,7 +524,6 @@ fn a_capture_report_over_tls_trusts_the_same_pinned_cert() {
         .report_capture(&smeltr::heartbeat::CaptureReport {
             session: "s1".to_string(),
             worker_id: "w1".to_string(),
-            stream: Default::default(),
             seq: Some(1),
             batches: vec![smeltr::heartbeat::CaptureBatch {
                 columns: vec![smeltr::heartbeat::CaptureColumn {
@@ -538,8 +537,7 @@ fn a_capture_report_over_tls_trusts_the_same_pinned_cert() {
                 }],
             }],
             finished: Some(smeltr::heartbeat::CaptureEnd::Bytes),
-            sql: None,
-            avro: Vec::new(),
+            ..Default::default()
         })
         .expect("a capture over pinned TLS succeeds");
 }
@@ -704,7 +702,6 @@ fn a_capture_report_larger_than_a_framework_default_body_is_accepted() {
     let report = smeltr::heartbeat::CaptureReport {
         session: "s1".to_string(),
         worker_id: "w1".to_string(),
-        stream: Default::default(),
         seq: Some(1),
         batches: vec![smeltr::heartbeat::CaptureBatch {
             columns: vec![smeltr::heartbeat::CaptureColumn {
@@ -718,8 +715,7 @@ fn a_capture_report_larger_than_a_framework_default_body_is_accepted() {
             }],
         }],
         finished: Some(smeltr::heartbeat::CaptureEnd::Bytes),
-        sql: None,
-        avro: Vec::new(),
+        ..Default::default()
     };
     let status = ureq::post(format!("{base}/api/worker/capture-report"))
         .header("Authorization", &format!("Bearer {token}"))
