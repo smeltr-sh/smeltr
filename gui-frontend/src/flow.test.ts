@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { FlowNormalDto, SeriesAnswerDto } from './api';
-import { denseAnswer, furthestFromNormal, lastClosedBucket } from './flow';
+import { denseAnswer, furthestFromNormal, lastClosedBucket, untilBucketCloses } from './flow';
 
 describe('denseAnswer', () => {
   const answer = (...series: [number, number][][]): SeriesAnswerDto => ({
@@ -39,6 +39,16 @@ describe('lastClosedBucket', () => {
 
   it('an instant exactly on a boundary still steps back a whole bucket', () => {
     expect(lastClosedBucket(10_000, 20_000)).toBe(10_000);
+  });
+});
+
+describe('untilBucketCloses', () => {
+  it('waits for the end of the bucket now falls in', () => {
+    expect(untilBucketCloses(10_000, 25_000)).toBe(5_000);
+  });
+
+  it('an instant exactly on a boundary waits a whole bucket', () => {
+    expect(untilBucketCloses(10_000, 20_000)).toBe(10_000);
   });
 });
 
