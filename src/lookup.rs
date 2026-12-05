@@ -931,19 +931,24 @@ impl OutBuilder {
     }
 
     /// Ends one row for an `Array` builder: `values` is every matched row's text for this field, in match order
-    /// (already `Best`/`First`/ `All`-filtered by the caller); an empty slice with `default` set pushes that one value
-    /// instead, matching `Scalar`'s own miss behavior — otherwise the row's array is simply empty (present, not null:
-    /// "an absent value is unremarkable," this engine's usual stance, `ops::arrayops::array_push`'s doc).
-    fn push_array_row(&mut self, pool: &mut BufferPool, row: usize, values: &[&[u8]], default: Option<&[u8]>) {
+    /// (already `Best`/`First`/`All`-filtered by the caller); with no values and `default` set, it pushes that one
+    /// value instead, as `Scalar` does on a miss; otherwise the row's array is empty (present, not null: "an absent
+    /// value is unremarkable," this engine's usual stance, `ops::arrayops::array_push`'s doc).
+    fn push_array_row<'v>(
+        &mut self,
+        pool: &mut BufferPool,
+        row: usize,
+        values: impl ExactSizeIterator<Item = &'v [u8]>,
+        default: Option<&'v [u8]>,
+    ) {
         let OutBuilder::Array { elements, offsets } = self else {
             unreachable!("Array/Scalar never mixed for one field");
         };
-        let miss = default.as_slice();
-        let pushed = if values.is_empty() { miss } else { values };
-        for v in pushed {
+        let miss = default.filter(|_| values.len() == 0);
+        let count = u32::try_from(values.len() + usize::from(miss.is_some())).ok();
+        for v in values.chain(miss) {
             elements.push_grow(pool, v);
         }
-        let count = u32::try_from(pushed.len()).ok();
         offsets[row + 1] = count
             .and_then(|n| offsets[row].checked_add(n))
             .expect("a list column holds at most u32::MAX elements");
@@ -1017,7 +1022,7 @@ pub(crate) fn run(
         if !live {
             for builder in &mut builders {
                 match all {
-                    true => builder.push_array_row(pool, row, &[], None),
+                    true => builder.push_array_row(pool, row, std::iter::empty(), None),
                     false => builder.push_scalar(pool, None),
                 }
             }
@@ -1038,8 +1043,8 @@ pub(crate) fn run(
                     };
                     let default = defaults[i].as_deref().map(str::as_bytes);
                     if all {
-                        let values: Vec<&[u8]> = indices.iter().map(|&r| t.cells.get(r, col_idx)).collect();
-                        builder.push_array_row(pool, row, &values, default);
+                        let values = indices.iter().map(|&r| t.cells.get(r, col_idx));
+                        builder.push_array_row(pool, row, values, default);
                     } else {
                         let value = indices.first().map(|&r| t.cells.get(r, col_idx)).or(default);
                         builder.push_scalar(pool, value);
@@ -1063,8 +1068,7 @@ pub(crate) fn run(
                         // Multiplicity is moot for Mmdb (its trie finds at most one record) -- `plan::compile` rejects
                         // `All` for this source as a compile error, so this arm is unreachable in practice; kept
                         // exhaustive rather than assumed away.
-                        let texts: Vec<&[u8]> = value.into_iter().collect();
-                        builder.push_array_row(pool, row, &texts, default);
+                        builder.push_array_row(pool, row, value.into_iter(), default);
                     } else {
                         builder.push_scalar(pool, value.or(default));
                     }
@@ -1396,9 +1400,9 @@ mod tests {
         let mut out = OutBuilder::new(&mut pool, 2, true);
         let cell = [b'x'; 1024];
         let values = vec![&cell[..]; 1024];
-        out.push_array_row(&mut pool, 0, &values, None);
+        out.push_array_row(&mut pool, 0, values.into_iter(), None);
         assert!(budget.used() >= 1 << 20, "{} bytes charged", budget.used());
-        out.push_array_row(&mut pool, 1, &[], Some(b"miss"));
+        out.push_array_row(&mut pool, 1, std::iter::empty(), Some(b"miss"));
         let col = out.finish(&mut pool, &[true, true]);
         assert_eq!(list_row(&col, 0).len(), 1024);
         assert_eq!(list_row(&col, 1), ["miss"]);
