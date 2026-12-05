@@ -536,15 +536,9 @@ impl<'s> Parser<'s> {
     /// One statement, pushed onto `out`. Most statements are one `Stmt`; `move()` and `switch` desugar to several,
     /// or to none.
     fn stmt(&mut self, out: &mut Vec<Stmt>) -> Result<(), ParseError> {
-        self.depth += 1;
-        if self.depth > MAX_DEPTH {
-            self.depth -= 1;
-            return Err(self.too_deep());
-        }
         let tails = self.open_tails.len();
         let from = out.len();
-        let r = self.stmt_inner(out);
-        self.depth -= 1;
+        let r = self.deeper(|p| p.stmt_inner(out));
         if r.is_ok() {
             self.shape.after(out, from);
             let last = self.last_span();
@@ -553,6 +547,17 @@ impl<'s> Parser<'s> {
                 && matches!(out.last(), Some(Stmt::Expr(e)) if self.open_tails.last().is_some_and(|t| t.0 == e.span));
             self.shape.statements.push((last.end, !after_block && !open_tail));
         }
+        r
+    }
+
+    /// Runs `f` one level deeper in the tree, or refuses when that is past `MAX_DEPTH`.
+    fn deeper<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, ParseError>) -> Result<T, ParseError> {
+        if self.depth >= MAX_DEPTH {
+            return Err(self.too_deep());
+        }
+        self.depth += 1;
+        let r = f(self);
+        self.depth -= 1;
         r
     }
 
@@ -1415,9 +1420,9 @@ impl<'s> Parser<'s> {
         }
         let else_ = if self.peek() == &Token::Keyword(Keyword::Else) {
             self.advance();
-            // Not through `branch`: an `else if` chain is a list, and only its tree nests.
+            // Not through `branch`: an `else if` chain is a list, and only its tree nests, one level for each `if`.
             if self.peek() == &Token::Keyword(Keyword::If) {
-                vec![self.if_stmt()?]
+                vec![self.deeper(Self::if_stmt)?]
             } else {
                 self.branch()?
             }
@@ -1519,14 +1524,7 @@ impl<'s> Parser<'s> {
     /// recursion funnels through here, so the depth guard covers all of them; left- associative chains fold in the loop
     /// and instead of recursing.
     fn expr_bp(&mut self, min_bp: u8) -> Result<Expr, ParseError> {
-        self.depth += 1;
-        if self.depth > MAX_DEPTH {
-            self.depth -= 1;
-            return Err(self.too_deep());
-        }
-        let r = self.expr_bp_inner(min_bp);
-        self.depth -= 1;
-        r
+        self.deeper(|p| p.expr_bp_inner(min_bp))
     }
 
     fn expr_bp_inner(&mut self, min_bp: u8) -> Result<Expr, ParseError> {
@@ -2906,10 +2904,20 @@ mod tests {
         for src in [
             format!("{}x=1;{}", "if (true) {".repeat(n), "}".repeat(n)),
             format!("{}x=1;{}", "for (let i of a) {".repeat(n), "}".repeat(n)),
+            format!("{}x=1;", "if (a) x=1; else ".repeat(n)),
         ] {
             let err = parse_block(&src).expect_err("should be rejected");
             assert!(err.message.contains("nests more than"), "{:?}", err.message);
         }
+    }
+
+    /// Each `else if` nests its `if` one level deeper, so a long chain is refused as deep nesting is.
+    #[test]
+    fn an_else_if_chain_is_bounded() {
+        let chain = |arms: usize| format!("{}x=1;", "if (a) x=1; else ".repeat(arms));
+        assert!(parse_block(&chain(100)).is_ok());
+        let err = parse_block(&chain(MAX_DEPTH as usize)).expect_err("a chain past the bound");
+        assert!(err.message.contains("nests more than"), "{:?}", err.message);
     }
 
     #[test]

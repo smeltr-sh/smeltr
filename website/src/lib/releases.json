@@ -89,6 +89,10 @@
           {
             "text": "Scripts that cut over, abandon or move the cutover of an authority rotation through the leader's API: a request without `incoming` is refused, with 415 when it has no body and 422 when its body lacks `incoming`. Send `incoming`, the open rotation's incoming fingerprint, as `/api/settings/tls` shows it. A request that names a rotation that is no longer open is refused with 409.",
             "prs": [1216]
+          },
+          {
+            "text": "A Code step with an `if` followed by more than 126 `else if`s, or a `switch` with more than 124 cases that end in `break`, is refused when saved. Before, it was saved. Each `else if`, and each case that ends in `break`, is one level of nesting. A Code step nests at most 128 levels, so each block around the `if` or `switch` lowers its limit by one. To map that many values, use a lookup table.",
+            "prs": [1234, 1235]
           }
         ]
       },
@@ -406,6 +410,10 @@
           {
             "text": "A CSV lookup table's cell can hold a line break inside quotes. Before, the file was refused as malformed.",
             "prs": [1239]
+          },
+          {
+            "text": "A Code step that nests more than 128 levels through `switch` cases, `else if`s, dotted field names in a type, or functions that call each other is refused when saved. Before, it could crash the leader or a worker.",
+            "prs": [1234, 1235, 1236, 1237]
           }
         ]
       },
