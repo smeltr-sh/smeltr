@@ -422,6 +422,14 @@
           {
             "text": "A CSV lookup table's cell can hold a line break inside quotes. Before, the file was refused as malformed.",
             "prs": [1239]
+          },
+          {
+            "text": "Reading a schema from a JSON Schema file or an OCSF class is refused when its fields would take more than 1 GiB of the leader's memory. The 10,000-field limit on OCSF classes is gone. Before, a small JSON Schema file whose definitions each named another twice could take all of the leader's memory.",
+            "prs": [1222]
+          },
+          {
+            "text": "A JSON Schema file that gives one field path twice, such as a property `a.b` beside an object `a` that holds `b`, is refused when read. Before, it was accepted.",
+            "prs": [1222]
           }
         ]
       },
