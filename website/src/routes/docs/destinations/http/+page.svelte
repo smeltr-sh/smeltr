@@ -157,8 +157,8 @@
         >
         <tr
           ><th scope="row">400, 413, 422</th><td
-            >splits the request in halves and sends each. Halves the service takes are delivered; a
-            record it still refuses on its own, the destination refuses alone. <a
+            >splits the request in halves, and those halves again, until the service takes each
+            part. A record the service refuses on its own is refused. <a
               href="/docs/delivery#refused">Choose what happens to refused records →</a
             ></td
           ></tr
