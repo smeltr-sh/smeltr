@@ -135,9 +135,9 @@ const COMMIT_ROOM: usize = 5 * 2 * crate::worker::deploy::TICK_MAX_BYTES;
 /// How often the writer measures its open files when no batch comes.
 const MEASURE_EVERY: Duration = Duration::from_secs(1);
 
-/// The bytes held at which a commit is forced: all of `buffer_bytes` but [`COMMIT_ROOM`], and never under half of it.
-fn commit_at(buffer_bytes: usize) -> usize {
-    buffer_bytes.saturating_sub(COMMIT_ROOM).max(buffer_bytes / 2)
+/// The bytes held at which a commit is forced: all of `bound` but [`COMMIT_ROOM`], and never under half of it.
+fn commit_at(bound: usize) -> usize {
+    bound.saturating_sub(COMMIT_ROOM).max(bound / 2)
 }
 
 /// What the open files that encode `rows` hold until they commit, as the egress queue's account counts it: as much as
@@ -519,14 +519,8 @@ pub struct FileConfig {
     /// Bytes a data file may reach before it is closed early.
     pub max_file_bytes: usize,
     /// Bytes an encoder buffers before its output goes to the upload: for Parquet, a row group's size. Less where
-    /// every open file's together reach the buffer.
+    /// every open file's together reach their room (`Shared::files_room`).
     pub take_bytes: usize,
-    /// The destination's queue budget (`io::build_destination`), counted as its queue's account counts it, a row's
-    /// bytes twice: what it holds before a commit is forced (`commit_at`). Once its queue is lent
-    /// (`Destination::lend`), the queue's share of memory bounds that where it is less (`Shared::bound`). Its open
-    /// files' takes and codecs are held within half of that bound, or more where their codecs need it
-    /// (`Shared::files_room`).
-    pub buffer_bytes: usize,
     /// How long a commit may take, retries included, before the destination fails.
     pub stall_after: Duration,
     /// Set on every data file's upload: content type, storage class. Empty for a table.
@@ -794,7 +788,7 @@ struct Shared {
     committer: Mutex<Box<dyn Committer>>,
     /// Files open across every encoder.
     open_files: AtomicUsize,
-    /// Encoders started, which share the buffer evenly for their open files (`Encoder::make_room`).
+    /// Encoders started, which share the open files' room evenly (`Encoder::make_room`).
     started: AtomicUsize,
     /// The first failure of an encoder's write, which the writer fails the destination with.
     fault: Mutex<Option<String>>,
@@ -809,16 +803,16 @@ struct Shared {
 type Lent = Arc<std::sync::OnceLock<std::sync::Weak<dyn crate::io::Lender>>>;
 
 impl Shared {
-    /// What the destination may hold now, as its queue's account counts it: its `buffer_bytes`, or its queue's share of
-    /// memory where that is less. Egress hands over no more, so a commit is forced within it (`commit_at`).
+    /// The most the destination may hold: its queue's share of memory, or no limit before `Destination::lend`, which
+    /// comes before the first delivery unit. A commit is forced before it is reached (`commit_at`).
     fn bound(&self) -> usize {
         let queue = self.lender.get().and_then(std::sync::Weak::upgrade);
-        let share = queue.map_or(self.config.buffer_bytes, |queue| queue.share());
-        share.min(self.config.buffer_bytes)
+        queue.map_or(usize::MAX, |queue| queue.share())
     }
 
-    /// What the open files may hold now: half of `bound`, which is what the account charges for them (`encoded`), or
-    /// more where their codecs need it (`CodecBytes::buffer`). A widening Parquet part raises it as its columns arrive.
+    /// What the open files may hold now: half of `bound`, since the account charges each row's bytes twice, once for
+    /// the row and once for the files that encode it (`encoded`), or more where their codecs need it
+    /// (`CodecBytes::buffer`). A widening Parquet part raises it as its columns arrive.
     fn files_room(&self) -> usize {
         self.config.format.codec_bytes().buffer(self.bound() / 2)
     }

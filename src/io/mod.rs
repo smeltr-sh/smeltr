@@ -139,17 +139,17 @@ pub trait Lender: Send + Sync {
 /// rows: see [`Destination::sending_cost`].
 pub type SendingCost = std::sync::Arc<dyn Fn(&[OwnedRecord]) -> usize + Send + Sync>;
 
-/// Opens `destination` as a live destination, whose egress queue holds at most `queue_budget`, the bound a Kafka
-/// producer's own queue and a file destination's buffer take. `records` is what it writes, route by route, which only
-/// a Parquet destination needs (`CompiledTopology::records`). Every kind is compiled into every build, so any binary
-/// can run any bundle.
+/// Opens `destination` as a live destination, whose egress queue's memory account holds at most `queue_most`
+/// (`MemoryAccount::largest`), the bound a Kafka producer's own queue takes. `records` is what it writes, route by
+/// route, which only a Parquet destination needs (`CompiledTopology::records`). Every kind is compiled into every
+/// build, so any binary can run any bundle.
 ///
 /// `metrics` reaches a transport that reports on itself: librdkafka's statistics arrive on its own thread, and an HTTP
 /// destination's senders each run on one, not on the egress thread that owns this client. What an Elasticsearch or
 /// Prometheus store says it did not write is in its answer, which only the protocol reads.
 pub fn build_destination(
     destination: &crate::io::settings::DestinationConfig,
-    queue_budget: usize,
+    queue_most: usize,
     metrics: crate::metrics::MetricsHandle,
     secrets: &crate::io::secrets::HeldSecrets,
     records: Option<&crate::io::settings::Records>,
@@ -158,11 +158,7 @@ pub fn build_destination(
     let d = destination;
     match &d.kind {
         DestinationKind::Kafka(_) => Ok(Box::new(kafka::KafkaDestination::new(
-            d,
-            queue_budget,
-            metrics,
-            secrets,
-            records,
+            d, queue_most, metrics, secrets, records,
         )?)),
         DestinationKind::Elasticsearch(c) => elastic::open(c, d, metrics, secrets),
         DestinationKind::SplunkHec(c) => splunk::open(c, d, metrics, secrets),
@@ -170,21 +166,9 @@ pub fn build_destination(
         DestinationKind::LogAnalytics(c) => http_post::open_log_analytics(c, d, metrics, secrets),
         DestinationKind::Otlp(c) => otlp::export::open(c, d, metrics, secrets),
         DestinationKind::Prometheus(c) => remote_write::open(c, d, metrics, secrets),
-        DestinationKind::Objects(c) => objects::open(c, d, queue_budget, records, secrets),
-        DestinationKind::Iceberg(c) => Ok(Box::new(iceberg::table::destination(
-            c,
-            d,
-            queue_budget,
-            records,
-            secrets,
-        )?)),
-        DestinationKind::Delta(c) => Ok(Box::new(delta::table::destination(
-            c,
-            d,
-            queue_budget,
-            records,
-            secrets,
-        )?)),
+        DestinationKind::Objects(c) => objects::open(c, d, records, secrets),
+        DestinationKind::Iceberg(c) => Ok(Box::new(iceberg::table::destination(c, d, records, secrets)?)),
+        DestinationKind::Delta(c) => Ok(Box::new(delta::table::destination(c, d, records, secrets)?)),
     }
 }
 

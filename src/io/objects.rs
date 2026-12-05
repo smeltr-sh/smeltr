@@ -216,14 +216,13 @@ fn key_of(prefix: &str, id: &str, extension: &str) -> String {
 pub(crate) fn open(
     c: &ObjectsDestinationConfig,
     d: &DestinationConfig,
-    queue_budget: usize,
     records: Option<&Records>,
     secrets: &HeldSecrets,
 ) -> Result<Box<dyn super::Destination>, IoError> {
     let runtime = runtime()?;
     let store = store(c, d, secrets, &runtime)?;
     Ok(Box::new(
-        destination(c, d, queue_budget, records, store, runtime).map_err(IoError::transient)?,
+        destination(c, d, records, store, runtime).map_err(IoError::transient)?,
     ))
 }
 
@@ -234,7 +233,6 @@ pub(crate) fn open(
 pub fn destination(
     config: &ObjectsDestinationConfig,
     d: &DestinationConfig,
-    queue_budget: usize,
     records: Option<&Records>,
     store: Arc<dyn ObjectStore>,
     runtime: Arc<tokio::runtime::Runtime>,
@@ -249,7 +247,6 @@ pub fn destination(
         commit_interval: config.file_interval,
         max_file_bytes: config.max_object_bytes,
         take_bytes: crate::io::files::TAKE_BYTES,
-        buffer_bytes: queue_budget,
         stall_after: d.stall_after,
         attributes: attributes(
             content_type(&config.format, config.compression),

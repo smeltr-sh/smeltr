@@ -1675,11 +1675,11 @@ fn request_sizes(ceiling: usize) -> (usize, usize) {
 }
 
 impl KafkaDestination {
-    /// Destination `d`, its producer's queue bounded at `queue_budget`, counting into `metrics` as `d`. Panics when `d`
+    /// Destination `d`, its producer's queue bounded at `queue_most`, counting into `metrics` as `d`. Panics when `d`
     /// is not a Kafka destination.
     pub fn new(
         d: &DestinationConfig,
-        queue_budget: usize,
+        queue_most: usize,
         metrics: MetricsHandle,
         secrets: &HeldSecrets,
         records: Option<&crate::io::settings::Records>,
@@ -1701,11 +1701,11 @@ impl KafkaDestination {
             )
             .set("acks", config.delivery.acks().as_property())
             // The egress queue in front of this one takes what librdkafka holds of each record with its row
-            // (`sending_cost`), so it keeps this queue within `queue_budget`, the most the egress queue may hold.
+            // (`sending_cost`), so it keeps this queue within `queue_most`, the most the egress queue may hold.
             // `queue.buffering.max.kbytes` only keeps librdkafka's own 1 GB
             // default from being the bound if egress's charge ever falls short; a full producer queue fails the
             // hand-over (`produce`).
-            .set("queue.buffering.max.kbytes", (queue_budget / 1024).to_string())
+            .set("queue.buffering.max.kbytes", (queue_most / 1024).to_string())
             // The egress queue bounds the records by their bytes, so librdkafka's limit on their count, 100,000 by
             // default, is never what stops a link with a long round trip from having as many records in flight as the
             // buffer has room for.

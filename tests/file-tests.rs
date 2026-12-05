@@ -4,7 +4,7 @@
 
 use smeltr::sync::Mutex;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
@@ -282,6 +282,8 @@ impl ObjectStore for Unsteady {
 
 struct Table {
     d: FileDestination,
+    /// The share of memory the destination is lent, which a test may change.
+    share: Arc<Share>,
     store: Arc<Unsteady>,
     runtime: Arc<tokio::runtime::Runtime>,
     record: Record,
@@ -294,7 +296,6 @@ fn config(schema: &Schema, partitioner: Arc<dyn Partitioner>) -> FileConfig {
         commit_interval: INTERVAL,
         max_file_bytes: 64 * 1024 * 1024,
         take_bytes: smeltr::io::files::TAKE_BYTES,
-        buffer_bytes: 64 * 1024 * 1024,
         stall_after: Duration::from_secs(30),
         attributes: Attributes::new(),
         parts_in_flight: 4,
@@ -302,6 +303,10 @@ fn config(schema: &Schema, partitioner: Arc<dyn Partitioner>) -> FileConfig {
     }
 }
 
+/// The share of memory a test's destination is lent, unless the test sets another (`Table::set_share`).
+const SHARE: usize = 64 * 1024 * 1024;
+
+/// A destination of `config` whose committer gives `answers`, lent a share of [`SHARE`].
 fn table(config: FileConfig, answers: &[Answer]) -> Table {
     let store = Arc::new(Unsteady::default());
     let runtime = smeltr::io::objects::runtime().unwrap();
@@ -317,8 +322,11 @@ fn table(config: FileConfig, answers: &[Answer]) -> Table {
             record: record.clone(),
         }),
     );
+    let share = Arc::new(Share(AtomicUsize::new(SHARE)));
+    d.lend(Arc::downgrade(&(share.clone() as Arc<dyn smeltr::io::Lender>)));
     Table {
         d,
+        share,
         store,
         runtime,
         record,
@@ -326,6 +334,11 @@ fn table(config: FileConfig, answers: &[Answer]) -> Table {
 }
 
 impl Table {
+    /// Lends the destination a share of `bytes` from now on.
+    fn set_share(&self, bytes: usize) {
+        self.share.0.store(bytes, Ordering::Relaxed);
+    }
+
     /// Hands `rows` over as `batch`, which the destination takes in flight.
     fn deliver(&mut self, batch: u64, rows: &[OwnedRecord]) -> Vec<Rejection> {
         self.d.send(batch, rows).unwrap()
@@ -520,19 +533,15 @@ fn the_interval_fires_with_no_new_batch() {
     assert_eq!(t.commits().len(), 1);
 }
 
-/// Delivers a batch, then one that holds twice as much, to a destination whose interval never comes, lent `share`
-/// where given. The first waits and the second forces the one commit, provided the budget, or the share, is three
-/// times what the first batch holds as the egress queue's account counts it: its rows and as much again for their
-/// files. A budget that small is committed at half of it.
-fn the_second_batch_forces_the_commit(mut c: FileConfig, share: Option<usize>) {
+/// Delivers a batch, then one that holds twice as much, to a destination whose interval never comes, lent a share of
+/// three times what the first batch holds as the egress queue's account counts it: its rows and as much again for their
+/// files. A share that small is committed at half of it, so the first waits and the second forces the one commit.
+fn the_second_batch_forces_the_commit(mut c: FileConfig) {
     let schema = raw_schema();
     let small = rows(&schema, &["a"]);
     c.commit_interval = LONG;
     let mut t = table(c, &[]);
-    let share = share.map(|bytes| Arc::new(Share(bytes)) as Arc<dyn smeltr::io::Lender>);
-    if let Some(share) = &share {
-        t.d.lend(Arc::downgrade(share));
-    }
+    t.set_share(three_first_batches());
     assert!(t.deliver(1, &small).is_empty());
     assert!(t.completions_within(Duration::from_millis(500)).unwrap().is_empty());
     assert!(t.commits().is_empty());
@@ -551,11 +560,10 @@ fn three_first_batches() -> usize {
     2 * held_bytes(&rows(&raw_schema(), &["a"])) * 3
 }
 
+/// The destination commits at its queue's share of memory less `COMMIT_ROOM`, and at no less than half the share.
 #[test]
-fn bytes_held_near_the_buffer_force_a_commit_before_the_interval() {
-    let mut c = config(&raw_schema(), Arc::new(Unpartitioned));
-    c.buffer_bytes = three_first_batches();
-    the_second_batch_forces_the_commit(c, None);
+fn bytes_held_past_the_commit_point_force_a_commit_before_the_interval() {
+    the_second_batch_forces_the_commit(config(&raw_schema(), Arc::new(Unpartitioned)));
 }
 
 /// Collects the names of the events destinations log, from every thread, once installed as the global subscriber.
@@ -582,17 +590,15 @@ fn a_commit_forced_by_the_records_held_is_logged() {
         installed.is_ok(),
         "another test set the global subscriber: run this test by itself"
     );
-    let mut c = config(&raw_schema(), Arc::new(Unpartitioned));
-    c.buffer_bytes = three_first_batches();
-    the_second_batch_forces_the_commit(c, None);
+    the_second_batch_forces_the_commit(config(&raw_schema(), Arc::new(Unpartitioned)));
     assert_eq!(
         names.lock().iter().filter(|name| *name == "committed_for_room").count(),
         1
     );
 }
 
-/// Lends a share of memory, and no senders.
-struct Share(usize);
+/// Lends a share of memory that a test may change, and no senders.
+struct Share(AtomicUsize);
 
 impl smeltr::io::Lender for Share {
     fn take_sender(&self) -> bool {
@@ -600,35 +606,17 @@ impl smeltr::io::Lender for Share {
     }
 
     fn share(&self) -> usize {
-        self.0
+        self.0.load(Ordering::Relaxed)
     }
 }
 
-/// Once its queue is lent, the destination commits at the queue's share of memory less `COMMIT_ROOM`, and at no less
-/// than half the share, however large its budget.
+/// Codecs larger than the share raise only the room for open files, not the commit: egress hands over no more than
+/// the share, so a commit past it would wait for the interval.
 #[test]
-fn a_lent_share_under_the_budget_forces_the_commit_sooner() {
+fn codecs_larger_than_the_share_leave_the_commit_at_the_share() {
     let mut c = config(&raw_schema(), Arc::new(Unpartitioned));
-    c.buffer_bytes = 1024 * 1024 * 1024;
-    the_second_batch_forces_the_commit(c, Some(three_first_batches()));
-}
-
-/// A lent share above the budget leaves the commit at the budget.
-#[test]
-fn a_lent_share_over_the_budget_leaves_the_commit_at_the_budget() {
-    let mut c = config(&raw_schema(), Arc::new(Unpartitioned));
-    c.buffer_bytes = three_first_batches();
-    the_second_batch_forces_the_commit(c, Some(1024 * 1024 * 1024));
-}
-
-/// Codecs larger than the budget raise only the room for open files, not the commit: egress hands over no more than
-/// the budget, so a commit past it would wait for the interval.
-#[test]
-fn codecs_larger_than_the_budget_leave_the_commit_at_the_budget() {
-    let mut c = config(&raw_schema(), Arc::new(Unpartitioned));
-    c.buffer_bytes = three_first_batches();
-    c.format = Arc::new(HeavyCodecLines(10 * c.buffer_bytes));
-    the_second_batch_forces_the_commit(c, None);
+    c.format = Arc::new(HeavyCodecLines(10 * three_first_batches()));
+    the_second_batch_forces_the_commit(c);
 }
 
 #[test]
@@ -636,8 +624,8 @@ fn a_group_larger_than_a_row_group_is_written_in_several_row_groups() {
     let schema = raw_schema();
     let mut c = config(&schema, Arc::new(Unpartitioned));
     c.max_file_bytes = 4 * TAKE_BYTES;
-    c.buffer_bytes = 8 * TAKE_BYTES;
     let mut t = table(c, &[]);
+    t.set_share(8 * TAKE_BYTES);
     // Forty distinct texts of a mebibyte each, uncompressed: more than one row group's worth in one batch.
     let texts: Vec<String> = (0..40u8)
         .map(|i| ((b'a' + i) as char).to_string().repeat(1024 * 1024))
@@ -673,9 +661,9 @@ fn a_row_group_ends_at_the_take_bytes_asked_past_a_files_share_or_short_of_it() 
     for (take_bytes, want) in [(2 * TAKE_BYTES, 1..=1), (4 * 1024 * 1024, 10..=14)] {
         let mut c = config(&schema, Arc::new(Unpartitioned));
         c.max_file_bytes = 4 * TAKE_BYTES;
-        c.buffer_bytes = 8 * TAKE_BYTES;
         c.take_bytes = take_bytes;
         let mut t = table(c, &[]);
+        t.set_share(8 * TAKE_BYTES);
         let rows = rows(&schema, &texts.iter().map(String::as_str).collect::<Vec<_>>());
         assert!(t.deliver(1, &rows).is_empty());
         assert_eq!(t.completed(1), vec![1]);
@@ -1181,13 +1169,13 @@ fn a_format_other_than_parquet_writes_its_own_bytes() {
     assert_eq!(file.size_bytes, bytes.len() as u64);
 }
 
-/// Codecs count against the buffer as takes do: two files whose codecs fill it close the one not being written, so
-/// writing to `a`, `b` and `a` again makes three files.
+/// Codecs count against the open files' room as takes do: two files whose codecs fill it close the one not being
+/// written, so writing to `a`, `b` and `a` again makes three files.
 #[test]
-fn an_open_files_codec_filling_the_buffer_closes_it_before_another_partition_is_written() {
+fn an_open_files_codec_filling_the_room_closes_it_before_another_partition_is_written() {
     let schema = raw_schema();
     let mut c = config(&schema, Arc::new(ByFirstChar));
-    c.format = Arc::new(HeavyCodecLines(c.buffer_bytes / 2));
+    c.format = Arc::new(HeavyCodecLines(SHARE / 2));
     c.commit_interval = LONG;
     let mut t = table(c, &[]);
     for (batch, text) in [(1, "a-one"), (2, "b-one"), (3, "a-two")] {
@@ -1202,13 +1190,13 @@ fn an_open_files_codec_filling_the_buffer_closes_it_before_another_partition_is_
     assert_eq!(partitions, ["k=a", "k=a", "k=b"]);
 }
 
-/// The codec of the file being written counts too: four files whose codecs each hold under a third of the buffer close
+/// The codec of the file being written counts too: four files whose codecs each hold under a third of the share close
 /// one early, so writing to the four partitions twice makes more than four files.
 #[test]
-fn the_codec_of_the_file_being_written_counts_against_the_buffer() {
+fn the_codec_of_the_file_being_written_counts_against_the_room() {
     let schema = raw_schema();
     let mut c = config(&schema, Arc::new(ByFirstChar));
-    c.format = Arc::new(HeavyCodecLines(c.buffer_bytes * 3 / 10));
+    c.format = Arc::new(HeavyCodecLines(SHARE * 3 / 10));
     c.commit_interval = LONG;
     let mut t = table(c, &[]);
     let texts = ["a-1", "b-1", "c-1", "d-1", "a-2", "b-2", "c-2", "d-2"];
@@ -1221,12 +1209,12 @@ fn the_codec_of_the_file_being_written_counts_against_the_buffer() {
     assert!(commits[0].len() > 4, "{} files", commits[0].len());
 }
 
-/// A buffer under twice one file's codecs grows to hold them, so the destination writes and commits every row.
+/// Open files' room under twice one file's codecs grows to hold them, so the destination writes and commits every row.
 #[test]
-fn a_buffer_under_its_codecs_grows_to_hold_them() {
+fn a_room_under_its_codecs_grows_to_hold_them() {
     let schema = raw_schema();
     let mut c = config(&schema, Arc::new(Unpartitioned));
-    c.format = Arc::new(HeavyCodecLines(c.buffer_bytes / 2 + 1));
+    c.format = Arc::new(HeavyCodecLines(SHARE / 2 + 1));
     let mut t = table(c, &[]);
     assert!(t.deliver(1, &partitioned_rows(&schema, &["a-1"])).is_empty());
     t.d.finish();
@@ -1235,18 +1223,19 @@ fn a_buffer_under_its_codecs_grows_to_hold_them() {
 }
 
 /// No further encoder starts once its share could not hold a file's codec twice: with each codec two fifths of the
-/// buffer, one encoder writes every row.
+/// share, one encoder writes every row.
 #[test]
 fn an_encoder_starts_only_while_its_share_holds_a_files_codec() {
     let schema = raw_schema();
     let mut c = config(&schema, Arc::new(Unpartitioned));
-    c.buffer_bytes = 1024 * 1024 * 1024;
-    c.format = Arc::new(SlowHeavyCodecLines(c.buffer_bytes * 2 / 5));
+    let share = 1024 * 1024 * 1024;
+    c.format = Arc::new(SlowHeavyCodecLines(share * 2 / 5));
     c.commit_interval = LONG;
     // So one encoder's rows make one file.
-    c.max_file_bytes = c.buffer_bytes;
+    c.max_file_bytes = share;
     c.encoders = 3;
     let mut t = table(c, &[]);
+    t.set_share(share);
     // As `an_encoder_behind_starts_another_and_the_commit_carries_every_file` sends them, which starts three.
     let batches = 70;
     for batch in 0..batches {
@@ -1333,9 +1322,9 @@ fn an_encoder_behind_starts_another_and_the_commit_carries_every_file() {
     let mut c = config(&schema, Arc::new(Unpartitioned));
     c.format = Arc::new(SlowLines);
     c.commit_interval = LONG;
-    c.buffer_bytes = 1024 * 1024 * 1024;
     c.encoders = 3;
     let mut t = table(c, &[]);
+    t.set_share(1024 * 1024 * 1024);
     // A batch comes four times as fast as an encoder writes one, for long enough that the writer reads a core free
     // twice, `MEASURE_EVERY` apart: once for the second encoder and once for the third.
     let batches = 70;
@@ -1381,10 +1370,10 @@ fn one_put_of_three_goes_wrong(put: Put, encoders: usize) {
     let mut c = config(&schema, Arc::new(ByFirstChar));
     c.format = Arc::new(SlowLines);
     c.commit_interval = LONG;
-    c.buffer_bytes = 1024 * 1024 * 1024;
     c.stall_after = Duration::from_secs(1);
     c.encoders = encoders;
     let mut t = table(c, &[]);
+    t.set_share(1024 * 1024 * 1024);
     *t.store.puts.lock() = VecDeque::from([Put::Fine, put, Put::Fine]);
     // Each batch is more than a poll's worth, so with encoders to spare each goes to one of its own.
     for (batch, first) in ["a", "b", "c"].into_iter().enumerate() {
