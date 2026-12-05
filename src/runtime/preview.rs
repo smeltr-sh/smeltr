@@ -8,7 +8,7 @@ use crate::core::id::DestId;
 use crate::core::time::DateTime;
 use crate::io::SourceRecord;
 use crate::metrics::MetricsHandle;
-use crate::plan::config::Answer;
+use crate::plan::config::{Answer, Payload};
 use crate::plan::fields::Placement;
 use crate::topology::{CompiledTopology, route_masks};
 
@@ -287,8 +287,12 @@ pub(crate) fn preview_routes_at(
                     documents: docs
                         .rows
                         .into_iter()
-                        .map(|doc| PreviewedDocument {
-                            document: String::from_utf8_lossy(&doc.bytes).into_owned(),
+                        .map(|mut doc| PreviewedDocument {
+                            // With no destination's columns to write, every row is read as its JSON.
+                            document: (doc.form(&Payload::Record))
+                                .and_then(|form| form.as_ref().ok())
+                                .map(|form| String::from_utf8_lossy(form).into_owned())
+                                .unwrap_or_default(),
                             destinations: sets[doc.set as usize].clone(),
                             destination: Placement::ALL
                                 .map(Placement::name)
@@ -334,6 +338,7 @@ mod tests {
 
     use crate::io::SourceRecord;
 
+    use crate::io::forms::Forms;
     use crate::plan::config::{Answer, Payload};
 
     use crate::plan::fields::{Signal, SourceMeta};
@@ -592,51 +597,38 @@ mod tests {
         let records = meta.read_table(&pasted_from(&[(&object, &fields)])).unwrap();
         let mut pool = BufferPool::new();
         let typed = meta.decode(&records, None::<&[&str]>, None, None, &mut pool);
-        let form = |payload: Payload| {
-            Arrived {
-                meta: &meta,
-                records: &records,
-                decoded: Some(&typed),
-            }
-            .form(&payload, 0, None)
-            .ok()
-            .map(|v| String::from_utf8(v).unwrap())
+        let arrived = Arrived {
+            meta: &meta,
+            records: &records,
+            decoded: Some(&typed),
+        };
+        let view = arrived.view().unwrap();
+        let mut forms = Forms::new(&view, 1, None, 0);
+        let mut form = |payload: Payload| {
+            (arrived.form(Some(&mut forms), &payload, 0).ok()).map(|v| String::from_utf8(v).unwrap())
         };
 
         assert_eq!(form(Payload::Record).as_deref(), Some(r#"{"id":7,"name":"a"}"#));
         assert_eq!(form(Payload::source_bytes()), None);
-        assert_eq!(form(Payload::Text { field: "name".into() }).as_deref(), Some("a"));
-        assert_eq!(
-            form(Payload::Text { field: "_raw".into() }),
-            None,
-            "a typed record has no `_raw`"
-        );
+        assert_eq!(form(Payload::text("name")).as_deref(), Some("a"));
+        assert_eq!(form(Payload::text("_raw")), None, "a typed record has no `_raw`");
 
         let bytes = crate::io::SourceRecord::read(crate::io::RecordChunk::of_bytes(b"line"), 0, &fields);
         let bytes = [bytes];
         let line = SourceMeta::KAFKA.decode(&bytes, None::<&[&str]>, None, None, &mut pool);
-        let raw = |payload: Payload| {
-            Arrived {
-                meta: &SourceMeta::KAFKA,
-                records: &bytes,
-                decoded: Some(&line),
-            }
-            .form(&payload, 0, None)
-            .ok()
-            .map(|v| String::from_utf8(v).unwrap())
+        let arrived = Arrived {
+            meta: &SourceMeta::KAFKA,
+            records: &bytes,
+            decoded: Some(&line),
         };
+        let view = arrived.view().unwrap();
+        let mut forms = Forms::new(&view, 1, None, 0);
+        let mut encoded = |payload: Payload| arrived.form(Some(&mut forms), &payload, 0);
+        let mut raw = |payload: Payload| encoded(payload).ok().map(|v| String::from_utf8(v).unwrap());
         assert_eq!(raw(Payload::Record).as_deref(), Some(r#"{"_raw":"line"}"#));
         assert_eq!(raw(Payload::source_bytes()).as_deref(), Some("line"));
-        assert_eq!(raw(Payload::Text { field: "_raw".into() }).as_deref(), Some("line"));
+        assert_eq!(raw(Payload::text("_raw")).as_deref(), Some("line"));
         // Encoded from its fields, it is what the format makes of `{_raw}`, or why it cannot.
-        let encoded = |payload: Payload| {
-            Arrived {
-                meta: &SourceMeta::KAFKA,
-                records: &bytes,
-                decoded: Some(&line),
-            }
-            .form(&payload, 0, None)
-        };
         assert!(encoded(Payload::Otlp { signal: Signal::Logs }).is_ok());
         let refused = encoded(Payload::RemoteWrite).unwrap_err();
         assert!(refused.contains("name"), "{refused}");

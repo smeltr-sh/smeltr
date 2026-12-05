@@ -81,7 +81,6 @@ const OPTIONS: &[&str] = &[
     "stallAfterSecs",
     "batches.several",
     "requests.several",
-    "row.padded",
     "row.unfit",
     "token.renewed",
     "answer.204",
@@ -561,7 +560,7 @@ fn text(rng: &mut Rng, len: usize, live: bool) -> String {
 }
 
 /// The row `id`, carrying its tag in `Tag`, a column a live table has.
-fn row(rng: &mut Rng, cov: &mut Reached, run: &str, id: Id, big: bool, live: bool) -> OwnedRecord {
+fn row(rng: &mut Rng, run: &str, id: Id, big: bool, live: bool) -> OwnedRecord {
     let tag = format!("{run}b{}r{}", id.0, id.1);
     let len = if big { 300 + rng.below(1200) } else { rng.below(24) };
     let body = serde_json::to_string(&json!({
@@ -570,18 +569,8 @@ fn row(rng: &mut Rng, cov: &mut Reached, run: &str, id: Id, big: bool, live: boo
         "Message": text(rng, len, live),
     }))
     .unwrap();
-    let value = if !live && rng.chance(4) {
-        cov.reach("row.padded");
-        format!(
-            "{}{body}{}",
-            rng.pick(&[" ", "\n", "\t "]),
-            rng.pick(&["\n", "\r\n", " "])
-        )
-    } else {
-        body
-    };
     OwnedRecord {
-        value: value.into_bytes(),
+        value: body.into_bytes(),
         payload: Payload::Record,
         ..OwnedRecord::default()
     }
@@ -607,14 +596,14 @@ fn batches_for(
             let rows = if big { 8 + rng.below(24) } else { 1 + rng.below(12) };
             (0..rows)
                 .map(|at| {
-                    let mut row = row(rng, cov, run, (batch, at), big, live);
+                    let mut row = row(rng, run, (batch, at), big, live);
                     if unfit && rng.chance(5) {
                         cov.reach("row.unfit");
                         row.unfit = Some("nested too deep".to_string());
                     }
                     let poison = poison && row.unfit.is_none() && rng.chance(5);
                     Sent {
-                        item: row.value.trim_ascii().to_vec(),
+                        item: row.value.clone(),
                         refused: row.unfit.clone(),
                         row,
                         poison,
@@ -920,7 +909,7 @@ fn offline_seed(seed: u64, reached: &mut Reached) -> Result<(), String> {
         seed,
         split: if poison { *rng.pick(&[400, 413]) } else { 0 },
         // Each costs a backoff, so they are kept rare.
-        retry: rng.chance(24),
+        retry: rng.chance(12),
         retried: BTreeSet::new(),
         stall,
         expires_in: if renew { 30 } else { 3600 },
@@ -990,7 +979,6 @@ fn live_options() -> Vec<&'static str> {
                     "secret.workerLocal",
                     "secret.workerLocalUnset",
                     "signIn.authEndpointSlash",
-                    "row.padded",
                     "token.renewed",
                 ]
                 .contains(o))

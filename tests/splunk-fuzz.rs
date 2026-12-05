@@ -94,9 +94,6 @@ const OPTIONS: &[&str] = &[
     "maxRequestBytes",
     "stallAfterSecs",
     "size.text",
-    "row.blank",
-    "row.padded",
-    "row.notObject",
     "row.time.datetime",
     "row.time.epochText",
     "row.time.number",
@@ -659,12 +656,8 @@ fn check_loaded(draw: &Draw, loaded: &DestinationConfig, named: &[SecretRef]) ->
     let field = s("field");
     let payload = match s("format").as_deref() {
         None | Some("json") => Payload::Record,
-        Some("text") => Payload::Text {
-            field: field.unwrap_or("_raw".to_string()).into(),
-        },
-        _ => Payload::Bytes {
-            field: field.unwrap_or("__source.bytes".to_string()).into(),
-        },
+        Some("text") => Payload::text(&field.unwrap_or("_raw".to_string())),
+        _ => Payload::bytes(&field.unwrap_or("__source.bytes".to_string())),
     };
     expect("format", format!("{payload:?}"), format!("{:?}", c.payload));
     let acknowledgement = match s("acknowledgement").as_deref() {
@@ -887,11 +880,14 @@ fn row_for(
         rng.pick(&pool).to_string()
     });
     let marker = marker.unwrap_or("fuzz");
-    let row = |value: Vec<u8>, payload: &Payload| OwnedRecord {
-        value,
-        payload: payload.clone(),
+    // The row as transform hands it over: the raw endpoint's as it is, the event endpoint's as the event it writes.
+    let payload = c.sent_payload();
+    let row = |value: Vec<u8>| OwnedRecord {
         placement: placement.clone(),
-        ..OwnedRecord::default()
+        ..match &payload {
+            Payload::Hec { .. } => crate::harness::written(&payload, std::str::from_utf8(&value).unwrap()),
+            _ => crate::harness::wrapped(&payload, &value),
+        }
     };
 
     if c.endpoint == Endpoint::Raw {
@@ -921,7 +917,11 @@ fn row_for(
                     .map(|_| *rng.pick(&[b'a', b'0', b' ', b'\\', b'\r', b'"', 0xe9, 0xff, 0x00, b'%']))
                     .collect()
             }
-            Payload::Otlp { .. } | Payload::RemoteWrite | Payload::Avro { .. } | Payload::Csv { .. } => {
+            Payload::Otlp { .. }
+            | Payload::RemoteWrite
+            | Payload::Avro { .. }
+            | Payload::Csv { .. }
+            | Payload::Hec { .. } => {
                 unreachable!("a Splunk HEC destination writes a record, text or bytes")
             }
         };
@@ -934,7 +934,7 @@ fn row_for(
                 .as_deref()
                 .map_or("the token's default index".to_string(), |i| format!("{i:?}"));
             return Sent {
-                row: row(value, &c.payload),
+                row: row(value),
                 landed: None,
                 refused_for: Some(format!(
                     "names the index {own:?}, and the raw endpoint files every row under {filed}"
@@ -942,7 +942,7 @@ fn row_for(
             };
         }
         return Sent {
-            row: row(value.clone(), &c.payload),
+            row: row(value.clone()),
             landed: Some(Landed::Raw { query, line: value }),
             refused_for: None,
         };
@@ -970,95 +970,71 @@ fn row_for(
             let event = String::from_utf8_lossy(&value).into_owned();
             (value, json!(event))
         }
-        _ => match rng.below(8) {
-            0 if blanks => {
-                cov.reach("row.blank");
-                let blank: &[u8] = if live {
-                    b""
-                } else {
-                    rng.pick(&[&b""[..], b"  ", b"\n", b" \r\n "])
+        // Transform writes the record, an object, as the event.
+        _ => {
+            let mut doc = Map::new();
+            doc.insert("run".into(), json!(marker));
+            doc.insert("n".into(), json!(n));
+            doc.insert("msg".into(), json!(text(rng, live, true)));
+            if rng.chance(2) {
+                let (time, filed_at) = draw_time(rng, cov, live);
+                doc.insert("_time".into(), time);
+                if let Some(at) = filed_at {
+                    envelope.insert("time".into(), serde_json::from_str(at).unwrap());
+                }
+            }
+            for (key, at) in filed.iter_mut() {
+                if rng.chance(4) {
+                    let (value, text) = draw_filed(rng, cov, live);
+                    doc.insert(key.to_string(), value);
+                    *at = text;
+                }
+            }
+            if rng.chance(4) {
+                cov.reach("row.nested");
+                doc.insert(
+                    "ctx".into(),
+                    json!({"kind": text(rng, live, false), "id": n, "tag": {"on": true}}),
+                );
+            }
+            if rng.chance(4) {
+                cov.reach("row.array");
+                doc.insert("tags".into(), json!(["a", n, false]));
+                doc.insert("items".into(), json!([{"k": 1}, {"k": "two", "deep": [[3]]}]));
+            }
+            if rng.chance(4) {
+                cov.reach("row.null");
+                doc.insert("gone".into(), Value::Null);
+                doc.insert("empty".into(), json!({}));
+            }
+            let mut fields = Vec::new();
+            for (key, value) in &doc {
+                if !matches!(key.as_str(), "_time" | "sourcetype" | "source" | "host") {
+                    indexed(key, value, &mut fields);
+                }
+            }
+            if !fields.is_empty() {
+                envelope.insert("fields".into(), multivalued(fields));
+            }
+            let mut event = json!({});
+            if rng.chance(2) {
+                let raw = match rng.below(4) {
+                    0 => {
+                        cov.reach("row.rawBlank");
+                        rng.pick(&[json!(""), json!(" \t\n"), Value::Null]).clone()
+                    }
+                    _ => {
+                        cov.reach("row.raw");
+                        let raw = json!(format!("{marker} n={n} {}", text(rng, live, true)));
+                        event = raw.clone();
+                        raw
+                    }
                 };
-                (blank.to_vec(), json!(""))
+                doc.insert("_raw".into(), raw);
             }
-            1 => {
-                cov.reach("row.notObject");
-                let mut shapes = vec![json!([marker, n]), json!(format!("{marker} n={n}"))];
-                if !live {
-                    shapes.push(json!(n));
-                }
-                let doc = rng.pick(&shapes).clone();
-                (serde_json::to_vec(&doc).unwrap(), doc)
-            }
-            _ => {
-                let mut doc = Map::new();
-                doc.insert("run".into(), json!(marker));
-                doc.insert("n".into(), json!(n));
-                doc.insert("msg".into(), json!(text(rng, live, true)));
-                if rng.chance(2) {
-                    let (time, filed_at) = draw_time(rng, cov, live);
-                    doc.insert("_time".into(), time);
-                    if let Some(at) = filed_at {
-                        envelope.insert("time".into(), serde_json::from_str(at).unwrap());
-                    }
-                }
-                for (key, at) in filed.iter_mut() {
-                    if rng.chance(4) {
-                        let (value, text) = draw_filed(rng, cov, live);
-                        doc.insert(key.to_string(), value);
-                        *at = text;
-                    }
-                }
-                if rng.chance(4) {
-                    cov.reach("row.nested");
-                    doc.insert(
-                        "ctx".into(),
-                        json!({"kind": text(rng, live, false), "id": n, "tag": {"on": true}}),
-                    );
-                }
-                if rng.chance(4) {
-                    cov.reach("row.array");
-                    doc.insert("tags".into(), json!(["a", n, false]));
-                    doc.insert("items".into(), json!([{"k": 1}, {"k": "two", "deep": [[3]]}]));
-                }
-                if rng.chance(4) {
-                    cov.reach("row.null");
-                    doc.insert("gone".into(), Value::Null);
-                    doc.insert("empty".into(), json!({}));
-                }
-                let mut fields = Vec::new();
-                for (key, value) in &doc {
-                    if !matches!(key.as_str(), "_time" | "sourcetype" | "source" | "host") {
-                        indexed(key, value, &mut fields);
-                    }
-                }
-                if !fields.is_empty() {
-                    envelope.insert("fields".into(), multivalued(fields));
-                }
-                let mut event = json!({});
-                if rng.chance(2) {
-                    let raw = match rng.below(4) {
-                        0 => {
-                            cov.reach("row.rawBlank");
-                            rng.pick(&[json!(""), json!(" \t\n"), Value::Null]).clone()
-                        }
-                        _ => {
-                            cov.reach("row.raw");
-                            let raw = json!(format!("{marker} n={n} {}", text(rng, live, true)));
-                            event = raw.clone();
-                            raw
-                        }
-                    };
-                    doc.insert("_raw".into(), raw);
-                }
-                let doc = Value::Object(doc);
-                let mut value = serde_json::to_vec(&doc).unwrap();
-                if !live && rng.chance(4) {
-                    cov.reach("row.padded");
-                    value = [&b" \t"[..], &value, b"\r\n"].concat();
-                }
-                (value, event)
-            }
-        },
+            let doc = Value::Object(doc);
+            (serde_json::to_vec(&doc).unwrap(), event)
+        }
     };
     if let Some(index) = index {
         envelope.insert("index".into(), json!(index));
@@ -1071,7 +1047,7 @@ fn row_for(
     let blank = event == json!("");
     envelope.insert("event".into(), event);
     Sent {
-        row: row(value, &c.payload),
+        row: row(value),
         landed: (!blank).then_some(Landed::Event(Value::Object(envelope))),
         refused_for: None,
     }
@@ -1850,7 +1826,6 @@ fn live_options() -> Vec<&'static str> {
                     "token.workerLocal",
                     "token.lineBreak",
                     "row.placementRefused",
-                    "row.padded",
                     "row.filedOther",
                     "row.textLossy",
                     "row.bytes",
