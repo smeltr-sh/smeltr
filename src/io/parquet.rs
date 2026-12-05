@@ -1540,7 +1540,7 @@ pub(crate) fn written_type(record: &DataType, other_keys: &OtherKeys) -> Result<
 
 /// `ty` with each struct below its root that holds no field made `Null`: under `each`, an open struct no key has reached
 /// yet, which Parquet cannot write as a struct.
-fn without_empty_structs(ty: &DataType) -> DataType {
+pub(crate) fn without_empty_structs(ty: &DataType) -> DataType {
     fn below(ty: &DataType) -> DataType {
         match ty {
             DataType::Struct(fields, _) if fields.is_empty() => DataType::Null,
