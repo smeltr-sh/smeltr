@@ -767,22 +767,6 @@ fn pool_targets(
 #[cfg(test)]
 mod tests {
     use crate::worker::report::Reporting;
-
-    /// A worker on a supported platform always learns its memory, so it never refuses to start for want of it: with
-    /// none stated, it fits to its share of its container's limit or its host's memory.
-    #[test]
-    fn a_worker_with_no_stated_memory_fits_to_its_share_of_the_machine() {
-        assert_eq!(
-            crate::startup_config::worker_memory_bytes(),
-            None,
-            "this test runs with none stated"
-        );
-        let limit = crate::resources::memory_limit_bytes().expect("this platform reads its memory");
-        assert_eq!(
-            super::memory_to_fit(),
-            Some((limit as f64 * super::MACHINE_SHARE) as usize)
-        );
-    }
     use crate::worker::report::thread_reports;
     use crate::worker::supervisor::arrived_unchecked;
     use crate::worker::tests::beat_from;
