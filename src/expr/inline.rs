@@ -1801,7 +1801,9 @@ mod tests {
     fn a_typed_argument_counts_its_check() {
         let call = |ty: &str, n: usize| {
             let minus = "- ".repeat(n);
-            format!("function h(v: i64): i64 {{ return {minus}v; }} function g(v{ty}): i64 {{ return v; }} y = g(h(x));")
+            format!(
+                "function h(v: i64): i64 {{ return {minus}v; }} function g(v{ty}): i64 {{ return v; }} y = g(h(x));"
+            )
         };
         let deepest = |ty: &str| {
             (0..=parse::MAX_DEPTH as usize)
