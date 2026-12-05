@@ -123,8 +123,8 @@ pub trait Queue: Send + Sync {
         Ok(())
     }
 
-    /// The source is closing: a receive under way may end early. Nothing for a queue whose receive ends within its
-    /// wait.
+    /// The source is closing: a receive under way, or made after this, ends early, with the messages it already has
+    /// or an error. Other calls are still answered.
     fn stop(&self) {}
 
     /// This queue's lag (E6): every message it holds, those hidden while held among them, as one partition named for
@@ -147,9 +147,11 @@ pub enum Unread {
 /// once, so an idle receive asks again, less often the longer the queue stays empty.
 const IDLE_MAX: Duration = Duration::from_secs(5);
 
-/// A receive on a service without long poll: `ask` is asked again until it answers messages or `wait` is up.
+/// A receive on a service without long poll: `ask` is asked again until it answers messages or `wait` is up, with a
+/// `pause` between asks. `pause` answers whether the source is closing, and when it does the receive ends.
 pub(crate) fn receive_polling(
     wait: Duration,
+    pause: impl Fn(Duration) -> bool,
     mut ask: impl FnMut() -> Result<Vec<Message>, IoError>,
 ) -> Result<Vec<Message>, IoError> {
     let deadline = Instant::now() + wait;
@@ -157,10 +159,9 @@ pub(crate) fn receive_polling(
     loop {
         let messages = ask()?;
         let now = Instant::now();
-        if !messages.is_empty() || now >= deadline {
+        if !messages.is_empty() || now >= deadline || pause(idle.min(deadline - now)) {
             return Ok(messages);
         }
-        std::thread::sleep(idle.min(deadline - now));
         idle = (idle * 2).min(IDLE_MAX);
     }
 }
@@ -701,7 +702,7 @@ impl Drop for ObjectSource {
         let mut handles = Vec::new();
         self.queue.stop();
         if let Some((_, rx)) = self.receiving.take()
-            // Bounded: a receive ends within its wait and its call's timeout.
+            // Returns soon: the stop above ended any wait, so what is left is a call that does not wait.
             && let Ok(Ok(messages)) = rx.recv()
         {
             handles.extend(messages.into_iter().map(|m| m.handle));
@@ -1677,6 +1678,24 @@ impl BufRead for Ranges {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    /// A polling receive asks until a pause says the source is closing, and answers what it has then.
+    #[test]
+    fn a_polling_receive_ends_when_a_pause_says_its_source_is_closing() {
+        let asks = std::cell::Cell::new(0);
+        let pauses = std::cell::Cell::new(0);
+        let pause = |_| {
+            pauses.set(pauses.get() + 1);
+            pauses.get() == 2
+        };
+        let ask = || {
+            asks.set(asks.get() + 1);
+            Ok(Vec::new())
+        };
+        let answer = receive_polling(Duration::from_secs(3600), pause, ask).unwrap();
+        assert!(answer.is_empty());
+        assert_eq!((asks.get(), pauses.get()), (2, 2));
+    }
 
     /// What one source's fetches hold: the room ahead and the account of the object being read.
     struct Accounts(Arc<MemoryAccount>, Arc<MemoryAccount>);

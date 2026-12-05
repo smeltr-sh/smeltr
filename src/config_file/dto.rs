@@ -452,11 +452,11 @@ fn root() -> String {
 pub(crate) struct MaxRequestBytes(pub(crate) u64);
 
 impl MaxRequestBytes {
-    pub(crate) const DEFAULT: u64 = 10 * 1024 * 1024;
+    /// What a receiver keeps for one request of its own (`io::receiver::INBOX_BYTES`), so a request of the default
+    /// size never borrows.
+    pub(crate) const DEFAULT: u64 = 64 * 1024 * 1024;
     /// RFC 5425 (4.3.1) has a syslog receiver take messages of 2048 octets.
     pub(crate) const MIN: u64 = 2048;
-    /// What one request may hold of a receiver's inbox (`io::receiver::INBOX_BYTES`).
-    pub(crate) const MAX: u64 = 64 * 1024 * 1024;
 
     fn is_default(&self) -> bool {
         self.0 == Self::DEFAULT
@@ -577,17 +577,6 @@ pub enum DestinationKindDto {
     Iceberg(IcebergDestinationDto),
     /// Rows written as Parquet data files into a Delta table at a path in S3, committed through its `_delta_log`.
     Delta(DeltaDestinationDto),
-}
-
-impl SourceKindDto {
-    /// Whether this is a Kafka source whose `fetchBytes` the bundle leaves out, which the worker sizes to its memory.
-    pub(crate) fn leaves_fetch(&self) -> bool {
-        matches!(
-            self,
-            SourceKindDto::Kafka(KafkaSourceDto { fetch_bytes: None, .. })
-                | SourceKindDto::EventHubs(EventHubsSourceDto { fetch_bytes: None, .. })
-        )
-    }
 }
 
 /// A Databricks Unity Catalog external table, signed in to as a service principal with OAuth client credentials.
@@ -1425,9 +1414,6 @@ pub(crate) struct ObjectSettingsDto {
     pub(crate) in_flight: InFlight,
     #[serde(default, skip_serializing_if = "ObjectBytes::is_default")]
     pub(crate) max_object_bytes: ObjectBytes,
-    /// Memory for records not yet in the bucket. Unset is `BufferBytes::OBJECT_DEFAULT`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) buffer_bytes: Option<BufferBytes>,
     /// Seconds one store call, or one finishing of the files, may take before it is a stall.
     #[serde(default, skip_serializing_if = "StallAfter::is_default")]
     pub(crate) stall_after_secs: StallAfter,
@@ -1440,8 +1426,9 @@ pub(crate) struct ObjectSettingsDto {
 /// Seconds an object or table destination's files stay open before they are finished or committed. A source waits
 /// this long for its batches' acknowledgement, which no source bounds: a Kafka reader keeps its membership while it
 /// waits, and a queue source extends its messages' visibility. What it costs is delay, and replay: after a crash, an
-/// interval's rows are read again, though no more than `maxObjectBytes` or `bufferBytes` holds. Five minutes is the
-/// least Amazon Security Lake takes, and long enough that a quiet stream makes files a query engine reads well.
+/// interval's rows are read again, though no more than `maxObjectBytes` or the destination's buffer holds. Five
+/// minutes is the least Amazon Security Lake takes, and long enough that a quiet stream makes files a query engine
+/// reads well.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(transparent)]
 pub(crate) struct FileInterval(pub(crate) u64);
@@ -1640,7 +1627,7 @@ pub(crate) enum OtherKeysDto {
 pub(crate) struct ObjectBytes(#[serde(with = "super::bytes")] pub(crate) usize);
 
 impl ObjectBytes {
-    pub(crate) const DEFAULT: usize = 64 * 1024 * 1024;
+    pub(crate) const DEFAULT: usize = 512 * 1024 * 1024;
     pub(crate) const MIN: usize = 64 * 1024;
     /// Under S3's largest multipart upload, 10,000 parts of `io::files`' 8 MiB.
     pub(crate) const MAX: usize = 64 * 1024 * 1024 * 1024;
@@ -1869,59 +1856,6 @@ impl BulkBytes {
 impl Default for BulkBytes {
     fn default() -> Self {
         BulkBytes(Self::DEFAULT)
-    }
-}
-
-/// Bytes one destination may hold undelivered, by whichever mechanism holds them. A stalled destination fills its
-/// buffer and pauses the sources feeding it rather than growing the process.
-///
-/// It is the egress queue's budget, which holds a batch from acceptance until the destination acknowledges it -- so it
-/// is also what decides how much can be sent and unacknowledged at once, and how far the reader runs ahead. Kafka
-/// splits it, half to the egress queue and half to librdkafka (`queue.buffering.max.kbytes`), so a Kafka destination
-/// holds this figure in all; `queue.buffering.max.messages` binds first there for small records.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(transparent)]
-pub struct BufferBytes(#[serde(with = "super::bytes")] pub usize);
-
-impl BufferBytes {
-    pub(crate) const DEFAULT: usize = 64 * 1024 * 1024;
-    /// One tick's worth of source bytes (`worker::deploy::TICK_MAX_BYTES`); below it an ordinary batch reports a stall.
-    pub(crate) const MIN: usize = 4 * 1024 * 1024;
-    /// librdkafka's own default.
-    pub(crate) const MAX: usize = 1024 * 1024 * 1024;
-    /// An object store destination's: memory for records not yet in the bucket. Its files are finished early when it
-    /// fills (`io::files`), so it bounds them too.
-    pub(crate) const OBJECT_DEFAULT: usize = 256 * 1024 * 1024;
-    /// An object store destination's: the memory of the largest memory-optimized cloud machine, 32 TiB (AWS
-    /// u7in-32tb).
-    pub(crate) const OBJECT_MAX: usize = 32 * 1024 * 1024 * 1024 * 1024;
-}
-
-impl Default for BufferBytes {
-    fn default() -> Self {
-        BufferBytes(Self::DEFAULT)
-    }
-}
-
-/// Bytes a Kafka source's client may hold that are fetched and not yet processed: the largest part of a reader's
-/// footprint. One client per group of sources, whatever the partition count. Half of it is for the source's queue in
-/// the client and half for the client's fetches in flight to its brokers, which the sources of one client share
-/// (`io::kafka::ClientSizing`); the source's inbox holds up to that much again.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(transparent)]
-pub struct FetchBytes(#[serde(with = "super::bytes")] pub usize);
-
-impl FetchBytes {
-    /// librdkafka's own default.
-    pub(crate) const DEFAULT: usize = 64 * 1024 * 1024;
-    /// One tick's batch.
-    pub const MIN: usize = 4 * 1024 * 1024;
-    pub const MAX: usize = 4 * 1024 * 1024 * 1024;
-}
-
-impl Default for FetchBytes {
-    fn default() -> Self {
-        FetchBytes(Self::DEFAULT)
     }
 }
 
@@ -2375,9 +2309,6 @@ pub enum LookupSourceDto {
         path: String,
         /// One ASCII character, as a 1-character string.
         delimiter: String,
-        /// The file's column names, a GUI hint. The compiler reads the file.
-        #[serde(default)]
-        headers: Vec<String>,
     },
     Inline {
         headers: Vec<String>,

@@ -15,7 +15,7 @@ use crate::expr::eval::{eval, eval_for_slot};
 use crate::format::{csv_parse, grok_parse, json_parse, kv_parse, spread};
 use crate::lookup;
 use crate::metrics::MetricsHandle;
-use crate::ops::convert::{self, parse_bool};
+use crate::ops::convert;
 use crate::ops::pieces::{Piece, build_from_pieces};
 use crate::plan::compile::{ArrayFold, Call, Instr, Loop, Op, Output, Plan, TryStep};
 use crate::plan::config::{ParserKind, TimeSource};
@@ -398,36 +398,15 @@ fn convert_outputs(outputs: &[Output], batch: &mut Batch, ctx: &mut Ctx) {
     }
 }
 
-/// One text column read as `ty`. A number or a datetime is the kernel `parseInt`, `parseFloat` or `parseTime` runs;
-/// a bool is the declared parser field's reading, `true` or `false`, which no kernel offers.
+/// One text column read as `ty`. A number or a bool is read as the coercion table reads text, the rule `lookup::fits`
+/// checked the table's cells and defaults by; a datetime is read as `parseTime` reads it.
 fn convert_text(ctx: &mut Ctx, text: &Column, ty: &DataType, time_source: Option<&TimeSource>) -> Column {
     match ty {
-        DataType::I64 => convert::parse_int(ctx, &[text]),
-        DataType::F64 => convert::parse_float(ctx, &[text]),
+        DataType::I64 | DataType::F64 | DataType::Bool => convert::coerce_with_refusals(ctx, text, ty).0,
         DataType::DateTime => match time_source {
             Some(TimeSource::Format(fmt)) => convert::parse_time_with_format(ctx, text, fmt),
             _ => convert::parse_time(ctx, &[text]),
         },
-        DataType::Bool => {
-            let len = text.len();
-            let mut out = Column::alloc(ctx.pool, &DataType::Bool, len);
-            let b = out.bool_mut().expect("a Bool column");
-            b.validity.set_all_null();
-            if let Ok(v) = text.var() {
-                for i in 0..len {
-                    let parsed = v
-                        .validity
-                        .is_valid(i)
-                        .then(|| std::str::from_utf8(v.get(i)).ok().and_then(parse_bool))
-                        .flatten();
-                    if let Some(x) = parsed {
-                        bits::set_row(b.values, i, x);
-                        b.validity.set_valid(i, true);
-                    }
-                }
-            }
-            out
-        }
         _ => unreachable!("an output staged as text is a scalar"),
     }
 }

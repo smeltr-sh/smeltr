@@ -1,86 +1,100 @@
 # tests/reference/suricata.rs's mapping to ECS, and its enrichment.
-e = .
-# An object of no known shape: VRL refuses a nested write into a literal `{}`.
-. = object!(parse_json!("{}"))
-kind = e.event_type
+# What Suricata sent moves under `suricata.eve`, uncopied, before the mapping writes fields of the same names.
+if exists(.alert) { .suricata.eve.alert = del(.alert) }
+if exists(.flow) { .suricata.eve.flow = del(.flow) }
+if exists(.tcp) { .suricata.eve.tcp = del(.tcp) }
+if exists(.dns) { .suricata.eve.dns = del(.dns) }
+if exists(.http) { .suricata.eve.http = del(.http) }
+if exists(.tls) { .suricata.eve.tls = del(.tls) }
+if exists(.fileinfo) { .suricata.eve.fileinfo = del(.fileinfo) }
+if exists(.smtp) { .suricata.eve.smtp = del(.smtp) }
+if exists(.email) { .suricata.eve.email = del(.email) }
+if exists(.vlan) { .suricata.eve.vlan = del(.vlan) }
+if exists(.tx_id) { .suricata.eve.tx_id = del(.tx_id) }
+if exists(.direction) { .suricata.eve.direction = del(.direction) }
+if exists(.payload) { .suricata.eve.payload = del(.payload) }
+if exists(.payload_printable) { .suricata.eve.payload_printable = del(.payload_printable) }
+if exists(.stream) { .suricata.eve.stream = del(.stream) }
+if exists(.host) { .suricata.eve.host = del(.host) }
+kind = .event_type
 alert = kind == "alert"
-."@timestamp" = parse_timestamp!(e.timestamp, "%Y-%m-%dT%H:%M:%S%.f%z")
+."@timestamp" = parse_timestamp!(.timestamp, "%Y-%m-%dT%H:%M:%S%.f%z")
 .event.module = "suricata"
 .event.dataset = "suricata.eve"
 .event.kind = if alert { "alert" } else { "event" }
 .event.category = if alert { "intrusion_detection" } else { "network" }
-.source.ip = e.src_ip
-.source.port = e.src_port
-.destination.ip = e.dest_ip
-.destination.port = e.dest_port
-.network.transport = downcase!(e.proto)
-if e.app_proto != "failed" { .network.protocol = e.app_proto }
-.network.community_id = e.community_id
-.observer.ingress.interface.name = e.in_iface
-.observer.hostname = e.host
+.source.ip = .src_ip
+.source.port = .src_port
+.destination.ip = .dest_ip
+.destination.port = .dest_port
+.network.transport = downcase!(.proto)
+if .app_proto != "failed" { .network.protocol = .app_proto }
+.network.community_id = .community_id
+.observer.ingress.interface.name = .in_iface
+.observer.hostname = .suricata.eve.host
 # The name the far end goes by, whichever protocol said it.
-domain = e.http.hostname
-if domain == null { domain = e.tls.sni }
-if domain == null { domain = e.dns.rrname }
+domain = .suricata.eve.http.hostname
+if domain == null { domain = .suricata.eve.tls.sni }
+if domain == null { domain = .suricata.eve.dns.rrname }
 .destination.domain = domain
 
 if alert || kind == "flow" {
-  .source.packets = e.flow.pkts_toserver
-  .source.bytes = e.flow.bytes_toserver
-  .destination.packets = e.flow.pkts_toclient
-  .destination.bytes = e.flow.bytes_toclient
-  if is_integer(e.flow.pkts_toserver) && is_integer(e.flow.pkts_toclient) {
-    .network.packets = int!(e.flow.pkts_toserver) + int!(e.flow.pkts_toclient)
+  .source.packets = .suricata.eve.flow.pkts_toserver
+  .source.bytes = .suricata.eve.flow.bytes_toserver
+  .destination.packets = .suricata.eve.flow.pkts_toclient
+  .destination.bytes = .suricata.eve.flow.bytes_toclient
+  if is_integer(.suricata.eve.flow.pkts_toserver) && is_integer(.suricata.eve.flow.pkts_toclient) {
+    .network.packets = int!(.suricata.eve.flow.pkts_toserver) + int!(.suricata.eve.flow.pkts_toclient)
   }
-  if is_integer(e.flow.bytes_toserver) && is_integer(e.flow.bytes_toclient) {
-    .network.bytes = int!(e.flow.bytes_toserver) + int!(e.flow.bytes_toclient)
+  if is_integer(.suricata.eve.flow.bytes_toserver) && is_integer(.suricata.eve.flow.bytes_toclient) {
+    .network.bytes = int!(.suricata.eve.flow.bytes_toserver) + int!(.suricata.eve.flow.bytes_toclient)
   }
 }
 if kind == "http" || kind == "fileinfo" {
-  .url.domain = e.http.hostname
-  .url.original = e.http.url
-  if is_string(e.http.url) { .url.path = split!(e.http.url, "?")[0] }
-  .http.request.method = e.http.http_method
-  .http.response.status_code = e.http.status
-  .http.response.body.bytes = e.http.length
-  .user_agent.original = e.http.http_user_agent
+  .url.domain = .suricata.eve.http.hostname
+  .url.original = .suricata.eve.http.url
+  if is_string(.suricata.eve.http.url) { .url.path = split!(.suricata.eve.http.url, "?")[0] }
+  .http.request.method = .suricata.eve.http.http_method
+  .http.response.status_code = .suricata.eve.http.status
+  .http.response.body.bytes = .suricata.eve.http.length
+  .user_agent.original = .suricata.eve.http.http_user_agent
 }
 if alert {
-  .rule.id = e.alert.signature_id
-  .rule.name = e.alert.signature
-  .rule.category = e.alert.category
-  .event.severity = e.alert.severity
-  .event.action = e.alert.action
-  if e.alert.action != null {
-    .event.outcome = if e.alert.action == "blocked" { "failure" } else { "success" }
+  .rule.id = .suricata.eve.alert.signature_id
+  .rule.name = .suricata.eve.alert.signature
+  .rule.category = .suricata.eve.alert.category
+  .event.severity = .suricata.eve.alert.severity
+  .event.action = .suricata.eve.alert.action
+  if .suricata.eve.alert.action != null {
+    .event.outcome = if .suricata.eve.alert.action == "blocked" { "failure" } else { "success" }
   }
 } else if kind == "flow" {
-  if e.flow.start != null { .event.start = parse_timestamp!(e.flow.start, "%Y-%m-%dT%H:%M:%S%.f%z") }
-  if e.flow.end != null { .event.end = parse_timestamp!(e.flow.end, "%Y-%m-%dT%H:%M:%S%.f%z") }
+  if .suricata.eve.flow.start != null { .event.start = parse_timestamp!(.suricata.eve.flow.start, "%Y-%m-%dT%H:%M:%S%.f%z") }
+  if .suricata.eve.flow.end != null { .event.end = parse_timestamp!(.suricata.eve.flow.end, "%Y-%m-%dT%H:%M:%S%.f%z") }
 } else if kind == "dns" {
-  .dns.type = e.dns.type
-  .dns.id = e.dns.id
-  .dns.question.name = e.dns.rrname
-  .dns.question.type = e.dns.rrtype
-  .dns.response_code = e.dns.rcode
+  .dns.type = .suricata.eve.dns.type
+  .dns.id = .suricata.eve.dns.id
+  .dns.question.name = .suricata.eve.dns.rrname
+  .dns.question.type = .suricata.eve.dns.rrtype
+  .dns.response_code = .suricata.eve.dns.rcode
 } else if kind == "tls" {
-  .tls.client.server_name = e.tls.sni
+  .tls.client.server_name = .suricata.eve.tls.sni
   .tls.version_protocol = "tls"
-  if is_string(e.tls.version) { .tls.version = split!(e.tls.version, " ")[1] }
-  .tls.server.subject = e.tls.subject
-  .tls.server.issuer = e.tls.issuerdn
-  .tls.client.ja3 = e.tls.ja3.hash
+  if is_string(.suricata.eve.tls.version) { .tls.version = split!(.suricata.eve.tls.version, " ")[1] }
+  .tls.server.subject = .suricata.eve.tls.subject
+  .tls.server.issuer = .suricata.eve.tls.issuerdn
+  .tls.client.ja3 = .suricata.eve.tls.ja3.hash
 } else if kind == "fileinfo" {
-  if is_string(e.fileinfo.filename) { .file.name = split!(e.fileinfo.filename, "/")[2] }
-  .file.size = e.fileinfo.size
-  .file.hash.md5 = e.fileinfo.md5
-  .file.hash.sha1 = e.fileinfo.sha1
-  .file.hash.sha256 = e.fileinfo.sha256
+  if is_string(.suricata.eve.fileinfo.filename) { .file.name = split!(.suricata.eve.fileinfo.filename, "/")[2] }
+  .file.size = .suricata.eve.fileinfo.size
+  .file.hash.md5 = .suricata.eve.fileinfo.md5
+  .file.hash.sha1 = .suricata.eve.fileinfo.sha1
+  .file.hash.sha256 = .suricata.eve.fileinfo.sha256
 } else if kind == "smtp" {
   # SMTP's `<address>`, without the brackets.
-  if is_string(e.smtp.mail_from) { .email.from.address = slice!(e.smtp.mail_from, 1, -1) }
-  .email.subject = e.email.subject
-  .source.domain = e.smtp.helo
+  if is_string(.suricata.eve.smtp.mail_from) { .email.from.address = slice!(.suricata.eve.smtp.mail_from, 1, -1) }
+  .email.subject = .suricata.eve.email.subject
+  .source.domain = .suricata.eve.smtp.helo
 }
 
 # Both ends: GeoIP, and the company's network.
@@ -135,13 +149,33 @@ if is_string(domain) {
     .destination.domain_reason = "internet"
   }
 }
-# A field the event did not have is left out, as it is from every other engine's document.
-. = compact(., string: false, object: false, array: false)
-
-# What Suricata sent, under `suricata.eve`; what the mapping reads from the top is left out.
-.suricata.eve = filter(object!(e)) -> |key, _value| {
-  includes(["alert", "flow", "tcp", "dns", "http", "tls", "fileinfo", "smtp", "email", "vlan", "tx_id", "direction",
-    "payload", "payload_printable", "stream", "host"], key)
-}
-.suricata.eve.event_type = e.event_type
-.suricata.eve.flow_id = e.flow_id
+# Compacts each object the mapping built, so a field the event did not have is left out, as in every other engine's
+# document. `suricata.eve`, which is what Suricata sent, is not compacted.
+if exists(.event) { .event = compact(object!(.event), string: false, object: false, array: false) }
+if exists(.source) { .source = compact(object!(.source), string: false, object: false, array: false) }
+if exists(.destination) { .destination = compact(object!(.destination), string: false, object: false, array: false) }
+if exists(.network) { .network = compact(object!(.network), string: false, object: false, array: false) }
+if exists(.observer) { .observer = compact(object!(.observer), string: false, object: false, array: false) }
+if exists(.url) { .url = compact(object!(.url), string: false, object: false, array: false) }
+if exists(.http) { .http = compact(object!(.http), string: false, object: false, array: false) }
+if exists(.user_agent) { .user_agent = compact(object!(.user_agent), string: false, object: false, array: false) }
+if exists(.rule) { .rule = compact(object!(.rule), string: false, object: false, array: false) }
+if exists(.file) { .file = compact(object!(.file), string: false, object: false, array: false) }
+if exists(.dns) { .dns = compact(object!(.dns), string: false, object: false, array: false) }
+if exists(.tls) { .tls = compact(object!(.tls), string: false, object: false, array: false) }
+if exists(.email) { .email = compact(object!(.email), string: false, object: false, array: false) }
+.suricata.eve.event_type = del(.event_type)
+.suricata.eve.flow_id = del(.flow_id)
+# Removes the top-level fields the mapping read: the document holds their values under ECS names.
+del(.timestamp)
+del(.src_ip)
+del(.src_port)
+del(.dest_ip)
+del(.dest_port)
+del(.proto)
+del(.app_proto)
+del(.community_id)
+del(.in_iface)
+# Removes `source_type` and `path`, which Vector's HTTP source adds to each event when its log namespace is off.
+del(.source_type)
+del(.path)

@@ -1,12 +1,13 @@
 package sh.smeltr.bench;
 
-import java.io.InputStream;
-import java.io.OutputStream;
+import java.io.IOException;
 import java.time.Instant;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import org.apache.nifi.annotation.behavior.InputRequirement;
+import org.apache.nifi.annotation.behavior.SupportsBatching;
 import org.apache.nifi.annotation.documentation.CapabilityDescription;
 import org.apache.nifi.annotation.documentation.Tags;
 import org.apache.nifi.components.PropertyDescriptor;
@@ -31,6 +32,8 @@ import org.apache.nifi.serialization.record.RecordSchema;
 /** tests/reference/json_app.rs's mapping to ECS, a record at a time. */
 @Tags({"json_app", "ecs"})
 @CapabilityDescription("Maps the json_app application's records to ECS and drops its debug records.")
+@SupportsBatching
+@InputRequirement(InputRequirement.Requirement.INPUT_REQUIRED)
 public class NormalizeJsonApp extends AbstractProcessor {
     static final PropertyDescriptor READER = new PropertyDescriptor.Builder()
             .name("Record Reader")
@@ -81,27 +84,31 @@ public class NormalizeJsonApp extends AbstractProcessor {
         }
         RecordReaderFactory readers = context.getProperty(READER).asControllerService(RecordReaderFactory.class);
         RecordSetWriterFactory writers = context.getProperty(WRITER).asControllerService(RecordSetWriterFactory.class);
-        FlowFile out = session.create(in);
-        try (InputStream is = session.read(in);
-                RecordReader reader = readers.createRecordReader(in, is, getLogger());
-                OutputStream os = session.write(out);
-                RecordSetWriter writer = writers.createWriter(getLogger(), ECS, os, out)) {
-            writer.beginRecordSet();
-            Record record;
-            while ((record = reader.nextRecord()) != null) {
-                if (!"debug".equals(record.getValue("level"))) {
-                    writer.write(ecs(record));
+        FlowFile read = in;
+        try {
+            in = session.write(in, (is, os) -> {
+                try (RecordReader reader = readers.createRecordReader(read, is, getLogger());
+                        RecordSetWriter writer = writers.createWriter(getLogger(), ECS, os, read)) {
+                    writer.beginRecordSet();
+                    Record record;
+                    while ((record = reader.nextRecord()) != null) {
+                        if (!"debug".equals(record.getValue("level"))) {
+                            writer.write(ecs(record));
+                        }
+                    }
+                    writer.finishRecordSet();
+                } catch (IOException e) {
+                    throw e;
+                } catch (Exception e) {
+                    throw new IOException(e);
                 }
-            }
-            writer.finishRecordSet();
+            });
         } catch (Exception e) {
             getLogger().error("Could not map {}", in, e);
-            session.remove(out);
             session.transfer(in, FAILURE);
             return;
         }
-        session.transfer(out, SUCCESS);
-        session.remove(in);
+        session.transfer(in, SUCCESS);
     }
 
     private static Record ecs(Record r) {

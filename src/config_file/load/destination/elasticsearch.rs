@@ -32,10 +32,6 @@ pub struct ElasticsearchDestinationDto {
     pub(crate) in_flight: InFlight,
     #[serde(default, skip_serializing_if = "BulkBytes::is_default")]
     pub(crate) max_bulk_bytes: BulkBytes,
-    /// Unset means the default, or one whole bulk request if that is larger: raising `max_bulk_bytes` alone must
-    /// never leave a destination unable to hand a request over.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    buffer_bytes: Option<BufferBytes>,
     /// Seconds one batch may take to deliver before it is a stall.
     #[serde(default, skip_serializing_if = "StallAfter::is_default")]
     pub(crate) stall_after_secs: StallAfter,
@@ -57,7 +53,6 @@ impl DestinationSpec for ElasticsearchDestinationDto {
             tls,
             in_flight,
             max_bulk_bytes,
-            buffer_bytes,
             stall_after_secs,
             sniff,
             zone_attribute,
@@ -97,7 +92,6 @@ impl DestinationSpec for ElasticsearchDestinationDto {
                 request_what: "a bulk size",
                 limit_why: "Elasticsearch refuses a body over its own http.max_content_length, which \
                                 defaults to 100 MB",
-                buffer_bytes: *buffer_bytes,
                 stall_after: *stall_after_secs,
             },
             errors,
@@ -124,7 +118,6 @@ impl DestinationSpec for ElasticsearchDestinationDto {
             compression,
             in_flight,
             max_bulk_bytes,
-            buffer_bytes: _,
             stall_after_secs: _,
             sniff,
             zone_attribute,
@@ -173,15 +166,7 @@ impl DestinationSpec for ElasticsearchDestinationDto {
         Some(self.tls.clone())
     }
 
-    fn states_buffer(&self) -> bool {
-        self.buffer_bytes.is_some()
-    }
-
     fn stall_after(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.stall_after_secs.0)
-    }
-
-    fn buffer_bytes(&self) -> usize {
-        effective_buffer_bytes(self.buffer_bytes, self.max_bulk_bytes.0)
     }
 }

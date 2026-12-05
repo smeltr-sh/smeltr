@@ -88,7 +88,9 @@ pub(crate) fn decode<'r>(
     pool: &mut crate::core::buffer::BufferPool,
 ) -> super::otlp::Decoded {
     super::otlp::decode_each(fields, requests, false, pool, |body, content_type, push| {
-        let mut samples = Samples::read(body, readable(content_type)?, crate::io::receiver::INBOX_BYTES)?;
+        // A receiver refuses a request that would decode past what it takes before it takes it, so decoding sets no
+        // bound of its own.
+        let mut samples = Samples::read(body, readable(content_type)?, usize::MAX)?;
         while let Some(row) = samples.next_record() {
             push(&row, None);
         }
@@ -968,7 +970,7 @@ impl<'a> Side<'a> {
             }
         }
         if let Counts::Floats(floats) = self.counts
-            && let Some(bad) = floats.iter().find(|n| !is_count(**n))
+            && let Some(bad) = floats.iter().find(|n| n.is_nan() || **n < 0.0)
         {
             return Err(format!(
                 "a remote_write histogram's {} bucket counts hold {bad}, and a count is a number of zero or more",
@@ -1067,11 +1069,6 @@ impl std::fmt::Display for Total {
     }
 }
 
-/// Whether a float `n` is a count: a number of zero or more.
-fn is_count(n: f64) -> bool {
-    n >= 0.0
-}
-
 /// What `h`'s zero bucket holds.
 fn zero_total(h: &Histogram) -> Total {
     match h.zero_count {
@@ -1081,8 +1078,7 @@ fn zero_total(h: &Histogram) -> Total {
     }
 }
 
-/// Why `h`'s counts are refused, or `Ok`: a float count or zero count that is not a number of zero or more, or a
-/// count that is not what its buckets hold, its zero bucket's included, as Prometheus checks it.
+/// Why `h`'s count is not what its buckets hold, its zero bucket's included, or `Ok`, as Prometheus checks it.
 /// Prometheus counts an observation of NaN and puts it in no bucket, so a histogram whose sum is NaN may count more
 /// than its buckets hold; any other counts exactly what they hold. Float counts are compared within
 /// [`FLOAT_COUNT_TOLERANCE`]. Its sides are checked first.
@@ -1092,15 +1088,6 @@ fn count_valid(h: &Histogram) -> Result<(), String> {
         Some(HistogramCount::Float(n)) => Total::Float(n),
         None => Total::Int(0),
     };
-    for (what, total) in [("count", count), ("zero count", zero_total(h))] {
-        if let Total::Float(n) = total
-            && !is_count(n)
-        {
-            return Err(format!(
-                "a remote_write histogram's {what} is {n}, and a count is a number of zero or more"
-            ));
-        }
-    }
     let buckets = zero_total(h) + Side::positive(h).counts.total() + Side::negative(h).counts.total();
     let (over, equal) = match (count, buckets) {
         (Total::Int(c), Total::Int(b)) => (b > c, b == c),
@@ -2328,23 +2315,6 @@ mod tests {
             ),
             (float(0.4, 1.0), "counts 0.4 observations, and its buckets hold 0.3"),
             (float(0.2, f64::NAN), "more than it counts"),
-            (
-                Histogram {
-                    count: Some(HistogramCount::Float(-1.0)),
-                    zero_count: Some(HistogramZeroCount::Float(-1.0)),
-                    ..histogram()
-                },
-                "count is -1, and a count is a number of zero or more",
-            ),
-            (
-                Histogram {
-                    count: Some(HistogramCount::Float(0.0)),
-                    sum: f64::NAN,
-                    zero_count: Some(HistogramZeroCount::Float(f64::NAN)),
-                    ..histogram()
-                },
-                "zero count is NaN, and a count is a number of zero or more",
-            ),
         ] {
             let refused = refused(h);
             assert!(refused.contains(why), "{refused}, not {why}");

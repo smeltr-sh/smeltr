@@ -5,7 +5,7 @@
 -->
 <script lang="ts" module>
   import { byteCount } from './bytes';
-  import { LIMITS, BUFFER_HELP, type Compression } from './api';
+  import { LIMITS, type Compression } from './api';
   import type { ByteCount } from './bytes';
 
   /** The settings the Delivery section holds, as every table destination names them. */
@@ -14,7 +14,6 @@
     compressionLevel?: number;
     inFlight?: number;
     maxObjectBytes?: ByteCount;
-    bufferBytes?: ByteCount;
     stallAfterSecs?: number;
     fileIntervalSecs?: number;
   };
@@ -27,8 +26,6 @@
       (d.inFlight ?? LIMITS.inFlight.default) !== LIMITS.inFlight.default ||
       byteCount(d.maxObjectBytes, LIMITS.maxObjectBytes.default) !==
         LIMITS.maxObjectBytes.default ||
-      byteCount(d.bufferBytes, LIMITS.objectBufferBytes.default) !==
-        LIMITS.objectBufferBytes.default ||
       (d.stallAfterSecs ?? LIMITS.stallAfterSecs.default) !== LIMITS.stallAfterSecs.default ||
       (d.fileIntervalSecs ?? LIMITS.fileIntervalSecs.default) !== LIMITS.fileIntervalSecs.default
     );
@@ -97,17 +94,6 @@
       value={d.maxObjectBytes}
       fallback={LIMITS.maxObjectBytes.default}
       onchange={(n) => (d.maxObjectBytes = n)}
-    />
-  </Field>
-  <Field optional field="bufferBytes" label="buffer">
-    {#snippet help()}
-      {BUFFER_HELP}
-    {/snippet}
-    <BytesInput
-      value={d.bufferBytes}
-      fallback={LIMITS.objectBufferBytes.default}
-      auto
-      onchange={(n) => (d.bufferBytes = n)}
     />
   </Field>
   <Field optional field="stallAfterSecs" label="stall after (seconds)">
