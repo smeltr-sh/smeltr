@@ -96,8 +96,8 @@ pub(crate) struct Supervisor {
     /// decides -- it is what knows which sources it reads, and a second consumer opened here against one would be
     /// two on one source -- except for a session this process still holds, which stays here.
     invitations: Mutex<Invitations>,
-    /// Finished captures waiting for the leader. Oldest first.
-    outbox: Mutex<Vec<crate::heartbeat::CaptureReport>>,
+    /// Capture reports waiting for the leader.
+    outbox: Mutex<super::outbox::Outbox>,
     /// Set by the heartbeat when the leader has been unreachable past this worker's own limit, and acted on by
     /// the deployer. The stop joins threads, so the thread that noticed is not the thread that does it.
     offline_stop: AtomicBool,
@@ -487,7 +487,7 @@ impl Supervisor {
             }),
             resources: Mutex::new(crate::resources::Sampler::new(config.state_dir.clone())),
             invitations: Mutex::new(Invitations::default()),
-            outbox: Mutex::new(Vec::new()),
+            outbox: Mutex::new(super::outbox::Outbox::default()),
             offline_stop: AtomicBool::new(false),
             mirror_due: AtomicBool::new(false),
             logs_mirror: Mutex::new(None),
@@ -1026,11 +1026,8 @@ impl Supervisor {
         // serves an invitation itself, so this process never admits a session after the answer that let it go.
         let mut held = self.invitations.lock();
         self.captures.drop_unlisted(&listed);
-        // A progress report the leader would drop goes; a final stays -- it is this worker's answer, and the leader
-        // still takes its reason.
-        self.outbox
-            .lock()
-            .retain(|r| r.finished.is_some() || listed.contains(&r.session));
+        let mut outbox = self.outbox.lock();
+        outbox.keep_listed(&listed);
 
         let inv = &mut *held;
         if inv.listed != listed {
@@ -1048,27 +1045,25 @@ impl Supervisor {
                         inv.queued.push(*invitation);
                     }
                 }
-                crate::heartbeat::Invited::Unreadable { session } if inv.wants(&session) => {
+                crate::heartbeat::Invited::Unreadable { session } if inv.wants(&session) && !outbox.holds(&session) => {
                     tracing::warn!(name: "unreadable", target: "captures", %session, "a capture invitation could not be read, so the capture is answered as not served");
                     unreadable.push(crate::heartbeat::CaptureReport {
                         session,
                         worker_id: self.worker_id.clone(),
-                        batches: Vec::new(),
                         // Not the parser's own words: they can quote a value from the entry, and an entry carries
                         // its source's credentials.
                         finished: Some(crate::heartbeat::CaptureEnd::Failed(format!(
                             "this worker's build ({}) cannot read this capture; a newer build can",
                             crate::version::RELEASE.unwrap_or(crate::version::VERSION)
                         ))),
-                        sql: None,
-                        avro: Vec::new(),
+                        ..Default::default()
                     });
                 }
                 crate::heartbeat::Invited::Unreadable { .. } => {}
             }
         }
-        drop(held);
-        // Owed again on every beat until the leader has it; `owe_captures` keeps one report per session.
+        drop((held, outbox));
+        // Owed again on each beat that finds none waiting or being sent, until the leader has it.
         self.owe_captures(unreadable);
     }
 
@@ -1101,38 +1096,24 @@ impl Supervisor {
         self.captures.sent(session);
     }
 
-    /// Move what this worker finished serving, and what every session still filling has caught since it last said,
-    /// into the outbox. A finished session stays admitted until the upload thread confirms the leader has the
-    /// report -- released early, a leader still short of it repeats the invitation, finds the session gone, and
-    /// admits a second driver for what the outbox is already carrying. Once confirmed, [`Supervisor::answered`]
-    /// keeps an answer that crossed the confirmation from doing the same. A session still filling stays admitted
-    /// regardless; a progress report never closes one.
+    /// Move each session's next report into the outbox. A finished session stays admitted until the upload thread
+    /// confirms the leader has its final report -- released early, a leader still short of it repeats the invitation,
+    /// finds the session gone, and admits a second driver for what the outbox is already carrying. Once confirmed,
+    /// [`Supervisor::answered`] keeps an answer that crossed the confirmation from doing the same.
     fn hand_back_captures(&self) {
         // Only the reports go to the outbox, which holds at most `CAPTURES_WAITING` of them, uncharged.
-        let reports = self.captures.finished(&self.worker_id).into_iter();
-        let reports = reports.chain(self.captures.progress(&self.worker_id));
-        self.owe_captures(reports.collect());
+        self.owe_captures(self.captures.reports(&self.worker_id));
     }
 
-    /// Leave finished captures for the upload thread, newest last.
-    ///
-    /// A full outbox drops the oldest. A leader unreachable for long enough to fill this has lost the earliest
-    /// samples whatever happens, and refusing the newest would keep exactly the ones least worth keeping.
-    ///
-    /// A session not yet acknowledged is offered again every heartbeat (`Captures::finished`'s own contract,
-    /// harmless to the leader since it keeps only the first answer), so its place here is replaced rather than
-    /// added to -- otherwise the queue this bounds would fill with repeated copies of one session still waiting
-    /// to go out, at the expense of every other session's report.
+    /// Leave capture reports for the upload thread (`Outbox::owe`).
     fn owe_captures(&self, reports: Vec<crate::heartbeat::CaptureReport>) {
-        if reports.is_empty() {
-            return;
-        }
         let mut outbox = self.outbox.lock();
-        merge_owed(&mut outbox, reports);
-        trim_outbox(&mut outbox);
+        for report in reports {
+            outbox.owe(report);
+        }
     }
 
-    /// Hand the leader what this worker has finished capturing, on a schedule of its own.
+    /// Hand the leader the capture reports this worker owes, on a schedule of its own.
     ///
     /// A capture is allowed an upload budget three orders of magnitude past a heartbeat interval, because it may
     /// legally carry that much. Spending it on the heartbeat's thread would make a healthy worker read as silent
@@ -1144,11 +1125,7 @@ impl Supervisor {
         // spawns and requests on the interval a slow upload alone would justify.
         let mut failures: u32 = 0;
         loop {
-            // The next batch alone, oldest first, rather than the whole outbox: what still waits behind it stays
-            // under the cap this worker holds it to for as long as this batch is in flight. Taking everything at
-            // once let a slow batch grow the outbox to twice its bound, since newly finished captures kept
-            // arriving behind a pass that could spend minutes on four uploads before it looked again.
-            let batch = next_upload_batch(&self.outbox);
+            let batch = self.outbox.lock().next();
             if batch.is_empty() {
                 failures = 0;
                 std::thread::sleep(IDLE_POLL);
@@ -1160,38 +1137,21 @@ impl Supervisor {
             // Cloned out once for the whole batch: an upload runs for minutes, and holding the lock across one
             // would be the heartbeat waiting behind a capture -- the stall the separate schedules rule out.
             let client = self.client.lock().clone();
-            let mut failed = std::thread::scope(|scope| {
+            let failed = std::thread::scope(|scope| {
                 let mut running = Vec::new();
-                let mut unstarted = Vec::new();
-                for report in &batch {
+                let mut failed = Vec::new();
+                for report in batch {
                     let client = client.clone();
+                    // Shared with the thread, so a spawn that fails still has the report to give back.
+                    let report = std::sync::Arc::new(report);
+                    let sent = report.clone();
                     // Fallible: at this host's thread limit a panicking spawn would take this schedule with it,
                     // and a worker whose only uploader has gone keeps every capture it ever finishes.
                     let started = std::thread::Builder::new()
                         .name("smeltr-capture-put".to_string())
-                        .spawn_scoped(scope, move || match client.report_capture(report) {
-                            Ok(()) => {
-                                // Acknowledged: the session is the leader's now. Only once it is finished, though
-                                // -- a progress report leaves the session open, and removing it here would stop a
-                                // cold capture's own poll loop, which reads `open()` to decide whether to keep
-                                // going.
-                                if report.finished.is_some() {
-                                    self.answered(&report.session);
-                                }
-                                None
-                            }
-                            Err(e) => {
-                                tracing::warn!(
-                                    name: "handback_failed", target: "captures",
-                                    subject = %report.session,
-                                    error = %e,
-                                    "could not hand a finished capture back, so it is offered again"
-                                );
-                                Some(report.clone())
-                            }
-                        });
+                        .spawn_scoped(scope, move || client.report_capture(&sent));
                     match started {
-                        Ok(handle) => running.push(handle),
+                        Ok(handle) => running.push((report, handle)),
                         Err(e) => {
                             tracing::warn!(
                                 name: "upload_not_started", target: "captures",
@@ -1199,35 +1159,50 @@ impl Supervisor {
                                 error = %e,
                                 "could not start an upload, so this capture is offered again"
                             );
-                            unstarted.push(report.clone());
+                            failed.push(report);
                         }
                     }
                 }
-                let mut failed: Vec<_> = running
-                    .into_iter()
-                    .filter_map(|handle| handle.join().ok().flatten())
-                    .collect();
-                failed.append(&mut unstarted);
+                for (report, handle) in running {
+                    match handle.join() {
+                        Ok(Ok(())) => self.answered_report(&report),
+                        Ok(Err(e)) => {
+                            tracing::warn!(
+                                name: "handback_failed", target: "captures",
+                                subject = %report.session,
+                                error = %e,
+                                "could not hand a capture report back, so it is offered again"
+                            );
+                            failed.push(report);
+                        }
+                        Err(_) => failed.push(report),
+                    }
+                }
                 failed
             });
             if failed.is_empty() {
                 failures = 0;
                 continue;
             }
-            // Merged with whatever finished while this batch was in flight, which is where it came from, rather
-            // than appended: a session this batch failed to deliver may have been offered again in the meantime
-            // with a fuller answer, and concatenating the two would queue the stale one behind it instead of
-            // replacing it. Capped again on the way back: a leader refusing every batch would otherwise add one
-            // each pass.
             {
                 let mut outbox = self.outbox.lock();
-                let arrived = std::mem::take(&mut *outbox);
-                merge_owed(&mut failed, arrived);
-                *outbox = failed;
-                trim_outbox(&mut outbox);
+                for report in failed {
+                    // The thread that shared it has ended, so this is the only holder left.
+                    outbox.unanswered(std::sync::Arc::unwrap_or_clone(report));
+                }
             }
             failures = failures.saturating_add(1);
             std::thread::sleep(backoff(failures));
+        }
+    }
+
+    /// The leader has `report`. A final report means it has this worker's answer for its session: the session is the
+    /// leader's now. A report of a session still filling leaves it open, since removing it would stop a cold capture's
+    /// own poll loop, which reads `open()` to decide whether to keep going.
+    fn answered_report(&self, report: &crate::heartbeat::CaptureReport) {
+        self.outbox.lock().answered(report);
+        if report.finished.is_some() {
+            self.answered(&report.session);
         }
     }
 
@@ -2816,66 +2791,6 @@ fn expires(pem: &[u8]) -> Option<i64> {
     }
 }
 
-/// Fold `incoming` into `base` by session: a session already present has its entry replaced with the incoming
-/// one, since `incoming` is always the fresher of the two -- newly finished captures over what the outbox already
-/// held, or what arrived while a failed upload was in flight over the copy that failed. A session `incoming`
-/// does not name is left exactly where `base` had it.
-///
-/// A final report already queued is never replaced by a progress report for the same session: a runtime
-/// releases its local session as soon as it writes a final report to its own pipe, not once the leader has it
-/// (`docs/status.md`), so a repeated invitation can re-admit that session and start it filling again while the
-/// original final report is still waiting to go out. Its own next progress report must not erase what the
-/// finished capture already caught.
-fn merge_owed(base: &mut Vec<crate::heartbeat::CaptureReport>, incoming: Vec<crate::heartbeat::CaptureReport>) {
-    for report in incoming {
-        match base.iter_mut().find(|held| held.session == report.session) {
-            Some(held) if held.finished.is_some() && report.finished.is_none() => {}
-            Some(held) => *held = report,
-            None => base.push(report),
-        }
-    }
-}
-
-/// Drop what is waiting until the outbox is within its bound. Every path that puts a report there ends here,
-/// because one that did not would be the path that grows without limit.
-///
-/// The oldest progress report goes first, however many finished reports sit behind it: a progress report is one
-/// growth tick away from being offered again, where a finished one -- once a live runtime has written it home
-/// and released its own copy -- is gone for good if this worker does not keep it. Only once no progress report
-/// is left does a finished one become the oldest thing here, and so the one dropped.
-fn trim_outbox(outbox: &mut Vec<crate::heartbeat::CaptureReport>) {
-    let Some(over) = outbox.len().checked_sub(CAPTURES_WAITING).filter(|n| *n > 0) else {
-        return;
-    };
-    for _ in 0..over {
-        let victim = outbox.iter().position(|r| r.finished.is_none()).unwrap_or(0);
-        outbox.remove(victim);
-    }
-    tracing::warn!(
-        name: "dropped", target: "captures",
-        dropped = over,
-        waiting = CAPTURES_WAITING,
-        "more captures are waiting for the leader than this worker will hold, so some are dropped"
-    );
-}
-
-/// The next batch to upload, oldest first, drained rather than copied out from under the lock. What stays behind
-/// is what a concurrent `owe_captures` sees and counts against the cap, so a slow batch never leaves the outbox
-/// holding more than the reports still queued behind it.
-fn next_upload_batch(outbox: &Mutex<Vec<crate::heartbeat::CaptureReport>>) -> Vec<crate::heartbeat::CaptureReport> {
-    let mut outbox = outbox.lock();
-    let take = CAPTURE_UPLOADS_AT_ONCE.min(outbox.len());
-    outbox.drain(..take).collect()
-}
-
-/// How many capture uploads may be in flight. Each is allowed a budget far past a heartbeat's, so one that spends
-/// it must not be what a session behind it waits on.
-const CAPTURE_UPLOADS_AT_ONCE: usize = 4;
-
-/// How many finished captures may wait for a leader that is not taking them. Each is bounded by the ceilings the
-/// leader set when it invited one, so this bounds the memory a worker spends holding them.
-const CAPTURES_WAITING: usize = 32;
-
 /// How long a runtime has to load, compile, open its connectors and say so. Kafka alone gives a client thirty
 /// seconds to set itself up, and a bundle may name several, so this is generous: what it bounds is a startup that
 /// will never finish, not one that is merely slow.
@@ -2936,6 +2851,7 @@ mod tests {
     use crate::metrics::Metrics;
 
     use super::*;
+    use crate::worker::outbox::CAPTURES_WAITING;
     use std::sync::atomic::AtomicUsize;
 
     /// `ureq` bounds no part of a request on its own, so an agent built without a budget waits on a leader that
@@ -3305,10 +3221,8 @@ mod tests {
         let report = |session: &str| crate::heartbeat::CaptureReport {
             session: session.to_string(),
             worker_id: "w1".to_string(),
-            batches: vec![],
             finished: Some(crate::heartbeat::CaptureEnd::Bytes),
-            sql: None,
-            avro: Vec::new(),
+            ..Default::default()
         };
 
         // What a runtime finished, arriving on its pipe.
@@ -3323,79 +3237,14 @@ mod tests {
         // And what the supervisor served cold itself.
         supervisor.owe_captures(vec![report("from-supervisor")]);
 
-        let waiting: Vec<String> = supervisor.outbox.lock().iter().map(|r| r.session.clone()).collect();
+        let waiting: Vec<String> = supervisor
+            .outbox
+            .lock()
+            .waiting
+            .iter()
+            .map(|o| o.session.clone())
+            .collect();
         assert_eq!(waiting, vec!["from-runtime", "from-supervisor"], "oldest first");
-    }
-
-    /// `merge_owed` is used both ways this file needs it: fresh reports replacing what the outbox already held,
-    /// and what arrived while a failed batch was in flight replacing the stale copy that failed. Either way, a
-    /// session the incoming side does not name is left exactly where the base side had it.
-    #[test]
-    fn merge_owed_replaces_a_named_session_and_leaves_the_rest_where_they_were() {
-        let report = |session: &str, finished: crate::heartbeat::CaptureEnd| crate::heartbeat::CaptureReport {
-            session: session.to_string(),
-            worker_id: "w1".to_string(),
-            batches: vec![],
-            finished: Some(finished),
-            sql: None,
-            avro: Vec::new(),
-        };
-        let mut base = vec![
-            report("s1", crate::heartbeat::CaptureEnd::Bytes),
-            report("s2", crate::heartbeat::CaptureEnd::Bytes),
-        ];
-
-        merge_owed(
-            &mut base,
-            vec![
-                report("s1", crate::heartbeat::CaptureEnd::Matches),
-                report("s3", crate::heartbeat::CaptureEnd::Bytes),
-            ],
-        );
-
-        let sessions: Vec<&str> = base.iter().map(|r| r.session.as_str()).collect();
-        assert_eq!(
-            sessions,
-            vec!["s1", "s2", "s3"],
-            "s1 should have kept its place, s2 stayed untouched, s3 was appended"
-        );
-        assert!(
-            matches!(base[0].finished, Some(crate::heartbeat::CaptureEnd::Matches)),
-            "the incoming report did not replace the one already held"
-        );
-    }
-
-    /// A session offered again before it is sent -- `Captures::finished`'s own contract, since a leader still
-    /// short of the report repeats the invitation -- replaces its place in the outbox rather than adding to it.
-    /// Otherwise the queue this bounds would fill with repeated copies of the one session slowest to be
-    /// acknowledged, at the expense of every other session's report.
-    #[test]
-    fn a_capture_offered_again_before_it_is_sent_replaces_its_place_in_the_outbox() {
-        let supervisor = supervisor_for(temp_dir("capture-outbox-dedup"));
-        let report = |session: &str, finished: crate::heartbeat::CaptureEnd| crate::heartbeat::CaptureReport {
-            session: session.to_string(),
-            worker_id: "w1".to_string(),
-            batches: vec![],
-            finished: Some(finished),
-            sql: None,
-            avro: Vec::new(),
-        };
-
-        supervisor.owe_captures(vec![report("s1", crate::heartbeat::CaptureEnd::Bytes)]);
-        supervisor.owe_captures(vec![report("s2", crate::heartbeat::CaptureEnd::Bytes)]);
-        supervisor.owe_captures(vec![report("s1", crate::heartbeat::CaptureEnd::Matches)]);
-
-        let outbox = supervisor.outbox.lock();
-        assert_eq!(
-            outbox.len(),
-            2,
-            "offering a session again before it was sent grew the outbox instead of replacing its entry"
-        );
-        let s1 = outbox.iter().find(|r| r.session == "s1").expect("s1 is still queued");
-        assert!(
-            matches!(s1.finished, Some(crate::heartbeat::CaptureEnd::Matches)),
-            "the newer offer did not replace the older one"
-        );
     }
 
     /// A session stays admitted until the leader has its report, not until this worker merely queues it for
@@ -3442,7 +3291,7 @@ mod tests {
         // the outbox, with nothing from the leader yet acknowledging it.
         supervisor.hand_back_captures();
         assert_eq!(
-            supervisor.outbox.lock().len(),
+            supervisor.outbox.lock().waiting.len(),
             1,
             "a finished session was not offered to the outbox"
         );
@@ -3491,16 +3340,14 @@ mod tests {
         let report = |session: &str, finished: Option<crate::heartbeat::CaptureEnd>| crate::heartbeat::CaptureReport {
             session: session.to_string(),
             worker_id: "w1".to_string(),
-            batches: Vec::new(),
             finished,
-            sql: None,
-            avro: Vec::new(),
+            ..Default::default()
         };
-        *supervisor.outbox.lock() = vec![
+        supervisor.owe_captures(vec![
             report("s1", None),
             report("s3", Some(crate::heartbeat::CaptureEnd::Deadline)),
             report("s2", None),
-        ];
+        ]);
         supervisor.follow_captures(vec![invited("s1"), invited("s2")]);
         {
             let mut held = supervisor.invitations.lock();
@@ -3528,7 +3375,13 @@ mod tests {
             assert!(held.changed, "a runtime would not be told the list moved");
             held.changed = false;
         }
-        let owed: Vec<String> = supervisor.outbox.lock().iter().map(|r| r.session.clone()).collect();
+        let owed: Vec<String> = supervisor
+            .outbox
+            .lock()
+            .waiting
+            .iter()
+            .map(|o| o.session.clone())
+            .collect();
         assert_eq!(
             owed,
             vec!["s3", "s2"],
@@ -3561,7 +3414,7 @@ mod tests {
             .map(|i| i.session.clone())
             .collect();
         assert_eq!(queued, vec!["s1"]);
-        let owed = supervisor.outbox.lock().clone();
+        let owed = supervisor.outbox.lock().waiting.clone();
         assert_eq!(
             owed.len(),
             1,
@@ -3572,11 +3425,11 @@ mod tests {
             matches!(&owed[0].finished, Some(crate::heartbeat::CaptureEnd::Failed(why)) if why.contains("cannot read"))
         );
 
-        supervisor.outbox.lock().clear();
+        supervisor.outbox.lock().waiting.clear();
         supervisor.answered("s2");
         supervisor.follow_captures(vec![unreadable()]);
         assert!(
-            supervisor.outbox.lock().is_empty(),
+            supervisor.outbox.lock().waiting.is_empty(),
             "answered again after the leader had it"
         );
     }
@@ -3844,15 +3697,20 @@ mod tests {
             supervisor.owe_captures(vec![crate::heartbeat::CaptureReport {
                 session: format!("s{i}"),
                 worker_id: "w1".to_string(),
-                batches: vec![],
                 finished: Some(crate::heartbeat::CaptureEnd::Bytes),
-                sql: None,
-                avro: Vec::new(),
+                ..Default::default()
             }]);
         }
         let outbox = supervisor.outbox.lock();
-        assert_eq!(outbox.len(), CAPTURES_WAITING, "the outbox grew past what it may hold");
-        assert_eq!(outbox[0].session, "s4", "it dropped the newest rather than the oldest");
+        assert_eq!(
+            outbox.waiting.len(),
+            CAPTURES_WAITING,
+            "the outbox grew past what it may hold"
+        );
+        assert_eq!(
+            outbox.waiting[0].session, "s4",
+            "it dropped the newest rather than the oldest"
+        );
     }
 
     /// A window the leader did not answer goes again under its own number, unchanged -- its samples, logs, streams
@@ -4973,11 +4831,7 @@ mod tests {
             captures.admit(&[crate::worker::capture::tests::at_destination("s1", "es", 10)]);
             let at = captures.at_destinations().remove(0);
             captures.offer_sent(&at, row());
-            let report = captures
-                .finished("w1")
-                .into_iter()
-                .chain(captures.progress("w1"))
-                .next();
+            let report = captures.reports("w1").into_iter().next();
             report.map_or(0, |r| r.batches.iter().map(|b| b.rows.len()).sum::<usize>())
         };
         assert_eq!(
@@ -5085,122 +4939,6 @@ mod tests {
             frames[1]
         );
         assert_eq!(fetches.load(Ordering::SeqCst), 2, "the regrant fetched no ledger");
-    }
-
-    /// A runtime that released its session the moment it wrote a final report can be re-admitted by a repeated
-    /// invitation and start filling again -- but its own progress report must not erase the final one still
-    /// queued for upload.
-    #[test]
-    fn merge_owed_never_lets_a_progress_report_replace_a_queued_final_one() {
-        let mut base = vec![crate::heartbeat::CaptureReport {
-            session: "s1".to_string(),
-            worker_id: "w1".to_string(),
-            batches: vec![crate::heartbeat::CaptureBatch {
-                columns: vec![crate::heartbeat::CaptureColumn {
-                    name: "_raw".to_string(),
-                    ty: "str".to_string(),
-                }],
-                rows: vec![crate::heartbeat::CapturedRow {
-                    values: vec![serde_json::Value::String("a".to_string())],
-                    failed: vec![],
-                    worker: None,
-                }],
-            }],
-            finished: Some(crate::heartbeat::CaptureEnd::Matches),
-            sql: None,
-            avro: Vec::new(),
-        }];
-
-        merge_owed(
-            &mut base,
-            vec![crate::heartbeat::CaptureReport {
-                session: "s1".to_string(),
-                worker_id: "w1".to_string(),
-                batches: vec![],
-                finished: None,
-                sql: None,
-                avro: Vec::new(),
-            }],
-        );
-
-        assert_eq!(base.len(), 1);
-        assert_eq!(base[0].batches.len(), 1, "the queued final report's rows survived");
-        assert!(
-            matches!(base[0].finished, Some(crate::heartbeat::CaptureEnd::Matches)),
-            "a progress report replaced a final one still waiting to go out"
-        );
-    }
-
-    /// A finished report is unrecoverable if this worker drops it -- a live runtime already released its own
-    /// copy the moment it wrote it home. A progress report is only ever a growth tick away from being offered
-    /// again, so it goes first however much older a finished report sitting behind it is.
-    #[test]
-    fn trim_outbox_drops_progress_reports_before_finished_ones() {
-        fn report(session: &str, finished: Option<crate::heartbeat::CaptureEnd>) -> crate::heartbeat::CaptureReport {
-            crate::heartbeat::CaptureReport {
-                session: session.to_string(),
-                worker_id: "w1".to_string(),
-                batches: vec![],
-                finished,
-                sql: None,
-                avro: Vec::new(),
-            }
-        }
-
-        let mut outbox = vec![
-            report("f1", Some(crate::heartbeat::CaptureEnd::Bytes)),
-            report("f2", Some(crate::heartbeat::CaptureEnd::Bytes)),
-        ];
-        for i in 0..(CAPTURES_WAITING - 1) {
-            outbox.push(report(&format!("p{i}"), None));
-        }
-        assert_eq!(outbox.len(), CAPTURES_WAITING + 1, "one past the bound");
-
-        trim_outbox(&mut outbox);
-
-        let sessions: Vec<&str> = outbox.iter().map(|r| r.session.as_str()).collect();
-        assert_eq!(outbox.len(), CAPTURES_WAITING);
-        assert!(
-            sessions.contains(&"f1") && sessions.contains(&"f2"),
-            "the oldest entries were finished reports and should have survived: {sessions:?}"
-        );
-        assert!(
-            !sessions.contains(&"p0"),
-            "the oldest progress report should have been dropped instead: {sessions:?}"
-        );
-    }
-
-    /// A slow upload must not empty the outbox behind it: what stays is what `owe_captures` still counts against
-    /// the cap. Taking the whole outbox for one upload pass let it grow to twice its bound while a batch of four
-    /// spent minutes on the reports already drained out from under it.
-    #[test]
-    fn an_upload_batch_never_takes_more_than_it_is_uploading_at_once() {
-        let outbox = Mutex::new(
-            (0..CAPTURES_WAITING)
-                .map(|i| crate::heartbeat::CaptureReport {
-                    session: format!("s{i}"),
-                    worker_id: "w1".to_string(),
-                    batches: vec![],
-                    finished: Some(crate::heartbeat::CaptureEnd::Bytes),
-                    sql: None,
-                    avro: Vec::new(),
-                })
-                .collect(),
-        );
-
-        let batch = next_upload_batch(&outbox);
-        assert_eq!(
-            batch.len(),
-            CAPTURE_UPLOADS_AT_ONCE,
-            "a batch took more than this worker uploads at once"
-        );
-        assert_eq!(batch[0].session, "s0", "the oldest was not what a batch took first");
-        assert_eq!(
-            outbox.lock().len(),
-            CAPTURES_WAITING - CAPTURE_UPLOADS_AT_ONCE,
-            "what a batch left behind is what the cap must still count -- taking the whole outbox at once left \
-             nothing for a concurrent arrival to be capped against"
-        );
     }
 
     fn supervisor_for(state_dir: PathBuf) -> Supervisor {
