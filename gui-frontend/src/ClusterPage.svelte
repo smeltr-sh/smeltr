@@ -34,6 +34,7 @@
   import { reported, unreported } from './errors.svelte';
   import InlineError from './InlineError.svelte';
   import { store, storedJson } from './stored';
+  import { poll, type Poll } from './poll';
   import Locked from './Locked.svelte';
   import SectionShell from './SectionShell.svelte';
   import { ask } from './Confirm.svelte';
@@ -142,26 +143,12 @@
   let exceptionsMinutes = $state(lastChartRange().minutes);
   type ExceptionsRead = { at: number; total: SeriesAnswerDto; split: SeriesAnswerDto };
   let exceptions = $state<ExceptionsRead | null>(null);
-  /** The request the newest exceptions fetch made, so an older answer does not land over it. */
-  let exceptionsAsked: string | null = null;
 
-  function fetchExceptions() {
-    const ask = seriesQuery(
-      { ...DEFAULT_VIEW, filter: selectionFilter(), windowMinutes: exceptionsMinutes },
-      EXCEPTIONS_METRIC,
-      0,
-    );
-    exceptionsAsked = ask;
-    const by = (labels: string) => {
-      const q = new URLSearchParams(ask);
-      q.set('by', labels);
-      return q.toString();
-    };
-    Promise.all([getSeries(ask), getSeries(by('group,pipeline,function,kind'))])
-      .then(([total, split]) => {
-        if (exceptionsAsked === ask) exceptions = { at: Date.now(), total, split };
-      })
-      .catch(() => {});
+  async function readExceptions(ask: string): Promise<ExceptionsRead> {
+    const by = new URLSearchParams(ask);
+    by.set('by', 'group,pipeline,function,kind');
+    const [total, split] = await Promise.all([getSeries(ask), getSeries(by.toString())]);
+    return { at: Date.now(), total, split };
   }
 
   /** The exceptions' line, per second, up to the last complete point. */
@@ -224,14 +211,6 @@
   /** The table row the chart is narrowed to, or `null` for everything the selection holds. */
   let picked: { group: string; subjectId: string } | null = $state(null);
 
-  function fetchFlow() {
-    getFlow()
-      .then((f) => (flow = f))
-      .catch(() => {
-        // Keep showing the last normals rather than blanking a working panel over one bad poll.
-      });
-  }
-
   /** The labels a kind's table rows are told apart by: a route's also name its source and pipeline. */
   const ROW_LABELS: Record<FlowKind, string> = {
     source: 'group,source',
@@ -253,11 +232,7 @@
     of: FlowKind;
   };
   let reads = $state<FlowReads | null>(null);
-  /** The request the newest fetch made: an answer to an older one is for a view no longer shown. */
-  let asked: typeof flowAsk | null = null;
-
-  function fetchReads(ask: typeof flowAsk) {
-    asked = ask;
+  async function readFlow(ask: typeof flowAsk): Promise<FlowReads> {
     const read = (metric: string, by: string) =>
       getSeries(
         seriesQuery(
@@ -266,20 +241,42 @@
           0,
         ),
       );
-    Promise.all([
+    const [fleet, kind] = await Promise.all([
       Promise.all(FLOW_METRICS.fleet.map((m, i) => read(m, i === 0 ? ROW_LABELS.source : ''))),
       Promise.all(FLOW_METRICS[ask.kind].map((m) => read(m, ROW_LABELS[ask.kind]))),
-    ])
-      .then(([fleet, kind]) => {
-        if (asked === ask) reads = { at: Date.now(), fleet, kind, of: ask.kind };
-      })
-      .catch(() => {});
+    ]);
+    return { at: Date.now(), fleet, kind, of: ask.kind };
   }
 
-  // A new range, selection or kind reads at once, paused or not.
-  $effect(() => fetchReads(flowAsk));
-  // Likewise the exceptions panel's own range and the selection.
-  $effect(fetchExceptions);
+  // Each poll below is started again by what it reads: a new range, selection or kind reads at
+  // once, paused or not. A series gains a point every `pointMillis`, which its last answer gives, so
+  // it is read at that rate.
+  let flowPoll: Poll | undefined;
+  $effect(() => {
+    const ask = flowAsk;
+    const live = autoRefresh;
+    flowPoll = poll(
+      () => readFlow(ask),
+      (r) => (reads = r),
+      { every: () => (live ? (reads?.fleet[0].pointMillis ?? POLL_MS) : null) },
+    );
+    return flowPoll.stop;
+  });
+  let exceptionsPoll: Poll | undefined;
+  $effect(() => {
+    const ask = seriesQuery(
+      { ...DEFAULT_VIEW, filter: selectionFilter(), windowMinutes: exceptionsMinutes },
+      EXCEPTIONS_METRIC,
+      0,
+    );
+    const live = autoRefresh;
+    exceptionsPoll = poll(
+      () => readExceptions(ask),
+      (e) => (exceptions = e),
+      { every: () => (live ? (exceptions?.total.pointMillis ?? POLL_MS) : null) },
+    );
+    return exceptionsPoll.stop;
+  });
 
   function pick(row: { group: string; subjectId: string } | null) {
     picked = row;
@@ -462,50 +459,54 @@
     return formatAgo(Math.max(0, now - w.sinceMillis)).replace(' ago', '');
   }
 
-  function refresh() {
+  let fleetPoll: Poll | undefined;
+  let warningsPoll: Poll | undefined;
+  let normalsPoll: Poll | undefined;
+  $effect(() => {
+    const every = autoRefresh ? () => POLL_MS : () => null;
     const read = <T,>(p: Promise<T>) => p.catch(() => null);
-    Promise.all([getHealth(), read(listWorkers()), read(liveGroups())])
-      .then(([health, workers, workerGroups]) => {
+    fleetPoll = poll(
+      () => Promise.all([getHealth(), read(listWorkers()), read(liveGroups())]),
+      ([health, workers, workerGroups]) => {
         status = { health, workers, workerGroups };
         now = Date.now();
-      })
-      .catch(reported)
-      .finally(() => {
         loading = false;
-      });
-    listWarnings()
-      .then((w) => {
+      },
+      {
+        every,
+        failed: (e) => {
+          reported(e);
+          loading = false;
+        },
+      },
+    );
+    warningsPoll = poll(
+      listWarnings,
+      (w) => {
         // Failed first: the ribbon names only the first few, and a broken thing must never sit
         // behind an advisory one just because the catalog derived it later.
         warnings = w.toSorted(
           (a, b) => Number(b.severity === 'failed') - Number(a.severity === 'failed'),
         );
         now = Date.now();
-      })
-      .catch(() => {
-        // A warning read depends on the durable store, while cluster status can still
-        // answer from memory. Do not turn this failure into a failed cluster poll or
-        // leave conditions on screen that the latest response did not confirm.
-        warnings = [];
-      });
-  }
-
-  $effect(() => {
-    if (!autoRefresh) return;
-    refresh();
-    const id = setInterval(refresh, POLL_MS);
-    return () => clearInterval(id);
-  });
-
-  $effect(() => {
-    if (!autoRefresh) return;
-    fetchFlow();
-    const id = setInterval(() => {
-      fetchFlow();
-      fetchReads(flowAsk);
-      fetchExceptions();
-    }, POLL_MS);
-    return () => clearInterval(id);
+      },
+      {
+        every,
+        failed: () => {
+          // A warning read depends on the durable store, while cluster status can still
+          // answer from memory. Do not turn this failure into a failed cluster poll or
+          // leave conditions on screen that the latest response did not confirm.
+          warnings = [];
+        },
+      },
+    );
+    // A failed read keeps the last normals rather than blanking a working panel over one bad poll.
+    normalsPoll = poll(getFlow, (f) => (flow = f), { every });
+    return () => {
+      fleetPoll?.stop();
+      warningsPoll?.stop();
+      normalsPoll?.stop();
+    };
   });
 
   function formatAgo(ms: number): string {
@@ -760,7 +761,8 @@
     try {
       const res = await restartWorker(workerId);
       if (!res.ok) restartError = errorText(res.errors) || 'could not restart the worker';
-      refresh();
+      fleetPoll?.now();
+      warningsPoll?.now();
     } catch (e) {
       restartError = unreported(e);
     } finally {
@@ -769,10 +771,7 @@
   }
 
   function refreshNow() {
-    refresh();
-    fetchFlow();
-    fetchReads(flowAsk);
-    fetchExceptions();
+    for (const p of [fleetPoll, warningsPoll, normalsPoll, flowPoll, exceptionsPoll]) p?.now();
   }
 
   function chooseWindow(minutes: number) {

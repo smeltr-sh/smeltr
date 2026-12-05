@@ -105,6 +105,7 @@
   import type { State } from './stateGlyphs';
   import { canEdit, mayCapture } from './access';
   import { newRouteHash } from './nav';
+  import { poll } from './poll';
 
   /** The selected node and which tab of its panel shows. Read from the route (`App.svelte`)
    * rather than held here, so selecting one is a link and the back button undoes it. */
@@ -236,32 +237,29 @@
     );
   }
 
-  /** Bumped by every poll, so a slow one cannot land over a newer one's readings. */
-  let pollSeq = 0;
-  async function poll() {
+  async function readMeasurements() {
     const round = layoutRound;
-    const seq = ++pollSeq;
-    try {
-      // A stream is reported as workers beat, so the gaps refresh with the readings.
-      const [m, streams] = await Promise.all([
-        getMapMeasurements(),
-        streamsIn(SHARED_SCOPE).catch(() => null),
-      ]);
-      if (!m.ok || round !== layoutRound || seq !== pollSeq) return;
-      measurements = m;
-      if (streams) unmatched = streams;
-      readAt = Date.now();
-      if (m.commit && mapResult?.commit && m.commit !== mapResult.commit) topologyChanged = true;
-      // A warning that comes or goes on a shared object no line touches adds or drops a card.
-      const now = mapResult?.ok ? usedNodes(mapResult.nodes, allEdges, drawn) : nodes;
-      if (now.length !== nodes.length || now.some((n, i) => n !== nodes[i])) topologyChanged = true;
-      // A problem that comes or goes moves its object into or out of a stack.
-      const listed = listedKeys();
-      if (listed.size !== layoutListed.size || [...listed].some((k) => !layoutListed.has(k)))
-        topologyChanged = true;
-    } catch {
-      // The last readings stay on screen, and their age says how old they are.
-    }
+    // A stream is reported as workers beat, so the gaps refresh with the readings.
+    const [m, streams] = await Promise.all([
+      getMapMeasurements(),
+      streamsIn(SHARED_SCOPE).catch(() => null),
+    ]);
+    return { round, m, streams };
+  }
+
+  function adoptMeasurements({ round, m, streams }: Awaited<ReturnType<typeof readMeasurements>>) {
+    if (!m.ok || round !== layoutRound) return;
+    measurements = m;
+    if (streams) unmatched = streams;
+    readAt = Date.now();
+    if (m.commit && mapResult?.commit && m.commit !== mapResult.commit) topologyChanged = true;
+    // A warning that comes or goes on a shared object no line touches adds or drops a card.
+    const now = mapResult?.ok ? usedNodes(mapResult.nodes, allEdges, drawn) : nodes;
+    if (now.length !== nodes.length || now.some((n, i) => n !== nodes[i])) topologyChanged = true;
+    // A problem that comes or goes moves its object into or out of a stack.
+    const listed = listedKeys();
+    if (listed.size !== layoutListed.size || [...listed].some((k) => !layoutListed.has(k)))
+      topologyChanged = true;
   }
 
   /** Redraws at the commit the branch is at now, keeping the selection, search and fold. */
@@ -272,13 +270,13 @@
     updating = false;
   }
 
+  // A failed read keeps the last readings on screen, with their age shown.
+  $effect(
+    () => poll(readMeasurements, adoptMeasurements, { every: () => pollMs, wait: true }).stop,
+  );
   $effect(() => {
-    const id = setInterval(poll, pollMs);
     const tick = setInterval(() => (now = Date.now()), 1000);
-    return () => {
-      clearInterval(id);
-      clearInterval(tick);
-    };
+    return () => clearInterval(tick);
   });
 
   /** Where a node's own editor is -- `kind` and its author id are all it takes, so this also

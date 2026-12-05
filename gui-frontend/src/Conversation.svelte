@@ -42,6 +42,7 @@
     type Effort,
   } from './api';
   import { session } from './session';
+  import { poll } from './poll';
 
   let {
     open,
@@ -105,15 +106,19 @@
       });
   });
 
+  const running = $derived(!!shown?.running);
   $effect(() => {
-    if (!open || !shown?.running) return;
+    if (!open || !running) return;
     const id = open;
-    const timer = setInterval(() => {
-      void read(id).then(() => {
+    return poll(
+      () => getConversation(id),
+      (got) => {
+        if (refused(got)) return;
+        shown = got.conversation;
         if (!shown?.running) onchanged?.();
-      });
-    }, POLL_MS);
-    return () => clearInterval(timer);
+      },
+      { every: () => POLL_MS, failed: reported, wait: true },
+    ).stop;
   });
 
   async function send(e: SubmitEvent) {
