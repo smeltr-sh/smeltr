@@ -229,6 +229,9 @@ lettre = { version = "0.11.24", default-features = false, features = ["smtp-tran
 apache-avro = { version = "0.22", default-features = false, features = ["snappy", "zstandard"] }
 # The tests' own reader of Parquet's variant encoding, by other hands than `io::parquet_variant`'s writer.
 parquet-variant = "60"
+# The fuzzers read the Iceberg tables smeltr writes back through Apache Iceberg's Rust implementation, a reader smeltr
+# did not write.
+iceberg = "0.11"
 # The tests compress and inflate with zlib-rs, an implementation independent of `io::gzip`. Already in the graph
 # under zip.
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }

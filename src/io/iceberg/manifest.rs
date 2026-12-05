@@ -91,7 +91,7 @@ pub struct DataFileEntry {
     stats: Stats,
     /// The row id of the file's first row; `None` for a file this snapshot adds, which inherits it from its
     /// manifest's. A file read from a manifest has it made explicit.
-    pub(crate) first_row_id: Option<i64>,
+    pub first_row_id: Option<i64>,
     /// The data file's fields this writer does not make and another writer set, by name, their union's branch taken:
     /// a merge writes them back unchanged. Each is one of [`CARRIED`].
     carried: Vec<(String, Value)>,
@@ -1210,6 +1210,115 @@ mod tests {
             2048,
             stats,
         )
+    }
+
+    /// `iceberg` still reads no value of a partition field whose name is no Avro name, which Java and smeltr write
+    /// under a name Avro holds; the release that reads it fails this, and `iceberg_read_back`'s `Gap::AvroName` goes.
+    #[test]
+    fn iceberg_cannot_yet_read_a_partition_field_avro_cannot_name() {
+        let mut spec = spec();
+        spec.fields[1].name = "host.name".into();
+        let manifest = write_manifest(2, &table_schema(), &spec, &types(), &[added_entry()]).unwrap();
+        let theirs = iceberg::spec::Manifest::parse_avro(&manifest).unwrap();
+        let partition = theirs.entries()[0].data_file().partition().clone();
+        assert!(partition.fields()[0].is_some(), "iceberg reads ts_day");
+        assert!(
+            partition.fields().get(1).is_none_or(|v| v.is_none()),
+            "iceberg reads host.name: remove Gap::AvroName"
+        );
+        let summary = summarize(
+            "m".into(),
+            manifest.len() as u64,
+            &table_schema(),
+            &spec,
+            9,
+            &[added_entry()],
+        );
+        let ours = &read_manifest(
+            &manifest,
+            &read_manifest_list(&write_manifest_list(2, 9, None, 1, &[summary]).unwrap()).unwrap()[0],
+        )
+        .unwrap()[0];
+        assert_eq!(ours.partition[1], Some(Literal::String("web-1".into())));
+    }
+
+    /// `iceberg` still refuses to read a manifest whose spec holds two of year, month, day and hour of one column,
+    /// which Java's REST catalog takes; the release that reads it fails this, and `iceberg_read_back`'s
+    /// `Gap::TwoTimes` goes.
+    #[test]
+    fn iceberg_cannot_yet_read_a_manifest_of_two_times_of_one_column() {
+        let spec = two_times();
+        let entries = [two_times_entry()];
+        let manifest = write_manifest(2, &table_schema(), &spec, &[Primitive::Date, Primitive::Int], &entries).unwrap();
+        let refused = iceberg::spec::Manifest::parse_avro(&manifest).err();
+        assert!(
+            refused.is_some_and(|e| e.to_string().contains("redundant partition")),
+            "iceberg reads a manifest of day and hour of one column: remove Gap::TwoTimes"
+        );
+        let summary = summarize("m".into(), manifest.len() as u64, &table_schema(), &spec, 9, &entries);
+        let ours = &read_manifest(
+            &manifest,
+            &read_manifest_list(&write_manifest_list(2, 9, None, 1, &[summary]).unwrap()).unwrap()[0],
+        )
+        .unwrap()[0];
+        assert_eq!(ours.partition, entries[0].partition);
+    }
+
+    /// A spec of the day and the hour of `ts`.
+    fn two_times() -> PartitionSpec {
+        serde_json::from_value(json!({"spec-id": 0, "fields": [
+            {"name": "ts_day", "transform": "day", "source-id": 1, "field-id": 1000},
+            {"name": "ts_hour", "transform": "hour", "source-id": 1, "field-id": 1001}
+        ]}))
+        .unwrap()
+    }
+
+    /// `added_entry()`, partitioned by `two_times()`.
+    fn two_times_entry() -> DataFileEntry {
+        let mut entry = added_entry();
+        entry.partition = vec![Some(Literal::Date(19000)), Some(Literal::Int(456_000))];
+        entry
+    }
+
+    /// Where smeltr's own reader stands in for `iceberg`, a file the snapshot lists twice is still refused.
+    #[test]
+    fn the_read_back_refuses_a_file_live_twice() {
+        let spec = two_times();
+        let read = |entries: &[DataFileEntry]| {
+            let manifest =
+                write_manifest(2, &table_schema(), &spec, &[Primitive::Date, Primitive::Int], entries).unwrap();
+            let summary = summarize(
+                "s3://b/t/metadata/m.avro".into(),
+                manifest.len() as u64,
+                &table_schema(),
+                &spec,
+                9,
+                entries,
+            );
+            let list = write_manifest_list(2, 9, None, 1, &[summary]).unwrap();
+            let metadata = json!({
+                "format-version": 2, "table-uuid": "6f1c3c2e-8d4a-4b7e-9f1d-2a5b8c7e4d10", "location": "s3://b/t",
+                "last-sequence-number": 1, "last-updated-ms": 0, "last-column-id": 7,
+                "current-schema-id": 0, "schemas": [table_schema()],
+                "default-spec-id": 0, "partition-specs": [spec], "last-partition-id": 1001,
+                "default-sort-order-id": 0, "sort-orders": [{"order-id": 0, "fields": []}],
+                "current-snapshot-id": 9, "snapshots": [{
+                    "snapshot-id": 9, "sequence-number": 1, "timestamp-ms": 0, "schema-id": 0,
+                    "manifest-list": "s3://b/t/metadata/list.avro", "summary": {"operation": "append"}
+                }],
+            });
+            crate::iceberg_read_back::read(
+                &metadata,
+                [
+                    ("s3://b/t/metadata/m.avro".into(), manifest),
+                    ("s3://b/t/metadata/list.avro".into(), list),
+                ],
+            )
+        };
+        let once = read(&[two_times_entry()]).unwrap();
+        assert_eq!(once.gaps, [crate::iceberg_read_back::Gap::TwoTimes]);
+        assert_eq!(once.files.len(), 1);
+        assert!(read(&[two_times_entry(), two_times_entry()]).is_err());
     }
 
     fn existing_entry() -> DataFileEntry {
