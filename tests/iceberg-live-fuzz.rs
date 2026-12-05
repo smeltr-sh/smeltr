@@ -16,6 +16,7 @@
 
 use crate::harness;
 use crate::harness::fuzz::{self, Coverage, Rng};
+use crate::harness::iceberg_read_back;
 use crate::live;
 use smeltr::io::settings::GzipLevel;
 
@@ -25,11 +26,10 @@ use std::time::Duration;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float64Type, Int64Type, TimestampMicrosecondType};
 use arrow_array::{Array, StructArray};
+use iceberg::spec::PrimitiveLiteral;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde_json::{Map, Value, json};
-use smeltr::io::iceberg::manifest::{Status, read_manifest, read_manifest_list};
-use smeltr::io::iceberg::metadata::{Literal, NestedField, TableMetadata, Type};
-use smeltr::io::iceberg::transform::{apply, partition_name, partition_term};
+use smeltr::io::iceberg::transform::{partition_name, partition_term};
 use smeltr::io::parquet::Columns;
 use smeltr::io::secrets::HeldSecrets;
 use smeltr::io::settings::{
@@ -100,15 +100,14 @@ enum Val {
 }
 
 impl Val {
-    /// The value as a partition source holds it: a time is `timestamptz`.
-    fn literal(&self) -> Option<Literal> {
+    /// The value as a partition source holds it, in `iceberg`'s representation: a time is held as microseconds.
+    fn literal(&self) -> Option<PrimitiveLiteral> {
         Some(match self {
             Val::Null => return None,
-            Val::Bool(b) => Literal::Boolean(*b),
-            Val::Long(v) => Literal::Long(*v),
-            Val::Double(bits) => Literal::Double(f64::from_bits(*bits)),
-            Val::Micros(us) => Literal::Micros(*us),
-            Val::Str(s) => Literal::String(s.clone()),
+            Val::Bool(b) => PrimitiveLiteral::Boolean(*b),
+            Val::Long(v) | Val::Micros(v) => PrimitiveLiteral::Long(*v),
+            Val::Double(bits) => PrimitiveLiteral::Double(f64::from_bits(*bits).into()),
+            Val::Str(s) => PrimitiveLiteral::String(s.clone()),
         })
     }
 
@@ -649,29 +648,6 @@ fn drive(d: &mut dyn Destination, plan: &smeltr::plan::compile::Plan, tags: bool
     .unwrap_or_else(|late| panic!("{late}: batches {waiting:?} have not"));
 }
 
-/// The field at `path` among `fields`.
-fn field_at<'a>(fields: &'a [NestedField], path: &[&str]) -> Option<&'a NestedField> {
-    let field = fields.iter().find(|f| f.name == path[0])?;
-    match (&field.field_type, path.len()) {
-        (_, 1) => Some(field),
-        (Type::Struct(s), _) => field_at(&s.fields, &path[1..]),
-        _ => None,
-    }
-}
-
-/// The dotted path of the field `id` among `fields`.
-fn path_of(fields: &[NestedField], id: i32) -> Option<String> {
-    fields.iter().find_map(|f| {
-        if f.id == id {
-            return Some(f.name.clone());
-        }
-        match &f.field_type {
-            Type::Struct(s) => path_of(&s.fields, id).map(|p| format!("{}.{p}", f.name)),
-            _ => None,
-        }
-    })
-}
-
 /// The value at `path` of `row` in a Parquet file's batch. A column the file has not is null.
 fn read_cell(columns: &StructArray, path: &str, kind: &str, row: usize) -> Val {
     let mut array: &dyn Array = columns;
@@ -716,17 +692,23 @@ fn verify(
     .body_mut()
     .read_json()
     .unwrap();
-    let table: TableMetadata = serde_json::from_value(answer["metadata"].clone()).expect("the table's metadata");
-    let schema = table.schema().expect("a current schema");
+    let location = answer["metadata"]["location"].as_str().expect("the table's location");
+    let location = location.trim_end_matches('/').to_string();
+    let prefix = format!("s3://{BUCKET}/");
+    let key_of = |uri: &str| {
+        uri.strip_prefix(&prefix)
+            .unwrap_or_else(|| panic!("{uri} is outside the bucket"))
+            .to_string()
+    };
+    let objects =
+        (keys(s3, &format!("{}/", key_of(&location))).into_iter()).map(|key| (format!("{prefix}{key}"), get(s3, &key)));
+    let read = iceberg_read_back::read(&answer["metadata"], objects).expect("the table read back");
+    let schema = read.metadata.current_schema();
     let leaves = leaves(&case.columns);
     for (leaf, _) in &leaves {
-        let path: Vec<&str> = leaf.split('.').collect();
-        assert!(
-            field_at(&schema.fields, &path).is_some(),
-            "the schema has no column {leaf}"
-        );
+        assert!(schema.field_by_name(leaf).is_some(), "the schema has no column {leaf}");
     }
-    let spec = table.spec().expect("a partition spec");
+    let spec = read.metadata.default_partition_spec();
     let drawn: Vec<(String, String)> = if case.earlier.is_some() {
         Vec::new()
     } else {
@@ -737,84 +719,77 @@ fn verify(
             })
             .collect()
     };
-    let held: Vec<(String, String)> = (spec.fields.iter())
+    let held: Vec<(String, String)> = (spec.fields().iter())
         .map(|f| (f.name.clone(), f.transform.to_string()))
         .collect();
     assert_eq!(held, drawn, "the table's partitioning");
 
-    let snapshot = table.current_snapshot().expect("a current snapshot");
-    let total = snapshot.summary.get("total-records").cloned().unwrap_or_default();
+    let snapshot = read.metadata.current_snapshot().expect("a current snapshot");
+    let total = snapshot
+        .summary()
+        .additional_properties
+        .get("total-records")
+        .cloned()
+        .unwrap_or_default();
     assert_eq!(total, sent.len().to_string(), "the snapshot's total-records");
-    let location = table.location.trim_end_matches('/');
-    let prefix = format!("s3://{BUCKET}/");
-    let key_of = |uri: &str| {
-        uri.strip_prefix(&prefix)
-            .unwrap_or_else(|| panic!("{uri} is outside the bucket"))
-            .to_string()
-    };
     let mut found: BTreeMap<i64, usize> = BTreeMap::new();
     let mut live = BTreeSet::new();
     let mut partitions = BTreeSet::new();
-    for m in read_manifest_list(&get(s3, &key_of(&snapshot.manifest_list))).unwrap() {
-        for entry in read_manifest(&get(s3, &key_of(&m.manifest_path)), &m).unwrap() {
-            if entry.status == Status::Deleted {
-                continue;
-            }
-            let path = &entry.file_path;
-            assert!(
-                path.starts_with(&format!("{location}/data/")),
-                "{path} is outside the table's data"
-            );
-            assert!(live.insert(key_of(path)), "{path} is live twice");
-            seen.shortened |= path.contains("/partition-");
-            let mut count = 0;
-            let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(get(s3, &key_of(path))))
-                .expect("a Parquet file")
-                .build()
-                .unwrap();
-            for batch in reader {
-                let columns = StructArray::from(batch.expect("a readable row group"));
-                for row in 0..columns.len() {
-                    count += 1;
-                    let Val::Long(id) = read_cell(&columns, "id", "i64", row) else {
-                        panic!("{path} has a row with no id");
-                    };
-                    *found.entry(id).or_default() += 1;
-                    let want = sent
-                        .get(&id)
-                        .unwrap_or_else(|| panic!("{path} holds row {id}, never sent"));
-                    for (leaf, kind) in &leaves {
-                        let got = read_cell(&columns, leaf, kind, row);
-                        let expected = want.get(leaf).cloned().unwrap_or(Val::Null);
-                        assert_eq!(got, expected, "row {id}'s {leaf} in {path}");
-                    }
-                    for (i, field) in spec.fields.iter().enumerate() {
-                        let source = path_of(&schema.fields, field.source_id).expect("a partition source");
-                        let value = want.get(&source).cloned().unwrap_or(Val::Null);
-                        let expected = value.literal().and_then(|l| apply(&field.transform, &l));
-                        seen.null_partition |= expected.is_none();
-                        let got = entry.partition.get(i).cloned().flatten();
-                        assert_eq!(
-                            format!("{got:?}"),
-                            format!("{expected:?}"),
-                            "row {id} is in {path}, whose {} is not its own",
-                            field.name
-                        );
-                    }
+    for entry in &read.files {
+        let path = &entry.path;
+        assert!(
+            path.starts_with(&format!("{location}/data/")),
+            "{path} is outside the table's data"
+        );
+        assert!(live.insert(key_of(path)), "{path} is live twice");
+        seen.shortened |= path.contains("/partition-");
+        let mut count = 0;
+        let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(get(s3, &key_of(path))))
+            .expect("a Parquet file")
+            .build()
+            .unwrap();
+        for batch in reader {
+            let columns = StructArray::from(batch.expect("a readable row group"));
+            for row in 0..columns.len() {
+                count += 1;
+                let Val::Long(id) = read_cell(&columns, "id", "i64", row) else {
+                    panic!("{path} has a row with no id");
+                };
+                *found.entry(id).or_default() += 1;
+                let want = sent
+                    .get(&id)
+                    .unwrap_or_else(|| panic!("{path} holds row {id}, never sent"));
+                for (leaf, kind) in &leaves {
+                    let got = read_cell(&columns, leaf, kind, row);
+                    let expected = want.get(leaf).cloned().unwrap_or(Val::Null);
+                    assert_eq!(got, expected, "row {id}'s {leaf} in {path}");
+                }
+                for (i, field) in spec.fields().iter().enumerate() {
+                    let source = schema.name_by_field_id(field.source_id).expect("a partition source");
+                    let value = want.get(source).cloned().unwrap_or(Val::Null);
+                    let (expected, _) = iceberg_read_back::partition_value(&read.metadata, i, value.literal()).unwrap();
+                    seen.null_partition |= expected.is_none();
+                    let got = entry.partition.get(i).cloned().flatten();
+                    // A float's literal is ordered, so NaN equals itself.
+                    assert_eq!(
+                        got, expected,
+                        "row {id} is in {path}, whose {} is not its own",
+                        field.name
+                    );
                 }
             }
-            assert_eq!(entry.record_count, count, "{path}'s record_count");
-            // Two files of one partition from one commit: the first rolled at its size.
-            if !partitions.insert(format!("{:?} {:?}", entry.snapshot_id, entry.partition)) {
-                seen.rolled = true;
-            }
+        }
+        assert_eq!(entry.record_count, count, "{path}'s record_count");
+        // Two files of one partition from one commit: the first rolled at its size.
+        if !partitions.insert(format!("{:?} {:?}", entry.snapshot_id, entry.partition)) {
+            seen.rolled = true;
         }
     }
     let twice: Vec<_> = found.iter().filter(|(_, n)| **n > 1).collect();
     assert!(twice.is_empty(), "rows in more than one file: {twice:?}");
     let missing: Vec<_> = sent.keys().filter(|id| !found.contains_key(id)).collect();
     assert!(missing.is_empty(), "rows sent and in no live file: {missing:?}");
-    let data = keys(s3, &format!("{}/data/", key_of(location)));
+    let data = keys(s3, &format!("{}/data/", key_of(&location)));
     assert_eq!(data, live, "the bucket's data files and the table's live files differ");
     seen
 }
