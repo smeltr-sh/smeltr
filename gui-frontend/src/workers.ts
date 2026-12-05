@@ -17,19 +17,18 @@ import type {
 
 export type WorkerStatus = 'revoked' | 'online' | 'silent' | 'neverHeartbeated' | 'stopped';
 
-/** Revoked beats everything; then the freshest of the worker's own
- * threads decides, against the leader's own `silentAfterMs` so this page
+/** Revoked beats everything; then the freshest of `ownThreads`, the worker's own
+ * threads, decides, against the leader's own `silentAfterMs` so this page
  * and `workerSilent` agree. `neverHeartbeated` covers both "enrolled but never started" and
  * "was heartbeating before the leader restarted": the registry is
  * ephemeral and cannot tell those apart. `stopped` is a worker whose last
  * heartbeat said it was stopping: its quiet since is what it announced. */
 export function computeWorkerStatus(
   worker: WorkerCredentialDto,
-  threads: ThreadHealth[],
+  ownThreads: ThreadHealth[],
   silentAfterMs: number,
 ): WorkerStatus {
   if (worker.revoked) return 'revoked';
-  const ownThreads = threads.filter((t) => t.workerId === worker.workerId);
   if (ownThreads.length === 0) return 'neverHeartbeated';
   if (freshest(ownThreads)?.stoppedAtMillis !== undefined) return 'stopped';
   return ownThreads.some((t) => t.lastSeenMillisAgo <= silentAfterMs) ? 'online' : 'silent';
@@ -124,17 +123,23 @@ export function rollupWorkers(
 ): WorkerRow[] {
   const byId = new Map<string, WorkerCredentialDto>();
   for (const w of workers ?? []) byId.set(w.workerId, w);
+  // Each worker's threads, in one pass over every thread of the fleet: the Status page builds
+  // this on every poll.
+  const threadsOf = new Map<string, ThreadHealth[]>();
   for (const t of threads) {
     if (!byId.has(t.workerId)) byId.set(t.workerId, { workerId: t.workerId, revoked: false });
+    const own = threadsOf.get(t.workerId);
+    if (own) own.push(t);
+    else threadsOf.set(t.workerId, [t]);
   }
 
   return [...byId.values()]
     .map((w) => {
-      const own = threads
-        .filter((t) => t.workerId === w.workerId)
-        .sort((a, b) => a.threadId.localeCompare(b.threadId));
+      const own = (threadsOf.get(w.workerId) ?? []).sort((a, b) =>
+        a.threadId.localeCompare(b.threadId),
+      );
       const latest = freshest(own);
-      const status = computeWorkerStatus(w, threads, silentAfterMs);
+      const status = computeWorkerStatus(w, own, silentAfterMs);
       return {
         workerId: w.workerId,
         status,
@@ -159,25 +164,48 @@ export function rollupWorkers(
 /** How a worker's row reads on Status: the worst of its heartbeat and the issues on what it runs. */
 export type WorkerHealth = 'healthy' | WarningSeverity;
 
-/** The worst of the worker's heartbeat (silent, never heartbeated and revoked are failed), the
- * warnings about the worker itself, and the warnings about the sources, destinations,
- * pipelines and group of its group. A warning names a group, not the worker running
- * its subject, so an object's warning lands on every worker in that group. */
-export function workerHealth(row: WorkerRow, warnings: WarningDto[]): WorkerHealth {
-  if (row.status === 'silent' || row.status === 'neverHeartbeated' || row.status === 'revoked') {
-    return 'failed';
+/** Each row's health: the worst of the worker's heartbeat (silent, never heartbeated and revoked
+ * are failed), the warnings about the worker itself, and the warnings about the sources,
+ * destinations, pipelines and group of its group. A warning names a group, not the worker running
+ * its subject, so a warning about a source, destination or pipeline, or the group itself, applies
+ * to every worker in that group. */
+export function workerHealths(
+  rows: WorkerRow[],
+  warnings: WarningDto[],
+): Map<string, WorkerHealth> {
+  // The worst warning on each worker and on each group, so a row's health is two lookups.
+  const onWorker = new Map<string, WorkerHealth>();
+  const onGroup = new Map<string, WorkerHealth>();
+  for (const w of warnings) {
+    if (w.subjectKind === 'worker') raise(onWorker, w.subjectId, w.severity);
+    else if (GROUP_OBJECTS.has(w.subjectKind) && w.group !== null)
+      raise(onGroup, w.group, w.severity);
   }
-  const own = warnings.filter((w) =>
-    w.subjectKind === 'worker'
-      ? w.subjectId === row.workerId
-      : // A stopped worker runs nothing in its group.
-        row.status === 'online' &&
-        GROUP_OBJECTS.has(w.subjectKind) &&
-        row.groupId !== null &&
-        w.group === row.groupId,
+  return new Map(
+    rows.map((row) => {
+      if (
+        row.status === 'silent' ||
+        row.status === 'neverHeartbeated' ||
+        row.status === 'revoked'
+      ) {
+        return [row.workerId, 'failed'];
+      }
+      // A stopped worker runs nothing in its group.
+      const group =
+        row.status === 'online' && row.groupId !== null ? onGroup.get(row.groupId) : undefined;
+      return [row.workerId, worse(onWorker.get(row.workerId) ?? 'healthy', group ?? 'healthy')];
+    }),
   );
-  if (own.some((w) => w.severity === 'failed')) return 'failed';
-  return own.length > 0 ? 'warning' : 'healthy';
+}
+
+/** The worse of two healths: any warning outranks none, and a failed one outranks the rest. */
+function worse(a: WorkerHealth, b: WorkerHealth): WorkerHealth {
+  if (a === 'failed' || b === 'failed') return 'failed';
+  return a === 'healthy' && b === 'healthy' ? 'healthy' : 'warning';
+}
+
+function raise(worst: Map<string, WorkerHealth>, key: string, severity: WarningSeverity) {
+  worst.set(key, worse(worst.get(key) ?? 'healthy', severity === 'failed' ? 'failed' : 'warning'));
 }
 
 const GROUP_OBJECTS: ReadonlySet<WarningDto['subjectKind']> = new Set([

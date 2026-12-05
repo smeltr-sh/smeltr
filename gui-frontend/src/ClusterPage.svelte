@@ -81,8 +81,7 @@
     filterWorkers,
     rollupWorkers,
     runningThreads,
-    workerHealth,
-    type WorkerHealth,
+    workerHealths,
     type WorkerRow,
     type WorkerStatus,
     onCommit,
@@ -657,10 +656,7 @@
   // Null is All.
   let workerStatusFilter = $state<'attention' | 'online' | null>(null);
   let workerCounts = $derived.by(() => countWorkers(workerRows));
-  let healthOf = $derived.by(
-    () =>
-      new Map<string, WorkerHealth>(workerRows.map((w) => [w.workerId, workerHealth(w, warnings)])),
-  );
+  let healthOf = $derived(workerHealths(workerRows, warnings));
   /** A worker's sign: a failed or warning health, else online is ok and stopped is info. */
   function workerState(w: WorkerRow): State {
     const health = healthOf.get(w.workerId) ?? 'healthy';
@@ -715,6 +711,19 @@
     ),
   );
   let fleetRollout = $derived(deploying ? rollout(workerRows, deploying) : null);
+  /** Each group's rollout, over every worker in the group, including those a filter hides. */
+  let groupRollouts = $derived.by(() => {
+    if (!deploying) return null;
+    const rowsOf = new Map<string, WorkerRow[]>();
+    for (const w of workerRows) {
+      const group = w.groupId ?? 'unassigned';
+      const rows = rowsOf.get(group);
+      if (rows) rows.push(w);
+      else rowsOf.set(group, [w]);
+    }
+    const target = deploying;
+    return new Map([...rowsOf].map(([group, rows]) => [group, rollout(rows, target)]));
+  });
   // The deployed commit's message, so the card names the change and not only its hash. History's
   // first page: one deployed from further back shows its hash alone.
   let deployingSubject = $state('');
@@ -940,12 +949,8 @@
                   >{workers.length} {workers.length === 1 ? 'worker' : 'workers'}</span
                 >
                 <span class="group-spacer"></span>
-                {#if deploying}
-                  <!-- The whole group, not just the rows a filter left showing. -->
-                  {@const r = rollout(
-                    workerRows.filter((w) => (w.groupId ?? 'unassigned') === group),
-                    deploying,
-                  )}
+                {#if deploying && groupRollouts}
+                  {@const r = groupRollouts.get(group) ?? { on: 0, of: 0 }}
                   <span class:behind={r.on < r.of}>{r.on}/{r.of} on {commitOrNone(deploying)}</span>
                 {/if}
                 <span>{workers.reduce((n, w) => n + w.partitionsOwned.length, 0)} partitions</span>
