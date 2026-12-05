@@ -81,8 +81,7 @@
     filterWorkers,
     rollupWorkers,
     runningThreads,
-    workerHealth,
-    type WorkerHealth,
+    workerHealths,
     type WorkerRow,
     type WorkerStatus,
     onCommit,
@@ -657,10 +656,7 @@
   // Null is All.
   let workerStatusFilter = $state<'attention' | 'online' | null>(null);
   let workerCounts = $derived.by(() => countWorkers(workerRows));
-  let healthOf = $derived.by(
-    () =>
-      new Map<string, WorkerHealth>(workerRows.map((w) => [w.workerId, workerHealth(w, warnings)])),
-  );
+  let healthOf = $derived(workerHealths(workerRows, warnings));
   /** A worker's sign: a failed or warning health, else online is ok and stopped is info. */
   function workerState(w: WorkerRow): State {
     const health = healthOf.get(w.workerId) ?? 'healthy';

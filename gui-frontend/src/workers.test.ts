@@ -9,7 +9,7 @@ import {
   rollout,
   rollupWorkers,
   runningThreads,
-  workerHealth,
+  workerHealths,
 } from './workers';
 import type {
   ResourceReport,
@@ -86,9 +86,8 @@ describe('computeWorkerStatus', () => {
     expect(computeWorkerStatus(w1, threads, SILENT_AFTER_MS)).toBe('online');
   });
 
-  it('no thread of its own never heartbeated, whatever other workers report', () => {
+  it('no thread of its own never heartbeated', () => {
     expect(computeWorkerStatus(w1, [], SILENT_AFTER_MS)).toBe('neverHeartbeated');
-    expect(computeWorkerStatus(w1, [thread('w2', 't0')], SILENT_AFTER_MS)).toBe('neverHeartbeated');
   });
 
   it('a worker whose last word was that it is stopping is stopped, not silent', () => {
@@ -249,6 +248,7 @@ describe('rollupWorkers', () => {
     const rows = rollupWorkers([w1], [thread('w2', 't0')], SILENT_AFTER_MS);
 
     expect(rows.map((r) => r.workerId)).toEqual(['w1', 'w2']);
+    expect(rows[0].status, 'another worker’s threads are not its own').toBe('neverHeartbeated');
   });
 
   it('a revoked worker keeps its threads on the row', () => {
@@ -390,7 +390,9 @@ describe('rollout', () => {
   });
 });
 
-describe('workerHealth', () => {
+describe('workerHealths', () => {
+  const health = (row: ReturnType<typeof rollupWorkers>[number], warnings: WarningDto[]) =>
+    workerHealths([row], warnings).get(row.workerId);
   function warning(
     subjectKind: WarningDto['subjectKind'],
     subjectId: string,
@@ -410,7 +412,7 @@ describe('workerHealth', () => {
   const [online] = rollupWorkers(null, [thread('w1', 't0', { groupId: 'g' })], SILENT_AFTER_MS);
 
   it('an online worker with no issues is healthy', () => {
-    expect(workerHealth(online, [])).toBe('healthy');
+    expect(health(online, [])).toBe('healthy');
   });
 
   it('a heartbeat that is not coming is failed', () => {
@@ -421,7 +423,7 @@ describe('workerHealth', () => {
     );
     const [never] = rollupWorkers([w1], [], SILENT_AFTER_MS);
     const [revoked] = rollupWorkers([{ workerId: 'w1', revoked: true }], [], SILENT_AFTER_MS);
-    expect([silent, never, revoked].map((r) => workerHealth(r, []))).toEqual([
+    expect([silent, never, revoked].map((r) => health(r, []))).toEqual([
       'failed',
       'failed',
       'failed',
@@ -435,19 +437,19 @@ describe('workerHealth', () => {
       SILENT_AFTER_MS,
     );
     expect(stopped.status).toBe('stopped');
-    expect(workerHealth(stopped, [])).toBe('healthy');
-    expect(workerHealth(stopped, [warning('source', 'in', 'g', 'failed')])).toBe('healthy');
+    expect(health(stopped, [])).toBe('healthy');
+    expect(health(stopped, [warning('source', 'in', 'g', 'failed')])).toBe('healthy');
   });
 
   it('an object in its group marks it, whatever the object is', () => {
     for (const kind of ['source', 'destination', 'pipeline', 'group'] as const) {
-      expect(workerHealth(online, [warning(kind, 'x', 'g', 'warning')])).toBe('warning');
+      expect(health(online, [warning(kind, 'x', 'g', 'warning')])).toBe('warning');
     }
   });
 
   it('takes the worst of them', () => {
     expect(
-      workerHealth(online, [
+      health(online, [
         warning('destination', 'out', 'g', 'warning'),
         warning('source', 'in', 'g', 'failed'),
       ]),
@@ -455,20 +457,44 @@ describe('workerHealth', () => {
   });
 
   it('a warning about itself marks it, one about another worker does not', () => {
-    expect(workerHealth(online, [warning('worker', 'w1', 'g', 'warning')])).toBe('warning');
-    expect(workerHealth(online, [warning('worker', 'w2', 'g', 'failed')])).toBe('healthy');
+    expect(health(online, [warning('worker', 'w1', 'g', 'warning')])).toBe('warning');
+    expect(health(online, [warning('worker', 'w2', 'g', 'failed')])).toBe('healthy');
   });
 
   it('another group, the leader and a worker with no group are not marked', () => {
     expect(
-      workerHealth(online, [
+      health(online, [
         warning('source', 'in', 'other', 'failed'),
         warning('leader', 'leader', null, 'failed'),
       ]),
     ).toBe('healthy');
     const [ungrouped] = rollupWorkers([w1], [], SILENT_AFTER_MS);
     expect(
-      workerHealth({ ...ungrouped, status: 'online' }, [warning('group', 'g', null, 'failed')]),
+      health({ ...ungrouped, status: 'online' }, [warning('group', 'g', null, 'failed')]),
     ).toBe('healthy');
+  });
+
+  it('answers for every row at once, each from its own worker and group', () => {
+    const rows = rollupWorkers(
+      null,
+      [
+        thread('a1', 't0', { groupId: 'g' }),
+        thread('a2', 't0', { groupId: 'g' }),
+        thread('b1', 't0', { groupId: 'h' }),
+        thread('b2', 't0', { groupId: 'h' }),
+      ],
+      SILENT_AFTER_MS,
+    );
+    const healths = workerHealths(rows, [
+      warning('source', 'in', 'g', 'warning'),
+      warning('worker', 'a2', 'g', 'failed'),
+      warning('worker', 'b2', 'h', 'info'),
+    ]);
+    expect(Object.fromEntries(healths)).toEqual({
+      a1: 'warning',
+      a2: 'failed',
+      b1: 'healthy',
+      b2: 'warning',
+    });
   });
 });
