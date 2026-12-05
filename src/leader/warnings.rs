@@ -22,7 +22,7 @@ use crate::leader::access::{Access, Level};
 use crate::leader::alerts::{self, Channel};
 use crate::leader::deploy_checks::{FailingTest, Findings};
 use crate::leader::marks::{Mark, Marks, Was};
-use crate::leader::registry::{FactKey, ThreadHealth};
+use crate::leader::registry::{FactKey, ThreadHealth, WorkerStatus};
 use crate::leader::senders::Sender;
 use crate::leader::series::{DRIFT_WINDOW, DeclaredField, FactSpan, LoggedType, RegistryStore, Tier};
 use crate::leader::store::{KeyStanding, Unopenable, WorkerCredentialRecord};
@@ -1366,16 +1366,6 @@ pub(crate) fn not_deploying_key(worker_id: &str, desired: &str) -> FactKey {
     )
 }
 
-/// Every worker whose last word was that it is stopping. Its silence since is a stop it announced, and what that
-/// last report says about deploying describes a worker that let go of its deployment on purpose.
-fn stopped_on_notice(snapshot: &[ThreadHealth]) -> HashSet<&str> {
-    freshest_per_worker(snapshot)
-        .into_iter()
-        .filter(|(_, t)| t.stopped_at_millis.is_some())
-        .map(|(worker_id, _)| worker_id)
-        .collect()
-}
-
 /// One row per worker: the one from its most recent heartbeat. Every thread of a worker reports in the same
 /// request, so the smallest age is that request, and rows older than it belong to threads that have gone.
 fn freshest_per_worker(snapshot: &[ThreadHealth]) -> HashMap<&str, &ThreadHealth> {
@@ -1516,13 +1506,11 @@ fn worker_silent(
         .filter(|c| c.revoked)
         .map(|c| c.worker_id.as_str())
         .collect();
-    let stale_after = stale_after_ms(heartbeat_interval);
-    let stopped = stopped_on_notice(snapshot);
 
     let mut out: Vec<Warning> = freshest_per_worker(snapshot)
         .into_iter()
         .filter(|(worker_id, t)| {
-            !revoked.contains(worker_id) && !stopped.contains(worker_id) && t.last_seen_millis_ago as i64 > stale_after
+            WorkerStatus::of(revoked.contains(worker_id), Some(t), heartbeat_interval) == WorkerStatus::Silent
         })
         .map(|(worker_id, t)| {
             let ago = t.last_seen_millis_ago;
@@ -5646,6 +5634,22 @@ mod tests {
             derive(&fresh, &[], &HashMap::new(), NOW, INTERVAL, None, &deployed()).is_empty(),
             "within the threshold, silence is absent -- this is the point of derived, never stored"
         );
+    }
+
+    /// Each status from the worker's freshest thread, revoked before all of them.
+    #[test]
+    fn a_worker_stands_where_its_freshest_thread_puts_it() {
+        let status = |revoked, t: Option<&ThreadHealth>| WorkerStatus::of(revoked, t, INTERVAL);
+        let fresh = thread_health("w1", "t0", 500, vec![]);
+        let quiet = thread_health("w1", "t0", stale_after_ms(INTERVAL) as u64 + 1, vec![]);
+        let mut stopped = thread_health("w1", "t0", stale_after_ms(INTERVAL) as u64 + 1, vec![]);
+        stopped.stopped_at_millis = Some(NOW);
+        assert_eq!(status(false, Some(&fresh)), WorkerStatus::Online);
+        assert_eq!(status(false, Some(&quiet)), WorkerStatus::Silent);
+        assert_eq!(status(false, Some(&stopped)), WorkerStatus::Stopped);
+        assert_eq!(status(false, None), WorkerStatus::NeverHeartbeated);
+        assert_eq!(status(true, Some(&fresh)), WorkerStatus::Revoked);
+        assert_eq!(status(true, None), WorkerStatus::Revoked);
     }
 
     #[test]

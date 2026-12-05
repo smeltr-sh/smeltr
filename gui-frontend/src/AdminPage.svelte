@@ -43,7 +43,6 @@
     removeWorker,
     getWorkerSettings,
     putWorkerSettings,
-    getHealth,
     currentBranch,
     leaveScope,
     errorText,
@@ -55,10 +54,9 @@
     type WorkerKind,
     type WorkerSettingsDto,
     type WorkerGroupDto,
-    type WorkerCredentialDto,
-    type ThreadHealth,
+    type WorkerStatus,
   } from './api';
-  import { canAsk, canRemove, rollupWorkers, type WorkerStatus } from './workers';
+  import { canAsk, canRemove, rowsOf, type WorkerRow } from './workers';
   import { ago, expiry } from './time';
   import { WORKERS_TABS, type WorkersSection } from './nav';
   import SecondaryTabs from './SecondaryTabs.svelte';
@@ -77,22 +75,18 @@
    * and then fail to run. Minting stops at the same line the worker's own validation would. */
   let mintableGroups = $derived(groups.filter((g) => g.deployed));
   let sharedHue: number | null = $state(null);
-  let credentials: WorkerCredentialDto[] = $state([]);
+  let workerRows: WorkerRow[] = $state([]);
   let codes = $state<EnrollmentCodeDto[]>([]);
-  let threads: ThreadHealth[] = $state([]);
-  let silentAfterMs = $state(0);
   let workerSettings = $state<WorkerSettingsDto | null>(null);
   let loading = $state(true);
 
   /** The groups, the workers and their threads: what a worker's state is drawn from. */
-  const readRoster = () => Promise.all([listWorkerGroups(true), listWorkers(), getHealth()]);
+  const readRoster = () => Promise.all([listWorkerGroups(true), listWorkers()]);
 
-  function adoptRoster([g, c, health]: Awaited<ReturnType<typeof readRoster>>) {
+  function adoptRoster([g, roster]: Awaited<ReturnType<typeof readRoster>>) {
     groups = g.groups;
     sharedHue = g.ok ? (g.sharedHue ?? null) : null;
-    credentials = c;
-    threads = health.threads;
-    silentAfterMs = health.silentAfterMs;
+    workerRows = rowsOf(roster.workers);
   }
 
   async function load() {
@@ -117,8 +111,6 @@
     void section;
     untrack(load);
   });
-
-  let workerRows = $derived.by(() => rollupWorkers(credentials, threads, silentAfterMs));
 
   /** Only a worker currently reporting a group counts toward it -- group
    * membership isn't stored, so a silent worker's group is unknown. */
