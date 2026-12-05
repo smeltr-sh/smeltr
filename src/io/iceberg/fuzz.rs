@@ -32,6 +32,8 @@ use ::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Date32Type, Float32Type, Float64Type, Int32Type, Int64Type, TimestampMicrosecondType};
 use arrow_array::{Array, StructArray};
+use futures_util::TryStreamExt;
+use iceberg::spec::PrimitiveLiteral;
 use object_store::memory::InMemory;
 
 use super::tests::{Fake, Fault, serve};
@@ -43,11 +45,10 @@ use crate::format::json;
 use crate::format::record::RecordView;
 use crate::format::tag::{self, Tag};
 use crate::fuzz::{self, Coverage, Rng};
-use crate::io::iceberg::manifest::Status;
+use crate::iceberg_read_back as read_back;
 use crate::io::iceberg::metadata::{
-    ListType, Literal, NestedField, PartitionField, PartitionSpec, Primitive, StructType, Transform, Type,
+    ListType, NestedField, PartitionField, PartitionSpec, Primitive, StructType, Transform, Type,
 };
-use crate::io::iceberg::transform::apply;
 use crate::io::parquet::{Chunk, Columns};
 use crate::io::parquet_variant::tests::read as read_variant;
 use crate::io::settings::{Compression, DestinationConfig, SecretRef};
@@ -377,25 +378,26 @@ enum Val {
 }
 
 impl Val {
-    /// The value as a partition source holds it: a time is `timestamptz`, a duration a `long`.
-    fn literal(&self) -> Option<Literal> {
+    /// The value as a partition source holds it, in `iceberg`'s representation: a time is held as microseconds, a
+    /// duration as a `long`.
+    fn literal(&self) -> Option<PrimitiveLiteral> {
         Some(match self {
             Val::Null => return None,
-            Val::Bool(b) => Literal::Boolean(*b),
-            Val::Long(v) => Literal::Long(*v),
-            Val::Double(bits) => Literal::Double(f64::from_bits(*bits)),
-            Val::Micros(us) => Literal::Micros(*us),
-            Val::Str(s) => Literal::String(s.clone()),
+            Val::Bool(b) => PrimitiveLiteral::Boolean(*b),
+            Val::Long(v) | Val::Micros(v) => PrimitiveLiteral::Long(*v),
+            Val::Double(bits) => PrimitiveLiteral::Double(f64::from_bits(*bits).into()),
+            Val::Str(s) => PrimitiveLiteral::String(s.clone()),
             Val::Variant(_) => return None,
         })
     }
 }
 
-/// `v`, as `narrowed` reads it back from a column held as `kind`, as a partition source of that type holds it.
-fn literal_as(v: &Val, kind: &str) -> Option<Literal> {
+/// `v`, read back from a column narrowed to `kind`, as a partition source of that type holds it. A date
+/// is its days.
+fn literal_as(v: &Val, kind: &str) -> Option<PrimitiveLiteral> {
     Some(match (kind, v.literal()?) {
-        ("int", Literal::Long(n)) => Literal::Int(i32::try_from(n).ok()?),
-        ("date", Literal::Long(days)) => Literal::Date(i32::try_from(days).ok()?),
+        ("int" | "date", PrimitiveLiteral::Long(n)) => PrimitiveLiteral::Int(i32::try_from(n).ok()?),
+        ("float", PrimitiveLiteral::Double(f)) => PrimitiveLiteral::Float((f.0 as f32).into()),
         (_, literal) => literal,
     })
 }
@@ -774,19 +776,6 @@ fn field_at<'a>(fields: &'a [NestedField], path: &[&str]) -> Option<&'a NestedFi
     }
 }
 
-/// The dotted path of the field `id` among `fields`.
-fn path_of(fields: &[NestedField], id: i32) -> Option<String> {
-    fields.iter().find_map(|f| {
-        if f.id == id {
-            return Some(f.name.clone());
-        }
-        match &f.field_type {
-            Type::Struct(s) => path_of(&s.fields, id).map(|p| format!("{}.{p}", f.name)),
-            _ => None,
-        }
-    })
-}
-
 /// The value at `path` of `row` in a Parquet file's batch.
 fn read_cell(columns: &StructArray, path: &str, kind: &str, row: usize) -> Result<Val, String> {
     let mut array: &dyn Array = columns;
@@ -896,14 +885,29 @@ fn check_table(
     reached: &mut Vec<String>,
 ) -> Result<(), String> {
     let table = fake.lock().table.clone().ok_or("no table was made")?;
+    // smeltr's own schema, which says whether a column holds a variant.
     let schema = table.schema().ok_or("the table has no current schema")?;
+    let objects = runtime.block_on(async {
+        let mut objects = Vec::new();
+        for meta in store.list(None).try_collect::<Vec<_>>().await? {
+            let bytes = store.get(&meta.location).await?.bytes().await?;
+            objects.push((format!("s3://bucket/{}", meta.location), bytes.to_vec()));
+        }
+        Ok::<_, object_store::Error>(objects)
+    });
+    let metadata = serde_json::to_value(&table).map_err(|e| e.to_string())?;
+    let read = read_back::read(&metadata, objects.map_err(|e| e.to_string())?)?;
+    for gap in &read.gaps {
+        reached.push(format!("iceberg gap {gap:?}"));
+    }
+    let theirs = read.metadata.current_schema();
     for (leaf, _) in leaves {
-        let path: Vec<&str> = leaf.split('.').collect();
-        if field_at(&schema.fields, &path).is_none() {
+        if theirs.field_by_name(leaf).is_none() {
             return Err(format!("the table's schema has no column {leaf}"));
         }
     }
-    let spec = table.spec().ok_or("the table has no partition spec")?;
+    let spec = read.metadata.default_partition_spec();
+    let lineage = read.metadata.format_version() as u8 >= ROW_LINEAGE_VERSION;
     let get = |uri: &str| -> Result<Vec<u8>, String> {
         let key = uri
             .strip_prefix("s3://bucket/")
@@ -918,99 +922,98 @@ fn check_table(
     let mut seen: BTreeMap<i64, usize> = BTreeMap::new();
     // Each live file's row ids, where the table tracks row lineage: [first, end).
     let mut row_ids: Vec<(i64, i64, String)> = Vec::new();
-    if let Some(snapshot) = table.current_snapshot() {
-        let list = manifest::read_manifest_list(&get(&snapshot.manifest_list)?)?;
-        // Two live files of one partition from one commit: the first rolled at its size.
-        let mut written = std::collections::BTreeSet::new();
-        for m in &list {
-            for entry in manifest::read_manifest(&get(&m.manifest_path)?, m)? {
-                if entry.status == Status::Deleted {
-                    continue;
+    // Two live files of one partition from one commit: the first rolled at its size.
+    let mut written = std::collections::BTreeSet::new();
+    for entry in &read.files {
+        if !written.insert(format!("{:?} {:?}", entry.snapshot_id, entry.partition)) {
+            reached.push("file rolled".into());
+        }
+        if lineage {
+            let first = entry
+                .first_row_id
+                .ok_or(format!("{} has no first row id in a version 3 table", entry.path))?;
+            row_ids.push((
+                first,
+                first + i64::try_from(entry.record_count).unwrap(),
+                entry.path.clone(),
+            ));
+        }
+        if !entry.path.starts_with("s3://bucket/wh/t/data/") {
+            return Err(format!("a data file is at {}", entry.path));
+        }
+        // S3 keys are at most 1024 bytes.
+        if entry.path.len() - "s3://bucket/".len() > 1024 {
+            return Err(format!("a data file's key is {} bytes long", entry.path.len()));
+        }
+        if entry.path.contains("/partition-") {
+            reached.push("partition path shortened".into());
+        }
+        let bytes = get(&entry.path)?;
+        written_as_asked(&bytes, &table.properties).map_err(|e| format!("{}: {e}", entry.path))?;
+        holds_lacked(&bytes, lacked).map_err(|e| format!("{}: {e}", entry.path))?;
+        let rows = file_rows(bytes, leaves)?;
+        if rows.len() as u64 != entry.record_count {
+            return Err(format!(
+                "{} holds {} rows, and its manifest says {}",
+                entry.path,
+                rows.len(),
+                entry.record_count
+            ));
+        }
+        for row in &rows {
+            let Some(Val::Long(id)) = row.get("id") else {
+                return Err(format!("a row of {} has no id", entry.path));
+            };
+            *seen.entry(*id).or_default() += 1;
+            let Some(sent) = taken.get(id) else {
+                return Err(format!("row {id} was never taken, and is in {}", entry.path));
+            };
+            for (leaf, _) in leaves {
+                let mut want = sent.get(leaf).cloned().unwrap_or(Val::Null);
+                if let Val::Variant(b) = &want {
+                    let path: Vec<&str> = leaf.split('.').collect();
+                    let held = field_at(&schema.fields, &path).map(|f| &f.field_type);
+                    want = match held {
+                        Some(Type::Primitive(Primitive::Other(t))) if t == "variant" => {
+                            reached.push("variant written as variant".into());
+                            match variant::read(variant::Encoded::check(b)) {
+                                Value::Null => Val::Null,
+                                _ => Val::Str(spec_text(variant::Encoded::check(b))),
+                            }
+                        }
+                        _ => {
+                            reached.push("variant written as text".into());
+                            let mut doc = Vec::new();
+                            match json::write_variant(variant::Encoded::check(b), &mut doc) {
+                                true => Val::Str(String::from_utf8(doc).unwrap()),
+                                false => Val::Null,
+                            }
+                        }
+                    };
                 }
-                if !written.insert(format!("{:?} {:?}", entry.snapshot_id, entry.partition)) {
-                    reached.push("file rolled".into());
+                if row.get(leaf) != Some(&want) {
+                    return Err(format!("row {id}'s {leaf} reads {:?}, not {want:?}", row.get(leaf)));
                 }
-                if table.format_version >= 3 {
-                    let first = entry
-                        .first_row_id
-                        .ok_or(format!("{} has no first row id in a version 3 table", entry.file_path))?;
-                    row_ids.push((first, first + entry.record_count, entry.file_path.clone()));
+            }
+            for (i, field) in spec.fields().iter().enumerate() {
+                let path = (theirs.name_by_field_id(field.source_id))
+                    .ok_or(format!("partition field {} has no source", field.name))?;
+                let source = sent.get(path).cloned().unwrap_or(Val::Null);
+                let kind = leaves.iter().find(|(leaf, _)| leaf == path).map_or("", |(_, k)| *k);
+                let (want, gap) = read_back::partition_value(&read.metadata, i, literal_as(&source, kind))?;
+                if let Some(gap) = gap {
+                    reached.push(format!("iceberg gap {gap:?}"));
                 }
-                if !entry.file_path.starts_with("s3://bucket/wh/t/data/") {
-                    return Err(format!("a data file is at {}", entry.file_path));
+                if want.is_none() {
+                    reached.push("partition null".into());
                 }
-                // S3 stores no longer key.
-                if entry.file_path.len() - "s3://bucket/".len() > 1024 {
-                    return Err(format!("a data file's key is {} bytes long", entry.file_path.len()));
-                }
-                if entry.file_path.contains("/partition-") {
-                    reached.push("partition path shortened".into());
-                }
-                let bytes = get(&entry.file_path)?;
-                written_as_asked(&bytes, &table.properties).map_err(|e| format!("{}: {e}", entry.file_path))?;
-                holds_lacked(&bytes, lacked).map_err(|e| format!("{}: {e}", entry.file_path))?;
-                let rows = file_rows(bytes, leaves)?;
-                if rows.len() as i64 != entry.record_count {
+                // A float's literal is ordered, so NaN equals itself.
+                let got = entry.partition.get(i).cloned().flatten();
+                if got != want {
                     return Err(format!(
-                        "{} holds {} rows, and its manifest says {}",
-                        entry.file_path,
-                        rows.len(),
-                        entry.record_count
+                        "row {id} is in {}, whose {} is {got:?}, and its own is {want:?}",
+                        entry.path, field.name
                     ));
-                }
-                for row in &rows {
-                    let Some(Val::Long(id)) = row.get("id") else {
-                        return Err(format!("a row of {} has no id", entry.file_path));
-                    };
-                    *seen.entry(*id).or_default() += 1;
-                    let Some(sent) = taken.get(id) else {
-                        return Err(format!("row {id} was never taken, and is in {}", entry.file_path));
-                    };
-                    for (leaf, _) in leaves {
-                        let mut want = sent.get(leaf).cloned().unwrap_or(Val::Null);
-                        if let Val::Variant(b) = &want {
-                            let path: Vec<&str> = leaf.split('.').collect();
-                            let held = field_at(&schema.fields, &path).map(|f| &f.field_type);
-                            want = match held {
-                                Some(Type::Primitive(Primitive::Other(t))) if t == "variant" => {
-                                    reached.push("variant written as variant".into());
-                                    match variant::read(variant::Encoded::check(b)) {
-                                        Value::Null => Val::Null,
-                                        _ => Val::Str(spec_text(variant::Encoded::check(b))),
-                                    }
-                                }
-                                _ => {
-                                    reached.push("variant written as text".into());
-                                    let mut doc = Vec::new();
-                                    match json::write_variant(variant::Encoded::check(b), &mut doc) {
-                                        true => Val::Str(String::from_utf8(doc).unwrap()),
-                                        false => Val::Null,
-                                    }
-                                }
-                            };
-                        }
-                        if row.get(leaf) != Some(&want) {
-                            return Err(format!("row {id}'s {leaf} reads {:?}, not {want:?}", row.get(leaf)));
-                        }
-                    }
-                    for (i, field) in spec.fields.iter().enumerate() {
-                        let path = path_of(&schema.fields, field.source_id)
-                            .ok_or(format!("partition field {} has no source", field.name))?;
-                        let source = sent.get(&path).cloned().unwrap_or(Val::Null);
-                        let kind = leaves.iter().find(|(leaf, _)| *leaf == path).map_or("", |(_, k)| *k);
-                        let want = literal_as(&source, kind).and_then(|l| apply(&field.transform, &l));
-                        if want.is_none() {
-                            reached.push("partition null".into());
-                        }
-                        let got = entry.partition.get(i).cloned().flatten();
-                        // Compared as written, so NaN equals itself.
-                        if format!("{got:?}") != format!("{want:?}") {
-                            return Err(format!(
-                                "row {id} is in {}, whose {} is {got:?}, and its own is {want:?}",
-                                entry.file_path, field.name
-                            ));
-                        }
-                    }
                 }
             }
         }
@@ -1022,11 +1025,11 @@ fn check_table(
         }
     }
     if let Some((_, end, file)) = row_ids.last()
-        && table.next_row_id.is_some_and(|next| next < *end)
+        && read.metadata.next_row_id() < u64::try_from(*end).unwrap()
     {
         return Err(format!(
-            "{file} holds row ids up to {end}, past the table's next row id {:?}",
-            table.next_row_id
+            "{file} holds row ids up to {end}, past the table's next row id {}",
+            read.metadata.next_row_id()
         ));
     }
     if !row_ids.is_empty() {
