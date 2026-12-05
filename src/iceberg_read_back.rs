@@ -355,6 +355,15 @@ mod tests {
         })
     }
 
+    /// `datum` as `iceberg` transforms it, or `None` where it fails or panics.
+    fn made(transform: &Transform, datum: Datum) -> Option<Datum> {
+        let make = || create_transform_function(transform).unwrap().transform_literal(&datum);
+        // Nothing a panic leaves behind is used again.
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(make))
+            .ok()
+            .and_then(|r| r.ok().flatten())
+    }
+
     /// `iceberg` still cannot parse a schema holding one of these types; the release that can fails this, and
     /// `Gap::V3Type` goes.
     #[test]
@@ -376,22 +385,15 @@ mod tests {
     #[test]
     fn iceberg_cannot_yet_transform_a_far_time() {
         for transform in [Transform::Year, Transform::Month] {
-            // Nothing a panic leaves behind is used again.
-            let made = |datum: Datum| {
-                let make = || create_transform_function(&transform).unwrap().transform_literal(&datum);
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(make))
-                    .ok()
-                    .and_then(|r| r.ok().flatten())
-            };
             for (near, far) in [
                 (Datum::timestamp_micros(0), Datum::timestamp_micros(i64::MAX)),
                 (Datum::timestamptz_micros(0), Datum::timestamptz_micros(i64::MIN)),
                 (Datum::date(0), Datum::date(i32::MAX)),
             ] {
-                assert!(made(near.clone()).is_some(), "{near:?}");
+                assert!(made(&transform, near.clone()).is_some(), "{near:?}");
                 assert!(unmade(&transform, &near).is_none(), "{near:?}");
                 assert!(
-                    made(far.clone()).is_none(),
+                    made(&transform, far.clone()).is_none(),
                     "iceberg makes the {transform} of {far:?}: remove Gap::FarTime"
                 );
                 assert!(unmade(&transform, &far).is_some(), "{far:?}");
@@ -404,21 +406,14 @@ mod tests {
     #[test]
     fn iceberg_cannot_yet_truncate_below_the_minimum() {
         let transform = Transform::Truncate(10);
-        // Nothing a panic leaves behind is used again.
-        let made = |datum: Datum| {
-            let make = || create_transform_function(&transform).unwrap().transform_literal(&datum);
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(make))
-                .ok()
-                .and_then(|r| r.ok().flatten())
-        };
         for (near, far) in [
             (Datum::int(i32::MIN + 8), Datum::int(i32::MIN)),
             (Datum::long(i64::MIN + 8), Datum::long(i64::MIN)),
         ] {
-            assert!(made(near.clone()).is_some(), "{near:?}");
+            assert!(made(&transform, near.clone()).is_some(), "{near:?}");
             assert!(unmade(&transform, &near).is_none(), "{near:?}");
             assert!(
-                made(far.clone()).is_none(),
+                made(&transform, far.clone()).is_none(),
                 "iceberg truncates {far:?}: remove Gap::TruncateWraps"
             );
             assert!(unmade(&transform, &far).is_some(), "{far:?}");
