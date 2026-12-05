@@ -1114,7 +1114,13 @@ impl Script {
 
 fn build(d: &DestinationConfig, secrets: &HeldSecrets) -> Result<Box<dyn Destination>, IoError> {
     let metrics = smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "fuzz");
-    smeltr::io::build_destination(d, crate::harness::tick::QUEUE_BYTES, metrics, secrets, None)
+    smeltr::io::build_destination(
+        d,
+        &crate::harness::account(crate::harness::tick::QUEUE_BYTES),
+        metrics,
+        secrets,
+        None,
+    )
 }
 
 /// The content type a request under `c` says its body is.

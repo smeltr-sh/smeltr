@@ -4,7 +4,7 @@
 
 use smeltr::sync::Mutex;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
@@ -27,6 +27,7 @@ use smeltr::io::files::{
 use smeltr::io::parquet::{Chunk, Columns, Schema};
 use smeltr::io::settings::Compression;
 use smeltr::io::{BatchCompletion, Destination, IoError, OwnedRecord, Rejection, held_bytes};
+use smeltr::memory_bank::MemoryBank;
 use smeltr::plan::config::Payload;
 
 const INTERVAL: Duration = Duration::from_millis(300);
@@ -282,8 +283,6 @@ impl ObjectStore for Unsteady {
 
 struct Table {
     d: FileDestination,
-    /// The share of memory the destination is given, which a test may change.
-    share: Arc<Share>,
     store: Arc<Unsteady>,
     runtime: Arc<tokio::runtime::Runtime>,
     record: Record,
@@ -303,11 +302,16 @@ fn config(schema: &Schema, partitioner: Arc<dyn Partitioner>) -> FileConfig {
     }
 }
 
-/// The share of memory a test's destination is given, unless the test sets another (`Table::set_share`).
+/// The share of memory a test's destination is given, unless the test gives another (`sharing`).
 const SHARE: usize = 64 * 1024 * 1024;
 
 /// A destination of `config` whose committer gives `answers`, given a share of [`SHARE`].
 fn table(config: FileConfig, answers: &[Answer]) -> Table {
+    sharing(config, answers, SHARE)
+}
+
+/// A destination of `config` whose committer gives `answers`, its account on a bank of its own of `share` bytes.
+fn sharing(config: FileConfig, answers: &[Answer], share: usize) -> Table {
     let store = Arc::new(Unsteady::default());
     let runtime = smeltr::io::objects::runtime().unwrap();
     let record: Record = Arc::default();
@@ -321,12 +325,10 @@ fn table(config: FileConfig, answers: &[Answer]) -> Table {
             answers: answers.iter().copied().collect(),
             record: record.clone(),
         }),
+        MemoryBank::new(share).open(share),
     );
-    let share = Arc::new(Share(AtomicUsize::new(SHARE)));
-    d.account(Arc::downgrade(&(share.clone() as Arc<dyn smeltr::io::QueueAccount>)));
     Table {
         d,
-        share,
         store,
         runtime,
         record,
@@ -334,11 +336,6 @@ fn table(config: FileConfig, answers: &[Answer]) -> Table {
 }
 
 impl Table {
-    /// Gives the destination a share of `bytes` from now on.
-    fn set_share(&self, bytes: usize) {
-        self.share.0.store(bytes, Ordering::Relaxed);
-    }
-
     /// Hands `rows` over as `batch`, which the destination takes in flight.
     fn deliver(&mut self, batch: u64, rows: &[OwnedRecord]) -> Vec<Rejection> {
         self.d.send(batch, rows).unwrap()
@@ -540,8 +537,7 @@ fn the_second_batch_forces_the_commit(mut c: FileConfig) {
     let schema = raw_schema();
     let small = rows(&schema, &["a"]);
     c.commit_interval = LONG;
-    let mut t = table(c, &[]);
-    t.set_share(three_first_batches());
+    let mut t = sharing(c, &[], three_first_batches());
     assert!(t.deliver(1, &small).is_empty());
     assert!(t.completions_within(Duration::from_millis(500)).unwrap().is_empty());
     assert!(t.commits().is_empty());
@@ -597,19 +593,6 @@ fn a_commit_forced_by_the_records_held_is_logged() {
     );
 }
 
-/// Gives a share of memory that a test may change, and no senders.
-struct Share(AtomicUsize);
-
-impl smeltr::io::QueueAccount for Share {
-    fn take_sender(&self) -> bool {
-        false
-    }
-
-    fn share(&self) -> usize {
-        self.0.load(Ordering::Relaxed)
-    }
-}
-
 /// Codecs larger than the share raise only the room for open files, not the commit: egress hands over no more than
 /// the share, so a commit past it would wait for the interval.
 #[test]
@@ -624,8 +607,7 @@ fn a_group_larger_than_a_row_group_is_written_in_several_row_groups() {
     let schema = raw_schema();
     let mut c = config(&schema, Arc::new(Unpartitioned));
     c.max_file_bytes = 4 * TAKE_BYTES;
-    let mut t = table(c, &[]);
-    t.set_share(8 * TAKE_BYTES);
+    let mut t = sharing(c, &[], 8 * TAKE_BYTES);
     // Forty distinct texts of a mebibyte each, uncompressed: more than one row group's worth in one batch.
     let texts: Vec<String> = (0..40u8)
         .map(|i| ((b'a' + i) as char).to_string().repeat(1024 * 1024))
@@ -662,8 +644,7 @@ fn a_row_group_ends_at_the_take_bytes_asked_past_a_files_share_or_short_of_it() 
         let mut c = config(&schema, Arc::new(Unpartitioned));
         c.max_file_bytes = 4 * TAKE_BYTES;
         c.take_bytes = take_bytes;
-        let mut t = table(c, &[]);
-        t.set_share(8 * TAKE_BYTES);
+        let mut t = sharing(c, &[], 8 * TAKE_BYTES);
         let rows = rows(&schema, &texts.iter().map(String::as_str).collect::<Vec<_>>());
         assert!(t.deliver(1, &rows).is_empty());
         assert_eq!(t.completed(1), vec![1]);
@@ -1234,8 +1215,7 @@ fn an_encoder_starts_only_while_its_share_holds_a_files_codec() {
     // So one encoder's rows make one file.
     c.max_file_bytes = share;
     c.encoders = 3;
-    let mut t = table(c, &[]);
-    t.set_share(share);
+    let mut t = sharing(c, &[], share);
     // As `an_encoder_behind_starts_another_and_the_commit_carries_every_file` sends them, which starts three.
     let batches = 70;
     for batch in 0..batches {
@@ -1323,8 +1303,7 @@ fn an_encoder_behind_starts_another_and_the_commit_carries_every_file() {
     c.format = Arc::new(SlowLines);
     c.commit_interval = LONG;
     c.encoders = 3;
-    let mut t = table(c, &[]);
-    t.set_share(1024 * 1024 * 1024);
+    let mut t = sharing(c, &[], 1024 * 1024 * 1024);
     // A batch comes four times as fast as an encoder writes one, for long enough that the writer reads a core free
     // twice, `MEASURE_EVERY` apart: once for the second encoder and once for the third.
     let batches = 70;
@@ -1372,8 +1351,7 @@ fn one_put_of_three_goes_wrong(put: Put, encoders: usize) {
     c.commit_interval = LONG;
     c.stall_after = Duration::from_secs(1);
     c.encoders = encoders;
-    let mut t = table(c, &[]);
-    t.set_share(1024 * 1024 * 1024);
+    let mut t = sharing(c, &[], 1024 * 1024 * 1024);
     *t.store.puts.lock() = VecDeque::from([Put::Fine, put, Put::Fine]);
     // Each batch is more than a poll's worth, so with encoders to spare each goes to one of its own.
     for (batch, first) in ["a", "b", "c"].into_iter().enumerate() {

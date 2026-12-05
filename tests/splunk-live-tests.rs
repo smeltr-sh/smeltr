@@ -65,7 +65,7 @@ fn open(config: SplunkHecDestinationConfig, token: &str) -> Box<dyn Destination>
             stall_after: Duration::from_secs(60),
             ..crate::harness::destination(DestinationKind::SplunkHec(config))
         },
-        crate::harness::tick::QUEUE_BYTES,
+        &crate::harness::account(crate::harness::tick::QUEUE_BYTES),
         metrics,
         &secrets,
         None,

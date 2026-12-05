@@ -485,7 +485,7 @@ fn a_credential_holding_a_line_break_is_refused_when_built() {
             stall_after: Duration::from_secs(5),
             ..crate::harness::destination(DestinationKind::Http(c))
         },
-        crate::harness::tick::QUEUE_BYTES,
+        &crate::harness::account(crate::harness::tick::QUEUE_BYTES),
         metrics,
         &secrets,
         None,

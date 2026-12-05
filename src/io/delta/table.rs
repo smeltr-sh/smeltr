@@ -102,6 +102,7 @@ const NULL_PARTITION: &str = "__HIVE_DEFAULT_PARTITION__";
 pub(crate) fn destination(
     config: &DeltaDestinationConfig,
     d: &DestinationConfig,
+    account: &Arc<crate::memory_bank::MemoryAccount>,
     records: Option<&Records>,
     secrets: &HeldSecrets,
 ) -> Result<FileDestination, IoError> {
@@ -164,6 +165,7 @@ pub(crate) fn destination(
         store,
         runtime,
         Box::new(committer),
+        account.clone(),
     ))
 }
 

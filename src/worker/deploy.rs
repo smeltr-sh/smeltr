@@ -493,14 +493,12 @@ pub(crate) fn deploy(
         let handle = MetricsHandle::new(registry.clone(), format!("egress-{}", d.id));
         // A paced Kafka producer is sized at build for the most its queue may hold, since librdkafka fixes its
         // queue's bound then; the egress queue holds it to the target from the first send.
-        let client = crate::io::build_destination(d, queue_most, handle.clone(), secrets, topology.records.get(&d.id))
+        let client = crate::io::build_destination(d, &account, handle.clone(), secrets, topology.records.get(&d.id))
             .map_err(|e| format!("destination {:?} could not be built: {e}", d.name))?;
-        // Each sender a destination spawns past those it starts with takes its own share of its queue's account.
         let stage = Egress::start(d.id, &d.name, client, d.stall_after, queue_most, account, handle)
             .with_pool(ready.clone())
             .with_captures(captures.clone())
-            .with_refusals(refusals.clone())
-            .charging_senders(memory::sender_bytes(d));
+            .with_refusals(refusals.clone());
         // Every destination but one that writes files is paced, up to its share of the egress bank. A file destination
         // acknowledges a batch only once its file commits, so what it holds is the file it is building, not what is on
         // the wire.

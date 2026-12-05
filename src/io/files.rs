@@ -31,6 +31,7 @@
 //! reach [`commit_at`] of the egress budget, or once the destination is told to finish.
 
 use crate::io::settings::{Compression, GzipLevel};
+use crate::memory_bank::MemoryAccount;
 use crate::sync::Mutex;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -562,13 +563,12 @@ pub struct FileDestination {
     open_bytes: Arc<AtomicUsize>,
     /// Set by `finish`: the writer commits what it holds from then on, without waiting for its interval.
     finishing: Arc<AtomicBool>,
-    /// The egress queue's account, once the queue gives it: the writer holds to its share.
-    account: Account,
 }
 
 impl FileDestination {
     /// Starts the writer thread. `store` and `runtime` are the table location's (`io::objects::store`,
-    /// `io::objects::runtime`); `name` names the destination's kind in errors, `subject` the destination in its lines.
+    /// `io::objects::runtime`); `name` names the destination's kind in errors, `subject` the destination in its lines;
+    /// `account` is its egress queue's.
     pub fn new(
         name: &'static str,
         subject: &str,
@@ -576,6 +576,7 @@ impl FileDestination {
         store: Arc<dyn ObjectStore>,
         runtime: Arc<tokio::runtime::Runtime>,
         committer: Box<dyn Committer>,
+        account: Arc<MemoryAccount>,
     ) -> FileDestination {
         let format = config.format.clone();
         let partitioner = config.partitioner.clone();
@@ -585,8 +586,6 @@ impl FileDestination {
         let measured = open_bytes.clone();
         let finishing = Arc::new(AtomicBool::new(false));
         let told = finishing.clone();
-        let account = Account::default();
-        let given = account.clone();
         let subject = subject.to_string();
         let thread = crate::sync::spawn(format!("{name}-file-writer"), move || {
             let shared = Shared {
@@ -600,7 +599,7 @@ impl FileDestination {
                 started: AtomicUsize::new(0),
                 fault: Mutex::new(None),
                 open_bytes: measured,
-                account: given,
+                account,
             };
             let mut writer = Writer {
                 shared: Arc::new(shared),
@@ -631,7 +630,6 @@ impl FileDestination {
             generation: AtomicU64::new(0),
             open_bytes,
             finishing,
-            account,
         }
     }
 
@@ -713,10 +711,6 @@ impl Destination for FileDestination {
         Some(self.open_bytes.load(Ordering::Relaxed))
     }
 
-    fn account(&self, account: std::sync::Weak<dyn crate::io::QueueAccount>) {
-        let _ = self.account.set(account);
-    }
-
     /// The open files hold as much again as the rows they encode, until the files commit.
     fn sending_cost(&self) -> Option<crate::io::SendingCost> {
         Some(Arc::new(encoded))
@@ -794,20 +788,15 @@ struct Shared {
     fault: Mutex<Option<String>>,
     /// What every encoder's open files buffer, as each last measured.
     open_bytes: Arc<AtomicUsize>,
-    /// The destination's egress queue's account, once the queue gives it: its share of memory bounds what it holds
-    /// (`Shared::bound`).
-    account: Account,
+    /// The destination's egress queue's account: its share of memory bounds what it holds (`Shared::bound`).
+    account: Arc<MemoryAccount>,
 }
 
-/// A destination's egress queue's account, set once the queue gives it (`Destination::account`).
-type Account = Arc<std::sync::OnceLock<std::sync::Weak<dyn crate::io::QueueAccount>>>;
-
 impl Shared {
-    /// The most the destination may hold: its queue's share of memory, or no limit before `Destination::account`, which
-    /// comes before the first delivery unit. A commit is forced before it is reached (`commit_at`).
+    /// The most the destination may hold: its queue's share of memory. A commit is forced before it is reached
+    /// (`commit_at`).
     fn bound(&self) -> usize {
-        let queue = self.account.get().and_then(std::sync::Weak::upgrade);
-        queue.map_or(usize::MAX, |queue| queue.share())
+        self.account.most()
     }
 
     /// What the open files may hold now: half of `bound`, since the account charges each row's bytes twice, once for

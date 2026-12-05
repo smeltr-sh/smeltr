@@ -383,6 +383,12 @@ impl<P: Protocol> HttpDestinationBuilder<P> {
 }
 
 impl<P: Protocol, T: Transport> HttpDestination<P, T> {
+    /// The destination, each sender it spawns past those it starts with taking what it holds from `account` first.
+    pub fn charging_senders(mut self, account: &Arc<crate::memory_bank::MemoryAccount>) -> Self {
+        self.pool = self.pool.charging(account.clone(), crate::worker::SENDER_BYTES);
+        self
+    }
+
     /// What `item` adds to `group` as its next item.
     fn sized(&self, group: &Group<P::Item>, item: &P::Item) -> usize {
         self.protocol.size(item, group.pending.last())
@@ -691,8 +697,8 @@ impl<P: Protocol, T: Transport> Destination for HttpDestination<P, T> {
         Some(self.pool.outstanding())
     }
 
-    fn account(&self, account: std::sync::Weak<dyn crate::io::QueueAccount>) {
-        self.pool.take_senders_from(account);
+    fn senders_held(&self) -> usize {
+        self.pool.senders_held()
     }
 
     /// The copies a request makes of its rows.

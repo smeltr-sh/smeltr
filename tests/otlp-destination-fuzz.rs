@@ -1231,7 +1231,7 @@ fn live_a_collector_passes_on_what_the_fuzzed_destination_sends() {
         let metrics = smeltr::metrics::MetricsHandle::new(Arc::new(smeltr::metrics::Metrics::new()), "otlp-live");
         let mut d = smeltr::io::build_destination(
             &system.topology.destinations[0],
-            crate::harness::tick::QUEUE_BYTES,
+            &crate::harness::account(crate::harness::tick::QUEUE_BYTES),
             metrics,
             &secrets,
             None,
