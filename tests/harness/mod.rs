@@ -10,6 +10,8 @@
 pub mod fake;
 #[path = "../../src/fuzz.rs"]
 pub mod fuzz;
+#[path = "../../src/iceberg_read_back.rs"]
+pub mod iceberg_read_back;
 
 pub mod destination;
 pub mod docker;
